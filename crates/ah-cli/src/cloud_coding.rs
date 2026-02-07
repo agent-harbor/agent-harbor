@@ -12,6 +12,7 @@
 use agent_browser_profiles::{
     self, DiscoveredProfile, ProfileError, load_profile, resolve_profile_dir, resolve_profile_name,
 };
+use ah_config_types::research::{ResearchConfig, ResearchService};
 use ah_core::nodejs_interpreter::find_electron_binary;
 use anyhow::{Context, Result, anyhow};
 use clap::{Args, Subcommand, ValueEnum};
@@ -247,7 +248,7 @@ pub struct FollowCloudTaskArgs {
 }
 
 /// Chat service types for ask-expert command
-#[derive(Debug, Clone, Copy, ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum ChatService {
     /// ChatGPT (OpenAI)
     #[value(name = "chatgpt")]
@@ -275,23 +276,192 @@ impl std::fmt::Display for ChatService {
 }
 
 /// Arguments for ask-expert command (used by agent subcommand)
+///
+/// Configuration precedence (highest to lowest):
+/// 1. CLI arguments (`--service`, `--browser-profile`, `--timeout`, `--stream`)
+/// 2. Environment variables (`AGENT_RESEARCH_SERVICE`, `AGENT_RESEARCH_PROFILE`,
+///    `AGENT_RESEARCH_TIMEOUT`, `AGENT_RESEARCH_STREAM`)
+/// 3. Configuration file (`[research]` section in ah.toml or ~/.config/agent-harbor/config.toml)
+/// 4. Built-in defaults (chatgpt, 300s timeout, no streaming)
+///
+/// # Examples
+///
+/// ```bash
+/// # Use Claude with streaming output
+/// echo "Explain quantum computing" | ah agent ask-expert --service claude --stream
+///
+/// # Use a specific browser profile with longer timeout
+/// echo "Research brief..." | ah agent ask-expert --browser-profile research --timeout 600
+///
+/// # Use environment variables for defaults
+/// export AGENT_RESEARCH_SERVICE=claude
+/// export AGENT_RESEARCH_STREAM=true
+/// echo "..." | ah agent ask-expert
+/// ```
 #[derive(Args, Clone)]
 pub struct AskExpertArgs {
-    /// Chat service to use (chatgpt, claude, gemini, grok)
-    #[arg(long, value_name = "SERVICE", default_value = "chatgpt")]
-    pub service: ChatService,
+    /// Chat service to use (chatgpt, claude, gemini, grok).
+    /// Overrides AGENT_RESEARCH_SERVICE env var and config file.
+    #[arg(long, value_name = "SERVICE")]
+    pub service: Option<ChatService>,
 
-    /// Browser profile to use for authentication
+    /// Browser profile to use for authentication.
+    /// Overrides AGENT_RESEARCH_PROFILE/AGENT_BROWSER_PROFILE env vars and config file.
     #[arg(long, value_name = "PROFILE")]
     pub browser_profile: Option<String>,
 
-    /// Timeout in seconds (default: 300)
-    #[arg(long, value_name = "SECONDS", default_value = "300")]
-    pub timeout: u64,
+    /// Timeout in seconds for the request.
+    /// Overrides AGENT_RESEARCH_TIMEOUT env var and config file. Default: 300
+    #[arg(long, value_name = "SECONDS")]
+    pub timeout: Option<u64>,
 
-    /// Enable streaming output
+    /// Enable streaming output (response text streamed to stderr as it arrives).
+    /// Overrides AGENT_RESEARCH_STREAM env var and config file.
     #[arg(long)]
     pub stream: bool,
+}
+
+// =============================================================================
+// Resolved Configuration for Ask-Expert Command
+// =============================================================================
+
+/// Environment variable names for research configuration.
+pub mod env_vars {
+    /// Default chat service (chatgpt, claude, gemini, grok)
+    pub const AGENT_RESEARCH_SERVICE: &str = "AGENT_RESEARCH_SERVICE";
+    /// Browser profile name for authentication
+    pub const AGENT_RESEARCH_PROFILE: &str = "AGENT_RESEARCH_PROFILE";
+    /// Request timeout in seconds
+    pub const AGENT_RESEARCH_TIMEOUT: &str = "AGENT_RESEARCH_TIMEOUT";
+    /// Enable streaming output ("true" or "false")
+    pub const AGENT_RESEARCH_STREAM: &str = "AGENT_RESEARCH_STREAM";
+}
+
+/// Resolved configuration values for the ask-expert command.
+///
+/// These values are resolved from the precedence chain:
+/// CLI args > environment variables > config file > defaults
+#[derive(Debug, Clone)]
+pub struct ResolvedAskExpertConfig {
+    /// The chat service to use
+    pub service: ChatService,
+    /// Browser profile name (if any)
+    pub browser_profile: Option<String>,
+    /// Timeout in seconds
+    pub timeout: u64,
+    /// Whether to stream output
+    pub stream: bool,
+}
+
+impl AskExpertArgs {
+    /// Resolve the effective configuration by applying the precedence chain:
+    /// CLI args > environment variables > config file > defaults
+    ///
+    /// # Arguments
+    /// * `config` - Optional research configuration from the config file
+    ///
+    /// # Returns
+    /// Resolved configuration with all values determined
+    pub fn resolve_config(&self, config: Option<&ResearchConfig>) -> ResolvedAskExpertConfig {
+        // Service resolution: CLI > env > config > default
+        let service = self
+            .service
+            .or_else(Self::env_service)
+            .or_else(|| config.and_then(|c| c.service).map(Self::config_service_to_cli))
+            .unwrap_or(ChatService::ChatGpt);
+
+        // Browser profile resolution: CLI > env (AGENT_RESEARCH_PROFILE) > env (AGENT_BROWSER_PROFILE) > config
+        let browser_profile = self
+            .browser_profile
+            .clone()
+            .or_else(|| std::env::var(env_vars::AGENT_RESEARCH_PROFILE).ok())
+            .or_else(|| std::env::var(agent_browser_profiles::ENV_DEFAULT_PROFILE).ok())
+            .or_else(|| config.and_then(|c| c.browser_profile.clone()));
+
+        // Timeout resolution: CLI > env > config > default (300)
+        let timeout = self
+            .timeout
+            .or_else(Self::env_timeout)
+            .or_else(|| config.and_then(|c| c.timeout))
+            .unwrap_or(ResearchConfig::DEFAULT_TIMEOUT);
+
+        // Stream resolution: CLI > env > config > default (false)
+        // Note: CLI --stream is a flag (bool), so we treat it as "true if provided"
+        let stream = if self.stream {
+            true
+        } else {
+            Self::env_stream().or_else(|| config.and_then(|c| c.stream)).unwrap_or(false)
+        };
+
+        ResolvedAskExpertConfig {
+            service,
+            browser_profile,
+            timeout,
+            stream,
+        }
+    }
+
+    /// Parse AGENT_RESEARCH_SERVICE environment variable
+    fn env_service() -> Option<ChatService> {
+        let val = std::env::var(env_vars::AGENT_RESEARCH_SERVICE).ok()?;
+        match val.to_lowercase().as_str() {
+            "chatgpt" => Some(ChatService::ChatGpt),
+            "claude" => Some(ChatService::Claude),
+            "gemini" => Some(ChatService::Gemini),
+            "grok" => Some(ChatService::Grok),
+            _ => {
+                warn!(
+                    "Invalid {} value '{}'. Expected: chatgpt, claude, gemini, grok",
+                    env_vars::AGENT_RESEARCH_SERVICE,
+                    val
+                );
+                None
+            }
+        }
+    }
+
+    /// Parse AGENT_RESEARCH_TIMEOUT environment variable
+    fn env_timeout() -> Option<u64> {
+        let val = std::env::var(env_vars::AGENT_RESEARCH_TIMEOUT).ok()?;
+        match val.parse::<u64>() {
+            Ok(t) => Some(t),
+            Err(_) => {
+                warn!(
+                    "Invalid {} value '{}'. Expected a number in seconds.",
+                    env_vars::AGENT_RESEARCH_TIMEOUT,
+                    val
+                );
+                None
+            }
+        }
+    }
+
+    /// Parse AGENT_RESEARCH_STREAM environment variable
+    fn env_stream() -> Option<bool> {
+        let val = std::env::var(env_vars::AGENT_RESEARCH_STREAM).ok()?;
+        match val.to_lowercase().as_str() {
+            "true" | "1" | "yes" => Some(true),
+            "false" | "0" | "no" => Some(false),
+            _ => {
+                warn!(
+                    "Invalid {} value '{}'. Expected: true/false, 1/0, yes/no",
+                    env_vars::AGENT_RESEARCH_STREAM,
+                    val
+                );
+                None
+            }
+        }
+    }
+
+    /// Convert config ResearchService to CLI ChatService
+    fn config_service_to_cli(service: ResearchService) -> ChatService {
+        match service {
+            ResearchService::Chatgpt => ChatService::ChatGpt,
+            ResearchService::Claude => ChatService::Claude,
+            ResearchService::Gemini => ChatService::Gemini,
+            ResearchService::Grok => ChatService::Grok,
+        }
+    }
 }
 
 // =============================================================================
@@ -1688,13 +1858,14 @@ impl AskExpertArgs {
     ///
     /// # Flow
     ///
-    /// 1. Read research brief from stdin
-    /// 2. Resolve browser profile (M0, already implemented)
-    /// 3. Find Electron binary for automation
-    /// 4. Spawn Electron in automation mode
-    /// 5. Send submitResearchBrief RPC request
-    /// 6. Collect streaming events (output to stderr if --stream)
-    /// 7. Output final response to stdout
+    /// 1. Resolve configuration from CLI/env/config file
+    /// 2. Read research brief from stdin
+    /// 3. Resolve browser profile (M0, already implemented)
+    /// 4. Find Electron binary for automation
+    /// 5. Spawn Electron in automation mode
+    /// 6. Send submitResearchBrief RPC request
+    /// 7. Collect streaming events (output to stderr if --stream)
+    /// 8. Output final response to stdout
     ///
     /// # Exit Codes
     ///
@@ -1703,7 +1874,18 @@ impl AskExpertArgs {
     /// - 2: Authentication error
     /// - 3: Timeout error
     #[allow(clippy::disallowed_methods)]
-    pub async fn run(self) -> Result<()> {
+    pub async fn run(self, research_config: Option<&ResearchConfig>) -> Result<()> {
+        // Resolve effective configuration from CLI > env > config > defaults
+        let resolved = self.resolve_config(research_config);
+
+        debug!(
+            service = %resolved.service,
+            browser_profile = ?resolved.browser_profile,
+            timeout = resolved.timeout,
+            stream = resolved.stream,
+            "Resolved ask-expert configuration"
+        );
+
         // Read research brief from stdin
         let mut research_brief = String::new();
         io::stdin()
@@ -1714,9 +1896,9 @@ impl AskExpertArgs {
             anyhow::bail!("Research brief cannot be empty. Please provide input via stdin.");
         }
 
-        // Resolve browser profile
-        // Priority: explicit --browser-profile > AGENT_BROWSER_PROFILE env > "default"
-        let profile = self.resolve_browser_profile()?;
+        // Resolve browser profile using the resolved config
+        // Priority: resolved.browser_profile > "default"
+        let profile = self.resolve_browser_profile_with_config(&resolved)?;
 
         debug!(
             profile_name = %profile.name,
@@ -1725,7 +1907,7 @@ impl AskExpertArgs {
         );
 
         // Validate the profile has appropriate login expectations for the selected service
-        let expected_origin = self.service.expected_origin();
+        let expected_origin = resolved.service.expected_origin();
         let has_matching_login = profile
             .metadata
             .login_expectations
@@ -1734,11 +1916,11 @@ impl AskExpertArgs {
 
         if !has_matching_login {
             warn!(
-                service = %self.service,
+                service = %resolved.service,
                 expected_origin = %expected_origin,
                 "Profile may not be authenticated for {}. \
                  Consider running 'ah agent setup-browser-profile' first.",
-                self.service
+                resolved.service
             );
         }
 
@@ -1765,20 +1947,20 @@ impl AskExpertArgs {
         )?;
 
         // Prepare RPC request parameters
-        let provider = self.service.to_provider_string();
+        let provider = resolved.service.to_provider_string();
         let params = SubmitResearchBriefParams {
             provider,
             profile_path: profile.path.to_string_lossy().to_string(),
             research_brief: research_brief.trim().to_string(),
             options: Some(SubmitResearchBriefOptions {
-                timeout: self.timeout,
-                stream: self.stream,
+                timeout: resolved.timeout,
+                stream: resolved.stream,
             }),
         };
 
         // Call RPC method with timeout
-        let timeout = Duration::from_secs(self.timeout);
-        let result = client.call_submit_research_brief(params, self.stream, timeout);
+        let timeout = Duration::from_secs(resolved.timeout);
+        let result = client.call_submit_research_brief(params, resolved.stream, timeout);
 
         // Shutdown Electron gracefully
         if let Err(e) = client.shutdown() {
@@ -1801,15 +1983,15 @@ impl AskExpertArgs {
                     anyhow::bail!(
                         "Authentication failed for {}. \
                          Please run 'ah agent setup-browser-profile' and log in to {}.",
-                        self.service,
-                        self.service.expected_origin()
+                        resolved.service,
+                        resolved.service.expected_origin()
                     );
                 }
                 if error_str.contains("timed out") || error_str.contains("Timeout") {
                     anyhow::bail!(
                         "Request timed out after {} seconds. \
                          Consider using --timeout to increase the timeout.",
-                        self.timeout
+                        resolved.timeout
                     );
                 }
                 Err(e)
@@ -1817,26 +1999,17 @@ impl AskExpertArgs {
         }
     }
 
-    /// Resolve the browser profile to use for this command.
+    /// Resolve browser profile using resolved configuration.
     ///
-    /// Resolution priority:
-    /// 1. Explicit `--browser-profile` argument
-    /// 2. `AGENT_BROWSER_PROFILE` environment variable
-    /// 3. "default" profile name
-    ///
-    /// The profile directory is located using:
-    /// 1. `AGENT_BROWSER_PROFILES_DIR` environment variable (if set)
-    /// 2. Platform-specific default directory:
-    ///    - macOS: `~/Library/Application Support/agent-browser-profiles`
-    ///    - Linux: `$XDG_DATA_HOME/agent-browser-profiles` or `~/.local/share/agent-browser-profiles`
-    ///    - Windows: `%APPDATA%/agent-browser-profiles`
-    ///
-    /// Returns the discovered profile with its path and metadata, or an error with
-    /// helpful guidance on how to create the profile.
-    fn resolve_browser_profile(&self) -> Result<DiscoveredProfile> {
-        // Resolve profile name: explicit arg > env var > "default"
-        let profile_name = resolve_profile_name(self.browser_profile.as_deref())
-            .map_err(|e| Self::map_profile_error(e, self.browser_profile.as_deref()))?;
+    /// Uses the browser_profile from resolved config if available,
+    /// otherwise falls back to "default".
+    fn resolve_browser_profile_with_config(
+        &self,
+        resolved: &ResolvedAskExpertConfig,
+    ) -> Result<DiscoveredProfile> {
+        // Resolve profile name: resolved config > "default"
+        let profile_name = resolve_profile_name(resolved.browser_profile.as_deref())
+            .map_err(|e| Self::map_profile_error(e, resolved.browser_profile.as_deref()))?;
 
         // Resolve the profile directory path
         let profile_dir = resolve_profile_dir(Some(&profile_name))
@@ -1847,6 +2020,15 @@ impl AskExpertArgs {
             .map_err(|e| Self::map_profile_error(e, Some(&profile_name)))?;
 
         Ok(profile)
+    }
+
+    /// Resolve browser profile using CLI args only (for tests and backwards compatibility).
+    ///
+    /// Uses resolve_config with no config file, just CLI args + env vars.
+    #[cfg(test)]
+    fn resolve_browser_profile(&self) -> Result<DiscoveredProfile> {
+        let resolved = self.resolve_config(None);
+        self.resolve_browser_profile_with_config(&resolved)
     }
 
     /// Convert a ProfileError into a user-friendly anyhow::Error with helpful guidance.
@@ -2045,9 +2227,9 @@ mod profile_resolution_tests {
     /// Create AskExpertArgs with the specified browser profile.
     fn create_ask_expert_args(browser_profile: Option<String>) -> AskExpertArgs {
         AskExpertArgs {
-            service: ChatService::ChatGpt,
+            service: Some(ChatService::ChatGpt),
             browser_profile,
-            timeout: 300,
+            timeout: Some(300),
             stream: false,
         }
     }
@@ -2352,6 +2534,324 @@ mod profile_resolution_tests {
         assert_eq!(ChatService::Claude.expected_origin(), "claude.ai");
         assert_eq!(ChatService::Gemini.expected_origin(), "gemini.google.com");
         assert_eq!(ChatService::Grok.expected_origin(), "grok.com");
+    }
+}
+
+// =============================================================================
+// Tests for Research Configuration
+// =============================================================================
+
+#[cfg(test)]
+mod research_config_tests {
+    use super::*;
+    use ah_config_types::research::{ResearchConfig, ResearchService};
+    use chrono::Utc;
+    use std::env;
+    use std::io::Write;
+    use std::path::PathBuf;
+
+    /// RAII guard for temporarily setting environment variables in tests.
+    struct EnvGuard {
+        previous: Vec<(String, Option<String>)>,
+    }
+
+    impl EnvGuard {
+        fn set(vars: &[(&str, Option<&str>)]) -> Self {
+            let mut previous = Vec::with_capacity(vars.len());
+            for (key, value) in vars {
+                previous.push((key.to_string(), env::var(key).ok()));
+                match value {
+                    Some(val) => env::set_var(key, val),
+                    None => env::remove_var(key),
+                }
+            }
+            Self { previous }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            for (key, value) in self.previous.drain(..) {
+                match value {
+                    Some(v) => env::set_var(&key, v),
+                    None => env::remove_var(&key),
+                }
+            }
+        }
+    }
+
+    /// Write a test log file for debugging test failures.
+    fn write_log(test_name: &str) -> PathBuf {
+        let timestamp = Utc::now().timestamp_nanos_opt().expect("timestamp within range");
+        let path = env::temp_dir().join(format!("research-config-{test_name}-{timestamp}.log"));
+        let mut file = std::fs::File::create(&path).expect("log file");
+        writeln!(file, "test:{test_name} timestamp:{timestamp}").expect("write log");
+        path
+    }
+
+    /// Test that CLI args take precedence over everything else.
+    #[test]
+    fn test_config_precedence_cli_wins() {
+        let _log_path = write_log("test_config_precedence_cli_wins");
+
+        // Set up environment variables
+        let _guard = EnvGuard::set(&[
+            (env_vars::AGENT_RESEARCH_SERVICE, Some("gemini")),
+            (env_vars::AGENT_RESEARCH_TIMEOUT, Some("600")),
+            (env_vars::AGENT_RESEARCH_STREAM, Some("true")),
+            (env_vars::AGENT_RESEARCH_PROFILE, Some("env-profile")),
+        ]);
+
+        // Set up config file values
+        let config = ResearchConfig {
+            service: Some(ResearchService::Grok),
+            browser_profile: Some("config-profile".to_string()),
+            timeout: Some(900),
+            stream: Some(false),
+        };
+
+        // CLI args override everything
+        let args = AskExpertArgs {
+            service: Some(ChatService::Claude),
+            browser_profile: Some("cli-profile".to_string()),
+            timeout: Some(120),
+            stream: true, // CLI flag is set
+        };
+
+        let resolved = args.resolve_config(Some(&config));
+
+        assert_eq!(resolved.service, ChatService::Claude);
+        assert_eq!(resolved.browser_profile.as_deref(), Some("cli-profile"));
+        assert_eq!(resolved.timeout, 120);
+        assert!(resolved.stream);
+    }
+
+    /// Test that environment variables override config file.
+    #[test]
+    fn test_config_precedence_env_over_config() {
+        let _log_path = write_log("test_config_precedence_env_over_config");
+
+        let _guard = EnvGuard::set(&[
+            (env_vars::AGENT_RESEARCH_SERVICE, Some("claude")),
+            (env_vars::AGENT_RESEARCH_TIMEOUT, Some("450")),
+            (env_vars::AGENT_RESEARCH_STREAM, Some("true")),
+            (env_vars::AGENT_RESEARCH_PROFILE, Some("env-profile")),
+        ]);
+
+        let config = ResearchConfig {
+            service: Some(ResearchService::Grok),
+            browser_profile: Some("config-profile".to_string()),
+            timeout: Some(900),
+            stream: Some(false),
+        };
+
+        // No CLI args set
+        let args = AskExpertArgs {
+            service: None,
+            browser_profile: None,
+            timeout: None,
+            stream: false,
+        };
+
+        let resolved = args.resolve_config(Some(&config));
+
+        assert_eq!(resolved.service, ChatService::Claude);
+        assert_eq!(resolved.browser_profile.as_deref(), Some("env-profile"));
+        assert_eq!(resolved.timeout, 450);
+        assert!(resolved.stream);
+    }
+
+    /// Test that config file values are used when env vars not set.
+    #[test]
+    fn test_config_precedence_config_used() {
+        let _log_path = write_log("test_config_precedence_config_used");
+
+        // Clear all environment variables
+        let _guard = EnvGuard::set(&[
+            (env_vars::AGENT_RESEARCH_SERVICE, None),
+            (env_vars::AGENT_RESEARCH_TIMEOUT, None),
+            (env_vars::AGENT_RESEARCH_STREAM, None),
+            (env_vars::AGENT_RESEARCH_PROFILE, None),
+            (agent_browser_profiles::ENV_DEFAULT_PROFILE, None),
+        ]);
+
+        let config = ResearchConfig {
+            service: Some(ResearchService::Gemini),
+            browser_profile: Some("config-profile".to_string()),
+            timeout: Some(720),
+            stream: Some(true),
+        };
+
+        let args = AskExpertArgs {
+            service: None,
+            browser_profile: None,
+            timeout: None,
+            stream: false,
+        };
+
+        let resolved = args.resolve_config(Some(&config));
+
+        assert_eq!(resolved.service, ChatService::Gemini);
+        assert_eq!(resolved.browser_profile.as_deref(), Some("config-profile"));
+        assert_eq!(resolved.timeout, 720);
+        assert!(resolved.stream);
+    }
+
+    /// Test that defaults are used when nothing is configured.
+    #[test]
+    fn test_config_defaults() {
+        let _log_path = write_log("test_config_defaults");
+
+        // Clear all environment variables
+        let _guard = EnvGuard::set(&[
+            (env_vars::AGENT_RESEARCH_SERVICE, None),
+            (env_vars::AGENT_RESEARCH_TIMEOUT, None),
+            (env_vars::AGENT_RESEARCH_STREAM, None),
+            (env_vars::AGENT_RESEARCH_PROFILE, None),
+            (agent_browser_profiles::ENV_DEFAULT_PROFILE, None),
+        ]);
+
+        let args = AskExpertArgs {
+            service: None,
+            browser_profile: None,
+            timeout: None,
+            stream: false,
+        };
+
+        let resolved = args.resolve_config(None);
+
+        assert_eq!(resolved.service, ChatService::ChatGpt);
+        assert!(resolved.browser_profile.is_none());
+        assert_eq!(resolved.timeout, 300);
+        assert!(!resolved.stream);
+    }
+
+    /// Test that AGENT_BROWSER_PROFILE is used as fallback for profile.
+    #[test]
+    fn test_config_browser_profile_fallback() {
+        let _log_path = write_log("test_config_browser_profile_fallback");
+
+        // Set only the generic browser profile env var
+        let _guard = EnvGuard::set(&[
+            (env_vars::AGENT_RESEARCH_SERVICE, None),
+            (env_vars::AGENT_RESEARCH_TIMEOUT, None),
+            (env_vars::AGENT_RESEARCH_STREAM, None),
+            (env_vars::AGENT_RESEARCH_PROFILE, None),
+            (
+                agent_browser_profiles::ENV_DEFAULT_PROFILE,
+                Some("fallback-profile"),
+            ),
+        ]);
+
+        let args = AskExpertArgs {
+            service: None,
+            browser_profile: None,
+            timeout: None,
+            stream: false,
+        };
+
+        let resolved = args.resolve_config(None);
+
+        assert_eq!(
+            resolved.browser_profile.as_deref(),
+            Some("fallback-profile")
+        );
+    }
+
+    /// Test that AGENT_RESEARCH_PROFILE takes precedence over AGENT_BROWSER_PROFILE.
+    #[test]
+    fn test_config_research_profile_over_browser_profile() {
+        let _log_path = write_log("test_config_research_profile_over_browser_profile");
+
+        let _guard = EnvGuard::set(&[
+            (env_vars::AGENT_RESEARCH_PROFILE, Some("research-profile")),
+            (
+                agent_browser_profiles::ENV_DEFAULT_PROFILE,
+                Some("fallback-profile"),
+            ),
+        ]);
+
+        let args = AskExpertArgs {
+            service: None,
+            browser_profile: None,
+            timeout: None,
+            stream: false,
+        };
+
+        let resolved = args.resolve_config(None);
+
+        assert_eq!(
+            resolved.browser_profile.as_deref(),
+            Some("research-profile")
+        );
+    }
+
+    /// Test that invalid environment variable values are ignored with warning.
+    #[test]
+    fn test_config_invalid_env_values_ignored() {
+        let _log_path = write_log("test_config_invalid_env_values_ignored");
+
+        let _guard = EnvGuard::set(&[
+            (env_vars::AGENT_RESEARCH_SERVICE, Some("invalid-service")),
+            (env_vars::AGENT_RESEARCH_TIMEOUT, Some("not-a-number")),
+            (env_vars::AGENT_RESEARCH_STREAM, Some("maybe")),
+        ]);
+
+        let args = AskExpertArgs {
+            service: None,
+            browser_profile: None,
+            timeout: None,
+            stream: false,
+        };
+
+        let config = ResearchConfig {
+            service: Some(ResearchService::Claude),
+            timeout: Some(600),
+            stream: Some(true),
+            browser_profile: None,
+        };
+
+        // Invalid env values should be ignored, config values should be used
+        let resolved = args.resolve_config(Some(&config));
+
+        assert_eq!(resolved.service, ChatService::Claude);
+        assert_eq!(resolved.timeout, 600);
+        assert!(resolved.stream);
+    }
+
+    /// Test that stream flag from CLI always wins (it's a boolean flag).
+    #[test]
+    fn test_config_stream_flag_behavior() {
+        let _log_path = write_log("test_config_stream_flag_behavior");
+
+        let _guard = EnvGuard::set(&[(env_vars::AGENT_RESEARCH_STREAM, Some("false"))]);
+
+        let config = ResearchConfig {
+            stream: Some(false),
+            ..Default::default()
+        };
+
+        // CLI --stream flag is set (true)
+        let args = AskExpertArgs {
+            service: None,
+            browser_profile: None,
+            timeout: None,
+            stream: true,
+        };
+
+        let resolved = args.resolve_config(Some(&config));
+        assert!(resolved.stream);
+
+        // CLI --stream flag is NOT set (false) - env should be used
+        let args2 = AskExpertArgs {
+            service: None,
+            browser_profile: None,
+            timeout: None,
+            stream: false,
+        };
+
+        let resolved2 = args2.resolve_config(Some(&config));
+        assert!(!resolved2.stream);
     }
 }
 

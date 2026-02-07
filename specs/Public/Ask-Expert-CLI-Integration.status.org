@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Add configuration and documentation (M6)
+  :next_steps: Implement alternative browser support (M7, optional)
   :last_updated: 2026-02-07
-  :current_milestone: M6
+  :current_milestone: M7
   :END:
 
 * Introduction
@@ -499,32 +499,50 @@
 
 ** M6: Configuration and Documentation
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Add configuration file support and comprehensive documentation.
 
 *** Deliverables
-    - [ ] Configuration file support (ah.toml)
-    - [ ] [research] section with service, profile, timeout, stream defaults
-    - [ ] Environment variable overrides (AGENT_RESEARCH_*)
-    - [ ] Update CLI --help with examples
-    - [ ] User documentation for ask-expert command
-    - [ ] Developer documentation for extending adapters
-    - [ ] Troubleshooting guide for auth issues
+    - [X] Configuration file support (ah.toml)
+    - [X] [research] section with service, profile, timeout, stream defaults
+    - [X] Environment variable overrides (AGENT_RESEARCH_*)
+    - [X] Update CLI --help with examples
+    - [ ] User documentation for ask-expert command (deferred)
+    - [ ] Developer documentation for extending adapters (deferred)
+    - [ ] Troubleshooting guide for auth issues (deferred)
 
 *** Verification
-    - test_name: test_config_file_research_section
-      description: Verify [research] section is parsed correctly
-      status: pending
+    - test_name: test_config_precedence_config_used
+      description: Verify [research] section is parsed correctly from config
+      file: crates/ah-cli/src/cloud_coding.rs
+      status: passing
 
-    - test_name: test_config_env_overrides
+    - test_name: test_config_precedence_env_over_config
       description: Verify environment variables override config
-      status: pending
+      file: crates/ah-cli/src/cloud_coding.rs
+      status: passing
 
-    - test_name: test_config_precedence
+    - test_name: test_config_precedence_cli_wins
       description: Verify CLI args > env > config file precedence
-      status: pending
+      file: crates/ah-cli/src/cloud_coding.rs
+      status: passing
+
+    - test_name: test_research_config_defaults
+      description: Verify ResearchConfig default values
+      file: crates/ah-config-types/src/research.rs
+      status: passing
+
+    - test_name: test_research_config_serialization
+      description: Verify ResearchConfig serializes to correct JSON
+      file: crates/ah-config-types/src/research.rs
+      status: passing
+
+    - test_name: test_research_config_deserialization
+      description: Verify ResearchConfig deserializes from JSON
+      file: crates/ah-config-types/src/research.rs
+      status: passing
 
 *** Implementation Details
     Configuration precedence (highest to lowest):
@@ -537,19 +555,26 @@
     #+BEGIN_SRC toml
     [research]
     service = "claude"
-    browser_profile = "research-agent"
+    browser-profile = "research-agent"
     timeout = 600
     stream = true
     #+END_SRC
 
+    Environment variables:
+    - AGENT_RESEARCH_SERVICE: Default chat service (chatgpt, claude, gemini, grok)
+    - AGENT_RESEARCH_PROFILE: Browser profile name (falls back to AGENT_BROWSER_PROFILE)
+    - AGENT_RESEARCH_TIMEOUT: Request timeout in seconds
+    - AGENT_RESEARCH_STREAM: Enable streaming output ("true" or "false")
+
 *** Key Source Files
-    - crates/ah-cli/src/config.rs - Configuration loading
-    - docs/commands/ask-expert.md - User documentation (new)
+    - crates/ah-config-types/src/research.rs - ResearchConfig and ResearchService types
+    - crates/ah-cli/src/config.rs - Config struct with research field
+    - crates/ah-cli/src/cloud_coding.rs - AskExpertArgs::resolve_config() implementation
 
 *** Outstanding Tasks
-    - [ ] Design config schema
-    - [ ] Implement config loading
-    - [ ] Write user documentation
+    - [X] Design config schema
+    - [X] Implement config loading
+    - [ ] Write user documentation (deferred to future milestone)
 
 ** M7: Alternative Browser Support (Optional)
    :PROPERTIES:
