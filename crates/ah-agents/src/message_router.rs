@@ -56,6 +56,14 @@ use tokio::process::ChildStdout;
 use tokio_util::codec::{FramedRead, LinesCodec};
 use tracing::debug;
 
+fn jsonrpc_id_key(id: &Value) -> Option<String> {
+    match id {
+        Value::String(s) => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
 /// Context trait for message routing operations.
 ///
 /// This trait abstracts the differences between the access_point and acp_pool
@@ -208,6 +216,12 @@ pub async fn route_message<C: MessageRoutingContext>(ctx: &C, line: &str) -> Res
 
     // Parse message to JSON
     let val: Value = serde_json::from_str(line).context("parse message as JSON")?;
+    let is_response = val.get("result").is_some() || val.get("error").is_some();
+    let response_id_key = if is_response {
+        val.get("id").and_then(jsonrpc_id_key)
+    } else {
+        None
+    };
 
     // Check if this is a response to a pending request (has "id" but no "method")
     // These are responses to requests like session/new before sessionId is established
@@ -236,10 +250,15 @@ pub async fn route_message<C: MessageRoutingContext>(ctx: &C, line: &str) -> Res
 
     // If no sessionId in message, try to look up by request ID (for responses)
     let session_id: String = if let Some(sid) = session_id_from_message {
+        // Best-effort cleanup for request->session mappings when responses already
+        // include sessionId, so prompt mappings do not accumulate in shared mode.
+        if let Some(response_id) = response_id_key.as_deref() {
+            let _ = ctx.take_request_session(response_id).await;
+        }
         sid
-    } else if let Some(response_id) = val.get("id").and_then(|id| id.as_str()) {
+    } else if let Some(response_id) = response_id_key {
         // This is a response without sessionId - look up session by request ID
-        if let Some(sid) = ctx.take_request_session(response_id).await {
+        if let Some(sid) = ctx.take_request_session(&response_id).await {
             debug!(
                 request_id = %response_id,
                 session_id = %sid,
@@ -467,6 +486,51 @@ mod tests {
         let routed = ctx.routed_messages().await;
         assert_eq!(routed.len(), 1);
         assert_eq!(routed[0].0, "session-999");
+    }
+
+    /// Verifies numeric response IDs are routed via request-to-session mapping.
+    #[tokio::test]
+    async fn test_route_response_by_numeric_request_id() {
+        let ctx = MockContext::new();
+        ctx.add_request_session("42", "session-321").await;
+
+        let message = json!({
+            "jsonrpc": "2.0",
+            "id": 42,
+            "result": {"data": "test"}
+        })
+        .to_string();
+
+        route_message(&ctx, &message).await.unwrap();
+
+        assert_eq!(ctx.activity_count().await, 1);
+        let routed = ctx.routed_messages().await;
+        assert_eq!(routed.len(), 1);
+        assert_eq!(routed[0].0, "session-321");
+    }
+
+    /// Verifies responses with explicit sessionId still consume request mappings.
+    #[tokio::test]
+    async fn test_route_response_with_session_id_cleans_request_mapping() {
+        let ctx = MockContext::new();
+        ctx.add_request_session("42", "session-legacy").await;
+
+        let message = json!({
+            "jsonrpc": "2.0",
+            "id": 42,
+            "result": {
+                "sessionId": "session-123",
+                "data": "test"
+            }
+        })
+        .to_string();
+
+        route_message(&ctx, &message).await.unwrap();
+
+        let routed = ctx.routed_messages().await;
+        assert_eq!(routed.len(), 1);
+        assert_eq!(routed[0].0, "session-123");
+        assert_eq!(ctx.take_request_session("42").await, None);
     }
 
     /// Verifies messages without session ID update activity but not routed.

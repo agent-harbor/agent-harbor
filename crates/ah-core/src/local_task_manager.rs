@@ -258,6 +258,7 @@ fn unique_task_manager_socket_path() -> std::path::PathBuf {
 
 const TMUX_TASKS_WINDOW_TITLE: &str = "ah-tasks";
 const TMUX_TASKS_WINDOW_BG_STYLE: &str = "bg=colour238";
+const TMUX_TASKS_HISTORY_LIMIT: &str = "200000";
 const TMUX_TERM_BCE_FRIENDLY: &str = "screen-256color-bce";
 const TMUX_SHARED_TASKS_MAX_PANES: usize = 12;
 
@@ -338,6 +339,18 @@ fn best_effort_enable_tmux_window_mouse(window_id: &str) {
     // Enable wheel scrolling via tmux copy-mode in task windows.
     let _ = std::process::Command::new("tmux")
         .args(["set-option", "-t", session_target, "mouse", "on"])
+        .status();
+
+    // Ensure sufficient scrollback in task windows so copy-mode has useful history
+    // even for verbose agent output.
+    let _ = std::process::Command::new("tmux")
+        .args([
+            "set-window-option",
+            "-t",
+            window_id,
+            "history-limit",
+            TMUX_TASKS_HISTORY_LIMIT,
+        ])
         .status();
 }
 
@@ -2461,9 +2474,8 @@ mod tests {
                 fake_tmux_log.display()
             );
             std::fs::write(&fake_tmux_bin, fake_tmux_script).expect("write fake tmux script");
-            let mut perms = std::fs::metadata(&fake_tmux_bin)
-                .expect("fake tmux metadata")
-                .permissions();
+            let mut perms =
+                std::fs::metadata(&fake_tmux_bin).expect("fake tmux metadata").permissions();
             perms.set_mode(0o755);
             std::fs::set_permissions(&fake_tmux_bin, perms).expect("set fake tmux permissions");
 
@@ -2646,8 +2658,7 @@ mod tests {
                 fake_tmux_log.display()
             );
             assert!(
-                tmux_log
-                    .contains("set-window-option -t window-1 window-active-style bg=colour238"),
+                tmux_log.contains("set-window-option -t window-1 window-active-style bg=colour238"),
                 "expected dedicated active window style to be set (tmux log: {})",
                 fake_tmux_log.display()
             );
@@ -3330,9 +3341,8 @@ mod tests {
                 fake_tmux_log.display()
             );
             std::fs::write(&fake_tmux_bin, fake_tmux_script).expect("write fake tmux script");
-            let mut perms = std::fs::metadata(&fake_tmux_bin)
-                .expect("fake tmux metadata")
-                .permissions();
+            let mut perms =
+                std::fs::metadata(&fake_tmux_bin).expect("fake tmux metadata").permissions();
             perms.set_mode(0o755);
             std::fs::set_permissions(&fake_tmux_bin, perms).expect("set fake tmux permissions");
 
@@ -3527,10 +3537,7 @@ mod tests {
             "repeated single launches should create/reuse the shared ah-tasks window"
         );
         assert!(
-            snapshot
-                .split_targets
-                .iter()
-                .all(|target| !target.contains('.')),
+            snapshot.split_targets.iter().all(|target| !target.contains('.')),
             "single launches should split by window target (not pane target) to avoid stale-pane every-second failures"
         );
 
@@ -4217,16 +4224,21 @@ mod tests {
 
     #[test]
     #[cfg(unix)]
-    fn tmux_mouse_enable_targets_session_instead_of_window() {
+    fn tmux_mouse_enable_uses_session_for_mouse_and_window_for_history() {
         use std::os::unix::fs::PermissionsExt;
 
-        let mut log = TestLog::new("tmux_mouse_enable_targets_session_instead_of_window");
+        let mut log =
+            TestLog::new("tmux_mouse_enable_uses_session_for_mouse_and_window_for_history");
         let mut fake_tmux_dir = std::env::temp_dir();
         let timestamp = SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .expect("valid time")
             .as_nanos();
-        fake_tmux_dir.push(format!("ah-core-fake-tmux-{}-{}", std::process::id(), timestamp));
+        fake_tmux_dir.push(format!(
+            "ah-core-fake-tmux-{}-{}",
+            std::process::id(),
+            timestamp
+        ));
         std::fs::create_dir_all(&fake_tmux_dir).expect("create fake tmux directory");
         let fake_tmux_log = fake_tmux_dir.join("tmux.log");
         let fake_tmux_bin = fake_tmux_dir.join("tmux");
@@ -4235,9 +4247,8 @@ mod tests {
             fake_tmux_log.display()
         );
         std::fs::write(&fake_tmux_bin, fake_tmux_script).expect("write fake tmux script");
-        let mut perms = std::fs::metadata(&fake_tmux_bin)
-            .expect("fake tmux metadata")
-            .permissions();
+        let mut perms =
+            std::fs::metadata(&fake_tmux_bin).expect("fake tmux metadata").permissions();
         perms.set_mode(0o755);
         std::fs::set_permissions(&fake_tmux_bin, perms).expect("set fake tmux permissions");
 
@@ -4255,8 +4266,18 @@ mod tests {
             tmux_log
         );
         assert!(
+            tmux_log.contains("set-window-option -t sess:4 history-limit 200000"),
+            "expected window-target history-limit command, got:\n{}",
+            tmux_log
+        );
+        assert!(
             !tmux_log.contains("set-option -t sess:4 mouse on"),
             "window target should not be used for mouse option, got:\n{}",
+            tmux_log
+        );
+        assert!(
+            !tmux_log.contains("set-option -t sess history-limit"),
+            "session target should not be used for history-limit option, got:\n{}",
             tmux_log
         );
     }

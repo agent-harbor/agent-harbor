@@ -1636,9 +1636,9 @@ mod mouse {
     // The tests below verify basic modal opening behavior.
     // ============================================================================
 
-    /// Verifies that Ctrl+Enter opens the advanced launch options modal.
+    /// Verifies that Ctrl+Enter does not open advanced launch options while temporarily disabled.
     #[tokio::test]
-    async fn ctrl_enter_opens_advanced_launch_options_menu() {
+    async fn ctrl_enter_does_not_open_advanced_launch_options_menu() {
         // See also: lifetime_persistence_tests.rs for tests covering:
         // - Advanced options stored in draft cards and persisting for the TUI lifetime
         // - Split mode preferences remembered for the TUI lifetime
@@ -1653,27 +1653,22 @@ mod mouse {
         // Focus on the draft task first
         vm.change_focus(DashboardFocusState::DraftTask(0));
 
-        // Send Ctrl+Enter to open advanced launch options
+        // Send Ctrl+Enter while advanced options modal entry is disabled.
         send_key(&mut vm, KeyCode::Enter, KeyModifiers::CONTROL);
 
-        // Verify the modal is open
-        assert_eq!(vm.modal_state, ModalState::LaunchOptions);
-        assert!(vm.active_modal.is_some());
-
-        // Verify modal content
-        if let Some(modal) = &vm.active_modal {
-            assert_eq!(modal.title, "Advanced Launch Options");
-            if let ModalType::LaunchOptions { view_model } = &modal.modal_type {
-                // Verify the view model has the expected structure
-                assert_eq!(view_model.draft_id, vm.draft_cards[0].id);
-            } else {
-                panic!("Expected LaunchOptions modal type");
-            }
-        }
+        assert_eq!(vm.modal_state, ModalState::None);
+        assert!(vm.active_modal.is_none());
+        assert!(
+            vm.status_bar
+                .status_message
+                .as_deref()
+                .unwrap_or_default()
+                .contains("temporarily disabled")
+        );
     }
 
     /// Verifies that Tab navigation through draft card fields reaches the advanced options button,
-    /// and pressing Enter on that button opens the launch options modal.
+    /// and pressing Enter on that button is consumed without opening the launch options modal.
     #[tokio::test]
     async fn tab_navigation_to_advanced_options_button_then_enter() {
         // See also: lifetime_persistence_tests.rs for comprehensive tests on
@@ -1733,20 +1728,15 @@ mod mouse {
         // Press ENTER to activate the Advanced Options button
         send_key(&mut vm, KeyCode::Enter, KeyModifiers::empty());
 
-        // Verify the modal is open
-        assert_eq!(vm.modal_state, ModalState::LaunchOptions);
-        assert!(vm.active_modal.is_some());
-
-        // Verify modal content
-        if let Some(modal) = &vm.active_modal {
-            assert_eq!(modal.title, "Advanced Launch Options");
-            if let ModalType::LaunchOptions { view_model } = &modal.modal_type {
-                // Verify the view model has the expected structure
-                assert_eq!(view_model.draft_id, vm.draft_cards[0].id);
-            } else {
-                panic!("Expected LaunchOptions modal type");
-            }
-        }
+        assert_eq!(vm.modal_state, ModalState::None);
+        assert!(vm.active_modal.is_none());
+        assert!(
+            vm.status_bar
+                .status_message
+                .as_deref()
+                .unwrap_or_default()
+                .contains("temporarily disabled")
+        );
     }
 
     /// Verifies that selecting "Launch in new tab" from the launch options modal
@@ -1980,7 +1970,7 @@ mod mouse {
     //   `crates/ah-tui/tests/launch_options_modal_interaction_tests.rs`
     /// Verifies clicking textarea focuses it and positions caret at click location.
     #[tokio::test]
-    async fn advanced_options_button_click_opens_menu() {
+    async fn advanced_options_button_click_is_temporarily_disabled() {
         // See also: lifetime_persistence_tests.rs for tests covering:
         // - Advanced options stored in draft cards after modal closes
         // - Independent options across multiple draft cards
@@ -2004,9 +1994,15 @@ mod mouse {
             1,
         );
 
-        // Verify the modal is open
-        assert_eq!(vm.modal_state, ModalState::LaunchOptions);
-        assert!(vm.active_modal.is_some());
+        assert_eq!(vm.modal_state, ModalState::None);
+        assert!(vm.active_modal.is_none());
+        assert!(
+            vm.status_bar
+                .status_message
+                .as_deref()
+                .unwrap_or_default()
+                .contains("temporarily disabled")
+        );
     }
 
     /// Verifies that clicking the textarea focuses it and stores the textarea bounds.
@@ -2785,14 +2781,25 @@ esac
             vm.status_bar.status_message
         );
         assert!(
-            !vm.settings.mouse_enabled(),
-            "expected dashboard mouse input to be suspended after task focus for tmux scroll/click handoff"
+            vm.settings.mouse_enabled(),
+            "global mouse capture should remain enabled so dashboard task controls stay clickable"
+        );
+        assert!(
+            vm.is_dashboard_mouse_handoff_suspended(),
+            "expected draft mouse actions to be suspended after task focus handoff"
         );
 
         vm.update(Msg::MouseClick {
             action: MouseAction::ActivateRepositoryModal,
             column: 2,
             row: 1,
+            bounds: sample_bounds(),
+        })
+        .expect("mouse click update");
+        vm.update(Msg::MouseClick {
+            action: MouseAction::FocusDraftTextarea(0),
+            column: 3,
+            row: 2,
             bounds: sample_bounds(),
         })
         .expect("mouse click update");
@@ -2805,6 +2812,157 @@ esac
             vm.focus_element,
             DashboardFocusState::ExistingTask(0),
             "focus should remain on the opened task card while mouse input is suspended"
+        );
+
+        let _ = std::fs::remove_dir_all(&fake_tmux_dir);
+    }
+
+    #[test]
+    fn open_task_window_disables_dashboard_mouse_even_when_focus_lookup_fails() {
+        let _env_guard = env_lock().lock().expect("env lock");
+
+        let mut vm = new_view_model();
+        let task = TaskExecution {
+            id: "task-1".to_string(),
+            repository: "repo".to_string(),
+            branch: "main".to_string(),
+            agents: vec![AgentChoice {
+                agent: AgentSoftwareBuild {
+                    software: AgentSoftware::Codex,
+                    version: "latest".to_string(),
+                },
+                model: "gpt-5.2-codex".to_string(),
+                count: 1,
+                settings: std::collections::HashMap::new(),
+                display_name: Some("GPT-5.2 Codex".to_string()),
+                acp_stdio_launch_command: None,
+            }],
+            state: TaskState::Running,
+            timestamp: "2026-02-06".to_string(),
+            activity: vec![],
+            delivery_status: vec![],
+        };
+        vm.task_cards.push(std::sync::Arc::new(std::sync::Mutex::new(
+            TaskExecutionViewModel {
+                id: task.id.clone(),
+                task: task.clone(),
+                title: "Task".to_string(),
+                metadata: TaskMetadataViewModel {
+                    repository: task.repository.clone(),
+                    branch: task.branch.clone(),
+                    models: task.agents.clone(),
+                    state: task.state,
+                    timestamp: task.timestamp.clone(),
+                    delivery_indicators: String::new(),
+                },
+                info: TaskExecutionInfoViewModel::default(),
+                height: 2,
+                card_type: TaskCardType::Active {
+                    activity_entries: vec![],
+                    pause_delete_buttons: "Pause".to_string(),
+                },
+                recent_output: Vec::new(),
+                arena: None,
+                launch_command: None,
+                focus_element: TaskExecutionFocusState::None,
+                needs_redraw: false,
+            },
+        )));
+
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("valid system time")
+            .as_nanos();
+        let fake_tmux_dir = std::env::temp_dir().join(format!(
+            "ah-tui-fake-tmux-failure-{}-{}",
+            std::process::id(),
+            unique
+        ));
+        std::fs::create_dir_all(&fake_tmux_dir).expect("create fake tmux directory");
+        let fake_tmux_log = fake_tmux_dir.join("tmux.log");
+        let fake_tmux_bin = fake_tmux_dir.join("tmux");
+
+        let fake_tmux_script = r#"#!/usr/bin/env bash
+set -euo pipefail
+: "${FAKE_TMUX_LOG_FILE:?}"
+printf '%s\n' "$*" >> "$FAKE_TMUX_LOG_FILE"
+case "${1:-}" in
+  list-windows)
+    # No matching task window on purpose.
+    echo "sess:0:other-window"
+    ;;
+  list-panes)
+    # No task-tagged panes on purpose.
+    ;;
+esac
+"#;
+        std::fs::write(&fake_tmux_bin, fake_tmux_script).expect("write fake tmux script");
+        #[cfg(unix)]
+        {
+            let mut perms =
+                std::fs::metadata(&fake_tmux_bin).expect("fake tmux metadata").permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&fake_tmux_bin, perms).expect("set fake tmux permissions");
+        }
+
+        let path_with_fake_tmux = match std::env::var("PATH") {
+            Ok(existing_path) => format!("{}:{}", fake_tmux_dir.display(), existing_path),
+            Err(_) => fake_tmux_dir.display().to_string(),
+        };
+        let _path_guard = EnvVarGuard::set("PATH", &path_with_fake_tmux);
+        let _tmux_guard = EnvVarGuard::set("TMUX", "pane:window:session");
+        let fake_log_path = fake_tmux_log.display().to_string();
+        let _fake_log_guard = EnvVarGuard::set("FAKE_TMUX_LOG_FILE", &fake_log_path);
+
+        vm.perform_mouse_action(MouseAction::OpenTaskWindow(0));
+
+        assert!(
+            vm.settings.mouse_enabled(),
+            "global mouse capture should remain enabled when focus lookup fails"
+        );
+        assert!(
+            vm.is_dashboard_mouse_handoff_suspended(),
+            "draft mouse actions should still be suspended even when task pane lookup fails"
+        );
+
+        vm.update(Msg::MouseClick {
+            action: MouseAction::ActivateRepositoryModal,
+            column: 2,
+            row: 1,
+            bounds: sample_bounds(),
+        })
+        .expect("mouse click update");
+        vm.update(Msg::MouseClick {
+            action: MouseAction::ActivateRepositoryModal,
+            column: 2,
+            row: 1,
+            bounds: sample_bounds(),
+        })
+        .expect("mouse click update");
+        vm.update(Msg::MouseClick {
+            action: MouseAction::FocusDraftTextarea(0),
+            column: 3,
+            row: 2,
+            bounds: sample_bounds(),
+        })
+        .expect("mouse click update");
+        vm.update(Msg::MouseClick {
+            action: MouseAction::FocusDraftTextarea(0),
+            column: 3,
+            row: 2,
+            bounds: sample_bounds(),
+        })
+        .expect("mouse click update");
+
+        assert_eq!(
+            vm.modal_state,
+            ModalState::None,
+            "dashboard draft modal should remain closed while dashboard mouse input is suspended"
+        );
+        assert_eq!(
+            vm.focus_element,
+            DashboardFocusState::ExistingTask(0),
+            "focus should remain on the existing task card after open-task handoff"
         );
 
         let _ = std::fs::remove_dir_all(&fake_tmux_dir);

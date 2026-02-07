@@ -409,14 +409,9 @@ fn test_mouse_open_settings_from_launch_options() {
 
     writeln!(log, "Set up draft card").expect("write log");
 
-    // Open launch options modal first
-    click_mouse(
-        &mut vm,
-        MouseAction::ActivateAdvancedOptionsModal,
-        sample_bounds(),
-        2,
-        1,
-    );
+    // Open launch options modal directly for this integration flow.
+    let draft_id = vm.draft_cards.first().map(|card| card.id.clone()).expect("expected draft card");
+    vm.open_launch_options_modal(draft_id);
 
     writeln!(log, "Opened launch options modal").expect("write log");
     assert!(matches!(vm.modal_state, ModalState::LaunchOptions));

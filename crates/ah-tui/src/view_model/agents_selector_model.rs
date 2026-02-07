@@ -99,6 +99,8 @@ const TMUX_TASK_WINDOW_PREFIX: &str = "ah-task-";
 // Column width for labels in the Task Info modal so that values line up
 // in a visually distinct value column.
 const TASK_INFO_LABEL_WIDTH: usize = 18;
+const BRANCH_MODAL_TEMPORARILY_DISABLED: bool = true;
+const ADVANCED_OPTIONS_MODAL_TEMPORARILY_DISABLED: bool = true;
 
 // Minor mode for modal dialogs (navigation, text editing, and model selection)
 static MODAL_NAVIGATION_MODE: InputMinorMode = InputMinorMode::new(&[
@@ -1453,8 +1455,7 @@ impl ViewModel {
                         return true;
                     }
                     CardFocusElement::BranchSelector => {
-                        self.open_modal(ModalState::BranchSearch);
-                        return true;
+                        return self.try_open_branch_modal();
                     }
                     CardFocusElement::ModelSelector => {
                         self.open_modal(ModalState::ModelSearch);
@@ -1491,8 +1492,7 @@ impl ViewModel {
                     CardFocusElement::AdvancedOptionsButton => {
                         // Open advanced launch options modal
                         let draft_id = card.id.clone();
-                        self.open_launch_options_modal(draft_id);
-                        return true;
+                        return self.try_open_launch_options_modal(draft_id);
                     }
                 }
             }
@@ -2146,6 +2146,10 @@ impl ViewModel {
             return true;
         }
 
+        // Suspend draft-only dashboard mouse actions before tmux focus attempts so wheel/double
+        // click interactions are handed off to the task pane immediately.
+        let dashboard_mouse_handoff = self.suspend_dashboard_mouse_input_for_tmux_focus();
+
         // Multi-session tasks (arena, multi-agent counts, etc.) should remain unzoomed so all
         // relevant panes stay visible when focusing from the dashboard.
         let expected_session_count = self.task_cards.iter().find_map(|card_arc| {
@@ -2402,8 +2406,8 @@ impl ViewModel {
                             msg.push_str(&format!(" ({})", desired_session_id));
                         }
                     }
-                    if self.suspend_dashboard_mouse_input_for_tmux_focus() {
-                        msg.push_str(" • dashboard mouse off (F2 to re-enable)");
+                    if dashboard_mouse_handoff {
+                        msg.push_str(" • draft mouse actions suspended (F2 to re-enable)");
                     }
                     self.status_bar.status_message = Some(msg);
                     self.needs_redraw = true;
@@ -2561,8 +2565,8 @@ impl ViewModel {
                     Ok(output) if output.status.success() => {
                         self.status_bar.error_message = None;
                         let mut msg = "Focused task pane".to_string();
-                        if self.suspend_dashboard_mouse_input_for_tmux_focus() {
-                            msg.push_str(" • dashboard mouse off (F2 to re-enable)");
+                        if dashboard_mouse_handoff {
+                            msg.push_str(" • draft mouse actions suspended (F2 to re-enable)");
                         }
                         self.status_bar.status_message = Some(msg);
                         if should_zoom {
@@ -2625,8 +2629,8 @@ impl ViewModel {
     }
 
     fn suspend_dashboard_mouse_input_for_tmux_focus(&mut self) -> bool {
-        if self.settings.mouse_enabled() {
-            self.settings.mouse_enabled = Some(false);
+        if !self.dashboard_mouse_handoff_suspended {
+            self.dashboard_mouse_handoff_suspended = true;
             true
         } else {
             false
@@ -3657,6 +3661,8 @@ pub struct ViewModel {
     // UI interaction state
     pub selected_card: usize,
     pub last_textarea_area: Option<ratatui::layout::Rect>, // Last rendered textarea area for caret positioning
+    pub last_rendered_task_card_areas: Vec<ratatui::layout::Rect>, // Last rendered task card bounds for pointer-aware routing/tests
+    dashboard_mouse_handoff_suspended: bool, // Temporary draft-action suspension after handing control to tmux task panes
 
     pub needs_redraw: bool,     // Flag to indicate when UI needs to be redrawn
     pub needs_full_clear: bool, // Flag to indicate when terminal buffer needs complete clearing (e.g., after closing modal)
@@ -3951,6 +3957,8 @@ impl ViewModel {
             task_focus_session_cursor,
             selected_card: 0,
             last_textarea_area: None,
+            last_rendered_task_card_areas: Vec::new(),
+            dashboard_mouse_handoff_suspended: false,
             active_modal: active_modal.clone(),
             settings_dialog: None,
             footer: footer.clone(),
@@ -4037,6 +4045,45 @@ impl ViewModel {
 }
 
 impl ViewModel {
+    /// True while dashboard draft mouse actions are temporarily suspended after opening a tmux
+    /// task pane. Task-card controls (stop/clear/open/info) remain allowed.
+    pub fn is_dashboard_mouse_handoff_suspended(&self) -> bool {
+        self.dashboard_mouse_handoff_suspended
+    }
+
+    /// Clear temporary dashboard mouse handoff suspension.
+    pub fn clear_dashboard_mouse_handoff_suspension(&mut self) -> bool {
+        if self.dashboard_mouse_handoff_suspended {
+            self.dashboard_mouse_handoff_suspended = false;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Set temporary dashboard mouse handoff suspension.
+    pub fn set_dashboard_mouse_handoff_suspended(&mut self, suspended: bool) {
+        self.dashboard_mouse_handoff_suspended = suspended;
+    }
+
+    /// While dashboard mouse capture is intentionally suspended for tmux task focus handoff,
+    /// allow a small set of non-draft card actions so users can still click task controls
+    /// (stop/clear/open/info/select) after returning to the dashboard.
+    pub fn mouse_action_allowed_when_suspended(action: &MouseAction) -> bool {
+        matches!(
+            action,
+            MouseAction::SelectCard(card_index) if *card_index > 0
+        ) || matches!(
+            action,
+            MouseAction::OpenTaskWindow(_)
+                | MouseAction::StopTask(_)
+                | MouseAction::DeleteTask(_)
+                | MouseAction::OpenTaskInfo(_)
+                | MouseAction::ArenaKeepLeft(_)
+                | MouseAction::ArenaKeepRight(_)
+        )
+    }
+
     /// Handle incoming UI messages and update ViewModel state
     pub fn update(&mut self, msg: Msg) -> Result<(), String> {
         // Check for completed background loading tasks
@@ -4062,6 +4109,11 @@ impl ViewModel {
                 if !self.settings.mouse_enabled() {
                     return Ok(());
                 }
+                if self.dashboard_mouse_handoff_suspended
+                    && !Self::mouse_action_allowed_when_suspended(&action)
+                {
+                    return Ok(());
+                }
                 if self.handle_mouse_click(action, column, row, &bounds) {
                     self.needs_redraw = true;
                 }
@@ -4071,7 +4123,7 @@ impl ViewModel {
                 row,
                 bounds,
             } => {
-                if !self.settings.mouse_enabled() {
+                if !self.settings.mouse_enabled() || self.dashboard_mouse_handoff_suspended {
                     return Ok(());
                 }
                 if self.handle_mouse_drag(column, row, &bounds) {
@@ -4079,7 +4131,7 @@ impl ViewModel {
                 }
             }
             Msg::MouseUp { column, row } => {
-                if !self.settings.mouse_enabled() {
+                if !self.settings.mouse_enabled() || self.dashboard_mouse_handoff_suspended {
                     return Ok(());
                 }
                 if self.handle_mouse_up(column, row) {
@@ -4087,7 +4139,7 @@ impl ViewModel {
                 }
             }
             Msg::MouseScrollUp { column, row } => {
-                if !self.settings.mouse_enabled() {
+                if !self.settings.mouse_enabled() || self.dashboard_mouse_handoff_suspended {
                     return Ok(());
                 }
                 if self.handle_mouse_scroll(NavigationDirection::Previous, column, row) {
@@ -4095,7 +4147,7 @@ impl ViewModel {
                 }
             }
             Msg::MouseScrollDown { column, row } => {
-                if !self.settings.mouse_enabled() {
+                if !self.settings.mouse_enabled() || self.dashboard_mouse_handoff_suspended {
                     return Ok(());
                 }
                 if self.handle_mouse_scroll(NavigationDirection::Next, column, row) {
@@ -4234,7 +4286,7 @@ impl ViewModel {
                                 KeyboardOperationResult::Handled
                             }
                             CardFocusElement::BranchSelector => {
-                                self.open_modal(ModalState::BranchSearch);
+                                self.try_open_branch_modal();
                                 KeyboardOperationResult::Handled
                             }
                             CardFocusElement::ModelSelector => {
@@ -4272,7 +4324,7 @@ impl ViewModel {
                                     "handle_task_entry_operation: ActivateCurrentItem on AdvancedOptionsButton"
                                 );
                                 let draft_id = card.id.clone();
-                                self.open_launch_options_modal(draft_id);
+                                self.try_open_launch_options_modal(draft_id);
                                 KeyboardOperationResult::Handled
                             }
                             CardFocusElement::TaskDescription => {
@@ -4361,7 +4413,7 @@ impl ViewModel {
                                     "handle_task_entry_operation: bubbled ActivateCurrentItem on AdvancedOptionsButton"
                                 );
                                 let draft_id = card.id.clone();
-                                self.open_launch_options_modal(draft_id);
+                                self.try_open_launch_options_modal(draft_id);
                                 KeyboardOperationResult::Handled
                             } else {
                                 KeyboardOperationResult::NotHandled
@@ -5721,8 +5773,7 @@ impl ViewModel {
                                 return true;
                             }
                             CardFocusElement::BranchSelector => {
-                                self.open_modal(ModalState::BranchSearch);
-                                return true;
+                                return self.try_open_branch_modal();
                             }
                             CardFocusElement::ModelSelector => {
                                 self.open_modal(ModalState::ModelSearch);
@@ -5753,8 +5804,7 @@ impl ViewModel {
                             CardFocusElement::AdvancedOptionsButton => {
                                 // Open advanced launch options
                                 let draft_id = card.id.clone();
-                                self.open_launch_options_modal(draft_id);
-                                return true;
+                                return self.try_open_launch_options_modal(draft_id);
                             }
                             CardFocusElement::TaskDescription => {
                                 // This should be handled by the textarea operations
@@ -6948,8 +6998,7 @@ impl ViewModel {
                                     "handle_dashboard_operation: opening modal for draft_id: {}",
                                     draft_id
                                 );
-                                self.open_launch_options_modal(draft_id);
-                                return true;
+                                return self.try_open_launch_options_modal(draft_id);
                             } else {
                                 trace!(
                                     "handle_dashboard_operation: card focus is not on TaskDescription"
@@ -6993,6 +7042,30 @@ impl ViewModel {
 
     fn draft_mouse_actions_allowed(&self) -> bool {
         matches!(self.focus_element, DashboardFocusState::DraftTask(_))
+    }
+
+    fn notify_modal_temporarily_disabled(&mut self, feature: &str) {
+        self.status_bar.error_message = None;
+        self.status_bar.status_message = Some(format!("{} is temporarily disabled", feature));
+        self.needs_redraw = true;
+    }
+
+    fn try_open_branch_modal(&mut self) -> bool {
+        if BRANCH_MODAL_TEMPORARILY_DISABLED {
+            self.notify_modal_temporarily_disabled("Branch selection");
+            return true;
+        }
+        self.open_modal(ModalState::BranchSearch);
+        true
+    }
+
+    fn try_open_launch_options_modal(&mut self, draft_id: String) -> bool {
+        if ADVANCED_OPTIONS_MODAL_TEMPORARILY_DISABLED {
+            self.notify_modal_temporarily_disabled("Advanced options");
+            return true;
+        }
+        self.open_launch_options_modal(draft_id);
+        true
     }
 
     /// Handle mouse drag events for text selection within text areas
@@ -7960,7 +8033,7 @@ impl ViewModel {
                 if let Some(card) = self.draft_cards.first_mut() {
                     card.focus_element = CardFocusElement::BranchSelector;
                 }
-                self.open_modal(ModalState::BranchSearch);
+                self.try_open_branch_modal();
             }
             MouseAction::ActivateModelModal => {
                 if !self.draft_mouse_actions_allowed() {
@@ -8013,7 +8086,7 @@ impl ViewModel {
                 self.change_focus(DashboardFocusState::DraftTask(0));
                 if let Some(card) = self.draft_cards.first() {
                     let draft_id = card.id.clone();
-                    self.open_launch_options_modal(draft_id);
+                    self.try_open_launch_options_modal(draft_id);
                 } else {
                     trace!("perform_mouse_action: no draft card found at index 0");
                 }

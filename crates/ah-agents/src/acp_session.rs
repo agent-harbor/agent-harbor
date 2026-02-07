@@ -54,7 +54,7 @@ use anyhow::{Context, Result};
 use chrono::Utc;
 use futures::{SinkExt, StreamExt};
 use serde_json::Value;
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -188,6 +188,10 @@ pub struct AcpAgentSession {
     /// Notifier for wait_for_events()
     event_notify: Arc<Notify>,
 
+    /// Tracks outstanding session/prompt request IDs so responses can drive
+    /// turn-completion status updates even when stopReason is omitted.
+    pending_prompt_request_ids: Arc<Mutex<HashSet<String>>>,
+
     /// Whether the session has ended
     ended: Arc<Mutex<bool>>,
 
@@ -233,6 +237,7 @@ impl AcpAgentSession {
             agent_process: Arc::new(Mutex::new(None)),
             shared_stdout_receiver: Arc::new(Mutex::new(None)),
             event_notify: Arc::new(Notify::new()),
+            pending_prompt_request_ids: Arc::new(Mutex::new(HashSet::new())),
             ended: Arc::new(Mutex::new(false)),
             shared_process: None,
         })
@@ -288,6 +293,7 @@ impl AcpAgentSession {
                 stdout_receiver,
             }))),
             event_notify: Arc::new(Notify::new()),
+            pending_prompt_request_ids: Arc::new(Mutex::new(HashSet::new())),
             ended: Arc::new(Mutex::new(false)),
             shared_process: Some(shared_process),
         })
@@ -541,6 +547,7 @@ impl AcpAgentSession {
                     &self.event_buffer,
                     &self.sinks,
                     &self.event_notify,
+                    &self.pending_prompt_request_ids,
                     &self.entry,
                     &self.agent_process,
                 )
@@ -657,7 +664,13 @@ impl AcpAgentSession {
         // ContentBlock::Text format: {"type": "text", "text": "..."}
         // session/prompt is a REQUEST (expects response), not a notification.
         // Use unique request IDs (initialize=1, session/new=2, then monotonic).
-        let request_id = self.next_request_id.fetch_add(1, Ordering::Relaxed);
+        let request_seq = self.next_request_id.fetch_add(1, Ordering::Relaxed);
+        let request_id = if self.shared_process.is_some() {
+            Value::String(format!("{}:prompt:{request_seq}", self.entry.session_id()))
+        } else {
+            Value::Number(serde_json::Number::from(request_seq))
+        };
+        let request_id_key = jsonrpc_id_key(&request_id).expect("JSON-RPC id key");
         let prompt_request = serde_json::json!({
             "jsonrpc": "2.0",
             "id": request_id,
@@ -671,12 +684,33 @@ impl AcpAgentSession {
             }
         });
 
-        self.send_to_agent(&prompt_request.to_string()).await?;
+        {
+            let mut pending = self.pending_prompt_request_ids.lock().await;
+            pending.insert(request_id_key.clone());
+        }
+
+        if let Some(shared_process) = &self.shared_process {
+            shared_process
+                .register_request_session(
+                    request_id_key.clone(),
+                    self.entry.session_id().to_string(),
+                )
+                .await;
+        }
+
+        if let Err(err) = self.send_to_agent(&prompt_request.to_string()).await {
+            let mut pending = self.pending_prompt_request_ids.lock().await;
+            pending.remove(&request_id_key);
+            if let Some(shared_process) = &self.shared_process {
+                let _ = shared_process.take_request_session(&request_id_key).await;
+            }
+            return Err(err);
+        }
 
         debug!(
             session_id = %self.entry.session_id(),
             prompt_len = prompt.len(),
-            request_id = request_id,
+            request_id = %request_id_key,
             "Sent prompt to agent"
         );
 
@@ -848,6 +882,7 @@ impl AcpAgentSession {
         let event_buffer = self.event_buffer.clone();
         let sinks = self.sinks.clone();
         let event_notify = self.event_notify.clone();
+        let pending_prompt_request_ids = self.pending_prompt_request_ids.clone();
         let ended = self.ended.clone();
         let workspace_dir = self.config.workspace_dir.clone();
         let shared_stdout_receiver = self.shared_stdout_receiver.clone();
@@ -884,6 +919,7 @@ impl AcpAgentSession {
                     &event_buffer,
                     &sinks,
                     &event_notify,
+                    &pending_prompt_request_ids,
                     &entry,
                     &agent_process,
                 )
@@ -927,6 +963,7 @@ impl AcpAgentSession {
         let event_buffer = self.event_buffer.clone();
         let sinks = self.sinks.clone();
         let event_notify = self.event_notify.clone();
+        let pending_prompt_request_ids = self.pending_prompt_request_ids.clone();
         let ended = self.ended.clone();
         let agent_process = self.agent_process.clone();
         let workspace_dir = self.config.workspace_dir.clone();
@@ -957,6 +994,7 @@ impl AcpAgentSession {
                     &event_buffer,
                     &sinks,
                     &event_notify,
+                    &pending_prompt_request_ids,
                     &entry,
                     &agent_process,
                 )
@@ -1031,6 +1069,7 @@ impl AcpAgentSession {
         event_buffer: &Arc<Mutex<VecDeque<SessionEvent>>>,
         sinks: &SinkList,
         event_notify: &Arc<Notify>,
+        pending_prompt_request_ids: &Arc<Mutex<HashSet<String>>>,
         entry: &UnifiedSessionEntry,
         agent_process: &Arc<Mutex<Option<AgentProcessHandle>>>,
     ) {
@@ -1048,6 +1087,35 @@ impl AcpAgentSession {
                 return;
             }
         };
+
+        if let Some(prompt_status) =
+            take_pending_prompt_response_status(&val, pending_prompt_request_ids).await
+        {
+            // A prompt response indicates the active turn reached a stable state.
+            // Emit an explicit status update so task cards can transition from Stop -> Clear
+            // even if providers omit stopReason in translated ACP events.
+            Self::emit_event_static(
+                SessionEvent::Status {
+                    status: prompt_status,
+                    ts: Utc::now(),
+                },
+                event_buffer,
+                sinks,
+                event_notify,
+                session_id,
+            )
+            .await;
+
+            // Keep lightweight lifecycle state in sync for external consumers.
+            let mut session_state = state.lock().await;
+            *session_state = match prompt_status {
+                ah_domain_types::TaskState::Running => SessionState::Active,
+                ah_domain_types::TaskState::Completed
+                | ah_domain_types::TaskState::Cancelled
+                | ah_domain_types::TaskState::Failed => SessionState::WaitingForInput,
+                _ => *session_state,
+            };
+        }
 
         // Check for terminal/create interception using the shared module
         // Use the workspace_dir from session config, or fallback to current directory
@@ -1384,6 +1452,136 @@ impl AcpAgentSession {
     }
 }
 
+fn jsonrpc_id_key(id: &Value) -> Option<String> {
+    match id {
+        Value::String(s) => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+fn normalize_stop_reason(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut prev_is_alnum = false;
+    let mut prev_is_lower = false;
+
+    for ch in value.trim().chars() {
+        if ch == '-' || ch == ' ' {
+            if !out.ends_with('_') && !out.is_empty() {
+                out.push('_');
+            }
+            prev_is_alnum = false;
+            prev_is_lower = false;
+            continue;
+        }
+
+        if ch == '_' {
+            if !out.ends_with('_') && !out.is_empty() {
+                out.push('_');
+            }
+            prev_is_alnum = false;
+            prev_is_lower = false;
+            continue;
+        }
+
+        if ch.is_ascii_uppercase() && prev_is_alnum && prev_is_lower && !out.ends_with('_') {
+            out.push('_');
+        }
+
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_is_alnum = true;
+            prev_is_lower = ch.is_ascii_lowercase();
+        } else {
+            prev_is_alnum = false;
+            prev_is_lower = false;
+        }
+    }
+
+    out.trim_matches('_').to_string()
+}
+
+fn stop_reason_to_task_state(value: &str) -> ah_domain_types::TaskState {
+    let compact = normalize_stop_reason(value)
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric())
+        .collect::<String>();
+
+    match compact.as_str() {
+        "tooluse" => ah_domain_types::TaskState::Running,
+        "cancelled" | "canceled" => ah_domain_types::TaskState::Cancelled,
+        "endturn" | "maxtokens" | "maxturnrequests" | "refusal" | "completed" | "contextlimit"
+        | "stopsequence" => ah_domain_types::TaskState::Completed,
+        // Unknown stop reasons should be treated as terminal to avoid sticky running cards.
+        _ => ah_domain_types::TaskState::Completed,
+    }
+}
+
+fn find_stop_reason(value: &Value) -> Option<String> {
+    match value {
+        Value::Object(map) => {
+            for (key, nested) in map {
+                if (key.eq_ignore_ascii_case("stopReason")
+                    || key.eq_ignore_ascii_case("stop_reason"))
+                    && nested.as_str().is_some()
+                {
+                    return nested.as_str().map(ToString::to_string);
+                }
+                if let Some(found) = find_stop_reason(nested) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        Value::Array(items) => {
+            for nested in items {
+                if let Some(found) = find_stop_reason(nested) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn task_state_from_prompt_response(response: &Value) -> ah_domain_types::TaskState {
+    if response.get("error").is_some() {
+        return ah_domain_types::TaskState::Failed;
+    }
+
+    if let Some(stop_reason) = response.get("result").and_then(find_stop_reason) {
+        return stop_reason_to_task_state(&stop_reason);
+    }
+
+    // Prompt response IDs correspond to completed turn requests. If stopReason is absent,
+    // default to completed so dashboard cards can transition to clearable state.
+    ah_domain_types::TaskState::Completed
+}
+
+async fn take_pending_prompt_response_status(
+    message: &Value,
+    pending_prompt_request_ids: &Arc<Mutex<HashSet<String>>>,
+) -> Option<ah_domain_types::TaskState> {
+    let is_response = message.get("result").is_some() || message.get("error").is_some();
+    if !is_response {
+        return None;
+    }
+
+    let id_key = message.get("id").and_then(jsonrpc_id_key)?;
+
+    let should_consume = {
+        let mut pending = pending_prompt_request_ids.lock().await;
+        pending.remove(&id_key)
+    };
+
+    if should_consume {
+        Some(task_state_from_prompt_response(message))
+    } else {
+        None
+    }
+}
+
 /// Cleanup implementation for AcpAgentSession.
 ///
 /// When the session is dropped, we ensure it's properly removed from any
@@ -1474,6 +1672,10 @@ impl AgentActivitySource<SessionEvent> for AcpAgentSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+    use std::process::Stdio;
+    use tokio::process::Command;
+    use tokio_util::codec::FramedWrite;
 
     /// Verifies default session config has expected protocol version and PTY size.
     #[test]
@@ -1516,5 +1718,172 @@ mod tests {
         // Check that event is buffered
         let buffer_len = session.event_buffer.lock().await.len();
         assert_eq!(buffer_len, 1);
+    }
+
+    #[test]
+    fn prompt_stop_reason_tool_use_maps_to_running() {
+        let response = json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "result": { "stopReason": "tool_use" }
+        });
+
+        assert_eq!(
+            task_state_from_prompt_response(&response),
+            ah_domain_types::TaskState::Running
+        );
+    }
+
+    #[test]
+    fn prompt_stop_reason_cancelled_maps_to_cancelled() {
+        let response = json!({
+            "jsonrpc": "2.0",
+            "id": 8,
+            "result": { "stopReason": "cancelled" }
+        });
+
+        assert_eq!(
+            task_state_from_prompt_response(&response),
+            ah_domain_types::TaskState::Cancelled
+        );
+    }
+
+    #[test]
+    fn prompt_response_without_stop_reason_defaults_to_completed() {
+        let response = json!({
+            "jsonrpc": "2.0",
+            "id": 9,
+            "result": { "meta": { "provider": "example" } }
+        });
+
+        assert_eq!(
+            task_state_from_prompt_response(&response),
+            ah_domain_types::TaskState::Completed
+        );
+    }
+
+    #[tokio::test]
+    async fn pending_prompt_response_status_is_consumed_once() {
+        let pending = Arc::new(Mutex::new(HashSet::new()));
+        pending.lock().await.insert("42".to_string());
+
+        let response = json!({
+            "jsonrpc": "2.0",
+            "id": 42,
+            "result": { "stopReason": "end_turn" }
+        });
+
+        let first = take_pending_prompt_response_status(&response, &pending).await;
+        let second = take_pending_prompt_response_status(&response, &pending).await;
+
+        assert_eq!(first, Some(ah_domain_types::TaskState::Completed));
+        assert_eq!(second, None);
+    }
+
+    #[tokio::test]
+    async fn shared_prompt_registers_request_session_mapping() {
+        let mut child = Command::new("sleep")
+            .arg("30")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("spawn sleep");
+        let stdin = child.stdin.take().expect("stdin");
+        let stdin_writer = FramedWrite::new(stdin, LinesCodec::new());
+        let shared_process = Arc::new(SharedAgentProcess::new(child, stdin_writer, "test".into()));
+
+        let (_tx, rx) = tokio::sync::mpsc::channel(8);
+        let config = AcpSessionConfig::default();
+        let mut session = AcpAgentSession::new_with_shared_process(
+            "session-mapped".to_string(),
+            config,
+            shared_process.clone(),
+            rx,
+        )
+        .expect("session");
+
+        session.send_prompt("hello").await.expect("send prompt");
+
+        let mapped = shared_process.take_request_session("session-mapped:prompt:3").await;
+        assert_eq!(mapped.as_deref(), Some("session-mapped"));
+
+        let child_handle = shared_process.child_handle().clone();
+        let mut child_guard = child_handle.lock().await;
+        if let Some(mut child) = child_guard.take() {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn prompt_response_without_stop_reason_emits_completed_status_event() {
+        let session_id = "session-events";
+        let entry = UnifiedSessionEntry::builder(session_id)
+            .workspace_dir(None)
+            .session_socket_dir(PathBuf::from("/tmp/ah-sessions"))
+            .sandbox_config(None)
+            .max_backlog(0)
+            .max_events(0)
+            .pty_cols(120)
+            .pty_rows(40)
+            .initial_state(SessionState::Active)
+            .build();
+
+        let state = entry.state_handle();
+        let message_rewriter = entry.rewriter();
+        let terminal_executor = entry.executor();
+        let workspace_dir = None;
+        let event_buffer = Arc::new(Mutex::new(VecDeque::new()));
+        let sinks: SinkList = Arc::new(Mutex::new(Vec::new()));
+        let event_notify = Arc::new(Notify::new());
+        let pending_prompt_request_ids = Arc::new(Mutex::new(HashSet::from([
+            "session-events:prompt:3".to_string(),
+        ])));
+        let agent_process: Arc<Mutex<Option<AgentProcessHandle>>> = Arc::new(Mutex::new(None));
+
+        let prompt_response = json!({
+            "jsonrpc": "2.0",
+            "id": "session-events:prompt:3",
+            "result": {
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "answer"
+                    }
+                ]
+            }
+        })
+        .to_string();
+
+        AcpAgentSession::process_agent_line_static(
+            session_id,
+            &prompt_response,
+            &state,
+            &message_rewriter,
+            &terminal_executor,
+            &workspace_dir,
+            &event_buffer,
+            &sinks,
+            &event_notify,
+            &pending_prompt_request_ids,
+            &entry,
+            &agent_process,
+        )
+        .await;
+
+        let events = event_buffer.lock().await.clone();
+        assert!(
+            events.iter().any(|event| {
+                matches!(
+                    event,
+                    SessionEvent::Status {
+                        status: ah_domain_types::TaskState::Completed,
+                        ..
+                    }
+                )
+            }),
+            "expected prompt response to emit completed status event"
+        );
+        assert_eq!(*state.lock().await, SessionState::WaitingForInput);
     }
 }

@@ -82,9 +82,9 @@ fn test_translate_message_chunk() {
     }
 }
 
-/// Verifies that PromptResponse marks the session as paused (ready for next prompt).
+/// Verifies that PromptResponse marks the session as completed for dashboard clear actions.
 #[test]
-fn test_translate_prompt_response_marks_paused() {
+fn test_translate_prompt_response_marks_completed() {
     let msg = AcpMessage::PromptResponse {
         id: serde_json::json!(3),
         response: PromptResponse {
@@ -98,7 +98,29 @@ fn test_translate_prompt_response_marks_paused() {
     assert_eq!(events.len(), 1);
     match &events[0] {
         SessionEvent::Status { status, .. } => {
-            assert_eq!(status, &TaskState::Paused);
+            assert_eq!(status, &TaskState::Completed);
+        }
+        _ => panic!("Expected Status event, got {:?}", events[0]),
+    }
+}
+
+/// Verifies that cancelled PromptResponse maps to cancelled task state.
+#[test]
+fn test_translate_prompt_response_cancelled_maps_to_cancelled() {
+    let msg = AcpMessage::PromptResponse {
+        id: serde_json::json!(4),
+        response: PromptResponse {
+            stop_reason: StopReason::Cancelled,
+            meta: None,
+        },
+    };
+
+    let events = acp_message_to_session_events(&msg);
+
+    assert_eq!(events.len(), 1);
+    match &events[0] {
+        SessionEvent::Status { status, .. } => {
+            assert_eq!(status, &TaskState::Cancelled);
         }
         _ => panic!("Expected Status event, got {:?}", events[0]),
     }

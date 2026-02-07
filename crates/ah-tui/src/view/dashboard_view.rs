@@ -150,6 +150,7 @@ pub fn render(
 
     // Clear derived per-frame layout state.
     view_model.last_textarea_area = None;
+    view_model.last_rendered_task_card_areas.clear();
     cache.clear_focused_textarea_rect();
 
     // Sync cursor style from ViewModel to terminal
@@ -617,6 +618,7 @@ fn render_tasks_grid(
         if rect.height == 0 || rect.width == 0 {
             continue;
         }
+        view_model.last_rendered_task_card_areas.push(rect);
 
         let Ok(card_guard) = view_model.task_cards[task_idx].lock() else {
             continue;
@@ -1043,7 +1045,7 @@ fn render_compact_task_card(
                 height: inner.height.saturating_sub(2),
             };
             let (keep_left, keep_right) =
-                render_arena_task_contents(frame, arena_area, arena, theme);
+                render_arena_task_contents(frame, arena_area, arena, theme, card_bg);
             hit_zones.arena_keep_left = keep_left;
             hit_zones.arena_keep_right = keep_right;
         }
@@ -1117,6 +1119,7 @@ fn render_arena_task_contents(
     area: Rect,
     arena: &crate::view_model::task_execution::ArenaTaskViewModel,
     theme: &Theme,
+    background: Color,
 ) -> (Option<Rect>, Option<Rect>) {
     if area.width == 0 || area.height == 0 {
         return (None, None);
@@ -1146,8 +1149,8 @@ fn render_arena_task_contents(
         (chunks[0], chunks[1])
     };
 
-    let keep_left = render_arena_side(frame, left_area, &arena.left, arena, theme);
-    let keep_right = render_arena_side(frame, right_area, &arena.right, arena, theme);
+    let keep_left = render_arena_side(frame, left_area, &arena.left, arena, theme, background);
+    let keep_right = render_arena_side(frame, right_area, &arena.right, arena, theme, background);
 
     (keep_left, keep_right)
 }
@@ -1158,6 +1161,7 @@ fn render_arena_side(
     side: &crate::view_model::task_execution::ArenaSideViewModel,
     arena: &crate::view_model::task_execution::ArenaTaskViewModel,
     theme: &Theme,
+    background: Color,
 ) -> Option<Rect> {
     if area.width == 0 || area.height == 0 {
         return None;
@@ -1198,7 +1202,7 @@ fn render_arena_side(
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(border_color))
-        .style(Style::default().bg(theme.bg));
+        .style(Style::default().bg(background));
     let inner = block.inner(area);
     frame.render_widget(block, area);
     if inner.width == 0 || inner.height == 0 {
