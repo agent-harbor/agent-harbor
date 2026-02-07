@@ -2,50 +2,55 @@
 
 ## Goal
 
-- Make dashboard task cards transition to completed state when Codex has answered and is idle/waiting for reprompt.
-- Keep temporary branch/options modal suppression in place and non-clickable from the dashboard.
-- Lock behavior with visual and event-processing regression coverage.
+- Stabilize Codex task card lifecycle in dashboard so cards reliably switch:
+  - `Running -> Idle` after answer
+  - `Idle -> Running` on reprompt
+  - `Running -> Idle` again after follow-up answer
+- Capture regressions with event-processing and visual tests.
 
 ## Completed in this checkpoint
 
-- Added Codex idle-completion heuristic in task event processing:
-  - Detects answer+idle prompt sequence and marks the task completed.
-  - Handles both split-line logs and single combined noisy PTY line.
+- Extended PTY live-status extraction in local task manager:
+  - Emits partial status lines without requiring newline.
+  - Deduplicates repeated partial lines and resets dedup after newline flush.
+  - File: `crates/ah-core/src/local_task_manager.rs`
+
+- Expanded task lifecycle heuristics in task execution view model:
+  - Running-marker handling for log-driven resume from idle.
+  - Raw ACP turn-active detection (`session/update` running-like updates).
+  - Same-signature reprompt support: merged `Working(...)/shortcuts` lines now resume after an idle prompt line.
+  - Guard retained: stale merged running line immediately after assistant answer stays idle.
   - File: `crates/ah-tui/src/view_model/task_execution.rs`
 
-- Added/updated tests for that lifecycle behavior:
-  - `codex_answer_then_shortcuts_log_marks_task_completed`
-  - `codex_shortcuts_log_without_answer_context_keeps_task_running`
-  - `codex_combined_answer_and_shortcuts_log_marks_task_completed`
+- Added broad regression tests for lifecycle heuristics:
+  - Event tests cover idle completion, stale markers, spinner/warning running markers, and same-signature reprompt resume.
   - File: `crates/ah-tui/tests/event_processing_tests.rs`
 
-- Added dashboard visual regression for Interrupt -> Clear transition after Codex answer+idle prompt:
-  - Test: `codex_answer_then_idle_prompt_transitions_interrupt_to_clear_visual`
-  - Files:
-    - `crates/ah-tui/tests/dashboard_grid_render.rs`
-    - `crates/ah-tui/tests/dashboard_grid_render/dashboard_grid_render__codex_answer_then_idle_prompt_transitions_interrupt_to_clear_visual.snap`
+- Added/expanded dashboard visual regressions:
+  - Verifies action label transitions (`Interrupt` vs `Kill`) across idle/running states under Codex-style logs.
+  - File: `crates/ah-tui/tests/dashboard_grid_render.rs`
 
-- Hardened temporary modal suppression in dashboard hit zones:
-  - Branch and options controls are not registered as clickable when disabled.
-  - Files:
-    - `crates/ah-tui/src/view_model/agents_selector_model.rs`
-    - `crates/ah-tui/src/view/dashboard_view.rs`
-    - `crates/ah-tui/tests/dashboard_hit_zones_tests.rs`
+- Added async visual event-stream regression for full reprompt cycle:
+  - Test: `codex_reprompt_cycle_event_stream_renders_kill_interrupt_kill_visual`
+  - Covers idle -> running -> idle cycle with Codex merged line behavior.
+  - File: `crates/ah-tui/tests/task_launch_defaults_tests.rs`
 
 ## Validation run
 
-- `nix develop -c cargo test -p ah-tui --test event_processing_tests --test dashboard_grid_render --test dashboard_hit_zones_tests --test dashboard_mouse_context_tests`
+- `nix develop -c bash -lc 'cargo fmt --all && cargo test -p ah-tui --test event_processing_tests && cargo test -p ah-tui --test task_launch_defaults_tests codex_reprompt_cycle_event_stream_renders_kill_interrupt_kill_visual'`
   - Result: pass
-  - Totals: 61 passed, 0 failed
+  - Highlights:
+    - `event_processing_tests`: 51 passed, 0 failed
+    - targeted visual cycle test: 1 passed, 0 failed
 
-## Known caveats from live usage
+- `nix develop -c cargo build -p ah-cli --bin ah`
+  - Result: pass
 
-- Completion transition can still lag in real tmux sessions.
-- In some live runs, task cards do not transition until the user enters the agent window and returns to the dashboard.
-- Delay can be on the order of ~10s of seconds after the answer is visible.
+## Known caveats
 
-## Next debugging steps
+- Live dashboard/tmux behavior should be re-verified after restart; this checkpoint validates the core lifecycle logic and visual paths in tests.
 
-1. Instrument event-ingestion timing (`SessionEvent::Log` and status events) around dashboard card updates to confirm when terminal/idle markers actually arrive.
-2. Verify whether event delivery is delayed by task-window focus state or tmux output polling cadence.
-3. Add an integration test that simulates delayed arrival of the idle prompt line while dashboard remains unfocused/focused transitions occur.
+## Next steps
+
+1. Run a live dashboard cycle (`hi` -> idle -> reprompt -> running -> idle) and confirm it matches test behavior.
+2. If lag still appears live, instrument event timestamps at ingestion/render boundary to isolate delivery vs heuristic timing.
