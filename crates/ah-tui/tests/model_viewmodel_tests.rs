@@ -1228,14 +1228,14 @@ mod viewmodel_tests {
         let mut vm = create_test_view_model();
 
         // Update the default draft task with a model
-        // Use "sonnet" which is the default model ID in the catalog
+        // Use "opus" which is the default model ID in the catalog
         if let Some(card) = vm.draft_cards.first_mut() {
             card.selected_agents = vec![AgentChoice {
                 agent: AgentSoftwareBuild {
                     software: AgentSoftware::Claude,
                     version: "latest".to_string(),
                 },
-                model: "sonnet".to_string(),
+                model: "opus".to_string(),
                 count: 1,
                 settings: std::collections::HashMap::new(),
                 display_name: Some("Claude Code".to_string()),

@@ -393,9 +393,9 @@ impl RemoteAgentCatalog {
                 capabilities: ah_domain_types::AgentCapabilities {
                     // Default models - will be updated via ACP probing if acp_stdio_launch_command is set
                     supported_models: vec![
+                        "opus".to_string(),
                         "sonnet".to_string(),
                         "haiku".to_string(),
-                        "opus".to_string(),
                     ],
                     supports_multi_instance: true,
                     supports_custom_settings: true,
@@ -405,7 +405,7 @@ impl RemoteAgentCatalog {
                         ah_domain_types::AgentCapability::TerminalAccess,
                     ],
                 },
-                default_model: "sonnet".to_string(),
+                default_model: "opus".to_string(),
                 acp_stdio_launch_command: claude_acp_cmd,
             },
             // OpenAI Codex - supports ACP when codex-acp is installed
@@ -1003,19 +1003,19 @@ impl LocalAgentCatalog {
             AgentSoftware::Claude => (
                 vec![
                     ModelInfo {
+                        model_id: "opus".to_string(),
+                        name: "Claude Opus 4.6".to_string(),
+                        description: Some("Claude Opus 4.6 — most capable".to_string()),
+                    },
+                    ModelInfo {
                         model_id: "sonnet".to_string(),
                         name: "Claude Sonnet 4.5".to_string(),
                         description: Some("Claude Sonnet 4.5".to_string()),
                     },
                     ModelInfo {
                         model_id: "haiku".to_string(),
-                        name: "Claude Haiku".to_string(),
-                        description: Some("Claude Haiku".to_string()),
-                    },
-                    ModelInfo {
-                        model_id: "opus".to_string(),
-                        name: "Claude Opus 4.6".to_string(),
-                        description: Some("Claude Opus 4.6".to_string()),
+                        name: "Claude Haiku 4.5".to_string(),
+                        description: Some("Claude Haiku 4.5 — fastest".to_string()),
                     },
                 ],
                 self.get_acp_launch_command(software),
