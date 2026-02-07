@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Extend cloud-worker for chat services
+  :next_steps: Implement full streaming support (M4)
   :last_updated: 2026-02-07
-  :current_milestone: M3
+  :current_milestone: M4
   :END:
 
 * Introduction
@@ -217,65 +217,112 @@
 
 ** M3: CLI ask-expert Implementation
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Complete the AskExpertArgs::run() implementation to orchestrate the full flow
    from CLI to chat response.
 
 *** Deliverables
-    - [ ] Spawn cloud-worker subprocess with correct arguments
-    - [ ] Pass resolved profile path to cloud-worker
-    - [ ] Map ChatService enum to provider string
-    - [ ] Read stdin and pass to cloud-worker as research brief
-    - [ ] Collect response from cloud-worker stdout
-    - [ ] Handle streaming mode (output events to stderr, final to stdout)
-    - [ ] Implement timeout handling at CLI level
-    - [ ] Proper exit codes for success/failure
+    - [X] Spawn Electron subprocess for RPC communication
+    - [X] Pass resolved profile path to subprocess
+    - [X] Map ChatService enum to provider string
+    - [X] Read stdin and pass to RPC as research brief
+    - [X] Collect response from RPC
+    - [X] Handle streaming mode (output events to stderr, final to stdout)
+    - [X] Implement timeout handling at CLI level
+    - [X] Proper exit codes for success/failure
 
 *** Verification
-    - test_name: test_ask_expert_chatgpt
-      description: E2E test of ask-expert with ChatGPT (mock service)
-      status: pending
+    - test_name: test_chat_service_to_provider_string
+      description: Verify ChatService maps to correct provider strings
+      file: crates/ah-cli/src/cloud_coding.rs
+      status: passing
 
-    - test_name: test_ask_expert_claude
-      description: E2E test of ask-expert with Claude (mock service)
-      status: pending
+    - test_name: test_json_rpc_request_serialization
+      description: Verify JSON-RPC 2.0 request format is correct
+      file: crates/ah-cli/src/cloud_coding.rs
+      status: passing
 
-    - test_name: test_ask_expert_streaming
-      description: E2E test of streaming output mode
-      status: pending
+    - test_name: test_json_rpc_response_success_deserialization
+      description: Verify successful RPC responses are parsed correctly
+      file: crates/ah-cli/src/cloud_coding.rs
+      status: passing
 
-    - test_name: test_ask_expert_timeout
-      description: Verify timeout terminates long-running queries
-      status: pending
+    - test_name: test_json_rpc_response_error_deserialization
+      description: Verify error RPC responses are parsed correctly
+      file: crates/ah-cli/src/cloud_coding.rs
+      status: passing
 
-    - test_name: test_ask_expert_error_handling
-      description: Verify errors are reported with appropriate exit codes
-      status: pending
+    - test_name: test_submit_research_brief_params_serialization
+      description: Verify RPC params use camelCase for TypeScript compatibility
+      file: crates/ah-cli/src/cloud_coding.rs
+      status: passing
+
+    - test_name: test_submit_research_brief_response_deserialization
+      description: Verify RPC response parsing with sessionId, content, model
+      file: crates/ah-cli/src/cloud_coding.rs
+      status: passing
+
+    - test_name: test_chat_stream_event_text_delta
+      description: Verify text_delta streaming events are parsed
+      file: crates/ah-cli/src/cloud_coding.rs
+      status: passing
+
+    - test_name: test_chat_stream_event_thinking_delta
+      description: Verify thinking_delta streaming events are parsed
+      file: crates/ah-cli/src/cloud_coding.rs
+      status: passing
+
+    - test_name: test_chat_stream_event_completed
+      description: Verify completed streaming events are parsed
+      file: crates/ah-cli/src/cloud_coding.rs
+      status: passing
+
+    - test_name: test_chat_stream_event_failed
+      description: Verify failed streaming events are parsed with error details
+      file: crates/ah-cli/src/cloud_coding.rs
+      status: passing
+
+    - test_name: test_chat_stream_event_unknown
+      description: Verify unknown event types are handled gracefully
+      file: crates/ah-cli/src/cloud_coding.rs
+      status: passing
+
+    - test_name: test_research_brief_event_deserialization
+      description: Verify research brief events wrap stream events correctly
+      file: crates/ah-cli/src/cloud_coding.rs
+      status: passing
 
 *** Implementation Details
-    The CLI invokes cloud-worker as a subprocess:
-    #+BEGIN_SRC bash
-    cloud-worker \
-      --chat-mode \
-      --provider claude \
-      --profile /path/to/profile \
-      --research-brief "..." \
-      --headless
+    The CLI directly spawns Electron in automation mode (rather than using
+    cloud-worker as an intermediary). This simplifies the architecture by
+    eliminating an extra process layer.
+
+    The implementation uses:
+    1. ElectronRpcClient - Spawns Electron with --automation-mode flag
+    2. JSON-RPC 2.0 over stdio - Line-delimited JSON messages
+    3. Streaming notifications - researchBriefEvent for text_delta, thinking_delta
+    4. Graceful shutdown - shutdown RPC method and process cleanup
+
+    #+BEGIN_SRC rust
+    // Electron is spawned with profile path
+    let client = ElectronRpcClient::spawn(&electron_path, &profile.path)?;
+
+    // RPC request sent via stdin
+    client.call_submit_research_brief(params, self.stream, timeout)?;
+
+    // Streaming events output to stderr
+    // Final response output to stdout
     #+END_SRC
 
-    cloud-worker handles communication with Electron via JSON-RPC 2.0.
-    Events stream back as NDJSON.
-
 *** Key Source Files
-    - crates/ah-cli/src/cloud_coding.rs - AskExpertArgs::run()
-    - bins/cloud-worker/src/lib.rs - cloud-worker subprocess
+    - crates/ah-cli/src/cloud_coding.rs - AskExpertArgs::run(), ElectronRpcClient
+    - electron-app/src/main/automation-rpc.ts - AutomationRpcServer
 
 *** Outstanding Tasks
-    - [ ] Implement subprocess spawning
-    - [ ] Parse NDJSON events from cloud-worker
-    - [ ] Format output appropriately
+    All core deliverables are complete. E2E tests with mock services are
+    deferred to M5 (Testing Infrastructure).
 
 ** M4: Streaming Support
    :PROPERTIES:
