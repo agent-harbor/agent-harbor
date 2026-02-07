@@ -637,6 +637,421 @@ fn codex_answer_then_idle_prompt_transitions_interrupt_to_clear_visual() {
 }
 
 #[test]
+fn codex_user_prompt_then_merged_working_shortcuts_transitions_interrupt_to_kill_visual() {
+    let (mut log, log_path) = common::create_test_log(
+        "codex_user_prompt_then_merged_working_shortcuts_transitions_interrupt_to_kill_visual",
+    );
+    let theme = Theme::default();
+    let mut vm = common::build_view_model();
+
+    vm.task_cards = vec![Arc::new(Mutex::new(make_task_vm(0, TaskState::Running)))];
+    vm.change_focus(DashboardFocusState::ExistingTask(0));
+
+    let before = render_dashboard(&mut vm, 80, 24, &theme);
+    let _ = writeln!(log, "before:\n{}", before);
+
+    vm.process_task_event(
+        "task-000",
+        SessionEvent::Log {
+            level: ah_core::LogLevel::Info,
+            message: "› Write tests for @filename".to_string(),
+            tool_execution_id: None,
+            ts: Utc::now(),
+        },
+    );
+    vm.process_task_event(
+        "task-000",
+        SessionEvent::Log {
+            level: ah_core::LogLevel::Info,
+            message:
+                "•Working(0s • esc to interrupt)›Write tests for @filename? for shortcuts 96% context left"
+                    .to_string(),
+            tool_execution_id: None,
+            ts: Utc::now(),
+        },
+    );
+
+    let after = render_dashboard(&mut vm, 80, 24, &theme);
+    let _ = writeln!(log, "after:\n{}", after);
+    let log_hint = common::format_log_hint(&log_path, &mut log);
+
+    assert!(
+        before.contains("Interrupt"),
+        "expected running card to show Interrupt before merged codex line (log: {})",
+        log_hint
+    );
+    assert!(
+        after.contains("Kill"),
+        "expected merged working+shortcuts line to move card to idle/Kill (log: {})",
+        log_hint
+    );
+    assert!(
+        !after.contains("Interrupt"),
+        "expected merged working+shortcuts idle card to hide Interrupt (log: {})",
+        log_hint
+    );
+}
+
+#[test]
+fn stale_running_marker_after_codex_idle_prompt_keeps_kill_action_visual() {
+    let (mut log, log_path) = common::create_test_log(
+        "stale_running_marker_after_codex_idle_prompt_keeps_kill_action_visual",
+    );
+    let theme = Theme::default();
+    let mut vm = common::build_view_model();
+
+    vm.task_cards = vec![Arc::new(Mutex::new(make_task_vm(0, TaskState::Running)))];
+    vm.change_focus(DashboardFocusState::ExistingTask(0));
+
+    vm.process_task_event(
+        "task-000",
+        SessionEvent::Log {
+            level: ah_core::LogLevel::Info,
+            message: "• Hi. How can I help?".to_string(),
+            tool_execution_id: None,
+            ts: Utc::now(),
+        },
+    );
+    vm.process_task_event(
+        "task-000",
+        SessionEvent::Log {
+            level: ah_core::LogLevel::Info,
+            message: "› Use /skills to list available skills? for shortcuts 100% context left"
+                .to_string(),
+            tool_execution_id: None,
+            ts: Utc::now(),
+        },
+    );
+    let idle = render_dashboard(&mut vm, 80, 24, &theme);
+    let _ = writeln!(log, "idle:\n{}", idle);
+
+    vm.process_task_event(
+        "task-000",
+        SessionEvent::Log {
+            level: ah_core::LogLevel::Info,
+            message: "Working(2s) · esc to interrupt".to_string(),
+            tool_execution_id: None,
+            ts: Utc::now(),
+        },
+    );
+    let after_stale_running = render_dashboard(&mut vm, 80, 24, &theme);
+    let _ = writeln!(log, "after_stale_running:\n{}", after_stale_running);
+    let log_hint = common::format_log_hint(&log_path, &mut log);
+
+    assert!(
+        idle.contains("Kill"),
+        "expected idle card to show Kill before stale running marker (log: {})",
+        log_hint
+    );
+    assert!(
+        after_stale_running.contains("Kill"),
+        "expected stale running marker after codex idle prompt to keep Kill (log: {})",
+        log_hint
+    );
+    assert!(
+        !after_stale_running.contains("Interrupt"),
+        "expected stale running marker after codex idle prompt to keep Interrupt hidden (log: {})",
+        log_hint
+    );
+}
+
+#[test]
+fn spinner_only_running_marker_after_idle_prompt_shows_interrupt_visual() {
+    let (mut log, log_path) = common::create_test_log(
+        "spinner_only_running_marker_after_idle_prompt_shows_interrupt_visual",
+    );
+    let theme = Theme::default();
+    let mut vm = common::build_view_model();
+
+    vm.task_cards = vec![Arc::new(Mutex::new(make_task_vm(0, TaskState::Running)))];
+    vm.change_focus(DashboardFocusState::ExistingTask(0));
+
+    vm.process_task_event(
+        "task-000",
+        SessionEvent::Log {
+            level: ah_core::LogLevel::Info,
+            message: "• Hi. How can I help?".to_string(),
+            tool_execution_id: None,
+            ts: Utc::now(),
+        },
+    );
+    vm.process_task_event(
+        "task-000",
+        SessionEvent::Log {
+            level: ah_core::LogLevel::Info,
+            message: "› Use /skills to list available skills? for shortcuts 100% context left"
+                .to_string(),
+            tool_execution_id: None,
+            ts: Utc::now(),
+        },
+    );
+    let idle = render_dashboard(&mut vm, 80, 24, &theme);
+    let _ = writeln!(log, "idle:\n{}", idle);
+
+    vm.process_task_event(
+        "task-000",
+        SessionEvent::Log {
+            level: ah_core::LogLevel::Info,
+            message: "• Summarizing tests (0s • esc to interrupt)".to_string(),
+            tool_execution_id: None,
+            ts: Utc::now(),
+        },
+    );
+    let running = render_dashboard(&mut vm, 80, 24, &theme);
+    let _ = writeln!(log, "running:\n{}", running);
+    let log_hint = common::format_log_hint(&log_path, &mut log);
+
+    assert!(
+        idle.contains("Kill"),
+        "expected idle card to show Kill before spinner running marker (log: {})",
+        log_hint
+    );
+    assert!(
+        running.contains("Interrupt"),
+        "expected spinner-only running marker to show Interrupt (log: {})",
+        log_hint
+    );
+    assert!(
+        !running.contains("Kill"),
+        "expected spinner-only running marker to hide Kill (log: {})",
+        log_hint
+    );
+}
+
+#[test]
+fn warning_prefixed_running_marker_after_idle_prompt_shows_interrupt_visual() {
+    let (mut log, log_path) = common::create_test_log(
+        "warning_prefixed_running_marker_after_idle_prompt_shows_interrupt_visual",
+    );
+    let theme = Theme::default();
+    let mut vm = common::build_view_model();
+
+    vm.task_cards = vec![Arc::new(Mutex::new(make_task_vm(0, TaskState::Running)))];
+    vm.change_focus(DashboardFocusState::ExistingTask(0));
+
+    vm.process_task_event(
+        "task-000",
+        SessionEvent::Log {
+            level: ah_core::LogLevel::Info,
+            message: "• Hi. How can I help?".to_string(),
+            tool_execution_id: None,
+            ts: Utc::now(),
+        },
+    );
+    vm.process_task_event(
+        "task-000",
+        SessionEvent::Log {
+            level: ah_core::LogLevel::Info,
+            message: "› Use /skills to list available skills? for shortcuts 100% context left"
+                .to_string(),
+            tool_execution_id: None,
+            ts: Utc::now(),
+        },
+    );
+    let idle = render_dashboard(&mut vm, 80, 24, &theme);
+    let _ = writeln!(log, "idle:\n{}", idle);
+
+    vm.process_task_event(
+        "task-000",
+        SessionEvent::Log {
+            level: ah_core::LogLevel::Info,
+            message:
+                "⚠ Heads up, quota is low. • Confirming reply protocol (0s • esc to interrupt)"
+                    .to_string(),
+            tool_execution_id: None,
+            ts: Utc::now(),
+        },
+    );
+    let running = render_dashboard(&mut vm, 80, 24, &theme);
+    let _ = writeln!(log, "running:\n{}", running);
+    let log_hint = common::format_log_hint(&log_path, &mut log);
+
+    assert!(
+        idle.contains("Kill"),
+        "expected idle card to show Kill before warning-prefixed running marker (log: {})",
+        log_hint
+    );
+    assert!(
+        running.contains("Interrupt"),
+        "expected warning-prefixed running marker to show Interrupt (log: {})",
+        log_hint
+    );
+    assert!(
+        !running.contains("Kill"),
+        "expected warning-prefixed running marker to hide Kill (log: {})",
+        log_hint
+    );
+}
+
+#[test]
+fn merged_running_prompt_with_new_signature_transitions_kill_to_interrupt_visual() {
+    let (mut log, log_path) = common::create_test_log(
+        "merged_running_prompt_with_new_signature_transitions_kill_to_interrupt_visual",
+    );
+    let theme = Theme::default();
+    let mut vm = common::build_view_model();
+
+    vm.task_cards = vec![Arc::new(Mutex::new(make_task_vm(0, TaskState::Running)))];
+    vm.change_focus(DashboardFocusState::ExistingTask(0));
+
+    vm.process_task_event(
+        "task-000",
+        SessionEvent::Log {
+            level: ah_core::LogLevel::Info,
+            message: "• Hi. How can I help?".to_string(),
+            tool_execution_id: None,
+            ts: Utc::now(),
+        },
+    );
+    vm.process_task_event(
+        "task-000",
+        SessionEvent::Log {
+            level: ah_core::LogLevel::Info,
+            message: "› summarize repo? for shortcuts 100% context left".to_string(),
+            tool_execution_id: None,
+            ts: Utc::now(),
+        },
+    );
+    let idle = render_dashboard(&mut vm, 80, 24, &theme);
+    let _ = writeln!(log, "idle:\n{}", idle);
+
+    vm.process_task_event(
+        "task-000",
+        SessionEvent::Log {
+            level: ah_core::LogLevel::Info,
+            message:
+                "•Working(0s • esc to interrupt)›different reprompt text? for shortcuts 98% context left"
+                    .to_string(),
+            tool_execution_id: None,
+            ts: Utc::now(),
+        },
+    );
+    let running = render_dashboard(&mut vm, 80, 24, &theme);
+    let _ = writeln!(log, "running:\n{}", running);
+    let log_hint = common::format_log_hint(&log_path, &mut log);
+
+    assert!(
+        idle.contains("Kill"),
+        "expected idle card to show Kill before merged running reprompt (log: {})",
+        log_hint
+    );
+    assert!(
+        running.contains("Interrupt"),
+        "expected merged running+shortcuts line with new prompt signature to show Interrupt (log: {})",
+        log_hint
+    );
+    assert!(
+        !running.contains("Kill"),
+        "expected resumed card to hide Kill action after merged running reprompt (log: {})",
+        log_hint
+    );
+}
+
+#[test]
+fn codex_idle_reprompt_cycle_transitions_kill_interrupt_kill_visual() {
+    let (mut log, log_path) =
+        common::create_test_log("codex_idle_reprompt_cycle_transitions_kill_interrupt_kill_visual");
+    let theme = Theme::default();
+    let mut vm = common::build_view_model();
+
+    vm.task_cards = vec![Arc::new(Mutex::new(make_task_vm(0, TaskState::Running)))];
+    vm.change_focus(DashboardFocusState::ExistingTask(0));
+
+    let running_before = render_dashboard(&mut vm, 80, 24, &theme);
+    let _ = writeln!(log, "running_before:\n{}", running_before);
+
+    vm.process_task_event(
+        "task-000",
+        SessionEvent::Log {
+            level: ah_core::LogLevel::Info,
+            message: "• Hi. How can I help?".to_string(),
+            tool_execution_id: None,
+            ts: Utc::now(),
+        },
+    );
+    vm.process_task_event(
+        "task-000",
+        SessionEvent::Log {
+            level: ah_core::LogLevel::Info,
+            message: "› Use /skills to list available skills? for shortcuts 100% context left"
+                .to_string(),
+            tool_execution_id: None,
+            ts: Utc::now(),
+        },
+    );
+    let idle_after_answer = render_dashboard(&mut vm, 80, 24, &theme);
+    let _ = writeln!(log, "idle_after_answer:\n{}", idle_after_answer);
+
+    vm.process_task_event(
+        "task-000",
+        SessionEvent::Log {
+            level: ah_core::LogLevel::Info,
+            message: "› explain state transitions".to_string(),
+            tool_execution_id: None,
+            ts: Utc::now(),
+        },
+    );
+    vm.process_task_event(
+        "task-000",
+        SessionEvent::Log {
+            level: ah_core::LogLevel::Info,
+            message: "Working(2s) · esc to interrupt".to_string(),
+            tool_execution_id: None,
+            ts: Utc::now(),
+        },
+    );
+    let running_after_reprompt = render_dashboard(&mut vm, 80, 24, &theme);
+    let _ = writeln!(log, "running_after_reprompt:\n{}", running_after_reprompt);
+
+    vm.process_task_event(
+        "task-000",
+        SessionEvent::Log {
+            level: ah_core::LogLevel::Info,
+            message: "• I updated the state machine.".to_string(),
+            tool_execution_id: None,
+            ts: Utc::now(),
+        },
+    );
+    vm.process_task_event(
+        "task-000",
+        SessionEvent::Log {
+            level: ah_core::LogLevel::Info,
+            message: "› explain state transitions? for shortcuts 99% context left".to_string(),
+            tool_execution_id: None,
+            ts: Utc::now(),
+        },
+    );
+    let idle_after_second_answer = render_dashboard(&mut vm, 80, 24, &theme);
+    let _ = writeln!(
+        log,
+        "idle_after_second_answer:\n{}",
+        idle_after_second_answer
+    );
+
+    let log_hint = common::format_log_hint(&log_path, &mut log);
+    assert!(
+        running_before.contains("Interrupt"),
+        "expected initial running card to show Interrupt (log: {})",
+        log_hint
+    );
+    assert!(
+        idle_after_answer.contains("Kill"),
+        "expected first completion to show Kill (log: {})",
+        log_hint
+    );
+    assert!(
+        running_after_reprompt.contains("Interrupt"),
+        "expected reprompted task to return to Interrupt/running (log: {})",
+        log_hint
+    );
+    assert!(
+        idle_after_second_answer.contains("Kill"),
+        "expected second completion to return to Kill/idle (log: {})",
+        log_hint
+    );
+}
+
+#[test]
 fn paused_arena_card_paints_background_across_entire_card_area() {
     let (mut log, log_path) =
         common::create_test_log("paused_arena_card_paints_background_across_entire_card_area");

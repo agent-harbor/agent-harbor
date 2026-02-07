@@ -325,6 +325,7 @@ impl TaskExecutionViewModel {
         );
 
         if let SessionEvent::Log { message, .. } = &event {
+            let state_before_log = self.task.state;
             let previous_output_line = self.recent_output.last().cloned();
             self.recent_output.push(message.clone());
             let max_rows = settings.activity_rows();
@@ -340,6 +341,24 @@ impl TaskExecutionViewModel {
                 // emitting a terminal status event. Treat this as "idle waiting for input" so
                 // dashboard actions transition from Interrupt -> Kill.
                 self.apply_status_update(TaskState::Paused);
+            } else if log_indicates_agent_turn_active(message) {
+                let should_resume = should_apply_running_marker_from_log(
+                    state_before_log,
+                    previous_output_line.as_deref(),
+                    message,
+                );
+                if should_resume {
+                    // Codex and other providers often emit explicit "working/interrupt" markers once
+                    // a follow-up prompt starts executing. This should flip Idle -> Running quickly.
+                    self.apply_status_update(TaskState::Running);
+                } else {
+                    tracing::debug!(
+                        task_id = %self.id,
+                        previous = %truncate_for_log(previous_output_line.as_deref().unwrap_or("")),
+                        current = %truncate_for_log(message),
+                        "Ignoring running marker while task is idle due to missing reprompt evidence"
+                    );
+                }
             }
         }
 
@@ -353,6 +372,8 @@ impl TaskExecutionViewModel {
                 // Some ACP providers do not emit an explicit terminal status after answering
                 // the initial prompt. Treat end-of-turn as idle/waiting-for-input.
                 self.apply_status_update(TaskState::Paused);
+            } else if raw_acp_message_indicates_turn_active(raw_json, method.as_deref()) {
+                self.apply_status_update(TaskState::Running);
             }
         }
 
@@ -495,6 +516,37 @@ impl TaskExecutionViewModel {
                     let combined = combined_arena_state(arena.left.state, arena.right.state);
                     self.apply_status_update(combined);
                 }
+            } else if log_indicates_agent_turn_active(message) {
+                if let Some(arena) = self.arena.as_mut() {
+                    let side = arena
+                        .side_for_session_id(session_id)
+                        .or_else(|| arena.assign_unbound_session(session_id));
+                    if let Some(side) = side {
+                        let side_vm = match side {
+                            ArenaSide::Left => &mut arena.left,
+                            ArenaSide::Right => &mut arena.right,
+                        };
+                        let should_resume = should_apply_running_marker_from_log(
+                            side_vm.state,
+                            previous_output_line.as_deref(),
+                            message,
+                        );
+                        if should_resume {
+                            side_vm.state = clamp_status_update(side_vm.state, TaskState::Running);
+                        } else {
+                            tracing::debug!(
+                                task_id = %self.id,
+                                session_id = %session_id,
+                                previous = %truncate_for_log(previous_output_line.as_deref().unwrap_or("")),
+                                current = %truncate_for_log(message),
+                                "Ignoring arena running marker while side is idle due to missing reprompt evidence"
+                            );
+                        }
+                    }
+
+                    let combined = combined_arena_state(arena.left.state, arena.right.state);
+                    self.apply_status_update(combined);
+                }
             }
         }
 
@@ -515,6 +567,22 @@ impl TaskExecutionViewModel {
                             ArenaSide::Right => &mut arena.right,
                         };
                         side_vm.state = clamp_status_update(side_vm.state, TaskState::Paused);
+                    }
+
+                    let combined = combined_arena_state(arena.left.state, arena.right.state);
+                    self.apply_status_update(combined);
+                }
+            } else if raw_acp_message_indicates_turn_active(raw_json, method.as_deref()) {
+                if let Some(arena) = self.arena.as_mut() {
+                    let side = arena
+                        .side_for_session_id(session_id)
+                        .or_else(|| arena.assign_unbound_session(session_id));
+                    if let Some(side) = side {
+                        let side_vm = match side {
+                            ArenaSide::Left => &mut arena.left,
+                            ArenaSide::Right => &mut arena.right,
+                        };
+                        side_vm.state = clamp_status_update(side_vm.state, TaskState::Running);
                     }
 
                     let combined = combined_arena_state(arena.left.state, arena.right.state);
@@ -1129,43 +1197,216 @@ fn log_indicates_waiting_for_user_input(message: &str) -> bool {
     hints.iter().any(|hint| normalized.contains(hint))
 }
 
+fn log_indicates_agent_turn_active(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("esc to interrupt") || lower.contains("working(")
+}
+
+fn truncate_for_log(value: &str) -> String {
+    const MAX_LEN: usize = 160;
+    if value.len() <= MAX_LEN {
+        return value.to_string();
+    }
+    let mut end = MAX_LEN;
+    while end > 0 && !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...", &value[..end])
+}
+
+fn log_contains_codex_prompt_hint(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("for shortcuts")
+        && (lower.contains("context left") || lower.contains("? for shortcuts"))
+}
+
+fn log_is_user_prompt_line(message: &str) -> bool {
+    message.trim_start().starts_with('›')
+}
+
+fn log_is_user_reprompt_line(message: &str) -> bool {
+    log_is_user_prompt_line(message) && !log_contains_codex_prompt_hint(message)
+}
+
+fn log_is_agent_activity_status_line(message: &str) -> bool {
+    let trimmed = message.trim_start();
+    let Some(first) = trimmed.chars().next() else {
+        return false;
+    };
+
+    matches!(
+        first,
+        '•' | '·' | '*' | '✻' | '✢' | '✽' | '✶' | '✳' | '✴' | '✸'
+    )
+}
+
+fn log_is_bare_running_marker(message: &str) -> bool {
+    let mut normalized = message.to_ascii_lowercase();
+    normalized.retain(|ch| !ch.is_whitespace());
+    if normalized.is_empty() {
+        return false;
+    }
+
+    // Keep only the explicit spinner/running tokens; if anything remains,
+    // this line carries additional context and is not a stale bare marker.
+    let mut stripped = normalized.clone();
+    stripped = stripped.replace("working(", "");
+    stripped = stripped.replace("esctointerrupt", "");
+    stripped = stripped.replace("•", "");
+    stripped = stripped.replace("·", "");
+    stripped = stripped.replace("*", "");
+    stripped = stripped.replace("(", "");
+    stripped = stripped.replace(")", "");
+    stripped = stripped.replace(":", "");
+    stripped = stripped.replace(".", "");
+    stripped = stripped.replace("-", "");
+
+    stripped.chars().all(|ch| ch.is_ascii_digit() || ch == 's')
+}
+
+fn extract_user_prompt_signature(message: &str) -> Option<String> {
+    let start = message.find('›')?;
+    let after_prompt = &message[start + '›'.len_utf8()..];
+    let lower_after_prompt = after_prompt.to_ascii_lowercase();
+
+    let end = lower_after_prompt
+        .find("? for shortcuts")
+        .or_else(|| lower_after_prompt.find("for shortcuts"))
+        .unwrap_or(after_prompt.len());
+    let prompt = after_prompt[..end].trim();
+    if prompt.is_empty() {
+        return None;
+    }
+
+    Some(prompt.to_ascii_lowercase())
+}
+
+fn extract_codex_prompt_signature(message: &str) -> Option<String> {
+    if !log_contains_codex_prompt_hint(message) {
+        return None;
+    }
+    extract_user_prompt_signature(message)
+}
+
+fn should_apply_running_marker_from_log(
+    current_state: TaskState,
+    previous_message: Option<&str>,
+    message: &str,
+) -> bool {
+    if current_state != TaskState::Paused {
+        return true;
+    }
+
+    // Real reprompts from Codex can surface as a spinner-only activity line without
+    // an explicit "› user prompt" line in the event stream. Treat those as resume.
+    if log_indicates_agent_turn_active(message) && !log_contains_codex_prompt_hint(message) {
+        // A pure "Working(...) esc to interrupt" marker is often a stale redraw
+        // from the previous completed turn; keep idle in that narrow case.
+        if !log_is_bare_running_marker(message) {
+            return true;
+        }
+
+        // Spinner-prefixed activity lines are stronger evidence of a fresh turn.
+        if log_is_agent_activity_status_line(message) {
+            return true;
+        }
+    }
+
+    let codex_idle_context = previous_message.is_some_and(log_contains_codex_prompt_hint)
+        || log_contains_codex_prompt_hint(message);
+    if !codex_idle_context {
+        return true;
+    }
+
+    if log_is_user_reprompt_line(message) {
+        return true;
+    }
+
+    if previous_message.is_some_and(log_is_user_reprompt_line) {
+        return true;
+    }
+
+    let current_prompt_signature = extract_codex_prompt_signature(message);
+    if let Some(current_prompt_signature) = current_prompt_signature {
+        let previous_prompt_signature = previous_message.and_then(extract_codex_prompt_signature);
+        if let Some(previous_prompt_signature) = previous_prompt_signature {
+            if previous_prompt_signature == current_prompt_signature {
+                // Re-prompting with identical text can keep the same codex prompt signature.
+                // If we just saw the idle prompt line and now receive an active marker, treat
+                // this as a fresh turn instead of stale idle redraw.
+                let previous_was_idle_prompt_line = previous_message.is_some_and(|line| {
+                    log_is_user_prompt_line(line) && log_contains_codex_prompt_hint(line)
+                });
+                if previous_was_idle_prompt_line && log_indicates_agent_turn_active(message) {
+                    return true;
+                }
+                return false;
+            }
+            return true;
+        }
+        return true;
+    }
+
+    false
+}
+
 fn log_indicates_codex_turn_complete(previous_message: Option<&str>, message: &str) -> bool {
     let normalized = message.to_ascii_lowercase();
-
-    let running_marker_present = |line: &str| {
-        let lower = line.to_ascii_lowercase();
-        lower.contains("esc to interrupt") || lower.contains("working(")
-    };
-
-    let prompt_hint_present = |line: &str| {
-        let lower = line.to_ascii_lowercase();
-        lower.contains("for shortcuts") && lower.contains("context left")
-    };
 
     let assistant_answer_line = |line: &str| {
         let trimmed = line.trim_start();
         trimmed.starts_with('•')
-            && !running_marker_present(line)
+            && !log_indicates_agent_turn_active(line)
             && !line.to_ascii_lowercase().contains("tip:")
     };
 
-    if running_marker_present(message) {
-        return false;
+    let has_prompt_hint = log_contains_codex_prompt_hint(&normalized);
+    let line_is_active = log_indicates_agent_turn_active(message);
+
+    if line_is_active {
+        // Active lines without codex prompt hints are always in-flight activity.
+        if !has_prompt_hint {
+            return false;
+        }
+
+        // Some snapshots merge stale running markers with the prompt hint immediately after
+        // an assistant answer. Keep this as a completion signal.
+        if previous_message.is_some_and(assistant_answer_line) {
+            return true;
+        }
+
+        // If an active merged line follows the codex idle prompt line, prefer treating it
+        // as a potential reprompt turn (even with the same prompt signature).
+        if previous_message.is_some_and(|line| {
+            log_is_user_prompt_line(line) && log_contains_codex_prompt_hint(line)
+        }) {
+            return false;
+        }
+
+        // If prompt signatures match, this is likely stale redraw of the same idle prompt.
+        // If they differ, treat it as a new reprompt turn and let running heuristics resume.
+        let current_prompt_signature = extract_codex_prompt_signature(message);
+        let previous_prompt_signature = previous_message.and_then(extract_user_prompt_signature);
+        return current_prompt_signature
+            .zip(previous_prompt_signature)
+            .map(|(current, previous)| current == previous)
+            .unwrap_or(false);
     }
 
     // Single noisy PTY line may contain both the answer and the idle prompt hint.
-    if prompt_hint_present(&normalized) && assistant_answer_line(message) {
+    if has_prompt_hint && assistant_answer_line(message) {
         return true;
     }
 
     // More commonly in Codex, answer and prompt are split across adjacent lines:
     //   • Hi. How can I help?
     //   › Use /skills ... ? for shortcuts ... context left
-    if !prompt_hint_present(&normalized) {
+    if !has_prompt_hint {
         return false;
     }
 
-    previous_message.is_some_and(assistant_answer_line)
+    previous_message
+        .is_some_and(|line| assistant_answer_line(line) || log_is_user_prompt_line(line))
 }
 
 fn raw_acp_message_indicates_turn_complete(raw_json: &str, method: Option<&str>) -> bool {
@@ -1181,6 +1422,21 @@ fn raw_acp_message_indicates_turn_complete(raw_json: &str, method: Option<&str>)
     };
 
     raw_json_contains_turn_complete_marker(&raw_value)
+}
+
+fn raw_acp_message_indicates_turn_active(raw_json: &str, method: Option<&str>) -> bool {
+    let method_is_session_update = method
+        .map(|value| value.to_ascii_lowercase().starts_with("session/update"))
+        .unwrap_or(true);
+    if !method_is_session_update {
+        return false;
+    }
+
+    let Ok(raw_value) = serde_json::from_str::<serde_json::Value>(raw_json) else {
+        return false;
+    };
+
+    raw_json_contains_turn_active_marker(&raw_value)
 }
 
 fn raw_acp_message_indicates_prompt_answer_complete(raw_json: &str, method: Option<&str>) -> bool {
@@ -1334,6 +1590,24 @@ fn raw_json_contains_turn_complete_marker(value: &serde_json::Value) -> bool {
     }
 }
 
+fn raw_json_contains_turn_active_marker(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Object(map) => map.iter().any(|(key, nested)| {
+            if key.eq_ignore_ascii_case("stopReason") || key.eq_ignore_ascii_case("stop_reason") {
+                nested.as_str().is_some_and(stop_reason_indicates_turn_active)
+            } else if key.eq_ignore_ascii_case("sessionUpdate")
+                || key.eq_ignore_ascii_case("session_update")
+            {
+                nested.as_str().is_some_and(session_update_indicates_turn_active)
+            } else {
+                raw_json_contains_turn_active_marker(nested)
+            }
+        }),
+        serde_json::Value::Array(items) => items.iter().any(raw_json_contains_turn_active_marker),
+        _ => false,
+    }
+}
+
 fn stop_reason_indicates_turn_complete(value: &str) -> bool {
     let compact = normalize_stop_reason(value)
         .chars()
@@ -1351,6 +1625,18 @@ fn stop_reason_indicates_turn_complete(value: &str) -> bool {
             | "completed"
             | "contextlimit"
             | "stopsequence"
+    )
+}
+
+fn stop_reason_indicates_turn_active(value: &str) -> bool {
+    let compact = normalize_stop_reason(value)
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect::<String>();
+
+    matches!(
+        compact.as_str(),
+        "tooluse" | "toolcall" | "functioncall" | "computeruse" | "mcpcall" | "inprogress"
     )
 }
 
@@ -1377,6 +1663,26 @@ fn session_update_indicates_turn_complete(value: &str) -> bool {
             | "readyfornextprompt"
             | "readyforreprompt"
             | "completed"
+    )
+}
+
+fn session_update_indicates_turn_active(value: &str) -> bool {
+    let compact = normalize_stop_reason(value)
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect::<String>();
+
+    matches!(
+        compact.as_str(),
+        "running"
+            | "resuming"
+            | "resumed"
+            | "turnstarted"
+            | "promptreceived"
+            | "processing"
+            | "inprogress"
+            | "working"
+            | "thinking"
     )
 }
 

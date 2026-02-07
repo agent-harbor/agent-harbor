@@ -1026,6 +1026,66 @@ mod event_processing_tests {
     }
 
     #[test]
+    fn codex_merged_working_and_shortcuts_line_after_answer_marks_task_idle() {
+        let (mut log, log_path) = common::create_test_log(
+            "codex_merged_working_and_shortcuts_line_after_answer_marks_task_idle",
+        );
+        let mut vm = create_test_view_model_with_active_task();
+
+        vm.process_task_event(
+            "test_task_1",
+            SessionEvent::Log {
+                level: LogLevel::Info,
+                message: "• The user asked for another pass.".to_string(),
+                tool_execution_id: None,
+                ts: Utc::now(),
+            },
+        );
+        vm.process_task_event(
+            "test_task_1",
+            SessionEvent::Log {
+                level: LogLevel::Info,
+                message:
+                    "•Working(0s • esc to interrupt)›Write tests for @filename? for shortcuts 96% context left"
+                        .to_string(),
+                tool_execution_id: None,
+                ts: Utc::now(),
+            },
+        );
+
+        let task_card = vm.task_cards.first().expect("task card exists");
+        let card_guard = task_card.lock().expect("lock task card");
+        writeln!(
+            log,
+            "state={:?}, metadata={:?}, card_type={:?}, recent_output={:?}",
+            card_guard.task.state,
+            card_guard.metadata.state,
+            card_guard.card_type,
+            card_guard.recent_output
+        )
+        .expect("write log");
+        let log_hint = common::format_log_hint(&log_path, &mut log);
+
+        assert_eq!(
+            card_guard.task.state,
+            TaskState::Paused,
+            "merged working+shortcuts line should still mark task idle (log: {})",
+            log_hint
+        );
+        assert_eq!(
+            card_guard.metadata.state,
+            TaskState::Paused,
+            "metadata should match idle state for merged working+shortcuts line (log: {})",
+            log_hint
+        );
+        assert!(
+            matches!(card_guard.card_type, TaskCardType::Active { .. }),
+            "expected active card type after merged working+shortcuts line (log: {})",
+            log_hint
+        );
+    }
+
+    #[test]
     fn codex_shortcuts_log_without_answer_context_keeps_task_running() {
         let (mut log, log_path) = common::create_test_log(
             "codex_shortcuts_log_without_answer_context_keeps_task_running",
@@ -1062,6 +1122,613 @@ mod event_processing_tests {
         assert!(
             matches!(card_guard.card_type, TaskCardType::Active { .. }),
             "expected active card type for shortcuts-only prompt (log: {})",
+            log_hint
+        );
+    }
+
+    #[test]
+    fn codex_shortcuts_log_after_user_prompt_marks_task_idle() {
+        let (mut log, log_path) =
+            common::create_test_log("codex_shortcuts_log_after_user_prompt_marks_task_idle");
+        let mut vm = create_test_view_model_with_active_task();
+
+        vm.process_task_event(
+            "test_task_1",
+            SessionEvent::Log {
+                level: LogLevel::Info,
+                message: "› hello again".to_string(),
+                tool_execution_id: None,
+                ts: Utc::now(),
+            },
+        );
+        vm.process_task_event(
+            "test_task_1",
+            SessionEvent::Log {
+                level: LogLevel::Info,
+                message: "? for shortcuts 100% context left".to_string(),
+                tool_execution_id: None,
+                ts: Utc::now(),
+            },
+        );
+
+        let task_card = vm.task_cards.first().expect("task card exists");
+        let card_guard = task_card.lock().expect("lock task card");
+        writeln!(
+            log,
+            "state={:?}, metadata={:?}, card_type={:?}, recent_output={:?}",
+            card_guard.task.state,
+            card_guard.metadata.state,
+            card_guard.card_type,
+            card_guard.recent_output
+        )
+        .expect("write log");
+        let log_hint = common::format_log_hint(&log_path, &mut log);
+
+        assert_eq!(
+            card_guard.task.state,
+            TaskState::Paused,
+            "shortcuts prompt after user prompt should mark task idle (log: {})",
+            log_hint
+        );
+        assert_eq!(
+            card_guard.metadata.state,
+            TaskState::Paused,
+            "metadata should match idle state after user prompt + shortcuts (log: {})",
+            log_hint
+        );
+        assert!(
+            matches!(card_guard.card_type, TaskCardType::Active { .. }),
+            "expected active card type after user prompt + shortcuts (log: {})",
+            log_hint
+        );
+    }
+
+    #[test]
+    fn codex_merged_working_and_shortcuts_after_user_prompt_marks_task_idle() {
+        let (mut log, log_path) = common::create_test_log(
+            "codex_merged_working_and_shortcuts_after_user_prompt_marks_task_idle",
+        );
+        let mut vm = create_test_view_model_with_active_task();
+
+        vm.process_task_event(
+            "test_task_1",
+            SessionEvent::Log {
+                level: LogLevel::Info,
+                message: "› Write tests for @filename".to_string(),
+                tool_execution_id: None,
+                ts: Utc::now(),
+            },
+        );
+        vm.process_task_event(
+            "test_task_1",
+            SessionEvent::Log {
+                level: LogLevel::Info,
+                message:
+                    "•Working(0s • esc to interrupt)›Write tests for @filename? for shortcuts 96% context left"
+                        .to_string(),
+                tool_execution_id: None,
+                ts: Utc::now(),
+            },
+        );
+
+        let task_card = vm.task_cards.first().expect("task card exists");
+        let card_guard = task_card.lock().expect("lock task card");
+        writeln!(
+            log,
+            "state={:?}, metadata={:?}, card_type={:?}, recent_output={:?}",
+            card_guard.task.state,
+            card_guard.metadata.state,
+            card_guard.card_type,
+            card_guard.recent_output
+        )
+        .expect("write log");
+        let log_hint = common::format_log_hint(&log_path, &mut log);
+
+        assert_eq!(
+            card_guard.task.state,
+            TaskState::Paused,
+            "merged working+shortcuts line after user prompt should mark task idle (log: {})",
+            log_hint
+        );
+        assert_eq!(
+            card_guard.metadata.state,
+            TaskState::Paused,
+            "metadata should match idle state after merged line (log: {})",
+            log_hint
+        );
+        assert!(
+            matches!(card_guard.card_type, TaskCardType::Active { .. }),
+            "expected active card type after merged line (log: {})",
+            log_hint
+        );
+    }
+
+    #[test]
+    fn codex_running_marker_log_after_idle_prompt_keeps_task_idle_until_reprompt() {
+        let (mut log, log_path) = common::create_test_log(
+            "codex_running_marker_log_after_idle_prompt_keeps_task_idle_until_reprompt",
+        );
+        let mut vm = create_test_view_model_with_active_task();
+
+        vm.process_task_event(
+            "test_task_1",
+            SessionEvent::Log {
+                level: LogLevel::Info,
+                message: "• Hi. How can I help?".to_string(),
+                tool_execution_id: None,
+                ts: Utc::now(),
+            },
+        );
+        vm.process_task_event(
+            "test_task_1",
+            SessionEvent::Log {
+                level: LogLevel::Info,
+                message: "› Use /skills to list available skills? for shortcuts 100% context left"
+                    .to_string(),
+                tool_execution_id: None,
+                ts: Utc::now(),
+            },
+        );
+
+        let task_card = vm.task_cards.first().expect("task card exists");
+        let idle_state = task_card.lock().expect("lock task card").task.state;
+        assert_eq!(
+            idle_state,
+            TaskState::Paused,
+            "expected idle state before resume marker"
+        );
+
+        vm.process_task_event(
+            "test_task_1",
+            SessionEvent::Log {
+                level: LogLevel::Info,
+                message: "Working(5s) · esc to interrupt".to_string(),
+                tool_execution_id: None,
+                ts: Utc::now(),
+            },
+        );
+
+        let task_card = vm.task_cards.first().expect("task card exists");
+        let card_guard = task_card.lock().expect("lock task card");
+        writeln!(
+            log,
+            "state={:?}, metadata={:?}, card_type={:?}",
+            card_guard.task.state, card_guard.metadata.state, card_guard.card_type
+        )
+        .expect("write log");
+        let log_hint = common::format_log_hint(&log_path, &mut log);
+
+        assert_eq!(
+            card_guard.task.state,
+            TaskState::Paused,
+            "stale running marker after codex idle prompt should keep task idle (log: {})",
+            log_hint
+        );
+        assert_eq!(
+            card_guard.metadata.state,
+            TaskState::Paused,
+            "metadata should remain idle for stale running marker (log: {})",
+            log_hint
+        );
+        assert!(
+            matches!(card_guard.card_type, TaskCardType::Active { .. }),
+            "task should remain active while idle (log: {})",
+            log_hint
+        );
+    }
+
+    #[test]
+    fn codex_spinner_only_running_marker_after_idle_prompt_resumes_task() {
+        let (mut log, log_path) = common::create_test_log(
+            "codex_spinner_only_running_marker_after_idle_prompt_resumes_task",
+        );
+        let mut vm = create_test_view_model_with_active_task();
+
+        vm.process_task_event(
+            "test_task_1",
+            SessionEvent::Log {
+                level: LogLevel::Info,
+                message: "• Hi. How can I help?".to_string(),
+                tool_execution_id: None,
+                ts: Utc::now(),
+            },
+        );
+        vm.process_task_event(
+            "test_task_1",
+            SessionEvent::Log {
+                level: LogLevel::Info,
+                message: "› Use /skills to list available skills? for shortcuts 100% context left"
+                    .to_string(),
+                tool_execution_id: None,
+                ts: Utc::now(),
+            },
+        );
+
+        vm.process_task_event(
+            "test_task_1",
+            SessionEvent::Log {
+                level: LogLevel::Info,
+                message: "• Summarizing tests (0s • esc to interrupt)".to_string(),
+                tool_execution_id: None,
+                ts: Utc::now(),
+            },
+        );
+
+        let task_card = vm.task_cards.first().expect("task card exists");
+        let card_guard = task_card.lock().expect("lock task card");
+        writeln!(
+            log,
+            "state={:?}, metadata={:?}, card_type={:?}",
+            card_guard.task.state, card_guard.metadata.state, card_guard.card_type
+        )
+        .expect("write log");
+        let log_hint = common::format_log_hint(&log_path, &mut log);
+
+        assert_eq!(
+            card_guard.task.state,
+            TaskState::Running,
+            "spinner-only running marker should resume task from idle (log: {})",
+            log_hint
+        );
+        assert_eq!(
+            card_guard.metadata.state,
+            TaskState::Running,
+            "metadata should return to running for spinner-only marker (log: {})",
+            log_hint
+        );
+        assert!(
+            matches!(card_guard.card_type, TaskCardType::Active { .. }),
+            "task should remain active after spinner-only resume (log: {})",
+            log_hint
+        );
+    }
+
+    #[test]
+    fn codex_warning_prefixed_running_marker_after_idle_prompt_resumes_task() {
+        let (mut log, log_path) = common::create_test_log(
+            "codex_warning_prefixed_running_marker_after_idle_prompt_resumes_task",
+        );
+        let mut vm = create_test_view_model_with_active_task();
+
+        vm.process_task_event(
+            "test_task_1",
+            SessionEvent::Log {
+                level: LogLevel::Info,
+                message: "• Hi. How can I help?".to_string(),
+                tool_execution_id: None,
+                ts: Utc::now(),
+            },
+        );
+        vm.process_task_event(
+            "test_task_1",
+            SessionEvent::Log {
+                level: LogLevel::Info,
+                message: "› Use /skills to list available skills? for shortcuts 100% context left"
+                    .to_string(),
+                tool_execution_id: None,
+                ts: Utc::now(),
+            },
+        );
+
+        vm.process_task_event(
+            "test_task_1",
+            SessionEvent::Log {
+                level: LogLevel::Info,
+                message:
+                    "⚠ Heads up, quota is low. • Confirming reply protocol (0s • esc to interrupt)"
+                        .to_string(),
+                tool_execution_id: None,
+                ts: Utc::now(),
+            },
+        );
+
+        let task_card = vm.task_cards.first().expect("task card exists");
+        let card_guard = task_card.lock().expect("lock task card");
+        writeln!(
+            log,
+            "state={:?}, metadata={:?}, card_type={:?}",
+            card_guard.task.state, card_guard.metadata.state, card_guard.card_type
+        )
+        .expect("write log");
+        let log_hint = common::format_log_hint(&log_path, &mut log);
+
+        assert_eq!(
+            card_guard.task.state,
+            TaskState::Running,
+            "warning-prefixed running marker should resume task from idle (log: {})",
+            log_hint
+        );
+        assert_eq!(
+            card_guard.metadata.state,
+            TaskState::Running,
+            "metadata should return to running for warning-prefixed marker (log: {})",
+            log_hint
+        );
+        assert!(
+            matches!(card_guard.card_type, TaskCardType::Active { .. }),
+            "task should remain active after warning-prefixed resume (log: {})",
+            log_hint
+        );
+    }
+
+    #[test]
+    fn codex_running_marker_after_fresh_user_reprompt_resumes_task() {
+        let (mut log, log_path) =
+            common::create_test_log("codex_running_marker_after_fresh_user_reprompt_resumes_task");
+        let mut vm = create_test_view_model_with_active_task();
+
+        vm.process_task_event(
+            "test_task_1",
+            SessionEvent::Log {
+                level: LogLevel::Info,
+                message: "• Hi. How can I help?".to_string(),
+                tool_execution_id: None,
+                ts: Utc::now(),
+            },
+        );
+        vm.process_task_event(
+            "test_task_1",
+            SessionEvent::Log {
+                level: LogLevel::Info,
+                message: "› Use /skills to list available skills? for shortcuts 100% context left"
+                    .to_string(),
+                tool_execution_id: None,
+                ts: Utc::now(),
+            },
+        );
+
+        vm.process_task_event(
+            "test_task_1",
+            SessionEvent::Log {
+                level: LogLevel::Info,
+                message: "› explain task state transitions".to_string(),
+                tool_execution_id: None,
+                ts: Utc::now(),
+            },
+        );
+        vm.process_task_event(
+            "test_task_1",
+            SessionEvent::Log {
+                level: LogLevel::Info,
+                message: "Working(5s) · esc to interrupt".to_string(),
+                tool_execution_id: None,
+                ts: Utc::now(),
+            },
+        );
+
+        let task_card = vm.task_cards.first().expect("task card exists");
+        let card_guard = task_card.lock().expect("lock task card");
+        writeln!(
+            log,
+            "state={:?}, metadata={:?}, card_type={:?}",
+            card_guard.task.state, card_guard.metadata.state, card_guard.card_type
+        )
+        .expect("write log");
+        let log_hint = common::format_log_hint(&log_path, &mut log);
+
+        assert_eq!(
+            card_guard.task.state,
+            TaskState::Running,
+            "running marker after a fresh user reprompt should resume task (log: {})",
+            log_hint
+        );
+        assert_eq!(
+            card_guard.metadata.state,
+            TaskState::Running,
+            "metadata should return to running after fresh reprompt (log: {})",
+            log_hint
+        );
+        assert!(
+            matches!(card_guard.card_type, TaskCardType::Active { .. }),
+            "task should remain active after resume marker (log: {})",
+            log_hint
+        );
+    }
+
+    #[test]
+    fn codex_merged_running_prompt_with_new_prompt_signature_resumes_task() {
+        let (mut log, log_path) = common::create_test_log(
+            "codex_merged_running_prompt_with_new_prompt_signature_resumes_task",
+        );
+        let mut vm = create_test_view_model_with_active_task();
+
+        vm.process_task_event(
+            "test_task_1",
+            SessionEvent::Log {
+                level: LogLevel::Info,
+                message: "• Hi. How can I help?".to_string(),
+                tool_execution_id: None,
+                ts: Utc::now(),
+            },
+        );
+        vm.process_task_event(
+            "test_task_1",
+            SessionEvent::Log {
+                level: LogLevel::Info,
+                message: "› summarize repository? for shortcuts 100% context left".to_string(),
+                tool_execution_id: None,
+                ts: Utc::now(),
+            },
+        );
+
+        let task_card = vm.task_cards.first().expect("task card exists");
+        let idle_state = task_card.lock().expect("lock task card").task.state;
+        assert_eq!(
+            idle_state,
+            TaskState::Paused,
+            "expected idle state before merged running marker"
+        );
+
+        vm.process_task_event(
+            "test_task_1",
+            SessionEvent::Log {
+                level: LogLevel::Info,
+                message:
+                    "•Working(0s • esc to interrupt)›different reprompt text? for shortcuts 98% context left"
+                        .to_string(),
+                tool_execution_id: None,
+                ts: Utc::now(),
+            },
+        );
+
+        let task_card = vm.task_cards.first().expect("task card exists");
+        let card_guard = task_card.lock().expect("lock task card");
+        writeln!(
+            log,
+            "state={:?}, metadata={:?}, card_type={:?}",
+            card_guard.task.state, card_guard.metadata.state, card_guard.card_type
+        )
+        .expect("write log");
+        let log_hint = common::format_log_hint(&log_path, &mut log);
+
+        assert_eq!(
+            card_guard.task.state,
+            TaskState::Running,
+            "merged running+shortcuts line with new prompt signature should resume task (log: {})",
+            log_hint
+        );
+        assert_eq!(
+            card_guard.metadata.state,
+            TaskState::Running,
+            "metadata should return to running for merged running+shortcuts reprompt (log: {})",
+            log_hint
+        );
+        assert!(
+            matches!(card_guard.card_type, TaskCardType::Active { .. }),
+            "task should remain active after merged running+shortcuts reprompt (log: {})",
+            log_hint
+        );
+    }
+
+    #[test]
+    fn codex_merged_running_prompt_with_same_prompt_signature_resumes_after_idle_prompt_line() {
+        let (mut log, log_path) = common::create_test_log(
+            "codex_merged_running_prompt_with_same_prompt_signature_resumes_after_idle_prompt_line",
+        );
+        let mut vm = create_test_view_model_with_active_task();
+
+        vm.process_task_event(
+            "test_task_1",
+            SessionEvent::Log {
+                level: LogLevel::Info,
+                message: "• Hi. How can I help?".to_string(),
+                tool_execution_id: None,
+                ts: Utc::now(),
+            },
+        );
+        vm.process_task_event(
+            "test_task_1",
+            SessionEvent::Log {
+                level: LogLevel::Info,
+                message: "› summarize repository? for shortcuts 100% context left".to_string(),
+                tool_execution_id: None,
+                ts: Utc::now(),
+            },
+        );
+
+        let task_card = vm.task_cards.first().expect("task card exists");
+        let idle_state = task_card.lock().expect("lock task card").task.state;
+        assert_eq!(
+            idle_state,
+            TaskState::Paused,
+            "expected idle state before merged running marker with same signature"
+        );
+
+        vm.process_task_event(
+            "test_task_1",
+            SessionEvent::Log {
+                level: LogLevel::Info,
+                message:
+                    "•Working(0s • esc to interrupt)›summarize repository? for shortcuts 98% context left"
+                        .to_string(),
+                tool_execution_id: None,
+                ts: Utc::now(),
+            },
+        );
+
+        let task_card = vm.task_cards.first().expect("task card exists");
+        let card_guard = task_card.lock().expect("lock task card");
+        writeln!(
+            log,
+            "state={:?}, metadata={:?}, card_type={:?}",
+            card_guard.task.state, card_guard.metadata.state, card_guard.card_type
+        )
+        .expect("write log");
+        let log_hint = common::format_log_hint(&log_path, &mut log);
+
+        assert_eq!(
+            card_guard.task.state,
+            TaskState::Running,
+            "merged running+shortcuts line with same prompt signature should resume task after idle prompt line (log: {})",
+            log_hint
+        );
+        assert_eq!(
+            card_guard.metadata.state,
+            TaskState::Running,
+            "metadata should return to running for merged running+shortcuts reprompt with same signature (log: {})",
+            log_hint
+        );
+        assert!(
+            matches!(card_guard.card_type, TaskCardType::Active { .. }),
+            "task should remain active after same-signature merged running+shortcuts reprompt (log: {})",
+            log_hint
+        );
+    }
+
+    #[test]
+    fn codex_merged_running_prompt_with_same_prompt_signature_after_answer_stays_idle() {
+        let (mut log, log_path) = common::create_test_log(
+            "codex_merged_running_prompt_with_same_prompt_signature_after_answer_stays_idle",
+        );
+        let mut vm = create_test_view_model_with_active_task();
+
+        vm.process_task_event(
+            "test_task_1",
+            SessionEvent::Log {
+                level: LogLevel::Info,
+                message: "• Hi. How can I help?".to_string(),
+                tool_execution_id: None,
+                ts: Utc::now(),
+            },
+        );
+
+        vm.process_task_event(
+            "test_task_1",
+            SessionEvent::Log {
+                level: LogLevel::Info,
+                message:
+                    "•Working(0s • esc to interrupt)›summarize repository? for shortcuts 98% context left"
+                        .to_string(),
+                tool_execution_id: None,
+                ts: Utc::now(),
+            },
+        );
+
+        let task_card = vm.task_cards.first().expect("task card exists");
+        let card_guard = task_card.lock().expect("lock task card");
+        writeln!(
+            log,
+            "state={:?}, metadata={:?}, card_type={:?}",
+            card_guard.task.state, card_guard.metadata.state, card_guard.card_type
+        )
+        .expect("write log");
+        let log_hint = common::format_log_hint(&log_path, &mut log);
+
+        assert_eq!(
+            card_guard.task.state,
+            TaskState::Paused,
+            "merged running+shortcuts line immediately after assistant answer should remain idle (log: {})",
+            log_hint
+        );
+        assert_eq!(
+            card_guard.metadata.state,
+            TaskState::Paused,
+            "metadata should remain idle for stale merged running+shortcuts line (log: {})",
+            log_hint
+        );
+        assert!(
+            matches!(card_guard.card_type, TaskCardType::Active { .. }),
+            "expected active card type for stale merged running+shortcuts line (log: {})",
             log_hint
         );
     }
@@ -1635,6 +2302,89 @@ mod event_processing_tests {
         assert!(
             matches!(card_guard.card_type, TaskCardType::Active { .. }),
             "expected active card type for waiting_for_input update (log: {log_hint})"
+        );
+    }
+
+    #[test]
+    fn raw_acp_session_update_running_resumes_task_after_idle_update() {
+        let (mut log, log_path) = common::create_test_log(
+            "raw_acp_session_update_running_resumes_task_after_idle_update",
+        );
+        let mut vm = create_test_view_model_with_active_task();
+
+        vm.process_task_event(
+            "test_task_1",
+            SessionEvent::RawAcpMessage {
+                raw_json: serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": "test_task_1",
+                        "update": {
+                            "sessionUpdate": "waiting_for_input"
+                        }
+                    }
+                })
+                .to_string(),
+                method: Some("session/update".to_string()),
+                session_id: Some("test_task_1".to_string()),
+                ts: Utc::now(),
+            },
+        );
+
+        {
+            let task_card = vm.task_cards.first().expect("task card exists");
+            let card_guard = task_card.lock().expect("lock task card");
+            assert_eq!(
+                card_guard.task.state,
+                TaskState::Paused,
+                "expected waiting_for_input to set idle before running update"
+            );
+        }
+
+        vm.process_task_event(
+            "test_task_1",
+            SessionEvent::RawAcpMessage {
+                raw_json: serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": "test_task_1",
+                        "update": {
+                            "sessionUpdate": "running"
+                        }
+                    }
+                })
+                .to_string(),
+                method: Some("session/update".to_string()),
+                session_id: Some("test_task_1".to_string()),
+                ts: Utc::now(),
+            },
+        );
+
+        let task_card = vm.task_cards.first().expect("task card exists");
+        let card_guard = task_card.lock().expect("lock task card");
+        writeln!(
+            log,
+            "state={:?}, metadata={:?}, card_type={:?}",
+            card_guard.task.state, card_guard.metadata.state, card_guard.card_type
+        )
+        .expect("write log");
+        let log_hint = common::format_log_hint(&log_path, &mut log);
+
+        assert_eq!(
+            card_guard.task.state,
+            TaskState::Running,
+            "session_update running should resume task from idle (log: {log_hint})"
+        );
+        assert_eq!(
+            card_guard.metadata.state,
+            TaskState::Running,
+            "metadata should return to running after session_update running (log: {log_hint})"
+        );
+        assert!(
+            matches!(card_guard.card_type, TaskCardType::Active { .. }),
+            "task should remain active when resumed by session_update running (log: {log_hint})"
         );
     }
 
