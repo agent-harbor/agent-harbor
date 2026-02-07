@@ -5121,8 +5121,7 @@ mod tests {
         let mut log = TestLog::new("pty_classifier_waiting_for_reprompt_marks_paused");
         let mut classifier = PtyStatusClassifier::new(TaskState::Running);
 
-        let result =
-            classifier.classify_line("Task paused: waiting for reprompt from user.");
+        let result = classifier.classify_line("Task paused: waiting for reprompt from user.");
         let _ = writeln!(log.file, "result: {result:?}");
         assert_eq!(
             result,
@@ -5177,8 +5176,7 @@ mod tests {
 
     #[test]
     fn pty_classifier_shortcuts_without_answer_context_stays_running() {
-        let mut log =
-            TestLog::new("pty_classifier_shortcuts_without_answer_context_stays_running");
+        let mut log = TestLog::new("pty_classifier_shortcuts_without_answer_context_stays_running");
         let mut classifier = PtyStatusClassifier::new(TaskState::Running);
 
         // Send shortcuts hint without any preceding answer line
@@ -5258,8 +5256,7 @@ mod tests {
 
     #[test]
     fn pty_classifier_activity_prefixed_spinner_after_idle_resumes() {
-        let mut log =
-            TestLog::new("pty_classifier_activity_prefixed_spinner_after_idle_resumes");
+        let mut log = TestLog::new("pty_classifier_activity_prefixed_spinner_after_idle_resumes");
         let mut classifier = PtyStatusClassifier::new(TaskState::Running);
 
         // Transition to idle
@@ -5269,8 +5266,7 @@ mod tests {
         );
 
         // Activity-prefixed spinner (genuine agent work) — should resume
-        let r_activity =
-            classifier.classify_line("• Summarizing tests (0s • esc to interrupt)");
+        let r_activity = classifier.classify_line("• Summarizing tests (0s • esc to interrupt)");
         let _ = writeln!(log.file, "activity: {r_activity:?}");
         assert_eq!(
             r_activity,
@@ -5281,8 +5277,7 @@ mod tests {
 
     #[test]
     fn pty_classifier_warning_prefixed_spinner_after_idle_resumes() {
-        let mut log =
-            TestLog::new("pty_classifier_warning_prefixed_spinner_after_idle_resumes");
+        let mut log = TestLog::new("pty_classifier_warning_prefixed_spinner_after_idle_resumes");
         let mut classifier = PtyStatusClassifier::new(TaskState::Running);
 
         // Transition to idle
@@ -5292,8 +5287,8 @@ mod tests {
         );
 
         // Warning-prefixed activity line — should resume
-        let r_warning = classifier
-            .classify_line("✻ Running task with warnings (0s • esc to interrupt)");
+        let r_warning =
+            classifier.classify_line("✻ Running task with warnings (0s • esc to interrupt)");
         let _ = writeln!(log.file, "warning: {r_warning:?}");
         assert_eq!(
             r_warning,
@@ -5304,8 +5299,7 @@ mod tests {
 
     #[test]
     fn pty_classifier_fresh_reprompt_then_running_marker_resumes() {
-        let mut log =
-            TestLog::new("pty_classifier_fresh_reprompt_then_running_marker_resumes");
+        let mut log = TestLog::new("pty_classifier_fresh_reprompt_then_running_marker_resumes");
         let mut classifier = PtyStatusClassifier::new(TaskState::Running);
 
         // Transition to idle
@@ -5336,9 +5330,7 @@ mod tests {
 
         // Transition to idle
         let _ = classifier.classify_line("• Hi. How can I help?");
-        let _ = classifier.classify_line(
-            "› summarize repository? for shortcuts 100% context left",
-        );
+        let _ = classifier.classify_line("› summarize repository? for shortcuts 100% context left");
 
         // Merged active line with DIFFERENT prompt signature — should resume
         let r_new = classifier.classify_line(
@@ -5354,16 +5346,14 @@ mod tests {
 
     #[test]
     fn pty_classifier_merged_running_same_signature_after_idle_prompt_resumes() {
-        let mut log = TestLog::new(
-            "pty_classifier_merged_running_same_signature_after_idle_prompt_resumes",
-        );
+        let mut log =
+            TestLog::new("pty_classifier_merged_running_same_signature_after_idle_prompt_resumes");
         let mut classifier = PtyStatusClassifier::new(TaskState::Running);
 
         // Transition to idle
         let _ = classifier.classify_line("• Hi. How can I help?");
-        let r_idle = classifier.classify_line(
-            "› summarize repository? for shortcuts 100% context left",
-        );
+        let r_idle =
+            classifier.classify_line("› summarize repository? for shortcuts 100% context left");
         assert_eq!(r_idle, Some(TaskState::Paused));
         let _ = writeln!(log.file, "idle: {r_idle:?}");
 
@@ -5401,8 +5391,7 @@ mod tests {
 
     #[test]
     fn pty_classifier_combined_answer_and_shortcuts_marks_paused() {
-        let mut log =
-            TestLog::new("pty_classifier_combined_answer_and_shortcuts_marks_paused");
+        let mut log = TestLog::new("pty_classifier_combined_answer_and_shortcuts_marks_paused");
         let mut classifier = PtyStatusClassifier::new(TaskState::Running);
 
         // Single line containing both answer (bullet) and shortcuts hint
@@ -5429,12 +5418,8 @@ mod tests {
         assert_eq!(r1, Some(TaskState::Paused));
 
         // Second login prompt while already Paused — should return None (no redundant transition)
-        let r2 = classifier
-            .classify_line("Authentication required. Run codex login to continue.");
+        let r2 = classifier.classify_line("Authentication required. Run codex login to continue.");
         let _ = writeln!(log.file, "second: {r2:?}");
-        assert_eq!(
-            r2, None,
-            "duplicate Paused transition should be suppressed"
-        );
+        assert_eq!(r2, None, "duplicate Paused transition should be suppressed");
     }
 }

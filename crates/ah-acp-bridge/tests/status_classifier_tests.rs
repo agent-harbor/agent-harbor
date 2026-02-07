@@ -31,9 +31,7 @@ fn has_status(events: &[SessionEvent], expected: TaskState) -> bool {
 
 /// Returns `true` if the events contain a `SessionEvent::RawAcpMessage`.
 fn has_raw_acp(events: &[SessionEvent]) -> bool {
-    events
-        .iter()
-        .any(|e| matches!(e, SessionEvent::RawAcpMessage { .. }))
+    events.iter().any(|e| matches!(e, SessionEvent::RawAcpMessage { .. }))
 }
 
 // ── Terminal stop reasons (should emit Paused) ──────────────────────────────
@@ -495,10 +493,14 @@ fn unknown_msg_always_includes_raw_acp_message_event() {
     );
 }
 
-// ── Deep nesting detection ──────────────────────────────────────────────────
+// ── Deep nesting detection (targeted paths only) ────────────────────────────
 
 #[test]
-fn unknown_msg_with_deeply_nested_stop_reason_emits_paused() {
+fn unknown_msg_with_deeply_nested_stop_reason_does_not_emit_paused() {
+    // Deeply nested stopReason (e.g. inside content blocks or provider metadata)
+    // should NOT trigger idle transitions. Only well-known message-level paths
+    // are checked. This prevents premature idle when content blocks carry
+    // stopReason as data (Bug #1: premature idle during streaming).
     let raw = json!({
         "jsonrpc": "2.0",
         "response": {
@@ -513,7 +515,62 @@ fn unknown_msg_with_deeply_nested_stop_reason_emits_paused() {
     let events = acp_message_to_session_events(&msg);
 
     assert!(
+        !has_status(&events, TaskState::Paused),
+        "deeply nested end_turn should NOT trigger idle, got: {events:?}"
+    );
+    assert!(has_raw_acp(&events), "should still emit RawAcpMessage");
+}
+
+// ── Regression: content-nested stopReason must not trigger idle (Bug #1) ────
+
+#[test]
+fn unknown_msg_with_stop_reason_in_content_block_does_not_emit_paused() {
+    // An agent response containing tool-call content blocks with their own
+    // stopReason should not trigger an idle transition. Only message-level
+    // stopReason fields at well-known paths count as status signals.
+    let raw = json!({
+        "jsonrpc": "2.0",
+        "id": 5,
+        "result": {
+            "content": [
+                {
+                    "type": "tool_use",
+                    "name": "bash",
+                    "stopReason": "end_turn",
+                    "input": {"cmd": "echo hi"}
+                }
+            ]
+        }
+    });
+    let msg = AcpMessage::Unknown { raw };
+    let events = acp_message_to_session_events(&msg);
+
+    assert!(
+        !has_status(&events, TaskState::Paused),
+        "stopReason inside content block should NOT trigger idle, got: {events:?}"
+    );
+}
+
+#[test]
+fn unknown_msg_with_stop_reason_at_result_level_emits_paused() {
+    // stopReason directly under result IS a message-level signal and should
+    // trigger idle. This is the expected path for prompt responses that fell
+    // through typed PromptResponse parsing (e.g. due to extra fields).
+    let raw = json!({
+        "jsonrpc": "2.0",
+        "id": 5,
+        "result": {
+            "stopReason": "end_turn",
+            "content": [
+                {"type": "text", "text": "done"}
+            ]
+        }
+    });
+    let msg = AcpMessage::Unknown { raw };
+    let events = acp_message_to_session_events(&msg);
+
+    assert!(
         has_status(&events, TaskState::Paused),
-        "deeply nested end_turn should be detected, got: {events:?}"
+        "stopReason at result level should trigger idle, got: {events:?}"
     );
 }

@@ -366,8 +366,27 @@ fn parse_response(json: &Value) -> Result<AcpMessage, AcpParseError> {
         });
     }
 
-    if result.get("stopReason").is_some() {
-        let response: PromptResponse = serde_json::from_value(result.clone())
+    // ACP spec uses camelCase ("stopReason"), but some agents may send snake_case
+    // ("stop_reason"). Accept both to avoid misclassifying prompt responses as Unknown.
+    let has_stop_reason = result.get("stopReason").is_some();
+    let has_snake_case_stop_reason = !has_stop_reason && result.get("stop_reason").is_some();
+
+    if has_stop_reason || has_snake_case_stop_reason {
+        // Normalize to camelCase for PromptResponse deserialization, which expects
+        // "stopReason" per #[serde(rename_all = "camelCase")].
+        let normalized = if has_snake_case_stop_reason {
+            let mut obj = result.clone();
+            if let Some(map) = obj.as_object_mut() {
+                if let Some(val) = map.remove("stop_reason") {
+                    map.insert("stopReason".to_string(), val);
+                }
+            }
+            obj
+        } else {
+            result.clone()
+        };
+
+        let response: PromptResponse = serde_json::from_value(normalized)
             .map_err(|e| AcpParseError::from_serde(None, "result", e))?;
         return Ok(AcpMessage::PromptResponse {
             id: id.clone(),
@@ -391,4 +410,89 @@ pub fn is_terminal_create(json: &Value) -> bool {
         .and_then(|m| m.as_str())
         .map(|method| method == TERMINAL_CREATE_METHOD)
         .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// Verifies that a response with camelCase "stopReason" is classified as PromptResponse.
+    #[test]
+    fn prompt_response_with_camel_case_stop_reason() {
+        let msg = json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "result": { "stopReason": "end_turn" }
+        });
+        let parsed = parse_acp_message(&msg).unwrap();
+        assert!(
+            matches!(parsed, AcpMessage::PromptResponse { .. }),
+            "Expected PromptResponse, got {parsed:?}"
+        );
+    }
+
+    /// Verifies that a response with snake_case "stop_reason" is also classified
+    /// as PromptResponse (not Unknown). Some agents use snake_case instead of
+    /// the ACP-standard camelCase.
+    #[test]
+    fn prompt_response_with_snake_case_stop_reason() {
+        let msg = json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "result": { "stop_reason": "end_turn" }
+        });
+        let parsed = parse_acp_message(&msg).unwrap();
+        assert!(
+            matches!(parsed, AcpMessage::PromptResponse { .. }),
+            "Expected PromptResponse, got {parsed:?}"
+        );
+    }
+
+    /// Verifies that a response WITHOUT any stop reason falls to Unknown.
+    /// (The deterministic path via take_pending_prompt_response_status still catches these.)
+    #[test]
+    fn response_without_stop_reason_is_unknown() {
+        let msg = json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "result": { "content": [{"type": "text", "text": "Hello"}] }
+        });
+        let parsed = parse_acp_message(&msg).unwrap();
+        assert!(
+            matches!(parsed, AcpMessage::Unknown { .. }),
+            "Expected Unknown, got {parsed:?}"
+        );
+    }
+
+    /// Verifies that session/update notifications are correctly typed.
+    #[test]
+    fn session_update_notification() {
+        // SessionUpdate uses internally-tagged enum with tag="sessionUpdate"
+        // placed inside the "update" field of SessionNotification.
+        let msg = json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "sess-1",
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": "Hello" }
+                }
+            }
+        });
+        let parsed = parse_acp_message(&msg).unwrap();
+        assert!(
+            matches!(parsed, AcpMessage::SessionUpdate { .. }),
+            "Expected SessionUpdate, got {parsed:?}"
+        );
+    }
+
+    /// Verifies that messages with neither method nor id fall to Unknown.
+    #[test]
+    fn bare_json_is_unknown() {
+        let msg = json!({"data": "something"});
+        let parsed = parse_acp_message(&msg).unwrap();
+        assert!(matches!(parsed, AcpMessage::Unknown { .. }));
+    }
 }
