@@ -1035,10 +1035,13 @@ fn raw_json_prompt_answer_status(
     }
 
     let map = value.as_object()?;
-    if map.get("id").is_none() || map.get("result").is_none() || map.get("error").is_some() {
+    if map.get("id").is_none() || map.get("result").is_none() {
         return None;
     }
-    if map.get("method").is_some() {
+    if map.get("error").is_some_and(|value| !value.is_null()) {
+        return None;
+    }
+    if map.get("method").is_some_and(|value| !value.is_null()) {
         return None;
     }
     // stopReason-based mapping remains authoritative.
@@ -1190,9 +1193,19 @@ fn session_update_to_terminal_status(
 
     match compact.as_str() {
         // Common explicit terminal updates.
-        "sessioncomplete" | "turncomplete" | "turnended" | "promptanswered" => {
-            Some(SessionStatus::Completed)
-        }
+        "sessioncomplete"
+        | "turncomplete"
+        | "turnended"
+        | "promptanswered"
+        | "idle"
+        | "waitingforinput"
+        | "waitingfornextprompt"
+        | "waitingforreprompt"
+        | "awaitinginput"
+        | "awaitinguserinput"
+        | "readyforinput"
+        | "readyfornextprompt"
+        | "readyforreprompt" => Some(SessionStatus::Completed),
         // Access point emits session_ended with success/exitCode metadata.
         "sessionended" => {
             if let Some(map) = context {
@@ -2164,6 +2177,36 @@ mod tests {
     }
 
     #[test]
+    fn raw_acp_session_update_waiting_for_input_maps_to_status_completed() {
+        let event = CoreSessionEvent::RawAcpMessage {
+            raw_json: serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "sess-1",
+                    "update": {
+                        "sessionUpdate": "waiting_for_input"
+                    }
+                }
+            })
+            .to_string(),
+            method: Some("session/update".to_string()),
+            session_id: Some("sess-1".to_string()),
+            ts: Utc::now(),
+        };
+
+        let converted = task_event_to_session_event("sess-1", &event);
+        assert!(
+            matches!(
+                converted,
+                Some(SessionEvent::Status(status_ev))
+                    if status_ev.status == SessionStatus::Completed
+            ),
+            "waiting_for_input updates should emit completed status"
+        );
+    }
+
+    #[test]
     fn raw_acp_session_update_session_ended_failure_maps_to_status_failed() {
         let event = CoreSessionEvent::RawAcpMessage {
             raw_json: serde_json::json!({
@@ -2224,6 +2267,39 @@ mod tests {
                     if status_ev.status == SessionStatus::Completed
             ),
             "expected answered prompt response without stopReason to map to completed status"
+        );
+    }
+
+    #[test]
+    fn raw_acp_prompt_answer_with_null_error_maps_to_status_completed() {
+        let event = CoreSessionEvent::RawAcpMessage {
+            raw_json: serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": "req-1",
+                "error": null,
+                "result": {
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": "All set. I completed the requested change."
+                        }
+                    ]
+                }
+            })
+            .to_string(),
+            method: None,
+            session_id: Some("sess-1".to_string()),
+            ts: Utc::now(),
+        };
+
+        let converted = task_event_to_session_event("sess-1", &event);
+        assert!(
+            matches!(
+                converted,
+                Some(SessionEvent::Status(status_ev))
+                    if status_ev.status == SessionStatus::Completed
+            ),
+            "null error prompt responses should still map to completed status"
         );
     }
 

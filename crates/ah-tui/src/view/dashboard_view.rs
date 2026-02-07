@@ -796,7 +796,7 @@ fn render_compact_task_card(
             | TaskState::Resuming
             | TaskState::Stopping
     ) {
-        Some("Stop")
+        Some("Interrupt")
     } else if matches!(
         state,
         TaskState::Paused
@@ -812,13 +812,13 @@ fn render_compact_task_card(
     };
 
     let action_style = if matches!(card.focus_element, TaskExecutionFocusState::StopButton) {
-        let bg = if action_label == Some("Stop") {
+        let bg = if action_label == Some("Interrupt") {
             theme.error
         } else {
             theme.primary
         };
         Style::default().fg(theme.bg).bg(bg).add_modifier(Modifier::BOLD)
-    } else if action_label == Some("Stop") {
+    } else if action_label == Some("Interrupt") {
         Style::default().fg(theme.error).add_modifier(Modifier::BOLD)
     } else {
         Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)

@@ -335,7 +335,7 @@ impl TaskExecutionViewModel {
             if log_indicates_waiting_for_user_input(message) {
                 // Some providers communicate "needs reprompt/login" as plain log lines instead of
                 // emitting a terminal status event. Mark the task complete so dashboard actions
-                // transition from Stop -> Clear even without an explicit final status packet.
+                // transition from Interrupt -> Clear even without an explicit final status packet.
                 self.apply_status_update(TaskState::Completed);
             }
         }
@@ -1141,7 +1141,7 @@ fn raw_acp_message_indicates_turn_complete(raw_json: &str, method: Option<&str>)
 fn raw_acp_message_indicates_prompt_answer_complete(raw_json: &str, method: Option<&str>) -> bool {
     // Prompt responses are JSON-RPC responses (`id` + `result`) with no method.
     // If a provider omits stopReason but returns textual/non-tool content, treat
-    // that as an answered turn so cards can transition Stop -> Clear.
+    // that as an answered turn so cards can transition Interrupt -> Clear.
     if method.is_some_and(|value| !value.trim().is_empty()) {
         return false;
     }
@@ -1153,7 +1153,10 @@ fn raw_acp_message_indicates_prompt_answer_complete(raw_json: &str, method: Opti
     let Some(map) = raw_value.as_object() else {
         return false;
     };
-    if map.get("id").is_none() || map.get("result").is_none() || map.get("error").is_some() {
+    if map.get("id").is_none() || map.get("result").is_none() {
+        return false;
+    }
+    if map.get("error").is_some_and(|value| !value.is_null()) {
         return false;
     }
     if raw_json_contains_turn_complete_marker(&raw_value) {
@@ -1324,6 +1327,15 @@ fn session_update_indicates_turn_complete(value: &str) -> bool {
             | "turncomplete"
             | "turnended"
             | "promptanswered"
+            | "idle"
+            | "waitingforinput"
+            | "waitingfornextprompt"
+            | "waitingforreprompt"
+            | "awaitinginput"
+            | "awaitinguserinput"
+            | "readyforinput"
+            | "readyfornextprompt"
+            | "readyforreprompt"
             | "completed"
             | "cancelled"
             | "canceled"

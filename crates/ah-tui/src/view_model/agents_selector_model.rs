@@ -1917,14 +1917,14 @@ impl ViewModel {
 
     fn request_stop_task(&mut self, task_index: usize) {
         let Some(task_card) = self.task_cards.get(task_index) else {
-            tracing::warn!(task_index, "Stop requested for missing task card");
+            tracing::warn!(task_index, "Interrupt requested for missing task card");
             return;
         };
 
         let task_id = match task_card.lock() {
             Ok(card) => card.id.clone(),
             Err(_) => {
-                tracing::warn!(task_index, "Stop requested for locked task card");
+                tracing::warn!(task_index, "Interrupt requested for locked task card");
                 return;
             }
         };
@@ -1936,7 +1936,7 @@ impl ViewModel {
 
         self.change_focus(DashboardFocusState::ExistingTask(task_index));
         self.status_bar.status_message = Some(format!(
-            "Stop requested for {} session{}",
+            "Interrupt requested for {} session{}",
             session_ids.len(),
             if session_ids.len() == 1 { "" } else { "s" }
         ));
@@ -1953,7 +1953,7 @@ impl ViewModel {
                         tracing::info!(
                             task_id = %task_id_for_logs,
                             session_id = %session_id,
-                            "Stop requested for task session"
+                            "Interrupt requested for task session"
                         );
                     }
                     TaskStopResult::Failure { error } => {
@@ -1961,7 +1961,7 @@ impl ViewModel {
                             task_id = %task_id_for_logs,
                             session_id = %session_id,
                             error = %error,
-                            "Stop request failed"
+                            "Interrupt request failed"
                         );
                         let _ = ui_tx.send(Msg::TaskStopFailed {
                             task_id: task_id_for_logs.clone(),
