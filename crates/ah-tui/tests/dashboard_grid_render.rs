@@ -542,6 +542,14 @@ fn answered_prompt_transitions_stop_to_clear_visual() {
                 ts: Utc::now(),
             },
         );
+        // Upstream ACP bridge now emits Status alongside the RawAcpMessage event.
+        vm.process_task_event(
+            "task-000",
+            SessionEvent::Status {
+                status: TaskState::Paused,
+                ts: Utc::now(),
+            },
+        );
         let after_answer = render_dashboard(&mut vm, 80, 24, &theme);
         let _ = writeln!(log, "after_answer:\n{}", after_answer);
 
@@ -553,7 +561,7 @@ fn answered_prompt_transitions_stop_to_clear_visual() {
         );
         assert!(
             after_answer.contains("Kill"),
-            "expected answered prompt response to show Kill without extra status event (log: {})",
+            "expected answered prompt response to show Kill with upstream status event (log: {})",
             log_hint
         );
         assert!(
@@ -603,6 +611,14 @@ fn codex_answer_then_idle_prompt_transitions_interrupt_to_clear_visual() {
                 message: "› Use /skills to list available skills? for shortcuts 100% context left"
                     .to_string(),
                 tool_execution_id: None,
+                ts: Utc::now(),
+            },
+        );
+        // Upstream producer now emits Status alongside the idle prompt Log event.
+        vm.process_task_event(
+            "task-000",
+            SessionEvent::Status {
+                status: TaskState::Paused,
                 ts: Utc::now(),
             },
         );
@@ -670,6 +686,14 @@ fn codex_user_prompt_then_merged_working_shortcuts_transitions_interrupt_to_kill
             ts: Utc::now(),
         },
     );
+    // Upstream producer now emits Status alongside the idle prompt Log event.
+    vm.process_task_event(
+        "task-000",
+        SessionEvent::Status {
+            status: TaskState::Paused,
+            ts: Utc::now(),
+        },
+    );
 
     let after = render_dashboard(&mut vm, 80, 24, &theme);
     let _ = writeln!(log, "after:\n{}", after);
@@ -719,6 +743,14 @@ fn stale_running_marker_after_codex_idle_prompt_keeps_kill_action_visual() {
             message: "› Use /skills to list available skills? for shortcuts 100% context left"
                 .to_string(),
             tool_execution_id: None,
+            ts: Utc::now(),
+        },
+    );
+    // Upstream producer now emits Status alongside the idle prompt Log event.
+    vm.process_task_event(
+        "task-000",
+        SessionEvent::Status {
+            status: TaskState::Paused,
             ts: Utc::now(),
         },
     );
@@ -785,6 +817,14 @@ fn spinner_only_running_marker_after_idle_prompt_shows_interrupt_visual() {
             ts: Utc::now(),
         },
     );
+    // Upstream producer now emits Status alongside the idle prompt Log event.
+    vm.process_task_event(
+        "task-000",
+        SessionEvent::Status {
+            status: TaskState::Paused,
+            ts: Utc::now(),
+        },
+    );
     let idle = render_dashboard(&mut vm, 80, 24, &theme);
     let _ = writeln!(log, "idle:\n{}", idle);
 
@@ -794,6 +834,14 @@ fn spinner_only_running_marker_after_idle_prompt_shows_interrupt_visual() {
             level: ah_core::LogLevel::Info,
             message: "• Summarizing tests (0s • esc to interrupt)".to_string(),
             tool_execution_id: None,
+            ts: Utc::now(),
+        },
+    );
+    // Upstream producer now emits Status alongside the running marker Log event.
+    vm.process_task_event(
+        "task-000",
+        SessionEvent::Status {
+            status: TaskState::Running,
             ts: Utc::now(),
         },
     );
@@ -848,6 +896,14 @@ fn warning_prefixed_running_marker_after_idle_prompt_shows_interrupt_visual() {
             ts: Utc::now(),
         },
     );
+    // Upstream producer now emits Status alongside the idle prompt Log event.
+    vm.process_task_event(
+        "task-000",
+        SessionEvent::Status {
+            status: TaskState::Paused,
+            ts: Utc::now(),
+        },
+    );
     let idle = render_dashboard(&mut vm, 80, 24, &theme);
     let _ = writeln!(log, "idle:\n{}", idle);
 
@@ -859,6 +915,14 @@ fn warning_prefixed_running_marker_after_idle_prompt_shows_interrupt_visual() {
                 "⚠ Heads up, quota is low. • Confirming reply protocol (0s • esc to interrupt)"
                     .to_string(),
             tool_execution_id: None,
+            ts: Utc::now(),
+        },
+    );
+    // Upstream producer now emits Status alongside the running marker Log event.
+    vm.process_task_event(
+        "task-000",
+        SessionEvent::Status {
+            status: TaskState::Running,
             ts: Utc::now(),
         },
     );
@@ -912,6 +976,14 @@ fn merged_running_prompt_with_new_signature_transitions_kill_to_interrupt_visual
             ts: Utc::now(),
         },
     );
+    // Upstream producer now emits Status alongside the idle prompt Log event.
+    vm.process_task_event(
+        "task-000",
+        SessionEvent::Status {
+            status: TaskState::Paused,
+            ts: Utc::now(),
+        },
+    );
     let idle = render_dashboard(&mut vm, 80, 24, &theme);
     let _ = writeln!(log, "idle:\n{}", idle);
 
@@ -923,6 +995,14 @@ fn merged_running_prompt_with_new_signature_transitions_kill_to_interrupt_visual
                 "•Working(0s • esc to interrupt)›different reprompt text? for shortcuts 98% context left"
                     .to_string(),
             tool_execution_id: None,
+            ts: Utc::now(),
+        },
+    );
+    // Upstream producer now emits Status alongside the running reprompt Log event.
+    vm.process_task_event(
+        "task-000",
+        SessionEvent::Status {
+            status: TaskState::Running,
             ts: Utc::now(),
         },
     );
@@ -979,6 +1059,14 @@ fn codex_idle_reprompt_cycle_transitions_kill_interrupt_kill_visual() {
             ts: Utc::now(),
         },
     );
+    // Upstream producer now emits Status alongside the idle prompt Log event.
+    vm.process_task_event(
+        "task-000",
+        SessionEvent::Status {
+            status: TaskState::Paused,
+            ts: Utc::now(),
+        },
+    );
     let idle_after_answer = render_dashboard(&mut vm, 80, 24, &theme);
     let _ = writeln!(log, "idle_after_answer:\n{}", idle_after_answer);
 
@@ -1000,6 +1088,14 @@ fn codex_idle_reprompt_cycle_transitions_kill_interrupt_kill_visual() {
             ts: Utc::now(),
         },
     );
+    // Upstream producer now emits Status alongside the running marker Log event.
+    vm.process_task_event(
+        "task-000",
+        SessionEvent::Status {
+            status: TaskState::Running,
+            ts: Utc::now(),
+        },
+    );
     let running_after_reprompt = render_dashboard(&mut vm, 80, 24, &theme);
     let _ = writeln!(log, "running_after_reprompt:\n{}", running_after_reprompt);
 
@@ -1018,6 +1114,14 @@ fn codex_idle_reprompt_cycle_transitions_kill_interrupt_kill_visual() {
             level: ah_core::LogLevel::Info,
             message: "› explain state transitions? for shortcuts 99% context left".to_string(),
             tool_execution_id: None,
+            ts: Utc::now(),
+        },
+    );
+    // Upstream producer now emits Status alongside the second idle prompt Log event.
+    vm.process_task_event(
+        "task-000",
+        SessionEvent::Status {
+            status: TaskState::Paused,
             ts: Utc::now(),
         },
     );
@@ -1078,6 +1182,14 @@ fn codex_idle_user_input_resume_transitions_kill_to_interrupt_visual() {
             message: "› Use /skills to list available skills? for shortcuts 100% context left"
                 .to_string(),
             tool_execution_id: None,
+            ts: Utc::now(),
+        },
+    );
+    // Upstream producer now emits Status alongside the idle prompt Log event.
+    vm.process_task_event(
+        "task-000",
+        SessionEvent::Status {
+            status: TaskState::Paused,
             ts: Utc::now(),
         },
     );

@@ -192,6 +192,349 @@ impl PtyLineExtractor {
     }
 }
 
+/// Classifies PTY log lines for idle/active status transitions.
+///
+/// Some agent UIs (Codex, Claude CLI) communicate state through terminal
+/// output patterns rather than structured protocol messages. This classifier
+/// detects those patterns and emits appropriate `TaskState` transitions
+/// alongside the `Log` events already produced by `PtyLineExtractor`.
+///
+/// The classifier is stateful: it tracks the current assumed state and the
+/// previous log line to avoid redundant transitions and to handle multi-line
+/// patterns (e.g. Codex prompt hint following an answer line).
+#[derive(Debug)]
+struct PtyStatusClassifier {
+    current_state: TaskState,
+    previous_line: Option<String>,
+}
+
+impl PtyStatusClassifier {
+    fn new(initial_state: TaskState) -> Self {
+        Self {
+            current_state: initial_state,
+            previous_line: None,
+        }
+    }
+
+    /// Classify a PTY log line and return a state transition if one is detected.
+    ///
+    /// Returns `Some(TaskState)` when the line triggers a transition, `None` otherwise.
+    /// The caller is responsible for emitting the corresponding `SessionEvent::Status`.
+    fn classify_line(&mut self, line: &str) -> Option<TaskState> {
+        let result = if log_indicates_waiting_for_user_input(line)
+            || log_indicates_codex_turn_complete(self.previous_line.as_deref(), line)
+        {
+            if self.current_state != TaskState::Paused {
+                Some(TaskState::Paused)
+            } else {
+                None
+            }
+        } else if log_indicates_agent_turn_active(line) {
+            let should_resume = should_apply_running_marker_from_log(
+                self.current_state,
+                self.previous_line.as_deref(),
+                line,
+            );
+            if should_resume && self.current_state != TaskState::Running {
+                Some(TaskState::Running)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        // Update internal state tracking.
+        if let Some(new_state) = result {
+            self.current_state = new_state;
+        }
+        self.previous_line = Some(line.to_string());
+
+        result
+    }
+}
+
+// ── PTY log line classification helpers ────────────────────────────────────
+//
+// These functions detect idle/active agent state from plain-text PTY output.
+// They were originally in the TUI view model but belong here because the
+// local task manager is the producer of PTY log events and is best positioned
+// to classify them at the source.
+
+/// Returns `true` if the log line indicates the agent is waiting for user input
+/// (login prompt, authentication required, or explicit "waiting for reprompt" messages).
+fn log_indicates_waiting_for_user_input(message: &str) -> bool {
+    let normalized = message.to_ascii_lowercase();
+    let hints = [
+        "waiting for user input",
+        "waiting for input",
+        "waiting for human feedback",
+        "waiting for intervention",
+        "waiting for reprompt",
+        "waiting for a reprompt",
+        "awaiting reprompt",
+        "awaiting user input",
+        "awaiting your input",
+        "ready for reprompt",
+        "needs reprompt",
+        "needs a reprompt",
+        "waiting for follow-up prompt",
+        "waiting for next prompt",
+        "needs your input",
+        "requires your input",
+        "authentication required",
+        "not authenticated",
+        "unauthorized",
+        "api error: 401",
+        "please run /login",
+        "oauth token has expired",
+        "run codex login",
+        "run `codex login`",
+    ];
+    hints.iter().any(|hint| normalized.contains(hint))
+}
+
+/// Returns `true` if the log line contains markers indicating the agent is
+/// actively working (e.g. "Working(...)" spinner or "esc to interrupt").
+fn log_indicates_agent_turn_active(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("esc to interrupt") || lower.contains("working(")
+}
+
+/// Returns `true` if the message contains a Codex-style prompt hint
+/// (e.g. "? for shortcuts ... context left").
+fn log_contains_codex_prompt_hint(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("for shortcuts")
+        && (lower.contains("context left") || lower.contains("? for shortcuts"))
+}
+
+/// Returns `true` if the line starts with the Codex user prompt marker `›`.
+fn log_is_user_prompt_line(message: &str) -> bool {
+    message.trim_start().starts_with('›')
+}
+
+/// Returns `true` if the line is a user reprompt line (user prompt without
+/// the Codex shortcuts hint that accompanies the idle prompt).
+fn log_is_user_reprompt_line(message: &str) -> bool {
+    log_is_user_prompt_line(message) && !log_contains_codex_prompt_hint(message)
+}
+
+/// Returns `true` if the line is an agent activity status line starting with
+/// a bullet character (e.g. `•`, `·`, `*`).
+fn log_is_agent_activity_status_line(message: &str) -> bool {
+    let trimmed = message.trim_start();
+    let Some(first) = trimmed.chars().next() else {
+        return false;
+    };
+
+    matches!(
+        first,
+        '•' | '·' | '*' | '✻' | '✢' | '✽' | '✶' | '✳' | '✴' | '✸'
+    )
+}
+
+/// Returns `true` if the message is a "bare" running marker — a line that
+/// consists only of spinner/working tokens without additional context.
+/// These are often stale redraws from a previous completed turn.
+fn log_is_bare_running_marker(message: &str) -> bool {
+    let mut normalized = message.to_ascii_lowercase();
+    normalized.retain(|ch| !ch.is_whitespace());
+    if normalized.is_empty() {
+        return false;
+    }
+
+    // Keep only the explicit spinner/running tokens; if anything remains,
+    // this line carries additional context and is not a stale bare marker.
+    let mut stripped = normalized.clone();
+    stripped = stripped.replace("working(", "");
+    stripped = stripped.replace("esctointerrupt", "");
+    stripped = stripped.replace("•", "");
+    stripped = stripped.replace("·", "");
+    stripped = stripped.replace("*", "");
+    stripped = stripped.replace("(", "");
+    stripped = stripped.replace(")", "");
+    stripped = stripped.replace(":", "");
+    stripped = stripped.replace(".", "");
+    stripped = stripped.replace("-", "");
+
+    stripped.chars().all(|ch| ch.is_ascii_digit() || ch == 's')
+}
+
+/// Extract the user prompt text (after `›`) stripped of shortcuts hints.
+fn extract_user_prompt_signature(message: &str) -> Option<String> {
+    let start = message.find('›')?;
+    let after_prompt = &message[start + '›'.len_utf8()..];
+    let lower_after_prompt = after_prompt.to_ascii_lowercase();
+
+    let end = lower_after_prompt
+        .find("? for shortcuts")
+        .or_else(|| lower_after_prompt.find("for shortcuts"))
+        .unwrap_or(after_prompt.len());
+    let prompt = after_prompt[..end].trim();
+    if prompt.is_empty() {
+        return None;
+    }
+
+    Some(prompt.to_ascii_lowercase())
+}
+
+/// Extract the Codex-specific prompt signature (only if the line contains the
+/// prompt hint).
+fn extract_codex_prompt_signature(message: &str) -> Option<String> {
+    if !log_contains_codex_prompt_hint(message) {
+        return None;
+    }
+    extract_user_prompt_signature(message)
+}
+
+/// Determines whether a "running" marker from PTY output should actually
+/// transition the task from idle to running.
+///
+/// When the task is already paused (idle), bare spinner redraws from a previous
+/// turn should not flip the state. A genuine resume requires evidence of a
+/// new user reprompt or spinner lines with meaningful additional content.
+fn should_apply_running_marker_from_log(
+    current_state: TaskState,
+    previous_message: Option<&str>,
+    message: &str,
+) -> bool {
+    if current_state != TaskState::Paused {
+        return true;
+    }
+
+    // Real reprompts from Codex can surface as a spinner-only activity line without
+    // an explicit "› user prompt" line in the event stream. Treat those as resume.
+    if log_indicates_agent_turn_active(message) && !log_contains_codex_prompt_hint(message) {
+        // A pure "Working(...) esc to interrupt" marker is often a stale redraw
+        // from the previous completed turn; keep idle in that narrow case.
+        if !log_is_bare_running_marker(message) {
+            return true;
+        }
+
+        // Spinner-prefixed activity lines are stronger evidence of a fresh turn.
+        if log_is_agent_activity_status_line(message) {
+            return true;
+        }
+    }
+
+    let codex_idle_context = previous_message.is_some_and(log_contains_codex_prompt_hint)
+        || log_contains_codex_prompt_hint(message);
+    if !codex_idle_context {
+        return true;
+    }
+
+    if log_is_user_reprompt_line(message) {
+        return true;
+    }
+
+    if previous_message.is_some_and(log_is_user_reprompt_line) {
+        return true;
+    }
+
+    let current_prompt_signature = extract_codex_prompt_signature(message);
+    if let Some(current_prompt_signature) = current_prompt_signature {
+        let previous_prompt_signature = previous_message.and_then(extract_codex_prompt_signature);
+        if let Some(previous_prompt_signature) = previous_prompt_signature {
+            if previous_prompt_signature == current_prompt_signature {
+                // Re-prompting with identical text can keep the same codex prompt signature.
+                // If we just saw the idle prompt line and now receive an active marker, treat
+                // this as a fresh turn instead of stale idle redraw.
+                let previous_was_idle_prompt_line = previous_message.is_some_and(|line| {
+                    log_is_user_prompt_line(line) && log_contains_codex_prompt_hint(line)
+                });
+                if previous_was_idle_prompt_line && log_indicates_agent_turn_active(message) {
+                    return true;
+                }
+                return false;
+            }
+            return true;
+        }
+        return true;
+    }
+
+    false
+}
+
+/// Detects Codex turn completion from two adjacent PTY lines.
+///
+/// Codex signals turn completion by printing an answer line (usually bullet-prefixed)
+/// followed by the idle prompt hint (`› ... ? for shortcuts ... context left`).
+/// This function detects that two-line pattern as well as single merged lines
+/// containing both the answer and the prompt hint.
+fn log_indicates_codex_turn_complete(previous_message: Option<&str>, message: &str) -> bool {
+    let normalized = message.to_ascii_lowercase();
+
+    let assistant_answer_line = |line: &str| {
+        let trimmed = line.trim_start();
+        trimmed.starts_with('•')
+            && !log_indicates_agent_turn_active(line)
+            && !line.to_ascii_lowercase().contains("tip:")
+    };
+
+    let has_prompt_hint = log_contains_codex_prompt_hint(&normalized);
+    let line_is_active = log_indicates_agent_turn_active(message);
+
+    if line_is_active {
+        // Active lines without codex prompt hints are always in-flight activity.
+        if !has_prompt_hint {
+            return false;
+        }
+
+        // Some snapshots merge stale running markers with the prompt hint immediately after
+        // an assistant answer. Keep this as a completion signal.
+        if previous_message.is_some_and(assistant_answer_line) {
+            return true;
+        }
+
+        // If an active merged line follows the codex idle prompt line, prefer treating it
+        // as a potential reprompt turn (even with the same prompt signature).
+        if previous_message.is_some_and(|line| {
+            log_is_user_prompt_line(line) && log_contains_codex_prompt_hint(line)
+        }) {
+            return false;
+        }
+
+        // If prompt signatures match, this is likely stale redraw of the same idle prompt.
+        // If they differ, treat it as a new reprompt turn and let running heuristics resume.
+        let current_prompt_signature = extract_codex_prompt_signature(message);
+        let previous_prompt_signature = previous_message.and_then(extract_user_prompt_signature);
+        return current_prompt_signature
+            .zip(previous_prompt_signature)
+            .map(|(current, previous)| current == previous)
+            .unwrap_or(false);
+    }
+
+    // Single noisy PTY line may contain both the answer and the idle prompt hint.
+    if has_prompt_hint && assistant_answer_line(message) {
+        return true;
+    }
+
+    // More commonly in Codex, answer and prompt are split across adjacent lines:
+    //   • Hi. How can I help?
+    //   › Use /skills ... ? for shortcuts ... context left
+    if !has_prompt_hint {
+        return false;
+    }
+
+    previous_message
+        .is_some_and(|line| assistant_answer_line(line) || log_is_user_prompt_line(line))
+}
+
+/// Truncate a string for log messages, preserving char boundaries.
+#[allow(dead_code)]
+fn truncate_for_log(value: &str) -> String {
+    const MAX_LEN: usize = 160;
+    if value.len() <= MAX_LEN {
+        return value.to_string();
+    }
+    let mut end = MAX_LEN;
+    while end > 0 && !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...", &value[..end])
+}
+
 fn expand_user_shell_template(template: &str, working_dir: &Path) -> String {
     let workspace =
         crate::agent_executor::AgentExecutor::shell_escape(working_dir.to_string_lossy().as_ref());
@@ -731,6 +1074,7 @@ where
 
         let sender = sender.unwrap();
         let mut pty_lines = PtyLineExtractor::default();
+        let mut pty_classifier = PtyStatusClassifier::new(TaskState::Running);
         let mut exit_status_reported = false;
 
         // Now read events from the stream and broadcast them
@@ -824,10 +1168,19 @@ where
                     for line in pty_lines.push(&data) {
                         let _ = sender.send(SessionEvent::Log {
                             level: LogLevel::Info,
-                            message: line,
+                            message: line.clone(),
                             tool_execution_id: None,
                             ts: Utc::now(),
                         });
+                        // Classify the PTY line for idle/active status transitions and
+                        // emit a Status event upstream so the TUI does not need to
+                        // re-parse log lines with its own heuristics.
+                        if let Some(new_state) = pty_classifier.classify_line(&line) {
+                            let _ = sender.send(SessionEvent::Status {
+                                status: new_state,
+                                ts: Utc::now(),
+                            });
+                        }
                     }
 
                     // Some interactive UIs (including Codex) keep the prompt/status line without
@@ -836,10 +1189,16 @@ where
                     if let Some(line) = pty_lines.maybe_partial_status_line() {
                         let _ = sender.send(SessionEvent::Log {
                             level: LogLevel::Info,
-                            message: line,
+                            message: line.clone(),
                             tool_execution_id: None,
                             ts: Utc::now(),
                         });
+                        if let Some(new_state) = pty_classifier.classify_line(&line) {
+                            let _ = sender.send(SessionEvent::Status {
+                                status: new_state,
+                                ts: Utc::now(),
+                            });
+                        }
                     }
                 }
                 Ok(TaskManagerMessage::PtyResize(_)) => {
@@ -2415,10 +2774,13 @@ pub type LocalTaskManager = GenericLocalTaskManager<Box<dyn Multiplexer + Send +
 
 #[cfg(test)]
 mod tests {
-    use super::{PtyLineExtractor, expand_user_shell_template, resolve_user_shell};
+    use super::{
+        PtyLineExtractor, PtyStatusClassifier, expand_user_shell_template, resolve_user_shell,
+    };
     use crate::agent_executor::AgentExecutor;
     use crate::task_manager::TaskManager;
     use crate::task_manager_wire::TaskManagerMessage;
+    use ah_domain_types::TaskState;
     use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
     use ah_mux_core::{
         CommandOptions, Multiplexer, MuxError, PaneId, SplitDirection, WindowId, WindowOptions,
@@ -4670,5 +5032,364 @@ mod tests {
         assert_eq!(final_state, Some(ah_domain_types::TaskState::Failed));
 
         handler.await.expect("handler join");
+    }
+
+    // ── PtyStatusClassifier tests ───────────────────────────────────────────
+    //
+    // These tests verify that PTY log lines are correctly classified as
+    // idle/active state transitions. They were originally tested at the TUI
+    // layer via event_processing_tests.rs but belong here now that the
+    // classification logic lives in the local task manager.
+
+    #[test]
+    fn pty_classifier_login_prompt_marks_paused() {
+        let mut log = TestLog::new("pty_classifier_login_prompt_marks_paused");
+        let mut classifier = PtyStatusClassifier::new(TaskState::Running);
+
+        let result =
+            classifier.classify_line("API Error: 401 OAuth token has expired. Please run /login");
+        let _ = writeln!(log.file, "result: {result:?}");
+        assert_eq!(
+            result,
+            Some(TaskState::Paused),
+            "OAuth login prompt should transition to Paused"
+        );
+    }
+
+    #[test]
+    fn pty_classifier_codex_login_prompt_marks_paused() {
+        let mut log = TestLog::new("pty_classifier_codex_login_prompt_marks_paused");
+        let mut classifier = PtyStatusClassifier::new(TaskState::Running);
+
+        let result =
+            classifier.classify_line("Authentication required. Run codex login to continue.");
+        let _ = writeln!(log.file, "result: {result:?}");
+        assert_eq!(
+            result,
+            Some(TaskState::Paused),
+            "Codex login prompt should transition to Paused"
+        );
+    }
+
+    #[test]
+    fn pty_classifier_waiting_for_reprompt_marks_paused() {
+        let mut log = TestLog::new("pty_classifier_waiting_for_reprompt_marks_paused");
+        let mut classifier = PtyStatusClassifier::new(TaskState::Running);
+
+        let result =
+            classifier.classify_line("Task paused: waiting for reprompt from user.");
+        let _ = writeln!(log.file, "result: {result:?}");
+        assert_eq!(
+            result,
+            Some(TaskState::Paused),
+            "waiting for reprompt should transition to Paused"
+        );
+    }
+
+    #[test]
+    fn pty_classifier_answer_then_shortcuts_marks_paused() {
+        let mut log = TestLog::new("pty_classifier_answer_then_shortcuts_marks_paused");
+        let mut classifier = PtyStatusClassifier::new(TaskState::Running);
+
+        // Line 1: assistant answer (bullet-prefixed)
+        let r1 = classifier.classify_line("• Hi. How can I help?");
+        let _ = writeln!(log.file, "answer line: {r1:?}");
+        assert_eq!(r1, None, "answer line alone should not trigger transition");
+
+        // Line 2: idle prompt with shortcuts hint
+        let r2 = classifier.classify_line(
+            "› Use /skills to list available skills? for shortcuts 100% context left",
+        );
+        let _ = writeln!(log.file, "shortcuts line: {r2:?}");
+        assert_eq!(
+            r2,
+            Some(TaskState::Paused),
+            "shortcuts hint after answer should transition to Paused"
+        );
+    }
+
+    #[test]
+    fn pty_classifier_merged_working_and_shortcuts_after_answer_marks_paused() {
+        let mut log =
+            TestLog::new("pty_classifier_merged_working_and_shortcuts_after_answer_marks_paused");
+        let mut classifier = PtyStatusClassifier::new(TaskState::Running);
+
+        // Line 1: assistant answer
+        let r1 = classifier.classify_line("• The user asked for another pass.");
+        let _ = writeln!(log.file, "answer: {r1:?}");
+
+        // Line 2: merged working + shortcuts (stale spinner merged with prompt hint)
+        let r2 = classifier.classify_line(
+            "•Working(0s • esc to interrupt)›Write tests for @filename? for shortcuts 96% context left",
+        );
+        let _ = writeln!(log.file, "merged: {r2:?}");
+        assert_eq!(
+            r2,
+            Some(TaskState::Paused),
+            "merged working+shortcuts after answer should mark completion"
+        );
+    }
+
+    #[test]
+    fn pty_classifier_shortcuts_without_answer_context_stays_running() {
+        let mut log =
+            TestLog::new("pty_classifier_shortcuts_without_answer_context_stays_running");
+        let mut classifier = PtyStatusClassifier::new(TaskState::Running);
+
+        // Send shortcuts hint without any preceding answer line
+        let result = classifier.classify_line(
+            "› Use /skills to list available skills? for shortcuts 100% context left",
+        );
+        let _ = writeln!(log.file, "result: {result:?}");
+        assert_eq!(
+            result, None,
+            "shortcuts hint without preceding answer context should not trigger transition"
+        );
+    }
+
+    #[test]
+    fn pty_classifier_shortcuts_after_user_prompt_marks_paused() {
+        let mut log = TestLog::new("pty_classifier_shortcuts_after_user_prompt_marks_paused");
+        let mut classifier = PtyStatusClassifier::new(TaskState::Running);
+
+        // Line 1: user prompt (reprompt without shortcuts hint)
+        let r1 = classifier.classify_line("› hello again");
+        let _ = writeln!(log.file, "prompt: {r1:?}");
+
+        // Line 2: shortcuts hint following user prompt
+        let r2 = classifier.classify_line("? for shortcuts 100% context left");
+        let _ = writeln!(log.file, "shortcuts: {r2:?}");
+        assert_eq!(
+            r2,
+            Some(TaskState::Paused),
+            "shortcuts hint after user prompt should mark completion"
+        );
+    }
+
+    #[test]
+    fn pty_classifier_merged_working_and_shortcuts_after_user_prompt_marks_paused() {
+        let mut log = TestLog::new(
+            "pty_classifier_merged_working_and_shortcuts_after_user_prompt_marks_paused",
+        );
+        let mut classifier = PtyStatusClassifier::new(TaskState::Running);
+
+        // Line 1: user prompt
+        let r1 = classifier.classify_line("› Write tests for @filename");
+        let _ = writeln!(log.file, "prompt: {r1:?}");
+
+        // Line 2: merged working + shortcuts
+        let r2 = classifier.classify_line(
+            "•Working(0s • esc to interrupt)›Write tests for @filename? for shortcuts 96% context left",
+        );
+        let _ = writeln!(log.file, "merged: {r2:?}");
+        assert_eq!(
+            r2,
+            Some(TaskState::Paused),
+            "merged working+shortcuts after user prompt should mark completion"
+        );
+    }
+
+    #[test]
+    fn pty_classifier_bare_running_marker_after_idle_stays_paused() {
+        let mut log = TestLog::new("pty_classifier_bare_running_marker_after_idle_stays_paused");
+        let mut classifier = PtyStatusClassifier::new(TaskState::Running);
+
+        // Transition to idle first
+        let _ = classifier.classify_line("• Hi. How can I help?");
+        let r_idle = classifier.classify_line(
+            "› Use /skills to list available skills? for shortcuts 100% context left",
+        );
+        let _ = writeln!(log.file, "idle: {r_idle:?}");
+        assert_eq!(r_idle, Some(TaskState::Paused));
+
+        // Bare spinner line (stale redraw) — should NOT resume
+        let r_bare = classifier.classify_line("Working(5s) · esc to interrupt");
+        let _ = writeln!(log.file, "bare: {r_bare:?}");
+        assert_eq!(
+            r_bare, None,
+            "bare running marker after idle should not resume to Running"
+        );
+    }
+
+    #[test]
+    fn pty_classifier_activity_prefixed_spinner_after_idle_resumes() {
+        let mut log =
+            TestLog::new("pty_classifier_activity_prefixed_spinner_after_idle_resumes");
+        let mut classifier = PtyStatusClassifier::new(TaskState::Running);
+
+        // Transition to idle
+        let _ = classifier.classify_line("• Hi. How can I help?");
+        let _ = classifier.classify_line(
+            "› Use /skills to list available skills? for shortcuts 100% context left",
+        );
+
+        // Activity-prefixed spinner (genuine agent work) — should resume
+        let r_activity =
+            classifier.classify_line("• Summarizing tests (0s • esc to interrupt)");
+        let _ = writeln!(log.file, "activity: {r_activity:?}");
+        assert_eq!(
+            r_activity,
+            Some(TaskState::Running),
+            "activity-prefixed spinner after idle should resume to Running"
+        );
+    }
+
+    #[test]
+    fn pty_classifier_warning_prefixed_spinner_after_idle_resumes() {
+        let mut log =
+            TestLog::new("pty_classifier_warning_prefixed_spinner_after_idle_resumes");
+        let mut classifier = PtyStatusClassifier::new(TaskState::Running);
+
+        // Transition to idle
+        let _ = classifier.classify_line("• Hi. How can I help?");
+        let _ = classifier.classify_line(
+            "› Use /skills to list available skills? for shortcuts 100% context left",
+        );
+
+        // Warning-prefixed activity line — should resume
+        let r_warning = classifier
+            .classify_line("✻ Running task with warnings (0s • esc to interrupt)");
+        let _ = writeln!(log.file, "warning: {r_warning:?}");
+        assert_eq!(
+            r_warning,
+            Some(TaskState::Running),
+            "warning-prefixed spinner after idle should resume to Running"
+        );
+    }
+
+    #[test]
+    fn pty_classifier_fresh_reprompt_then_running_marker_resumes() {
+        let mut log =
+            TestLog::new("pty_classifier_fresh_reprompt_then_running_marker_resumes");
+        let mut classifier = PtyStatusClassifier::new(TaskState::Running);
+
+        // Transition to idle
+        let _ = classifier.classify_line("• Hi. How can I help?");
+        let _ = classifier.classify_line(
+            "› Use /skills to list available skills? for shortcuts 100% context left",
+        );
+
+        // Fresh user reprompt (different text)
+        let r_reprompt = classifier.classify_line("› explain task state transitions");
+        let _ = writeln!(log.file, "reprompt: {r_reprompt:?}");
+
+        // Running marker after reprompt — should resume
+        let r_running = classifier.classify_line("Working(5s) · esc to interrupt");
+        let _ = writeln!(log.file, "running: {r_running:?}");
+        assert_eq!(
+            r_running,
+            Some(TaskState::Running),
+            "running marker after fresh reprompt should resume"
+        );
+    }
+
+    #[test]
+    fn pty_classifier_merged_running_with_new_prompt_signature_resumes() {
+        let mut log =
+            TestLog::new("pty_classifier_merged_running_with_new_prompt_signature_resumes");
+        let mut classifier = PtyStatusClassifier::new(TaskState::Running);
+
+        // Transition to idle
+        let _ = classifier.classify_line("• Hi. How can I help?");
+        let _ = classifier.classify_line(
+            "› summarize repository? for shortcuts 100% context left",
+        );
+
+        // Merged active line with DIFFERENT prompt signature — should resume
+        let r_new = classifier.classify_line(
+            "•Working(0s • esc to interrupt)›different reprompt text? for shortcuts 98% context left",
+        );
+        let _ = writeln!(log.file, "new_sig: {r_new:?}");
+        assert_eq!(
+            r_new,
+            Some(TaskState::Running),
+            "merged running with new prompt signature should resume"
+        );
+    }
+
+    #[test]
+    fn pty_classifier_merged_running_same_signature_after_idle_prompt_resumes() {
+        let mut log = TestLog::new(
+            "pty_classifier_merged_running_same_signature_after_idle_prompt_resumes",
+        );
+        let mut classifier = PtyStatusClassifier::new(TaskState::Running);
+
+        // Transition to idle
+        let _ = classifier.classify_line("• Hi. How can I help?");
+        let r_idle = classifier.classify_line(
+            "› summarize repository? for shortcuts 100% context left",
+        );
+        assert_eq!(r_idle, Some(TaskState::Paused));
+        let _ = writeln!(log.file, "idle: {r_idle:?}");
+
+        // Merged active with same signature but after idle prompt line — should resume
+        // (because previous was the idle prompt, this is a fresh turn)
+        let r_same = classifier.classify_line(
+            "•Working(0s • esc to interrupt)›summarize repository? for shortcuts 98% context left",
+        );
+        let _ = writeln!(log.file, "same_sig: {r_same:?}");
+        assert_eq!(
+            r_same,
+            Some(TaskState::Running),
+            "merged running with same signature after idle prompt should resume"
+        );
+    }
+
+    #[test]
+    fn pty_classifier_merged_running_same_signature_after_answer_stays_idle() {
+        let mut log =
+            TestLog::new("pty_classifier_merged_running_same_signature_after_answer_stays_idle");
+        let mut classifier = PtyStatusClassifier::new(TaskState::Running);
+
+        // Answer line followed immediately by merged running+shortcuts (same prompt)
+        let _ = classifier.classify_line("• Hi. How can I help?");
+        let r_merged = classifier.classify_line(
+            "•Working(0s • esc to interrupt)›summarize repository? for shortcuts 98% context left",
+        );
+        let _ = writeln!(log.file, "merged_after_answer: {r_merged:?}");
+        assert_eq!(
+            r_merged,
+            Some(TaskState::Paused),
+            "merged running+shortcuts after answer should mark completion, not resume"
+        );
+    }
+
+    #[test]
+    fn pty_classifier_combined_answer_and_shortcuts_marks_paused() {
+        let mut log =
+            TestLog::new("pty_classifier_combined_answer_and_shortcuts_marks_paused");
+        let mut classifier = PtyStatusClassifier::new(TaskState::Running);
+
+        // Single line containing both answer (bullet) and shortcuts hint
+        let result = classifier.classify_line(
+            "• Hi. How can I help?›Use /skills to list available skills? for shortcuts100% context left",
+        );
+        let _ = writeln!(log.file, "combined: {result:?}");
+        assert_eq!(
+            result,
+            Some(TaskState::Paused),
+            "combined answer+shortcuts in one line should transition to Paused"
+        );
+    }
+
+    #[test]
+    fn pty_classifier_paused_to_paused_is_idempotent() {
+        let mut log = TestLog::new("pty_classifier_paused_to_paused_is_idempotent");
+        let mut classifier = PtyStatusClassifier::new(TaskState::Running);
+
+        // First transition to Paused
+        let r1 =
+            classifier.classify_line("API Error: 401 OAuth token has expired. Please run /login");
+        let _ = writeln!(log.file, "first: {r1:?}");
+        assert_eq!(r1, Some(TaskState::Paused));
+
+        // Second login prompt while already Paused — should return None (no redundant transition)
+        let r2 = classifier
+            .classify_line("Authentication required. Run codex login to continue.");
+        let _ = writeln!(log.file, "second: {r2:?}");
+        assert_eq!(
+            r2, None,
+            "duplicate Paused transition should be suppressed"
+        );
     }
 }
