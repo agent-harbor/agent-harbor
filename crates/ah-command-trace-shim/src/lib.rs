@@ -33,6 +33,7 @@ pub mod hook_safe_io;
 /// Passthrough recorder rewrite helpers (shim-side).
 pub mod passthrough;
 /// Shared POSIX functionality
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod posix;
 
 /// Core types and logic shared across platforms
