@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Implement E2E testing infrastructure for long-horizon task execution verification
+  :next_steps: Complete CI integration for E2E tests; implement Electron GUI wrapper for M6 completion
   :last_updated: 2026-02-07
   :current_milestone: M7
   :END:
@@ -306,17 +306,17 @@
 
 ** M7: E2E Testing Infrastructure
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Create comprehensive E2E tests for the task executor integration. See
    [[file:E2E-Long-Horizon-Testing-Design.md][E2E-Long-Horizon-Testing-Design.md]] for detailed test design.
 
 *** Deliverables
-    - [ ] Agent wrapper scripts for scenario-driven testing
-    - [ ] Multi-role scenario file format
-    - [ ] Coordinated scenario execution infrastructure
-    - [ ] Test harness for long-horizon loop verification
+    - [x] Agent wrapper scripts for scenario-driven testing
+    - [x] Multi-role scenario file format
+    - [x] Coordinated scenario execution infrastructure
+    - [x] Test harness for long-horizon loop verification
     - [ ] CI integration for E2E tests (with appropriate timeouts)
 
 *** Verification
