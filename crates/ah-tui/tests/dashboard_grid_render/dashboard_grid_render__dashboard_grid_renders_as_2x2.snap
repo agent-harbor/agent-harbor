@@ -18,11 +18,11 @@ expression: ascii
 ║┌Task 0───────────────────────────────┐  ┌Task 1───────────────────────────────┐║
 ║│agent-harbor • branch-0              │  │agent-harbor • branch-1              │║
 ║│● Running • 12:00 Info Open Interrupt│  │● Running • 12:00 Info Open Interrupt│║
-║│💭  thinking 0                        │  │💭  thinking 1                        │║
-║│🔧  rg                                │  │🔧  rg                                │║
-║│                                     │  │                                     │║
-║│                                     │  │                                     │║
-║│                                     │  │                                     │║
+║└─────────────────────────────────────┘  └─────────────────────────────────────┘║
+║                                                                                ║
+║┌Task 2───────────────────────────────┐  ┌Task 3───────────────────────────────┐║
+║│agent-harbor • branch-2              │  │agent-harbor • branch-3              │║
+║│● Running • 12:00 Info Open Interrupt│  │● Running • 12:00 Info Open Interrupt│║
 ║└─────────────────────────────────────┘  └─────────────────────────────────────┘║
 ║                                                                                ║
 ║                                                                                ║

@@ -18,12 +18,12 @@ expression: ascii
 ║┌✓ [DONE] Task 0──────────────────────┐  ┌Task 1───────────────────────────────┐║
 ║│agent-harbor • branch-0              │  │agent-harbor • branch-1              │║
 ║│✓ Completed • 12:00   Info Open Clear│  │● Running • 12:00 Info Open Interrupt│║
-║│💭  thinking 0                        │  │💭  thinking 1                        │║
-║│🔧  rg                                │  │🔧  rg                                │║
-║│                                     │  │                                     │║
-║│                                     │  │                                     │║
-║│                                     │  │                                     │║
 ║└─────────────────────────────────────┘  └─────────────────────────────────────┘║
+║                                                                                ║
+║┌✓ [DONE] Task 2──────────────────────┐                                         ║
+║│agent-harbor • branch-2              │                                         ║
+║│✓ Completed • 12:00   Info Open Clear│                                         ║
+║└─────────────────────────────────────┘                                         ║
 ║                                                                                ║
 ║                                                                                ║
 ║  Down Move cursor to next line • Up Move cursor to previous line • Tab Move to ║

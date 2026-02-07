@@ -208,8 +208,8 @@ fn dashboard_grid_scrolls_down_by_one_row_on_80x24() {
 }
 
 #[test]
-fn dashboard_grid_uses_three_columns_when_width_allows() {
-    let (mut log, log_path) = common::create_test_log("dashboard_grid_uses_three_columns");
+fn dashboard_grid_uses_two_columns_when_width_allows() {
+    let (mut log, log_path) = common::create_test_log("dashboard_grid_uses_two_columns");
     let theme = Theme::default();
     let mut vm = common::build_view_model();
 
@@ -224,8 +224,8 @@ fn dashboard_grid_uses_three_columns_when_width_allows() {
 
     let log_hint = common::format_log_hint(&log_path, &mut log);
     assert_eq!(
-        vm.task_grid_columns, 3,
-        "expected 3 task columns on wide terminal (log: {})",
+        vm.task_grid_columns, 2,
+        "expected 2 task columns on wide terminal (log: {})",
         log_hint
     );
 }

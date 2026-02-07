@@ -18,12 +18,12 @@ expression: after
 ║┌⏸ [IDLE] Trigger prompt-answer vis…──┐                                         ║
 ║│ah-tui • main                        │                                         ║
 ║│⏸ Idle • 12:00         Info Open Kill│                                         ║
-║│                                     │                                         ║
-║│                                     │                                         ║
-║│                                     │                                         ║
-║│                                     │                                         ║
-║│                                     │                                         ║
 ║└─────────────────────────────────────┘                                         ║
+║                                                                                ║
+║                                                                                ║
+║                                                                                ║
+║                                                                                ║
+║                                                                                ║
 ║                                                                                ║
 ║                                                                                ║
 ║  Down Move cursor to next line • Up Move cursor to previous line • Tab Move to ║

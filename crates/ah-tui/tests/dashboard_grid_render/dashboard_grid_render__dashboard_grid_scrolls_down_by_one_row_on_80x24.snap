@@ -7,21 +7,21 @@ expression: ascii
 ║┌Task 2───────────────────────────────┐  ┌Task 3───────────────────────────────┐║
 ║│agent-harbor • branch-2              │  │agent-harbor • branch-3              │║
 ║│● Running • 12:00 Info Open Interrupt│  │● Running • 12:00 Info Open Interrupt│║
-║│💭  thinking 2                        │  │💭  thinking 3                        │║
-║│🔧  rg                                │  │🔧  rg                                │║
-║│                                     │  │                                     │║
-║│                                     │  │                                     │║
-║│                                     │  │                                     │║
 ║└─────────────────────────────────────┘  └─────────────────────────────────────┘║
 ║                                                                                ║
 ║┌Task 4───────────────────────────────┐  ┌Task 5───────────────────────────────┐║
 ║│agent-harbor • branch-0              │  │agent-harbor • branch-1              │║
 ║│● Running • 12:00 Info Open Interrupt│  │● Running • 12:00 Info Open Interrupt│║
-║│💭  thinking 4                        │  │💭  thinking 5                        │║
-║│🔧  rg                                │  │🔧  rg                                │║
-║│                                     │  │                                     │║
-║│                                     │  │                                     │║
-║│                                     │  │                                     │║
+║└─────────────────────────────────────┘  └─────────────────────────────────────┘║
+║                                                                                ║
+║┌Task 6───────────────────────────────┐  ┌Task 7───────────────────────────────┐║
+║│agent-harbor • branch-2              │  │agent-harbor • branch-3              │║
+║│● Running • 12:00 Info Open Interrupt│  │● Running • 12:00 Info Open Interrupt│║
+║└─────────────────────────────────────┘  └─────────────────────────────────────┘║
+║                                                                                ║
+║┌Task 8───────────────────────────────┐  ┌Task 9───────────────────────────────┐║
+║│agent-harbor • branch-0              │  │agent-harbor • branch-1              │║
+║│● Running • 12:00 Info Open Interrupt│  │● Running • 12:00 Info Open Interrupt│║
 ║└─────────────────────────────────────┘  └─────────────────────────────────────┘║
 ║                                                                                ║
 ║                                                                                ║
