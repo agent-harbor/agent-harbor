@@ -1093,7 +1093,7 @@ impl AcpAgentSession {
             take_pending_prompt_response_status(&val, pending_prompt_request_ids).await
         {
             // A prompt response indicates the active turn reached a stable state.
-            // Emit an explicit status update so task cards can transition from Stop -> Clear
+            // Emit an explicit status update so task cards can transition from Interrupt -> Clear
             // even if providers omit stopReason in translated ACP events.
             Self::emit_event_static(
                 SessionEvent::Status {
@@ -1554,7 +1554,7 @@ fn find_stop_reason(value: &Value) -> Option<String> {
 }
 
 fn task_state_from_prompt_response(response: &Value) -> ah_domain_types::TaskState {
-    if response.get("error").is_some() {
+    if response.get("error").is_some_and(|value| !value.is_null()) {
         return ah_domain_types::TaskState::Failed;
     }
 
@@ -1761,6 +1761,21 @@ mod tests {
         let response = json!({
             "jsonrpc": "2.0",
             "id": 9,
+            "result": { "meta": { "provider": "example" } }
+        });
+
+        assert_eq!(
+            task_state_from_prompt_response(&response),
+            ah_domain_types::TaskState::Completed
+        );
+    }
+
+    #[test]
+    fn prompt_response_with_null_error_defaults_to_completed() {
+        let response = json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "error": null,
             "result": { "meta": { "provider": "example" } }
         });
 

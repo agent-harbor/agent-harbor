@@ -367,8 +367,8 @@ fn completed_task_renders_clear_action() {
         log_hint
     );
     assert!(
-        !rendered.contains("Stop"),
-        "completed card should no longer show Stop action (log: {})",
+        !rendered.contains("Interrupt"),
+        "completed card should no longer show Interrupt action (log: {})",
         log_hint
     );
 }
@@ -424,8 +424,8 @@ fn stop_action_transitions_to_clear_on_completion() {
     let log_hint = common::format_log_hint(&log_path, &mut log);
 
     assert!(
-        before.contains("Stop"),
-        "expected running task to show Stop (log: {})",
+        before.contains("Interrupt"),
+        "expected running task to show Interrupt (log: {})",
         log_hint
     );
     assert!(
@@ -434,8 +434,8 @@ fn stop_action_transitions_to_clear_on_completion() {
         log_hint
     );
     assert!(
-        !after.contains("Stop"),
-        "expected completed task to not show Stop (log: {})",
+        !after.contains("Interrupt"),
+        "expected completed task to not show Interrupt (log: {})",
         log_hint
     );
 }
@@ -489,8 +489,8 @@ fn answered_prompt_transitions_stop_to_clear_visual() {
 
         let log_hint = common::format_log_hint(&log_path, &mut log);
         assert!(
-            before.contains("Stop"),
-            "expected running card to show Stop before response (log: {})",
+            before.contains("Interrupt"),
+            "expected running card to show Interrupt before response (log: {})",
             log_hint
         );
         assert!(
@@ -499,8 +499,8 @@ fn answered_prompt_transitions_stop_to_clear_visual() {
             log_hint
         );
         assert!(
-            !after_answer.contains("Stop"),
-            "expected answered prompt response to hide Stop (log: {})",
+            !after_answer.contains("Interrupt"),
+            "expected answered prompt response to hide Interrupt (log: {})",
             log_hint
         );
 
