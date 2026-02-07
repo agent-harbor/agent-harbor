@@ -5,7 +5,6 @@
 
 use ask_expert_integration::scenarios::{self, ExpectedOutcome};
 use ask_expert_integration::test_harness::{ActualOutcome, TestHarness, TestHarnessConfig};
-use ask_expert_integration::{Result, init_test_tracing};
 
 /// Write a test log file for debugging test failures.
 fn write_log(test_name: &str) -> std::path::PathBuf {

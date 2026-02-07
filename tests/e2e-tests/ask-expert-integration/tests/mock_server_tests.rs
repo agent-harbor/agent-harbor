@@ -4,7 +4,6 @@
 //! Tests for the mock RPC server infrastructure.
 
 use ask_expert_integration::mock_server::*;
-use ask_expert_integration::{Result, init_test_tracing};
 use std::io::Cursor;
 use std::time::Duration;
 
