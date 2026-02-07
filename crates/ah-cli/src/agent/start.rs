@@ -769,10 +769,10 @@ impl AgentStartArgs {
                 "anthropic",
                 "https://api.anthropic.com",
                 vec![
-                    serde_json::json!({"source_pattern": "claude", "provider": "anthropic", "model": "claude-3-5-sonnet-20241022"}),
-                    serde_json::json!({"source_pattern": "haiku", "provider": "anthropic", "model": "claude-3-5-haiku-20241022"}),
-                    serde_json::json!({"source_pattern": "opus", "provider": "anthropic", "model": "claude-3-opus-20240229"}),
-                    serde_json::json!({"source_pattern": "sonnet", "provider": "anthropic", "model": "claude-3-5-sonnet-20241022"}),
+                    serde_json::json!({"source_pattern": "claude", "provider": "anthropic", "model": "claude-opus-4-6"}),
+                    serde_json::json!({"source_pattern": "haiku", "provider": "anthropic", "model": "claude-haiku-4-5-20251001"}),
+                    serde_json::json!({"source_pattern": "opus", "provider": "anthropic", "model": "claude-opus-4-6"}),
+                    serde_json::json!({"source_pattern": "sonnet", "provider": "anthropic", "model": "claude-sonnet-4-5-20250929"}),
                 ],
             ),
             AgentSoftware::Copilot => (
@@ -1012,7 +1012,7 @@ impl AgentStartArgs {
                 self.claude_model
                     .clone()
                     .or_else(|| self.model.clone())
-                    .unwrap_or_else(|| "sonnet".to_string())
+                    .unwrap_or_else(|| "opus".to_string())
             }
             AgentSoftware::Copilot => {
                 // copilot-model takes precedence over model
