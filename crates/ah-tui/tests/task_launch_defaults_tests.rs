@@ -264,6 +264,11 @@ impl TaskManager for PromptAnsweredEventsTaskManager {
                 session_id: Some(session_id_for_events),
                 ts: chrono::Utc::now(),
             });
+            // Upstream ACP bridge now emits Status alongside the RawAcpMessage event.
+            let _ = tx.send(SessionEvent::Status {
+                status: TaskState::Paused,
+                ts: chrono::Utc::now(),
+            });
         });
 
         TaskLaunchResult::Success {
@@ -347,6 +352,11 @@ impl TaskManager for SessionCompleteUpdateEventsTaskManager {
                 .to_string(),
                 method: Some("session/update".to_string()),
                 session_id: Some(session_id_for_events),
+                ts: chrono::Utc::now(),
+            });
+            // Upstream ACP bridge now emits Status alongside the RawAcpMessage event.
+            let _ = tx.send(SessionEvent::Status {
+                status: TaskState::Paused,
                 ts: chrono::Utc::now(),
             });
         });
@@ -433,6 +443,11 @@ impl TaskManager for CodexRepromptCycleEventsTaskManager {
                 tool_execution_id: None,
                 ts: chrono::Utc::now(),
             });
+            // Upstream producer now emits Status alongside the idle prompt Log event.
+            let _ = tx.send(SessionEvent::Status {
+                status: TaskState::Paused,
+                ts: chrono::Utc::now(),
+            });
 
             tokio::time::sleep(Duration::from_millis(180)).await;
             let _ = tx.send(SessionEvent::Log {
@@ -441,6 +456,11 @@ impl TaskManager for CodexRepromptCycleEventsTaskManager {
                     "•Working(0s • esc to interrupt)›summarize repository? for shortcuts 98% context left"
                         .to_string(),
                 tool_execution_id: None,
+                ts: chrono::Utc::now(),
+            });
+            // Upstream producer now emits Status alongside the running reprompt Log event.
+            let _ = tx.send(SessionEvent::Status {
+                status: TaskState::Running,
                 ts: chrono::Utc::now(),
             });
 
@@ -457,6 +477,11 @@ impl TaskManager for CodexRepromptCycleEventsTaskManager {
                 level: ah_core::LogLevel::Info,
                 message: "› summarize repository? for shortcuts 97% context left".to_string(),
                 tool_execution_id: None,
+                ts: chrono::Utc::now(),
+            });
+            // Upstream producer now emits Status alongside the second idle prompt Log event.
+            let _ = tx.send(SessionEvent::Status {
+                status: TaskState::Paused,
                 ts: chrono::Utc::now(),
             });
         });

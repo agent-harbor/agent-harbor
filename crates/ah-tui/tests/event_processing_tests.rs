@@ -810,6 +810,14 @@ mod event_processing_tests {
             ts: Utc::now(),
         };
         vm.process_task_event("test_task_1", login_prompt_event);
+        // Upstream producer now emits Status alongside the Log event.
+        vm.process_task_event(
+            "test_task_1",
+            SessionEvent::Status {
+                status: TaskState::Paused,
+                ts: Utc::now(),
+            },
+        );
 
         let task_card = vm.task_cards.first().expect("task card exists");
         let card_guard = task_card.lock().expect("lock task card");
@@ -854,6 +862,14 @@ mod event_processing_tests {
             ts: Utc::now(),
         };
         vm.process_task_event("test_task_1", login_prompt_event);
+        // Upstream producer now emits Status alongside the Log event.
+        vm.process_task_event(
+            "test_task_1",
+            SessionEvent::Status {
+                status: TaskState::Paused,
+                ts: Utc::now(),
+            },
+        );
 
         let task_card = vm.task_cards.first().expect("task card exists");
         let card_guard = task_card.lock().expect("lock task card");
@@ -898,6 +914,14 @@ mod event_processing_tests {
             ts: Utc::now(),
         };
         vm.process_task_event("test_task_1", waiting_event);
+        // Upstream producer now emits Status alongside the Log event.
+        vm.process_task_event(
+            "test_task_1",
+            SessionEvent::Status {
+                status: TaskState::Paused,
+                ts: Utc::now(),
+            },
+        );
 
         let task_card = vm.task_cards.first().expect("task card exists");
         let card_guard = task_card.lock().expect("lock task card");
@@ -942,6 +966,14 @@ mod event_processing_tests {
             ts: Utc::now(),
         };
         vm.process_task_event("test_task_1", waiting_event);
+        // Upstream producer now emits Status alongside the Log event.
+        vm.process_task_event(
+            "test_task_1",
+            SessionEvent::Status {
+                status: TaskState::Paused,
+                ts: Utc::now(),
+            },
+        );
 
         let task_card = vm.task_cards.first().expect("task card exists");
         let card_guard = task_card.lock().expect("lock task card");
@@ -998,6 +1030,14 @@ mod event_processing_tests {
                 ts: Utc::now(),
             },
         );
+        // Upstream producer now emits Status alongside the idle prompt Log event.
+        vm.process_task_event(
+            "test_task_1",
+            SessionEvent::Status {
+                status: TaskState::Paused,
+                ts: Utc::now(),
+            },
+        );
 
         let task_card = vm.task_cards.first().expect("task card exists");
         let card_guard = task_card.lock().expect("lock task card");
@@ -1049,6 +1089,14 @@ mod event_processing_tests {
                     "•Working(0s • esc to interrupt)›Write tests for @filename? for shortcuts 96% context left"
                         .to_string(),
                 tool_execution_id: None,
+                ts: Utc::now(),
+            },
+        );
+        // Upstream producer now emits Status alongside the idle prompt Log event.
+        vm.process_task_event(
+            "test_task_1",
+            SessionEvent::Status {
+                status: TaskState::Paused,
                 ts: Utc::now(),
             },
         );
@@ -1150,6 +1198,14 @@ mod event_processing_tests {
                 ts: Utc::now(),
             },
         );
+        // Upstream producer now emits Status alongside the idle prompt Log event.
+        vm.process_task_event(
+            "test_task_1",
+            SessionEvent::Status {
+                status: TaskState::Paused,
+                ts: Utc::now(),
+            },
+        );
 
         let task_card = vm.task_cards.first().expect("task card exists");
         let card_guard = task_card.lock().expect("lock task card");
@@ -1210,6 +1266,14 @@ mod event_processing_tests {
                 ts: Utc::now(),
             },
         );
+        // Upstream producer now emits Status alongside the idle prompt Log event.
+        vm.process_task_event(
+            "test_task_1",
+            SessionEvent::Status {
+                status: TaskState::Paused,
+                ts: Utc::now(),
+            },
+        );
 
         let task_card = vm.task_cards.first().expect("task card exists");
         let card_guard = task_card.lock().expect("lock task card");
@@ -1266,6 +1330,14 @@ mod event_processing_tests {
                 message: "› Use /skills to list available skills? for shortcuts 100% context left"
                     .to_string(),
                 tool_execution_id: None,
+                ts: Utc::now(),
+            },
+        );
+        // Upstream producer now emits Status alongside the idle prompt Log event.
+        vm.process_task_event(
+            "test_task_1",
+            SessionEvent::Status {
+                status: TaskState::Paused,
                 ts: Utc::now(),
             },
         );
@@ -1343,6 +1415,14 @@ mod event_processing_tests {
                 ts: Utc::now(),
             },
         );
+        // Upstream producer now emits Status alongside the idle prompt Log event.
+        vm.process_task_event(
+            "test_task_1",
+            SessionEvent::Status {
+                status: TaskState::Paused,
+                ts: Utc::now(),
+            },
+        );
 
         vm.process_task_event(
             "test_task_1",
@@ -1350,6 +1430,14 @@ mod event_processing_tests {
                 level: LogLevel::Info,
                 message: "• Summarizing tests (0s • esc to interrupt)".to_string(),
                 tool_execution_id: None,
+                ts: Utc::now(),
+            },
+        );
+        // Upstream producer now emits Status alongside the running marker Log event.
+        vm.process_task_event(
+            "test_task_1",
+            SessionEvent::Status {
+                status: TaskState::Running,
                 ts: Utc::now(),
             },
         );
@@ -1409,6 +1497,14 @@ mod event_processing_tests {
                 ts: Utc::now(),
             },
         );
+        // Upstream producer now emits Status alongside the idle prompt Log event.
+        vm.process_task_event(
+            "test_task_1",
+            SessionEvent::Status {
+                status: TaskState::Paused,
+                ts: Utc::now(),
+            },
+        );
 
         vm.process_task_event(
             "test_task_1",
@@ -1418,6 +1514,14 @@ mod event_processing_tests {
                     "⚠ Heads up, quota is low. • Confirming reply protocol (0s • esc to interrupt)"
                         .to_string(),
                 tool_execution_id: None,
+                ts: Utc::now(),
+            },
+        );
+        // Upstream producer now emits Status alongside the running marker Log event.
+        vm.process_task_event(
+            "test_task_1",
+            SessionEvent::Status {
+                status: TaskState::Running,
                 ts: Utc::now(),
             },
         );
@@ -1476,6 +1580,14 @@ mod event_processing_tests {
                 ts: Utc::now(),
             },
         );
+        // Upstream producer now emits Status alongside the idle prompt Log event.
+        vm.process_task_event(
+            "test_task_1",
+            SessionEvent::Status {
+                status: TaskState::Paused,
+                ts: Utc::now(),
+            },
+        );
 
         vm.process_task_event(
             "test_task_1",
@@ -1492,6 +1604,14 @@ mod event_processing_tests {
                 level: LogLevel::Info,
                 message: "Working(5s) · esc to interrupt".to_string(),
                 tool_execution_id: None,
+                ts: Utc::now(),
+            },
+        );
+        // Upstream producer now emits Status alongside the running marker Log event.
+        vm.process_task_event(
+            "test_task_1",
+            SessionEvent::Status {
+                status: TaskState::Running,
                 ts: Utc::now(),
             },
         );
@@ -1547,6 +1667,14 @@ mod event_processing_tests {
                 message: "› Use /skills to list available skills? for shortcuts 100% context left"
                     .to_string(),
                 tool_execution_id: None,
+                ts: Utc::now(),
+            },
+        );
+        // Upstream producer now emits Status alongside the idle prompt Log event.
+        vm.process_task_event(
+            "test_task_1",
+            SessionEvent::Status {
+                status: TaskState::Paused,
                 ts: Utc::now(),
             },
         );
@@ -1614,6 +1742,14 @@ mod event_processing_tests {
                 ts: Utc::now(),
             },
         );
+        // Upstream producer now emits Status alongside the idle prompt Log event.
+        vm.process_task_event(
+            "test_task_1",
+            SessionEvent::Status {
+                status: TaskState::Paused,
+                ts: Utc::now(),
+            },
+        );
 
         let task_card = vm.task_cards.first().expect("task card exists");
         let idle_state = task_card.lock().expect("lock task card").task.state;
@@ -1631,6 +1767,14 @@ mod event_processing_tests {
                     "•Working(0s • esc to interrupt)›different reprompt text? for shortcuts 98% context left"
                         .to_string(),
                 tool_execution_id: None,
+                ts: Utc::now(),
+            },
+        );
+        // Upstream producer now emits Status alongside the running reprompt Log event.
+        vm.process_task_event(
+            "test_task_1",
+            SessionEvent::Status {
+                status: TaskState::Running,
                 ts: Utc::now(),
             },
         );
@@ -1689,6 +1833,14 @@ mod event_processing_tests {
                 ts: Utc::now(),
             },
         );
+        // Upstream producer now emits Status alongside the idle prompt Log event.
+        vm.process_task_event(
+            "test_task_1",
+            SessionEvent::Status {
+                status: TaskState::Paused,
+                ts: Utc::now(),
+            },
+        );
 
         let task_card = vm.task_cards.first().expect("task card exists");
         let idle_state = task_card.lock().expect("lock task card").task.state;
@@ -1706,6 +1858,14 @@ mod event_processing_tests {
                     "•Working(0s • esc to interrupt)›summarize repository? for shortcuts 98% context left"
                         .to_string(),
                 tool_execution_id: None,
+                ts: Utc::now(),
+            },
+        );
+        // Upstream producer now emits Status alongside the running reprompt Log event.
+        vm.process_task_event(
+            "test_task_1",
+            SessionEvent::Status {
+                status: TaskState::Running,
                 ts: Utc::now(),
             },
         );
@@ -1767,6 +1927,14 @@ mod event_processing_tests {
                 ts: Utc::now(),
             },
         );
+        // Upstream producer classifies this as idle (stale merged working+shortcuts).
+        vm.process_task_event(
+            "test_task_1",
+            SessionEvent::Status {
+                status: TaskState::Paused,
+                ts: Utc::now(),
+            },
+        );
 
         let task_card = vm.task_cards.first().expect("task card exists");
         let card_guard = task_card.lock().expect("lock task card");
@@ -1809,6 +1977,14 @@ mod event_processing_tests {
                 level: LogLevel::Info,
                 message: "• Hi. How can I help?›Use /skills to list available skills? for shortcuts100% context left".to_string(),
                 tool_execution_id: None,
+                ts: Utc::now(),
+            },
+        );
+        // Upstream producer now emits Status alongside the idle prompt Log event.
+        vm.process_task_event(
+            "test_task_1",
+            SessionEvent::Status {
+                status: TaskState::Paused,
                 ts: Utc::now(),
             },
         );
@@ -1979,6 +2155,14 @@ mod event_processing_tests {
             ts: Utc::now(),
         };
         vm.process_task_event("test_task_1", raw_event);
+        // Upstream ACP bridge now emits Status alongside the RawAcpMessage event.
+        vm.process_task_event(
+            "test_task_1",
+            SessionEvent::Status {
+                status: TaskState::Paused,
+                ts: Utc::now(),
+            },
+        );
 
         let task_card = vm.task_cards.first().expect("task card exists");
         let card_guard = task_card.lock().expect("lock task card");
@@ -2029,6 +2213,14 @@ mod event_processing_tests {
             ts: Utc::now(),
         };
         vm.process_task_event("test_task_1", raw_event);
+        // Upstream ACP bridge now emits Status alongside the RawAcpMessage event.
+        vm.process_task_event(
+            "test_task_1",
+            SessionEvent::Status {
+                status: TaskState::Paused,
+                ts: Utc::now(),
+            },
+        );
 
         let task_card = vm.task_cards.first().expect("task card exists");
         let card_guard = task_card.lock().expect("lock task card");
@@ -2074,6 +2266,14 @@ mod event_processing_tests {
             ts: Utc::now(),
         };
         vm.process_task_event("test_task_1", raw_event);
+        // Upstream ACP bridge now emits Status alongside the RawAcpMessage event.
+        vm.process_task_event(
+            "test_task_1",
+            SessionEvent::Status {
+                status: TaskState::Paused,
+                ts: Utc::now(),
+            },
+        );
 
         let task_card = vm.task_cards.first().expect("task card exists");
         let card_guard = task_card.lock().expect("lock task card");
@@ -2120,6 +2320,14 @@ mod event_processing_tests {
             ts: Utc::now(),
         };
         vm.process_task_event("test_task_1", raw_event);
+        // Upstream ACP bridge now emits Status alongside the RawAcpMessage event.
+        vm.process_task_event(
+            "test_task_1",
+            SessionEvent::Status {
+                status: TaskState::Paused,
+                ts: Utc::now(),
+            },
+        );
 
         let task_card = vm.task_cards.first().expect("task card exists");
         let card_guard = task_card.lock().expect("lock task card");
@@ -2165,6 +2373,14 @@ mod event_processing_tests {
             ts: Utc::now(),
         };
         vm.process_task_event("test_task_1", raw_event);
+        // Upstream ACP bridge now emits Status alongside the RawAcpMessage event.
+        vm.process_task_event(
+            "test_task_1",
+            SessionEvent::Status {
+                status: TaskState::Paused,
+                ts: Utc::now(),
+            },
+        );
 
         let task_card = vm.task_cards.first().expect("task card exists");
         let card_guard = task_card.lock().expect("lock task card");
@@ -2211,6 +2427,14 @@ mod event_processing_tests {
             ts: Utc::now(),
         };
         vm.process_task_event("test_task_1", raw_event);
+        // Upstream ACP bridge now emits Status alongside the RawAcpMessage event.
+        vm.process_task_event(
+            "test_task_1",
+            SessionEvent::Status {
+                status: TaskState::Paused,
+                ts: Utc::now(),
+            },
+        );
 
         let task_card = vm.task_cards.first().expect("task card exists");
         let card_guard = task_card.lock().expect("lock task card");
@@ -2301,6 +2525,14 @@ mod event_processing_tests {
             ts: Utc::now(),
         };
         vm.process_task_event("test_task_1", raw_event);
+        // Upstream ACP bridge now emits Status alongside the RawAcpMessage event.
+        vm.process_task_event(
+            "test_task_1",
+            SessionEvent::Status {
+                status: TaskState::Paused,
+                ts: Utc::now(),
+            },
+        );
 
         let task_card = vm.task_cards.first().expect("task card exists");
         let card_guard = task_card.lock().expect("lock task card");
@@ -2347,6 +2579,14 @@ mod event_processing_tests {
             ts: Utc::now(),
         };
         vm.process_task_event("test_task_1", raw_event);
+        // Upstream ACP bridge now emits Status alongside the RawAcpMessage event.
+        vm.process_task_event(
+            "test_task_1",
+            SessionEvent::Status {
+                status: TaskState::Paused,
+                ts: Utc::now(),
+            },
+        );
 
         let task_card = vm.task_cards.first().expect("task card exists");
         let card_guard = task_card.lock().expect("lock task card");
@@ -2395,6 +2635,14 @@ mod event_processing_tests {
                 ts: Utc::now(),
             },
         );
+        // Upstream ACP bridge now emits Status alongside the RawAcpMessage event.
+        vm.process_task_event(
+            "test_task_1",
+            SessionEvent::Status {
+                status: TaskState::Paused,
+                ts: Utc::now(),
+            },
+        );
 
         {
             let task_card = vm.task_cards.first().expect("task card exists");
@@ -2422,6 +2670,14 @@ mod event_processing_tests {
                 .to_string(),
                 method: Some("session/update".to_string()),
                 session_id: Some("test_task_1".to_string()),
+                ts: Utc::now(),
+            },
+        );
+        // Upstream ACP bridge now emits Status alongside the RawAcpMessage event.
+        vm.process_task_event(
+            "test_task_1",
+            SessionEvent::Status {
+                status: TaskState::Running,
                 ts: Utc::now(),
             },
         );
@@ -2477,6 +2733,14 @@ mod event_processing_tests {
             ts: Utc::now(),
         };
         vm.process_task_event("test_task_1", raw_response);
+        // Upstream ACP bridge now emits Status alongside the RawAcpMessage event.
+        vm.process_task_event(
+            "test_task_1",
+            SessionEvent::Status {
+                status: TaskState::Paused,
+                ts: Utc::now(),
+            },
+        );
 
         let task_card = vm.task_cards.first().expect("task card exists");
         let card_guard = task_card.lock().expect("lock task card");
@@ -2585,6 +2849,14 @@ mod event_processing_tests {
             ts: Utc::now(),
         };
         vm.process_task_event("test_task_1", raw_response);
+        // Upstream ACP bridge now emits Status alongside the RawAcpMessage event.
+        vm.process_task_event(
+            "test_task_1",
+            SessionEvent::Status {
+                status: TaskState::Paused,
+                ts: Utc::now(),
+            },
+        );
 
         let task_card = vm.task_cards.first().expect("task card exists");
         let card_guard = task_card.lock().expect("lock task card");
@@ -2696,6 +2968,14 @@ mod event_processing_tests {
             ts: Utc::now(),
         };
         vm.process_task_event("test_task_1", raw_response);
+        // Upstream ACP bridge now emits Status alongside the RawAcpMessage event.
+        vm.process_task_event(
+            "test_task_1",
+            SessionEvent::Status {
+                status: TaskState::Paused,
+                ts: Utc::now(),
+            },
+        );
 
         let task_card = vm.task_cards.first().expect("task card exists");
         let card_guard = task_card.lock().expect("lock task card");
