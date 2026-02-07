@@ -1528,6 +1528,70 @@ mod event_processing_tests {
     }
 
     #[test]
+    fn codex_user_input_event_after_idle_resumes_task_running() {
+        let (mut log, log_path) =
+            common::create_test_log("codex_user_input_event_after_idle_resumes_task_running");
+        let mut vm = create_test_view_model_with_active_task();
+
+        vm.process_task_event(
+            "test_task_1",
+            SessionEvent::Log {
+                level: LogLevel::Info,
+                message: "• Hi. How can I help?".to_string(),
+                tool_execution_id: None,
+                ts: Utc::now(),
+            },
+        );
+        vm.process_task_event(
+            "test_task_1",
+            SessionEvent::Log {
+                level: LogLevel::Info,
+                message: "› Use /skills to list available skills? for shortcuts 100% context left"
+                    .to_string(),
+                tool_execution_id: None,
+                ts: Utc::now(),
+            },
+        );
+
+        vm.process_task_event(
+            "test_task_1",
+            SessionEvent::UserInput {
+                author: "YOU".to_string(),
+                content: "please continue".to_string(),
+                ts: Utc::now(),
+            },
+        );
+
+        let task_card = vm.task_cards.first().expect("task card exists");
+        let card_guard = task_card.lock().expect("lock task card");
+        writeln!(
+            log,
+            "state={:?}, metadata={:?}, card_type={:?}",
+            card_guard.task.state, card_guard.metadata.state, card_guard.card_type
+        )
+        .expect("write log");
+        let log_hint = common::format_log_hint(&log_path, &mut log);
+
+        assert_eq!(
+            card_guard.task.state,
+            TaskState::Running,
+            "user input event after idle should resume task (log: {})",
+            log_hint
+        );
+        assert_eq!(
+            card_guard.metadata.state,
+            TaskState::Running,
+            "metadata should return to running after user input resume (log: {})",
+            log_hint
+        );
+        assert!(
+            matches!(card_guard.card_type, TaskCardType::Active { .. }),
+            "task should remain active after user input resume (log: {})",
+            log_hint
+        );
+    }
+
+    #[test]
     fn codex_merged_running_prompt_with_new_prompt_signature_resumes_task() {
         let (mut log, log_path) = common::create_test_log(
             "codex_merged_running_prompt_with_new_prompt_signature_resumes_task",
@@ -2710,6 +2774,55 @@ mod event_processing_tests {
         assert!(
             matches!(card_guard.card_type, TaskCardType::Active { .. }),
             "task should remain active for wrapped tool_use prompt response (log: {log_hint})"
+        );
+    }
+
+    #[test]
+    fn raw_prompt_response_with_function_call_output_without_stop_reason_keeps_running() {
+        let (mut log, log_path) = common::create_test_log(
+            "raw_prompt_response_with_function_call_output_without_stop_reason_keeps_running",
+        );
+        let mut vm = create_test_view_model_with_active_task();
+
+        let raw_response = SessionEvent::RawAcpMessage {
+            raw_json: serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": "req-8",
+                "result": {
+                    "output": [
+                        {
+                            "type": "function_call_output",
+                            "call_id": "call-123",
+                            "output": "command output"
+                        }
+                    ]
+                }
+            })
+            .to_string(),
+            method: None,
+            session_id: Some("test_task_1".to_string()),
+            ts: Utc::now(),
+        };
+        vm.process_task_event("test_task_1", raw_response);
+
+        let task_card = vm.task_cards.first().expect("task card exists");
+        let card_guard = task_card.lock().expect("lock task card");
+        writeln!(
+            log,
+            "after_function_call_output state={:?}, metadata={:?}, card_type={:?}",
+            card_guard.task.state, card_guard.metadata.state, card_guard.card_type
+        )
+        .expect("write log");
+        let log_hint = common::format_log_hint(&log_path, &mut log);
+
+        assert_eq!(
+            card_guard.task.state,
+            TaskState::Running,
+            "function_call_output prompt response should remain running (log: {log_hint})"
+        );
+        assert!(
+            matches!(card_guard.card_type, TaskCardType::Active { .. }),
+            "task should remain active for function_call_output prompt response (log: {log_hint})"
         );
     }
 }
