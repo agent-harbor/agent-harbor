@@ -101,6 +101,7 @@ pub enum AgentCommands {
     },
     Workspace(agent::workspace::WorkspaceArgs),
     Sandbox(sandbox::SandboxRunArgs),
+    #[cfg(unix)]
     AccessPoint(agent::access_point::AccessPointArgs),
     Start(agent::start::AgentStartArgs),
     /// List available models for an agent

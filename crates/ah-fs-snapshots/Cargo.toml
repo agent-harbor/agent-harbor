@@ -11,11 +11,16 @@ authors.workspace = true
 repository.workspace = true
 
 [features]
-default = ["git", "zfs", "btrfs", "agentfs"]
-zfs = []
+default = ["git"]
+zfs = ["dep:ah-fs-snapshots-daemon"]
 btrfs = []
 git = []
-agentfs = ["dep:agentfs-daemon", "dep:agentfs-proto", "dep:agentfs-e2e-tests"]
+agentfs = [
+  "dep:ah-fs-snapshots-daemon",
+  "dep:agentfs-daemon",
+  "dep:agentfs-proto",
+  "dep:agentfs-e2e-tests",
+]
 
 [dependencies]
 anyhow = { workspace = true }
@@ -32,7 +37,7 @@ tracing = { workspace = true }
 agentfs-daemon = { workspace = true, optional = true }
 agentfs-e2e-tests = { workspace = true, optional = true }
 agentfs-proto = { workspace = true, optional = true }
-ah-fs-snapshots-daemon = { workspace = true }
+ah-fs-snapshots-daemon = { workspace = true, optional = true }
 chrono = { workspace = true, features = ["serde"] }
 dirs = { workspace = true }
 

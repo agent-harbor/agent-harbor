@@ -88,6 +88,7 @@ impl TmuxMultiplexer {
     /// 1. Looking in TMUX_TMPDIR or /tmp/tmux-$UID
     /// 2. Testing if the server is actually running by listing sessions
     /// 3. Removing sockets for servers that don't respond
+    #[cfg(unix)]
     #[instrument(fields(component = "ah_mux", operation = "cleanup_stale_sockets"))]
     fn cleanup_stale_tmux_sockets() {
         use std::env;
@@ -169,6 +170,12 @@ impl TmuxMultiplexer {
         }
 
         debug!("Stale socket cleanup completed");
+    }
+
+    #[cfg(not(unix))]
+    #[instrument(fields(component = "ah_mux", operation = "cleanup_stale_sockets"))]
+    fn cleanup_stale_tmux_sockets() {
+        debug!("Skipping stale tmux socket cleanup on non-Unix platform");
     }
 
     /// Run a tmux command and return its output

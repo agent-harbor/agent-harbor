@@ -197,9 +197,6 @@ pub trait AgentExecutor: Send + Sync {
     /// This ensures the exec'd process continues logging to the same file.
     async fn exec(&self, config: AgentLaunchConfig) -> AgentResult<()> {
         let mut cmd = self.prepare_launch(config).await?;
-        // Convert tokio command to std command and exec
-        use std::os::unix::process::CommandExt;
-
         // Log the command being executed
         let program = cmd.as_std().get_program().to_string_lossy();
         let args: Vec<String> =
@@ -223,14 +220,33 @@ pub trait AgentExecutor: Send + Sync {
             );
         }
 
-        let err = cmd
-            .as_std_mut()
-            .stdin(Stdio::inherit())
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit())
-            .exec();
-        // This should never return on success, but if it does, it's an error
-        Err(AgentError::ProcessSpawnFailed(err))
+        #[cfg(unix)]
+        {
+            // Convert tokio command to std command and replace the current process image.
+            use std::os::unix::process::CommandExt;
+            let err = cmd
+                .as_std_mut()
+                .stdin(Stdio::inherit())
+                .stdout(Stdio::inherit())
+                .stderr(Stdio::inherit())
+                .exec();
+            // This should never return on success, but if it does, it's an error.
+            Err(AgentError::ProcessSpawnFailed(err))
+        }
+
+        #[cfg(windows)]
+        {
+            // Windows has no execve-equivalent for replacing the current process.
+            // Spawn the child attached to current stdio and mirror its exit code.
+            let status = cmd
+                .as_std_mut()
+                .stdin(Stdio::inherit())
+                .stdout(Stdio::inherit())
+                .stderr(Stdio::inherit())
+                .status()
+                .map_err(AgentError::ProcessSpawnFailed)?;
+            std::process::exit(status.code().unwrap_or(1));
+        }
     }
 
     /// Copy credentials from source HOME to destination HOME

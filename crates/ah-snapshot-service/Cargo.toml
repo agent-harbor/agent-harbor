@@ -11,7 +11,7 @@ authors.workspace = true
 repository.workspace = true
 
 [dependencies]
-ah-fs-snapshots = { workspace = true }
+ah-fs-snapshots = { workspace = true, default-features = false, features = ["git"] }
 ah-recorder = { workspace = true }
 anyhow = { workspace = true }
 tokio = { workspace = true }

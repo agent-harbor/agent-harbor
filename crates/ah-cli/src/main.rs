@@ -45,15 +45,20 @@ async fn main() -> Result<()> {
     };
 
     // Determine if we should force log-to-file (ACP access point needs clean stdout)
-    let is_access_point = matches!(
+    let mut is_access_point = matches!(
         cli.command,
         Commands::Acp(ref args)
             if args.daemon_child
                 || matches!(args.daemonize, ah_cli::acp::DaemonizeMode::Auto | ah_cli::acp::DaemonizeMode::Never)
-    ) || matches!(
-        cli.command,
-        Commands::Agent { ref subcommand } if matches!(subcommand.as_ref(), AgentCommands::AccessPoint(_))
     );
+    #[cfg(unix)]
+    {
+        is_access_point = is_access_point
+            || matches!(
+                cli.command,
+                Commands::Agent { ref subcommand } if matches!(subcommand.as_ref(), AgentCommands::AccessPoint(_))
+            );
+    }
 
     // Set up centralized logging using the merged configuration, with ACP override for log file.
     let default_level = if cfg!(debug_assertions) {
@@ -119,6 +124,7 @@ async fn main() -> Result<()> {
             AgentCommands::Sandbox(ref args) => {
                 args.clone().run(cli.fs_snapshots, config_result.config.sandbox()).await
             }
+            #[cfg(unix)]
             AgentCommands::AccessPoint(ref args) => args.clone().run().await,
             AgentCommands::Start(ref args) => {
                 let mut args = args.clone();

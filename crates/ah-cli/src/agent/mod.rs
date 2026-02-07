@@ -1,6 +1,7 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
+#[cfg(unix)]
 pub mod access_point;
 pub mod audit;
 pub mod fs;
