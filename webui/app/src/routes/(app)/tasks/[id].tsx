@@ -122,17 +122,17 @@ export default function TaskDetailsPage() {
     <Show
       when={task()}
       fallback={
-        <div class="flex min-h-screen items-center justify-center bg-gray-50">
+        <div class="flex min-h-screen items-center justify-center bg-gray-950">
           <div class="text-center">
-            <h2 class="mb-2 text-xl font-semibold text-gray-900">Task not found</h2>
-            <p class="text-gray-600">The requested task could not be loaded.</p>
+            <h2 class="mb-2 text-xl font-semibold text-white">Task not found</h2>
+            <p class="text-gray-400">The requested task could not be loaded.</p>
           </div>
         </div>
       }
     >
-      <div class="min-h-screen bg-gray-50" data-testid="task-details">
+      <div class="min-h-screen bg-gray-950" data-testid="task-details">
         <div class="flex h-[calc(100vh-80px)]">
-          <div class="flex w-3/10 flex-col border-r border-gray-200 bg-white">
+          <div class="flex w-3/10 flex-col border-r border-gray-800 bg-[#0d1117]">
             <ModifiedFiles
               files={filteredModifiedFiles()}
               searchQuery={searchQuery()}
@@ -144,7 +144,7 @@ export default function TaskDetailsPage() {
             <AgentActivity />
             <ChatBox />
           </div>
-          <div class="w-7/10 bg-white">
+          <div class="w-7/10 bg-[#0d1117]">
             <div class="h-full overflow-y-auto">
               <For each={filteredModifiedFiles()}>
                 {(file, index) => (
