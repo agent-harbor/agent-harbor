@@ -380,17 +380,17 @@ const LAZY_LOAD_THRESHOLD = 100;
 // Base line classes with background colors matching the TUI theme
 // Background colors: green bg rgb(25, 50, 35), red bg rgb(60, 25, 35)
 const lineClasses = {
-  hunk: 'bg-gray-100 text-gray-700 px-2 py-1 text-xs border-l-4 border-blue-400',
-  addition: 'bg-green-50 text-green-800 border-l-4 border-green-400',
-  deletion: 'bg-red-50 text-red-800 border-l-4 border-red-400',
-  context: 'bg-gray-50 text-gray-700 border-l-4 border-gray-300',
+  hunk: 'bg-gray-800 text-gray-400 px-2 py-1 text-xs border-l-4 border-blue-400',
+  addition: 'bg-green-900/30 text-green-300 border-l-4 border-green-400',
+  deletion: 'bg-red-900/30 text-red-300 border-l-4 border-red-400',
+  context: 'bg-gray-900 text-gray-400 border-l-4 border-gray-300',
 };
 
 // Highlight classes for intra-line changes (brighter backgrounds)
 // Highlight colors: green hl rgb(40, 80, 55), red hl rgb(100, 40, 55)
 const highlightClasses = {
-  addition: 'bg-green-200 rounded px-0.5',
-  deletion: 'bg-red-200 rounded px-0.5',
+  addition: 'bg-green-700/50 rounded px-0.5',
+  deletion: 'bg-red-700/50 rounded px-0.5',
 };
 
 // =============================================================================
@@ -467,14 +467,14 @@ function DiffPlaceholder(props: { lineCount: number }): JSX.Element {
 
   return (
     <div
-      class="flex flex-col gap-1 p-4 bg-gray-50 rounded"
+      class="flex flex-col gap-1 p-4 bg-gray-900 rounded"
       role="status"
       aria-label={`Loading ${props.lineCount} diff lines...`}
     >
       <For each={Array.from({ length: Math.min(5, props.lineCount) })}>
         {() => (
           <div
-            class={`h-5 bg-gray-200 rounded ${prefersReducedMotion() ? '' : 'animate-pulse'}`}
+            class={`h-5 bg-gray-700 rounded ${prefersReducedMotion() ? '' : 'animate-pulse'}`}
             style={{ width: `${60 + Math.random() * 30}%` }}
           />
         )}
@@ -553,14 +553,14 @@ export const DiffViewer = (props: DiffViewerProps) => {
       <Show when={shouldLazyLoad() && hasMore()}>
         <div
           ref={setSentinelRef}
-          class="flex items-center justify-center p-4 bg-gray-50 border-t border-gray-200"
+          class="flex items-center justify-center p-4 bg-gray-900 border-t border-gray-800"
         >
           <button
             onClick={loadMore}
             class={`
               px-4 py-2 text-sm font-medium
-              bg-gray-100 hover:bg-gray-200
-              text-gray-700 rounded
+              bg-gray-800 hover:bg-gray-700
+              text-gray-300 rounded
               transition-colors duration-200
               focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400
             `}
@@ -574,7 +574,7 @@ export const DiffViewer = (props: DiffViewerProps) => {
       {/* Completion indicator */}
       <Show when={shouldLazyLoad() && !hasMore()}>
         <div
-          class="flex items-center justify-center p-2 text-sm text-gray-500 bg-gray-50 border-t border-gray-200"
+          class="flex items-center justify-center p-2 text-sm text-gray-500 bg-gray-900 border-t border-gray-800"
           role="status"
           aria-label="All diff lines loaded"
         >

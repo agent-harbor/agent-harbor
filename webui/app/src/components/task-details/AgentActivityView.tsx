@@ -23,7 +23,7 @@ import type { AgentActivityViewProps } from '../../viewmodel/agent-activity-vm';
 export const AgentActivityView = (props: AgentActivityViewProps) => {
   return (
     <div class="flex h-3/5 flex-col p-4">
-      <h3 class="mb-3 text-sm font-semibold text-gray-900">{props.title}</h3>
+      <h3 class="mb-3 text-sm font-semibold text-white">{props.title}</h3>
       <Show when={props.hasOverflow}>
         <div class="mb-2 text-xs text-gray-400">
           {props.overflowCount} earlier {props.overflowCount === 1 ? 'event' : 'events'} hidden
@@ -36,22 +36,22 @@ export const AgentActivityView = (props: AgentActivityViewProps) => {
               <span class="w-16 flex-shrink-0 text-xs text-gray-500">{row.timestamp}</span>
               <div class="min-w-0 flex-1">
                 {row.type === 'thinking' && (
-                  <div class="text-sm text-gray-700">
+                  <div class="text-sm text-gray-300">
                     <span class="font-medium">{row.icon} </span>
                     {row.content}
                   </div>
                 )}
                 {row.type === 'tool' && (
-                  <div class="text-sm text-gray-700">
+                  <div class="text-sm text-gray-300">
                     <span class="font-medium">{row.icon} </span>
                     {row.content}
                     {row.lastLine && (
-                      <div class="mt-1 pl-4 font-mono text-xs text-gray-600">{row.lastLine}</div>
+                      <div class="mt-1 pl-4 font-mono text-xs text-gray-400">{row.lastLine}</div>
                     )}
                   </div>
                 )}
                 {row.type === 'file_edit' && (
-                  <div class="text-sm text-gray-700">
+                  <div class="text-sm text-gray-300">
                     <span class="font-medium">{row.icon} </span>
                     {row.content}
                   </div>

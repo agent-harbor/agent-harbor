@@ -28,11 +28,11 @@ export const FileDiff = (props: FileDiffProps) => {
     <div
       id={anchorId()}
       class={`
-        border-b border-gray-200
+        border-b border-gray-800
         last:border-b-0
       `}
     >
-      <div class="sticky top-0 z-10 border-b border-gray-300 bg-white p-4">
+      <div class="sticky top-0 z-10 border-b border-gray-700 bg-[#0d1117] p-4">
         <div class="flex items-center justify-between">
           <div class="flex items-center space-x-3">
             <span
@@ -48,16 +48,16 @@ export const FileDiff = (props: FileDiffProps) => {
             >
               {badge().icon} {badge().label}
             </span>
-            <h3 class="font-mono text-lg font-semibold text-gray-900">{file().path}</h3>
-            <span class="text-sm text-gray-600">
+            <h3 class="font-mono text-lg font-semibold text-white">{file().path}</h3>
+            <span class="text-sm text-gray-400">
               +{file().linesAdded} -{file().linesRemoved} lines
             </span>
           </div>
           <div class="flex space-x-2">
             <button
               class={`
-                rounded bg-gray-100 px-3 py-1 text-sm
-                hover:bg-gray-200
+                rounded bg-gray-800 px-3 py-1 text-sm
+                hover:bg-gray-700
               `}
               onClick={handleLoadFullFile}
             >
@@ -65,8 +65,8 @@ export const FileDiff = (props: FileDiffProps) => {
             </button>
             <button
               class={`
-                rounded bg-gray-100 px-3 py-1 text-sm
-                hover:bg-gray-200
+                rounded bg-gray-800 px-3 py-1 text-sm
+                hover:bg-gray-700
                 disabled:cursor-not-allowed disabled:opacity-50
               `}
               disabled={props.index === 0}
@@ -76,8 +76,8 @@ export const FileDiff = (props: FileDiffProps) => {
             </button>
             <button
               class={`
-                rounded bg-gray-100 px-3 py-1 text-sm
-                hover:bg-gray-200
+                rounded bg-gray-800 px-3 py-1 text-sm
+                hover:bg-gray-700
                 disabled:cursor-not-allowed disabled:opacity-50
               `}
               disabled={props.index === props.totalFiles - 1}
@@ -90,7 +90,7 @@ export const FileDiff = (props: FileDiffProps) => {
       </div>
 
       <div class="p-4">
-        <div class="overflow-x-auto rounded-lg border border-gray-200 bg-white">
+        <div class="overflow-x-auto rounded-lg border border-gray-800 bg-[#0d1117]">
           <DiffViewer content={props.diffContent} />
         </div>
       </div>
