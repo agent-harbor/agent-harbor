@@ -595,6 +595,7 @@ dependencies = [
 name = "ah-cli"
 version = "0.1.0"
 dependencies = [
+ "agent-browser-profiles",
  "agent-client-protocol",
  "agentfs-proto",
  "ah-acp-bridge",
