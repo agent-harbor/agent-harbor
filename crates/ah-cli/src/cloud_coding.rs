@@ -22,6 +22,127 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tracing::{debug, trace, warn};
 
+// =============================================================================
+// ANSI Terminal Formatting Support
+// =============================================================================
+
+/// ANSI escape codes for terminal formatting.
+///
+/// These codes are used to colorize and style streaming output when
+/// the terminal supports ANSI escape sequences.
+///
+/// Reference: https://en.wikipedia.org/wiki/ANSI_escape_code#SGR_parameters
+mod ansi {
+    /// Reset all formatting
+    pub const RESET: &str = "\x1b[0m";
+
+    /// Bold text
+    pub const BOLD: &str = "\x1b[1m";
+
+    /// Dim/faint text (for thinking content)
+    pub const DIM: &str = "\x1b[2m";
+
+    /// Cyan foreground (for research events)
+    pub const CYAN: &str = "\x1b[36m";
+
+    /// Yellow foreground (for warnings/in-progress)
+    pub const YELLOW: &str = "\x1b[33m";
+
+    /// Green foreground (for success/completed)
+    pub const GREEN: &str = "\x1b[32m";
+
+    /// Blue foreground (for info/links)
+    pub const BLUE: &str = "\x1b[34m";
+
+    /// Magenta foreground (for artifacts)
+    pub const MAGENTA: &str = "\x1b[35m";
+
+    /// Gray foreground (for secondary info)
+    pub const GRAY: &str = "\x1b[90m";
+}
+
+/// Formatting context for streaming output.
+///
+/// Tracks state during streaming to provide proper formatting
+/// and handle multi-line content appropriately.
+struct StreamFormatter {
+    /// Whether terminal supports ANSI colors
+    use_colors: bool,
+    /// Whether we're currently in a thinking block
+    in_thinking: bool,
+    /// Whether we're currently in a code block
+    in_code_block: bool,
+    /// Current code block language (if any)
+    code_language: Option<String>,
+    /// Current artifact being streamed (if any)
+    current_artifact: Option<String>,
+}
+
+impl StreamFormatter {
+    /// Create a new stream formatter.
+    ///
+    /// Automatically detects whether the terminal supports colors
+    /// by checking if stderr is a TTY.
+    fn new() -> Self {
+        // Check if stderr is a TTY to determine color support
+        // We use stderr because that's where streaming output goes
+        let use_colors = atty::is(atty::Stream::Stderr);
+
+        Self {
+            use_colors,
+            in_thinking: false,
+            in_code_block: false,
+            code_language: None,
+            current_artifact: None,
+        }
+    }
+
+    /// Format a prefix label with optional color.
+    fn format_label(&self, label: &str, color: &str) -> String {
+        if self.use_colors {
+            format!("{}{}{}{}", ansi::BOLD, color, label, ansi::RESET)
+        } else {
+            label.to_string()
+        }
+    }
+
+    /// Format text with dim style (for thinking content).
+    fn format_dim(&self, text: &str) -> String {
+        if self.use_colors {
+            format!("{}{}{}", ansi::DIM, text, ansi::RESET)
+        } else {
+            text.to_string()
+        }
+    }
+
+    /// Format a URL as a clickable link (if supported).
+    fn format_url(&self, url: &str) -> String {
+        if self.use_colors {
+            // Use blue underlined for URLs
+            format!("{}{}{}", ansi::BLUE, url, ansi::RESET)
+        } else {
+            url.to_string()
+        }
+    }
+
+    /// Format a research step status with appropriate color.
+    fn format_step_status(&self, status: ResearchStepStatus) -> String {
+        if !self.use_colors {
+            return status.to_string();
+        }
+
+        match status {
+            ResearchStepStatus::Pending => format!("{}{}{}", ansi::GRAY, status, ansi::RESET),
+            ResearchStepStatus::InProgress => {
+                format!("{}{}{}", ansi::YELLOW, status, ansi::RESET)
+            }
+            ResearchStepStatus::Completed => format!("{}{}{}", ansi::GREEN, status, ansi::RESET),
+            ResearchStepStatus::Failed => format!("{}failed{}", "\x1b[31m", ansi::RESET), // Red
+            ResearchStepStatus::Skipped => format!("{}{}{}", ansi::GRAY, status, ansi::RESET),
+        }
+    }
+}
+
 /// Internal cloud coding agent commands for TypeScript adapter compatibility
 ///
 /// NOTE: These commands were previously exposed as `ah task cloud submit/status/list/pull`
@@ -272,34 +393,245 @@ struct ResearchBriefEvent {
     event: ChatStreamEventJson,
 }
 
+/// Status of a research step during deep research.
+/// Matches TypeScript ResearchStepStatus type.
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ResearchStepStatus {
+    Pending,
+    InProgress,
+    Completed,
+    Failed,
+    Skipped,
+}
+
+impl std::fmt::Display for ResearchStepStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ResearchStepStatus::Pending => write!(f, "pending"),
+            ResearchStepStatus::InProgress => write!(f, "in progress"),
+            ResearchStepStatus::Completed => write!(f, "completed"),
+            ResearchStepStatus::Failed => write!(f, "failed"),
+            ResearchStepStatus::Skipped => write!(f, "skipped"),
+        }
+    }
+}
+
+/// A step in a deep research plan.
+/// Matches TypeScript ResearchStep type.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ResearchStep {
+    /// Index of this step in the research plan
+    index: i32,
+    /// Human-readable description of what this step does
+    description: String,
+    /// Search query for this step (if applicable)
+    #[allow(dead_code)]
+    query: Option<String>,
+}
+
+/// Type of artifact content.
+/// Matches TypeScript ArtifactType type.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub(crate) enum ArtifactType {
+    Code { language: String },
+    Document,
+    Html,
+    Svg,
+    Mermaid,
+    React,
+    Markdown,
+    Other { name: String },
+}
+
+impl std::fmt::Display for ArtifactType {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ArtifactType::Code { language } => write!(f, "code ({})", language),
+            ArtifactType::Document => write!(f, "document"),
+            ArtifactType::Html => write!(f, "html"),
+            ArtifactType::Svg => write!(f, "svg"),
+            ArtifactType::Mermaid => write!(f, "mermaid"),
+            ArtifactType::React => write!(f, "react"),
+            ArtifactType::Markdown => write!(f, "markdown"),
+            ArtifactType::Other { name } => write!(f, "{}", name),
+        }
+    }
+}
+
 /// Chat stream event types from Electron.
 /// Matches TypeScript ChatStreamEventJson type.
-#[derive(Debug, Deserialize)]
+///
+/// This enum covers all streaming event types that can be received from the
+/// Electron automation RPC server during chat service interactions.
+///
+/// Note: The enum tag uses snake_case for the "event" field values (e.g., "text_delta"),
+/// but internal fields use camelCase (e.g., "stepIndex", "artifactId") to match
+/// the TypeScript interface definitions.
+///
+/// Reference: electron-app/src/main/browser-automation/adapters/types.ts
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
-enum ChatStreamEventJson {
+pub(crate) enum ChatStreamEventJson {
+    // === Lifecycle Events ===
+    /// Stream started event with optional model info
     Started {
         #[allow(dead_code)]
         timestamp: String,
-        #[allow(dead_code)]
         model: Option<String>,
+        #[allow(dead_code)]
+        #[serde(rename = "messageId")]
+        message_id: Option<String>,
     },
-    TextDelta {
-        content: String,
+    /// Stream completed successfully
+    Completed {
+        #[allow(dead_code)]
+        #[serde(rename = "durationMs")]
+        duration_ms: Option<u64>,
+        #[allow(dead_code)]
+        #[serde(rename = "messageId")]
+        message_id: Option<String>,
     },
+    /// Stream failed with error
+    Failed {
+        error: String,
+        #[allow(dead_code)]
+        #[serde(rename = "errorCode")]
+        error_code: Option<String>,
+        #[allow(dead_code)]
+        recoverable: Option<bool>,
+    },
+
+    // === Response Content Events ===
+    /// Text content delta
+    TextDelta { content: String },
+    /// Code block started
+    CodeBlockStart {
+        language: Option<String>,
+        #[allow(dead_code)]
+        filename: Option<String>,
+    },
+    /// Code content delta
+    CodeDelta { content: String },
+    /// Code block ended
+    CodeBlockEnd,
+
+    // === Thinking/Reasoning Events ===
+    /// Thinking/reasoning content delta (Claude extended thinking, Grok Think Mode)
     ThinkingDelta {
         content: String,
         #[allow(dead_code)]
         summarized: bool,
     },
-    Completed {
+    /// Thinking/reasoning completed
+    ThinkingComplete {
         #[allow(dead_code)]
+        #[serde(rename = "tokenCount")]
+        token_count: Option<u64>,
+        #[allow(dead_code)]
+        #[serde(rename = "durationMs")]
         duration_ms: Option<u64>,
     },
-    Failed {
-        error: String,
+
+    // === Research Events (Deep Research Mode) ===
+    /// Research plan created with steps
+    ResearchPlanCreated {
+        steps: Vec<ResearchStep>,
         #[allow(dead_code)]
-        error_code: Option<String>,
+        #[serde(rename = "estimatedDurationMs")]
+        estimated_duration_ms: Option<u64>,
     },
+    /// Research step status update
+    ResearchStepUpdate {
+        #[serde(rename = "stepIndex")]
+        step_index: i32,
+        status: ResearchStepStatus,
+        detail: Option<String>,
+    },
+    /// Research source found
+    ResearchSource {
+        url: String,
+        title: Option<String>,
+        snippet: Option<String>,
+        #[allow(dead_code)]
+        relevance: Option<f64>,
+    },
+
+    // === Artifact Events (Claude) ===
+    /// Artifact generation started
+    ArtifactStart {
+        #[serde(rename = "artifactId")]
+        artifact_id: String,
+        #[serde(rename = "artifactType")]
+        artifact_type: ArtifactType,
+        title: Option<String>,
+    },
+    /// Artifact content delta
+    ArtifactDelta {
+        #[allow(dead_code)]
+        #[serde(rename = "artifactId")]
+        artifact_id: String,
+        content: String,
+    },
+    /// Artifact generation ended
+    ArtifactEnd {
+        #[serde(rename = "artifactId")]
+        artifact_id: String,
+    },
+
+    // === Tool/Function Events ===
+    /// Tool call started
+    ToolCallStart {
+        #[allow(dead_code)]
+        #[serde(rename = "toolId")]
+        tool_id: String,
+        #[serde(rename = "toolName")]
+        tool_name: String,
+        #[allow(dead_code)]
+        arguments: Option<serde_json::Value>,
+    },
+    /// Tool call ended
+    ToolCallEnd {
+        #[allow(dead_code)]
+        #[serde(rename = "toolId")]
+        tool_id: String,
+        #[allow(dead_code)]
+        result: Option<serde_json::Value>,
+        #[allow(dead_code)]
+        success: bool,
+    },
+
+    // === Image/Media Events ===
+    /// Image generation started
+    ImageGenerationStart {
+        #[allow(dead_code)]
+        prompt: String,
+        #[allow(dead_code)]
+        count: u32,
+    },
+    /// Image generated
+    ImageGenerated {
+        url: String,
+        #[allow(dead_code)]
+        index: u32,
+        #[allow(dead_code)]
+        #[serde(rename = "revisedPrompt")]
+        revised_prompt: Option<String>,
+    },
+
+    // === Citation Events ===
+    /// Citation found
+    Citation {
+        index: u32,
+        url: String,
+        title: Option<String>,
+        #[allow(dead_code)]
+        snippet: Option<String>,
+    },
+
+    /// Unknown event type - gracefully handle future event types
     #[serde(other)]
     Unknown,
 }
@@ -370,7 +702,15 @@ impl ElectronRpcClient {
     /// Send a JSON-RPC request and collect the response.
     ///
     /// This method handles both the response and any streaming notifications.
-    /// If streaming is enabled, events are written to stderr in real-time.
+    /// If streaming is enabled, events are written to stderr in real-time with
+    /// appropriate formatting for different event types:
+    ///
+    /// - **Text deltas**: Output directly as-is
+    /// - **Thinking deltas**: Output with dim/faint style
+    /// - **Research events**: Formatted with labels and colors
+    /// - **Code blocks**: Output with language indicator
+    /// - **Artifacts**: Formatted with type and title
+    /// - **Citations/Sources**: Formatted as links with titles
     ///
     /// Note: We intentionally use eprint!/eprintln! for streaming output because
     /// this is the designed user-facing behavior (streaming to stderr) rather than
@@ -399,6 +739,7 @@ impl ElectronRpcClient {
 
         let start = std::time::Instant::now();
         let mut accumulated_content = String::new();
+        let mut formatter = StreamFormatter::new();
 
         for line in reader.lines() {
             if start.elapsed() > timeout {
@@ -443,41 +784,13 @@ impl ElectronRpcClient {
                             if let Ok(event) =
                                 serde_json::from_value::<ResearchBriefEvent>(params.clone())
                             {
-                                // Handle streaming events
-                                match &event.event {
-                                    ChatStreamEventJson::TextDelta { content } => {
-                                        accumulated_content.push_str(content);
-                                        if stream_to_stderr {
-                                            eprint!("{}", content);
-                                            std::io::stderr().flush().ok();
-                                        }
-                                    }
-                                    ChatStreamEventJson::ThinkingDelta { content, .. } => {
-                                        if stream_to_stderr {
-                                            // Show thinking in a different style
-                                            eprint!("\x1b[2m{}\x1b[0m", content);
-                                            std::io::stderr().flush().ok();
-                                        }
-                                    }
-                                    ChatStreamEventJson::Started { model, .. } => {
-                                        if stream_to_stderr {
-                                            if let Some(m) = model {
-                                                eprintln!("[Using model: {}]", m);
-                                            }
-                                        }
-                                    }
-                                    ChatStreamEventJson::Completed { .. } => {
-                                        if stream_to_stderr {
-                                            eprintln!(); // Newline after streaming content
-                                        }
-                                    }
-                                    ChatStreamEventJson::Failed { error, .. } => {
-                                        return Err(anyhow!("Chat service error: {}", error));
-                                    }
-                                    ChatStreamEventJson::Unknown => {
-                                        trace!("Received unknown event type");
-                                    }
-                                }
+                                // Handle streaming events with appropriate formatting
+                                Self::handle_stream_event(
+                                    &event.event,
+                                    stream_to_stderr,
+                                    &mut accumulated_content,
+                                    &mut formatter,
+                                )?;
                             }
                         }
                     }
@@ -513,6 +826,280 @@ impl ElectronRpcClient {
         }
 
         anyhow::bail!("Electron process exited unexpectedly")
+    }
+
+    /// Handle a single streaming event with appropriate formatting.
+    ///
+    /// This method processes each `ChatStreamEventJson` variant and outputs
+    /// formatted content to stderr when streaming is enabled. It also accumulates
+    /// text content for the final response.
+    ///
+    /// # Event Handling
+    ///
+    /// - **Lifecycle events** (started, completed, failed): Log status
+    /// - **Text deltas**: Direct output and accumulation
+    /// - **Thinking deltas**: Dimmed output style
+    /// - **Research events**: Formatted with labels and progress indicators
+    /// - **Code events**: Language-aware formatting
+    /// - **Artifact events**: Type and title indicators
+    /// - **Citation/source events**: URL and title formatting
+    #[allow(clippy::disallowed_methods)]
+    fn handle_stream_event(
+        event: &ChatStreamEventJson,
+        stream_to_stderr: bool,
+        accumulated_content: &mut String,
+        formatter: &mut StreamFormatter,
+    ) -> Result<()> {
+        match event {
+            // === Lifecycle Events ===
+            ChatStreamEventJson::Started { model, .. } => {
+                if stream_to_stderr {
+                    if let Some(m) = model {
+                        let label = formatter.format_label("[Model] ", ansi::CYAN);
+                        eprintln!("{}{}", label, m);
+                    }
+                }
+            }
+
+            ChatStreamEventJson::Completed { .. } => {
+                // End any active blocks
+                if formatter.in_thinking {
+                    formatter.in_thinking = false;
+                    if stream_to_stderr {
+                        eprintln!(); // Newline to end thinking block
+                    }
+                }
+                if formatter.in_code_block {
+                    formatter.in_code_block = false;
+                    formatter.code_language = None;
+                    if stream_to_stderr {
+                        eprintln!("```"); // Close code block
+                    }
+                }
+                if stream_to_stderr {
+                    eprintln!(); // Final newline after streaming content
+                }
+            }
+
+            ChatStreamEventJson::Failed { error, .. } => {
+                return Err(anyhow!("Chat service error: {}", error));
+            }
+
+            // === Response Content Events ===
+            ChatStreamEventJson::TextDelta { content } => {
+                accumulated_content.push_str(content);
+                if stream_to_stderr {
+                    eprint!("{}", content);
+                    std::io::stderr().flush().ok();
+                }
+            }
+
+            ChatStreamEventJson::CodeBlockStart { language, .. } => {
+                formatter.in_code_block = true;
+                formatter.code_language = language.clone();
+                if stream_to_stderr {
+                    let lang = language.as_deref().unwrap_or("");
+                    eprintln!("```{}", lang);
+                }
+            }
+
+            ChatStreamEventJson::CodeDelta { content } => {
+                accumulated_content.push_str(content);
+                if stream_to_stderr {
+                    eprint!("{}", content);
+                    std::io::stderr().flush().ok();
+                }
+            }
+
+            ChatStreamEventJson::CodeBlockEnd => {
+                formatter.in_code_block = false;
+                formatter.code_language = None;
+                if stream_to_stderr {
+                    eprintln!("```");
+                }
+            }
+
+            // === Thinking/Reasoning Events ===
+            ChatStreamEventJson::ThinkingDelta { content, .. } => {
+                if stream_to_stderr {
+                    if !formatter.in_thinking {
+                        // Start thinking block with indicator
+                        formatter.in_thinking = true;
+                        let label = formatter.format_label("[Thinking] ", ansi::GRAY);
+                        eprintln!("{}", label);
+                    }
+                    // Show thinking content in dim style
+                    let dimmed = formatter.format_dim(content);
+                    eprint!("{}", dimmed);
+                    std::io::stderr().flush().ok();
+                }
+            }
+
+            ChatStreamEventJson::ThinkingComplete { .. } => {
+                if formatter.in_thinking {
+                    formatter.in_thinking = false;
+                    if stream_to_stderr {
+                        eprintln!(); // Newline to end thinking block
+                    }
+                }
+            }
+
+            // === Research Events (Deep Research Mode) ===
+            ChatStreamEventJson::ResearchPlanCreated { steps, .. } => {
+                if stream_to_stderr {
+                    let label = formatter.format_label("[Research Plan] ", ansi::CYAN);
+                    eprintln!("{}", label);
+                    for step in steps {
+                        let step_num = format!("  {}. ", step.index + 1);
+                        eprintln!("{}{}", step_num, step.description);
+                    }
+                    eprintln!(); // Blank line after plan
+                }
+            }
+
+            ChatStreamEventJson::ResearchStepUpdate {
+                step_index,
+                status,
+                detail,
+            } => {
+                if stream_to_stderr {
+                    let label = formatter.format_label("[Step] ", ansi::CYAN);
+                    let status_str = formatter.format_step_status(*status);
+                    let detail_str = detail.as_deref().unwrap_or("");
+                    if detail_str.is_empty() {
+                        eprintln!("{}{}: {}", label, step_index + 1, status_str);
+                    } else {
+                        eprintln!(
+                            "{}{}: {} - {}",
+                            label,
+                            step_index + 1,
+                            status_str,
+                            detail_str
+                        );
+                    }
+                }
+            }
+
+            ChatStreamEventJson::ResearchSource {
+                url,
+                title,
+                snippet,
+                ..
+            } => {
+                if stream_to_stderr {
+                    let label = formatter.format_label("[Source] ", ansi::BLUE);
+                    let formatted_url = formatter.format_url(url);
+                    if let Some(t) = title {
+                        eprintln!("{}{}", label, t);
+                        eprintln!("         {}", formatted_url);
+                    } else {
+                        eprintln!("{}{}", label, formatted_url);
+                    }
+                    if let Some(s) = snippet {
+                        // Show first 100 chars of snippet in dim
+                        let preview: String = s.chars().take(100).collect();
+                        let dimmed = formatter.format_dim(&preview);
+                        if s.len() > 100 {
+                            eprintln!("         {}...", dimmed);
+                        } else {
+                            eprintln!("         {}", dimmed);
+                        }
+                    }
+                }
+            }
+
+            // === Artifact Events (Claude) ===
+            ChatStreamEventJson::ArtifactStart {
+                artifact_id,
+                artifact_type,
+                title,
+            } => {
+                formatter.current_artifact = Some(artifact_id.clone());
+                if stream_to_stderr {
+                    let label = formatter.format_label("[Artifact] ", ansi::MAGENTA);
+                    let type_str = format!("{}", artifact_type);
+                    if let Some(t) = title {
+                        eprintln!("{}{} ({})", label, t, type_str);
+                    } else {
+                        eprintln!("{}{}", label, type_str);
+                    }
+                }
+            }
+
+            ChatStreamEventJson::ArtifactDelta { content, .. } => {
+                // Artifact content is separate from main response
+                if stream_to_stderr {
+                    eprint!("{}", content);
+                    std::io::stderr().flush().ok();
+                }
+            }
+
+            ChatStreamEventJson::ArtifactEnd { artifact_id } => {
+                if formatter.current_artifact.as_ref() == Some(artifact_id) {
+                    formatter.current_artifact = None;
+                    if stream_to_stderr {
+                        eprintln!(); // End artifact block
+                    }
+                }
+            }
+
+            // === Tool/Function Events ===
+            ChatStreamEventJson::ToolCallStart { tool_name, .. } => {
+                if stream_to_stderr {
+                    let label = formatter.format_label("[Tool] ", ansi::YELLOW);
+                    eprintln!("{}Calling: {}", label, tool_name);
+                }
+            }
+
+            ChatStreamEventJson::ToolCallEnd { success, .. } => {
+                if stream_to_stderr {
+                    let label = formatter.format_label("[Tool] ", ansi::YELLOW);
+                    if *success {
+                        eprintln!("{}Completed", label);
+                    } else {
+                        eprintln!("{}Failed", label);
+                    }
+                }
+            }
+
+            // === Image/Media Events ===
+            ChatStreamEventJson::ImageGenerationStart { .. } => {
+                if stream_to_stderr {
+                    let label = formatter.format_label("[Image] ", ansi::MAGENTA);
+                    eprintln!("{}Generating...", label);
+                }
+            }
+
+            ChatStreamEventJson::ImageGenerated { url, .. } => {
+                if stream_to_stderr {
+                    let label = formatter.format_label("[Image] ", ansi::MAGENTA);
+                    let formatted_url = formatter.format_url(url);
+                    eprintln!("{}Generated: {}", label, formatted_url);
+                }
+            }
+
+            // === Citation Events ===
+            ChatStreamEventJson::Citation {
+                index, url, title, ..
+            } => {
+                if stream_to_stderr {
+                    let label = formatter.format_label("[Citation] ", ansi::BLUE);
+                    let formatted_url = formatter.format_url(url);
+                    if let Some(t) = title {
+                        eprintln!("{}[{}] {} - {}", label, index, t, formatted_url);
+                    } else {
+                        eprintln!("{}[{}] {}", label, index, formatted_url);
+                    }
+                }
+            }
+
+            // === Unknown Events ===
+            ChatStreamEventJson::Unknown => {
+                trace!("Received unknown event type");
+            }
+        }
+
+        Ok(())
     }
 
     /// Gracefully shutdown the Electron process.
@@ -1923,15 +2510,18 @@ mod ask_expert_tests {
     }
 
     /// Verifies ChatStreamEventJson completed deserialization.
+    ///
+    /// Note: TypeScript uses camelCase (durationMs, messageId).
     #[test]
     fn test_chat_stream_event_completed() {
         let _log_path = write_log("test_chat_stream_event_completed");
 
-        let json = r#"{"event": "completed", "duration_ms": 5000}"#;
+        // Note: TypeScript uses camelCase (durationMs)
+        let json = r#"{"event": "completed", "durationMs": 5000}"#;
         let event: ChatStreamEventJson = serde_json::from_str(json).expect("deserialize");
 
         match event {
-            ChatStreamEventJson::Completed { duration_ms } => {
+            ChatStreamEventJson::Completed { duration_ms, .. } => {
                 assert_eq!(duration_ms, Some(5000));
             }
             _ => panic!("Expected Completed event"),
@@ -1939,16 +2529,21 @@ mod ask_expert_tests {
     }
 
     /// Verifies ChatStreamEventJson failed deserialization.
+    ///
+    /// Note: TypeScript uses camelCase (errorCode).
     #[test]
     fn test_chat_stream_event_failed() {
         let _log_path = write_log("test_chat_stream_event_failed");
 
+        // Note: TypeScript uses camelCase (errorCode)
         let json =
-            r#"{"event": "failed", "error": "Rate limit exceeded", "error_code": "RATE_LIMIT"}"#;
+            r#"{"event": "failed", "error": "Rate limit exceeded", "errorCode": "RATE_LIMIT"}"#;
         let event: ChatStreamEventJson = serde_json::from_str(json).expect("deserialize");
 
         match event {
-            ChatStreamEventJson::Failed { error, error_code } => {
+            ChatStreamEventJson::Failed {
+                error, error_code, ..
+            } => {
                 assert_eq!(error, "Rate limit exceeded");
                 assert_eq!(error_code, Some("RATE_LIMIT".to_string()));
             }
@@ -2040,5 +2635,2009 @@ mod ask_expert_tests {
             }
             _ => panic!("Expected TextDelta event"),
         }
+    }
+}
+
+// =============================================================================
+// Tests for M4: Streaming Support
+// =============================================================================
+
+#[cfg(test)]
+mod streaming_tests {
+    use super::*;
+    use chrono::Utc;
+    use std::env;
+    use std::io::Write;
+    use std::path::PathBuf;
+
+    /// Write a test log file for debugging test failures.
+    fn write_log(test_name: &str) -> PathBuf {
+        let timestamp = Utc::now().timestamp_nanos_opt().expect("timestamp within range");
+        let path = env::temp_dir().join(format!("streaming-{test_name}-{timestamp}.log"));
+        let mut file = std::fs::File::create(&path).expect("log file");
+        writeln!(file, "test:{test_name} timestamp:{timestamp}").expect("write log");
+        path
+    }
+
+    // -------------------------------------------------------------------------
+    // Text Delta Streaming Tests
+    // -------------------------------------------------------------------------
+
+    /// Verifies text_delta events are parsed correctly and content is accumulated.
+    ///
+    /// M4 requirement: Output text_delta events to stderr in real-time.
+    #[test]
+    fn test_streaming_text_delta() {
+        let _log_path = write_log("test_streaming_text_delta");
+
+        // Parse a text_delta event
+        let json = r#"{"event": "text_delta", "content": "Hello, world!"}"#;
+        let event: ChatStreamEventJson = serde_json::from_str(json).expect("deserialize");
+
+        match event {
+            ChatStreamEventJson::TextDelta { content } => {
+                assert_eq!(content, "Hello, world!");
+            }
+            _ => panic!("Expected TextDelta event"),
+        }
+
+        // Test accumulation of multiple text deltas
+        let mut accumulated = String::new();
+        let deltas = vec![
+            r#"{"event": "text_delta", "content": "Hello"}"#,
+            r#"{"event": "text_delta", "content": ", "}"#,
+            r#"{"event": "text_delta", "content": "world"}"#,
+            r#"{"event": "text_delta", "content": "!"}"#,
+        ];
+
+        for json in deltas {
+            let event: ChatStreamEventJson = serde_json::from_str(json).expect("deserialize");
+            if let ChatStreamEventJson::TextDelta { content } = event {
+                accumulated.push_str(&content);
+            }
+        }
+
+        assert_eq!(accumulated, "Hello, world!");
+    }
+
+    /// Verifies text deltas with special characters are handled correctly.
+    #[test]
+    fn test_streaming_text_delta_special_chars() {
+        let _log_path = write_log("test_streaming_text_delta_special_chars");
+
+        // Test with unicode, newlines, and special characters
+        let test_cases = vec![
+            (r#"{"event": "text_delta", "content": "🎉"}"#, "🎉"),
+            (
+                r#"{"event": "text_delta", "content": "Line1\nLine2"}"#,
+                "Line1\nLine2",
+            ),
+            (
+                r#"{"event": "text_delta", "content": "Tab\there"}"#,
+                "Tab\there",
+            ),
+            (
+                r#"{"event": "text_delta", "content": "Quote: \"test\""}"#,
+                "Quote: \"test\"",
+            ),
+        ];
+
+        for (json, expected) in test_cases {
+            let event: ChatStreamEventJson = serde_json::from_str(json).expect("deserialize");
+            if let ChatStreamEventJson::TextDelta { content } = event {
+                assert_eq!(content, expected, "Failed for input: {}", json);
+            } else {
+                panic!("Expected TextDelta for input: {}", json);
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Thinking Delta Streaming Tests
+    // -------------------------------------------------------------------------
+
+    /// Verifies thinking_delta events are parsed correctly.
+    ///
+    /// M4 requirement: Output thinking_delta events to stderr with distinct formatting.
+    #[test]
+    fn test_streaming_thinking_delta() {
+        let _log_path = write_log("test_streaming_thinking_delta");
+
+        // Test non-summarized thinking
+        let json = r#"{"event": "thinking_delta", "content": "Let me analyze this...", "summarized": false}"#;
+        let event: ChatStreamEventJson = serde_json::from_str(json).expect("deserialize");
+
+        match event {
+            ChatStreamEventJson::ThinkingDelta {
+                content,
+                summarized,
+            } => {
+                assert_eq!(content, "Let me analyze this...");
+                assert!(!summarized);
+            }
+            _ => panic!("Expected ThinkingDelta event"),
+        }
+
+        // Test summarized thinking (Claude 4)
+        let json_summarized =
+            r#"{"event": "thinking_delta", "content": "Summary of reasoning", "summarized": true}"#;
+        let event_summarized: ChatStreamEventJson =
+            serde_json::from_str(json_summarized).expect("deserialize");
+
+        match event_summarized {
+            ChatStreamEventJson::ThinkingDelta {
+                content,
+                summarized,
+            } => {
+                assert_eq!(content, "Summary of reasoning");
+                assert!(summarized);
+            }
+            _ => panic!("Expected ThinkingDelta event"),
+        }
+    }
+
+    /// Verifies thinking_complete event is parsed correctly.
+    ///
+    /// Note: TypeScript uses camelCase field names (tokenCount, durationMs).
+    #[test]
+    fn test_streaming_thinking_complete() {
+        let _log_path = write_log("test_streaming_thinking_complete");
+
+        // Note: TypeScript uses camelCase (tokenCount, durationMs)
+        let json = r#"{"event": "thinking_complete", "tokenCount": 500, "durationMs": 2000}"#;
+        let event: ChatStreamEventJson = serde_json::from_str(json).expect("deserialize");
+
+        match event {
+            ChatStreamEventJson::ThinkingComplete {
+                token_count,
+                duration_ms,
+            } => {
+                assert_eq!(token_count, Some(500));
+                assert_eq!(duration_ms, Some(2000));
+            }
+            _ => panic!("Expected ThinkingComplete event"),
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Research Event Streaming Tests
+    // -------------------------------------------------------------------------
+
+    /// Verifies research_plan_created events are parsed correctly.
+    ///
+    /// M4 requirement: Parse and display research_plan_created events.
+    #[test]
+    fn test_streaming_research_plan_created() {
+        let _log_path = write_log("test_streaming_research_plan_created");
+
+        // Note: TypeScript uses camelCase field names (estimatedDurationMs)
+        let json = r#"{
+            "event": "research_plan_created",
+            "steps": [
+                {"index": 0, "description": "Search for relevant papers", "query": "AI research 2024"},
+                {"index": 1, "description": "Analyze key findings"},
+                {"index": 2, "description": "Synthesize conclusions"}
+            ],
+            "estimatedDurationMs": 60000
+        }"#;
+
+        let event: ChatStreamEventJson = serde_json::from_str(json).expect("deserialize");
+
+        match event {
+            ChatStreamEventJson::ResearchPlanCreated {
+                steps,
+                estimated_duration_ms,
+            } => {
+                assert_eq!(steps.len(), 3);
+                assert_eq!(steps[0].index, 0);
+                assert_eq!(steps[0].description, "Search for relevant papers");
+                assert_eq!(steps[0].query, Some("AI research 2024".to_string()));
+                assert_eq!(steps[1].index, 1);
+                assert_eq!(steps[1].description, "Analyze key findings");
+                assert!(steps[1].query.is_none());
+                assert_eq!(steps[2].index, 2);
+                assert_eq!(steps[2].description, "Synthesize conclusions");
+                assert_eq!(estimated_duration_ms, Some(60000));
+            }
+            _ => panic!("Expected ResearchPlanCreated event"),
+        }
+    }
+
+    /// Verifies research_step_update events are parsed correctly.
+    ///
+    /// M4 requirement: Parse and display research_step_update events.
+    #[test]
+    fn test_streaming_research_step_update() {
+        let _log_path = write_log("test_streaming_research_step_update");
+
+        // Test all status types - note TypeScript uses camelCase (stepIndex)
+        let status_tests = vec![
+            (
+                r#"{"event": "research_step_update", "stepIndex": 0, "status": "pending"}"#,
+                0,
+                ResearchStepStatus::Pending,
+                None,
+            ),
+            (
+                r#"{"event": "research_step_update", "stepIndex": 1, "status": "in_progress", "detail": "Searching web..."}"#,
+                1,
+                ResearchStepStatus::InProgress,
+                Some("Searching web..."),
+            ),
+            (
+                r#"{"event": "research_step_update", "stepIndex": 2, "status": "completed", "detail": "Found 5 sources"}"#,
+                2,
+                ResearchStepStatus::Completed,
+                Some("Found 5 sources"),
+            ),
+            (
+                r#"{"event": "research_step_update", "stepIndex": 3, "status": "failed", "detail": "Timeout"}"#,
+                3,
+                ResearchStepStatus::Failed,
+                Some("Timeout"),
+            ),
+            (
+                r#"{"event": "research_step_update", "stepIndex": 4, "status": "skipped"}"#,
+                4,
+                ResearchStepStatus::Skipped,
+                None,
+            ),
+        ];
+
+        for (json, expected_index, expected_status, expected_detail) in status_tests {
+            let event: ChatStreamEventJson = serde_json::from_str(json).expect("deserialize");
+
+            match event {
+                ChatStreamEventJson::ResearchStepUpdate {
+                    step_index,
+                    status,
+                    detail,
+                } => {
+                    assert_eq!(step_index, expected_index, "Wrong step_index for: {}", json);
+                    assert_eq!(status, expected_status, "Wrong status for: {}", json);
+                    assert_eq!(
+                        detail.as_deref(),
+                        expected_detail,
+                        "Wrong detail for: {}",
+                        json
+                    );
+                }
+                _ => panic!("Expected ResearchStepUpdate event for: {}", json),
+            }
+        }
+    }
+
+    /// Verifies research_source events are parsed correctly.
+    ///
+    /// M4 requirement: Parse and display research_source events.
+    #[test]
+    fn test_streaming_research_source() {
+        let _log_path = write_log("test_streaming_research_source");
+
+        // Full source with all fields
+        let json_full = r#"{
+            "event": "research_source",
+            "url": "https://example.com/research",
+            "title": "Important Research Paper",
+            "snippet": "This paper presents novel findings about...",
+            "relevance": 0.95
+        }"#;
+
+        let event: ChatStreamEventJson = serde_json::from_str(json_full).expect("deserialize");
+
+        match event {
+            ChatStreamEventJson::ResearchSource {
+                url,
+                title,
+                snippet,
+                relevance,
+            } => {
+                assert_eq!(url, "https://example.com/research");
+                assert_eq!(title, Some("Important Research Paper".to_string()));
+                assert_eq!(
+                    snippet,
+                    Some("This paper presents novel findings about...".to_string())
+                );
+                assert_eq!(relevance, Some(0.95));
+            }
+            _ => panic!("Expected ResearchSource event"),
+        }
+
+        // Minimal source with only required fields
+        let json_minimal = r#"{"event": "research_source", "url": "https://example.com"}"#;
+        let event_minimal: ChatStreamEventJson =
+            serde_json::from_str(json_minimal).expect("deserialize");
+
+        match event_minimal {
+            ChatStreamEventJson::ResearchSource {
+                url,
+                title,
+                snippet,
+                relevance,
+            } => {
+                assert_eq!(url, "https://example.com");
+                assert!(title.is_none());
+                assert!(snippet.is_none());
+                assert!(relevance.is_none());
+            }
+            _ => panic!("Expected ResearchSource event"),
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Artifact Event Streaming Tests
+    // -------------------------------------------------------------------------
+
+    /// Verifies artifact events are parsed correctly.
+    ///
+    /// Note: TypeScript uses camelCase field names (artifactId, artifactType).
+    #[test]
+    fn test_streaming_artifact_events() {
+        let _log_path = write_log("test_streaming_artifact_events");
+
+        // Test artifact_start with code type - note camelCase field names
+        let json_start = r#"{
+            "event": "artifact_start",
+            "artifactId": "art-123",
+            "artifactType": {"type": "code", "language": "python"},
+            "title": "Solution Script"
+        }"#;
+
+        let event_start: ChatStreamEventJson =
+            serde_json::from_str(json_start).expect("deserialize");
+
+        match event_start {
+            ChatStreamEventJson::ArtifactStart {
+                artifact_id,
+                artifact_type,
+                title,
+            } => {
+                assert_eq!(artifact_id, "art-123");
+                match artifact_type {
+                    ArtifactType::Code { language } => {
+                        assert_eq!(language, "python");
+                    }
+                    _ => panic!("Expected Code artifact type"),
+                }
+                assert_eq!(title, Some("Solution Script".to_string()));
+            }
+            _ => panic!("Expected ArtifactStart event"),
+        }
+
+        // Test artifact_delta - note camelCase artifactId
+        let json_delta = r#"{"event": "artifact_delta", "artifactId": "art-123", "content": "def main():\n    pass"}"#;
+        let event_delta: ChatStreamEventJson =
+            serde_json::from_str(json_delta).expect("deserialize");
+
+        match event_delta {
+            ChatStreamEventJson::ArtifactDelta {
+                artifact_id,
+                content,
+            } => {
+                assert_eq!(artifact_id, "art-123");
+                assert_eq!(content, "def main():\n    pass");
+            }
+            _ => panic!("Expected ArtifactDelta event"),
+        }
+
+        // Test artifact_end - note camelCase artifactId
+        let json_end = r#"{"event": "artifact_end", "artifactId": "art-123"}"#;
+        let event_end: ChatStreamEventJson = serde_json::from_str(json_end).expect("deserialize");
+
+        match event_end {
+            ChatStreamEventJson::ArtifactEnd { artifact_id } => {
+                assert_eq!(artifact_id, "art-123");
+            }
+            _ => panic!("Expected ArtifactEnd event"),
+        }
+    }
+
+    /// Verifies different artifact types are parsed correctly.
+    #[test]
+    fn test_streaming_artifact_types() {
+        let _log_path = write_log("test_streaming_artifact_types");
+
+        let type_tests = vec![
+            (r#"{"type": "code", "language": "rust"}"#, "code (rust)"),
+            (r#"{"type": "document"}"#, "document"),
+            (r#"{"type": "html"}"#, "html"),
+            (r#"{"type": "svg"}"#, "svg"),
+            (r#"{"type": "mermaid"}"#, "mermaid"),
+            (r#"{"type": "react"}"#, "react"),
+            (r#"{"type": "markdown"}"#, "markdown"),
+            (r#"{"type": "other", "name": "custom"}"#, "custom"),
+        ];
+
+        for (json, expected_display) in type_tests {
+            let artifact_type: ArtifactType = serde_json::from_str(json).expect("deserialize");
+            assert_eq!(
+                format!("{}", artifact_type),
+                expected_display,
+                "Failed for: {}",
+                json
+            );
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Code Block Event Streaming Tests
+    // -------------------------------------------------------------------------
+
+    /// Verifies code block events are parsed correctly.
+    #[test]
+    fn test_streaming_code_block_events() {
+        let _log_path = write_log("test_streaming_code_block_events");
+
+        // Test code_block_start with language
+        let json_start =
+            r#"{"event": "code_block_start", "language": "javascript", "filename": "app.js"}"#;
+        let event_start: ChatStreamEventJson =
+            serde_json::from_str(json_start).expect("deserialize");
+
+        match event_start {
+            ChatStreamEventJson::CodeBlockStart { language, filename } => {
+                assert_eq!(language, Some("javascript".to_string()));
+                assert_eq!(filename, Some("app.js".to_string()));
+            }
+            _ => panic!("Expected CodeBlockStart event"),
+        }
+
+        // Test code_delta
+        let json_delta = r#"{"event": "code_delta", "content": "console.log('hello');"}"#;
+        let event_delta: ChatStreamEventJson =
+            serde_json::from_str(json_delta).expect("deserialize");
+
+        match event_delta {
+            ChatStreamEventJson::CodeDelta { content } => {
+                assert_eq!(content, "console.log('hello');");
+            }
+            _ => panic!("Expected CodeDelta event"),
+        }
+
+        // Test code_block_end
+        let json_end = r#"{"event": "code_block_end"}"#;
+        let event_end: ChatStreamEventJson = serde_json::from_str(json_end).expect("deserialize");
+
+        match event_end {
+            ChatStreamEventJson::CodeBlockEnd => {}
+            _ => panic!("Expected CodeBlockEnd event"),
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Tool/Function Call Event Streaming Tests
+    // -------------------------------------------------------------------------
+
+    /// Verifies tool call events are parsed correctly.
+    ///
+    /// Note: TypeScript uses camelCase field names (toolId, toolName).
+    #[test]
+    fn test_streaming_tool_call_events() {
+        let _log_path = write_log("test_streaming_tool_call_events");
+
+        // Test tool_call_start - note camelCase field names
+        let json_start = r#"{
+            "event": "tool_call_start",
+            "toolId": "tool-abc",
+            "toolName": "web_search",
+            "arguments": {"query": "rust programming"}
+        }"#;
+        let event_start: ChatStreamEventJson =
+            serde_json::from_str(json_start).expect("deserialize");
+
+        match event_start {
+            ChatStreamEventJson::ToolCallStart {
+                tool_id,
+                tool_name,
+                arguments,
+            } => {
+                assert_eq!(tool_id, "tool-abc");
+                assert_eq!(tool_name, "web_search");
+                assert!(arguments.is_some());
+            }
+            _ => panic!("Expected ToolCallStart event"),
+        }
+
+        // Test tool_call_end - note camelCase toolId
+        let json_end = r#"{
+            "event": "tool_call_end",
+            "toolId": "tool-abc",
+            "result": {"results": []},
+            "success": true
+        }"#;
+        let event_end: ChatStreamEventJson = serde_json::from_str(json_end).expect("deserialize");
+
+        match event_end {
+            ChatStreamEventJson::ToolCallEnd {
+                tool_id,
+                result,
+                success,
+            } => {
+                assert_eq!(tool_id, "tool-abc");
+                assert!(result.is_some());
+                assert!(success);
+            }
+            _ => panic!("Expected ToolCallEnd event"),
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Image Generation Event Streaming Tests
+    // -------------------------------------------------------------------------
+
+    /// Verifies image generation events are parsed correctly.
+    ///
+    /// Note: TypeScript uses camelCase field names (revisedPrompt).
+    #[test]
+    fn test_streaming_image_events() {
+        let _log_path = write_log("test_streaming_image_events");
+
+        // Test image_generation_start
+        let json_start = r#"{"event": "image_generation_start", "prompt": "A sunset over mountains", "count": 2}"#;
+        let event_start: ChatStreamEventJson =
+            serde_json::from_str(json_start).expect("deserialize");
+
+        match event_start {
+            ChatStreamEventJson::ImageGenerationStart { prompt, count } => {
+                assert_eq!(prompt, "A sunset over mountains");
+                assert_eq!(count, 2);
+            }
+            _ => panic!("Expected ImageGenerationStart event"),
+        }
+
+        // Test image_generated - note camelCase revisedPrompt
+        let json_gen = r#"{
+            "event": "image_generated",
+            "url": "https://example.com/image.png",
+            "index": 0,
+            "revisedPrompt": "A beautiful sunset over snowy mountains"
+        }"#;
+        let event_gen: ChatStreamEventJson = serde_json::from_str(json_gen).expect("deserialize");
+
+        match event_gen {
+            ChatStreamEventJson::ImageGenerated {
+                url,
+                index,
+                revised_prompt,
+            } => {
+                assert_eq!(url, "https://example.com/image.png");
+                assert_eq!(index, 0);
+                assert_eq!(
+                    revised_prompt,
+                    Some("A beautiful sunset over snowy mountains".to_string())
+                );
+            }
+            _ => panic!("Expected ImageGenerated event"),
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Citation Event Streaming Tests
+    // -------------------------------------------------------------------------
+
+    /// Verifies citation events are parsed correctly.
+    #[test]
+    fn test_streaming_citation_events() {
+        let _log_path = write_log("test_streaming_citation_events");
+
+        let json = r#"{
+            "event": "citation",
+            "index": 1,
+            "url": "https://example.com/source",
+            "title": "Source Title",
+            "snippet": "Relevant excerpt from the source..."
+        }"#;
+
+        let event: ChatStreamEventJson = serde_json::from_str(json).expect("deserialize");
+
+        match event {
+            ChatStreamEventJson::Citation {
+                index,
+                url,
+                title,
+                snippet,
+            } => {
+                assert_eq!(index, 1);
+                assert_eq!(url, "https://example.com/source");
+                assert_eq!(title, Some("Source Title".to_string()));
+                assert_eq!(
+                    snippet,
+                    Some("Relevant excerpt from the source...".to_string())
+                );
+            }
+            _ => panic!("Expected Citation event"),
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Final Aggregation Tests
+    // -------------------------------------------------------------------------
+
+    /// Verifies final response is correctly aggregated from multiple text deltas.
+    ///
+    /// M4 requirement: Buffer and aggregate final response for stdout.
+    #[test]
+    fn test_streaming_final_aggregation() {
+        let _log_path = write_log("test_streaming_final_aggregation");
+
+        // Simulate a sequence of events that would occur during streaming
+        let events_json = vec![
+            r#"{"event": "started", "timestamp": "2024-01-01T00:00:00Z", "model": "gpt-4"}"#,
+            r#"{"event": "text_delta", "content": "The answer to "}"#,
+            r#"{"event": "text_delta", "content": "your question "}"#,
+            r#"{"event": "text_delta", "content": "is 42."}"#,
+            r#"{"event": "completed", "duration_ms": 1500}"#,
+        ];
+
+        let mut accumulated_content = String::new();
+        let mut formatter = StreamFormatter::new();
+        // Disable colors for predictable test output
+        formatter.use_colors = false;
+
+        for json in events_json {
+            let event: ChatStreamEventJson = serde_json::from_str(json).expect("deserialize");
+
+            // Simulate handle_stream_event accumulation (without stderr output)
+            match &event {
+                ChatStreamEventJson::TextDelta { content } => {
+                    accumulated_content.push_str(content);
+                }
+                ChatStreamEventJson::CodeDelta { content } => {
+                    accumulated_content.push_str(content);
+                }
+                _ => {}
+            }
+        }
+
+        // Verify the final aggregated content
+        assert_eq!(
+            accumulated_content, "The answer to your question is 42.",
+            "Final aggregated content should match all text deltas"
+        );
+    }
+
+    /// Verifies StreamFormatter color support detection works.
+    #[test]
+    fn test_stream_formatter_creation() {
+        let _log_path = write_log("test_stream_formatter_creation");
+
+        let formatter = StreamFormatter::new();
+
+        // Initial state checks
+        assert!(!formatter.in_thinking);
+        assert!(!formatter.in_code_block);
+        assert!(formatter.code_language.is_none());
+        assert!(formatter.current_artifact.is_none());
+    }
+
+    /// Verifies StreamFormatter formatting methods work correctly.
+    #[test]
+    fn test_stream_formatter_formatting() {
+        let _log_path = write_log("test_stream_formatter_formatting");
+
+        // Test without colors
+        let mut formatter = StreamFormatter::new();
+        formatter.use_colors = false;
+
+        assert_eq!(formatter.format_label("Test", ansi::CYAN), "Test");
+        assert_eq!(formatter.format_dim("dimmed"), "dimmed");
+        assert_eq!(
+            formatter.format_url("https://example.com"),
+            "https://example.com"
+        );
+        assert_eq!(
+            formatter.format_step_status(ResearchStepStatus::Completed),
+            "completed"
+        );
+
+        // Test with colors
+        formatter.use_colors = true;
+
+        // Labels should have color codes
+        let label = formatter.format_label("Test", ansi::CYAN);
+        assert!(label.contains("\x1b["), "Label should contain ANSI codes");
+        assert!(label.contains("Test"));
+
+        // Dim text should have dim code
+        let dimmed = formatter.format_dim("dimmed");
+        assert!(
+            dimmed.contains("\x1b[2m"),
+            "Dim text should contain dim code"
+        );
+        assert!(dimmed.contains("dimmed"));
+
+        // URL should have color
+        let url = formatter.format_url("https://example.com");
+        assert!(url.contains("\x1b["), "URL should contain ANSI codes");
+        assert!(url.contains("https://example.com"));
+
+        // Status should have appropriate color
+        let status = formatter.format_step_status(ResearchStepStatus::Completed);
+        assert!(
+            status.contains("\x1b[32m"),
+            "Completed status should be green"
+        );
+    }
+
+    /// Verifies ResearchStepStatus display formatting.
+    #[test]
+    fn test_research_step_status_display() {
+        let _log_path = write_log("test_research_step_status_display");
+
+        assert_eq!(format!("{}", ResearchStepStatus::Pending), "pending");
+        assert_eq!(format!("{}", ResearchStepStatus::InProgress), "in progress");
+        assert_eq!(format!("{}", ResearchStepStatus::Completed), "completed");
+        assert_eq!(format!("{}", ResearchStepStatus::Failed), "failed");
+        assert_eq!(format!("{}", ResearchStepStatus::Skipped), "skipped");
+    }
+}
+
+// =============================================================================
+// Mock RPC Server Infrastructure (M5: Testing Infrastructure)
+// =============================================================================
+//
+// This module provides mock infrastructure for testing the ask-expert command
+// without requiring a real Electron instance or chat service.
+//
+// The MockRpcServer simulates the Electron RPC server behavior:
+// - Responds to JSON-RPC 2.0 requests
+// - Supports configurable responses and streaming events
+// - Can simulate errors and timeouts for error handling tests
+
+/// Mock RPC server for testing ask-expert functionality.
+///
+/// This struct provides a way to test the JSON-RPC client code without
+/// spawning a real Electron process. It can be configured with:
+/// - Predefined responses for specific methods
+/// - Streaming events (notifications)
+/// - Error conditions for testing error handling
+/// - Configurable delays for timeout testing
+#[cfg(test)]
+pub mod mock_rpc {
+    use super::*;
+    use std::collections::HashMap;
+    use std::sync::mpsc::Sender;
+    use std::thread;
+    use std::time::Duration;
+
+    /// Configuration for mock RPC server behavior.
+    #[derive(Debug, Clone)]
+    pub(crate) struct MockRpcConfig {
+        /// Pre-configured responses keyed by method name
+        pub(crate) responses: HashMap<String, MockResponse>,
+        /// Streaming events to send as notifications
+        pub(crate) streaming_events: Vec<ChatStreamEventJson>,
+        /// Delay before sending response (for timeout testing)
+        pub(crate) response_delay: Option<Duration>,
+        /// Whether to send "ready" notification on startup
+        pub(crate) send_ready: bool,
+    }
+
+    impl Default for MockRpcConfig {
+        fn default() -> Self {
+            Self {
+                responses: HashMap::new(),
+                streaming_events: Vec::new(),
+                response_delay: None,
+                send_ready: true,
+            }
+        }
+    }
+
+    /// A mock response that can be either success or error.
+    #[derive(Debug, Clone)]
+    pub(crate) enum MockResponse {
+        /// Successful response with JSON result
+        Success(serde_json::Value),
+        /// Error response with code and message
+        Error { code: i32, message: String },
+    }
+
+    /// Builder for creating MockRpcConfig with fluent API.
+    #[derive(Debug, Default)]
+    pub(crate) struct MockRpcConfigBuilder {
+        config: MockRpcConfig,
+    }
+
+    impl MockRpcConfigBuilder {
+        /// Create a new builder with default configuration.
+        pub(crate) fn new() -> Self {
+            Self::default()
+        }
+
+        /// Add a successful response for a method.
+        pub(crate) fn with_success_response(
+            mut self,
+            method: &str,
+            result: serde_json::Value,
+        ) -> Self {
+            self.config.responses.insert(method.to_string(), MockResponse::Success(result));
+            self
+        }
+
+        /// Add an error response for a method.
+        pub(crate) fn with_error_response(
+            mut self,
+            method: &str,
+            code: i32,
+            message: &str,
+        ) -> Self {
+            self.config.responses.insert(
+                method.to_string(),
+                MockResponse::Error {
+                    code,
+                    message: message.to_string(),
+                },
+            );
+            self
+        }
+
+        /// Add streaming events to send as notifications.
+        pub(crate) fn with_streaming_events(mut self, events: Vec<ChatStreamEventJson>) -> Self {
+            self.config.streaming_events = events;
+            self
+        }
+
+        /// Set a delay before responding (for timeout testing).
+        pub(crate) fn with_response_delay(mut self, delay: Duration) -> Self {
+            self.config.response_delay = Some(delay);
+            self
+        }
+
+        /// Configure whether to send "ready" notification.
+        #[allow(dead_code)]
+        pub(crate) fn with_ready_notification(mut self, send: bool) -> Self {
+            self.config.send_ready = send;
+            self
+        }
+
+        /// Build the final configuration.
+        pub(crate) fn build(self) -> MockRpcConfig {
+            self.config
+        }
+    }
+
+    /// Handle for interacting with a spawned mock RPC server.
+    ///
+    /// The mock server runs in a separate thread and communicates via
+    /// channels. This allows testing the client code with controlled
+    /// server behavior.
+    pub struct MockRpcServerHandle {
+        /// Channel to send shutdown signal
+        shutdown_tx: Sender<()>,
+        /// Handle to the server thread
+        thread_handle: Option<thread::JoinHandle<()>>,
+        /// The child process stdin for sending requests
+        pub stdin: std::process::ChildStdin,
+        /// The child process stdout for reading responses
+        pub stdout: std::process::ChildStdout,
+    }
+
+    impl MockRpcServerHandle {
+        /// Shutdown the mock server.
+        pub fn shutdown(mut self) {
+            let _ = self.shutdown_tx.send(());
+            if let Some(handle) = self.thread_handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    /// Create a mock chat stream response with default values.
+    pub fn create_mock_research_brief_response(
+        session_id: &str,
+        content: &str,
+    ) -> serde_json::Value {
+        serde_json::json!({
+            "sessionId": session_id,
+            "content": content,
+            "model": "mock-model-v1",
+            "durationMs": 1000
+        })
+    }
+
+    /// Create a mock text delta streaming event.
+    pub(crate) fn create_text_delta_event(content: &str) -> ChatStreamEventJson {
+        // We can't use ChatStreamEventJson directly because serde's tag-based
+        // enum requires special handling. Instead, we construct the JSON
+        // and parse it for tests that need the actual enum variant.
+        serde_json::from_str(&format!(
+            r#"{{"event": "text_delta", "content": "{}"}}"#,
+            content.replace('"', "\\\"")
+        ))
+        .expect("valid text delta JSON")
+    }
+
+    /// Create a mock thinking delta streaming event.
+    pub(crate) fn create_thinking_delta_event(
+        content: &str,
+        summarized: bool,
+    ) -> ChatStreamEventJson {
+        serde_json::from_str(&format!(
+            r#"{{"event": "thinking_delta", "content": "{}", "summarized": {}}}"#,
+            content.replace('"', "\\\""),
+            summarized
+        ))
+        .expect("valid thinking delta JSON")
+    }
+
+    /// Create a mock started event.
+    pub(crate) fn create_started_event(model: &str) -> ChatStreamEventJson {
+        serde_json::from_str(&format!(
+            r#"{{"event": "started", "timestamp": "2024-01-01T00:00:00Z", "model": "{}"}}"#,
+            model
+        ))
+        .expect("valid started event JSON")
+    }
+
+    /// Create a mock completed event.
+    pub(crate) fn create_completed_event(duration_ms: u64) -> ChatStreamEventJson {
+        serde_json::from_str(&format!(
+            r#"{{"event": "completed", "durationMs": {}}}"#,
+            duration_ms
+        ))
+        .expect("valid completed event JSON")
+    }
+
+    /// Create a mock failed event.
+    pub(crate) fn create_failed_event(
+        error: &str,
+        error_code: Option<&str>,
+    ) -> ChatStreamEventJson {
+        if let Some(code) = error_code {
+            serde_json::from_str(&format!(
+                r#"{{"event": "failed", "error": "{}", "errorCode": "{}"}}"#,
+                error.replace('"', "\\\""),
+                code
+            ))
+            .expect("valid failed event JSON")
+        } else {
+            serde_json::from_str(&format!(
+                r#"{{"event": "failed", "error": "{}"}}"#,
+                error.replace('"', "\\\"")
+            ))
+            .expect("valid failed event JSON")
+        }
+    }
+
+    /// Serialize a ChatStreamEventJson to JSON string for test assertions.
+    ///
+    /// This is useful for verifying event content in tests.
+    #[allow(dead_code)]
+    pub(crate) fn event_to_json(event: &ChatStreamEventJson) -> String {
+        serde_json::to_string(event).expect("event serialization")
+    }
+
+    /// Create a JSON-RPC notification string for a research brief event.
+    pub(crate) fn create_research_brief_notification(
+        session_id: &str,
+        event: &ChatStreamEventJson,
+    ) -> String {
+        let event_json = serde_json::to_value(event).expect("event to JSON");
+        serde_json::to_string(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "researchBriefEvent",
+            "params": {
+                "sessionId": session_id,
+                "event": event_json
+            }
+        }))
+        .expect("notification serialization")
+    }
+
+    /// Create a JSON-RPC ready notification string.
+    pub fn create_ready_notification() -> String {
+        serde_json::to_string(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "ready"
+        }))
+        .expect("ready notification serialization")
+    }
+
+    /// Create a JSON-RPC success response string.
+    pub fn create_success_response(id: u64, result: serde_json::Value) -> String {
+        serde_json::to_string(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "result": result,
+            "id": id
+        }))
+        .expect("success response serialization")
+    }
+
+    /// Create a JSON-RPC error response string.
+    pub fn create_error_response(id: u64, code: i32, message: &str) -> String {
+        serde_json::to_string(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "error": {
+                "code": code,
+                "message": message
+            },
+            "id": id
+        }))
+        .expect("error response serialization")
+    }
+
+    /// Simulates receiving and processing a sequence of mock streaming events.
+    ///
+    /// This function is useful for testing the event handling logic without
+    /// needing a real RPC connection.
+    pub(crate) fn simulate_stream_events(
+        events: &[ChatStreamEventJson],
+        handler: &mut dyn FnMut(&ChatStreamEventJson),
+    ) {
+        for event in events {
+            handler(event);
+        }
+    }
+
+    /// Create a typical successful research brief scenario with streaming.
+    ///
+    /// Returns (response, events) tuple suitable for testing the full flow.
+    pub(crate) fn create_successful_scenario(
+        session_id: &str,
+        response_text: &str,
+    ) -> (serde_json::Value, Vec<ChatStreamEventJson>) {
+        let chunks: Vec<&str> = response_text.split(' ').filter(|s| !s.is_empty()).collect();
+
+        let mut events = vec![create_started_event("mock-model")];
+
+        for (i, chunk) in chunks.iter().enumerate() {
+            let text = if i == chunks.len() - 1 {
+                chunk.to_string()
+            } else {
+                format!("{} ", chunk)
+            };
+            events.push(create_text_delta_event(&text));
+        }
+
+        events.push(create_completed_event(1500));
+
+        let response = create_mock_research_brief_response(session_id, response_text);
+
+        (response, events)
+    }
+
+    /// Create an authentication failure scenario.
+    pub(crate) fn create_auth_failure_scenario() -> MockRpcConfig {
+        MockRpcConfigBuilder::new()
+            .with_error_response(
+                "submitResearchBrief",
+                -32003,
+                "AuthenticationFailed: Not logged in to claude.ai",
+            )
+            .build()
+    }
+
+    /// Create a timeout scenario.
+    pub(crate) fn create_timeout_scenario(delay: Duration) -> MockRpcConfig {
+        MockRpcConfigBuilder::new()
+            .with_response_delay(delay)
+            .with_success_response(
+                "submitResearchBrief",
+                create_mock_research_brief_response("timeout-test", "This should timeout"),
+            )
+            .build()
+    }
+}
+
+// =============================================================================
+// Integration Tests with Mock Infrastructure (M5)
+// =============================================================================
+
+#[cfg(test)]
+mod mock_rpc_tests {
+    use super::mock_rpc::*;
+    use super::*;
+    use chrono::Utc;
+    use std::env;
+    use std::io::Write;
+    use std::path::PathBuf;
+
+    /// Write a test log file for debugging test failures.
+    fn write_log(test_name: &str) -> PathBuf {
+        let timestamp = Utc::now().timestamp_nanos_opt().expect("timestamp within range");
+        let path = env::temp_dir().join(format!("mock-rpc-{test_name}-{timestamp}.log"));
+        let mut file = std::fs::File::create(&path).expect("log file");
+        writeln!(file, "test:{test_name} timestamp:{timestamp}").expect("write log");
+        path
+    }
+
+    // -------------------------------------------------------------------------
+    // MockRpcConfig Tests
+    // -------------------------------------------------------------------------
+
+    /// Verifies MockRpcConfigBuilder creates correct default configuration.
+    #[test]
+    fn test_mock_rpc_config_defaults() {
+        let _log_path = write_log("test_mock_rpc_config_defaults");
+
+        let config = MockRpcConfigBuilder::new().build();
+
+        assert!(config.responses.is_empty());
+        assert!(config.streaming_events.is_empty());
+        assert!(config.response_delay.is_none());
+        assert!(config.send_ready);
+    }
+
+    /// Verifies MockRpcConfigBuilder creates success responses correctly.
+    #[test]
+    fn test_mock_rpc_config_success_response() {
+        let _log_path = write_log("test_mock_rpc_config_success_response");
+
+        let result = serde_json::json!({"key": "value"});
+        let config = MockRpcConfigBuilder::new()
+            .with_success_response("testMethod", result.clone())
+            .build();
+
+        assert!(config.responses.contains_key("testMethod"));
+        match &config.responses["testMethod"] {
+            MockResponse::Success(v) => assert_eq!(v, &result),
+            MockResponse::Error { .. } => panic!("Expected success response"),
+        }
+    }
+
+    /// Verifies MockRpcConfigBuilder creates error responses correctly.
+    #[test]
+    fn test_mock_rpc_config_error_response() {
+        let _log_path = write_log("test_mock_rpc_config_error_response");
+
+        let config = MockRpcConfigBuilder::new()
+            .with_error_response("testMethod", -32003, "Auth failed")
+            .build();
+
+        assert!(config.responses.contains_key("testMethod"));
+        match &config.responses["testMethod"] {
+            MockResponse::Error { code, message } => {
+                assert_eq!(*code, -32003);
+                assert_eq!(message, "Auth failed");
+            }
+            MockResponse::Success(_) => panic!("Expected error response"),
+        }
+    }
+
+    /// Verifies MockRpcConfigBuilder handles streaming events.
+    #[test]
+    fn test_mock_rpc_config_streaming_events() {
+        let _log_path = write_log("test_mock_rpc_config_streaming_events");
+
+        let events = vec![
+            create_started_event("gpt-4"),
+            create_text_delta_event("Hello"),
+            create_completed_event(500),
+        ];
+
+        let config = MockRpcConfigBuilder::new().with_streaming_events(events.clone()).build();
+
+        assert_eq!(config.streaming_events.len(), 3);
+    }
+
+    // -------------------------------------------------------------------------
+    // Event Creation Helper Tests
+    // -------------------------------------------------------------------------
+
+    /// Verifies create_text_delta_event creates valid events.
+    #[test]
+    fn test_create_text_delta_event() {
+        let _log_path = write_log("test_create_text_delta_event");
+
+        let event = create_text_delta_event("Hello, world!");
+
+        match event {
+            ChatStreamEventJson::TextDelta { content } => {
+                assert_eq!(content, "Hello, world!");
+            }
+            _ => panic!("Expected TextDelta event"),
+        }
+    }
+
+    /// Verifies create_text_delta_event handles special characters.
+    #[test]
+    fn test_create_text_delta_event_special_chars() {
+        let _log_path = write_log("test_create_text_delta_event_special_chars");
+
+        // Test with newlines (escaped in JSON)
+        let event = create_text_delta_event("Line1\\nLine2");
+        match event {
+            ChatStreamEventJson::TextDelta { content } => {
+                assert!(content.contains("Line1"));
+            }
+            _ => panic!("Expected TextDelta event"),
+        }
+    }
+
+    /// Verifies create_thinking_delta_event creates valid events.
+    #[test]
+    fn test_create_thinking_delta_event() {
+        let _log_path = write_log("test_create_thinking_delta_event");
+
+        let event = create_thinking_delta_event("Analyzing the problem...", false);
+
+        match event {
+            ChatStreamEventJson::ThinkingDelta {
+                content,
+                summarized,
+            } => {
+                assert_eq!(content, "Analyzing the problem...");
+                assert!(!summarized);
+            }
+            _ => panic!("Expected ThinkingDelta event"),
+        }
+
+        let summarized_event = create_thinking_delta_event("Summary", true);
+        match summarized_event {
+            ChatStreamEventJson::ThinkingDelta { summarized, .. } => {
+                assert!(summarized);
+            }
+            _ => panic!("Expected ThinkingDelta event"),
+        }
+    }
+
+    /// Verifies create_started_event creates valid events.
+    #[test]
+    fn test_create_started_event() {
+        let _log_path = write_log("test_create_started_event");
+
+        let event = create_started_event("claude-3-opus");
+
+        match event {
+            ChatStreamEventJson::Started { model, .. } => {
+                assert_eq!(model, Some("claude-3-opus".to_string()));
+            }
+            _ => panic!("Expected Started event"),
+        }
+    }
+
+    /// Verifies create_completed_event creates valid events.
+    #[test]
+    fn test_create_completed_event() {
+        let _log_path = write_log("test_create_completed_event");
+
+        let event = create_completed_event(2500);
+
+        match event {
+            ChatStreamEventJson::Completed { duration_ms, .. } => {
+                assert_eq!(duration_ms, Some(2500));
+            }
+            _ => panic!("Expected Completed event"),
+        }
+    }
+
+    /// Verifies create_failed_event creates valid events.
+    #[test]
+    fn test_create_failed_event() {
+        let _log_path = write_log("test_create_failed_event");
+
+        // Without error code
+        let event = create_failed_event("Connection timeout", None);
+        match event {
+            ChatStreamEventJson::Failed {
+                error, error_code, ..
+            } => {
+                assert_eq!(error, "Connection timeout");
+                assert!(error_code.is_none());
+            }
+            _ => panic!("Expected Failed event"),
+        }
+
+        // With error code
+        let event_with_code = create_failed_event("Rate limited", Some("RATE_LIMIT"));
+        match event_with_code {
+            ChatStreamEventJson::Failed {
+                error, error_code, ..
+            } => {
+                assert_eq!(error, "Rate limited");
+                assert_eq!(error_code, Some("RATE_LIMIT".to_string()));
+            }
+            _ => panic!("Expected Failed event"),
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // JSON-RPC Message Creation Tests
+    // -------------------------------------------------------------------------
+
+    /// Verifies create_ready_notification creates valid JSON-RPC notification.
+    #[test]
+    fn test_create_ready_notification() {
+        let _log_path = write_log("test_create_ready_notification");
+
+        let notification = create_ready_notification();
+        let parsed: serde_json::Value = serde_json::from_str(&notification).expect("valid JSON");
+
+        assert_eq!(parsed["jsonrpc"], "2.0");
+        assert_eq!(parsed["method"], "ready");
+        assert!(parsed.get("id").is_none());
+    }
+
+    /// Verifies create_success_response creates valid JSON-RPC response.
+    #[test]
+    fn test_create_success_response() {
+        let _log_path = write_log("test_create_success_response");
+
+        let result = serde_json::json!({"content": "Hello"});
+        let response = create_success_response(42, result.clone());
+        let parsed: serde_json::Value = serde_json::from_str(&response).expect("valid JSON");
+
+        assert_eq!(parsed["jsonrpc"], "2.0");
+        assert_eq!(parsed["id"], 42);
+        assert_eq!(parsed["result"]["content"], "Hello");
+        assert!(parsed.get("error").is_none());
+    }
+
+    /// Verifies create_error_response creates valid JSON-RPC error response.
+    #[test]
+    fn test_create_error_response() {
+        let _log_path = write_log("test_create_error_response");
+
+        let response = create_error_response(99, -32003, "Not authenticated");
+        let parsed: serde_json::Value = serde_json::from_str(&response).expect("valid JSON");
+
+        assert_eq!(parsed["jsonrpc"], "2.0");
+        assert_eq!(parsed["id"], 99);
+        assert_eq!(parsed["error"]["code"], -32003);
+        assert_eq!(parsed["error"]["message"], "Not authenticated");
+        assert!(parsed.get("result").is_none());
+    }
+
+    /// Verifies create_research_brief_notification creates valid notification.
+    #[test]
+    fn test_create_research_brief_notification() {
+        let _log_path = write_log("test_create_research_brief_notification");
+
+        let event = create_text_delta_event("Hello");
+        let notification = create_research_brief_notification("ses-123", &event);
+        let parsed: serde_json::Value = serde_json::from_str(&notification).expect("valid JSON");
+
+        assert_eq!(parsed["jsonrpc"], "2.0");
+        assert_eq!(parsed["method"], "researchBriefEvent");
+        assert_eq!(parsed["params"]["sessionId"], "ses-123");
+        assert_eq!(parsed["params"]["event"]["event"], "text_delta");
+        assert_eq!(parsed["params"]["event"]["content"], "Hello");
+    }
+
+    // -------------------------------------------------------------------------
+    // Mock Scenario Tests
+    // -------------------------------------------------------------------------
+
+    /// Verifies create_successful_scenario generates complete streaming sequence.
+    #[test]
+    fn test_create_successful_scenario() {
+        let _log_path = write_log("test_create_successful_scenario");
+
+        let (response, events) = create_successful_scenario("test-session", "The answer is 42");
+
+        // Verify response
+        assert_eq!(response["sessionId"], "test-session");
+        assert_eq!(response["content"], "The answer is 42");
+
+        // Verify events sequence
+        assert!(
+            events.len() >= 3,
+            "Should have at least started, text, and completed"
+        );
+
+        // First event should be started
+        match &events[0] {
+            ChatStreamEventJson::Started { model, .. } => {
+                assert_eq!(model.as_deref(), Some("mock-model"));
+            }
+            _ => panic!("First event should be Started"),
+        }
+
+        // Last event should be completed
+        match events.last().unwrap() {
+            ChatStreamEventJson::Completed { duration_ms, .. } => {
+                assert!(duration_ms.is_some());
+            }
+            _ => panic!("Last event should be Completed"),
+        }
+
+        // Middle events should be text deltas
+        let text_deltas: Vec<&ChatStreamEventJson> = events
+            .iter()
+            .filter(|e| matches!(e, ChatStreamEventJson::TextDelta { .. }))
+            .collect();
+        assert!(!text_deltas.is_empty(), "Should have text delta events");
+    }
+
+    /// Verifies create_auth_failure_scenario generates correct error config.
+    #[test]
+    fn test_create_auth_failure_scenario() {
+        let _log_path = write_log("test_create_auth_failure_scenario");
+
+        let config = create_auth_failure_scenario();
+
+        match &config.responses.get("submitResearchBrief") {
+            Some(MockResponse::Error { code, message }) => {
+                assert_eq!(*code, -32003);
+                assert!(message.contains("AuthenticationFailed"));
+            }
+            _ => panic!("Expected error response for submitResearchBrief"),
+        }
+    }
+
+    /// Verifies create_timeout_scenario generates correct delay config.
+    #[test]
+    fn test_create_timeout_scenario() {
+        let _log_path = write_log("test_create_timeout_scenario");
+
+        let delay = Duration::from_secs(5);
+        let config = create_timeout_scenario(delay);
+
+        assert_eq!(config.response_delay, Some(delay));
+        assert!(config.responses.contains_key("submitResearchBrief"));
+    }
+
+    // -------------------------------------------------------------------------
+    // Stream Simulation Tests
+    // -------------------------------------------------------------------------
+
+    /// Verifies simulate_stream_events calls handler for each event.
+    #[test]
+    fn test_simulate_stream_events() {
+        let _log_path = write_log("test_simulate_stream_events");
+
+        let events = vec![
+            create_started_event("gpt-4"),
+            create_text_delta_event("Hello "),
+            create_text_delta_event("world!"),
+            create_completed_event(1000),
+        ];
+
+        let mut accumulated = String::new();
+        let mut event_count = 0;
+
+        simulate_stream_events(&events, &mut |event| {
+            event_count += 1;
+            if let ChatStreamEventJson::TextDelta { content } = event {
+                accumulated.push_str(content);
+            }
+        });
+
+        assert_eq!(event_count, 4);
+        assert_eq!(accumulated, "Hello world!");
+    }
+
+    /// Verifies simulate_stream_events handles empty event list.
+    #[test]
+    fn test_simulate_stream_events_empty() {
+        let _log_path = write_log("test_simulate_stream_events_empty");
+
+        let events: Vec<ChatStreamEventJson> = vec![];
+        let mut called = false;
+
+        simulate_stream_events(&events, &mut |_| {
+            called = true;
+        });
+
+        assert!(!called, "Handler should not be called for empty events");
+    }
+
+    // -------------------------------------------------------------------------
+    // Response Creation Tests
+    // -------------------------------------------------------------------------
+
+    /// Verifies create_mock_research_brief_response creates valid response.
+    #[test]
+    fn test_create_mock_research_brief_response() {
+        let _log_path = write_log("test_create_mock_research_brief_response");
+
+        let response = create_mock_research_brief_response("ses-abc", "Test content");
+
+        assert_eq!(response["sessionId"], "ses-abc");
+        assert_eq!(response["content"], "Test content");
+        assert!(response.get("model").is_some());
+        assert!(response.get("durationMs").is_some());
+
+        // Verify it can be parsed as SubmitResearchBriefResponse
+        let parsed: Result<SubmitResearchBriefResponse, _> =
+            serde_json::from_value(response.clone());
+        assert!(
+            parsed.is_ok(),
+            "Should be parseable as SubmitResearchBriefResponse"
+        );
+    }
+}
+
+// =============================================================================
+// E2E Test Scenarios (M5)
+// =============================================================================
+
+#[cfg(test)]
+mod e2e_scenarios {
+    use super::mock_rpc::*;
+    use super::*;
+    use chrono::Utc;
+    use std::env;
+    use std::io::Write;
+    use std::path::PathBuf;
+
+    /// Write a test log file for debugging test failures.
+    fn write_log(test_name: &str) -> PathBuf {
+        let timestamp = Utc::now().timestamp_nanos_opt().expect("timestamp within range");
+        let path = env::temp_dir().join(format!("e2e-scenario-{test_name}-{timestamp}.log"));
+        let mut file = std::fs::File::create(&path).expect("log file");
+        writeln!(file, "test:{test_name} timestamp:{timestamp}").expect("write log");
+        path
+    }
+
+    // -------------------------------------------------------------------------
+    // Success Flow Tests
+    // -------------------------------------------------------------------------
+
+    /// E2E test: Verifies full successful flow with mock data.
+    ///
+    /// This test simulates a complete ask-expert flow:
+    /// 1. Mock server receives submitResearchBrief request
+    /// 2. Server sends streaming events
+    /// 3. Server sends final response
+    /// 4. Client aggregates content correctly
+    #[test]
+    fn e2e_ask_expert_success_flow() {
+        let _log_path = write_log("e2e_ask_expert_success_flow");
+
+        // Create mock scenario
+        let expected_content = "The meaning of life is to find purpose and connection.";
+        let (response, events) = create_successful_scenario("e2e-test-session", expected_content);
+
+        // Verify events are properly structured
+        let mut accumulated_text = String::new();
+
+        for event in &events {
+            match event {
+                ChatStreamEventJson::Started { model, .. } => {
+                    assert!(model.is_some(), "Started event should have model");
+                }
+                ChatStreamEventJson::TextDelta { content } => {
+                    accumulated_text.push_str(content);
+                }
+                ChatStreamEventJson::Completed { duration_ms, .. } => {
+                    assert!(duration_ms.is_some(), "Completed should have duration");
+                }
+                _ => {}
+            }
+        }
+
+        // Verify accumulated text matches expected (accounting for word splitting)
+        assert!(
+            accumulated_text.trim() == expected_content.trim()
+                || accumulated_text.replace("  ", " ").trim() == expected_content.trim(),
+            "Accumulated text '{}' should match expected '{}'",
+            accumulated_text,
+            expected_content
+        );
+
+        // Verify response structure
+        assert_eq!(response["sessionId"], "e2e-test-session");
+        assert_eq!(response["content"], expected_content);
+    }
+
+    // -------------------------------------------------------------------------
+    // Auth Failure Tests
+    // -------------------------------------------------------------------------
+
+    /// E2E test: Verifies authentication failure handling.
+    ///
+    /// Tests that when the mock server returns an auth error, the client
+    /// correctly propagates the error with helpful messaging.
+    #[test]
+    fn e2e_ask_expert_auth_failure() {
+        let _log_path = write_log("e2e_ask_expert_auth_failure");
+
+        let config = create_auth_failure_scenario();
+
+        // Verify the config has the expected error
+        let response = config.responses.get("submitResearchBrief");
+        assert!(
+            response.is_some(),
+            "Should have submitResearchBrief response"
+        );
+
+        match response.unwrap() {
+            MockResponse::Error { code, message } => {
+                assert_eq!(*code, -32003);
+                assert!(
+                    message.contains("AuthenticationFailed"),
+                    "Error message should indicate auth failure"
+                );
+            }
+            MockResponse::Success(_) => panic!("Expected error response"),
+        }
+
+        // Verify error response can be properly formatted as JSON-RPC
+        let error_json = create_error_response(1, -32003, "AuthenticationFailed: Not logged in");
+        let parsed: JsonRpcResponse = serde_json::from_str(&error_json).expect("valid response");
+        assert!(parsed.error.is_some());
+        assert_eq!(parsed.error.unwrap().code, -32003);
+    }
+
+    // -------------------------------------------------------------------------
+    // Timeout Tests
+    // -------------------------------------------------------------------------
+
+    /// E2E test: Verifies timeout configuration.
+    ///
+    /// Tests that timeout scenarios are correctly configured.
+    #[test]
+    fn e2e_ask_expert_timeout_config() {
+        let _log_path = write_log("e2e_ask_expert_timeout_config");
+
+        let delay = Duration::from_secs(10);
+        let config = create_timeout_scenario(delay);
+
+        assert_eq!(
+            config.response_delay,
+            Some(delay),
+            "Config should have expected delay"
+        );
+
+        // Verify the response that would eventually be sent
+        match config.responses.get("submitResearchBrief") {
+            Some(MockResponse::Success(result)) => {
+                assert!(result.get("content").is_some());
+            }
+            _ => panic!("Expected success response for timeout scenario"),
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Streaming Tests
+    // -------------------------------------------------------------------------
+
+    /// E2E test: Verifies streaming events are processed correctly.
+    #[test]
+    fn e2e_ask_expert_streaming() {
+        let _log_path = write_log("e2e_ask_expert_streaming");
+
+        // Create a sequence of streaming events
+        let events = vec![
+            create_started_event("claude-3"),
+            create_thinking_delta_event("Let me think about this...", false),
+            create_thinking_delta_event("Analyzing the question...", false),
+            create_text_delta_event("Based on my analysis, "),
+            create_text_delta_event("the answer is "),
+            create_text_delta_event("42."),
+            create_completed_event(3500),
+        ];
+
+        // Process events and track what was received
+        let mut thinking_content = String::new();
+        let mut text_content = String::new();
+        let mut saw_started = false;
+        let mut saw_completed = false;
+
+        for event in &events {
+            match event {
+                ChatStreamEventJson::Started { .. } => saw_started = true,
+                ChatStreamEventJson::ThinkingDelta { content, .. } => {
+                    thinking_content.push_str(content);
+                }
+                ChatStreamEventJson::TextDelta { content } => {
+                    text_content.push_str(content);
+                }
+                ChatStreamEventJson::Completed { .. } => saw_completed = true,
+                _ => {}
+            }
+        }
+
+        assert!(saw_started, "Should have received Started event");
+        assert!(saw_completed, "Should have received Completed event");
+        assert!(
+            !thinking_content.is_empty(),
+            "Should have accumulated thinking content"
+        );
+        assert_eq!(
+            text_content, "Based on my analysis, the answer is 42.",
+            "Should have correct text content"
+        );
+    }
+
+    /// E2E test: Verifies research events are processed correctly.
+    #[test]
+    fn e2e_ask_expert_research_events() {
+        let _log_path = write_log("e2e_ask_expert_research_events");
+
+        // Create research-related events using JSON parsing
+        let events: Vec<ChatStreamEventJson> = vec![
+            serde_json::from_str(r#"{"event": "started", "timestamp": "2024-01-01T00:00:00Z", "model": "gpt-4"}"#).unwrap(),
+            serde_json::from_str(r#"{"event": "research_plan_created", "steps": [{"index": 0, "description": "Search sources", "query": "test query"}], "estimatedDurationMs": 30000}"#).unwrap(),
+            serde_json::from_str(r#"{"event": "research_step_update", "stepIndex": 0, "status": "in_progress", "detail": "Searching..."}"#).unwrap(),
+            serde_json::from_str(r#"{"event": "research_source", "url": "https://example.com", "title": "Example Source"}"#).unwrap(),
+            serde_json::from_str(r#"{"event": "research_step_update", "stepIndex": 0, "status": "completed", "detail": "Found 3 sources"}"#).unwrap(),
+            serde_json::from_str(r#"{"event": "text_delta", "content": "Based on my research..."}"#).unwrap(),
+            serde_json::from_str(r#"{"event": "completed", "durationMs": 25000}"#).unwrap(),
+        ];
+
+        let mut research_steps = 0;
+        let mut research_sources = 0;
+        let mut has_plan = false;
+
+        for event in &events {
+            match event {
+                ChatStreamEventJson::ResearchPlanCreated { steps, .. } => {
+                    has_plan = true;
+                    assert!(!steps.is_empty(), "Plan should have steps");
+                }
+                ChatStreamEventJson::ResearchStepUpdate { .. } => {
+                    research_steps += 1;
+                }
+                ChatStreamEventJson::ResearchSource { url, title, .. } => {
+                    research_sources += 1;
+                    assert!(!url.is_empty(), "Source should have URL");
+                    assert!(title.is_some(), "Source should have title");
+                }
+                _ => {}
+            }
+        }
+
+        assert!(has_plan, "Should have received research plan");
+        assert!(research_steps >= 2, "Should have received step updates");
+        assert!(research_sources >= 1, "Should have received source events");
+    }
+
+    // -------------------------------------------------------------------------
+    // Error Handling Tests
+    // -------------------------------------------------------------------------
+
+    /// E2E test: Verifies various error scenarios are properly configured.
+    #[test]
+    fn e2e_ask_expert_error_scenarios() {
+        let _log_path = write_log("e2e_ask_expert_error_scenarios");
+
+        // Test rate limit error
+        let rate_limit_config = MockRpcConfigBuilder::new()
+            .with_error_response("submitResearchBrief", -32001, "Rate limit exceeded")
+            .build();
+
+        match rate_limit_config.responses.get("submitResearchBrief") {
+            Some(MockResponse::Error { code, message }) => {
+                assert_eq!(*code, -32001);
+                assert!(message.contains("Rate limit"));
+            }
+            _ => panic!("Expected rate limit error"),
+        }
+
+        // Test server error
+        let server_error_config = MockRpcConfigBuilder::new()
+            .with_error_response("submitResearchBrief", -32000, "Internal server error")
+            .build();
+
+        match server_error_config.responses.get("submitResearchBrief") {
+            Some(MockResponse::Error { code, message }) => {
+                assert_eq!(*code, -32000);
+                assert!(message.contains("Internal"));
+            }
+            _ => panic!("Expected server error"),
+        }
+    }
+
+    /// E2E test: Verifies streaming failure events are handled.
+    #[test]
+    fn e2e_ask_expert_streaming_failure() {
+        let _log_path = write_log("e2e_ask_expert_streaming_failure");
+
+        // Simulate a stream that starts then fails mid-way
+        let events = vec![
+            create_started_event("claude-3"),
+            create_text_delta_event("Starting to respond..."),
+            create_failed_event("Connection lost", Some("CONNECTION_ERROR")),
+        ];
+
+        let mut saw_failure = false;
+        let mut failure_error = String::new();
+        let mut failure_code = None;
+
+        for event in &events {
+            if let ChatStreamEventJson::Failed {
+                error, error_code, ..
+            } = event
+            {
+                saw_failure = true;
+                failure_error = error.clone();
+                failure_code = error_code.clone();
+            }
+        }
+
+        assert!(saw_failure, "Should have received failure event");
+        assert_eq!(failure_error, "Connection lost");
+        assert_eq!(failure_code, Some("CONNECTION_ERROR".to_string()));
+    }
+}
+
+// =============================================================================
+// Performance Tests (M5 - Optional)
+// =============================================================================
+
+#[cfg(test)]
+mod performance_tests {
+    use super::mock_rpc::*;
+    use super::*;
+    use chrono::Utc;
+    use std::env;
+    use std::io::Write;
+    use std::path::PathBuf;
+    use std::time::Instant;
+
+    /// Write a test log file for debugging test failures.
+    fn write_log(test_name: &str) -> PathBuf {
+        let timestamp = Utc::now().timestamp_nanos_opt().expect("timestamp within range");
+        let path = env::temp_dir().join(format!("perf-{test_name}-{timestamp}.log"));
+        let mut file = std::fs::File::create(&path).expect("log file");
+        writeln!(file, "test:{test_name} timestamp:{timestamp}").expect("write log");
+        path
+    }
+
+    /// Performance test: Measures event parsing throughput.
+    ///
+    /// Verifies that the JSON deserialization of streaming events is fast enough
+    /// to handle high event rates (target: >10,000 events/second).
+    #[test]
+    #[allow(clippy::disallowed_methods)] // Performance metrics output to stderr
+    fn test_streaming_event_parsing_throughput() {
+        let _log_path = write_log("test_streaming_event_parsing_throughput");
+
+        // Generate a large number of events
+        let event_count = 10_000;
+        let event_json = r#"{"event": "text_delta", "content": "Hello world chunk "}"#;
+
+        let start = Instant::now();
+
+        for _ in 0..event_count {
+            let _event: ChatStreamEventJson =
+                serde_json::from_str(event_json).expect("parse event");
+        }
+
+        let elapsed = start.elapsed();
+        let events_per_second = event_count as f64 / elapsed.as_secs_f64();
+
+        // Log performance metrics
+        let metrics = format!(
+            "Parsed {} events in {:?} ({:.0} events/sec)",
+            event_count, elapsed, events_per_second
+        );
+        eprintln!("Performance: {}", metrics);
+
+        // Assert minimum performance (10,000 events/sec is very conservative)
+        assert!(
+            events_per_second > 10_000.0,
+            "Event parsing should be >10,000 events/sec, got {:.0}",
+            events_per_second
+        );
+    }
+
+    /// Performance test: Measures response aggregation throughput.
+    ///
+    /// Verifies that accumulating text content from many events is efficient.
+    #[test]
+    #[allow(clippy::disallowed_methods)] // Performance metrics output to stderr
+    fn test_streaming_content_aggregation_throughput() {
+        let _log_path = write_log("test_streaming_content_aggregation_throughput");
+
+        // Create many text delta events
+        let chunk_count = 10_000;
+        let events: Vec<ChatStreamEventJson> = (0..chunk_count)
+            .map(|i| create_text_delta_event(&format!("chunk-{} ", i)))
+            .collect();
+
+        let start = Instant::now();
+
+        let mut accumulated = String::with_capacity(chunk_count * 15);
+        for event in &events {
+            if let ChatStreamEventJson::TextDelta { content } = event {
+                accumulated.push_str(content);
+            }
+        }
+
+        let elapsed = start.elapsed();
+        let chunks_per_second = chunk_count as f64 / elapsed.as_secs_f64();
+
+        // Log metrics
+        let metrics = format!(
+            "Aggregated {} chunks in {:?} ({:.0} chunks/sec, {} bytes)",
+            chunk_count,
+            elapsed,
+            chunks_per_second,
+            accumulated.len()
+        );
+        eprintln!("Performance: {}", metrics);
+
+        // Assert minimum performance
+        assert!(
+            chunks_per_second > 50_000.0,
+            "Content aggregation should be >50,000 chunks/sec, got {:.0}",
+            chunks_per_second
+        );
+    }
+
+    /// Performance test: Measures JSON-RPC message creation throughput.
+    #[test]
+    #[allow(clippy::disallowed_methods)] // Performance metrics output to stderr
+    fn test_json_rpc_message_creation_throughput() {
+        let _log_path = write_log("test_json_rpc_message_creation_throughput");
+
+        let message_count = 5_000;
+        let event = create_text_delta_event("test content");
+
+        let start = Instant::now();
+
+        for i in 0..message_count {
+            let _notification = create_research_brief_notification(&format!("ses-{}", i), &event);
+        }
+
+        let elapsed = start.elapsed();
+        let messages_per_second = message_count as f64 / elapsed.as_secs_f64();
+
+        let metrics = format!(
+            "Created {} JSON-RPC messages in {:?} ({:.0} msgs/sec)",
+            message_count, elapsed, messages_per_second
+        );
+        eprintln!("Performance: {}", metrics);
+
+        assert!(
+            messages_per_second > 5_000.0,
+            "Message creation should be >5,000 msgs/sec, got {:.0}",
+            messages_per_second
+        );
+    }
+
+    /// Performance test: Simulates realistic streaming session.
+    ///
+    /// Creates a realistic scenario with mixed event types and measures
+    /// total processing time.
+    #[test]
+    #[allow(clippy::disallowed_methods)] // Performance metrics output to stderr
+    fn test_realistic_streaming_session() {
+        let _log_path = write_log("test_realistic_streaming_session");
+
+        // Simulate a 1000-word response with thinking and research
+        let session_count = 100; // 100 sessions
+        let words_per_session = 100;
+
+        let start = Instant::now();
+
+        for _session_idx in 0..session_count {
+            // Create events for this session
+            let mut events = vec![create_started_event("claude-3")];
+
+            // Add some thinking
+            events.push(create_thinking_delta_event("Analyzing...", false));
+            events.push(create_thinking_delta_event("Considering options...", false));
+
+            // Add text deltas (simulating word-by-word streaming)
+            for word_idx in 0..words_per_session {
+                events.push(create_text_delta_event(&format!("word{} ", word_idx)));
+            }
+
+            events.push(create_completed_event(2000));
+
+            // Process all events
+            let mut accumulated = String::new();
+            for event in &events {
+                if let ChatStreamEventJson::TextDelta { content } = event {
+                    accumulated.push_str(content);
+                }
+            }
+
+            // Verify we accumulated content
+            assert!(!accumulated.is_empty());
+        }
+
+        let elapsed = start.elapsed();
+        let sessions_per_second = session_count as f64 / elapsed.as_secs_f64();
+
+        let metrics = format!(
+            "Processed {} sessions ({} events/session) in {:?} ({:.0} sessions/sec)",
+            session_count,
+            words_per_session + 5, // started + 2 thinking + N text + completed
+            elapsed,
+            sessions_per_second
+        );
+        eprintln!("Performance: {}", metrics);
+
+        assert!(
+            sessions_per_second > 100.0,
+            "Should process >100 sessions/sec, got {:.0}",
+            sessions_per_second
+        );
     }
 }

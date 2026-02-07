@@ -50,6 +50,7 @@ ah-repo = { workspace = true }
 ah-rest-api-contract = { workspace = true }
 ah-snapshot-service = { workspace = true }
 async-trait = "0.1"
+atty = "0.2"
 config-core = { workspace = true }
 crossterm = { workspace = true }
 dirs = { workspace = true }
