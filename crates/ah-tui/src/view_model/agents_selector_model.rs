@@ -3019,7 +3019,7 @@ impl ViewModel {
         Self::best_effort_kill_tmux_window_targets(&targets);
     }
 
-    fn best_effort_kill_all_ah_tmux_windows() {
+    pub(crate) fn best_effort_kill_all_ah_tmux_windows() {
         let mut targets: Vec<String> = Self::list_tmux_windows()
             .into_iter()
             .filter(|(_, name)| {
@@ -3043,7 +3043,7 @@ impl ViewModel {
         Self::best_effort_kill_tmux_window_targets(&targets);
     }
 
-    fn best_effort_kill_all_ah_tmux_sessions() {
+    pub(crate) fn best_effort_kill_all_ah_tmux_sessions() {
         for session in Self::list_tmux_sessions() {
             if session.starts_with(TMUX_TASK_WINDOW_PREFIX) {
                 let _ =

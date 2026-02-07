@@ -1277,20 +1277,27 @@ controlling TTY is available for tmux.",
 
     fn install_tmux_mouse_pane_navigation_bindings(session_name: &str) -> Result<()> {
         // We want tmux's mouse mode for pane navigation (click to focus / drag to copy), but we
-        // explicitly do NOT want mouse events to be forwarded to the programs running inside panes.
+        // explicitly do NOT want mouse events to be forwarded to the programs running inside
+        // **agent** panes. Without this, clicks and scrolls meant for tmux navigation would also
+        // fire in-pane actions (e.g. spawning a new-task modal in Codex).
         //
-        // tmux's default bindings for events like `MouseDown1Pane` are:
-        //   select-pane -t = ; send-keys -M
-        // When a program enables mouse reporting, tmux will forward the click via `send-keys -M`,
-        // so a click meant to switch panes can also trigger in-app actions (e.g. spawning a new
-        // task UI in Codex/other TUIs). We override the bindings to make mouse input control tmux
-        // navigation only.
+        // The TUI dashboard window (named "agent-harbor") is the one exception: it uses
+        // crossterm's mouse capture and NEEDS mouse events forwarded via `send-keys -M` so that
+        // clicks, scrolls, double-clicks and drags reach the Ratatui event loop.
+        //
+        // Each binding therefore checks `#{window_name}`:
+        //   - "agent-harbor" → forward to pane (`send-keys -M`)
+        //   - anything else  → tmux-only navigation (no forwarding)
         //
         // Note: key bindings are server-global in tmux (not scoped per-session). We still enable
         // `mouse on` only for the agent-harbor session, but the bindings will affect all sessions
         // on the same tmux server.
         //
         // Ref: https://man7.org/linux/man-pages/man1/tmux.1.html
+
+        // The tmux format expression that evaluates to true when the current window is the TUI
+        // dashboard. Used in every `if-shell -F` below.
+        const DASHBOARD_WINDOW_CHECK: &str = "#{==:#{window_name},agent-harbor}";
 
         let status = std::process::Command::new("tmux")
             .args(["set-option", "-t", session_name, "mouse", "on"])
@@ -1300,15 +1307,18 @@ controlling TTY is available for tmux.",
             anyhow::bail!("tmux set-option failed for mouse mode");
         }
 
+        // MouseDown1Pane: dashboard → forward click to crossterm; agent → select pane only.
         let status = std::process::Command::new("tmux")
             .args([
                 "bind-key",
                 "-T",
                 "root",
                 "MouseDown1Pane",
-                "select-pane",
-                "-t",
-                "=",
+                "if-shell",
+                "-F",
+                DASHBOARD_WINDOW_CHECK,
+                "select-pane -t =; send-keys -M",
+                "select-pane -t =",
             ])
             .status()
             .context("Failed to bind tmux MouseDown1Pane")?;
@@ -1316,14 +1326,19 @@ controlling TTY is available for tmux.",
             anyhow::bail!("tmux bind-key failed for MouseDown1Pane");
         }
 
+        // MouseDrag1Pane: dashboard → forward drag to crossterm (textarea selection);
+        // agent → enter copy-mode with mouse tracking.
         let status = std::process::Command::new("tmux")
             .args([
                 "bind-key",
                 "-T",
                 "root",
                 "MouseDrag1Pane",
-                "copy-mode",
-                "-M",
+                "if-shell",
+                "-F",
+                DASHBOARD_WINDOW_CHECK,
+                "select-pane -t =; send-keys -M",
+                "copy-mode -M",
             ])
             .status()
             .context("Failed to bind tmux MouseDrag1Pane")?;
@@ -1331,15 +1346,19 @@ controlling TTY is available for tmux.",
             anyhow::bail!("tmux bind-key failed for MouseDrag1Pane");
         }
 
+        // DoubleClick1Pane: dashboard → forward to crossterm (word selection);
+        // agent → select pane only (prevents in-pane modal triggers).
         let status = std::process::Command::new("tmux")
             .args([
                 "bind-key",
                 "-T",
                 "root",
                 "DoubleClick1Pane",
-                "select-pane",
-                "-t",
-                "=",
+                "if-shell",
+                "-F",
+                DASHBOARD_WINDOW_CHECK,
+                "select-pane -t =; send-keys -M",
+                "select-pane -t =",
             ])
             .status()
             .context("Failed to bind tmux DoubleClick1Pane")?;
@@ -1347,15 +1366,19 @@ controlling TTY is available for tmux.",
             anyhow::bail!("tmux bind-key failed for DoubleClick1Pane");
         }
 
+        // TripleClick1Pane: dashboard → forward to crossterm (line selection);
+        // agent → select pane only.
         let status = std::process::Command::new("tmux")
             .args([
                 "bind-key",
                 "-T",
                 "root",
                 "TripleClick1Pane",
-                "select-pane",
-                "-t",
-                "=",
+                "if-shell",
+                "-F",
+                DASHBOARD_WINDOW_CHECK,
+                "select-pane -t =; send-keys -M",
+                "select-pane -t =",
             ])
             .status()
             .context("Failed to bind tmux TripleClick1Pane")?;
@@ -1363,6 +1386,8 @@ controlling TTY is available for tmux.",
             anyhow::bail!("tmux bind-key failed for TripleClick1Pane");
         }
 
+        // WheelUpPane: dashboard → forward scroll to crossterm;
+        // agent → enter copy-mode on first scroll, replay wheel events while in copy-mode.
         // Trackpads often emit rapid WheelUp/WheelDown sequences. To make scrolling reliable in
         // agent panes, enter copy-mode on first WheelUp and immediately replay the wheel event,
         // then keep replaying wheel events while copy-mode is active.
@@ -1374,9 +1399,11 @@ controlling TTY is available for tmux.",
                 "WheelUpPane",
                 "if-shell",
                 "-F",
-                "#{pane_in_mode}",
-                "send-keys -M",
-                "select-pane -t =; copy-mode -e; send-keys -M",
+                DASHBOARD_WINDOW_CHECK,
+                "select-pane -t =; send-keys -M",
+                "if-shell -F '#{pane_in_mode}' \
+                    'send-keys -M' \
+                    'select-pane -t =; copy-mode -e; send-keys -M'",
             ])
             .status()
             .context("Failed to bind tmux WheelUpPane")?;
@@ -1384,8 +1411,8 @@ controlling TTY is available for tmux.",
             anyhow::bail!("tmux bind-key failed for WheelUpPane");
         }
 
-        // While copy-mode is active, replay WheelDown into tmux copy-mode scrolling. Outside
-        // copy-mode, keep wheel-down as pane focus only (no forwarding into in-pane TUIs).
+        // WheelDownPane: dashboard → forward scroll to crossterm;
+        // agent → replay into copy-mode scrolling if active, otherwise just focus pane.
         let status = std::process::Command::new("tmux")
             .args([
                 "bind-key",
@@ -1394,9 +1421,11 @@ controlling TTY is available for tmux.",
                 "WheelDownPane",
                 "if-shell",
                 "-F",
-                "#{pane_in_mode}",
-                "send-keys -M",
-                "select-pane -t =",
+                DASHBOARD_WINDOW_CHECK,
+                "select-pane -t =; send-keys -M",
+                "if-shell -F '#{pane_in_mode}' \
+                    'send-keys -M' \
+                    'select-pane -t ='",
             ])
             .status()
             .context("Failed to bind tmux WheelDownPane")?;
@@ -1888,9 +1917,10 @@ printf '%s\n' "$*" >> "$FAKE_TMUX_LOG_FILE"
         let _ = std::fs::remove_dir_all(&fake_tmux_dir);
     }
 
-    /// Verifies tmux mouse bindings do not forward raw clicks into pane applications.
+    /// Verifies tmux mouse bindings conditionally forward events to the dashboard window
+    /// ("agent-harbor") while blocking forwarding in agent task panes.
     #[test]
-    fn install_tmux_mouse_bindings_prevent_click_forwarding() {
+    fn install_tmux_mouse_bindings_conditional_forwarding() {
         let _env_guard = env_lock().lock().expect("env lock");
         let (fake_tmux_dir, fake_tmux_log, _path_guard, _fake_log_guard) = setup_fake_tmux();
 
@@ -1905,29 +1935,53 @@ printf '%s\n' "$*" >> "$FAKE_TMUX_LOG_FILE"
             tmux_log.contains("set-option -t sess mouse on"),
             "expected mouse mode enabled for session (log: {log_hint})"
         );
+
+        // Each binding uses if-shell to check the window name. Dashboard windows forward
+        // events via send-keys -M; agent windows do not.
+        let dashboard_check = "#{==:#{window_name},agent-harbor}";
+
+        // MouseDown1Pane: conditional forwarding based on window name.
         assert!(
-            tmux_log.contains("bind-key -T root MouseDown1Pane select-pane -t ="),
-            "expected click-to-focus binding without forwarding (log: {log_hint})"
+            tmux_log.contains(&format!(
+                "bind-key -T root MouseDown1Pane if-shell -F {dashboard_check}"
+            )),
+            "expected MouseDown1Pane binding with dashboard window check (log: {log_hint})"
         );
         assert!(
-            tmux_log.contains("bind-key -T root MouseDrag1Pane copy-mode -M"),
-            "expected drag binding to stay in tmux copy-mode (log: {log_hint})"
+            tmux_log.contains("select-pane -t =; send-keys -M"),
+            "expected dashboard branch to forward clicks via send-keys -M (log: {log_hint})"
         );
+
+        // MouseDrag1Pane: forward in dashboard, copy-mode in agent panes.
         assert!(
-            tmux_log.contains(
-                "bind-key -T root WheelUpPane if-shell -F #{pane_in_mode} send-keys -M select-pane -t =; copy-mode -e; send-keys -M"
-            ),
-            "expected wheel-up binding to enter/replay tmux copy-mode scrolling (log: {log_hint})"
+            tmux_log.contains(&format!(
+                "bind-key -T root MouseDrag1Pane if-shell -F {dashboard_check}"
+            )),
+            "expected MouseDrag1Pane binding with dashboard window check (log: {log_hint})"
         );
+
+        // WheelUpPane: forward in dashboard; nested if-shell for agent pane copy-mode.
         assert!(
-            tmux_log.contains(
-                "bind-key -T root WheelDownPane if-shell -F #{pane_in_mode} send-keys -M select-pane -t ="
-            ),
-            "expected wheel-down binding to keep scrolling in tmux copy-mode only (log: {log_hint})"
+            tmux_log.contains(&format!(
+                "bind-key -T root WheelUpPane if-shell -F {dashboard_check}"
+            )),
+            "expected WheelUpPane binding with dashboard window check (log: {log_hint})"
         );
+
+        // WheelDownPane: forward in dashboard; nested if-shell for agent pane scrolling.
         assert!(
-            !tmux_log.contains("MouseDown1Pane select-pane -t = send-keys -M"),
-            "click-to-focus binding must not forward clicks into in-pane TUIs (log: {log_hint})"
+            tmux_log.contains(&format!(
+                "bind-key -T root WheelDownPane if-shell -F {dashboard_check}"
+            )),
+            "expected WheelDownPane binding with dashboard window check (log: {log_hint})"
+        );
+
+        // DoubleClick1Pane: forward in dashboard, select-pane only in agent panes.
+        assert!(
+            tmux_log.contains(&format!(
+                "bind-key -T root DoubleClick1Pane if-shell -F {dashboard_check}"
+            )),
+            "expected DoubleClick1Pane binding with dashboard window check (log: {log_hint})"
         );
 
         let _ = std::fs::remove_dir_all(&fake_tmux_dir);
