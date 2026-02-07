@@ -10,6 +10,7 @@
 //! to preserve fidelity for downstream consumers.
 
 pub mod parsing;
+pub mod status_classifier;
 pub mod translation;
 
 pub use parsing::{

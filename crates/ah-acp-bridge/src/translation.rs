@@ -10,10 +10,42 @@ use chrono::Utc;
 use tracing;
 
 use crate::parsing::AcpMessage;
+use crate::status_classifier;
 
 pub fn acp_message_to_session_events(msg: &AcpMessage) -> Vec<SessionEvent> {
     match msg {
-        AcpMessage::SessionUpdate(notification) => translate_session_update(&notification.update),
+        AcpMessage::SessionUpdate(notification) => {
+            let mut events = translate_session_update(&notification.update);
+
+            // Some providers carry idle/active status in the notification metadata
+            // rather than (or in addition to) the typed SessionUpdate variant.
+            // Check for status signals only if no Status event was already emitted
+            // by translate_session_update to avoid duplicate transitions.
+            if let Some(ref meta) = notification.meta {
+                let has_status = events.iter().any(|e| matches!(e, SessionEvent::Status { .. }));
+                if !has_status {
+                    if status_classifier::raw_json_contains_turn_complete_marker(meta) {
+                        events.insert(
+                            0,
+                            SessionEvent::Status {
+                                status: TaskState::Paused,
+                                ts: Utc::now(),
+                            },
+                        );
+                    } else if status_classifier::raw_json_contains_turn_active_marker(meta) {
+                        events.insert(
+                            0,
+                            SessionEvent::Status {
+                                status: TaskState::Running,
+                                ts: Utc::now(),
+                            },
+                        );
+                    }
+                }
+            }
+
+            events
+        }
         AcpMessage::TerminalCreate { .. }
         | AcpMessage::TerminalOutput { .. }
         | AcpMessage::TerminalRelease { .. }
@@ -67,66 +99,97 @@ pub fn acp_message_to_session_events(msg: &AcpMessage) -> Vec<SessionEvent> {
             status: map_prompt_stop_reason_to_task_state(&response.stop_reason),
             ts: Utc::now(),
         }],
-        AcpMessage::ExtNotification { method, params } => vec![SessionEvent::RawAcpMessage {
-            raw_json: serde_json::to_string(params).unwrap_or_default(),
-            method: Some(format!("_{}", method)),
-            session_id: None,
-            ts: Utc::now(),
-        }],
-        AcpMessage::ExtRequest { method, params, .. } => vec![SessionEvent::RawAcpMessage {
-            raw_json: serde_json::to_string(params).unwrap_or_default(),
-            method: Some(format!("_{}", method)),
-            session_id: None,
-            ts: Utc::now(),
-        }],
-        AcpMessage::Unknown { raw } => vec![SessionEvent::RawAcpMessage {
-            raw_json: raw.to_string(),
-            method: raw.get("method").and_then(|m| m.as_str()).map(String::from),
-            session_id: crate::parsing::extract_session_id(raw),
-            ts: Utc::now(),
-        }],
-    }
-}
+        AcpMessage::ExtNotification { method, params } => {
+            let mut events = Vec::new();
 
-fn normalize_stop_reason(value: &str) -> String {
-    let mut out = String::with_capacity(value.len());
-    let mut prev_is_alnum = false;
-    let mut prev_is_lower = false;
-
-    for ch in value.trim().chars() {
-        if ch == '-' || ch == ' ' {
-            if !out.ends_with('_') && !out.is_empty() {
-                out.push('_');
+            // Check extension notification params for status signals.
+            if status_classifier::raw_json_contains_turn_complete_marker(params) {
+                events.push(SessionEvent::Status {
+                    status: TaskState::Paused,
+                    ts: Utc::now(),
+                });
+            } else if status_classifier::raw_json_contains_turn_active_marker(params) {
+                events.push(SessionEvent::Status {
+                    status: TaskState::Running,
+                    ts: Utc::now(),
+                });
             }
-            prev_is_alnum = false;
-            prev_is_lower = false;
-            continue;
-        }
 
-        if ch == '_' {
-            if !out.ends_with('_') && !out.is_empty() {
-                out.push('_');
+            events.push(SessionEvent::RawAcpMessage {
+                raw_json: serde_json::to_string(params).unwrap_or_default(),
+                method: Some(format!("_{}", method)),
+                session_id: None,
+                ts: Utc::now(),
+            });
+            events
+        }
+        AcpMessage::ExtRequest { method, params, .. } => {
+            let mut events = Vec::new();
+
+            // Check extension request params for status signals.
+            if status_classifier::raw_json_contains_turn_complete_marker(params) {
+                events.push(SessionEvent::Status {
+                    status: TaskState::Paused,
+                    ts: Utc::now(),
+                });
+            } else if status_classifier::raw_json_contains_turn_active_marker(params) {
+                events.push(SessionEvent::Status {
+                    status: TaskState::Running,
+                    ts: Utc::now(),
+                });
             }
-            prev_is_alnum = false;
-            prev_is_lower = false;
-            continue;
-        }
 
-        if ch.is_ascii_uppercase() && prev_is_alnum && prev_is_lower && !out.ends_with('_') {
-            out.push('_');
+            events.push(SessionEvent::RawAcpMessage {
+                raw_json: serde_json::to_string(params).unwrap_or_default(),
+                method: Some(format!("_{}", method)),
+                session_id: None,
+                ts: Utc::now(),
+            });
+            events
         }
+        AcpMessage::Unknown { raw } => {
+            let mut events = Vec::new();
 
-        if ch.is_ascii_alphanumeric() {
-            out.push(ch.to_ascii_lowercase());
-            prev_is_alnum = true;
-            prev_is_lower = ch.is_ascii_lowercase();
-        } else {
-            prev_is_alnum = false;
-            prev_is_lower = false;
+            // Emit a Status event if the raw JSON contains idle/active markers.
+            // This catches provider-specific messages that carry stopReason or
+            // sessionUpdate fields outside the typed ACP SessionUpdate envelope.
+            if status_classifier::raw_json_contains_turn_complete_marker(raw) {
+                events.push(SessionEvent::Status {
+                    status: TaskState::Paused,
+                    ts: Utc::now(),
+                });
+            } else if status_classifier::raw_json_contains_turn_active_marker(raw) {
+                events.push(SessionEvent::Status {
+                    status: TaskState::Running,
+                    ts: Utc::now(),
+                });
+            }
+            // JSON-RPC responses (id + result, no method) without a stopReason but
+            // with textual answer content indicate the agent has finished answering.
+            else if let Some(result) = raw
+                .as_object()
+                .filter(|m| m.get("id").is_some() && m.get("result").is_some())
+                .filter(|m| m.get("error").is_none_or(|v| v.is_null()))
+                .and_then(|m| m.get("result"))
+            {
+                if status_classifier::result_contains_non_tool_answer_content(result) {
+                    events.push(SessionEvent::Status {
+                        status: TaskState::Paused,
+                        ts: Utc::now(),
+                    });
+                }
+            }
+
+            // Always preserve RawAcpMessage for passthrough consumers (access point mode).
+            events.push(SessionEvent::RawAcpMessage {
+                raw_json: raw.to_string(),
+                method: raw.get("method").and_then(|m| m.as_str()).map(String::from),
+                session_id: crate::parsing::extract_session_id(raw),
+                ts: Utc::now(),
+            });
+            events
         }
     }
-
-    out.trim_matches('_').to_string()
 }
 
 fn map_prompt_stop_reason_to_task_state(stop_reason: &StopReason) -> TaskState {
@@ -135,7 +198,7 @@ fn map_prompt_stop_reason_to_task_state(stop_reason: &StopReason) -> TaskState {
         .ok()
         .and_then(|value| value.as_str().map(str::to_owned))
         .unwrap_or_else(|| format!("{stop_reason:?}"));
-    let normalized = normalize_stop_reason(&serialized);
+    let normalized = status_classifier::normalize_stop_reason(&serialized);
 
     match normalized.as_str() {
         // Non-terminal stop reasons should keep task cards actionable as running/paused.
