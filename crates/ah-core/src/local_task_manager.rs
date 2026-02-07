@@ -50,6 +50,7 @@ enum AnsiParseState {
 struct PtyLineExtractor {
     state: AnsiParseState,
     current: Vec<u8>,
+    last_partial_status_line: Option<String>,
 }
 
 impl Default for PtyLineExtractor {
@@ -57,6 +58,7 @@ impl Default for PtyLineExtractor {
         Self {
             state: AnsiParseState::Ground,
             current: Vec::new(),
+            last_partial_status_line: None,
         }
     }
 }
@@ -94,12 +96,48 @@ impl PtyLineExtractor {
         self.finish_line()
     }
 
+    fn maybe_partial_status_line(&mut self) -> Option<String> {
+        if self.current.is_empty() {
+            return None;
+        }
+
+        let mut line = String::from_utf8_lossy(&self.current).into_owned();
+        const MAX_BYTES: usize = 4096;
+        if line.len() > MAX_BYTES {
+            let mut end = MAX_BYTES;
+            while end > 0 && !line.is_char_boundary(end) {
+                end -= 1;
+            }
+            line.truncate(end);
+        }
+        let line = line.trim_end().to_string();
+        if line.is_empty() {
+            return None;
+        }
+
+        let lower = line.to_ascii_lowercase();
+        let looks_like_live_status = lower.contains("for shortcuts")
+            || lower.contains("context left")
+            || lower.contains("esc to interrupt")
+            || lower.contains("working(");
+        if !looks_like_live_status {
+            return None;
+        }
+
+        if self.last_partial_status_line.as_deref() == Some(line.as_str()) {
+            return None;
+        }
+        self.last_partial_status_line = Some(line.clone());
+        Some(line)
+    }
+
     fn finish_line(&mut self) -> Option<String> {
         if self.current.is_empty() {
             return None;
         }
         let mut line = String::from_utf8_lossy(&self.current).into_owned();
         self.current.clear();
+        self.last_partial_status_line = None;
         // Avoid embedding trailing whitespace noise in the dashboard.
         const MAX_BYTES: usize = 4096;
         if line.len() > MAX_BYTES {
@@ -776,6 +814,18 @@ where
                     // can display "last N lines" live activity, even when no structured
                     // SessionEvent::Log events are emitted by the agent.
                     for line in pty_lines.push(&data) {
+                        let _ = sender.send(SessionEvent::Log {
+                            level: LogLevel::Info,
+                            message: line,
+                            tool_execution_id: None,
+                            ts: Utc::now(),
+                        });
+                    }
+
+                    // Some interactive UIs (including Codex) keep the prompt/status line without
+                    // trailing newline while idle. Emit relevant partial status lines so the
+                    // dashboard can transition Running <-> Idle without waiting for process exit.
+                    if let Some(line) = pty_lines.maybe_partial_status_line() {
                         let _ = sender.send(SessionEvent::Log {
                             level: LogLevel::Info,
                             message: line,
@@ -2515,6 +2565,66 @@ mod tests {
         let _ = writeln!(log.file, "lines: {lines:?}");
         assert!(first_lines.is_empty());
         assert_eq!(lines, vec!["hello world".to_string(), "next".to_string()]);
+    }
+
+    #[test]
+    fn pty_line_extractor_emits_partial_status_lines_without_newline() {
+        let mut log = TestLog::new("pty_line_extractor_emits_partial_status_lines_without_newline");
+        let mut extractor = PtyLineExtractor::default();
+
+        let lines = extractor.push(b"? for shortcuts 100% context left");
+        let partial = extractor.maybe_partial_status_line();
+        let duplicate = extractor.maybe_partial_status_line();
+
+        let _ = writeln!(log.file, "lines: {lines:?}");
+        let _ = writeln!(log.file, "partial: {partial:?}");
+        let _ = writeln!(log.file, "duplicate: {duplicate:?}");
+
+        assert!(
+            lines.is_empty(),
+            "status-only partial line should not require newline"
+        );
+        assert_eq!(
+            partial,
+            Some("? for shortcuts 100% context left".to_string()),
+            "expected first partial status line emission"
+        );
+        assert_eq!(
+            duplicate, None,
+            "expected duplicate partial status line to be suppressed"
+        );
+    }
+
+    #[test]
+    fn pty_line_extractor_resets_partial_status_dedup_after_newline_flush() {
+        let mut log =
+            TestLog::new("pty_line_extractor_resets_partial_status_dedup_after_newline_flush");
+        let mut extractor = PtyLineExtractor::default();
+
+        let _ = extractor.push(b"? for shortcuts 100% context left");
+        let first_partial = extractor.maybe_partial_status_line();
+        let flushed = extractor.push(b"\n");
+        let _ = extractor.push(b"? for shortcuts 100% context left");
+        let second_partial = extractor.maybe_partial_status_line();
+
+        let _ = writeln!(log.file, "first_partial: {first_partial:?}");
+        let _ = writeln!(log.file, "flushed: {flushed:?}");
+        let _ = writeln!(log.file, "second_partial: {second_partial:?}");
+
+        assert_eq!(
+            first_partial,
+            Some("? for shortcuts 100% context left".to_string())
+        );
+        assert_eq!(
+            flushed,
+            vec!["? for shortcuts 100% context left".to_string()],
+            "newline flush should emit the completed line"
+        );
+        assert_eq!(
+            second_partial,
+            Some("? for shortcuts 100% context left".to_string()),
+            "after newline flush, the same partial status line should be emit-able again"
+        );
     }
 
     #[test]

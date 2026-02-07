@@ -5,38 +5,32 @@ checkpoint:
   date: '2026-02-07'
   repo: 'agent-harbor-2'
   branch: 'tui-linux-dashboard'
-  focus: 'codex-idle-completion-transition-and-dashboard-modal-suppression'
+  focus: 'codex-idle-running-cycle-stability-and-regression-coverage'
 
 commands:
   reproduce:
-    - 'nix develop -c cargo test -p ah-tui --test event_processing_tests --test dashboard_grid_render --test dashboard_hit_zones_tests --test dashboard_mouse_context_tests'
-  verify_full:
+    - "nix develop -c bash -lc 'cargo fmt --all && cargo test -p ah-tui --test event_processing_tests && cargo test -p ah-tui --test task_launch_defaults_tests codex_reprompt_cycle_event_stream_renders_kill_interrupt_kill_visual'"
+  verify_build:
+    - 'nix develop -c cargo build -p ah-cli --bin ah'
+  optional_full_suite:
     - 'just test-rust'
     - 'just lint-rust'
-    - 'prek run'
 
 artifacts:
+  - path: 'crates/ah-core/src/local_task_manager.rs'
+    why: 'PTY partial-status extraction/dedup to surface live codex status lines without newline and improve lifecycle responsiveness.'
   - path: 'crates/ah-tui/src/view_model/task_execution.rs'
-    why: 'Codex idle-completion heuristics (answer + idle prompt) that drive Running -> Completed transition.'
+    why: 'Core lifecycle heuristics for Running/Idle transitions, including same-signature reprompt handling.'
   - path: 'crates/ah-tui/tests/event_processing_tests.rs'
-    why: 'Unit/regression tests for codex answer+prompt completion and no-false-positive shortcuts-only log handling.'
+    why: 'Unit/regression coverage for codex lifecycle edge cases (stale vs fresh running markers, merged lines, raw ACP updates).'
   - path: 'crates/ah-tui/tests/dashboard_grid_render.rs'
-    why: 'Visual regression tests for Interrupt -> Clear transition in dashboard card rendering.'
-  - path: 'crates/ah-tui/tests/dashboard_grid_render/dashboard_grid_render__codex_answer_then_idle_prompt_transitions_interrupt_to_clear_visual.snap'
-    why: 'Snapshot baseline for codex answer+idle prompt transition rendering.'
-  - path: 'crates/ah-tui/src/view_model/agents_selector_model.rs'
-    why: 'Feature flags and view-model gating for temporary branch/options modal suppression.'
-  - path: 'crates/ah-tui/src/view/dashboard_view.rs'
-    why: 'Hit-zone registration now excludes disabled branch/options controls.'
-  - path: 'crates/ah-tui/tests/dashboard_hit_zones_tests.rs'
-    why: 'Regression coverage asserting branch/options zones are not clickable when disabled.'
-  - path: 'crates/ah-tui/tests/dashboard_mouse_context_tests.rs'
-    why: 'Context guard tests for draft-only mouse actions and temporary disabled modal actions.'
+    why: 'Visual dashboard assertions for action labels and card state under codex-style log streams.'
+  - path: 'crates/ah-tui/tests/task_launch_defaults_tests.rs'
+    why: 'Async event-stream visual cycle test proving Idle -> Running -> Idle transitions in one task lifecycle.'
   - path: '.checkpoint/STATUS.md'
-    why: 'Checkpoint summary, live caveats, and next debugging steps.'
+    why: 'Human-readable checkpoint summary, validations, caveats, and follow-up actions.'
   - path: '.checkpoint/MANIFEST.yml'
-    why: 'Resume map for this checkpoint and reproduction commands.'
+    why: 'Resume map of commands and high-signal artifacts for this checkpoint.'
 
 known_caveats:
-  - 'Live tmux runs can still delay completion transition by 10s of seconds.'
-  - 'Some cards appear to transition only after entering agent window and returning to dashboard.'
+  - 'Live tmux/dashboard cycle should still be verified after restart to confirm no residual lag.'
