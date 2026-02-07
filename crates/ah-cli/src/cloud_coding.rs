@@ -3393,7 +3393,7 @@ mod streaming_tests {
 /// - Error conditions for testing error handling
 /// - Configurable delays for timeout testing
 #[cfg(test)]
-pub mod mock_rpc {
+pub(crate) mod mock_rpc {
     use super::*;
     use std::collections::HashMap;
     use std::sync::mpsc::Sender;
@@ -3502,7 +3502,8 @@ pub mod mock_rpc {
     /// The mock server runs in a separate thread and communicates via
     /// channels. This allows testing the client code with controlled
     /// server behavior.
-    pub struct MockRpcServerHandle {
+    #[allow(dead_code)]
+    pub(crate) struct MockRpcServerHandle {
         /// Channel to send shutdown signal
         shutdown_tx: Sender<()>,
         /// Handle to the server thread
@@ -3515,7 +3516,8 @@ pub mod mock_rpc {
 
     impl MockRpcServerHandle {
         /// Shutdown the mock server.
-        pub fn shutdown(mut self) {
+        #[allow(dead_code)]
+        pub(crate) fn shutdown(mut self) {
             let _ = self.shutdown_tx.send(());
             if let Some(handle) = self.thread_handle.take() {
                 let _ = handle.join();
