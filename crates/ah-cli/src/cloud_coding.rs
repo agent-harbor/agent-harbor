@@ -12,13 +12,15 @@
 use agent_browser_profiles::{
     self, DiscoveredProfile, ProfileError, load_profile, resolve_profile_dir, resolve_profile_name,
 };
+use ah_core::nodejs_interpreter::find_electron_binary;
 use anyhow::{Context, Result, anyhow};
 use clap::{Args, Subcommand, ValueEnum};
 use serde::{Deserialize, Serialize};
-use std::io::{self, Read};
-use std::process::Command;
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
-use tracing::debug;
+use tracing::{debug, trace, warn};
 
 /// Internal cloud coding agent commands for TypeScript adapter compatibility
 ///
@@ -169,6 +171,381 @@ pub struct AskExpertArgs {
     /// Enable streaming output
     #[arg(long)]
     pub stream: bool,
+}
+
+// =============================================================================
+// JSON-RPC 2.0 Types for Electron Automation
+// =============================================================================
+
+/// JSON-RPC 2.0 request object for Electron automation.
+/// Reference: https://www.jsonrpc.org/specification#request_object
+#[derive(Debug, Serialize)]
+struct JsonRpcRequest {
+    jsonrpc: &'static str,
+    method: String,
+    params: serde_json::Value,
+    id: u64,
+}
+
+impl JsonRpcRequest {
+    fn new(method: impl Into<String>, params: serde_json::Value, id: u64) -> Self {
+        Self {
+            jsonrpc: "2.0",
+            method: method.into(),
+            params,
+            id,
+        }
+    }
+}
+
+/// JSON-RPC 2.0 response object from Electron automation.
+/// Reference: https://www.jsonrpc.org/specification#response_object
+#[derive(Debug, Deserialize)]
+struct JsonRpcResponse {
+    #[allow(dead_code)]
+    jsonrpc: String,
+    #[serde(default)]
+    result: Option<serde_json::Value>,
+    #[serde(default)]
+    error: Option<JsonRpcErrorObject>,
+    id: Option<u64>,
+}
+
+/// JSON-RPC 2.0 error object.
+#[derive(Debug, Deserialize)]
+struct JsonRpcErrorObject {
+    code: i32,
+    message: String,
+    #[serde(default)]
+    data: Option<serde_json::Value>,
+}
+
+/// JSON-RPC 2.0 notification (no id field).
+#[derive(Debug, Deserialize)]
+struct JsonRpcNotification {
+    #[allow(dead_code)]
+    jsonrpc: String,
+    method: String,
+    #[serde(default)]
+    params: Option<serde_json::Value>,
+}
+
+/// Submit research brief request parameters (matching TypeScript SubmitResearchBriefRequest).
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SubmitResearchBriefParams {
+    provider: String,
+    profile_path: String,
+    research_brief: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    options: Option<SubmitResearchBriefOptions>,
+}
+
+/// Options for submit research brief request.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SubmitResearchBriefOptions {
+    timeout: u64,
+    stream: bool,
+}
+
+/// Response from submitResearchBrief RPC method.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SubmitResearchBriefResponse {
+    #[allow(dead_code)]
+    session_id: String,
+    content: String,
+    #[allow(dead_code)]
+    model: Option<String>,
+    #[allow(dead_code)]
+    duration_ms: Option<u64>,
+}
+
+/// Streaming event from Electron RPC server.
+/// These are sent as JSON-RPC notifications.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ResearchBriefEvent {
+    #[allow(dead_code)]
+    session_id: String,
+    event: ChatStreamEventJson,
+}
+
+/// Chat stream event types from Electron.
+/// Matches TypeScript ChatStreamEventJson type.
+#[derive(Debug, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+enum ChatStreamEventJson {
+    Started {
+        #[allow(dead_code)]
+        timestamp: String,
+        #[allow(dead_code)]
+        model: Option<String>,
+    },
+    TextDelta {
+        content: String,
+    },
+    ThinkingDelta {
+        content: String,
+        #[allow(dead_code)]
+        summarized: bool,
+    },
+    Completed {
+        #[allow(dead_code)]
+        duration_ms: Option<u64>,
+    },
+    Failed {
+        error: String,
+        #[allow(dead_code)]
+        error_code: Option<String>,
+    },
+    #[serde(other)]
+    Unknown,
+}
+
+// =============================================================================
+// Electron RPC Client
+// =============================================================================
+
+/// Client for communicating with Electron automation RPC server over stdio.
+struct ElectronRpcClient {
+    child: Child,
+    next_id: AtomicU64,
+}
+
+impl ElectronRpcClient {
+    /// Spawn Electron in automation mode and create an RPC client.
+    ///
+    /// # Arguments
+    /// * `electron_path` - Path to the Electron binary
+    /// * `profile_path` - Path to the browser profile directory
+    fn spawn(electron_path: &std::path::Path, profile_path: &std::path::Path) -> Result<Self> {
+        let child = Command::new(electron_path)
+            .arg("--automation-mode")
+            .arg(format!("--profile-path={}", profile_path.display()))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .with_context(|| {
+                format!(
+                    "Failed to spawn Electron at {}. Is the Agent Harbor GUI installed?",
+                    electron_path.display()
+                )
+            })?;
+
+        Ok(Self {
+            child,
+            next_id: AtomicU64::new(1),
+        })
+    }
+
+    /// Wait for the "ready" notification from the RPC server.
+    fn wait_for_ready(&mut self, timeout: Duration) -> Result<()> {
+        let stdout = self.child.stdout.as_mut().ok_or_else(|| anyhow!("No stdout available"))?;
+        let reader = BufReader::new(stdout);
+
+        let start = std::time::Instant::now();
+        for line in reader.lines() {
+            if start.elapsed() > timeout {
+                anyhow::bail!("Timeout waiting for Electron RPC server to be ready");
+            }
+
+            let line = line.context("Failed to read from Electron stdout")?;
+            trace!(line = %line, "Received from Electron");
+
+            // Try to parse as notification
+            if let Ok(notification) = serde_json::from_str::<JsonRpcNotification>(&line) {
+                if notification.method == "ready" {
+                    debug!("Electron RPC server is ready");
+                    return Ok(());
+                }
+            }
+        }
+
+        anyhow::bail!("Electron process exited before becoming ready")
+    }
+
+    /// Send a JSON-RPC request and collect the response.
+    ///
+    /// This method handles both the response and any streaming notifications.
+    /// If streaming is enabled, events are written to stderr in real-time.
+    ///
+    /// Note: We intentionally use eprint!/eprintln! for streaming output because
+    /// this is the designed user-facing behavior (streaming to stderr) rather than
+    /// a logging concern that should go through tracing.
+    #[allow(clippy::disallowed_methods)]
+    fn call_submit_research_brief(
+        &mut self,
+        params: SubmitResearchBriefParams,
+        stream_to_stderr: bool,
+        timeout: Duration,
+    ) -> Result<SubmitResearchBriefResponse> {
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let request =
+            JsonRpcRequest::new("submitResearchBrief", serde_json::to_value(&params)?, id);
+
+        // Send request
+        let stdin = self.child.stdin.as_mut().ok_or_else(|| anyhow!("No stdin available"))?;
+        let request_json = serde_json::to_string(&request)?;
+        trace!(request = %request_json, "Sending RPC request");
+        writeln!(stdin, "{}", request_json)?;
+        stdin.flush()?;
+
+        // Read responses and notifications
+        let stdout = self.child.stdout.take().ok_or_else(|| anyhow!("No stdout available"))?;
+        let reader = BufReader::new(stdout);
+
+        let start = std::time::Instant::now();
+        let mut accumulated_content = String::new();
+
+        for line in reader.lines() {
+            if start.elapsed() > timeout {
+                anyhow::bail!(
+                    "Timeout waiting for response from chat service. \
+                     The request took longer than {} seconds.",
+                    timeout.as_secs()
+                );
+            }
+
+            let line = line.context("Failed to read from Electron stdout")?;
+            trace!(line = %line, "Received from Electron");
+
+            // First try to parse as a response (has id field)
+            if let Ok(response) = serde_json::from_str::<JsonRpcResponse>(&line) {
+                if response.id == Some(id) {
+                    // This is our response
+                    if let Some(error) = response.error {
+                        return Err(anyhow!(
+                            "RPC error (code {}): {}{}",
+                            error.code,
+                            error.message,
+                            error.data.map(|d| format!("\nDetails: {}", d)).unwrap_or_default()
+                        ));
+                    }
+
+                    if let Some(result) = response.result {
+                        let response: SubmitResearchBriefResponse =
+                            serde_json::from_value(result).context("Failed to parse response")?;
+                        return Ok(response);
+                    }
+
+                    anyhow::bail!("RPC response has neither result nor error");
+                }
+            }
+
+            // Try to parse as a notification
+            if let Ok(notification) = serde_json::from_str::<JsonRpcNotification>(&line) {
+                match notification.method.as_str() {
+                    "researchBriefEvent" => {
+                        if let Some(params) = notification.params {
+                            if let Ok(event) =
+                                serde_json::from_value::<ResearchBriefEvent>(params.clone())
+                            {
+                                // Handle streaming events
+                                match &event.event {
+                                    ChatStreamEventJson::TextDelta { content } => {
+                                        accumulated_content.push_str(content);
+                                        if stream_to_stderr {
+                                            eprint!("{}", content);
+                                            std::io::stderr().flush().ok();
+                                        }
+                                    }
+                                    ChatStreamEventJson::ThinkingDelta { content, .. } => {
+                                        if stream_to_stderr {
+                                            // Show thinking in a different style
+                                            eprint!("\x1b[2m{}\x1b[0m", content);
+                                            std::io::stderr().flush().ok();
+                                        }
+                                    }
+                                    ChatStreamEventJson::Started { model, .. } => {
+                                        if stream_to_stderr {
+                                            if let Some(m) = model {
+                                                eprintln!("[Using model: {}]", m);
+                                            }
+                                        }
+                                    }
+                                    ChatStreamEventJson::Completed { .. } => {
+                                        if stream_to_stderr {
+                                            eprintln!(); // Newline after streaming content
+                                        }
+                                    }
+                                    ChatStreamEventJson::Failed { error, .. } => {
+                                        return Err(anyhow!("Chat service error: {}", error));
+                                    }
+                                    ChatStreamEventJson::Unknown => {
+                                        trace!("Received unknown event type");
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    "researchBriefStarting" => {
+                        debug!("Research brief session starting");
+                    }
+                    "researchBriefAuthenticated" => {
+                        debug!("Authenticated with chat service");
+                    }
+                    "researchBriefCompleted" => {
+                        debug!("Research brief completed");
+                    }
+                    "researchBriefError" => {
+                        if let Some(params) = notification.params {
+                            let error_msg = params
+                                .get("error")
+                                .and_then(|e| e.as_str())
+                                .unwrap_or("Unknown error");
+                            return Err(anyhow!("Research brief error: {}", error_msg));
+                        }
+                    }
+                    "researchBriefTimeout" => {
+                        return Err(anyhow!("Research brief timed out in Electron"));
+                    }
+                    "sessionClosed" => {
+                        debug!("Session closed");
+                    }
+                    other => {
+                        trace!(method = %other, "Received unhandled notification");
+                    }
+                }
+            }
+        }
+
+        anyhow::bail!("Electron process exited unexpectedly")
+    }
+
+    /// Gracefully shutdown the Electron process.
+    fn shutdown(mut self) -> Result<()> {
+        // Send shutdown request
+        if let Some(stdin) = self.child.stdin.as_mut() {
+            let request = JsonRpcRequest::new(
+                "shutdown",
+                serde_json::json!({}),
+                self.next_id.fetch_add(1, Ordering::SeqCst),
+            );
+            if let Ok(json) = serde_json::to_string(&request) {
+                let _ = writeln!(stdin, "{}", json);
+                let _ = stdin.flush();
+            }
+        }
+
+        // Wait briefly for graceful exit
+        std::thread::sleep(Duration::from_millis(500));
+
+        // Force kill if still running
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+
+        Ok(())
+    }
+}
+
+impl Drop for ElectronRpcClient {
+    fn drop(&mut self) {
+        // Try to kill the child process if it's still running
+        let _ = self.child.kill();
+    }
 }
 
 // =============================================================================
@@ -721,6 +1098,23 @@ impl AskExpertArgs {
     ///
     /// Reads research brief from stdin, submits to chat service via browser automation,
     /// and outputs the response to stdout.
+    ///
+    /// # Flow
+    ///
+    /// 1. Read research brief from stdin
+    /// 2. Resolve browser profile (M0, already implemented)
+    /// 3. Find Electron binary for automation
+    /// 4. Spawn Electron in automation mode
+    /// 5. Send submitResearchBrief RPC request
+    /// 6. Collect streaming events (output to stderr if --stream)
+    /// 7. Output final response to stdout
+    ///
+    /// # Exit Codes
+    ///
+    /// - 0: Success
+    /// - 1: General error (profile not found, Electron not found, etc.)
+    /// - 2: Authentication error
+    /// - 3: Timeout error
     #[allow(clippy::disallowed_methods)]
     pub async fn run(self) -> Result<()> {
         // Read research brief from stdin
@@ -752,38 +1146,88 @@ impl AskExpertArgs {
             .any(|exp| exp.origins.iter().any(|o| o.contains(expected_origin)));
 
         if !has_matching_login {
-            debug!(
+            warn!(
                 service = %self.service,
                 expected_origin = %expected_origin,
-                "Profile has no login expectation for the selected service, proceeding anyway"
+                "Profile may not be authenticated for {}. \
+                 Consider running 'ah agent setup-browser-profile' first.",
+                self.service
             );
         }
 
-        // TODO (M3): Invoke cloud-worker with profile path
-        // This will call the appropriate TypeScript chat service adapter based on self.service
-        //
-        // Expected flow:
-        // 1. Determine which chat service adapter to use based on self.service
-        // 2. Pass the resolved profile path to the browser automation
-        // 3. Launch browser automation to submit research brief
-        // 4. Collect response (streaming or complete)
-        // 5. Output response to stdout
+        // Find Electron binary
+        let electron_path = find_electron_binary().map_err(|e| {
+            anyhow!(
+                "Could not find Electron binary: {}\n\n\
+                 The ask-expert command requires the Agent Harbor GUI to be installed.\n\
+                 Please install the GUI application or ensure Electron is available.",
+                e
+            )
+        })?;
 
-        eprintln!("ask-expert command: profile resolution complete");
-        eprintln!("Service: {}", self.service);
-        eprintln!(
-            "Browser profile: {} ({})",
-            profile.name,
-            profile.path.display()
-        );
-        eprintln!("Timeout: {} seconds", self.timeout);
-        eprintln!("Streaming: {}", self.stream);
-        eprintln!("Research brief length: {} chars", research_brief.len());
+        debug!(electron_path = %electron_path.display(), "Found Electron binary");
 
-        anyhow::bail!(
-            "The ask-expert command profile resolution is implemented but cloud-worker \
-             invocation (M3) is not yet complete."
-        )
+        // Spawn Electron RPC client
+        let mut client = ElectronRpcClient::spawn(&electron_path, &profile.path)?;
+
+        // Wait for RPC server to be ready
+        let ready_timeout = Duration::from_secs(30);
+        client.wait_for_ready(ready_timeout).context(
+            "Electron RPC server failed to become ready. \
+             Check if the GUI is properly installed.",
+        )?;
+
+        // Prepare RPC request parameters
+        let provider = self.service.to_provider_string();
+        let params = SubmitResearchBriefParams {
+            provider,
+            profile_path: profile.path.to_string_lossy().to_string(),
+            research_brief: research_brief.trim().to_string(),
+            options: Some(SubmitResearchBriefOptions {
+                timeout: self.timeout,
+                stream: self.stream,
+            }),
+        };
+
+        // Call RPC method with timeout
+        let timeout = Duration::from_secs(self.timeout);
+        let result = client.call_submit_research_brief(params, self.stream, timeout);
+
+        // Shutdown Electron gracefully
+        if let Err(e) = client.shutdown() {
+            debug!(error = %e, "Error during Electron shutdown (non-fatal)");
+        }
+
+        // Handle result
+        match result {
+            Ok(response) => {
+                // Output final response to stdout
+                println!("{}", response.content);
+                Ok(())
+            }
+            Err(e) => {
+                // Check for specific error types for exit codes
+                let error_str = e.to_string();
+                if error_str.contains("Not authenticated")
+                    || error_str.contains("AuthenticationFailed")
+                {
+                    anyhow::bail!(
+                        "Authentication failed for {}. \
+                         Please run 'ah agent setup-browser-profile' and log in to {}.",
+                        self.service,
+                        self.service.expected_origin()
+                    );
+                }
+                if error_str.contains("timed out") || error_str.contains("Timeout") {
+                    anyhow::bail!(
+                        "Request timed out after {} seconds. \
+                         Consider using --timeout to increase the timeout.",
+                        self.timeout
+                    );
+                }
+                Err(e)
+            }
+        }
     }
 
     /// Resolve the browser profile to use for this command.
@@ -912,6 +1356,18 @@ impl ChatService {
             ChatService::Claude => "claude.ai",
             ChatService::Gemini => "gemini.google.com",
             ChatService::Grok => "grok.com",
+        }
+    }
+
+    /// Convert to the provider string expected by the Electron RPC server.
+    ///
+    /// These strings must match the `ProviderType` in automation-rpc.ts.
+    fn to_provider_string(self) -> String {
+        match self {
+            ChatService::ChatGpt => "chatgpt".to_string(),
+            ChatService::Claude => "claude".to_string(),
+            ChatService::Gemini => "gemini".to_string(),
+            ChatService::Grok => "grok".to_string(),
         }
     }
 }
@@ -1309,5 +1765,280 @@ mod profile_resolution_tests {
         assert_eq!(ChatService::Claude.expected_origin(), "claude.ai");
         assert_eq!(ChatService::Gemini.expected_origin(), "gemini.google.com");
         assert_eq!(ChatService::Grok.expected_origin(), "grok.com");
+    }
+}
+
+// =============================================================================
+// Tests for Ask-Expert RPC Client
+// =============================================================================
+
+#[cfg(test)]
+mod ask_expert_tests {
+    use super::*;
+    use chrono::Utc;
+    use std::env;
+    use std::io::Write;
+    use std::path::PathBuf;
+
+    /// Write a test log file for debugging test failures.
+    fn write_log(test_name: &str) -> PathBuf {
+        let timestamp = Utc::now().timestamp_nanos_opt().expect("timestamp within range");
+        let path = env::temp_dir().join(format!("ask-expert-{test_name}-{timestamp}.log"));
+        let mut file = std::fs::File::create(&path).expect("log file");
+        writeln!(file, "test:{test_name} timestamp:{timestamp}").expect("write log");
+        path
+    }
+
+    /// Verifies ChatService::to_provider_string returns correct provider names.
+    ///
+    /// These provider strings must match the ProviderType enum in automation-rpc.ts.
+    #[test]
+    fn test_chat_service_to_provider_string() {
+        let _log_path = write_log("test_chat_service_to_provider_string");
+
+        assert_eq!(ChatService::ChatGpt.to_provider_string(), "chatgpt");
+        assert_eq!(ChatService::Claude.to_provider_string(), "claude");
+        assert_eq!(ChatService::Gemini.to_provider_string(), "gemini");
+        assert_eq!(ChatService::Grok.to_provider_string(), "grok");
+    }
+
+    /// Verifies JSON-RPC request serialization format.
+    ///
+    /// The request must follow JSON-RPC 2.0 spec: jsonrpc, method, params, id.
+    #[test]
+    fn test_json_rpc_request_serialization() {
+        let _log_path = write_log("test_json_rpc_request_serialization");
+
+        let request = JsonRpcRequest::new(
+            "submitResearchBrief",
+            serde_json::json!({"provider": "claude", "researchBrief": "test"}),
+            42,
+        );
+
+        let json = serde_json::to_string(&request).expect("serialize");
+        let parsed: serde_json::Value = serde_json::from_str(&json).expect("parse");
+
+        assert_eq!(parsed["jsonrpc"], "2.0");
+        assert_eq!(parsed["method"], "submitResearchBrief");
+        assert_eq!(parsed["id"], 42);
+        assert_eq!(parsed["params"]["provider"], "claude");
+        assert_eq!(parsed["params"]["researchBrief"], "test");
+    }
+
+    /// Verifies JSON-RPC response deserialization for success case.
+    #[test]
+    fn test_json_rpc_response_success_deserialization() {
+        let _log_path = write_log("test_json_rpc_response_success_deserialization");
+
+        let json = r#"{
+            "jsonrpc": "2.0",
+            "result": {"sessionId": "abc-123", "content": "Hello world", "model": "claude-3"},
+            "id": 1
+        }"#;
+
+        let response: JsonRpcResponse = serde_json::from_str(json).expect("deserialize");
+
+        assert_eq!(response.id, Some(1));
+        assert!(response.error.is_none());
+        assert!(response.result.is_some());
+
+        let result = response.result.unwrap();
+        assert_eq!(result["sessionId"], "abc-123");
+        assert_eq!(result["content"], "Hello world");
+    }
+
+    /// Verifies JSON-RPC response deserialization for error case.
+    #[test]
+    fn test_json_rpc_response_error_deserialization() {
+        let _log_path = write_log("test_json_rpc_response_error_deserialization");
+
+        let json = r#"{
+            "jsonrpc": "2.0",
+            "error": {"code": -32003, "message": "Not authenticated"},
+            "id": 1
+        }"#;
+
+        let response: JsonRpcResponse = serde_json::from_str(json).expect("deserialize");
+
+        assert_eq!(response.id, Some(1));
+        assert!(response.result.is_none());
+        assert!(response.error.is_some());
+
+        let error = response.error.unwrap();
+        assert_eq!(error.code, -32003);
+        assert_eq!(error.message, "Not authenticated");
+    }
+
+    /// Verifies JSON-RPC notification deserialization.
+    #[test]
+    fn test_json_rpc_notification_deserialization() {
+        let _log_path = write_log("test_json_rpc_notification_deserialization");
+
+        let json = r#"{
+            "jsonrpc": "2.0",
+            "method": "researchBriefEvent",
+            "params": {"sessionId": "abc-123", "event": {"event": "text_delta", "content": "Hello"}}
+        }"#;
+
+        let notification: JsonRpcNotification = serde_json::from_str(json).expect("deserialize");
+
+        assert_eq!(notification.method, "researchBriefEvent");
+        assert!(notification.params.is_some());
+    }
+
+    /// Verifies ChatStreamEventJson text_delta deserialization.
+    #[test]
+    fn test_chat_stream_event_text_delta() {
+        let _log_path = write_log("test_chat_stream_event_text_delta");
+
+        let json = r#"{"event": "text_delta", "content": "Hello world"}"#;
+        let event: ChatStreamEventJson = serde_json::from_str(json).expect("deserialize");
+
+        match event {
+            ChatStreamEventJson::TextDelta { content } => {
+                assert_eq!(content, "Hello world");
+            }
+            _ => panic!("Expected TextDelta event"),
+        }
+    }
+
+    /// Verifies ChatStreamEventJson thinking_delta deserialization.
+    #[test]
+    fn test_chat_stream_event_thinking_delta() {
+        let _log_path = write_log("test_chat_stream_event_thinking_delta");
+
+        let json = r#"{"event": "thinking_delta", "content": "Reasoning...", "summarized": false}"#;
+        let event: ChatStreamEventJson = serde_json::from_str(json).expect("deserialize");
+
+        match event {
+            ChatStreamEventJson::ThinkingDelta {
+                content,
+                summarized,
+            } => {
+                assert_eq!(content, "Reasoning...");
+                assert!(!summarized);
+            }
+            _ => panic!("Expected ThinkingDelta event"),
+        }
+    }
+
+    /// Verifies ChatStreamEventJson completed deserialization.
+    #[test]
+    fn test_chat_stream_event_completed() {
+        let _log_path = write_log("test_chat_stream_event_completed");
+
+        let json = r#"{"event": "completed", "duration_ms": 5000}"#;
+        let event: ChatStreamEventJson = serde_json::from_str(json).expect("deserialize");
+
+        match event {
+            ChatStreamEventJson::Completed { duration_ms } => {
+                assert_eq!(duration_ms, Some(5000));
+            }
+            _ => panic!("Expected Completed event"),
+        }
+    }
+
+    /// Verifies ChatStreamEventJson failed deserialization.
+    #[test]
+    fn test_chat_stream_event_failed() {
+        let _log_path = write_log("test_chat_stream_event_failed");
+
+        let json =
+            r#"{"event": "failed", "error": "Rate limit exceeded", "error_code": "RATE_LIMIT"}"#;
+        let event: ChatStreamEventJson = serde_json::from_str(json).expect("deserialize");
+
+        match event {
+            ChatStreamEventJson::Failed { error, error_code } => {
+                assert_eq!(error, "Rate limit exceeded");
+                assert_eq!(error_code, Some("RATE_LIMIT".to_string()));
+            }
+            _ => panic!("Expected Failed event"),
+        }
+    }
+
+    /// Verifies ChatStreamEventJson handles unknown event types gracefully.
+    #[test]
+    fn test_chat_stream_event_unknown() {
+        let _log_path = write_log("test_chat_stream_event_unknown");
+
+        let json = r#"{"event": "some_future_event", "data": "value"}"#;
+        let event: ChatStreamEventJson = serde_json::from_str(json).expect("deserialize");
+
+        match event {
+            ChatStreamEventJson::Unknown => {
+                // Expected - unknown events are handled gracefully
+            }
+            _ => panic!("Expected Unknown event for unrecognized event types"),
+        }
+    }
+
+    /// Verifies SubmitResearchBriefParams serialization with camelCase.
+    ///
+    /// The Electron RPC server expects camelCase field names.
+    #[test]
+    fn test_submit_research_brief_params_serialization() {
+        let _log_path = write_log("test_submit_research_brief_params_serialization");
+
+        let params = SubmitResearchBriefParams {
+            provider: "claude".to_string(),
+            profile_path: "/path/to/profile".to_string(),
+            research_brief: "What is the meaning of life?".to_string(),
+            options: Some(SubmitResearchBriefOptions {
+                timeout: 300,
+                stream: true,
+            }),
+        };
+
+        let json = serde_json::to_string(&params).expect("serialize");
+        let parsed: serde_json::Value = serde_json::from_str(&json).expect("parse");
+
+        // Verify camelCase field names
+        assert_eq!(parsed["provider"], "claude");
+        assert_eq!(parsed["profilePath"], "/path/to/profile");
+        assert_eq!(parsed["researchBrief"], "What is the meaning of life?");
+        assert_eq!(parsed["options"]["timeout"], 300);
+        assert_eq!(parsed["options"]["stream"], true);
+    }
+
+    /// Verifies SubmitResearchBriefResponse deserialization with camelCase.
+    #[test]
+    fn test_submit_research_brief_response_deserialization() {
+        let _log_path = write_log("test_submit_research_brief_response_deserialization");
+
+        let json = r#"{
+            "sessionId": "ses-12345",
+            "content": "The answer is 42.",
+            "model": "claude-3-opus",
+            "durationMs": 1234
+        }"#;
+
+        let response: SubmitResearchBriefResponse =
+            serde_json::from_str(json).expect("deserialize");
+
+        assert_eq!(response.session_id, "ses-12345");
+        assert_eq!(response.content, "The answer is 42.");
+        assert_eq!(response.model, Some("claude-3-opus".to_string()));
+        assert_eq!(response.duration_ms, Some(1234));
+    }
+
+    /// Verifies ResearchBriefEvent deserialization.
+    #[test]
+    fn test_research_brief_event_deserialization() {
+        let _log_path = write_log("test_research_brief_event_deserialization");
+
+        let json = r#"{
+            "sessionId": "ses-abc",
+            "event": {"event": "text_delta", "content": "Hello"}
+        }"#;
+
+        let event: ResearchBriefEvent = serde_json::from_str(json).expect("deserialize");
+
+        assert_eq!(event.session_id, "ses-abc");
+        match event.event {
+            ChatStreamEventJson::TextDelta { content } => {
+                assert_eq!(content, "Hello");
+            }
+            _ => panic!("Expected TextDelta event"),
+        }
     }
 }
