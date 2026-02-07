@@ -1,0 +1,129 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Cross-platform IPC transport for task manager framing.
+//!
+//! Unix uses Unix domain sockets, Windows uses named pipes.
+
+use std::io;
+use std::path::{Path, PathBuf};
+use tokio::io::{AsyncRead, AsyncWrite};
+
+#[cfg(unix)]
+use tokio::net::{UnixListener, UnixStream};
+#[cfg(windows)]
+use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeServer, ServerOptions};
+
+pub trait IpcStream: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T> IpcStream for T where T: AsyncRead + AsyncWrite + Unpin + Send {}
+
+pub type BoxedIpcStream = Box<dyn IpcStream>;
+
+pub struct IpcListener {
+    #[cfg(unix)]
+    inner: UnixListener,
+    #[cfg(windows)]
+    pipe_name: String,
+    #[cfg(windows)]
+    pending: NamedPipeServer,
+}
+
+impl IpcListener {
+    pub fn bind(path: &Path) -> io::Result<Self> {
+        #[cfg(unix)]
+        {
+            Ok(Self {
+                inner: UnixListener::bind(path)?,
+            })
+        }
+        #[cfg(windows)]
+        {
+            let pipe_name = to_pipe_name(path);
+            let pending = ServerOptions::new().create(&pipe_name)?;
+            Ok(Self { pipe_name, pending })
+        }
+    }
+
+    pub async fn accept(&mut self) -> io::Result<BoxedIpcStream> {
+        #[cfg(unix)]
+        {
+            let (stream, _addr) = self.inner.accept().await?;
+            Ok(Box::new(stream))
+        }
+        #[cfg(windows)]
+        {
+            self.pending.connect().await?;
+            let next = ServerOptions::new().create(&self.pipe_name)?;
+            let connected = std::mem::replace(&mut self.pending, next);
+            Ok(Box::new(connected))
+        }
+    }
+}
+
+pub async fn connect(path: &Path) -> io::Result<BoxedIpcStream> {
+    #[cfg(unix)]
+    {
+        Ok(Box::new(UnixStream::connect(path).await?))
+    }
+    #[cfg(windows)]
+    {
+        let pipe_name = to_pipe_name(path);
+        // Retry while server instance is being created/connected.
+        let mut last_err: Option<io::Error> = None;
+        for _ in 0..100 {
+            match ClientOptions::new().open(&pipe_name) {
+                Ok(client) => return Ok(Box::new(client)),
+                Err(e) => {
+                    last_err = Some(e);
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("Failed to connect to pipe {}", pipe_name),
+            )
+        }))
+    }
+}
+
+#[cfg(windows)]
+pub fn to_pipe_name(path: &Path) -> String {
+    let raw = path.to_string_lossy().to_string();
+    if raw.starts_with(r"\\.\pipe\") {
+        return raw;
+    }
+    let sanitized: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    format!(r"\\.\pipe\{}", sanitized)
+}
+
+#[cfg(not(windows))]
+pub fn to_pipe_name(path: &Path) -> String {
+    path.to_string_lossy().to_string()
+}
+
+pub fn is_named_pipe_path(path: &Path) -> bool {
+    path.to_string_lossy().starts_with(r"\\.\pipe\")
+}
+
+pub fn normalize_ipc_path(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        PathBuf::from(to_pipe_name(path))
+    }
+    #[cfg(not(windows))]
+    {
+        path.to_path_buf()
+    }
+}
+

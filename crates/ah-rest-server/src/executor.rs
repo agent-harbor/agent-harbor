@@ -18,6 +18,7 @@ use ah_core::{
     expected_events_client::{ExpectedEventRequest, ExpectedEventsClient},
     filtered_snapshot_policy::{FilteredSnapshotPolicy, MatchingConfig, SnapshotDecision},
     observed_events::{AgentType, ObservedEvent, ObservedEventKind, SessionMetadata},
+    task_manager_ipc::{BoxedIpcStream, IpcListener, connect as ipc_connect},
     task_manager_wire::{TaskManagerMessage, socket_dir},
 };
 use ah_local_db::Database;
@@ -29,7 +30,6 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::io::AsyncReadExt;
-use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Mutex, RwLock, broadcast, mpsc};
 use tokio::time::{Duration, sleep};
 use tracing::{debug, error, info, warn};
@@ -124,7 +124,7 @@ pub struct TaskExecutor {
     snapshot_cache: Arc<RwLock<SnapshotCache>>,
     provisioning_lock: Arc<Mutex<()>>,
     agent_executor: Arc<AgentExecutor>,
-    task_manager_listener: Arc<Mutex<Option<Arc<UnixListener>>>>,
+    task_manager_listener: Arc<Mutex<Option<Arc<Mutex<IpcListener>>>>>,
     recorder_senders: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<TaskManagerMessage>>>>,
     accept_loop_running: Arc<Mutex<bool>>,
     task_socket_hub: Arc<crate::task_socket::TaskSocketHub>,
@@ -245,9 +245,10 @@ impl TaskExecutor {
         }
 
         let socket_path = self.task_manager_socket_path.clone();
+        #[cfg(unix)]
         let _ = std::fs::remove_file(socket_path.clone());
-        let listener = UnixListener::bind(&socket_path)?;
-        let listener = Arc::new(listener);
+        let listener = IpcListener::bind(&socket_path)?;
+        let listener = Arc::new(Mutex::new(listener));
 
         {
             let mut guard = self.task_manager_listener.lock().await;
@@ -267,8 +268,12 @@ impl TaskExecutor {
                     break;
                 }
 
-                match listener_root.accept().await {
-                    Ok((stream, _addr)) => {
+                let accept_result = {
+                    let mut listener = listener_root.lock().await;
+                    listener.accept().await
+                };
+                match accept_result {
+                    Ok(stream) => {
                         let recorder_senders = Arc::clone(&recorder_senders);
                         let hub = Arc::clone(&hub_root);
                         let store = Arc::clone(&session_store);
@@ -303,6 +308,7 @@ impl TaskExecutor {
             guard.remove(session_id)
         };
         if let Some(path) = path {
+            #[cfg(unix)]
             let _ = std::fs::remove_file(&path);
         }
     }
@@ -554,7 +560,11 @@ impl TaskExecutor {
         // to satisfy platform sockaddr length limits.
         let session_socket_path = {
             let short = session_id.chars().take(20).collect::<String>();
+            #[cfg(unix)]
             let path = socket_dir().join(format!("sess-{short}.sock"));
+            #[cfg(windows)]
+            let path = std::path::PathBuf::from(format!(r"\\.\pipe\agent-harbor-session-{short}"));
+            #[cfg(unix)]
             let _ = std::fs::remove_file(&path);
             {
                 let mut guard = self.session_socket_paths.lock().await;
@@ -1440,11 +1450,12 @@ impl TaskExecutor {
 
 /// Handle a single recorder connection for the task manager socket.
 async fn handle_recorder_connection(
-    mut stream: UnixStream,
+    stream: BoxedIpcStream,
     recorder_senders: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<TaskManagerMessage>>>>,
     hub: Arc<crate::task_socket::TaskSocketHub>,
     session_store: Arc<dyn SessionStore>,
 ) -> anyhow::Result<()> {
+    let mut stream = stream;
     // Read session id (length prefixed)
     let mut len_buf = [0u8; 4];
     stream.read_exact(&mut len_buf).await?;
@@ -1453,7 +1464,7 @@ async fn handle_recorder_connection(
     stream.read_exact(&mut id_buf).await?;
     let session_id = String::from_utf8(id_buf)?;
 
-    let (mut reader, mut writer) = stream.into_split();
+    let (mut reader, mut writer) = tokio::io::split(stream);
 
     // Register sender for injections
     let (tx, mut rx) = mpsc::unbounded_channel::<TaskManagerMessage>();
@@ -1889,10 +1900,11 @@ mod tests {
         > = Arc::new(Mutex::new(HashMap::new()));
         let hub = Arc::new(crate::task_socket::TaskSocketHub::new());
 
-        let (mut client, server) = UnixStream::pair()?;
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let mut client = client;
         let store_clone = Arc::clone(&store) as Arc<dyn SessionStore>;
         let handle = tokio::spawn(handle_recorder_connection(
-            server,
+            Box::new(server),
             Arc::clone(&recorder_senders),
             hub,
             store_clone,
@@ -1986,7 +1998,7 @@ mod tests {
         let (msg_tx, msg_rx) = tokio::sync::oneshot::channel();
         let session_clone = session_id.clone();
         tokio::spawn(async move {
-            let mut stream = UnixStream::connect(&socket_path).await.unwrap();
+            let mut stream = ipc_connect(&socket_path).await.unwrap();
             let id_bytes = session_clone.as_bytes();
             let mut frame = (id_bytes.len() as u32).to_le_bytes().to_vec();
             frame.extend_from_slice(id_bytes);
@@ -2035,7 +2047,7 @@ mod tests {
         let socket_path = executor.task_manager_socket_path.clone();
 
         // Recorder simulation that sends PTY bytes and a resize
-        let mut stream = UnixStream::connect(&socket_path).await?;
+        let mut stream = ipc_connect(&socket_path).await?;
         let id_bytes = session_id.as_bytes();
         let mut frame = (id_bytes.len() as u32).to_le_bytes().to_vec();
         frame.extend_from_slice(id_bytes);
@@ -2094,7 +2106,7 @@ mod tests {
         let (msg_tx, msg_rx) = tokio::sync::oneshot::channel();
         let session_clone = session_id.clone();
         tokio::spawn(async move {
-            let mut stream = UnixStream::connect(&socket_path).await.unwrap();
+            let mut stream = ipc_connect(&socket_path).await.unwrap();
             let id_bytes = session_clone.as_bytes();
             let mut frame = (id_bytes.len() as u32).to_le_bytes().to_vec();
             frame.extend_from_slice(id_bytes);

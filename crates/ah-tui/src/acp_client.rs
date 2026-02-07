@@ -47,6 +47,7 @@ use ah_core::task_manager::{
     SaveDraftResult, SessionEvent as CoreSessionEvent, TaskLaunchParams, TaskLaunchResult,
     TaskManager,
 };
+use ah_core::task_manager_ipc::{IpcListener, connect as ipc_connect};
 use ah_core::task_manager_wire::TaskManagerMessage;
 use ah_domain_types::task::{TaskInfo, ToolStatus};
 use ah_domain_types::{AcpLaunchCommand, LogLevel, TaskExecution, TaskState};
@@ -56,7 +57,6 @@ use ah_rest_api_contract::types::{
 use libc;
 use std::collections::HashMap;
 use tokio::io::AsyncWriteExt;
-use tokio::net::UnixStream;
 use tokio::time::Duration;
 use uuid::Uuid;
 
@@ -1005,9 +1005,9 @@ async fn spawn_task_event_forwarder(
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<CoreSessionEvent>();
 
     tokio::spawn(async move {
-        match UnixStream::connect(&socket_path).await {
+        match ipc_connect(std::path::Path::new(&socket_path)).await {
             Ok(stream) => {
-                let (mut reader, mut writer) = stream.into_split();
+                let (mut reader, mut writer) = tokio::io::split(stream);
                 let len = session_id.len() as u32;
                 if writer.write_all(&len.to_le_bytes()).await.is_err()
                     || writer.write_all(session_id.as_bytes()).await.is_err()
@@ -1236,9 +1236,9 @@ fn spawn_command_trace_forwarder(
     session_id: String,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        match tokio::net::UnixStream::connect(&socket_path).await {
+        match ipc_connect(std::path::Path::new(&socket_path)).await {
             Ok(stream) => {
-                let (mut reader, mut writer) = stream.into_split();
+                let (mut reader, mut writer) = tokio::io::split(stream);
 
                 // Send session ID handshake
                 let len = session_id.len() as u32;
@@ -1296,6 +1296,7 @@ fn spawn_command_trace_forwarder(
 pub async fn run_acp_client(config: AcpClientConfig) -> anyhow::Result<()> {
     // Avoid job-control stop signals when running in headless/test environments where the
     // process may not own the controlling TTY (e.g., `cargo test` with piped stdio).
+    #[cfg(unix)]
     unsafe {
         libc::signal(libc::SIGTTOU, libc::SIG_IGN);
         libc::signal(libc::SIGTTIN, libc::SIG_IGN);
@@ -1650,14 +1651,14 @@ mod tests {
     async fn forwards_task_events_over_socket() {
         let dir = tempfile::tempdir().expect("tmpdir");
         let sock_path = dir.path().join("tm.sock");
-        let listener = tokio::net::UnixListener::bind(&sock_path).expect("bind");
+        let mut listener = IpcListener::bind(&sock_path).expect("bind");
 
         let sender =
             spawn_task_event_forwarder(sock_path.to_string_lossy().to_string(), "sess-42".into())
                 .await
                 .expect("sender");
 
-        let (mut stream, _) = listener.accept().await.expect("accept");
+        let mut stream = listener.accept().await.expect("accept");
         let mut len_buf = [0u8; 4];
         stream.read_exact(&mut len_buf).await.expect("len");
         let len = u32::from_le_bytes(len_buf) as usize;
