@@ -25,6 +25,7 @@ pub mod filtered_snapshot_policy;
 pub mod local_branches_enumerator;
 pub mod local_repositories_enumerator;
 pub mod local_task_manager;
+pub mod nodejs_interpreter;
 pub mod observed_events;
 pub mod push;
 pub mod remote_branches_enumerator;
@@ -226,4 +227,21 @@ pub use server_lifecycle::{
     DEFAULT_REST_SERVER_PORT, PidFileContents, ServerLifecycle, check_server_health,
     detect_running_server, ensure_server_running, is_process_running, pid_file_path, read_pid_file,
     remove_pid_file, stop_server, write_pid_file,
+};
+
+/// Node.js interpreter selection and resolution for the TypeScript loop driver.
+///
+/// This module provides the logic for locating and validating Node.js interpreters
+/// when using the `agent-harbor` task executor. It supports auto-detection,
+/// Electron binary location, and explicit path configuration.
+///
+/// Use [`find_nodejs_interpreter`] to resolve a [`NodejsInterpreter`] configuration
+/// to an executable [`NodejsCommand`].
+///
+/// [`find_nodejs_interpreter`]: nodejs_interpreter::find_nodejs_interpreter
+/// [`NodejsInterpreter`]: ah_domain_types::NodejsInterpreter
+/// [`NodejsCommand`]: nodejs_interpreter::NodejsCommand
+pub use nodejs_interpreter::{
+    NodejsCommand, NodejsInterpreterError, find_electron_binary, find_nodejs_interpreter,
+    find_system_node, validate_interpreter_path,
 };
