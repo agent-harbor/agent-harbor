@@ -121,6 +121,7 @@ members = [
   "tests/e2e-tests/agent-activity-integration",
   "tests/e2e-tests/claude-code-fork",
   "tests/e2e-tests/native-tui-mode",
+  "tests/e2e-tests/task-executor-integration",
   "tests/fleet-connectivity-harness-local",
   "tests/fleet-connectivity-harness-local",
   "tests/fs-snapshots-test-harness",
@@ -249,6 +250,7 @@ sbx-helper = { path = "./crates/sbx-helper" }
 stackable-hooks = { path = "./crates/stackable-hooks", features = [
   "propagation-hooks",
 ] }
+task-executor-integration = { path = "./tests/e2e-tests/task-executor-integration" }
 tools = { path = "./tests/tools/mock-tui-dashboard" }
 tui-testing = { path = "./crates/tui-testing" }
 vm-enforcement = { path = "./tests/vm-enforcement" }
