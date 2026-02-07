@@ -1052,6 +1052,73 @@ fn codex_idle_reprompt_cycle_transitions_kill_interrupt_kill_visual() {
 }
 
 #[test]
+fn codex_idle_user_input_resume_transitions_kill_to_interrupt_visual() {
+    let (mut log, log_path) = common::create_test_log(
+        "codex_idle_user_input_resume_transitions_kill_to_interrupt_visual",
+    );
+    let theme = Theme::default();
+    let mut vm = common::build_view_model();
+
+    vm.task_cards = vec![Arc::new(Mutex::new(make_task_vm(0, TaskState::Running)))];
+    vm.change_focus(DashboardFocusState::ExistingTask(0));
+
+    vm.process_task_event(
+        "task-000",
+        SessionEvent::Log {
+            level: ah_core::LogLevel::Info,
+            message: "• Hi. How can I help?".to_string(),
+            tool_execution_id: None,
+            ts: Utc::now(),
+        },
+    );
+    vm.process_task_event(
+        "task-000",
+        SessionEvent::Log {
+            level: ah_core::LogLevel::Info,
+            message: "› Use /skills to list available skills? for shortcuts 100% context left"
+                .to_string(),
+            tool_execution_id: None,
+            ts: Utc::now(),
+        },
+    );
+    let idle_before_reprompt = render_dashboard(&mut vm, 80, 24, &theme);
+    let _ = writeln!(log, "idle_before_reprompt:\n{}", idle_before_reprompt);
+
+    vm.process_task_event(
+        "task-000",
+        SessionEvent::UserInput {
+            author: "YOU".to_string(),
+            content: "continue".to_string(),
+            ts: Utc::now(),
+        },
+    );
+    let running_after_reprompt = render_dashboard(&mut vm, 80, 24, &theme);
+    let _ = writeln!(log, "running_after_reprompt:\n{}", running_after_reprompt);
+
+    let log_hint = common::format_log_hint(&log_path, &mut log);
+    assert!(
+        idle_before_reprompt.contains("Kill"),
+        "expected idle state to show Kill before user input resume (log: {})",
+        log_hint
+    );
+    assert!(
+        !idle_before_reprompt.contains("Interrupt"),
+        "expected idle state to hide Interrupt before user input resume (log: {})",
+        log_hint
+    );
+    assert!(
+        running_after_reprompt.contains("Interrupt"),
+        "expected user input resume to show Interrupt/running (log: {})",
+        log_hint
+    );
+    assert!(
+        !running_after_reprompt.contains("Kill"),
+        "expected resumed state to hide Kill after user input resume (log: {})",
+        log_hint
+    );
+}
+
+#[test]
 fn paused_arena_card_paints_background_across_entire_card_area() {
     let (mut log, log_path) =
         common::create_test_log("paused_arena_card_paints_background_across_entire_card_area");
