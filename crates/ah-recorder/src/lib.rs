@@ -10,9 +10,25 @@
 // See: specs/Public/ah-agent-record.md for complete specification
 
 pub mod format;
+#[cfg(unix)]
 pub mod ipc;
+#[cfg(windows)]
+#[path = "ipc_windows.rs"]
+pub mod ipc;
+#[cfg(unix)]
 pub mod passthrough_recorder;
+#[cfg(windows)]
+#[path = "passthrough_recorder_windows.rs"]
+pub mod passthrough_recorder;
+#[cfg(unix)]
 pub mod pty;
+#[cfg(windows)]
+#[path = "pty_windows.rs"]
+pub mod pty;
+#[cfg(unix)]
+pub mod pty_utils;
+#[cfg(windows)]
+#[path = "pty_utils_windows.rs"]
 pub mod pty_utils;
 pub mod snapshot_association;
 pub mod snapshots;
