@@ -4,7 +4,7 @@
  */
 
 export const ChatBox = () => (
-  <div class="h-1/5 border-t border-gray-200 p-3">
+  <div class="h-1/5 border-t border-gray-800 p-3">
     <div class="flex h-full flex-col">
       <div class="flex flex-1 flex-col">
         <div class="relative flex-1">
@@ -13,7 +13,7 @@ export const ChatBox = () => (
               <button
                 class={`
                   rounded p-1 text-sm text-gray-500
-                  hover:bg-gray-100 hover:text-gray-700
+                  hover:bg-gray-800 hover:text-gray-200
                 `}
                 title="Add file context"
               >
@@ -22,7 +22,7 @@ export const ChatBox = () => (
               <button
                 class={`
                   rounded p-1 text-sm text-gray-500
-                  hover:bg-gray-100 hover:text-gray-700
+                  hover:bg-gray-800 hover:text-gray-200
                 `}
                 title="Configure tools"
               >
@@ -31,7 +31,7 @@ export const ChatBox = () => (
               <button
                 class={`
                   rounded p-1 text-sm text-gray-500
-                  hover:bg-gray-100 hover:text-gray-700
+                  hover:bg-gray-800 hover:text-gray-200
                 `}
                 title="Add attachments"
               >
@@ -58,7 +58,7 @@ export const ChatBox = () => (
               <select
                 class={`
                   border-0 bg-transparent text-xs text-gray-500
-                  focus:text-gray-700 focus:outline-none
+                  focus:text-gray-200 focus:outline-none
                 `}
               >
                 <option>GPT-4</option>
@@ -71,7 +71,7 @@ export const ChatBox = () => (
           <div class="flex">
             <textarea
               class={`
-                flex-1 resize-none rounded-l border border-gray-300 px-3 py-2
+                flex-1 resize-none rounded-l border border-gray-700 px-3 py-2
                 text-sm
                 focus:border-transparent focus:ring-2 focus:ring-blue-500
                 focus:outline-none
