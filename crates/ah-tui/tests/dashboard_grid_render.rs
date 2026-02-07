@@ -23,6 +23,7 @@ use chrono::Utc;
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::buffer::Buffer;
+use serde_json::json;
 
 fn make_settings() -> insta::Settings {
     let mut settings = insta::Settings::clone_current();
@@ -326,7 +327,11 @@ fn completed_task_uses_success_color() {
         }
     }
 
-    let _ = writeln!(log, "completion_icon_position={:?}", completion_icon_position);
+    let _ = writeln!(
+        log,
+        "completion_icon_position={:?}",
+        completion_icon_position
+    );
     let log_hint = common::format_log_hint(&log_path, &mut log);
     let (x, y) = completion_icon_position.unwrap_or_else(|| {
         panic!(
@@ -433,4 +438,168 @@ fn stop_action_transitions_to_clear_on_completion() {
         "expected completed task to not show Stop (log: {})",
         log_hint
     );
+}
+
+#[test]
+fn answered_prompt_transitions_stop_to_clear_visual() {
+    let (mut log, log_path) =
+        common::create_test_log("answered_prompt_transitions_stop_to_clear_visual");
+    let settings = make_settings();
+    settings.bind(move || {
+        let theme = Theme::default();
+        let mut vm = common::build_view_model();
+
+        vm.task_cards = vec![Arc::new(Mutex::new(make_task_vm(0, TaskState::Running)))];
+        vm.change_focus(DashboardFocusState::ExistingTask(0));
+
+        let before = render_dashboard(&mut vm, 80, 24, &theme);
+        let _ = writeln!(log, "before:\n{}", before);
+
+        vm.process_task_event(
+            "task-000",
+            SessionEvent::RawAcpMessage {
+                raw_json: json!({
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "result": {
+                        "response": {
+                            "output": [
+                                {
+                                    "type": "message",
+                                    "role": "assistant",
+                                    "content": [
+                                        {
+                                            "type": "output_text",
+                                            "text": "answer complete"
+                                        }
+                                    ]
+                                }
+                            ]
+                        }
+                    }
+                })
+                .to_string(),
+                method: None,
+                session_id: Some("task-000".to_string()),
+                ts: Utc::now(),
+            },
+        );
+        let after_answer = render_dashboard(&mut vm, 80, 24, &theme);
+        let _ = writeln!(log, "after_answer:\n{}", after_answer);
+
+        let log_hint = common::format_log_hint(&log_path, &mut log);
+        assert!(
+            before.contains("Stop"),
+            "expected running card to show Stop before response (log: {})",
+            log_hint
+        );
+        assert!(
+            after_answer.contains("Clear"),
+            "expected answered prompt response to show Clear without extra status event (log: {})",
+            log_hint
+        );
+        assert!(
+            !after_answer.contains("Stop"),
+            "expected answered prompt response to hide Stop (log: {})",
+            log_hint
+        );
+
+        let result = std::panic::catch_unwind(|| {
+            insta::assert_snapshot!(after_answer);
+        });
+        if result.is_err() {
+            panic!("dashboard snapshot mismatch (log: {})", log_hint);
+        }
+    });
+}
+
+#[test]
+fn paused_arena_card_paints_background_across_entire_card_area() {
+    let (mut log, log_path) =
+        common::create_test_log("paused_arena_card_paints_background_across_entire_card_area");
+    let theme = Theme::default();
+    let mut vm = common::build_view_model();
+
+    let left = AgentChoice {
+        agent: AgentSoftwareBuild {
+            software: AgentSoftware::Claude,
+            version: "latest".to_string(),
+        },
+        model: "sonnet".to_string(),
+        count: 1,
+        settings: std::collections::HashMap::new(),
+        display_name: Some("Claude Sonnet".to_string()),
+        acp_stdio_launch_command: None,
+    };
+    let right = AgentChoice {
+        agent: AgentSoftwareBuild {
+            software: AgentSoftware::Codex,
+            version: "latest".to_string(),
+        },
+        model: "gpt-5.2-codex".to_string(),
+        count: 1,
+        settings: std::collections::HashMap::new(),
+        display_name: Some("GPT-5.2 Codex".to_string()),
+        acp_stdio_launch_command: None,
+    };
+    let arena_agents = vec![left.clone(), right.clone()];
+    let arena_task = TaskExecution {
+        id: "task-arena-bg".to_string(),
+        repository: "agent-harbor".to_string(),
+        branch: "main".to_string(),
+        agents: arena_agents.clone(),
+        state: TaskState::Paused,
+        timestamp: "2026-02-06T12:00:00Z".to_string(),
+        activity: vec![],
+        delivery_status: vec![],
+    };
+
+    vm.task_cards = vec![Arc::new(Mutex::new(TaskExecutionViewModel {
+        id: arena_task.id.clone(),
+        task: arena_task.clone(),
+        title: "Arena paused".to_string(),
+        metadata: TaskMetadataViewModel {
+            repository: arena_task.repository.clone(),
+            branch: arena_task.branch.clone(),
+            models: arena_agents.clone(),
+            state: arena_task.state,
+            timestamp: "12:00".to_string(),
+            delivery_indicators: String::new(),
+        },
+        info: Default::default(),
+        height: 5,
+        card_type: TaskCardType::Active {
+            activity_entries: vec![],
+            pause_delete_buttons: String::new(),
+        },
+        recent_output: vec![],
+        arena: ah_tui::view_model::task_execution::ArenaTaskViewModel::maybe_from_agents(
+            &arena_agents,
+            TaskState::Paused,
+        ),
+        launch_command: None,
+        focus_element: ah_tui::view_model::TaskExecutionFocusState::None,
+        needs_redraw: false,
+    }))];
+    vm.change_focus(DashboardFocusState::ExistingTask(0));
+
+    let buffer = render_dashboard_buffer(&mut vm, 80, 24, &theme);
+    let first_rect = vm
+        .last_rendered_task_card_areas
+        .first()
+        .copied()
+        .expect("expected a rendered task card area");
+    let _ = writeln!(log, "card_rect={:?}", first_rect);
+
+    for y in first_rect.y..first_rect.y.saturating_add(first_rect.height) {
+        for x in first_rect.x..first_rect.x.saturating_add(first_rect.width) {
+            let cell = buffer.cell((x, y)).expect("cell in bounds");
+            assert!(
+                cell.style().bg.is_some(),
+                "expected explicit background for task card cell ({x},{y}), symbol='{}' (log: {})",
+                cell.symbol(),
+                common::format_log_hint(&log_path, &mut log)
+            );
+        }
+    }
 }

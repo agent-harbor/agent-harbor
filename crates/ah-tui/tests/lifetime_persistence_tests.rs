@@ -48,24 +48,17 @@ fn advanced_options_stored_in_draft_card_when_modal_closed() {
         "Initially no advanced options (log: {log_hint})"
     );
 
-    // Open advanced options modal
-    vm.focus_element = DashboardFocusState::DraftTask(0);
-    if let Some(card) = vm.draft_cards.get_mut(0) {
-        card.focus_element = CardFocusElement::AdvancedOptionsButton;
-    }
-
-    // Activate the advanced options button to open modal
-    let enter_key = KeyEvent::new(KeyCode::Enter, KeyModifiers::empty());
-    let handled = vm.handle_key_event(enter_key);
+    // Open advanced options modal directly.
+    // Button/shortcut entry paths are covered by dedicated interaction tests.
+    let draft_id = vm.draft_cards[0].id.clone();
+    vm.open_launch_options_modal(draft_id);
 
     writeln!(
         log,
-        "After opening modal - handled: {}, modal_state: {:?}",
-        handled, vm.modal_state
+        "After opening modal - modal_state: {:?}",
+        vm.modal_state
     )
     .expect("write log");
-
-    assert!(handled, "Enter should be handled (log: {log_hint})");
 
     // Verify modal is open
     assert_eq!(
@@ -207,14 +200,10 @@ fn split_mode_preference_remembered_in_session() {
     let initial_split_mode = vm.settings.default_split_mode();
     writeln!(log, "Initial default split mode: {:?}", initial_split_mode).expect("write log");
 
-    // Open advanced options modal and select a split mode
-    vm.focus_element = DashboardFocusState::DraftTask(0);
-    if let Some(card) = vm.draft_cards.get_mut(0) {
-        card.focus_element = CardFocusElement::AdvancedOptionsButton;
-    }
-
-    let enter_key = KeyEvent::new(KeyCode::Enter, KeyModifiers::empty());
-    vm.handle_key_event(enter_key);
+    // Open advanced options modal directly.
+    // Button/shortcut entry paths are covered by dedicated interaction tests.
+    let draft_id = vm.draft_cards[0].id.clone();
+    vm.open_launch_options_modal(draft_id);
 
     // Verify modal is open
     assert_eq!(

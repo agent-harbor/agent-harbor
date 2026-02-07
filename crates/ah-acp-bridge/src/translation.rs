@@ -3,7 +3,7 @@
 
 //! ACP message to SessionEvent translation layer.
 
-use agent_client_protocol::{ContentBlock, SessionUpdate, ToolCallStatus};
+use agent_client_protocol::{ContentBlock, SessionUpdate, StopReason, ToolCallStatus};
 use ah_core::task_manager::SessionEvent;
 use ah_domain_types::task::{LogLevel, TaskState, ToolStatus};
 use chrono::Utc;
@@ -63,8 +63,8 @@ pub fn acp_message_to_session_events(msg: &AcpMessage) -> Vec<SessionEvent> {
         AcpMessage::InitializeResponse { .. }
         | AcpMessage::NewSessionResponse { .. }
         | AcpMessage::ErrorResponse { .. } => vec![],
-        AcpMessage::PromptResponse { .. } => vec![SessionEvent::Status {
-            status: TaskState::Paused,
+        AcpMessage::PromptResponse { response, .. } => vec![SessionEvent::Status {
+            status: map_prompt_stop_reason_to_task_state(&response.stop_reason),
             ts: Utc::now(),
         }],
         AcpMessage::ExtNotification { method, params } => vec![SessionEvent::RawAcpMessage {
@@ -85,6 +85,71 @@ pub fn acp_message_to_session_events(msg: &AcpMessage) -> Vec<SessionEvent> {
             session_id: crate::parsing::extract_session_id(raw),
             ts: Utc::now(),
         }],
+    }
+}
+
+fn normalize_stop_reason(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut prev_is_alnum = false;
+    let mut prev_is_lower = false;
+
+    for ch in value.trim().chars() {
+        if ch == '-' || ch == ' ' {
+            if !out.ends_with('_') && !out.is_empty() {
+                out.push('_');
+            }
+            prev_is_alnum = false;
+            prev_is_lower = false;
+            continue;
+        }
+
+        if ch == '_' {
+            if !out.ends_with('_') && !out.is_empty() {
+                out.push('_');
+            }
+            prev_is_alnum = false;
+            prev_is_lower = false;
+            continue;
+        }
+
+        if ch.is_ascii_uppercase() && prev_is_alnum && prev_is_lower && !out.ends_with('_') {
+            out.push('_');
+        }
+
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_is_alnum = true;
+            prev_is_lower = ch.is_ascii_lowercase();
+        } else {
+            prev_is_alnum = false;
+            prev_is_lower = false;
+        }
+    }
+
+    out.trim_matches('_').to_string()
+}
+
+fn map_prompt_stop_reason_to_task_state(stop_reason: &StopReason) -> TaskState {
+    // Prefer serde string representation for ACP stop reasons; fall back to Debug if needed.
+    let serialized = serde_json::to_value(stop_reason)
+        .ok()
+        .and_then(|value| value.as_str().map(str::to_owned))
+        .unwrap_or_else(|| format!("{stop_reason:?}"));
+    let normalized = normalize_stop_reason(&serialized);
+
+    match normalized.as_str() {
+        // Non-terminal stop reasons should keep task cards actionable as running/paused.
+        "tool_use" => TaskState::Running,
+
+        // Explicit cancellation keeps semantic parity with stop/clear UI actions.
+        "cancelled" | "canceled" => TaskState::Cancelled,
+
+        // Terminal prompt responses mean the agent answered and is ready for reprompt.
+        "end_turn" | "completed" | "max_tokens" | "max_turn_requests" | "refusal"
+        | "context_limit" | "stop_sequence" => TaskState::Completed,
+
+        // Unknown/forward-compatible stop reasons should not leave cards in endless Stop state.
+        _ => TaskState::Completed,
     }
 }
 
@@ -564,9 +629,9 @@ mod tests {
         }
     }
 
-    /// Verifies that prompt responses translate to Paused TaskState (ready for next prompt).
+    /// Verifies that end-turn prompt responses map to Completed for dashboard clear actions.
     #[test]
-    fn test_translate_prompt_response_marks_paused() {
+    fn test_translate_prompt_response_marks_completed() {
         let msg = AcpMessage::PromptResponse {
             id: json!(3),
             response: PromptResponse {
@@ -580,7 +645,29 @@ mod tests {
         assert_eq!(events.len(), 1);
         match &events[0] {
             SessionEvent::Status { status, .. } => {
-                assert_eq!(status, &TaskState::Paused);
+                assert_eq!(status, &TaskState::Completed);
+            }
+            _ => panic!("Expected Status event, got {:?}", events[0]),
+        }
+    }
+
+    /// Verifies that cancelled prompt responses map to Cancelled state.
+    #[test]
+    fn test_translate_prompt_response_marks_cancelled() {
+        let msg = AcpMessage::PromptResponse {
+            id: json!(4),
+            response: PromptResponse {
+                stop_reason: StopReason::Cancelled,
+                meta: None,
+            },
+        };
+
+        let events = acp_message_to_session_events(&msg);
+
+        assert_eq!(events.len(), 1);
+        match &events[0] {
+            SessionEvent::Status { status, .. } => {
+                assert_eq!(status, &TaskState::Cancelled);
             }
             _ => panic!("Expected Status event, got {:?}", events[0]),
         }

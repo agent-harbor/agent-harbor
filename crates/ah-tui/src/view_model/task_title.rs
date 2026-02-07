@@ -142,6 +142,10 @@ fn title_line_score(line: &str) -> i32 {
         "help",
         "need help",
         "can you help",
+        "we still",
+        "we are still",
+        "we're still",
+        "still",
         "we still have",
         "the problem persists",
         "the title of",
@@ -188,6 +192,8 @@ fn title_line_score(line: &str) -> i32 {
         "summarize",
         "transition",
         "clean up",
+        "ensure",
+        "prevent",
     ];
     if action_terms.iter().any(|term| lc.contains(term)) {
         score += 26;
@@ -196,6 +202,8 @@ fn title_line_score(line: &str) -> i32 {
     let domain_terms = [
         "task",
         "dashboard",
+        "card",
+        "title",
         "tmux",
         "scroll",
         "modal",
@@ -422,9 +430,8 @@ mod tests {
 
     #[test]
     fn test_summarize_description_prefers_actionable_sentence_over_meta_sentence() {
-        let (mut log, log_path) = create_test_log(
-            "summarize_description_prefers_actionable_sentence_over_meta_sentence",
-        );
+        let (mut log, log_path) =
+            create_test_log("summarize_description_prefers_actionable_sentence_over_meta_sentence");
 
         let summary = summarize_description(
             "We still have some issues in the dashboard. Transition task cards to completed when they wait for reprompt.",
@@ -436,6 +443,27 @@ mod tests {
             summary.as_deref(),
             Some("Transition task cards to completed when they wait for reprompt"),
             "expected actionable sentence to be preferred over meta sentence (log: {})",
+            log_hint
+        );
+    }
+
+    #[test]
+    fn test_summarize_description_skips_still_preface_lines_in_issue_lists() {
+        let (mut log, log_path) =
+            create_test_log("summarize_description_skips_still_preface_lines_in_issue_lists");
+
+        let summary = summarize_description(
+            "-we still cant scroll in individual agent windows\n-double clicking in codex agent windows still spawns a create new task modal.\n-agent tasks still dont transition to complete when they are waiting for a reprompt",
+        );
+        let _ = writeln!(log, "summary={summary:?}");
+        let log_hint = format_log_hint(&log_path, &mut log);
+
+        assert_eq!(
+            summary.as_deref(),
+            Some(
+                "agent tasks still dont transition to complete when they are waiting for a reprompt"
+            ),
+            "expected actionable issue sentence to win over status-preface lines (log: {})",
             log_hint
         );
     }

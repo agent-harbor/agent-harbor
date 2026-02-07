@@ -33,7 +33,7 @@ fn make_agent_choice() -> AgentChoice {
     }
 }
 
-fn make_task_vm(id: &str) -> TaskExecutionViewModel {
+fn make_task_vm_with_state(id: &str, state: TaskState) -> TaskExecutionViewModel {
     let agent_choice = make_agent_choice();
 
     let task = TaskExecution {
@@ -41,7 +41,7 @@ fn make_task_vm(id: &str) -> TaskExecutionViewModel {
         repository: "agent-harbor".to_string(),
         branch: "main".to_string(),
         agents: vec![agent_choice.clone()],
-        state: TaskState::Running,
+        state,
         timestamp: "2026-01-07T12:00:00Z".to_string(),
         activity: vec![],
         delivery_status: vec![],
@@ -63,9 +63,16 @@ fn make_task_vm(id: &str) -> TaskExecutionViewModel {
         metadata,
         info: Default::default(),
         height: 5,
-        card_type: TaskCardType::Active {
-            activity_entries: vec![],
-            pause_delete_buttons: String::new(),
+        card_type: match state {
+            TaskState::Completed | TaskState::Failed | TaskState::Cancelled | TaskState::Merged => {
+                TaskCardType::Completed {
+                    delivery_indicators: String::new(),
+                }
+            }
+            _ => TaskCardType::Active {
+                activity_entries: vec![],
+                pause_delete_buttons: String::new(),
+            },
         },
         recent_output: vec![],
         arena: None,
@@ -73,6 +80,10 @@ fn make_task_vm(id: &str) -> TaskExecutionViewModel {
         focus_element: ah_tui::view_model::TaskExecutionFocusState::None,
         needs_redraw: false,
     }
+}
+
+fn make_task_vm(id: &str) -> TaskExecutionViewModel {
+    make_task_vm_with_state(id, TaskState::Running)
 }
 
 fn make_arena_task_vm(id: &str) -> TaskExecutionViewModel {
@@ -278,6 +289,78 @@ fn task_cards_register_open_task_window_actions() {
         hit.action,
         MouseAction::OpenTaskWindow(0),
         "expected hit-test to return OpenTaskWindow; log={}",
+        common::format_log_hint(&log_path, &mut log)
+    );
+}
+
+#[test]
+fn running_task_cards_register_stop_actions() {
+    let (mut log, log_path) = common::create_test_log("running_task_cards_register_stop_actions");
+    let theme = Theme::default();
+    let mut vm = common::build_view_model();
+
+    vm.task_cards = vec![Arc::new(Mutex::new(make_task_vm_with_state(
+        "task-running-001",
+        TaskState::Running,
+    )))];
+    vm.change_focus(DashboardFocusState::ExistingTask(0));
+
+    let hits = render_dashboard(&mut vm, 80, 24, &theme);
+    let zones = hits.zones();
+    writeln!(log, "registered zones: {}", zones.len()).expect("write log");
+
+    let Some(stop_zone) = zones.iter().find(|zone| zone.action == MouseAction::StopTask(0)) else {
+        assert!(
+            false,
+            "expected a task card StopTask hit zone; log={}",
+            common::format_log_hint(&log_path, &mut log)
+        );
+        return;
+    };
+
+    let hit = hits.hit_test(stop_zone.rect.x, stop_zone.rect.y).expect("hit inside stop zone");
+    assert_eq!(
+        hit.action,
+        MouseAction::StopTask(0),
+        "expected hit-test to return StopTask; log={}",
+        common::format_log_hint(&log_path, &mut log)
+    );
+}
+
+#[test]
+fn completed_task_cards_register_clear_actions() {
+    let (mut log, log_path) =
+        common::create_test_log("completed_task_cards_register_clear_actions");
+    let theme = Theme::default();
+    let mut vm = common::build_view_model();
+
+    vm.task_cards = vec![Arc::new(Mutex::new(make_task_vm_with_state(
+        "task-completed-001",
+        TaskState::Completed,
+    )))];
+    vm.change_focus(DashboardFocusState::ExistingTask(0));
+
+    let hits = render_dashboard(&mut vm, 80, 24, &theme);
+    let zones = hits.zones();
+    writeln!(log, "registered zones: {}", zones.len()).expect("write log");
+
+    let Some(clear_zone) = zones.iter().find(|zone| zone.action == MouseAction::DeleteTask(0))
+    else {
+        assert!(
+            false,
+            "expected a task card DeleteTask hit zone; log={}",
+            common::format_log_hint(&log_path, &mut log)
+        );
+        return;
+    };
+
+    let hit = hits
+        .hit_test(clear_zone.rect.x, clear_zone.rect.y)
+        .expect("hit inside clear zone");
+    assert_eq!(
+        hit.action,
+        MouseAction::DeleteTask(0),
+        "expected hit-test to return DeleteTask; log={}",
         common::format_log_hint(&log_path, &mut log)
     );
 }

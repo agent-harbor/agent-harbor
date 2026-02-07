@@ -656,7 +656,10 @@ async fn test_models_auto_refresh_without_restart() {
     let first_catalog = create_single_agent_catalog("Claude Opus 4.5", "opus");
     let second_catalog = create_single_agent_catalog("Claude Opus 4.6", "opus-4.6");
     let enumerator: Arc<dyn ah_core::AgentsEnumerator> =
-        Arc::new(RotatingAgentsEnumerator::new(vec![first_catalog, second_catalog]));
+        Arc::new(RotatingAgentsEnumerator::new(vec![
+            first_catalog,
+            second_catalog,
+        ]));
     let (mut vm, _rx) = create_test_view_model_with_agents(enumerator);
 
     vm.set_agents_refresh_interval(Duration::from_millis(25));
@@ -686,8 +689,7 @@ async fn test_models_auto_refresh_without_restart() {
 
     let refresh_deadline = std::time::Instant::now() + Duration::from_secs(3);
     while std::time::Instant::now() < refresh_deadline {
-        vm.update(ah_tui::view_model::Msg::Tick)
-            .expect("tick update should succeed");
+        vm.update(ah_tui::view_model::Msg::Tick).expect("tick update should succeed");
         if vm
             .available_models
             .iter()
