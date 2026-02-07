@@ -9,12 +9,16 @@
 //!
 //! The implementation wraps TypeScript adapters using Node.js/tsx for execution.
 
+use agent_browser_profiles::{
+    self, DiscoveredProfile, ProfileError, load_profile, resolve_profile_dir, resolve_profile_name,
+};
 use anyhow::{Context, Result, anyhow};
 use clap::{Args, Subcommand, ValueEnum};
 use serde::{Deserialize, Serialize};
 use std::io::{self, Read};
 use std::process::Command;
 use std::time::Duration;
+use tracing::debug;
 
 /// Internal cloud coding agent commands for TypeScript adapter compatibility
 ///
@@ -729,30 +733,581 @@ impl AskExpertArgs {
             anyhow::bail!("Research brief cannot be empty. Please provide input via stdin.");
         }
 
-        // TODO: Implement actual chat service integration via browser automation
+        // Resolve browser profile
+        // Priority: explicit --browser-profile > AGENT_BROWSER_PROFILE env > "default"
+        let profile = self.resolve_browser_profile()?;
+
+        debug!(
+            profile_name = %profile.name,
+            profile_path = %profile.path.display(),
+            "Resolved browser profile"
+        );
+
+        // Validate the profile has appropriate login expectations for the selected service
+        let expected_origin = self.service.expected_origin();
+        let has_matching_login = profile
+            .metadata
+            .login_expectations
+            .iter()
+            .any(|exp| exp.origins.iter().any(|o| o.contains(expected_origin)));
+
+        if !has_matching_login {
+            debug!(
+                service = %self.service,
+                expected_origin = %expected_origin,
+                "Profile has no login expectation for the selected service, proceeding anyway"
+            );
+        }
+
+        // TODO (M3): Invoke cloud-worker with profile path
         // This will call the appropriate TypeScript chat service adapter based on self.service
         //
         // Expected flow:
         // 1. Determine which chat service adapter to use based on self.service
-        // 2. Find the appropriate browser profile (if specified) or use default
+        // 2. Pass the resolved profile path to the browser automation
         // 3. Launch browser automation to submit research brief
         // 4. Collect response (streaming or complete)
         // 5. Output response to stdout
-        //
-        // For now, return a placeholder error indicating the feature is not yet implemented
 
-        eprintln!("ask-expert command structure created but not yet implemented");
+        eprintln!("ask-expert command: profile resolution complete");
         eprintln!("Service: {}", self.service);
-        if let Some(profile) = &self.browser_profile {
-            eprintln!("Browser profile: {}", profile);
-        }
+        eprintln!(
+            "Browser profile: {} ({})",
+            profile.name,
+            profile.path.display()
+        );
         eprintln!("Timeout: {} seconds", self.timeout);
         eprintln!("Streaming: {}", self.stream);
         eprintln!("Research brief length: {} chars", research_brief.len());
 
         anyhow::bail!(
-            "The ask-expert command is not yet implemented. \
-             This is a placeholder for the chat service integration via browser automation."
+            "The ask-expert command profile resolution is implemented but cloud-worker \
+             invocation (M3) is not yet complete."
         )
+    }
+
+    /// Resolve the browser profile to use for this command.
+    ///
+    /// Resolution priority:
+    /// 1. Explicit `--browser-profile` argument
+    /// 2. `AGENT_BROWSER_PROFILE` environment variable
+    /// 3. "default" profile name
+    ///
+    /// The profile directory is located using:
+    /// 1. `AGENT_BROWSER_PROFILES_DIR` environment variable (if set)
+    /// 2. Platform-specific default directory:
+    ///    - macOS: `~/Library/Application Support/agent-browser-profiles`
+    ///    - Linux: `$XDG_DATA_HOME/agent-browser-profiles` or `~/.local/share/agent-browser-profiles`
+    ///    - Windows: `%APPDATA%/agent-browser-profiles`
+    ///
+    /// Returns the discovered profile with its path and metadata, or an error with
+    /// helpful guidance on how to create the profile.
+    fn resolve_browser_profile(&self) -> Result<DiscoveredProfile> {
+        // Resolve profile name: explicit arg > env var > "default"
+        let profile_name = resolve_profile_name(self.browser_profile.as_deref())
+            .map_err(|e| Self::map_profile_error(e, self.browser_profile.as_deref()))?;
+
+        // Resolve the profile directory path
+        let profile_dir = resolve_profile_dir(Some(&profile_name))
+            .map_err(|e| Self::map_profile_error(e, Some(&profile_name)))?;
+
+        // Load and validate the profile
+        let profile = load_profile(&profile_dir)
+            .map_err(|e| Self::map_profile_error(e, Some(&profile_name)))?;
+
+        Ok(profile)
+    }
+
+    /// Convert a ProfileError into a user-friendly anyhow::Error with helpful guidance.
+    fn map_profile_error(error: ProfileError, profile_name: Option<&str>) -> anyhow::Error {
+        match error {
+            ProfileError::InvalidProfileName(name) => {
+                anyhow!(
+                    "Invalid browser profile name '{}'. \
+                     Profile names must be lowercase slugs (a-z, 0-9, hyphens, underscores), \
+                     1-63 characters, starting with a letter or digit.",
+                    name
+                )
+            }
+            ProfileError::InvalidBaseDir(detail) => {
+                anyhow!(
+                    "Invalid browser profiles directory: {}. \
+                     The {} environment variable must be an absolute path.",
+                    detail,
+                    agent_browser_profiles::ENV_BASE_DIR
+                )
+            }
+            ProfileError::ProfileDirMissing(path) => {
+                let name = profile_name.unwrap_or("default");
+                anyhow!(
+                    "Browser profile '{}' not found at: {}\n\n\
+                     To create this profile:\n\
+                     1. Run: ah agent setup-browser-profile {}\n\
+                     2. Log in to the required service in the opened browser\n\
+                     3. Close the browser when done\n\n\
+                     Or set {} to use a different profile, \
+                     or set {} to use a custom profiles directory.",
+                    name,
+                    path.display(),
+                    name,
+                    agent_browser_profiles::ENV_DEFAULT_PROFILE,
+                    agent_browser_profiles::ENV_BASE_DIR
+                )
+            }
+            ProfileError::MetadataMissing(path) => {
+                let name = profile_name.unwrap_or("unknown");
+                anyhow!(
+                    "Browser profile '{}' is incomplete: metadata.json not found at {}\n\n\
+                     The profile directory exists but is missing its metadata file. \
+                     This may indicate a corrupted or manually created profile.\n\n\
+                     To fix:\n\
+                     1. Delete the profile directory and recreate it: ah agent setup-browser-profile {}\n\
+                     2. Or manually create a valid metadata.json file",
+                    name,
+                    path.display(),
+                    name
+                )
+            }
+            ProfileError::MetadataIo { path, source } => {
+                anyhow!(
+                    "Failed to read browser profile metadata at {}: {}\n\n\
+                     Check file permissions and ensure the file is readable.",
+                    path.display(),
+                    source
+                )
+            }
+            ProfileError::MetadataParse { path, source } => {
+                anyhow!(
+                    "Invalid browser profile metadata at {}: {}\n\n\
+                     The metadata.json file exists but contains invalid JSON. \
+                     Please fix the JSON syntax or recreate the profile.",
+                    path.display(),
+                    source
+                )
+            }
+            ProfileError::MetadataInvalid { path, reason } => {
+                anyhow!(
+                    "Browser profile metadata validation failed at {}: {}\n\n\
+                     The metadata.json file has invalid content. \
+                     Please fix the validation error or recreate the profile.",
+                    path.display(),
+                    reason
+                )
+            }
+            ProfileError::Io(source) => {
+                anyhow!("Filesystem error while loading browser profile: {}", source)
+            }
+        }
+    }
+}
+
+impl ChatService {
+    /// Get the expected origin domain for this chat service.
+    ///
+    /// Used to validate that a browser profile has login expectations
+    /// for the requested service.
+    fn expected_origin(&self) -> &'static str {
+        match self {
+            ChatService::ChatGpt => "chatgpt.com",
+            ChatService::Claude => "claude.ai",
+            ChatService::Gemini => "gemini.google.com",
+            ChatService::Grok => "grok.com",
+        }
+    }
+}
+
+// =============================================================================
+// Tests for Profile Resolution
+// =============================================================================
+
+#[cfg(test)]
+mod profile_resolution_tests {
+    use super::*;
+    use agent_browser_profiles::{
+        ENV_BASE_DIR, ENV_DEFAULT_PROFILE, LoginExpectation, METADATA_FILE_NAME, ProfileMetadata,
+    };
+    use chrono::Utc;
+    use std::env;
+    use std::fs;
+    use std::io::Write;
+    use std::path::PathBuf;
+    use tempfile::TempDir;
+
+    /// RAII guard for temporarily setting environment variables in tests.
+    /// Restores original values on drop.
+    struct EnvGuard {
+        previous: Vec<(String, Option<String>)>,
+    }
+
+    impl EnvGuard {
+        fn set(vars: &[(&str, Option<&str>)]) -> Self {
+            let mut previous = Vec::with_capacity(vars.len());
+            for (key, value) in vars {
+                previous.push((key.to_string(), env::var(key).ok()));
+                match value {
+                    Some(val) => env::set_var(key, val),
+                    None => env::remove_var(key),
+                }
+            }
+            Self { previous }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            for (key, value) in self.previous.drain(..) {
+                match value {
+                    Some(v) => env::set_var(&key, v),
+                    None => env::remove_var(&key),
+                }
+            }
+        }
+    }
+
+    /// Write a test log file for debugging test failures.
+    fn write_log(test_name: &str) -> PathBuf {
+        let timestamp = Utc::now().timestamp_nanos_opt().expect("timestamp within range");
+        let path = env::temp_dir().join(format!(
+            "cloud-coding-profile-resolution-{test_name}-{timestamp}.log"
+        ));
+        let mut file = std::fs::File::create(&path).expect("log file");
+        writeln!(file, "test:{test_name} timestamp:{timestamp}").expect("write log");
+        path
+    }
+
+    /// Create sample metadata for a profile with login expectations.
+    fn sample_metadata(name: &str, origin: &str, username: &str) -> ProfileMetadata {
+        ProfileMetadata {
+            schema_version: 1,
+            profile_name: name.to_string(),
+            description: Some("Sample test profile".to_string()),
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+            created_by: vec!["test-suite".to_string(), "v0".to_string()],
+            login_expectations: vec![LoginExpectation {
+                origins: vec![origin.to_string()],
+                username: username.to_string(),
+            }],
+        }
+    }
+
+    /// Write a profile directory with metadata.
+    fn write_profile(dir: &std::path::Path, metadata: &ProfileMetadata) -> PathBuf {
+        fs::create_dir_all(dir).unwrap();
+        let path = dir.join(METADATA_FILE_NAME);
+        fs::write(&path, serde_json::to_string_pretty(metadata).unwrap()).unwrap();
+        path
+    }
+
+    /// Create AskExpertArgs with the specified browser profile.
+    fn create_ask_expert_args(browser_profile: Option<String>) -> AskExpertArgs {
+        AskExpertArgs {
+            service: ChatService::ChatGpt,
+            browser_profile,
+            timeout: 300,
+            stream: false,
+        }
+    }
+
+    /// Verifies that explicit --browser-profile resolves correctly.
+    ///
+    /// When a user specifies `--browser-profile my-profile`, the command should
+    /// resolve to that specific profile in the profiles directory.
+    #[test]
+    fn test_profile_resolution_explicit() {
+        let _log_path = write_log("test_profile_resolution_explicit");
+        let temp = TempDir::new().unwrap();
+        let base = temp.path().join("profiles");
+        fs::create_dir_all(&base).unwrap();
+        let _guard = EnvGuard::set(&[
+            (ENV_BASE_DIR, Some(base.to_str().unwrap())),
+            (ENV_DEFAULT_PROFILE, None),
+        ]);
+
+        // Create the profile
+        let profile_dir = base.join("my-profile");
+        write_profile(
+            &profile_dir,
+            &sample_metadata("my-profile", "https://chatgpt.com", "alice@example.com"),
+        );
+
+        // Resolve with explicit profile name
+        let args = create_ask_expert_args(Some("my-profile".to_string()));
+        let result = args.resolve_browser_profile();
+
+        assert!(result.is_ok(), "Expected Ok, got: {:?}", result.err());
+        let profile = result.unwrap();
+        assert_eq!(profile.name, "my-profile");
+        assert_eq!(profile.path, profile_dir);
+        assert_eq!(
+            profile.metadata.login_expectations[0].username,
+            "alice@example.com"
+        );
+    }
+
+    /// Verifies that default profile is used when not specified.
+    ///
+    /// When no --browser-profile is specified and AGENT_BROWSER_PROFILE is not set,
+    /// the command should resolve to the "default" profile.
+    #[test]
+    fn test_profile_resolution_default() {
+        let _log_path = write_log("test_profile_resolution_default");
+        let temp = TempDir::new().unwrap();
+        let base = temp.path().join("profiles");
+        fs::create_dir_all(&base).unwrap();
+        let _guard = EnvGuard::set(&[
+            (ENV_BASE_DIR, Some(base.to_str().unwrap())),
+            (ENV_DEFAULT_PROFILE, None),
+        ]);
+
+        // Create the default profile
+        let profile_dir = base.join("default");
+        write_profile(
+            &profile_dir,
+            &sample_metadata("default", "https://chatgpt.com", "bob@example.com"),
+        );
+
+        // Resolve without specifying profile (should use "default")
+        let args = create_ask_expert_args(None);
+        let result = args.resolve_browser_profile();
+
+        assert!(result.is_ok(), "Expected Ok, got: {:?}", result.err());
+        let profile = result.unwrap();
+        assert_eq!(profile.name, "default");
+        assert_eq!(profile.path, profile_dir);
+    }
+
+    /// Verifies helpful error for non-existent profile.
+    ///
+    /// When the requested profile does not exist, the error message should:
+    /// - Identify which profile was not found
+    /// - Show the path where it was expected
+    /// - Provide guidance on how to create the profile
+    #[test]
+    fn test_profile_resolution_missing() {
+        let _log_path = write_log("test_profile_resolution_missing");
+        let temp = TempDir::new().unwrap();
+        let base = temp.path().join("profiles");
+        fs::create_dir_all(&base).unwrap();
+        let _guard = EnvGuard::set(&[
+            (ENV_BASE_DIR, Some(base.to_str().unwrap())),
+            (ENV_DEFAULT_PROFILE, None),
+        ]);
+
+        // Do NOT create the profile - we want to test the error case
+
+        let args = create_ask_expert_args(Some("nonexistent-profile".to_string()));
+        let result = args.resolve_browser_profile();
+
+        assert!(result.is_err(), "Expected Err, got: {:?}", result.ok());
+        let error = result.unwrap_err();
+        let error_msg = error.to_string();
+
+        // Verify the error message contains helpful information
+        assert!(
+            error_msg.contains("nonexistent-profile"),
+            "Error should mention the profile name: {}",
+            error_msg
+        );
+        assert!(
+            error_msg.contains("not found"),
+            "Error should indicate profile was not found: {}",
+            error_msg
+        );
+        assert!(
+            error_msg.contains("setup-browser-profile"),
+            "Error should suggest how to create the profile: {}",
+            error_msg
+        );
+    }
+
+    /// Verifies AGENT_BROWSER_PROFILES_DIR is respected.
+    ///
+    /// When AGENT_BROWSER_PROFILES_DIR is set, profiles should be resolved
+    /// from that directory instead of the platform default.
+    #[test]
+    fn test_profile_resolution_env_var() {
+        let _log_path = write_log("test_profile_resolution_env_var");
+        let temp = TempDir::new().unwrap();
+
+        // Create a custom profiles directory in a non-default location
+        let custom_base = temp.path().join("custom-profiles-location");
+        fs::create_dir_all(&custom_base).unwrap();
+
+        let _guard = EnvGuard::set(&[
+            (ENV_BASE_DIR, Some(custom_base.to_str().unwrap())),
+            (ENV_DEFAULT_PROFILE, None),
+        ]);
+
+        // Create a profile in the custom location
+        let profile_dir = custom_base.join("work-profile");
+        write_profile(
+            &profile_dir,
+            &sample_metadata("work-profile", "https://chatgpt.com", "work@example.com"),
+        );
+
+        let args = create_ask_expert_args(Some("work-profile".to_string()));
+        let result = args.resolve_browser_profile();
+
+        assert!(result.is_ok(), "Expected Ok, got: {:?}", result.err());
+        let profile = result.unwrap();
+        assert_eq!(profile.name, "work-profile");
+        // Verify the profile was resolved from the custom location
+        assert!(
+            profile.path.starts_with(&custom_base),
+            "Profile should be in custom location: {:?}",
+            profile.path
+        );
+    }
+
+    /// Verifies AGENT_BROWSER_PROFILE env var overrides default profile name.
+    ///
+    /// When AGENT_BROWSER_PROFILE is set and no --browser-profile is specified,
+    /// the env var value should be used instead of "default".
+    #[test]
+    fn test_profile_resolution_default_env_override() {
+        let _log_path = write_log("test_profile_resolution_default_env_override");
+        let temp = TempDir::new().unwrap();
+        let base = temp.path().join("profiles");
+        fs::create_dir_all(&base).unwrap();
+
+        let _guard = EnvGuard::set(&[
+            (ENV_BASE_DIR, Some(base.to_str().unwrap())),
+            (ENV_DEFAULT_PROFILE, Some("env-default")),
+        ]);
+
+        // Create the env-specified default profile
+        let profile_dir = base.join("env-default");
+        write_profile(
+            &profile_dir,
+            &sample_metadata("env-default", "https://chatgpt.com", "env@example.com"),
+        );
+
+        // Resolve without specifying profile (should use AGENT_BROWSER_PROFILE)
+        let args = create_ask_expert_args(None);
+        let result = args.resolve_browser_profile();
+
+        assert!(result.is_ok(), "Expected Ok, got: {:?}", result.err());
+        let profile = result.unwrap();
+        assert_eq!(profile.name, "env-default");
+    }
+
+    /// Verifies that explicit --browser-profile takes precedence over env var.
+    ///
+    /// Even when AGENT_BROWSER_PROFILE is set, explicit --browser-profile should win.
+    #[test]
+    fn test_profile_resolution_explicit_overrides_env() {
+        let _log_path = write_log("test_profile_resolution_explicit_overrides_env");
+        let temp = TempDir::new().unwrap();
+        let base = temp.path().join("profiles");
+        fs::create_dir_all(&base).unwrap();
+
+        let _guard = EnvGuard::set(&[
+            (ENV_BASE_DIR, Some(base.to_str().unwrap())),
+            (ENV_DEFAULT_PROFILE, Some("env-default")),
+        ]);
+
+        // Create both profiles
+        write_profile(
+            &base.join("env-default"),
+            &sample_metadata("env-default", "https://chatgpt.com", "env@example.com"),
+        );
+        let explicit_dir = base.join("explicit-choice");
+        write_profile(
+            &explicit_dir,
+            &sample_metadata(
+                "explicit-choice",
+                "https://chatgpt.com",
+                "explicit@example.com",
+            ),
+        );
+
+        // Resolve with explicit profile name - should override env var
+        let args = create_ask_expert_args(Some("explicit-choice".to_string()));
+        let result = args.resolve_browser_profile();
+
+        assert!(result.is_ok(), "Expected Ok, got: {:?}", result.err());
+        let profile = result.unwrap();
+        assert_eq!(profile.name, "explicit-choice");
+    }
+
+    /// Verifies invalid profile name produces helpful error.
+    #[test]
+    fn test_profile_resolution_invalid_name() {
+        let _log_path = write_log("test_profile_resolution_invalid_name");
+        let temp = TempDir::new().unwrap();
+        let base = temp.path().join("profiles");
+        fs::create_dir_all(&base).unwrap();
+
+        let _guard = EnvGuard::set(&[
+            (ENV_BASE_DIR, Some(base.to_str().unwrap())),
+            (ENV_DEFAULT_PROFILE, None),
+        ]);
+
+        // Try to resolve an invalid profile name (uppercase not allowed)
+        let args = create_ask_expert_args(Some("INVALID-UPPERCASE".to_string()));
+        let result = args.resolve_browser_profile();
+
+        assert!(result.is_err(), "Expected Err, got: {:?}", result.ok());
+        let error = result.unwrap_err();
+        let error_msg = error.to_string();
+
+        assert!(
+            error_msg.contains("Invalid browser profile name"),
+            "Error should indicate invalid name: {}",
+            error_msg
+        );
+        assert!(
+            error_msg.contains("lowercase"),
+            "Error should mention lowercase requirement: {}",
+            error_msg
+        );
+    }
+
+    /// Verifies profile with missing metadata.json produces helpful error.
+    #[test]
+    fn test_profile_resolution_missing_metadata() {
+        let _log_path = write_log("test_profile_resolution_missing_metadata");
+        let temp = TempDir::new().unwrap();
+        let base = temp.path().join("profiles");
+        fs::create_dir_all(&base).unwrap();
+
+        let _guard = EnvGuard::set(&[
+            (ENV_BASE_DIR, Some(base.to_str().unwrap())),
+            (ENV_DEFAULT_PROFILE, None),
+        ]);
+
+        // Create profile directory but NOT the metadata file
+        let profile_dir = base.join("incomplete-profile");
+        fs::create_dir_all(&profile_dir).unwrap();
+
+        let args = create_ask_expert_args(Some("incomplete-profile".to_string()));
+        let result = args.resolve_browser_profile();
+
+        assert!(result.is_err(), "Expected Err, got: {:?}", result.ok());
+        let error = result.unwrap_err();
+        let error_msg = error.to_string();
+
+        assert!(
+            error_msg.contains("incomplete"),
+            "Error should indicate incomplete profile: {}",
+            error_msg
+        );
+        assert!(
+            error_msg.contains("metadata"),
+            "Error should mention missing metadata: {}",
+            error_msg
+        );
+    }
+
+    /// Verifies ChatService::expected_origin returns correct domains.
+    #[test]
+    fn test_chat_service_expected_origins() {
+        let _log_path = write_log("test_chat_service_expected_origins");
+
+        assert_eq!(ChatService::ChatGpt.expected_origin(), "chatgpt.com");
+        assert_eq!(ChatService::Claude.expected_origin(), "claude.ai");
+        assert_eq!(ChatService::Gemini.expected_origin(), "gemini.google.com");
+        assert_eq!(ChatService::Grok.expected_origin(), "grok.com");
     }
 }

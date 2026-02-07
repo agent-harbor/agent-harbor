@@ -1,0 +1,479 @@
+#+TITLE: Ask-Expert CLI Integration Status
+
+* Document
+  :PROPERTIES:
+  :next_steps: Extend cloud-worker for chat services
+  :last_updated: 2026-02-07
+  :current_milestone: M1
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Integrate browser-automated chat services into the CLI via `ah agent ask-expert` command
+  :related_specs: [[file:Cloud-Automation.status.md][Cloud-Automation.status.md]], [[file:Agent-Browsers/Agent-Browser-Profiles.md][Agent-Browser-Profiles.md]], [[file:CLI.md][CLI.md]]
+  :END:
+
+  This initiative integrates the existing browser automation infrastructure into Agent Harbor's
+  CLI, enabling agents (or users) to query cloud chat services (ChatGPT, Claude, Gemini, Grok)
+  via the `ah agent ask-expert` command.
+
+  The system leverages:
+  - **Chat Service Adapters** (TypeScript): Already implemented in electron-app for ChatGPT,
+    Claude, Gemini, Grok, DeepSeek, Kimi, and chat.z.ai
+  - **Automation RPC Server**: JSON-RPC 2.0 server in Electron for session management
+  - **Browser Profiles**: Authenticated browser sessions for seamless access
+  - **cloud-worker**: Rust bridge between CLI and Electron (currently supports coding agents)
+
+  Key integration points:
+  - CLI: `ah agent ask-expert --service <name> [--browser-profile <name>] [--stream]`
+  - Input: Research brief via stdin
+  - Output: Chat response to stdout (streaming to stderr if enabled)
+
+  Architecture Flow:
+  #+BEGIN_SRC
+  CLI (ah agent ask-expert)
+      ↓ stdin: research brief
+  cloud-worker subprocess
+      ↓ JSON-RPC 2.0 over stdio
+  Electron App (--automation-mode)
+      ↓
+  AutomationRpcServer.submitResearchBrief()
+      ↓
+  ChatServiceAdapter (e.g., ClaudeAdapter)
+      ↓ Playwright automation
+  Chat Service UI (e.g., claude.ai)
+      ↓ response events
+  cloud-worker
+      ↓ NDJSON events
+  CLI stdout/stderr
+  #+END_SRC
+
+* Milestones
+
+** M0: Profile Resolution Integration
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+   Connect the CLI ask-expert command to the agent-browser-profiles crate for
+   resolving browser profile paths.
+
+*** Deliverables
+    - [X] Add agent-browser-profiles dependency to ah-cli
+    - [X] Implement profile path resolution in AskExpertArgs::run()
+    - [X] Support AGENT_BROWSER_PROFILES_DIR environment variable
+    - [X] Support AGENT_BROWSER_PROFILE default profile environment variable
+    - [X] Validate profile exists before launching cloud-worker
+    - [X] Read profile metadata.json for login expectations
+    - [X] Error messages for missing or invalid profiles
+
+*** Verification
+    - test_name: test_profile_resolution_explicit
+      description: Verify explicit --browser-profile resolves to correct path
+      file: crates/ah-cli/src/cloud_coding.rs
+      status: passing
+
+    - test_name: test_profile_resolution_default
+      description: Verify default profile is used when --browser-profile not specified
+      file: crates/ah-cli/src/cloud_coding.rs
+      status: passing
+
+    - test_name: test_profile_resolution_missing
+      description: Verify helpful error message for non-existent profile
+      file: crates/ah-cli/src/cloud_coding.rs
+      status: passing
+
+    - test_name: test_profile_resolution_env_var
+      description: Verify AGENT_BROWSER_PROFILES_DIR is respected
+      file: crates/ah-cli/src/cloud_coding.rs
+      status: passing
+
+*** Implementation Details
+    The agent-browser-profiles crate provides profile discovery and validation:
+    - ProfileMetadata struct for reading metadata.json
+    - Login expectations for verifying service compatibility
+    - Directory structure: ~/.agent-browser-profiles/<profile-name>/
+
+*** Key Source Files
+    - crates/ah-cli/src/cloud_coding.rs - AskExpertArgs::run() implementation
+    - crates/agent-browser-profiles/src/lib.rs - Profile resolution utilities
+
+*** Outstanding Tasks
+    - [X] Review agent-browser-profiles API surface
+    - [X] Design profile validation error messages
+    - [X] Determine default profile selection logic
+
+** M1: cloud-worker Chat Service Extension
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Extend cloud-worker to support chat service providers in addition to coding agents.
+   Add new command-line arguments and event handling for chat responses.
+
+*** Deliverables
+    - [ ] Add --chat-mode flag to cloud-worker (vs current coding agent mode)
+    - [ ] Add --research-brief argument for chat content
+    - [ ] Map ChatService enum to provider strings (chatgpt, claude, gemini, grok)
+    - [ ] Handle ChatStreamEvent types from RPC
+    - [ ] Implement streaming output format for chat responses
+    - [ ] Handle chat-specific events (text_delta, thinking_delta, research events)
+
+*** Verification
+    - test_name: test_cloud_worker_chat_args
+      description: Verify cloud-worker accepts --chat-mode and --research-brief
+      status: pending
+
+    - test_name: test_cloud_worker_chat_event_parsing
+      description: Verify ChatStreamEvent JSON is correctly parsed
+      status: pending
+
+    - test_name: test_cloud_worker_chat_streaming_output
+      description: Verify streaming events are formatted correctly
+      status: pending
+
+*** Implementation Details
+    cloud-worker currently handles coding agent events (AutomationEvent).
+    Chat services use a different event type (ChatStreamEvent) with:
+    - text_delta: Incremental text content
+    - thinking_delta: Model thinking/reasoning content
+    - completed: Final response with usage stats
+    - research events: For deep research mode
+
+*** Key Source Files
+    - bins/cloud-worker/src/lib.rs - WorkerConfig and event handling
+    - bins/cloud-worker/src/main.rs - CLI entry point
+    - electron-app/src/main/browser-automation/types.ts - ChatStreamEvent types
+
+*** Outstanding Tasks
+    - [ ] Design unified event format for chat and coding
+    - [ ] Implement ChatStreamEvent → NDJSON conversion
+    - [ ] Test with mock RPC server
+
+** M2: RPC Chat Method Implementation
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Add the submitResearchBrief RPC method to AutomationRpcServer in Electron.
+   This method orchestrates the chat adapter interaction.
+
+*** Deliverables
+    - [ ] Add submitResearchBrief method to AutomationRpcServer
+    - [ ] Method signature: (provider, profilePath, researchBrief, options) -> stream
+    - [ ] Session creation with chat adapter selection
+    - [ ] Streaming response via ChatServiceAdapter.submitPrompt()
+    - [ ] Error handling for authentication failures
+    - [ ] Timeout handling for long-running research queries
+    - [ ] Session cleanup on completion or error
+
+*** Verification
+    - test_name: test_rpc_submit_research_brief_chatgpt
+      description: Verify submitResearchBrief works with ChatGPT adapter
+      status: pending
+
+    - test_name: test_rpc_submit_research_brief_claude
+      description: Verify submitResearchBrief works with Claude adapter
+      status: pending
+
+    - test_name: test_rpc_submit_research_brief_streaming
+      description: Verify streaming events are correctly emitted
+      status: pending
+
+    - test_name: test_rpc_submit_research_brief_timeout
+      description: Verify timeout is enforced correctly
+      status: pending
+
+    - test_name: test_rpc_submit_research_brief_auth_failure
+      description: Verify auth failures are detected and reported
+      status: pending
+
+*** Implementation Details
+    The AutomationRpcServer already handles sessions (startSession, closeSession).
+    The new submitResearchBrief method combines:
+    1. startSession with appropriate provider
+    2. Wait for session ready state
+    3. Get ChatServiceAdapter instance
+    4. Call adapter.submitPrompt() with streaming
+    5. Forward ChatStreamEvent to caller
+    6. closeSession on completion
+
+    Alternative: Keep session management separate and add submitPrompt RPC method
+    that works on an existing session. This allows more flexible session reuse.
+
+*** Key Source Files
+    - electron-app/src/main/automation-rpc.ts - AutomationRpcServer
+    - electron-app/src/main/browser-automation/adapters/base-adapter.ts - ChatServiceAdapter
+
+*** Outstanding Tasks
+    - [ ] Decide between combined vs separate RPC methods
+    - [ ] Design error response format for auth failures
+    - [ ] Implement deep research mode support
+
+** M3: CLI ask-expert Implementation
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Complete the AskExpertArgs::run() implementation to orchestrate the full flow
+   from CLI to chat response.
+
+*** Deliverables
+    - [ ] Spawn cloud-worker subprocess with correct arguments
+    - [ ] Pass resolved profile path to cloud-worker
+    - [ ] Map ChatService enum to provider string
+    - [ ] Read stdin and pass to cloud-worker as research brief
+    - [ ] Collect response from cloud-worker stdout
+    - [ ] Handle streaming mode (output events to stderr, final to stdout)
+    - [ ] Implement timeout handling at CLI level
+    - [ ] Proper exit codes for success/failure
+
+*** Verification
+    - test_name: test_ask_expert_chatgpt
+      description: E2E test of ask-expert with ChatGPT (mock service)
+      status: pending
+
+    - test_name: test_ask_expert_claude
+      description: E2E test of ask-expert with Claude (mock service)
+      status: pending
+
+    - test_name: test_ask_expert_streaming
+      description: E2E test of streaming output mode
+      status: pending
+
+    - test_name: test_ask_expert_timeout
+      description: Verify timeout terminates long-running queries
+      status: pending
+
+    - test_name: test_ask_expert_error_handling
+      description: Verify errors are reported with appropriate exit codes
+      status: pending
+
+*** Implementation Details
+    The CLI invokes cloud-worker as a subprocess:
+    #+BEGIN_SRC bash
+    cloud-worker \
+      --chat-mode \
+      --provider claude \
+      --profile /path/to/profile \
+      --research-brief "..." \
+      --headless
+    #+END_SRC
+
+    cloud-worker handles communication with Electron via JSON-RPC 2.0.
+    Events stream back as NDJSON.
+
+*** Key Source Files
+    - crates/ah-cli/src/cloud_coding.rs - AskExpertArgs::run()
+    - bins/cloud-worker/src/lib.rs - cloud-worker subprocess
+
+*** Outstanding Tasks
+    - [ ] Implement subprocess spawning
+    - [ ] Parse NDJSON events from cloud-worker
+    - [ ] Format output appropriately
+
+** M4: Streaming Support
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Implement full streaming support for real-time response display.
+
+*** Deliverables
+    - [ ] Parse ChatStreamEvent from cloud-worker NDJSON
+    - [ ] Output text_delta events to stderr in real-time
+    - [ ] Output thinking_delta events to stderr (optional, with indicator)
+    - [ ] Buffer and aggregate final response for stdout
+    - [ ] Handle research events (plan, steps, sources)
+    - [ ] Format streaming output with optional color/formatting
+
+*** Verification
+    - test_name: test_streaming_text_delta
+      description: Verify text_delta events are output incrementally
+      status: pending
+
+    - test_name: test_streaming_thinking_delta
+      description: Verify thinking_delta events are handled correctly
+      status: pending
+
+    - test_name: test_streaming_research_events
+      description: Verify research events are displayed appropriately
+      status: pending
+
+    - test_name: test_streaming_final_aggregation
+      description: Verify final response is correctly aggregated
+      status: pending
+
+*** Implementation Details
+    ChatStreamEvent types to handle:
+    - started: Log session start
+    - text_delta: Append to stderr (streaming) and buffer (final)
+    - thinking_delta: Optionally show in different format
+    - research_plan_created: Show research plan
+    - research_step_update: Show progress
+    - research_source: Show source citation
+    - completed: Finalize response
+    - failed: Report error
+
+*** Key Source Files
+    - crates/ah-cli/src/cloud_coding.rs - Streaming output handling
+    - electron-app/src/main/browser-automation/types.ts - Event type definitions
+
+*** Outstanding Tasks
+    - [ ] Design streaming output format
+    - [ ] Implement event type parsing in Rust
+    - [ ] Add color/formatting support
+
+** M5: Testing Infrastructure
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Create comprehensive testing infrastructure for ask-expert command.
+
+*** Deliverables
+    - [ ] Mock chat service adapter for testing
+    - [ ] Mock Electron RPC server for CLI tests
+    - [ ] Unit tests for profile resolution
+    - [ ] Unit tests for cloud-worker chat mode
+    - [ ] Integration tests with mock RPC server
+    - [ ] E2E tests with mock chat service
+    - [ ] Performance tests for streaming throughput
+
+*** Verification
+    - test_name: test_mock_chat_adapter_responses
+      description: Verify mock adapter returns expected responses
+      status: pending
+
+    - test_name: test_mock_rpc_server
+      description: Verify mock RPC server handles all methods
+      status: pending
+
+    - test_name: e2e_ask_expert_mock
+      description: Full E2E test with mock infrastructure
+      status: pending
+
+*** Implementation Details
+    Testing approach:
+    1. Unit tests: Test individual components with mocks
+    2. Integration tests: Test cloud-worker with mock RPC server
+    3. E2E tests: Test full CLI with mock Electron app
+
+    Mock infrastructure can reuse patterns from existing mock-agent.
+
+*** Key Source Files
+    - tests/e2e-tests/ask-expert-integration/ - E2E test crate (new)
+    - tests/mock-chat-service/ - Mock chat service adapter (new)
+
+*** Outstanding Tasks
+    - [ ] Design mock chat service interface
+    - [ ] Implement mock RPC server
+    - [ ] Create E2E test scenarios
+
+** M6: Configuration and Documentation
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Add configuration file support and comprehensive documentation.
+
+*** Deliverables
+    - [ ] Configuration file support (ah.toml)
+    - [ ] [research] section with service, profile, timeout, stream defaults
+    - [ ] Environment variable overrides (AGENT_RESEARCH_*)
+    - [ ] Update CLI --help with examples
+    - [ ] User documentation for ask-expert command
+    - [ ] Developer documentation for extending adapters
+    - [ ] Troubleshooting guide for auth issues
+
+*** Verification
+    - test_name: test_config_file_research_section
+      description: Verify [research] section is parsed correctly
+      status: pending
+
+    - test_name: test_config_env_overrides
+      description: Verify environment variables override config
+      status: pending
+
+    - test_name: test_config_precedence
+      description: Verify CLI args > env > config file precedence
+      status: pending
+
+*** Implementation Details
+    Configuration precedence (highest to lowest):
+    1. CLI arguments (--service, --browser-profile, --timeout, --stream)
+    2. Environment variables (AGENT_RESEARCH_SERVICE, etc.)
+    3. Configuration file (~/.config/ah/config.toml or project ah.toml)
+    4. Built-in defaults
+
+    Example config:
+    #+BEGIN_SRC toml
+    [research]
+    service = "claude"
+    browser_profile = "research-agent"
+    timeout = 600
+    stream = true
+    #+END_SRC
+
+*** Key Source Files
+    - crates/ah-cli/src/config.rs - Configuration loading
+    - docs/commands/ask-expert.md - User documentation (new)
+
+*** Outstanding Tasks
+    - [ ] Design config schema
+    - [ ] Implement config loading
+    - [ ] Write user documentation
+
+** M7: Alternative Browser Support (Optional)
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Support launching a different browser executable for testing purposes.
+   This allows testing with standalone Chromium/Chrome instead of Electron WebViews.
+
+*** Deliverables
+    - [ ] Add --browser-executable CLI option
+    - [ ] Pass browser executable to cloud-worker/Playwright
+    - [ ] Support Chromium, Chrome, and Edge browsers
+    - [ ] Maintain profile compatibility across browsers
+    - [ ] Document browser compatibility requirements
+
+*** Verification
+    - test_name: test_browser_executable_chromium
+      description: Verify --browser-executable works with Chromium
+      status: pending
+
+    - test_name: test_browser_executable_chrome
+      description: Verify --browser-executable works with Chrome
+      status: pending
+
+*** Implementation Details
+    When --browser-executable is specified:
+    1. Skip Electron app launch
+    2. Launch Playwright directly with specified browser
+    3. Use same profile directory structure
+    4. Run adapters in standalone Playwright context
+
+    This mode is primarily for:
+    - Testing without Electron installed
+    - CI/CD environments with headless browsers
+    - Debugging browser automation issues
+
+*** Key Source Files
+    - crates/ah-cli/src/cloud_coding.rs - Browser executable option
+    - bins/cloud-worker/src/lib.rs - Playwright browser selection
+    - electron-app/src/main/browser-automation/playwright-manager.ts - Browser config
+
+*** Outstanding Tasks
+    - [ ] Determine Playwright launch configuration
+    - [ ] Test profile compatibility
+    - [ ] Document browser requirements
+
+* References
+  - [[file:Cloud-Automation.status.md][Cloud-Automation.status.md]] - Browser automation implementation status
+  - [[file:Agent-Browsers/Agent-Browser-Profiles.md][Agent-Browser-Profiles.md]] - Browser profile specification
+  - [[file:CLI.md][CLI.md]] - CLI command specification
+  - electron-app/src/main/browser-automation/adapters/ - Chat service adapters
+  - electron-app/src/main/automation-rpc.ts - JSON-RPC 2.0 server
+  - bins/cloud-worker/src/ - CLI-Electron bridge
