@@ -15,11 +15,11 @@ name = "ah"
 path = "src/main.rs"
 
 [features]
-default = ["git", "agentfs"]
+default = ["git"]
 zfs = ["ah-fs-snapshots/zfs"]
 btrfs = ["ah-fs-snapshots/btrfs"]
 git = ["ah-fs-snapshots/git"]
-agentfs = ["ah-fs-snapshots/agentfs"]
+agentfs = ["ah-fs-snapshots/agentfs", "dep:agentfs-proto"]
 
 [dependencies]
 anyhow = { workspace = true }
@@ -80,8 +80,8 @@ chrono = { workspace = true }
 uuid = { workspace = true }
 
 # AgentFS dependencies
-agentfs-proto = { workspace = true }
-ah-fs-snapshots = { workspace = true }
+agentfs-proto = { workspace = true, optional = true }
+ah-fs-snapshots = { workspace = true, default-features = false }
 ah-fs-snapshots-traits = { workspace = true, features = ["clap"] }
 
 # UI and TUI dependencies
@@ -99,7 +99,6 @@ sandbox-core = { workspace = true, features = [
   "devices",
 ] }
 sandbox-seccomp = { workspace = true }
-tui-testing = { workspace = true }
 
 # Mock REST client for testing
 ah-rest-mock-client = { workspace = true }
@@ -125,9 +124,6 @@ tui-testing = { workspace = true }
 ah-fs-snapshots-btrfs = { workspace = true }
 ah-fs-snapshots-git = { workspace = true }
 ah-fs-snapshots-zfs = { workspace = true }
-
-[target.'cfg(target_os = "linux")'.features]
-default = ["git", "agentfs", "zfs", "btrfs"]
 
 [target.'cfg(target_os = "macos")'.dependencies]
 ah-fs-snapshots-daemon = { workspace = true }

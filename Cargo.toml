@@ -134,6 +134,7 @@ members = [
   "tests/tools/mock-tui-dashboard",
   "tests/vm-enforcement",
 ]
+default-members = ["crates/ah-cli"]
 exclude = ["PoC", "tests/agentfs-daemon-backstore-integration", "vendor"]
 resolver = "2"
 
@@ -190,7 +191,7 @@ ah-credentials-tests = { path = "./crates/ah-credentials-tests" }
 ah-domain-types = { path = "./crates/ah-domain-types" }
 ah-fleetctl = { path = "./crates/ah-fleetctl" }
 ah-followerd = { path = "./crates/ah-followerd" }
-ah-fs-snapshots = { path = "./crates/ah-fs-snapshots" }
+ah-fs-snapshots = { path = "./crates/ah-fs-snapshots", default-features = false }
 ah-fs-snapshots-btrfs = { path = "./crates/ah-fs-snapshots-btrfs" }
 ah-fs-snapshots-daemon = { path = "./crates/ah-fs-snapshots-daemon" }
 ah-fs-snapshots-git = { path = "./crates/ah-fs-snapshots-git" }
