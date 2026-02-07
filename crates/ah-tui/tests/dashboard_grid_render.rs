@@ -514,6 +514,71 @@ fn answered_prompt_transitions_stop_to_clear_visual() {
 }
 
 #[test]
+fn codex_answer_then_idle_prompt_transitions_interrupt_to_clear_visual() {
+    let (mut log, log_path) = common::create_test_log(
+        "codex_answer_then_idle_prompt_transitions_interrupt_to_clear_visual",
+    );
+    let settings = make_settings();
+    settings.bind(move || {
+        let theme = Theme::default();
+        let mut vm = common::build_view_model();
+
+        vm.task_cards = vec![Arc::new(Mutex::new(make_task_vm(0, TaskState::Running)))];
+        vm.change_focus(DashboardFocusState::ExistingTask(0));
+
+        let before = render_dashboard(&mut vm, 80, 24, &theme);
+        let _ = writeln!(log, "before:\n{}", before);
+
+        vm.process_task_event(
+            "task-000",
+            SessionEvent::Log {
+                level: ah_core::LogLevel::Info,
+                message: "• Hi. How can I help?".to_string(),
+                tool_execution_id: None,
+                ts: Utc::now(),
+            },
+        );
+        vm.process_task_event(
+            "task-000",
+            SessionEvent::Log {
+                level: ah_core::LogLevel::Info,
+                message: "› Use /skills to list available skills? for shortcuts 100% context left"
+                    .to_string(),
+                tool_execution_id: None,
+                ts: Utc::now(),
+            },
+        );
+
+        let after = render_dashboard(&mut vm, 80, 24, &theme);
+        let _ = writeln!(log, "after:\n{}", after);
+        let log_hint = common::format_log_hint(&log_path, &mut log);
+
+        assert!(
+            before.contains("Interrupt"),
+            "expected running card to show Interrupt before codex response (log: {})",
+            log_hint
+        );
+        assert!(
+            after.contains("Clear"),
+            "expected completed card to show Clear after codex answer+idle prompt (log: {})",
+            log_hint
+        );
+        assert!(
+            !after.contains("Interrupt"),
+            "expected completed card to hide Interrupt after codex answer+idle prompt (log: {})",
+            log_hint
+        );
+
+        let result = std::panic::catch_unwind(|| {
+            insta::assert_snapshot!(after);
+        });
+        if result.is_err() {
+            panic!("dashboard snapshot mismatch (log: {})", log_hint);
+        }
+    });
+}
+
+#[test]
 fn paused_arena_card_paints_background_across_entire_card_area() {
     let (mut log, log_path) =
         common::create_test_log("paused_arena_card_paints_background_across_entire_card_area");
