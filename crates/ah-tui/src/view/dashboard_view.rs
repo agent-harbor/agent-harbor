@@ -512,17 +512,21 @@ fn render_tasks_grid(
                 layout.repository_button,
                 MouseAction::ActivateRepositoryModal,
             );
-            hit_registry.register(layout.branch_button, MouseAction::ActivateBranchModal);
+            if view_model.branch_modal_entry_enabled() {
+                hit_registry.register(layout.branch_button, MouseAction::ActivateBranchModal);
+            }
             hit_registry.register(layout.model_button, MouseAction::ActivateModelModal);
             hit_registry.register(
                 layout.opponent_model_button,
                 MouseAction::ActivateOpponentModelModal,
             );
             hit_registry.register(layout.go_button, MouseAction::LaunchTask);
-            hit_registry.register(
-                layout.advanced_options_button,
-                MouseAction::ActivateAdvancedOptionsModal,
-            );
+            if view_model.advanced_options_modal_entry_enabled() {
+                hit_registry.register(
+                    layout.advanced_options_button,
+                    MouseAction::ActivateAdvancedOptionsModal,
+                );
+            }
 
             cursor_y = cursor_y.saturating_add(height);
             if DRAW_FILTER_BAR_SPACING {

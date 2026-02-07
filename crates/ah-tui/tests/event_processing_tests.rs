@@ -976,6 +976,138 @@ mod event_processing_tests {
     }
 
     #[test]
+    fn codex_answer_then_shortcuts_log_marks_task_completed() {
+        let (mut log, log_path) =
+            common::create_test_log("codex_answer_then_shortcuts_log_marks_task_completed");
+        let mut vm = create_test_view_model_with_active_task();
+
+        vm.process_task_event(
+            "test_task_1",
+            SessionEvent::Log {
+                level: LogLevel::Info,
+                message: "• Hi. How can I help?".to_string(),
+                tool_execution_id: None,
+                ts: Utc::now(),
+            },
+        );
+        vm.process_task_event(
+            "test_task_1",
+            SessionEvent::Log {
+                level: LogLevel::Info,
+                message: "› Use /skills to list available skills? for shortcuts 100% context left"
+                    .to_string(),
+                tool_execution_id: None,
+                ts: Utc::now(),
+            },
+        );
+
+        let task_card = vm.task_cards.first().expect("task card exists");
+        let card_guard = task_card.lock().expect("lock task card");
+        writeln!(
+            log,
+            "state={:?}, metadata={:?}, card_type={:?}, recent_output={:?}",
+            card_guard.task.state,
+            card_guard.metadata.state,
+            card_guard.card_type,
+            card_guard.recent_output
+        )
+        .expect("write log");
+        let log_hint = common::format_log_hint(&log_path, &mut log);
+
+        assert_eq!(
+            card_guard.task.state,
+            TaskState::Completed,
+            "expected codex answer+prompt sequence to complete task (log: {})",
+            log_hint
+        );
+        assert!(
+            matches!(card_guard.card_type, TaskCardType::Completed { .. }),
+            "expected completed card type after codex answer+prompt sequence (log: {})",
+            log_hint
+        );
+    }
+
+    #[test]
+    fn codex_shortcuts_log_without_answer_context_keeps_task_running() {
+        let (mut log, log_path) = common::create_test_log(
+            "codex_shortcuts_log_without_answer_context_keeps_task_running",
+        );
+        let mut vm = create_test_view_model_with_active_task();
+
+        vm.process_task_event(
+            "test_task_1",
+            SessionEvent::Log {
+                level: LogLevel::Info,
+                message: "› Use /skills to list available skills? for shortcuts 100% context left"
+                    .to_string(),
+                tool_execution_id: None,
+                ts: Utc::now(),
+            },
+        );
+
+        let task_card = vm.task_cards.first().expect("task card exists");
+        let card_guard = task_card.lock().expect("lock task card");
+        writeln!(
+            log,
+            "state={:?}, metadata={:?}, card_type={:?}",
+            card_guard.task.state, card_guard.metadata.state, card_guard.card_type
+        )
+        .expect("write log");
+        let log_hint = common::format_log_hint(&log_path, &mut log);
+
+        assert_eq!(
+            card_guard.task.state,
+            TaskState::Running,
+            "shortcuts prompt without answer context should not complete task (log: {})",
+            log_hint
+        );
+        assert!(
+            matches!(card_guard.card_type, TaskCardType::Active { .. }),
+            "expected active card type for shortcuts-only prompt (log: {})",
+            log_hint
+        );
+    }
+
+    #[test]
+    fn codex_combined_answer_and_shortcuts_log_marks_task_completed() {
+        let (mut log, log_path) =
+            common::create_test_log("codex_combined_answer_and_shortcuts_log_marks_task_completed");
+        let mut vm = create_test_view_model_with_active_task();
+
+        vm.process_task_event(
+            "test_task_1",
+            SessionEvent::Log {
+                level: LogLevel::Info,
+                message: "• Hi. How can I help?›Use /skills to list available skills? for shortcuts100% context left".to_string(),
+                tool_execution_id: None,
+                ts: Utc::now(),
+            },
+        );
+
+        let task_card = vm.task_cards.first().expect("task card exists");
+        let card_guard = task_card.lock().expect("lock task card");
+        writeln!(
+            log,
+            "state={:?}, metadata={:?}, card_type={:?}",
+            card_guard.task.state, card_guard.metadata.state, card_guard.card_type
+        )
+        .expect("write log");
+        let log_hint = common::format_log_hint(&log_path, &mut log);
+
+        assert_eq!(
+            card_guard.task.state,
+            TaskState::Completed,
+            "combined codex answer+prompt line should complete task (log: {})",
+            log_hint
+        );
+        assert!(
+            matches!(card_guard.card_type, TaskCardType::Completed { .. }),
+            "expected completed card type for combined codex answer+prompt line (log: {})",
+            log_hint
+        );
+    }
+
+    #[test]
     fn recent_output_persists_after_completion() {
         let (mut log, log_path) =
             common::create_test_log("recent_output_persists_after_completion");

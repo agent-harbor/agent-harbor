@@ -7752,6 +7752,14 @@ impl ViewModel {
         matches!(self.focus_element, DashboardFocusState::DraftTask(_))
     }
 
+    pub fn branch_modal_entry_enabled(&self) -> bool {
+        !BRANCH_MODAL_TEMPORARILY_DISABLED
+    }
+
+    pub fn advanced_options_modal_entry_enabled(&self) -> bool {
+        !ADVANCED_OPTIONS_MODAL_TEMPORARILY_DISABLED
+    }
+
     fn notify_modal_temporarily_disabled(&mut self, feature: &str) {
         self.status_bar.error_message = None;
         self.status_bar.status_message = Some(format!("{} is temporarily disabled", feature));
