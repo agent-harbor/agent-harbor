@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Implement full streaming support (M4)
+  :next_steps: Implement testing infrastructure (M5)
   :last_updated: 2026-02-07
-  :current_milestone: M4
+  :current_milestone: M5
   :END:
 
 * Introduction
@@ -326,55 +326,78 @@
 
 ** M4: Streaming Support
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Implement full streaming support for real-time response display.
 
 *** Deliverables
-    - [ ] Parse ChatStreamEvent from cloud-worker NDJSON
-    - [ ] Output text_delta events to stderr in real-time
-    - [ ] Output thinking_delta events to stderr (optional, with indicator)
-    - [ ] Buffer and aggregate final response for stdout
-    - [ ] Handle research events (plan, steps, sources)
-    - [ ] Format streaming output with optional color/formatting
+    - [X] Parse ChatStreamEvent from cloud-worker NDJSON
+    - [X] Output text_delta events to stderr in real-time
+    - [X] Output thinking_delta events to stderr (optional, with indicator)
+    - [X] Buffer and aggregate final response for stdout
+    - [X] Handle research events (plan, steps, sources)
+    - [X] Format streaming output with optional color/formatting
 
 *** Verification
     - test_name: test_streaming_text_delta
       description: Verify text_delta events are output incrementally
-      status: pending
+      file: crates/ah-cli/src/cloud_coding.rs
+      status: passing
 
     - test_name: test_streaming_thinking_delta
       description: Verify thinking_delta events are handled correctly
-      status: pending
+      file: crates/ah-cli/src/cloud_coding.rs
+      status: passing
 
-    - test_name: test_streaming_research_events
-      description: Verify research events are displayed appropriately
-      status: pending
+    - test_name: test_streaming_research_plan_created
+      description: Verify research plan events are displayed appropriately
+      file: crates/ah-cli/src/cloud_coding.rs
+      status: passing
+
+    - test_name: test_streaming_research_step_update
+      description: Verify research step update events are handled
+      file: crates/ah-cli/src/cloud_coding.rs
+      status: passing
+
+    - test_name: test_streaming_research_source
+      description: Verify research source events are formatted correctly
+      file: crates/ah-cli/src/cloud_coding.rs
+      status: passing
 
     - test_name: test_streaming_final_aggregation
       description: Verify final response is correctly aggregated
-      status: pending
+      file: crates/ah-cli/src/cloud_coding.rs
+      status: passing
 
 *** Implementation Details
-    ChatStreamEvent types to handle:
-    - started: Log session start
-    - text_delta: Append to stderr (streaming) and buffer (final)
-    - thinking_delta: Optionally show in different format
-    - research_plan_created: Show research plan
-    - research_step_update: Show progress
-    - research_source: Show source citation
-    - completed: Finalize response
-    - failed: Report error
+    ChatStreamEvent types handled via ChatStreamEventJson enum:
+    - Started: Log session start with model info
+    - TextDelta: Append to stderr (streaming) and buffer (final)
+    - ThinkingDelta: Show in dimmed style with "[Thinking]" indicator
+    - ThinkingComplete: End thinking block
+    - ResearchPlanCreated: Show research plan with steps
+    - ResearchStepUpdate: Show progress with status indicators
+    - ResearchSource: Show source citation with URL and title
+    - CodeBlockStart/CodeDelta/CodeBlockEnd: Language-aware formatting
+    - ArtifactStart/ArtifactDelta/ArtifactEnd: Type and title indicators
+    - ToolCallStart/ToolCallEnd: Tool invocation tracking
+    - ImageGenerationStart/ImageGenerated: Image generation events
+    - Citation: URL and title formatting
+    - Completed: Finalize response
+    - Failed: Report error with details
+
+    The StreamFormatter struct manages formatting state:
+    - TTY detection for color output (via atty crate)
+    - ANSI escape code support for colors
+    - Tracking of in-thinking and in-code-block states
 
 *** Key Source Files
-    - crates/ah-cli/src/cloud_coding.rs - Streaming output handling
+    - crates/ah-cli/src/cloud_coding.rs - ChatStreamEventJson enum, StreamFormatter, handle_stream_event()
     - electron-app/src/main/browser-automation/types.ts - Event type definitions
 
 *** Outstanding Tasks
-    - [ ] Design streaming output format
-    - [ ] Implement event type parsing in Rust
-    - [ ] Add color/formatting support
+    All core deliverables are complete.
 
 ** M5: Testing Infrastructure
    :PROPERTIES:
