@@ -1,6 +1,13 @@
 /**
  * Copyright 2025 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
+ *
+ * Footer — Keyboard shortcuts bar matching agent-harbor.com style.
+ *
+ * Design matches the footer from the TaskManager demo:
+ * - Compact text-[9px] monospace font
+ * - Simple inline layout with bold key names
+ * - Terminal-style dark background
  */
 import { Show, createMemo, createSignal, onCleanup, onMount } from 'solid-js';
 
@@ -85,120 +92,74 @@ export const Footer = () => {
     switch (context) {
       case 'draft-task': {
         const agentCount = resolvedAgentCount() ?? 0;
-        return agentCount > 1 ? 'Launch Agents' : 'Launch Agent';
+        return agentCount > 1 ? 'Launch agents' : 'Launch draft';
       }
       case 'task-feed':
-        return 'Review Session Details';
+        return 'View details';
       default:
         return 'Go';
     }
   });
 
-  const modKey = () => (isMac() ? 'Cmd' : 'Ctrl');
+  const modKey = () => (isMac() ? '⌘' : 'Ctrl');
 
   return (
     <footer
       class={`
-        flex items-center justify-between border-t border-gray-200 bg-white px-4
-        py-2 text-sm
+        flex items-center justify-between border-t border-gray-800 bg-[#0d1117]
+        px-4 py-2 font-mono text-[9px] text-gray-600
       `}
       role="contentinfo"
       aria-label="Keyboard shortcuts"
     >
-      <div class="flex items-center" role="toolbar" aria-label="Actions">
+      {/* Left side - New task button */}
+      <div role="toolbar" aria-label="Actions">
         <button
           onClick={() => void handleNewDraft()}
           class={`
-            flex cursor-pointer items-center gap-1 rounded border
-            border-blue-700 bg-blue-600 px-3 py-1 text-xs text-white
-            transition-colors
-            hover:bg-blue-700
+            cursor-pointer text-gray-400 transition-colors
+            hover:text-brand
+            focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400
           `}
           aria-label={`New draft task (${modKey()}+N)`}
         >
-          <kbd class="font-semibold">{modKey()}+N</kbd>
-          <span>New Draft Task</span>
+          <span class="text-gray-400 font-bold">{modKey()}+N</span> <span>New task</span>
         </button>
       </div>
 
-      <div class="flex items-center gap-2" role="toolbar" aria-label="Keyboard shortcuts">
+      {/* Right side - Context-sensitive shortcuts */}
+      <div class="flex gap-4" role="toolbar" aria-label="Keyboard shortcuts">
         <Show when={footerContext() === 'task-feed'}>
-          <div
-            class={`
-              flex items-center gap-1 rounded border border-gray-200 bg-gray-100
-              px-2 py-1 text-xs text-gray-700
-            `}
-            aria-label="Keyboard shortcut: Navigate between tasks"
-          >
-            <kbd class="font-semibold">↑↓</kbd>
-            <span>Navigate</span>
-          </div>
-          <div
-            class={`
-              flex items-center gap-1 rounded border border-gray-200 bg-gray-100
-              px-2 py-1 text-xs text-gray-700
-            `}
-            aria-label={`Keyboard shortcut: Enter ${enterShortcutLabel()}`}
-          >
-            <kbd class="font-semibold">Enter</kbd>
-            <span>{enterShortcutLabel()}</span>
-          </div>
+          <span aria-label="Keyboard shortcut: Navigate between tasks">
+            <span class="text-gray-400 font-bold">↑↓</span> Navigate
+          </span>
+          <span aria-label={`Keyboard shortcut: Enter ${enterShortcutLabel()}`}>
+            <span class="text-gray-400 font-bold">Enter</span> {enterShortcutLabel()}
+          </span>
         </Show>
 
         <Show when={footerContext() === 'draft-task'}>
-          <div
-            class={`
-              flex items-center gap-1 rounded border border-gray-200 bg-gray-100
-              px-2 py-1 text-xs text-gray-700
-            `}
-            aria-label={`Keyboard shortcut: Enter ${enterShortcutLabel()}`}
-          >
-            <kbd class="font-semibold">Enter</kbd>
-            <span>{enterShortcutLabel()}</span>
-          </div>
-          <div
-            class={`
-              flex items-center gap-1 rounded border border-gray-200 bg-gray-100
-              px-2 py-1 text-xs text-gray-700
-            `}
-            aria-label="Keyboard shortcut: Shift+Enter inserts a new line"
-          >
-            <kbd class="font-semibold">Shift+Enter</kbd>
-            <span>New Line</span>
-          </div>
-          <div
-            class={`
-              flex items-center gap-1 rounded border border-gray-200 bg-gray-100
-              px-2 py-1 text-xs text-gray-700
-            `}
-            aria-label="Keyboard shortcut: Tab moves to the next field"
-          >
-            <kbd class="font-semibold">Tab</kbd>
-            <span>Next Field</span>
-          </div>
+          <span aria-label={`Keyboard shortcut: Enter ${enterShortcutLabel()}`}>
+            <span class="text-gray-400 font-bold">Enter</span> {enterShortcutLabel()}
+          </span>
+          <span aria-label="Keyboard shortcut: Shift+Enter inserts a new line">
+            <span class="text-gray-400 font-bold">Shift+Enter</span> Insert newline
+          </span>
+          <span aria-label="Keyboard shortcut: Tab moves to the next field">
+            <span class="text-gray-400 font-bold">Tab</span> Next field
+          </span>
         </Show>
 
         <Show when={footerContext() === 'default'}>
-          <div
-            class={`
-              flex items-center gap-1 rounded border border-gray-200 bg-gray-100
-              px-2 py-1 text-xs text-gray-700
-            `}
-            aria-label="Keyboard shortcut: Navigate between tasks"
-          >
-            <kbd class="font-semibold">↑↓</kbd>
-            <span>Navigate</span>
-          </div>
-          <div
-            class={`
-              flex items-center gap-1 rounded border border-gray-200 bg-gray-100
-              px-2 py-1 text-xs text-gray-700
-            `}
-            aria-label={`Keyboard shortcut: Enter ${enterShortcutLabel()}`}
-          >
-            <kbd class="font-semibold">Enter</kbd>
-            <span>{enterShortcutLabel()}</span>
-          </div>
+          <span aria-label="Keyboard shortcut: Navigate between tasks">
+            <span class="text-gray-400 font-bold">↑↓</span> Navigate
+          </span>
+          <span aria-label={`Keyboard shortcut: Enter ${enterShortcutLabel()}`}>
+            <span class="text-gray-400 font-bold">Enter</span> {enterShortcutLabel()}
+          </span>
+          <span aria-label="Keyboard shortcut: Ctrl+? for help">
+            <span class="text-gray-400 font-bold">{modKey()}+?</span> Shortcut help
+          </span>
         </Show>
       </div>
     </footer>
