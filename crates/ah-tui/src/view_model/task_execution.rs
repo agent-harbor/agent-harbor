@@ -676,9 +676,9 @@ impl TaskExecutionViewModel {
                 || log_indicates_codex_turn_complete(previous_output_line.as_deref(), message)
             {
                 // Some providers communicate "needs reprompt/login" as plain log lines instead of
-                // emitting a terminal status event. Mark the task complete so dashboard actions
-                // transition from Interrupt -> Clear even without an explicit final status packet.
-                self.apply_status_update(TaskState::Completed);
+                // emitting a terminal status event. Treat this as "idle waiting for input" so
+                // dashboard actions transition from Interrupt -> Kill.
+                self.apply_status_update(TaskState::Paused);
             }
         }
 
@@ -690,8 +690,8 @@ impl TaskExecutionViewModel {
                 || raw_acp_message_indicates_prompt_answer_complete(raw_json, method.as_deref())
             {
                 // Some ACP providers do not emit an explicit terminal status after answering
-                // the initial prompt. Treat end-of-turn as task completion for dashboard cards.
-                self.apply_status_update(TaskState::Completed);
+                // the initial prompt. Treat end-of-turn as idle/waiting-for-input.
+                self.apply_status_update(TaskState::Paused);
             }
         }
 
@@ -828,7 +828,7 @@ impl TaskExecutionViewModel {
                             ArenaSide::Left => &mut arena.left,
                             ArenaSide::Right => &mut arena.right,
                         };
-                        side_vm.state = clamp_status_update(side_vm.state, TaskState::Completed);
+                        side_vm.state = clamp_status_update(side_vm.state, TaskState::Paused);
                     }
 
                     let combined = combined_arena_state(arena.left.state, arena.right.state);
@@ -853,7 +853,7 @@ impl TaskExecutionViewModel {
                             ArenaSide::Left => &mut arena.left,
                             ArenaSide::Right => &mut arena.right,
                         };
-                        side_vm.state = clamp_status_update(side_vm.state, TaskState::Completed);
+                        side_vm.state = clamp_status_update(side_vm.state, TaskState::Paused);
                     }
 
                     let combined = combined_arena_state(arena.left.state, arena.right.state);
@@ -1621,7 +1621,7 @@ fn raw_acp_message_indicates_turn_complete(raw_json: &str, method: Option<&str>)
 fn raw_acp_message_indicates_prompt_answer_complete(raw_json: &str, method: Option<&str>) -> bool {
     // Prompt responses are JSON-RPC responses (`id` + `result`) with no method.
     // If a provider omits stopReason but returns textual/non-tool content, treat
-    // that as an answered turn so cards can transition Interrupt -> Clear.
+    // that as an answered turn so cards can transition Interrupt -> Kill.
     if method.is_some_and(|value| !value.trim().is_empty()) {
         return false;
     }
@@ -1776,7 +1776,7 @@ fn stop_reason_indicates_turn_complete(value: &str) -> bool {
         .collect::<String>();
 
     // Treat terminal stop reasons that imply the agent has answered and is waiting for the next
-    // user prompt as complete. Exclude tool-use/non-terminal reasons.
+    // user prompt as idle. Exclude failure/cancel markers and tool-use/non-terminal reasons.
     matches!(
         compact.as_str(),
         "endturn"
@@ -1786,11 +1786,6 @@ fn stop_reason_indicates_turn_complete(value: &str) -> bool {
             | "completed"
             | "contextlimit"
             | "stopsequence"
-            | "cancelled"
-            | "canceled"
-            | "failed"
-            | "error"
-            | "aborted"
     )
 }
 
@@ -1817,11 +1812,6 @@ fn session_update_indicates_turn_complete(value: &str) -> bool {
             | "readyfornextprompt"
             | "readyforreprompt"
             | "completed"
-            | "cancelled"
-            | "canceled"
-            | "failed"
-            | "error"
-            | "aborted"
     )
 }
 

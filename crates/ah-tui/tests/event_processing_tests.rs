@@ -826,19 +826,19 @@ mod event_processing_tests {
 
         assert_eq!(
             card_guard.task.state,
-            TaskState::Completed,
-            "expected OAuth login prompt to complete the task for reprompt handling (log: {})",
+            TaskState::Paused,
+            "expected OAuth login prompt to mark the task idle for reprompt handling (log: {})",
             log_hint
         );
         assert_eq!(
             card_guard.metadata.state,
-            TaskState::Completed,
-            "expected metadata state to match completed reprompt state (log: {})",
+            TaskState::Paused,
+            "expected metadata state to match idle reprompt state (log: {})",
             log_hint
         );
         assert!(
-            matches!(card_guard.card_type, TaskCardType::Completed { .. }),
-            "completed reprompt state should render as a completed card (log: {})",
+            matches!(card_guard.card_type, TaskCardType::Active { .. }),
+            "idle reprompt state should render as an active card (log: {})",
             log_hint
         );
     }
@@ -870,19 +870,19 @@ mod event_processing_tests {
 
         assert_eq!(
             card_guard.task.state,
-            TaskState::Completed,
-            "expected Codex login prompt to complete the task for reprompt handling (log: {})",
+            TaskState::Paused,
+            "expected Codex login prompt to mark the task idle for reprompt handling (log: {})",
             log_hint
         );
         assert_eq!(
             card_guard.metadata.state,
-            TaskState::Completed,
-            "expected metadata state to match completed reprompt state (log: {})",
+            TaskState::Paused,
+            "expected metadata state to match idle reprompt state (log: {})",
             log_hint
         );
         assert!(
-            matches!(card_guard.card_type, TaskCardType::Completed { .. }),
-            "completed reprompt state should render as a completed card (log: {})",
+            matches!(card_guard.card_type, TaskCardType::Active { .. }),
+            "idle reprompt state should render as an active card (log: {})",
             log_hint
         );
     }
@@ -914,19 +914,19 @@ mod event_processing_tests {
 
         assert_eq!(
             card_guard.task.state,
-            TaskState::Completed,
-            "expected waiting-for-reprompt log to complete the task (log: {})",
+            TaskState::Paused,
+            "expected waiting-for-reprompt log to mark task idle (log: {})",
             log_hint
         );
         assert_eq!(
             card_guard.metadata.state,
-            TaskState::Completed,
-            "expected metadata state to match completed reprompt state (log: {})",
+            TaskState::Paused,
+            "expected metadata state to match idle reprompt state (log: {})",
             log_hint
         );
         assert!(
-            matches!(card_guard.card_type, TaskCardType::Completed { .. }),
-            "completed reprompt state should render as a completed card (log: {})",
+            matches!(card_guard.card_type, TaskCardType::Active { .. }),
+            "idle reprompt state should render as an active card (log: {})",
             log_hint
         );
     }
@@ -958,19 +958,19 @@ mod event_processing_tests {
 
         assert_eq!(
             card_guard.task.state,
-            TaskState::Completed,
-            "expected waiting-for-next-prompt log to complete the task (log: {})",
+            TaskState::Paused,
+            "expected waiting-for-next-prompt log to mark task idle (log: {})",
             log_hint
         );
         assert_eq!(
             card_guard.metadata.state,
-            TaskState::Completed,
-            "expected metadata state to match completed reprompt state (log: {})",
+            TaskState::Paused,
+            "expected metadata state to match idle reprompt state (log: {})",
             log_hint
         );
         assert!(
-            matches!(card_guard.card_type, TaskCardType::Completed { .. }),
-            "completed reprompt state should render as a completed card (log: {})",
+            matches!(card_guard.card_type, TaskCardType::Active { .. }),
+            "idle reprompt state should render as an active card (log: {})",
             log_hint
         );
     }
@@ -1016,13 +1016,13 @@ mod event_processing_tests {
 
         assert_eq!(
             card_guard.task.state,
-            TaskState::Completed,
-            "expected codex answer+prompt sequence to complete task (log: {})",
+            TaskState::Paused,
+            "expected codex answer+prompt sequence to mark task idle (log: {})",
             log_hint
         );
         assert!(
-            matches!(card_guard.card_type, TaskCardType::Completed { .. }),
-            "expected completed card type after codex answer+prompt sequence (log: {})",
+            matches!(card_guard.card_type, TaskCardType::Active { .. }),
+            "expected active card type after codex answer+prompt sequence (log: {})",
             log_hint
         );
     }
@@ -1096,13 +1096,13 @@ mod event_processing_tests {
 
         assert_eq!(
             card_guard.task.state,
-            TaskState::Completed,
-            "combined codex answer+prompt line should complete task (log: {})",
+            TaskState::Paused,
+            "combined codex answer+prompt line should mark task idle (log: {})",
             log_hint
         );
         assert!(
-            matches!(card_guard.card_type, TaskCardType::Completed { .. }),
-            "expected completed card type for combined codex answer+prompt line (log: {})",
+            matches!(card_guard.card_type, TaskCardType::Active { .. }),
+            "expected active card type for combined codex answer+prompt line (log: {})",
             log_hint
         );
     }
@@ -1263,17 +1263,17 @@ mod event_processing_tests {
 
         assert_eq!(
             card_guard.task.state,
-            TaskState::Completed,
-            "expected end_turn raw ACP message to mark task complete (log: {log_hint})"
+            TaskState::Paused,
+            "expected end_turn raw ACP message to mark task idle (log: {log_hint})"
         );
         assert_eq!(
             card_guard.metadata.state,
-            TaskState::Completed,
-            "expected metadata state to track completed transition (log: {log_hint})"
+            TaskState::Paused,
+            "expected metadata state to track idle transition (log: {log_hint})"
         );
         assert!(
-            matches!(card_guard.card_type, TaskCardType::Completed { .. }),
-            "expected completed card type after end_turn (log: {log_hint})"
+            matches!(card_guard.card_type, TaskCardType::Active { .. }),
+            "expected active card type after end_turn (log: {log_hint})"
         );
     }
 
@@ -1313,12 +1313,12 @@ mod event_processing_tests {
 
         assert_eq!(
             card_guard.task.state,
-            TaskState::Completed,
-            "camelCase endTurn should mark task complete (log: {log_hint})"
+            TaskState::Paused,
+            "camelCase endTurn should mark task idle (log: {log_hint})"
         );
         assert!(
-            matches!(card_guard.card_type, TaskCardType::Completed { .. }),
-            "expected completed card type after camelCase endTurn (log: {log_hint})"
+            matches!(card_guard.card_type, TaskCardType::Active { .. }),
+            "expected active card type after camelCase endTurn (log: {log_hint})"
         );
     }
 
@@ -1358,12 +1358,12 @@ mod event_processing_tests {
 
         assert_eq!(
             card_guard.task.state,
-            TaskState::Completed,
-            "terminal stopReason max_tokens should complete task (log: {log_hint})"
+            TaskState::Paused,
+            "terminal stopReason max_tokens should mark task idle (log: {log_hint})"
         );
         assert!(
-            matches!(card_guard.card_type, TaskCardType::Completed { .. }),
-            "expected completed card type for max_tokens stopReason (log: {log_hint})"
+            matches!(card_guard.card_type, TaskCardType::Active { .. }),
+            "expected active card type for max_tokens stopReason (log: {log_hint})"
         );
     }
 
@@ -1404,12 +1404,12 @@ mod event_processing_tests {
 
         assert_eq!(
             card_guard.task.state,
-            TaskState::Completed,
-            "terminal stopReason maxTurnRequests should complete task (log: {log_hint})"
+            TaskState::Paused,
+            "terminal stopReason maxTurnRequests should mark task idle (log: {log_hint})"
         );
         assert!(
-            matches!(card_guard.card_type, TaskCardType::Completed { .. }),
-            "expected completed card type for maxTurnRequests stopReason (log: {log_hint})"
+            matches!(card_guard.card_type, TaskCardType::Active { .. }),
+            "expected active card type for maxTurnRequests stopReason (log: {log_hint})"
         );
     }
 
@@ -1449,12 +1449,12 @@ mod event_processing_tests {
 
         assert_eq!(
             card_guard.task.state,
-            TaskState::Completed,
-            "terminal stopReason completed should complete task (log: {log_hint})"
+            TaskState::Paused,
+            "terminal stopReason completed should mark task idle (log: {log_hint})"
         );
         assert!(
-            matches!(card_guard.card_type, TaskCardType::Completed { .. }),
-            "expected completed card type for completed stopReason (log: {log_hint})"
+            matches!(card_guard.card_type, TaskCardType::Active { .. }),
+            "expected active card type for completed stopReason (log: {log_hint})"
         );
     }
 
@@ -1495,12 +1495,12 @@ mod event_processing_tests {
 
         assert_eq!(
             card_guard.task.state,
-            TaskState::Completed,
-            "terminal stopReason stop_sequence should complete task (log: {log_hint})"
+            TaskState::Paused,
+            "terminal stopReason stop_sequence should mark task idle (log: {log_hint})"
         );
         assert!(
-            matches!(card_guard.card_type, TaskCardType::Completed { .. }),
-            "expected completed card type for stop_sequence stopReason (log: {log_hint})"
+            matches!(card_guard.card_type, TaskCardType::Active { .. }),
+            "expected active card type for stop_sequence stopReason (log: {log_hint})"
         );
     }
 
@@ -1585,12 +1585,12 @@ mod event_processing_tests {
 
         assert_eq!(
             card_guard.task.state,
-            TaskState::Completed,
-            "session_complete update should complete task (log: {log_hint})"
+            TaskState::Paused,
+            "session_complete update should mark task idle (log: {log_hint})"
         );
         assert!(
-            matches!(card_guard.card_type, TaskCardType::Completed { .. }),
-            "expected completed card type for session_complete update (log: {log_hint})"
+            matches!(card_guard.card_type, TaskCardType::Active { .. }),
+            "expected active card type for session_complete update (log: {log_hint})"
         );
     }
 
@@ -1631,12 +1631,12 @@ mod event_processing_tests {
 
         assert_eq!(
             card_guard.task.state,
-            TaskState::Completed,
-            "waiting_for_input update should complete task (log: {log_hint})"
+            TaskState::Paused,
+            "waiting_for_input update should mark task idle (log: {log_hint})"
         );
         assert!(
-            matches!(card_guard.card_type, TaskCardType::Completed { .. }),
-            "expected completed card type for waiting_for_input update (log: {log_hint})"
+            matches!(card_guard.card_type, TaskCardType::Active { .. }),
+            "expected active card type for waiting_for_input update (log: {log_hint})"
         );
     }
 
@@ -1678,17 +1678,17 @@ mod event_processing_tests {
 
         assert_eq!(
             card_guard.task.state,
-            TaskState::Completed,
-            "raw prompt response without stopReason should mark task complete (log: {log_hint})"
+            TaskState::Paused,
+            "raw prompt response without stopReason should mark task idle (log: {log_hint})"
         );
         assert_eq!(
             card_guard.metadata.state,
-            TaskState::Completed,
-            "metadata should track completed state after raw prompt response (log: {log_hint})"
+            TaskState::Paused,
+            "metadata should track idle state after raw prompt response (log: {log_hint})"
         );
         assert!(
-            matches!(card_guard.card_type, TaskCardType::Completed { .. }),
-            "expected completed card type after raw prompt response (log: {log_hint})"
+            matches!(card_guard.card_type, TaskCardType::Active { .. }),
+            "expected active card type after raw prompt response (log: {log_hint})"
         );
     }
 
@@ -1786,12 +1786,12 @@ mod event_processing_tests {
 
         assert_eq!(
             card_guard.task.state,
-            TaskState::Completed,
-            "nested message output_text prompt response should mark task complete (log: {log_hint})"
+            TaskState::Paused,
+            "nested message output_text prompt response should mark task idle (log: {log_hint})"
         );
         assert!(
-            matches!(card_guard.card_type, TaskCardType::Completed { .. }),
-            "expected completed card type for nested output_text prompt response (log: {log_hint})"
+            matches!(card_guard.card_type, TaskCardType::Active { .. }),
+            "expected active card type for nested output_text prompt response (log: {log_hint})"
         );
     }
 
@@ -1897,12 +1897,12 @@ mod event_processing_tests {
 
         assert_eq!(
             card_guard.task.state,
-            TaskState::Completed,
-            "wrapped output_text prompt response should mark task complete (log: {log_hint})"
+            TaskState::Paused,
+            "wrapped output_text prompt response should mark task idle (log: {log_hint})"
         );
         assert!(
-            matches!(card_guard.card_type, TaskCardType::Completed { .. }),
-            "expected completed card type for wrapped output_text prompt response (log: {log_hint})"
+            matches!(card_guard.card_type, TaskCardType::Active { .. }),
+            "expected active card type for wrapped output_text prompt response (log: {log_hint})"
         );
     }
 

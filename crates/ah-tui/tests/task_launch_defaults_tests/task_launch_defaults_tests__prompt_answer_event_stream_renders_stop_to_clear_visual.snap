@@ -1,6 +1,5 @@
 ---
 source: crates/ah-tui/tests/task_launch_defaults_tests.rs
-assertion_line: 973
 expression: after
 ---
 ╔════════════════════════════════════════════════════════════════════════════════╗
@@ -12,13 +11,13 @@ expression: after
 ║│                                                                              │║
 ║│                                                                              │║
 ║│                                                                              │║
-║│ ╭─────────┬───────────┬─────────┬────────────────────────╮╭──────┬───────────╮║
-║╰─┤ ⚔ ARENA │ 📁  ah-tui │ 🌿  main │ 🤖  Codex gpt-5.2-codex ├┤ ⏎ GO │ ≡ OPTIONS ├║
-║  ╰─────────┴───────────┴─────────┴────────────────────────╯╰──────┴───────────╯║
+║│ ╭─────────┬───────────┬────────────────────────╮                    ╭──────╮ │║
+║╰─┤ ⚔ ARENA │ 📁  ah-tui │ 🤖  Codex gpt-5.2-codex ├────────────────────┤ ⏎ GO ├─╯║
+║  ╰─────────┴───────────┴────────────────────────╯                    ╰──────╯  ║
 ║──┤ Existing Tasks ├────────────────┤ Repo: All │ Status: All │ Creator: All ├──║
-║┌✓ [DONE] Trigger prompt-answer vis…──┐                                         ║
+║┌⏸ [IDLE] Trigger prompt-answer vis…──┐                                         ║
 ║│ah-tui • main                        │                                         ║
-║│✓ Completed • 12:00   Info Open Clear│                                         ║
+║│⏸ Idle • 12:00         Info Open Kill│                                         ║
 ║│                                     │                                         ║
 ║│                                     │                                         ║
 ║│                                     │                                         ║

@@ -11,13 +11,13 @@ expression: after
 ║│                                                                              │║
 ║│                                                                              │║
 ║│                                                                              │║
-║│ ╭─────────┬───────────┬─────────┬────────────────────────╮╭──────┬───────────╮║
-║╰─┤ ⚔ ARENA │ 📁  ah-tui │ 🌿  main │ 🤖  Codex gpt-5.2-codex ├┤ ⏎ GO │ ≡ OPTIONS ├║
-║  ╰─────────┴───────────┴─────────┴────────────────────────╯╰──────┴───────────╯║
+║│ ╭─────────┬───────────┬────────────────────────╮                    ╭──────╮ │║
+║╰─┤ ⚔ ARENA │ 📁  ah-tui │ 🤖  Codex gpt-5.2-codex ├────────────────────┤ ⏎ GO ├─╯║
+║  ╰─────────┴───────────┴────────────────────────╯                    ╰──────╯  ║
 ║──┤ Existing Tasks ├────────────────┤ Repo: All │ Status: All │ Creator: All ├──║
-║┌✓ [DONE] Trigger session-complete …──┐                                         ║
+║┌⏸ [IDLE] Trigger session-complete …──┐                                         ║
 ║│ah-tui • main                        │                                         ║
-║│✓ Completed • 12:00   Info Open Clear│                                         ║
+║│⏸ Idle • 12:00         Info Open Kill│                                         ║
 ║│                                     │                                         ║
 ║│                                     │                                         ║
 ║│                                     │                                         ║

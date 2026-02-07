@@ -841,7 +841,7 @@ async fn task_transitions_to_completed_when_event_stream_reports_terminal_status
 }
 
 #[tokio::test]
-async fn task_transitions_to_completed_when_event_stream_reports_prompt_answer_response() {
+async fn task_transitions_to_idle_when_event_stream_reports_prompt_answer_response() {
     let (mut log, log_path) =
         common::create_test_log("task_transitions_to_completed_from_prompt_answer_response");
 
@@ -895,10 +895,10 @@ async fn task_transitions_to_completed_when_event_stream_reports_prompt_answer_r
     timeout(Duration::from_secs(2), async {
         loop {
             let card = vm.task_cards[0].lock().expect("task card lock").clone();
-            if card.metadata.state == TaskState::Completed
+            if card.metadata.state == TaskState::Paused
                 && matches!(
                     card.card_type,
-                    ah_tui::view_model::task_execution::TaskCardType::Completed { .. }
+                    ah_tui::view_model::task_execution::TaskCardType::Active { .. }
                 )
             {
                 break;
@@ -909,7 +909,7 @@ async fn task_transitions_to_completed_when_event_stream_reports_prompt_answer_r
     .await
     .unwrap_or_else(|_| {
         panic!(
-            "timed out waiting for completed prompt-response state (log: {})",
+            "timed out waiting for idle prompt-response state (log: {})",
             common::format_log_hint(&log_path, &mut log)
         )
     });
@@ -920,16 +920,16 @@ async fn task_transitions_to_completed_when_event_stream_reports_prompt_answer_r
 
     assert_eq!(
         final_card.metadata.state,
-        TaskState::Completed,
-        "expected prompt-answer event stream to mark task completed (log: {})",
+        TaskState::Paused,
+        "expected prompt-answer event stream to mark task idle (log: {})",
         common::format_log_hint(&log_path, &mut log)
     );
     assert!(
         matches!(
             final_card.card_type,
-            ah_tui::view_model::task_execution::TaskCardType::Completed { .. }
+            ah_tui::view_model::task_execution::TaskCardType::Active { .. }
         ),
-        "expected task card to transition to Completed card type for prompt-answer stream (log: {})",
+        "expected task card to stay active for prompt-answer stream idle state (log: {})",
         common::format_log_hint(&log_path, &mut log)
     );
 }
@@ -1018,7 +1018,7 @@ async fn prompt_answer_event_stream_renders_stop_to_clear_visual() {
     timeout(Duration::from_secs(2), async {
         loop {
             let state = vm.task_cards[0].lock().expect("task card lock").metadata.state;
-            if state == TaskState::Completed {
+            if state == TaskState::Paused {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -1027,7 +1027,7 @@ async fn prompt_answer_event_stream_renders_stop_to_clear_visual() {
     .await
     .unwrap_or_else(|_| {
         panic!(
-            "timed out waiting for completed prompt-response state (log: {})",
+            "timed out waiting for idle prompt-response state (log: {})",
             common::format_log_hint(&log_path, &mut log)
         )
     });
@@ -1048,13 +1048,13 @@ async fn prompt_answer_event_stream_renders_stop_to_clear_visual() {
         log_hint
     );
     assert!(
-        after.contains("Clear"),
-        "expected completed task to show Clear after prompt answer (log: {})",
+        after.contains("Kill"),
+        "expected idle task to show Kill after prompt answer (log: {})",
         log_hint
     );
     assert!(
         !after.contains("Interrupt"),
-        "expected completed task to hide Interrupt after prompt answer (log: {})",
+        "expected idle task to hide Interrupt after prompt answer (log: {})",
         log_hint
     );
 
@@ -1160,7 +1160,7 @@ async fn session_complete_update_event_stream_renders_stop_to_clear_visual() {
     timeout(Duration::from_secs(2), async {
         loop {
             let state = vm.task_cards[0].lock().expect("task card lock").metadata.state;
-            if state == TaskState::Completed {
+            if state == TaskState::Paused {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -1169,7 +1169,7 @@ async fn session_complete_update_event_stream_renders_stop_to_clear_visual() {
     .await
     .unwrap_or_else(|_| {
         panic!(
-            "timed out waiting for completed session-update state (log: {})",
+            "timed out waiting for idle session-update state (log: {})",
             common::format_log_hint(&log_path, &mut log)
         )
     });
@@ -1190,13 +1190,13 @@ async fn session_complete_update_event_stream_renders_stop_to_clear_visual() {
         log_hint
     );
     assert!(
-        after.contains("Clear"),
-        "expected completed task to show Clear after session_complete update (log: {})",
+        after.contains("Kill"),
+        "expected idle task to show Kill after session_complete update (log: {})",
         log_hint
     );
     assert!(
         !after.contains("Interrupt"),
-        "expected completed task to hide Interrupt after session_complete update (log: {})",
+        "expected idle task to hide Interrupt after session_complete update (log: {})",
         log_hint
     );
 
