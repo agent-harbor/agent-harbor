@@ -12,9 +12,11 @@
 #   5. Verify the installed package works
 #
 # Usage:
-#   ./scripts/verify-yum-repo.sh <repo-path-or-url>
+#   ./scripts/verify-yum-repo.sh [--skip-gui] <repo-path-or-url>
 #
 # Arguments:
+#   --skip-gui          Optional. Skip verification of agent-harbor-gui package.
+#                       Useful for local testing when GUI package is not built.
 #   repo-path-or-url    Either:
 #                       - Local directory containing the repository (e.g., dist/yum-repo)
 #                       - URL of the repository (e.g., https://yum.agent-harbor.com)
@@ -36,8 +38,11 @@
 #   - verify_repo_gpg_signatures: Verify repository metadata is properly signed
 #
 # Examples:
-#   # Test a locally built repository
+#   # Test a locally built repository (all packages)
 #   ./scripts/verify-yum-repo.sh dist/yum-repo
+#
+#   # Test a locally built repository (skip GUI package)
+#   ./scripts/verify-yum-repo.sh --skip-gui dist/yum-repo
 #
 #   # Test the production repository
 #   ./scripts/verify-yum-repo.sh https://yum.agent-harbor.com
@@ -47,7 +52,40 @@
 
 set -euo pipefail
 
-REPO_ARG="${1:?Usage: $0 <repo-path-or-url>}"
+# Parse arguments
+SKIP_GUI=false
+REPO_ARG=""
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --skip-gui)
+      SKIP_GUI=true
+      shift
+      ;;
+    --help|-h)
+      echo "Usage: $0 [--skip-gui] <repo-path-or-url>"
+      echo ""
+      echo "Options:"
+      echo "  --skip-gui    Skip verification of agent-harbor-gui package"
+      echo "  --help, -h    Show this help message"
+      exit 0
+      ;;
+    -*)
+      echo "Unknown option: $1" >&2
+      echo "Usage: $0 [--skip-gui] <repo-path-or-url>" >&2
+      exit 1
+      ;;
+    *)
+      REPO_ARG="$1"
+      shift
+      ;;
+  esac
+done
+
+if [[ -z "${REPO_ARG}" ]]; then
+  echo "Usage: $0 [--skip-gui] <repo-path-or-url>" >&2
+  exit 1
+fi
 
 # Color output helpers
 if [[ -t 1 ]] && [[ "${CI:-}" != "true" ]]; then
@@ -96,11 +134,17 @@ echo ""
 log_info "=== Verifying YUM Repository Installation in Fedora 40 ==="
 echo ""
 
+# Log skip-gui mode if enabled
+if [[ "${SKIP_GUI}" == "true" ]]; then
+  log_info "Skipping GUI package verification (--skip-gui enabled)"
+fi
+
 # Build the Docker run command based on mode
 if [[ "${REPO_MODE}" == "local" ]]; then
   # For local testing, we mount the repository and serve it via a simple HTTP server
   docker run --rm \
     -v "${REPO_DIR_ABS}:/srv/repo:ro" \
+    -e "SKIP_GUI=${SKIP_GUI}" \
     fedora:40 \
     bash -c '
             set -euo pipefail
@@ -163,8 +207,12 @@ EOF
             echo "      dnf makecache completed"
 
             echo "[5/8] Verifying all packages are available..."
-            # All four packages should be discoverable in the repository
-            PACKAGES="agent-harbor agent-harbor-fs agent-harbor-cli agent-harbor-gui"
+            # Determine which packages to verify based on SKIP_GUI flag
+            if [[ "${SKIP_GUI}" == "true" ]]; then
+                PACKAGES="agent-harbor agent-harbor-fs agent-harbor-cli"
+            else
+                PACKAGES="agent-harbor agent-harbor-fs agent-harbor-cli agent-harbor-gui"
+            fi
             MISSING_PACKAGES=""
             for pkg in $PACKAGES; do
                 if dnf info "$pkg" --repo=agent-harbor >/dev/null 2>&1; then
@@ -186,9 +234,13 @@ EOF
             dnf install -y agent-harbor
             echo "      agent-harbor installed successfully"
 
-            echo "[7/8] Installing agent-harbor-gui (desktop GUI)..."
-            dnf install -y agent-harbor-gui
-            echo "      agent-harbor-gui installed successfully"
+            if [[ "${SKIP_GUI}" == "true" ]]; then
+                echo "[7/8] Skipping agent-harbor-gui installation (--skip-gui enabled)"
+            else
+                echo "[7/8] Installing agent-harbor-gui (desktop GUI)..."
+                dnf install -y agent-harbor-gui
+                echo "      agent-harbor-gui installed successfully"
+            fi
 
             echo "[8/8] Verifying installation..."
             VERSION_OUTPUT=$(ah --version)
@@ -199,12 +251,14 @@ EOF
                 exit 1
             fi
 
-            # Verify GUI package installed its binary
-            if command -v agent-harbor-gui >/dev/null 2>&1; then
-                echo "      agent-harbor-gui binary found"
-            else
-                # GUI may install to /opt or similar, check package contents
-                echo "      Note: agent-harbor-gui binary location varies by package"
+            # Verify GUI package installed its binary (only if not skipped)
+            if [[ "${SKIP_GUI}" != "true" ]]; then
+                if command -v agent-harbor-gui >/dev/null 2>&1; then
+                    echo "      agent-harbor-gui binary found"
+                else
+                    # GUI may install to /opt or similar, check package contents
+                    echo "      Note: agent-harbor-gui binary location varies by package"
+                fi
             fi
 
             # Stop the HTTP server
@@ -212,11 +266,17 @@ EOF
 
             echo ""
             echo "=== All YUM repository verification tests passed ==="
-            echo "    Verified packages: agent-harbor, agent-harbor-fs, agent-harbor-cli, agent-harbor-gui"
+            if [[ "${SKIP_GUI}" == "true" ]]; then
+                echo "    Verified packages: agent-harbor, agent-harbor-fs, agent-harbor-cli"
+                echo "    Skipped: agent-harbor-gui"
+            else
+                echo "    Verified packages: agent-harbor, agent-harbor-fs, agent-harbor-cli, agent-harbor-gui"
+            fi
         '
 else
   # For remote testing, we use the actual URL
   docker run --rm \
+    -e "SKIP_GUI=${SKIP_GUI}" \
     fedora:40 \
     bash -c "
             set -euo pipefail
@@ -255,8 +315,12 @@ EOF
             echo '      dnf makecache completed'
 
             echo '[5/8] Verifying all packages are available...'
-            # All four packages should be discoverable in the repository
-            PACKAGES='agent-harbor agent-harbor-fs agent-harbor-cli agent-harbor-gui'
+            # Determine which packages to verify based on SKIP_GUI flag
+            if [[ \"\${SKIP_GUI}\" == 'true' ]]; then
+                PACKAGES='agent-harbor agent-harbor-fs agent-harbor-cli'
+            else
+                PACKAGES='agent-harbor agent-harbor-fs agent-harbor-cli agent-harbor-gui'
+            fi
             MISSING_PACKAGES=''
             for pkg in \$PACKAGES; do
                 if dnf info \"\$pkg\" --repo=agent-harbor >/dev/null 2>&1; then
@@ -278,9 +342,13 @@ EOF
             dnf install -y agent-harbor
             echo '      agent-harbor installed successfully'
 
-            echo '[7/8] Installing agent-harbor-gui (desktop GUI)...'
-            dnf install -y agent-harbor-gui
-            echo '      agent-harbor-gui installed successfully'
+            if [[ \"\${SKIP_GUI}\" == 'true' ]]; then
+                echo '[7/8] Skipping agent-harbor-gui installation (--skip-gui enabled)'
+            else
+                echo '[7/8] Installing agent-harbor-gui (desktop GUI)...'
+                dnf install -y agent-harbor-gui
+                echo '      agent-harbor-gui installed successfully'
+            fi
 
             echo '[8/8] Verifying installation...'
             VERSION_OUTPUT=\$(ah --version)
@@ -291,16 +359,23 @@ EOF
                 exit 1
             fi
 
-            # Verify GUI package installed its binary
-            if command -v agent-harbor-gui >/dev/null 2>&1; then
-                echo '      agent-harbor-gui binary found'
-            else
-                echo '      Note: agent-harbor-gui binary location varies by package'
+            # Verify GUI package installed its binary (only if not skipped)
+            if [[ \"\${SKIP_GUI}\" != 'true' ]]; then
+                if command -v agent-harbor-gui >/dev/null 2>&1; then
+                    echo '      agent-harbor-gui binary found'
+                else
+                    echo '      Note: agent-harbor-gui binary location varies by package'
+                fi
             fi
 
             echo ''
             echo '=== All YUM repository verification tests passed ==='
-            echo '    Verified packages: agent-harbor, agent-harbor-fs, agent-harbor-cli, agent-harbor-gui'
+            if [[ \"\${SKIP_GUI}\" == 'true' ]]; then
+                echo '    Verified packages: agent-harbor, agent-harbor-fs, agent-harbor-cli'
+                echo '    Skipped: agent-harbor-gui'
+            else
+                echo '    Verified packages: agent-harbor, agent-harbor-fs, agent-harbor-cli, agent-harbor-gui'
+            fi
         "
 fi
 

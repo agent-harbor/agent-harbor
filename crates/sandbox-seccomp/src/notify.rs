@@ -453,19 +453,54 @@ impl NotificationHandler {
         //   - `None`: Response was already sent via ADDFD with FLAG_SEND
         //
         // Other handlers always return `Some(resp)` wrapped in `Ok(Some(...))`.
-        let maybe_response: Option<seccomp_notif_resp> = if req.data.nr == libc::SYS_openat as i32
-            || req.data.nr == libc::SYS_open as i32
-        {
-            self.handle_open_request(&req, path_resolver).await?
-        } else if req.data.nr == libc::SYS_stat as i32
-            || req.data.nr == libc::SYS_lstat as i32
-            || req.data.nr == libc::SYS_fstat as i32
+        // Check for open-related syscalls.
+        // Note: SYS_open only exists on x86_64; aarch64 only has SYS_openat.
+        let is_open_syscall = req.data.nr == libc::SYS_openat as i32
+            || {
+                #[cfg(target_arch = "x86_64")]
+                {
+                    req.data.nr == libc::SYS_open as i32
+                }
+                #[cfg(not(target_arch = "x86_64"))]
+                {
+                    false
+                }
+            };
+
+        // Check for stat-related syscalls.
+        // Note: SYS_stat and SYS_lstat only exist on x86_64; aarch64 only has SYS_newfstatat.
+        let is_stat_syscall = req.data.nr == libc::SYS_fstat as i32
             || req.data.nr == libc::SYS_newfstatat as i32
-        {
+            || {
+                #[cfg(target_arch = "x86_64")]
+                {
+                    req.data.nr == libc::SYS_stat as i32 || req.data.nr == libc::SYS_lstat as i32
+                }
+                #[cfg(not(target_arch = "x86_64"))]
+                {
+                    false
+                }
+            };
+
+        // Check for access-related syscalls.
+        // Note: SYS_access only exists on x86_64; aarch64 only has SYS_faccessat.
+        let is_access_syscall = req.data.nr == libc::SYS_faccessat as i32
+            || {
+                #[cfg(target_arch = "x86_64")]
+                {
+                    req.data.nr == libc::SYS_access as i32
+                }
+                #[cfg(not(target_arch = "x86_64"))]
+                {
+                    false
+                }
+            };
+
+        let maybe_response: Option<seccomp_notif_resp> = if is_open_syscall {
+            self.handle_open_request(&req, path_resolver).await?
+        } else if is_stat_syscall {
             Some(self.handle_stat_request(&req, path_resolver).await?)
-        } else if req.data.nr == libc::SYS_access as i32
-            || req.data.nr == libc::SYS_faccessat as i32
-        {
+        } else if is_access_syscall {
             Some(self.handle_access_request(&req, path_resolver).await?)
         } else if req.data.nr == libc::SYS_execve as i32 || req.data.nr == libc::SYS_execveat as i32
         {
@@ -547,14 +582,14 @@ impl NotificationHandler {
         let (pathname_ptr, open_flags, _mode) = if req.data.nr == libc::SYS_openat as i32 {
             // openat(dirfd, pathname, flags, mode)
             (
-                req.data.args[1] as *const i8,
+                req.data.args[1] as *const libc::c_char,
                 req.data.args[2] as i32,
                 req.data.args[3] as u32,
             )
         } else {
             // open(pathname, flags, mode)
             (
-                req.data.args[0] as *const i8,
+                req.data.args[0] as *const libc::c_char,
                 req.data.args[1] as i32,
                 req.data.args[2] as u32,
             )
@@ -657,12 +692,12 @@ impl NotificationHandler {
     ) -> Result<seccomp_notif_resp> {
         // For stat operations, we allow them to proceed but log them
         let pathname = if req.data.nr == libc::SYS_newfstatat as i32 {
-            let ptr = req.data.args[1] as *const i8;
+            let ptr = req.data.args[1] as *const libc::c_char;
             unsafe { std::ffi::CStr::from_ptr(ptr) }
                 .to_str()
                 .map_err(|_| Error::Notification("Invalid pathname in stat syscall".into()))?
         } else {
-            let ptr = req.data.args[0] as *const i8;
+            let ptr = req.data.args[0] as *const libc::c_char;
             unsafe { std::ffi::CStr::from_ptr(ptr) }
                 .to_str()
                 .map_err(|_| Error::Notification("Invalid pathname in stat syscall".into()))?
@@ -702,12 +737,12 @@ impl NotificationHandler {
     ) -> Result<seccomp_notif_resp> {
         // Similar to stat, allow access operations but audit them
         let pathname = if req.data.nr == libc::SYS_faccessat as i32 {
-            let ptr = req.data.args[1] as *const i8;
+            let ptr = req.data.args[1] as *const libc::c_char;
             unsafe { std::ffi::CStr::from_ptr(ptr) }
                 .to_str()
                 .map_err(|_| Error::Notification("Invalid pathname in access syscall".into()))?
         } else {
-            let ptr = req.data.args[0] as *const i8;
+            let ptr = req.data.args[0] as *const libc::c_char;
             unsafe { std::ffi::CStr::from_ptr(ptr) }
                 .to_str()
                 .map_err(|_| Error::Notification("Invalid pathname in access syscall".into()))?
@@ -745,7 +780,7 @@ impl NotificationHandler {
         path_resolver: &PathResolver,
     ) -> Result<seccomp_notif_resp> {
         // Extract executable path
-        let pathname = unsafe { std::ffi::CStr::from_ptr(req.data.args[0] as *const i8) }
+        let pathname = unsafe { std::ffi::CStr::from_ptr(req.data.args[0] as *const libc::c_char) }
             .to_str()
             .map_err(|_| Error::Notification("Invalid pathname in exec syscall".into()))?;
 
