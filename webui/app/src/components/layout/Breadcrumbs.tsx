@@ -18,13 +18,13 @@ export const Breadcrumbs = () => {
           <For each={breadcrumbs()}>
             {(crumb, index) => (
               <>
-                {index() > 0 && <span class="mx-1">/</span>}
+                {index() > 0 && <span class="mx-1 text-gray-600">/</span>}
                 {crumb.href ? (
                   <A
                     href={crumb.href}
                     class={`
                       transition-colors
-                      hover:text-blue-600 hover:underline
+                      hover:text-brand hover:underline
                     `}
                   >
                     {crumb.label}
@@ -34,13 +34,13 @@ export const Breadcrumbs = () => {
                     onClick={crumb.onClick}
                     class={`
                       transition-colors
-                      hover:text-blue-600 hover:underline
+                      hover:text-brand hover:underline
                     `}
                   >
                     {crumb.label}
                   </button>
                 ) : (
-                  <span class="font-medium text-gray-700">{crumb.label}</span>
+                  <span class="font-medium text-gray-300">{crumb.label}</span>
                 )}
               </>
             )}
