@@ -19,6 +19,14 @@ const preview: Preview = {
       },
     },
     layout: 'centered',
+    backgrounds: {
+      default: 'dark',
+      values: [
+        { name: 'dark', value: '#030712' },
+        { name: 'terminal', value: '#0d1117' },
+        { name: 'light', value: '#ffffff' },
+      ],
+    },
     docs: {
       theme: create({
         ...theme,
