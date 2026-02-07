@@ -688,6 +688,12 @@ impl AcpAgentSession {
         {
             let mut pending = self.pending_prompt_request_ids.lock().await;
             pending.insert(request_id_key.clone());
+            info!(
+                session_id = %self.entry.session_id(),
+                request_id = %request_id_key,
+                pending_count = pending.len(),
+                "Registered pending prompt request id — awaiting PromptResponse"
+            );
         }
 
         if let Some(shared_process) = &self.shared_process {
@@ -930,6 +936,19 @@ impl AcpAgentSession {
             // Receiver closed - shared process has stopped routing to this session
             info!(session_id = %session_id, "Shared process message receiver closed");
 
+            // Emit a terminal Status event so the TUI transitions the card.
+            Self::emit_event_static(
+                SessionEvent::Status {
+                    status: ah_domain_types::TaskState::Completed,
+                    ts: Utc::now(),
+                },
+                &event_buffer,
+                &sinks,
+                &event_notify,
+                &session_id,
+            )
+            .await;
+
             // Update state and notify
             *state.lock().await = SessionState::Completed;
             *ended.lock().await = true;
@@ -1025,6 +1044,26 @@ impl AcpAgentSession {
                 }
             };
 
+            // Emit a terminal Status event so the TUI transitions the card.
+            // This is a safety net for agents that don't send an explicit
+            // completion signal (PromptResponse / stopReason) before exiting.
+            let final_task_state = if exit_code == Some(0) {
+                ah_domain_types::TaskState::Completed
+            } else {
+                ah_domain_types::TaskState::Failed
+            };
+            Self::emit_event_static(
+                SessionEvent::Status {
+                    status: final_task_state,
+                    ts: Utc::now(),
+                },
+                &event_buffer,
+                &sinks,
+                &event_notify,
+                &session_id,
+            )
+            .await;
+
             // Update state and notify
             let final_state = if exit_code == Some(0) {
                 SessionState::Completed
@@ -1112,6 +1151,7 @@ impl AcpAgentSession {
             *session_state = match prompt_status {
                 ah_domain_types::TaskState::Running => SessionState::Active,
                 ah_domain_types::TaskState::Completed
+                | ah_domain_types::TaskState::Paused
                 | ah_domain_types::TaskState::Cancelled
                 | ah_domain_types::TaskState::Failed => SessionState::WaitingForInput,
                 _ => *session_state,
@@ -1412,8 +1452,21 @@ impl AcpAgentSession {
 
         Self::emit_event_static(raw_event, event_buffer, sinks, event_notify, session_id).await;
 
-        // Emit translated events that were extracted by the helper method
-        // The helper already handled parsing, translation, and cache storage
+        // Emit translated events that were extracted by the helper method.
+        // The helper already handled parsing, translation, and cache storage.
+        let has_translated_status =
+            translated_events.iter().any(|e| matches!(e, SessionEvent::Status { .. }));
+        if has_translated_status {
+            for ev in &translated_events {
+                if let SessionEvent::Status { status, .. } = ev {
+                    debug!(
+                        session_id = %session_id,
+                        status = ?status,
+                        "Translation layer emitted Status event"
+                    );
+                }
+            }
+        }
         for event in translated_events {
             Self::emit_event_static(event, event_buffer, sinks, event_notify, session_id).await;
         }
@@ -1509,6 +1562,15 @@ fn normalize_stop_reason(value: &str) -> String {
     out.trim_matches('_').to_string()
 }
 
+/// Map a PromptResponse `stopReason` string to a `TaskState`.
+///
+/// Turn-complete reasons map to `Paused` (not `Completed`!) because the agent
+/// is still alive and can be re-prompted. `Completed` is a sticky final state
+/// in the TUI that blocks all subsequent transitions, so using it here would
+/// prevent the dashboard card from transitioning back to `Running` on reprompt.
+///
+/// `Completed`/`Failed` are reserved for truly terminal events like agent
+/// process exit (see `spawn_output_processor`).
 fn stop_reason_to_task_state(value: &str) -> ah_domain_types::TaskState {
     let compact = normalize_stop_reason(value)
         .chars()
@@ -1518,39 +1580,27 @@ fn stop_reason_to_task_state(value: &str) -> ah_domain_types::TaskState {
     match compact.as_str() {
         "tooluse" => ah_domain_types::TaskState::Running,
         "cancelled" | "canceled" => ah_domain_types::TaskState::Cancelled,
+        // Turn-complete: agent is idle but repromptable → Paused.
         "endturn" | "maxtokens" | "maxturnrequests" | "refusal" | "completed" | "contextlimit"
-        | "stopsequence" => ah_domain_types::TaskState::Completed,
-        // Unknown stop reasons should be treated as terminal to avoid sticky running cards.
-        _ => ah_domain_types::TaskState::Completed,
+        | "stopsequence" => ah_domain_types::TaskState::Paused,
+        // Unknown stop reasons: treat as turn-complete to avoid stuck Running cards.
+        _ => ah_domain_types::TaskState::Paused,
     }
 }
 
+/// Extract the message-level `stopReason` from a prompt response result object.
+///
+/// Only checks the top-level `stopReason` / `stop_reason` field in the given
+/// value.  The previous recursive implementation would find `stopReason` inside
+/// content blocks (e.g. `tool_use` metadata), causing prompt responses with
+/// nested tool-call stop reasons to be classified as `Running` instead of
+/// `Completed`.
 fn find_stop_reason(value: &Value) -> Option<String> {
-    match value {
-        Value::Object(map) => {
-            for (key, nested) in map {
-                if (key.eq_ignore_ascii_case("stopReason")
-                    || key.eq_ignore_ascii_case("stop_reason"))
-                    && nested.as_str().is_some()
-                {
-                    return nested.as_str().map(ToString::to_string);
-                }
-                if let Some(found) = find_stop_reason(nested) {
-                    return Some(found);
-                }
-            }
-            None
-        }
-        Value::Array(items) => {
-            for nested in items {
-                if let Some(found) = find_stop_reason(nested) {
-                    return Some(found);
-                }
-            }
-            None
-        }
-        _ => None,
-    }
+    let map = value.as_object()?;
+    map.get("stopReason")
+        .or_else(|| map.get("stop_reason"))
+        .and_then(|v| v.as_str())
+        .map(ToString::to_string)
 }
 
 fn task_state_from_prompt_response(response: &Value) -> ah_domain_types::TaskState {
@@ -1563,8 +1613,9 @@ fn task_state_from_prompt_response(response: &Value) -> ah_domain_types::TaskSta
     }
 
     // Prompt response IDs correspond to completed turn requests. If stopReason is absent,
-    // default to completed so dashboard cards can transition to clearable state.
-    ah_domain_types::TaskState::Completed
+    // default to Paused (idle, repromptable). Using Completed here would lock the TUI
+    // card into a sticky final state that blocks subsequent Running transitions on reprompt.
+    ah_domain_types::TaskState::Paused
 }
 
 async fn take_pending_prompt_response_status(
@@ -1580,11 +1631,30 @@ async fn take_pending_prompt_response_status(
 
     let should_consume = {
         let mut pending = pending_prompt_request_ids.lock().await;
-        pending.remove(&id_key)
+        let removed = pending.remove(&id_key);
+        if !removed {
+            debug!(
+                response_id = %id_key,
+                pending_ids = ?pending.iter().collect::<Vec<_>>(),
+                "Response id not in pending prompt set (not a prompt response)"
+            );
+        }
+        removed
     };
 
     if should_consume {
-        Some(task_state_from_prompt_response(message))
+        let state = task_state_from_prompt_response(message);
+        let stop_reason = message
+            .get("result")
+            .and_then(find_stop_reason)
+            .unwrap_or_else(|| "<absent>".to_string());
+        info!(
+            response_id = %id_key,
+            stop_reason = %stop_reason,
+            task_state = ?state,
+            "Prompt response matched — deterministic idle/active transition"
+        );
+        Some(state)
     } else {
         None
     }
@@ -1756,8 +1826,42 @@ mod tests {
         );
     }
 
+    /// Regression: `end_turn` must map to `Paused` (idle-repromptable), NOT `Completed`.
+    /// `Completed` is a sticky final state in the TUI that blocks subsequent `Running`
+    /// transitions on reprompt. `Paused` correctly represents "agent finished its turn
+    /// but the session is still alive and can accept new prompts".
     #[test]
-    fn prompt_response_without_stop_reason_defaults_to_completed() {
+    fn prompt_stop_reason_end_turn_maps_to_paused_not_completed() {
+        let response = json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "result": { "stopReason": "end_turn" }
+        });
+
+        assert_eq!(
+            task_state_from_prompt_response(&response),
+            ah_domain_types::TaskState::Paused,
+            "end_turn must map to Paused for reprompt flow, not Completed"
+        );
+    }
+
+    /// Same regression test for max_tokens — also idle-repromptable.
+    #[test]
+    fn prompt_stop_reason_max_tokens_maps_to_paused() {
+        let response = json!({
+            "jsonrpc": "2.0",
+            "id": 12,
+            "result": { "stopReason": "max_tokens" }
+        });
+
+        assert_eq!(
+            task_state_from_prompt_response(&response),
+            ah_domain_types::TaskState::Paused,
+        );
+    }
+
+    #[test]
+    fn prompt_response_without_stop_reason_defaults_to_paused() {
         let response = json!({
             "jsonrpc": "2.0",
             "id": 9,
@@ -1766,12 +1870,12 @@ mod tests {
 
         assert_eq!(
             task_state_from_prompt_response(&response),
-            ah_domain_types::TaskState::Completed
+            ah_domain_types::TaskState::Paused
         );
     }
 
     #[test]
-    fn prompt_response_with_null_error_defaults_to_completed() {
+    fn prompt_response_with_null_error_defaults_to_paused() {
         let response = json!({
             "jsonrpc": "2.0",
             "id": 10,
@@ -1781,7 +1885,7 @@ mod tests {
 
         assert_eq!(
             task_state_from_prompt_response(&response),
-            ah_domain_types::TaskState::Completed
+            ah_domain_types::TaskState::Paused
         );
     }
 
@@ -1799,7 +1903,7 @@ mod tests {
         let first = take_pending_prompt_response_status(&response, &pending).await;
         let second = take_pending_prompt_response_status(&response, &pending).await;
 
-        assert_eq!(first, Some(ah_domain_types::TaskState::Completed));
+        assert_eq!(first, Some(ah_domain_types::TaskState::Paused));
         assert_eq!(second, None);
     }
 
@@ -1900,13 +2004,116 @@ mod tests {
                 matches!(
                     event,
                     SessionEvent::Status {
-                        status: ah_domain_types::TaskState::Completed,
+                        status: ah_domain_types::TaskState::Paused,
                         ..
                     }
                 )
             }),
-            "expected prompt response to emit completed status event"
+            "expected prompt response to emit paused (idle-repromptable) status event"
         );
         assert_eq!(*state.lock().await, SessionState::WaitingForInput);
+    }
+
+    /// Regression test for Bug #2 (missing idle transition): when the prompt
+    /// response's `result` contains content blocks with their own `stopReason`
+    /// (e.g. `"tool_use"`) but no top-level `stopReason`, the system must still
+    /// emit `Paused` — not `Running` from the nested value.
+    ///
+    /// The previous recursive `find_stop_reason` implementation would find
+    /// `stopReason: "tool_use"` inside the content block and map it to
+    /// `Running`, preventing the card from transitioning to idle.
+    #[tokio::test]
+    async fn prompt_response_with_nested_tool_use_stop_reason_still_emits_completed() {
+        let session_id = "session-nested-sr";
+        let entry = UnifiedSessionEntry::builder(session_id)
+            .workspace_dir(None)
+            .session_socket_dir(PathBuf::from("/tmp/ah-sessions"))
+            .sandbox_config(None)
+            .max_backlog(0)
+            .max_events(0)
+            .pty_cols(120)
+            .pty_rows(40)
+            .initial_state(SessionState::Active)
+            .build();
+
+        let state = entry.state_handle();
+        let message_rewriter = entry.rewriter();
+        let terminal_executor = entry.executor();
+        let workspace_dir = None;
+        let event_buffer = Arc::new(Mutex::new(VecDeque::new()));
+        let sinks: SinkList = Arc::new(Mutex::new(Vec::new()));
+        let event_notify = Arc::new(Notify::new());
+        let pending_prompt_request_ids =
+            Arc::new(Mutex::new(HashSet::from(
+                ["nested-sr:prompt:3".to_string()],
+            )));
+        let agent_process: Arc<Mutex<Option<AgentProcessHandle>>> = Arc::new(Mutex::new(None));
+
+        // A prompt response whose content block carries "stopReason": "tool_use"
+        // but no top-level result.stopReason. The previous recursive scanner
+        // would return "tool_use" and map it to Running.
+        let prompt_response = json!({
+            "jsonrpc": "2.0",
+            "id": "nested-sr:prompt:3",
+            "result": {
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "Here is the result."
+                    },
+                    {
+                        "type": "tool_use",
+                        "name": "bash",
+                        "stopReason": "tool_use",
+                        "input": {"cmd": "echo done"}
+                    }
+                ]
+            }
+        })
+        .to_string();
+
+        AcpAgentSession::process_agent_line_static(
+            session_id,
+            &prompt_response,
+            &state,
+            &message_rewriter,
+            &terminal_executor,
+            &workspace_dir,
+            &event_buffer,
+            &sinks,
+            &event_notify,
+            &pending_prompt_request_ids,
+            &entry,
+            &agent_process,
+        )
+        .await;
+
+        let events = event_buffer.lock().await.clone();
+        assert!(
+            events.iter().any(|event| {
+                matches!(
+                    event,
+                    SessionEvent::Status {
+                        status: ah_domain_types::TaskState::Paused,
+                        ..
+                    }
+                )
+            }),
+            "prompt response with nested tool_use stopReason must still emit \
+             Paused (not Running). Events: {events:?}"
+        );
+        // Must NOT contain a Running status from the nested stopReason.
+        assert!(
+            !events.iter().any(|event| {
+                matches!(
+                    event,
+                    SessionEvent::Status {
+                        status: ah_domain_types::TaskState::Running,
+                        ..
+                    }
+                )
+            }),
+            "must not emit Running status from nested content stopReason. Events: {events:?}"
+        );
     }
 }

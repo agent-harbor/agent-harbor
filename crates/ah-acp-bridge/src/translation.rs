@@ -23,19 +23,11 @@ pub fn acp_message_to_session_events(msg: &AcpMessage) -> Vec<SessionEvent> {
             if let Some(ref meta) = notification.meta {
                 let has_status = events.iter().any(|e| matches!(e, SessionEvent::Status { .. }));
                 if !has_status {
-                    if status_classifier::raw_json_contains_turn_complete_marker(meta) {
+                    if let Some(state) = status_classifier::classify_status_from_known_paths(meta) {
                         events.insert(
                             0,
                             SessionEvent::Status {
-                                status: TaskState::Paused,
-                                ts: Utc::now(),
-                            },
-                        );
-                    } else if status_classifier::raw_json_contains_turn_active_marker(meta) {
-                        events.insert(
-                            0,
-                            SessionEvent::Status {
-                                status: TaskState::Running,
+                                status: state,
                                 ts: Utc::now(),
                             },
                         );
@@ -101,15 +93,10 @@ pub fn acp_message_to_session_events(msg: &AcpMessage) -> Vec<SessionEvent> {
         AcpMessage::ExtNotification { method, params } => {
             let mut events = Vec::new();
 
-            // Check extension notification params for status signals.
-            if status_classifier::raw_json_contains_turn_complete_marker(params) {
+            // Check extension notification params for status signals at known paths.
+            if let Some(state) = status_classifier::classify_status_from_known_paths(params) {
                 events.push(SessionEvent::Status {
-                    status: TaskState::Paused,
-                    ts: Utc::now(),
-                });
-            } else if status_classifier::raw_json_contains_turn_active_marker(params) {
-                events.push(SessionEvent::Status {
-                    status: TaskState::Running,
+                    status: state,
                     ts: Utc::now(),
                 });
             }
@@ -125,15 +112,10 @@ pub fn acp_message_to_session_events(msg: &AcpMessage) -> Vec<SessionEvent> {
         AcpMessage::ExtRequest { method, params, .. } => {
             let mut events = Vec::new();
 
-            // Check extension request params for status signals.
-            if status_classifier::raw_json_contains_turn_complete_marker(params) {
+            // Check extension request params for status signals at known paths.
+            if let Some(state) = status_classifier::classify_status_from_known_paths(params) {
                 events.push(SessionEvent::Status {
-                    status: TaskState::Paused,
-                    ts: Utc::now(),
-                });
-            } else if status_classifier::raw_json_contains_turn_active_marker(params) {
-                events.push(SessionEvent::Status {
-                    status: TaskState::Running,
+                    status: state,
                     ts: Utc::now(),
                 });
             }
@@ -149,17 +131,13 @@ pub fn acp_message_to_session_events(msg: &AcpMessage) -> Vec<SessionEvent> {
         AcpMessage::Unknown { raw } => {
             let mut events = Vec::new();
 
-            // Emit a Status event if the raw JSON contains idle/active markers.
-            // This catches provider-specific messages that carry stopReason or
-            // sessionUpdate fields outside the typed ACP SessionUpdate envelope.
-            if status_classifier::raw_json_contains_turn_complete_marker(raw) {
+            // Check well-known JSON paths for status signals (stopReason / sessionUpdate).
+            // Uses targeted path checks instead of recursive scanning to avoid
+            // matching stopReason inside content blocks (which caused premature idle
+            // transitions when content blocks contained tool-call metadata).
+            if let Some(state) = status_classifier::classify_status_from_known_paths(raw) {
                 events.push(SessionEvent::Status {
-                    status: TaskState::Paused,
-                    ts: Utc::now(),
-                });
-            } else if status_classifier::raw_json_contains_turn_active_marker(raw) {
-                events.push(SessionEvent::Status {
-                    status: TaskState::Running,
+                    status: state,
                     ts: Utc::now(),
                 });
             }
@@ -207,11 +185,15 @@ fn map_prompt_stop_reason_to_task_state(stop_reason: &StopReason) -> TaskState {
         "cancelled" | "canceled" => TaskState::Cancelled,
 
         // Terminal prompt responses mean the agent answered and is ready for reprompt.
+        // We use `Paused` (not `Completed`) because the TUI treats `Completed` as a
+        // sticky final state that blocks subsequent `Running` transitions.  `Paused`
+        // correctly represents "idle and repromptable" — the agent finished its turn
+        // but the session is still alive and can accept new prompts.
         "end_turn" | "completed" | "max_tokens" | "max_turn_requests" | "refusal"
-        | "context_limit" | "stop_sequence" => TaskState::Completed,
+        | "context_limit" | "stop_sequence" => TaskState::Paused,
 
-        // Unknown/forward-compatible stop reasons should not leave cards in endless Stop state.
-        _ => TaskState::Completed,
+        // Unknown/forward-compatible stop reasons default to idle-repromptable.
+        _ => TaskState::Paused,
     }
 }
 
@@ -647,9 +629,11 @@ mod tests {
         }
     }
 
-    /// Verifies that end-turn prompt responses map to Completed for dashboard clear actions.
+    /// Verifies that end-turn prompt responses map to Paused (idle-repromptable).
+    /// `Paused` (not `Completed`) allows the TUI to transition back to `Running`
+    /// on reprompt, since `Completed` is a sticky final state.
     #[test]
-    fn test_translate_prompt_response_marks_completed() {
+    fn test_translate_prompt_response_marks_paused() {
         let msg = AcpMessage::PromptResponse {
             id: json!(3),
             response: PromptResponse {
@@ -663,7 +647,7 @@ mod tests {
         assert_eq!(events.len(), 1);
         match &events[0] {
             SessionEvent::Status { status, .. } => {
-                assert_eq!(status, &TaskState::Completed);
+                assert_eq!(status, &TaskState::Paused);
             }
             _ => panic!("Expected Status event, got {:?}", events[0]),
         }

@@ -82,9 +82,11 @@ fn test_translate_message_chunk() {
     }
 }
 
-/// Verifies that PromptResponse marks the session as completed for dashboard clear actions.
+/// Verifies that PromptResponse maps EndTurn to Paused (idle-repromptable).
+/// `Paused` allows the TUI to transition back to `Running` on reprompt,
+/// since `Completed` is a sticky final state that blocks subsequent transitions.
 #[test]
-fn test_translate_prompt_response_marks_completed() {
+fn test_translate_prompt_response_marks_paused() {
     let msg = AcpMessage::PromptResponse {
         id: serde_json::json!(3),
         response: PromptResponse {
@@ -98,7 +100,7 @@ fn test_translate_prompt_response_marks_completed() {
     assert_eq!(events.len(), 1);
     match &events[0] {
         SessionEvent::Status { status, .. } => {
-            assert_eq!(status, &TaskState::Completed);
+            assert_eq!(status, &TaskState::Paused);
         }
         _ => panic!("Expected Status event, got {:?}", events[0]),
     }
