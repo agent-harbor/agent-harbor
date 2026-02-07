@@ -349,6 +349,64 @@ fn completed_task_uses_success_color() {
 }
 
 #[test]
+fn idle_task_uses_warning_color_and_kill_action() {
+    let (mut log, log_path) = common::create_test_log("dashboard_idle_uses_warning_color");
+    let theme = Theme::default();
+    let mut vm = common::build_view_model();
+
+    vm.task_cards = vec![Arc::new(Mutex::new(make_task_vm(0, TaskState::Paused)))];
+    vm.change_focus(DashboardFocusState::ExistingTask(0));
+
+    let rendered = render_dashboard(&mut vm, 80, 24, &theme);
+    let _ = writeln!(log, "{}", rendered);
+
+    let buffer = render_dashboard_buffer(&mut vm, 80, 24, &theme);
+    let mut idle_icon_position = None;
+    for y in 0..buffer.area().height {
+        for x in 0..buffer.area().width {
+            let symbol = buffer.cell((x, y)).expect("cell").symbol();
+            if symbol.contains('⏸') {
+                idle_icon_position = Some((x, y));
+                break;
+            }
+        }
+        if idle_icon_position.is_some() {
+            break;
+        }
+    }
+
+    let log_hint = common::format_log_hint(&log_path, &mut log);
+    let (x, y) = idle_icon_position.unwrap_or_else(|| {
+        panic!(
+            "expected idle icon in rendered paused card (log: {})",
+            log_hint
+        )
+    });
+    let style = buffer.cell((x, y)).expect("cell").style();
+    assert_eq!(
+        style.fg,
+        Some(theme.warning),
+        "expected idle icon to use warning color (log: {})",
+        log_hint
+    );
+    assert!(
+        rendered.contains("Idle"),
+        "expected paused task to render Idle status label (log: {})",
+        log_hint
+    );
+    assert!(
+        rendered.contains("Kill"),
+        "expected paused task to render Kill action (log: {})",
+        log_hint
+    );
+    assert!(
+        !rendered.contains("Clear"),
+        "paused task should not render Clear action (log: {})",
+        log_hint
+    );
+}
+
+#[test]
 fn completed_task_renders_clear_action() {
     let (mut log, log_path) = common::create_test_log("completed_task_renders_clear_action");
     let theme = Theme::default();
@@ -494,8 +552,8 @@ fn answered_prompt_transitions_stop_to_clear_visual() {
             log_hint
         );
         assert!(
-            after_answer.contains("Clear"),
-            "expected answered prompt response to show Clear without extra status event (log: {})",
+            after_answer.contains("Kill"),
+            "expected answered prompt response to show Kill without extra status event (log: {})",
             log_hint
         );
         assert!(
@@ -559,13 +617,13 @@ fn codex_answer_then_idle_prompt_transitions_interrupt_to_clear_visual() {
             log_hint
         );
         assert!(
-            after.contains("Clear"),
-            "expected completed card to show Clear after codex answer+idle prompt (log: {})",
+            after.contains("Kill"),
+            "expected idle card to show Kill after codex answer+idle prompt (log: {})",
             log_hint
         );
         assert!(
             !after.contains("Interrupt"),
-            "expected completed card to hide Interrupt after codex answer+idle prompt (log: {})",
+            "expected idle card to hide Interrupt after codex answer+idle prompt (log: {})",
             log_hint
         );
 

@@ -2099,19 +2099,43 @@ impl ViewModel {
         false
     }
 
+    fn apply_task_status_override(&mut self, task_id: &str, status: TaskState) {
+        for task_card in &self.task_cards {
+            let Ok(mut card) = task_card.lock() else {
+                continue;
+            };
+            if card.id != task_id {
+                continue;
+            }
+            card.process_task_event(
+                SessionEvent::Status {
+                    status,
+                    ts: chrono::Utc::now(),
+                },
+                &self.settings,
+            );
+            break;
+        }
+    }
+
     fn request_stop_task(&mut self, task_index: usize) {
         let Some(task_card) = self.task_cards.get(task_index) else {
             tracing::warn!(task_index, "Interrupt requested for missing task card");
             return;
         };
 
-        let task_id = match task_card.lock() {
-            Ok(card) => card.id.clone(),
+        let (task_id, current_state) = match task_card.lock() {
+            Ok(card) => (card.id.clone(), card.task.state),
             Err(_) => {
                 tracing::warn!(task_index, "Interrupt requested for locked task card");
                 return;
             }
         };
+
+        if current_state == TaskState::Paused {
+            self.request_kill_task(task_index);
+            return;
+        }
 
         let mut session_ids = self.task_session_ids.get(&task_id).cloned().unwrap_or_default();
         if session_ids.is_empty() {
@@ -2125,6 +2149,7 @@ impl ViewModel {
             if session_ids.len() == 1 { "" } else { "s" }
         ));
         self.status_bar.error_message = None;
+        self.apply_task_status_override(&task_id, TaskState::Paused);
         self.needs_redraw = true;
 
         let task_manager = Arc::clone(&self.task_manager);
@@ -2154,6 +2179,73 @@ impl ViewModel {
                         });
                     }
                 }
+            }
+        });
+    }
+
+    fn request_kill_task(&mut self, task_index: usize) {
+        let Some(task_card) = self.task_cards.get(task_index) else {
+            tracing::warn!(task_index, "Kill requested for missing task card");
+            return;
+        };
+
+        let task_id = match task_card.lock() {
+            Ok(card) => card.id.clone(),
+            Err(_) => {
+                tracing::warn!(task_index, "Kill requested for locked task card");
+                return;
+            }
+        };
+
+        let mut session_ids = self.task_session_ids.get(&task_id).cloned().unwrap_or_default();
+        if session_ids.is_empty() {
+            session_ids.push(task_id.clone());
+        }
+
+        self.change_focus(DashboardFocusState::ExistingTask(task_index));
+        self.status_bar.status_message = Some(format!(
+            "Kill requested for {} session{}",
+            session_ids.len(),
+            if session_ids.len() == 1 { "" } else { "s" }
+        ));
+        self.status_bar.error_message = None;
+        self.needs_redraw = true;
+
+        let task_manager = Arc::clone(&self.task_manager);
+        let task_id_for_logs = task_id.clone();
+        let ui_tx = self.ui_tx.clone();
+        tokio::spawn(async move {
+            let mut all_success = true;
+            for session_id in session_ids {
+                match task_manager.clear_task(&session_id).await {
+                    TaskStopResult::Success => {
+                        tracing::info!(
+                            task_id = %task_id_for_logs,
+                            session_id = %session_id,
+                            "Kill requested for task session"
+                        );
+                    }
+                    TaskStopResult::Failure { error } => {
+                        all_success = false;
+                        tracing::warn!(
+                            task_id = %task_id_for_logs,
+                            session_id = %session_id,
+                            error = %error,
+                            "Kill request failed"
+                        );
+                        let _ = ui_tx.send(Msg::TaskStopFailed {
+                            task_id: task_id_for_logs.clone(),
+                            session_id,
+                            error,
+                        });
+                    }
+                }
+            }
+
+            if all_success {
+                let _ = ui_tx.send(Msg::TaskKillSucceeded {
+                    task_id: task_id_for_logs,
+                });
             }
         });
     }
@@ -3519,6 +3611,8 @@ pub enum Msg {
         session_id: String,
         error: String,
     },
+    /// Kill request completed for all sessions of a task.
+    TaskKillSucceeded { task_id: String },
     /// Periodic timer tick for animations/updates
     Tick,
     /// Application lifecycle events
@@ -4432,9 +4526,16 @@ impl ViewModel {
             } => {
                 self.status_bar.status_message = None;
                 self.status_bar.error_message = Some(format!(
-                    "Stop failed for {} ({}): {}",
+                    "Task action failed for {} ({}): {}",
                     task_id, session_id, error
                 ));
+                self.needs_redraw = true;
+            }
+            Msg::TaskKillSucceeded { task_id } => {
+                self.apply_task_status_override(&task_id, TaskState::Completed);
+                self.status_bar.error_message = None;
+                self.status_bar.status_message =
+                    Some("Task killed and marked completed".to_string());
                 self.needs_redraw = true;
             }
             Msg::Tick => {

@@ -304,6 +304,82 @@ async fn stop_button_invokes_task_manager_stop() {
 }
 
 #[tokio::test]
+async fn stop_button_on_idle_task_invokes_clear_for_kill() {
+    let (mut log, log_path) =
+        common::create_test_log("stop_button_on_idle_task_invokes_clear_for_kill");
+    let (stop_tx, mut stop_rx) = mpsc::unbounded_channel();
+    let (clear_tx, mut clear_rx) = mpsc::unbounded_channel();
+    let task_manager: Arc<dyn TaskManager> =
+        Arc::new(StopTrackingTaskManager::new(stop_tx, clear_tx));
+
+    let mut vm = build_view_model_with_task_manager(task_manager);
+    let task_id = "task-kill-from-idle-1";
+    vm.task_cards.push(Arc::new(Mutex::new(make_task_card(
+        task_id,
+        TaskState::Paused,
+    ))));
+
+    vm.perform_mouse_action(MouseAction::StopTask(0));
+
+    let cleared = timeout(Duration::from_secs(1), clear_rx.recv())
+        .await
+        .expect("clear request timed out")
+        .expect("clear channel closed");
+    writeln!(log, "clear requested for task_id={}", cleared).expect("write log");
+    let log_hint = common::format_log_hint(&log_path, &mut log);
+
+    assert_eq!(
+        cleared, task_id,
+        "idle task kill should target clear API for selected task (log: {log_hint})"
+    );
+    assert!(
+        timeout(Duration::from_millis(200), stop_rx.recv()).await.is_err(),
+        "idle task kill should not trigger stop-only interrupt API (log: {log_hint})"
+    );
+}
+
+#[test]
+fn task_kill_success_message_marks_task_completed() {
+    let (mut log, log_path) =
+        common::create_test_log("task_kill_success_message_marks_task_completed");
+    let (stop_tx, _stop_rx) = mpsc::unbounded_channel();
+    let (clear_tx, _clear_rx) = mpsc::unbounded_channel();
+    let task_manager: Arc<dyn TaskManager> =
+        Arc::new(StopTrackingTaskManager::new(stop_tx, clear_tx));
+
+    let mut vm = build_view_model_with_task_manager(task_manager);
+    let task_id = "task-kill-success-1";
+    vm.task_cards.push(Arc::new(Mutex::new(make_task_card(
+        task_id,
+        TaskState::Paused,
+    ))));
+
+    vm.update(Msg::TaskKillSucceeded {
+        task_id: task_id.to_string(),
+    })
+    .expect("task kill update");
+
+    let card = vm.task_cards[0].lock().expect("task card lock");
+    writeln!(
+        log,
+        "state={:?} card_type={:?} status={:?}",
+        card.metadata.state, card.card_type, vm.status_bar.status_message
+    )
+    .expect("write log");
+    let log_hint = common::format_log_hint(&log_path, &mut log);
+
+    assert_eq!(
+        card.metadata.state,
+        TaskState::Completed,
+        "expected kill success to mark task completed (log: {log_hint})"
+    );
+    assert!(
+        matches!(card.card_type, TaskCardType::Completed { .. }),
+        "expected completed card type after kill success (log: {log_hint})"
+    );
+}
+
+#[tokio::test]
 async fn arena_keep_stops_losing_session_only() {
     let (mut log, log_path) = common::create_test_log("arena_keep_stops_losing_session_only");
     let (stop_tx, mut stop_rx) = mpsc::unbounded_channel();

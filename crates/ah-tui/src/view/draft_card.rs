@@ -209,6 +209,7 @@ fn build_left_segments(
     card: &TaskEntryViewModel,
     theme: &Theme,
     is_selected: bool,
+    show_branch_selector: bool,
 ) -> (
     Vec<ControlSegment>,
     usize,
@@ -279,26 +280,30 @@ fn build_left_segments(
             };
         segments.push(ControlSegment::new(format!(" {} ", repo_label), repo_style));
 
-        // Build branch label with state icon, ahead/behind counts, and indicators
-        // Phase 4.5.7: Draft Card Branch Enhancements
-        let branch_label = build_branch_label(card);
-        branch_idx = Some(segments.len());
-        let branch_style =
-            if is_selected && matches!(card.focus_element, CardFocusElement::BranchSelector) {
-                // Use brightened version of primary color when selected
-                Style::default().fg(brighten_color(theme.primary)).add_modifier(Modifier::BOLD)
+        if show_branch_selector {
+            let branch_label = if card.branch.is_empty() {
+                "🌿 Branch".to_string()
             } else {
-                // Non-selected state: optionally bold based on constant
-                let mut style = Style::default().fg(theme.primary);
-                if BOLD_UNSELECTED_BUTTONS {
-                    style = style.add_modifier(Modifier::BOLD);
-                }
-                style
+                format!("🌿 {}", card.branch)
             };
-        segments.push(ControlSegment::new(
-            format!(" {} ", branch_label),
-            branch_style,
-        ));
+            branch_idx = Some(segments.len());
+            let branch_style =
+                if is_selected && matches!(card.focus_element, CardFocusElement::BranchSelector) {
+                    // Use brightened version of primary color when selected
+                    Style::default().fg(brighten_color(theme.primary)).add_modifier(Modifier::BOLD)
+                } else {
+                    // Non-selected state: optionally bold based on constant
+                    let mut style = Style::default().fg(theme.primary);
+                    if BOLD_UNSELECTED_BUTTONS {
+                        style = style.add_modifier(Modifier::BOLD);
+                    }
+                    style
+                };
+            segments.push(ControlSegment::new(
+                format!(" {} ", branch_label),
+                branch_style,
+            ));
+        }
     }
 
     let model_idx = segments.len();
@@ -395,6 +400,7 @@ fn build_right_segments(
     card: &TaskEntryViewModel,
     theme: &Theme,
     is_selected: bool,
+    show_advanced_options_button: bool,
 ) -> Vec<ControlSegment> {
     let mut segments = Vec::new();
 
@@ -463,6 +469,10 @@ fn build_right_segments(
         };
     segments.push(ControlSegment::new(" ≡ OPTIONS ", options_style));
 
+    let mut segments = vec![ControlSegment::new(" ⏎ GO ", go_style)];
+    if show_advanced_options_button {
+        segments.push(ControlSegment::new(" ≡ OPTIONS ", options_style));
+    }
     segments
 }
 
@@ -473,6 +483,19 @@ pub fn render_draft_card(
     card: &TaskEntryViewModel,
     theme: &Theme,
     is_selected: bool,
+) -> DraftCardLayout {
+    render_draft_card_with_visibility(frame, area, card, theme, is_selected, true, true)
+}
+
+/// Render a draft card with optional visibility for branch/options controls.
+pub fn render_draft_card_with_visibility(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    card: &TaskEntryViewModel,
+    theme: &Theme,
+    is_selected: bool,
+    show_branch_selector: bool,
+    show_advanced_options_button: bool,
 ) -> DraftCardLayout {
     let min_height = TASK_ENTRY_TOP_BORDER_HEIGHT
         + TASK_ENTRY_BOTTOM_STACK_HEIGHT
@@ -579,10 +602,11 @@ pub fn render_draft_card(
 
     // Floating control boxes
     let (left_segments, arena_idx, repo_idx, branch_idx, model_idx, opponent_model_idx) =
-        build_left_segments(card, theme, is_selected);
+        build_left_segments(card, theme, is_selected, show_branch_selector);
     let left_box = build_control_box(&left_segments, border_style);
 
-    let right_segments = build_right_segments(card, theme, is_selected);
+    let right_segments =
+        build_right_segments(card, theme, is_selected, show_advanced_options_button);
     let right_box = build_control_box(&right_segments, border_style);
 
     let inner_w = w.saturating_sub(pad_left + pad_right + 2); // inside borders
