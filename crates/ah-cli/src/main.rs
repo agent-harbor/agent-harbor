@@ -147,7 +147,9 @@ async fn main() -> Result<()> {
                 ah_tui::record::execute_branch_points(args.clone()).await
             }
             AgentCommands::FollowCloudTask(args) => args.clone().run().await,
-            AgentCommands::AskExpert(args) => args.clone().run().await,
+            AgentCommands::AskExpert(args) => {
+                args.clone().run(config_result.config.research.as_ref()).await
+            }
             AgentCommands::Audit(args) => ah_cli::agent::audit::execute(args.clone()).await,
         },
         Commands::ShowSandboxExecution(args) => args.run().await,

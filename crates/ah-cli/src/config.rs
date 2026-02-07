@@ -7,6 +7,7 @@
 //! configurations using Serde flattening. Configuration is loaded once at
 //! application startup and distributed to subsystems as typed objects.
 
+use ah_config_types::research::ResearchConfig;
 use ah_config_types::sandbox::SandboxConfig;
 use ah_core::task_config::TaskConfig;
 use ah_fs_snapshots::fs_snapshots_config::FsSnapshotsConfig;
@@ -56,6 +57,10 @@ pub struct Config {
     /// Sandbox configuration for Linux local sandboxing.
     /// See specs/Public/Sandboxing/Local-Sandboxing-on-Linux.md
     pub sandbox: Option<SandboxConfig>,
+
+    /// Research/ask-expert configuration.
+    /// See `ah agent ask-expert --help` for usage details.
+    pub research: Option<ResearchConfig>,
 }
 
 /// Startup configuration - decisions made before UI initialization
@@ -197,6 +202,11 @@ impl Config {
     pub fn sandbox(&self) -> Option<&SandboxConfig> {
         self.sandbox.as_ref()
     }
+
+    /// Get research/ask-expert configuration
+    pub fn research(&self) -> Option<&ResearchConfig> {
+        self.research.as_ref()
+    }
 }
 
 /// Derive the base configuration directory used for credentials and other
@@ -319,6 +329,12 @@ mod tests {
                 ..LoggingConfig::default()
             },
             sandbox: None,
+            research: Some(ResearchConfig {
+                service: Some(ah_config_types::research::ResearchService::Claude),
+                browser_profile: Some("research-profile".to_string()),
+                timeout: Some(600),
+                stream: Some(true),
+            }),
         };
 
         // Test subsystem access methods
@@ -340,6 +356,18 @@ mod tests {
         );
         assert_eq!(config.task().notifications, Some(true));
         assert_eq!(config.logging().level, Some(CliLogLevel::Debug));
+        // Test research accessor
+        let research = config.research().unwrap();
+        assert_eq!(
+            research.service,
+            Some(ah_config_types::research::ResearchService::Claude)
+        );
+        assert_eq!(
+            research.browser_profile.as_deref(),
+            Some("research-profile")
+        );
+        assert_eq!(research.timeout, Some(600));
+        assert_eq!(research.stream, Some(true));
     }
 
     /// Tests TOML config loading with system/user/repo precedence order.
