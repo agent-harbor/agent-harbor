@@ -45,7 +45,10 @@ use std::path::Path;
 use std::pin::Pin;
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{UnixListener, UnixStream};
+#[cfg(unix)]
+use tokio::net::{UnixListener as PlatformListener, UnixStream as PlatformStream};
+#[cfg(windows)]
+use tokio::net::{TcpListener as PlatformListener, TcpStream as PlatformStream};
 use tokio::sync::oneshot;
 use tracing::{debug, error, info};
 
@@ -101,13 +104,21 @@ impl CommandTraceServer {
         F: Fn(Request) -> Fut + Send + Sync + Clone + 'static,
         Fut: Future<Output = Option<Response>> + Send + 'static,
     {
-        // Remove existing socket if it exists
+        // Remove existing socket if it exists (Unix only)
+        #[cfg(unix)]
         if self.socket_path.exists() {
             std::fs::remove_file(&self.socket_path)?;
         }
 
-        let listener = UnixListener::bind(&self.socket_path)?;
+        #[cfg(unix)]
+        let listener = PlatformListener::bind(&self.socket_path)?;
+        #[cfg(windows)]
+        let listener = PlatformListener::bind(command_trace_tcp_addr().as_str()).await?;
+
+        #[cfg(unix)]
         info!(?self.socket_path, "Command trace server listening");
+        #[cfg(windows)]
+        info!(addr = %command_trace_tcp_addr(), "Command trace server listening");
 
         loop {
             // Use timeout to make the server cancellable
@@ -148,7 +159,7 @@ impl CommandTraceServer {
 
     /// Handle a single client connection
     async fn handle_connection<F, Fut>(
-        mut stream: UnixStream,
+        mut stream: PlatformStream,
         handler: F,
     ) -> Result<(), ServerError>
     where
@@ -195,10 +206,16 @@ impl CommandTraceServer {
 impl Drop for CommandTraceServer {
     fn drop(&mut self) {
         // Clean up the socket file when the server is dropped
+        #[cfg(unix)]
         if self.socket_path.exists() {
             let _ = std::fs::remove_file(&self.socket_path);
         }
     }
+}
+
+#[cfg(windows)]
+fn command_trace_tcp_addr() -> String {
+    std::env::var("AH_COMMAND_TRACE_TCP_ADDR").unwrap_or_else(|_| "127.0.0.1:43764".to_string())
 }
 
 /// Test utilities for the command trace server
