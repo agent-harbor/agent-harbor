@@ -274,13 +274,11 @@ impl ViewerEventLoop {
         task_manager: std::sync::Arc<dyn TaskManager>,
         theme: Theme,
     ) -> io::Result<Self> {
-        Self::new_with_config(
-            view_model,
-            config,
-            task_manager,
-            TerminalConfig::minimal(),
-            theme,
-        )
+        let mut config_terminal = TerminalConfig::minimal();
+        // Enable mouse capture so crossterm receives scroll/click events from the terminal.
+        // Without this, mouse events are silently dropped by crossterm's event reader.
+        config_terminal.mouse_capture = true;
+        Self::new_with_config(view_model, config, task_manager, config_terminal, theme)
     }
 
     /// Create a new event loop with custom terminal config
@@ -494,15 +492,26 @@ impl ViewerEventLoop {
         Ok(false)
     }
 
-    /// Handle mouse input
+    /// Handle mouse input (clicks and scroll wheel)
     fn handle_mouse(&mut self, mouse: MouseEvent) {
-        if let event::MouseEventKind::Down(MouseButton::Left) = mouse.kind {
-            handle_mouse_click_for_view(
-                &mut self.view_model,
-                &self.config,
-                mouse.column,
-                mouse.row,
-            );
+        match mouse.kind {
+            event::MouseEventKind::Down(MouseButton::Left) => {
+                handle_mouse_click_for_view(
+                    &mut self.view_model,
+                    &self.config,
+                    mouse.column,
+                    mouse.row,
+                );
+            }
+            event::MouseEventKind::ScrollUp | event::MouseEventKind::ScrollLeft => {
+                // ScrollLeft included: Ghostty+tmux 3.6 encodes vertical wheel as
+                // SGR buttons 6/7 (horizontal) instead of 4/5 (vertical).
+                let _ = self.view_model.update(SessionViewerMsg::MouseScrollUp);
+            }
+            event::MouseEventKind::ScrollDown | event::MouseEventKind::ScrollRight => {
+                let _ = self.view_model.update(SessionViewerMsg::MouseScrollDown);
+            }
+            _ => {}
         }
     }
 }

@@ -157,9 +157,18 @@ pub async fn run_dashboard(deps: TuiDependencies) -> Result<(), Box<dyn std::err
                         if matches!(processed_key.code, KeyCode::F(2)) {
                             if view_model.is_dashboard_mouse_handoff_suspended() {
                                 view_model.clear_dashboard_mouse_handoff_suspension();
+                                // Immediately re-enable crossterm mouse capture (clear sets
+                                // mouse_enabled = true; apply it now so the user doesn't have
+                                // to wait for the next tick).
+                                if let Err(err) = sync_mouse_capture_setting(
+                                    &mut applied_mouse_capture,
+                                    view_model.settings.mouse_enabled(),
+                                ) {
+                                    error!("Failed to re-enable mouse capture after handoff clear: {err}");
+                                }
                                 view_model.status_bar.error_message = None;
                                 view_model.status_bar.status_message =
-                                    Some("Draft mouse actions re-enabled".to_string());
+                                    Some("Mouse capture re-enabled".to_string());
                                 view_model.needs_redraw = true;
                                 refresh_ui(
                                     &mut view_model,
@@ -281,7 +290,9 @@ pub async fn run_dashboard(deps: TuiDependencies) -> Result<(), Box<dyn std::err
                                 }
                                 handled = true;
                             }
-                            MouseEventKind::ScrollUp => {
+                            MouseEventKind::ScrollUp | MouseEventKind::ScrollLeft => {
+                                // ScrollLeft included: Ghostty+tmux 3.6 encodes vertical
+                                // wheel as SGR buttons 6/7 instead of 4/5.
                                 if !mouse_enabled || handoff_suspended {
                                     continue;
                                 }
@@ -293,7 +304,7 @@ pub async fn run_dashboard(deps: TuiDependencies) -> Result<(), Box<dyn std::err
                                 }
                                 handled = true;
                             }
-                            MouseEventKind::ScrollDown => {
+                            MouseEventKind::ScrollDown | MouseEventKind::ScrollRight => {
                                 if !mouse_enabled || handoff_suspended {
                                     continue;
                                 }
@@ -355,6 +366,26 @@ pub async fn run_dashboard(deps: TuiDependencies) -> Result<(), Box<dyn std::err
     // flag), and channel close.
     ViewModel::best_effort_kill_all_ah_tmux_windows();
     ViewModel::best_effort_kill_all_ah_tmux_sessions();
+
+    // If we're running inside a tmux session, kill our own session as a final cleanup step.
+    // This prevents orphaned tmux server processes when the dashboard was launched via
+    // `create_and_enter_multiplexer_session` (the common path from `ah tui`).
+    if std::env::var_os("TMUX").is_some() {
+        // Query current session name and kill it. This is safe because we're already exiting.
+        if let Ok(output) = std::process::Command::new("tmux")
+            .args(["display-message", "-p", "#{session_name}"])
+            .output()
+        {
+            if output.status.success() {
+                let session_name = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                if !session_name.is_empty() {
+                    let _ = std::process::Command::new("tmux")
+                        .args(["kill-session", "-t", &session_name])
+                        .status();
+                }
+            }
+        }
+    }
 
     // Ensure cleanup happens
     terminal::cleanup_terminal();

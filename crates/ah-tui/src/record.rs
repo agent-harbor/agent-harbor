@@ -1217,10 +1217,14 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                                 continue;
                             }
 
-                            // First try view model's keyboard operation handling
+                            // Check if this key maps to a session viewer operation
+                            // (scroll, navigate, search, etc.). If so, let the view model
+                            // handle it without forwarding to the agent PTY.
+                            let key_is_viewer_operation = view_model.resolves_key(&key);
+
                             let msgs = view_model.update(SessionViewerMsg::Key(key));
-                            if !msgs.is_empty() {
-                                // View model handled the key
+                            if key_is_viewer_operation || !msgs.is_empty() {
+                                // View model handled the key — do not forward to PTY
                                 continue;
                             }
 
@@ -1233,10 +1237,8 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                             }
                         }
                         Event::Mouse(mouse_event) => {
-                            // Handle mouse events if needed
                             match mouse_event.kind {
                                 MouseEventKind::Down(MouseButton::Left) => {
-                                    // Handle mouse clicks in viewer
                                     handle_mouse_click_for_view(
                                         view_model,
                                         viewer_config,
@@ -1244,13 +1246,60 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                                         mouse_event.row,
                                     );
                                 }
-                                MouseEventKind::ScrollUp => {
-                                    // Handle mouse scroll up
-                                    let _ = view_model.update(crate::view_model::session_viewer_model::SessionViewerMsg::MouseScrollUp);
-                                }
-                                MouseEventKind::ScrollDown => {
-                                    // Handle mouse scroll down
-                                    let _ = view_model.update(crate::view_model::session_viewer_model::SessionViewerMsg::MouseScrollDown);
+                                MouseEventKind::ScrollUp | MouseEventKind::ScrollLeft
+                                | MouseEventKind::ScrollDown | MouseEventKind::ScrollRight => {
+                                    // ScrollLeft/ScrollRight are included because some
+                                    // terminal+tmux combinations (notably Ghostty+tmux 3.6)
+                                    // encode vertical wheel events as SGR buttons 6/7
+                                    // (horizontal) instead of 4/5 (vertical).
+                                    let is_up = matches!(
+                                        mouse_event.kind,
+                                        MouseEventKind::ScrollUp | MouseEventKind::ScrollLeft
+                                    );
+
+                                    // If the agent's terminal state has scrollback content
+                                    // beyond the visible screen, handle scrolling locally in the
+                                    // session viewer. Otherwise, forward the scroll event to the
+                                    // agent's PTY so TUI agents (Codex, Claude Code, etc.) that
+                                    // manage their own viewport can handle scrolling themselves.
+                                    let has_local_scrollback = {
+                                        let ts = view_model.recording_terminal_state.borrow();
+                                        ts.total_output_lines_in_memory()
+                                            > view_model.terminal_rows as usize
+                                    };
+
+                                    if has_local_scrollback {
+                                        let msg = if is_up {
+                                            SessionViewerMsg::MouseScrollUp
+                                        } else {
+                                            SessionViewerMsg::MouseScrollDown
+                                        };
+                                        let _ = view_model.update(msg);
+                                    } else {
+                                        // No local scrollback — the agent is a TUI app
+                                        // (Codex, Claude Code, etc.) that manages its own
+                                        // viewport via cursor positioning and never produces
+                                        // scrollback in the vt100 parser.
+                                        //
+                                        // Forward the scroll as keyboard Page Up / Page Down
+                                        // escape sequences directly to the agent's PTY,
+                                        // bypassing the session viewer's key handler. This
+                                        // works universally: the agent doesn't need to have
+                                        // enabled mouse tracking, and standard TUI frameworks
+                                        // respond to Page Up/Down for viewport scrolling.
+                                        //
+                                        // Page Up = ESC[5~, Page Down = ESC[6~
+                                        let key_seq: &[u8] = if is_up {
+                                            b"\x1b[5~"
+                                        } else {
+                                            b"\x1b[6~"
+                                        };
+                                        debug!(
+                                            is_up,
+                                            "Forwarding scroll as Page Up/Down to agent PTY (no local scrollback)"
+                                        );
+                                        let _ = session.write_input(key_seq);
+                                    }
                                 }
                                 _ => {}
                             }
