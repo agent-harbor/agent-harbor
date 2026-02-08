@@ -22,6 +22,7 @@ pub mod mock_control;
 pub mod mock_control_store;
 pub mod mock_dependencies;
 pub mod models;
+pub mod security_audit;
 pub mod server;
 pub mod services;
 pub mod state;
@@ -33,4 +34,5 @@ pub use acp_client::{RestAcpClient, RestAcpClientConfig, SessionNotificationHand
 pub use config::{DeploymentMode, ServerConfig};
 pub use error::{ServerError, ServerResult};
 pub use middleware::TenantMiddlewareConfig;
+pub use security_audit::SecurityAuditLogger;
 pub use server::Server;
