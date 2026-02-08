@@ -1,7 +1,7 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Custom middleware
+//! Rate limiting middleware
 
 use crate::config::RateLimitConfig;
 use axum::{extract::Request, http::StatusCode, middleware::Next, response::Response};
