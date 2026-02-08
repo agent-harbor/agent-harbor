@@ -94,17 +94,27 @@ fn test_shell_and_interpreter(_args: &[String]) {
     // arm64 binaries that are compatible with our shim.
     //
     // DO NOT change this back to hardcoded system paths - it will break on macOS!
-    match Command::new("sh")
+    #[cfg(not(target_os = "windows"))]
+    let shell_status = Command::new("sh")
         .args([
             "-c",
             "
-        echo 'Shell launching subprocess...'
-        echo 'subprocess launched by shell'
-        true
-    ",
+echo 'Shell launching subprocess...'
+echo 'subprocess launched by shell'
+true
+",
         ])
-        .status()
-    {
+        .status();
+
+    #[cfg(target_os = "windows")]
+    let shell_status = Command::new("cmd.exe")
+        .args([
+            "/C",
+            "echo Shell launching subprocess... >NUL && powershell -NoProfile -Command \"$null\"",
+        ])
+        .status();
+
+    match shell_status {
         Ok(status) if status.success() => {
             let _ = writeln!(io::stdout(), "Shell subprocess execution successful");
         }
@@ -130,10 +140,8 @@ fn test_shell_and_interpreter(_args: &[String]) {
     // as explained in Test 1 above. The nix dev shell provides an arm64
     // python3 binary that works with our arm64 shim library.
     // DO NOT change this back to hardcoded /usr/bin/python3!
-    match Command::new("python3")
-        .args([
-            "-c",
-            "
+    #[cfg(not(target_os = "windows"))]
+    let python_script = "
 import subprocess
 import sys
 import os
@@ -143,10 +151,25 @@ subprocess.run(['echo', 'subprocess launched by python'])
 subprocess.run(['true'])
 # Also try os.system for comparison
 os.system('echo subprocess launched by python os.system > /dev/null 2>&1')
-    ",
-        ])
+";
+
+    #[cfg(target_os = "windows")]
+    let python_script = "
+import subprocess
+import sys
+import os
+print('Python launching subprocess...', file=sys.stderr)
+subprocess.run(['cmd', '/C', 'echo subprocess launched by python >NUL'])
+subprocess.run(['cmd', '/C', 'ver >NUL'])
+os.system('cmd /C echo subprocess launched by python os.system >NUL')
+";
+
+    let python_status = Command::new("python")
+        .args(["-c", python_script])
         .status()
-    {
+        .or_else(|_| Command::new("python3").args(["-c", python_script]).status());
+
+    match python_status {
         Ok(status) if status.success() => {
             let _ = writeln!(io::stdout(), "Python subprocess execution successful");
         }
@@ -169,16 +192,26 @@ os.system('echo subprocess launched by python os.system > /dev/null 2>&1')
     // IMPORTANT: Same arm64e compatibility reasoning as above.
     // Use PATH lookup to get nix-provided arm64 binaries instead of /bin/sh.
     // DO NOT change this back to hardcoded system paths!
-    match Command::new("sh")
+    #[cfg(not(target_os = "windows"))]
+    let shell_status_2 = Command::new("sh")
         .args([
             "-c",
             "
-        echo 'testing direct subprocess from shell'
-        echo 'another direct subprocess'
-    ",
+echo 'testing direct subprocess from shell'
+echo 'another direct subprocess'
+",
         ])
-        .status()
-    {
+        .status();
+
+    #[cfg(target_os = "windows")]
+    let shell_status_2 = Command::new("cmd.exe")
+        .args([
+            "/C",
+            "echo testing direct subprocess from shell >NUL && cmd /C echo another direct subprocess >NUL",
+        ])
+        .status();
+
+    match shell_status_2 {
         Ok(status) if status.success() => {
             let _ = writeln!(io::stdout(), "Piped shell subprocess execution successful");
         }
