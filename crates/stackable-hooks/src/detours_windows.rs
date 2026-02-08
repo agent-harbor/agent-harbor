@@ -105,6 +105,35 @@ macro_rules! call_real {
 #[macro_export]
 macro_rules! hook {
     (priority: $priority:expr, unsafe fn $real_fn:ident ( $( $v:ident : $t:ty ),* ) -> $r:ty => $hook_fn:ident $body:block) => {
+        #[cfg(stackable_hooks_internal_export)]
+        $crate::__stackable_export_hook! {
+            priority: $priority,
+            unsafe fn $real_fn ( $( $v : $t ),* ) -> $r => $hook_fn $body
+        }
+        #[cfg(not(stackable_hooks_internal_export))]
+        $crate::__stackable_hook_register! {
+            priority: $priority,
+            unsafe fn $real_fn ( $( $v : $t ),* ) -> $r => $hook_fn $body
+        }
+    };
+
+    (priority: $priority:expr, unsafe fn $real_fn:ident ( $( $v:ident : $t:ty ),* ) => $hook_fn:ident $body:block) => {
+        $crate::hook! { priority: $priority, unsafe fn $real_fn ( $( $v : $t ),* ) -> () => $hook_fn $body }
+    };
+
+    (unsafe fn $real_fn:ident ( $( $v:ident : $t:ty ),* ) -> $r:ty => $hook_fn:ident $body:block) => {
+        $crate::hook! { priority: 0, unsafe fn $real_fn ( $( $v : $t ),* ) -> $r => $hook_fn $body }
+    };
+
+    (unsafe fn $real_fn:ident ( $( $v:ident : $t:ty ),* ) => $hook_fn:ident $body:block) => {
+        $crate::hook! { priority: 0, unsafe fn $real_fn ( $( $v : $t ),* ) -> () => $hook_fn $body }
+    };
+}
+
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __stackable_export_hook {
+    (priority: $priority:expr, unsafe fn $real_fn:ident ( $( $v:ident : $t:ty ),* ) -> $r:ty => $hook_fn:ident $body:block) => {
         $crate::__stackable_hook_impl!(
             $real_fn,
             $hook_fn,
@@ -124,7 +153,91 @@ macro_rules! hook {
     };
 
     (unsafe fn $real_fn:ident ( $( $v:ident : $t:ty ),* ) => $hook_fn:ident $body:block) => {
-        $crate::hook! { priority: 0, unsafe fn $real_fn ( $( $v : $t ),* ) -> () => $hook_fn $body }
+        $crate::__stackable_export_hook! { priority: 0, unsafe fn $real_fn ( $( $v : $t ),* ) -> () => $hook_fn $body }
+    };
+}
+
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __stackable_hook_register {
+    (priority: $priority:expr, unsafe fn $real_fn:ident ( $( $v:ident : $t:ty ),* ) -> $r:ty => $hook_fn:ident $body:block) => {
+        $crate::__stackable_paste! {
+            #[allow(non_camel_case_types)]
+            #[repr(C)]
+            struct [<__StackableNode_ $real_fn>] {
+                _private: [u8; 0],
+            }
+
+            #[allow(non_camel_case_types)]
+            #[repr(C)]
+            struct [<__StackableShared_ $real_fn>] {
+                _private: [u8; 0],
+            }
+
+            impl ::std::panic::RefUnwindSafe for [<__StackableNode_ $real_fn>] {}
+            impl ::std::panic::UnwindSafe for [<__StackableNode_ $real_fn>] {}
+            impl ::std::panic::RefUnwindSafe for [<__StackableShared_ $real_fn>] {}
+            impl ::std::panic::UnwindSafe for [<__StackableShared_ $real_fn>] {}
+
+            extern "C" {
+                fn [<__stackable_get_shared_ $real_fn>]() -> *mut [<__StackableShared_ $real_fn>];
+                fn [<__stackable_call_real_ $real_fn>](
+                    shared: *mut [<__StackableShared_ $real_fn>],
+                    $($v : $t),*
+                ) -> $r;
+                fn [<__stackable_call_next_ $real_fn>](
+                    node: *mut [<__StackableNode_ $real_fn>],
+                    $($v : $t),*
+                ) -> $r;
+                fn [<__stackable_register_dynamic_ $real_fn>](
+                    priority: i32,
+                    hook: unsafe extern "C" fn(*mut [<__StackableNode_ $real_fn>], $($t),*) -> $r,
+                ) -> *mut [<__StackableNode_ $real_fn>];
+            }
+
+            pub unsafe extern "C" fn $hook_fn(
+                node: *mut [<__StackableNode_ $real_fn>],
+                $($v : $t),*
+            ) -> $r {
+                macro_rules! __stackable_current_self {
+                    () => { node };
+                }
+                macro_rules! __stackable_call_next_fn {
+                    () => {
+                        $crate::__stackable_paste! { [<__stackable_call_next_ $real_fn>] }
+                    };
+                }
+                match ::std::panic::catch_unwind(|| {
+                    $body
+                }) {
+                    Ok(value) => value,
+                    Err(_) => {
+                        let shared = [<__stackable_get_shared_ $real_fn>]()
+                            as *mut [<__StackableShared_ $real_fn>];
+                        [<__stackable_call_real_ $real_fn>](shared, $($v),*)
+                    }
+                }
+            }
+
+            #[ctor::ctor]
+            fn [<__stackable_attach_ $real_fn _ $hook_fn>]() {
+                unsafe {
+                    [<__stackable_register_dynamic_ $real_fn>]($priority, $hook_fn);
+                }
+            }
+        }
+    };
+
+    (priority: $priority:expr, unsafe fn $real_fn:ident ( $( $v:ident : $t:ty ),* ) => $hook_fn:ident $body:block) => {
+        $crate::__stackable_hook_register! { priority: $priority, unsafe fn $real_fn ( $( $v : $t ),* ) -> () => $hook_fn $body }
+    };
+
+    (unsafe fn $real_fn:ident ( $( $v:ident : $t:ty ),* ) -> $r:ty => $hook_fn:ident $body:block) => {
+        $crate::__stackable_hook_register! { priority: 0, unsafe fn $real_fn ( $( $v : $t ),* ) -> $r => $hook_fn $body }
+    };
+
+    (unsafe fn $real_fn:ident ( $( $v:ident : $t:ty ),* ) => $hook_fn:ident $body:block) => {
+        $crate::__stackable_hook_register! { priority: 0, unsafe fn $real_fn ( $( $v : $t ),* ) -> () => $hook_fn $body }
     };
 }
 
@@ -134,6 +247,8 @@ macro_rules! __stackable_hook_impl {
     ($real_fn:ident, $hook_fn:ident, [ $( ($v:ident : $t:ty) ),* ], $r:ty, $priority:expr, $body:block) => {
         $crate::__stackable_paste! {
             type [<__StackableHookFn_ $real_fn>] =
+                unsafe extern "C" fn(*mut [<__StackableNode_ $real_fn>], $($t),*) -> $r;
+            type [<__StackableDynHookFn_ $real_fn>] =
                 unsafe extern "C" fn(*mut [<__StackableNode_ $real_fn>], $($t),*) -> $r;
 
             #[allow(non_camel_case_types)]
@@ -292,6 +407,7 @@ macro_rules! __stackable_hook_impl {
 
             #[allow(non_snake_case)]
             #[allow(clippy::too_many_arguments)]
+            #[no_mangle]
             pub unsafe extern "C" fn [<__stackable_call_next_ $real_fn>](
                 node: *mut [<__StackableNode_ $real_fn>],
                 $($v : $t),*
@@ -339,6 +455,42 @@ macro_rules! __stackable_hook_impl {
                 unsafe {
                     [<__stackable_register_node_ $real_fn _ $hook_fn>]();
                 }
+            }
+
+            #[no_mangle]
+            pub unsafe extern "C" fn [<__stackable_register_dynamic_ $real_fn>](
+                priority: i32,
+                hook: [<__StackableDynHookFn_ $real_fn>],
+            ) -> *mut [<__StackableNode_ $real_fn>] {
+                let shared = [<__stackable_get_shared_ $real_fn>]();
+                let node = ::std::boxed::Box::into_raw(::std::boxed::Box::new(
+                    [<__StackableNode_ $real_fn>] {
+                        next: ::core::ptr::null_mut(),
+                        hook,
+                        priority,
+                    },
+                ));
+                [<__stackable_ensure_attached_ $real_fn>](shared);
+                [<__stackable_lock_ $real_fn>](shared);
+
+                if (*shared).head.is_null() {
+                    (*shared).head = node;
+                } else {
+                    let node_priority = (*node).priority;
+                    if node_priority <= (*(*shared).head).priority {
+                        (*node).next = (*shared).head;
+                        (*shared).head = node;
+                    } else {
+                        let mut current = (*shared).head;
+                        while !(*current).next.is_null() && (*(*current).next).priority < node_priority {
+                            current = (*current).next;
+                        }
+                        (*node).next = (*current).next;
+                        (*current).next = node;
+                    }
+                }
+                [<__stackable_unlock_ $real_fn>](shared);
+                node
             }
 
             pub unsafe extern "C" fn $hook_fn(
