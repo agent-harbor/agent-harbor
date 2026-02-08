@@ -25,6 +25,8 @@ DROP INDEX IF EXISTS idx_sessions_tenant_started;
 DROP INDEX IF EXISTS idx_sessions_tenant_status;
 DROP INDEX IF EXISTS idx_sessions_task;
 DROP INDEX IF EXISTS idx_sessions_tenant;
+DROP INDEX IF EXISTS idx_task_launch_params_tenant_session;
+DROP INDEX IF EXISTS idx_task_launch_params_tenant;
 DROP INDEX IF EXISTS idx_tasks_tenant_workspace_path;
 DROP INDEX IF EXISTS idx_tasks_tenant_created;
 DROP INDEX IF EXISTS idx_tasks_tenant_status;

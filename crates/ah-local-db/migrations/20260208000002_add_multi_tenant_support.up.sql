@@ -75,6 +75,11 @@ CREATE INDEX IF NOT EXISTS idx_sessions_task ON sessions(task_id);
 CREATE INDEX IF NOT EXISTS idx_sessions_tenant_status ON sessions(tenant_id, status);
 CREATE INDEX IF NOT EXISTS idx_sessions_tenant_started ON sessions(tenant_id, started_at);
 
+-- Add tenant_id to task_launch_params table
+ALTER TABLE task_launch_params ADD COLUMN tenant_id TEXT NOT NULL DEFAULT '00000000-0000-0000-0000-000000000000';
+CREATE INDEX IF NOT EXISTS idx_task_launch_params_tenant ON task_launch_params(tenant_id);
+CREATE INDEX IF NOT EXISTS idx_task_launch_params_tenant_session ON task_launch_params(tenant_id, session_id);
+
 -- Add tenant_id to drafts table
 ALTER TABLE drafts ADD COLUMN tenant_id TEXT NOT NULL DEFAULT '00000000-0000-0000-0000-000000000000';
 CREATE INDEX IF NOT EXISTS idx_drafts_tenant ON drafts(tenant_id);
