@@ -77,7 +77,7 @@ impl MockServerDependencies {
         config: ServerConfig,
         options: ScenarioPlaybackOptions,
     ) -> Result<Self> {
-        let db = Arc::new(Database::open_in_memory()?);
+        let db = Arc::new(Database::open_in_memory().await?);
 
         let mock_control_state = MockControlState::new();
         let session_store: Arc<dyn SessionStore> = if options.scenario_files.is_empty() {
@@ -1096,7 +1096,7 @@ impl RealAgentDependencies {
     /// * `config` - Server configuration
     /// * `working_dir` - Working directory for agent sessions
     pub async fn new(config: ServerConfig, working_dir: PathBuf) -> Result<Self> {
-        let db = Arc::new(Database::open_in_memory()?);
+        let db = Arc::new(Database::open_in_memory().await?);
         let session_store = AcpBridgeSessionStore::new(working_dir);
 
         let state = AppState {

@@ -15,12 +15,26 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 /// Snapshot of the fleet inventory exposed by the access point.
+///
+/// Fleet inventory is tenant-scoped: each inventory is bound to a specific
+/// tenant and only contains hosts that belong to that tenant.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub struct FleetInventory {
     pub fleet: String,
     pub hosts: Vec<FleetHost>,
     pub generated_at: DateTime<Utc>,
+    /// The tenant this fleet inventory belongs to.
+    ///
+    /// All hosts in this inventory are bound to this tenant. Requests from
+    /// other tenants will not see this inventory or its hosts.
+    #[serde(default = "default_tenant_id")]
+    pub tenant_id: String,
+}
+
+/// Returns the default tenant ID (tenant zero) for single-user mode.
+fn default_tenant_id() -> String {
+    "00000000-0000-0000-0000-000000000000".to_string()
 }
 
 /// Convert configuration entries into fleet hosts, applying defaults where the
@@ -60,10 +74,21 @@ fn host_from_config(cfg: &FollowerConfig) -> FleetHost {
 }
 
 /// Build an inventory snapshot from configuration.
+///
+/// The returned inventory includes the tenant_id from the fleet configuration.
+/// If the fleet is not found in the configuration, the default tenant ID is used.
 pub fn inventory_snapshot(fleet: &str, followers: &[FleetFollowers]) -> FleetInventory {
+    // Find the tenant_id from the fleet configuration, defaulting to tenant zero
+    let tenant_id = followers
+        .iter()
+        .find(|f| f.fleet == fleet)
+        .map(|f| f.tenant_id.clone())
+        .unwrap_or_else(default_tenant_id);
+
     FleetInventory {
         fleet: fleet.to_string(),
         hosts: hosts_from_followers(fleet, followers),
         generated_at: std::time::SystemTime::now().into(),
+        tenant_id,
     }
 }

@@ -180,6 +180,7 @@ impl RepositoryService {
         // Get repository info from database
         let repo_record = db_manager
             .get_repository_by_id(repository_id.parse::<i64>()?)
+            .await
             .map_err(|e| anyhow::anyhow!("Database error: {}", e))?
             .ok_or_else(|| anyhow::anyhow!("Repository not found: {}", repository_id))?;
 
@@ -300,6 +301,7 @@ impl RepositoryService {
 
         let repo_record = db_manager
             .get_repository_by_id(repository_id.parse::<i64>()?)
+            .await
             .map_err(|e| anyhow::anyhow!("Database error: {}", e))?
             .ok_or_else(|| anyhow::anyhow!("Repository not found: {}", repository_id))?;
 

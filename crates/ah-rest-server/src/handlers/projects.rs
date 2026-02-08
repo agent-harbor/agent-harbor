@@ -35,7 +35,7 @@ pub async fn list_repositories(
 ) -> ServerResult<Json<Vec<Repository>>> {
     let db_manager = DatabaseManager::with_database((*state.db).clone());
 
-    let repo_records = db_manager.list_repositories().map_err(|err| {
+    let repo_records = db_manager.list_repositories().await.map_err(|err| {
         tracing::error!("Failed to list repositories from database: {}", err);
         crate::error::ServerError::Internal("failed to list repositories".into())
     })?;
