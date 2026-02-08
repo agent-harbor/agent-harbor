@@ -40,15 +40,12 @@
 //! ```
 
 use ah_command_trace_proto::{Request, Response, decode_ssz, encode_ssz};
+use ah_ipc::{BoxedIpcStream, IpcListener as PlatformListener};
 use futures::future::Future;
 use std::path::Path;
 use std::pin::Pin;
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-#[cfg(unix)]
-use tokio::net::{UnixListener as PlatformListener, UnixStream as PlatformStream};
-#[cfg(windows)]
-use tokio::net::{TcpListener as PlatformListener, TcpStream as PlatformStream};
 use tokio::sync::oneshot;
 use tracing::{debug, error, info};
 
@@ -110,23 +107,18 @@ impl CommandTraceServer {
             std::fs::remove_file(&self.socket_path)?;
         }
 
-        #[cfg(unix)]
-        let listener = PlatformListener::bind(&self.socket_path)?;
-        #[cfg(windows)]
-        let listener = PlatformListener::bind(command_trace_tcp_addr().as_str()).await?;
+        let mut listener = PlatformListener::bind(&self.socket_path)?;
 
         #[cfg(unix)]
         info!(?self.socket_path, "Command trace server listening");
         #[cfg(windows)]
-        info!(addr = %command_trace_tcp_addr(), "Command trace server listening");
+        info!(path = %self.socket_path.display(), "Command trace server listening");
 
         loop {
             // Use timeout to make the server cancellable
-            match tokio::time::timeout(std::time::Duration::from_millis(100), listener.accept())
-                .await
-            {
-                Ok(Ok((stream, addr))) => {
-                    debug!(?addr, "Accepted connection");
+            match tokio::time::timeout(std::time::Duration::from_millis(100), listener.accept()).await {
+                Ok(Ok(stream)) => {
+                    debug!("Accepted connection");
                     let handler = handler.clone();
                     tokio::spawn(async move {
                         if let Err(e) = Self::handle_connection(stream, handler).await {
@@ -159,7 +151,7 @@ impl CommandTraceServer {
 
     /// Handle a single client connection
     async fn handle_connection<F, Fut>(
-        mut stream: PlatformStream,
+        mut stream: BoxedIpcStream,
         handler: F,
     ) -> Result<(), ServerError>
     where
@@ -211,11 +203,6 @@ impl Drop for CommandTraceServer {
             let _ = std::fs::remove_file(&self.socket_path);
         }
     }
-}
-
-#[cfg(windows)]
-fn command_trace_tcp_addr() -> String {
-    std::env::var("AH_COMMAND_TRACE_TCP_ADDR").unwrap_or_else(|_| "127.0.0.1:43764".to_string())
 }
 
 /// Test utilities for the command trace server

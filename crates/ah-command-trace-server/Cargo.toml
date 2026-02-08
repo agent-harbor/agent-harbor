@@ -10,6 +10,7 @@ authors.workspace = true
 repository.workspace = true
 
 [dependencies]
+ah-ipc = { workspace = true }
 ah-command-trace-proto = { workspace = true }
 # SSZ serialization (matching agentfs-proto)
 ethereum_ssz = "0.8"
