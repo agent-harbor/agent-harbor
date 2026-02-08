@@ -170,15 +170,17 @@ pub(crate) fn handle_mouse_click_for_view(
     let visible_start = view_model.scroll_offset.as_usize();
     let clicked_row = visible_start + row as usize;
 
-    if clicked_row < view_model.total_rows() {
-        if is_in_gutter {
-            if let Some(snapshot) = view_model.find_nearest_snapshot(clicked_row) {
-                tracing::debug!("Clicked gutter snapshot marker: {}", snapshot.anchor_byte);
-                view_model.start_instruction_overlay(&clicked_row.to_string(), None);
-            }
-        } else if let Some(snapshot) = view_model.find_nearest_snapshot(clicked_row) {
-            tracing::debug!("Clicked near snapshot: {}", snapshot.anchor_byte);
-        } else {
+    if clicked_row < view_model.total_rows()
+        && is_in_gutter
+    {
+        // Clicking the gutter near a snapshot opens the instruction overlay
+        // for branching/continuing from that snapshot point.
+        // Clicking on the terminal content area does NOT open the overlay —
+        // this prevents accidental modal popups from single/double clicks
+        // in agent panes (e.g. Codex, Claude Code). The overlay is accessible
+        // via keyboard (Up arrow) or gutter snapshot clicks.
+        if let Some(snapshot) = view_model.find_nearest_snapshot(clicked_row) {
+            tracing::debug!("Clicked gutter snapshot marker: {}", snapshot.anchor_byte);
             view_model.start_instruction_overlay(&clicked_row.to_string(), None);
         }
     }
