@@ -2793,8 +2793,8 @@ esac
             vm.status_bar.status_message
         );
         assert!(
-            vm.settings.mouse_enabled(),
-            "global mouse capture should remain enabled so dashboard task controls stay clickable"
+            !vm.settings.mouse_enabled(),
+            "crossterm mouse capture should be disabled during tmux handoff so agent pane receives mouse events"
         );
         assert!(
             vm.is_dashboard_mouse_handoff_suspended(),
@@ -2929,8 +2929,8 @@ esac
         vm.perform_mouse_action(MouseAction::OpenTaskWindow(0));
 
         assert!(
-            vm.settings.mouse_enabled(),
-            "global mouse capture should remain enabled when focus lookup fails"
+            !vm.settings.mouse_enabled(),
+            "crossterm mouse capture should be disabled during tmux handoff even when focus lookup fails"
         );
         assert!(
             vm.is_dashboard_mouse_handoff_suspended(),
