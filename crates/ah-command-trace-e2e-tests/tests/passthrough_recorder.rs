@@ -4,6 +4,7 @@
 //! Passthrough recorder integration tests (without shim).
 //! These spawn the controlled helper under direct execution and emulate the
 //! session/follower sockets to validate backlog + live streaming behavior.
+#![cfg(unix)]
 
 use std::{io::Read, path::PathBuf, process::Stdio, sync::Arc, sync::Once, time::Duration};
 
