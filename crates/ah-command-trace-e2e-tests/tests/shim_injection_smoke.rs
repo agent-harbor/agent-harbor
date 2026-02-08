@@ -42,18 +42,33 @@ async fn shim_injection_smoke_with_socket() {
     // Create a temporary directory for the socket
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
     let socket_path = temp_dir.path().join("test_socket");
+    let _ = writeln!(
+        io::stderr(),
+        "[shim_injection_smoke_with_socket] socket_path={}",
+        socket_path.display()
+    );
 
     // Start the test server
     let server = TestServer::new(&socket_path);
+    let _ = writeln!(io::stderr(), "[shim_injection_smoke_with_socket] server created");
 
     // Run server and test concurrently
     let server_future = server.run();
     let test_future = async {
         // Give the server a moment to start
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let _ = writeln!(
+            io::stderr(),
+            "[shim_injection_smoke_with_socket] test future started"
+        );
 
         // Run the test helper with shim injection
         let test_helper_path = find_test_helper_path();
+        let _ = writeln!(
+            io::stderr(),
+            "[shim_injection_smoke_with_socket] helper={}",
+            test_helper_path.display()
+        );
         let output = ah_command_trace_e2e_tests::execute_test_scenario(
             &socket_path.to_string_lossy(),
             &test_helper_path.to_string_lossy(),
@@ -61,6 +76,13 @@ async fn shim_injection_smoke_with_socket() {
         )
         .await
         .expect("Failed to execute test scenario");
+        let _ = writeln!(
+            io::stderr(),
+            "[shim_injection_smoke_with_socket] output status={:?} stdout={}B stderr={}B",
+            output.status,
+            output.stdout.len(),
+            output.stderr.len()
+        );
 
         // Verify the helper ran successfully
         assert!(output.status.success(), "Test helper failed: {:?}", output);
@@ -76,13 +98,30 @@ async fn shim_injection_smoke_with_socket() {
 
     match result {
         Ok((server_result, _output)) => {
+            let _ = writeln!(
+                io::stderr(),
+                "[shim_injection_smoke_with_socket] join complete, checking server result"
+            );
             server_result.expect("Server failed");
             let messages = server.get_requests().await;
+            let _ = writeln!(
+                io::stderr(),
+                "[shim_injection_smoke_with_socket] received_requests={}",
+                messages.len()
+            );
 
             // Verify we received at least one message from the shim
             assert!(!messages.is_empty(), "No messages received from shim");
         }
-        Err(_) => panic!("Test timed out"),
+        Err(_) => {
+            let messages = server.get_requests().await;
+            let _ = writeln!(
+                io::stderr(),
+                "[shim_injection_smoke_with_socket] timeout, received_requests={}",
+                messages.len()
+            );
+            panic!("Test timed out");
+        }
     }
 }
 
