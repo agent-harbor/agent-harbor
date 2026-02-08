@@ -579,11 +579,12 @@ impl TaskCreateArgs {
             let working_copy_mode = Self::map_working_copy_mode(prepared_workspace.working_copy);
 
             // Initialize database manager
-            let db_manager = DatabaseManager::new().context("Failed to initialize database")?;
+            let db_manager = DatabaseManager::new().await.context("Failed to initialize database")?;
 
             // Get or create repository record
             let repo_id = db_manager
                 .get_or_create_repo(&repo)
+                .await
                 .context("Failed to get or create repository record")?;
 
             // Get or create agent record (primary agent from selection)
@@ -604,11 +605,13 @@ impl TaskCreateArgs {
                 });
             let agent_id = db_manager
                 .get_or_create_agent(&primary_agent.agent.software.to_string(), &primary_agent.agent.version)
+                .await
                 .context("Failed to get or create agent record")?;
 
             // Get or create runtime record
             let runtime_id = db_manager
                 .get_or_create_local_runtime()
+                .await
                 .context("Failed to get or create runtime record")?;
 
             // Generate session ID
@@ -721,6 +724,7 @@ impl TaskCreateArgs {
                 Arc::new(MockRestClient::new())
             } else {
                 create_task_manager_no_recording()
+                    .await
                     .map_err(|e| anyhow::anyhow!(e))
                     .unwrap_or_else(|err| {
                         tracing::warn!(error = %err, "Falling back to mock task manager");
@@ -784,6 +788,7 @@ impl TaskCreateArgs {
 
             db_manager
                 .create_session(&session_record)
+                .await
                 .context("Failed to create session record")?;
 
             // Create task launch params record (legacy session-centric tracking)
@@ -811,6 +816,7 @@ impl TaskCreateArgs {
 
             let task_id = db_manager
                 .create_task_record(&task_launch_params)
+                .await
                 .context("Failed to create task launch params record")?;
 
             // Log the created records for debugging
@@ -1772,8 +1778,8 @@ mod tests {
     }
 
     /// Tests task create records workspace metadata in database.
-    #[test]
-    fn integration_task_records_workspace_metadata() -> Result<()> {
+    #[tokio::test]
+    async fn integration_task_records_workspace_metadata() -> Result<()> {
         let ah_home_dir = reset_ah_home()?; // Isolated AH_HOME for DB inspection
         let (_temp_home, repo_dir, _remote_dir) = setup_git_repo_integration()?;
 
@@ -1792,18 +1798,17 @@ mod tests {
 
         assert!(status.success());
 
-        let db = ah_local_db::Database::open_default()?;
-        let conn = db.connection().lock().unwrap();
-        let mut stmt = conn
-            .prepare("SELECT agent_config, runtime_config FROM sessions LIMIT 1")
-            .unwrap();
-        let mut rows = stmt.query([])?;
-        let row = rows.next()?.expect("session row exists");
-        let agent_config: Option<String> = row.get(0)?;
-        let runtime_config: Option<String> = row.get(1)?;
+        let db = ah_local_db::Database::open_default().await?;
+        let tenant_ctx = ah_local_db::TenantContext::default();
+        let session_store = ah_local_db::SessionStore::new(db.pool(), &tenant_ctx);
 
-        let agent_config = agent_config.unwrap_or_default();
-        let runtime_config = runtime_config.unwrap_or_default();
+        // Query all sessions and get the first one
+        let sessions = session_store.list().await?;
+        let session = sessions.first().expect("session exists");
+
+        let agent_config = session.agent_config.as_deref().unwrap_or("");
+        let runtime_config = session.runtime_config.as_deref().unwrap_or("");
+
         assert!(
             agent_config.contains("delivery") && agent_config.contains("notifications"),
             "agent_config should carry delivery/notification metadata: {agent_config}"
