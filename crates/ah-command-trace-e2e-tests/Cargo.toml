@@ -36,6 +36,17 @@ nix = { version = "0.29", features = ["process", "signal"] }
 [target.'cfg(target_os = "macos")'.dependencies]
 core-foundation = "0.10"
 
+[target.'cfg(target_os = "windows")'.dependencies]
+detours-rs = "0.2.0"
+windows-sys = { version = "0.60", features = [
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_Storage_FileSystem",
+  "Win32_System_Console",
+  "Win32_System_Pipes",
+  "Win32_System_Threading",
+] }
+
 [[bin]]
 name = "passthrough_controlled"
 path = "src/bin/passthrough_controlled.rs"
