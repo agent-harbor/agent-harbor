@@ -10,6 +10,7 @@ use std::ffi::CString;
 use std::io::{self, Write};
 use std::process::{Command, Stdio};
 
+#[cfg(not(target_os = "windows"))]
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 2 {
@@ -39,7 +40,14 @@ fn main() {
     }
 }
 
+#[cfg(target_os = "windows")]
+fn main() {
+    eprintln!("spawn_tree helper is Unix-only in this test crate");
+    std::process::exit(1);
+}
+
 /// Create a process tree with various subprocess launch patterns
+#[cfg(not(target_os = "windows"))]
 fn spawn_tree(_args: &[String]) {
     let _ = writeln!(io::stderr(), "[spawn_tree] Starting process tree creation");
     let _ = writeln!(
@@ -98,6 +106,7 @@ fn spawn_tree(_args: &[String]) {
 }
 
 /// Test direct libc calls that should be intercepted by the shim
+#[cfg(not(target_os = "windows"))]
 fn test_direct_libc_calls() {
     let _ = writeln!(io::stderr(), "[spawn_tree] Testing direct libc calls");
 
@@ -149,6 +158,7 @@ fn test_direct_libc_calls() {
 }
 
 /// Spawn a nested child process that itself spawns a grandchild
+#[cfg(not(target_os = "windows"))]
 fn spawn_nested_child() {
     match unsafe { libc::fork() } {
         -1 => {
@@ -210,6 +220,7 @@ fn spawn_nested_child() {
 }
 
 /// Run stress test by spawning many process trees
+#[cfg(not(target_os = "windows"))]
 fn stress_test(args: &[String]) {
     if args.is_empty() {
         let _ = writeln!(io::stderr(), "Usage: stress_test <iterations>");

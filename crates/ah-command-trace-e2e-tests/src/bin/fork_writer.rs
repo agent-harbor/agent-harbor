@@ -5,6 +5,7 @@
 
 #![allow(clippy::print_stdout, clippy::print_stderr, clippy::disallowed_methods)]
 
+#[cfg(not(target_os = "windows"))]
 fn main() {
     println!("parent:before-fork");
 
@@ -34,4 +35,9 @@ fn main() {
             eprintln!("fork failed");
         }
     }
+}
+
+#[cfg(target_os = "windows")]
+fn main() {
+    eprintln!("fork_writer helper is Unix-only in this test crate");
 }
