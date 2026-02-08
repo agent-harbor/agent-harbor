@@ -3,6 +3,9 @@
 
 use ah_command_trace_server::test_utils::TestServer;
 use ci_skip_tracker::skip_in_ci_async;
+use serial_test::serial;
+use ci_skip_tracker::skip_in_ci_async;
+use serial_test::serial;
 use std::io::{self, Write};
 use std::path::PathBuf;
 use tempfile::TempDir;
@@ -13,6 +16,7 @@ use tempfile::TempDir;
     ignore
 )]
 #[tokio::test]
+#[serial]
 async fn shim_injection_smoke_basic() {
     // Run the test helper with shim injection but no socket server
     // This tests that the shim loads and the program still runs
@@ -35,6 +39,7 @@ async fn shim_injection_smoke_basic() {
     ignore
 )]
 #[tokio::test]
+#[serial]
 async fn shim_injection_smoke_with_socket() {
     // Skip in CI environments where shim injection may not work
     skip_in_ci_async!("shim injection not available in CI environment");
@@ -131,6 +136,7 @@ async fn shim_injection_smoke_with_socket() {
     ignore
 )]
 #[tokio::test]
+#[serial]
 async fn shim_disabled_dormant() {
     // Create a temporary directory for the socket (should not be used)
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
@@ -188,6 +194,7 @@ async fn shim_disabled_dormant() {
 /// Test that the shim tears down cleanly when the target exits immediately
 #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), ignore)]
 #[tokio::test]
+#[serial]
 async fn shim_teardown_clean_exit() {
     // Skip in CI environments where shim injection may not work
     skip_in_ci_async!("shim injection not available in CI environment");
@@ -248,6 +255,7 @@ async fn shim_teardown_clean_exit() {
 /// Test that the shim tears down cleanly when the target calls _exit
 #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), ignore)]
 #[tokio::test]
+#[serial]
 async fn shim_teardown_underscore_exit() {
     // Skip in CI environments where shim injection may not work
     skip_in_ci_async!("shim injection not available in CI environment");
@@ -384,8 +392,12 @@ fn find_spawn_tree_path() -> PathBuf {
 }
 
 /// Test that the shim records spawn tree process creation
-#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), ignore)]
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "linux", target_os = "windows")),
+    ignore
+)]
 #[tokio::test]
+#[serial]
 async fn shim_records_spawn_tree() {
     // Skip in CI environments where shim injection may not work
     skip_in_ci_async!("shim injection not available in CI environment");
@@ -483,8 +495,12 @@ async fn shim_records_spawn_tree() {
 }
 
 /// Test that the shim can handle a burst of subprocess creation without socket backpressure errors
-#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), ignore)]
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "linux", target_os = "windows")),
+    ignore
+)]
 #[tokio::test]
+#[serial]
 async fn shim_stress_test_burst_subprocesses() {
     // Skip in CI environments where shim injection may not work
     skip_in_ci_async!("shim injection not available in CI environment");
@@ -571,6 +587,7 @@ async fn shim_stress_test_burst_subprocesses() {
 /// Test that the shim can capture processes launched by shells and interpreters
 #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), ignore)]
 #[tokio::test]
+#[serial]
 async fn shim_shell_and_interpreter_coverage() {
     // Skip in CI environments where shim injection may not work
     skip_in_ci_async!("shim injection not available in CI environment");
