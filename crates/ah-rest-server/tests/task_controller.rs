@@ -51,7 +51,7 @@ fn make_request() -> CreateTaskRequest {
 /// Verifies task controller pause/resume updates session status.
 #[tokio::test]
 async fn task_controller_pause_resume_updates_status() {
-    let db = Arc::new(Database::open_in_memory().expect("db"));
+    let db = Arc::new(Database::open_in_memory().await.expect("db"));
     let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
     let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&session_store), None);
 
@@ -71,7 +71,7 @@ async fn task_controller_pause_resume_updates_status() {
 /// Verifies inject_message stub does not error when backend is unavailable.
 #[tokio::test]
 async fn task_controller_inject_message_stub_is_non_fatal() {
-    let db = Arc::new(Database::open_in_memory().expect("db"));
+    let db = Arc::new(Database::open_in_memory().await.expect("db"));
     let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
     let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&session_store), None);
 

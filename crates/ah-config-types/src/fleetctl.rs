@@ -43,6 +43,9 @@ pub struct FollowerConfig {
 }
 
 /// Optional collection of followers grouped under a fleet.
+///
+/// In multi-tenant mode, each fleet is bound to a single tenant. This ensures
+/// that fleet members share the same tenant and cannot access cross-tenant data.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub struct FleetFollowers {
@@ -51,4 +54,22 @@ pub struct FleetFollowers {
     /// Followers attached to this fleet.
     #[serde(default)]
     pub followers: Vec<FollowerConfig>,
+    /// The tenant this fleet belongs to.
+    ///
+    /// All followers in this fleet are bound to this tenant. In single-user mode,
+    /// this defaults to the nil UUID (00000000-0000-0000-0000-000000000000).
+    ///
+    /// # Security
+    ///
+    /// This value is used to enforce tenant isolation:
+    /// - Executors can only run tasks from their bound tenant
+    /// - Fleet inventory is scoped to the tenant
+    /// - Cross-tenant access attempts are rejected
+    #[serde(default = "default_tenant_id")]
+    pub tenant_id: String,
+}
+
+/// Returns the default tenant ID (tenant zero) for single-user mode.
+fn default_tenant_id() -> String {
+    "00000000-0000-0000-0000-000000000000".to_string()
 }

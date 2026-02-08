@@ -595,12 +595,9 @@ impl SessionStore for DatabaseSessionStore {
 
                 {
                     // DB writes scoped to avoid holding the connection across awaits
-                    let conn =
-                        self.db.connection().lock().map_err(|e| {
-                            anyhow::anyhow!("Failed to get database connection: {}", e)
-                        })?;
-                    let session_store = DbSessionStore::new(&conn);
-                    let task_store = DbTaskStore::new(&conn);
+                    let tenant = ah_local_db::TenantContext::default();
+                    let session_store = DbSessionStore::new(self.db.pool(), &tenant);
+                    let task_store = DbTaskStore::new(self.db.pool(), &tenant);
 
                     let session_record = SessionRecord {
                         id: session_id.clone(),
@@ -627,7 +624,7 @@ impl SessionStore for DatabaseSessionStore {
                             serde_json::to_string(&request.runtime).unwrap_or("{}".to_string()),
                         ),
                     };
-                    session_store.insert(&session_record)?;
+                    session_store.insert(&session_record).await?;
 
                     let task_launch_params = TaskLaunchParamsRecord {
                         id: 0, // Will be set by database
@@ -651,7 +648,7 @@ impl SessionStore for DatabaseSessionStore {
                         chatgpt_username: None,
                         codex_workspace: None,
                     };
-                    task_store.insert(&task_launch_params)?;
+                    task_store.insert(&task_launch_params).await?;
                 }
 
                 session_ids.push(session_id.clone());
@@ -677,16 +674,13 @@ impl SessionStore for DatabaseSessionStore {
     }
 
     async fn get_session(&self, session_id: &str) -> anyhow::Result<Option<InternalSession>> {
-        let conn = self
-            .db
-            .connection()
-            .lock()
-            .map_err(|e| anyhow::anyhow!("Failed to get database connection: {}", e))?;
-        let session_store = DbSessionStore::new(&conn);
-        let task_store = DbTaskStore::new(&conn);
+        let tenant = ah_local_db::TenantContext::default();
+                    let session_store = DbSessionStore::new(self.db.pool(), &tenant);
+        let tenant = ah_local_db::TenantContext::default();
+                    let task_store = DbTaskStore::new(self.db.pool(), &tenant);
 
-        if let Some(session_record) = session_store.get(session_id)? {
-            let task_record = task_store.get_by_session(session_id)?;
+        if let Some(session_record) = session_store.get(session_id).await? {
+            let task_record = task_store.get_by_session(session_id).await?;
             let internal_session = Self::record_to_internal_session(session_record, task_record);
             Ok(Some(internal_session))
         } else {
@@ -701,13 +695,9 @@ impl SessionStore for DatabaseSessionStore {
     ) -> anyhow::Result<()> {
         let record = Self::internal_session_to_record(session);
         {
-            let conn = self
-                .db
-                .connection()
-                .lock()
-                .map_err(|e| anyhow::anyhow!("Failed to get database connection: {}", e))?;
-            let session_store = DbSessionStore::new(&conn);
-            session_store.update(&record)?;
+            let tenant = ah_local_db::TenantContext::default();
+                    let session_store = DbSessionStore::new(self.db.pool(), &tenant);
+            session_store.update(&record).await?;
         }
 
         // If status changed, emit event
@@ -731,30 +721,23 @@ impl SessionStore for DatabaseSessionStore {
     }
 
     async fn delete_session(&self, session_id: &str) -> anyhow::Result<()> {
-        let conn = self
-            .db
-            .connection()
-            .lock()
-            .map_err(|e| anyhow::anyhow!("Failed to get database connection: {}", e))?;
-        let session_store = DbSessionStore::new(&conn);
-        session_store.delete(session_id)?;
+        let tenant = ah_local_db::TenantContext::default();
+                    let session_store = DbSessionStore::new(self.db.pool(), &tenant);
+        session_store.delete(session_id).await?;
         Ok(())
     }
 
     async fn list_sessions(&self, filters: &FilterQuery) -> anyhow::Result<Vec<Session>> {
-        let conn = self
-            .db
-            .connection()
-            .lock()
-            .map_err(|e| anyhow::anyhow!("Failed to get database connection: {}", e))?;
-        let session_store = DbSessionStore::new(&conn);
-        let task_store = DbTaskStore::new(&conn);
+        let tenant = ah_local_db::TenantContext::default();
+                    let session_store = DbSessionStore::new(self.db.pool(), &tenant);
+        let tenant = ah_local_db::TenantContext::default();
+                    let task_store = DbTaskStore::new(self.db.pool(), &tenant);
 
-        let session_records = session_store.list()?;
+        let session_records = session_store.list().await?;
         let mut sessions = Vec::new();
 
         for record in session_records {
-            let task_record = task_store.get_by_session(&record.id)?;
+            let task_record = task_store.get_by_session(&record.id).await?;
             let internal_session = Self::record_to_internal_session(record, task_record);
             sessions.push(internal_session.session);
         }

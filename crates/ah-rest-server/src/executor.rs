@@ -1894,7 +1894,7 @@ mod tests {
     /// Verifies inject_message forwards input to the recorder socket.
     #[tokio::test]
     async fn inject_message_forwards_to_recorder_socket() -> anyhow::Result<()> {
-        let db = Arc::new(Database::open_in_memory()?);
+        let db = Arc::new(Database::open_in_memory().await?);
         let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
         let socket_dir = tempfile::tempdir()?;
         let prior_socket_dir = std::env::var("AH_SOCKET_DIR").ok();
@@ -1946,7 +1946,7 @@ mod tests {
     async fn pty_stream_backlog_and_live_updates_are_recorded() -> anyhow::Result<()> {
         use tokio::time::Duration;
 
-        let db = Arc::new(Database::open_in_memory()?);
+        let db = Arc::new(Database::open_in_memory().await?);
         let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
         let socket_dir = tempfile::tempdir()?;
         let prior_socket_dir = std::env::var("AH_SOCKET_DIR").ok();
@@ -2002,7 +2002,7 @@ mod tests {
     /// Verifies inject_bytes writes raw bytes without appending newline.
     #[tokio::test]
     async fn inject_bytes_writes_raw_without_newline() -> anyhow::Result<()> {
-        let db = Arc::new(Database::open_in_memory()?);
+        let db = Arc::new(Database::open_in_memory().await?);
         let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
         let socket_dir = tempfile::tempdir()?;
         let prior_socket_dir = std::env::var("AH_SOCKET_DIR").ok();
@@ -2050,7 +2050,7 @@ mod tests {
     /// Verifies CommandTraceBridge is instantiated when command tracing is enabled.
     #[tokio::test]
     async fn command_trace_bridge_starts_when_enabled() -> anyhow::Result<()> {
-        let db = Arc::new(Database::open_in_memory()?);
+        let db = Arc::new(Database::open_in_memory().await?);
         let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
         let socket_dir = tempfile::tempdir()?;
         let prior_socket_dir = std::env::var("AH_SOCKET_DIR").ok();
@@ -2130,7 +2130,7 @@ mod tests {
     /// Verifies CommandTraceBridge is NOT instantiated when command tracing is disabled.
     #[tokio::test]
     async fn command_trace_bridge_disabled_by_default() -> anyhow::Result<()> {
-        let db = Arc::new(Database::open_in_memory()?);
+        let db = Arc::new(Database::open_in_memory().await?);
         let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
 
         // Create executor with default options (command tracing disabled)
@@ -2276,7 +2276,7 @@ mod tests {
     /// Verifies ShimEventAdapter is created when command trace bridge starts.
     #[tokio::test]
     async fn shim_event_adapter_is_created_with_bridge() -> anyhow::Result<()> {
-        let db = Arc::new(Database::open_in_memory()?);
+        let db = Arc::new(Database::open_in_memory().await?);
         let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
         let socket_dir = tempfile::tempdir()?;
         let prior_socket_dir = std::env::var("AH_SOCKET_DIR").ok();
@@ -2513,7 +2513,7 @@ mod tests {
     /// Verifies timeline is persisted to session store on cleanup.
     #[tokio::test]
     async fn timeline_persisted_on_cleanup() -> anyhow::Result<()> {
-        let db = Arc::new(Database::open_in_memory()?);
+        let db = Arc::new(Database::open_in_memory().await?);
         let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
         let socket_dir = tempfile::tempdir()?;
         let prior_socket_dir = std::env::var("AH_SOCKET_DIR").ok();
@@ -2587,7 +2587,7 @@ mod tests {
     /// and filtered snapshot policy are enabled.
     #[tokio::test]
     async fn filtered_snapshot_policy_instantiated_when_enabled() -> anyhow::Result<()> {
-        let db = Arc::new(Database::open_in_memory()?);
+        let db = Arc::new(Database::open_in_memory().await?);
         let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
         let socket_dir = tempfile::tempdir()?;
         let prior_socket_dir = std::env::var("AH_SOCKET_DIR").ok();
@@ -2652,7 +2652,7 @@ mod tests {
     /// Verifies FilteredSnapshotPolicy is NOT instantiated when disabled.
     #[tokio::test]
     async fn filtered_snapshot_policy_not_instantiated_when_disabled() -> anyhow::Result<()> {
-        let db = Arc::new(Database::open_in_memory()?);
+        let db = Arc::new(Database::open_in_memory().await?);
         let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
         let socket_dir = tempfile::tempdir()?;
         let prior_socket_dir = std::env::var("AH_SOCKET_DIR").ok();
@@ -2708,7 +2708,7 @@ mod tests {
     /// Verifies that adding expected events to the policy works correctly.
     #[tokio::test]
     async fn add_expected_event_to_policy() -> anyhow::Result<()> {
-        let db = Arc::new(Database::open_in_memory()?);
+        let db = Arc::new(Database::open_in_memory().await?);
         let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
         let socket_dir = tempfile::tempdir()?;
         let prior_socket_dir = std::env::var("AH_SOCKET_DIR").ok();
@@ -2770,7 +2770,7 @@ mod tests {
     /// Verifies that check_filtered_snapshot returns correct decisions.
     #[tokio::test]
     async fn check_filtered_snapshot_decision() -> anyhow::Result<()> {
-        let db = Arc::new(Database::open_in_memory()?);
+        let db = Arc::new(Database::open_in_memory().await?);
         let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
         let socket_dir = tempfile::tempdir()?;
         let prior_socket_dir = std::env::var("AH_SOCKET_DIR").ok();
@@ -2856,7 +2856,7 @@ mod tests {
     /// Verifies that observed events NOT in expected timeline don't trigger snapshots.
     #[tokio::test]
     async fn spurious_events_filtered_out() -> anyhow::Result<()> {
-        let db = Arc::new(Database::open_in_memory()?);
+        let db = Arc::new(Database::open_in_memory().await?);
         let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
         let socket_dir = tempfile::tempdir()?;
         let prior_socket_dir = std::env::var("AH_SOCKET_DIR").ok();

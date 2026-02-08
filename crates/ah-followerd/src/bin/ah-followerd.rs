@@ -3,7 +3,7 @@
 
 use ah_config_types::fleetctl::{FleetCtlConfig, FleetFollowers, FollowerConfig};
 use ah_domain_types::{OperatingSystem, Tag};
-use ah_followerd::{FollowerRuntime, enroll, host_from_config, parse_tag};
+use ah_followerd::{FollowerRuntime, host_from_config, parse_tag};
 use ah_logging::{CliLogLevel, CliLoggingArgs};
 use anyhow::Result;
 use clap::Parser;
@@ -111,7 +111,9 @@ fn main() -> Result<()> {
         });
 
     let host = host_from_config(&follower_cfg);
-    let record = enroll(host.clone());
+    // TODO(M5): In multi-tenant mode, extract tenant_id from enrollment token (JWT)
+    // For now, use the default tenant for single-user mode compatibility.
+    let record = ah_followerd::enroll_default_tenant(host.clone());
     info!(
         component = "ah-followerd",
         fleet = %fleet,

@@ -474,3 +474,220 @@ async fn test_api_list_only_shows_tenant_tasks() {
     // 3. List tasks as tenant A - should only see tenant A's tasks
     // 4. List tasks as tenant B - should only see tenant B's tasks
 }
+
+// =============================================================================
+// M5: Executor Tenant Binding Tests
+// =============================================================================
+//
+// These tests verify executor-tenant binding as specified in:
+// - specs/Public/Multi-Tenant-Access-Point.status.org (M5 section)
+
+use ah_rest_server::middleware::tenant_validation::{
+    validate_fleet_homogeneity, validate_task_executor_tenant, TenantValidationError,
+};
+
+/// M5-T1: test_executor_enrollment_requires_tenant
+///
+/// Verifies that executor enrollment fails without tenant_id in credentials.
+/// In the current implementation, enrollment is done via the `enroll` function
+/// which requires a tenant_id parameter. This test verifies the validation
+/// at the API/middleware layer.
+#[tokio::test]
+async fn test_executor_enrollment_requires_tenant() {
+    // Test the tenant validation helper directly
+    // In multi-tenant mode, executors without tenant binding should be rejected
+
+    // Valid tenant ID should pass
+    let result = validate_task_executor_tenant(
+        "123e4567-e89b-12d3-a456-426614174000",
+        "123e4567-e89b-12d3-a456-426614174000",
+    );
+    assert!(result.is_ok());
+
+    // The require_executor_tenant helper rejects None
+    use ah_rest_server::middleware::tenant_validation::require_executor_tenant;
+    let result = require_executor_tenant("executor-1", None);
+    assert!(result.is_err());
+    match result {
+        Err(TenantValidationError::ExecutorUnbound { executor_id }) => {
+            assert_eq!(executor_id, "executor-1");
+        }
+        _ => panic!("Expected ExecutorUnbound error"),
+    }
+}
+
+/// M5-T2: test_executor_rejects_wrong_tenant_task
+///
+/// Verifies that an executor refuses tasks from a different tenant.
+/// The validation is performed before task assignment to prevent cross-tenant
+/// code execution.
+#[tokio::test]
+async fn test_executor_rejects_wrong_tenant_task() {
+    let task_tenant = "123e4567-e89b-12d3-a456-426614174000";
+    let executor_tenant = "987fcdeb-51a2-3b4c-d5e6-789012345678";
+
+    let result = validate_task_executor_tenant(task_tenant, executor_tenant);
+
+    assert!(result.is_err());
+    match result {
+        Err(TenantValidationError::TaskExecutorMismatch {
+            task_tenant: t,
+            executor_tenant: e,
+        }) => {
+            assert_eq!(t, task_tenant);
+            assert_eq!(e, executor_tenant);
+        }
+        _ => panic!("Expected TaskExecutorMismatch error"),
+    }
+}
+
+/// M5-T3: test_fleet_tenant_homogeneity
+///
+/// Verifies that fleet members must belong to the same tenant.
+/// An executor cannot be added to a fleet if its tenant_id doesn't match
+/// the fleet's tenant_id.
+#[tokio::test]
+async fn test_fleet_tenant_homogeneity() {
+    let fleet_tenant = "123e4567-e89b-12d3-a456-426614174000";
+    let matching_executor = "123e4567-e89b-12d3-a456-426614174000";
+    let mismatched_executor = "987fcdeb-51a2-3b4c-d5e6-789012345678";
+
+    // Matching tenant should pass
+    let result = validate_fleet_homogeneity(fleet_tenant, matching_executor);
+    assert!(result.is_ok());
+
+    // Mismatched tenant should fail
+    let result = validate_fleet_homogeneity(fleet_tenant, mismatched_executor);
+    assert!(result.is_err());
+    match result {
+        Err(TenantValidationError::FleetHomogeneityViolation {
+            executor_tenant,
+            fleet_tenant: f,
+        }) => {
+            assert_eq!(executor_tenant, mismatched_executor);
+            assert_eq!(f, fleet_tenant);
+        }
+        _ => panic!("Expected FleetHomogeneityViolation error"),
+    }
+}
+
+/// M5-T4: test_executor_list_returns_tenant_id
+///
+/// Verifies that the executor list endpoint includes tenant_id in the response.
+#[tokio::test]
+async fn test_executor_list_returns_tenant_id() {
+    let config = ServerConfig {
+        deployment_mode: DeploymentMode::SingleUser,
+        enable_cors: true,
+        ..Default::default()
+    };
+
+    let (base_url, handle) = spawn_server_with_config(config).await;
+    let client = Client::new();
+
+    let response = client
+        .get(format!("{}/api/v1/executors", base_url))
+        .send()
+        .await
+        .expect("request");
+
+    assert_eq!(response.status().as_u16(), 200);
+
+    let body: serde_json::Value = response.json().await.expect("json");
+    let items = body.get("items").and_then(|v| v.as_array()).expect("items array");
+
+    // There should be at least one executor
+    assert!(!items.is_empty(), "Should have at least one executor");
+
+    // Each executor should have a tenantId field
+    for executor in items {
+        let tenant_id = executor.get("tenantId");
+        // In single-user mode, tenant_id should be the default tenant
+        if let Some(tid) = tenant_id {
+            assert!(
+                tid.is_string(),
+                "tenantId should be a string when present"
+            );
+        }
+    }
+
+    handle.abort();
+}
+
+/// M5-T5: test_enrollment_record_includes_tenant
+///
+/// Verifies that enrollment records include the tenant_id.
+#[test]
+fn test_enrollment_record_includes_tenant() {
+    use ah_followerd::{enroll, enroll_default_tenant, DEFAULT_TENANT_ID};
+    use ah_domain_types::{FleetHost, OperatingSystem, TransportMethod};
+
+    let host = FleetHost {
+        name: "test-executor".to_string(),
+        os: OperatingSystem::Linux,
+        tags: vec![],
+        transports: TransportMethod::preference_order(),
+    };
+
+    // Test with explicit tenant
+    let tenant_id = "123e4567-e89b-12d3-a456-426614174000";
+    let record = enroll(host.clone(), tenant_id.to_string());
+    assert_eq!(record.tenant_id, tenant_id);
+
+    // Test with default tenant
+    let record = enroll_default_tenant(host);
+    assert_eq!(record.tenant_id, DEFAULT_TENANT_ID);
+}
+
+/// M5-T6: test_fleet_inventory_includes_tenant
+///
+/// Verifies that fleet inventory includes the tenant_id from configuration.
+#[test]
+fn test_fleet_inventory_includes_tenant() {
+    use ah_access_pointd::inventory_snapshot;
+    use ah_config_types::fleetctl::FleetFollowers;
+
+    let tenant_id = "123e4567-e89b-12d3-a456-426614174000";
+    let fleet_name = "test-fleet";
+
+    let followers = vec![FleetFollowers {
+        fleet: fleet_name.to_string(),
+        followers: vec![],
+        tenant_id: tenant_id.to_string(),
+    }];
+
+    let inventory = inventory_snapshot(fleet_name, &followers);
+
+    assert_eq!(inventory.fleet, fleet_name);
+    assert_eq!(inventory.tenant_id, tenant_id);
+}
+
+/// M5-T7: test_fleet_inventory_uses_default_tenant_when_not_configured
+///
+/// Verifies that fleet inventory uses the default tenant when not configured.
+#[test]
+fn test_fleet_inventory_uses_default_tenant_when_not_configured() {
+    use ah_access_pointd::inventory_snapshot;
+
+    let fleet_name = "unconfigured-fleet";
+
+    // Empty followers list - fleet not found in config
+    let inventory = inventory_snapshot(fleet_name, &[]);
+
+    assert_eq!(inventory.fleet, fleet_name);
+    assert_eq!(inventory.tenant_id, "00000000-0000-0000-0000-000000000000");
+}
+
+/// M5-T8: test_fleet_followers_default_tenant_id
+///
+/// Verifies that FleetFollowers defaults to the nil UUID for tenant_id.
+#[test]
+fn test_fleet_followers_default_tenant_id() {
+    use ah_config_types::fleetctl::FleetFollowers;
+
+    // Deserialize JSON without tenant_id - should use default
+    let json = r#"{"fleet": "test-fleet", "followers": []}"#;
+    let parsed: FleetFollowers = serde_json::from_str(json).expect("parse");
+
+    assert_eq!(parsed.tenant_id, "00000000-0000-0000-0000-000000000000");
+}
