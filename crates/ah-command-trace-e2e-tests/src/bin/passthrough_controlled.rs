@@ -13,10 +13,12 @@
 
 use std::{
     io::{BufRead, Read, Write},
-    os::unix::net::UnixListener,
     time::Duration,
 };
+#[cfg(not(target_os = "windows"))]
+use std::os::unix::net::UnixListener;
 
+#[cfg(not(target_os = "windows"))]
 fn main() -> std::io::Result<()> {
     let control_path =
         std::env::var("CONTROL_SOCKET").expect("CONTROL_SOCKET must be set by the test harness");
@@ -70,6 +72,12 @@ fn main() -> std::io::Result<()> {
         }
     }
 
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn main() -> std::io::Result<()> {
+    eprintln!("passthrough_controlled helper is Unix-only in this test crate");
     Ok(())
 }
 
