@@ -5,6 +5,7 @@
 //! Simulates a recorder session socket, launches the follower CLI (`ah show-sandbox-execution`),
 //! injects input from the follower, and ensures echoed output is seen by the follower. This
 //! exercises the session-socket framing (PtyData + InjectInput) end-to-end.
+#![cfg(unix)]
 
 use ah_core::task_manager_wire::TaskManagerMessage;
 use anyhow::Result;

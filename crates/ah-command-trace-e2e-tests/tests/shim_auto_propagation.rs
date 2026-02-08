@@ -22,6 +22,18 @@ fn chunk_contains(requests: &[Request], needle: &str) -> bool {
     })
 }
 
+fn has_command_start_executable(requests: &[Request], needle: &str) -> bool {
+    requests.iter().any(|r| {
+        if let Request::CommandStart(start) = r {
+            String::from_utf8_lossy(&start.executable)
+                .to_lowercase()
+                .contains(needle)
+        } else {
+            false
+        }
+    })
+}
+
 /// Verifies that shim propagates to grandchild processes automatically.
 #[cfg_attr(
     target_os = "macos",
@@ -42,13 +54,27 @@ async fn indirect_children_keep_the_shim_loaded() {
 
     let shim = find_shim_path();
 
-    // python3 (shim-loaded) -> python3 (shim-propagated) -> stdout marker
+    // python (shim-loaded) -> python (shim-propagated) -> stdout marker
+    #[cfg(not(windows))]
     let script = r#"
 import subprocess, sys
-subprocess.run(["python3", "-c", "print('AUTO_PROP_GRANDCHILD')"], check=True)
+subprocess.run([sys.executable, "-c", "print('AUTO_PROP_GRANDCHILD')"], check=True)
 sys.stderr.flush()
 "#;
+    #[cfg(windows)]
+    let cmd_exe =
+        std::env::var("ComSpec").unwrap_or_else(|_| "C:\\Windows\\System32\\cmd.exe".to_string());
+    #[cfg(windows)]
+    let output = inject_shim_and_run(
+        &shim,
+        socket_path.to_string_lossy().as_ref(),
+        &cmd_exe,
+        &["/C", "cmd /C echo AUTO_PROP_GRANDCHILD"],
+    )
+    .await
+    .expect("cmd launch");
 
+    #[cfg(not(windows))]
     let output = inject_shim_and_run(
         &shim,
         socket_path.to_string_lossy().as_ref(),
@@ -60,7 +86,7 @@ sys.stderr.flush()
 
     assert!(
         output.status.success(),
-        "python3 should succeed: stdout={:?}, stderr={:?}",
+        "launcher should succeed: stdout={:?}, stderr={:?}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
@@ -71,6 +97,13 @@ sys.stderr.flush()
     let requests = server_handle.get_requests().await;
     server_task.abort();
 
+    #[cfg(windows)]
+    assert!(
+        has_command_start_executable(&requests, "cmd.exe"),
+        "expected propagated CommandStart from cmd grandchild; saw {:?}",
+        requests
+    );
+    #[cfg(not(windows))]
     assert!(
         chunk_contains(&requests, "AUTO_PROP_GRANDCHILD"),
         "expected stdout chunk from grandchild; saw {:?}",
