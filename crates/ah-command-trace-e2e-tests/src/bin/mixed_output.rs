@@ -1,13 +1,12 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::fs::File;
 use std::io::{IoSlice, Write};
+#[cfg(not(target_os = "windows"))]
+use std::fs::File;
 #[cfg(not(target_os = "windows"))]
 use std::os::unix::io::{AsRawFd, FromRawFd};
 
-#[allow(clippy::print_stdout, clippy::print_stderr, clippy::disallowed_methods)]
-#[cfg(not(target_os = "windows"))]
 fn main() -> std::io::Result<()> {
     // 1. Write to stdout using write
     println!("Hello stdout from mixed_output");
@@ -45,6 +44,8 @@ fn main() -> std::io::Result<()> {
     let _ = stdout_lock.write_vectored(&bufs)?;
     stdout_lock.flush()?;
 
+    #[cfg(not(target_os = "windows"))]
+    {
     // 5. Duplicate stdout to FD 7 and write
     let stdout_fd = std::io::stdout().as_raw_fd();
     unsafe {
@@ -57,18 +58,12 @@ fn main() -> std::io::Result<()> {
 
     // Close FD 7
     drop(fd7);
+    }
 
     // 6. ANSI control codes and binary data
     stdout_lock.write_all(b"\x1b[31mRed Text\x1b[0m\n")?;
     stdout_lock.write_all(b"\x00\x01\x02\x03 Binary Data \xff\xfe\n")?;
     stdout_lock.flush()?;
 
-    Ok(())
-}
-
-#[allow(clippy::print_stderr, clippy::disallowed_methods)]
-#[cfg(target_os = "windows")]
-fn main() -> std::io::Result<()> {
-    eprintln!("mixed_output helper is Unix-only in this test crate");
     Ok(())
 }

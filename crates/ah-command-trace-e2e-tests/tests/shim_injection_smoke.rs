@@ -572,17 +572,17 @@ async fn shim_stress_test_burst_subprocesses() {
                 }
             }
 
-            // Verify we received a reasonable number of CommandStart messages
-            // The stress test creates 200 subprocesses in a burst, plus the parent process
-            // We expect at least 150 to account for timing and possible duplicates
+            // Verify we received a reasonable number of CommandStart messages.
+            // The stress test currently launches 20 short-lived subprocesses.
+            let expected_min = 20usize;
             let _ = writeln!(
                 io::stderr(),
                 "Received {} CommandStart messages",
                 command_starts.len()
             );
             assert!(
-                command_starts.len() >= 20,
-                "Expected at least 150 CommandStart messages, got {}",
+                command_starts.len() >= expected_min,
+                "Expected at least {expected_min} CommandStart messages, got {}",
                 command_starts.len()
             );
         }
