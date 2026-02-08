@@ -59,6 +59,7 @@ members = [
   "crates/ah-fs-snapshots-zfs",
   "crates/ah-harness-containers",
   "crates/ah-harness-vm",
+  "crates/ah-ipc",
   "crates/ah-local-db",
   "crates/ah-logging",
   "crates/ah-macos-launcher",
@@ -202,6 +203,7 @@ ah-fs-snapshots-traits = { path = "./crates/ah-fs-snapshots-traits" }
 ah-fs-snapshots-zfs = { path = "./crates/ah-fs-snapshots-zfs" }
 ah-harness-local = { path = "./tests/fleet-connectivity-harness-local" }
 ah-harness-vm = { path = "./crates/ah-harness-vm" }
+ah-ipc = { path = "./crates/ah-ipc" }
 ah-local-db = { path = "./crates/ah-local-db" }
 ah-logging = { path = "./crates/ah-logging" }
 ah-macos-launcher = { path = "./crates/ah-macos-launcher" }
