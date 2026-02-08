@@ -974,11 +974,26 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
             &theme,
         );
 
-        // Set up terminal for rendering
+        // Set up terminal for rendering.
+        //
+        // Mouse capture is intentionally DISABLED. When crossterm's EnableMouseCapture
+        // is active, the pane's mouse_any_flag is set and tmux forwards all mouse events
+        // to the application instead of handling them. This prevents:
+        //   - Text selection via tmux copy-mode (drag to select, release to keep)
+        //   - tmux's WheelUpPane copy-mode entry for scroll
+        //
+        // With mouse capture OFF, tmux handles mouse events directly through the
+        // bindings installed by install_tmux_mouse_pane_navigation_bindings():
+        //   - MouseDrag1Pane → copy-mode -M (text selection)
+        //   - WheelUpPane → copy-mode + scroll replay
+        //   - MouseDown1Pane → select-pane (click to focus)
+        //
+        // Keyboard scroll (PageUp/PageDown) still works through the session viewer's
+        // own frame scrollback system for browsing agent TUI history.
         let mut config = TerminalConfig::minimal();
         debug!("Setting up terminal");
         config.install_signal_handlers = false; // We already set up signal handlers above
-        config.mouse_capture = true; // Enable mouse capture for scrolling
+        config.mouse_capture = false;
         terminal::setup_terminal(config)
             .map_err(|e| anyhow::anyhow!("Failed to setup terminal: {}", e))?;
         let backend = ratatui::backend::CrosstermBackend::new(std::io::stdout());
