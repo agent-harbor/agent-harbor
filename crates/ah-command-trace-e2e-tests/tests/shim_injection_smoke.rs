@@ -8,7 +8,10 @@ use std::path::PathBuf;
 use tempfile::TempDir;
 
 /// Test that the shim can be injected and the program runs
-#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), ignore)]
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "linux", target_os = "windows")),
+    ignore
+)]
 #[tokio::test]
 async fn shim_injection_smoke_basic() {
     // Run the test helper with shim injection but no socket server
@@ -27,7 +30,10 @@ async fn shim_injection_smoke_basic() {
 }
 
 /// Test that the shim attempts handshake when socket is configured
-#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), ignore)]
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "linux", target_os = "windows")),
+    ignore
+)]
 #[tokio::test]
 async fn shim_injection_smoke_with_socket() {
     // Skip in CI environments where shim injection may not work
@@ -81,7 +87,10 @@ async fn shim_injection_smoke_with_socket() {
 }
 
 /// Test that the shim stays dormant when disabled
-#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), ignore)]
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "linux", target_os = "windows")),
+    ignore
+)]
 #[tokio::test]
 async fn shim_disabled_dormant() {
     // Create a temporary directory for the socket (should not be used)
@@ -265,7 +274,12 @@ fn find_test_helper_path() -> PathBuf {
         .join("target")
         .join(&profile);
 
-    let helper_path = root.join("test_helper");
+    let helper_name = if cfg!(windows) {
+        "test_helper.exe"
+    } else {
+        "test_helper"
+    };
+    let helper_path = root.join(helper_name);
 
     // Print debug info
     let _ = writeln!(
@@ -277,7 +291,7 @@ fn find_test_helper_path() -> PathBuf {
 
     if !helper_path.exists() {
         // Try target/debug/deps/test_helper
-        let deps_path = root.join("deps").join("test_helper");
+        let deps_path = root.join("deps").join(helper_name);
         let _ = writeln!(io::stderr(), "Also tried: {}", deps_path.display());
         if deps_path.exists() {
             return deps_path;
@@ -300,7 +314,12 @@ fn find_spawn_tree_path() -> PathBuf {
         .join("target")
         .join(&profile);
 
-    let helper_path = root.join("spawn_tree");
+    let helper_name = if cfg!(windows) {
+        "spawn_tree.exe"
+    } else {
+        "spawn_tree"
+    };
+    let helper_path = root.join(helper_name);
 
     // Print debug info
     let _ = writeln!(
@@ -311,7 +330,7 @@ fn find_spawn_tree_path() -> PathBuf {
 
     if !helper_path.exists() {
         // Try target/debug/deps/spawn_tree
-        let deps_path = root.join("deps").join("spawn_tree");
+        let deps_path = root.join("deps").join(helper_name);
         let _ = writeln!(io::stderr(), "Also tried: {}", deps_path.display());
         if deps_path.exists() {
             return deps_path;
