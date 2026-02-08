@@ -1369,6 +1369,36 @@ controlling TTY is available for tmux.",
             anyhow::bail!("tmux bind-key failed for TripleClick1Pane");
         }
 
+        // MouseDragEnd1Pane: keep copy-mode open after text selection.
+        //
+        // By default, releasing the mouse after a drag in copy-mode triggers
+        // `copy-pipe-and-cancel` which copies the selection AND exits copy-mode, making
+        // the visual highlight disappear immediately. We override this in both the
+        // emacs (copy-mode) and vi (copy-mode-vi) key tables to use `copy-selection`
+        // which copies to the paste buffer but keeps copy-mode open, preserving the
+        // visible highlight.
+        //
+        // Ref: tmux(1) — COPY MODE section
+        for table in &["copy-mode", "copy-mode-vi"] {
+            let status = std::process::Command::new("tmux")
+                .args([
+                    "bind-key",
+                    "-T",
+                    table,
+                    "MouseDragEnd1Pane",
+                    "send-keys",
+                    "-X",
+                    "copy-selection",
+                ])
+                .status()
+                .with_context(|| {
+                    format!("Failed to bind tmux MouseDragEnd1Pane in {table}")
+                })?;
+            if !status.success() {
+                anyhow::bail!("tmux bind-key failed for MouseDragEnd1Pane in {table}");
+            }
+        }
+
         // WheelUpPane: scroll support for panes WITHOUT application mouse tracking.
         //
         // When a pane has mouse tracking enabled (mouse_any_flag=1), tmux automatically
@@ -1944,6 +1974,17 @@ printf '%s\n' "$*" >> "$FAKE_TMUX_LOG_FILE"
         assert!(
             tmux_log.contains("bind-key -T root WheelDownPane if-shell -F #{pane_in_mode}"),
             "expected WheelDownPane to check pane_in_mode for copy-mode (log: {log_hint})"
+        );
+
+        // MouseDragEnd1Pane: keep copy-mode open after text selection (copy-selection
+        // without cancel) so the visual highlight persists after mouse release.
+        assert!(
+            tmux_log.contains("bind-key -T copy-mode MouseDragEnd1Pane send-keys -X copy-selection"),
+            "expected MouseDragEnd1Pane in copy-mode to use copy-selection (log: {log_hint})"
+        );
+        assert!(
+            tmux_log.contains("bind-key -T copy-mode-vi MouseDragEnd1Pane send-keys -X copy-selection"),
+            "expected MouseDragEnd1Pane in copy-mode-vi to use copy-selection (log: {log_hint})"
         );
 
         let _ = std::fs::remove_dir_all(&fake_tmux_dir);

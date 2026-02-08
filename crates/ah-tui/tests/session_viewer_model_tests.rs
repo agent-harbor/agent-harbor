@@ -1193,3 +1193,141 @@ fn test_minor_mode_integration() {
     assert!(view_model.search_state.is_some());
     assert!(result.is_empty());
 }
+
+// ────────────────────────────────────────────────────────────────────────────────
+// Agent PTY passthrough tests: keys that should be forwarded to the agent in
+// LiveRecording mode instead of being handled by the session viewer.
+// ────────────────────────────────────────────────────────────────────────────────
+
+/// In LiveRecording mode, Up arrow should NOT be claimed by `resolves_key()` so it
+/// passes through to the agent PTY (e.g., for Codex/Claude prompt history).
+#[test]
+fn live_recording_up_arrow_passes_through_to_agent() {
+    let log = std::fs::File::create("/tmp/ah-test-live-up-passthrough.log").unwrap();
+    let _guard = log;
+
+    let mut vm = create_test_view_model(120, 40, 100);
+    assert_eq!(vm.session_mode, SessionViewerMode::LiveRecording);
+
+    let up_key = key_event(KeyCode::Up, KeyModifiers::NONE);
+    assert!(
+        !vm.resolves_key(&up_key),
+        "Up arrow must NOT be claimed by resolves_key in LiveRecording mode"
+    );
+}
+
+/// In LiveRecording mode, Down arrow should NOT be claimed by `resolves_key()`.
+#[test]
+fn live_recording_down_arrow_passes_through_to_agent() {
+    let log = std::fs::File::create("/tmp/ah-test-live-down-passthrough.log").unwrap();
+    let _guard = log;
+
+    let mut vm = create_test_view_model(120, 40, 100);
+    assert_eq!(vm.session_mode, SessionViewerMode::LiveRecording);
+
+    let down_key = key_event(KeyCode::Down, KeyModifiers::NONE);
+    assert!(
+        !vm.resolves_key(&down_key),
+        "Down arrow must NOT be claimed by resolves_key in LiveRecording mode"
+    );
+}
+
+/// In LiveRecording mode, Tab should NOT be claimed by `resolves_key()` so it
+/// passes through to the agent PTY (e.g., for Codex prompt queue).
+#[test]
+fn live_recording_tab_passes_through_to_agent() {
+    let log = std::fs::File::create("/tmp/ah-test-live-tab-passthrough.log").unwrap();
+    let _guard = log;
+
+    let mut vm = create_test_view_model(120, 40, 100);
+    assert_eq!(vm.session_mode, SessionViewerMode::LiveRecording);
+
+    let tab_key = key_event(KeyCode::Tab, KeyModifiers::NONE);
+    assert!(
+        !vm.resolves_key(&tab_key),
+        "Tab must NOT be claimed by resolves_key in LiveRecording mode"
+    );
+}
+
+/// In LiveRecording mode, Shift+Tab should NOT be claimed by `resolves_key()`.
+#[test]
+fn live_recording_shift_tab_passes_through_to_agent() {
+    let log = std::fs::File::create("/tmp/ah-test-live-shift-tab-passthrough.log").unwrap();
+    let _guard = log;
+
+    let mut vm = create_test_view_model(120, 40, 100);
+    assert_eq!(vm.session_mode, SessionViewerMode::LiveRecording);
+
+    let shift_tab_key = key_event(KeyCode::BackTab, KeyModifiers::SHIFT);
+    assert!(
+        !vm.resolves_key(&shift_tab_key),
+        "Shift+Tab must NOT be claimed by resolves_key in LiveRecording mode"
+    );
+}
+
+/// In LiveRecording mode, scroll-only keys (PageUp, PageDown, Ctrl+Home, Ctrl+End,
+/// Ctrl+F) should still be claimed by `resolves_key()` for terminal scrolling/search.
+#[test]
+fn live_recording_scroll_keys_still_claimed() {
+    let log = std::fs::File::create("/tmp/ah-test-live-scroll-claimed.log").unwrap();
+    let _guard = log;
+
+    let mut vm = create_test_view_model(120, 40, 100);
+    assert_eq!(vm.session_mode, SessionViewerMode::LiveRecording);
+
+    let page_up = key_event(KeyCode::PageUp, KeyModifiers::NONE);
+    let page_down = key_event(KeyCode::PageDown, KeyModifiers::NONE);
+    // MoveToBeginningOfDocument = Ctrl+Home, MoveToEndOfDocument = Ctrl+End
+    let ctrl_home = key_event(KeyCode::Home, KeyModifiers::CONTROL);
+    let ctrl_end = key_event(KeyCode::End, KeyModifiers::CONTROL);
+    let ctrl_f = key_event(KeyCode::Char('f'), KeyModifiers::CONTROL);
+
+    assert!(
+        vm.resolves_key(&page_up),
+        "PageUp must be claimed for terminal scrolling"
+    );
+    assert!(
+        vm.resolves_key(&page_down),
+        "PageDown must be claimed for terminal scrolling"
+    );
+    assert!(
+        vm.resolves_key(&ctrl_home),
+        "Ctrl+Home must be claimed for scroll-to-top"
+    );
+    assert!(
+        vm.resolves_key(&ctrl_end),
+        "Ctrl+End must be claimed for scroll-to-bottom"
+    );
+    assert!(
+        vm.resolves_key(&ctrl_f),
+        "Ctrl+F must be claimed for incremental search"
+    );
+}
+
+/// In SessionReview mode, Up/Down/Tab should be claimed (no agent PTY to forward to).
+#[test]
+fn session_review_arrow_keys_are_claimed() {
+    let log = std::fs::File::create("/tmp/ah-test-review-arrows-claimed.log").unwrap();
+    let _guard = log;
+
+    let mut vm = create_test_view_model(120, 40, 100);
+    // Switch to SessionReview mode
+    vm.session_mode = SessionViewerMode::SessionReview;
+
+    let up_key = key_event(KeyCode::Up, KeyModifiers::NONE);
+    let down_key = key_event(KeyCode::Down, KeyModifiers::NONE);
+    let tab_key = key_event(KeyCode::Tab, KeyModifiers::NONE);
+
+    assert!(
+        vm.resolves_key(&up_key),
+        "Up arrow must be claimed in SessionReview mode"
+    );
+    assert!(
+        vm.resolves_key(&down_key),
+        "Down arrow must be claimed in SessionReview mode"
+    );
+    assert!(
+        vm.resolves_key(&tab_key),
+        "Tab must be claimed in SessionReview mode"
+    );
+}

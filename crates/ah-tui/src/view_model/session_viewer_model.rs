@@ -27,7 +27,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 use tracing::debug;
 
-// Minor mode for terminal navigation operations that work even when task entry is focused
+// Minor mode for terminal navigation operations that work even when task entry is focused.
+// This includes ALL navigation operations; in LiveRecording mode, the subset that should
+// be forwarded to the agent PTY is filtered out by `should_forward_to_agent()`.
 pub static TERMINAL_NAVIGATION_MODE: crate::view_model::input::InputMinorMode =
     crate::view_model::input::InputMinorMode::new(&[
         KeyboardOperation::MoveToNextLine,
@@ -49,6 +51,16 @@ pub static SESSION_VIEWER_MODE: crate::view_model::input::InputMinorMode =
         KeyboardOperation::DismissOverlay,
         KeyboardOperation::DraftNewTask,
     ]);
+
+/// Operations that should be forwarded to the agent PTY in LiveRecording mode
+/// instead of being handled by the session viewer. These are keys the agent needs
+/// for interactive input (prompt history, tab completion, etc.).
+const AGENT_PTY_PASSTHROUGH_OPERATIONS: &[KeyboardOperation] = &[
+    KeyboardOperation::MoveToNextLine,      // Down arrow — agent prompt history
+    KeyboardOperation::MoveToPreviousLine,  // Up arrow — agent prompt history
+    KeyboardOperation::MoveToNextField,     // Tab — agent tab completion, Codex prompt queue
+    KeyboardOperation::MoveToPreviousField, // Shift+Tab — agent interaction
+];
 
 /// Mouse actions for the SessionViewer interface
 #[derive(Debug, Clone)]
@@ -387,18 +399,47 @@ impl SessionViewerViewModel {
 
     /// Check whether a key event maps to a known keyboard operation in this viewer.
     /// Used by the record.rs event loop to avoid forwarding handled keys to the PTY.
+    ///
+    /// In LiveRecording mode, keys that the agent needs for interactive input (Up/Down
+    /// for prompt history, Tab for completion) are NOT claimed — they pass through to
+    /// the agent PTY instead.
     pub fn resolves_key(&self, key: &KeyEvent) -> bool {
         let settings = crate::Settings::default();
-        TERMINAL_NAVIGATION_MODE
-            .resolve_key_to_operation(key, &settings)
-            .is_some()
-            || (self.focus_element == SessionViewerFocusState::TaskEntry
-                && DRAFT_TEXT_EDITING_MODE
-                    .resolve_key_to_operation(key, &settings)
-                    .is_some())
-            || SESSION_VIEWER_MODE
+
+        // Check TERMINAL_NAVIGATION_MODE
+        if let Some(op) = TERMINAL_NAVIGATION_MODE.resolve_key_to_operation(key, &settings) {
+            if self.should_forward_to_agent(&op) {
+                return false;
+            }
+            return true;
+        }
+
+        // Check DRAFT_TEXT_EDITING_MODE (only when task entry is focused)
+        if self.focus_element == SessionViewerFocusState::TaskEntry
+            && DRAFT_TEXT_EDITING_MODE
                 .resolve_key_to_operation(key, &settings)
                 .is_some()
+        {
+            return true;
+        }
+
+        // Check SESSION_VIEWER_MODE
+        if let Some(op) = SESSION_VIEWER_MODE.resolve_key_to_operation(key, &settings) {
+            if self.should_forward_to_agent(&op) {
+                return false;
+            }
+            return true;
+        }
+
+        false
+    }
+
+    /// Whether the given operation should be forwarded to the agent PTY rather than
+    /// handled by the session viewer. True only in LiveRecording mode for keys the
+    /// agent needs (Up/Down/Tab/Shift+Tab).
+    fn should_forward_to_agent(&self, operation: &KeyboardOperation) -> bool {
+        self.session_mode == SessionViewerMode::LiveRecording
+            && AGENT_PTY_PASSTHROUGH_OPERATIONS.contains(operation)
     }
 
     /// Handle UI messages and return any domain messages that need processing
@@ -426,15 +467,25 @@ impl SessionViewerViewModel {
 
         let settings = crate::Settings::default();
 
-        // Try terminal navigation operations first (always available, even when task entry is focused)
+        // Try terminal navigation operations first (always available, even when task entry is focused).
+        // In LiveRecording mode, agent-passthrough keys (Up/Down) are skipped so they reach the PTY.
         if let Some(operation) = TERMINAL_NAVIGATION_MODE.resolve_key_to_operation(&key, &settings)
         {
-            tracing::debug!(
-                "resolve_key_to_operation (TERMINAL_NAVIGATION): {:?} -> {:?}",
-                key,
-                operation
-            );
-            return self.handle_keyboard_operation(operation, &key);
+            if self.should_forward_to_agent(&operation) {
+                tracing::debug!(
+                    "resolve_key_to_operation (TERMINAL_NAVIGATION): {:?} -> {:?} (forwarding to agent)",
+                    key,
+                    operation
+                );
+                // Fall through — key will be forwarded to agent PTY by caller
+            } else {
+                tracing::debug!(
+                    "resolve_key_to_operation (TERMINAL_NAVIGATION): {:?} -> {:?}",
+                    key,
+                    operation
+                );
+                return self.handle_keyboard_operation(operation, &key);
+            }
         }
 
         // Try task entry operations (when task entry is focused)
@@ -451,14 +502,24 @@ impl SessionViewerViewModel {
             }
         }
 
-        // Try session viewer operations
+        // Try session viewer operations.
+        // In LiveRecording mode, agent-passthrough keys (Tab/Shift+Tab) are skipped.
         if let Some(operation) = SESSION_VIEWER_MODE.resolve_key_to_operation(&key, &settings) {
-            tracing::debug!(
-                "resolve_key_to_operation (SESSION_VIEWER): {:?} -> {:?}",
-                key,
-                operation
-            );
-            return self.handle_keyboard_operation(operation, &key);
+            if self.should_forward_to_agent(&operation) {
+                tracing::debug!(
+                    "resolve_key_to_operation (SESSION_VIEWER): {:?} -> {:?} (forwarding to agent)",
+                    key,
+                    operation
+                );
+                // Fall through — key will be forwarded to agent PTY by caller
+            } else {
+                tracing::debug!(
+                    "resolve_key_to_operation (SESSION_VIEWER): {:?} -> {:?}",
+                    key,
+                    operation
+                );
+                return self.handle_keyboard_operation(operation, &key);
+            }
         }
 
         tracing::debug!("resolve_key_to_operation: {:?} -> None", key);
