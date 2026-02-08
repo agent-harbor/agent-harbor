@@ -2,6 +2,34 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! Authentication and authorization
+//!
+//! This module implements JWT and API key authentication for the REST API server.
+//!
+//! # Security Model
+//!
+//! ## JWT Validation
+//!
+//! JWT tokens are validated with strict security settings:
+//!
+//! - **Algorithm restriction**: Only HS256 is accepted. Tokens with `alg: none` or
+//!   other algorithms are rejected to prevent algorithm confusion attacks.
+//!   See: <https://auth0.com/blog/critical-vulnerabilities-in-json-web-token-libraries/>
+//!
+//! - **Expiry validation**: Tokens must have a valid `exp` claim that has not passed.
+//!   A 60-second leeway is allowed for clock skew.
+//!
+//! - **Issuer validation**: When configured, tokens must have an `iss` claim matching
+//!   one of the expected issuers.
+//!
+//! - **Audience validation**: When configured, tokens must have an `aud` claim matching
+//!   one of the expected audiences.
+//!
+//! - **Required claims**: The `exp` claim is always required. When issuer or audience
+//!   validation is enabled, those claims are also required.
+//!
+//! ## API Key Authentication
+//!
+//! API keys are validated using constant-time comparison to prevent timing attacks.
 
 use crate::error::ServerError;
 use axum::{
@@ -10,14 +38,26 @@ use axum::{
     middleware::Next,
     response::{IntoResponse, Response},
 };
-use jsonwebtoken::{DecodingKey, Validation, decode};
+use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode};
 use serde::{Deserialize, Serialize};
 
 /// Authentication configuration
+///
+/// Supports both API key and JWT authentication. JWT validation can be
+/// configured with strict security settings including issuer and audience
+/// validation.
 #[derive(Debug, Clone, Default)]
 pub struct AuthConfig {
+    /// API key for simple authentication (ApiKey header)
     pub api_key: Option<String>,
+    /// JWT secret for token validation (Bearer header)
     pub jwt_secret: Option<String>,
+    /// Expected JWT issuer(s). If set, tokens must have a matching `iss` claim.
+    /// Multiple issuers can be specified for key rotation scenarios.
+    pub jwt_issuers: Option<Vec<String>>,
+    /// Expected JWT audience(s). If set, tokens must have a matching `aud` claim.
+    /// Multiple audiences can be specified for multi-service environments.
+    pub jwt_audiences: Option<Vec<String>>,
 }
 
 impl AuthConfig {
@@ -26,6 +66,8 @@ impl AuthConfig {
         Self {
             api_key: Some(api_key),
             jwt_secret: None,
+            jwt_issuers: None,
+            jwt_audiences: None,
         }
     }
 
@@ -34,7 +76,27 @@ impl AuthConfig {
         Self {
             api_key: None,
             jwt_secret: Some(secret),
+            jwt_issuers: None,
+            jwt_audiences: None,
         }
+    }
+
+    /// Add expected JWT issuer(s) for validation.
+    ///
+    /// When set, tokens must have an `iss` claim matching one of the provided issuers.
+    /// This is a security best practice to prevent tokens from other services being accepted.
+    pub fn with_issuers(mut self, issuers: Vec<String>) -> Self {
+        self.jwt_issuers = Some(issuers);
+        self
+    }
+
+    /// Add expected JWT audience(s) for validation.
+    ///
+    /// When set, tokens must have an `aud` claim matching one of the provided audiences.
+    /// This ensures tokens are intended for this service.
+    pub fn with_audiences(mut self, audiences: Vec<String>) -> Self {
+        self.jwt_audiences = Some(audiences);
+        self
     }
 
     /// Check if authentication is required
@@ -42,10 +104,14 @@ impl AuthConfig {
         self.api_key.is_some() || self.jwt_secret.is_some()
     }
 
-    /// Validate API key authentication
+    /// Validate API key authentication using constant-time comparison.
+    ///
+    /// Uses constant-time comparison to prevent timing attacks that could
+    /// be used to guess the API key character by character.
     pub fn validate_api_key(&self, provided_key: &str) -> Result<(), ServerError> {
         if let Some(expected_key) = &self.api_key {
-            if expected_key == provided_key {
+            // Use constant-time comparison to prevent timing attacks
+            if constant_time_compare(expected_key.as_bytes(), provided_key.as_bytes()) {
                 Ok(())
             } else {
                 Err(ServerError::Auth("Invalid API key".to_string()))
@@ -57,14 +123,64 @@ impl AuthConfig {
         }
     }
 
-    /// Validate JWT token
+    /// Validate JWT token with strict security settings.
+    ///
+    /// # Security
+    ///
+    /// This method enforces strict JWT validation:
+    ///
+    /// - **Algorithm**: Only HS256 is accepted. Tokens with `alg: none` are rejected
+    ///   to prevent algorithm confusion attacks (CVE-2015-2951).
+    ///
+    /// - **Expiry**: The `exp` claim is required and must not have passed.
+    ///   A 60-second leeway is allowed for clock skew.
+    ///
+    /// - **Issuer**: If configured, the `iss` claim must match one of the expected issuers.
+    ///
+    /// - **Audience**: If configured, the `aud` claim must match one of the expected audiences.
+    ///
+    /// # Errors
+    ///
+    /// Returns detailed error messages to help diagnose authentication failures:
+    /// - Expired tokens get "JWT token has expired"
+    /// - Algorithm mismatch gets "JWT token uses invalid algorithm"
+    /// - Invalid signature gets "Invalid JWT signature"
+    /// - Missing required claims get specific messages
     pub fn validate_jwt(&self, token: &str) -> Result<Claims, ServerError> {
         if let Some(secret) = &self.jwt_secret {
             let decoding_key = DecodingKey::from_secret(secret.as_ref());
-            let validation = Validation::default();
 
+            // Build validation with strict security settings
+            let mut validation = Validation::new(Algorithm::HS256);
+
+            // Require expiry claim and validate it (default behavior, but be explicit)
+            validation.validate_exp = true;
+            validation.leeway = 60; // 60 seconds for clock skew
+
+            // Set required claims - exp is always required
+            let mut required_claims = vec!["exp".to_string()];
+
+            // Configure issuer validation if specified
+            if let Some(issuers) = &self.jwt_issuers {
+                validation.set_issuer(issuers);
+                required_claims.push("iss".to_string());
+            }
+
+            // Configure audience validation if specified
+            if let Some(audiences) = &self.jwt_audiences {
+                validation.set_audience(audiences);
+                required_claims.push("aud".to_string());
+            } else {
+                // If no audience is configured, we must explicitly disable audience validation
+                // because jsonwebtoken validates_aud by default but with an empty set
+                validation.validate_aud = false;
+            }
+
+            validation.set_required_spec_claims(&required_claims);
+
+            // Decode and validate the token
             let token_data = decode::<Claims>(token, &decoding_key, &validation)
-                .map_err(|_| ServerError::Auth("Invalid JWT token".to_string()))?;
+                .map_err(map_jwt_error)?;
 
             Ok(token_data.claims)
         } else {
@@ -90,12 +206,37 @@ impl AuthConfig {
 }
 
 /// JWT claims
+///
+/// Standard JWT claims plus Agent Harbor specific claims for multi-tenancy.
+///
+/// # Standard Claims
+/// - `sub`: Subject (user ID)
+/// - `exp`: Expiration time (Unix timestamp)
+/// - `iss`: Issuer (optional, validated if AuthConfig.jwt_issuers is set)
+/// - `aud`: Audience (optional, validated if AuthConfig.jwt_audiences is set)
+///
+/// # Custom Claims
+/// - `tenant_id`: Tenant identifier for multi-tenant isolation
+/// - `project_id`: Optional project scope within the tenant
+/// - `roles`: User roles for authorization
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Claims {
-    pub sub: String, // Subject (user ID)
-    pub exp: usize,  // Expiration time
+    /// Subject (user ID)
+    pub sub: String,
+    /// Expiration time (Unix timestamp)
+    pub exp: usize,
+    /// Issuer of the token (optional)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub iss: Option<String>,
+    /// Audience (intended recipient) of the token (optional)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub aud: Option<String>,
+    /// Tenant identifier for multi-tenant isolation
     pub tenant_id: Option<String>,
+    /// Optional project scope within the tenant
     pub project_id: Option<String>,
+    /// User roles for authorization
+    #[serde(default)]
     pub roles: Vec<String>,
 }
 
@@ -145,5 +286,365 @@ pub async fn auth_middleware(
             let response = err.into_response();
             Ok(response)
         }
+    }
+}
+
+// =============================================================================
+// Helper Functions
+// =============================================================================
+
+/// Map jsonwebtoken errors to user-friendly ServerError messages.
+///
+/// Provides detailed error messages to help diagnose authentication failures
+/// while avoiding information disclosure of sensitive internal details.
+fn map_jwt_error(error: jsonwebtoken::errors::Error) -> ServerError {
+    use jsonwebtoken::errors::ErrorKind;
+
+    match error.kind() {
+        ErrorKind::ExpiredSignature => {
+            ServerError::Auth("JWT token has expired".to_string())
+        }
+        ErrorKind::InvalidAlgorithm => {
+            // This handles alg=none and other algorithm mismatches
+            ServerError::Auth("JWT token uses invalid algorithm (only HS256 accepted)".to_string())
+        }
+        ErrorKind::InvalidSignature => {
+            ServerError::Auth("Invalid JWT signature".to_string())
+        }
+        ErrorKind::InvalidIssuer => {
+            ServerError::Auth("JWT token issuer is not trusted".to_string())
+        }
+        ErrorKind::InvalidAudience => {
+            ServerError::Auth("JWT token audience is not valid for this service".to_string())
+        }
+        ErrorKind::MissingRequiredClaim(claim) => {
+            ServerError::Auth(format!("JWT token is missing required claim: {}", claim))
+        }
+        ErrorKind::InvalidToken => {
+            ServerError::Auth("JWT token is malformed".to_string())
+        }
+        // Don't expose internal error details for other error types
+        _ => ServerError::Auth("Invalid JWT token".to_string()),
+    }
+}
+
+/// Constant-time comparison of two byte slices.
+///
+/// This function compares two byte slices in constant time to prevent
+/// timing attacks. Standard equality comparisons can leak information
+/// about how many bytes match through timing differences.
+///
+/// # Security
+///
+/// This implementation:
+/// - Always compares all bytes regardless of where differences occur
+/// - Uses XOR to accumulate differences without branching
+/// - Returns false if lengths differ (but compares all bytes of the shorter)
+///
+/// # References
+/// - <https://en.wikipedia.org/wiki/Timing_attack>
+/// - <https://codahale.com/a-lesson-in-timing-attacks/>
+fn constant_time_compare(a: &[u8], b: &[u8]) -> bool {
+    // If lengths differ, we still need to compare something to avoid
+    // timing leaks from the length check. We'll compare using the
+    // shorter length but always return false.
+    let len_matches = a.len() == b.len();
+    let len = a.len().min(b.len());
+
+    // XOR all bytes together - any difference will set bits in result
+    let mut result: u8 = 0;
+    for i in 0..len {
+        result |= a[i] ^ b[i];
+    }
+
+    // Both lengths must match AND all bytes must be equal (result == 0)
+    len_matches && result == 0
+}
+
+// =============================================================================
+// Unit Tests
+// =============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use jsonwebtoken::{EncodingKey, Header, encode};
+
+    // Standard test secret for JWT tests
+    const TEST_SECRET: &str = "test-secret-key-for-jwt-validation";
+
+    /// Helper to create a valid JWT token for testing
+    fn create_test_token(claims: &Claims, secret: &str) -> String {
+        let header = Header::new(Algorithm::HS256);
+        let key = EncodingKey::from_secret(secret.as_bytes());
+        encode(&header, claims, &key).expect("Failed to encode JWT")
+    }
+
+    /// Helper to create claims with valid expiry
+    fn valid_claims() -> Claims {
+        Claims {
+            sub: "user-123".to_string(),
+            exp: (chrono::Utc::now().timestamp() + 3600) as usize, // 1 hour from now
+            iss: None,
+            aud: None,
+            tenant_id: Some("123e4567-e89b-12d3-a456-426614174000".to_string()),
+            project_id: None,
+            roles: vec![],
+        }
+    }
+
+    // =========================================================================
+    // Test: test_jwt_alg_none_rejected
+    // Verifies that JWTs with alg=none are rejected (CVE-2015-2951 prevention)
+    // =========================================================================
+
+    #[test]
+    fn test_jwt_alg_none_rejected() {
+        let config = AuthConfig::with_jwt_secret(TEST_SECRET.to_string());
+
+        // Create a token with alg=none by manually constructing the JWT
+        // Format: base64(header).base64(payload).signature
+        let header = r#"{"alg":"none","typ":"JWT"}"#;
+        let claims = valid_claims();
+        let payload = serde_json::to_string(&claims).unwrap();
+
+        // Base64 encode header and payload
+        use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+        let header_b64 = URL_SAFE_NO_PAD.encode(header.as_bytes());
+        let payload_b64 = URL_SAFE_NO_PAD.encode(payload.as_bytes());
+
+        // alg=none tokens have empty signature
+        let token = format!("{}.{}.", header_b64, payload_b64);
+
+        let result = config.validate_jwt(&token);
+        assert!(result.is_err(), "alg=none token should be rejected");
+
+        let err = result.unwrap_err();
+        let err_msg = format!("{}", err);
+        assert!(
+            err_msg.contains("invalid algorithm") || err_msg.contains("Invalid JWT"),
+            "Error should mention algorithm issue: {}",
+            err_msg
+        );
+    }
+
+    // =========================================================================
+    // Test: test_jwt_expired_rejected
+    // Verifies that expired JWTs are rejected even with valid signature
+    // =========================================================================
+
+    #[test]
+    fn test_jwt_expired_rejected() {
+        let config = AuthConfig::with_jwt_secret(TEST_SECRET.to_string());
+
+        // Create a token that expired 2 hours ago (beyond the 60s leeway)
+        let mut claims = valid_claims();
+        claims.exp = (chrono::Utc::now().timestamp() - 7200) as usize;
+
+        let token = create_test_token(&claims, TEST_SECRET);
+
+        let result = config.validate_jwt(&token);
+        assert!(result.is_err(), "Expired token should be rejected");
+
+        let err = result.unwrap_err();
+        let err_msg = format!("{}", err);
+        assert!(
+            err_msg.contains("expired"),
+            "Error should mention expiration: {}",
+            err_msg
+        );
+    }
+
+    // =========================================================================
+    // Test: test_jwt_wrong_issuer_rejected
+    // Verifies that JWTs from unexpected issuers are rejected
+    // =========================================================================
+
+    #[test]
+    fn test_jwt_wrong_issuer_rejected() {
+        let config = AuthConfig::with_jwt_secret(TEST_SECRET.to_string())
+            .with_issuers(vec!["trusted-issuer".to_string()]);
+
+        // Create a token with wrong issuer
+        let mut claims = valid_claims();
+        claims.iss = Some("evil-issuer".to_string());
+
+        let token = create_test_token(&claims, TEST_SECRET);
+
+        let result = config.validate_jwt(&token);
+        assert!(result.is_err(), "Token from wrong issuer should be rejected");
+
+        let err = result.unwrap_err();
+        let err_msg = format!("{}", err);
+        assert!(
+            err_msg.contains("issuer") || err_msg.contains("trusted"),
+            "Error should mention issuer issue: {}",
+            err_msg
+        );
+    }
+
+    // =========================================================================
+    // Additional JWT Security Tests
+    // =========================================================================
+
+    #[test]
+    fn test_jwt_valid_token_accepted() {
+        let config = AuthConfig::with_jwt_secret(TEST_SECRET.to_string());
+        let claims = valid_claims();
+        let token = create_test_token(&claims, TEST_SECRET);
+
+        let result = config.validate_jwt(&token);
+        assert!(result.is_ok(), "Valid token should be accepted");
+
+        let decoded = result.unwrap();
+        assert_eq!(decoded.sub, "user-123");
+        assert_eq!(
+            decoded.tenant_id,
+            Some("123e4567-e89b-12d3-a456-426614174000".to_string())
+        );
+    }
+
+    #[test]
+    fn test_jwt_wrong_secret_rejected() {
+        let config = AuthConfig::with_jwt_secret(TEST_SECRET.to_string());
+        let claims = valid_claims();
+        let token = create_test_token(&claims, "wrong-secret");
+
+        let result = config.validate_jwt(&token);
+        assert!(result.is_err(), "Token with wrong signature should be rejected");
+
+        let err = result.unwrap_err();
+        let err_msg = format!("{}", err);
+        assert!(
+            err_msg.contains("signature") || err_msg.contains("Invalid JWT"),
+            "Error should mention signature: {}",
+            err_msg
+        );
+    }
+
+    #[test]
+    fn test_jwt_correct_issuer_accepted() {
+        let config = AuthConfig::with_jwt_secret(TEST_SECRET.to_string())
+            .with_issuers(vec!["trusted-issuer".to_string()]);
+
+        let mut claims = valid_claims();
+        claims.iss = Some("trusted-issuer".to_string());
+
+        let token = create_test_token(&claims, TEST_SECRET);
+
+        let result = config.validate_jwt(&token);
+        assert!(result.is_ok(), "Token from trusted issuer should be accepted");
+    }
+
+    #[test]
+    fn test_jwt_missing_issuer_when_required() {
+        let config = AuthConfig::with_jwt_secret(TEST_SECRET.to_string())
+            .with_issuers(vec!["trusted-issuer".to_string()]);
+
+        // Token without issuer claim
+        let claims = valid_claims();
+        let token = create_test_token(&claims, TEST_SECRET);
+
+        let result = config.validate_jwt(&token);
+        assert!(result.is_err(), "Token without required issuer should be rejected");
+    }
+
+    #[test]
+    fn test_jwt_audience_validation() {
+        let config = AuthConfig::with_jwt_secret(TEST_SECRET.to_string())
+            .with_audiences(vec!["agent-harbor".to_string()]);
+
+        // Token with correct audience
+        let mut claims = valid_claims();
+        claims.aud = Some("agent-harbor".to_string());
+        let token = create_test_token(&claims, TEST_SECRET);
+
+        let result = config.validate_jwt(&token);
+        assert!(result.is_ok(), "Token with correct audience should be accepted");
+
+        // Token with wrong audience
+        claims.aud = Some("other-service".to_string());
+        let token = create_test_token(&claims, TEST_SECRET);
+
+        let result = config.validate_jwt(&token);
+        assert!(result.is_err(), "Token with wrong audience should be rejected");
+    }
+
+    #[test]
+    fn test_jwt_malformed_token_rejected() {
+        let config = AuthConfig::with_jwt_secret(TEST_SECRET.to_string());
+
+        // Various malformed tokens
+        let malformed_tokens = vec![
+            "not-a-jwt",
+            "only.two.parts.missing",
+            "",
+            "...",
+            "header.payload", // missing signature
+        ];
+
+        for token in malformed_tokens {
+            let result = config.validate_jwt(token);
+            assert!(
+                result.is_err(),
+                "Malformed token '{}' should be rejected",
+                token
+            );
+        }
+    }
+
+    // =========================================================================
+    // Constant-Time Comparison Tests
+    // =========================================================================
+
+    #[test]
+    fn test_constant_time_compare_equal() {
+        assert!(constant_time_compare(b"hello", b"hello"));
+        assert!(constant_time_compare(b"", b""));
+        assert!(constant_time_compare(b"a", b"a"));
+        assert!(constant_time_compare(
+            b"long-api-key-value-here",
+            b"long-api-key-value-here"
+        ));
+    }
+
+    #[test]
+    fn test_constant_time_compare_not_equal() {
+        assert!(!constant_time_compare(b"hello", b"world"));
+        assert!(!constant_time_compare(b"hello", b"Hello")); // Case sensitive
+        assert!(!constant_time_compare(b"abc", b"abd"));
+        assert!(!constant_time_compare(b"key1", b"key2"));
+    }
+
+    #[test]
+    fn test_constant_time_compare_different_lengths() {
+        assert!(!constant_time_compare(b"hello", b"hell"));
+        assert!(!constant_time_compare(b"hello", b"hello!"));
+        assert!(!constant_time_compare(b"a", b""));
+        assert!(!constant_time_compare(b"", b"a"));
+    }
+
+    // =========================================================================
+    // API Key Tests
+    // =========================================================================
+
+    #[test]
+    fn test_api_key_valid() {
+        let config = AuthConfig::with_api_key("secret-api-key".to_string());
+        assert!(config.validate_api_key("secret-api-key").is_ok());
+    }
+
+    #[test]
+    fn test_api_key_invalid() {
+        let config = AuthConfig::with_api_key("secret-api-key".to_string());
+        assert!(config.validate_api_key("wrong-key").is_err());
+    }
+
+    #[test]
+    fn test_api_key_not_configured() {
+        let config = AuthConfig::default();
+        let result = config.validate_api_key("any-key");
+        assert!(result.is_err());
+        assert!(format!("{}", result.unwrap_err()).contains("not configured"));
     }
 }
