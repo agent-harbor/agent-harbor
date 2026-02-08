@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! Helper binary for passthrough recorder tests.
-//! Listens on a Unix control socket (path from CONTROL_SOCKET env).
+//! Listens on a cross-platform control socket (path from CONTROL_SOCKET env).
 //! Commands (newline-delimited) supported:
 //! - OUT <text>
 //! - ERR <text>
@@ -12,22 +12,22 @@
 //! - EXIT
 
 use std::{
-    io::{BufRead, Read, Write},
+    io::{BufRead, Write},
     time::Duration,
 };
-#[cfg(not(target_os = "windows"))]
-use std::os::unix::net::UnixListener;
+use ah_ipc::IpcListener;
+use tokio::io::AsyncReadExt;
 
-#[cfg(not(target_os = "windows"))]
-fn main() -> std::io::Result<()> {
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> std::io::Result<()> {
     let control_path =
         std::env::var("CONTROL_SOCKET").expect("CONTROL_SOCKET must be set by the test harness");
 
-    let listener = UnixListener::bind(control_path)?;
-    for stream in listener.incoming() {
-        let mut ctrl = stream?;
+    let mut listener = IpcListener::bind(std::path::Path::new(&control_path))?;
+    loop {
+        let mut ctrl = listener.accept().await?;
         let mut line = String::new();
-        ctrl.read_to_string(&mut line)?;
+        ctrl.read_to_string(&mut line).await?;
         for raw in line.split('\n') {
             if raw.is_empty() {
                 continue;
@@ -71,14 +71,6 @@ fn main() -> std::io::Result<()> {
             }
         }
     }
-
-    Ok(())
-}
-
-#[cfg(target_os = "windows")]
-fn main() -> std::io::Result<()> {
-    eprintln!("passthrough_controlled helper is Unix-only in this test crate");
-    Ok(())
 }
 
 #[cfg(unix)]
@@ -97,4 +89,9 @@ fn current_winsize() -> Option<(u16, u16)> {
     } else {
         None
     }
+}
+
+#[cfg(not(unix))]
+fn current_winsize() -> Option<(u16, u16)> {
+    None
 }

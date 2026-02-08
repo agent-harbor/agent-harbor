@@ -54,6 +54,7 @@ path = "src/bin/passthrough_controlled.rs"
 [dependencies]
 ah-command-trace-proto = { workspace = true }
 ah-command-trace-server = { workspace = true }
+ah-ipc = { workspace = true }
 anyhow = "1.0"
 futures = "0.3"
 libc = "0.2"
