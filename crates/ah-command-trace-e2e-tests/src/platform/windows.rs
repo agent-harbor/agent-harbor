@@ -288,6 +288,11 @@ fn inject_shim_and_run_blocking(
     drop(stdout_write);
     drop(stderr_write);
 
+    let stdout_read_handle = stdout_read.raw() as usize;
+    let stderr_read_handle = stderr_read.raw() as usize;
+    let stdout_reader = std::thread::spawn(move || read_all_pipe(stdout_read_handle as HANDLE));
+    let stderr_reader = std::thread::spawn(move || read_all_pipe(stderr_read_handle as HANDLE));
+
     const MAX_WAIT_MS: u32 = 20_000;
     const WAIT_SLICE_MS: u32 = 250;
     let mut waited_ms = 0u32;
@@ -336,8 +341,12 @@ fn inject_shim_and_run_blocking(
     }
     debug(&format!("collected exit code={}", exit_code));
 
-    let stdout = read_all_pipe(stdout_read.raw())?;
-    let stderr = read_all_pipe(stderr_read.raw())?;
+    let stdout = stdout_reader
+        .join()
+        .map_err(|_| "stdout reader thread panicked")??;
+    let stderr = stderr_reader
+        .join()
+        .map_err(|_| "stderr reader thread panicked")??;
     debug(&format!(
         "captured stdout={}B stderr={}B",
         stdout.len(),
