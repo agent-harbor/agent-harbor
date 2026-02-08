@@ -13,6 +13,61 @@
 use serde::Deserialize;
 use std::{net::SocketAddr, path::PathBuf};
 
+// =============================================================================
+// Deployment Mode Configuration (Multi-Tenant Support)
+// =============================================================================
+
+/// Deployment mode determines authentication and tenant resolution behavior.
+///
+/// See specs/Public/Multi-Tenant-Access-Point.status.org and
+/// specs/Public/Proposed-Database-Schema.md for design rationale.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DeploymentMode {
+    /// Single-user mode (default for SQLite).
+    ///
+    /// - No JWT authentication required for the default tenant
+    /// - All requests are automatically scoped to tenant zero (the default tenant)
+    /// - Suitable for local development and personal use
+    /// - There is NO way to access other tenants without JWT authentication
+    ///
+    /// Safety guardrail: Unauthenticated access is strictly limited to the
+    /// default tenant (00000000-0000-0000-0000-000000000000).
+    #[default]
+    SingleUser,
+
+    /// Multi-tenant mode (default for PostgreSQL).
+    ///
+    /// - Full JWT authentication required for all tenant-scoped endpoints
+    /// - Tenant ID is extracted from JWT claims
+    /// - Requests without valid JWT are rejected with 401 Unauthorized
+    /// - Requests with JWT missing tenant_id claim are rejected with 403 Forbidden
+    MultiTenant,
+}
+
+impl DeploymentMode {
+    /// Auto-detect deployment mode from database URL.
+    ///
+    /// - SQLite URLs default to SingleUser mode
+    /// - PostgreSQL URLs default to MultiTenant mode
+    ///
+    /// This can be overridden with explicit configuration.
+    pub fn from_database_url(url: &str) -> Self {
+        if url.starts_with("sqlite:") {
+            Self::SingleUser
+        } else if url.starts_with("postgres:") || url.starts_with("postgresql:") {
+            Self::MultiTenant
+        } else {
+            // Unknown database type, default to single-user for safety
+            Self::SingleUser
+        }
+    }
+
+    /// Returns true if this mode requires JWT authentication.
+    pub fn requires_jwt(&self) -> bool {
+        matches!(self, Self::MultiTenant)
+    }
+}
+
 /// Server configuration
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
@@ -49,6 +104,14 @@ pub struct ServerConfig {
     /// webui files as a fallback after the API routes. This is activated by
     /// the `ah webui` subcommand.
     pub enable_webui: bool,
+
+    /// Deployment mode for tenant isolation.
+    ///
+    /// - `SingleUser`: No JWT required, all requests use tenant zero (default for SQLite)
+    /// - `MultiTenant`: JWT required, tenant extracted from claims (default for PostgreSQL)
+    ///
+    /// If not explicitly set, auto-detected from database URL.
+    pub deployment_mode: DeploymentMode,
 }
 
 /// Execution environment configuration
@@ -105,9 +168,12 @@ impl Default for ExecutionConfig {
 
 impl Default for ServerConfig {
     fn default() -> Self {
+        let database_path = ":memory:".to_string();
+        // Auto-detect deployment mode from the default database path
+        let deployment_mode = DeploymentMode::from_database_url(&format!("sqlite:{}", database_path));
         Self {
             bind_addr: "127.0.0.1:3001".parse().unwrap(),
-            database_path: ":memory:".to_string(),
+            database_path,
             enable_cors: false,
             jwt_secret: None,
             api_key: None,
@@ -116,6 +182,7 @@ impl Default for ServerConfig {
             acp: AcpConfig::default(),
             execution: ExecutionConfig::default(),
             enable_webui: false,
+            deployment_mode,
         }
     }
 }
@@ -339,6 +406,13 @@ pub struct TomlServerConfig {
 
     /// Enable CORS
     pub cors: Option<bool>,
+
+    /// Deployment mode: "single_user" or "multi_tenant"
+    ///
+    /// If not specified, auto-detected from database URL:
+    /// - SQLite -> single_user
+    /// - PostgreSQL -> multi_tenant
+    pub deployment_mode: Option<String>,
 }
 
 /// Execution section of TOML config
@@ -430,6 +504,22 @@ impl ServerConfig {
 
         if let Some(cors) = toml.server.cors {
             config.enable_cors = cors;
+        }
+
+        // Merge deployment mode (explicit config overrides auto-detection)
+        if let Some(mode) = &toml.server.deployment_mode {
+            config.deployment_mode = match mode.as_str() {
+                "single_user" | "single-user" => DeploymentMode::SingleUser,
+                "multi_tenant" | "multi-tenant" => DeploymentMode::MultiTenant,
+                _ => {
+                    // If unrecognized, keep auto-detected value
+                    config.deployment_mode
+                }
+            };
+        } else if toml.server.database_path.is_some() {
+            // Re-detect deployment mode if database_path changed
+            config.deployment_mode =
+                DeploymentMode::from_database_url(&format!("sqlite:{}", config.database_path));
         }
 
         // Merge execution config
@@ -575,5 +665,57 @@ mod toml_tests {
         // Other fields should retain defaults
         assert!(merged.execution.allowed_workspace_prefixes.is_none());
         assert!(merged.execution.fs_snapshots_enabled); // default is true
+    }
+
+    #[test]
+    fn test_deployment_mode_from_sqlite_url() {
+        // SQLite URLs should default to SingleUser mode
+        assert_eq!(
+            DeploymentMode::from_database_url("sqlite::memory:"),
+            DeploymentMode::SingleUser
+        );
+        assert_eq!(
+            DeploymentMode::from_database_url("sqlite:./db.sqlite"),
+            DeploymentMode::SingleUser
+        );
+        assert_eq!(
+            DeploymentMode::from_database_url("sqlite:/path/to/db.sqlite"),
+            DeploymentMode::SingleUser
+        );
+    }
+
+    #[test]
+    fn test_deployment_mode_from_postgres_url() {
+        // PostgreSQL URLs should default to MultiTenant mode
+        assert_eq!(
+            DeploymentMode::from_database_url("postgres://localhost/db"),
+            DeploymentMode::MultiTenant
+        );
+        assert_eq!(
+            DeploymentMode::from_database_url("postgresql://user:pass@host:5432/db"),
+            DeploymentMode::MultiTenant
+        );
+    }
+
+    #[test]
+    fn test_deployment_mode_explicit_override() {
+        // Test that explicit deployment_mode config overrides auto-detection
+        let toml_str = r#"
+            [server]
+            deployment_mode = "multi_tenant"
+        "#;
+
+        let toml_config: TomlConfig = toml::from_str(toml_str).unwrap();
+        let base_config = ServerConfig::default(); // Defaults to SingleUser for SQLite
+        let merged = base_config.merge_toml(&toml_config);
+
+        // Should be MultiTenant despite SQLite default
+        assert_eq!(merged.deployment_mode, DeploymentMode::MultiTenant);
+    }
+
+    #[test]
+    fn test_deployment_mode_requires_jwt() {
+        assert!(DeploymentMode::MultiTenant.requires_jwt());
+        assert!(!DeploymentMode::SingleUser.requires_jwt());
     }
 }

@@ -30,6 +30,7 @@ pub mod webui_assets;
 
 pub use acp_bridge::{AcpAgentHandle, AcpAgentSpawnConfig, AcpBridge};
 pub use acp_client::{RestAcpClient, RestAcpClientConfig, SessionNotificationHandler};
-pub use config::ServerConfig;
+pub use config::{DeploymentMode, ServerConfig};
 pub use error::{ServerError, ServerResult};
+pub use middleware::TenantMiddlewareConfig;
 pub use server::Server;
