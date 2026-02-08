@@ -237,6 +237,23 @@ pub struct TerminalState {
     /// Snapshots associated with specific positions, sorted by line index
     /// Since snapshots are recorded chronologically, line numbers are strictly increasing
     snapshots: Vec<crate::Snapshot>,
+
+    /// Virtual scrollback for cursor-addressed TUI applications (Codex, Claude Code, etc.).
+    ///
+    /// These apps redraw the screen in-place using cursor positioning (`ESC[H` etc.) and
+    /// never produce natural scrollback in the vt100 parser. To enable scrolling in the
+    /// session viewer, we detect full-screen redraws and capture the current screen content
+    /// before the redraw overwrites it. Each captured frame is stored as individual lines
+    /// in this buffer, preserving ANSI formatting.
+    ///
+    /// The buffer grows as the TUI app redraws. Consecutive duplicate frames are suppressed
+    /// to avoid wasting memory on cursor-blink or status-bar-only refreshes.
+    frame_scrollback_formatted: Vec<Vec<u8>>,
+    /// Plain-text version of frame_scrollback for text-mode callers.
+    frame_scrollback_plain: Vec<String>,
+    /// Number of content rows in the last captured frame (for deduplication).
+    /// Trailing blank rows are trimmed, so each frame can have a different number of rows.
+    last_captured_content_rows: Option<usize>,
 }
 
 impl TerminalState {
@@ -258,12 +275,43 @@ impl TerminalState {
             parser,
             term_features,
             snapshots: Vec::new(),
+            frame_scrollback_formatted: Vec::new(),
+            frame_scrollback_plain: Vec::new(),
+            last_captured_content_rows: None,
         }
     }
 
-    /// Process PTY data through the vt100 parser
+    /// Process PTY data through the vt100 parser.
+    ///
+    /// Alternate screen sequences (DECSET/DECRST 1049, 47, 1047) are stripped before
+    /// parsing so that TUI applications (Codex, Claude Code, etc.) which use the
+    /// alternate screen buffer still accumulate output in the main screen's scrollback.
+    /// Without this, scrolling in the session viewer would be impossible because the
+    /// alternate screen buffer has no scrollback — `used_scrollback_lines()` returns 0.
+    ///
+    /// This is the same technique tmux uses with its `alternate-screen off` option.
+    ///
+    /// Additionally, for cursor-addressed TUI apps (which never produce natural scrollback),
+    /// we detect full-screen redraws and capture the current screen content before the redraw
+    /// overwrites it. This builds a virtual scrollback so the session viewer can scroll
+    /// through past frames of TUI output.
+    ///
+    /// Reference: https://invisible-island.net/xterm/ctlseqs/ctlseqs.html#h3-Functions-using-CSI-_-ordered-by-the-character_s_
     pub fn process_data(&mut self, data: &[u8]) {
-        self.parser.process(data);
+        let filtered = strip_alternate_screen_sequences(data);
+
+        // For cursor-addressed TUI apps: detect full-screen redraws and capture the
+        // current screen into our virtual scrollback before the new frame overwrites it.
+        // Only triggers when the parser has no natural scrollback (cursor-addressed mode)
+        // to avoid interfering with apps that produce scrollback normally (shells, etc.).
+        if self.parser.screen().used_scrollback_lines() == 0
+            && contains_tui_frame_boundary(&filtered)
+            && !self.is_screen_blank()
+        {
+            self.capture_frame_to_scrollback();
+        }
+
+        self.parser.process(&filtered);
     }
 
     /// Set callbacks with a write_reply function for PTY interaction
@@ -321,6 +369,75 @@ impl TerminalState {
         full_snapshot
     }
 
+    /// Check if the current screen is blank (all rows empty or whitespace-only).
+    /// Used to avoid capturing empty frames before the TUI app has written any content.
+    fn is_screen_blank(&self) -> bool {
+        let screen = self.parser.screen();
+        let rows = screen.size().0 as usize;
+        let scrollback = screen.used_scrollback_lines();
+        (0..rows).all(|r: usize| {
+            screen
+                .row_by_global_index(scrollback + r)
+                .chars()
+                .all(char::is_whitespace)
+        })
+    }
+
+    /// Capture the current screen content into the frame scrollback buffer.
+    ///
+    /// Called before a cursor-addressed TUI app performs a full-screen redraw.
+    /// Stores each screen row as both ANSI-formatted bytes and plain text.
+    /// Skips the capture if the content is identical to the last captured frame
+    /// to avoid wasting memory on redundant redraws (cursor blink, status updates).
+    fn capture_frame_to_scrollback(&mut self) {
+        let screen = self.parser.screen();
+        let rows = screen.size().0 as usize;
+
+        // Capture plain text for the current screen
+        let mut new_plain: Vec<String> = Vec::with_capacity(rows);
+        for r in 0..rows {
+            new_plain.push(screen.row_by_global_index(r));
+        }
+
+        // Trim trailing blank rows — cursor-addressed TUI apps often leave the
+        // bottom portion of the screen blank. Including these as scrollback creates
+        // large swaths of empty space when the user scrolls up.
+        let content_rows = new_plain
+            .iter()
+            .rposition(|line| !line.chars().all(char::is_whitespace))
+            .map_or(0, |last_non_blank| last_non_blank + 1);
+
+        if content_rows == 0 {
+            return; // Entire screen is blank, nothing to capture
+        }
+
+        // Deduplicate: skip if the content area is identical to the last captured frame.
+        // We compare only the trimmed content rows, not the full screen, so that
+        // status-bar-only refreshes (which change bottom rows) are correctly deduped
+        // when the content area hasn't changed.
+        let trimmed_plain = &new_plain[..content_rows];
+        if let Some(prev_frame_len) = self.last_captured_content_rows {
+            if self.frame_scrollback_plain.len() >= prev_frame_len {
+                let last_frame_start = self.frame_scrollback_plain.len() - prev_frame_len;
+                let last_frame = &self.frame_scrollback_plain[last_frame_start..];
+                if last_frame == trimmed_plain {
+                    return;
+                }
+            }
+        }
+
+        // Store the number of content rows for the next dedup comparison
+        self.last_captured_content_rows = Some(content_rows);
+
+        // Capture ANSI-formatted content for rendering with colors/styles preserved
+        for r in 0..content_rows {
+            self.frame_scrollback_formatted
+                .push(screen.row_by_global_index_formatted(r));
+        }
+        self.frame_scrollback_plain
+            .extend_from_slice(trimmed_plain);
+    }
+
     /// Resize the terminal
     pub fn resize(&mut self, cols: u16, rows: u16) {
         self.parser.screen_mut().set_size(rows, cols);
@@ -335,15 +452,33 @@ impl TerminalState {
     /// Get the content of a line currently in memory (visible area + scrollback)
     /// This does not include any formatting information. It is in plain text format.
     /// Newlines are not included.
+    ///
+    /// For cursor-addressed TUI apps, lines with indices below
+    /// `frame_scrollback_plain.len()` are served from the virtual frame scrollback.
     pub fn line_content(&self, line_idx: InMemoryLineIndex) -> String {
-        self.parser.screen().row_by_global_index(line_idx.as_usize())
+        let idx = line_idx.as_usize();
+        let fs_len = self.frame_scrollback_plain.len();
+        if idx < fs_len {
+            return self.frame_scrollback_plain[idx].clone();
+        }
+        self.parser.screen().row_by_global_index(idx - fs_len)
     }
 
     /// Get the formatted content of a line currently in memory (visible area + scrollback)
     /// This includes ANSI escape codes for colors and formatting.
     /// Newlines are not included.
+    ///
+    /// For cursor-addressed TUI apps, lines with indices below
+    /// `frame_scrollback_formatted.len()` are served from the virtual frame scrollback.
     pub fn line_content_formatted(&self, line_idx: InMemoryLineIndex) -> Vec<u8> {
-        self.parser.screen().row_by_global_index_formatted(line_idx.as_usize())
+        let idx = line_idx.as_usize();
+        let fs_len = self.frame_scrollback_formatted.len();
+        if idx < fs_len {
+            return self.frame_scrollback_formatted[idx].clone();
+        }
+        self.parser
+            .screen()
+            .row_by_global_index_formatted(idx - fs_len)
     }
 
     /// Convert an absolute LineIndex to an InMemoryLineIndex if the line is still in memory
@@ -496,16 +631,18 @@ impl TerminalState {
 
     /// Get the total number of output lines currently held in memory.
     ///
-    /// This includes lines in both the visible screen area and the scrollback buffer,
-    /// but excludes any lines that have scrolled out of the scrollback buffer entirely.
+    /// This includes lines in the virtual frame scrollback (for cursor-addressed TUI apps),
+    /// lines in the vt100 parser's scrollback buffer, and the visible screen area.
+    /// Excludes any lines that have scrolled out of the scrollback buffer entirely.
     /// The count represents what is currently accessible for display and navigation.
     ///
     /// Note: This may be less than `total_output_lines()` when the scrollback buffer
     /// has reached its capacity and older lines have been discarded.
-    // requires &mut self because we briefly tweak the scrollback position
     pub fn total_output_lines_in_memory(&self) -> usize {
         let screen = self.parser.screen();
-        screen.used_scrollback_lines() + screen.size().0 as usize
+        self.frame_scrollback_plain.len()
+            + screen.used_scrollback_lines()
+            + screen.size().0 as usize
     }
 
     /// Get the total number of output lines that have been processed since initialization.
@@ -563,6 +700,90 @@ impl TerminalState {
 
         (first_visible, last_visible)
     }
+}
+
+/// Check if the data contains sequences indicating a TUI frame update.
+///
+/// Detects the following frame-boundary sequences:
+/// - `ESC[H`       — Cursor Position to (1,1) (default parameters)
+/// - `ESC[1;1H`    — Cursor Position to row 1, column 1 (explicit)
+/// - `ESC[?2026h`  — Begin Synchronized Output (DEC private mode 2026)
+///
+/// The first two are used by traditional TUI apps that redraw from the top.
+/// Synchronized output (`ESC[?2026h`) is used by modern TUI frameworks like Ink
+/// (Codex CLI) to batch screen updates. Each synchronized output block represents
+/// a "frame" of the TUI — the application positions the cursor to specific rows
+/// and updates them within the sync block.
+///
+/// When detected, the session viewer captures the current screen content before
+/// the update so it can provide scrollback through past frames.
+///
+/// Reference: https://gist.github.com/fnky/458719343aabd01cfb17a3a4f7296797#synchronized-output
+fn contains_tui_frame_boundary(data: &[u8]) -> bool {
+    // Fast path: no ESC byte means no escape sequences
+    if !data.contains(&0x1b) {
+        return false;
+    }
+    data.windows(3).any(|w| w == b"\x1b[H")
+        || data.windows(6).any(|w| w == b"\x1b[1;1H")
+        || data.windows(8).any(|w| w == b"\x1b[?2026h")
+}
+
+/// Strip alternate screen DECSET/DECRST sequences from PTY data.
+///
+/// TUI applications (Codex, Claude Code, etc.) enter the alternate screen buffer via
+/// `ESC[?1049h` (and variants `?47h`, `?1047h`). The alternate screen has no scrollback,
+/// which makes the session viewer unable to scroll through past output. By filtering
+/// these sequences, all output stays on the main screen and accumulates in the scrollback
+/// buffer normally.
+///
+/// Matched sequences (case-sensitive, both set `h` and reset `l` variants):
+///   - `ESC[?1049h` / `ESC[?1049l`  — xterm: save/restore cursor + alternate screen
+///   - `ESC[?47h`   / `ESC[?47l`    — xterm: alternate screen (legacy)
+///   - `ESC[?1047h`  / `ESC[?1047l` — xterm: alternate screen (another variant)
+///
+/// The filter scans for `ESC[?` and then checks if the parameter + final byte form one
+/// of the known alternate-screen sequences. Non-matching `ESC[?` sequences are passed
+/// through unchanged.
+fn strip_alternate_screen_sequences(data: &[u8]) -> Vec<u8> {
+    // Fast path: if no ESC byte is present, return as-is (zero-copy).
+    if !data.contains(&0x1b) {
+        return data.to_vec();
+    }
+
+    let mut out = Vec::with_capacity(data.len());
+    let mut i = 0;
+
+    while i < data.len() {
+        // Look for ESC (0x1b)
+        if data[i] == 0x1b {
+            // Try to match `ESC [ ?` prefix
+            if i + 2 < data.len() && data[i + 1] == b'[' && data[i + 2] == b'?' {
+                // Scan the parameter bytes (digits) after `ESC[?`
+                let param_start = i + 3;
+                let mut j = param_start;
+                while j < data.len() && data[j].is_ascii_digit() {
+                    j += 1;
+                }
+
+                // Check for the final byte `h` (set) or `l` (reset)
+                if j < data.len() && (data[j] == b'h' || data[j] == b'l') {
+                    let param = &data[param_start..j];
+                    // Check if this is an alternate-screen parameter
+                    if param == b"1049" || param == b"47" || param == b"1047" {
+                        // Skip this entire sequence
+                        i = j + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        out.push(data[i]);
+        i += 1;
+    }
+
+    out
 }
 
 #[cfg(test)]
@@ -1197,5 +1418,435 @@ mod tests {
         let (_start_idx, end_idx) = state.get_visible_lines_absolute_indices();
         let visible_range = end_idx.as_usize() - _start_idx.as_usize() + 1;
         assert_eq!(visible_range, 3, "Should still show exactly 3 visible rows");
+    }
+
+    // ── strip_alternate_screen_sequences tests ───────────────────────────
+
+    /// No ESC byte → returned unchanged.
+    #[test]
+    fn test_strip_alt_screen_no_esc() {
+        let data = b"Hello, world!\nLine 2\n";
+        let out = strip_alternate_screen_sequences(data);
+        assert_eq!(out, data);
+    }
+
+    /// Standard `ESC[?1049h` / `ESC[?1049l` are removed.
+    #[test]
+    fn test_strip_alt_screen_1049() {
+        let data = b"\x1b[?1049hHello\x1b[?1049l";
+        let out = strip_alternate_screen_sequences(data);
+        assert_eq!(out, b"Hello");
+    }
+
+    /// Legacy `ESC[?47h` / `ESC[?47l` are removed.
+    #[test]
+    fn test_strip_alt_screen_47() {
+        let data = b"\x1b[?47hContent\x1b[?47l";
+        let out = strip_alternate_screen_sequences(data);
+        assert_eq!(out, b"Content");
+    }
+
+    /// Variant `ESC[?1047h` / `ESC[?1047l` are removed.
+    #[test]
+    fn test_strip_alt_screen_1047() {
+        let data = b"\x1b[?1047hContent\x1b[?1047l";
+        let out = strip_alternate_screen_sequences(data);
+        assert_eq!(out, b"Content");
+    }
+
+    /// Other DECSET sequences (e.g., `ESC[?25h` for cursor) pass through.
+    #[test]
+    fn test_strip_alt_screen_preserves_other_decset() {
+        let data = b"\x1b[?25hVisible\x1b[?25l";
+        let out = strip_alternate_screen_sequences(data);
+        assert_eq!(out, data);
+    }
+
+    /// Mixed alternate screen and regular content.
+    #[test]
+    fn test_strip_alt_screen_mixed() {
+        let data = b"Before\x1b[?1049h\x1b[2JMiddle\x1b[?1049lAfter";
+        let out = strip_alternate_screen_sequences(data);
+        assert_eq!(out, b"Before\x1b[2JMiddleAfter");
+    }
+
+    /// Verifies that stripping alternate screen enables scrollback accumulation
+    /// in the vt100 parser.
+    #[test]
+    fn test_alt_screen_stripped_enables_scrollback() {
+        let mut state = TerminalState::new_with_scrollback(5, 40, 100);
+
+        // Simulate a TUI app entering alternate screen + writing content + exiting
+        // With the filter, ESC[?1049h/l are stripped, so content goes to main screen.
+        let mut data = Vec::new();
+        data.extend_from_slice(b"\x1b[?1049h"); // Enter alt screen (stripped)
+        for i in 0..20 {
+            data.extend_from_slice(format!("Line {}\r\n", i).as_bytes());
+        }
+        data.extend_from_slice(b"\x1b[?1049l"); // Exit alt screen (stripped)
+
+        state.process_data(&data);
+
+        // Because alt screen sequences were stripped, lines should be in the main
+        // screen's scrollback. total_output_lines_in_memory should be > screen height.
+        let lines_in_memory = state.total_output_lines_in_memory();
+        assert!(
+            lines_in_memory > 5,
+            "With alternate screen stripped, scrollback should accumulate. \
+             Got {lines_in_memory} lines, expected > 5 (screen height)"
+        );
+    }
+
+    // ── frame scrollback tests (cursor-addressed TUI) ──────────────────
+
+    /// Cursor-addressed TUI apps that use ESC[H (cursor to home) for full-screen redraws
+    /// should have their screen content captured into virtual scrollback before each redraw.
+    #[test]
+    fn test_frame_scrollback_captures_tui_redraws() {
+        let log_path = "/tmp/test_frame_scrollback_captures_tui_redraws.log";
+        let _log = std::fs::File::create(log_path).unwrap();
+
+        // 5-row screen, 40 cols
+        let mut state = TerminalState::new_with_scrollback(5, 40, 100);
+
+        // Simulate first frame: cursor to home + write 2 lines of content
+        // This writes to rows 0-1, rows 2-4 are blank
+        state.process_data(b"\x1b[HFrame 1 line 1\r\nFrame 1 line 2\r\n");
+
+        // Before the second frame: only screen height (5), no frame scrollback
+        assert_eq!(
+            state.total_output_lines_in_memory(),
+            5,
+            "Before second frame, only screen height lines should exist"
+        );
+
+        // Simulate second frame: captures frame 1 before overwriting
+        // Frame 1 has 2 content rows (trailing blanks trimmed)
+        state.process_data(b"\x1b[HFrame 2 line 1\r\nFrame 2 line 2\r\n");
+
+        // 2 trimmed scrollback lines + 5 screen lines = 7
+        assert_eq!(
+            state.total_output_lines_in_memory(),
+            7,
+            "After second frame: trimmed frame scrollback (2) + screen (5)"
+        );
+
+        // First 2 lines are frame 1's content (from frame_scrollback)
+        let line0 = state.line_content(InMemoryLineIndex(0));
+        assert!(
+            line0.contains("Frame 1 line 1"),
+            "First scrollback line should be from frame 1, got: '{}'",
+            line0
+        );
+        let line1 = state.line_content(InMemoryLineIndex(1));
+        assert!(
+            line1.contains("Frame 1 line 2"),
+            "Second scrollback line should be from frame 1, got: '{}'",
+            line1
+        );
+
+        // Line 2 onwards is the current screen (frame 2)
+        let line2 = state.line_content(InMemoryLineIndex(2));
+        assert!(
+            line2.contains("Frame 2 line 1"),
+            "First screen line should be from frame 2, got: '{}'",
+            line2
+        );
+
+        // Simulate third frame
+        state.process_data(b"\x1b[HFrame 3 line 1\r\nFrame 3 line 2\r\n");
+
+        // 2 + 2 trimmed scrollback lines + 5 screen lines = 9
+        assert_eq!(state.total_output_lines_in_memory(), 9);
+
+        // Line 2 should now be frame 2 (in scrollback)
+        let line2 = state.line_content(InMemoryLineIndex(2));
+        assert!(
+            line2.contains("Frame 2 line 1"),
+            "Second frame scrollback should be frame 2, got: '{}'",
+            line2
+        );
+
+        // Line 4 onwards is frame 3 (current screen)
+        let line4 = state.line_content(InMemoryLineIndex(4));
+        assert!(
+            line4.contains("Frame 3 line 1"),
+            "Current screen should be frame 3, got: '{}'",
+            line4
+        );
+    }
+
+    /// Duplicate frames should be deduplicated to save memory.
+    /// The first capture always succeeds (no previous frame to compare against).
+    /// Subsequent identical frames are suppressed.
+    #[test]
+    fn test_frame_scrollback_deduplicates_identical_frames() {
+        let log_path = "/tmp/test_frame_scrollback_deduplicates_identical_frames.log";
+        let _log = std::fs::File::create(log_path).unwrap();
+
+        let mut state = TerminalState::new_with_scrollback(3, 40, 100);
+
+        // 3-row screen, content uses 2 rows (trimmed from 3)
+
+        // First frame: screen goes from blank to content (no capture — screen was blank)
+        state.process_data(b"\x1b[HSame content\r\nLine 2\r\n");
+        assert_eq!(state.total_output_lines_in_memory(), 3);
+
+        // Second frame with SAME content: first capture (no previous frame to dedup)
+        // Trimmed capture = 2 rows (rows 0-1 have content, row 2 is blank)
+        state.process_data(b"\x1b[HSame content\r\nLine 2\r\n");
+        assert_eq!(
+            state.total_output_lines_in_memory(),
+            5,
+            "First capture: 2 trimmed scrollback + 3 screen"
+        );
+
+        // Third frame with SAME content: dedup kicks in
+        state.process_data(b"\x1b[HSame content\r\nLine 2\r\n");
+        assert_eq!(
+            state.total_output_lines_in_memory(),
+            5,
+            "Third identical frame should be deduplicated"
+        );
+
+        // Fourth frame with DIFFERENT content: at capture time screen is still "Same content"
+        // (identical to last capture), so dedup fires
+        state.process_data(b"\x1b[HDifferent content\r\nLine 2 changed\r\n");
+        assert_eq!(
+            state.total_output_lines_in_memory(),
+            5,
+            "Screen was still same content at capture time — dedup applies"
+        );
+
+        // Fifth frame: screen now has "Different content", differs from last capture
+        state.process_data(b"\x1b[HFifth frame\r\n");
+        assert_eq!(
+            state.total_output_lines_in_memory(),
+            7,
+            "Changed screen captured: 2 + 2 trimmed scrollback + 3 screen"
+        );
+    }
+
+    /// Blank screens should not be captured into scrollback.
+    #[test]
+    fn test_frame_scrollback_skips_blank_screens() {
+        let log_path = "/tmp/test_frame_scrollback_skips_blank_screens.log";
+        let _log = std::fs::File::create(log_path).unwrap();
+
+        let mut state = TerminalState::new_with_scrollback(3, 40, 100);
+
+        // First cursor-to-home on a blank screen — should not capture anything
+        state.process_data(b"\x1b[HFirst content\r\n");
+        assert_eq!(
+            state.total_output_lines_in_memory(),
+            3,
+            "First frame should not produce scrollback"
+        );
+    }
+
+    /// Frame scrollback should not trigger for apps that produce natural scrollback
+    /// (e.g., shell sessions that scroll content past the bottom of the screen).
+    #[test]
+    fn test_frame_scrollback_disabled_for_natural_scrollback() {
+        let log_path = "/tmp/test_frame_scrollback_disabled_for_natural_scrollback.log";
+        let _log = std::fs::File::create(log_path).unwrap();
+
+        let mut state = TerminalState::new_with_scrollback(3, 40, 100);
+
+        // Fill screen and produce natural scrollback
+        for i in 0..10 {
+            state.process_data(format!("Line {}\r\n", i).as_bytes());
+        }
+
+        let scrollback_before = state.total_output_lines_in_memory();
+        assert!(
+            scrollback_before > 3,
+            "Should have natural scrollback from shell-like output"
+        );
+
+        // Now do a cursor-to-home — should NOT trigger frame capture because
+        // the parser already has natural scrollback (used_scrollback_lines > 0)
+        state.process_data(b"\x1b[HOverwrite\r\n");
+
+        // frame_scrollback_plain should still be empty
+        assert_eq!(
+            state.frame_scrollback_plain.len(),
+            0,
+            "Frame scrollback should not be used when natural scrollback exists"
+        );
+    }
+
+    /// Formatted content should be preserved in frame scrollback for rendering with colors.
+    #[test]
+    fn test_frame_scrollback_preserves_ansi_formatting() {
+        let log_path = "/tmp/test_frame_scrollback_preserves_ansi_formatting.log";
+        let _log = std::fs::File::create(log_path).unwrap();
+
+        let mut state = TerminalState::new_with_scrollback(3, 40, 100);
+
+        // First frame with ANSI colors
+        state.process_data(b"\x1b[H\x1b[31mRed text\x1b[0m\r\nPlain text\r\n");
+
+        // Second frame triggers capture
+        state.process_data(b"\x1b[HNew frame\r\n");
+
+        // The formatted scrollback should contain ANSI codes
+        let formatted = state.line_content_formatted(InMemoryLineIndex(0));
+        assert!(
+            !formatted.is_empty(),
+            "Formatted scrollback should not be empty"
+        );
+
+        // The plain text version should not contain ANSI codes
+        let plain = state.line_content(InMemoryLineIndex(0));
+        assert!(
+            plain.contains("Red text"),
+            "Plain scrollback should contain the text, got: '{}'",
+            plain
+        );
+    }
+
+    /// `contains_tui_frame_boundary` should detect ESC[H, ESC[1;1H, and ESC[?2026h.
+    #[test]
+    fn test_contains_tui_frame_boundary() {
+        // Cursor-to-home variants
+        assert!(contains_tui_frame_boundary(b"\x1b[HContent"));
+        assert!(contains_tui_frame_boundary(b"\x1b[1;1HContent"));
+        assert!(contains_tui_frame_boundary(b"prefix\x1b[Hsuffix"));
+        // Synchronized output (used by Ink/Codex)
+        assert!(contains_tui_frame_boundary(b"\x1b[?2026hContent\x1b[?2026l"));
+        assert!(contains_tui_frame_boundary(b"prefix\x1b[?2026hsuffix"));
+        // Negative cases
+        assert!(!contains_tui_frame_boundary(b"No escape sequences"));
+        assert!(!contains_tui_frame_boundary(b"\x1b[2;1H")); // Not cursor-to-home
+        assert!(!contains_tui_frame_boundary(b"\x1b[1;2H")); // Column 2, not home
+        assert!(!contains_tui_frame_boundary(b"\x1b[?2026l")); // End sync, not start
+    }
+
+    /// Simulates Codex CLI's exact output pattern: synchronized output (`ESC[?2026h` /
+    /// `ESC[?2026l`) with per-row cursor positioning (NOT cursor-to-home). Verifies that
+    /// frame scrollback accumulates correctly for this pattern.
+    #[test]
+    fn test_frame_scrollback_with_codex_sync_output() {
+        let log_path = "/tmp/test_frame_scrollback_with_codex_sync_output.log";
+        let _log = std::fs::File::create(log_path).unwrap();
+
+        // Simulate a 10-row, 40-col terminal (like a small agent pane)
+        let mut state = TerminalState::new_with_scrollback(10, 40, 100);
+
+        // First render: Codex draws initial content using sync output + cursor positioning
+        // (NOT ESC[H — Codex uses ESC[row;colH for specific rows)
+        let mut frame1 = Vec::new();
+        frame1.extend_from_slice(b"\x1b[?2026h"); // Begin sync
+        frame1.extend_from_slice(b"\x1b[1;1HWelcome to Codex CLI");
+        frame1.extend_from_slice(b"\x1b[2;1H> What would you like to do?");
+        frame1.extend_from_slice(b"\x1b[3;1H");
+        frame1.extend_from_slice(b"\x1b[4;1HResponse: Hello!");
+        frame1.extend_from_slice(b"\x1b[10;1H[status bar]");
+        frame1.extend_from_slice(b"\x1b[?2026l"); // End sync
+        state.process_data(&frame1);
+
+        // After first frame: no scrollback yet (screen was blank before)
+        assert_eq!(
+            state.total_output_lines_in_memory(),
+            10,
+            "First frame: only screen height"
+        );
+
+        // Second render: Codex updates with new content
+        let mut frame2 = Vec::new();
+        frame2.extend_from_slice(b"\x1b[?2026h"); // Begin sync
+        frame2.extend_from_slice(b"\x1b[1;1HWelcome to Codex CLI");
+        frame2.extend_from_slice(b"\x1b[2;1H> What would you like to do?");
+        frame2.extend_from_slice(b"\x1b[3;1H");
+        frame2.extend_from_slice(b"\x1b[4;1HResponse: Updated content!");
+        frame2.extend_from_slice(b"\x1b[5;1HMore details here...");
+        frame2.extend_from_slice(b"\x1b[10;1H[status bar v2]");
+        frame2.extend_from_slice(b"\x1b[?2026l"); // End sync
+        state.process_data(&frame2);
+
+        // After second frame: first frame's content captured in scrollback
+        // Frame 1 had content on rows 0-3 and row 9 (status bar) → trimmed to 10 rows
+        // (row 9 = "[status bar]" is last non-blank)
+        let total = state.total_output_lines_in_memory();
+        assert!(
+            total > 10,
+            "After second frame, should have scrollback. Got {} lines",
+            total
+        );
+
+        // First scrollback line should be from frame 1
+        let line0 = state.line_content(InMemoryLineIndex(0));
+        assert!(
+            line0.contains("Welcome to Codex CLI"),
+            "First scrollback line should be frame 1 content, got: '{}'",
+            line0
+        );
+
+        // Third render: status bar only update (rows 1-9 unchanged, only row 10)
+        let mut frame3 = Vec::new();
+        frame3.extend_from_slice(b"\x1b[?2026h");
+        frame3.extend_from_slice(b"\x1b[10;1H[status bar v3]");
+        frame3.extend_from_slice(b"\x1b[?2026l");
+        state.process_data(&frame3);
+
+        // The status bar change should be captured as a new frame
+        // (since the content area changed — status bar is part of the screen)
+        let total_after_status = state.total_output_lines_in_memory();
+
+        // Fourth render: completely new content
+        let mut frame4 = Vec::new();
+        frame4.extend_from_slice(b"\x1b[?2026h");
+        frame4.extend_from_slice(b"\x1b[1;1HNew conversation started");
+        frame4.extend_from_slice(b"\x1b[2;1H> Different prompt");
+        frame4.extend_from_slice(b"\x1b[3;1H");
+        frame4.extend_from_slice(b"\x1b[4;1HDifferent response");
+        frame4.extend_from_slice(b"\x1b[10;1H[status bar v4]");
+        frame4.extend_from_slice(b"\x1b[?2026l");
+        state.process_data(&frame4);
+
+        let total_after_new = state.total_output_lines_in_memory();
+        assert!(
+            total_after_new > total_after_status,
+            "New content frame should increase scrollback. Got {} (was {})",
+            total_after_new,
+            total_after_status
+        );
+
+        // Verify we can read content from deep in scrollback (frame 1)
+        let first_line = state.line_content(InMemoryLineIndex(0));
+        assert!(
+            first_line.contains("Welcome") || first_line.contains("Codex"),
+            "Should be able to read frame 1 from scrollback, got: '{}'",
+            first_line
+        );
+    }
+
+    /// Without the strip filter, alternate screen content does NOT accumulate scrollback.
+    /// This test verifies the problem that the filter solves.
+    #[test]
+    fn test_alt_screen_unfiltered_has_no_scrollback() {
+        let mut state = TerminalState::new_with_scrollback(5, 40, 100);
+
+        // Feed raw data with alternate screen sequences (bypass process_data to
+        // skip the filter).
+        let mut data = Vec::new();
+        data.extend_from_slice(b"\x1b[?1049h"); // Enter alt screen
+        for i in 0..20 {
+            data.extend_from_slice(format!("Line {}\r\n", i).as_bytes());
+        }
+        data.extend_from_slice(b"\x1b[?1049l"); // Exit alt screen
+
+        // Feed directly to parser, bypassing the strip filter
+        state.parser.process(&data);
+
+        // On the alternate screen, scrollback is NOT accumulated.
+        // After exiting alt screen, we're back on the main screen which is empty.
+        let lines_in_memory = state.total_output_lines_in_memory();
+        assert_eq!(
+            lines_in_memory, 5,
+            "Without filter, alt screen content should not accumulate scrollback. \
+             Expected exactly screen height (5), got {lines_in_memory}"
+        );
     }
 }

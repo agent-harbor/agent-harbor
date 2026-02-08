@@ -275,8 +275,16 @@ impl SessionViewerViewModel {
             SessionViewerMode::SessionReview => true,  // Shown by default in review mode
         };
 
+        // Focus starts on the terminal when the task entry is hidden (live recording mode),
+        // otherwise on the task entry (session review mode).
+        let initial_focus = if task_entry_visible {
+            SessionViewerFocusState::TaskEntry
+        } else {
+            SessionViewerFocusState::Terminal
+        };
+
         Self {
-            focus_element: SessionViewerFocusState::TaskEntry,
+            focus_element: initial_focus,
             theme,
             task_entry,
             status_bar: StatusBarViewModel {
@@ -375,6 +383,22 @@ impl SessionViewerViewModel {
     /// Check if the session is in review mode
     pub fn is_session_review(&self) -> bool {
         matches!(self.session_mode, SessionViewerMode::SessionReview)
+    }
+
+    /// Check whether a key event maps to a known keyboard operation in this viewer.
+    /// Used by the record.rs event loop to avoid forwarding handled keys to the PTY.
+    pub fn resolves_key(&self, key: &KeyEvent) -> bool {
+        let settings = crate::Settings::default();
+        TERMINAL_NAVIGATION_MODE
+            .resolve_key_to_operation(key, &settings)
+            .is_some()
+            || (self.focus_element == SessionViewerFocusState::TaskEntry
+                && DRAFT_TEXT_EDITING_MODE
+                    .resolve_key_to_operation(key, &settings)
+                    .is_some())
+            || SESSION_VIEWER_MODE
+                .resolve_key_to_operation(key, &settings)
+                .is_some()
     }
 
     /// Handle UI messages and return any domain messages that need processing
@@ -571,8 +595,15 @@ impl SessionViewerViewModel {
             }
             KeyboardOperation::ScrollUpOneScreen => {
                 let viewport_height = self.display_rows() as usize;
+                // When auto-following (scrolled to bottom), compute current position from
+                // total lines so we scroll up from the bottom, not from scroll_offset=0.
+                let current_scroll = if self.auto_follow {
+                    self.total_rows().saturating_sub(viewport_height)
+                } else {
+                    self.scroll_offset.as_usize()
+                };
                 self.scroll_offset =
-                    LineIndex(self.scroll_offset.as_usize().saturating_sub(viewport_height));
+                    LineIndex(current_scroll.saturating_sub(viewport_height));
                 self.auto_follow = false;
                 return vec![];
             }

@@ -1019,13 +1019,13 @@ fn task_event_to_session_event(
             Some(execution_id.clone()),
             ts.timestamp_millis() as u64,
         )),
-        CoreSessionEvent::RawAcpMessage {
-            raw_json,
-            method,
-            ts,
-            ..
-        } => raw_acp_terminal_session_status(raw_json, method.as_deref())
-            .map(|status| ApiSessionEvent::status(status, ts.timestamp_millis() as u64)),
+        // RawAcpMessage status re-classification is intentionally disabled. The ACP bridge
+        // already emits authoritative `SessionEvent::Status` events via prompt response
+        // matching and translation. Re-parsing raw JSON here with recursive scanning could
+        // find false `stopReason` values buried in content blocks and produce incorrect
+        // status transitions (e.g. marking a session as Failed when a content block merely
+        // contains the word "failed" as data).
+        CoreSessionEvent::RawAcpMessage { .. } => None,
         // Fine-grained command trace events are not forwarded to REST API
         CoreSessionEvent::CommandStart { .. }
         | CoreSessionEvent::CommandChunk { .. }
@@ -1033,6 +1033,14 @@ fn task_event_to_session_event(
     }
 }
 
+/// Classify a RawAcpMessage as a terminal session status.
+///
+/// **Deprecated**: This function is intentionally no longer called from
+/// `task_event_to_session_event`. The ACP bridge emits authoritative `Status`
+/// events and re-parsing raw JSON with recursive scanning can produce false
+/// positives from content blocks. Kept for reference and unit-test coverage of
+/// the classification logic itself.
+#[allow(dead_code)]
 fn raw_acp_terminal_session_status(
     raw_json: &str,
     method: Option<&str>,
@@ -1051,6 +1059,7 @@ fn raw_acp_terminal_session_status(
     raw_json_terminal_status(&value).or_else(|| raw_json_prompt_answer_status(&value, method))
 }
 
+#[allow(dead_code)]
 fn raw_json_terminal_status(
     value: &serde_json::Value,
 ) -> Option<ah_rest_api_contract::types::SessionStatus> {
@@ -1140,6 +1149,7 @@ fn raw_json_terminal_status(
     }
 }
 
+#[allow(dead_code)]
 fn raw_json_prompt_answer_status(
     value: &serde_json::Value,
     method: Option<&str>,
@@ -1175,6 +1185,7 @@ fn raw_json_prompt_answer_status(
     }
 }
 
+#[allow(dead_code)]
 fn result_contains_non_tool_answer_content(result: &serde_json::Value) -> bool {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum ContentOutcome {
@@ -1280,6 +1291,7 @@ fn result_contains_non_tool_answer_content(result: &serde_json::Value) -> bool {
     scan_content_object(result_obj) == ContentOutcome::Answer
 }
 
+#[allow(dead_code)]
 fn stop_reason_to_terminal_status(
     value: &str,
 ) -> Option<ah_rest_api_contract::types::SessionStatus> {
@@ -1308,6 +1320,7 @@ fn stop_reason_to_terminal_status(
     }
 }
 
+#[allow(dead_code)]
 fn session_update_to_terminal_status(
     value: &str,
     context: Option<&serde_json::Map<String, serde_json::Value>>,
@@ -1796,8 +1809,13 @@ mod tests {
         assert_eq!(config.mcp_servers[0].command, Some("node".to_string()));
     }
 
+    /// RawAcpMessage events are intentionally NOT re-classified into Status events by
+    /// `task_event_to_session_event`. The ACP bridge emits authoritative Status events
+    /// via prompt response matching and translation. Re-parsing raw JSON here with
+    /// recursive scanning could find false `stopReason` values in content blocks.
     #[test]
-    fn raw_acp_terminal_end_turn_maps_to_status_paused() {
+    fn raw_acp_message_is_not_re_classified_as_status() {
+        // end_turn stop reason — previously mapped to Paused, now returns None.
         let event = ah_core::task_manager::SessionEvent::RawAcpMessage {
             raw_json: serde_json::json!({
                 "jsonrpc": "2.0",
@@ -1813,20 +1831,12 @@ mod tests {
             session_id: Some("sess-1".to_string()),
             ts: chrono::Utc::now(),
         };
-
-        let converted = task_event_to_session_event("sess-1", &event);
         assert!(
-            matches!(
-                converted,
-                Some(ah_rest_api_contract::types::SessionEvent::Status(status_ev))
-                    if status_ev.status == ah_rest_api_contract::types::SessionStatus::Paused
-            ),
-            "expected terminal raw ACP stopReason to map to paused (idle-repromptable) status"
+            task_event_to_session_event("sess-1", &event).is_none(),
+            "RawAcpMessage should not be re-classified (bridge emits authoritative Status)"
         );
-    }
 
-    #[test]
-    fn raw_acp_cancelled_maps_to_status_cancelled() {
+        // cancelled stop reason — previously mapped to Cancelled, now returns None.
         let event = ah_core::task_manager::SessionEvent::RawAcpMessage {
             raw_json: serde_json::json!({
                 "result": {
@@ -1838,65 +1848,12 @@ mod tests {
             session_id: Some("sess-1".to_string()),
             ts: chrono::Utc::now(),
         };
-
-        let converted = task_event_to_session_event("sess-1", &event);
         assert!(
-            matches!(
-                converted,
-                Some(ah_rest_api_contract::types::SessionEvent::Status(status_ev))
-                    if status_ev.status == ah_rest_api_contract::types::SessionStatus::Cancelled
-            ),
-            "expected cancelled stopReason to map to cancelled status"
+            task_event_to_session_event("sess-1", &event).is_none(),
+            "RawAcpMessage should not be re-classified (bridge emits authoritative Status)"
         );
-    }
 
-    #[test]
-    fn raw_acp_non_terminal_stop_reason_is_not_forwarded() {
-        let event = ah_core::task_manager::SessionEvent::RawAcpMessage {
-            raw_json: serde_json::json!({
-                "method": "session/update",
-                "params": {
-                    "update": {
-                        "stopReason": "tool_use"
-                    }
-                }
-            })
-            .to_string(),
-            method: Some("session/update".to_string()),
-            session_id: Some("sess-1".to_string()),
-            ts: chrono::Utc::now(),
-        };
-
-        let converted = task_event_to_session_event("sess-1", &event);
-        assert!(
-            converted.is_none(),
-            "non-terminal stop reasons should not emit terminal status events"
-        );
-    }
-
-    #[test]
-    fn raw_acp_non_session_method_is_not_forwarded() {
-        let event = ah_core::task_manager::SessionEvent::RawAcpMessage {
-            raw_json: serde_json::json!({
-                "params": {
-                    "stopReason": "end_turn"
-                }
-            })
-            .to_string(),
-            method: Some("session/request_permission".to_string()),
-            session_id: Some("sess-1".to_string()),
-            ts: chrono::Utc::now(),
-        };
-
-        let converted = task_event_to_session_event("sess-1", &event);
-        assert!(
-            converted.is_none(),
-            "non-session/update raw messages should not emit terminal status events"
-        );
-    }
-
-    #[test]
-    fn raw_acp_session_update_session_complete_maps_to_status_paused() {
+        // session_complete update — previously mapped to Paused, now returns None.
         let event = ah_core::task_manager::SessionEvent::RawAcpMessage {
             raw_json: serde_json::json!({
                 "jsonrpc": "2.0",
@@ -1913,82 +1870,12 @@ mod tests {
             session_id: Some("sess-1".to_string()),
             ts: chrono::Utc::now(),
         };
-
-        let converted = task_event_to_session_event("sess-1", &event);
         assert!(
-            matches!(
-                converted,
-                Some(ah_rest_api_contract::types::SessionEvent::Status(status_ev))
-                    if status_ev.status == ah_rest_api_contract::types::SessionStatus::Paused
-            ),
-            "session_complete updates should emit paused status (idle-repromptable, not sticky completed)"
+            task_event_to_session_event("sess-1", &event).is_none(),
+            "RawAcpMessage should not be re-classified (bridge emits authoritative Status)"
         );
-    }
 
-    #[test]
-    fn raw_acp_session_update_waiting_for_input_maps_to_status_paused() {
-        let event = ah_core::task_manager::SessionEvent::RawAcpMessage {
-            raw_json: serde_json::json!({
-                "jsonrpc": "2.0",
-                "method": "session/update",
-                "params": {
-                    "sessionId": "sess-1",
-                    "update": {
-                        "sessionUpdate": "waiting_for_input"
-                    }
-                }
-            })
-            .to_string(),
-            method: Some("session/update".to_string()),
-            session_id: Some("sess-1".to_string()),
-            ts: chrono::Utc::now(),
-        };
-
-        let converted = task_event_to_session_event("sess-1", &event);
-        assert!(
-            matches!(
-                converted,
-                Some(ah_rest_api_contract::types::SessionEvent::Status(status_ev))
-                    if status_ev.status == ah_rest_api_contract::types::SessionStatus::Paused
-            ),
-            "waiting_for_input updates should emit paused status (idle-repromptable, not sticky completed)"
-        );
-    }
-
-    #[test]
-    fn raw_acp_session_update_session_ended_failure_maps_to_status_failed() {
-        let event = ah_core::task_manager::SessionEvent::RawAcpMessage {
-            raw_json: serde_json::json!({
-                "jsonrpc": "2.0",
-                "method": "session/update",
-                "params": {
-                    "sessionId": "sess-1",
-                    "update": {
-                        "sessionUpdate": "session_ended",
-                        "success": false,
-                        "exitCode": 1
-                    }
-                }
-            })
-            .to_string(),
-            method: Some("session/update".to_string()),
-            session_id: Some("sess-1".to_string()),
-            ts: chrono::Utc::now(),
-        };
-
-        let converted = task_event_to_session_event("sess-1", &event);
-        assert!(
-            matches!(
-                converted,
-                Some(ah_rest_api_contract::types::SessionEvent::Status(status_ev))
-                    if status_ev.status == ah_rest_api_contract::types::SessionStatus::Failed
-            ),
-            "session_ended with success=false should emit failed status"
-        );
-    }
-
-    #[test]
-    fn raw_acp_prompt_answer_without_stop_reason_maps_to_status_paused() {
+        // Prompt answer without stop reason — previously mapped to Paused, now returns None.
         let event = ah_core::task_manager::SessionEvent::RawAcpMessage {
             raw_json: serde_json::json!({
                 "jsonrpc": "2.0",
@@ -2007,236 +1894,50 @@ mod tests {
             session_id: Some("sess-1".to_string()),
             ts: chrono::Utc::now(),
         };
-
-        let converted = task_event_to_session_event("sess-1", &event);
         assert!(
-            matches!(
-                converted,
-                Some(ah_rest_api_contract::types::SessionEvent::Status(status_ev))
-                    if status_ev.status == ah_rest_api_contract::types::SessionStatus::Paused
+            task_event_to_session_event("sess-1", &event).is_none(),
+            "RawAcpMessage should not be re-classified (bridge emits authoritative Status)"
+        );
+    }
+
+    /// The deprecated `raw_acp_terminal_session_status` classification function still works
+    /// correctly in isolation — these tests verify the helper for reference.
+    #[test]
+    fn raw_acp_terminal_session_status_helper_still_classifies_correctly() {
+        // end_turn → Paused
+        assert_eq!(
+            raw_acp_terminal_session_status(
+                &serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": { "update": { "stopReason": "end_turn" } }
+                })
+                .to_string(),
+                Some("session/update"),
             ),
-            "expected answered prompt response without stopReason to map to paused status"
+            Some(ah_rest_api_contract::types::SessionStatus::Paused),
         );
-    }
 
-    #[test]
-    fn raw_acp_prompt_answer_with_null_error_maps_to_status_paused() {
-        let event = ah_core::task_manager::SessionEvent::RawAcpMessage {
-            raw_json: serde_json::json!({
-                "jsonrpc": "2.0",
-                "id": "req-1",
-                "error": null,
-                "result": {
-                    "content": [
-                        {
-                            "type": "text",
-                            "text": "All set. I completed the requested change."
-                        }
-                    ]
-                }
-            })
-            .to_string(),
-            method: None,
-            session_id: Some("sess-1".to_string()),
-            ts: chrono::Utc::now(),
-        };
-
-        let converted = task_event_to_session_event("sess-1", &event);
-        assert!(
-            matches!(
-                converted,
-                Some(ah_rest_api_contract::types::SessionEvent::Status(status_ev))
-                    if status_ev.status == ah_rest_api_contract::types::SessionStatus::Paused
+        // cancelled → Cancelled
+        assert_eq!(
+            raw_acp_terminal_session_status(
+                &serde_json::json!({ "result": { "stopReason": "cancelled" } }).to_string(),
+                None,
             ),
-            "null error prompt responses should still map to paused status"
+            Some(ah_rest_api_contract::types::SessionStatus::Cancelled),
         );
-    }
 
-    #[test]
-    fn raw_acp_prompt_response_with_tool_use_without_stop_reason_is_not_forwarded() {
-        let event = ah_core::task_manager::SessionEvent::RawAcpMessage {
-            raw_json: serde_json::json!({
-                "jsonrpc": "2.0",
-                "id": "req-2",
-                "result": {
-                    "content": [
-                        {
-                            "type": "tool_use",
-                            "name": "shell",
-                            "id": "tool-123",
-                            "input": {
-                                "command": "ls"
-                            }
-                        }
-                    ]
-                }
-            })
-            .to_string(),
-            method: None,
-            session_id: Some("sess-1".to_string()),
-            ts: chrono::Utc::now(),
-        };
-
-        let converted = task_event_to_session_event("sess-1", &event);
-        assert!(
-            converted.is_none(),
-            "tool-use responses without stopReason should not emit terminal status events"
-        );
-    }
-
-    #[test]
-    fn raw_acp_prompt_response_with_nested_message_output_text_maps_to_status_paused() {
-        let event = ah_core::task_manager::SessionEvent::RawAcpMessage {
-            raw_json: serde_json::json!({
-                "jsonrpc": "2.0",
-                "id": "req-3",
-                "result": {
-                    "output": [
-                        {
-                            "type": "message",
-                            "role": "assistant",
-                            "content": [
-                                {
-                                    "type": "output_text",
-                                    "text": "done"
-                                }
-                            ]
-                        }
-                    ]
-                }
-            })
-            .to_string(),
-            method: None,
-            session_id: Some("sess-1".to_string()),
-            ts: chrono::Utc::now(),
-        };
-
-        let converted = task_event_to_session_event("sess-1", &event);
-        assert!(
-            matches!(
-                converted,
-                Some(ah_rest_api_contract::types::SessionEvent::Status(status_ev))
-                    if status_ev.status == ah_rest_api_contract::types::SessionStatus::Paused
+        // tool_use → None (non-terminal)
+        assert_eq!(
+            raw_acp_terminal_session_status(
+                &serde_json::json!({
+                    "method": "session/update",
+                    "params": { "update": { "stopReason": "tool_use" } }
+                })
+                .to_string(),
+                Some("session/update"),
             ),
-            "nested output_text prompt responses should emit paused status"
-        );
-    }
-
-    #[test]
-    fn raw_acp_prompt_response_with_nested_message_tool_use_without_stop_reason_is_not_forwarded() {
-        let event = ah_core::task_manager::SessionEvent::RawAcpMessage {
-            raw_json: serde_json::json!({
-                "jsonrpc": "2.0",
-                "id": "req-4",
-                "result": {
-                    "output": [
-                        {
-                            "type": "message",
-                            "role": "assistant",
-                            "content": [
-                                {
-                                    "type": "tool_use",
-                                    "name": "shell",
-                                    "id": "tool-234",
-                                    "input": {
-                                        "command": "ls"
-                                    }
-                                }
-                            ]
-                        }
-                    ]
-                }
-            })
-            .to_string(),
-            method: None,
-            session_id: Some("sess-1".to_string()),
-            ts: chrono::Utc::now(),
-        };
-
-        let converted = task_event_to_session_event("sess-1", &event);
-        assert!(
-            converted.is_none(),
-            "nested tool_use prompt responses without stopReason should not emit terminal status events"
-        );
-    }
-
-    #[test]
-    fn raw_acp_prompt_response_with_wrapped_output_text_maps_to_status_paused() {
-        let event = ah_core::task_manager::SessionEvent::RawAcpMessage {
-            raw_json: serde_json::json!({
-                "jsonrpc": "2.0",
-                "id": "req-5",
-                "result": {
-                    "response": {
-                        "output": [
-                            {
-                                "type": "message",
-                                "role": "assistant",
-                                "content": [
-                                    {
-                                        "type": "output_text",
-                                        "text": "done"
-                                    }
-                                ]
-                            }
-                        ]
-                    }
-                }
-            })
-            .to_string(),
-            method: None,
-            session_id: Some("sess-1".to_string()),
-            ts: chrono::Utc::now(),
-        };
-
-        let converted = task_event_to_session_event("sess-1", &event);
-        assert!(
-            matches!(
-                converted,
-                Some(ah_rest_api_contract::types::SessionEvent::Status(status_ev))
-                    if status_ev.status == ah_rest_api_contract::types::SessionStatus::Paused
-            ),
-            "wrapped output_text prompt responses should emit paused status"
-        );
-    }
-
-    #[test]
-    fn raw_acp_prompt_response_with_wrapped_tool_use_without_stop_reason_is_not_forwarded() {
-        let event = ah_core::task_manager::SessionEvent::RawAcpMessage {
-            raw_json: serde_json::json!({
-                "jsonrpc": "2.0",
-                "id": "req-6",
-                "result": {
-                    "response": {
-                        "output": [
-                            {
-                                "type": "message",
-                                "role": "assistant",
-                                "content": [
-                                    {
-                                        "type": "tool_use",
-                                        "name": "shell",
-                                        "id": "tool-345",
-                                        "input": {
-                                            "command": "ls"
-                                        }
-                                    }
-                                ]
-                            }
-                        ]
-                    }
-                }
-            })
-            .to_string(),
-            method: None,
-            session_id: Some("sess-1".to_string()),
-            ts: chrono::Utc::now(),
-        };
-
-        let converted = task_event_to_session_event("sess-1", &event);
-        assert!(
-            converted.is_none(),
-            "wrapped tool_use prompt responses without stopReason should not emit terminal status events"
+            None,
         );
     }
 }

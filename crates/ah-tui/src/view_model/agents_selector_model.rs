@@ -2723,6 +2723,10 @@ impl ViewModel {
     fn suspend_dashboard_mouse_input_for_tmux_focus(&mut self) -> bool {
         if !self.dashboard_mouse_handoff_suspended {
             self.dashboard_mouse_handoff_suspended = true;
+            // Disable crossterm mouse capture so tmux receives mouse events directly in the
+            // agent pane. The dashboard loop's `sync_mouse_capture_setting` picks up this
+            // change on the next tick/event and calls `DisableMouseCapture`.
+            self.settings.mouse_enabled = Some(false);
             true
         } else {
             false
@@ -2860,6 +2864,12 @@ impl ViewModel {
     }
 
     pub(crate) fn best_effort_kill_all_ah_tmux_sessions() {
+        // Kill task-specific sessions (named "ah-task-<id>").
+        // NOTE: This intentionally does NOT kill the dashboard session ("agent-harbor") because
+        // it is called on both startup (to clean orphans from previous crashes) and shutdown.
+        // Killing the dashboard session here would terminate the currently running dashboard
+        // on startup. The dashboard session is cleaned up separately in
+        // `dashboard_loop::run_dashboard` at shutdown time.
         for session in Self::list_tmux_sessions() {
             if session.starts_with(TMUX_TASK_WINDOW_PREFIX) {
                 let _ =
@@ -4149,6 +4159,10 @@ impl ViewModel {
     pub fn clear_dashboard_mouse_handoff_suspension(&mut self) -> bool {
         if self.dashboard_mouse_handoff_suspended {
             self.dashboard_mouse_handoff_suspended = false;
+            // Re-enable crossterm mouse capture so the dashboard receives mouse events again.
+            // The dashboard loop's `sync_mouse_capture_setting` applies this on the next
+            // tick/event, or immediately if called from the F2 handler.
+            self.settings.mouse_enabled = Some(true);
             true
         } else {
             false

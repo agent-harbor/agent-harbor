@@ -1127,9 +1127,10 @@ impl AcpAgentSession {
             }
         };
 
-        if let Some(prompt_status) =
-            take_pending_prompt_response_status(&val, pending_prompt_request_ids).await
-        {
+        let prompt_response_status =
+            take_pending_prompt_response_status(&val, pending_prompt_request_ids).await;
+        let prompt_status_emitted = prompt_response_status.is_some();
+        if let Some(prompt_status) = prompt_response_status {
             // A prompt response indicates the active turn reached a stable state.
             // Emit an explicit status update so task cards can transition from Interrupt -> Clear
             // even if providers omit stopReason in translated ACP events.
@@ -1446,20 +1447,26 @@ impl AcpAgentSession {
 
         // Emit translated events that were extracted by the helper method.
         // The helper already handled parsing, translation, and cache storage.
-        let has_translated_status =
-            translated_events.iter().any(|e| matches!(e, SessionEvent::Status { .. }));
-        if has_translated_status {
-            for ev in &translated_events {
-                if let SessionEvent::Status { status, .. } = ev {
+        // When the prompt response already emitted a Status event above, suppress duplicate
+        // Status events from the translation layer to avoid double-counting idle transitions.
+        for event in translated_events {
+            if prompt_status_emitted && matches!(event, SessionEvent::Status { .. }) {
+                if let SessionEvent::Status { status, .. } = &event {
                     debug!(
                         session_id = %session_id,
                         status = ?status,
-                        "Translation layer emitted Status event"
+                        "Suppressing duplicate translated Status (prompt response already emitted)"
                     );
                 }
+                continue;
             }
-        }
-        for event in translated_events {
+            if let SessionEvent::Status { status, .. } = &event {
+                debug!(
+                    session_id = %session_id,
+                    status = ?status,
+                    "Translation layer emitted Status event"
+                );
+            }
             Self::emit_event_static(event, event_buffer, sinks, event_notify, session_id).await;
         }
     }
