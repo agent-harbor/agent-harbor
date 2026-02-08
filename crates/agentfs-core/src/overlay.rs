@@ -123,11 +123,16 @@ impl LowerFs for HostLowerFs {
         #[cfg(not(unix))]
         let mode_bits = 0o777;
 
+        #[cfg(unix)]
+        let (uid, gid) = (metadata.uid(), metadata.gid());
+        #[cfg(not(unix))]
+        let (uid, gid) = (0, 0);
+
         Ok(Attributes {
             len,
             times,
-            uid: metadata.uid(),
-            gid: metadata.gid(),
+            uid,
+            gid,
             is_dir: file_type.is_dir(),
             is_symlink: file_type.is_symlink(),
             special_kind: None,

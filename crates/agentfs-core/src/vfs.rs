@@ -7,12 +7,12 @@ use std::collections::HashMap;
 use std::fs::OpenOptions as StdOpenOptions;
 use std::fs::{self, File};
 use std::io::Write;
-use std::os::unix::io::RawFd;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::error::{FsError, FsResult};
+use crate::platform;
 use crate::storage::StorageBackend;
 use crate::{
     Attributes, BackstoreInfo, BranchId, BranchInfo, ContentId, DirEntry, FallocateMode, FileMode,
@@ -28,29 +28,14 @@ use crate::{EventKind, EventSink, SubscriptionId};
 use agentfs_proto::messages::{StatData, StatfsData, TimespecData};
 use tracing::{debug, warn};
 
-/// Macro to handle mode constant type conversions on macOS where some libc constants
-/// are u16 instead of u32 as expected by the code
-#[cfg(target_os = "macos")]
-macro_rules! mode_constant {
-    ($expr:expr) => {
-        $expr as u32
-    };
-}
-
-#[cfg(not(target_os = "macos"))]
-macro_rules! mode_constant {
-    ($expr:expr) => {
-        $expr
-    };
-}
-
-// Directory file descriptor mapping for *at functions
+// Directory file descriptor mapping for *at functions.
+// Uses i64 for cross-platform compatibility (holds Unix RawFd or Windows HANDLE).
 #[derive(Clone, Debug)]
 pub struct DirfdMapping {
     /// Current working directory for AT_FDCWD resolution
     cwd: std::path::PathBuf,
-    /// File descriptor to path mappings
-    fd_paths: HashMap<std::os::fd::RawFd, std::path::PathBuf>,
+    /// File descriptor/handle to path mappings
+    fd_paths: HashMap<i64, std::path::PathBuf>,
 }
 
 impl DirfdMapping {
@@ -61,18 +46,18 @@ impl DirfdMapping {
         }
     }
 
-    /// Get the path for a directory file descriptor
-    pub fn get_path(&self, dirfd: std::os::fd::RawFd) -> Option<&std::path::PathBuf> {
+    /// Get the path for a directory file descriptor/handle
+    pub fn get_path(&self, dirfd: i64) -> Option<&std::path::PathBuf> {
         self.fd_paths.get(&dirfd)
     }
 
-    /// Set the path for a directory file descriptor
-    pub fn set_path(&mut self, dirfd: std::os::fd::RawFd, path: std::path::PathBuf) {
+    /// Set the path for a directory file descriptor/handle
+    pub fn set_path(&mut self, dirfd: i64, path: std::path::PathBuf) {
         self.fd_paths.insert(dirfd, path);
     }
 
-    /// Remove a directory file descriptor mapping
-    pub fn remove_path(&mut self, dirfd: std::os::fd::RawFd) {
+    /// Remove a directory file descriptor/handle mapping
+    pub fn remove_path(&mut self, dirfd: i64) {
         self.fd_paths.remove(&dirfd);
     }
 
@@ -86,8 +71,8 @@ impl DirfdMapping {
         &self.cwd
     }
 
-    /// Duplicate file descriptor mapping
-    pub fn dup_fd(&mut self, old_fd: std::os::fd::RawFd, new_fd: std::os::fd::RawFd) {
+    /// Duplicate file descriptor/handle mapping
+    pub fn dup_fd(&mut self, old_fd: i64, new_fd: i64) {
         if let Some(path) = self.fd_paths.get(&old_fd).cloned() {
             self.fd_paths.insert(new_fd, path);
         }
@@ -979,11 +964,11 @@ impl FsCore {
         }
 
         let mut mask = 0u32;
-        if (node.mode & mode_constant!(libc::S_ISUID)) != 0 {
-            mask |= mode_constant!(libc::S_ISUID);
+        if (node.mode & platform::S_ISUID) != 0 {
+            mask |= platform::S_ISUID;
         }
-        if (node.mode & mode_constant!(libc::S_ISGID)) != 0 {
-            mask |= mode_constant!(libc::S_ISGID);
+        if (node.mode & platform::S_ISGID) != 0 {
+            mask |= platform::S_ISGID;
         }
 
         if mask != 0 {
@@ -1014,7 +999,7 @@ impl FsCore {
         }
 
         if let Some(child_node) = child {
-            let sticky = (dir_node.mode & mode_constant!(libc::S_ISVTX)) != 0;
+            let sticky = (dir_node.mode & platform::S_ISVTX) != 0;
             let should_log = sticky && user.uid != 0;
             let should_deny =
                 sticky && user.uid != 0 && user.uid != dir_node.uid && user.uid != child_node.uid;
@@ -1090,7 +1075,7 @@ impl FsCore {
         };
 
         let dir_node = self.get_node_clone(dir_id)?;
-        let sticky = (dir_node.mode & mode_constant!(libc::S_ISVTX)) != 0;
+        let sticky = (dir_node.mode & platform::S_ISVTX) != 0;
         if !sticky {
             return Ok(());
         }
@@ -1137,7 +1122,7 @@ impl FsCore {
         if user_uid == 0 {
             return;
         }
-        let sticky = (dir_node.mode & mode_constant!(libc::S_ISVTX)) != 0;
+        let sticky = (dir_node.mode & platform::S_ISVTX) != 0;
         if !sticky {
             return;
         }
@@ -2940,7 +2925,7 @@ impl FsCore {
         &self,
         pid: u32,
         path: std::path::PathBuf,
-        fd: std::os::fd::RawFd,
+        fd: i64,
     ) -> FsResult<()> {
         let mut mappings = self.process_dirfd_mappings.lock().unwrap();
         let mapping = mappings.entry(pid).or_default();
@@ -2948,7 +2933,7 @@ impl FsCore {
         Ok(())
     }
 
-    pub fn close_fd(&self, pid: u32, fd: std::os::fd::RawFd) -> FsResult<()> {
+    pub fn close_fd(&self, pid: u32, fd: i64) -> FsResult<()> {
         let mut mappings = self.process_dirfd_mappings.lock().unwrap();
         if let Some(mapping) = mappings.get_mut(&pid) {
             mapping.remove_path(fd);
@@ -2959,8 +2944,8 @@ impl FsCore {
     pub fn dup_fd(
         &self,
         pid: u32,
-        old_fd: std::os::fd::RawFd,
-        new_fd: std::os::fd::RawFd,
+        old_fd: i64,
+        new_fd: i64,
     ) -> FsResult<()> {
         let mut mappings = self.process_dirfd_mappings.lock().unwrap();
         if let Some(mapping) = mappings.get_mut(&pid) {
@@ -2979,12 +2964,12 @@ impl FsCore {
     pub fn resolve_dirfd(
         &self,
         pid: u32,
-        dirfd: std::os::fd::RawFd,
+        dirfd: i64,
     ) -> FsResult<Option<std::path::PathBuf>> {
         let mappings = self.process_dirfd_mappings.lock().unwrap();
         if let Some(mapping) = mappings.get(&pid) {
             match dirfd {
-                libc::AT_FDCWD => Ok(Some(mapping.get_cwd().clone())),
+                fd if fd == platform::AT_FDCWD => Ok(Some(mapping.get_cwd().clone())),
                 fd if fd >= 0 => Ok(mapping.get_path(fd).cloned()),
                 _ => Ok(None),
             }
@@ -2996,7 +2981,7 @@ impl FsCore {
     pub fn resolve_path_with_dirfd(
         &self,
         pid: u32,
-        dirfd: std::os::fd::RawFd,
+        dirfd: i64,
         relative_path: &std::path::Path,
     ) -> FsResult<std::path::PathBuf> {
         let base_path = self.resolve_dirfd(pid, dirfd)?.ok_or(FsError::InvalidArgument)?;
@@ -3431,21 +3416,21 @@ impl FsCore {
     }
 
     pub fn mknod(&self, pid: &PID, path: &Path, mode: u32, dev: u64) -> FsResult<()> {
-        let file_type = mode & mode_constant!(libc::S_IFMT);
+        let file_type = mode & platform::S_IFMT;
         match file_type {
-            t if t == 0 || t == mode_constant!(libc::S_IFREG) => {
+            t if t == 0 || t == platform::S_IFREG => {
                 self.create_regular_via_mknod(pid, path, mode)
             }
-            t if t == mode_constant!(libc::S_IFIFO) => {
+            t if t == platform::S_IFIFO => {
                 self.create_special_at_path(pid, path, SpecialNodeKind::Fifo, mode)
             }
-            t if t == mode_constant!(libc::S_IFCHR) => {
+            t if t == platform::S_IFCHR => {
                 self.create_special_at_path(pid, path, SpecialNodeKind::CharDevice { dev }, mode)
             }
-            t if t == mode_constant!(libc::S_IFBLK) => {
+            t if t == platform::S_IFBLK => {
                 self.create_special_at_path(pid, path, SpecialNodeKind::BlockDevice { dev }, mode)
             }
-            t if t == mode_constant!(libc::S_IFSOCK) => {
+            t if t == platform::S_IFSOCK => {
                 self.create_special_at_path(pid, path, SpecialNodeKind::Socket, mode)
             }
             _ => Err(FsError::Unsupported),
@@ -3665,7 +3650,11 @@ impl FsCore {
     ///   eagerly create an upper entry using reflink (preferred) or bounded copy
     /// - Returns a file descriptor to the upper file for direct I/O
     /// - Falls back to FORWARDING_UNAVAILABLE error if conditions aren't met
-    pub fn fd_open(&self, pid: u32, path: &Path, flags: u32, _mode: u32) -> Result<RawFd, String> {
+    ///
+    /// Opens a file and returns a platform-agnostic handle for FD forwarding in interpose mode.
+    /// On Unix, this returns a raw file descriptor; on Windows, this would return a HANDLE.
+    #[cfg(unix)]
+    pub fn fd_open(&self, pid: u32, path: &Path, flags: u32, _mode: u32) -> Result<i64, String> {
         // Only support interpose mode
         if !self.config.interpose.enabled {
             return Err("Interpose mode not enabled".to_string());
@@ -3691,15 +3680,15 @@ impl FsCore {
         };
 
         // Convert flags to OpenOptions for internal use
-        let has_write = (flags & (libc::O_WRONLY as u32)) != 0;
-        let has_rdwr = (flags & (libc::O_RDWR as u32)) != 0;
+        let has_write = (flags & platform::O_WRONLY) != 0;
+        let has_rdwr = (flags & platform::O_RDWR) != 0;
         let read = !has_write || has_rdwr; // Read access if not write-only, or read-write
         let write = has_write || has_rdwr; // Write access if write-only or read-write
-        let create = (flags & (libc::O_CREAT as u32)) != 0;
+        let create = (flags & platform::O_CREAT) != 0;
 
         // Support file creation and writing for interpose mode
-        let truncate = (flags & (libc::O_TRUNC as u32)) != 0;
-        let append = (flags & (libc::O_APPEND as u32)) != 0;
+        let truncate = (flags & platform::O_TRUNC) != 0;
+        let append = (flags & platform::O_APPEND) != 0;
 
         let pid_struct = PID(pid);
 
@@ -3729,7 +3718,7 @@ impl FsCore {
                     // Don't set create here - file already exists
 
                     match open_options.open(&upper_path) {
-                        Ok(file) => Ok(file.into_raw_fd()),
+                        Ok(file) => Ok(file.into_raw_fd() as i64),
                         Err(e) => Err(format!("Failed to open upper file: {}", e)),
                     }
                 } else {
@@ -3817,7 +3806,7 @@ impl FsCore {
                                         }
 
                                         match open_options.open(&upper_path) {
-                                            Ok(file) => Ok(file.into_raw_fd()),
+                                            Ok(file) => Ok(file.into_raw_fd() as i64),
                                             Err(e) => {
                                                 Err(format!("Failed to open upper file: {}", e))
                                             }
@@ -3937,7 +3926,7 @@ impl FsCore {
                                     }
 
                                     match open_options.open(&upper_path) {
-                                        Ok(file) => Ok(file.into_raw_fd()),
+                                        Ok(file) => Ok(file.into_raw_fd() as i64),
                                         Err(e) => Err(format!("Failed to create new file: {}", e)),
                                     }
                                 } else {
@@ -3972,7 +3961,7 @@ impl FsCore {
                             match std::fs::File::open(path) {
                                 Ok(file) => {
                                     use std::os::unix::io::IntoRawFd;
-                                    Ok(file.into_raw_fd())
+                                    Ok(file.into_raw_fd() as i64)
                                 }
                                 Err(e) => Err(format!("Failed to open host file: {}", e)),
                             }
@@ -3992,7 +3981,7 @@ impl FsCore {
                         match open_options.open(path) {
                             Ok(file) => {
                                 use std::os::unix::io::IntoRawFd;
-                                Ok(file.into_raw_fd())
+                                Ok(file.into_raw_fd() as i64)
                             }
                             Err(e) => Err(format!("Failed to open carve-out file: {}", e)),
                         }
@@ -4005,6 +3994,12 @@ impl FsCore {
             }
             Err(err) => Err(format!("Failed to resolve upper file: {:?}", err)),
         }
+    }
+
+    /// Opens a file for FD forwarding - stub for non-Unix platforms.
+    #[cfg(not(unix))]
+    pub fn fd_open(&self, _pid: u32, _path: &Path, _flags: u32, _mode: u32) -> Result<i64, String> {
+        Err("FD forwarding is only supported on Unix platforms".to_string())
     }
 
     /// Open by internal node id (adapter pathless open)
@@ -6240,19 +6235,19 @@ impl FsCore {
                             special_kind: node.special_kind.clone(),
                             nlink: node.nlink,
                             mode_user: FileMode {
-                                read: (node.mode & mode_constant!(libc::S_IRUSR)) != 0,
-                                write: (node.mode & mode_constant!(libc::S_IWUSR)) != 0,
-                                exec: (node.mode & mode_constant!(libc::S_IXUSR)) != 0,
+                                read: (node.mode & platform::S_IRUSR) != 0,
+                                write: (node.mode & platform::S_IWUSR) != 0,
+                                exec: (node.mode & platform::S_IXUSR) != 0,
                             },
                             mode_group: FileMode {
-                                read: (node.mode & mode_constant!(libc::S_IRGRP)) != 0,
-                                write: (node.mode & mode_constant!(libc::S_IWGRP)) != 0,
-                                exec: (node.mode & mode_constant!(libc::S_IXGRP)) != 0,
+                                read: (node.mode & platform::S_IRGRP) != 0,
+                                write: (node.mode & platform::S_IWGRP) != 0,
+                                exec: (node.mode & platform::S_IXGRP) != 0,
                             },
                             mode_other: FileMode {
-                                read: (node.mode & mode_constant!(libc::S_IROTH)) != 0,
-                                write: (node.mode & mode_constant!(libc::S_IWOTH)) != 0,
-                                exec: (node.mode & mode_constant!(libc::S_IXOTH)) != 0,
+                                read: (node.mode & platform::S_IROTH) != 0,
+                                write: (node.mode & platform::S_IWOTH) != 0,
+                                exec: (node.mode & platform::S_IXOTH) != 0,
                             },
                             mode_bits: node.mode,
                         })
@@ -6284,7 +6279,7 @@ impl FsCore {
     /// Get file status (fstatat) relative to a directory file descriptor
     pub fn fstatat(&self, pid: &PID, path: &Path, flags: u32) -> FsResult<StatData> {
         // Now that path resolution is done client-side, this just calls stat/lstat with resolved path
-        if flags & libc::AT_SYMLINK_NOFOLLOW as u32 != 0 {
+        if flags & platform::AT_SYMLINK_NOFOLLOW != 0 {
             self.lstat(pid, path)
         } else {
             self.stat(pid, path)
@@ -6295,6 +6290,7 @@ impl FsCore {
     ///
     /// This is used when a path is outside the overlay workspace - we proxy the read
     /// to the real filesystem while maintaining sandbox isolation (reads allowed, writes blocked).
+    #[cfg(unix)]
     fn stat_from_host_filesystem(&self, path: &Path, follow_symlinks: bool) -> FsResult<StatData> {
         use std::os::unix::fs::MetadataExt;
 
@@ -6334,6 +6330,71 @@ impl FsCore {
         })
     }
 
+    /// Get file status from the host filesystem - non-Unix stub.
+    #[cfg(not(unix))]
+    fn stat_from_host_filesystem(&self, path: &Path, follow_symlinks: bool) -> FsResult<StatData> {
+        let metadata = if follow_symlinks {
+            std::fs::metadata(path)
+        } else {
+            std::fs::symlink_metadata(path)
+        };
+
+        let metadata = metadata.map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                FsError::NotFound
+            } else if e.kind() == std::io::ErrorKind::PermissionDenied {
+                FsError::AccessDenied
+            } else {
+                FsError::Io(e)
+            }
+        })?;
+
+        // Determine file type mode bits
+        let file_type = metadata.file_type();
+        let type_mode = if file_type.is_dir() {
+            platform::S_IFDIR
+        } else if file_type.is_symlink() {
+            platform::S_IFLNK
+        } else {
+            platform::S_IFREG
+        };
+
+        // Default permission bits (rw for user/group/other on non-Unix)
+        let perm_mode = if metadata.permissions().readonly() {
+            0o444
+        } else {
+            0o666
+        };
+
+        let modified = metadata
+            .modified()
+            .map(|t| {
+                t.duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs()
+            })
+            .unwrap_or(0);
+
+        Ok(StatData {
+            st_dev: 0,
+            st_ino: 0,
+            st_mode: type_mode | perm_mode,
+            st_nlink: 1,
+            st_uid: 0,
+            st_gid: 0,
+            st_rdev: 0,
+            st_size: metadata.len(),
+            st_blksize: 4096,
+            st_blocks: (metadata.len() + 511) / 512,
+            st_atime: modified,
+            st_atime_nsec: 0,
+            st_mtime: modified,
+            st_mtime_nsec: 0,
+            st_ctime: modified,
+            st_ctime_nsec: 0,
+        })
+    }
+
     /// Read directory entries from the host filesystem
     ///
     /// This is used when a path is outside the overlay workspace - we proxy the read
@@ -6359,11 +6420,11 @@ impl FsCore {
 
             let is_dir = file_type.is_dir();
             let is_symlink = file_type.is_symlink();
+            // Use len() which is cross-platform (unlike size() from MetadataExt)
             let len = if is_dir || is_symlink {
                 0
             } else {
-                use std::os::unix::fs::MetadataExt;
-                metadata.size()
+                metadata.len()
             };
 
             entries.push(DirEntry {
@@ -6728,11 +6789,11 @@ impl FsCore {
         }
 
         if user.uid != 0
-            && (mode & mode_constant!(libc::S_ISGID)) != 0
+            && (mode & platform::S_ISGID) != 0
             && !self.has_group(&user, node.gid)
             && matches!(node.kind, NodeKind::File { .. })
         {
-            mode &= !mode_constant!(libc::S_ISGID);
+            mode &= !platform::S_ISGID;
         }
 
         Ok(mode)
@@ -6756,7 +6817,7 @@ impl FsCore {
         let (atime_spec, mtime_spec) = times.unwrap_or_else(|| {
             let now_spec = TimespecData {
                 tv_sec: 0,
-                tv_nsec: libc::UTIME_NOW as u32,
+                tv_nsec: platform::UTIME_NOW as u32,
             };
             (now_spec.clone(), now_spec)
         });
@@ -6795,8 +6856,8 @@ impl FsCore {
         current: (i64, u32),
     ) -> (TimestampIntent, (i64, u32)) {
         match spec.tv_nsec {
-            nanos if nanos == libc::UTIME_NOW as u32 => (TimestampIntent::Now, now),
-            nanos if nanos == libc::UTIME_OMIT as u32 => (TimestampIntent::Omit, current),
+            nanos if nanos == platform::UTIME_NOW as u32 => (TimestampIntent::Now, now),
+            nanos if nanos == platform::UTIME_OMIT as u32 => (TimestampIntent::Omit, current),
             _ => (
                 TimestampIntent::Specific,
                 (spec.tv_sec as i64, spec.tv_nsec),
@@ -7184,14 +7245,14 @@ impl FsCore {
         new_path: &Path,
     ) -> FsResult<()> {
         // For now, implement basic version - full implementation would need to handle AT_FDCWD
-        let old_full_path = if old_dirfd == libc::AT_FDCWD as u32 {
+        let old_full_path = if old_dirfd == platform::AT_FDCWD as u32 {
             old_path.to_path_buf()
         } else {
             // TODO: Implement proper dirfd resolution
             return Err(FsError::NotImplemented);
         };
 
-        let new_full_path = if new_dirfd == libc::AT_FDCWD as u32 {
+        let new_full_path = if new_dirfd == platform::AT_FDCWD as u32 {
             new_path.to_path_buf()
         } else {
             // TODO: Implement proper dirfd resolution
@@ -7912,8 +7973,8 @@ mod tests {
         let stat_data = fs.getattr(&pid, "/".as_ref()).expect("getattr should succeed");
 
         assert_eq!(
-            stat_data.mode() & mode_constant!(libc::S_IFMT),
-            mode_constant!(libc::S_IFDIR)
+            stat_data.mode() & platform::S_IFMT,
+            platform::S_IFDIR
         );
         // Root directory uses default security policy (uid=0, gid=0)
         assert_eq!(stat_data.uid, 0);
@@ -8072,8 +8133,8 @@ mod tests {
 
         let attrs = fs.getattr(&pid, "/pipe".as_ref()).expect("getattr should succeed");
         assert_eq!(
-            attrs.mode() & mode_constant!(libc::S_IFMT),
-            mode_constant!(libc::S_IFIFO)
+            attrs.mode() & platform::S_IFMT,
+            platform::S_IFIFO
         );
         assert_eq!(attrs.mode() & 0o777, 0o640);
     }
@@ -8088,15 +8149,15 @@ mod tests {
         fs.mknod(
             &pid,
             "/ttyX".as_ref(),
-            mode_constant!(libc::S_IFCHR) | 0o660,
+            platform::S_IFCHR | 0o660,
             dev,
         )
         .expect("mknod should succeed");
 
         let attrs = fs.getattr(&pid, "/ttyX".as_ref()).expect("getattr should succeed");
         assert_eq!(
-            attrs.mode() & mode_constant!(libc::S_IFMT),
-            mode_constant!(libc::S_IFCHR)
+            attrs.mode() & platform::S_IFMT,
+            platform::S_IFCHR
         );
         assert_eq!(attrs.mode() & 0o777, 0o660);
         assert_eq!(attrs.rdev(), dev);
@@ -8111,15 +8172,15 @@ mod tests {
         fs.mknod(
             &pid,
             "/sock".as_ref(),
-            mode_constant!(libc::S_IFSOCK) | 0o644,
+            platform::S_IFSOCK | 0o644,
             0,
         )
         .expect("mknod should support sockets");
 
         let attrs = fs.getattr(&pid, "/sock".as_ref()).expect("getattr should succeed");
         assert_eq!(
-            attrs.mode() & mode_constant!(libc::S_IFMT),
-            mode_constant!(libc::S_IFSOCK)
+            attrs.mode() & platform::S_IFMT,
+            platform::S_IFSOCK
         );
         assert_eq!(attrs.mode() & 0o777, 0o644);
         assert_eq!(attrs.special_kind, Some(SpecialNodeKind::Socket));
@@ -8145,7 +8206,7 @@ mod tests {
         fs.mknod(
             &pid,
             "/foo".as_ref(),
-            mode_constant!(libc::S_IFSOCK) | 0o600,
+            platform::S_IFSOCK | 0o600,
             0,
         )
         .expect("mknod socket after unlink");
