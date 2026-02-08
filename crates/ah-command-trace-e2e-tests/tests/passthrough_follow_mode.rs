@@ -5,14 +5,13 @@
 //! Simulates a recorder session socket, launches the follower CLI (`ah show-sandbox-execution`),
 //! injects input from the follower, and ensures echoed output is seen by the follower. This
 //! exercises the session-socket framing (PtyData + InjectInput) end-to-end.
-#![cfg(unix)]
 
 use ah_core::task_manager_wire::TaskManagerMessage;
+use ah_ipc::IpcListener;
 use anyhow::Result;
 use std::{path::PathBuf, process::Stdio};
 use tempfile::tempdir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::UnixListener;
 use tokio::process::Command;
 
 /// Verifies session-socket framing for PTY data and input injection.
@@ -21,11 +20,11 @@ async fn passthrough_follow_mode() -> Result<()> {
     let dir = tempdir()?;
     let socket_path = dir.path().join("session.sock");
 
-    let listener = UnixListener::bind(&socket_path)?;
+    let mut listener = IpcListener::bind(&socket_path)?;
 
     // Session socket server: send backlog, then echo injected input back as PTY data.
     let server = tokio::spawn(async move {
-        let (mut stream, _) = listener.accept().await.expect("accept follower");
+        let mut stream = listener.accept().await.expect("accept follower");
 
         // Send backlog READY
         TaskManagerMessage::PtyData(b"READY\n".to_vec())
