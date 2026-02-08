@@ -1,0 +1,339 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Windows implementation using detours via stackable-hooks.
+
+use crate::core::{self, SHIM_STATE, ShimState};
+use ah_command_trace_client::{ClientConfig, CommandTraceClient};
+use ah_command_trace_proto::{CommandChunk, CommandStart};
+use ctor::ctor;
+use std::cell::RefCell;
+use std::ffi::c_void;
+use std::time::SystemTime;
+use windows_sys::Win32::Foundation::HANDLE;
+use windows_sys::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE};
+use windows_sys::Win32::System::Threading::PROCESS_INFORMATION;
+
+thread_local! {
+static IN_TRACE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+struct TraceGuard;
+
+impl TraceGuard {
+    fn try_enter() -> Option<Self> {
+        if IN_TRACE.with(|c| c.get()) {
+            None
+        } else {
+            IN_TRACE.with(|c| c.set(true));
+            Some(Self)
+        }
+    }
+}
+
+impl Drop for TraceGuard {
+    fn drop(&mut self) {
+        IN_TRACE.with(|c| c.set(false));
+    }
+}
+
+thread_local! {
+    static CLIENT: RefCell<Option<CommandTraceClient<ah_command_trace_client::io_trait::StandardIO>>> =
+        const { RefCell::new(None) };
+}
+
+#[ctor]
+fn initialize_shim() {
+    let state = core::initialize_shim_state();
+    let _ = SHIM_STATE.set(std::sync::Mutex::new(state.clone()));
+
+    if let ShimState::Ready { .. } = &state {
+        stackable_hooks::enable_hooks();
+        let _ = initialize_client();
+    } else {
+        stackable_hooks::disable_hooks();
+    }
+}
+
+pub fn is_shim_enabled() -> bool {
+    matches!(
+        crate::core::get_or_initialize_shim_state().and_then(|s| s.lock().ok()),
+        Some(ref state) if matches!(**state, ShimState::Ready { .. })
+    )
+}
+
+pub fn send_keepalive() -> Result<(), Box<dyn std::error::Error>> {
+    Ok(())
+}
+
+fn initialize_client() -> Result<(), Box<dyn std::error::Error>> {
+    let _guard = match TraceGuard::try_enter() {
+        Some(g) => g,
+        None => return Ok(()),
+    };
+
+    let state_guard = match crate::core::get_or_initialize_shim_state().and_then(|s| s.lock().ok())
+    {
+        Some(guard) => guard,
+        None => return Ok(()),
+    };
+
+    let (socket_path, state_clone) = match &*state_guard {
+        ShimState::Ready { socket_path, .. } => (socket_path.clone(), state_guard.clone()),
+        _ => return Ok(()),
+    };
+
+    drop(state_guard);
+
+    let config = ClientConfig::builder("ah-command-trace-shim", env!("CARGO_PKG_VERSION"))
+        .build()
+        .map_err(|e| format!("failed to build command-trace client config: {e}"))?;
+
+    let io = ah_command_trace_client::io_trait::StandardIO;
+    match CommandTraceClient::connect(std::path::Path::new(&socket_path), &config, io) {
+        Ok(client) => {
+            CLIENT.with(|slot| {
+                *slot.borrow_mut() = Some(client);
+            });
+            core::log_message(&state_clone, "command trace client initialized");
+            Ok(())
+        }
+        Err(e) => {
+            core::log_message(
+                &state_clone,
+                &format!("command trace client connection failed (will retry): {e}"),
+            );
+            Err(e.into())
+        }
+    }
+}
+
+fn send_command_start(command_start: CommandStart) {
+    let _guard = match TraceGuard::try_enter() {
+        Some(g) => g,
+        None => return,
+    };
+
+    let mut sent = CLIENT.with(|slot| {
+        if let Some(client) = slot.borrow_mut().as_mut() {
+            let _ = client.send_command_start(command_start.clone());
+            true
+        } else {
+            false
+        }
+    });
+
+    if !sent {
+        if initialize_client().is_err() {
+            return;
+        }
+        sent = CLIENT.with(|slot| {
+            if let Some(client) = slot.borrow_mut().as_mut() {
+                let _ = client.send_command_start(command_start);
+                true
+            } else {
+                false
+            }
+        });
+    }
+
+    let _ = sent;
+}
+
+fn send_command_chunk(stream_type: u8, data: &[u8]) {
+    let _guard = match TraceGuard::try_enter() {
+        Some(g) => g,
+        None => return,
+    };
+
+    let mut sent = CLIENT.with(|slot| {
+        if let Some(client) = slot.borrow_mut().as_mut() {
+            let timestamp_ns = SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos() as u64;
+            let chunk = CommandChunk {
+                command_id: 0,
+                stream_type,
+                sequence_no: 0,
+                data: data.to_vec(),
+                pty_offset: None,
+                timestamp_ns,
+            };
+            let _ = client.send_command_chunk(chunk);
+            true
+        } else {
+            false
+        }
+    });
+
+    if !sent {
+        if initialize_client().is_err() {
+            return;
+        }
+        sent = CLIENT.with(|slot| {
+            if let Some(client) = slot.borrow_mut().as_mut() {
+                let timestamp_ns = SystemTime::now()
+                    .duration_since(SystemTime::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos() as u64;
+                let chunk = CommandChunk {
+                    command_id: 0,
+                    stream_type,
+                    sequence_no: 0,
+                    data: data.to_vec(),
+                    pty_offset: None,
+                    timestamp_ns,
+                };
+                let _ = client.send_command_chunk(chunk);
+                true
+            } else {
+                false
+            }
+        });
+    }
+
+    let _ = sent;
+}
+
+unsafe fn utf16_ptr_to_string(ptr: *const u16) -> Option<String> {
+    if ptr.is_null() {
+        return None;
+    }
+    let mut len = 0usize;
+    while *ptr.add(len) != 0 {
+        len += 1;
+    }
+    let slice = std::slice::from_raw_parts(ptr, len);
+    Some(String::from_utf16_lossy(slice))
+}
+
+fn now_ns() -> u64 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos() as u64
+}
+
+stackable_hooks::hook! {
+    unsafe fn CreateProcessW(
+        lpApplicationName: *const u16,
+        lpCommandLine: *mut u16,
+        lpProcessAttributes: *const windows_sys::Win32::Security::SECURITY_ATTRIBUTES,
+        lpThreadAttributes: *const windows_sys::Win32::Security::SECURITY_ATTRIBUTES,
+        bInheritHandles: i32,
+        dwCreationFlags: u32,
+        lpEnvironment: *const c_void,
+        lpCurrentDirectory: *const u16,
+        lpStartupInfo: *const windows_sys::Win32::System::Threading::STARTUPINFOW,
+        lpProcessInformation: *mut PROCESS_INFORMATION
+    ) -> i32 => my_CreateProcessW {
+        let result = stackable_hooks::call_next!(
+            lpApplicationName,
+            lpCommandLine,
+            lpProcessAttributes,
+            lpThreadAttributes,
+            bInheritHandles,
+            dwCreationFlags,
+            lpEnvironment,
+            lpCurrentDirectory,
+            lpStartupInfo,
+            lpProcessInformation
+        );
+
+        if result != 0 && !lpProcessInformation.is_null() {
+            let child_pid = (*lpProcessInformation).dwProcessId;
+            let parent_pid = std::process::id();
+            let executable = utf16_ptr_to_string(lpApplicationName)
+                .or_else(|| utf16_ptr_to_string(lpCommandLine as *const u16))
+                .unwrap_or_else(|| "<unknown>".to_string())
+                .into_bytes();
+            let args = utf16_ptr_to_string(lpCommandLine as *const u16)
+                .map(|s| vec![s.into_bytes()])
+                .unwrap_or_default();
+            let cwd = utf16_ptr_to_string(lpCurrentDirectory)
+                .unwrap_or_else(|| {
+                    std::env::current_dir()
+                        .ok()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|| "<unknown>".to_string())
+                })
+                .into_bytes();
+            send_command_start(CommandStart {
+                command_id: 0,
+                pid: child_pid,
+                ppid: parent_pid,
+                cwd,
+                executable,
+                args,
+                env: Vec::new(),
+                start_time_ns: now_ns(),
+            });
+        }
+
+        result
+    }
+}
+
+stackable_hooks::hook! {
+    unsafe fn write(
+        fd: libc::c_int,
+        buf: *const c_void,
+        count: libc::size_t
+    ) -> libc::ssize_t => my_write {
+        let result = stackable_hooks::call_next!(fd, buf, count);
+        if result > 0 {
+            let slice = std::slice::from_raw_parts(buf as *const u8, result as usize);
+            if fd == 1 {
+                send_command_chunk(0, slice);
+            } else if fd == 2 {
+                send_command_chunk(1, slice);
+            }
+        }
+        result
+    }
+}
+
+stackable_hooks::hook! {
+    unsafe fn WriteFile(
+        hFile: HANDLE,
+        lpBuffer: *const c_void,
+        nNumberOfBytesToWrite: u32,
+        lpNumberOfBytesWritten: *mut u32,
+        lpOverlapped: *mut windows_sys::Win32::System::IO::OVERLAPPED
+    ) -> i32 => my_WriteFile {
+        let result = stackable_hooks::call_next!(
+            hFile,
+            lpBuffer,
+            nNumberOfBytesToWrite,
+            lpNumberOfBytesWritten,
+            lpOverlapped
+        );
+
+        if result != 0 && !lpBuffer.is_null() {
+            let stdout_handle = GetStdHandle(STD_OUTPUT_HANDLE);
+            let stderr_handle = GetStdHandle(STD_ERROR_HANDLE);
+            let stream_type = if hFile == stdout_handle {
+                Some(0u8)
+            } else if hFile == stderr_handle {
+                Some(1u8)
+            } else {
+                None
+            };
+
+            if let Some(stream_type) = stream_type {
+                let written = if lpNumberOfBytesWritten.is_null() {
+                    nNumberOfBytesToWrite as usize
+                } else {
+                    *lpNumberOfBytesWritten as usize
+                };
+                if written > 0 {
+                    let slice = std::slice::from_raw_parts(lpBuffer as *const u8, written);
+                    send_command_chunk(stream_type, slice);
+                }
+            }
+        }
+
+        result
+    }
+}
