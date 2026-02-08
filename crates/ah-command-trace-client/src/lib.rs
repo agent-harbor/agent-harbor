@@ -14,8 +14,7 @@ use ah_command_trace_proto::{
     decode_ssz, encode_ssz,
 };
 use anyhow::{Context, Result, anyhow};
-use io_trait::UnixSocketIO;
-use std::os::unix::io::RawFd;
+use io_trait::{SocketHandle, SocketIO};
 use std::path::Path;
 use std::time::Duration;
 
@@ -161,9 +160,18 @@ impl ProcessConfig {
 
     pub fn current_process() -> Result<Self> {
         let pid = std::process::id();
+        #[cfg(unix)]
         let ppid = unsafe { libc::getppid() as u32 };
+        #[cfg(not(unix))]
+        let ppid = 0;
+        #[cfg(unix)]
         let uid = unsafe { libc::geteuid() as u32 };
+        #[cfg(not(unix))]
+        let uid = 0;
+        #[cfg(unix)]
         let gid = unsafe { libc::getegid() as u32 };
+        #[cfg(not(unix))]
+        let gid = 0;
 
         let exe_path =
             std::env::current_exe().context("failed to resolve current executable path")?;
@@ -186,12 +194,12 @@ impl ProcessConfig {
 }
 
 /// Handshake connection to the command trace server.
-pub struct CommandTraceClient<IO: UnixSocketIO> {
-    fd: RawFd,
+pub struct CommandTraceClient<IO: SocketIO> {
+    fd: SocketHandle,
     io: IO,
 }
 
-impl<IO: UnixSocketIO> CommandTraceClient<IO> {
+impl<IO: SocketIO> CommandTraceClient<IO> {
     /// Establish a handshake and return a ready-to-use client.
     pub fn connect(socket_path: &Path, config: &ClientConfig, io: IO) -> Result<Self> {
         let socket_display = socket_path.display();
@@ -290,7 +298,7 @@ impl<IO: UnixSocketIO> CommandTraceClient<IO> {
     }
 }
 
-impl<IO: UnixSocketIO> Drop for CommandTraceClient<IO> {
+impl<IO: SocketIO> Drop for CommandTraceClient<IO> {
     fn drop(&mut self) {
         let _ = self.io.close(self.fd);
     }
