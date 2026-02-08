@@ -585,7 +585,10 @@ async fn shim_stress_test_burst_subprocesses() {
 }
 
 /// Test that the shim can capture processes launched by shells and interpreters
-#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), ignore)]
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "linux", target_os = "windows")),
+    ignore
+)]
 #[tokio::test]
 #[serial]
 async fn shim_shell_and_interpreter_coverage() {
@@ -736,10 +739,27 @@ async fn shim_shell_and_interpreter_coverage() {
 
 fn is_shell_process(executable: &str, args: &[String]) -> bool {
     fn matches_shell(candidate: &str) -> bool {
-        if candidate == "sh" {
+        let candidate = candidate.to_ascii_lowercase();
+        if candidate == "sh"
+            || candidate == "cmd.exe"
+            || candidate == "cmd"
+            || candidate == "powershell.exe"
+            || candidate == "powershell"
+            || candidate == "pwsh.exe"
+            || candidate == "pwsh"
+        {
             return true;
         }
-        candidate.rsplit('/').next() == Some("sh")
+        if candidate.rsplit('/').next() == Some("sh") {
+            return true;
+        }
+        if candidate.rsplit('\\').next() == Some("cmd.exe")
+            || candidate.rsplit('\\').next() == Some("powershell.exe")
+            || candidate.rsplit('\\').next() == Some("pwsh.exe")
+        {
+            return true;
+        }
+        false
     }
 
     if matches_shell(executable) {
