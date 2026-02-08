@@ -42,17 +42,32 @@ thread_local! {
         const { RefCell::new(None) };
 }
 
+fn debug(msg: &str) {
+    let enabled = std::env::var("AH_CMDTRACE_LOG")
+        .map(|v| matches!(v.as_str(), "1" | "true" | "TRUE" | "yes" | "YES"))
+        .unwrap_or(false);
+    if enabled {
+        eprintln!("[shim/windows] {msg}");
+    }
+}
+
 #[ctor]
 fn initialize_shim() {
+    debug("initialize_shim: begin");
     let state = core::initialize_shim_state();
     let _ = SHIM_STATE.set(std::sync::Mutex::new(state.clone()));
 
     if let ShimState::Ready { .. } = &state {
+        debug("initialize_shim: state=Ready, enabling hooks");
         stackable_hooks::enable_hooks();
+        debug("initialize_shim: calling initialize_client");
         let _ = initialize_client();
+        debug("initialize_shim: initialize_client returned");
     } else {
+        debug("initialize_shim: state!=Ready, disabling hooks");
         stackable_hooks::disable_hooks();
     }
+    debug("initialize_shim: end");
 }
 
 pub fn is_shim_enabled() -> bool {
@@ -67,9 +82,13 @@ pub fn send_keepalive() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn initialize_client() -> Result<(), Box<dyn std::error::Error>> {
+    debug("initialize_client: begin");
     let _guard = match TraceGuard::try_enter() {
         Some(g) => g,
-        None => return Ok(()),
+        None => {
+            debug("initialize_client: re-entrant, skipping");
+            return Ok(());
+        }
     };
 
     let state_guard = match crate::core::get_or_initialize_shim_state().and_then(|s| s.lock().ok())
@@ -80,8 +99,12 @@ fn initialize_client() -> Result<(), Box<dyn std::error::Error>> {
 
     let (socket_path, state_clone) = match &*state_guard {
         ShimState::Ready { socket_path, .. } => (socket_path.clone(), state_guard.clone()),
-        _ => return Ok(()),
+        _ => {
+            debug("initialize_client: state not ready");
+            return Ok(());
+        }
     };
+    debug(&format!("initialize_client: socket={socket_path}"));
 
     drop(state_guard);
 
@@ -90,19 +113,24 @@ fn initialize_client() -> Result<(), Box<dyn std::error::Error>> {
         .map_err(|e| format!("failed to build command-trace client config: {e}"))?;
 
     let io = ah_command_trace_client::io_trait::StandardIO;
+    debug("initialize_client: connecting");
     match CommandTraceClient::connect(std::path::Path::new(&socket_path), &config, io) {
         Ok(client) => {
+            debug("initialize_client: connect ok");
             CLIENT.with(|slot| {
                 *slot.borrow_mut() = Some(client);
             });
             core::log_message(&state_clone, "command trace client initialized");
+            debug("initialize_client: end ok");
             Ok(())
         }
         Err(e) => {
+            debug(&format!("initialize_client: connect failed: {e}"));
             core::log_message(
                 &state_clone,
                 &format!("command trace client connection failed (will retry): {e}"),
             );
+            debug("initialize_client: end err");
             Err(e.into())
         }
     }

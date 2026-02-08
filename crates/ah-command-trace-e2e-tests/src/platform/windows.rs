@@ -6,15 +6,18 @@
 use std::ffi::{CString, c_void};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::process::ExitStatusExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Output;
-use windows_sys::Win32::Foundation::{HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation};
+use windows_sys::Win32::Foundation::{
+    GetLastError, HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation, WAIT_FAILED, WAIT_OBJECT_0,
+    WAIT_TIMEOUT,
+};
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::Storage::FileSystem::ReadFile;
 use windows_sys::Win32::System::Pipes::CreatePipe;
 use windows_sys::Win32::System::Threading::{
-    CREATE_NO_WINDOW, GetExitCodeProcess, INFINITE, PROCESS_INFORMATION, STARTF_USESTDHANDLES,
-    STARTUPINFOW, WaitForSingleObject,
+    CREATE_NO_WINDOW, GetExitCodeProcess, PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOW,
+    TerminateProcess, WaitForSingleObject,
 };
 
 #[link(name = "detours", kind = "static")]
@@ -144,6 +147,10 @@ fn read_all_pipe(handle: HANDLE) -> std::io::Result<Vec<u8>> {
     Ok(out)
 }
 
+fn debug(msg: &str) {
+    eprintln!("[windows-injector] {msg}");
+}
+
 /// Inject the shim using Detours and run a command.
 pub async fn inject_shim_and_run(
     shim_path: &Path,
@@ -151,20 +158,50 @@ pub async fn inject_shim_and_run(
     command: &str,
     args: &[&str],
 ) -> Result<Output, Box<dyn std::error::Error>> {
+    let shim_path = shim_path.to_path_buf();
+    let socket_path = socket_path.to_string();
+    let command = command.to_string();
+    let args = args.iter().map(|a| (*a).to_string()).collect::<Vec<_>>();
+
+    match tokio::task::spawn_blocking(move || {
+        inject_shim_and_run_blocking(shim_path, socket_path, command, args)
+    })
+    .await
+    {
+        Ok(Ok(output)) => Ok(output),
+        Ok(Err(err)) => Err(err.to_string().into()),
+        Err(err) => Err(format!("inject_shim_and_run join error: {err}").into()),
+    }
+}
+
+fn inject_shim_and_run_blocking(
+    shim_path: PathBuf,
+    socket_path: String,
+    command: String,
+    args: Vec<String>,
+) -> Result<Output, Box<dyn std::error::Error + Send + Sync>> {
+    debug(&format!(
+        "inject_shim_and_run start command={} args={:?} socket={} shim={}",
+        command,
+        args,
+        socket_path,
+        shim_path.display()
+    ));
+
     let _enabled = EnvGuard::set("AH_CMDTRACE_ENABLED", "1");
-    let _socket = EnvGuard::set("AH_CMDTRACE_SOCKET", socket_path);
+    let _socket = EnvGuard::set("AH_CMDTRACE_SOCKET", &socket_path);
     let _log = EnvGuard::set("AH_CMDTRACE_LOG", "1");
 
     let mut effective_args: Vec<String> = Vec::new();
     let use_cmd_shell = command.eq_ignore_ascii_case("echo");
     let command_for_spawn = if use_cmd_shell {
         effective_args.push("/C".to_string());
-        effective_args.push(command.to_string());
-        effective_args.extend(args.iter().map(|a| (*a).to_string()));
+        effective_args.push(command.clone());
+        effective_args.extend(args.iter().cloned());
         "cmd.exe".to_string()
     } else {
-        effective_args.extend(args.iter().map(|a| (*a).to_string()));
-        command.to_string()
+        effective_args.extend(args.iter().cloned());
+        command.clone()
     };
 
     let mut security = SECURITY_ATTRIBUTES {
@@ -233,12 +270,17 @@ pub async fn inject_shim_and_run(
         )
     };
     if created == 0 {
+        let win_err = unsafe { GetLastError() };
         return Err(format!(
-            "DetourCreateProcessWithDllExW failed for command: {}",
-            cmdline
+            "DetourCreateProcessWithDllExW failed for command: {} (GetLastError={})",
+            cmdline, win_err
         )
         .into());
     }
+    debug(&format!(
+        "DetourCreateProcessWithDllExW succeeded pid={} tid={}",
+        process_info.dwProcessId, process_info.dwThreadId
+    ));
 
     let process = HandleGuard::new(process_info.hProcess);
     let thread = HandleGuard::new(process_info.hThread);
@@ -246,17 +288,61 @@ pub async fn inject_shim_and_run(
     drop(stdout_write);
     drop(stderr_write);
 
-    unsafe {
-        WaitForSingleObject(process.raw(), INFINITE);
+    const MAX_WAIT_MS: u32 = 20_000;
+    const WAIT_SLICE_MS: u32 = 250;
+    let mut waited_ms = 0u32;
+    loop {
+        let wait_rc = unsafe { WaitForSingleObject(process.raw(), WAIT_SLICE_MS) };
+        if wait_rc == WAIT_OBJECT_0 {
+            debug(&format!("child exited after {waited_ms}ms"));
+            break;
+        }
+        if wait_rc == WAIT_TIMEOUT {
+            waited_ms += WAIT_SLICE_MS;
+            if waited_ms >= MAX_WAIT_MS {
+                debug(&format!(
+                    "child did not exit after {}ms, terminating process",
+                    waited_ms
+                ));
+                unsafe {
+                    TerminateProcess(process.raw(), 0xDEAD);
+                }
+                let final_wait = unsafe { WaitForSingleObject(process.raw(), 2_000) };
+                if final_wait != WAIT_OBJECT_0 {
+                    let win_err = unsafe { GetLastError() };
+                    return Err(format!(
+                        "child hang: termination wait failed (wait_rc={}, GetLastError={})",
+                        final_wait, win_err
+                    )
+                    .into());
+                }
+                debug("child terminated after timeout");
+                break;
+            }
+            continue;
+        }
+        if wait_rc == WAIT_FAILED {
+            let win_err = unsafe { GetLastError() };
+            return Err(
+                format!("WaitForSingleObject failed (GetLastError={})", win_err).into(),
+            );
+        }
+        return Err(format!("unexpected WaitForSingleObject return: {}", wait_rc).into());
     }
 
     let mut exit_code = 1u32;
     unsafe {
         GetExitCodeProcess(process.raw(), &mut exit_code);
     }
+    debug(&format!("collected exit code={}", exit_code));
 
     let stdout = read_all_pipe(stdout_read.raw())?;
     let stderr = read_all_pipe(stderr_read.raw())?;
+    debug(&format!(
+        "captured stdout={}B stderr={}B",
+        stdout.len(),
+        stderr.len()
+    ));
 
     drop(thread);
     drop(process);
