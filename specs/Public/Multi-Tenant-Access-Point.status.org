@@ -372,16 +372,6 @@
       description: Manual verification that architecture decisions are documented
       status: passed
 
-    - test_name: security_review_m0_architecture
-      description: Security review of architectural decisions for tenant isolation
-      status: pending
-      checklist:
-        - Verify tenant_id is on all tables that contain tenant-specific data
-        - Verify no shared state between tenants in the schema design
-        - Verify TenantContext is required for all data access paths
-        - Verify search content cannot leak between tenants
-        - Verify sharding design maintains tenant isolation
-
 *** Implementation Details
 
     Recommended approach:
@@ -412,6 +402,40 @@
     - [ ] Create architecture decision record (ADR)
     - [ ] Prototype sqlx migration for one table
     - [ ] Benchmark sqlx vs rusqlite performance
+
+** M0-SEC: Security Review of Architecture Decisions
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M0
+   :END:
+
+   Security review of architectural decisions to ensure tenant isolation is
+   properly designed before implementation begins.
+
+*** Deliverables
+    - [ ] Review [[file:Proposed-Database-Schema.md][Proposed-Database-Schema.md]] for tenant isolation gaps
+    - [ ] Verify all data paths include tenant scoping
+    - [ ] Document threat model for multi-tenant access
+    - [ ] Sign off on architecture before implementation
+
+*** Verification
+
+**** Manual Review
+     - test_name: security_review_m0_architecture
+       description: Security review of architectural decisions for tenant isolation
+       status: pending
+       checklist:
+         - Verify tenant_id is on all tables that contain tenant-specific data
+         - Verify no shared state between tenants in the schema design
+         - Verify TenantContext is required for all data access paths
+         - Verify search content cannot leak between tenants
+         - Verify sharding design maintains tenant isolation
+         - Verify single-user mode only allows access to tenant zero
+         - Verify deployment mode detection is secure
+
+*** Gate Criteria
+    This milestone MUST pass before M1 implementation begins. Any findings
+    must be addressed by updating the architecture documents.
 
 ** M1: Database Abstraction Layer
    :PROPERTIES:
@@ -471,17 +495,6 @@
        status: pending
        notes: Create pool with max_connections=2, make 10 concurrent requests
 
-**** Manual Review
-     - test_name: security_review_m1_database_layer
-       description: Security review of database abstraction implementation
-       status: pending
-       checklist:
-         - Verify no SQL injection vectors in query construction
-         - Verify prepared statements used for all dynamic values
-         - Verify connection strings sanitized (no secrets in logs)
-         - Verify connection pool limits prevent resource exhaustion
-         - Review sqlx query macro usage for type safety
-
 *** Implementation Details
 
     Key changes:
@@ -512,6 +525,38 @@
     - [ ] Evaluate sqlx offline mode for CI builds without database
     - [ ] Document PostgreSQL version requirements (14+)
     - [ ] Create docker-compose for local PostgreSQL testing
+
+** M1-SEC: Security Review of Database Abstraction
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M1
+   :END:
+
+   Security review of the database abstraction implementation to ensure
+   no SQL injection vectors or credential leakage.
+
+*** Deliverables
+    - [ ] Code review of all sqlx query usage
+    - [ ] Verify connection string handling
+    - [ ] Test pool exhaustion behavior
+    - [ ] Sign off on database layer security
+
+*** Verification
+
+**** Manual Review
+     - test_name: security_review_m1_database_layer
+       description: Security review of database abstraction implementation
+       status: pending
+       checklist:
+         - Verify no SQL injection vectors in query construction
+         - Verify prepared statements used for all dynamic values
+         - Verify connection strings sanitized (no secrets in logs)
+         - Verify connection pool limits prevent resource exhaustion
+         - Review sqlx query macro usage for type safety
+         - Verify error messages don't expose internal database details
+
+*** Gate Criteria
+    This milestone MUST pass before M2 implementation begins.
 
 ** M2: Unified Schema with Tenant Columns
    :PROPERTIES:
@@ -568,18 +613,6 @@
        status: pending
        notes: Verify UUID 00000000-0000-0000-0000-000000000000 exists in tenants table
 
-**** Manual Review
-     - test_name: security_review_m2_schema
-       description: Security review of schema design for tenant isolation
-       status: pending
-       checklist:
-         - Verify ALL tables have tenant_id column
-         - Verify tenant_id is NOT NULL on all tables
-         - Verify foreign key constraints prevent orphaned tenant data
-         - Verify indexes support efficient tenant-scoped queries
-         - Verify no global tables contain tenant-sensitive data
-         - Review dropped tables to ensure no data loss
-
 *** Implementation Details
 
     Schema implementation:
@@ -605,6 +638,39 @@
 *** Outstanding Tasks
     - [ ] Create SQLite-specific schema variant for development
     - [ ] Validate all index names follow consistent convention
+
+** M2-SEC: Security Review of Schema Design
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M2
+   :END:
+
+   Security review of the unified schema to verify tenant isolation
+   is properly enforced at the database level.
+
+*** Deliverables
+    - [ ] Verify all tables have tenant_id constraints
+    - [ ] Verify foreign key relationships maintain tenant consistency
+    - [ ] Verify indexes support tenant-scoped queries
+    - [ ] Sign off on schema security
+
+*** Verification
+
+**** Manual Review
+     - test_name: security_review_m2_schema
+       description: Security review of schema design for tenant isolation
+       status: pending
+       checklist:
+         - Verify ALL tables have tenant_id column
+         - Verify tenant_id is NOT NULL on all tables
+         - Verify foreign key constraints prevent orphaned tenant data
+         - Verify indexes support efficient tenant-scoped queries
+         - Verify no global tables contain tenant-sensitive data
+         - Review dropped tables to ensure no data loss
+         - Verify default tenant bootstrap is secure
+
+*** Gate Criteria
+    This milestone MUST pass before M3 implementation begins.
 
 ** M3: Tenant-Scoped Store Layer
    :PROPERTIES:
@@ -696,20 +762,6 @@
          Only for admin operations (tenant listing, cross-tenant reports).
          Verify SystemContext cannot be constructed without explicit privilege.
 
-**** Manual Review
-     - test_name: security_review_m3_store_layer
-       description: Security review of tenant-scoped store implementation
-       status: pending
-       checklist:
-         - Verify ALL Store methods require TenantContext (no exceptions)
-         - Verify tenant_id is bound in ALL SELECT queries
-         - Verify tenant_id is set in ALL INSERT statements
-         - Verify UPDATE/DELETE operations validate tenant ownership
-         - Verify no way to construct Store without TenantContext
-         - Verify SystemContext has proper access controls (admin-only)
-         - Code review: search for any raw pool access bypassing TenantContext
-         - Fuzz test: random tenant IDs attempting cross-access
-
 *** Implementation Details
 
     API changes:
@@ -751,6 +803,41 @@
 *** Outstanding Tasks
     - [ ] Design TenantId type (newtype over String/UUID)
     - [ ] Decide on SystemContext permissions model
+
+** M3-SEC: Security Review of Store Layer
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M3
+   :END:
+
+   Security review of the tenant-scoped store implementation to ensure
+   complete tenant isolation in all database operations.
+
+*** Deliverables
+    - [ ] Code review of all Store methods for tenant scoping
+    - [ ] Fuzz testing with random tenant IDs
+    - [ ] Verify SystemContext access controls
+    - [ ] Sign off on store layer security
+
+*** Verification
+
+**** Manual Review
+     - test_name: security_review_m3_store_layer
+       description: Security review of tenant-scoped store implementation
+       status: pending
+       checklist:
+         - Verify ALL Store methods require TenantContext (no exceptions)
+         - Verify tenant_id is bound in ALL SELECT queries
+         - Verify tenant_id is set in ALL INSERT statements
+         - Verify UPDATE/DELETE operations validate tenant ownership
+         - Verify no way to construct Store without TenantContext
+         - Verify SystemContext has proper access controls (admin-only)
+         - Code review: search for any raw pool access bypassing TenantContext
+         - Fuzz test: random tenant IDs attempting cross-access
+
+*** Gate Criteria
+    This milestone MUST pass before M4 implementation begins. This is a
+    critical security gate as it validates the core tenant isolation mechanism.
 
 ** M4: REST API Tenant Enforcement
    :PROPERTIES:
@@ -861,20 +948,6 @@
          2. Restart in multi-tenant mode with JWT for tenant zero
          3. Verify data still accessible with tenant zero JWT
 
-**** Manual Review
-     - test_name: security_review_m4_rest_api
-       description: Security review of REST API tenant enforcement
-       status: pending
-       checklist:
-         - Verify ALL endpoints require TenantMiddleware (audit route list)
-         - Verify tenant_id cannot be spoofed via headers or query params
-         - Verify 404 returned for cross-tenant access (no information leakage)
-         - Verify error messages don't leak tenant existence information
-         - Verify SSE streams are tenant-scoped
-         - Verify file download endpoints respect tenant isolation
-         - Penetration test: attempt IDOR (Insecure Direct Object Reference) attacks
-         - Penetration test: JWT manipulation (alg=none, tenant_id tampering)
-
 *** Implementation Details
 
     Middleware flow:
@@ -909,6 +982,43 @@
 *** Outstanding Tasks
     - [ ] Define which endpoints are tenant-scoped vs global (health, version)
     - [ ] Design admin endpoints for cross-tenant management
+
+** M4-SEC: Security Review of REST API
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M4
+   :END:
+
+   Security review of REST API tenant enforcement including penetration
+   testing for IDOR and JWT manipulation attacks.
+
+*** Deliverables
+    - [ ] Audit all endpoints for TenantMiddleware requirement
+    - [ ] Penetration test for IDOR vulnerabilities
+    - [ ] Penetration test for JWT manipulation
+    - [ ] Verify single-user mode security
+    - [ ] Sign off on API security
+
+*** Verification
+
+**** Manual Review
+     - test_name: security_review_m4_rest_api
+       description: Security review of REST API tenant enforcement
+       status: pending
+       checklist:
+         - Verify ALL endpoints require TenantMiddleware (audit route list)
+         - Verify tenant_id cannot be spoofed via headers or query params
+         - Verify 404 returned for cross-tenant access (no information leakage)
+         - Verify error messages don't leak tenant existence information
+         - Verify SSE streams are tenant-scoped
+         - Verify file download endpoints respect tenant isolation
+         - Penetration test: attempt IDOR (Insecure Direct Object Reference) attacks
+         - Penetration test: JWT manipulation (alg=none, tenant_id tampering)
+         - Verify single-user mode only allows tenant zero access
+
+*** Gate Criteria
+    This milestone MUST pass before M5 implementation begins. External
+    penetration testing is recommended for this milestone.
 
 ** M5: Executor Tenant Binding
    :PROPERTIES:
@@ -966,19 +1076,6 @@
        description: Listing executors only shows executors for the authenticated tenant
        status: pending
 
-**** Manual Review
-     - test_name: security_review_m5_executor_binding
-       description: Security review of executor tenant binding
-       status: pending
-       checklist:
-         - Verify enrollment tokens include immutable tenant_id
-         - Verify executor cannot change its tenant_id after enrollment
-         - Verify task assignment validates tenant match before sending to executor
-         - Verify QUIC connection carries tenant context that cannot be spoofed
-         - Verify executor catalog is tenant-scoped (no cross-tenant executor visibility)
-         - Verify session recordings are stored in tenant-isolated paths
-         - Test: executor spoofing tenant_id in control messages
-
 *** Implementation Details
 
     Executor enrollment carries tenant_id in the enrollment token. The access point
@@ -996,6 +1093,39 @@
 *** Outstanding Tasks
     - [ ] Design tenant-to-executor binding in enrollment flow
     - [ ] Consider multi-tenant executor pools (if needed)
+
+** M5-SEC: Security Review of Executor Binding
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M5
+   :END:
+
+   Security review of executor tenant binding to ensure executors cannot
+   access tasks from other tenants.
+
+*** Deliverables
+    - [ ] Review enrollment token security
+    - [ ] Test executor spoofing attempts
+    - [ ] Verify QUIC connection security
+    - [ ] Sign off on executor binding security
+
+*** Verification
+
+**** Manual Review
+     - test_name: security_review_m5_executor_binding
+       description: Security review of executor tenant binding
+       status: pending
+       checklist:
+         - Verify enrollment tokens include immutable tenant_id
+         - Verify executor cannot change its tenant_id after enrollment
+         - Verify task assignment validates tenant match before sending to executor
+         - Verify QUIC connection carries tenant context that cannot be spoofed
+         - Verify executor catalog is tenant-scoped (no cross-tenant executor visibility)
+         - Verify session recordings are stored in tenant-isolated paths
+         - Test: executor spoofing tenant_id in control messages
+
+*** Gate Criteria
+    This milestone MUST pass before M6 implementation begins.
 
 ** M6: Production PostgreSQL Deployment
    :PROPERTIES:
@@ -1044,19 +1174,6 @@
          Run load test with 100 concurrent users.
          Measure p99 latency < 100ms for common queries.
 
-**** Manual Review
-     - test_name: security_review_m6_postgres_deployment
-       description: Security review of PostgreSQL production deployment
-       status: pending
-       checklist:
-         - Verify SSL/TLS required for all database connections
-         - Verify database credentials not logged or exposed in error messages
-         - Verify connection pool prevents credential leakage between tenants
-         - Verify pg_hba.conf restricts access to application servers only
-         - Verify database user has minimum required privileges (no SUPERUSER)
-         - Verify backup encryption at rest and in transit
-         - Verify statement logging does not include sensitive tenant data
-
 *** Implementation Details
 
     PostgreSQL configuration:
@@ -1084,6 +1201,38 @@
     - [ ] Choose managed PostgreSQL or self-hosted
     - [ ] Define SLA requirements (uptime, latency)
     - [ ] Plan database monitoring and alerting
+
+** M6-SEC: Security Review of PostgreSQL Deployment
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M6
+   :END:
+
+   Security review of PostgreSQL production deployment configuration.
+
+*** Deliverables
+    - [ ] Review pg_hba.conf configuration
+    - [ ] Verify SSL/TLS enforcement
+    - [ ] Review credential management
+    - [ ] Sign off on database deployment security
+
+*** Verification
+
+**** Manual Review
+     - test_name: security_review_m6_postgres_deployment
+       description: Security review of PostgreSQL production deployment
+       status: pending
+       checklist:
+         - Verify SSL/TLS required for all database connections
+         - Verify database credentials not logged or exposed in error messages
+         - Verify connection pool prevents credential leakage between tenants
+         - Verify pg_hba.conf restricts access to application servers only
+         - Verify database user has minimum required privileges (no SUPERUSER)
+         - Verify backup encryption at rest and in transit
+         - Verify statement logging does not include sensitive tenant data
+
+*** Gate Criteria
+    This milestone MUST pass before M7 implementation begins.
 
 ** M7: Security Audit and Hardening
    :PROPERTIES:
@@ -1148,27 +1297,71 @@
        status: pending
        notes: Verify login failures, access denials include tenant_id
 
-**** Manual Review
-     - test_name: security_review_m7_comprehensive
-       description: Comprehensive security audit (external review recommended)
+**** Comprehensive Security Audit
+     Note: M7 IS the comprehensive security audit milestone. The tests below
+     constitute the audit itself, not a separate review.
+
+     - test_name: security_audit_owasp_top_10
+       description: OWASP Top 10 review for all endpoints
+       status: pending
+
+     - test_name: security_audit_tenant_isolation
+       description: Tenant isolation penetration testing
        status: pending
        checklist:
-        - OWASP Top 10 review for all endpoints
-        - SQL injection testing (automated + manual)
-        - Tenant isolation penetration testing (attempt cross-tenant access)
-        - JWT validation bypass attempts (alg confusion, signature stripping)
-        - Rate limiting bypass attempts
-        - Audit log injection/tampering attempts
-        - Information disclosure review (error messages, headers)
-        - Authentication bypass attempts
-        - Authorization bypass attempts (privilege escalation)
-        - Session fixation/hijacking attempts
-        - CSRF protection verification (if applicable)
-        - Input validation review (all user-controlled fields)
-        - Output encoding review (XSS prevention)
-        - Dependency vulnerability scan (cargo audit)
-        - Secrets in code/config review
-        - Document findings and remediation plan
+         - Attempt cross-tenant data access via API
+         - Attempt cross-tenant access via direct database queries
+         - Attempt tenant ID spoofing
+         - Test IDOR vulnerabilities
+
+     - test_name: security_audit_authentication
+       description: Authentication mechanism review
+       status: pending
+       checklist:
+         - JWT validation bypass attempts (alg confusion, signature stripping)
+         - Authentication bypass attempts
+         - Session fixation/hijacking attempts
+
+     - test_name: security_audit_authorization
+       description: Authorization and access control review
+       status: pending
+       checklist:
+         - Authorization bypass attempts (privilege escalation)
+         - Rate limiting bypass attempts
+         - Admin endpoint protection
+
+     - test_name: security_audit_input_output
+       description: Input validation and output encoding review
+       status: pending
+       checklist:
+         - SQL injection testing (automated + manual)
+         - Input validation review (all user-controlled fields)
+         - Output encoding review (XSS prevention)
+         - Audit log injection/tampering attempts
+
+     - test_name: security_audit_information_disclosure
+       description: Information disclosure review
+       status: pending
+       checklist:
+         - Error messages don't leak sensitive data
+         - HTTP headers don't expose internal details
+         - Stack traces not shown to users
+
+     - test_name: security_audit_dependencies
+       description: Dependency vulnerability scan
+       status: pending
+       checklist:
+         - Run cargo audit
+         - Review and update vulnerable dependencies
+         - Document any accepted risks
+
+     - test_name: security_audit_secrets
+       description: Secrets management review
+       status: pending
+       checklist:
+         - No secrets in code or config
+         - Secrets properly encrypted at rest
+         - Secrets rotation procedures documented
 
 *** Implementation Details
 
@@ -1249,20 +1442,6 @@
        status: pending
        notes: Verify DATABASE_URL from secrets file is accessible
 
-**** Manual Review
-     - test_name: security_review_m8_nixos_service
-       description: Security review of NixOS service module
-       status: pending
-       checklist:
-         - Verify DynamicUser or dedicated service user (not root)
-         - Verify NoNewPrivileges=true and other systemd hardening
-         - Verify ProtectSystem/ProtectHome restrictions
-         - Verify secrets not passed via command line (use EnvironmentFile)
-         - Verify secrets file permissions (0400, owned by service user)
-         - Verify StateDirectory permissions
-         - Verify TLS certificate permissions and renewal
-         - Verify firewall rules restrict access to necessary ports only
-
 *** Implementation Details
 
     Module structure in ~nix/nixos-modules/ah-access-point.nix~:
@@ -1338,6 +1517,39 @@
     - [ ] Define minimum NixOS version requirements
     - [ ] Create example configuration for ~/metacraft/infra
 
+** M8-SEC: Security Review of Access Point Service Module
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M8
+   :END:
+
+   Security review of NixOS access point service module configuration.
+
+*** Deliverables
+    - [ ] Review systemd service hardening
+    - [ ] Verify secrets management
+    - [ ] Review firewall configuration
+    - [ ] Sign off on service module security
+
+*** Verification
+
+**** Manual Review
+     - test_name: security_review_m8_nixos_service
+       description: Security review of NixOS service module
+       status: pending
+       checklist:
+         - Verify DynamicUser or dedicated service user (not root)
+         - Verify NoNewPrivileges=true and other systemd hardening
+         - Verify ProtectSystem/ProtectHome restrictions
+         - Verify secrets not passed via command line (use EnvironmentFile)
+         - Verify secrets file permissions (0400, owned by service user)
+         - Verify StateDirectory permissions
+         - Verify TLS certificate permissions and renewal
+         - Verify firewall rules restrict access to necessary ports only
+
+*** Gate Criteria
+    This milestone MUST pass before M9 implementation begins.
+
 ** M9: NixOS PostgreSQL Module
    :PROPERTIES:
    :status: planned
@@ -1383,21 +1595,6 @@
      - test_name: nixos_test_postgres_ssl_enforced
        description: PostgreSQL rejects non-SSL connections
        status: pending
-
-**** Manual Review
-     - test_name: security_review_m9_postgres_module
-       description: Security review of NixOS PostgreSQL module
-       status: pending
-       checklist:
-         - Verify PostgreSQL runs as dedicated user (not root)
-         - Verify SSL/TLS enforced for all connections
-         - Verify pg_hba.conf uses scram-sha-256 authentication
-         - Verify database credentials stored securely (sops-nix/agenix)
-         - Verify backup encryption at rest
-         - Verify backup storage access controls
-         - Verify PgBouncer auth file permissions
-         - Verify WAL archiving encryption
-         - Verify monitoring endpoints don't expose sensitive data
 
 *** Implementation Details
 
@@ -1454,6 +1651,40 @@
     - [ ] Define retention policy for backups
     - [ ] Plan point-in-time recovery testing
 
+** M9-SEC: Security Review of PostgreSQL Module
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M9
+   :END:
+
+   Security review of NixOS PostgreSQL module configuration.
+
+*** Deliverables
+    - [ ] Review PostgreSQL security configuration
+    - [ ] Verify backup encryption
+    - [ ] Review credential management
+    - [ ] Sign off on database module security
+
+*** Verification
+
+**** Manual Review
+     - test_name: security_review_m9_postgres_module
+       description: Security review of NixOS PostgreSQL module
+       status: pending
+       checklist:
+         - Verify PostgreSQL runs as dedicated user (not root)
+         - Verify SSL/TLS enforced for all connections
+         - Verify pg_hba.conf uses scram-sha-256 authentication
+         - Verify database credentials stored securely (sops-nix/agenix)
+         - Verify backup encryption at rest
+         - Verify backup storage access controls
+         - Verify PgBouncer auth file permissions
+         - Verify WAL archiving encryption
+         - Verify monitoring endpoints don't expose sensitive data
+
+*** Gate Criteria
+    This milestone MUST pass before M10 implementation begins.
+
 ** M10: NixOS Reverse Proxy and Load Balancer Module
    :PROPERTIES:
    :status: planned
@@ -1503,22 +1734,6 @@
        description: Only TLS 1.2+ accepted
        status: pending
        notes: Attempt TLS 1.1 connection, expect rejection
-
-**** Manual Review
-     - test_name: security_review_m10_load_balancer
-       description: Security review of load balancer/reverse proxy
-       status: pending
-       checklist:
-         - Verify TLS 1.2+ only (no SSLv3, TLS 1.0/1.1)
-         - Verify strong cipher suites only
-         - Verify HSTS headers set
-         - Verify X-Frame-Options, X-Content-Type-Options headers
-         - Verify rate limiting at proxy layer
-         - Verify request size limits
-         - Verify no information disclosure in error pages
-         - Verify backend connections use private network only
-         - Verify access logs don't contain sensitive data
-         - Verify ACME challenge path security
 
 *** Implementation Details
 
@@ -1580,6 +1795,41 @@
     - [ ] Define rate limiting thresholds
     - [ ] Plan CDN integration (Cloudflare, etc.)
 
+** M10-SEC: Security Review of Load Balancer Module
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M10
+   :END:
+
+   Security review of reverse proxy and load balancer configuration.
+
+*** Deliverables
+    - [ ] Review TLS configuration
+    - [ ] Verify security headers
+    - [ ] Review rate limiting configuration
+    - [ ] Sign off on load balancer security
+
+*** Verification
+
+**** Manual Review
+     - test_name: security_review_m10_load_balancer
+       description: Security review of load balancer/reverse proxy
+       status: pending
+       checklist:
+         - Verify TLS 1.2+ only (no SSLv3, TLS 1.0/1.1)
+         - Verify strong cipher suites only
+         - Verify HSTS headers set
+         - Verify X-Frame-Options, X-Content-Type-Options headers
+         - Verify rate limiting at proxy layer
+         - Verify request size limits
+         - Verify no information disclosure in error pages
+         - Verify backend connections use private network only
+         - Verify access logs don't contain sensitive data
+         - Verify ACME challenge path security
+
+*** Gate Criteria
+    This milestone MUST pass before M11 implementation begins.
+
 ** M11: Auto-Scaling Infrastructure
    :PROPERTIES:
    :status: planned
@@ -1635,19 +1885,6 @@
          Trigger scale-down.
          Verify request completes before instance stops.
 
-**** Manual Review
-     - test_name: security_review_m11_autoscaler
-       description: Security review of auto-scaling infrastructure
-       status: pending
-       checklist:
-         - Verify autoscaler runs with minimal privileges
-         - Verify new instances inherit security configuration
-         - Verify scaling operations are logged for audit
-         - Verify scaling API is protected (no unauthorized scale-up/down)
-         - Verify graceful shutdown doesn't leak in-flight tenant data
-         - Verify instance images are signed/verified
-         - Verify cloud credentials have minimal scope (if applicable)
-
 *** Implementation Details
 
     Auto-scaling approaches:
@@ -1700,6 +1937,38 @@
     - [ ] Define scaling thresholds based on load testing
     - [ ] Implement warm-up period for new instances
 
+** M11-SEC: Security Review of Auto-Scaling
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M11
+   :END:
+
+   Security review of auto-scaling infrastructure.
+
+*** Deliverables
+    - [ ] Review autoscaler privileges
+    - [ ] Verify instance configuration inheritance
+    - [ ] Review scaling API protection
+    - [ ] Sign off on autoscaler security
+
+*** Verification
+
+**** Manual Review
+     - test_name: security_review_m11_autoscaler
+       description: Security review of auto-scaling infrastructure
+       status: pending
+       checklist:
+         - Verify autoscaler runs with minimal privileges
+         - Verify new instances inherit security configuration
+         - Verify scaling operations are logged for audit
+         - Verify scaling API is protected (no unauthorized scale-up/down)
+         - Verify graceful shutdown doesn't leak in-flight tenant data
+         - Verify instance images are signed/verified
+         - Verify cloud credentials have minimal scope (if applicable)
+
+*** Gate Criteria
+    This milestone MUST pass before M12 implementation begins.
+
 ** M12: Observability Stack
    :PROPERTIES:
    :status: planned
@@ -1743,20 +2012,6 @@
        status: pending
        notes: Query Loki for recent logs, verify presence
 
-**** Manual Review
-     - test_name: security_review_m12_observability
-       description: Security review of observability stack
-       status: pending
-       checklist:
-         - Verify metrics endpoints not publicly accessible
-         - Verify Grafana has authentication enabled (no anonymous access)
-         - Verify log aggregation doesn't store sensitive tenant data
-         - Verify metrics don't leak tenant-specific information to other tenants
-         - Verify alert notifications don't contain sensitive data
-         - Verify distributed tracing sanitizes sensitive headers
-         - Verify Prometheus/Grafana credentials stored securely
-         - Verify dashboards are read-only for non-admins
-
 *** Implementation Details
 
     Metrics to collect:
@@ -1792,6 +2047,39 @@
     - [ ] Design dashboard layouts
     - [ ] Define alert thresholds
     - [ ] Set up on-call rotation
+
+** M12-SEC: Security Review of Observability Stack
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M12
+   :END:
+
+   Security review of observability stack configuration.
+
+*** Deliverables
+    - [ ] Review metrics endpoint access controls
+    - [ ] Verify Grafana authentication
+    - [ ] Review log sanitization
+    - [ ] Sign off on observability security
+
+*** Verification
+
+**** Manual Review
+     - test_name: security_review_m12_observability
+       description: Security review of observability stack
+       status: pending
+       checklist:
+         - Verify metrics endpoints not publicly accessible
+         - Verify Grafana has authentication enabled (no anonymous access)
+         - Verify log aggregation doesn't store sensitive tenant data
+         - Verify metrics don't leak tenant-specific information to other tenants
+         - Verify alert notifications don't contain sensitive data
+         - Verify distributed tracing sanitizes sensitive headers
+         - Verify Prometheus/Grafana credentials stored securely
+         - Verify dashboards are read-only for non-admins
+
+*** Gate Criteria
+    This milestone MUST pass before M13 implementation begins.
 
 ** M13: Database Partitioning and Scaling
    :PROPERTIES:
@@ -1864,20 +2152,6 @@
        status: pending
        notes: Attempt UNION or subquery to access other partition
 
-**** Manual Review
-     - test_name: security_review_m13_sharding
-       description: Security review of database partitioning and sharding
-       status: pending
-       checklist:
-         - Verify partition creation doesn't allow SQL injection (tenant_id sanitized)
-         - Verify tenant-to-shard mapping is secure (cannot be manipulated)
-         - Verify cross-shard queries are not possible via user input
-         - Verify read replicas don't expose data from wrong tenant
-         - Verify shard credentials are isolated (one compromised shard doesn't expose others)
-         - Verify partition metadata is not exposed to tenants
-         - Verify replication doesn't leak data between shards
-         - Test: tenant trying to access another tenant's partition
-
 *** Implementation Details
 
     Partition creation for new tenant:
@@ -1939,6 +2213,40 @@
     - [ ] Define partition naming convention
     - [ ] Plan partition maintenance windows
     - [ ] Implement read-your-write consistency if needed
+
+** M13-SEC: Security Review of Database Partitioning
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M13
+   :END:
+
+   Security review of database partitioning and sharding implementation.
+
+*** Deliverables
+    - [ ] Review partition creation security
+    - [ ] Verify cross-partition query prevention
+    - [ ] Review shard credential isolation
+    - [ ] Sign off on sharding security
+
+*** Verification
+
+**** Manual Review
+     - test_name: security_review_m13_sharding
+       description: Security review of database partitioning and sharding
+       status: pending
+       checklist:
+         - Verify partition creation doesn't allow SQL injection (tenant_id sanitized)
+         - Verify tenant-to-shard mapping is secure (cannot be manipulated)
+         - Verify cross-shard queries are not possible via user input
+         - Verify read replicas don't expose data from wrong tenant
+         - Verify shard credentials are isolated (one compromised shard doesn't expose others)
+         - Verify partition metadata is not exposed to tenants
+         - Verify replication doesn't leak data between shards
+         - Test: tenant trying to access another tenant's partition
+
+*** Gate Criteria
+    This is the final security review milestone. Passing this milestone
+    indicates the multi-tenant system is ready for production deployment.
 
 * References
 
