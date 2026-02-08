@@ -6,14 +6,6 @@ set -euo pipefail
 
 OS_NAME="$(uname -s)"
 
-# Runtime path (match start-ah-fs-snapshots-daemon)
-if [ "$OS_NAME" = "Darwin" ]; then
-  RUNTIME_BASE="${XDG_RUNTIME_DIR:-$HOME/Library/Caches/agent-harbor/run}"
-else
-  RUNTIME_BASE="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
-fi
-
-SOCKET_PATH="${AGENTFS_FUSE_SOCKET_PATH:-$RUNTIME_BASE/agentfsd/ah-fs-snapshots-daemon}"
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 CLI_BIN="$REPO_ROOT/target/release/ah-fs-snapshots-daemonctl"
 MODE="${AGENTFS_CHECK_MODE:-}"
@@ -26,16 +18,25 @@ if [ -z "$MODE" ]; then
   fi
 fi
 
-if [ ! -e "$SOCKET_PATH" ]; then
-  echo "AH filesystem snapshots daemon is not running (socket missing)"
-  exit 1
-fi
-
 if [ ! -x "$CLI_BIN" ]; then
   echo "Error: $CLI_BIN not found. Build it with 'cargo build --release --package ah-fs-snapshots-daemon --bins'"
   exit 1
 fi
 
+# Get the socket path using daemonctl (handles worktree isolation)
+if [ -n "${AH_FS_SNAPSHOTS_DAEMON_SOCKET:-}" ]; then
+  SOCKET_PATH="$AH_FS_SNAPSHOTS_DAEMON_SOCKET"
+else
+  SOCKET_PATH="$("$CLI_BIN" print-socket-path)"
+fi
+
+# Check if daemon is responding
+if ! "$CLI_BIN" --socket-path "$SOCKET_PATH" ping 2>/dev/null; then
+  echo "AH filesystem snapshots daemon is not running (socket: $SOCKET_PATH)"
+  exit 1
+fi
+
+# Get status using daemonctl
 case "$MODE" in
 fuse)
   STATUS_JSON="$($CLI_BIN --socket-path "$SOCKET_PATH" fuse status --json --allow-not-ready)"

@@ -9,7 +9,7 @@ use ah_fs_snapshots_daemon::client::{
     AgentfsFuseBackstore, AgentfsFuseMountRequest, AgentfsFuseState, AgentfsFuseStatusData,
     AgentfsHostFsBackstore, AgentfsInterposeMountHints, AgentfsInterposeMountRequest,
     AgentfsInterposeStatusData, AgentfsMaterializationMode, AgentfsRamDiskBackstore,
-    DEFAULT_SOCKET_PATH, DaemonClient,
+    DaemonClient, get_default_socket_path,
 };
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
@@ -21,16 +21,23 @@ use serde::Serialize;
     about = "Control utility for ah-fs-snapshots-daemon"
 )]
 struct Cli {
-    /// Path to the daemon Unix socket
-    #[arg(long, default_value = DEFAULT_SOCKET_PATH)]
-    socket_path: PathBuf,
+    /// Path to the daemon Unix socket.
+    ///
+    /// When running inside a git worktree, defaults to a worktree-specific path
+    /// to prevent socket conflicts between multiple worktrees.
+    #[arg(long)]
+    socket_path: Option<PathBuf>,
 
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
 }
 
 #[derive(Subcommand, Debug)]
 enum Command {
+    /// Ping the daemon to check if it's alive and responsive
+    Ping,
+    /// Print the default socket path and exit (useful for scripts)
+    PrintSocketPath,
     /// Manage the AgentFS FUSE mount lifecycle
     #[command(subcommand)]
     Fuse(FuseCommand),
@@ -236,9 +243,26 @@ fn main() {
 
 fn run() -> Result<()> {
     let cli = Cli::parse();
-    let client = DaemonClient::with_socket_path(&cli.socket_path);
 
-    match cli.command {
+    // Use provided socket path or compute the default (which includes worktree isolation)
+    let socket_path = cli
+        .socket_path
+        .unwrap_or_else(|| PathBuf::from(get_default_socket_path()));
+    let client = DaemonClient::with_socket_path(&socket_path);
+
+    // If no command is given, default to ping
+    let command = cli.command.unwrap_or(Command::Ping);
+
+    match command {
+        Command::Ping => {
+            client.ping().map_err(|e| anyhow::anyhow!("ping failed: {e}"))?;
+            writeln!(io::stdout(), "pong")?;
+        }
+        Command::PrintSocketPath => {
+            // Print the computed socket path and exit (useful for scripts that need
+            // to pass the path to sudo, where git worktree detection won't work)
+            writeln!(io::stdout(), "{}", socket_path.display())?;
+        }
         Command::Fuse(cmd) => match cmd {
             FuseCommand::Mount(args) => do_mount(&client, args)?,
             FuseCommand::Unmount => do_unmount(&client)?,

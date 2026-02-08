@@ -6,20 +6,38 @@
 
 set -euo pipefail
 
-OS_NAME="$(uname -s)"
-if [ "$OS_NAME" = "Darwin" ]; then
-  RUNTIME_BASE="${XDG_RUNTIME_DIR:-$HOME/Library/Caches/agent-harbor/run}"
-else
-  RUNTIME_BASE="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
-fi
-
-SOCKET_PATH="${AGENTFS_FUSE_SOCKET_PATH:-$RUNTIME_BASE/agentfsd/ah-fs-snapshots-daemon}"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 DAEMON_BIN="$REPO_ROOT/target/release/ah-fs-snapshots-daemon"
+CLI_BIN="$REPO_ROOT/target/release/ah-fs-snapshots-daemonctl"
 
-if [ ! -e "$SOCKET_PATH" ]; then
-  echo "AH filesystem snapshots daemon is not running (socket not found: $SOCKET_PATH)"
+# Get the socket path using daemonctl (handles worktree isolation)
+if [ -n "${AH_FS_SNAPSHOTS_DAEMON_SOCKET:-}" ]; then
+  SOCKET_PATH="$AH_FS_SNAPSHOTS_DAEMON_SOCKET"
+elif [ -x "$CLI_BIN" ]; then
+  SOCKET_PATH="$("$CLI_BIN" print-socket-path)"
+else
+  # Fallback if binary not built
+  OS_NAME="$(uname -s)"
+  if [ "$OS_NAME" = "Darwin" ]; then
+    RUNTIME_BASE="${XDG_RUNTIME_DIR:-$HOME/Library/Caches/agent-harbor/run}"
+  else
+    RUNTIME_BASE="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+  fi
+  SOCKET_PATH="$RUNTIME_BASE/agentfsd/ah-fs-snapshots-daemon"
+fi
+
+# Check if daemon is running
+daemon_is_running() {
+  if [ -x "$CLI_BIN" ]; then
+    "$CLI_BIN" --socket-path "$SOCKET_PATH" ping 2>/dev/null
+  else
+    [ -e "$SOCKET_PATH" ]
+  fi
+}
+
+if ! daemon_is_running; then
+  echo "AH filesystem snapshots daemon is not running (socket: $SOCKET_PATH)"
   exit 0
 fi
 
@@ -37,7 +55,7 @@ echo "Stopping AH filesystem snapshots daemon..."
 sudo pkill -INT -f "$DAEMON_BIN" || true
 
 for _ in {1..10}; do
-  if [ ! -e "$SOCKET_PATH" ]; then
+  if ! daemon_is_running; then
     echo "AH filesystem snapshots daemon stopped successfully"
     exit 0
   fi

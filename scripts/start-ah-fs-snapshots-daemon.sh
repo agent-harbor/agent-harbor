@@ -15,8 +15,6 @@ else
   RUNTIME_BASE="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 fi
 
-SOCKET_DIR="$RUNTIME_BASE/agentfsd"
-SOCKET_PATH="$SOCKET_DIR/ah-fs-snapshots-daemon"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
@@ -31,9 +29,6 @@ INTERPOSE_DAEMON_BIN="${AGENTFS_INTERPOSE_DAEMON_BIN:-$REPO_ROOT/target/release/
 LOG_DIR="$HOME/Library/Logs/agent-harbor"
 RUNTIME_INTERPOSE_DIR="${AGENTFS_INTERPOSE_RUNTIME_DIR:-$RUNTIME_BASE/agentfs-interpose}"
 
-# Ensure runtime dir exists and is private
-mkdir -p "$SOCKET_DIR"
-chmod 700 "$SOCKET_DIR" || true
 mkdir -p "$LOG_DIR"
 
 # Clear previous daemon/interpose logs (they may be root-owned)
@@ -51,45 +46,66 @@ if ! sudo -n true >/dev/null 2>&1; then
   fi
 fi
 
-# If socket exists and responds, refuse to start a second instance
-if [ -e "$SOCKET_PATH" ]; then
-  if ruby -e "require 'socket'; UNIXSocket.open('$SOCKET_PATH').close" 2>/dev/null; then
-    echo "AH filesystem snapshots daemon is already running (socket exists: $SOCKET_PATH)"
-    exit 1
-  else
-    echo "Warning: found stale socket, removing..."
-    sudo rm -f "$SOCKET_PATH"
-  fi
-fi
-
+# Build before anything else (need the binaries)
 echo "Building ah-fs-snapshots-daemon (daemon + ctl), agentfs-daemon, and agentfs-fuse-host (release)..."
 cargo build --release --package ah-fs-snapshots-daemon --bins
 cargo build --release --package agentfs-daemon
 cargo build --release --package agentfs-fuse-host --features fuse
 
+# Worktree isolation: compute the socket path BEFORE running sudo.
+# The daemon runs as root and can't detect the git worktree properly,
+# so we use daemonctl (running as the user) to compute the correct path.
+#
+# When AH_FS_SNAPSHOTS_DAEMON_SOCKET is set, use that override instead.
+if [ -n "${AH_FS_SNAPSHOTS_DAEMON_SOCKET:-}" ]; then
+  SOCKET_PATH="$AH_FS_SNAPSHOTS_DAEMON_SOCKET"
+else
+  SOCKET_PATH="$("$CLI_BIN" print-socket-path)"
+fi
+
+# Ensure socket directory exists and is private
+SOCKET_DIR="$(dirname "$SOCKET_PATH")"
+mkdir -p "$SOCKET_DIR"
+chmod 700 "$SOCKET_DIR" || true
+
+# Check if daemon is already running
+if "$CLI_BIN" --socket-path "$SOCKET_PATH" ping 2>/dev/null; then
+  echo "AH filesystem snapshots daemon is already running (socket: $SOCKET_PATH)"
+  exit 1
+fi
+
+# Clean up stale socket if it exists
+if [ -e "$SOCKET_PATH" ]; then
+  echo "Warning: found stale socket, removing..."
+  sudo rm -f "$SOCKET_PATH"
+fi
+
 echo "Launching AH filesystem snapshots daemon with sudo (debug logging to file)..."
+echo "Socket: $SOCKET_PATH"
 echo "Stop it with: just stop-ah-fs-snapshots-daemon"
 echo "Logs: $LOG_DIR/ah-fs-snapshots-daemon.log (platform-default if dir missing)"
+
 sudo -b \
   AGENTFS_FUSE_HOST_BIN="$HOST_BIN" \
   AGENTFS_INTERPOSE_DAEMON_BIN="$INTERPOSE_DAEMON_BIN" \
   AGENTFS_INTERPOSE_RUNTIME_DIR="$RUNTIME_INTERPOSE_DIR" \
-  AGENTFS_FUSE_SOCKET_PATH="$SOCKET_PATH" \
   "$DAEMON_BIN" --socket-path "$SOCKET_PATH" --log-level debug --log-dir "$LOG_DIR" \
   >/dev/null 2>&1
 
-echo -n "Waiting for daemon socket $SOCKET_PATH ..."
+# Wait for daemon to be ready by polling with daemonctl ping
+echo -n "Waiting for daemon to be ready ..."
 for _ in {1..30}; do
-  if [ -e "$SOCKET_PATH" ]; then
+  if "$CLI_BIN" --socket-path "$SOCKET_PATH" ping 2>/dev/null; then
     echo " ready"
     break
   fi
   sleep 1
 done
 
-if [ ! -e "$SOCKET_PATH" ]; then
+# Final check that daemon is responding
+if ! "$CLI_BIN" --socket-path "$SOCKET_PATH" ping 2>/dev/null; then
   echo
-  echo "Timed out waiting for daemon socket; check sudo/logs"
+  echo "Timed out waiting for daemon; check sudo/logs"
   exit 1
 fi
 
