@@ -192,7 +192,10 @@ async fn shim_disabled_dormant() {
 }
 
 /// Test that the shim tears down cleanly when the target exits immediately
-#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), ignore)]
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "linux", target_os = "windows")),
+    ignore
+)]
 #[tokio::test]
 #[serial]
 async fn shim_teardown_clean_exit() {
@@ -253,7 +256,10 @@ async fn shim_teardown_clean_exit() {
 }
 
 /// Test that the shim tears down cleanly when the target calls _exit
-#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), ignore)]
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "linux", target_os = "windows")),
+    ignore
+)]
 #[tokio::test]
 #[serial]
 async fn shim_teardown_underscore_exit() {
