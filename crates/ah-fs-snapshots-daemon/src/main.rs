@@ -17,14 +17,20 @@ mod operations;
 mod server;
 mod types;
 
+// Re-use the library's client module for socket path computation
+use ah_fs_snapshots_daemon::client;
+
 use server::{DaemonServer, DaemonState};
 
 #[derive(Parser, Debug)]
 #[command(author, version, about, long_about = None)]
 struct Args {
-    /// Path to the Unix socket for listening
-    #[arg(long, default_value = "/tmp/agent-harbor/ah-fs-snapshots-daemon")]
-    socket_path: PathBuf,
+    /// Path to the Unix socket for listening.
+    ///
+    /// When running inside a git worktree, defaults to a worktree-specific path
+    /// to prevent socket conflicts between multiple worktrees.
+    #[arg(long)]
+    socket_path: Option<PathBuf>,
 
     /// Run in stdin mode (read SSZ commands from stdin instead of socket)
     #[arg(long)]
@@ -41,6 +47,9 @@ async fn main() -> Result<()> {
         stdin_mode,
         logging,
     } = Args::parse();
+
+    // Use provided socket path or compute the default (which includes worktree isolation)
+    let socket_path = socket_path.unwrap_or_else(|| PathBuf::from(client::get_default_socket_path()));
 
     // Initialize logging with ah_logging
     // Initialize logging - fs-snapshots-daemon is not a TUI app
