@@ -4030,6 +4030,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "detours-rs"
+version = "0.2.0"
+dependencies = [
+ "windows 0.48.0",
+]
+
+[[package]]
 name = "diff"
 version = "0.1.13"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -10000,6 +10007,7 @@ name = "stackable-hooks"
 version = "0.1.0"
 dependencies = [
  "ctor",
+ "detours-rs",
  "libc",
  "paste",
  "tempfile",
@@ -11598,6 +11606,15 @@ dependencies = [
  "windows_i686_msvc 0.29.0",
  "windows_x86_64_gnu 0.29.0",
  "windows_x86_64_msvc 0.29.0",
+]
+
+[[package]]
+name = "windows"
+version = "0.48.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e686886bc078bc1b0b600cac0147aadb815089b6e4da64016cbd754b6342700f"
+dependencies = [
+ "windows-targets 0.48.5",
 ]
 
 [[package]]

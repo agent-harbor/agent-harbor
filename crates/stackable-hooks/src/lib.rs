@@ -22,6 +22,12 @@ pub use dyld_insert_libraries::{
     HookGuard, disable_hooks, enable_hooks, hooks_allowed, with_reentrancy,
 };
 
+#[cfg(windows)]
+pub mod detours_windows;
+
+#[cfg(windows)]
+pub use detours_windows::{HookGuard, disable_hooks, enable_hooks, hooks_allowed, with_reentrancy};
+
 // Auto-propagation module for automatic shim injection into child processes
 #[cfg(any(target_env = "gnu", any(target_os = "macos", target_os = "ios")))]
 pub mod auto_propagation;
