@@ -596,7 +596,8 @@ impl AgentFsDaemon {
                 );
                 // Record the file open for testing state tracking
                 *self.opened_files.entry(path.clone()).or_insert(0) += 1;
-                Ok(fd)
+                // Convert i64 from platform-agnostic core to RawFd (i32) for Unix
+                Ok(fd as RawFd)
             }
             Err(e) => {
                 warn!(
@@ -1498,7 +1499,7 @@ impl AgentFsDaemon {
         self.core
             .lock()
             .unwrap()
-            .open_dir_fd(pid, PathBuf::from(path), fd as std::os::fd::RawFd)
+            .open_dir_fd(pid, PathBuf::from(path), i64::from(fd))
             .map_err(|e| format!("Failed to register dirfd: {}", e))
     }
 
@@ -1512,7 +1513,7 @@ impl AgentFsDaemon {
         self.core
             .lock()
             .unwrap()
-            .close_fd(pid, fd as std::os::fd::RawFd)
+            .close_fd(pid, i64::from(fd))
             .map_err(|e| format!("Failed to close dirfd: {}", e))
     }
 
@@ -1528,8 +1529,8 @@ impl AgentFsDaemon {
             .unwrap()
             .dup_fd(
                 pid,
-                old_fd as std::os::fd::RawFd,
-                new_fd as std::os::fd::RawFd,
+                i64::from(old_fd),
+                i64::from(new_fd),
             )
             .map_err(|e| format!("Failed to dup dirfd: {}", e))
     }
@@ -1568,7 +1569,7 @@ impl AgentFsDaemon {
             .core
             .lock()
             .unwrap()
-            .resolve_path_with_dirfd(pid, dirfd, Path::new(&relative_path))
+            .resolve_path_with_dirfd(pid, i64::from(dirfd), Path::new(&relative_path))
             .map_err(|e| format!("Failed to resolve path: {}", e))?;
 
         Ok(resolved_path.to_string_lossy().to_string())

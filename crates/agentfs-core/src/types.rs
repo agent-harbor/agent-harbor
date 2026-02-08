@@ -208,55 +208,56 @@ pub struct Attributes {
 
 impl Attributes {
     /// Convert the mode fields to a numeric Unix mode
-    #[allow(clippy::useless_conversion)]
     pub fn mode(&self) -> u32 {
+        use crate::platform;
+
         let mut mode = self.mode_bits & 0o7000;
 
         // Add file type
         if self.is_dir {
-            mode |= u32::from(libc::S_IFDIR);
+            mode |= platform::S_IFDIR;
         } else if self.is_symlink {
-            mode |= u32::from(libc::S_IFLNK);
+            mode |= platform::S_IFLNK;
         } else if let Some(kind) = &self.special_kind {
             mode |= match kind {
-                SpecialNodeKind::Fifo => u32::from(libc::S_IFIFO),
-                SpecialNodeKind::CharDevice { .. } => u32::from(libc::S_IFCHR),
-                SpecialNodeKind::BlockDevice { .. } => u32::from(libc::S_IFBLK),
-                SpecialNodeKind::Socket => u32::from(libc::S_IFSOCK),
+                SpecialNodeKind::Fifo => platform::S_IFIFO,
+                SpecialNodeKind::CharDevice { .. } => platform::S_IFCHR,
+                SpecialNodeKind::BlockDevice { .. } => platform::S_IFBLK,
+                SpecialNodeKind::Socket => platform::S_IFSOCK,
             };
         } else {
-            mode |= u32::from(libc::S_IFREG);
+            mode |= platform::S_IFREG;
         }
 
         // Add permissions
         if self.mode_user.read {
-            mode |= u32::from(libc::S_IRUSR);
+            mode |= platform::S_IRUSR;
         }
         if self.mode_user.write {
-            mode |= u32::from(libc::S_IWUSR);
+            mode |= platform::S_IWUSR;
         }
         if self.mode_user.exec {
-            mode |= u32::from(libc::S_IXUSR);
+            mode |= platform::S_IXUSR;
         }
 
         if self.mode_group.read {
-            mode |= u32::from(libc::S_IRGRP);
+            mode |= platform::S_IRGRP;
         }
         if self.mode_group.write {
-            mode |= u32::from(libc::S_IWGRP);
+            mode |= platform::S_IWGRP;
         }
         if self.mode_group.exec {
-            mode |= u32::from(libc::S_IXGRP);
+            mode |= platform::S_IXGRP;
         }
 
         if self.mode_other.read {
-            mode |= u32::from(libc::S_IROTH);
+            mode |= platform::S_IROTH;
         }
         if self.mode_other.write {
-            mode |= u32::from(libc::S_IWOTH);
+            mode |= platform::S_IWOTH;
         }
         if self.mode_other.exec {
-            mode |= u32::from(libc::S_IXOTH);
+            mode |= platform::S_IXOTH;
         }
 
         mode

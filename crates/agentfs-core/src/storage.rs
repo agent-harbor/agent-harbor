@@ -3,6 +3,7 @@
 
 //! Storage backend implementations for AgentFS Core
 
+#[cfg(unix)]
 use libc;
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
@@ -12,8 +13,6 @@ use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use tracing::{debug, error};
-
-// Note: we use libc::clonefile directly on macOS in platform-specific sections.
 
 use crate::config::BackstoreMode;
 use crate::error::FsResult;
@@ -697,6 +696,7 @@ impl HostFsBackend {
 }
 
 fn io_to_fs_error(err: io::Error) -> FsError {
+    #[cfg(unix)]
     if let Some(code) = err.raw_os_error() {
         match code {
             libc::EMFILE | libc::ENFILE => return FsError::TooManyOpenFiles,
