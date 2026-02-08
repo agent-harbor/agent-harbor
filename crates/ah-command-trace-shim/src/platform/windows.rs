@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! Windows implementation using detours via stackable-hooks.
+#![allow(non_snake_case)]
 
 use crate::core::{self, SHIM_STATE, ShimState};
 use ah_command_trace_client::{ClientConfig, CommandTraceClient};
