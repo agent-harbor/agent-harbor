@@ -722,11 +722,13 @@ name = "ah-command-trace-client"
 version = "0.1.0"
 dependencies = [
  "ah-command-trace-proto",
+ "ah-ipc",
  "anyhow",
  "libc",
  "serde",
  "serde_json",
  "thiserror 1.0.69",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -741,16 +743,19 @@ dependencies = [
  "chrono",
  "ci-skip-tracker",
  "core-foundation 0.10.1",
+ "detours-rs",
  "futures",
  "libc",
  "nix 0.29.0",
  "portable-pty",
  "serde",
  "serde_json",
+ "serial_test",
  "tempfile",
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -767,6 +772,7 @@ name = "ah-command-trace-server"
 version = "0.1.0"
 dependencies = [
  "ah-command-trace-proto",
+ "ah-ipc",
  "ethereum_ssz",
  "futures",
  "tempfile",
@@ -785,6 +791,7 @@ dependencies = [
  "core-foundation 0.10.1",
  "core-foundation-sys",
  "ctor",
+ "detours-rs",
  "ethereum_ssz",
  "ethereum_ssz_derive",
  "hex",
@@ -800,6 +807,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -862,6 +870,7 @@ dependencies = [
  "ah-command-trace-proto",
  "ah-domain-types",
  "ah-fs-snapshots-traits",
+ "ah-ipc",
  "ah-local-db",
  "ah-mux",
  "ah-mux-core",
@@ -1162,6 +1171,13 @@ dependencies = [
  "tokio-test",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "ah-ipc"
+version = "0.1.0"
+dependencies = [
+ "tokio",
 ]
 
 [[package]]
