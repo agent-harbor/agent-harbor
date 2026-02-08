@@ -15,8 +15,8 @@
 //! Note: Loop-specific state (strategy, iteration, phase) is NOT stored in the
 //! database. The loop driver manages its own state in files (e.g., `.ah/loop-state.json`).
 
-use rusqlite::params;
 use serde::{Deserialize, Serialize};
+use sqlx::{AnyPool, Row};
 use std::str::FromStr;
 
 // =============================================================================
@@ -124,135 +124,159 @@ pub struct TaskFilter {
 /// Provides CRUD operations and query methods for TaskRecord entities.
 /// Tasks are the primary user-facing entity - the user's unit of work.
 pub struct TaskStore<'a> {
-    conn: &'a rusqlite::Connection,
+    pool: &'a AnyPool,
 }
 
 impl<'a> TaskStore<'a> {
-    /// Create a new TaskStore with the given database connection.
-    pub fn new(conn: &'a rusqlite::Connection) -> Self {
-        Self { conn }
+    /// Create a new TaskStore with the given database pool.
+    pub fn new(pool: &'a AnyPool) -> Self {
+        Self { pool }
     }
 
     /// Create a new task and return the created record.
-    pub fn create(&self, params: &CreateTaskParams) -> crate::Result<TaskRecord> {
+    pub async fn create(&self, params: &CreateTaskParams) -> crate::Result<TaskRecord> {
         let id = params.id.clone().unwrap_or_default();
         let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
 
-        self.conn.execute(
+        sqlx::query(
             r#"
             INSERT INTO tasks (id, prompt, workspace_path, status, created_at, updated_at)
             VALUES (?, ?, ?, 'pending', ?, ?)
             "#,
-            params![id.0, params.prompt, params.workspace_path, now, now],
-        )?;
+        )
+        .bind(&id.0)
+        .bind(&params.prompt)
+        .bind(&params.workspace_path)
+        .bind(&now)
+        .bind(&now)
+        .execute(self.pool)
+        .await?;
 
-        self.get(&id)?
+        self.get(&id).await?
             .ok_or_else(|| crate::Error::generic("Failed to retrieve created task"))
     }
 
     /// Get a task by its ID.
-    pub fn get(&self, id: &TaskId) -> crate::Result<Option<TaskRecord>> {
-        let mut stmt = self.conn.prepare(
+    pub async fn get(&self, id: &TaskId) -> crate::Result<Option<TaskRecord>> {
+        let row = sqlx::query(
             r#"
             SELECT id, prompt, workspace_path, status, created_at, updated_at
             FROM tasks WHERE id = ?
             "#,
-        )?;
+        )
+        .bind(&id.0)
+        .fetch_optional(self.pool)
+        .await?;
 
-        let mut rows = stmt.query_map(params![id.0], Self::map_row)?;
-
-        match rows.next() {
-            Some(Ok(record)) => Ok(Some(record)),
-            Some(Err(e)) => Err(e.into()),
+        match row {
+            Some(row) => Ok(Some(Self::map_row(&row)?)),
             None => Ok(None),
         }
     }
 
     /// Update a task with the given parameters.
-    pub fn update(&self, id: &TaskId, params: &UpdateTaskParams) -> crate::Result<TaskRecord> {
+    pub async fn update(&self, id: &TaskId, params: &UpdateTaskParams) -> crate::Result<TaskRecord> {
         let current = self
-            .get(id)?
+            .get(id).await?
             .ok_or_else(|| crate::Error::generic(format!("Task {} not found", id)))?;
 
         let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
         let status = params.status.as_ref().unwrap_or(&current.status);
         let workspace_path = params.workspace_path.as_ref().or(current.workspace_path.as_ref());
 
-        self.conn.execute(
+        sqlx::query(
             r#"
             UPDATE tasks
             SET status = ?, workspace_path = ?, updated_at = ?
             WHERE id = ?
             "#,
-            params![status, workspace_path, now, id.0],
-        )?;
+        )
+        .bind(status)
+        .bind(workspace_path)
+        .bind(&now)
+        .bind(&id.0)
+        .execute(self.pool)
+        .await?;
 
-        self.get(id)?
+        self.get(id).await?
             .ok_or_else(|| crate::Error::generic("Failed to retrieve updated task"))
     }
 
     /// List tasks with optional filtering.
-    pub fn list(&self, filter: &TaskFilter) -> crate::Result<Vec<TaskRecord>> {
+    pub async fn list(&self, filter: &TaskFilter) -> crate::Result<Vec<TaskRecord>> {
         let mut sql = String::from(
             "SELECT id, prompt, workspace_path, status, created_at, updated_at \
              FROM tasks WHERE 1=1",
         );
-        let mut param_values: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
 
-        if let Some(ref status) = filter.status {
+        if filter.status.is_some() {
             sql.push_str(" AND status = ?");
-            param_values.push(Box::new(status.clone()));
         }
 
-        if let Some(ref prefix) = filter.workspace_path_prefix {
+        if filter.workspace_path_prefix.is_some() {
             sql.push_str(" AND workspace_path LIKE ?");
-            param_values.push(Box::new(format!("{}%", prefix)));
         }
 
         sql.push_str(" ORDER BY created_at DESC");
 
+        // LIMIT/OFFSET cannot use prepared statement parameters (database limitation)
+        // Validate explicitly to prevent SQL injection
         if let Some(limit) = filter.limit {
+            if limit < 0 || limit > 10000 {
+                return Err(crate::Error::generic("Invalid limit value"));
+            }
             sql.push_str(&format!(" LIMIT {}", limit));
         }
 
         if let Some(offset) = filter.offset {
+            if offset < 0 {
+                return Err(crate::Error::generic("Invalid offset value"));
+            }
             sql.push_str(&format!(" OFFSET {}", offset));
         }
 
-        let mut stmt = self.conn.prepare(&sql)?;
-        let param_refs: Vec<&dyn rusqlite::ToSql> =
-            param_values.iter().map(|p| p.as_ref()).collect();
+        let mut query = sqlx::query(&sql);
 
-        let records = stmt.query_map(param_refs.as_slice(), Self::map_row)?;
+        if let Some(ref status) = filter.status {
+            query = query.bind(status);
+        }
+        if let Some(ref prefix) = filter.workspace_path_prefix {
+            query = query.bind(format!("{}%", prefix));
+        }
+
+        let rows = query.fetch_all(self.pool).await?;
 
         let mut result = Vec::new();
-        for record in records {
-            result.push(record?);
+        for row in rows {
+            result.push(Self::map_row(&row)?);
         }
         Ok(result)
     }
 
     /// Delete a task by its ID.
-    pub fn delete(&self, id: &TaskId) -> crate::Result<()> {
-        self.conn.execute("DELETE FROM tasks WHERE id = ?", params![id.0])?;
+    pub async fn delete(&self, id: &TaskId) -> crate::Result<()> {
+        sqlx::query("DELETE FROM tasks WHERE id = ?")
+            .bind(&id.0)
+            .execute(self.pool)
+            .await?;
         Ok(())
     }
 
     /// Get all sessions belonging to a task.
-    pub fn get_sessions(&self, task_id: &TaskId) -> crate::Result<Vec<SessionRecord>> {
-        let session_store = SessionStore::new(self.conn);
-        session_store.list_by_task(task_id)
+    pub async fn get_sessions(&self, task_id: &TaskId) -> crate::Result<Vec<SessionRecord>> {
+        let session_store = SessionStore::new(self.pool);
+        session_store.list_by_task(task_id).await
     }
 
     /// Helper function to map a database row to a TaskRecord.
-    fn map_row(row: &rusqlite::Row) -> rusqlite::Result<TaskRecord> {
+    fn map_row(row: &sqlx::any::AnyRow) -> crate::Result<TaskRecord> {
         Ok(TaskRecord {
-            id: TaskId(row.get(0)?),
-            prompt: row.get(1)?,
-            workspace_path: row.get(2)?,
-            status: row.get(3)?,
-            created_at: row.get(4)?,
-            updated_at: row.get(5)?,
+            id: TaskId(row.try_get(0)?),
+            prompt: row.try_get(1)?,
+            workspace_path: row.try_get(2)?,
+            status: row.try_get(3)?,
+            created_at: row.try_get(4)?,
+            updated_at: row.try_get(5)?,
         })
     }
 }
@@ -381,105 +405,100 @@ pub struct DraftRecord {
 
 /// Database operations for repositories.
 pub struct RepoStore<'a> {
-    conn: &'a rusqlite::Connection,
+    pool: &'a AnyPool,
 }
 
 impl<'a> RepoStore<'a> {
-    pub fn new(conn: &'a rusqlite::Connection) -> Self {
-        Self { conn }
+    pub fn new(pool: &'a AnyPool) -> Self {
+        Self { pool }
     }
 
-    pub fn insert(&self, record: &RepoRecord) -> crate::Result<i64> {
-        self.conn.execute(
+    pub async fn insert(&self, record: &RepoRecord) -> crate::Result<i64> {
+        let row = sqlx::query(
             r#"
             INSERT INTO repos (vcs, root_path, remote_url, default_branch, created_at)
-            VALUES (?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?) RETURNING id
             "#,
-            params![
-                record.vcs,
-                record.root_path,
-                record.remote_url,
-                record.default_branch,
-                record.created_at
-            ],
-        )?;
-        Ok(self.conn.last_insert_rowid())
+        )
+        .bind(&record.vcs)
+        .bind(&record.root_path)
+        .bind(&record.remote_url)
+        .bind(&record.default_branch)
+        .bind(&record.created_at)
+        .fetch_one(self.pool)
+        .await?;
+        let id: i64 = row.try_get(0)?;
+        Ok(id)
     }
 
-    pub fn get_by_root_path(&self, root_path: &str) -> crate::Result<Option<RepoRecord>> {
-        let mut stmt = self.conn.prepare(
+    pub async fn get_by_root_path(&self, root_path: &str) -> crate::Result<Option<RepoRecord>> {
+        let row = sqlx::query(
             r#"
             SELECT id, vcs, root_path, remote_url, default_branch, created_at
             FROM repos WHERE root_path = ?
             "#,
-        )?;
+        )
+        .bind(root_path)
+        .fetch_optional(self.pool)
+        .await?;
 
-        let mut rows = stmt.query_map(params![root_path], |row| {
-            Ok(RepoRecord {
-                id: row.get(0)?,
-                vcs: row.get(1)?,
-                root_path: row.get(2)?,
-                remote_url: row.get(3)?,
-                default_branch: row.get(4)?,
-                created_at: row.get(5)?,
-            })
-        })?;
-
-        match rows.next() {
-            Some(Ok(record)) => Ok(Some(record)),
-            Some(Err(e)) => Err(e.into()),
+        match row {
+            Some(row) => Ok(Some(RepoRecord {
+                id: row.try_get(0)?,
+                vcs: row.try_get(1)?,
+                root_path: row.try_get(2)?,
+                remote_url: row.try_get(3)?,
+                default_branch: row.try_get(4)?,
+                created_at: row.try_get(5)?,
+            })),
             None => Ok(None),
         }
     }
 
-    pub fn list(&self) -> crate::Result<Vec<RepoRecord>> {
-        let mut stmt = self.conn.prepare(
+    pub async fn list(&self) -> crate::Result<Vec<RepoRecord>> {
+        let rows = sqlx::query(
             r#"
             SELECT id, vcs, root_path, remote_url, default_branch, created_at
             FROM repos ORDER BY created_at DESC
             "#,
-        )?;
-
-        let rows = stmt.query_map([], |row| {
-            Ok(RepoRecord {
-                id: row.get(0)?,
-                vcs: row.get(1)?,
-                root_path: row.get(2)?,
-                remote_url: row.get(3)?,
-                default_branch: row.get(4)?,
-                created_at: row.get(5)?,
-            })
-        })?;
+        )
+        .fetch_all(self.pool)
+        .await?;
 
         let mut repos = Vec::new();
         for row in rows {
-            repos.push(row?);
+            repos.push(RepoRecord {
+                id: row.try_get(0)?,
+                vcs: row.try_get(1)?,
+                root_path: row.try_get(2)?,
+                remote_url: row.try_get(3)?,
+                default_branch: row.try_get(4)?,
+                created_at: row.try_get(5)?,
+            });
         }
         Ok(repos)
     }
 
-    pub fn get_by_id(&self, id: i64) -> crate::Result<Option<RepoRecord>> {
-        let mut stmt = self.conn.prepare(
+    pub async fn get_by_id(&self, id: i64) -> crate::Result<Option<RepoRecord>> {
+        let row = sqlx::query(
             r#"
             SELECT id, vcs, root_path, remote_url, default_branch, created_at
             FROM repos WHERE id = ?
             "#,
-        )?;
+        )
+        .bind(id)
+        .fetch_optional(self.pool)
+        .await?;
 
-        let mut rows = stmt.query_map(params![id], |row| {
-            Ok(RepoRecord {
-                id: row.get(0)?,
-                vcs: row.get(1)?,
-                root_path: row.get(2)?,
-                remote_url: row.get(3)?,
-                default_branch: row.get(4)?,
-                created_at: row.get(5)?,
-            })
-        })?;
-
-        match rows.next() {
-            Some(Ok(record)) => Ok(Some(record)),
-            Some(Err(e)) => Err(e.into()),
+        match row {
+            Some(row) => Ok(Some(RepoRecord {
+                id: row.try_get(0)?,
+                vcs: row.try_get(1)?,
+                root_path: row.try_get(2)?,
+                remote_url: row.try_get(3)?,
+                default_branch: row.try_get(4)?,
+                created_at: row.try_get(5)?,
+            })),
             None => Ok(None),
         }
     }
@@ -487,49 +506,53 @@ impl<'a> RepoStore<'a> {
 
 /// Database operations for agents.
 pub struct AgentStore<'a> {
-    conn: &'a rusqlite::Connection,
+    pool: &'a AnyPool,
 }
 
 impl<'a> AgentStore<'a> {
-    pub fn new(conn: &'a rusqlite::Connection) -> Self {
-        Self { conn }
+    pub fn new(pool: &'a AnyPool) -> Self {
+        Self { pool }
     }
 
-    pub fn insert(&self, record: &AgentRecord) -> crate::Result<i64> {
-        self.conn.execute(
+    pub async fn insert(&self, record: &AgentRecord) -> crate::Result<i64> {
+        let row = sqlx::query(
             r#"
             INSERT INTO agents (name, version, metadata)
-            VALUES (?, ?, ?)
+            VALUES (?, ?, ?) RETURNING id
             "#,
-            params![record.name, record.version, record.metadata],
-        )?;
-        Ok(self.conn.last_insert_rowid())
+        )
+        .bind(&record.name)
+        .bind(&record.version)
+        .bind(&record.metadata)
+        .fetch_one(self.pool)
+        .await?;
+        let id: i64 = row.try_get(0)?;
+        Ok(id)
     }
 
-    pub fn get_by_name_version(
+    pub async fn get_by_name_version(
         &self,
         name: &str,
         version: &str,
     ) -> crate::Result<Option<AgentRecord>> {
-        let mut stmt = self.conn.prepare(
+        let row = sqlx::query(
             r#"
             SELECT id, name, version, metadata
             FROM agents WHERE name = ? AND version = ?
             "#,
-        )?;
+        )
+        .bind(name)
+        .bind(version)
+        .fetch_optional(self.pool)
+        .await?;
 
-        let mut rows = stmt.query_map(params![name, version], |row| {
-            Ok(AgentRecord {
-                id: row.get(0)?,
-                name: row.get(1)?,
-                version: row.get(2)?,
-                metadata: row.get(3)?,
-            })
-        })?;
-
-        match rows.next() {
-            Some(Ok(record)) => Ok(Some(record)),
-            Some(Err(e)) => Err(e.into()),
+        match row {
+            Some(row) => Ok(Some(AgentRecord {
+                id: row.try_get(0)?,
+                name: row.try_get(1)?,
+                version: row.try_get(2)?,
+                metadata: row.try_get(3)?,
+            })),
             None => Ok(None),
         }
     }
@@ -537,64 +560,71 @@ impl<'a> AgentStore<'a> {
 
 /// Database operations for runtimes.
 pub struct RuntimeStore<'a> {
-    conn: &'a rusqlite::Connection,
+    pool: &'a AnyPool,
 }
 
 impl<'a> RuntimeStore<'a> {
-    pub fn new(conn: &'a rusqlite::Connection) -> Self {
-        Self { conn }
+    pub fn new(pool: &'a AnyPool) -> Self {
+        Self { pool }
     }
 
-    pub fn insert(&self, record: &RuntimeRecord) -> crate::Result<i64> {
-        self.conn.execute(
+    pub async fn insert(&self, record: &RuntimeRecord) -> crate::Result<i64> {
+        let row = sqlx::query(
             r#"
             INSERT INTO runtimes (type, devcontainer_path, metadata)
-            VALUES (?, ?, ?)
+            VALUES (?, ?, ?) RETURNING id
             "#,
-            params![record.type_, record.devcontainer_path, record.metadata],
-        )?;
-        Ok(self.conn.last_insert_rowid())
+        )
+        .bind(&record.type_)
+        .bind(&record.devcontainer_path)
+        .bind(&record.metadata)
+        .fetch_one(self.pool)
+        .await?;
+        let id: i64 = row.try_get(0)?;
+        Ok(id)
     }
 
-    pub fn get_or_insert_local(&self) -> crate::Result<i64> {
+    pub async fn get_or_insert_local(&self) -> crate::Result<i64> {
         // Try to find existing local runtime
-        let mut stmt = self.conn.prepare(
+        let row = sqlx::query(
             r#"
             SELECT id FROM runtimes WHERE type = 'local'
             "#,
-        )?;
+        )
+        .fetch_optional(self.pool)
+        .await?;
 
-        let mut rows = stmt.query_map(params![], |row| row.get::<_, i64>(0))?;
-
-        if let Some(Ok(id)) = rows.next() {
-            return Ok(id);
+        if let Some(row) = row {
+            return Ok(row.try_get(0)?);
         }
 
         // Insert new local runtime
-        self.conn.execute(
+        let row = sqlx::query(
             r#"
             INSERT INTO runtimes (type, devcontainer_path, metadata)
-            VALUES ('local', NULL, NULL)
+            VALUES ('local', NULL, NULL) RETURNING id
             "#,
-            params![],
-        )?;
-        Ok(self.conn.last_insert_rowid())
+        )
+        .fetch_one(self.pool)
+        .await?;
+        let id: i64 = row.try_get(0)?;
+        Ok(id)
     }
 }
 
 /// Database operations for sessions.
 pub struct SessionStore<'a> {
-    conn: &'a rusqlite::Connection,
+    pool: &'a AnyPool,
 }
 
 impl<'a> SessionStore<'a> {
-    pub fn new(conn: &'a rusqlite::Connection) -> Self {
-        Self { conn }
+    pub fn new(pool: &'a AnyPool) -> Self {
+        Self { pool }
     }
 
     /// Insert a new session record.
-    pub fn insert(&self, record: &SessionRecord) -> crate::Result<()> {
-        self.conn.execute(
+    pub async fn insert(&self, record: &SessionRecord) -> crate::Result<()> {
+        sqlx::query(
             r#"
             INSERT INTO sessions (
                 id, task_id, repo_id, workspace_id, agent_id, runtime_id, multiplexer_kind,
@@ -603,54 +633,54 @@ impl<'a> SessionStore<'a> {
             )
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             "#,
-            params![
-                record.id,
-                record.task_id,
-                record.repo_id,
-                record.workspace_id,
-                record.agent_id,
-                record.runtime_id,
-                record.multiplexer_kind,
-                record.mux_session,
-                record.mux_window,
-                record.pane_left,
-                record.pane_right,
-                record.pid_agent,
-                record.status,
-                record.log_path,
-                record.workspace_path,
-                record.started_at,
-                record.ended_at,
-                record.agent_config,
-                record.runtime_config
-            ],
-        )?;
+        )
+        .bind(&record.id)
+        .bind(&record.task_id)
+        .bind(&record.repo_id)
+        .bind(&record.workspace_id)
+        .bind(&record.agent_id)
+        .bind(&record.runtime_id)
+        .bind(&record.multiplexer_kind)
+        .bind(&record.mux_session)
+        .bind(&record.mux_window)
+        .bind(&record.pane_left)
+        .bind(&record.pane_right)
+        .bind(&record.pid_agent)
+        .bind(&record.status)
+        .bind(&record.log_path)
+        .bind(&record.workspace_path)
+        .bind(&record.started_at)
+        .bind(&record.ended_at)
+        .bind(&record.agent_config)
+        .bind(&record.runtime_config)
+        .execute(self.pool)
+        .await?;
         Ok(())
     }
 
     /// Get a session by its ID.
-    pub fn get(&self, session_id: &str) -> crate::Result<Option<SessionRecord>> {
-        let mut stmt = self.conn.prepare(
+    pub async fn get(&self, session_id: &str) -> crate::Result<Option<SessionRecord>> {
+        let row = sqlx::query(
             r#"
             SELECT id, task_id, repo_id, workspace_id, agent_id, runtime_id, multiplexer_kind,
                    mux_session, mux_window, pane_left, pane_right, pid_agent, status,
                    log_path, workspace_path, started_at, ended_at, agent_config, runtime_config
             FROM sessions WHERE id = ?
             "#,
-        )?;
+        )
+        .bind(session_id)
+        .fetch_optional(self.pool)
+        .await?;
 
-        let mut rows = stmt.query_map(params![session_id], Self::map_row)?;
-
-        match rows.next() {
-            Some(Ok(record)) => Ok(Some(record)),
-            Some(Err(e)) => Err(e.into()),
+        match row {
+            Some(row) => Ok(Some(Self::map_row(&row)?)),
             None => Ok(None),
         }
     }
 
     /// List sessions belonging to a task.
-    pub fn list_by_task(&self, task_id: &TaskId) -> crate::Result<Vec<SessionRecord>> {
-        let mut stmt = self.conn.prepare(
+    pub async fn list_by_task(&self, task_id: &TaskId) -> crate::Result<Vec<SessionRecord>> {
+        let rows = sqlx::query(
             r#"
             SELECT id, task_id, repo_id, workspace_id, agent_id, runtime_id, multiplexer_kind,
                    mux_session, mux_window, pane_left, pane_right, pid_agent, status,
@@ -658,62 +688,67 @@ impl<'a> SessionStore<'a> {
             FROM sessions WHERE task_id = ?
             ORDER BY started_at ASC
             "#,
-        )?;
-
-        let records = stmt.query_map(params![task_id.0], Self::map_row)?;
+        )
+        .bind(&task_id.0)
+        .fetch_all(self.pool)
+        .await?;
 
         let mut result = Vec::new();
-        for record in records {
-            result.push(record?);
+        for row in rows {
+            result.push(Self::map_row(&row)?);
         }
         Ok(result)
     }
 
     /// Helper function to map a database row to a SessionRecord.
-    fn map_row(row: &rusqlite::Row) -> rusqlite::Result<SessionRecord> {
+    fn map_row(row: &sqlx::any::AnyRow) -> crate::Result<SessionRecord> {
         Ok(SessionRecord {
-            id: row.get(0)?,
-            task_id: row.get(1)?,
-            repo_id: row.get(2)?,
-            workspace_id: row.get(3)?,
-            agent_id: row.get(4)?,
-            runtime_id: row.get(5)?,
-            multiplexer_kind: row.get(6)?,
-            mux_session: row.get(7)?,
-            mux_window: row.get(8)?,
-            pane_left: row.get(9)?,
-            pane_right: row.get(10)?,
-            pid_agent: row.get(11)?,
-            status: row.get(12)?,
-            log_path: row.get(13)?,
-            workspace_path: row.get(14)?,
-            started_at: row.get(15)?,
-            ended_at: row.get(16)?,
-            agent_config: row.get(17)?,
-            runtime_config: row.get(18)?,
+            id: row.try_get(0)?,
+            task_id: row.try_get(1)?,
+            repo_id: row.try_get(2)?,
+            workspace_id: row.try_get(3)?,
+            agent_id: row.try_get(4)?,
+            runtime_id: row.try_get(5)?,
+            multiplexer_kind: row.try_get(6)?,
+            mux_session: row.try_get(7)?,
+            mux_window: row.try_get(8)?,
+            pane_left: row.try_get(9)?,
+            pane_right: row.try_get(10)?,
+            pid_agent: row.try_get(11)?,
+            status: row.try_get(12)?,
+            log_path: row.try_get(13)?,
+            workspace_path: row.try_get(14)?,
+            started_at: row.try_get(15)?,
+            ended_at: row.try_get(16)?,
+            agent_config: row.try_get(17)?,
+            runtime_config: row.try_get(18)?,
         })
     }
 
-    pub fn update_status(
+    pub async fn update_status(
         &self,
         session_id: &str,
         status: &str,
         ended_at: Option<&str>,
     ) -> crate::Result<()> {
-        self.conn.execute(
+        sqlx::query(
             r#"
             UPDATE sessions
             SET status = ?, ended_at = ?
             WHERE id = ?
             "#,
-            params![status, ended_at, session_id],
-        )?;
+        )
+        .bind(status)
+        .bind(ended_at)
+        .bind(session_id)
+        .execute(self.pool)
+        .await?;
         Ok(())
     }
 
     /// Update a session record with all fields.
-    pub fn update(&self, record: &SessionRecord) -> crate::Result<()> {
-        self.conn.execute(
+    pub async fn update(&self, record: &SessionRecord) -> crate::Result<()> {
+        sqlx::query(
             r#"
             UPDATE sessions
             SET task_id = ?, repo_id = ?, workspace_id = ?, agent_id = ?, runtime_id = ?,
@@ -722,39 +757,42 @@ impl<'a> SessionStore<'a> {
                 started_at = ?, ended_at = ?, agent_config = ?, runtime_config = ?
             WHERE id = ?
             "#,
-            params![
-                record.task_id,
-                record.repo_id,
-                record.workspace_id,
-                record.agent_id,
-                record.runtime_id,
-                record.multiplexer_kind,
-                record.mux_session,
-                record.mux_window,
-                record.pane_left,
-                record.pane_right,
-                record.pid_agent,
-                record.status,
-                record.log_path,
-                record.workspace_path,
-                record.started_at,
-                record.ended_at,
-                record.agent_config,
-                record.runtime_config,
-                record.id
-            ],
-        )?;
+        )
+        .bind(&record.task_id)
+        .bind(&record.repo_id)
+        .bind(&record.workspace_id)
+        .bind(&record.agent_id)
+        .bind(&record.runtime_id)
+        .bind(&record.multiplexer_kind)
+        .bind(&record.mux_session)
+        .bind(&record.mux_window)
+        .bind(&record.pane_left)
+        .bind(&record.pane_right)
+        .bind(&record.pid_agent)
+        .bind(&record.status)
+        .bind(&record.log_path)
+        .bind(&record.workspace_path)
+        .bind(&record.started_at)
+        .bind(&record.ended_at)
+        .bind(&record.agent_config)
+        .bind(&record.runtime_config)
+        .bind(&record.id)
+        .execute(self.pool)
+        .await?;
         Ok(())
     }
 
-    pub fn delete(&self, session_id: &str) -> crate::Result<()> {
-        self.conn.execute("DELETE FROM sessions WHERE id = ?", params![session_id])?;
+    pub async fn delete(&self, session_id: &str) -> crate::Result<()> {
+        sqlx::query("DELETE FROM sessions WHERE id = ?")
+            .bind(session_id)
+            .execute(self.pool)
+            .await?;
         Ok(())
     }
 
     /// List all sessions ordered by start time (newest first).
-    pub fn list(&self) -> crate::Result<Vec<SessionRecord>> {
-        let mut stmt = self.conn.prepare(
+    pub async fn list(&self) -> crate::Result<Vec<SessionRecord>> {
+        let rows = sqlx::query(
             r#"
             SELECT id, task_id, repo_id, workspace_id, agent_id, runtime_id, multiplexer_kind,
                    mux_session, mux_window, pane_left, pane_right, pid_agent, status,
@@ -762,13 +800,13 @@ impl<'a> SessionStore<'a> {
             FROM sessions
             ORDER BY started_at DESC
             "#,
-        )?;
-
-        let records = stmt.query_map([], Self::map_row)?;
+        )
+        .fetch_all(self.pool)
+        .await?;
 
         let mut result = Vec::new();
-        for record in records {
-            result.push(record?);
+        for row in rows {
+            result.push(Self::map_row(&row)?);
         }
         Ok(result)
     }
@@ -776,70 +814,69 @@ impl<'a> SessionStore<'a> {
 
 /// Database operations for task launch parameters (legacy).
 pub struct TaskLaunchParamsStore<'a> {
-    conn: &'a rusqlite::Connection,
+    pool: &'a AnyPool,
 }
 
 impl<'a> TaskLaunchParamsStore<'a> {
-    pub fn new(conn: &'a rusqlite::Connection) -> Self {
-        Self { conn }
+    pub fn new(pool: &'a AnyPool) -> Self {
+        Self { pool }
     }
 
-    pub fn insert(&self, record: &TaskLaunchParamsRecord) -> crate::Result<i64> {
-        self.conn.execute(
+    pub async fn insert(&self, record: &TaskLaunchParamsRecord) -> crate::Result<i64> {
+        let row = sqlx::query(
             r#"
             INSERT INTO task_launch_params (session_id, prompt, repo_url, branch, "commit", delivery, instances, labels, browser_automation, browser_profile, chatgpt_username, codex_workspace)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id
             "#,
-            params![
-                record.session_id,
-                record.prompt,
-                record.repo_url,
-                record.branch,
-                record.commit,
-                record.delivery,
-                record.instances,
-                record.labels,
-                record.browser_automation,
-                record.browser_profile,
-                record.chatgpt_username,
-                record.codex_workspace
-            ],
-        )?;
-        Ok(self.conn.last_insert_rowid())
+        )
+        .bind(&record.session_id)
+        .bind(&record.prompt)
+        .bind(&record.repo_url)
+        .bind(&record.branch)
+        .bind(&record.commit)
+        .bind(&record.delivery)
+        .bind(&record.instances)
+        .bind(&record.labels)
+        .bind(&record.browser_automation)
+        .bind(&record.browser_profile)
+        .bind(&record.chatgpt_username)
+        .bind(&record.codex_workspace)
+        .fetch_one(self.pool)
+        .await?;
+        let id: i64 = row.try_get(0)?;
+        Ok(id)
     }
 
-    pub fn get_by_session(
+    pub async fn get_by_session(
         &self,
         session_id: &str,
     ) -> crate::Result<Option<TaskLaunchParamsRecord>> {
-        let mut stmt = self.conn.prepare(
+        let row = sqlx::query(
             r#"
             SELECT id, session_id, prompt, repo_url, branch, "commit", delivery, instances, labels, browser_automation, browser_profile, chatgpt_username, codex_workspace
             FROM task_launch_params WHERE session_id = ?
             "#,
-        )?;
+        )
+        .bind(session_id)
+        .fetch_optional(self.pool)
+        .await?;
 
-        let mut rows = stmt.query_map(params![session_id], |row| {
-            Ok(TaskLaunchParamsRecord {
-                id: row.get(0)?,
-                session_id: row.get(1)?,
-                prompt: row.get(2)?,
-                repo_url: row.get(3)?,
-                branch: row.get(4)?,
-                commit: row.get(5)?,
-                delivery: row.get(6)?,
-                instances: row.get(7)?,
-                labels: row.get(8)?,
-                browser_automation: row.get(9)?,
-                browser_profile: row.get(10)?,
-                chatgpt_username: row.get(11)?,
-                codex_workspace: row.get(12)?,
-            })
-        })?;
-
-        match rows.next() {
-            Some(Ok(record)) => Ok(Some(record)),
-            Some(Err(e)) => Err(e.into()),
+        match row {
+            Some(row) => Ok(Some(TaskLaunchParamsRecord {
+                id: row.try_get(0)?,
+                session_id: row.try_get(1)?,
+                prompt: row.try_get(2)?,
+                repo_url: row.try_get(3)?,
+                branch: row.try_get(4)?,
+                commit: row.try_get(5)?,
+                delivery: row.try_get(6)?,
+                instances: row.try_get(7)?,
+                labels: row.try_get(8)?,
+                browser_automation: row.try_get(9)?,
+                browser_profile: row.try_get(10)?,
+                chatgpt_username: row.try_get(11)?,
+                codex_workspace: row.try_get(12)?,
+            })),
             None => Ok(None),
         }
     }
@@ -847,59 +884,59 @@ impl<'a> TaskLaunchParamsStore<'a> {
 
 /// Database operations for filesystem snapshots.
 pub struct FsSnapshotStore<'a> {
-    conn: &'a rusqlite::Connection,
+    pool: &'a AnyPool,
 }
 
 impl<'a> FsSnapshotStore<'a> {
-    pub fn new(conn: &'a rusqlite::Connection) -> Self {
-        Self { conn }
+    pub fn new(pool: &'a AnyPool) -> Self {
+        Self { pool }
     }
 
-    pub fn insert(&self, record: &FsSnapshotRecord) -> crate::Result<i64> {
-        self.conn.execute(
+    pub async fn insert(&self, record: &FsSnapshotRecord) -> crate::Result<i64> {
+        let row = sqlx::query(
             r#"
             INSERT INTO fs_snapshots (session_id, ts, provider, ref, path, parent_id, metadata)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id
             "#,
-            params![
-                record.session_id,
-                record.ts,
-                record.provider,
-                record.ref_,
-                record.path,
-                record.parent_id,
-                record.metadata
-            ],
-        )?;
-        Ok(self.conn.last_insert_rowid())
+        )
+        .bind(&record.session_id)
+        .bind(&record.ts)
+        .bind(&record.provider)
+        .bind(&record.ref_)
+        .bind(&record.path)
+        .bind(&record.parent_id)
+        .bind(&record.metadata)
+        .fetch_one(self.pool)
+        .await?;
+        let id: i64 = row.try_get(0)?;
+        Ok(id)
     }
 
-    pub fn list_by_session(&self, session_id: &str) -> crate::Result<Vec<FsSnapshotRecord>> {
-        let mut stmt = self.conn.prepare(
+    pub async fn list_by_session(&self, session_id: &str) -> crate::Result<Vec<FsSnapshotRecord>> {
+        let rows = sqlx::query(
             r#"
             SELECT id, session_id, ts, provider, ref, path, parent_id, metadata
             FROM fs_snapshots
             WHERE session_id = ?
             ORDER BY ts ASC
             "#,
-        )?;
-
-        let records = stmt.query_map(params![session_id], |row| {
-            Ok(FsSnapshotRecord {
-                id: row.get(0)?,
-                session_id: row.get(1)?,
-                ts: row.get(2)?,
-                provider: row.get(3)?,
-                ref_: row.get(4)?,
-                path: row.get(5)?,
-                parent_id: row.get(6)?,
-                metadata: row.get(7)?,
-            })
-        })?;
+        )
+        .bind(session_id)
+        .fetch_all(self.pool)
+        .await?;
 
         let mut snapshots = Vec::new();
-        for record in records {
-            snapshots.push(record?);
+        for row in rows {
+            snapshots.push(FsSnapshotRecord {
+                id: row.try_get(0)?,
+                session_id: row.try_get(1)?,
+                ts: row.try_get(2)?,
+                provider: row.try_get(3)?,
+                ref_: row.try_get(4)?,
+                path: row.try_get(5)?,
+                parent_id: row.try_get(6)?,
+                metadata: row.try_get(7)?,
+            });
         }
         Ok(snapshots)
     }
@@ -907,39 +944,42 @@ impl<'a> FsSnapshotStore<'a> {
 
 /// Database operations for key-value store.
 pub struct KvStore<'a> {
-    conn: &'a rusqlite::Connection,
+    pool: &'a AnyPool,
 }
 
 impl<'a> KvStore<'a> {
-    pub fn new(conn: &'a rusqlite::Connection) -> Self {
-        Self { conn }
+    pub fn new(pool: &'a AnyPool) -> Self {
+        Self { pool }
     }
 
-    pub fn set(&self, scope: &str, key: &str, value: Option<&str>) -> crate::Result<()> {
-        self.conn.execute(
+    pub async fn set(&self, scope: &str, key: &str, value: Option<&str>) -> crate::Result<()> {
+        sqlx::query(
             r#"
             INSERT OR REPLACE INTO kv (scope, k, v)
             VALUES (?, ?, ?)
             "#,
-            params![scope, key, value],
-        )?;
+        )
+        .bind(scope)
+        .bind(key)
+        .bind(value)
+        .execute(self.pool)
+        .await?;
         Ok(())
     }
 
-    pub fn get(&self, scope: &str, key: &str) -> crate::Result<Option<String>> {
-        let mut stmt = self.conn.prepare(
+    pub async fn get(&self, scope: &str, key: &str) -> crate::Result<Option<String>> {
+        let row = sqlx::query(
             r#"
             SELECT v FROM kv WHERE scope = ? AND k = ?
             "#,
-        )?;
+        )
+        .bind(scope)
+        .bind(key)
+        .fetch_optional(self.pool)
+        .await?;
 
-        let mut rows =
-            stmt.query_map(params![scope, key], |row| row.get::<_, Option<String>>(0))?;
-
-        match rows.next() {
-            Some(Ok(Some(value))) => Ok(Some(value)),
-            Some(Ok(None)) => Ok(None),
-            Some(Err(e)) => Err(e.into()),
+        match row {
+            Some(row) => Ok(row.try_get(0)?),
             None => Ok(None),
         }
     }
@@ -947,107 +987,106 @@ impl<'a> KvStore<'a> {
 
 /// Database operations for drafts.
 pub struct DraftStore<'a> {
-    conn: &'a rusqlite::Connection,
+    pool: &'a AnyPool,
 }
 
 impl<'a> DraftStore<'a> {
-    pub fn new(conn: &'a rusqlite::Connection) -> Self {
-        Self { conn }
+    pub fn new(pool: &'a AnyPool) -> Self {
+        Self { pool }
     }
 
-    pub fn insert(&self, record: &DraftRecord) -> crate::Result<()> {
-        self.conn.execute(
+    pub async fn insert(&self, record: &DraftRecord) -> crate::Result<()> {
+        sqlx::query(
             r#"
             INSERT INTO drafts (id, description, repository, branch, models, created_at, updated_at)
             VALUES (?, ?, ?, ?, ?, ?, ?)
             "#,
-            params![
-                record.id,
-                record.description,
-                record.repository,
-                record.branch,
-                record.models,
-                record.created_at,
-                record.updated_at
-            ],
-        )?;
+        )
+        .bind(&record.id)
+        .bind(&record.description)
+        .bind(&record.repository)
+        .bind(&record.branch)
+        .bind(&record.models)
+        .bind(&record.created_at)
+        .bind(&record.updated_at)
+        .execute(self.pool)
+        .await?;
         Ok(())
     }
 
-    pub fn get_by_id(&self, id: &str) -> crate::Result<Option<DraftRecord>> {
-        let mut stmt = self.conn.prepare(
+    pub async fn get_by_id(&self, id: &str) -> crate::Result<Option<DraftRecord>> {
+        let row = sqlx::query(
             r#"
             SELECT id, description, repository, branch, models, created_at, updated_at
             FROM drafts WHERE id = ?
             "#,
-        )?;
+        )
+        .bind(id)
+        .fetch_optional(self.pool)
+        .await?;
 
-        let mut rows = stmt.query_map(params![id], |row| {
-            Ok(DraftRecord {
-                id: row.get(0)?,
-                description: row.get(1)?,
-                repository: row.get(2)?,
-                branch: row.get(3)?,
-                models: row.get(4)?,
-                created_at: row.get(5)?,
-                updated_at: row.get(6)?,
-            })
-        })?;
-
-        match rows.next() {
-            Some(Ok(record)) => Ok(Some(record)),
-            Some(Err(e)) => Err(e.into()),
+        match row {
+            Some(row) => Ok(Some(DraftRecord {
+                id: row.try_get(0)?,
+                description: row.try_get(1)?,
+                repository: row.try_get(2)?,
+                branch: row.try_get(3)?,
+                models: row.try_get(4)?,
+                created_at: row.try_get(5)?,
+                updated_at: row.try_get(6)?,
+            })),
             None => Ok(None),
         }
     }
 
-    pub fn list(&self) -> crate::Result<Vec<DraftRecord>> {
-        let mut stmt = self.conn.prepare(
+    pub async fn list(&self) -> crate::Result<Vec<DraftRecord>> {
+        let rows = sqlx::query(
             r#"
             SELECT id, description, repository, branch, models, created_at, updated_at
             FROM drafts ORDER BY updated_at DESC
             "#,
-        )?;
-
-        let rows = stmt.query_map([], |row| {
-            Ok(DraftRecord {
-                id: row.get(0)?,
-                description: row.get(1)?,
-                repository: row.get(2)?,
-                branch: row.get(3)?,
-                models: row.get(4)?,
-                created_at: row.get(5)?,
-                updated_at: row.get(6)?,
-            })
-        })?;
+        )
+        .fetch_all(self.pool)
+        .await?;
 
         let mut drafts = Vec::new();
         for row in rows {
-            drafts.push(row?);
+            drafts.push(DraftRecord {
+                id: row.try_get(0)?,
+                description: row.try_get(1)?,
+                repository: row.try_get(2)?,
+                branch: row.try_get(3)?,
+                models: row.try_get(4)?,
+                created_at: row.try_get(5)?,
+                updated_at: row.try_get(6)?,
+            });
         }
         Ok(drafts)
     }
 
-    pub fn update(&self, record: &DraftRecord) -> crate::Result<()> {
-        self.conn.execute(
+    pub async fn update(&self, record: &DraftRecord) -> crate::Result<()> {
+        sqlx::query(
             r#"
             UPDATE drafts SET description = ?, repository = ?, branch = ?, models = ?, updated_at = ?
             WHERE id = ?
             "#,
-            params![
-                record.description,
-                record.repository,
-                record.branch,
-                record.models,
-                record.updated_at,
-                record.id
-            ],
-        )?;
+        )
+        .bind(&record.description)
+        .bind(&record.repository)
+        .bind(&record.branch)
+        .bind(&record.models)
+        .bind(&record.updated_at)
+        .bind(&record.id)
+        .execute(self.pool)
+        .await?;
         Ok(())
     }
 
-    pub fn delete(&self, id: &str) -> crate::Result<()> {
-        self.conn.execute("DELETE FROM drafts WHERE id = ?", params![id])?;
+    pub async fn delete(&self, id: &str) -> crate::Result<()> {
+        sqlx::query("DELETE FROM drafts WHERE id = ?")
+            .bind(id)
+            .execute(self.pool)
+            .await?;
         Ok(())
     }
 }
@@ -1244,63 +1283,64 @@ pub struct FeedbackRequestFilter {
 /// Provides CRUD operations and query methods for FeedbackRequestRecord entities.
 /// Feedback requests are used for asynchronous human feedback during loop execution.
 pub struct FeedbackRequestStore<'a> {
-    conn: &'a rusqlite::Connection,
+    pool: &'a AnyPool,
 }
 
 impl<'a> FeedbackRequestStore<'a> {
     /// Create a new FeedbackRequestStore with the given database connection.
-    pub fn new(conn: &'a rusqlite::Connection) -> Self {
-        Self { conn }
+    pub fn new(pool: &'a AnyPool) -> Self {
+        Self { pool }
     }
 
     /// Create a new feedback request and return the created record.
-    pub fn create(
+    pub async fn create(
         &self,
         params: &CreateFeedbackRequestParams,
     ) -> crate::Result<FeedbackRequestRecord> {
         let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
         let options_json = params.options.as_ref().map(serde_json::to_string).transpose()?;
 
-        self.conn.execute(
+        let row = sqlx::query(
             r#"
             INSERT INTO feedback_requests (
                 task_id, feedback_type, question, options,
                 content_dir, status, created_at, updated_at, expires_at
             )
-            VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, ?) RETURNING id
             "#,
-            rusqlite::params![
-                params.task_id,
-                params.feedback_type.to_string(),
-                params.question,
-                options_json,
-                params.content_dir,
-                now,
-                now,
-                params.expires_at
-            ],
-        )?;
+        )
+        .bind(&params.task_id)
+        .bind(params.feedback_type.to_string())
+        .bind(&params.question)
+        .bind(&options_json)
+        .bind(&params.content_dir)
+        .bind(&now)
+        .bind(&now)
+        .bind(&params.expires_at)
+        .fetch_one(self.pool)
+        .await?;
 
-        let id = FeedbackRequestId(self.conn.last_insert_rowid());
-        self.get(id)?
+        let id: i64 = row.try_get(0)?;
+        let id = FeedbackRequestId(id);
+        self.get(id).await?
             .ok_or_else(|| crate::Error::generic("Failed to retrieve created feedback request"))
     }
 
     /// Get a feedback request by its ID.
-    pub fn get(&self, id: FeedbackRequestId) -> crate::Result<Option<FeedbackRequestRecord>> {
-        let mut stmt = self.conn.prepare(
+    pub async fn get(&self, id: FeedbackRequestId) -> crate::Result<Option<FeedbackRequestRecord>> {
+        let row = sqlx::query(
             r#"
             SELECT id, task_id, feedback_type, question, options,
                    content_dir, status, response, created_at, updated_at, expires_at
             FROM feedback_requests WHERE id = ?
             "#,
-        )?;
+        )
+        .bind(id.0)
+        .fetch_optional(self.pool)
+        .await?;
 
-        let mut rows = stmt.query_map(rusqlite::params![id.0], Self::map_row)?;
-
-        match rows.next() {
-            Some(Ok(record)) => Ok(Some(record)),
-            Some(Err(e)) => Err(e.into()),
+        match row {
+            Some(row) => Ok(Some(Self::map_row(&row)?)),
             None => Ok(None),
         }
     }
@@ -1309,14 +1349,14 @@ impl<'a> FeedbackRequestStore<'a> {
     ///
     /// Only non-None fields in UpdateFeedbackRequestParams are updated.
     /// The updated_at timestamp is always refreshed.
-    pub fn update(
+    pub async fn update(
         &self,
         id: FeedbackRequestId,
         params: &UpdateFeedbackRequestParams,
     ) -> crate::Result<FeedbackRequestRecord> {
         // First, fetch the current record to merge with updates
         let current = self
-            .get(id)?
+            .get(id).await?
             .ok_or_else(|| crate::Error::generic(format!("Feedback request {} not found", id)))?;
 
         let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
@@ -1328,23 +1368,28 @@ impl<'a> FeedbackRequestStore<'a> {
         };
         let response_json = response.as_ref().map(serde_json::to_string).transpose()?;
 
-        self.conn.execute(
+        sqlx::query(
             r#"
             UPDATE feedback_requests
             SET status = ?, response = ?, updated_at = ?
             WHERE id = ?
             "#,
-            rusqlite::params![status.to_string(), response_json, now, id.0],
-        )?;
+        )
+        .bind(status.to_string())
+        .bind(&response_json)
+        .bind(&now)
+        .bind(id.0)
+        .execute(self.pool)
+        .await?;
 
-        self.get(id)?
+        self.get(id).await?
             .ok_or_else(|| crate::Error::generic("Failed to retrieve updated feedback request"))
     }
 
     /// List feedback requests for a session.
     /// List feedback requests for a task.
-    pub fn list_by_task(&self, task_id: &str) -> crate::Result<Vec<FeedbackRequestRecord>> {
-        let mut stmt = self.conn.prepare(
+    pub async fn list_by_task(&self, task_id: &str) -> crate::Result<Vec<FeedbackRequestRecord>> {
+        let rows = sqlx::query(
             r#"
             SELECT id, task_id, feedback_type, question, options,
                    content_dir, status, response, created_at, updated_at, expires_at
@@ -1352,19 +1397,20 @@ impl<'a> FeedbackRequestStore<'a> {
             WHERE task_id = ?
             ORDER BY created_at DESC
             "#,
-        )?;
-
-        let records = stmt.query_map(rusqlite::params![task_id], Self::map_row)?;
+        )
+        .bind(task_id)
+        .fetch_all(self.pool)
+        .await?;
 
         let mut result = Vec::new();
-        for record in records {
-            result.push(record?);
+        for row in rows {
+            result.push(Self::map_row(&row)?);
         }
         Ok(result)
     }
 
     /// List feedback requests with optional filtering.
-    pub fn list(
+    pub async fn list(
         &self,
         filter: &FeedbackRequestFilter,
     ) -> crate::Result<Vec<FeedbackRequestRecord>> {
@@ -1374,51 +1420,63 @@ impl<'a> FeedbackRequestStore<'a> {
              content_dir, status, response, created_at, updated_at, expires_at \
              FROM feedback_requests WHERE 1=1",
         );
-        let mut param_values: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
 
-        if let Some(ref task_id) = filter.task_id {
+        if filter.task_id.is_some() {
             sql.push_str(" AND task_id = ?");
-            param_values.push(Box::new(task_id.clone()));
         }
 
-        if let Some(status) = filter.status {
+        if filter.status.is_some() {
             sql.push_str(" AND status = ?");
-            param_values.push(Box::new(status.to_string()));
         }
 
-        if let Some(feedback_type) = filter.feedback_type {
+        if filter.feedback_type.is_some() {
             sql.push_str(" AND feedback_type = ?");
-            param_values.push(Box::new(feedback_type.to_string()));
         }
 
         sql.push_str(" ORDER BY created_at DESC");
 
+        // LIMIT/OFFSET cannot use prepared statement parameters (database limitation)
+        // Validate explicitly to prevent SQL injection
         if let Some(limit) = filter.limit {
+            if limit < 0 || limit > 10000 {
+                return Err(crate::Error::generic("Invalid limit value"));
+            }
             sql.push_str(&format!(" LIMIT {}", limit));
         }
 
         if let Some(offset) = filter.offset {
+            if offset < 0 {
+                return Err(crate::Error::generic("Invalid offset value"));
+            }
             sql.push_str(&format!(" OFFSET {}", offset));
         }
 
-        let mut stmt = self.conn.prepare(&sql)?;
+        let mut query = sqlx::query(&sql);
 
-        // Convert param_values to references for the query
-        let param_refs: Vec<&dyn rusqlite::ToSql> =
-            param_values.iter().map(|p| p.as_ref()).collect();
+        if let Some(ref task_id) = filter.task_id {
+            query = query.bind(task_id);
+        }
 
-        let records = stmt.query_map(param_refs.as_slice(), Self::map_row)?;
+        if let Some(status) = filter.status {
+            query = query.bind(status.to_string());
+        }
+
+        if let Some(feedback_type) = filter.feedback_type {
+            query = query.bind(feedback_type.to_string());
+        }
+
+        let rows = query.fetch_all(self.pool).await?;
 
         let mut result = Vec::new();
-        for record in records {
-            result.push(record?);
+        for row in rows {
+            result.push(Self::map_row(&row)?);
         }
         Ok(result)
     }
 
     /// Get pending feedback requests for a task.
-    pub fn list_pending_by_task(&self, task_id: &str) -> crate::Result<Vec<FeedbackRequestRecord>> {
-        let mut stmt = self.conn.prepare(
+    pub async fn list_pending_by_task(&self, task_id: &str) -> crate::Result<Vec<FeedbackRequestRecord>> {
+        let rows = sqlx::query(
             r#"
             SELECT id, task_id, feedback_type, question, options,
                    content_dir, status, response, created_at, updated_at, expires_at
@@ -1426,46 +1484,47 @@ impl<'a> FeedbackRequestStore<'a> {
             WHERE task_id = ? AND status = 'pending'
             ORDER BY created_at ASC
             "#,
-        )?;
-
-        let records = stmt.query_map(rusqlite::params![task_id], Self::map_row)?;
+        )
+        .bind(task_id)
+        .fetch_all(self.pool)
+        .await?;
 
         let mut result = Vec::new();
-        for record in records {
-            result.push(record?);
+        for row in rows {
+            result.push(Self::map_row(&row)?);
         }
         Ok(result)
     }
 
     /// Delete a feedback request by its ID.
-    pub fn delete(&self, id: FeedbackRequestId) -> crate::Result<()> {
-        self.conn.execute(
-            "DELETE FROM feedback_requests WHERE id = ?",
-            rusqlite::params![id.0],
-        )?;
+    pub async fn delete(&self, id: FeedbackRequestId) -> crate::Result<()> {
+        sqlx::query("DELETE FROM feedback_requests WHERE id = ?")
+            .bind(id.0)
+            .execute(self.pool)
+            .await?;
         Ok(())
     }
 
     /// Withdraw a feedback request (set status to withdrawn).
-    pub fn withdraw(&self, id: FeedbackRequestId) -> crate::Result<FeedbackRequestRecord> {
+    pub async fn withdraw(&self, id: FeedbackRequestId) -> crate::Result<FeedbackRequestRecord> {
         self.update(
             id,
             &UpdateFeedbackRequestParams {
                 status: Some(FeedbackStatus::Withdrawn),
                 ..Default::default()
             },
-        )
+        ).await
     }
 
     /// Submit a response to a feedback request.
-    pub fn respond(
+    pub async fn respond(
         &self,
         id: FeedbackRequestId,
         response: serde_json::Value,
     ) -> crate::Result<FeedbackRequestRecord> {
         // Verify the request is pending
         let request = self
-            .get(id)?
+            .get(id).await?
             .ok_or_else(|| crate::Error::generic(format!("Feedback request {} not found", id)))?;
 
         if !request.is_pending() {
@@ -1481,25 +1540,28 @@ impl<'a> FeedbackRequestStore<'a> {
                 status: Some(FeedbackStatus::Answered),
                 response: Some(response),
             },
-        )
+        ).await
     }
 
     /// Expire feedback requests that have passed their expiration time.
     ///
     /// Returns the number of requests that were expired.
-    pub fn expire_overdue(&self) -> crate::Result<usize> {
+    pub async fn expire_overdue(&self) -> crate::Result<usize> {
         let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
 
-        let count = self.conn.execute(
+        let result = sqlx::query(
             r#"
             UPDATE feedback_requests
             SET status = 'expired', updated_at = ?
             WHERE status = 'pending' AND expires_at IS NOT NULL AND expires_at < ?
             "#,
-            rusqlite::params![now, now],
-        )?;
+        )
+        .bind(&now)
+        .bind(&now)
+        .execute(self.pool)
+        .await?;
 
-        Ok(count)
+        Ok(result.rows_affected() as usize)
     }
 
     /// Helper function to map a database row to a FeedbackRequestRecord.
@@ -1507,25 +1569,25 @@ impl<'a> FeedbackRequestStore<'a> {
     /// Expected column order:
     /// id, task_id, feedback_type, question, options, content_dir, status,
     /// response, created_at, updated_at, expires_at
-    fn map_row(row: &rusqlite::Row) -> rusqlite::Result<FeedbackRequestRecord> {
-        let feedback_type_str: String = row.get(2)?;
-        let options_str: Option<String> = row.get(4)?;
-        let status_str: String = row.get(6)?;
-        let response_str: Option<String> = row.get(7)?;
+    fn map_row(row: &sqlx::any::AnyRow) -> crate::Result<FeedbackRequestRecord> {
+        let feedback_type_str: String = row.try_get(2)?;
+        let options_str: Option<String> = row.try_get(4)?;
+        let status_str: String = row.try_get(6)?;
+        let response_str: Option<String> = row.try_get(7)?;
 
         Ok(FeedbackRequestRecord {
-            id: FeedbackRequestId(row.get(0)?),
-            task_id: row.get(1)?,
+            id: FeedbackRequestId(row.try_get(0)?),
+            task_id: row.try_get(1)?,
             feedback_type: FeedbackType::from_str(&feedback_type_str)
                 .unwrap_or(FeedbackType::Question),
-            question: row.get(3)?,
+            question: row.try_get(3)?,
             options: options_str.and_then(|s| serde_json::from_str(&s).ok()),
-            content_dir: row.get(5)?,
+            content_dir: row.try_get(5)?,
             status: FeedbackStatus::from_str(&status_str).unwrap_or(FeedbackStatus::Pending),
             response: response_str.and_then(|s| serde_json::from_str(&s).ok()),
-            created_at: row.get(8)?,
-            updated_at: row.get(9)?,
-            expires_at: row.get(10)?,
+            created_at: row.try_get(8)?,
+            updated_at: row.try_get(9)?,
+            expires_at: row.try_get(10)?,
         })
     }
 }
@@ -1744,72 +1806,72 @@ pub struct AuditEventStats {
 /// Provides CRUD operations and query methods for AuditEventRecord entities.
 /// Audit events capture security-relevant information about sandbox operations.
 pub struct AuditEventStore<'a> {
-    conn: &'a rusqlite::Connection,
+    pool: &'a AnyPool,
 }
 
 impl<'a> AuditEventStore<'a> {
     /// Create a new AuditEventStore with the given database connection.
-    pub fn new(conn: &'a rusqlite::Connection) -> Self {
-        Self { conn }
+    pub fn new(pool: &'a AnyPool) -> Self {
+        Self { pool }
     }
 
     /// Create a new audit event and return the created record.
-    pub fn create(&self, params: &CreateAuditEventParams) -> crate::Result<AuditEventRecord> {
+    pub async fn create(&self, params: &CreateAuditEventParams) -> crate::Result<AuditEventRecord> {
         let details_json = params.details.as_ref().map(serde_json::to_string).transpose()?;
 
-        self.conn.execute(
+        let row = sqlx::query(
             r#"
             INSERT INTO audit_events (
                 session_id, timestamp, event_type, path, operation, pid,
                 allowed, reason, details
             )
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            RETURNING id
             "#,
-            params![
-                params.session_id,
-                params.timestamp,
-                params.event_type.to_string(),
-                params.path,
-                params.operation.to_string(),
-                params.pid,
-                params.allowed,
-                params.reason,
-                details_json
-            ],
-        )?;
+        )
+        .bind(&params.session_id)
+        .bind(params.timestamp)
+        .bind(params.event_type.to_string())
+        .bind(&params.path)
+        .bind(params.operation.to_string())
+        .bind(params.pid)
+        .bind(params.allowed)
+        .bind(&params.reason)
+        .bind(&details_json)
+        .fetch_one(self.pool)
+        .await?;
 
-        let id = AuditEventId(self.conn.last_insert_rowid());
-        self.get(id)?
+        let id = AuditEventId(row.try_get::<i64, _>(0)?);
+        self.get(id).await?
             .ok_or_else(|| crate::Error::generic("Failed to retrieve created audit event"))
     }
 
     /// Insert multiple audit events in a batch (more efficient for bulk inserts).
-    pub fn create_batch(&self, events: &[CreateAuditEventParams]) -> crate::Result<usize> {
-        let mut stmt = self.conn.prepare(
-            r#"
-            INSERT INTO audit_events (
-                session_id, timestamp, event_type, path, operation, pid,
-                allowed, reason, details
-            )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-            "#,
-        )?;
-
+    pub async fn create_batch(&self, events: &[CreateAuditEventParams]) -> crate::Result<usize> {
         let mut count = 0;
         for params in events {
             let details_json = params.details.as_ref().map(serde_json::to_string).transpose()?;
 
-            stmt.execute(params![
-                params.session_id,
-                params.timestamp,
-                params.event_type.to_string(),
-                params.path,
-                params.operation.to_string(),
-                params.pid,
-                params.allowed,
-                params.reason,
-                details_json
-            ])?;
+            sqlx::query(
+                r#"
+                INSERT INTO audit_events (
+                    session_id, timestamp, event_type, path, operation, pid,
+                    allowed, reason, details
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                "#,
+            )
+            .bind(&params.session_id)
+            .bind(params.timestamp)
+            .bind(params.event_type.to_string())
+            .bind(&params.path)
+            .bind(params.operation.to_string())
+            .bind(params.pid)
+            .bind(params.allowed)
+            .bind(&params.reason)
+            .bind(&details_json)
+            .execute(self.pool)
+            .await?;
             count += 1;
         }
 
@@ -1817,27 +1879,27 @@ impl<'a> AuditEventStore<'a> {
     }
 
     /// Get an audit event by its ID.
-    pub fn get(&self, id: AuditEventId) -> crate::Result<Option<AuditEventRecord>> {
-        let mut stmt = self.conn.prepare(
+    pub async fn get(&self, id: AuditEventId) -> crate::Result<Option<AuditEventRecord>> {
+        let row = sqlx::query(
             r#"
             SELECT id, session_id, timestamp, event_type, path, operation, pid,
                    allowed, reason, details, created_at
             FROM audit_events WHERE id = ?
             "#,
-        )?;
+        )
+        .bind(id.0)
+        .fetch_optional(self.pool)
+        .await?;
 
-        let mut rows = stmt.query_map(params![id.0], Self::map_row)?;
-
-        match rows.next() {
-            Some(Ok(record)) => Ok(Some(record)),
-            Some(Err(e)) => Err(e.into()),
+        match row {
+            Some(row) => Ok(Some(Self::map_row(&row)?)),
             None => Ok(None),
         }
     }
 
     /// List audit events for a session.
-    pub fn list_by_session(&self, session_id: &str) -> crate::Result<Vec<AuditEventRecord>> {
-        let mut stmt = self.conn.prepare(
+    pub async fn list_by_session(&self, session_id: &str) -> crate::Result<Vec<AuditEventRecord>> {
+        let rows = sqlx::query(
             r#"
             SELECT id, session_id, timestamp, event_type, path, operation, pid,
                    allowed, reason, details, created_at
@@ -1845,89 +1907,113 @@ impl<'a> AuditEventStore<'a> {
             WHERE session_id = ?
             ORDER BY timestamp DESC
             "#,
-        )?;
-
-        let records = stmt.query_map(params![session_id], Self::map_row)?;
+        )
+        .bind(session_id)
+        .fetch_all(self.pool)
+        .await?;
 
         let mut result = Vec::new();
-        for record in records {
-            result.push(record?);
+        for row in rows {
+            result.push(Self::map_row(&row)?);
         }
         Ok(result)
     }
 
     /// List audit events with optional filtering.
-    pub fn list(&self, filter: &AuditEventFilter) -> crate::Result<Vec<AuditEventRecord>> {
+    pub async fn list(&self, filter: &AuditEventFilter) -> crate::Result<Vec<AuditEventRecord>> {
         let mut sql = String::from(
             "SELECT id, session_id, timestamp, event_type, path, operation, pid, \
              allowed, reason, details, created_at \
              FROM audit_events WHERE 1=1",
         );
-        let mut param_values: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
 
-        if let Some(ref session_id) = filter.session_id {
+        if filter.session_id.is_some() {
             sql.push_str(" AND session_id = ?");
-            param_values.push(Box::new(session_id.clone()));
         }
 
-        if let Some(ref event_type) = filter.event_type {
+        if filter.event_type.is_some() {
             sql.push_str(" AND event_type = ?");
-            param_values.push(Box::new(event_type.to_string()));
         }
 
-        if let Some(ref path_prefix) = filter.path_prefix {
+        if filter.path_prefix.is_some() {
             sql.push_str(" AND path LIKE ?");
-            param_values.push(Box::new(format!("{}%", path_prefix)));
         }
 
-        if let Some(ref operation) = filter.operation {
+        if filter.operation.is_some() {
             sql.push_str(" AND operation = ?");
-            param_values.push(Box::new(operation.to_string()));
         }
 
         if filter.denied_only {
             sql.push_str(" AND allowed = 0");
         }
 
-        if let Some(start) = filter.timestamp_start {
+        if filter.timestamp_start.is_some() {
             sql.push_str(" AND timestamp >= ?");
-            param_values.push(Box::new(start));
         }
 
-        if let Some(end) = filter.timestamp_end {
+        if filter.timestamp_end.is_some() {
             sql.push_str(" AND timestamp <= ?");
-            param_values.push(Box::new(end));
         }
 
         sql.push_str(" ORDER BY timestamp DESC");
 
+        // LIMIT/OFFSET cannot use prepared statement parameters (database limitation)
+        // Validate explicitly to prevent SQL injection
         if let Some(limit) = filter.limit {
+            if limit < 0 || limit > 10000 {
+                return Err(crate::Error::generic("Invalid limit value"));
+            }
             sql.push_str(&format!(" LIMIT {}", limit));
         }
 
         if let Some(offset) = filter.offset {
+            if offset < 0 {
+                return Err(crate::Error::generic("Invalid offset value"));
+            }
             sql.push_str(&format!(" OFFSET {}", offset));
         }
 
-        let mut stmt = self.conn.prepare(&sql)?;
-        let param_refs: Vec<&dyn rusqlite::ToSql> =
-            param_values.iter().map(|p| p.as_ref()).collect();
+        let mut query = sqlx::query(&sql);
 
-        let records = stmt.query_map(param_refs.as_slice(), Self::map_row)?;
+        if let Some(ref session_id) = filter.session_id {
+            query = query.bind(session_id);
+        }
+
+        if let Some(ref event_type) = filter.event_type {
+            query = query.bind(event_type.to_string());
+        }
+
+        if let Some(ref path_prefix) = filter.path_prefix {
+            query = query.bind(format!("{}%", path_prefix));
+        }
+
+        if let Some(ref operation) = filter.operation {
+            query = query.bind(operation.to_string());
+        }
+
+        if let Some(start) = filter.timestamp_start {
+            query = query.bind(start);
+        }
+
+        if let Some(end) = filter.timestamp_end {
+            query = query.bind(end);
+        }
+
+        let rows = query.fetch_all(self.pool).await?;
 
         let mut result = Vec::new();
-        for record in records {
-            result.push(record?);
+        for row in rows {
+            result.push(Self::map_row(&row)?);
         }
         Ok(result)
     }
 
     /// Get statistics about audit events for a session.
-    pub fn stats_by_session(&self, session_id: &str) -> crate::Result<AuditEventStats> {
+    pub async fn stats_by_session(&self, session_id: &str) -> crate::Result<AuditEventStats> {
         let mut stats = AuditEventStats::default();
 
         // Count total and allowed/denied events
-        let mut stmt = self.conn.prepare(
+        let row = sqlx::query(
             r#"
             SELECT
                 COUNT(*) as total,
@@ -1936,17 +2022,17 @@ impl<'a> AuditEventStore<'a> {
             FROM audit_events
             WHERE session_id = ?
             "#,
-        )?;
+        )
+        .bind(session_id)
+        .fetch_one(self.pool)
+        .await?;
 
-        let mut rows = stmt.query(params![session_id])?;
-        if let Some(row) = rows.next()? {
-            stats.total_events = row.get(0)?;
-            stats.allowed_events = row.get(1)?;
-            stats.denied_events = row.get(2)?;
-        }
+        stats.total_events = row.try_get(0)?;
+        stats.allowed_events = row.try_get(1)?;
+        stats.denied_events = row.try_get(2)?;
 
         // Get top denied paths
-        let mut stmt = self.conn.prepare(
+        let rows = sqlx::query(
             r#"
             SELECT path, COUNT(*) as cnt
             FROM audit_events
@@ -1955,25 +2041,24 @@ impl<'a> AuditEventStore<'a> {
             ORDER BY cnt DESC
             LIMIT 10
             "#,
-        )?;
-
-        let rows = stmt.query_map(params![session_id], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
-        })?;
+        )
+        .bind(session_id)
+        .fetch_all(self.pool)
+        .await?;
 
         for row in rows {
-            stats.top_denied_paths.push(row?);
+            stats.top_denied_paths.push((row.try_get(0)?, row.try_get(1)?));
         }
 
         Ok(stats)
     }
 
     /// Get global statistics about audit events.
-    pub fn stats(&self) -> crate::Result<AuditEventStats> {
+    pub async fn stats(&self) -> crate::Result<AuditEventStats> {
         let mut stats = AuditEventStats::default();
 
         // Count total and allowed/denied events
-        let mut stmt = self.conn.prepare(
+        let row = sqlx::query(
             r#"
             SELECT
                 COUNT(*) as total,
@@ -1981,17 +2066,16 @@ impl<'a> AuditEventStore<'a> {
                 SUM(CASE WHEN allowed = 0 THEN 1 ELSE 0 END) as denied
             FROM audit_events
             "#,
-        )?;
+        )
+        .fetch_one(self.pool)
+        .await?;
 
-        let mut rows = stmt.query([])?;
-        if let Some(row) = rows.next()? {
-            stats.total_events = row.get(0)?;
-            stats.allowed_events = row.get(1)?;
-            stats.denied_events = row.get(2)?;
-        }
+        stats.total_events = row.try_get(0)?;
+        stats.allowed_events = row.try_get(1)?;
+        stats.denied_events = row.try_get(2)?;
 
         // Get top denied paths
-        let mut stmt = self.conn.prepare(
+        let rows = sqlx::query(
             r#"
             SELECT path, COUNT(*) as cnt
             FROM audit_events
@@ -2000,37 +2084,35 @@ impl<'a> AuditEventStore<'a> {
             ORDER BY cnt DESC
             LIMIT 10
             "#,
-        )?;
-
-        let rows = stmt.query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
-        })?;
+        )
+        .fetch_all(self.pool)
+        .await?;
 
         for row in rows {
-            stats.top_denied_paths.push(row?);
+            stats.top_denied_paths.push((row.try_get(0)?, row.try_get(1)?));
         }
 
         Ok(stats)
     }
 
     /// Delete all audit events for a session.
-    pub fn delete_by_session(&self, session_id: &str) -> crate::Result<usize> {
-        let count = self.conn.execute(
-            "DELETE FROM audit_events WHERE session_id = ?",
-            params![session_id],
-        )?;
-        Ok(count)
+    pub async fn delete_by_session(&self, session_id: &str) -> crate::Result<usize> {
+        let result = sqlx::query("DELETE FROM audit_events WHERE session_id = ?")
+            .bind(session_id)
+            .execute(self.pool)
+            .await?;
+        Ok(result.rows_affected() as usize)
     }
 
     /// Delete audit events older than a given timestamp.
     ///
     /// This is useful for implementing retention policies.
-    pub fn delete_older_than(&self, timestamp: i64) -> crate::Result<usize> {
-        let count = self.conn.execute(
-            "DELETE FROM audit_events WHERE timestamp < ?",
-            params![timestamp],
-        )?;
-        Ok(count)
+    pub async fn delete_older_than(&self, timestamp: i64) -> crate::Result<usize> {
+        let result = sqlx::query("DELETE FROM audit_events WHERE timestamp < ?")
+            .bind(timestamp)
+            .execute(self.pool)
+            .await?;
+        Ok(result.rows_affected() as usize)
     }
 
     /// Helper function to map a database row to an AuditEventRecord.
@@ -2038,23 +2120,26 @@ impl<'a> AuditEventStore<'a> {
     /// Expected column order:
     /// id, session_id, timestamp, event_type, path, operation, pid,
     /// allowed, reason, details, created_at
-    fn map_row(row: &rusqlite::Row) -> rusqlite::Result<AuditEventRecord> {
-        let event_type_str: String = row.get(3)?;
-        let operation_str: String = row.get(5)?;
-        let details_str: Option<String> = row.get(9)?;
+    fn map_row(row: &sqlx::any::AnyRow) -> crate::Result<AuditEventRecord> {
+        let event_type_str: String = row.try_get(3)?;
+        let operation_str: String = row.try_get(5)?;
+        let details_str: Option<String> = row.try_get(9)?;
 
         Ok(AuditEventRecord {
-            id: AuditEventId(row.get(0)?),
-            session_id: row.get(1)?,
-            timestamp: row.get(2)?,
+            id: AuditEventId(row.try_get(0)?),
+            session_id: row.try_get(1)?,
+            timestamp: row.try_get(2)?,
             event_type: AuditEventType::from_str(&event_type_str).unwrap(),
-            path: row.get(4)?,
+            path: row.try_get(4)?,
             operation: FsOperation::from_str(&operation_str).unwrap(),
-            pid: row.get(6)?,
-            allowed: row.get::<_, i64>(7)? != 0,
-            reason: row.get(8)?,
+            pid: row.try_get(6)?,
+            allowed: {
+                let allowed_val: i64 = row.try_get(7)?;
+                allowed_val != 0
+            },
+            reason: row.try_get(8)?,
             details: details_str.and_then(|s| serde_json::from_str(&s).ok()),
-            created_at: row.get(10)?,
+            created_at: row.try_get(10)?,
         })
     }
 }
@@ -2069,21 +2154,22 @@ mod tests {
     use crate::Database;
 
     /// Helper to create an in-memory database for testing.
-    fn setup_test_db() -> Database {
-        Database::open_in_memory().expect("Failed to create in-memory database")
+    async fn setup_test_db() -> Database {
+        Database::open_in_memory().await.expect("Failed to create in-memory database")
     }
 
     /// Helper to create and insert a minimal TaskRecord for testing.
     /// This is needed for tests that create feedback requests with task_id references,
     /// since feedback_requests.task_id has a foreign key constraint to tasks.id.
-    fn insert_test_task(conn: &rusqlite::Connection, id: &str) {
-        let task_store = super::TaskStore::new(conn);
+    async fn insert_test_task(db: &Database, id: &str) {
+        let task_store = super::TaskStore::new(db.pool());
         task_store
             .create(&CreateTaskParams {
                 id: Some(TaskId(id.to_string())),
                 prompt: format!("Test prompt for task {}", id),
                 workspace_path: Some("/test/workspace".to_string()),
             })
+            .await
             .expect("Failed to insert test task");
     }
 
@@ -2145,16 +2231,15 @@ mod tests {
     // FeedbackRequestStore tests
     // =========================================================================
 
-    #[test]
-    fn test_feedback_request_create_and_get() {
-        let db = setup_test_db();
-        let conn = db.connection().lock().unwrap();
+    #[tokio::test]
+    async fn test_feedback_request_create_and_get() {
+        let db = setup_test_db().await;
 
         // Create a task first (required for foreign key constraint)
-        insert_test_task(&conn, "test-task");
+        insert_test_task(&db, "test-task").await;
 
         // Create a feedback request
-        let feedback_store = FeedbackRequestStore::new(&conn);
+        let feedback_store = FeedbackRequestStore::new(db.pool());
         let feedback = feedback_store
             .create(&CreateFeedbackRequestParams {
                 task_id: "test-task".to_string(),
@@ -2164,6 +2249,7 @@ mod tests {
                 content_dir: Some("test/content".to_string()),
                 expires_at: None,
             })
+            .await
             .unwrap();
 
         assert_eq!(feedback.task_id, "test-task".to_string());
@@ -2174,20 +2260,19 @@ mod tests {
         assert_eq!(feedback.content_dir, Some("test/content".to_string()));
 
         // Get the feedback request by ID
-        let retrieved = feedback_store.get(feedback.id).unwrap().unwrap();
+        let retrieved = feedback_store.get(feedback.id).await.unwrap().unwrap();
         assert_eq!(retrieved.id, feedback.id);
         assert_eq!(retrieved.question, feedback.question);
     }
 
-    #[test]
-    fn test_feedback_request_with_options() {
-        let db = setup_test_db();
-        let conn = db.connection().lock().unwrap();
+    #[tokio::test]
+    async fn test_feedback_request_with_options() {
+        let db = setup_test_db().await;
 
         // Create task first (required for foreign key constraint)
-        insert_test_task(&conn, "test-task");
+        insert_test_task(&db, "test-task").await;
 
-        let feedback_store = FeedbackRequestStore::new(&conn);
+        let feedback_store = FeedbackRequestStore::new(db.pool());
         let options = serde_json::json!([
             {"id": "a", "label": "Option A"},
             {"id": "b", "label": "Option B"},
@@ -2203,6 +2288,7 @@ mod tests {
                 content_dir: None,
                 expires_at: None,
             })
+            .await
             .unwrap();
 
         assert_eq!(feedback.feedback_type, FeedbackType::Options);
@@ -2210,15 +2296,14 @@ mod tests {
         assert_eq!(feedback.options.unwrap(), options);
     }
 
-    #[test]
-    fn test_feedback_request_respond() {
-        let db = setup_test_db();
-        let conn = db.connection().lock().unwrap();
+    #[tokio::test]
+    async fn test_feedback_request_respond() {
+        let db = setup_test_db().await;
 
         // Create task first (required for foreign key constraint)
-        insert_test_task(&conn, "test-task");
+        insert_test_task(&db, "test-task").await;
 
-        let feedback_store = FeedbackRequestStore::new(&conn);
+        let feedback_store = FeedbackRequestStore::new(db.pool());
         let feedback = feedback_store
             .create(&CreateFeedbackRequestParams {
                 task_id: "test-task".to_string(),
@@ -2228,6 +2313,7 @@ mod tests {
                 content_dir: None,
                 expires_at: None,
             })
+            .await
             .unwrap();
 
         assert!(feedback.is_pending());
@@ -2235,7 +2321,7 @@ mod tests {
 
         // Respond to the feedback
         let response = serde_json::json!(true);
-        let updated = feedback_store.respond(feedback.id, response.clone()).unwrap();
+        let updated = feedback_store.respond(feedback.id, response.clone()).await.unwrap();
 
         assert_eq!(updated.status, FeedbackStatus::Answered);
         assert!(updated.is_terminal());
@@ -2243,15 +2329,14 @@ mod tests {
         assert_eq!(updated.response, Some(response));
     }
 
-    #[test]
-    fn test_feedback_request_cannot_respond_twice() {
-        let db = setup_test_db();
-        let conn = db.connection().lock().unwrap();
+    #[tokio::test]
+    async fn test_feedback_request_cannot_respond_twice() {
+        let db = setup_test_db().await;
 
         // Create task first (required for foreign key constraint)
-        insert_test_task(&conn, "test-task");
+        insert_test_task(&db, "test-task").await;
 
-        let feedback_store = FeedbackRequestStore::new(&conn);
+        let feedback_store = FeedbackRequestStore::new(db.pool());
         let feedback = feedback_store
             .create(&CreateFeedbackRequestParams {
                 task_id: "test-task".to_string(),
@@ -2261,26 +2346,26 @@ mod tests {
                 content_dir: None,
                 expires_at: None,
             })
+            .await
             .unwrap();
 
         // First response succeeds
-        feedback_store.respond(feedback.id, serde_json::json!("First answer")).unwrap();
+        feedback_store.respond(feedback.id, serde_json::json!("First answer")).await.unwrap();
 
         // Second response should fail
-        let result = feedback_store.respond(feedback.id, serde_json::json!("Second answer"));
+        let result = feedback_store.respond(feedback.id, serde_json::json!("Second answer")).await;
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("Cannot respond"));
     }
 
-    #[test]
-    fn test_feedback_request_withdraw() {
-        let db = setup_test_db();
-        let conn = db.connection().lock().unwrap();
+    #[tokio::test]
+    async fn test_feedback_request_withdraw() {
+        let db = setup_test_db().await;
 
         // Create task first (required for foreign key constraint)
-        insert_test_task(&conn, "test-task");
+        insert_test_task(&db, "test-task").await;
 
-        let feedback_store = FeedbackRequestStore::new(&conn);
+        let feedback_store = FeedbackRequestStore::new(db.pool());
         let feedback = feedback_store
             .create(&CreateFeedbackRequestParams {
                 task_id: "test-task".to_string(),
@@ -2290,23 +2375,23 @@ mod tests {
                 content_dir: None,
                 expires_at: None,
             })
+            .await
             .unwrap();
 
-        let withdrawn = feedback_store.withdraw(feedback.id).unwrap();
+        let withdrawn = feedback_store.withdraw(feedback.id).await.unwrap();
         assert_eq!(withdrawn.status, FeedbackStatus::Withdrawn);
         assert!(withdrawn.is_terminal());
     }
 
-    #[test]
-    fn test_feedback_request_list_by_task() {
-        let db = setup_test_db();
-        let conn = db.connection().lock().unwrap();
+    #[tokio::test]
+    async fn test_feedback_request_list_by_task() {
+        let db = setup_test_db().await;
 
         // Create tasks first (required for foreign key constraint)
-        insert_test_task(&conn, "task-1");
-        insert_test_task(&conn, "task-2");
+        insert_test_task(&db, "task-1").await;
+        insert_test_task(&db, "task-2").await;
 
-        let feedback_store = FeedbackRequestStore::new(&conn);
+        let feedback_store = FeedbackRequestStore::new(db.pool());
 
         // Create feedback for task 1
         feedback_store
@@ -2318,6 +2403,7 @@ mod tests {
                 content_dir: None,
                 expires_at: None,
             })
+            .await
             .unwrap();
         feedback_store
             .create(&CreateFeedbackRequestParams {
@@ -2328,6 +2414,7 @@ mod tests {
                 content_dir: None,
                 expires_at: None,
             })
+            .await
             .unwrap();
 
         // Create feedback for task 2
@@ -2340,26 +2427,26 @@ mod tests {
                 content_dir: None,
                 expires_at: None,
             })
+            .await
             .unwrap();
 
         // List feedback for task 1
-        let task1_feedback = feedback_store.list_by_task("task-1").unwrap();
+        let task1_feedback = feedback_store.list_by_task("task-1").await.unwrap();
         assert_eq!(task1_feedback.len(), 2);
 
         // List feedback for task 2
-        let task2_feedback = feedback_store.list_by_task("task-2").unwrap();
+        let task2_feedback = feedback_store.list_by_task("task-2").await.unwrap();
         assert_eq!(task2_feedback.len(), 1);
     }
 
-    #[test]
-    fn test_feedback_request_list_pending() {
-        let db = setup_test_db();
-        let conn = db.connection().lock().unwrap();
+    #[tokio::test]
+    async fn test_feedback_request_list_pending() {
+        let db = setup_test_db().await;
 
         // Create task first (required for foreign key constraint)
-        insert_test_task(&conn, "test-task");
+        insert_test_task(&db, "test-task").await;
 
-        let feedback_store = FeedbackRequestStore::new(&conn);
+        let feedback_store = FeedbackRequestStore::new(db.pool());
 
         // Create multiple feedback requests
         let fb1 = feedback_store
@@ -2371,6 +2458,7 @@ mod tests {
                 content_dir: None,
                 expires_at: None,
             })
+            .await
             .unwrap();
         let fb2 = feedback_store
             .create(&CreateFeedbackRequestParams {
@@ -2381,6 +2469,7 @@ mod tests {
                 content_dir: None,
                 expires_at: None,
             })
+            .await
             .unwrap();
         feedback_store
             .create(&CreateFeedbackRequestParams {
@@ -2391,28 +2480,28 @@ mod tests {
                 content_dir: None,
                 expires_at: None,
             })
+            .await
             .unwrap();
 
         // Respond to fb1 and withdraw fb2
-        feedback_store.respond(fb1.id, serde_json::json!("answer")).unwrap();
-        feedback_store.withdraw(fb2.id).unwrap();
+        feedback_store.respond(fb1.id, serde_json::json!("answer")).await.unwrap();
+        feedback_store.withdraw(fb2.id).await.unwrap();
 
         // List pending - should only get 1
-        let pending = feedback_store.list_pending_by_task("test-task").unwrap();
+        let pending = feedback_store.list_pending_by_task("test-task").await.unwrap();
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].question, "Question 3");
     }
 
-    #[test]
-    fn test_feedback_request_filter() {
-        let db = setup_test_db();
-        let conn = db.connection().lock().unwrap();
+    #[tokio::test]
+    async fn test_feedback_request_filter() {
+        let db = setup_test_db().await;
 
         // Create tasks first (required for foreign key constraint)
-        insert_test_task(&conn, "task-1");
-        insert_test_task(&conn, "task-2");
+        insert_test_task(&db, "task-1").await;
+        insert_test_task(&db, "task-2").await;
 
-        let feedback_store = FeedbackRequestStore::new(&conn);
+        let feedback_store = FeedbackRequestStore::new(db.pool());
 
         // Create various feedback requests
         feedback_store
@@ -2424,6 +2513,7 @@ mod tests {
                 content_dir: None,
                 expires_at: None,
             })
+            .await
             .unwrap();
         let fb2 = feedback_store
             .create(&CreateFeedbackRequestParams {
@@ -2434,15 +2524,16 @@ mod tests {
                 content_dir: None,
                 expires_at: None,
             })
+            .await
             .unwrap();
-        feedback_store.respond(fb2.id, serde_json::json!("a")).unwrap();
+        feedback_store.respond(fb2.id, serde_json::json!("a")).await.unwrap();
 
         // Filter by task_id
         let filter = FeedbackRequestFilter {
             task_id: Some("task-1".to_string()),
             ..Default::default()
         };
-        let results = feedback_store.list(&filter).unwrap();
+        let results = feedback_store.list(&filter).await.unwrap();
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].task_id, "task-1".to_string());
 
@@ -2451,7 +2542,7 @@ mod tests {
             status: Some(FeedbackStatus::Answered),
             ..Default::default()
         };
-        let results = feedback_store.list(&filter).unwrap();
+        let results = feedback_store.list(&filter).await.unwrap();
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].question, "Q2");
 
@@ -2460,20 +2551,19 @@ mod tests {
             feedback_type: Some(FeedbackType::Question),
             ..Default::default()
         };
-        let results = feedback_store.list(&filter).unwrap();
+        let results = feedback_store.list(&filter).await.unwrap();
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].question, "Q1");
     }
 
-    #[test]
-    fn test_feedback_request_delete() {
-        let db = setup_test_db();
-        let conn = db.connection().lock().unwrap();
+    #[tokio::test]
+    async fn test_feedback_request_delete() {
+        let db = setup_test_db().await;
 
         // Create task first (required for foreign key constraint)
-        insert_test_task(&conn, "test-task");
+        insert_test_task(&db, "test-task").await;
 
-        let feedback_store = FeedbackRequestStore::new(&conn);
+        let feedback_store = FeedbackRequestStore::new(db.pool());
         let feedback = feedback_store
             .create(&CreateFeedbackRequestParams {
                 task_id: "test-task".to_string(),
@@ -2483,16 +2573,17 @@ mod tests {
                 content_dir: None,
                 expires_at: None,
             })
+            .await
             .unwrap();
 
         // Verify it exists
-        assert!(feedback_store.get(feedback.id).unwrap().is_some());
+        assert!(feedback_store.get(feedback.id).await.unwrap().is_some());
 
         // Delete it
-        feedback_store.delete(feedback.id).unwrap();
+        feedback_store.delete(feedback.id).await.unwrap();
 
         // Verify it's gone
-        assert!(feedback_store.get(feedback.id).unwrap().is_none());
+        assert!(feedback_store.get(feedback.id).await.unwrap().is_none());
     }
 
     #[test]
@@ -2655,12 +2746,11 @@ mod tests {
     // AuditEventStore tests
     // =========================================================================
 
-    #[test]
-    fn test_audit_event_create_and_get() {
-        let db = setup_test_db();
-        let conn = db.connection().lock().unwrap();
+    #[tokio::test]
+    async fn test_audit_event_create_and_get() {
+        let db = setup_test_db().await;
 
-        let audit_store = AuditEventStore::new(&conn);
+        let audit_store = AuditEventStore::new(db.pool());
         let event = audit_store
             .create(&CreateAuditEventParams {
                 session_id: Some("session-1".to_string()),
@@ -2673,6 +2763,7 @@ mod tests {
                 reason: None,
                 details: Some(serde_json::json!({"extra": "data"})),
             })
+            .await
             .unwrap();
 
         assert_eq!(event.session_id, Some("session-1".to_string()));
@@ -2686,17 +2777,16 @@ mod tests {
         assert!(event.details.is_some());
 
         // Verify we can retrieve it
-        let retrieved = audit_store.get(event.id).unwrap().unwrap();
+        let retrieved = audit_store.get(event.id).await.unwrap().unwrap();
         assert_eq!(retrieved.id, event.id);
         assert_eq!(retrieved.path, event.path);
     }
 
-    #[test]
-    fn test_audit_event_create_denied() {
-        let db = setup_test_db();
-        let conn = db.connection().lock().unwrap();
+    #[tokio::test]
+    async fn test_audit_event_create_denied() {
+        let db = setup_test_db().await;
 
-        let audit_store = AuditEventStore::new(&conn);
+        let audit_store = AuditEventStore::new(db.pool());
         let event = audit_store
             .create(&CreateAuditEventParams {
                 session_id: Some("session-1".to_string()),
@@ -2709,6 +2799,7 @@ mod tests {
                 reason: Some("Blacklisted path".to_string()),
                 details: None,
             })
+            .await
             .unwrap();
 
         assert!(!event.allowed);
@@ -2716,12 +2807,11 @@ mod tests {
         assert_eq!(event.reason, Some("Blacklisted path".to_string()));
     }
 
-    #[test]
-    fn test_audit_event_create_batch() {
-        let db = setup_test_db();
-        let conn = db.connection().lock().unwrap();
+    #[tokio::test]
+    async fn test_audit_event_create_batch() {
+        let db = setup_test_db().await;
 
-        let audit_store = AuditEventStore::new(&conn);
+        let audit_store = AuditEventStore::new(db.pool());
         let events = vec![
             CreateAuditEventParams {
                 session_id: Some("session-1".to_string()),
@@ -2758,20 +2848,19 @@ mod tests {
             },
         ];
 
-        let count = audit_store.create_batch(&events).unwrap();
+        let count = audit_store.create_batch(&events).await.unwrap();
         assert_eq!(count, 3);
 
         // Verify all events were created
-        let all_events = audit_store.list_by_session("session-1").unwrap();
+        let all_events = audit_store.list_by_session("session-1").await.unwrap();
         assert_eq!(all_events.len(), 3);
     }
 
-    #[test]
-    fn test_audit_event_list_by_session() {
-        let db = setup_test_db();
-        let conn = db.connection().lock().unwrap();
+    #[tokio::test]
+    async fn test_audit_event_list_by_session() {
+        let db = setup_test_db().await;
 
-        let audit_store = AuditEventStore::new(&conn);
+        let audit_store = AuditEventStore::new(db.pool());
 
         // Create events for two sessions
         for i in 0..3 {
@@ -2787,6 +2876,7 @@ mod tests {
                     reason: None,
                     details: None,
                 })
+                .await
                 .unwrap();
         }
         for i in 0..2 {
@@ -2802,25 +2892,25 @@ mod tests {
                     reason: Some("Denied".to_string()),
                     details: None,
                 })
+                .await
                 .unwrap();
         }
 
-        let session1_events = audit_store.list_by_session("session-1").unwrap();
+        let session1_events = audit_store.list_by_session("session-1").await.unwrap();
         assert_eq!(session1_events.len(), 3);
         for event in &session1_events {
             assert_eq!(event.session_id, Some("session-1".to_string()));
         }
 
-        let session2_events = audit_store.list_by_session("session-2").unwrap();
+        let session2_events = audit_store.list_by_session("session-2").await.unwrap();
         assert_eq!(session2_events.len(), 2);
     }
 
-    #[test]
-    fn test_audit_event_filter_by_type() {
-        let db = setup_test_db();
-        let conn = db.connection().lock().unwrap();
+    #[tokio::test]
+    async fn test_audit_event_filter_by_type() {
+        let db = setup_test_db().await;
 
-        let audit_store = AuditEventStore::new(&conn);
+        let audit_store = AuditEventStore::new(db.pool());
 
         audit_store
             .create(&CreateAuditEventParams {
@@ -2834,6 +2924,7 @@ mod tests {
                 reason: None,
                 details: None,
             })
+            .await
             .unwrap();
         audit_store
             .create(&CreateAuditEventParams {
@@ -2847,23 +2938,23 @@ mod tests {
                 reason: None,
                 details: None,
             })
+            .await
             .unwrap();
 
         let filter = AuditEventFilter {
             event_type: Some(AuditEventType::FsAccessDecision),
             ..Default::default()
         };
-        let results = audit_store.list(&filter).unwrap();
+        let results = audit_store.list(&filter).await.unwrap();
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].event_type, AuditEventType::FsAccessDecision);
     }
 
-    #[test]
-    fn test_audit_event_filter_denied_only() {
-        let db = setup_test_db();
-        let conn = db.connection().lock().unwrap();
+    #[tokio::test]
+    async fn test_audit_event_filter_denied_only() {
+        let db = setup_test_db().await;
 
-        let audit_store = AuditEventStore::new(&conn);
+        let audit_store = AuditEventStore::new(db.pool());
 
         // Create some allowed and denied events
         for i in 0..5 {
@@ -2883,6 +2974,7 @@ mod tests {
                     },
                     details: None,
                 })
+                .await
                 .unwrap();
         }
 
@@ -2890,19 +2982,18 @@ mod tests {
             denied_only: true,
             ..Default::default()
         };
-        let results = audit_store.list(&filter).unwrap();
+        let results = audit_store.list(&filter).await.unwrap();
         assert_eq!(results.len(), 2);
         for event in &results {
             assert!(event.is_denied());
         }
     }
 
-    #[test]
-    fn test_audit_event_filter_path_prefix() {
-        let db = setup_test_db();
-        let conn = db.connection().lock().unwrap();
+    #[tokio::test]
+    async fn test_audit_event_filter_path_prefix() {
+        let db = setup_test_db().await;
 
-        let audit_store = AuditEventStore::new(&conn);
+        let audit_store = AuditEventStore::new(db.pool());
 
         audit_store
             .create(&CreateAuditEventParams {
@@ -2916,6 +3007,7 @@ mod tests {
                 reason: None,
                 details: None,
             })
+            .await
             .unwrap();
         audit_store
             .create(&CreateAuditEventParams {
@@ -2929,6 +3021,7 @@ mod tests {
                 reason: None,
                 details: None,
             })
+            .await
             .unwrap();
         audit_store
             .create(&CreateAuditEventParams {
@@ -2942,25 +3035,25 @@ mod tests {
                 reason: Some("Denied".to_string()),
                 details: None,
             })
+            .await
             .unwrap();
 
         let filter = AuditEventFilter {
             path_prefix: Some("/home/user".to_string()),
             ..Default::default()
         };
-        let results = audit_store.list(&filter).unwrap();
+        let results = audit_store.list(&filter).await.unwrap();
         assert_eq!(results.len(), 2);
         for event in &results {
             assert!(event.path.starts_with("/home/user"));
         }
     }
 
-    #[test]
-    fn test_audit_event_filter_timestamp_range() {
-        let db = setup_test_db();
-        let conn = db.connection().lock().unwrap();
+    #[tokio::test]
+    async fn test_audit_event_filter_timestamp_range() {
+        let db = setup_test_db().await;
 
-        let audit_store = AuditEventStore::new(&conn);
+        let audit_store = AuditEventStore::new(db.pool());
 
         for i in 0..10 {
             audit_store
@@ -2975,6 +3068,7 @@ mod tests {
                     reason: None,
                     details: None,
                 })
+                .await
                 .unwrap();
         }
 
@@ -2983,7 +3077,7 @@ mod tests {
             timestamp_end: Some(1600),
             ..Default::default()
         };
-        let results = audit_store.list(&filter).unwrap();
+        let results = audit_store.list(&filter).await.unwrap();
         // Timestamps 1300, 1400, 1500, 1600 = 4 events
         assert_eq!(results.len(), 4);
         for event in &results {
@@ -2991,12 +3085,11 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_audit_event_stats() {
-        let db = setup_test_db();
-        let conn = db.connection().lock().unwrap();
+    #[tokio::test]
+    async fn test_audit_event_stats() {
+        let db = setup_test_db().await;
 
-        let audit_store = AuditEventStore::new(&conn);
+        let audit_store = AuditEventStore::new(db.pool());
 
         // Create events: 5 allowed, 3 denied (2 for /etc/shadow, 1 for /etc/passwd)
         for i in 0..5 {
@@ -3012,6 +3105,7 @@ mod tests {
                     reason: None,
                     details: None,
                 })
+                .await
                 .unwrap();
         }
         for _ in 0..2 {
@@ -3027,6 +3121,7 @@ mod tests {
                     reason: Some("Blacklisted".to_string()),
                     details: None,
                 })
+                .await
                 .unwrap();
         }
         audit_store
@@ -3041,9 +3136,10 @@ mod tests {
                 reason: Some("Blacklisted".to_string()),
                 details: None,
             })
+            .await
             .unwrap();
 
-        let stats = audit_store.stats_by_session("session-1").unwrap();
+        let stats = audit_store.stats_by_session("session-1").await.unwrap();
         assert_eq!(stats.total_events, 8);
         assert_eq!(stats.allowed_events, 5);
         assert_eq!(stats.denied_events, 3);
@@ -3053,12 +3149,11 @@ mod tests {
         assert_eq!(stats.top_denied_paths[0].1, 2);
     }
 
-    #[test]
-    fn test_audit_event_delete_by_session() {
-        let db = setup_test_db();
-        let conn = db.connection().lock().unwrap();
+    #[tokio::test]
+    async fn test_audit_event_delete_by_session() {
+        let db = setup_test_db().await;
 
-        let audit_store = AuditEventStore::new(&conn);
+        let audit_store = AuditEventStore::new(db.pool());
 
         // Create events for two sessions
         for i in 0..3 {
@@ -3074,6 +3169,7 @@ mod tests {
                     reason: None,
                     details: None,
                 })
+                .await
                 .unwrap();
             audit_store
                 .create(&CreateAuditEventParams {
@@ -3087,28 +3183,28 @@ mod tests {
                     reason: None,
                     details: None,
                 })
+                .await
                 .unwrap();
         }
 
         // Delete session-1 events
-        let deleted = audit_store.delete_by_session("session-1").unwrap();
+        let deleted = audit_store.delete_by_session("session-1").await.unwrap();
         assert_eq!(deleted, 3);
 
         // Verify session-1 events are gone
-        let session1_events = audit_store.list_by_session("session-1").unwrap();
+        let session1_events = audit_store.list_by_session("session-1").await.unwrap();
         assert!(session1_events.is_empty());
 
         // Verify session-2 events remain
-        let session2_events = audit_store.list_by_session("session-2").unwrap();
+        let session2_events = audit_store.list_by_session("session-2").await.unwrap();
         assert_eq!(session2_events.len(), 3);
     }
 
-    #[test]
-    fn test_audit_event_delete_older_than() {
-        let db = setup_test_db();
-        let conn = db.connection().lock().unwrap();
+    #[tokio::test]
+    async fn test_audit_event_delete_older_than() {
+        let db = setup_test_db().await;
 
-        let audit_store = AuditEventStore::new(&conn);
+        let audit_store = AuditEventStore::new(db.pool());
 
         // Create events with different timestamps
         for i in 0..10 {
@@ -3124,28 +3220,28 @@ mod tests {
                     reason: None,
                     details: None,
                 })
+                .await
                 .unwrap();
         }
 
         // Delete events older than timestamp 1500
-        let deleted = audit_store.delete_older_than(1500).unwrap();
+        let deleted = audit_store.delete_older_than(1500).await.unwrap();
         // Events with timestamps 1000, 1100, 1200, 1300, 1400 = 5 events deleted
         assert_eq!(deleted, 5);
 
         // Verify remaining events
-        let remaining = audit_store.list(&AuditEventFilter::default()).unwrap();
+        let remaining = audit_store.list(&AuditEventFilter::default()).await.unwrap();
         assert_eq!(remaining.len(), 5);
         for event in &remaining {
             assert!(event.timestamp >= 1500);
         }
     }
 
-    #[test]
-    fn test_audit_event_without_session_id() {
-        let db = setup_test_db();
-        let conn = db.connection().lock().unwrap();
+    #[tokio::test]
+    async fn test_audit_event_without_session_id() {
+        let db = setup_test_db().await;
 
-        let audit_store = AuditEventStore::new(&conn);
+        let audit_store = AuditEventStore::new(db.pool());
         let event = audit_store
             .create(&CreateAuditEventParams {
                 session_id: None, // No session ID
@@ -3158,12 +3254,13 @@ mod tests {
                 reason: None,
                 details: None,
             })
+            .await
             .unwrap();
 
         assert!(event.session_id.is_none());
 
         // Can still retrieve it
-        let retrieved = audit_store.get(event.id).unwrap().unwrap();
+        let retrieved = audit_store.get(event.id).await.unwrap().unwrap();
         assert!(retrieved.session_id.is_none());
     }
 }
