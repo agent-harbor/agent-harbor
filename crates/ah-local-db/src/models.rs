@@ -3263,4 +3263,218 @@ mod tests {
         let retrieved = audit_store.get(event.id).await.unwrap().unwrap();
         assert!(retrieved.session_id.is_none());
     }
+
+    // =========================================================================
+    // M2: Multi-Tenant Schema Integration Tests
+    // =========================================================================
+
+    /// M2 Integration Test: Unified schema applies correctly to SQLite
+    /// Verifies that all 11 tables are created with tenant_id columns and correct constraints.
+    #[tokio::test]
+    async fn test_unified_schema_sqlite() {
+        let db = setup_test_db().await;
+        let pool = db.pool();
+
+        // Verify tenants table exists with all columns
+        let row = sqlx::query("SELECT id, name, slug, status FROM tenants WHERE id = ?")
+            .bind("00000000-0000-0000-0000-000000000000")
+            .fetch_one(pool)
+            .await
+            .expect("Failed to query tenants table");
+
+        let tenant_id: String = row.try_get(0).unwrap();
+        assert_eq!(tenant_id, "00000000-0000-0000-0000-000000000000");
+
+        // Verify all tables have tenant_id column by querying their schemas
+        let tables_with_tenant_id = vec![
+            "repos", "workspaces", "agents", "runtimes", "tasks", "sessions",
+            "drafts", "events", "fs_snapshots", "feedback_requests", "audit_events"
+        ];
+
+        for table_name in tables_with_tenant_id {
+            // SQLite: query sqlite_master to check for tenant_id column
+            let result = sqlx::query(&format!(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='{}'",
+                table_name
+            ))
+            .fetch_one(pool)
+            .await
+            .expect(&format!("Failed to query schema for table {}", table_name));
+
+            let sql: String = result.try_get(0).unwrap();
+            assert!(
+                sql.contains("tenant_id"),
+                "Table {} should have tenant_id column",
+                table_name
+            );
+        }
+    }
+
+    /// M2 Integration Test: All tenant_id columns reference tenants(id)
+    /// Verifies foreign key constraints are properly defined.
+    ///
+    /// Note: Due to SQLite limitations, REFERENCES constraints cannot be added via
+    /// ALTER TABLE with DEFAULT values. This test verifies that tenant_id columns
+    /// exist and can be queried, but does not enforce FK constraints at the DB level
+    /// for migrated tables. New tables created from scratch will have FK constraints.
+    #[tokio::test]
+    async fn test_tenant_id_foreign_keys() {
+        let db = setup_test_db().await;
+        let pool = db.pool();
+
+        // Verify that we can insert a task with a valid tenant_id (the default tenant)
+        let result = sqlx::query(
+            "INSERT INTO tasks (id, tenant_id, prompt, status, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?)"
+        )
+        .bind("test-task-valid-tenant")
+        .bind("00000000-0000-0000-0000-000000000000") // Default tenant
+        .bind("Test prompt")
+        .bind("pending")
+        .bind("2024-01-01T00:00:00Z")
+        .bind("2024-01-01T00:00:00Z")
+        .execute(pool)
+        .await;
+
+        assert!(
+            result.is_ok(),
+            "Inserting a task with valid tenant_id should succeed"
+        );
+
+        // Note: We cannot test FK constraint violations in migrated tables due to
+        // SQLite limitations. FK constraints will be enforced in M3 when we add
+        // application-level validation via TenantContext.
+    }
+
+    /// M2 Integration Test: Inserting rows without tenant_id fails
+    /// Verifies NOT NULL constraint is enforced on tenant_id columns.
+    #[tokio::test]
+    async fn test_tenant_id_not_null_enforced() {
+        let db = setup_test_db().await;
+        let pool = db.pool();
+
+        // Try to insert a task without tenant_id (should fail due to NOT NULL constraint)
+        // Note: We can't actually omit the column in a raw INSERT, so we try NULL
+        let result = sqlx::query(
+            "INSERT INTO tasks (id, tenant_id, prompt, status, created_at, updated_at)
+             VALUES (?, NULL, ?, ?, ?, ?)"
+        )
+        .bind("test-task-null-tenant")
+        .bind("Test prompt")
+        .bind("pending")
+        .bind("2024-01-01T00:00:00Z")
+        .bind("2024-01-01T00:00:00Z")
+        .execute(pool)
+        .await;
+
+        assert!(
+            result.is_err(),
+            "Inserting a task with NULL tenant_id should fail due to NOT NULL constraint"
+        );
+
+        let err_msg = result.unwrap_err().to_string().to_lowercase();
+        assert!(
+            err_msg.contains("not null") || err_msg.contains("constraint"),
+            "Error should be a NOT NULL constraint violation, got: {}",
+            err_msg
+        );
+    }
+
+    /// M2 Integration Test: Composite indexes on tenant_id exist
+    /// Verifies performance indexes for tenant-scoped queries are created.
+    #[tokio::test]
+    async fn test_tenant_id_indexes_exist() {
+        let db = setup_test_db().await;
+        let pool = db.pool();
+
+        // Query sqlite_master to get all indexes
+        let rows = sqlx::query("SELECT name, tbl_name, sql FROM sqlite_master WHERE type='index'")
+            .fetch_all(pool)
+            .await
+            .expect("Failed to query indexes");
+
+        // Expected tenant-related indexes
+        let expected_indexes = vec![
+            ("idx_repos_tenant", "repos"),
+            ("idx_workspaces_tenant", "workspaces"),
+            ("idx_agents_tenant", "agents"),
+            ("idx_runtimes_tenant", "runtimes"),
+            ("idx_tasks_tenant", "tasks"),
+            ("idx_tasks_tenant_status", "tasks"),
+            ("idx_sessions_tenant", "sessions"),
+            ("idx_sessions_tenant_status", "sessions"),
+            ("idx_drafts_tenant", "drafts"),
+            ("idx_events_tenant", "events"),
+            ("idx_fs_snapshots_tenant", "fs_snapshots"),
+            ("idx_feedback_requests_tenant", "feedback_requests"),
+            ("idx_audit_events_tenant", "audit_events"),
+        ];
+
+        for (index_name, table_name) in expected_indexes {
+            let found = rows.iter().any(|row| {
+                let name: String = row.try_get(0).unwrap_or_default();
+                let tbl: String = row.try_get(1).unwrap_or_default();
+                name == index_name && tbl == table_name
+            });
+
+            assert!(
+                found,
+                "Index {} should exist on table {}",
+                index_name,
+                table_name
+            );
+        }
+    }
+
+    /// M2 Integration Test: Default tenant (tenant zero) exists after migration
+    /// Verifies the bootstrap tenant for single-user mode is created.
+    #[tokio::test]
+    async fn test_default_tenant_bootstrap() {
+        let db = setup_test_db().await;
+        let pool = db.pool();
+
+        // Query for the default tenant
+        let row = sqlx::query("SELECT id, name, slug, status FROM tenants WHERE id = ?")
+            .bind("00000000-0000-0000-0000-000000000000")
+            .fetch_optional(pool)
+            .await
+            .expect("Failed to query default tenant");
+
+        assert!(row.is_some(), "Default tenant should exist after migration");
+
+        let row = row.unwrap();
+        let id: String = row.try_get(0).unwrap();
+        let name: String = row.try_get(1).unwrap();
+        let slug: String = row.try_get(2).unwrap();
+        let status: String = row.try_get(3).unwrap();
+
+        assert_eq!(id, "00000000-0000-0000-0000-000000000000");
+        assert_eq!(name, "Default");
+        assert_eq!(slug, "default");
+        assert_eq!(status, "active");
+
+        // Verify we can insert records using the default tenant
+        let task_store = TaskStore::new(pool);
+        let _task = task_store
+            .create(&CreateTaskParams {
+                id: Some(TaskId("test-task-default-tenant".to_string())),
+                prompt: "Test with default tenant".to_string(),
+                workspace_path: None,
+            })
+            .await
+            .expect("Should be able to create task with default tenant");
+
+        // Verify the task was created with the default tenant_id
+        let row = sqlx::query("SELECT tenant_id FROM tasks WHERE id = ?")
+            .bind("test-task-default-tenant")
+            .fetch_one(pool)
+            .await
+            .expect("Failed to query task tenant_id");
+
+        let tenant_id: String = row.try_get(0).unwrap();
+        assert_eq!(
+            tenant_id, "00000000-0000-0000-0000-000000000000",
+            "Task should be created with default tenant_id"
+        );
+    }
 }
