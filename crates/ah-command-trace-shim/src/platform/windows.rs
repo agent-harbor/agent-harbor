@@ -275,6 +275,7 @@ stackable_hooks::hook! {
     }
 }
 
+#[cfg(target_env = "gnu")]
 stackable_hooks::hook! {
     unsafe fn write(
         fd: libc::c_int,

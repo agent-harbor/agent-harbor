@@ -54,6 +54,7 @@ scopeguard = { workspace = true }
 stackable-hooks = { workspace = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
+detours-rs = "0.2.0"
 stackable-hooks = { workspace = true }
 windows-sys = { version = "0.60", features = [
   "Win32_Foundation",
