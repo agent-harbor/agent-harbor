@@ -464,6 +464,18 @@ If you haven’t run Pixi yet, run:
 pixi install --manifest-path pixi.toml
 ```
 
+## 8a) Generate hook config with WSL Nix only
+
+If native Windows is used for builds but you still want Nix-generated hook configuration,
+use the lightweight hooks shell from WSL:
+
+```bash
+wsl bash -lc "cd /mnt/c/Users/<you>/blocksense/agent-harbor && nix develop .#hooks --accept-flake-config"
+```
+
+This shell is intentionally minimal and exists for hook setup only. It avoids loading the full
+project dev shell and its heavier platform-specific dependencies.
+
 ## 8) Verify tool versions
 
 ```powershell
