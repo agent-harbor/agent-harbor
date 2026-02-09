@@ -116,11 +116,12 @@ else
   AUTOMOUNT="${AGENTFS_FUSE_AUTOMOUNT:-1}"
 fi
 
-# Default mount point uses XDG_RUNTIME_DIR to avoid /tmp conflicts
+# Worktree-isolated mount point: compute BEFORE running sudo (similar to socket path).
+# When AGENTFS_FUSE_MOUNT_POINT is set, use that override instead.
 if [ -n "${AGENTFS_FUSE_MOUNT_POINT:-}" ]; then
   MOUNT_POINT="$AGENTFS_FUSE_MOUNT_POINT"
 else
-  MOUNT_POINT="$RUNTIME_BASE/agentfs"
+  MOUNT_POINT="$("$CLI_BIN" print-mount-point)"
 fi
 
 RUNTIME_INTERPOSE_DIR="${AGENTFS_INTERPOSE_RUNTIME_DIR:-$RUNTIME_BASE/agentfs-interpose}"

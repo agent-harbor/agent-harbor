@@ -109,6 +109,67 @@ pub fn get_default_socket_path() -> String {
     }
 }
 
+/// Get the platform-specific default mount point for AgentFS FUSE.
+///
+/// On Linux, defaults to XDG_RUNTIME_DIR/agentfs (or /run/user/<uid>/agentfs).
+/// On macOS, defaults to /tmp/agentfs-fuse.
+///
+/// When running inside a git worktree, appends a worktree-specific suffix to ensure
+/// mount point isolation between worktrees. This prevents conflicts when multiple
+/// worktrees have their own daemon instances running with separate FUSE mounts.
+///
+/// The path can be overridden via the `AGENTFS_FUSE_MOUNT_POINT` environment variable.
+pub fn get_default_mount_point() -> String {
+    // Check for explicit override first - if set, use it directly without worktree isolation
+    if let Ok(mount_point) = std::env::var("AGENTFS_FUSE_MOUNT_POINT") {
+        return mount_point;
+    }
+
+    // Get the worktree suffix if applicable
+    let worktree_suffix = get_worktree_suffix();
+
+    #[cfg(target_os = "macos")]
+    {
+        // On macOS, use /tmp/agentfs-fuse as the default mount point
+        let base = "/tmp/agentfs-fuse";
+        return if let Some(suffix) = worktree_suffix {
+            format!("{}-{}", base, suffix)
+        } else {
+            base.to_string()
+        };
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        // On Linux, prefer XDG_RUNTIME_DIR if available
+        if let Ok(runtime_dir) = std::env::var("XDG_RUNTIME_DIR") {
+            return if let Some(suffix) = worktree_suffix {
+                format!("{}/agentfs-{}", runtime_dir, suffix)
+            } else {
+                format!("{}/agentfs", runtime_dir)
+            };
+        }
+
+        // Fall back to /run/user/<uid>/agentfs
+        let uid = unsafe { libc::geteuid() };
+        return if let Some(suffix) = worktree_suffix {
+            format!("/run/user/{}/agentfs-{}", uid, suffix)
+        } else {
+            format!("/run/user/{}/agentfs", uid)
+        };
+    }
+
+    // Unreachable on supported platforms, but needed for compilation
+    #[allow(unreachable_code)]
+    {
+        if let Some(suffix) = worktree_suffix {
+            format!("/tmp/agentfs-{}", suffix)
+        } else {
+            "/tmp/agentfs".to_string()
+        }
+    }
+}
+
 /// Client for communicating with the filesystem snapshots daemon.
 #[derive(Clone, Debug)]
 pub struct DaemonClient {

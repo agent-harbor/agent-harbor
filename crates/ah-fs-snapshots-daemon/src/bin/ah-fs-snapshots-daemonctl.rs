@@ -9,7 +9,7 @@ use ah_fs_snapshots_daemon::client::{
     AgentfsFuseBackstore, AgentfsFuseMountRequest, AgentfsFuseState, AgentfsFuseStatusData,
     AgentfsHostFsBackstore, AgentfsInterposeMountHints, AgentfsInterposeMountRequest,
     AgentfsInterposeStatusData, AgentfsMaterializationMode, AgentfsRamDiskBackstore, DaemonClient,
-    get_default_socket_path,
+    get_default_mount_point, get_default_socket_path,
 };
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
@@ -38,6 +38,8 @@ enum Command {
     Ping,
     /// Print the default socket path and exit (useful for scripts)
     PrintSocketPath,
+    /// Print the default mount point and exit (useful for scripts)
+    PrintMountPoint,
     /// Manage the AgentFS FUSE mount lifecycle
     #[command(subcommand)]
     Fuse(FuseCommand),
@@ -260,6 +262,11 @@ fn run() -> Result<()> {
             // Print the computed socket path and exit (useful for scripts that need
             // to pass the path to sudo, where git worktree detection won't work)
             writeln!(io::stdout(), "{}", socket_path.display())?;
+        }
+        Command::PrintMountPoint => {
+            // Print the computed mount point and exit (useful for scripts that need
+            // to pass the path to sudo, where git worktree detection won't work)
+            writeln!(io::stdout(), "{}", get_default_mount_point())?;
         }
         Command::Fuse(cmd) => match cmd {
             FuseCommand::Mount(args) => do_mount(&client, args)?,

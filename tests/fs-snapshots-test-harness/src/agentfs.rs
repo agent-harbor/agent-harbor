@@ -28,7 +28,8 @@ use std::path::{Path, PathBuf};
 #[cfg(all(feature = "agentfs", any(target_os = "linux", target_os = "macos")))]
 use ah_fs_snapshots_daemon::client::{
     AgentfsFuseBackstore, AgentfsFuseMountRequest, AgentfsFuseState, AgentfsFuseStatusData,
-    AgentfsHostFsBackstore, AgentfsRamDiskBackstore, DaemonClient, get_default_socket_path,
+    AgentfsHostFsBackstore, AgentfsRamDiskBackstore, DaemonClient, get_default_mount_point,
+    get_default_socket_path,
 };
 #[cfg(all(feature = "agentfs", any(target_os = "linux", target_os = "macos")))]
 use uuid::Uuid;
@@ -345,26 +346,17 @@ impl FuseHarness {
 }
 
 /// Returns the platform-specific default mount point for AgentFS FUSE.
-/// - Linux: XDG_RUNTIME_DIR/agentfs or /run/user/<uid>/agentfs
-/// - macOS: /tmp/agentfs-fuse
+///
+/// Delegates to `ah_fs_snapshots_daemon::client::get_default_mount_point()` which
+/// handles worktree isolation automatically. When running inside a git worktree,
+/// the mount point includes a worktree-specific suffix to prevent conflicts between
+/// multiple worktrees that have their own daemon instances running.
+///
+/// - Linux: XDG_RUNTIME_DIR/agentfs[-worktree-<hash>] or /run/user/<uid>/agentfs[-worktree-<hash>]
+/// - macOS: /tmp/agentfs-fuse[-worktree-<hash>]
 #[cfg(all(feature = "agentfs", any(target_os = "linux", target_os = "macos")))]
 fn default_mount_point() -> PathBuf {
-    #[cfg(target_os = "linux")]
-    {
-        // Match the default used by start-ah-fs-snapshots-daemon.sh:
-        // XDG_RUNTIME_DIR/agentfs (or /run/user/<uid>/agentfs).
-        if let Ok(xdg_runtime) = std::env::var("XDG_RUNTIME_DIR") {
-            PathBuf::from(xdg_runtime).join("agentfs")
-        } else {
-            PathBuf::from(format!("/run/user/{}/agentfs", unsafe { libc::geteuid() }))
-        }
-    }
-    #[cfg(target_os = "macos")]
-    {
-        // On macOS, use /tmp/agentfs-fuse as the default mount point.
-        // This matches the default in fuse_manager.rs for macOS.
-        PathBuf::from("/tmp/agentfs-fuse")
-    }
+    PathBuf::from(get_default_mount_point())
 }
 
 #[cfg(all(feature = "agentfs", any(target_os = "linux", target_os = "macos")))]
