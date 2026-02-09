@@ -4,7 +4,8 @@
 //! Command Trace Server — Tokio-based server for command trace protocol
 //!
 //! This crate provides a simple, high-level API for running a command trace server
-//! that communicates with command trace shims over Unix domain sockets using the
+//! that communicates with command trace shims over platform IPC (Unix sockets on Unix,
+//! named pipes on Windows) using the
 //! SSZ-based protocol defined in `ah-command-trace-proto`.
 //!
 //! # Example
@@ -12,6 +13,7 @@
 //! ```no_run
 //! use ah_command_trace_server::CommandTraceServer;
 //! use tempfile::TempDir;
+//! use tokio::sync::oneshot;
 //!
 //! #[tokio::main]
 //! async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -19,6 +21,7 @@
 //!     let socket_path = temp_dir.path().join("trace.sock");
 //!
 //!     let mut server = CommandTraceServer::new(socket_path);
+//!     let (_shutdown_tx, shutdown_rx) = oneshot::channel();
 //!
 //!     // Start the server and handle messages
 //!     server.run(|request| async move {
@@ -32,8 +35,9 @@
 //!                     }
 //!                 ))
 //!             }
+//!             _ => None,
 //!         }
-//!     }).await?;
+//!     }, shutdown_rx).await?;
 //!
 //!     Ok(())
 //! }
@@ -73,7 +77,7 @@ pub type RequestHandler = Box<
         + 'static,
 >;
 
-/// Command Trace Server for handling shim connections over Unix sockets
+/// Command Trace Server for handling shim connections over platform IPC
 pub struct CommandTraceServer {
     socket_path: std::path::PathBuf,
 }
