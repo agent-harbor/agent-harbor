@@ -1024,7 +1024,14 @@ fn format_activity_row(row: &AgentActivityRow, theme: &Theme, _dimmed: bool) -> 
             }
 
             if let Some(line) = last_line {
-                content_lines.push(ContentLine::plain(line.clone()));
+                // Detect stderr lines (prefixed with "! " from CommandChunk processing)
+                // and render them with the stderr gutter indicator for visual distinction
+                if let Some(stripped) = line.strip_prefix("! ") {
+                    // Render with stderr gutter indicator
+                    content_lines.push(ContentLine::stderr(stripped.to_string()));
+                } else {
+                    content_lines.push(ContentLine::plain(line.clone()));
+                }
             }
 
             Card {
