@@ -24,6 +24,7 @@
       ah-postgresql = import ./nixos-modules/ah-postgresql.nix;
       ah-load-balancer = import ./nixos-modules/ah-load-balancer.nix;
       ah-autoscaler = import ./nixos-modules/ah-autoscaler.nix;
+      ah-observability = import ./nixos-modules/ah-observability.nix;
     };
   };
 
@@ -48,6 +49,11 @@
 
       # Test the autoscaler service module
       ah-autoscaler-test = import ./nixos-modules/tests/ah-autoscaler-test.nix {
+        inherit pkgs system;
+      };
+
+      # Test the observability service module
+      ah-observability-test = import ./nixos-modules/tests/ah-observability-test.nix {
         inherit pkgs system;
       };
     };
