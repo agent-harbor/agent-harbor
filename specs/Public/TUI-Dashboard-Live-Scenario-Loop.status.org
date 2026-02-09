@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Finish full-suite validation gates (`just test-rust`, `just lint-rust`, `prek run`) after 2026-02-09 section refresh loops, then keep traces fresh for new regressions.
+  :next_steps: Resolve host-side rust/clippy child-process freeze behavior, then rerun full validation gates (`just test-rust`, `just lint-rust`, `prek run`) and keep traces fresh for new regressions.
   :last_updated: 2026-02-09
   :current_milestone: M2
   :END:
@@ -142,17 +142,22 @@
 *** Verification
     - test_name: just test-rust
       file: Justfile
-      description: Full Rust test suite gate attempted, but this environment currently stalls in nextest discovery (`--list --format terse` child processes) before completion.
+      description: Full Rust suite gate was re-attempted on 2026-02-09 with `CARGO_BUILD_JOBS=1 CARGO_INCREMENTAL=0 just test-rust`; run stalled on long-lived `rustc` child processes (flat CPU/runtime counters, e.g. `fs_snapshots_test_harness`) and required manual cleanup.
+      status: pending
+
+    - test_name: just test-rust-single dashboard_grid_scrolls_down_by_one_row_on_80x24
+      file: Justfile
+      description: Single-test gate was re-attempted on 2026-02-09 via `just test-rust-single dashboard_grid_scrolls_down_by_one_row_on_80x24`; progressed through workspace compile and then hit the same rustc-child freeze signature, so no final pass/fail result could be emitted.
       status: pending
 
     - test_name: just lint-rust
       file: Justfile
-      description: Lint baseline remains green after scenario closure batches.
-      status: passing
+      description: Re-attempted on 2026-02-09 with `just lint-rust`, `CARGO_BUILD_JOBS=1 just lint-rust`, and `CARGO_BUILD_JOBS=1 CARGO_INCREMENTAL=0 just lint-rust`; each run eventually froze on a `clippy-driver` rustc child (notably `ah_tui`) with flat CPU/runtime counters and no diagnostic output.
+      status: pending
 
     - test_name: prek run
-      description: Pre-commit checks remain green after scenario closure batches.
-      status: passing
+      description: Blocked pending stable completion of full lint/test gates in this environment.
+      status: pending
 
     - test_name: trace bundle ds-090 ds-094
       description: Trace bundles captured at artifacts/tui-dashboard-trace-loops/DS-090/2026-02-08T18-32-36Z through artifacts/tui-dashboard-trace-loops/DS-094/2026-02-08T18-32-36Z.
@@ -290,6 +295,14 @@
       description: Full replay on rebased branch head completed at artifacts/tui-dashboard-trace-loops/AUDIT/2026-02-09T08-59-35Z with 90 PASS / 7 SKIPPED / 0 FAIL, preserving the same explicit skip set (branch/options directive, Linux-only DS-078, superseded DS-095).
       status: passing
 
+    - test_name: trace integrity audit all scenarios refresh (5x exhaustive loop)
+      description: Exhaustive 5-round replay completed at artifacts/tui-dashboard-trace-loops/AUDIT/2026-02-09T13-34-11Z-5x with 551/551 expected rows, 97/97 scenarios covered for 5 rounds each, 0 DS-level FAIL rows, and only explicit skip categories (branch/options directive, Linux-only DS-078, superseded DS-095).
+      status: passing
+
+    - test_name: section full-rust gates (5x exhaustive loop)
+      description: Section gates `SECTION-A-FULL-RUST` through `SECTION-K-FULL-RUST` were attempted once each under fail-fast timeout and all timed out; additional 2026-02-09 gate retries (`just test-rust`, `just lint-rust`, `just test-rust-single ...`) reproduced host-side rust/clippy child freezes despite serialized/non-incremental settings.
+      status: pending
+
 *** Key Source Files
     - specs/Public/TUI-Dashboard-Test-Scenarios.md - Scenario source of truth.
     - specs/Public/TUI-Dashboard-UX.status.org - UX milestone and verification status.
@@ -310,6 +323,7 @@
     - [x] Execute the next 5-10 scenario closure loops and refresh evidence artifacts (target DS-041..DS-050).
     - [x] Execute the next 5-10 scenario closure loops and refresh evidence artifacts (target DS-051..DS-056).
     - [x] Complete trace-evidence closure for all non-SUPERSEDED scenarios in TUI-Dashboard-Test-Scenarios.md.
+    - [x] Execute exhaustive 5-round live loops for sections A..K on rebased head and publish row-integrity audit evidence.
     - [x] Close DS-097 tmux startup regression (`server exited unexpectedly` on PATH-leading tmux) with fallback selection and smoke-launch verification.
-    - [ ] Run full validation gates for this refresh (`STACKABLE_PROPAGATION_HOOKS=0 just test-rust`, `just lint-rust`, `prek run`) and record results.
+    - [ ] Run full validation gates for this refresh (`STACKABLE_PROPAGATION_HOOKS=0 just test-rust`, `just lint-rust`, `prek run`) and record results once host-side rust/clippy child freezes are resolved.
     - [ ] Keep scenario traces fresh as new regressions/behavior changes land.
