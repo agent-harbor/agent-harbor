@@ -147,3 +147,4 @@ winapi = { version = "0.3", features = [
   "winioctl",
   "errhandlingapi",
 ] }
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_IO"] }

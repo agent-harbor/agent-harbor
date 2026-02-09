@@ -707,6 +707,7 @@ dependencies = [
  "vt100",
  "which 6.0.3",
  "winapi",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -1051,6 +1052,7 @@ dependencies = [
  "thiserror 1.0.69",
  "tokio",
  "tracing",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
