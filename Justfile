@@ -2814,72 +2814,109 @@ run-loop-driver *args:
     cd packages/loop-driver && node dist/cli.js {{args}}
 
 # ============================================================================
-# Linux Package Bundling (requires Nix on Linux)
+# Linux Package Bundling
 # ============================================================================
-# Generate distributable Linux packages from the agent-harbor Nix derivations
-# using NixOS/bundlers and ralismark/nix-appimage.
+# Generate distributable Linux packages in two variants:
 #
-# M13: Linux Package Split
-# -------------------------
+# 1. Lightweight packages (default): `bundle-deb`, `bundle-rpm`
+#    - Built with nfpm from portable binaries (~15-20MB)
+#    - Use system dynamic linker (no Nix dependency)
+#    - Declare proper system package dependencies (fuse3)
+#    - Recommended for standard distribution
+#
+# 2. Nix bundler packages: `bundle-deb-nix`, `bundle-rpm-nix`
+#    - Built with NixOS/bundlers (~77MB)
+#    - Fully self-contained with Nix store closure
+#    - No external dependencies required
+#    - Use for offline/air-gapped environments
+#
+# M13/M18: Linux Package Split and Naming
+# ----------------------------------------
 # Packages are split into modular components:
-#   - agent-harbor-fs:  FUSE host binary (agentfs-fuse), depends on fuse3
-#   - agent-harbor-cli: ah, ah-fs-snapshots-daemon, depends on agent-harbor-fs
-#   - agent-harbor:     Meta package depending on agent-harbor-cli
+#   - agent-harbor-fs:  FUSE host binary (agentfs-fuse)
+#   - agent-harbor-cli: ah, ah-fs-snapshots-daemon, AI tools
+#   - agent-harbor:     Meta package with all components
 #
-# Bundler functions are re-exported in nix/packages.nix so that
-# `nix bundle --bundler .#<name>` uses the versions pinned in flake.lock.
-#
-# All targets delegate to scripts/bundle-linux-package.sh which validates
-# the platform and invokes the appropriate nix bundle command.
+# Package naming after M18:
+#   - agent-harbor_*.deb     (lightweight, default)
+#   - agent-harbor-nix_*.deb (Nix bundler, self-contained)
 
-# Bundle the agent-harbor package as a .deb file (Linux only)
+# Build lightweight agent-harbor .deb package (default, recommended)
 bundle-deb:
+    ./scripts/build-lightweight-packages.sh deb agent-harbor
+
+# Build lightweight agent-harbor-fs .deb package
+bundle-deb-fs:
+    ./scripts/build-lightweight-packages.sh deb agent-harbor-fs
+
+# Build lightweight agent-harbor-cli .deb package
+bundle-deb-cli:
+    ./scripts/build-lightweight-packages.sh deb agent-harbor-cli
+
+# Build all lightweight .deb packages
+bundle-deb-all:
+    ./scripts/build-lightweight-packages.sh deb all
+
+# Build lightweight agent-harbor .rpm package (default, recommended)
+bundle-rpm:
+    ./scripts/build-lightweight-packages.sh rpm agent-harbor
+
+# Build lightweight agent-harbor-fs .rpm package
+bundle-rpm-fs:
+    ./scripts/build-lightweight-packages.sh rpm agent-harbor-fs
+
+# Build lightweight agent-harbor-cli .rpm package
+bundle-rpm-cli:
+    ./scripts/build-lightweight-packages.sh rpm agent-harbor-cli
+
+# Build all lightweight .rpm packages
+bundle-rpm-all:
+    ./scripts/build-lightweight-packages.sh rpm all
+
+# ============================================================================
+# Nix Bundler Packages (self-contained, ~77MB)
+# ============================================================================
+# These targets produce fully self-contained packages using NixOS/bundlers.
+# The packages include the entire Nix store closure, making them larger but
+# completely dependency-free. Use these for:
+#   - Air-gapped environments
+#   - Systems without fuse3 available
+#   - Complete isolation from system libraries
+#
+# Bundler functions are re-exported in nix/packages.nix.
+
+# Bundle the agent-harbor package as a .deb file (Nix bundler, self-contained)
+bundle-deb-nix:
     ./scripts/bundle-linux-package.sh deb
 
-# Bundle the agent-harbor-fs package as a .deb file (Linux only)
-bundle-deb-fs:
+# Bundle the agent-harbor-fs package as a .deb file (Nix bundler)
+bundle-deb-fs-nix:
     ./scripts/bundle-linux-package.sh deb agent-harbor-fs
 
-# Alias for bundle-deb-fs (alternative naming convention)
-bundle-fs-deb:
-    ./scripts/bundle-linux-package.sh deb agent-harbor-fs
-
-# Bundle the agent-harbor-cli package as a .deb file (Linux only)
-bundle-deb-cli:
+# Bundle the agent-harbor-cli package as a .deb file (Nix bundler)
+bundle-deb-cli-nix:
     ./scripts/bundle-linux-package.sh deb agent-harbor-cli
 
-# Alias for bundle-deb-cli (alternative naming convention)
-bundle-cli-deb:
-    ./scripts/bundle-linux-package.sh deb agent-harbor-cli
-
-# Bundle all split packages as .deb files (Linux only)
-# Produces: agent-harbor-fs.deb, agent-harbor-cli.deb, agent-harbor.deb
-bundle-deb-all:
+# Bundle all split packages as .deb files (Nix bundler)
+# Produces: agent-harbor-fs-nix.deb, agent-harbor-cli-nix.deb, agent-harbor-nix.deb
+bundle-deb-all-nix:
     ./scripts/bundle-linux-package.sh deb all
 
-# Bundle the agent-harbor package as an .rpm file (Linux only)
-bundle-rpm:
+# Bundle the agent-harbor package as an .rpm file (Nix bundler, self-contained)
+bundle-rpm-nix:
     ./scripts/bundle-linux-package.sh rpm
 
-# Bundle the agent-harbor-fs package as an .rpm file (Linux only)
-bundle-rpm-fs:
+# Bundle the agent-harbor-fs package as an .rpm file (Nix bundler)
+bundle-rpm-fs-nix:
     ./scripts/bundle-linux-package.sh rpm agent-harbor-fs
 
-# Alias for bundle-rpm-fs (alternative naming convention)
-bundle-fs-rpm:
-    ./scripts/bundle-linux-package.sh rpm agent-harbor-fs
-
-# Bundle the agent-harbor-cli package as an .rpm file (Linux only)
-bundle-rpm-cli:
+# Bundle the agent-harbor-cli package as an .rpm file (Nix bundler)
+bundle-rpm-cli-nix:
     ./scripts/bundle-linux-package.sh rpm agent-harbor-cli
 
-# Alias for bundle-rpm-cli (alternative naming convention)
-bundle-cli-rpm:
-    ./scripts/bundle-linux-package.sh rpm agent-harbor-cli
-
-# Bundle all split packages as .rpm files (Linux only)
-# Produces: agent-harbor-fs.rpm, agent-harbor-cli.rpm, agent-harbor.rpm
-bundle-rpm-all:
+# Bundle all split packages as .rpm files (Nix bundler)
+# Produces: agent-harbor-fs-nix.rpm, agent-harbor-cli-nix.rpm, agent-harbor-nix.rpm
+bundle-rpm-all-nix:
     ./scripts/bundle-linux-package.sh rpm all
 
 # Bundle the agent-harbor package as an AppImage (Linux only)
@@ -3048,6 +3085,32 @@ push-docker version:
     docker push "ghcr.io/blocksense-network/agent-harbor:{{version}}"
     docker push "ghcr.io/blocksense-network/agent-harbor:latest"
     @echo "Pushed ghcr.io/blocksense-network/agent-harbor:{{version}} and :latest"
+
+# ============================================================================
+# Binary and Package Size Metrics
+# ============================================================================
+# Collect size metrics for binaries and packages using github-action-benchmark
+# format. These targets are useful for local testing before CI runs.
+#
+# Output is JSON in customSmallerIsBetter format for github-action-benchmark.
+
+# Collect binary size metrics for release binaries
+# Outputs JSON to stdout, redirect to file for github-action-benchmark
+# Usage: just collect-binary-sizes > binary-sizes.json
+collect-binary-sizes:
+    ./scripts/collect-size-metrics.sh --binaries
+
+# Collect package size metrics for distribution packages
+# Outputs JSON to stdout, redirect to file for github-action-benchmark
+# Usage: just collect-package-sizes > package-sizes.json
+collect-package-sizes:
+    ./scripts/collect-size-metrics.sh --packages
+
+# Build release binaries and collect their sizes
+# Combines build and metrics collection for convenience
+build-and-measure-binaries:
+    cargo build --release -p ah-cli -p agentfs-fuse -p ah-fs-snapshots-daemon -p sbx-helper
+    ./scripts/collect-size-metrics.sh --binaries
 
 # ============================================================================
 # Portable agentfs-fuse Binary

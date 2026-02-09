@@ -140,6 +140,8 @@
           pkgs.reprepro # APT repository management
           pkgs.createrepo_c # YUM/DNF repository management
           pkgs.rclone # Cloud storage sync (for Cloudflare R2 uploads)
+          # M17: nfpm for lightweight deb/rpm packaging from portable binaries
+          pkgs.nfpm # Packaging tool for creating .deb/.rpm from config files
         ]
       );
 

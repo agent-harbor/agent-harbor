@@ -4,6 +4,13 @@
 #
 # Bundle Agent Harbor Nix packages into distributable Linux formats.
 #
+# M18: Package Naming
+# -------------------
+# This script produces Nix bundler packages with the `-nix` suffix to distinguish
+# them from the lightweight nfpm packages. For example:
+#   - agent-harbor-nix_1.0.0_amd64.deb   (this script, Nix bundler)
+#   - agent-harbor_1.0.0_amd64.deb       (nfpm lightweight)
+#
 # Supported formats:
 #   deb       - Debian/Ubuntu .deb package  (via NixOS/bundlers#toDEB)
 #   rpm       - Fedora/RHEL .rpm package    (via NixOS/bundlers#toRPM)
@@ -19,10 +26,10 @@
 #                 - agent-harbor      Complete suite (meta package)
 #                 - agent-harbor-fs   FUSE filesystem host only
 #                 - agent-harbor-cli  CLI tools only (ah, daemon)
-#   output-link Output symlink name (default: result-<format>[-<package>])
+#   output-link Output symlink name (default: result-<format>[-<package>]-nix)
 #
 # Examples:
-#   # Bundle the complete agent-harbor package
+#   # Bundle the complete agent-harbor package (produces agent-harbor-nix_*.deb)
 #   ./scripts/bundle-linux-package.sh deb
 #
 #   # Bundle individual split packages
@@ -64,20 +71,17 @@
 #
 # The bundled package will work regardless of system fuse3 presence.
 #
-# Portable Binary Alternatives (M15)
-# -----------------------------------
-# For lightweight distribution without the Nix store overhead, portable binaries
-# are available that use patchelf to redirect to system libraries:
+# Lightweight Package Alternative (M17)
+# --------------------------------------
+# For smaller packages (~15-20MB vs ~77MB), use the lightweight nfpm packages:
+#   just bundle-deb                 # Lightweight (default)
+#   just bundle-deb-nix            # This script (Nix bundler, self-contained)
 #
-#   agentfs-fuse-portable - FUSE host with minimal deps (glibc, libgcc_s only)
-#   ah-portable           - CLI with bundled libseccomp (planned)
-#
-# Build portable binaries with:
-#   just build-portable-agentfs-fuse
-#   just verify-portable-agentfs-fuse
-#
-# See docs/Linux-Binary-Portability.md for technical details on the portable
-# binary approach and trade-offs vs. the bundled Nix store packages.
+# Lightweight packages use the system dynamic linker and declare proper
+# system package dependencies (fuse3). Use Nix bundler packages for:
+#   - Air-gapped environments
+#   - Systems without fuse3 available
+#   - Complete isolation from system libraries
 
 set -euo pipefail
 
@@ -99,12 +103,14 @@ if [[ "$(uname -s)" != "Linux" ]]; then
 fi
 
 # Helper function to bundle a single package
+# M18: Output links now include -nix suffix to distinguish from lightweight packages
 bundle_package() {
   local format="$1"
   local pkg="$2"
-  local output="${3:-result-${format}-${pkg}}"
+  local output="${3:-result-${format}-${pkg}-nix}"
 
-  echo "Building .${format} package for ${pkg}..."
+  echo "Building Nix bundler .${format} package for ${pkg}..."
+  echo "Note: This is a self-contained package (~77MB). For lightweight packages, use just bundle-${format}"
 
   case "${format}" in
   deb)
@@ -123,7 +129,7 @@ bundle_package() {
 
 # Handle "all" to bundle all split packages
 if [[ "${PACKAGE}" == "all" ]]; then
-  echo "Building all split packages in ${FORMAT} format..."
+  echo "Building all Nix bundler split packages in ${FORMAT} format..."
   echo ""
 
   for pkg in agent-harbor-fs agent-harbor-cli agent-harbor; do
@@ -131,16 +137,16 @@ if [[ "${PACKAGE}" == "all" ]]; then
     echo ""
   done
 
-  echo "All packages built successfully."
+  echo "All Nix bundler packages built successfully."
   exit 0
 fi
 
-# Set default output link if not provided
+# Set default output link if not provided (M18: includes -nix suffix)
 if [[ -z "${OUTPUT_LINK}" ]]; then
   if [[ "${PACKAGE}" == "agent-harbor" ]]; then
-    OUTPUT_LINK="result-${FORMAT}"
+    OUTPUT_LINK="result-${FORMAT}-nix"
   else
-    OUTPUT_LINK="result-${FORMAT}-${PACKAGE}"
+    OUTPUT_LINK="result-${FORMAT}-${PACKAGE}-nix"
   fi
 fi
 

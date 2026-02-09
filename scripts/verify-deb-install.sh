@@ -176,7 +176,8 @@ test_fs_package() {
 }
 
 # Test agent-harbor-cli package
-# Verifies: ah --version, ah-fs-snapshots-daemon --help, ah webui smoke test, clean uninstall
+# Verifies: ah --version, ah-fs-snapshots-daemon --help, ah webui smoke test,
+#           AI tools (codex, codex-acp, claude-code-acp), clean uninstall
 test_cli_package() {
   local deb_path="$1"
   local deb_abs
@@ -190,13 +191,13 @@ test_cli_package() {
     bash -c '
       set -euo pipefail
 
-      echo "[1/6] Installing agent-harbor-cli.deb..."
+      echo "[1/8] Installing agent-harbor-cli.deb..."
       apt-get update -qq
       dpkg -i /pkg/agent-harbor-cli.deb || apt-get install -f -y
       echo "      Package installed successfully."
       echo ""
 
-      echo "[2/6] Testing ah --version..."
+      echo "[2/8] Testing ah --version..."
       if ! command -v ah >/dev/null 2>&1; then
         echo "ERROR: ah not found in PATH" >&2
         exit 1
@@ -210,7 +211,7 @@ test_cli_package() {
       echo "      PASSED: ah --version works."
       echo ""
 
-      echo "[3/6] Testing ah-fs-snapshots-daemon --help..."
+      echo "[3/8] Testing ah-fs-snapshots-daemon --help..."
       if command -v ah-fs-snapshots-daemon >/dev/null 2>&1; then
         HELP_OUTPUT=$(ah-fs-snapshots-daemon --help 2>&1 || true)
         if [[ -z "${HELP_OUTPUT}" ]]; then
@@ -223,7 +224,51 @@ test_cli_package() {
       fi
       echo ""
 
-      echo "[4/6] Testing ah webui smoke test..."
+      # M16: Test AI coding tools (codex, codex-acp, claude-code-acp)
+      echo "[4/8] Testing AI coding tools..."
+      AI_TOOLS_PASSED=0
+      AI_TOOLS_TOTAL=3
+
+      # Test codex
+      if command -v codex >/dev/null 2>&1; then
+        if codex --version >/dev/null 2>&1 || codex --help >/dev/null 2>&1; then
+          echo "      PASSED: codex binary works."
+          AI_TOOLS_PASSED=$((AI_TOOLS_PASSED + 1))
+        else
+          echo "WARNING: codex binary found but --version/--help failed" >&2
+        fi
+      else
+        echo "WARNING: codex not found in PATH" >&2
+      fi
+
+      # Test codex-acp
+      if command -v codex-acp >/dev/null 2>&1; then
+        if codex-acp --version >/dev/null 2>&1 || codex-acp --help >/dev/null 2>&1; then
+          echo "      PASSED: codex-acp binary works."
+          AI_TOOLS_PASSED=$((AI_TOOLS_PASSED + 1))
+        else
+          echo "WARNING: codex-acp binary found but --version/--help failed" >&2
+        fi
+      else
+        echo "WARNING: codex-acp not found in PATH" >&2
+      fi
+
+      # Test claude-code-acp
+      if command -v claude-code-acp >/dev/null 2>&1; then
+        if claude-code-acp --version >/dev/null 2>&1 || claude-code-acp --help >/dev/null 2>&1; then
+          echo "      PASSED: claude-code-acp binary works."
+          AI_TOOLS_PASSED=$((AI_TOOLS_PASSED + 1))
+        else
+          echo "WARNING: claude-code-acp binary found but --version/--help failed" >&2
+        fi
+      else
+        echo "WARNING: claude-code-acp not found in PATH" >&2
+      fi
+
+      echo "      AI tools verified: ${AI_TOOLS_PASSED}/${AI_TOOLS_TOTAL}"
+      echo ""
+
+      echo "[5/8] Testing ah webui smoke test..."
       apt-get install -y -qq curl >/dev/null 2>&1
 
       ah webui --port 18080 --host 127.0.0.1 &
@@ -247,7 +292,7 @@ test_cli_package() {
       fi
       echo ""
 
-      echo "[5/6] Testing ah --help..."
+      echo "[6/8] Testing ah --help..."
       HELP_OUTPUT=$(ah --help 2>&1 || true)
       if [[ -z "${HELP_OUTPUT}" ]]; then
         echo "ERROR: ah --help returned empty output" >&2
@@ -256,7 +301,18 @@ test_cli_package() {
       echo "      PASSED: ah --help works."
       echo ""
 
-      echo "[6/6] Testing clean uninstall..."
+      echo "[7/8] Verifying AI tool binaries are present..."
+      # List all installed AI-related binaries
+      echo "      Installed AI tools:"
+      for tool in codex codex-acp claude-code-acp; do
+        if command -v "${tool}" >/dev/null 2>&1; then
+          TOOL_PATH=$(command -v "${tool}")
+          echo "        - ${tool}: ${TOOL_PATH}"
+        fi
+      done
+      echo ""
+
+      echo "[8/8] Testing clean uninstall..."
       PKG_NAME=$(dpkg-deb --field /pkg/agent-harbor-cli.deb Package 2>/dev/null || echo "agent-harbor-cli")
       dpkg -L "${PKG_NAME}" > /tmp/installed-files.txt 2>/dev/null || true
       apt-get remove -y "${PKG_NAME}" >/dev/null 2>&1
@@ -289,7 +345,7 @@ test_cli_package() {
 }
 
 # Test agent-harbor (combined) package
-# Verifies: both agentfs-fuse and ah work, ah webui, clean uninstall
+# Verifies: both agentfs-fuse and ah work, ah webui, AI tools, clean uninstall
 test_combined_package() {
   local deb_path="$1"
   local deb_abs
@@ -303,13 +359,13 @@ test_combined_package() {
     bash -c '
       set -euo pipefail
 
-      echo "[1/7] Installing agent-harbor.deb..."
+      echo "[1/9] Installing agent-harbor.deb..."
       apt-get update -qq
       dpkg -i /pkg/agent-harbor.deb || apt-get install -f -y
       echo "      Package installed successfully."
       echo ""
 
-      echo "[2/7] Testing agentfs-fuse --version..."
+      echo "[2/9] Testing agentfs-fuse --version..."
       if ! command -v agentfs-fuse >/dev/null 2>&1; then
         echo "ERROR: agentfs-fuse not found in PATH" >&2
         exit 1
@@ -323,7 +379,7 @@ test_combined_package() {
       echo "      PASSED: agentfs-fuse --version works."
       echo ""
 
-      echo "[3/7] Testing ah --version..."
+      echo "[3/9] Testing ah --version..."
       if ! command -v ah >/dev/null 2>&1; then
         echo "ERROR: ah not found in PATH" >&2
         exit 1
@@ -337,7 +393,7 @@ test_combined_package() {
       echo "      PASSED: ah --version works."
       echo ""
 
-      echo "[4/7] Testing ah-fs-snapshots-daemon --help..."
+      echo "[4/9] Testing ah-fs-snapshots-daemon --help..."
       if command -v ah-fs-snapshots-daemon >/dev/null 2>&1; then
         HELP_OUTPUT=$(ah-fs-snapshots-daemon --help 2>&1 || true)
         if [[ -z "${HELP_OUTPUT}" ]]; then
@@ -350,7 +406,51 @@ test_combined_package() {
       fi
       echo ""
 
-      echo "[5/7] Testing ah webui smoke test..."
+      # M16: Test AI coding tools (codex, codex-acp, claude-code-acp)
+      echo "[5/9] Testing AI coding tools..."
+      AI_TOOLS_PASSED=0
+      AI_TOOLS_TOTAL=3
+
+      # Test codex
+      if command -v codex >/dev/null 2>&1; then
+        if codex --version >/dev/null 2>&1 || codex --help >/dev/null 2>&1; then
+          echo "      PASSED: codex binary works."
+          AI_TOOLS_PASSED=$((AI_TOOLS_PASSED + 1))
+        else
+          echo "WARNING: codex binary found but --version/--help failed" >&2
+        fi
+      else
+        echo "WARNING: codex not found in PATH" >&2
+      fi
+
+      # Test codex-acp
+      if command -v codex-acp >/dev/null 2>&1; then
+        if codex-acp --version >/dev/null 2>&1 || codex-acp --help >/dev/null 2>&1; then
+          echo "      PASSED: codex-acp binary works."
+          AI_TOOLS_PASSED=$((AI_TOOLS_PASSED + 1))
+        else
+          echo "WARNING: codex-acp binary found but --version/--help failed" >&2
+        fi
+      else
+        echo "WARNING: codex-acp not found in PATH" >&2
+      fi
+
+      # Test claude-code-acp
+      if command -v claude-code-acp >/dev/null 2>&1; then
+        if claude-code-acp --version >/dev/null 2>&1 || claude-code-acp --help >/dev/null 2>&1; then
+          echo "      PASSED: claude-code-acp binary works."
+          AI_TOOLS_PASSED=$((AI_TOOLS_PASSED + 1))
+        else
+          echo "WARNING: claude-code-acp binary found but --version/--help failed" >&2
+        fi
+      else
+        echo "WARNING: claude-code-acp not found in PATH" >&2
+      fi
+
+      echo "      AI tools verified: ${AI_TOOLS_PASSED}/${AI_TOOLS_TOTAL}"
+      echo ""
+
+      echo "[6/9] Testing ah webui smoke test..."
       apt-get install -y -qq curl >/dev/null 2>&1
 
       ah webui --port 18080 --host 127.0.0.1 &
@@ -374,7 +474,7 @@ test_combined_package() {
       fi
       echo ""
 
-      echo "[6/7] Testing agentfs-fuse --help..."
+      echo "[7/9] Testing agentfs-fuse --help..."
       HELP_OUTPUT=$(agentfs-fuse --help 2>&1 || true)
       if [[ -z "${HELP_OUTPUT}" ]]; then
         echo "ERROR: agentfs-fuse --help returned empty output" >&2
@@ -383,7 +483,18 @@ test_combined_package() {
       echo "      PASSED: agentfs-fuse --help works."
       echo ""
 
-      echo "[7/7] Testing clean uninstall..."
+      echo "[8/9] Verifying AI tool binaries are present..."
+      # List all installed AI-related binaries
+      echo "      Installed AI tools:"
+      for tool in codex codex-acp claude-code-acp; do
+        if command -v "${tool}" >/dev/null 2>&1; then
+          TOOL_PATH=$(command -v "${tool}")
+          echo "        - ${tool}: ${TOOL_PATH}"
+        fi
+      done
+      echo ""
+
+      echo "[9/9] Testing clean uninstall..."
       PKG_NAME=$(dpkg-deb --field /pkg/agent-harbor.deb Package 2>/dev/null || echo "agent-harbor")
       dpkg -L "${PKG_NAME}" > /tmp/installed-files.txt 2>/dev/null || true
       apt-get remove -y "${PKG_NAME}" >/dev/null 2>&1

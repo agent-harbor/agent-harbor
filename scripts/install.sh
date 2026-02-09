@@ -20,6 +20,8 @@
 #   --cli-only          Install CLI tools only (agent-harbor-cli)
 #   --fs-only           Install FUSE filesystem only (agent-harbor-fs)
 #   --with-gui, --gui   Also install the GUI package (agent-harbor-gui)
+#   --nix               Install Nix bundler packages (~77MB, self-contained)
+#                       instead of lightweight packages (~15-20MB, default)
 #   --dry-run           Show what would be done without making changes
 #   --no-color          Disable colored output
 #   --skip-verify       Skip verification after installation
@@ -67,6 +69,7 @@ DRY_RUN="${DRY_RUN:-false}"
 NO_COLOR="${NO_COLOR:-false}"
 SKIP_VERIFY="${SKIP_VERIFY:-false}"
 WITH_GUI="${WITH_GUI:-false}"
+USE_NIX="${USE_NIX:-false}"  # M18: Use Nix bundler packages instead of lightweight
 
 # Package variant selection (mutually exclusive: full, cli-only, fs-only)
 # Possible values: "agent-harbor" (full), "agent-harbor-cli", "agent-harbor-fs"
@@ -80,6 +83,38 @@ ARCH=""
 
 # Privilege escalation helper
 SUDO=""
+
+# ============================================================================
+# Package name helpers (M18)
+# ============================================================================
+
+# Get the actual package name to install based on variant and --nix flag.
+# Nix bundler packages have -nix suffix (e.g., agent-harbor-nix).
+# Lightweight packages have no suffix (e.g., agent-harbor).
+get_package_name() {
+  _gpn_variant="$1"
+  if [ "${USE_NIX}" = "true" ]; then
+    # Nix bundler packages: agent-harbor-nix, agent-harbor-cli-nix, agent-harbor-fs-nix
+    echo "${_gpn_variant}-nix"
+  else
+    # Lightweight packages: agent-harbor, agent-harbor-cli, agent-harbor-fs
+    echo "${_gpn_variant}"
+  fi
+}
+
+# Get the GUI package name (no -nix variant exists for GUI)
+get_gui_package_name() {
+  echo "agent-harbor-gui"
+}
+
+# Get package type description for log messages
+get_package_type_description() {
+  if [ "${USE_NIX}" = "true" ]; then
+    echo "Nix bundler (~77MB, self-contained)"
+  else
+    echo "lightweight (~15-20MB)"
+  fi
+}
 
 # ============================================================================
 # Output helpers
@@ -433,14 +468,18 @@ install_apt() {
   log_info "Updating package lists..."
   run_sudo apt-get update -qq
 
+  # Get the actual package name (with -nix suffix if --nix flag is used)
+  INSTALL_PKG_NAME=$(get_package_name "${PACKAGE_VARIANT}")
+  PKG_TYPE_DESC=$(get_package_type_description)
+
   # Determine which packages to install based on variant and GUI option
   if [ "${WITH_GUI}" = "true" ]; then
-    log_info "Installing ${PACKAGE_VARIANT} and agent-harbor-gui packages..."
+    log_info "Installing ${INSTALL_PKG_NAME} (${PKG_TYPE_DESC}) and agent-harbor-gui packages..."
     log_info "Note: GUI dependencies (GTK3, libnotify, etc.) will be installed automatically."
-    run_sudo apt-get install -y "${PACKAGE_VARIANT}" agent-harbor-gui
+    run_sudo apt-get install -y "${INSTALL_PKG_NAME}" agent-harbor-gui
   else
-    log_info "Installing ${PACKAGE_VARIANT} package..."
-    run_sudo apt-get install -y "${PACKAGE_VARIANT}"
+    log_info "Installing ${INSTALL_PKG_NAME} package (${PKG_TYPE_DESC})..."
+    run_sudo apt-get install -y "${INSTALL_PKG_NAME}"
   fi
 
   return 0
@@ -460,14 +499,18 @@ install_fedora() {
   log_info "Importing GPG key..."
   run_sudo rpm --import "${YUM_REPO_URL}/gpg-key.asc"
 
+  # Get the actual package name (with -nix suffix if --nix flag is used)
+  INSTALL_PKG_NAME=$(get_package_name "${PACKAGE_VARIANT}")
+  PKG_TYPE_DESC=$(get_package_type_description)
+
   # Determine which packages to install based on variant and GUI option
   if [ "${WITH_GUI}" = "true" ]; then
-    log_info "Installing ${PACKAGE_VARIANT} and agent-harbor-gui packages..."
+    log_info "Installing ${INSTALL_PKG_NAME} (${PKG_TYPE_DESC}) and agent-harbor-gui packages..."
     log_info "Note: GUI dependencies (GTK3, libnotify, etc.) will be installed automatically."
-    run_sudo dnf install -y "${PACKAGE_VARIANT}" agent-harbor-gui
+    run_sudo dnf install -y "${INSTALL_PKG_NAME}" agent-harbor-gui
   else
-    log_info "Installing ${PACKAGE_VARIANT} package..."
-    run_sudo dnf install -y "${PACKAGE_VARIANT}"
+    log_info "Installing ${INSTALL_PKG_NAME} package (${PKG_TYPE_DESC})..."
+    run_sudo dnf install -y "${INSTALL_PKG_NAME}"
   fi
 
   return 0
@@ -487,22 +530,26 @@ install_rhel() {
   log_info "Importing GPG key..."
   run_sudo rpm --import "${YUM_REPO_URL}/gpg-key.asc"
 
+  # Get the actual package name (with -nix suffix if --nix flag is used)
+  INSTALL_PKG_NAME=$(get_package_name "${PACKAGE_VARIANT}")
+  PKG_TYPE_DESC=$(get_package_type_description)
+
   # Determine which packages to install based on variant and GUI option
   # Use dnf if available (RHEL 8+), otherwise yum
   if [ "${WITH_GUI}" = "true" ]; then
-    log_info "Installing ${PACKAGE_VARIANT} and agent-harbor-gui packages..."
+    log_info "Installing ${INSTALL_PKG_NAME} (${PKG_TYPE_DESC}) and agent-harbor-gui packages..."
     log_info "Note: GUI dependencies (GTK3, libnotify, etc.) will be installed automatically."
     if command -v dnf >/dev/null 2>&1; then
-      run_sudo dnf install -y "${PACKAGE_VARIANT}" agent-harbor-gui
+      run_sudo dnf install -y "${INSTALL_PKG_NAME}" agent-harbor-gui
     else
-      run_sudo yum install -y "${PACKAGE_VARIANT}" agent-harbor-gui
+      run_sudo yum install -y "${INSTALL_PKG_NAME}" agent-harbor-gui
     fi
   else
-    log_info "Installing ${PACKAGE_VARIANT} package..."
+    log_info "Installing ${INSTALL_PKG_NAME} package (${PKG_TYPE_DESC})..."
     if command -v dnf >/dev/null 2>&1; then
-      run_sudo dnf install -y "${PACKAGE_VARIANT}"
+      run_sudo dnf install -y "${INSTALL_PKG_NAME}"
     else
-      run_sudo yum install -y "${PACKAGE_VARIANT}"
+      run_sudo yum install -y "${INSTALL_PKG_NAME}"
     fi
   fi
 
@@ -772,10 +819,19 @@ Package Selection (mutually exclusive):
 
 Additional Options:
   --with-gui, --gui   Also install the GUI package (agent-harbor-gui)
+  --nix               Install Nix bundler packages (~77MB, self-contained) instead
+                      of lightweight packages (~15-20MB). Use for offline/air-gapped
+                      environments or systems without fuse3 available.
   --dry-run           Show what would be done without making changes
   --no-color          Disable colored output
   --skip-verify       Skip verification after installation
   -h, --help          Show this help message
+
+Package Variants:
+  Lightweight (default): Small packages (~15-20MB) that use system dynamic linker
+                         and declare proper dependencies (e.g., fuse3).
+  Nix bundler (--nix):   Self-contained packages (~77MB) with bundled Nix store
+                         closure. No external dependencies required.
 
 Package Contents:
   agent-harbor-fs     FUSE filesystem (agentfs-fuse binary)
@@ -789,6 +845,7 @@ Environment Variables:
   NO_COLOR=true       Same as --no-color
   SKIP_VERIFY=true    Same as --skip-verify
   WITH_GUI=true       Same as --with-gui
+  USE_NIX=true        Same as --nix (install Nix bundler packages)
 
 Supported Platforms:
   Linux:
@@ -825,6 +882,12 @@ Examples:
 
   # Install without verification
   curl -fsSL https://install.agentharbor.io | sh -s -- --skip-verify
+
+  # Install Nix bundler package (self-contained, for offline environments)
+  curl -fsSL https://install.agentharbor.io | sh -s -- --nix
+
+  # Install Nix bundler CLI-only package
+  curl -fsSL https://install.agentharbor.io | sh -s -- --nix --cli-only
 EOF
 }
 
@@ -879,6 +942,10 @@ parse_args() {
       WITH_GUI="true"
       shift
       ;;
+    --nix)
+      USE_NIX="true"
+      shift
+      ;;
     -h | --help)
       usage
       exit 0
@@ -910,8 +977,13 @@ main() {
     printf "\n"
   fi
 
-  # Show package variant selection
+  # Show package variant selection and type
   log_info "Package variant: ${PACKAGE_VARIANT}"
+  if [ "${USE_NIX}" = "true" ]; then
+    log_info "Package type: Nix bundler (~77MB, self-contained)"
+  else
+    log_info "Package type: lightweight (~15-20MB)"
+  fi
 
   # Show GUI installation notice if enabled
   if [ "${WITH_GUI}" = "true" ]; then
