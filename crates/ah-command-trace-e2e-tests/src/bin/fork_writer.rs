@@ -39,5 +39,41 @@ fn main() {
 
 #[cfg(target_os = "windows")]
 fn main() {
-    eprintln!("fork_writer helper is Unix-only in this test crate");
+    use std::process::Command;
+
+    let mode = std::env::args().nth(1).unwrap_or_else(|| "parent".to_string());
+    match mode.as_str() {
+        "parent" => {
+            println!("parent:before-fork");
+            let status = Command::new(std::env::current_exe().expect("current exe"))
+                .arg("child")
+                .status()
+                .expect("spawn child");
+            if !status.success() {
+                eprintln!("child process failed: {:?}", status);
+                std::process::exit(1);
+            }
+            println!("parent:after-wait");
+        }
+        "child" => {
+            println!("child:direct-stdout");
+            eprintln!("child:direct-stderr");
+            let status = Command::new(std::env::current_exe().expect("current exe"))
+                .arg("grandchild")
+                .status()
+                .expect("spawn grandchild");
+            if !status.success() {
+                eprintln!("grandchild process failed: {:?}", status);
+                std::process::exit(1);
+            }
+        }
+        "grandchild" => {
+            println!("grandchild:stdout");
+            eprintln!("grandchild:stderr");
+        }
+        other => {
+            eprintln!("unknown mode: {}", other);
+            std::process::exit(2);
+        }
+    }
 }
