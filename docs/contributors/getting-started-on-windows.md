@@ -218,6 +218,23 @@ We ship a local Spack repository to add newer versions needed by this repo:
 - `spack/repo/spack_repo/agent_harbor/packages/node_js/package.py` (adds 24.13.0)
 - `spack/repo/spack_repo/agent_harbor/packages/just/package.py` (adds 1.46.0)
 
+## AgentFS WinFSP control path (Windows)
+
+Windows AgentFS control-plane flows now use the WinFSP control file:
+
+- `<mount-drive>:\.agentfs\control`
+
+When testing provider-core behavior on Windows, set `AGENTFS_CONTROL_PATH` explicitly if the
+current directory is not inside the AgentFS mount:
+
+```powershell
+$env:AGENTFS_CONTROL_PATH = "X:\.agentfs\control"
+.\scripts\env.ps1 -Command "cargo test -p ah-fs-snapshots provider_core_behavior_agentfs_windows --no-default-features --features agentfs,git -- --nocapture"
+```
+
+If `AGENTFS_CONTROL_PATH` is unset, the test probes `<cwd>\.agentfs\control` and skips with a
+clear message when no control file is present.
+
 The environment includes this repo via `spack/spack.yaml`:
 
 ```
