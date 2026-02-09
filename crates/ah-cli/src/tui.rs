@@ -1396,16 +1396,40 @@ controlling TTY is available for tmux.",
             }
         }
 
-        // WheelUpPane: scroll support for panes WITHOUT application mouse tracking.
+        // MouseDown1Pane in copy-mode: prevent left-click from exiting copy-mode.
         //
-        // When a pane has mouse tracking enabled (mouse_any_flag=1), tmux automatically
-        // forwards scroll events to the application, bypassing all key bindings. This
-        // binding therefore only fires for panes where the application does NOT handle
-        // mouse events (e.g., plain shell panes with scrollback history).
+        // The default tmux behavior for MouseDown1Pane in copy-mode tables varies
+        // by version and may clear the selection or exit copy-mode entirely, which
+        // makes text highlights disappear when clicking after a drag-select.
+        // Override to just select-pane (no-op for focus) so copy-mode stays open.
+        //
+        // Users can still exit copy-mode with Escape or 'q'.
+        for table in &["copy-mode", "copy-mode-vi"] {
+            let status = std::process::Command::new("tmux")
+                .args(["bind-key", "-T", table, "MouseDown1Pane", "select-pane"])
+                .status()
+                .with_context(|| format!("Failed to bind tmux MouseDown1Pane in {table}"))?;
+            if !status.success() {
+                anyhow::bail!("tmux bind-key failed for MouseDown1Pane in {table}");
+            }
+        }
+
+        // WheelUpPane / WheelDownPane: scroll support for panes WITHOUT application
+        // mouse tracking (mouse_any_flag=0). Panes with mouse tracking get scroll events
+        // forwarded directly by tmux, bypassing these bindings entirely.
+        //
+        // Alternate-screen panes (our session viewer TUI) have NO tmux scrollback
+        // buffer, so entering copy-mode is useless there. Instead we send Ctrl+Up/Down
+        // keystrokes that the session viewer interprets as 3-line scroll operations.
+        //
+        // Normal panes (shell, etc.) use the traditional copy-mode approach.
         //
         // Priority:
-        //   1. Already in copy-mode → replay scroll into copy-mode.
-        //   2. Normal pane → enter copy-mode and replay for tmux scrollback navigation.
+        //   1. Alternate screen → send Ctrl+Up/Down to the application.
+        //   2. Already in copy-mode → replay scroll into copy-mode.
+        //   3. Normal pane → enter copy-mode and replay for tmux scrollback navigation.
+        //
+        // Ref: tmux(1) — #{alternate_on} format variable
         let status = std::process::Command::new("tmux")
             .args([
                 "bind-key",
@@ -1414,9 +1438,9 @@ controlling TTY is available for tmux.",
                 "WheelUpPane",
                 "if-shell",
                 "-F",
-                "#{pane_in_mode}",
-                "send-keys -M",
-                "select-pane -t =; copy-mode -e; send-keys -M",
+                "#{alternate_on}",
+                "send-keys C-Up",
+                "if-shell -F '#{pane_in_mode}' 'send-keys -M' 'select-pane -t =; copy-mode -e; send-keys -M'",
             ])
             .status()
             .context("Failed to bind tmux WheelUpPane")?;
@@ -1424,7 +1448,6 @@ controlling TTY is available for tmux.",
             anyhow::bail!("tmux bind-key failed for WheelUpPane");
         }
 
-        // WheelDownPane: same logic as WheelUpPane (only fires for non-mouse-tracking panes).
         let status = std::process::Command::new("tmux")
             .args([
                 "bind-key",
@@ -1433,9 +1456,9 @@ controlling TTY is available for tmux.",
                 "WheelDownPane",
                 "if-shell",
                 "-F",
-                "#{pane_in_mode}",
-                "send-keys -M",
-                "select-pane -t =",
+                "#{alternate_on}",
+                "send-keys C-Down",
+                "if-shell -F '#{pane_in_mode}' 'send-keys -M' 'select-pane -t =; copy-mode -e; send-keys -M'",
             ])
             .status()
             .context("Failed to bind tmux WheelDownPane")?;
@@ -1970,21 +1993,40 @@ printf '%s\n' "$*" >> "$FAKE_TMUX_LOG_FILE"
             "expected TripleClick1Pane to select pane without forwarding (log: {log_hint})"
         );
 
-        // WheelUpPane: only fires for non-mouse-tracking panes (tmux auto-forwards
-        // scroll to panes with mouse_any_flag). Uses #{pane_in_mode} for copy-mode support.
+        // WheelUpPane: uses #{alternate_on} to detect alternate-screen panes (our TUI).
+        // Alternate-screen → Ctrl+Up (3-line scroll). Normal pane → copy-mode scroll.
         assert!(
-            tmux_log.contains("bind-key -T root WheelUpPane if-shell -F #{pane_in_mode}"),
-            "expected WheelUpPane to check pane_in_mode for copy-mode (log: {log_hint})"
+            tmux_log.contains("bind-key -T root WheelUpPane if-shell -F #{alternate_on}"),
+            "expected WheelUpPane to check alternate_on first (log: {log_hint})"
+        );
+        assert!(
+            tmux_log.contains("send-keys C-Up"),
+            "expected WheelUpPane to send C-Up for alternate-screen panes (log: {log_hint})"
         );
         assert!(
             tmux_log.contains("copy-mode -e; send-keys -M"),
-            "expected WheelUpPane to enter copy-mode and replay wheel for plain panes (log: {log_hint})"
+            "expected WheelUpPane fallback to enter copy-mode for normal panes (log: {log_hint})"
         );
 
-        // WheelDownPane: same pane_in_mode check as WheelUpPane.
+        // WheelDownPane: same #{alternate_on} check as WheelUpPane.
         assert!(
-            tmux_log.contains("bind-key -T root WheelDownPane if-shell -F #{pane_in_mode}"),
-            "expected WheelDownPane to check pane_in_mode for copy-mode (log: {log_hint})"
+            tmux_log.contains("bind-key -T root WheelDownPane if-shell -F #{alternate_on}"),
+            "expected WheelDownPane to check alternate_on first (log: {log_hint})"
+        );
+        assert!(
+            tmux_log.contains("send-keys C-Down"),
+            "expected WheelDownPane to send C-Down for alternate-screen panes (log: {log_hint})"
+        );
+
+        // MouseDown1Pane in copy-mode: prevents click from exiting copy-mode, keeping
+        // text highlights visible until Escape/q is pressed.
+        assert!(
+            tmux_log.contains("bind-key -T copy-mode MouseDown1Pane select-pane"),
+            "expected MouseDown1Pane in copy-mode to just select-pane (log: {log_hint})"
+        );
+        assert!(
+            tmux_log.contains("bind-key -T copy-mode-vi MouseDown1Pane select-pane"),
+            "expected MouseDown1Pane in copy-mode-vi to just select-pane (log: {log_hint})"
         );
 
         // MouseDragEnd1Pane: keep copy-mode open after text selection (copy-selection
