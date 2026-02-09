@@ -5,7 +5,8 @@
 //!
 //! This module provides the wiring between the command trace infrastructure (shim)
 //! and the TUI's SessionEvent channel. When commands are executed under the shim
-//! (via LD_PRELOAD on Linux or DYLD_INSERT_LIBRARIES on macOS), the shim sends
+//! (via LD_PRELOAD on Linux, DYLD_INSERT_LIBRARIES on macOS, or DLL injection on
+//! Windows), the shim sends
 //! trace events to a CommandTraceServer. This bridge converts those events to
 //! SessionEvents and broadcasts them through the TaskManager channel.
 //!
@@ -21,7 +22,7 @@
 //!                                                  |
 //! +----------+      +-------------------+    +-----+------+
 //! |  Shim    | ---> | CommandTraceServer| -> |   Bridge   |
-//! | (process)|      |  (Unix socket)    |    | (converts) |
+//! | (process)|      | (platform IPC)    |    | (converts) |
 //! +----------+      +-------------------+    +------------+
 //! ```
 //!
@@ -74,7 +75,7 @@ use tracing::{debug, error, info};
 /// Configuration for the command trace bridge.
 #[derive(Debug, Clone)]
 pub struct CommandTraceBridgeConfig {
-    /// Path to the Unix socket where the CommandTraceServer will listen.
+    /// Path to the IPC endpoint where the CommandTraceServer will listen.
     /// This path should be passed to commands via the AH_CMDTRACE_SOCKET
     /// environment variable when launching them under the shim.
     pub socket_path: PathBuf,
@@ -102,7 +103,7 @@ pub struct CommandTraceBridge {
 impl CommandTraceBridge {
     /// Start the command trace bridge.
     ///
-    /// This creates a Unix socket at the configured path and starts listening
+    /// This creates a platform IPC endpoint at the configured path and starts listening
     /// for trace events from the shim. Events are converted to SessionEvents
     /// and broadcast through the provided sender.
     ///
@@ -118,7 +119,7 @@ impl CommandTraceBridge {
     ///
     /// # Errors
     ///
-    /// Returns an error if the socket cannot be created (e.g., permission denied,
+    /// Returns an error if the IPC endpoint cannot be created (e.g., permission denied,
     /// path too long, or directory doesn't exist).
     pub async fn start(
         config: CommandTraceBridgeConfig,
@@ -189,6 +190,7 @@ impl CommandTraceBridge {
 
         // Clean up socket file (CommandTraceServer also does this in Drop,
         // but we do it explicitly in case the task was aborted)
+        #[cfg(unix)]
         let _ = std::fs::remove_file(&self.socket_path);
 
         info!(
@@ -250,6 +252,7 @@ impl Drop for CommandTraceBridge {
         }
 
         // Clean up socket file
+        #[cfg(unix)]
         let _ = std::fs::remove_file(&self.socket_path);
     }
 }
@@ -447,8 +450,20 @@ pub fn shim_environment_vars(socket_path: &Path, shim_path: &Path) -> Vec<(Strin
     ]
 }
 
+/// Create environment variables needed for command trace shim injection (Windows).
+#[cfg(target_os = "windows")]
+pub fn shim_environment_vars(socket_path: &Path, _shim_path: &Path) -> Vec<(String, String)> {
+    vec![
+        ("AH_CMDTRACE_ENABLED".to_string(), "1".to_string()),
+        (
+            "AH_CMDTRACE_SOCKET".to_string(),
+            socket_path.to_string_lossy().to_string(),
+        ),
+    ]
+}
+
 /// Create environment variables needed for command trace shim injection (fallback).
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
 pub fn shim_environment_vars(socket_path: &Path, _shim_path: &Path) -> Vec<(String, String)> {
     tracing::warn!("Command trace shim not supported on this platform");
     vec![
