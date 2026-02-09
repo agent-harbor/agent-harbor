@@ -59,27 +59,27 @@ REPO_ARG=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --skip-gui)
-      SKIP_GUI=true
-      shift
-      ;;
-    --help|-h)
-      echo "Usage: $0 [--skip-gui] <repo-path-or-url>"
-      echo ""
-      echo "Options:"
-      echo "  --skip-gui    Skip verification of agent-harbor-gui package"
-      echo "  --help, -h    Show this help message"
-      exit 0
-      ;;
-    -*)
-      echo "Unknown option: $1" >&2
-      echo "Usage: $0 [--skip-gui] <repo-path-or-url>" >&2
-      exit 1
-      ;;
-    *)
-      REPO_ARG="$1"
-      shift
-      ;;
+  --skip-gui)
+    SKIP_GUI=true
+    shift
+    ;;
+  --help | -h)
+    echo "Usage: $0 [--skip-gui] <repo-path-or-url>"
+    echo ""
+    echo "Options:"
+    echo "  --skip-gui    Skip verification of agent-harbor-gui package"
+    echo "  --help, -h    Show this help message"
+    exit 0
+    ;;
+  -*)
+    echo "Unknown option: $1" >&2
+    echo "Usage: $0 [--skip-gui] <repo-path-or-url>" >&2
+    exit 1
+    ;;
+  *)
+    REPO_ARG="$1"
+    shift
+    ;;
   esac
 done
 

@@ -82,7 +82,10 @@ path = "../ah-config-types"
 [dev-dependencies]
 ah-repo = { workspace = true }
 llm-api-proxy = { workspace = true }
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+reqwest = { version = "0.12", default-features = false, features = [
+  "json",
+  "rustls-tls",
+] }
 serial_test = "3"
 tempfile = "3.8"
 tokio-util = { version = "0.7", features = ["compat"] }

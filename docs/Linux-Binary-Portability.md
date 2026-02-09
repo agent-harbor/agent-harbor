@@ -134,11 +134,11 @@ binary and set RPATH accordingly.
 
 **Required libraries for `ah`:**
 
-| Library      | Reason                                               |
-| ------------ | ---------------------------------------------------- |
-| libssl       | TLS support via native-tls/openssl-sys               |
-| libcrypto    | Cryptographic operations via OpenSSL                 |
-| libseccomp   | Linux sandbox seccomp-bpf filtering                  |
+| Library    | Reason                                 |
+| ---------- | -------------------------------------- |
+| libssl     | TLS support via native-tls/openssl-sys |
+| libcrypto  | Cryptographic operations via OpenSSL   |
+| libseccomp | Linux sandbox seccomp-bpf filtering    |
 
 **Implementation strategy:**
 
@@ -194,12 +194,12 @@ However, this approach has blockers:
 
 ## Current Status
 
-| Component             | Approach           | Status    |
-| --------------------- | ------------------ | --------- |
-| agentfs-fuse          | Simple patchelf    | Done      |
-| ah-followerd          | Simple patchelf    | Done      |
-| ah CLI                | Bundled libraries  | Done      |
-| ah-fs-snapshots-daemon| Bundled libraries  | Done      |
+| Component              | Approach          | Status |
+| ---------------------- | ----------------- | ------ |
+| agentfs-fuse           | Simple patchelf   | Done   |
+| ah-followerd           | Simple patchelf   | Done   |
+| ah CLI                 | Bundled libraries | Done   |
+| ah-fs-snapshots-daemon | Bundled libraries | Done   |
 
 ## Completed Work
 

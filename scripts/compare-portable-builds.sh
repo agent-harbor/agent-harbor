@@ -52,14 +52,26 @@ BUILD_MUSL=false
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --build) DO_BUILD=true; shift ;;
-    --analyze-only) ANALYZE_ONLY=true; shift ;;
-    --musl) BUILD_MUSL=true; shift ;;
-    --help|-h)
-      echo "Usage: $0 [--build] [--analyze-only] [--musl]"
-      exit 0
-      ;;
-    *) echo "Unknown option: $1" >&2; exit 1 ;;
+  --build)
+    DO_BUILD=true
+    shift
+    ;;
+  --analyze-only)
+    ANALYZE_ONLY=true
+    shift
+    ;;
+  --musl)
+    BUILD_MUSL=true
+    shift
+    ;;
+  --help | -h)
+    echo "Usage: $0 [--build] [--analyze-only] [--musl]"
+    exit 0
+    ;;
+  *)
+    echo "Unknown option: $1" >&2
+    exit 1
+    ;;
   esac
 done
 

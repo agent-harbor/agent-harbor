@@ -3116,8 +3116,7 @@ fn send_fd_via_scmsg(stream: &UnixStream, fd: RawFd) -> Result<(), String> {
     unsafe {
         // Note: cmsg_len type also differs between libc implementations.
         // Using CMSG_LEN and `as _` for portability.
-        (*cmsg).cmsg_len =
-            libc::CMSG_LEN(std::mem::size_of::<RawFd>() as libc::c_uint) as _;
+        (*cmsg).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<RawFd>() as libc::c_uint) as _;
         (*cmsg).cmsg_level = libc::SOL_SOCKET;
         (*cmsg).cmsg_type = libc::SCM_RIGHTS;
         *(libc::CMSG_DATA(cmsg) as *mut RawFd) = fd;
@@ -3192,8 +3191,7 @@ pub fn send_fd_response(stream: &UnixStream, response: &Response, fd: RawFd) -> 
     unsafe {
         // Note: cmsg_len type also differs between libc implementations.
         // Using CMSG_LEN and `as _` for portability.
-        (*cmsg).cmsg_len =
-            libc::CMSG_LEN(std::mem::size_of::<RawFd>() as libc::c_uint) as _;
+        (*cmsg).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<RawFd>() as libc::c_uint) as _;
         (*cmsg).cmsg_level = libc::SOL_SOCKET;
         (*cmsg).cmsg_type = libc::SCM_RIGHTS;
         *(libc::CMSG_DATA(cmsg) as *mut RawFd) = fd;

@@ -35,11 +35,11 @@ CI/CD pipeline uses this key to sign packages during the release process.
 
 ## Prerequisites
 
-| Requirement                  | Notes                                                  |
-| ---------------------------- | ------------------------------------------------------ |
-| GPG 2.x installed            | `gpg --version` (included in Nix dev shell)            |
-| GitHub repository admin      | For managing repository secrets                        |
-| Secure workstation           | Key generation should happen on a trusted machine      |
+| Requirement             | Notes                                             |
+| ----------------------- | ------------------------------------------------- |
+| GPG 2.x installed       | `gpg --version` (included in Nix dev shell)       |
+| GitHub repository admin | For managing repository secrets                   |
+| Secure workstation      | Key generation should happen on a trusted machine |
 
 ## Step 1 — Generate the GPG Signing Key
 
@@ -56,14 +56,14 @@ gpg --full-generate-key
 
 When prompted, select the following options:
 
-| Prompt               | Recommended Value                                          |
-| -------------------- | ---------------------------------------------------------- |
-| Key type             | `RSA and RSA` (option 1)                                   |
-| Key size             | `4096` bits                                                |
-| Expiration           | `0` (no expiration) or `2y` (for key rotation schedule)    |
-| Real name            | `Agent Harbor Signing Key`                                 |
-| Email                | `security@agent-harbor.com`                                |
-| Passphrase           | Strong passphrase (will be stored in GitHub Secrets)       |
+| Prompt     | Recommended Value                                       |
+| ---------- | ------------------------------------------------------- |
+| Key type   | `RSA and RSA` (option 1)                                |
+| Key size   | `4096` bits                                             |
+| Expiration | `0` (no expiration) or `2y` (for key rotation schedule) |
+| Real name  | `Agent Harbor Signing Key`                              |
+| Email      | `security@agent-harbor.com`                             |
+| Passphrase | Strong passphrase (will be stored in GitHub Secrets)    |
 
 ### Verify the Key Was Created
 
@@ -129,11 +129,11 @@ shred -u agent-harbor-signing-key.asc gpg-key-base64.txt
 Add these secrets to the GitHub repository (Settings > Secrets and variables >
 Actions):
 
-| Secret            | Value                                        | How to Obtain                              |
-| ----------------- | -------------------------------------------- | ------------------------------------------ |
-| `GPG_SIGNING_KEY` | Contents of `gpg-key-base64.txt`             | Base64-encoded private key from Step 1     |
-| `GPG_KEY_ID`      | 40-character fingerprint (no spaces)         | `gpg --list-keys --keyid-format long`      |
-| `GPG_PASSPHRASE`  | Passphrase used during key generation        | From key generation (Step 1)               |
+| Secret            | Value                                 | How to Obtain                          |
+| ----------------- | ------------------------------------- | -------------------------------------- |
+| `GPG_SIGNING_KEY` | Contents of `gpg-key-base64.txt`      | Base64-encoded private key from Step 1 |
+| `GPG_KEY_ID`      | 40-character fingerprint (no spaces)  | `gpg --list-keys --keyid-format long`  |
+| `GPG_PASSPHRASE`  | Passphrase used during key generation | From key generation (Step 1)           |
 
 ### Adding Secrets via GitHub UI
 

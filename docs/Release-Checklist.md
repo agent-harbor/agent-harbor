@@ -10,12 +10,12 @@ This is a one-time setup that enables all subsequent releases. See the detailed 
 
 ### Setup Guides
 
-| Component                     | Guide                                                                                 |
-| ----------------------------- | ------------------------------------------------------------------------------------- |
-| GPG key for package signing   | [How to Set Up Linux Package Signing](contributors/how-to-set-up-linux-package-signing.md) |
-| Cloudflare R2 repositories    | [How to Set Up Cloudflare Repositories](contributors/how-to-set-up-cloudflare-repositories.md) |
-| Install script hosting        | [How to Set Up Install Script Hosting](contributors/how-to-set-up-install-script-hosting.md) |
-| macOS code signing            | [How to Set Up Production Code Signing](contributors/how-to-set-up-production-code-signing.md) |
+| Component                   | Guide                                                                                          |
+| --------------------------- | ---------------------------------------------------------------------------------------------- |
+| GPG key for package signing | [How to Set Up Linux Package Signing](contributors/how-to-set-up-linux-package-signing.md)     |
+| Cloudflare R2 repositories  | [How to Set Up Cloudflare Repositories](contributors/how-to-set-up-cloudflare-repositories.md) |
+| Install script hosting      | [How to Set Up Install Script Hosting](contributors/how-to-set-up-install-script-hosting.md)   |
+| macOS code signing          | [How to Set Up Production Code Signing](contributors/how-to-set-up-production-code-signing.md) |
 
 ### First Release Verification
 
