@@ -929,6 +929,7 @@ DESCRIPTION
   Perform diagnostic health checks for configured agent tools, filesystem snapshot providers, and runtime environment.
 
 OPTIONS
+  --self-test                  Run quick installation self-test (verify binaries, Node.js, FUSE, sandbox)
   --supported-agents <all|codex|claude|cursor|windsurf|zed|copilot|...>
                                Supported agent types (default: all)
   --check-agent-credentials <skip|check|debug>
@@ -938,6 +939,15 @@ OPTIONS
 ```
 
 Behavior:
+
+- **Installation Self-Test** (`--self-test`): Runs quick verification that all installed components work correctly. This is ideal for verifying package installation. Tests include:
+  - Binary execution tests (ah, ah-fs-snapshots-daemon, agentfs-fuse, codex, codex-acp, claude-code-acp)
+  - Node.js availability check for claude-code-acp
+  - FUSE availability check (fusermount3)
+  - Sandbox smoke test (verifies namespace creation and libseccomp work)
+  - Snapshot daemon connectivity check (if daemon is running)
+
+  The self-test completes in under 2 seconds and exits with non-zero code if any critical test fails. Skipped tests (e.g., binaries not in PATH, daemon not running) do not cause failure.
 
 - Performs diagnostic health checks for the presence and login/auth status of configured agentic tools (e.g., Codex, Claude, Cursor, Windsurf, Copilot, OpenHands). For each tool, detect CLI/SDK presence and attempt a lightweight auth status probe (non‑destructive). Honors `supported-agents` from config/flags; default is `all`.
 

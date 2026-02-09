@@ -102,6 +102,68 @@ if [[ "$(uname -s)" != "Linux" ]]; then
   exit 1
 fi
 
+# Additional binaries that should be symlinked in /usr/bin
+# The NixOS bundler only creates a symlink for mainProgram (ah)
+# We need to add symlinks for these important binaries
+ADDITIONAL_CLI_BINARIES="ah-fs-snapshots-daemon codex codex-acp claude-code-acp"
+
+# Post-process deb package to add additional /usr/bin symlinks
+# The NixOS bundler only symlinks the mainProgram, but we need all CLI tools accessible
+add_deb_symlinks() {
+  local deb_file="$1"
+  local binaries="$2"
+  local temp_dir
+
+  temp_dir=$(mktemp -d)
+  trap "rm -rf '${temp_dir}'" EXIT
+
+  echo "  Adding symlinks for: ${binaries}"
+
+  # Extract the deb package
+  dpkg-deb -R "${deb_file}" "${temp_dir}/pkg"
+
+  # Find the main binary to get the store path
+  local ah_target
+  ah_target=$(readlink -f "${temp_dir}/pkg/usr/bin/ah" 2>/dev/null || true)
+  if [[ -z "${ah_target}" ]]; then
+    echo "  Warning: Could not find /usr/bin/ah target, skipping symlink addition"
+    return 0
+  fi
+
+  # Extract the store path (e.g., /nix/store/xxx-agent-harbor-cli)
+  local store_path
+  store_path=$(echo "${ah_target}" | sed 's|/bin/ah$||')
+
+  # Add symlinks for additional binaries
+  for bin in ${binaries}; do
+    local target="${store_path}/bin/${bin}"
+    if [[ -e "${temp_dir}/pkg${target}" ]]; then
+      ln -sf "${target}" "${temp_dir}/pkg/usr/bin/${bin}"
+      echo "    Added: /usr/bin/${bin} -> ${target}"
+    else
+      echo "    Warning: ${target} not found in package, skipping"
+    fi
+  done
+
+  # Repack the deb
+  dpkg-deb -b "${temp_dir}/pkg" "${deb_file}.new"
+  mv "${deb_file}.new" "${deb_file}"
+
+  trap - EXIT
+  rm -rf "${temp_dir}"
+}
+
+# Post-process rpm package to add additional /usr/bin symlinks
+add_rpm_symlinks() {
+  local rpm_file="$1"
+  local binaries="$2"
+
+  # RPM post-processing is more complex, would need rpm2cpio + cpio + rpmbuild
+  # For now, print a note
+  echo "  Note: RPM symlink addition not yet implemented"
+  echo "  Binaries available via: /nix/store/<hash>-agent-harbor-cli/bin/<binary>"
+}
+
 # Helper function to bundle a single package
 # M18: Output links now include -nix suffix to distinguish from lightweight packages
 bundle_package() {
@@ -123,6 +185,40 @@ bundle_package() {
     nix bundle --bundler .#toAppImageNS ".#${pkg}" -o "${output}"
     ;;
   esac
+
+  # Post-process to add additional symlinks for CLI packages
+  if [[ "${pkg}" == "agent-harbor-cli" ]] || [[ "${pkg}" == "agent-harbor" ]]; then
+    local pkg_file
+    pkg_file=$(find "$(realpath "${output}")" -name "*.${format}" 2>/dev/null | head -1)
+
+    if [[ -n "${pkg_file}" ]] && [[ -f "${pkg_file}" ]]; then
+      # Copy to writable location for modification
+      local pkg_copy="${output}.pkg.${format}"
+      cp "${pkg_file}" "${pkg_copy}"
+
+      case "${format}" in
+      deb)
+        if command -v dpkg-deb >/dev/null 2>&1; then
+          add_deb_symlinks "${pkg_copy}" "${ADDITIONAL_CLI_BINARIES}"
+          # Replace the original symlink with the modified package
+          rm -f "${output}"
+          mkdir -p "$(dirname "${output}")"
+          mv "${pkg_copy}" "${output}/$(basename "${pkg_file}")" 2>/dev/null || {
+            mkdir -p "${output}"
+            mv "${pkg_copy}" "${output}/$(basename "${pkg_file}")"
+          }
+        else
+          echo "  Note: dpkg-deb not available, skipping symlink addition"
+          rm -f "${pkg_copy}"
+        fi
+        ;;
+      rpm)
+        add_rpm_symlinks "${pkg_copy}" "${ADDITIONAL_CLI_BINARIES}"
+        rm -f "${pkg_copy}"
+        ;;
+      esac
+    fi
+  fi
 
   echo "Done. Package created at: ${output}"
 }

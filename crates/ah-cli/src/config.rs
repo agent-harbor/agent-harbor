@@ -1111,6 +1111,7 @@ editor = "vim"
 
         // Test Health subcommand with supported_agents option
         let health_args = HealthArgs {
+            self_test: false,
             supported_agents: Some(vec!["codex".to_string(), "claude".to_string()]),
             json: false,
             check_agent_credentials: crate::health::AgentCredentialCheck::Check,

@@ -7,8 +7,11 @@
 mod agents;
 mod formatters;
 mod fs_snapshot;
+mod self_test;
 mod terminal;
 mod types;
+
+pub use self_test::{run_self_test, SelfTestReport};
 
 use crate::SubcommandOverrides;
 use clap::Args;
@@ -31,6 +34,18 @@ pub enum AgentCredentialCheck {
 #[derive(Args, Debug)]
 #[command(about = "Perform diagnostic health checks")]
 pub struct HealthArgs {
+    /// Run quick installation self-test
+    ///
+    /// Verifies that all installed components work correctly:
+    /// - Binary execution tests (ah, codex, codex-acp, claude-code-acp)
+    /// - Node.js availability for claude-code-acp
+    /// - FUSE availability
+    /// - Sandbox smoke test
+    ///
+    /// This is ideal for verifying package installation.
+    #[arg(long, help = "Run quick installation self-test")]
+    pub(crate) self_test: bool,
+
     /// Supported agent types to check (default: all)
     #[arg(
         long,
@@ -64,6 +79,11 @@ pub struct HealthArgs {
 impl HealthArgs {
     /// Run the health check command
     pub async fn run(self) -> anyhow::Result<()> {
+        // Handle self-test mode
+        if self.self_test {
+            return self.run_self_test().await;
+        }
+
         info!("Starting health check");
 
         // Collect terminal environment info with versions
@@ -138,6 +158,27 @@ impl HealthArgs {
         }
 
         info!("Health check completed successfully");
+        Ok(())
+    }
+
+    /// Run the quick installation self-test
+    async fn run_self_test(&self) -> anyhow::Result<()> {
+        info!("Starting installation self-test");
+
+        let report = self_test::run_self_test().await;
+
+        if self.json {
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        } else {
+            print!("{}", self_test::format_human_readable(&report));
+        }
+
+        if !report.passed {
+            info!("Self-test failed");
+            std::process::exit(1);
+        }
+
+        info!("Self-test completed successfully");
         Ok(())
     }
 }
