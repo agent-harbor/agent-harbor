@@ -43,6 +43,7 @@ SUMMARY_FILE="${QA_DIR}/summary.txt"
 
 AH_BINARY="${REPO_ROOT}/target/release/ah"
 TMUX_SESSION="ah-arena-qa"
+TMUX_SOCKET="ah-dev"  # Separate tmux server for dev/QA isolation from the release dashboard
 TERMINAL_WIDTH=200
 TERMINAL_HEIGHT=50
 FUZZ_ITERATIONS=3
@@ -131,13 +132,13 @@ rand_range() {
 # Send keys to the dashboard tmux pane (window 0, pane 0).
 # Adds a small settle delay after each send.
 send_keys() {
-    tmux send-keys -t "${TMUX_SESSION}:0.0" "$@"
+    tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:0.0" "$@"
     sleep_ms "$ACTION_SETTLE_MS"
 }
 
 # Send literal text (no key name interpretation).
 send_literal() {
-    tmux send-keys -t "${TMUX_SESSION}:0.0" -l "$@"
+    tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:0.0" -l "$@"
     sleep_ms "$ACTION_SETTLE_MS"
 }
 
@@ -148,31 +149,31 @@ send_mouse_click() {
     local col="$1" row="$2"
     local press=$'\x1b'"[<0;${col};${row}M"
     local release=$'\x1b'"[<0;${col};${row}m"
-    tmux send-keys -t "${TMUX_SESSION}:0.0" -l "${press}"
+    tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:0.0" -l "${press}"
     sleep_ms 50
-    tmux send-keys -t "${TMUX_SESSION}:0.0" -l "${release}"
+    tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:0.0" -l "${release}"
     sleep_ms "$ACTION_SETTLE_MS"
 }
 
 # Capture the dashboard pane content (plain text).
 capture_pane() {
-    tmux capture-pane -t "${TMUX_SESSION}:0.0" -p 2>/dev/null || true
+    tmux -L "${TMUX_SOCKET}" capture-pane -t "${TMUX_SESSION}:0.0" -p 2>/dev/null || true
 }
 
 # Capture dashboard with escape sequences (for color analysis).
 capture_pane_raw() {
-    tmux capture-pane -t "${TMUX_SESSION}:0.0" -p -e 2>/dev/null || true
+    tmux -L "${TMUX_SOCKET}" capture-pane -t "${TMUX_SESSION}:0.0" -p -e 2>/dev/null || true
 }
 
 # List all tmux windows in the QA session.
 list_windows() {
-    tmux list-windows -t "${TMUX_SESSION}" -F "#{window_index}:#{window_name}" 2>/dev/null || true
+    tmux -L "${TMUX_SOCKET}" list-windows -t "${TMUX_SESSION}" -F "#{window_index}:#{window_name}" 2>/dev/null || true
 }
 
 # List panes in a window.
 list_panes_in_window() {
     local win_idx="$1"
-    tmux list-panes -t "${TMUX_SESSION}:${win_idx}" -F "#{pane_index}:#{pane_title}" 2>/dev/null || true
+    tmux -L "${TMUX_SOCKET}" list-panes -t "${TMUX_SESSION}:${win_idx}" -F "#{pane_index}:#{pane_title}" 2>/dev/null || true
 }
 
 # Wait for a pattern to appear in the dashboard pane.
@@ -244,14 +245,16 @@ poll_stability() {
 start_dashboard() {
     info "Starting dashboard in tmux session '${TMUX_SESSION}' (${TERMINAL_WIDTH}x${TERMINAL_HEIGHT})"
 
-    # Kill any existing session with this name
-    tmux kill-session -t "${TMUX_SESSION}" 2>/dev/null || true
+    # Kill any existing session with this name on the isolated tmux server
+    tmux -L "${TMUX_SOCKET}" kill-session -t "${TMUX_SESSION}" 2>/dev/null || true
     sleep 1
 
-    # Create a new detached session with the requested terminal size
-    tmux new-session -d -s "${TMUX_SESSION}" \
+    # Create a new detached session on the isolated tmux server.
+    # Pass all isolation env vars so the dashboard's cleanup functions and task manager
+    # socket don't collide with a simultaneously running release dashboard.
+    tmux -L "${TMUX_SOCKET}" new-session -d -s "${TMUX_SESSION}" \
         -x "$TERMINAL_WIDTH" -y "$TERMINAL_HEIGHT" \
-        "AH_HOME='${QA_DIR}/ah_home' TMUX_TEST_SESSION='${TMUX_SESSION}' ${AH_BINARY} tui dashboard 2>'${QA_DIR}/dashboard-stderr.log'"
+        "AH_HOME='${QA_DIR}/ah_home' TMUX_TEST_SESSION='${TMUX_SESSION}' TMUX_TEST_SOCKET='${TMUX_SOCKET}' AH_SOCKET_DIR='${QA_DIR}/sockets' ${AH_BINARY} tui dashboard 2>'${QA_DIR}/dashboard-stderr.log'"
 
     # Wait for the dashboard to initialize (look for the textarea or "New Task")
     if ! wait_for_pattern "New Task|ARENA|Go" 15; then
@@ -265,7 +268,7 @@ start_dashboard() {
 # Stop the dashboard and clean up the tmux session.
 stop_dashboard() {
     info "Stopping dashboard"
-    tmux kill-session -t "${TMUX_SESSION}" 2>/dev/null || true
+    tmux -L "${TMUX_SOCKET}" kill-session -t "${TMUX_SESSION}" 2>/dev/null || true
     sleep 1
 }
 
@@ -490,18 +493,18 @@ reprompt_agent_in_window() {
     info "Reprompting agent in window $win_idx with: $prompt_text"
 
     # Switch to agent window
-    tmux select-window -t "${TMUX_SESSION}:${win_idx}"
+    tmux -L "${TMUX_SOCKET}" select-window -t "${TMUX_SESSION}:${win_idx}"
     sleep_ms 500
 
     # Type the reprompt text and send Enter
-    tmux send-keys -t "${TMUX_SESSION}:${win_idx}" -l "$prompt_text"
+    tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${win_idx}" -l "$prompt_text"
     sleep_ms 200
-    tmux send-keys -t "${TMUX_SESSION}:${win_idx}" Enter
+    tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${win_idx}" Enter
     sleep_ms 500
 
     # Return to dashboard via F1 (if F1 binding is installed)
     # Fallback: select window 0 directly
-    tmux select-window -t "${TMUX_SESSION}:0"
+    tmux -L "${TMUX_SOCKET}" select-window -t "${TMUX_SESSION}:0"
     sleep_ms 500
 }
 
@@ -521,15 +524,15 @@ reprompt_left() {
         return 1
     fi
     info "Reprompting left agent in window $win_idx pane 0 with: $prompt_text"
-    tmux select-window -t "${TMUX_SESSION}:${win_idx}"
+    tmux -L "${TMUX_SOCKET}" select-window -t "${TMUX_SESSION}:${win_idx}"
     sleep_ms 200
-    tmux select-pane -t "${TMUX_SESSION}:${win_idx}.0"
+    tmux -L "${TMUX_SOCKET}" select-pane -t "${TMUX_SESSION}:${win_idx}.0"
     sleep_ms 300
-    tmux send-keys -t "${TMUX_SESSION}:${win_idx}.0" -l "$prompt_text"
+    tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${win_idx}.0" -l "$prompt_text"
     sleep_ms 200
-    tmux send-keys -t "${TMUX_SESSION}:${win_idx}.0" Enter
+    tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${win_idx}.0" Enter
     sleep_ms 500
-    tmux select-window -t "${TMUX_SESSION}:0"
+    tmux -L "${TMUX_SOCKET}" select-window -t "${TMUX_SESSION}:0"
     sleep_ms 500
 }
 
@@ -544,15 +547,15 @@ reprompt_right() {
         return 1
     fi
     info "Reprompting right agent in window $win_idx pane 1 with: $prompt_text"
-    tmux select-window -t "${TMUX_SESSION}:${win_idx}"
+    tmux -L "${TMUX_SOCKET}" select-window -t "${TMUX_SESSION}:${win_idx}"
     sleep_ms 200
-    tmux select-pane -t "${TMUX_SESSION}:${win_idx}.1"
+    tmux -L "${TMUX_SOCKET}" select-pane -t "${TMUX_SESSION}:${win_idx}.1"
     sleep_ms 300
-    tmux send-keys -t "${TMUX_SESSION}:${win_idx}.1" -l "$prompt_text"
+    tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${win_idx}.1" -l "$prompt_text"
     sleep_ms 200
-    tmux send-keys -t "${TMUX_SESSION}:${win_idx}.1" Enter
+    tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${win_idx}.1" Enter
     sleep_ms 500
-    tmux select-window -t "${TMUX_SESSION}:0"
+    tmux -L "${TMUX_SOCKET}" select-window -t "${TMUX_SESSION}:0"
     sleep_ms 500
 }
 
@@ -1271,6 +1274,7 @@ main() {
     # Create output directories
     mkdir -p "$LOG_DIR"
     mkdir -p "${QA_DIR}/ah_home"
+    mkdir -p "${QA_DIR}/sockets"
     echo "Started: $(date)" > "$SUMMARY_FILE"
     echo "" >> "$SUMMARY_FILE"
 
