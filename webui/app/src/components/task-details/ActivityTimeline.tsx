@@ -40,7 +40,7 @@
  * - https://developer.mozilla.org/en-US/docs/Web/Accessibility/ARIA/Roles/feed_role
  */
 
-import { createSignal, createEffect, createMemo, For, Show, type JSX } from 'solid-js';
+import { createSignal, createEffect, createMemo, onCleanup, For, Show, type JSX } from 'solid-js';
 
 import { useActivityTimeline, type SSEConnectionState } from '~/hooks/useActivityTimeline';
 import {
@@ -56,7 +56,9 @@ import type {
   ActivityTimelineVM,
   ActivityCard as ActivityCardType,
 } from '~/viewmodel/activity-timeline-vm';
+import { TimelineSearchVM } from '~/viewmodel/timeline-search-vm';
 import { ActivityCard } from './ActivityCard';
+import { TimelineSearchOverlay } from './TimelineSearchOverlay';
 import { ThoughtCard } from './cards/ThoughtCard';
 import { RanCard } from './cards/RanCard';
 
@@ -917,6 +919,104 @@ export function ActivityTimeline(props: ActivityTimelineProps): JSX.Element {
     props.onEventSelect?.(eventId);
   };
 
+  // ---------------------------------------------------------------------------
+  // Timeline search (M11)
+  // ---------------------------------------------------------------------------
+
+  const [isSearchOpen, setIsSearchOpen] = createSignal(false);
+  const [searchMatchCount, setSearchMatchCount] = createSignal(0);
+  const [searchCurrentMatch, setSearchCurrentMatch] = createSignal(0);
+  const [searchError, setSearchError] = createSignal<string | null>(null);
+
+  const searchVM = new TimelineSearchVM({
+    getCardContent: (cardId: string) => {
+      const vm = timeline();
+      const card = vm.cards.find(c => c.id === cardId);
+      if (!card) return '';
+      // Extract text content from card for searching
+      const content = card.content as Record<string, unknown>;
+      switch (card.type) {
+        case 'thought':
+          return (content['text'] as string) ?? '';
+        case 'ran':
+          return `${(content['command'] as string) ?? ''} ${(content['output'] as string) ?? ''}`;
+        case 'edited':
+        case 'read':
+        case 'deleted': {
+          const files = (content['files'] as Array<{ path: string }>) ?? [];
+          return files.map(f => f.path).join(' ');
+        }
+        case 'user':
+          return (content['message'] as string) ?? '';
+        case 'completed':
+          return (content['summary'] as string) ?? '';
+        default:
+          return JSON.stringify(content);
+      }
+    },
+    onMatchChange: () => {
+      setSearchMatchCount(searchVM.matchCount);
+      setSearchCurrentMatch(searchVM.currentMatchIndex + 1); // 1-based for display
+    },
+    onMatchesChange: () => {
+      setSearchMatchCount(searchVM.matchCount);
+      setSearchCurrentMatch(searchVM.currentMatchIndex + 1);
+    },
+  });
+
+  // Ctrl+F keyboard handler for search activation
+  const handleGlobalKeyDown = (e: KeyboardEvent) => {
+    if ((e.ctrlKey || e.metaKey) && e.key === 'f') {
+      e.preventDefault();
+      if (!isSearchOpen()) {
+        // Provide card IDs to the search VM
+        const vm = timeline();
+        searchVM.setCardIds(vm.cards.map(c => c.id));
+        searchVM.activate(0);
+        setIsSearchOpen(true);
+      }
+    }
+  };
+
+  if (typeof window !== 'undefined') {
+    window.addEventListener('keydown', handleGlobalKeyDown);
+    onCleanup(() => window.removeEventListener('keydown', handleGlobalKeyDown));
+  }
+
+  // Close search overlay and reset state
+  const handleSearchClose = () => {
+    searchVM.cancel();
+    setIsSearchOpen(false);
+    setSearchMatchCount(0);
+    setSearchCurrentMatch(0);
+    setSearchError(null);
+  };
+
+  // Handle search query / option changes from the overlay
+  const handleSearch = (
+    query: string,
+    options: { caseSensitive: boolean; wholeWord: boolean; regex: boolean },
+  ) => {
+    searchVM.setQuery(query);
+    // Map overlay's `regex` option to VM's `useRegex`
+    searchVM.setOptions({
+      caseSensitive: options.caseSensitive,
+      wholeWord: options.wholeWord,
+      useRegex: options.regex,
+    });
+    // Update card IDs in case new cards arrived
+    const vm = timeline();
+    searchVM.setCardIds(vm.cards.map(c => c.id));
+    searchVM.performSearch();
+    setSearchMatchCount(searchVM.matchCount);
+    setSearchCurrentMatch(searchVM.currentMatchIndex >= 0 ? searchVM.currentMatchIndex + 1 : 0);
+    setSearchError(searchVM.lastSearchError);
+  };
+
+  // ---------------------------------------------------------------------------
+  // Build view props
+  // ---------------------------------------------------------------------------
+
   const classValue = props.class;
   const viewProps: ActivityTimelineViewProps = {
     timeline: timeline(),
@@ -941,7 +1041,29 @@ export function ActivityTimeline(props: ActivityTimelineProps): JSX.Element {
     viewProps.virtualScrollThreshold = props.virtualScrollThreshold;
   }
 
-  return <ActivityTimelineView {...viewProps} />;
+  return (
+    <div class="flex flex-col h-full">
+      <div class="flex-1 min-h-0">
+        <ActivityTimelineView {...viewProps} />
+      </div>
+      <TimelineSearchOverlay
+        isOpen={isSearchOpen()}
+        onClose={handleSearchClose}
+        onSearch={handleSearch}
+        onNext={() => {
+          searchVM.nextMatch();
+          setSearchCurrentMatch(searchVM.currentMatchIndex + 1);
+        }}
+        onPrevious={() => {
+          searchVM.previousMatch();
+          setSearchCurrentMatch(searchVM.currentMatchIndex + 1);
+        }}
+        matchCount={searchMatchCount()}
+        currentMatch={searchCurrentMatch()}
+        error={searchError()}
+      />
+    </div>
+  );
 }
 
 // =============================================================================
