@@ -56,9 +56,9 @@ pub static SESSION_VIEWER_MODE: crate::view_model::input::InputMinorMode =
 /// instead of being handled by the session viewer. These are keys the agent needs
 /// for interactive input (prompt history, tab completion, etc.).
 const AGENT_PTY_PASSTHROUGH_OPERATIONS: &[KeyboardOperation] = &[
-    KeyboardOperation::MoveToNextLine,      // Down arrow — agent prompt history
-    KeyboardOperation::MoveToPreviousLine,  // Up arrow — agent prompt history
-    KeyboardOperation::MoveToNextField,     // Tab — agent tab completion, Codex prompt queue
+    KeyboardOperation::MoveToNextLine, // Down arrow — agent prompt history
+    KeyboardOperation::MoveToPreviousLine, // Up arrow — agent prompt history
+    KeyboardOperation::MoveToNextField, // Tab — agent tab completion, Codex prompt queue
     KeyboardOperation::MoveToPreviousField, // Shift+Tab — agent interaction
 ];
 
@@ -416,9 +416,7 @@ impl SessionViewerViewModel {
 
         // Check DRAFT_TEXT_EDITING_MODE (only when task entry is focused)
         if self.focus_element == SessionViewerFocusState::TaskEntry
-            && DRAFT_TEXT_EDITING_MODE
-                .resolve_key_to_operation(key, &settings)
-                .is_some()
+            && DRAFT_TEXT_EDITING_MODE.resolve_key_to_operation(key, &settings).is_some()
         {
             return true;
         }
@@ -663,8 +661,7 @@ impl SessionViewerViewModel {
                 } else {
                     self.scroll_offset.as_usize()
                 };
-                self.scroll_offset =
-                    LineIndex(current_scroll.saturating_sub(viewport_height));
+                self.scroll_offset = LineIndex(current_scroll.saturating_sub(viewport_height));
                 self.auto_follow = false;
                 return vec![];
             }

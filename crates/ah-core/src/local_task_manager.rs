@@ -318,8 +318,11 @@ impl PtyStatusClassifier {
     /// Only available in tests — production code relies on real elapsed time.
     #[cfg(test)]
     fn simulate_stable_repeat_for_test(&mut self) {
-        self.repeat_stable_since =
-            Some(std::time::Instant::now() - REPEAT_STABLE_THRESHOLD - std::time::Duration::from_millis(100));
+        self.repeat_stable_since = Some(
+            std::time::Instant::now()
+                - REPEAT_STABLE_THRESHOLD
+                - std::time::Duration::from_millis(100),
+        );
     }
 
     /// Returns `true` if the prompt signature in `line` matches the last
@@ -371,14 +374,12 @@ impl PtyStatusClassifier {
         // `•`-prefixed answer lines) fail because cursor positioning strips the
         // leading bullet and merges answer text with the prompt.
         if is_repeat_partial {
-            let has_prompt_marker =
-                line.contains('\u{203A}') || line.contains('\u{276F}');
+            let has_prompt_marker = line.contains('\u{203A}') || line.contains('\u{276F}');
             let has_activity = log_indicates_agent_turn_active(line);
             if has_prompt_marker && !has_activity {
                 // Start or continue tracking stability.
-                let stable_since = *self
-                    .repeat_stable_since
-                    .get_or_insert_with(std::time::Instant::now);
+                let stable_since =
+                    *self.repeat_stable_since.get_or_insert_with(std::time::Instant::now);
                 if self.current_state != TaskState::Paused
                     && stable_since.elapsed() >= REPEAT_STABLE_THRESHOLD
                 {
@@ -908,11 +909,8 @@ fn partial_running_is_stale_artifact(line: &str) -> bool {
     let lower = line.to_ascii_lowercase();
     // Use the earliest matching position so that "Working(0s • esc to interrupt)"
     // correctly finds "working(" at position 0 instead of "esc to interrupt" at 14.
-    let activity_pos = lower
-        .find("esc to interrupt")
-        .into_iter()
-        .chain(lower.find("working("))
-        .min();
+    let activity_pos =
+        lower.find("esc to interrupt").into_iter().chain(lower.find("working(")).min();
     let Some(pos) = activity_pos else {
         return false;
     };
@@ -925,8 +923,7 @@ fn partial_running_is_stale_artifact(line: &str) -> bool {
     if before.is_empty() {
         return false;
     }
-    let starts_clean = log_is_user_prompt_line(before)
-        || log_is_agent_activity_status_line(before);
+    let starts_clean = log_is_user_prompt_line(before) || log_is_agent_activity_status_line(before);
     !starts_clean
 }
 
@@ -5613,23 +5610,20 @@ mod tests {
 
         // Go idle first via answer + prompt
         let _ = classifier.classify_line("• Hi. How can I help?");
-        let r_idle = classifier.classify_line(
-            "› Summarize recent commits? for shortcuts 100% context left",
-        );
+        let r_idle =
+            classifier.classify_line("› Summarize recent commits? for shortcuts 100% context left");
         assert_eq!(r_idle, Some(TaskState::Paused));
 
         // Agent starts working: full line with activity
-        let r_run = classifier.classify_line(
-            "• Searching codebase for recent commits (0s • esc to interrupt)",
-        );
+        let r_run = classifier
+            .classify_line("• Searching codebase for recent commits (0s • esc to interrupt)");
         let _ = writeln!(log.file, "activity: {r_run:?}");
         assert_eq!(r_run, Some(TaskState::Running));
 
         // Two identical full lines containing both spinner and prompt hint (stale
         // active-work redraws). The second should NOT flip to Paused just because
         // the prompt signature matches — both lines are active renders.
-        let merged_active =
-            "⚠ Heads up• Working(3s • esc to interrupt)\
+        let merged_active = "⚠ Heads up• Working(3s • esc to interrupt)\
              › Summarize recent commits? for shortcuts 99% context left";
         let r1 = classifier.classify_line(merged_active);
         let _ = writeln!(log.file, "merged_active_1: {r1:?}");
@@ -5875,8 +5869,7 @@ mod tests {
 
     #[test]
     fn pty_classifier_claude_code_bullet_activity_resumes_after_idle() {
-        let mut log =
-            TestLog::new("pty_classifier_claude_code_bullet_activity_resumes_after_idle");
+        let mut log = TestLog::new("pty_classifier_claude_code_bullet_activity_resumes_after_idle");
         let mut classifier = PtyStatusClassifier::new(TaskState::Running);
 
         // Claude Code goes idle
@@ -5919,12 +5912,14 @@ mod tests {
         // prompt in the prompt area before the agent starts working. This full
         // line updates the tracked prompt signature so the stale-prompt check
         // can match it during subsequent active-work partials.
-        let r_reprompt = classifier.classify_line(
-            "›Implement feature? for shortcuts 99% context left",
-        );
+        let r_reprompt =
+            classifier.classify_line("›Implement feature? for shortcuts 99% context left");
         let _ = writeln!(log.file, "reprompt: {r_reprompt:?}");
         // Still Paused (new prompt doesn't change state, just updates signature)
-        assert_eq!(r_reprompt, None, "already Paused, reprompt doesn't change state");
+        assert_eq!(
+            r_reprompt, None,
+            "already Paused, reprompt doesn't change state"
+        );
         assert_eq!(
             classifier.last_idle_prompt_signature.as_deref(),
             Some("implement feature"),
@@ -5956,9 +5951,7 @@ mod tests {
 
         // Go idle then resume
         let _ = classifier.classify_line("• Hi. How can I help?");
-        let _ = classifier.classify_line(
-            "› Implement feature? for shortcuts 100% context left",
-        );
+        let _ = classifier.classify_line("› Implement feature? for shortcuts 100% context left");
         let _ = classifier.classify_line("• Starting web search for opencode");
 
         // Partial line that starts with answer continuation text (not a prompt
@@ -5982,9 +5975,7 @@ mod tests {
 
         // Go idle then resume
         let _ = classifier.classify_line("• Hi. How can I help?");
-        let _ = classifier.classify_line(
-            "› Use /skills? for shortcuts 100% context left",
-        );
+        let _ = classifier.classify_line("› Use /skills? for shortcuts 100% context left");
         let _ = classifier.classify_line("• Working on the task");
 
         // Partial line with spinner + idle prompt (common screen merge during work)
@@ -6040,14 +6031,10 @@ mod tests {
 
         // Go idle
         let _ = classifier.classify_line("• Hi. How can I help?");
-        let _ = classifier.classify_line(
-            "› Use /skills? for shortcuts 100% context left",
-        );
+        let _ = classifier.classify_line("› Use /skills? for shortcuts 100% context left");
 
         // Partial line with spinner (agent resumed) — Running should always be emitted
-        let r = classifier.classify_partial_line(
-            "• Summarizing tests (0s • esc to interrupt)",
-        );
+        let r = classifier.classify_partial_line("• Summarizing tests (0s • esc to interrupt)");
         let _ = writeln!(log.file, "spinner_partial: {r:?}");
         assert_eq!(
             r,
@@ -6070,9 +6057,8 @@ mod tests {
         assert_eq!(classifier.current_state, TaskState::Paused);
 
         // Spinner starts (partial) — resume to Running
-        let r1 = classifier.classify_partial_line(
-            "⚠ Heads up, you have less than 5% left. •Work•Working(0s",
-        );
+        let r1 = classifier
+            .classify_partial_line("⚠ Heads up, you have less than 5% left. •Work•Working(0s");
         let _ = writeln!(log.file, "spinner_start: {r1:?}");
         assert_eq!(r1, Some(TaskState::Running));
 
@@ -6100,9 +6086,8 @@ mod tests {
         let _ = writeln!(log.file, "answer_line: {r_answer:?}");
         assert_eq!(r_answer, None, "already Running, no transition");
 
-        let r_idle = classifier.classify_partial_line(
-            "› Implement feature? for shortcuts 95% context left",
-        );
+        let r_idle =
+            classifier.classify_partial_line("› Implement feature? for shortcuts 95% context left");
         let _ = writeln!(log.file, "final_idle: {r_idle:?}");
         assert_eq!(
             r_idle,
@@ -6123,10 +6108,13 @@ mod tests {
 
         // Go idle via full merged answer+prompt line
         let _ = classifier.classify_line("• Hi. How can I help?");
-        let r = classifier.classify_line(
-            "• Answer text about the topic›prompt? for shortcuts 100% context left",
+        let r = classifier
+            .classify_line("• Answer text about the topic›prompt? for shortcuts 100% context left");
+        let _ = writeln!(
+            log.file,
+            "idle: {r:?}, state={:?}",
+            classifier.current_state
         );
-        let _ = writeln!(log.file, "idle: {r:?}, state={:?}", classifier.current_state);
         assert_eq!(classifier.current_state, TaskState::Paused);
 
         // Partial line with answer content BEFORE "esc to interrupt" — stale artifact.
@@ -6157,9 +6145,7 @@ mod tests {
 
         // After the agent goes idle, subsequent partials show the pure prompt,
         // updating previous_line. Then genuine activity starts with a spinner.
-        let r = classifier.classify_partial_line(
-            "›prompt? for shortcuts 100% context left",
-        );
+        let r = classifier.classify_partial_line("›prompt? for shortcuts 100% context left");
         let _ = writeln!(log.file, "pure_prompt_partial: {r:?}");
         assert_eq!(r, None, "already Paused, no transition from pure prompt");
 
@@ -6255,15 +6241,10 @@ mod tests {
         // Simulate initial prompt display → Paused.
         // log_indicates_codex_turn_complete requires a preceding answer line.
         let _ = classifier.classify_line("• Welcome to Codex.");
-        let r0 = classifier.classify_line(
-            "›hi? for shortcuts 100% context left",
-        );
+        let r0 = classifier.classify_line("›hi? for shortcuts 100% context left");
         let _ = writeln!(log.file, "initial_prompt: {r0:?}");
         assert_eq!(r0, Some(TaskState::Paused));
-        assert_eq!(
-            classifier.last_idle_prompt_signature.as_deref(),
-            Some("hi")
-        );
+        assert_eq!(classifier.last_idle_prompt_signature.as_deref(), Some("hi"));
 
         // Spinner → Running. Use a non-bare spinner (includes warning text) because
         // bare `Working(0s • esc to interrupt)` after an idle prompt is treated as a
@@ -6308,9 +6289,7 @@ mod tests {
         // Initial idle with prompt "implement feature".
         // log_indicates_codex_turn_complete needs a preceding answer line.
         let _ = classifier.classify_line("• Codex started.");
-        let r0 = classifier.classify_line(
-            "›Implement feature? for shortcuts 100% context left",
-        );
+        let r0 = classifier.classify_line("›Implement feature? for shortcuts 100% context left");
         let _ = writeln!(log.file, "initial_prompt: {r0:?}");
         assert_eq!(r0, Some(TaskState::Paused));
         assert_eq!(
@@ -6336,9 +6315,8 @@ mod tests {
         assert_eq!(classifier.current_state, TaskState::Running);
 
         // Agent finishes: pure prompt partial (starts with ›) — always emits Paused
-        let r3 = classifier.classify_partial_line(
-            "› Implement feature? for shortcuts 95% context left",
-        );
+        let r3 =
+            classifier.classify_partial_line("› Implement feature? for shortcuts 95% context left");
         let _ = writeln!(log.file, "pure_prompt_final: {r3:?}");
         assert_eq!(
             r3,
@@ -6459,20 +6437,16 @@ mod tests {
     /// interrupt" or "Working(", the agent is still working — not idle.
     #[test]
     fn repeat_partial_does_not_bypass_activity_marker_suppression() {
-        let mut log =
-            TestLog::new("repeat_partial_does_not_bypass_activity_marker_suppression");
+        let mut log = TestLog::new("repeat_partial_does_not_bypass_activity_marker_suppression");
         let mut classifier = PtyStatusClassifier::new(TaskState::Running);
 
         // Initial idle
         let _ = classifier.classify_line("• Welcome to Codex.");
-        let _ = classifier.classify_line(
-            "›Implement feature? for shortcuts 100% context left",
-        );
+        let _ = classifier.classify_line("›Implement feature? for shortcuts 100% context left");
         assert_eq!(classifier.current_state, TaskState::Paused);
 
         // Resume
-        let _ =
-            classifier.classify_partial_line("•Working(0s • esc to interrupt)");
+        let _ = classifier.classify_partial_line("•Working(0s • esc to interrupt)");
         assert_eq!(classifier.current_state, TaskState::Running);
 
         // Repeat partial WITH activity markers — should stay Running (Rule 2).
@@ -6500,7 +6474,8 @@ mod tests {
         let mut classifier = PtyStatusClassifier::new(TaskState::Running);
 
         // Simulate the startup flap: first partial shows idle prompt.
-        let idle_bytes = "• Hi — how can I help?›Implement {feature}? for shortcuts100% context left";
+        let idle_bytes =
+            "• Hi — how can I help?›Implement {feature}? for shortcuts100% context left";
         let _ = extractor.push(idle_bytes.as_bytes());
         let (line, is_repeat) = extractor.maybe_partial_status_line().unwrap();
         let _ = writeln!(log.file, "startup: is_repeat={is_repeat}");
