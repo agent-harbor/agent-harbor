@@ -141,6 +141,21 @@ pub async fn run_dashboard(deps: TuiDependencies) -> Result<(), Box<dyn std::err
                         // Update input state tracking
                         input_state.update(&key);
 
+                        // Auto-clear mouse handoff suspension when we receive any key event.
+                        // The suspension is set when the user focuses an agent tmux pane (F1
+                        // sends a tmux `run-shell` binding that doesn't generate crossterm
+                        // events). Receiving a key event here means the user has returned to
+                        // the dashboard — clear immediately so buttons are clickable again.
+                        if view_model.is_dashboard_mouse_handoff_suspended() {
+                            view_model.clear_dashboard_mouse_handoff_suspension();
+                            if let Err(err) = sync_mouse_capture_setting(
+                                &mut applied_mouse_capture,
+                                view_model.settings.mouse_enabled(),
+                            ) {
+                                error!("Failed to re-enable mouse capture after key event: {err}");
+                            }
+                        }
+
                         // Preprocess key event to handle SHIFT+ENTER -> CTRL+J translation
                         let processed_key = input_state.preprocess_key_event(key);
 
@@ -229,18 +244,30 @@ pub async fn run_dashboard(deps: TuiDependencies) -> Result<(), Box<dyn std::err
                                 debug!("Mouse click at ({}, {})", mouse_event.column, mouse_event.row);
                                 debug!("Hit registry has {} zones", hit_registry.len());
                                 if let Some(hit) = hit_registry.hit_test(mouse_event.column, mouse_event.row) {
-                                    if !mouse_enabled {
-                                        continue;
-                                    }
-                                    if handoff_suspended
-                                        && !ViewModel::mouse_action_allowed_when_suspended(
+                                    // When handoff is suspended, check allowed actions FIRST
+                                    // (before the mouse_enabled check, since suspension sets
+                                    // mouse_enabled=false). If the action is allowed, auto-clear
+                                    // the suspension so the click goes through.
+                                    if handoff_suspended {
+                                        if ViewModel::mouse_action_allowed_when_suspended(
                                             &hit.action,
-                                        )
-                                    {
-                                        debug!(
-                                            "Ignoring mouse click while capture suspended: {:?}",
-                                            hit.action
-                                        );
+                                        ) {
+                                            view_model.clear_dashboard_mouse_handoff_suspension();
+                                            if let Err(err) = sync_mouse_capture_setting(
+                                                &mut applied_mouse_capture,
+                                                view_model.settings.mouse_enabled(),
+                                            ) {
+                                                error!("Failed to re-enable mouse capture after click: {err}");
+                                            }
+                                            // Fall through to handle the action normally
+                                        } else {
+                                            debug!(
+                                                "Ignoring mouse click while capture suspended: {:?}",
+                                                hit.action
+                                            );
+                                            continue;
+                                        }
+                                    } else if !mouse_enabled {
                                         continue;
                                     }
                                     debug!("Hit test found action: {:?} in bounds {:?}", hit.action, hit.rect);
