@@ -13,7 +13,7 @@
 root-dir := justfile_directory()
 
 set shell := ["./scripts/nix-env.sh", "-c"]
-set windows-shell := ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "./scripts/pixi-env.ps1"]
+set windows-shell := ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "./scripts/env.ps1"]
 
 # Define REPOMIX_OUT_DIR with a default value
 REPOMIX_OUT_DIR := env('REPOMIX_OUT_DIR', 'repomix')

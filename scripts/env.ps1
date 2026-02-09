@@ -35,6 +35,27 @@ function Get-PythonPlatformSuffixes {
   }
 }
 
+function Convert-ToPosixPath {
+  param([string]$Path)
+  if (Get-Command cygpath -ErrorAction SilentlyContinue) {
+    return (& cygpath -u $Path).Trim()
+  }
+  $normalized = $Path -replace "\\", "/"
+  return [regex]::Replace($normalized, "^([A-Za-z]):", {
+    param($m)
+    "/" + $m.Groups[1].Value.ToLower()
+  })
+}
+
+function Convert-WindowsPathsInCommandToPosix {
+  param([string]$CommandText)
+  $normalized = $CommandText -replace "\\", "/"
+  return [regex]::Replace($normalized, "([A-Za-z]):/", {
+    param($m)
+    "/" + $m.Groups[1].Value.ToLower() + "/"
+  })
+}
+
 $versions = Get-Versions -Path (Join-Path $scriptRoot "toolchain-versions.env")
 $nodeVersion = $versions["DIY_NODE_VERSION"]
 $pythonVersion = $versions["PYTHON_VERSION"]
@@ -105,12 +126,20 @@ if ($Gc) {
 }
 
 if ($Command.Count -gt 0) {
-  $cmd = $Command[0]
-  $args = @()
-  if ($Command.Count -gt 1) {
+  if ($Command.Count -eq 1) {
+    $bash = Get-Command bash.exe -ErrorAction SilentlyContinue
+    if ($bash) {
+      $repoRootPosix = Convert-ToPosixPath (Join-Path $scriptRoot "..")
+      $commandText = Convert-WindowsPathsInCommandToPosix $Command[0]
+      & $bash.Source -lc "cd '$repoRootPosix' && source ./scripts/env.sh && $commandText"
+    } else {
+      Invoke-Expression -Command $Command[0]
+    }
+  } else {
+    $cmd = $Command[0]
     $args = $Command[1..($Command.Count - 1)]
+    & $cmd @args
   }
-  & $cmd @args
   exit $LASTEXITCODE
 }
 
