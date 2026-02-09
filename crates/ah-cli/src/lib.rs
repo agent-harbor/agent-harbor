@@ -110,7 +110,39 @@ pub enum AgentCommands {
     BranchPoints(ah_tui::record::BranchPointsArgs),
     /// Follow and monitor a cloud coding task
     FollowCloudTask(cloud_coding::FollowCloudTaskArgs),
-    /// Submit research brief to AI chat service and get expert feedback
+    /// Submit research brief to AI chat service and get expert feedback.
+    ///
+    /// Reads a research question from stdin and submits it to a cloud AI chat
+    /// service (ChatGPT, Claude, Gemini, or Grok) via browser automation. The
+    /// response is written to stdout.
+    ///
+    /// Requires an authenticated browser profile. Create one with:
+    ///   ah agent setup-browser-profile
+    #[command(after_help = r#"EXAMPLES:
+    # Ask Claude about a topic with streaming output
+    echo "Explain how async/await works in Rust" | ah agent ask-expert --service claude --stream
+
+    # Use a specific browser profile with longer timeout
+    echo "Research the latest AI safety papers" | ah agent ask-expert --browser-profile research --timeout 600
+
+    # Use default settings from config file
+    cat research-brief.md | ah agent ask-expert
+
+CONFIGURATION:
+    Settings can be configured in ~/.config/agent-harbor/config.toml:
+
+    [research]
+    service = "claude"        # Default: chatgpt
+    browser-profile = "work"  # Default: "default" profile
+    timeout = 600             # Default: 300 seconds
+    stream = true             # Default: false
+
+    Environment variables (override config file):
+    - AGENT_RESEARCH_SERVICE: Default chat service
+    - AGENT_RESEARCH_PROFILE: Browser profile name
+    - AGENT_RESEARCH_TIMEOUT: Request timeout in seconds
+    - AGENT_RESEARCH_STREAM: Enable streaming ("true" or "false")
+"#)]
     AskExpert(cloud_coding::AskExpertArgs),
     /// Query sandbox filesystem access audit logs
     Audit(agent::audit::AuditArgs),

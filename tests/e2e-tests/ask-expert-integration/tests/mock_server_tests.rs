@@ -333,7 +333,7 @@ fn test_simulate_rpc_session_invalid_json() {
 fn test_mock_server_multiple_scenarios() {
     let _log_path = write_log("test_mock_server_multiple_scenarios");
 
-    let scenarios = vec![
+    let scenarios = [
         (MockRpcServerConfig::success("Success 1"), true),
         (MockRpcServerConfig::auth_failure(), false),
         (
