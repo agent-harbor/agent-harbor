@@ -4,46 +4,51 @@
 //! Session and Draft stores that integrate with MockControlState
 //!
 //! Provides tenant-isolated storage for E2E tests using the mock control API.
+//!
+//! # Concurrency Design
+//!
+//! This store uses the optimized `MockControlState` which provides:
+//! - Per-tenant fine-grained locking via DashMap
+//! - O(1) session lookups via global session index
+//! - Co-located broadcasters with sessions to eliminate dual-lock acquisition
 
 use crate::mock_control::{MockControlState, TenantKey};
 use crate::models::{InternalSession, SessionStore};
 use ah_rest_api_contract::LogEntry;
 use ah_rest_api_contract::{FilterQuery, LogQuery, Session, SessionEvent, SessionStatus};
 use async_trait::async_trait;
-use std::collections::HashMap;
-use tokio::sync::{RwLock, broadcast};
+use tokio::sync::broadcast;
 
 /// SessionStore backed by MockControlState with tenant isolation.
 ///
-/// Maintains per-session broadcast channels so that ACP gateway connections
-/// can receive live session event notifications (e.g. status transitions).
+/// Uses the optimized MockControlState for:
+/// - O(1) session lookups via global session index
+/// - Per-tenant locking via DashMap (no global lock contention)
+/// - Broadcasters co-located with sessions (single-lock event pushing)
 #[derive(Clone)]
 pub struct MockControlSessionStore {
     mock_state: MockControlState,
-    /// Per-session event broadcasters for live subscription.
-    broadcasters: std::sync::Arc<RwLock<HashMap<String, broadcast::Sender<SessionEvent>>>>,
 }
 
 impl MockControlSessionStore {
     pub fn new(mock_state: MockControlState) -> Self {
-        Self {
-            mock_state,
-            broadcasters: std::sync::Arc::new(RwLock::new(HashMap::new())),
-        }
+        Self { mock_state }
     }
 
     /// Push an event through the broadcast channel for a given session.
-    async fn push_event(&self, session_id: &str, event: SessionEvent) -> anyhow::Result<()> {
-        let broadcasters = self.broadcasters.read().await;
-        if let Some(tx) = broadcasters.get(session_id) {
-            // It's fine if there are no active receivers
-            let _ = tx.send(event);
+    /// Uses O(1) lookup via session index.
+    fn push_event(&self, session_id: &str, event: SessionEvent) -> anyhow::Result<()> {
+        // Use O(1) index lookup to find tenant, then push event
+        if let Some(tenant_key) = self.mock_state.get_tenant_key_for_session(session_id) {
+            if let Some(tenant) = self.mock_state.get_tenant(&tenant_key) {
+                tenant.push_event(session_id, event);
+            }
         }
         Ok(())
     }
 
-    /// Extract tenant key from session or filter query
-    /// Uses tenant_id and project_id from query params, with defaults
+    /// Extract tenant key from filter query.
+    /// Uses tenant_id and project_id from query params, with defaults.
     fn extract_tenant_key(&self, filters: &FilterQuery) -> TenantKey {
         TenantKey::new(
             filters.tenant_id.clone().unwrap_or_else(|| "default".to_string()),
@@ -103,17 +108,21 @@ impl SessionStore for MockControlSessionStore {
                     },
                 };
 
-                // Add to tenant state
-                let mut store = self.mock_state.store.write().await;
-                let tenant = store.get_or_create_tenant(tenant_key.clone());
-                tenant.add_sessions(vec![session]);
-
                 // Create a broadcast channel for this session so subscribers
                 // (e.g. ACP gateway connections) can receive live events.
                 let (tx, _) = broadcast::channel(128);
                 let now_ms = chrono::Utc::now().timestamp_millis() as u64;
                 tx.send(SessionEvent::status(SessionStatus::Queued, now_ms)).ok();
-                self.broadcasters.write().await.insert(session_id.clone(), tx);
+
+                // Add session and broadcaster to tenant state (single lock acquisition)
+                {
+                    let mut tenant = self.mock_state.get_or_create_tenant(tenant_key.clone());
+                    tenant.add_session(session);
+                    tenant.add_broadcaster(session_id.clone(), tx);
+                }
+
+                // Register session in global index for O(1) lookups
+                self.mock_state.register_session(session_id.clone(), tenant_key.clone());
 
                 session_ids.push(session_id);
             }
@@ -123,22 +132,16 @@ impl SessionStore for MockControlSessionStore {
     }
 
     async fn get_session(&self, session_id: &str) -> anyhow::Result<Option<InternalSession>> {
-        let store = self.mock_state.store.read().await;
-
-        // Search across all tenants (inefficient but simple for now)
-        for tenant_state in store.list_tenants().iter() {
-            if let Some(tenant) = store.get_tenant(tenant_state) {
-                if let Some(session) = tenant.sessions.iter().find(|s| s.id == session_id) {
-                    return Ok(Some(InternalSession {
-                        session: session.clone(),
-                        created_at: chrono::Utc::now(),
-                        updated_at: chrono::Utc::now(),
-                        logs: Vec::new(),
-                        events: Vec::new(),
-                        observed_timeline: None,
-                    }));
-                }
-            }
+        // O(1) lookup via session index instead of O(T×S) search
+        if let Some((_, session)) = self.mock_state.get_session_by_id(session_id) {
+            return Ok(Some(InternalSession {
+                session,
+                created_at: chrono::Utc::now(),
+                updated_at: chrono::Utc::now(),
+                logs: Vec::new(),
+                events: Vec::new(),
+                observed_timeline: None,
+            }));
         }
 
         Ok(None)
@@ -149,20 +152,23 @@ impl SessionStore for MockControlSessionStore {
         session_id: &str,
         session: &InternalSession,
     ) -> anyhow::Result<()> {
-        let mut store = self.mock_state.store.write().await;
-
-        // Search across all tenants and update, tracking status transitions
-        let mut previous_status = None;
-        for tenant_key in store.list_tenants().iter() {
-            if let Some(tenant) = store.get_tenant_mut(tenant_key) {
-                if let Some(existing) = tenant.sessions.iter_mut().find(|s| s.id == session_id) {
-                    previous_status = Some(existing.status.clone());
-                    *existing = session.session.clone();
-                    break;
+        // O(1) lookup via session index
+        let previous_status =
+            if let Some(tenant_key) = self.mock_state.get_tenant_key_for_session(session_id) {
+                if let Some(mut tenant) = self.mock_state.get_tenant_mut(&tenant_key) {
+                    if let Some(existing) = tenant.get_session_mut(session_id) {
+                        let prev = existing.status.clone();
+                        *existing = session.session.clone();
+                        Some(prev)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
                 }
-            }
-        }
-        drop(store);
+            } else {
+                None
+            };
 
         // Broadcast status change event so ACP gateway connections get notified
         if let Some(prev_status) = previous_status {
@@ -173,8 +179,7 @@ impl SessionStore for MockControlSessionStore {
                         session.session.status.clone(),
                         chrono::Utc::now().timestamp_millis() as u64,
                     ),
-                )
-                .await?;
+                )?;
             }
         }
 
@@ -182,27 +187,24 @@ impl SessionStore for MockControlSessionStore {
     }
 
     async fn delete_session(&self, session_id: &str) -> anyhow::Result<()> {
-        let mut store = self.mock_state.store.write().await;
-
-        // Search across all tenants and remove
-        for tenant_key in store.list_tenants().iter() {
-            if let Some(tenant) = store.get_tenant_mut(tenant_key) {
-                tenant.sessions.retain(|s| s.id != session_id);
+        // O(1) lookup via session index
+        if let Some(tenant_key) = self.mock_state.get_tenant_key_for_session(session_id) {
+            if let Some(mut tenant) = self.mock_state.get_tenant_mut(&tenant_key) {
+                // Removes session and its broadcaster
+                tenant.remove_session(session_id);
             }
         }
-        drop(store);
 
-        // Remove the broadcaster for this session
-        self.broadcasters.write().await.remove(session_id);
+        // Remove from global session index
+        self.mock_state.unregister_session(session_id);
 
         Ok(())
     }
 
     async fn list_sessions(&self, filters: &FilterQuery) -> anyhow::Result<Vec<Session>> {
         let tenant_key = self.extract_tenant_key(filters);
-        let store = self.mock_state.store.read().await;
 
-        if let Some(tenant) = store.get_tenant(&tenant_key) {
+        if let Some(tenant) = self.mock_state.get_tenant(&tenant_key) {
             let status_filter = filters.status.as_deref();
             Ok(tenant.get_sessions(status_filter))
         } else {
@@ -211,7 +213,7 @@ impl SessionStore for MockControlSessionStore {
     }
 
     async fn add_session_event(&self, session_id: &str, event: SessionEvent) -> anyhow::Result<()> {
-        self.push_event(session_id, event).await
+        self.push_event(session_id, event)
     }
 
     async fn add_session_log(&self, _session_id: &str, _log: LogEntry) -> anyhow::Result<()> {
@@ -237,9 +239,9 @@ impl SessionStore for MockControlSessionStore {
         &self,
         session_id: &str,
     ) -> Option<broadcast::Receiver<SessionEvent>> {
-        // subscribe_session_events is a sync method (no async), so we must
-        // use try_read to avoid blocking the runtime.
-        let broadcasters = self.broadcasters.try_read().ok()?;
-        broadcasters.get(session_id).map(|tx| tx.subscribe())
+        // O(1) lookup via session index, then subscribe to broadcaster
+        let tenant_key = self.mock_state.get_tenant_key_for_session(session_id)?;
+        let tenant = self.mock_state.get_tenant(&tenant_key)?;
+        tenant.subscribe(session_id)
     }
 }

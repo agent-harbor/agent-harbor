@@ -19,12 +19,13 @@ use ah_scenario_format::{
 use anyhow::Result;
 use async_trait::async_trait;
 use chrono::Utc;
+use dashmap::DashMap;
 use serde_yaml;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::{
-    sync::{RwLock, broadcast},
+    sync::broadcast,
     time::{Duration, sleep},
 };
 use tracing::warn;
@@ -175,17 +176,31 @@ impl TaskController for MockTaskController {
     }
 }
 
+/// ScenarioSessionStore with optimized concurrency.
+///
+/// Uses DashMap for per-session fine-grained locking, eliminating the
+/// dual-RwLock acquisition pattern that previously caused contention.
+/// Sessions and broadcasters are now co-located for single-lock access.
 #[derive(Clone)]
 struct ScenarioSessionStore {
     inner: Arc<ScenarioSessionStoreInner>,
 }
 
+/// Inner state using DashMap for lock-free concurrent access.
 struct ScenarioSessionStoreInner {
-    sessions: RwLock<HashMap<String, ScenarioSession>>,
-    broadcasters: RwLock<HashMap<String, broadcast::Sender<SessionEvent>>>,
+    /// Combined session and broadcaster storage for single-lock access.
+    /// Using DashMap eliminates the dual-RwLock acquisition pattern.
+    sessions: DashMap<String, ScenarioSessionWithBroadcaster>,
     scenarios: Vec<ScenarioRecord>,
     speed_multiplier: f64,
     linger_after_timeline_secs: Option<f64>,
+}
+
+/// Combined session data with its broadcast channel.
+/// Co-location eliminates dual-lock acquisition in push_event().
+struct ScenarioSessionWithBroadcaster {
+    session: ScenarioSession,
+    broadcaster: broadcast::Sender<SessionEvent>,
 }
 
 struct ScenarioSession {
@@ -265,20 +280,20 @@ impl SessionStore for ScenarioSessionStore {
                 let (tx, _) = broadcast::channel(128);
                 tx.send(SessionEvent::status(SessionStatus::Queued, now_ms)).ok();
 
-                {
-                    let mut sessions = self.inner.sessions.write().await;
-                    sessions.insert(
-                        session_id.clone(),
-                        ScenarioSession {
+                // Single DashMap insert (no dual-lock acquisition)
+                self.inner.sessions.insert(
+                    session_id.clone(),
+                    ScenarioSessionWithBroadcaster {
+                        session: ScenarioSession {
                             internal: internal_session,
                             events: vec![],
                             logs: vec![],
                             tool_counter: 0,
                             active_tool: None,
                         },
-                    );
-                }
-                self.inner.broadcasters.write().await.insert(session_id.clone(), tx);
+                        broadcaster: tx,
+                    },
+                );
 
                 // Select the best-matching scenario based on Levenshtein distance
                 // between the request prompt and each scenario's initial prompt.
@@ -300,8 +315,8 @@ impl SessionStore for ScenarioSessionStore {
     }
 
     async fn get_session(&self, session_id: &str) -> anyhow::Result<Option<InternalSession>> {
-        let sessions = self.inner.sessions.read().await;
-        Ok(sessions.get(session_id).map(|s| s.internal.clone()))
+        // DashMap provides lock-free read access
+        Ok(self.inner.sessions.get(session_id).map(|e| e.session.internal.clone()))
     }
 
     async fn update_session(
@@ -309,19 +324,15 @@ impl SessionStore for ScenarioSessionStore {
         session_id: &str,
         session: &InternalSession,
     ) -> anyhow::Result<()> {
-        {
-            let mut sessions = self.inner.sessions.write().await;
-            sessions.insert(
-                session_id.to_string(),
-                ScenarioSession {
-                    internal: session.clone(),
-                    events: Vec::new(),
-                    logs: Vec::new(),
-                    tool_counter: 0,
-                    active_tool: None,
-                },
-            );
+        // Update session data
+        if let Some(mut entry) = self.inner.sessions.get_mut(session_id) {
+            entry.session.internal = session.clone();
+            entry.session.events = Vec::new();
+            entry.session.logs = Vec::new();
+            entry.session.tool_counter = 0;
+            entry.session.active_tool = None;
         }
+
         self.push_event(
             session_id,
             SessionEvent::status(
@@ -329,19 +340,22 @@ impl SessionStore for ScenarioSessionStore {
                 Utc::now().timestamp_millis() as u64,
             ),
         )
-        .await
     }
 
     async fn delete_session(&self, session_id: &str) -> anyhow::Result<()> {
-        self.inner.sessions.write().await.remove(session_id);
-        self.inner.broadcasters.write().await.remove(session_id);
+        // Single DashMap remove (session and broadcaster are co-located)
+        self.inner.sessions.remove(session_id);
         Ok(())
     }
 
     async fn list_sessions(&self, filters: &FilterQuery) -> anyhow::Result<Vec<Session>> {
-        let sessions = self.inner.sessions.read().await;
-        let mut items: Vec<Session> =
-            sessions.values().map(|record| record.internal.session.clone()).collect();
+        // Collect sessions from DashMap
+        let mut items: Vec<Session> = self
+            .inner
+            .sessions
+            .iter()
+            .map(|entry| entry.session.internal.session.clone())
+            .collect();
 
         if let Some(status) = &filters.status {
             items.retain(|session| {
@@ -353,13 +367,13 @@ impl SessionStore for ScenarioSessionStore {
     }
 
     async fn add_session_event(&self, session_id: &str, event: SessionEvent) -> anyhow::Result<()> {
-        self.push_event(session_id, event.clone()).await?;
+        self.push_event(session_id, event.clone())?;
 
         if auto_snapshot::should_snapshot(&event) {
             if let Some(session) = self.get_session(session_id).await? {
                 match auto_snapshot::create_snapshot(&session.session, &event).await {
                     Ok(Some(diff_event)) => {
-                        self.push_event(session_id, diff_event).await?;
+                        self.push_event(session_id, diff_event)?;
                     }
                     Ok(None) => {}
                     Err(err) => {
@@ -373,12 +387,11 @@ impl SessionStore for ScenarioSessionStore {
     }
 
     async fn add_session_log(&self, session_id: &str, log: LogEntry) -> anyhow::Result<()> {
-        {
-            let mut sessions = self.inner.sessions.write().await;
-            if let Some(record) = sessions.get_mut(session_id) {
-                record.logs.push(log.clone());
-            }
+        // Single DashMap access for both session update and broadcast
+        if let Some(mut entry) = self.inner.sessions.get_mut(session_id) {
+            entry.session.logs.push(log.clone());
         }
+
         self.push_event(
             session_id,
             SessionEvent::log(
@@ -388,7 +401,6 @@ impl SessionStore for ScenarioSessionStore {
                 log.ts.timestamp_millis() as u64,
             ),
         )
-        .await
     }
 
     async fn get_session_logs(
@@ -396,24 +408,29 @@ impl SessionStore for ScenarioSessionStore {
         session_id: &str,
         _query: &LogQuery,
     ) -> anyhow::Result<Vec<LogEntry>> {
-        let sessions = self.inner.sessions.read().await;
-        Ok(sessions.get(session_id).map(|record| record.logs.clone()).unwrap_or_default())
+        Ok(self
+            .inner
+            .sessions
+            .get(session_id)
+            .map(|e| e.session.logs.clone())
+            .unwrap_or_default())
     }
 
     async fn get_session_events(&self, session_id: &str) -> anyhow::Result<Vec<SessionEvent>> {
-        let sessions = self.inner.sessions.read().await;
-        Ok(sessions.get(session_id).map(|record| record.events.clone()).unwrap_or_default())
+        Ok(self
+            .inner
+            .sessions
+            .get(session_id)
+            .map(|e| e.session.events.clone())
+            .unwrap_or_default())
     }
 
     fn subscribe_session_events(
         &self,
         session_id: &str,
     ) -> Option<broadcast::Receiver<SessionEvent>> {
-        self.inner
-            .broadcasters
-            .try_read()
-            .ok()
-            .and_then(|map| map.get(session_id).map(|tx| tx.subscribe()))
+        // DashMap provides lock-free access
+        self.inner.sessions.get(session_id).map(|e| e.broadcaster.subscribe())
     }
 }
 impl ScenarioSessionStore {
@@ -431,8 +448,7 @@ impl ScenarioSessionStore {
 
         Ok(Self {
             inner: Arc::new(ScenarioSessionStoreInner {
-                sessions: RwLock::new(HashMap::new()),
-                broadcasters: RwLock::new(HashMap::new()),
+                sessions: DashMap::new(),
                 scenarios,
                 speed_multiplier,
                 linger_after_timeline_secs,
@@ -448,12 +464,10 @@ impl ScenarioSessionStore {
                     "Scenario playback failed for session {}: {err:?}",
                     session_id
                 );
-                let _ = store
-                    .push_event(
-                        &session_id,
-                        SessionEvent::error("Scenario playback failed".into(), current_timestamp()),
-                    )
-                    .await;
+                let _ = store.push_event(
+                    &session_id,
+                    SessionEvent::error("Scenario playback failed".into(), current_timestamp()),
+                );
             }
         });
     }
@@ -472,7 +486,7 @@ impl ScenarioSessionStore {
             if delay > 0 {
                 sleep(Duration::from_millis(delay)).await;
             }
-            self.apply_playback_event(&session_id, scheduled.kind, scheduled.at_ms).await?;
+            self.apply_playback_event(&session_id, scheduled.kind, scheduled.at_ms)?;
         }
 
         if let Some(linger) = self.inner.linger_after_timeline_secs {
@@ -482,28 +496,31 @@ impl ScenarioSessionStore {
         Ok(())
     }
 
-    async fn update_status(
+    /// Update session status using DashMap's fine-grained locking.
+    fn update_status(
         &self,
         session_id: &str,
         status: SessionStatus,
         timestamp_ms: u64,
     ) -> Result<()> {
-        let mut sessions = self.inner.sessions.write().await;
-        if let Some(record) = sessions.get_mut(session_id) {
-            record.internal.session.status = status.clone();
-            if status == SessionStatus::Running && record.internal.session.started_at.is_none() {
-                record.internal.session.started_at = Some(Utc::now());
+        if let Some(mut entry) = self.inner.sessions.get_mut(session_id) {
+            entry.session.internal.session.status = status.clone();
+            if status == SessionStatus::Running
+                && entry.session.internal.session.started_at.is_none()
+            {
+                entry.session.internal.session.started_at = Some(Utc::now());
             }
             if matches!(status, SessionStatus::Completed | SessionStatus::Failed) {
-                record.internal.session.ended_at = Some(Utc::now());
+                entry.session.internal.session.ended_at = Some(Utc::now());
             }
         }
-        drop(sessions);
 
-        self.push_event(session_id, SessionEvent::status(status, timestamp_ms)).await
+        self.push_event(session_id, SessionEvent::status(status, timestamp_ms))
     }
 
-    async fn apply_playback_event(
+    /// Apply a playback event to a session.
+    /// Uses synchronous DashMap operations for lock-free access.
+    fn apply_playback_event(
         &self,
         session_id: &str,
         kind: PlaybackEventKind,
@@ -524,14 +541,13 @@ impl ScenarioSessionStore {
                     "failed" => SessionStatus::Failed,
                     _ => SessionStatus::Running,
                 };
-                self.update_status(session_id, status, timestamp_ms).await?;
+                self.update_status(session_id, status, timestamp_ms)?;
             }
             PlaybackEventKind::Thinking { text } => {
                 self.push_event(
                     session_id,
                     SessionEvent::thought(text.clone(), None, timestamp_ms),
-                )
-                .await?;
+                )?;
                 // Also emit a log so early SSE consumers observe activity promptly.
                 self.push_event(
                     session_id,
@@ -541,8 +557,7 @@ impl ScenarioSessionStore {
                         None,
                         timestamp_ms,
                     ),
-                )
-                .await?;
+                )?;
             }
             PlaybackEventKind::Assistant { text } => {
                 self.push_event(
@@ -553,18 +568,16 @@ impl ScenarioSessionStore {
                         None,
                         timestamp_ms,
                     ),
-                )
-                .await?;
+                )?;
             }
             PlaybackEventKind::Log { message } => {
                 self.push_event(
                     session_id,
                     SessionEvent::log(SessionLogLevel::Info, message, None, timestamp_ms),
-                )
-                .await?;
+                )?;
             }
             PlaybackEventKind::ToolStart { tool_name, args } => {
-                let execution_id = self.begin_tool(session_id, &tool_name).await?;
+                let execution_id = self.begin_tool(session_id, &tool_name)?;
                 self.push_event(
                     session_id,
                     SessionEvent::tool_use(
@@ -574,8 +587,7 @@ impl ScenarioSessionStore {
                         SessionToolStatus::Started,
                         timestamp_ms,
                     ),
-                )
-                .await?;
+                )?;
             }
             PlaybackEventKind::ToolProgress {
                 tool_name: _,
@@ -586,11 +598,10 @@ impl ScenarioSessionStore {
                     SessionEvent::log(
                         SessionLogLevel::Info,
                         message,
-                        self.current_tool_id(session_id).await,
+                        self.current_tool_id(session_id),
                         timestamp_ms,
                     ),
-                )
-                .await?;
+                )?;
             }
             PlaybackEventKind::ToolResult {
                 tool_name,
@@ -599,7 +610,6 @@ impl ScenarioSessionStore {
             } => {
                 let execution_id = self
                     .current_tool_id(session_id)
-                    .await
                     .unwrap_or_else(|| format!("tool_exec_{}", Uuid::new_v4().simple()));
                 let tool_status = if status.eq_ignore_ascii_case("error") {
                     SessionToolStatus::Failed
@@ -616,9 +626,8 @@ impl ScenarioSessionStore {
                         tool_status,
                         timestamp_ms,
                     ),
-                )
-                .await?;
-                self.end_tool(session_id).await;
+                )?;
+                self.end_tool(session_id);
             }
             PlaybackEventKind::FileEdit(data) => {
                 self.push_event(
@@ -630,8 +639,7 @@ impl ScenarioSessionStore {
                         None,
                         timestamp_ms,
                     ),
-                )
-                .await?;
+                )?;
             }
             PlaybackEventKind::UserInput { target, value } => {
                 // Emit proper user input event
@@ -645,8 +653,7 @@ impl ScenarioSessionStore {
                         None, // user_name
                         timestamp_ms,
                     ),
-                )
-                .await?;
+                )?;
             }
             PlaybackEventKind::UserCommand { cmd, cwd } => {
                 self.push_event(
@@ -661,8 +668,7 @@ impl ScenarioSessionStore {
                         None,
                         timestamp_ms,
                     ),
-                )
-                .await?;
+                )?;
             }
             PlaybackEventKind::Screenshot { label } => {
                 self.push_event(
@@ -673,8 +679,7 @@ impl ScenarioSessionStore {
                         None,
                         timestamp_ms,
                     ),
-                )
-                .await?;
+                )?;
             }
             PlaybackEventKind::Assert(assertion) => {
                 self.push_event(
@@ -685,8 +690,7 @@ impl ScenarioSessionStore {
                         None,
                         timestamp_ms,
                     ),
-                )
-                .await?;
+                )?;
             }
             PlaybackEventKind::Merge => {
                 self.push_event(
@@ -697,11 +701,10 @@ impl ScenarioSessionStore {
                         None,
                         timestamp_ms,
                     ),
-                )
-                .await?;
+                )?;
             }
             PlaybackEventKind::Complete => {
-                self.update_status(session_id, SessionStatus::Completed, timestamp_ms).await?;
+                self.update_status(session_id, SessionStatus::Completed, timestamp_ms)?;
             }
             PlaybackEventKind::Error(error) => {
                 self.push_event(
@@ -710,9 +713,8 @@ impl ScenarioSessionStore {
                         format!("scenario error: {} ({})", error.message, error.error_type),
                         timestamp_ms,
                     ),
-                )
-                .await?;
-                self.update_status(session_id, SessionStatus::Failed, timestamp_ms).await?;
+                )?;
+                self.update_status(session_id, SessionStatus::Failed, timestamp_ms)?;
             }
             PlaybackEventKind::PlanUpdate(plan) => {
                 // Convert scenario PlanEntry to API SessionPlanEntry
@@ -729,8 +731,7 @@ impl ScenarioSessionStore {
                 self.push_event(
                     session_id,
                     SessionEvent::plan(entries, is_update, timestamp_ms),
-                )
-                .await?;
+                )?;
             }
             PlaybackEventKind::ModeChange(mode) => {
                 self.push_event(
@@ -741,8 +742,7 @@ impl ScenarioSessionStore {
                         None,
                         timestamp_ms,
                     ),
-                )
-                .await?;
+                )?;
             }
             PlaybackEventKind::ModelChange(model) => {
                 self.push_event(
@@ -753,8 +753,7 @@ impl ScenarioSessionStore {
                         None,
                         timestamp_ms,
                     ),
-                )
-                .await?;
+                )?;
             }
             PlaybackEventKind::Cancel => {
                 self.push_event(
@@ -765,8 +764,7 @@ impl ScenarioSessionStore {
                         None,
                         timestamp_ms,
                     ),
-                )
-                .await?;
+                )?;
             }
             PlaybackEventKind::AgentFileReads {
                 data: reads,
@@ -777,8 +775,7 @@ impl ScenarioSessionStore {
                     self.push_event(
                         session_id,
                         SessionEvent::file_read(read.path.clone(), timestamp_ms),
-                    )
-                    .await?;
+                    )?;
                 }
             }
             PlaybackEventKind::AgentPermissionRequest { data: req, meta } => {
@@ -798,76 +795,71 @@ impl ScenarioSessionStore {
                         None,
                         timestamp_ms,
                     ),
-                )
-                .await?;
+                )?;
             }
         }
         Ok(())
     }
-    async fn push_event(&self, session_id: &str, event: SessionEvent) -> Result<()> {
-        {
-            let mut sessions = self.inner.sessions.write().await;
-            if let Some(record) = sessions.get_mut(session_id) {
-                record.events.push(event.clone());
-                if let SessionEvent::Status(status) = &event {
-                    record.internal.session.status = status.status.clone();
-                    if status.status == SessionStatus::Running
-                        && record.internal.session.started_at.is_none()
-                    {
-                        record.internal.session.started_at = Some(Utc::now());
-                    }
-                    if matches!(
-                        status.status,
-                        SessionStatus::Completed | SessionStatus::Failed
-                    ) {
-                        record.internal.session.ended_at = Some(Utc::now());
-                    }
+
+    /// Push an event to a session using single DashMap access.
+    /// Session and broadcaster are co-located for lock-free operation.
+    fn push_event(&self, session_id: &str, event: SessionEvent) -> Result<()> {
+        if let Some(mut entry) = self.inner.sessions.get_mut(session_id) {
+            // Update session state
+            entry.session.events.push(event.clone());
+            if let SessionEvent::Status(status) = &event {
+                entry.session.internal.session.status = status.status.clone();
+                if status.status == SessionStatus::Running
+                    && entry.session.internal.session.started_at.is_none()
+                {
+                    entry.session.internal.session.started_at = Some(Utc::now());
+                }
+                if matches!(
+                    status.status,
+                    SessionStatus::Completed | SessionStatus::Failed
+                ) {
+                    entry.session.internal.session.ended_at = Some(Utc::now());
                 }
             }
-        }
-
-        if let Some(sender) = self.inner.broadcasters.write().await.get(session_id).cloned() {
-            let _ = sender.send(event);
+            // Broadcast the event (co-located broadcaster)
+            let _ = entry.broadcaster.send(event);
         }
         Ok(())
     }
 
-    async fn begin_tool(&self, session_id: &str, tool_name: &str) -> Result<String> {
-        let mut sessions = self.inner.sessions.write().await;
-        if let Some(record) = sessions.get_mut(session_id) {
-            record.tool_counter += 1;
-            let execution_id = format!("tool-{}", record.tool_counter);
-            record.active_tool = Some(ActiveTool {
+    /// Begin a tool execution using synchronous DashMap access.
+    fn begin_tool(&self, session_id: &str, tool_name: &str) -> Result<String> {
+        if let Some(mut entry) = self.inner.sessions.get_mut(session_id) {
+            entry.session.tool_counter += 1;
+            let execution_id = format!("tool-{}", entry.session.tool_counter);
+            entry.session.active_tool = Some(ActiveTool {
                 execution_id: execution_id.clone(),
             });
-            drop(sessions);
-            self.push_event(
-                session_id,
-                SessionEvent::tool_use(
-                    tool_name.to_string(),
-                    "".to_string(),
-                    execution_id.clone(),
-                    SessionToolStatus::Started,
-                    current_timestamp(),
-                ),
-            )
-            .await?;
+            // Broadcast the tool start event
+            let _ = entry.broadcaster.send(SessionEvent::tool_use(
+                tool_name.to_string(),
+                "".to_string(),
+                execution_id.clone(),
+                SessionToolStatus::Started,
+                current_timestamp(),
+            ));
             return Ok(execution_id);
         }
         Err(anyhow::anyhow!("session not found"))
     }
 
-    async fn current_tool_id(&self, session_id: &str) -> Option<String> {
-        let sessions = self.inner.sessions.read().await;
-        sessions
+    /// Get current tool ID using synchronous DashMap access.
+    fn current_tool_id(&self, session_id: &str) -> Option<String> {
+        self.inner
+            .sessions
             .get(session_id)
-            .and_then(|record| record.active_tool.as_ref().map(|t| t.execution_id.clone()))
+            .and_then(|entry| entry.session.active_tool.as_ref().map(|t| t.execution_id.clone()))
     }
 
-    async fn end_tool(&self, session_id: &str) {
-        let mut sessions = self.inner.sessions.write().await;
-        if let Some(record) = sessions.get_mut(session_id) {
-            record.active_tool = None;
+    /// End a tool execution using synchronous DashMap access.
+    fn end_tool(&self, session_id: &str) {
+        if let Some(mut entry) = self.inner.sessions.get_mut(session_id) {
+            entry.session.active_tool = None;
         }
     }
 }

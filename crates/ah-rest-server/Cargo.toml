@@ -113,6 +113,9 @@ validator = { workspace = true }
 # Async traits
 async-trait = { workspace = true }
 
+# Concurrent hash maps with fine-grained locking
+dashmap = { workspace = true }
+
 # CLI parsing
 clap = { workspace = true }
 
