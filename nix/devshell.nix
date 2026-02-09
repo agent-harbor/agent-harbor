@@ -220,6 +220,13 @@
         export PLAYWRIGHT_CHROMIUM_REVISION="$CHROMIUM_REV"
       '';
 
+      # Minimal shell for hook config generation/installation only.
+      # This intentionally avoids heavy platform-specific runtime deps from the default shell.
+      hooksPackages = [
+        pkgs.git
+        pkgs.pre-commit
+      ] ++ config.pre-commit.settings.enabledPackages;
+
       # Platform-specific shell hook additions
       exportLinuxEnvVars =
         if isLinux then
@@ -392,6 +399,16 @@
           echo "Tip: run: docson -d ./specs/schemas  # then open http://localhost:3000"
           echo "🧪 Use: just mitm <program> [args...]  # to run programs behind mitmproxy with full HTTP(S) dumps"
           echo "📊 AI Agent Benchmarks: just evals-install-deps && just evals-list"
+        '';
+      };
+
+      devShells.hooks = pkgs.mkShell {
+        buildInputs = hooksPackages;
+
+        shellHook = ''
+          # Install git pre-commit hook invoking our Nix-defined hooks.
+          ${config.pre-commit.settings.installationScript}
+          echo "Agent harbor hooks shell loaded (${system})."
         '';
       };
     };
