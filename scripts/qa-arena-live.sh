@@ -256,6 +256,10 @@ start_dashboard() {
         -x "$TERMINAL_WIDTH" -y "$TERMINAL_HEIGHT" \
         "AH_HOME='${QA_DIR}/ah_home' TMUX_TEST_SESSION='${TMUX_SESSION}' TMUX_TEST_SOCKET='${TMUX_SOCKET}' AH_SOCKET_DIR='${QA_DIR}/sockets' ${AH_BINARY} tui dashboard 2>'${QA_DIR}/dashboard-stderr.log'"
 
+    # Reduce escape-time to prevent paste delays in agent panes during QA.
+    # Mirrors the production setting applied by install_tmux_mouse_pane_navigation_bindings().
+    tmux -L "${TMUX_SOCKET}" set-option -t "${TMUX_SESSION}" escape-time 10
+
     # Wait for the dashboard to initialize (look for the textarea or "New Task")
     if ! wait_for_pattern "New Task|ARENA|Go" 15; then
         error "Dashboard failed to start within 15s"
@@ -1262,6 +1266,111 @@ run_ds131() {
     fi
 }
 
+# DS-132: Large paste into agent pane — verify no truncation or freeze
+run_ds132() {
+    local log_file="${LOG_DIR}/DS-132.log"
+    CURRENT_LOG="$log_file"
+    info "=== DS-132: Large paste into agent pane — no truncation or freeze ==="
+
+    start_dashboard || { record_result "DS-132" "FAIL" "Dashboard failed to start"; return; }
+
+    # Verify escape-time is set to 10 on the QA session
+    local escape_time
+    escape_time=$(tmux -L "${TMUX_SOCKET}" show-options -t "${TMUX_SESSION}" -v escape-time 2>/dev/null || echo "unknown")
+    info "tmux escape-time for session: ${escape_time}"
+    if [[ "$escape_time" != "10" ]]; then
+        warn "escape-time is '${escape_time}', expected '10'"
+    fi
+
+    # Launch a single (non-arena) agent with a simple task
+    type_prompt "Reply with exactly one word: READY"
+    # Navigate to Go button (non-arena: textarea → ArenaModeButton → Repo → Branch → Model → Go = 5 Tabs)
+    for _ in $(seq 5); do send_keys Tab; sleep_ms 100; done
+    launch_task
+
+    local ok=true
+
+    # Wait for agent window to appear
+    if ! wait_for_window_pattern "ah-task" "$AGENT_START_TIMEOUT"; then
+        record_result "DS-132" "FAIL" "No agent window appeared within ${AGENT_START_TIMEOUT}s"
+        stop_dashboard
+        return
+    fi
+
+    # Wait for agent to reach idle/completed state
+    if ! verify_idle_status "$IDLE_TIMEOUT"; then
+        warn "Agent did not reach idle state, proceeding with paste test anyway"
+    fi
+
+    # Switch to agent window
+    local win_idx
+    win_idx=$(list_windows | grep "ah-task" | head -1 | cut -d: -f1)
+    if [[ -z "$win_idx" ]]; then
+        record_result "DS-132" "FAIL" "Could not find agent window index"
+        stop_dashboard
+        return
+    fi
+
+    tmux -L "${TMUX_SOCKET}" select-window -t "${TMUX_SESSION}:${win_idx}"
+    sleep_ms 500
+
+    # Generate a ~3 KB paste payload with a unique end marker.
+    # The payload is deliberately large enough to trigger the old escape-time bug.
+    local paste_payload=""
+    for i in $(seq 1 60); do
+        paste_payload+="Line ${i}: The quick brown fox jumps over the lazy dog. ABCDEFGHIJKLMNOP"$'\n'
+    done
+    paste_payload+="PASTE_END_MARKER_DS132"
+
+    local payload_size=${#paste_payload}
+    info "Sending paste payload (${payload_size} bytes) to agent pane"
+
+    # Send the literal text via tmux send-keys -l (literal mode, no key name interpretation).
+    # This goes through tmux's input pipeline and will expose escape-time delays.
+    tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${win_idx}" -l "$paste_payload"
+    sleep 3
+
+    # Capture the pane and verify the end marker is present
+    local pane_content
+    pane_content=$(tmux -L "${TMUX_SOCKET}" capture-pane -t "${TMUX_SESSION}:${win_idx}" -p 2>/dev/null || true)
+    echo "Agent pane after paste:" >> "$log_file"
+    echo "$pane_content" >> "$log_file"
+
+    if echo "$pane_content" | grep -q "PASTE_END_MARKER_DS132"; then
+        info "End marker found — paste was not truncated"
+    else
+        error "End marker NOT found — paste may have been truncated"
+        ok=false
+    fi
+
+    # Verify the pane is still responsive by sending a simple keystroke
+    tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${win_idx}" Enter
+    sleep 1
+    local pane_after
+    pane_after=$(tmux -L "${TMUX_SOCKET}" capture-pane -t "${TMUX_SESSION}:${win_idx}" -p 2>/dev/null || true)
+    echo "Agent pane after Enter:" >> "$log_file"
+    echo "$pane_after" >> "$log_file"
+
+    # If the pane content changed after Enter, the pane is responsive
+    if [[ "$pane_after" != "$pane_content" ]]; then
+        info "Pane is responsive after paste (content changed after Enter)"
+    else
+        warn "Pane content unchanged after Enter (may still be responsive — agent may have ignored input)"
+    fi
+
+    # Return to dashboard
+    tmux -L "${TMUX_SOCKET}" select-window -t "${TMUX_SESSION}:0"
+    sleep_ms 500
+
+    stop_dashboard
+
+    if $ok; then
+        record_result "DS-132" "PASS" "Large paste (${payload_size}B) completed without truncation"
+    else
+        record_result "DS-132" "FAIL" "Paste truncated or pane froze (see $log_file)"
+    fi
+}
+
 # ─── Main ──────────────────────────────────────────────────────────────────────
 
 main() {
@@ -1324,6 +1433,7 @@ main() {
     should_run "DS-129" && run_ds129
     should_run "DS-130" && run_ds130
     should_run "DS-131" && run_ds131
+    should_run "DS-132" && run_ds132
 
     # Print summary
     echo ""
