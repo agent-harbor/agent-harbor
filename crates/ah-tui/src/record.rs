@@ -43,8 +43,9 @@ use std::sync::{
 use std::thread;
 use tokio::io::AsyncWriteExt;
 type OwnedWriteHalf = tokio::io::WriteHalf<BoxedIpcStream>;
+#[cfg(unix)]
+use tokio::signal;
 use tokio::{
-    signal,
     sync::{broadcast, mpsc},
     time::{Duration, timeout},
 };

@@ -47,13 +47,14 @@ use ah_core::task_manager::{
     SaveDraftResult, SessionEvent as CoreSessionEvent, TaskLaunchParams, TaskLaunchResult,
     TaskManager,
 };
-use ah_core::task_manager_ipc::{IpcListener, connect as ipc_connect};
+use ah_core::task_manager_ipc::connect as ipc_connect;
 use ah_core::task_manager_wire::TaskManagerMessage;
 use ah_domain_types::task::{TaskInfo, ToolStatus};
 use ah_domain_types::{AcpLaunchCommand, LogLevel, TaskExecution, TaskState};
 use ah_rest_api_contract::types::{
     SessionEvent, SessionLogLevel, SessionStatus, SessionToolStatus,
 };
+#[cfg(unix)]
 use libc;
 use std::collections::HashMap;
 use tokio::io::AsyncWriteExt;
@@ -1644,6 +1645,7 @@ pub async fn run_acp_client(config: AcpClientConfig) -> anyhow::Result<()> {
 mod tests {
     use super::*;
     use chrono::Utc;
+    use ah_core::task_manager_ipc::IpcListener;
     use tokio::io::AsyncReadExt;
 
     /// Verifies task events are serialized and forwarded to a Unix socket.
