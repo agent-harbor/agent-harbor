@@ -75,6 +75,7 @@ export {
   isPlanEvent,
   isTurnCompleteEvent,
   isDiffEvent,
+  isErrorEvent,
 } from '@agent-harbor/rest-client';
 
 // Re-export additional event types for M0.5
@@ -84,6 +85,7 @@ export type {
   SessionPlanEvent,
   SessionTurnCompleteEvent,
   SessionDiffEvent,
+  SessionErrorEvent,
   OutputMetrics,
   PipelineStage,
 } from '@agent-harbor/rest-client';

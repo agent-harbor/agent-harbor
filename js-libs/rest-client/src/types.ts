@@ -387,9 +387,27 @@ export interface CreateSessionResponse {
 // =============================================================================
 
 /**
+ * Agent error event.
+ *
+ * Emitted when the agent encounters an error during execution.
+ * Matches Rust `SessionErrorEvent` (type tag: `"error"`).
+ */
+export interface SessionErrorEvent {
+  type: 'error';
+  /** Session ID this event belongs to */
+  sessionId: string;
+  /** Error message */
+  message: string;
+  /** ISO 8601 timestamp */
+  ts: string;
+}
+
+/**
  * Discriminated union for all session event types.
  *
  * Events are emitted via SSE as the session progresses.
+ * The `type` field is the discriminator, matching the Rust `SessionEvent` enum
+ * which uses `#[serde(tag = "type", rename_all = "snake_case")]`.
  */
 export type SessionEvent =
   | StatusEvent
@@ -402,7 +420,8 @@ export type SessionEvent =
   | SessionUserInputEvent
   | SessionPlanEvent
   | SessionTurnCompleteEvent
-  | SessionDiffEvent;
+  | SessionDiffEvent
+  | SessionErrorEvent;
 
 /**
  * Event indicating a session status change.
@@ -745,6 +764,11 @@ export const isTurnCompleteEvent = (e: SessionEvent): e is SessionTurnCompleteEv
  * Type guard for SessionDiffEvent.
  */
 export const isDiffEvent = (e: SessionEvent): e is SessionDiffEvent => e.type === 'diff';
+
+/**
+ * Type guard for SessionErrorEvent.
+ */
+export const isErrorEvent = (e: SessionEvent): e is SessionErrorEvent => e.type === 'error';
 
 // =============================================================================
 // Log Types
