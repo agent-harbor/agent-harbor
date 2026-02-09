@@ -8,6 +8,7 @@ use crate::core::{self, SHIM_STATE, ShimState};
 use ah_command_trace_client::{ClientConfig, CommandTraceClient};
 use ah_command_trace_proto::{CommandChunk, CommandStart};
 use ctor::ctor;
+use stackable_hooks::{disable_auto_propagation, enable_auto_propagation};
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -63,12 +64,14 @@ fn initialize_shim() {
 
     if let ShimState::Ready { .. } = &state {
         debug("initialize_shim: state=Ready, enabling hooks");
+        enable_auto_propagation();
         stackable_hooks::enable_hooks();
         debug("initialize_shim: calling initialize_client");
         let _ = initialize_client();
         debug("initialize_shim: initialize_client returned");
     } else {
         debug("initialize_shim: state!=Ready, disabling hooks");
+        disable_auto_propagation();
         stackable_hooks::disable_hooks();
     }
     debug("initialize_shim: end");
@@ -184,10 +187,7 @@ fn send_initial_self_start_if_needed() {
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_else(|| "<unknown>".to_string())
         .into_bytes();
-    let args = std::env::args()
-        .skip(1)
-        .map(|a| a.into_bytes())
-        .collect::<Vec<Vec<u8>>>();
+    let args = std::env::args().skip(1).map(|a| a.into_bytes()).collect::<Vec<Vec<u8>>>();
     let cwd = std::env::current_dir()
         .ok()
         .map(|p| p.to_string_lossy().into_owned())
