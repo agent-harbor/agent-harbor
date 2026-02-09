@@ -1,27 +1,43 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use crate::server::get_log_directory;
-use ah_logging::CliLogLevel;
 use anyhow::Result;
+#[cfg(unix)]
+use crate::server::get_log_directory;
+#[cfg(unix)]
+use ah_logging::CliLogLevel;
+#[cfg(unix)]
 use clap::Parser;
+#[cfg(unix)]
 use ssz::{Decode, Encode};
+#[cfg(unix)]
 use std::path::PathBuf;
+#[cfg(unix)]
 use std::sync::Arc;
+#[cfg(unix)]
 use tokio::signal::unix::{SignalKind, signal};
+#[cfg(unix)]
 use tracing::{debug, error, info};
 
+#[cfg(unix)]
 mod fuse_manager;
+#[cfg(unix)]
 mod interpose_manager;
+#[cfg(unix)]
 mod operations;
+#[cfg(unix)]
 mod server;
+#[cfg(unix)]
 mod types;
 
 // Re-use the library's client module for socket path computation
+#[cfg(unix)]
 use ah_fs_snapshots_daemon::client;
 
+#[cfg(unix)]
 use server::{DaemonServer, DaemonState};
 
+#[cfg(unix)]
 #[derive(Parser, Debug)]
 #[command(author, version, about, long_about = None)]
 struct Args {
@@ -40,6 +56,7 @@ struct Args {
     logging: ah_logging::CliLoggingArgs,
 }
 
+#[cfg(unix)]
 #[tokio::main]
 async fn main() -> Result<()> {
     let Args {
@@ -118,6 +135,13 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+#[cfg(not(unix))]
+fn main() -> Result<()> {
+    eprintln!("ah-fs-snapshots-daemon is only supported on Unix platforms.");
+    Ok(())
+}
+
+#[cfg(unix)]
 async fn run_socket_mode(socket_path: PathBuf, state: Arc<DaemonState>) -> Result<()> {
     debug!(operation = "server_init", socket_path = %socket_path.display(), "Initializing daemon server");
     let mut server = DaemonServer::new(socket_path.clone(), state)?;
@@ -165,6 +189,7 @@ async fn run_socket_mode(socket_path: PathBuf, state: Arc<DaemonState>) -> Resul
     Ok(())
 }
 
+#[cfg(unix)]
 async fn run_stdin_mode(state: Arc<DaemonState>) -> Result<()> {
     use tokio::io::{AsyncBufReadExt, BufReader, stdin};
     use types::Request;

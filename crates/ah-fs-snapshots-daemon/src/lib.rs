@@ -6,14 +6,19 @@
 // This crate implements a privileged daemon for handling filesystem snapshot operations
 // with proper privilege escalation using sudo.
 
-pub mod client;
-pub mod fuse_manager;
-pub mod interpose_manager;
-pub mod operations;
-pub mod server;
 pub mod types;
+#[cfg(unix)]
+pub mod client;
+#[cfg(unix)]
+pub mod fuse_manager;
+#[cfg(unix)]
+pub mod interpose_manager;
+#[cfg(unix)]
+pub mod operations;
+#[cfg(unix)]
+pub mod server;
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use crate::server::DaemonState;
     use crate::types::{Request, Response};
@@ -192,7 +197,7 @@ mod tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod integration_tests {
     use crate::types::{Request, Response};
     use ssz::{Decode, Encode};
