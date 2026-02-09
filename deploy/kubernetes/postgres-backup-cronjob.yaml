@@ -1,0 +1,589 @@
+# PostgreSQL Backup CronJob for Agent Harbor
+#
+# This manifest creates automated backup jobs for PostgreSQL in Kubernetes.
+# It includes:
+# - Daily full database backups
+# - Configurable compression and encryption
+# - S3 upload support
+# - Monitoring and alerting integration
+#
+# Prerequisites:
+# 1. Create required secrets:
+#    kubectl create secret generic postgres-backup-credentials \
+#      --from-literal=PGHOST=postgres \
+#      --from-literal=PGPORT=5432 \
+#      --from-literal=PGDATABASE=agent_harbor \
+#      --from-literal=PGUSER=backup_user \
+#      --from-literal=PGPASSWORD=secure_password \
+#      -n agent-harbor
+#
+#    kubectl create secret generic aws-credentials \
+#      --from-literal=AWS_ACCESS_KEY_ID=your_access_key \
+#      --from-literal=AWS_SECRET_ACCESS_KEY=your_secret_key \
+#      --from-literal=AWS_S3_BUCKET=s3://agent-harbor-backups \
+#      -n agent-harbor
+#
+# 2. Apply this manifest:
+#    kubectl apply -f postgres-backup-cronjob.yaml -n agent-harbor
+#
+# 3. Verify the CronJob:
+#    kubectl get cronjobs -n agent-harbor
+#    kubectl describe cronjob postgres-backup-full -n agent-harbor
+
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: postgres-backup-scripts
+  labels:
+    app: postgres-backup
+    component: scripts
+data:
+  # The backup script (mounted from ConfigMap for easy updates)
+  # In production, consider building a custom Docker image with the script
+  pg-backup.sh: |
+    #!/bin/sh
+    # Wrapper script that calls the main backup script
+    # The main script should be included in the container image
+    set -e
+
+    # Download the backup script from the repository
+    # OR mount it as a volume from a ConfigMap
+    # OR build it into the Docker image
+
+    exec /scripts/pg-backup.sh \
+      --type="${BACKUP_TYPE:-full}" \
+      --compression="${COMPRESSION:-zstd}" \
+      --upload \
+      --storage-backend="${STORAGE_BACKEND:-s3}" \
+      --retention-days="${RETENTION_DAYS:-30}" \
+      --verify
+
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: postgres-backup-storage
+  labels:
+    app: postgres-backup
+    component: storage
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 100Gi
+  # Specify storage class for faster SSD storage (optional)
+  # storageClassName: fast-ssd
+
+---
+# Daily Full Database Backup
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: postgres-backup-full
+  labels:
+    app: postgres-backup
+    backup-type: full
+spec:
+  # Schedule: Daily at 2 AM UTC
+  schedule: "0 2 * * *"
+
+  # Keep history of last 3 successful and 3 failed jobs
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+
+  # Don't run if previous backup is still running
+  concurrencyPolicy: Forbid
+
+  # Give backup 4 hours to complete before considering it failed
+  startingDeadlineSeconds: 14400
+
+  jobTemplate:
+    metadata:
+      labels:
+        app: postgres-backup
+        backup-type: full
+    spec:
+      # Delete job after 24 hours
+      ttlSecondsAfterFinished: 86400
+
+      # Allow 2 retries on failure
+      backoffLimit: 2
+
+      template:
+        metadata:
+          labels:
+            app: postgres-backup
+            backup-type: full
+        spec:
+          restartPolicy: OnFailure
+
+          # Use service account with necessary permissions
+          serviceAccountName: postgres-backup
+
+          # Security context
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 999
+            fsGroup: 999
+
+          containers:
+            - name: backup
+              # Use PostgreSQL image with client tools
+              # Or build custom image with backup scripts
+              image: postgres:16-alpine
+              imagePullPolicy: IfNotPresent
+
+              command:
+                - /bin/sh
+                - -c
+                - |
+                  set -e
+                  echo "Starting PostgreSQL backup..."
+                  echo "Timestamp: $(date -Iseconds)"
+                  echo "Backup type: ${BACKUP_TYPE}"
+
+                  # Install required tools
+                  apk add --no-cache zstd curl jq aws-cli
+
+                  # Copy backup script to container
+                  cp /scripts-config/pg-backup.sh /tmp/pg-backup.sh
+                  chmod +x /tmp/pg-backup.sh
+
+                  # Run backup
+                  /tmp/pg-backup.sh \
+                    --type="${BACKUP_TYPE}" \
+                    --compression="${COMPRESSION}" \
+                    --upload \
+                    --storage-backend="${STORAGE_BACKEND}" \
+                    --retention-days="${RETENTION_DAYS}" \
+                    --verify \
+                    --output-dir=/backups
+
+                  echo "Backup completed successfully!"
+
+              env:
+                # Backup configuration
+                - name: BACKUP_TYPE
+                  value: "full"
+                - name: COMPRESSION
+                  value: "zstd"
+                - name: STORAGE_BACKEND
+                  value: "s3"
+                - name: RETENTION_DAYS
+                  value: "30"
+
+                # PostgreSQL connection from secret
+                - name: PGHOST
+                  valueFrom:
+                    secretKeyRef:
+                      name: postgres-backup-credentials
+                      key: PGHOST
+                - name: PGPORT
+                  valueFrom:
+                    secretKeyRef:
+                      name: postgres-backup-credentials
+                      key: PGPORT
+                - name: PGDATABASE
+                  valueFrom:
+                    secretKeyRef:
+                      name: postgres-backup-credentials
+                      key: PGDATABASE
+                - name: PGUSER
+                  valueFrom:
+                    secretKeyRef:
+                      name: postgres-backup-credentials
+                      key: PGUSER
+                - name: PGPASSWORD
+                  valueFrom:
+                    secretKeyRef:
+                      name: postgres-backup-credentials
+                      key: PGPASSWORD
+
+                # AWS credentials from secret
+                - name: AWS_ACCESS_KEY_ID
+                  valueFrom:
+                    secretKeyRef:
+                      name: aws-credentials
+                      key: AWS_ACCESS_KEY_ID
+                - name: AWS_SECRET_ACCESS_KEY
+                  valueFrom:
+                    secretKeyRef:
+                      name: aws-credentials
+                      key: AWS_SECRET_ACCESS_KEY
+                - name: AWS_S3_BUCKET
+                  valueFrom:
+                    secretKeyRef:
+                      name: aws-credentials
+                      key: AWS_S3_BUCKET
+
+                # Optional: AWS region
+                - name: AWS_DEFAULT_REGION
+                  valueFrom:
+                    secretKeyRef:
+                      name: aws-credentials
+                      key: AWS_DEFAULT_REGION
+                      optional: true
+
+                # Optional: Notification webhook
+                - name: BACKUP_NOTIFICATION_URL
+                  valueFrom:
+                    secretKeyRef:
+                      name: postgres-backup-credentials
+                      key: BACKUP_NOTIFICATION_URL
+                      optional: true
+
+              resources:
+                requests:
+                  memory: "512Mi"
+                  cpu: "500m"
+                limits:
+                  memory: "2Gi"
+                  cpu: "2000m"
+
+              volumeMounts:
+                - name: backup-storage
+                  mountPath: /backups
+                - name: scripts-config
+                  mountPath: /scripts-config
+                  readOnly: true
+
+          volumes:
+            - name: backup-storage
+              persistentVolumeClaim:
+                claimName: postgres-backup-storage
+            - name: scripts-config
+              configMap:
+                name: postgres-backup-scripts
+                defaultMode: 0755
+
+---
+# Weekly Tenant Backup (All Tenants)
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: postgres-backup-tenants
+  labels:
+    app: postgres-backup
+    backup-type: tenant
+spec:
+  # Schedule: Weekly on Sunday at 3 AM UTC
+  schedule: "0 3 * * 0"
+
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 14400
+
+  jobTemplate:
+    metadata:
+      labels:
+        app: postgres-backup
+        backup-type: tenant
+    spec:
+      ttlSecondsAfterFinished: 86400
+      backoffLimit: 2
+
+      template:
+        metadata:
+          labels:
+            app: postgres-backup
+            backup-type: tenant
+        spec:
+          restartPolicy: OnFailure
+          serviceAccountName: postgres-backup
+
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 999
+            fsGroup: 999
+
+          containers:
+            - name: backup
+              image: postgres:16-alpine
+              imagePullPolicy: IfNotPresent
+
+              command:
+                - /bin/sh
+                - -c
+                - |
+                  set -e
+                  echo "Starting tenant backups..."
+
+                  # Install required tools
+                  apk add --no-cache zstd curl jq aws-cli
+
+                  # Copy backup script
+                  cp /scripts-config/pg-backup.sh /tmp/pg-backup.sh
+                  chmod +x /tmp/pg-backup.sh
+
+                  # Backup all tenants
+                  /tmp/pg-backup.sh \
+                    --type=tenant \
+                    --compression="${COMPRESSION}" \
+                    --upload \
+                    --storage-backend="${STORAGE_BACKEND}" \
+                    --retention-days="${RETENTION_DAYS}" \
+                    --output-dir=/backups
+
+                  echo "Tenant backups completed!"
+
+              env:
+                - name: BACKUP_TYPE
+                  value: "tenant"
+                - name: COMPRESSION
+                  value: "zstd"
+                - name: STORAGE_BACKEND
+                  value: "s3"
+                - name: RETENTION_DAYS
+                  value: "90"
+
+                # PostgreSQL connection
+                - name: PGHOST
+                  valueFrom:
+                    secretKeyRef:
+                      name: postgres-backup-credentials
+                      key: PGHOST
+                - name: PGPORT
+                  valueFrom:
+                    secretKeyRef:
+                      name: postgres-backup-credentials
+                      key: PGPORT
+                - name: PGDATABASE
+                  valueFrom:
+                    secretKeyRef:
+                      name: postgres-backup-credentials
+                      key: PGDATABASE
+                - name: PGUSER
+                  valueFrom:
+                    secretKeyRef:
+                      name: postgres-backup-credentials
+                      key: PGUSER
+                - name: PGPASSWORD
+                  valueFrom:
+                    secretKeyRef:
+                      name: postgres-backup-credentials
+                      key: PGPASSWORD
+
+                # AWS credentials
+                - name: AWS_ACCESS_KEY_ID
+                  valueFrom:
+                    secretKeyRef:
+                      name: aws-credentials
+                      key: AWS_ACCESS_KEY_ID
+                - name: AWS_SECRET_ACCESS_KEY
+                  valueFrom:
+                    secretKeyRef:
+                      name: aws-credentials
+                      key: AWS_SECRET_ACCESS_KEY
+                - name: AWS_S3_BUCKET
+                  valueFrom:
+                    secretKeyRef:
+                      name: aws-credentials
+                      key: AWS_S3_BUCKET
+                - name: AWS_DEFAULT_REGION
+                  valueFrom:
+                    secretKeyRef:
+                      name: aws-credentials
+                      key: AWS_DEFAULT_REGION
+                      optional: true
+
+              resources:
+                requests:
+                  memory: "512Mi"
+                  cpu: "500m"
+                limits:
+                  memory: "2Gi"
+                  cpu: "2000m"
+
+              volumeMounts:
+                - name: backup-storage
+                  mountPath: /backups
+                - name: scripts-config
+                  mountPath: /scripts-config
+                  readOnly: true
+
+          volumes:
+            - name: backup-storage
+              persistentVolumeClaim:
+                claimName: postgres-backup-storage
+            - name: scripts-config
+              configMap:
+                name: postgres-backup-scripts
+                defaultMode: 0755
+
+---
+# Service Account for Backup Jobs
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: postgres-backup
+  labels:
+    app: postgres-backup
+
+---
+# Role for backup jobs (minimal permissions)
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: postgres-backup
+  labels:
+    app: postgres-backup
+rules:
+  # Allow reading secrets (for credentials)
+  - apiGroups: [""]
+    resources: ["secrets"]
+    resourceNames: ["postgres-backup-credentials", "aws-credentials"]
+    verbs: ["get"]
+
+  # Allow reading ConfigMaps (for scripts)
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames: ["postgres-backup-scripts"]
+    verbs: ["get"]
+
+---
+# RoleBinding for backup service account
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: postgres-backup
+  labels:
+    app: postgres-backup
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: postgres-backup
+subjects:
+  - kind: ServiceAccount
+    name: postgres-backup
+    namespace: agent-harbor
+
+---
+# Optional: Backup Verification Job (runs monthly)
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: postgres-backup-verify
+  labels:
+    app: postgres-backup
+    backup-type: verify
+spec:
+  # Schedule: First Sunday of each month at 4 AM
+  schedule: "0 4 1-7 * 0"
+
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  concurrencyPolicy: Forbid
+
+  jobTemplate:
+    metadata:
+      labels:
+        app: postgres-backup
+        backup-type: verify
+    spec:
+      ttlSecondsAfterFinished: 86400
+      backoffLimit: 1
+
+      template:
+        metadata:
+          labels:
+            app: postgres-backup
+            backup-type: verify
+        spec:
+          restartPolicy: Never
+          serviceAccountName: postgres-backup
+
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 999
+            fsGroup: 999
+
+          containers:
+            - name: verify
+              image: postgres:16-alpine
+              imagePullPolicy: IfNotPresent
+
+              command:
+                - /bin/sh
+                - -c
+                - |
+                  set -e
+                  echo "Starting backup verification..."
+
+                  # Install required tools
+                  apk add --no-cache zstd curl jq aws-cli
+
+                  # Download latest backup from S3
+                  LATEST_BACKUP=$(aws s3 ls ${AWS_S3_BUCKET}/ --recursive | \
+                    grep "full.*\.sql\.zst$" | sort | tail -n 1 | awk '{print $4}')
+
+                  echo "Latest backup: $LATEST_BACKUP"
+
+                  aws s3 cp "${AWS_S3_BUCKET}/${LATEST_BACKUP}" /tmp/backup.sql.zst
+                  aws s3 cp "${AWS_S3_BUCKET}/${LATEST_BACKUP}.metadata.json" /tmp/backup.metadata.json
+
+                  # Verify checksums
+                  echo "Verifying checksums..."
+                  EXPECTED_MD5=$(jq -r '.md5sum' /tmp/backup.metadata.json)
+                  ACTUAL_MD5=$(md5sum /tmp/backup.sql.zst | cut -d' ' -f1)
+
+                  if [ "$EXPECTED_MD5" != "$ACTUAL_MD5" ]; then
+                    echo "ERROR: MD5 checksum mismatch!"
+                    echo "Expected: $EXPECTED_MD5"
+                    echo "Actual: $ACTUAL_MD5"
+                    exit 1
+                  fi
+
+                  echo "Checksums verified!"
+
+                  # Test decompression
+                  echo "Testing decompression..."
+                  zstd -t /tmp/backup.sql.zst || exit 1
+
+                  echo "Backup verification completed successfully!"
+
+                  # Send success notification
+                  if [ -n "${BACKUP_NOTIFICATION_URL}" ]; then
+                    curl -X POST -H "Content-Type: application/json" \
+                      -d '{"status":"success","message":"Monthly backup verification passed"}' \
+                      "${BACKUP_NOTIFICATION_URL}" || true
+                  fi
+
+              env:
+                - name: AWS_ACCESS_KEY_ID
+                  valueFrom:
+                    secretKeyRef:
+                      name: aws-credentials
+                      key: AWS_ACCESS_KEY_ID
+                - name: AWS_SECRET_ACCESS_KEY
+                  valueFrom:
+                    secretKeyRef:
+                      name: aws-credentials
+                      key: AWS_SECRET_ACCESS_KEY
+                - name: AWS_S3_BUCKET
+                  valueFrom:
+                    secretKeyRef:
+                      name: aws-credentials
+                      key: AWS_S3_BUCKET
+                - name: AWS_DEFAULT_REGION
+                  valueFrom:
+                    secretKeyRef:
+                      name: aws-credentials
+                      key: AWS_DEFAULT_REGION
+                      optional: true
+                - name: BACKUP_NOTIFICATION_URL
+                  valueFrom:
+                    secretKeyRef:
+                      name: postgres-backup-credentials
+                      key: BACKUP_NOTIFICATION_URL
+                      optional: true
+
+              resources:
+                requests:
+                  memory: "256Mi"
+                  cpu: "250m"
+                limits:
+                  memory: "1Gi"
+                  cpu: "1000m"

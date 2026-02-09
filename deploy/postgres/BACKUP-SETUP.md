@@ -1,0 +1,692 @@
+# PostgreSQL Backup System Setup Guide
+
+Quick setup guide for Agent Harbor PostgreSQL backup and recovery system.
+
+## Table of Contents
+
+1. [Prerequisites](#prerequisites)
+2. [Local Development Setup](#local-development-setup)
+3. [Production Kubernetes Setup](#production-kubernetes-setup)
+4. [Docker Compose Setup](#docker-compose-setup)
+5. [Verification](#verification)
+
+---
+
+## Prerequisites
+
+### Required Tools
+
+```bash
+# PostgreSQL client tools
+# Ubuntu/Debian:
+sudo apt-get install postgresql-client-16
+
+# macOS:
+brew install postgresql@16
+
+# Alpine (for Docker):
+apk add postgresql-client
+```
+
+### Cloud Storage
+
+Choose one:
+
+**AWS S3:**
+```bash
+# Install AWS CLI
+pip install awscli
+
+# Configure
+aws configure
+```
+
+**MinIO (S3-compatible):**
+```bash
+# Install MinIO client
+brew install minio/stable/mc
+# OR
+wget https://dl.min.io/client/mc/release/linux-amd64/mc
+chmod +x mc
+sudo mv mc /usr/local/bin/
+
+# Configure
+mc alias set myminio https://minio.example.com ACCESS_KEY SECRET_KEY
+```
+
+**Rclone:**
+```bash
+# Install rclone
+curl https://rclone.org/install.sh | sudo bash
+
+# Configure
+rclone config
+```
+
+---
+
+## Local Development Setup
+
+For local development with Docker Compose:
+
+### 1. Start PostgreSQL
+
+```bash
+cd deploy/docker
+docker-compose -f docker-compose.postgres.yaml up -d
+```
+
+### 2. Configure Backup Script
+
+```bash
+# Set environment variables
+export PGHOST=localhost
+export PGPORT=5432
+export PGDATABASE=agent_harbor
+export PGUSER=agent_harbor
+export PGPASSWORD=agent_harbor_dev
+
+# Optional: S3 configuration
+export AWS_S3_BUCKET=s3://my-dev-backups
+export AWS_PROFILE=default
+```
+
+### 3. Run Manual Backup
+
+```bash
+# Full backup
+./scripts/pg-backup.sh \
+    --type=full \
+    --compression=zstd \
+    --output-dir=/tmp/postgres-backups
+
+# With upload to S3
+./scripts/pg-backup.sh \
+    --type=full \
+    --compression=zstd \
+    --upload \
+    --output-dir=/tmp/postgres-backups
+```
+
+### 4. Test Restore
+
+```bash
+# List backups
+ls -lh /tmp/postgres-backups/
+
+# Restore (to a test database)
+export PGDATABASE=agent_harbor_test
+
+./scripts/pg-restore.sh \
+    --type=full \
+    --backup-file=/tmp/postgres-backups/agent_harbor_full_*.sql.zst \
+    --target-db=agent_harbor_test \
+    --clean \
+    --verify-after
+```
+
+### 5. Enable WAL Archiving (Optional)
+
+```bash
+# Copy WAL scripts
+sudo cp scripts/archive-wal.sh /usr/local/bin/
+sudo cp scripts/restore-wal.sh /usr/local/bin/
+sudo chmod +x /usr/local/bin/archive-wal.sh /usr/local/bin/restore-wal.sh
+
+# Update postgresql.conf
+cat >> /var/lib/postgresql/data/pgdata/postgresql.conf <<EOF
+wal_level = replica
+archive_mode = on
+archive_command = '/usr/local/bin/archive-wal.sh %p %f'
+archive_timeout = 300
+EOF
+
+# Restart PostgreSQL
+docker-compose -f docker-compose.postgres.yaml restart postgres
+```
+
+---
+
+## Production Kubernetes Setup
+
+### 1. Create Namespace
+
+```bash
+kubectl create namespace agent-harbor
+```
+
+### 2. Create Secrets
+
+```bash
+# PostgreSQL backup credentials
+kubectl create secret generic postgres-backup-credentials \
+    --from-literal=PGHOST=postgres \
+    --from-literal=PGPORT=5432 \
+    --from-literal=PGDATABASE=agent_harbor \
+    --from-literal=PGUSER=backup_user \
+    --from-literal=PGPASSWORD="$(openssl rand -base64 32)" \
+    -n agent-harbor
+
+# AWS S3 credentials
+kubectl create secret generic aws-credentials \
+    --from-literal=AWS_ACCESS_KEY_ID=your_access_key \
+    --from-literal=AWS_SECRET_ACCESS_KEY=your_secret_key \
+    --from-literal=AWS_S3_BUCKET=s3://agent-harbor-backups \
+    --from-literal=AWS_DEFAULT_REGION=us-east-1 \
+    -n agent-harbor
+
+# Optional: Slack notification webhook
+kubectl patch secret postgres-backup-credentials \
+    -p '{"data":{"BACKUP_NOTIFICATION_URL":"'$(echo -n "https://hooks.slack.com/services/YOUR/WEBHOOK" | base64)'"}}' \
+    -n agent-harbor
+```
+
+### 3. Create Backup User in PostgreSQL
+
+```bash
+# Connect to PostgreSQL
+kubectl exec -it postgres-0 -n agent-harbor -- psql -U postgres -d agent_harbor
+
+# Create backup user
+CREATE USER backup_user WITH PASSWORD 'secure_password';
+GRANT CONNECT ON DATABASE agent_harbor TO backup_user;
+GRANT USAGE ON SCHEMA public TO backup_user;
+GRANT SELECT ON ALL TABLES IN SCHEMA public TO backup_user;
+GRANT SELECT ON ALL SEQUENCES IN SCHEMA public TO backup_user;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT ON TABLES TO backup_user;
+\q
+```
+
+### 4. Create S3 Bucket
+
+```bash
+# Using AWS CLI
+aws s3 mb s3://agent-harbor-backups --region us-east-1
+
+# Enable versioning
+aws s3api put-bucket-versioning \
+    --bucket agent-harbor-backups \
+    --versioning-configuration Status=Enabled
+
+# Enable encryption
+aws s3api put-bucket-encryption \
+    --bucket agent-harbor-backups \
+    --server-side-encryption-configuration '{
+        "Rules": [{
+            "ApplyServerSideEncryptionByDefault": {
+                "SSEAlgorithm": "AES256"
+            }
+        }]
+    }'
+
+# Set lifecycle policy (30-day retention)
+cat > /tmp/lifecycle.json <<EOF
+{
+  "Rules": [{
+    "Id": "DeleteOldBackups",
+    "Status": "Enabled",
+    "Expiration": { "Days": 30 },
+    "NoncurrentVersionExpiration": { "NoncurrentDays": 7 }
+  }]
+}
+EOF
+
+aws s3api put-bucket-lifecycle-configuration \
+    --bucket agent-harbor-backups \
+    --lifecycle-configuration file:///tmp/lifecycle.json
+```
+
+### 5. Update PostgreSQL ConfigMap for WAL Archiving
+
+```bash
+# Edit the postgres ConfigMap
+kubectl edit configmap postgres-config -n agent-harbor
+
+# Add the WAL archiving configuration from deploy/postgres/postgresql-wal-archiving.conf
+```
+
+Or apply a new ConfigMap:
+
+```bash
+kubectl create configmap postgres-wal-config \
+    --from-file=deploy/postgres/postgresql-wal-archiving.conf \
+    -n agent-harbor
+```
+
+### 6. Deploy WAL Archive Scripts
+
+Create a ConfigMap with the scripts:
+
+```bash
+kubectl create configmap postgres-wal-scripts \
+    --from-file=archive-wal.sh=scripts/archive-wal.sh \
+    --from-file=restore-wal.sh=scripts/restore-wal.sh \
+    -n agent-harbor
+```
+
+Update the StatefulSet to mount these scripts:
+
+```yaml
+# Add to postgres StatefulSet
+volumeMounts:
+  - name: wal-scripts
+    mountPath: /usr/local/bin/archive-wal.sh
+    subPath: archive-wal.sh
+  - name: wal-scripts
+    mountPath: /usr/local/bin/restore-wal.sh
+    subPath: restore-wal.sh
+
+volumes:
+  - name: wal-scripts
+    configMap:
+      name: postgres-wal-scripts
+      defaultMode: 0755
+```
+
+### 7. Deploy Backup CronJobs
+
+```bash
+# Deploy backup system
+kubectl apply -f deploy/kubernetes/postgres-backup-cronjob.yaml -n agent-harbor
+
+# Verify deployment
+kubectl get cronjobs -n agent-harbor
+kubectl get pvc -n agent-harbor | grep backup
+```
+
+### 8. Restart PostgreSQL to Enable WAL Archiving
+
+```bash
+# Restart the StatefulSet
+kubectl rollout restart statefulset postgres -n agent-harbor
+
+# Wait for it to be ready
+kubectl wait --for=condition=ready pod/postgres-0 -n agent-harbor --timeout=300s
+
+# Verify WAL archiving is enabled
+kubectl exec -it postgres-0 -n agent-harbor -- psql -U postgres -c "SHOW archive_mode;"
+kubectl exec -it postgres-0 -n agent-harbor -- psql -U postgres -c "SHOW archive_command;"
+```
+
+### 9. Test Backup Job Manually
+
+```bash
+# Trigger backup job manually
+kubectl create job postgres-backup-test \
+    --from=cronjob/postgres-backup-full \
+    -n agent-harbor
+
+# Watch the job
+kubectl get jobs -n agent-harbor -w
+
+# View logs
+kubectl logs -l job-name=postgres-backup-test -n agent-harbor --follow
+
+# Check if backup was uploaded to S3
+aws s3 ls s3://agent-harbor-backups/ --recursive
+```
+
+---
+
+## Docker Compose Setup
+
+### 1. Enable WAL Archiving in Docker Compose
+
+Update `deploy/docker/docker-compose.postgres.yaml`:
+
+```yaml
+services:
+  postgres:
+    # ... existing config ...
+
+    volumes:
+      # ... existing volumes ...
+
+      # Add WAL archive scripts
+      - ../../scripts/archive-wal.sh:/usr/local/bin/archive-wal.sh:ro
+      - ../../scripts/restore-wal.sh:/usr/local/bin/restore-wal.sh:ro
+
+      # Add WAL archive directory
+      - postgres-wal-archive:/var/lib/postgresql/wal_archive
+
+    environment:
+      # ... existing env vars ...
+
+      # WAL archive configuration
+      - WAL_ARCHIVE_DIR=/var/lib/postgresql/wal_archive
+      - AWS_S3_BUCKET=s3://agent-harbor-backups/wal_archive
+      - AWS_ACCESS_KEY_ID=${AWS_ACCESS_KEY_ID}
+      - AWS_SECRET_ACCESS_KEY=${AWS_SECRET_ACCESS_KEY}
+
+    command:
+      - "postgres"
+      # ... existing command args ...
+      - "-c"
+      - "wal_level=replica"
+      - "-c"
+      - "archive_mode=on"
+      - "-c"
+      - "archive_command=/usr/local/bin/archive-wal.sh %p %f"
+      - "-c"
+      - "archive_timeout=300"
+
+volumes:
+  postgres-wal-archive:
+    driver: local
+    name: agent-harbor-postgres-wal-archive
+```
+
+### 2. Set Up Scheduled Backups (Using Cron)
+
+Create a cron job on the host:
+
+```bash
+# Edit crontab
+crontab -e
+
+# Add daily backup at 2 AM
+0 2 * * * cd /path/to/agent-harbor/fleets && ./scripts/pg-backup.sh --type=full --compression=zstd --upload --output-dir=/var/backups/postgres >> /var/log/postgres-backup.log 2>&1
+
+# Add weekly tenant backup on Sunday at 3 AM
+0 3 * * 0 cd /path/to/agent-harbor/fleets && ./scripts/pg-backup.sh --type=tenant --compression=zstd --upload --output-dir=/var/backups/postgres >> /var/log/postgres-backup.log 2>&1
+```
+
+Or use systemd timers:
+
+```bash
+# Create service
+sudo tee /etc/systemd/system/postgres-backup.service <<EOF
+[Unit]
+Description=PostgreSQL Backup for Agent Harbor
+After=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/path/to/agent-harbor/fleets/scripts/pg-backup.sh --type=full --compression=zstd --upload --output-dir=/var/backups/postgres
+User=postgres
+Environment="PGHOST=localhost"
+Environment="PGPORT=5432"
+Environment="PGDATABASE=agent_harbor"
+Environment="PGUSER=agent_harbor"
+Environment="PGPASSWORD=agent_harbor_dev"
+Environment="AWS_S3_BUCKET=s3://agent-harbor-backups"
+StandardOutput=journal
+StandardError=journal
+EOF
+
+# Create timer
+sudo tee /etc/systemd/system/postgres-backup.timer <<EOF
+[Unit]
+Description=Daily PostgreSQL Backup
+Requires=postgres-backup.service
+
+[Timer]
+OnCalendar=daily
+OnCalendar=02:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
+
+# Enable and start timer
+sudo systemctl daemon-reload
+sudo systemctl enable postgres-backup.timer
+sudo systemctl start postgres-backup.timer
+
+# Check status
+sudo systemctl status postgres-backup.timer
+sudo systemctl list-timers
+```
+
+---
+
+## Verification
+
+### Check Backup Jobs (Kubernetes)
+
+```bash
+# List CronJobs
+kubectl get cronjobs -n agent-harbor
+
+# Check job history
+kubectl get jobs -n agent-harbor
+
+# View recent logs
+kubectl logs -l app=postgres-backup -n agent-harbor --tail=100
+
+# Check for failures
+kubectl get jobs -n agent-harbor --field-selector status.successful=0
+```
+
+### Verify WAL Archiving
+
+```bash
+# Kubernetes
+kubectl exec -it postgres-0 -n agent-harbor -- psql -U postgres -c "SELECT * FROM pg_stat_archiver;"
+
+# Docker Compose
+docker-compose -f deploy/docker/docker-compose.postgres.yaml exec postgres \
+    psql -U agent_harbor -c "SELECT * FROM pg_stat_archiver;"
+
+# Expected output should show:
+# - archived_count > 0
+# - last_archived_time is recent
+# - failed_count = 0 (or very low)
+```
+
+### Test WAL Archive Command
+
+```bash
+# Force a WAL switch to test archiving
+kubectl exec -it postgres-0 -n agent-harbor -- \
+    psql -U postgres -c "SELECT pg_switch_wal();"
+
+# Check archive directory
+kubectl exec -it postgres-0 -n agent-harbor -- \
+    ls -lh /var/lib/postgresql/wal_archive/
+
+# Check S3
+aws s3 ls s3://agent-harbor-backups/wal_archive/
+```
+
+### Verify Backups
+
+```bash
+# Check local backups (Kubernetes)
+kubectl exec -it postgres-backup-storage-pod -n agent-harbor -- \
+    ls -lh /backups/
+
+# Check S3
+aws s3 ls s3://agent-harbor-backups/ --recursive | tail -20
+
+# Verify backup metadata
+aws s3 cp s3://agent-harbor-backups/2026-02-09/agent_harbor_full_latest.sql.zst.metadata.json - | jq .
+```
+
+### Test Restore (Dry Run)
+
+```bash
+# Download latest backup
+LATEST_BACKUP=$(aws s3 ls s3://agent-harbor-backups/ --recursive | \
+    grep "full.*\.sql\.zst$" | sort | tail -n 1 | awk '{print $4}')
+
+echo "Testing restore of: $LATEST_BACKUP"
+
+# Dry run restore
+./scripts/pg-restore.sh \
+    --type=full \
+    --download \
+    --storage-backend=s3 \
+    --remote-path="$LATEST_BACKUP" \
+    --dry-run \
+    --verify-before
+```
+
+### Monitor Backup Size and Growth
+
+```bash
+# Check local backup size
+du -sh /var/backups/postgres/
+# OR (Kubernetes)
+kubectl exec -it postgres-backup-storage-pod -n agent-harbor -- du -sh /backups/
+
+# Check S3 bucket size
+aws s3 ls s3://agent-harbor-backups/ --recursive --summarize | tail -2
+
+# Check database size
+kubectl exec -it postgres-0 -n agent-harbor -- \
+    psql -U postgres -c "
+        SELECT
+            pg_size_pretty(pg_database_size('agent_harbor')) AS db_size,
+            pg_size_pretty(pg_total_relation_size('tasks')) AS tasks_size,
+            pg_size_pretty(pg_total_relation_size('audit_events')) AS audit_size;
+    "
+```
+
+---
+
+## Monitoring and Alerts
+
+### Set Up Monitoring
+
+**Prometheus Metrics:**
+
+Add PostgreSQL exporter if not already present:
+
+```bash
+kubectl apply -f - <<EOF
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres-exporter
+  namespace: agent-harbor
+  labels:
+    app: postgres-exporter
+spec:
+  ports:
+  - port: 9187
+    name: metrics
+  selector:
+    app: postgres-exporter
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: postgres-exporter
+  namespace: agent-harbor
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: postgres-exporter
+  template:
+    metadata:
+      labels:
+        app: postgres-exporter
+    spec:
+      containers:
+      - name: postgres-exporter
+        image: prometheuscommunity/postgres-exporter:latest
+        ports:
+        - containerPort: 9187
+        env:
+        - name: DATA_SOURCE_NAME
+          value: "postgresql://agent_harbor:password@postgres:5432/agent_harbor?sslmode=disable"
+EOF
+```
+
+**Key Metrics to Monitor:**
+
+- `pg_stat_archiver_archived_count` - Number of WAL files archived
+- `pg_stat_archiver_failed_count` - Number of failed archive attempts
+- `pg_stat_archiver_last_archived_age` - Time since last successful archive
+- Backup job completion (via Kubernetes events)
+- S3 bucket size and object count
+
+### Set Up Alerts
+
+**Alert: WAL Archiving Failure**
+```yaml
+- alert: PostgreSQLWALArchivingFailing
+  expr: rate(pg_stat_archiver_failed_count[5m]) > 0
+  for: 10m
+  labels:
+    severity: critical
+  annotations:
+    summary: "PostgreSQL WAL archiving is failing"
+    description: "WAL archiving has failed {{ $value }} times in the last 5 minutes"
+```
+
+**Alert: Backup Job Failed**
+```yaml
+- alert: PostgreSQLBackupFailed
+  expr: kube_job_status_failed{job_name=~"postgres-backup-.*"} > 0
+  for: 1h
+  labels:
+    severity: critical
+  annotations:
+    summary: "PostgreSQL backup job failed"
+    description: "Backup job {{ $labels.job_name }} has failed"
+```
+
+**Alert: No Recent Backup**
+```yaml
+- alert: PostgreSQLNoRecentBackup
+  expr: time() - pg_last_backup_timestamp > 86400 * 2
+  labels:
+    severity: warning
+  annotations:
+    summary: "No PostgreSQL backup in 48 hours"
+    description: "Last backup was {{ $value | humanizeDuration }} ago"
+```
+
+---
+
+## Troubleshooting
+
+See the main documentation at `docs/PostgreSQL-Backup-Recovery.md` for comprehensive troubleshooting guidance.
+
+**Quick Checks:**
+
+```bash
+# Check PostgreSQL is accessible
+psql -h $PGHOST -p $PGPORT -U $PGUSER -d $PGDATABASE -c "SELECT 1;"
+
+# Check disk space
+df -h
+
+# Check WAL archiving status
+psql -c "SELECT * FROM pg_stat_archiver;"
+
+# Check for failed archive attempts
+psql -c "SELECT last_failed_wal, last_failed_time FROM pg_stat_archiver WHERE last_failed_wal IS NOT NULL;"
+
+# Test archive command manually (as postgres user)
+sudo -u postgres /usr/local/bin/archive-wal.sh \
+    /var/lib/postgresql/data/pg_wal/000000010000000000000001 \
+    000000010000000000000001
+
+# Check backup logs
+tail -f /var/log/postgres-backup.log
+# OR (Kubernetes)
+kubectl logs -l app=postgres-backup -n agent-harbor --follow
+```
+
+---
+
+## Next Steps
+
+1. **Schedule Regular Restore Tests**: Set up monthly restore verification
+2. **Document Recovery Procedures**: Create runbooks for your team
+3. **Set Up Monitoring Dashboards**: Visualize backup metrics
+4. **Configure Alerts**: Ensure team is notified of backup failures
+5. **Review and Update**: Regularly review backup strategy and retention policies
+
+---
+
+## Additional Resources
+
+- [PostgreSQL Backup and Recovery Documentation](docs/PostgreSQL-Backup-Recovery.md)
+- [PostgreSQL Official Documentation](https://www.postgresql.org/docs/16/backup.html)
+- [WAL Archiving Guide](https://www.postgresql.org/docs/16/continuous-archiving.html)
