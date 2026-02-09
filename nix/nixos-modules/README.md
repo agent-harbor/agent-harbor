@@ -31,6 +31,21 @@ Production-ready systemd service for the Agent Harbor REST API server with multi
 - Secrets management via sops-nix
 - Agent Client Protocol (ACP) gateway support
 
+### `ah-load-balancer` - Load Balancer (nginx Reverse Proxy)
+
+Production-ready nginx reverse proxy with load balancing across multiple access point instances.
+
+**Features:**
+- HTTP/HTTPS load balancing with health checks
+- Sticky sessions for SSE/WebSocket connections (ip_hash)
+- Rate limiting at proxy level
+- ACME/Let's Encrypt TLS automation
+- Security headers (HSTS, X-Frame-Options, etc.)
+- Prometheus metrics via nginx-prometheus-exporter
+- TLS 1.2+ only (rejects older versions)
+- Strong cipher suites with forward secrecy
+- Backend connection pooling and keepalive
+
 ## Quick Start
 
 ### 1. Add to your NixOS configuration
@@ -137,16 +152,51 @@ services.agent-harbor.access-point = {
   secretsFile = config.sops.secrets."agent-harbor/secrets".path;
 };
 
-# Set up reverse proxy with TLS
-services.nginx = {
+# Set up load balancer with TLS (recommended for production)
+services.agent-harbor.load-balancer = {
   enable = true;
-  virtualHosts."api.example.com" = {
-    enableACME = true;
-    forceSSL = true;
-    locations."/" = {
-      proxyPass = "http://127.0.0.1:3000";
-      proxyWebsockets = true;
-    };
+  domain = "api.example.com";
+
+  # Multiple access point backends for load balancing
+  backends = [
+    { address = "127.0.0.1"; port = 3000; }
+    { address = "127.0.0.1"; port = 3001; }
+  ];
+
+  # Health checks to remove unhealthy backends
+  healthCheck = {
+    enable = true;
+    timeout = "2s";
+    unhealthyThreshold = 3;
+  };
+
+  # Sticky sessions for SSE/WebSocket connections
+  stickySession.enable = true;
+
+  # Rate limiting at proxy level
+  rateLimit = {
+    enable = true;
+    requestsPerSecond = 100;
+    burst = 200;
+  };
+
+  # TLS with Let's Encrypt
+  tls = {
+    enable = true;
+    acmeEmail = "admin@example.com";
+    minVersion = "TLSv1.2";
+  };
+
+  # Security headers
+  securityHeaders = {
+    enable = true;
+    hsts = true;
+  };
+
+  # Prometheus metrics
+  monitoring = {
+    enable = true;
+    port = 9113;
   };
 };
 ```
@@ -251,6 +301,70 @@ AH_DATABASE_URL=postgresql://user:pass@host:port/dbname
 |--------|------|---------|-------------|
 | `settings.rateLimit.requestsPerSecond` | int | 1 | Requests per second per IP |
 | `settings.rateLimit.burstSize` | int | 10 | Burst size |
+
+### `services.agent-harbor.load-balancer`
+
+| Option | Type | Default | Description |
+|--------|------|---------|-------------|
+| `enable` | bool | false | Enable the load balancer |
+| `domain` | string | - | Domain name (required) |
+| `backends` | list | [] | Backend servers (required) |
+| `clientMaxBodySize` | string | "10m" | Maximum request body size |
+
+#### Health Check Options
+
+| Option | Type | Default | Description |
+|--------|------|---------|-------------|
+| `healthCheck.enable` | bool | true | Enable health checks |
+| `healthCheck.timeout` | string | "2s" | Fail timeout (time before retry) |
+| `healthCheck.unhealthyThreshold` | int | 3 | Failures before marking unhealthy |
+| `healthCheck.path` | string | "/health" | Health check endpoint path |
+
+#### Sticky Session Options
+
+| Option | Type | Default | Description |
+|--------|------|---------|-------------|
+| `stickySession.enable` | bool | true | Enable sticky sessions (ip_hash) |
+| `stickySession.cookieName` | string | "ah_backend" | Cookie name (for future use) |
+| `stickySession.ttl` | int | 3600 | Cookie TTL in seconds |
+
+#### Rate Limiting Options
+
+| Option | Type | Default | Description |
+|--------|------|---------|-------------|
+| `rateLimit.enable` | bool | true | Enable rate limiting |
+| `rateLimit.requestsPerSecond` | int | 100 | Requests per second per IP |
+| `rateLimit.burst` | int | 200 | Burst size |
+| `rateLimit.zoneName` | string | "agent_harbor_limit" | Rate limit zone name |
+| `rateLimit.zoneSize` | string | "10m" | Rate limit zone size |
+
+#### TLS Options
+
+| Option | Type | Default | Description |
+|--------|------|---------|-------------|
+| `tls.enable` | bool | true | Enable TLS/HTTPS |
+| `tls.acmeEmail` | string | null | Email for Let's Encrypt (required if TLS enabled) |
+| `tls.minVersion` | enum | "TLSv1.2" | Minimum TLS version (TLSv1.2 or TLSv1.3) |
+| `tls.ciphers` | string | strong-default | TLS cipher suite configuration |
+
+#### Security Header Options
+
+| Option | Type | Default | Description |
+|--------|------|---------|-------------|
+| `securityHeaders.enable` | bool | true | Enable security headers |
+| `securityHeaders.hsts` | bool | true | Enable HSTS header |
+| `securityHeaders.hstsMaxAge` | int | 31536000 | HSTS max-age (1 year) |
+| `securityHeaders.xFrameOptions` | string | "DENY" | X-Frame-Options value |
+| `securityHeaders.xContentTypeOptions` | bool | true | Enable X-Content-Type-Options |
+| `securityHeaders.xXssProtection` | bool | true | Enable X-XSS-Protection |
+
+#### Monitoring Options
+
+| Option | Type | Default | Description |
+|--------|------|---------|-------------|
+| `monitoring.enable` | bool | true | Enable nginx-prometheus-exporter |
+| `monitoring.port` | port | 9113 | Metrics endpoint port |
+| `monitoring.listenAddress` | string | "127.0.0.1" | Metrics listen address |
 
 ## Security Considerations
 
@@ -413,6 +527,32 @@ The access point test verifies:
 - JWT authentication is enforced in multi-tenant mode
 - PostgreSQL backend works correctly
 - ACP gateway is accessible when enabled
+
+### NixOS VM Test - Load Balancer Module
+
+Run the load balancer module test:
+
+```bash
+# Build the test
+nix build .#checks.x86_64-linux.ah-load-balancer-test
+
+# Run interactively
+nix run .#checks.x86_64-linux.ah-load-balancer-test.driverInteractive
+```
+
+The load balancer test verifies:
+- nginx installation and configuration
+- Load balancing across multiple backends
+- Health checks remove unhealthy backends
+- Sticky sessions (ip_hash) for stateful connections
+- TLS termination with self-signed certificates
+- TLS 1.2+ only (older versions rejected)
+- HTTP to HTTPS redirect
+- Security headers (HSTS, X-Frame-Options, etc.)
+- Rate limiting configuration
+- Prometheus metrics via nginx-prometheus-exporter
+- WebSocket/SSE proxy configuration
+- Backend connection keepalive
 
 ### Manual Testing
 
