@@ -33,5 +33,6 @@
     ./ah-access-point.nix
     ./ah-postgresql.nix
     ./ah-load-balancer.nix
+    ./ah-autoscaler.nix
   ];
 }
