@@ -1,0 +1,119 @@
+param(
+  [switch]$Sync,
+  [switch]$Gc,
+  [Parameter(ValueFromRemainingArguments = $true)]
+  [string[]]$Command
+)
+
+$ErrorActionPreference = "Stop"
+$scriptRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
+$InstallRoot = $env:WINDOWS_DIY_INSTALL_ROOT
+if (-not $InstallRoot) {
+  $InstallRoot = Join-Path (Resolve-Path (Join-Path $scriptRoot "..")).Path ".tools\windows-diy"
+}
+function Get-Versions {
+  param([string]$Path)
+  $versions = @{}
+  foreach ($line in Get-Content $Path) {
+    if ($line -match "^\s*#" -or $line.Trim() -eq "") {
+      continue
+    }
+    $parts = $line.Split("=", 2)
+    if ($parts.Count -eq 2) {
+      $versions[$parts[0].Trim()] = $parts[1].Trim()
+    }
+  }
+  return $versions
+}
+
+function Get-PythonPlatformSuffixes {
+  $systemType = (Get-CimInstance Win32_ComputerSystem).SystemType.ToLower()
+  switch -Regex ($systemType) {
+    "arm64" { return @("windows-aarch64-none", "windows-x86_64-none") }
+    "x64|x86_64" { return @("windows-x86_64-none") }
+    default { return @("windows") }
+  }
+}
+
+$versions = Get-Versions -Path (Join-Path $scriptRoot "toolchain-versions.env")
+$nodeVersion = $versions["DIY_NODE_VERSION"]
+$pythonVersion = $versions["PYTHON_VERSION"]
+$uvVersion = $versions["UV_VERSION"]
+$llvmVersion = $versions["DIY_LLVM_VERSION"]
+$prekVersion = $versions["PREK_VERSION"]
+
+$cargoBin = Join-Path $InstallRoot "cargo\bin"
+$rustupHome = Join-Path $InstallRoot "rustup"
+$nodeRoot = Join-Path $InstallRoot "node\$nodeVersion"
+$pythonRoot = Join-Path $InstallRoot "python"
+$uvBin = Join-Path $InstallRoot "uv\$uvVersion"
+$llvmRoot = Join-Path $InstallRoot "llvm\$llvmVersion"
+$prekDir = Join-Path $InstallRoot "prek\$prekVersion"
+$nodeDir = Get-ChildItem -Directory $nodeRoot -Filter "node-v$nodeVersion-*" -ErrorAction SilentlyContinue | Select-Object -First 1
+$clangDir = Get-ChildItem -Directory $llvmRoot -Filter "clang+llvm-$llvmVersion-*" -ErrorAction SilentlyContinue | Select-Object -First 1
+$pySuffixes = Get-PythonPlatformSuffixes
+$pythonExe = $null
+foreach ($suffix in $pySuffixes) {
+  $candidate = Join-Path $pythonRoot "cpython-$pythonVersion-$suffix\python.exe"
+  if (Test-Path $candidate) {
+    $pythonExe = $candidate
+    break
+  }
+}
+if (-not $pythonExe) {
+  $pythonExe = Join-Path $pythonRoot "cpython-$pythonVersion-$($pySuffixes[0])\python.exe"
+}
+
+if ($Sync -or -not (Test-Path (Join-Path $cargoBin "rustc.exe")) -or -not $nodeDir -or -not (Test-Path $pythonExe) -or -not $clangDir -or -not (Test-Path (Join-Path $prekDir "prek.exe"))) {
+  & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $scriptRoot "windows-diy-sync.ps1") -InstallRoot $InstallRoot
+  $nodeDir = Get-ChildItem -Directory $nodeRoot -Filter "node-v$nodeVersion-*" -ErrorAction SilentlyContinue | Select-Object -First 1
+  $clangDir = Get-ChildItem -Directory $llvmRoot -Filter "clang+llvm-$llvmVersion-*" -ErrorAction SilentlyContinue | Select-Object -First 1
+  $pythonExe = $null
+  foreach ($suffix in $pySuffixes) {
+    $candidate = Join-Path $pythonRoot "cpython-$pythonVersion-$suffix\python.exe"
+    if (Test-Path $candidate) {
+      $pythonExe = $candidate
+      break
+    }
+  }
+  if (-not $pythonExe) {
+    $pythonExe = Join-Path $pythonRoot "cpython-$pythonVersion-$($pySuffixes[0])\python.exe"
+  }
+}
+
+if (-not $nodeDir) {
+  throw "Node directory not found under $nodeRoot. Run scripts/windows-diy-sync.ps1."
+}
+if (-not (Test-Path $pythonExe)) {
+  throw "Python $pythonVersion not found under $pythonRoot. Run scripts/windows-diy-sync.ps1."
+}
+if (-not $clangDir) {
+  throw "LLVM/clang $llvmVersion not found under $llvmRoot. Run scripts/windows-diy-sync.ps1."
+}
+
+$env:RUSTUP_HOME = $rustupHome
+$env:CARGO_HOME = Join-Path $InstallRoot "cargo"
+$pythonBin = Split-Path -Parent $pythonExe
+$llvmBin = Join-Path $clangDir.FullName "bin"
+$env:PATH = (($cargoBin, $nodeDir.FullName, $pythonBin, $uvBin, $llvmBin, $prekDir) -join ";") + ";" + $env:PATH
+if (-not $env:CC) { $env:CC = "clang-cl" }
+if (-not $env:CXX) { $env:CXX = "clang-cl" }
+
+& powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $scriptRoot "windows-diy-mark-used.ps1") -InstallRoot $InstallRoot | Out-Null
+if ($Gc) {
+  & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $scriptRoot "windows-diy-gc.ps1") -InstallRoot $InstallRoot | Out-Null
+}
+
+if ($Command.Count -gt 0) {
+  $cmd = $Command[0]
+  $args = @()
+  if ($Command.Count -gt 1) {
+    $args = $Command[1..($Command.Count - 1)]
+  }
+  & $cmd @args
+  exit $LASTEXITCODE
+}
+
+Write-Host "DIY environment active."
+Write-Host "RUSTUP_HOME=$env:RUSTUP_HOME"
+Write-Host "CARGO_HOME=$env:CARGO_HOME"
