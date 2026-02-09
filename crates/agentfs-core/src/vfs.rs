@@ -2921,12 +2921,7 @@ impl FsCore {
         Ok(())
     }
 
-    pub fn open_dir_fd(
-        &self,
-        pid: u32,
-        path: std::path::PathBuf,
-        fd: i64,
-    ) -> FsResult<()> {
+    pub fn open_dir_fd(&self, pid: u32, path: std::path::PathBuf, fd: i64) -> FsResult<()> {
         let mut mappings = self.process_dirfd_mappings.lock().unwrap();
         let mapping = mappings.entry(pid).or_default();
         mapping.set_path(fd, path);
@@ -2941,12 +2936,7 @@ impl FsCore {
         Ok(())
     }
 
-    pub fn dup_fd(
-        &self,
-        pid: u32,
-        old_fd: i64,
-        new_fd: i64,
-    ) -> FsResult<()> {
+    pub fn dup_fd(&self, pid: u32, old_fd: i64, new_fd: i64) -> FsResult<()> {
         let mut mappings = self.process_dirfd_mappings.lock().unwrap();
         if let Some(mapping) = mappings.get_mut(&pid) {
             mapping.dup_fd(old_fd, new_fd);
@@ -2961,11 +2951,7 @@ impl FsCore {
         Ok(())
     }
 
-    pub fn resolve_dirfd(
-        &self,
-        pid: u32,
-        dirfd: i64,
-    ) -> FsResult<Option<std::path::PathBuf>> {
+    pub fn resolve_dirfd(&self, pid: u32, dirfd: i64) -> FsResult<Option<std::path::PathBuf>> {
         let mappings = self.process_dirfd_mappings.lock().unwrap();
         if let Some(mapping) = mappings.get(&pid) {
             match dirfd {
@@ -3418,9 +3404,7 @@ impl FsCore {
     pub fn mknod(&self, pid: &PID, path: &Path, mode: u32, dev: u64) -> FsResult<()> {
         let file_type = mode & platform::S_IFMT;
         match file_type {
-            t if t == 0 || t == platform::S_IFREG => {
-                self.create_regular_via_mknod(pid, path, mode)
-            }
+            t if t == 0 || t == platform::S_IFREG => self.create_regular_via_mknod(pid, path, mode),
             t if t == platform::S_IFIFO => {
                 self.create_special_at_path(pid, path, SpecialNodeKind::Fifo, mode)
             }
@@ -6368,11 +6352,7 @@ impl FsCore {
 
         let modified = metadata
             .modified()
-            .map(|t| {
-                t.duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs()
-            })
+            .map(|t| t.duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs())
             .unwrap_or(0);
 
         Ok(StatData {
@@ -7972,10 +7952,7 @@ mod tests {
         // Test stat on root directory
         let stat_data = fs.getattr(&pid, "/".as_ref()).expect("getattr should succeed");
 
-        assert_eq!(
-            stat_data.mode() & platform::S_IFMT,
-            platform::S_IFDIR
-        );
+        assert_eq!(stat_data.mode() & platform::S_IFMT, platform::S_IFDIR);
         // Root directory uses default security policy (uid=0, gid=0)
         assert_eq!(stat_data.uid, 0);
         assert_eq!(stat_data.gid, 0);
@@ -8132,10 +8109,7 @@ mod tests {
         fs.mkfifo(&pid, "/pipe".as_ref(), 0o640).expect("mkfifo should succeed");
 
         let attrs = fs.getattr(&pid, "/pipe".as_ref()).expect("getattr should succeed");
-        assert_eq!(
-            attrs.mode() & platform::S_IFMT,
-            platform::S_IFIFO
-        );
+        assert_eq!(attrs.mode() & platform::S_IFMT, platform::S_IFIFO);
         assert_eq!(attrs.mode() & 0o777, 0o640);
     }
 
@@ -8146,19 +8120,11 @@ mod tests {
         let pid = create_test_pid(&fs);
 
         let dev: u64 = 0x1234;
-        fs.mknod(
-            &pid,
-            "/ttyX".as_ref(),
-            platform::S_IFCHR | 0o660,
-            dev,
-        )
-        .expect("mknod should succeed");
+        fs.mknod(&pid, "/ttyX".as_ref(), platform::S_IFCHR | 0o660, dev)
+            .expect("mknod should succeed");
 
         let attrs = fs.getattr(&pid, "/ttyX".as_ref()).expect("getattr should succeed");
-        assert_eq!(
-            attrs.mode() & platform::S_IFMT,
-            platform::S_IFCHR
-        );
+        assert_eq!(attrs.mode() & platform::S_IFMT, platform::S_IFCHR);
         assert_eq!(attrs.mode() & 0o777, 0o660);
         assert_eq!(attrs.rdev(), dev);
     }
@@ -8169,19 +8135,11 @@ mod tests {
         let fs = create_test_fs();
         let pid = create_test_pid(&fs);
 
-        fs.mknod(
-            &pid,
-            "/sock".as_ref(),
-            platform::S_IFSOCK | 0o644,
-            0,
-        )
-        .expect("mknod should support sockets");
+        fs.mknod(&pid, "/sock".as_ref(), platform::S_IFSOCK | 0o644, 0)
+            .expect("mknod should support sockets");
 
         let attrs = fs.getattr(&pid, "/sock".as_ref()).expect("getattr should succeed");
-        assert_eq!(
-            attrs.mode() & platform::S_IFMT,
-            platform::S_IFSOCK
-        );
+        assert_eq!(attrs.mode() & platform::S_IFMT, platform::S_IFSOCK);
         assert_eq!(attrs.mode() & 0o777, 0o644);
         assert_eq!(attrs.special_kind, Some(SpecialNodeKind::Socket));
     }
@@ -8203,13 +8161,8 @@ mod tests {
         fs.unlink(&pid, "/foo".as_ref()).expect("unlink fifo");
 
         // Create as socket
-        fs.mknod(
-            &pid,
-            "/foo".as_ref(),
-            platform::S_IFSOCK | 0o600,
-            0,
-        )
-        .expect("mknod socket after unlink");
+        fs.mknod(&pid, "/foo".as_ref(), platform::S_IFSOCK | 0o600, 0)
+            .expect("mknod socket after unlink");
     }
 
     /// Tests unlink updates ctime on remaining hard links.

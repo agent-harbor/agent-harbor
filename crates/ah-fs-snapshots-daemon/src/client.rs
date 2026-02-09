@@ -30,11 +30,7 @@ fn detect_git_worktree_root() -> Option<PathBuf> {
         .output()
         .ok()
         .filter(|output| output.status.success())
-        .and_then(|output| {
-            String::from_utf8(output.stdout)
-                .ok()
-                .map(|s| PathBuf::from(s.trim()))
-        })
+        .and_then(|output| String::from_utf8(output.stdout).ok().map(|s| PathBuf::from(s.trim())))
 }
 
 /// Generate a short hash from a path for use in directory names.
@@ -83,10 +79,7 @@ pub fn get_default_socket_path() -> String {
         // On macOS, use ~/Library/Caches/agent-harbor/run/agentfsd/ah-fs-snapshots-daemon
         // This matches the path used by scripts/start-ah-fs-snapshots-daemon.sh
         if let Ok(home) = std::env::var("HOME") {
-            let base = format!(
-                "{}/Library/Caches/agent-harbor/run/agentfsd",
-                home
-            );
+            let base = format!("{}/Library/Caches/agent-harbor/run/agentfsd", home);
             return if let Some(suffix) = worktree_suffix {
                 format!("{}/{}/ah-fs-snapshots-daemon", base, suffix)
             } else {

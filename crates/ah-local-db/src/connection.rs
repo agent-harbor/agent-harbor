@@ -25,9 +25,7 @@ impl Database {
             .ok()
             .filter(|output| output.status.success())
             .and_then(|output| {
-                String::from_utf8(output.stdout)
-                    .ok()
-                    .map(|s| PathBuf::from(s.trim()))
+                String::from_utf8(output.stdout).ok().map(|s| PathBuf::from(s.trim()))
             })
     }
 

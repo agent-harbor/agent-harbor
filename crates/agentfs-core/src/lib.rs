@@ -2760,7 +2760,8 @@ mod tests {
         // Convert i64 from platform-agnostic core back to i32 for Unix libc syscalls
         let raw_fd = fd as libc::c_int;
         let content = b"brand new file content";
-        let bytes_written = unsafe { libc::write(raw_fd, content.as_ptr() as *const _, content.len()) };
+        let bytes_written =
+            unsafe { libc::write(raw_fd, content.as_ptr() as *const _, content.len()) };
         assert_eq!(bytes_written as usize, content.len());
         unsafe { libc::close(raw_fd) };
 
