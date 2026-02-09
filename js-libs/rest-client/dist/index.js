@@ -32,7 +32,9 @@
  * @packageDocumentation
  */
 // Re-export client class and factory function
-export { ApiClient, createApiClient } from './client.js';
+export { ApiClient, createApiClient, 
+// Task executor helper functions
+isElectronContext, getDefaultTaskExecutor, createNativeExecutor, createAgentHarborExecutor, } from './client.js';
 // Re-export error types
 export { ApiClientError, TimeoutError, NetworkError } from './errors.js';
 // Re-export type guards for session events
