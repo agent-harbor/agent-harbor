@@ -88,6 +88,8 @@ use tokio::sync::{Mutex, oneshot};
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
+use crate::paths::default_session_socket_dir;
+
 /// Configuration for the terminal command executor.
 #[derive(Debug, Clone)]
 pub struct TerminalExecConfig {
@@ -121,7 +123,7 @@ pub struct TerminalExecConfig {
 impl Default for TerminalExecConfig {
     fn default() -> Self {
         Self {
-            session_socket_dir: PathBuf::from("/tmp/agent-harbor-sessions"),
+            session_socket_dir: default_session_socket_dir(),
             sandbox_config: None,
             default_cwd: None,
             output_byte_limit: Some(4 * 1024 * 1024), // 4 MiB
