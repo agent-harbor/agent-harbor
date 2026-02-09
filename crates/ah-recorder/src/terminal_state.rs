@@ -185,6 +185,10 @@ impl vt100::Callbacks for TermCallbacks {
                 for p in params.iter() {
                     for &m in p.iter() {
                         match m {
+                            // Note: mode 1 (DECCKM) is handled natively by the vt100
+                            // parser and never reaches unhandled_csi. The app_cursor_1
+                            // field is read from parser.screen().application_cursor()
+                            // instead. This arm is kept for documentation only.
                             1 => feats.app_cursor_1 = set,
                             1000 => feats.mouse_1000 = set,
                             1002 => feats.mouse_1002 = set,
@@ -319,9 +323,16 @@ impl TerminalState {
         self.parser.callbacks_mut().write_reply = write_reply;
     }
 
-    /// Get current terminal features
+    /// Get current terminal features.
+    ///
+    /// `app_cursor_1` (DECCKM) is read from the vt100 parser's built-in state because
+    /// the parser handles `CSI ? 1 h/l` natively (it never calls `unhandled_csi` for
+    /// mode 1). The other feature flags (mouse modes, bracketed paste, etc.) are still
+    /// tracked via the `unhandled_csi` callback since the parser does not handle them.
     pub fn term_features(&self) -> TermFeatures {
-        self.term_features.lock().unwrap().clone()
+        let mut feats = self.term_features.lock().unwrap().clone();
+        feats.app_cursor_1 = self.parser.screen().application_cursor();
+        feats
     }
 
     /// Record a snapshot associated with the current cursor position
@@ -376,10 +387,7 @@ impl TerminalState {
         let rows = screen.size().0 as usize;
         let scrollback = screen.used_scrollback_lines();
         (0..rows).all(|r: usize| {
-            screen
-                .row_by_global_index(scrollback + r)
-                .chars()
-                .all(char::is_whitespace)
+            screen.row_by_global_index(scrollback + r).chars().all(char::is_whitespace)
         })
     }
 
@@ -431,11 +439,9 @@ impl TerminalState {
 
         // Capture ANSI-formatted content for rendering with colors/styles preserved
         for r in 0..content_rows {
-            self.frame_scrollback_formatted
-                .push(screen.row_by_global_index_formatted(r));
+            self.frame_scrollback_formatted.push(screen.row_by_global_index_formatted(r));
         }
-        self.frame_scrollback_plain
-            .extend_from_slice(trimmed_plain);
+        self.frame_scrollback_plain.extend_from_slice(trimmed_plain);
     }
 
     /// Resize the terminal
@@ -476,9 +482,7 @@ impl TerminalState {
         if idx < fs_len {
             return self.frame_scrollback_formatted[idx].clone();
         }
-        self.parser
-            .screen()
-            .row_by_global_index_formatted(idx - fs_len)
+        self.parser.screen().row_by_global_index_formatted(idx - fs_len)
     }
 
     /// Convert an absolute LineIndex to an InMemoryLineIndex if the line is still in memory
@@ -1714,7 +1718,9 @@ mod tests {
         assert!(contains_tui_frame_boundary(b"\x1b[1;1HContent"));
         assert!(contains_tui_frame_boundary(b"prefix\x1b[Hsuffix"));
         // Synchronized output (used by Ink/Codex)
-        assert!(contains_tui_frame_boundary(b"\x1b[?2026hContent\x1b[?2026l"));
+        assert!(contains_tui_frame_boundary(
+            b"\x1b[?2026hContent\x1b[?2026l"
+        ));
         assert!(contains_tui_frame_boundary(b"prefix\x1b[?2026hsuffix"));
         // Negative cases
         assert!(!contains_tui_frame_boundary(b"No escape sequences"));
@@ -1847,6 +1853,44 @@ mod tests {
             lines_in_memory, 5,
             "Without filter, alt screen content should not accumulate scrollback. \
              Expected exactly screen height (5), got {lines_in_memory}"
+        );
+    }
+
+    /// Regression: `term_features().app_cursor_1` must reflect the DECCKM state from the
+    /// vt100 parser's built-in tracking (screen.application_cursor()), not from
+    /// unhandled_csi callbacks. The parser handles `CSI ? 1 h/l` natively.
+    ///
+    /// This is critical for key forwarding: when bash enables application cursor mode
+    /// via smkx (`ESC[?1h`), arrow keys must be sent as `ESC O A` (not `ESC [ A`)
+    /// for readline to recognize them as history navigation.
+    #[test]
+    fn term_features_reads_decckm_from_parser() {
+        let _log = std::fs::File::create("/tmp/ah-test-decckm-parser.log").unwrap();
+
+        let mut state = TerminalState::new(24, 80);
+
+        // Initially, application cursor should be off
+        assert!(
+            !state.term_features().app_cursor_1,
+            "DECCKM should be off initially"
+        );
+
+        // Simulate bash's smkx: ESC[?1h ESC= (enable DECCKM + numpad app mode)
+        state.process_data(b"\x1b[?1h\x1b=");
+
+        // Now application cursor should be on
+        assert!(
+            state.term_features().app_cursor_1,
+            "DECCKM should be on after ESC[?1h"
+        );
+
+        // Simulate rmkx: ESC[?1l ESC> (disable DECCKM + numpad normal mode)
+        state.process_data(b"\x1b[?1l\x1b>");
+
+        // Now application cursor should be off again
+        assert!(
+            !state.term_features().app_cursor_1,
+            "DECCKM should be off after ESC[?1l"
         );
     }
 }

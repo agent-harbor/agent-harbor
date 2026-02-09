@@ -118,13 +118,11 @@ pub fn update_row_metadata_with_autofollow(
     view_model: &mut SessionViewerViewModel,
     _config: &ViewerConfig,
 ) {
-    let previous_total = view_model.total_rows();
-
-    // Auto-follow is suppressed when task entry is visible
-    if view_model.auto_follow
-        && !view_model.task_entry_visible
-        && view_model.total_rows() > previous_total
-    {
+    // Keep scroll_offset synchronized with total_rows when auto-following.
+    // This ensures the status bar shows the correct scroll position and
+    // that any user interaction (e.g., scroll up) starts from the true bottom.
+    // Auto-follow is suppressed when task entry is visible (editing mode).
+    if view_model.auto_follow && !view_model.task_entry_visible {
         view_model.scroll_to_bottom(view_model.display_rows() as usize);
     }
 }
@@ -170,9 +168,7 @@ pub(crate) fn handle_mouse_click_for_view(
     let visible_start = view_model.scroll_offset.as_usize();
     let clicked_row = visible_start + row as usize;
 
-    if clicked_row < view_model.total_rows()
-        && is_in_gutter
-    {
+    if clicked_row < view_model.total_rows() && is_in_gutter {
         // Clicking the gutter near a snapshot opens the instruction overlay
         // for branching/continuing from that snapshot point.
         // Clicking on the terminal content area does NOT open the overlay —
