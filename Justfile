@@ -696,6 +696,11 @@ test-live-dev-service service:
 build-mock-tui-dashboard:
     cd tests/tools/mock-tui-dashboard && cargo build --bin mock-tui-dashboard
 
+# Launch an isolated debug dashboard for manual testing.
+# Safe to run alongside the release daily-driver dashboard.
+dev-dashboard:
+    ./scripts/dev-dashboard.sh
+
 # Run mock TUI dashboard (new MVVM architecture)
 run-mock-tui-dashboard: build-mock-tui-dashboard
     cd tests/tools/mock-tui-dashboard && cargo run --bin mock-tui-dashboard

@@ -399,14 +399,15 @@ pub async fn run_dashboard(deps: TuiDependencies) -> Result<(), Box<dyn std::err
     // `create_and_enter_multiplexer_session` (the common path from `ah tui`).
     if std::env::var_os("TMUX").is_some() {
         // Query current session name and kill it. This is safe because we're already exiting.
-        if let Ok(output) = std::process::Command::new("tmux")
+        // Uses tmux_command() to target the correct server (isolated dev or default).
+        if let Ok(output) = ViewModel::tmux_command()
             .args(["display-message", "-p", "#{session_name}"])
             .output()
         {
             if output.status.success() {
                 let session_name = String::from_utf8_lossy(&output.stdout).trim().to_string();
                 if !session_name.is_empty() {
-                    let _ = std::process::Command::new("tmux")
+                    let _ = ViewModel::tmux_command()
                         .args(["kill-session", "-t", &session_name])
                         .status();
                 }

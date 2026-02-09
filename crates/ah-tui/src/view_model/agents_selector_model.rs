@@ -2479,7 +2479,7 @@ impl ViewModel {
         };
 
         let tmux_stdout = |args: &[&str]| -> Result<String, String> {
-            let output = Command::new("tmux")
+            let output = Self::tmux_command()
                 .args(args)
                 .output()
                 .map_err(|err| format!("Failed to execute tmux {}: {}", args.join(" "), err))?;
@@ -2499,7 +2499,7 @@ impl ViewModel {
         };
 
         let tmux_ok = |args: &[&str]| -> Result<(), String> {
-            let output = Command::new("tmux")
+            let output = Self::tmux_command()
                 .args(args)
                 .output()
                 .map_err(|err| format!("Failed to execute tmux {}: {}", args.join(" "), err))?;
@@ -2605,7 +2605,7 @@ impl ViewModel {
 
         let window_prefix = format!("ah-task-{}", task_id);
         let list_output =
-            Command::new("tmux").args(["list-windows", "-a", "-F", "#S:#I:#W"]).output();
+            Self::tmux_command().args(["list-windows", "-a", "-F", "#S:#I:#W"]).output();
 
         let list_output = match list_output {
             Ok(output) => output,
@@ -2657,7 +2657,7 @@ impl ViewModel {
             }
 
             let switch_output =
-                Command::new("tmux").args(["select-window", "-t", &target_window]).output();
+                Self::tmux_command().args(["select-window", "-t", &target_window]).output();
 
             match switch_output {
                 Ok(output) if output.status.success() => {
@@ -2748,7 +2748,7 @@ impl ViewModel {
             }
         }
 
-        let panes_output = Command::new("tmux")
+        let panes_output = Self::tmux_command()
             .args([
                 "list-panes",
                 "-a",
@@ -2847,7 +2847,7 @@ impl ViewModel {
         }
 
         let switch_output =
-            Command::new("tmux").args(["select-window", "-t", &window_target]).output();
+            Self::tmux_command().args(["select-window", "-t", &window_target]).output();
 
         match switch_output {
             Ok(output) if output.status.success() => {
@@ -2862,7 +2862,7 @@ impl ViewModel {
                 }
 
                 let select_output =
-                    Command::new("tmux").args(["select-pane", "-t", &pane_id]).output();
+                    Self::tmux_command().args(["select-pane", "-t", &pane_id]).output();
 
                 match select_output {
                     Ok(output) if output.status.success() => {
@@ -2944,9 +2944,22 @@ impl ViewModel {
         }
     }
 
+    /// Create a tmux `Command` that targets the correct server.
+    ///
+    /// When `TMUX_TEST_SOCKET` is set (dev/test isolation), adds `-L <socket>`
+    /// so cleanup and query operations only affect the isolated tmux server,
+    /// not the default one used by the release daily-driver dashboard.
+    pub(crate) fn tmux_command() -> Command {
+        let mut cmd = Command::new("tmux");
+        if let Ok(socket) = std::env::var("TMUX_TEST_SOCKET") {
+            cmd.args(["-L", &socket]);
+        }
+        cmd
+    }
+
     fn list_tmux_windows() -> Vec<(String, String)> {
         let output =
-            match Command::new("tmux").args(["list-windows", "-a", "-F", "#S:#I:#W"]).output() {
+            match Self::tmux_command().args(["list-windows", "-a", "-F", "#S:#I:#W"]).output() {
                 Ok(output) if output.status.success() => output,
                 Ok(_) | Err(_) => return Vec::new(),
             };
@@ -2967,7 +2980,7 @@ impl ViewModel {
     }
 
     fn list_tmux_panes_with_metadata() -> Vec<(String, String, String, String)> {
-        let output = match Command::new("tmux")
+        let output = match Self::tmux_command()
             .args([
                 "list-panes",
                 "-a",
@@ -3002,7 +3015,7 @@ impl ViewModel {
     }
 
     fn list_tmux_sessions() -> Vec<String> {
-        let output = match Command::new("tmux").args(["list-sessions", "-F", "#S"]).output() {
+        let output = match Self::tmux_command().args(["list-sessions", "-F", "#S"]).output() {
             Ok(output) if output.status.success() => output,
             Ok(_) | Err(_) => return Vec::new(),
         };
@@ -3023,7 +3036,7 @@ impl ViewModel {
 
     fn best_effort_kill_tmux_window_targets(targets: &[String]) {
         for target in targets {
-            let _ = Command::new("tmux").args(["kill-window", "-t", target.as_str()]).status();
+            let _ = Self::tmux_command().args(["kill-window", "-t", target.as_str()]).status();
         }
     }
 
@@ -3084,7 +3097,7 @@ impl ViewModel {
         for session in Self::list_tmux_sessions() {
             if session.starts_with(TMUX_TASK_WINDOW_PREFIX) {
                 let _ =
-                    Command::new("tmux").args(["kill-session", "-t", session.as_str()]).status();
+                    Self::tmux_command().args(["kill-session", "-t", session.as_str()]).status();
             }
         }
     }
