@@ -12,6 +12,16 @@ This guide helps you diagnose and resolve common authentication and session issu
 - [Session Management](#session-management)
 - [Service-Specific Notes](#service-specific-notes)
 - [Advanced Troubleshooting](#advanced-troubleshooting)
+  - [Using Alternative Browser Executable](#using-alternative-browser-executable)
+    - [Supported Browsers](#supported-browsers)
+    - [Version Requirements](#version-requirements)
+    - [Finding Browser Executables](#finding-browser-executables)
+    - [Profile Path Structure](#profile-path-structure)
+    - [Anti-Detection Configuration](#anti-detection-configuration)
+    - [Troubleshooting Browser Executable Issues](#troubleshooting-browser-executable-issues)
+  - [Debug Mode](#debug-mode)
+  - [Configuration Precedence Reference](#configuration-precedence-reference)
+- [Getting Help](#getting-help)
 
 ## Overview
 
@@ -450,17 +460,209 @@ ah agent setup-browser-profile default
 
 ### Using Alternative Browser Executable
 
-If Electron is unavailable, use a standalone browser:
+The `--browser-executable` option allows you to use a standalone Chromium-based browser instead of the default Electron-based automation. This is useful for:
+
+- Testing without the Agent Harbor desktop application installed
+- CI/CD environments with headless browsers
+- Debugging browser automation issues
+- Using a specific browser version
+
+#### Supported Browsers
+
+The following Chromium-based browsers are supported:
+
+| Browser            | Channels                  | Notes                                              |
+| ------------------ | ------------------------- | -------------------------------------------------- |
+| **Chromium**       | Stable                    | Open-source base of Chrome. Recommended for CI/CD. |
+| **Google Chrome**  | stable, beta, dev, canary | Requires separate installation.                    |
+| **Microsoft Edge** | stable, beta, dev, canary | Chromium-based Edge (not legacy Edge).             |
+
+**Not supported:**
+
+- Firefox (uses different engine)
+- Safari/WebKit (uses different engine)
+- Legacy Microsoft Edge (pre-Chromium)
+- Other Chromium forks may work but are not tested
+
+#### Version Requirements
+
+The `--browser-executable` option uses Playwright 1.57.0 for browser automation. Playwright maintains compatibility with recent Chromium versions:
+
+| Playwright Version | Chromium Version | Chrome/Edge Version    |
+| ------------------ | ---------------- | ---------------------- |
+| 1.57.0             | 136+             | Chrome 136+, Edge 136+ |
+
+**Important notes:**
+
+- Playwright works best with browser versions released within the past 6 months
+- Very old browser versions may have protocol incompatibilities
+- Canary/dev channels are supported but may be less stable
+- Always use the latest stable release for production use
+
+To check your browser version:
 
 ```bash
-# Find your Chromium/Chrome path
-which chromium  # or google-chrome, chrome
+# Chromium
+chromium --version
 
-# Use with ask-expert
-echo "..." | ah agent ask-expert \
+# Google Chrome
+google-chrome --version
+
+# Microsoft Edge
+microsoft-edge --version
+```
+
+#### Finding Browser Executables
+
+Common browser executable paths by platform:
+
+**macOS:**
+
+```bash
+# Google Chrome
+/Applications/Google\ Chrome.app/Contents/MacOS/Google\ Chrome
+
+# Microsoft Edge
+/Applications/Microsoft\ Edge.app/Contents/MacOS/Microsoft\ Edge
+
+# Chromium (Homebrew)
+/opt/homebrew/bin/chromium
+# or
+/usr/local/bin/chromium
+```
+
+**Linux:**
+
+```bash
+# Chromium
+/usr/bin/chromium
+/usr/bin/chromium-browser
+/snap/bin/chromium
+
+# Google Chrome
+/usr/bin/google-chrome
+/usr/bin/google-chrome-stable
+/opt/google/chrome/chrome
+
+# Microsoft Edge
+/usr/bin/microsoft-edge
+/usr/bin/microsoft-edge-stable
+/opt/microsoft/msedge/msedge
+```
+
+**Windows:**
+
+```batch
+REM Google Chrome
+"C:\Program Files\Google\Chrome\Application\chrome.exe"
+"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe"
+
+REM Microsoft Edge
+"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"
+
+REM Chromium
+"C:\Program Files\Chromium\Application\chrome.exe"
+```
+
+Use `which` or `where` to find the actual path:
+
+```bash
+# Linux/macOS
+which chromium google-chrome microsoft-edge 2>/dev/null
+
+# Windows
+where chrome.exe msedge.exe
+```
+
+#### Usage Examples
+
+```bash
+# Basic usage with Chromium
+echo "Research question..." | ah agent ask-expert \
   --browser-executable /usr/bin/chromium \
   --service claude
+
+# Using Google Chrome on macOS
+echo "..." | ah agent ask-expert \
+  --browser-executable "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" \
+  --service chatgpt
+
+# Using Edge on Linux
+echo "..." | ah agent ask-expert \
+  --browser-executable /usr/bin/microsoft-edge \
+  --service gemini
+
+# Set via environment variable for repeated use
+export AGENT_RESEARCH_BROWSER_EXECUTABLE=/usr/bin/chromium
+echo "..." | ah agent ask-expert --service claude
 ```
+
+#### Profile Path Structure
+
+When using `--browser-executable`, Playwright uses a persistent context with the following profile structure:
+
+```
+<profile-path>/browsers/chromium/
+  Default/
+    Cookies                 # Session cookies
+    Local Storage/          # Web storage
+    IndexedDB/              # Indexed database
+    Cache/                  # Browser cache
+    ...
+```
+
+**Profile compatibility notes:**
+
+- Profiles are compatible between Chromium, Chrome, and Edge
+- A profile authenticated in one browser can be used with another
+- Profiles created by Electron can be used with standalone browsers
+- However, some session data may not transfer between significantly different browser versions
+
+#### Anti-Detection Configuration
+
+When using `--browser-executable`, the following anti-detection flags are automatically applied:
+
+```
+--disable-blink-features=AutomationControlled
+--disable-features=AutomationControlled
+--no-first-run
+--disable-infobars
+```
+
+Additionally, the `--enable-automation` flag is explicitly removed from Playwright's default arguments.
+
+These flags help bypass common bot detection (e.g., Cloudflare) but are not guaranteed to work in all cases. For persistent detection issues:
+
+1. Use the same browser for initial authentication (not headless)
+2. Build up browsing history in the profile
+3. Avoid rapid sequential requests
+4. Consider using the Electron-based mode for better stealth
+
+#### Troubleshooting Browser Executable Issues
+
+**"Browser executable not found"**
+
+- Verify the path exists: `ls -la /path/to/browser`
+- Check the path is executable: `test -x /path/to/browser && echo OK`
+- Use the full absolute path, not a symlink chain
+
+**"Browser version too old"**
+
+- Update your browser to the latest stable version
+- Chromium 136+ is recommended for Playwright 1.57.0
+- Use `--version` flag to check your browser version
+
+**"Profile locked by another process"**
+
+- Close any running browser instances using the same profile
+- Check for zombie browser processes: `ps aux | grep chromium`
+- Remove lock files: `rm <profile-path>/browsers/chromium/SingletonLock`
+
+**"Page load timeout"**
+
+- Increase timeout: `--timeout 600`
+- Check network connectivity to the service
+- Verify the browser can reach the service URL manually
 
 ### Debug Mode
 

@@ -580,8 +580,8 @@
     - [X] Environment variable overrides (AGENT_RESEARCH_*)
     - [X] Update CLI --help with examples
     - [X] User documentation for ask-expert command (updated in CLI.md)
-    - [ ] Developer documentation for extending adapters (deferred)
-    - [ ] Troubleshooting guide for auth issues (deferred)
+    - [X] Developer documentation for extending adapters (docs/Extending-Chat-Adapters.md)
+    - [X] Troubleshooting guide for auth issues (docs/Ask-Expert-Troubleshooting.md)
 
 *** Verification
     - test_name: test_config_precedence_config_used
@@ -693,7 +693,7 @@
     - [X] Maintain profile compatibility across browsers
     - [X] Add AGENT_RESEARCH_BROWSER_EXECUTABLE environment variable
     - [X] Add browser-executable config file option in [research] section
-    - [ ] Document browser compatibility requirements (deferred)
+    - [X] Document browser compatibility requirements (see docs/Ask-Expert-Troubleshooting.md)
 
 *** Verification
     - test_name: test_browser_executable_cli_precedence
@@ -752,7 +752,7 @@
     - electron-app/src/main/automation-rpc.ts - handleSubmitResearchBrief() standalone browser mode
 
 *** Outstanding Tasks
-    - [ ] Document browser compatibility requirements
+    - [X] Document browser compatibility requirements (see docs/Ask-Expert-Troubleshooting.md)
     - [ ] Add integration test with actual Chromium binary (requires CI setup)
 
 * References
