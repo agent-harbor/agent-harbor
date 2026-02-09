@@ -3,7 +3,7 @@
 
 //! Shared wire protocol between the task manager and recorder.
 //!
-//! The task manager socket is a bidirectional Unix domain socket used by
+//! The task manager IPC endpoint is a bidirectional stream used by
 //! `ah agent record` to stream live session events back to the task manager
 //! and to receive interactive control messages (e.g. injected user input)
 //! while the agent is running. Messages are length‑prefixed SSZ payloads
@@ -149,6 +149,9 @@ pub fn task_manager_socket_path() -> std::path::PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{LazyLock, Mutex};
+
+    static ENV_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
     /// Verifies all TaskManagerMessage variants serialize and deserialize correctly.
     #[tokio::test]
@@ -204,5 +207,27 @@ mod tests {
         status.write_to(&mut a).await.expect("write status");
         let decoded = TaskManagerMessage::read_from(&mut b).await.expect("read status");
         assert_eq!(decoded, status);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn task_manager_socket_path_uses_windows_default_pipe() {
+        let _guard = ENV_LOCK.lock().expect("env lock");
+        std::env::remove_var("AH_TASK_MANAGER_PIPE");
+        let path = task_manager_socket_path();
+        assert_eq!(
+            path.to_string_lossy(),
+            r"\\.\pipe\agent-harbor-task-manager"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn task_manager_socket_path_honors_windows_override() {
+        let _guard = ENV_LOCK.lock().expect("env lock");
+        std::env::set_var("AH_TASK_MANAGER_PIPE", r"\\.\pipe\ah-custom-pipe");
+        let path = task_manager_socket_path();
+        std::env::remove_var("AH_TASK_MANAGER_PIPE");
+        assert_eq!(path.to_string_lossy(), r"\\.\pipe\ah-custom-pipe");
     }
 }
