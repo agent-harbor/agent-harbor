@@ -25,6 +25,7 @@ pub mod show_execution;
 pub mod table_utils;
 pub mod task;
 pub mod test_config;
+pub(crate) mod tmux_binary;
 pub mod transport;
 pub mod tui;
 pub mod webui;

@@ -1,0 +1,262 @@
+#+TITLE: TUI Dashboard Live Scenario Loop Status
+
+* Document
+  :PROPERTIES:
+  :next_steps: Continue M2 closure sweep with the next scenario batch while keeping fail-fast `scenario_render` checks ahead of each fix cluster and refreshing trace artifacts each loop.
+  :last_updated: 2026-02-09
+  :current_milestone: M2
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Execute per-scenario trace/fuzz/fix loops for TUI dashboard reliability using real dashboard sessions plus automated regressions.
+  :related_specs: [[file:TUI-Dashboard-Test-Scenarios.md][TUI-Dashboard-Test-Scenarios.md]], [[file:TUI-Dashboard-UX.status.org][TUI-Dashboard-UX.status.org]], [[file:Long-Horizon-Task-Execution.md][Long-Horizon-Task-Execution.md]], [[file:Status-Files.md][Status-Files.md]]
+  :END:
+
+  This status file tracks long-horizon validation loops for dashboard scenarios.
+  Each scenario follows the same loop:
+  1. Collect a real-dashboard trace.
+  2. Assess log and status-event coherence.
+  3. Mutate/fuzz interaction patterns.
+  4. Re-assess logs.
+  5. Fix code if needed.
+  6. Add or update regression tests.
+  7. Rebuild/restart and collect a fresh trace.
+  8. Repeat until stable.
+
+  Evidence convention for manual traces:
+  - artifacts/tui-dashboard-trace-loops/<scenario-id>/<yyyy-mm-ddThh-mm-ss>/
+  - Include raw tmux command log, status-event timeline, and SUMMARY.md.
+
+* Milestones
+
+** M0: Scenario Inventory Sync
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+*** Deliverables
+    - [x] Capture scenarios from recent dashboard sessions in the master list.
+    - [x] Classify each scenario as AUTO-PASS, MANUAL-PENDING, GAP, or SUPERSEDED.
+    - [x] Identify highest-risk gaps requiring live trace loops first.
+
+*** Verification
+    - test_name: dashboard_grid_scrolls_down_by_one_row_on_80x24
+      file: crates/ah-tui/tests/dashboard_grid_render.rs
+      description: Baseline dashboard scroll behavior remains covered.
+      status: passing
+
+    - test_name: install_tmux_mouse_bindings_prevent_click_forwarding
+      file: crates/ah-cli/src/tui.rs
+      description: Agent-pane mouse forwarding and selection persistence baselines remain covered.
+      status: passing
+
+*** Key Source Files
+    - specs/Public/TUI-Dashboard-Test-Scenarios.md - Master scenario registry and coverage status.
+    - specs/Public/TUI-Dashboard-Live-Scenario-Loop.status.org - Long-horizon loop tracker for live validation.
+
+*** Outstanding Tasks
+    - [ ] None.
+
+** M1: Real Trace Baseline and Gap Closure
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+*** Deliverables
+    - [x] Define repeatable trace/fuzz/fix loop for dashboard validation.
+    - [x] Run fail-fast live dashboard scenario tests before additional feature work.
+    - [x] Add automated regression for exact-once transition cardinality (Running/Idle per turn).
+    - [x] Collect baseline traces for DS-092 and DS-094 on real dashboard sessions.
+    - [x] Promote DS-092/DS-094 from MANUAL-PENDING after evidence-backed closure.
+
+*** Verification
+    - test_name: paused_idle_accepts_running_on_reprompt
+      file: crates/ah-tui/tests/event_processing_tests.rs
+      description: Reprompt transitions from Paused back to Running remain accepted.
+      status: passing
+
+    - test_name: live_recording_tab_passes_through_to_agent
+      file: crates/ah-tui/tests/session_viewer_model_tests.rs
+      description: Tab forwarding baseline is preserved while running live trace loops.
+      status: passing
+
+    - test_name: live_recording_up_arrow_passes_through_to_agent
+      file: crates/ah-tui/tests/session_viewer_model_tests.rs
+      description: Up-arrow forwarding baseline is preserved while running live trace loops.
+      status: passing
+
+    - test_name: running_idle_transitions_occur_exactly_once_per_turn_with_duplicates
+      file: crates/ah-tui/tests/event_processing_tests.rs
+      description: Duplicate running/paused status events do not create extra transition cardinality across reprompt turns.
+      status: passing
+
+    - test_name: multi_prompt_long_turns_keep_running_idle_transitions_stable
+      file: crates/ah-tui/tests/event_processing_tests.rs
+      description: Multi-turn long-prompt status loops keep running/idle transition ordering stable with duplicate markers.
+      status: passing
+
+    - test_name: enter_on_existing_task_focuses_task_window_like_open_button
+      file: crates/ah-tui/tests/task_window_focus_keyboard_tests.rs
+      description: Keyboard Enter on an existing task card uses the same tmux focus handoff path as the Open button.
+      status: passing
+
+    - test_name: test_tui_initial_screen_golden
+      file: crates/ah-tui/tests/scenario_render.rs
+      description: Live dashboard initial-screen scenario passes in fail-fast mode (`--run-ignored all`) with stable snapshot capture.
+      status: passing
+
+    - test_name: test_tui_interaction_scenario
+      file: crates/ah-tui/tests/scenario_render.rs
+      description: Live dashboard interaction scenario passes in fail-fast mode (`--run-ignored all`) with stable snapshot capture.
+      status: passing
+
+    - test_name: trace bundle ds-092 ds-094
+      description: Trace bundles captured at artifacts/tui-dashboard-trace-loops/DS-092/2026-02-08T17-17-07Z and artifacts/tui-dashboard-trace-loops/DS-094/2026-02-08T17-17-07Z.
+      status: passing
+
+    - test_name: trace bundle ds-085 ds-089
+      description: Trace bundles captured at artifacts/tui-dashboard-trace-loops/DS-085/2026-02-08T17-42-34Z through artifacts/tui-dashboard-trace-loops/DS-089/2026-02-08T17-42-34Z.
+      status: passing
+
+*** Key Source Files
+    - crates/ah-tui/tests/event_processing_tests.rs - Lifecycle transition regressions.
+    - crates/ah-tui/tests/task_window_focus_keyboard_tests.rs - Keyboard Enter task-window focus parity coverage.
+    - crates/ah-tui/tests/session_viewer_model_tests.rs - Agent-pane key and scroll passthrough regressions.
+    - crates/ah-cli/src/tui.rs - tmux bindings for mouse, focus handoff, and F1 return.
+    - crates/ah-tui/tests/prd_input_tests.rs - Dashboard open-task-window and handoff behavior.
+
+*** Outstanding Tasks
+    - [ ] None.
+
+** M2: Full Scenario Closure Sweep
+   :PROPERTIES:
+   :status: in_progress
+   :END:
+
+*** Deliverables
+    - [ ] Execute the full loop for every non-SUPERSEDED scenario in TUI-Dashboard-Test-Scenarios.md.
+    - [ ] Keep scenario statuses synchronized with evidence and automated test coverage.
+    - [ ] Run full validation (just test-rust, just lint-rust, prek run) after each fix batch.
+
+*** Verification
+    - test_name: just test-rust
+      file: Justfile
+      description: Full Rust test suite gate attempted, but this environment currently stalls in nextest discovery (`--list --format terse` child processes) before completion.
+      status: pending
+
+    - test_name: just lint-rust
+      file: Justfile
+      description: Lint baseline remains green after scenario closure batches.
+      status: passing
+
+    - test_name: prek run
+      description: Pre-commit checks remain green after scenario closure batches.
+      status: passing
+
+    - test_name: trace bundle ds-090 ds-094
+      description: Trace bundles captured at artifacts/tui-dashboard-trace-loops/DS-090/2026-02-08T18-32-36Z through artifacts/tui-dashboard-trace-loops/DS-094/2026-02-08T18-32-36Z.
+      status: passing
+
+    - test_name: trace bundle ds-096
+      description: Trace bundle captured at artifacts/tui-dashboard-trace-loops/DS-096/2026-02-08T19-43-49Z with repeated fail-fast scenario_render execution.
+      status: passing
+
+    - test_name: trace bundle ds-057 ds-061
+      description: Trace bundles captured at artifacts/tui-dashboard-trace-loops/DS-057/2026-02-08T21-31-59Z through artifacts/tui-dashboard-trace-loops/DS-061/2026-02-08T21-31-59Z, including baseline + fuzz/mutation command logs and synthesized tmux/status timelines.
+      status: passing
+
+    - test_name: trace bundle ds-062 ds-068
+      description: Trace bundles captured at artifacts/tui-dashboard-trace-loops/DS-062/2026-02-08T19-03-32Z through artifacts/tui-dashboard-trace-loops/DS-068/2026-02-08T19-03-32Z, including env propagation, cleanup semantics, and tmux mouse-scope validation.
+      status: passing
+
+    - test_name: trace bundle ds-069 ds-077
+      description: Trace bundles captured at artifacts/tui-dashboard-trace-loops/DS-069/2026-02-08T19-22-29Z through artifacts/tui-dashboard-trace-loops/DS-077/2026-02-08T19-22-29Z, covering scrollback handoff, auth/paused mapping, launch stability, F1 fallback, and branch-source launch semantics.
+      status: passing
+
+    - test_name: trace bundle ds-078 ds-084
+      description: Trace bundles captured at artifacts/tui-dashboard-trace-loops/DS-078/2026-02-08T19-59-28Z through artifacts/tui-dashboard-trace-loops/DS-084/2026-02-08T19-59-28Z, covering AgentFS cleanup/restart readiness, title-summary heuristics, task-window mouse handoff, and tmux background-style launch stability.
+      status: passing
+
+    - test_name: trace bundle ds-001 ds-010
+      description: Trace bundles captured at artifacts/tui-dashboard-trace-loops/DS-001/2026-02-08T20-35-36Z through artifacts/tui-dashboard-trace-loops/DS-010/2026-02-08T20-35-36Z, covering dashboard grid geometry/scroll behavior, task-card hit-zones, and draft mouse-context guards.
+      status: passing
+
+    - test_name: cargo-test fallback ds-001 ds-010
+      description: Executed via `cargo test -p ah-tui --test <binary> <test_name> -- --exact` because `just test-rust-*` (`nextest`) was stalling in child `--list --format terse` processes on this machine.
+      status: passing
+
+    - test_name: trace bundle ds-011 ds-020
+      description: Trace bundles captured at artifacts/tui-dashboard-trace-loops/DS-011/2026-02-08T20-45-09Z through artifacts/tui-dashboard-trace-loops/DS-020/2026-02-08T20-49-41Z, covering draft newline/task-window behavior, completed-card cue/action visuals, and title-summarization heuristics.
+      status: passing
+
+    - test_name: cargo-test fallback ds-011 ds-020
+      description: Executed via `cargo test -p ah-tui --test <binary> <filter>` and `cargo test -p ah-tui --lib <filter>` because `just test-rust-*` (`nextest`) was stalling in child `--list --format terse` processes on this machine.
+      status: passing
+
+    - test_name: trace bundle ds-021 ds-030
+      description: Trace bundles captured at artifacts/tui-dashboard-trace-loops/DS-021/2026-02-08T21-01-58Z through artifacts/tui-dashboard-trace-loops/DS-030/2026-02-08T21-01-58Z, covering title-prefix heuristics, default draft/opponent model behavior, async agent loading, and model-list refresh.
+      status: passing
+
+    - test_name: cargo-test fallback ds-021 ds-030
+      description: Executed via `cargo test -p ah-tui --lib <filter>` and `cargo test -p ah-tui --test <binary> <filter>` because `just test-rust-*` (`nextest`) was stalling in child `--list --format terse` processes on this machine.
+      status: passing
+
+    - test_name: trace bundle ds-031 ds-040
+      description: Trace bundles captured at artifacts/tui-dashboard-trace-loops/DS-031/2026-02-08T21-10-16Z through artifacts/tui-dashboard-trace-loops/DS-040/2026-02-08T21-10-16Z, covering repository path entry/rejection/suggestions, async selector population, and branch loading behavior.
+      status: passing
+
+    - test_name: cargo-test fallback ds-031 ds-040
+      description: Executed via `cargo test -p ah-tui --test <binary> <filter>` because `just test-rust-*` (`nextest`) was stalling in child `--list --format terse` processes on this machine.
+      status: passing
+
+    - test_name: trace bundle ds-041 ds-050
+      description: Trace bundles captured at artifacts/tui-dashboard-trace-loops/DS-041/2026-02-08T21-16-04Z through artifacts/tui-dashboard-trace-loops/DS-050/2026-02-08T21-16-04Z, covering completion/failure transitions, ACP status mapping, paused login classifiers, and stop-button routing semantics.
+      status: passing
+
+    - test_name: cargo-test fallback ds-041 ds-050
+      description: Executed via `cargo test -p ah-tui --test <binary> <filter>`, `cargo test -p ah-acp-bridge --test status_classifier_tests <filter>`, and `cargo test -p ah-core --lib <filter>` because `just test-rust-*` (`nextest`) was stalling in child `--list --format terse` processes on this machine.
+      status: passing
+
+    - test_name: trace bundle ds-051 ds-056
+      description: Trace bundles captured at artifacts/tui-dashboard-trace-loops/DS-051/2026-02-08T21-23-36Z through artifacts/tui-dashboard-trace-loops/DS-056/2026-02-08T21-23-36Z, covering arena keep/clear-delete card removal behavior and local stop/clear signal semantics.
+      status: passing
+
+    - test_name: cargo-test fallback ds-051 ds-056
+      description: Executed via `cargo test -p ah-tui --test stop_task_tests <filter>` and `cargo test -p ah-core --lib <filter>` because `just test-rust-*` (`nextest`) was stalling in child `--list --format terse` processes on this machine.
+      status: passing
+
+    - test_name: trace integrity audit all scenarios
+      description: Global audit at artifacts/tui-dashboard-trace-loops/AUDIT/2026-02-08T21-34-12Z confirms all 95 active (non-SUPERSEDED) scenarios have trace links, existing bundles, and healthy command logs (95 pass / 0 fail).
+      status: passing
+
+    - test_name: cargo-test fallback ds-097
+      description: Executed via `cargo test -p ah-cli --lib tmux_binary::tests -- --nocapture` for tmux startup fallback selectors (healthy binary preference + dedicated-socket fallback) because `just test-rust-single` was stalling in nextest discovery on this machine.
+      status: passing
+
+    - test_name: trace bundle ds-097
+      description: Trace bundle captured at artifacts/tui-dashboard-trace-loops/DS-097/2026-02-09T02-41-47Z covering broken tmux default-socket repro, healthy-binary preference, dedicated-socket fallback, rebuild, and successful `ah tui --multiplexer tmux` smoke launch (including restricted-PATH repro).
+      status: passing
+
+*** Key Source Files
+    - specs/Public/TUI-Dashboard-Test-Scenarios.md - Scenario source of truth.
+    - specs/Public/TUI-Dashboard-UX.status.org - UX milestone and verification status.
+    - Justfile - Canonical validation commands.
+
+*** Outstanding Tasks
+    - [x] Execute the next 5-scenario closure loop batch (DS-085..DS-089) before full-suite validation gates.
+    - [x] Execute the next 5-scenario closure loop batch (DS-090..DS-094) and publish refreshed trace evidence.
+    - [x] Refresh DS-096 fail-fast live-dashboard trace evidence in the same batch.
+    - [x] Execute the next 5-scenario closure loop batch (DS-057..DS-061) and publish refreshed trace evidence.
+    - [x] Execute the next 5-10 scenario closure loops and refresh evidence artifacts (target DS-062..DS-068).
+    - [x] Execute the next 5-10 scenario closure loops and refresh evidence artifacts (target DS-069..DS-077).
+    - [x] Execute the next 5-10 scenario closure loops and refresh evidence artifacts (target DS-078..DS-084).
+    - [x] Execute the next 5-10 scenario closure loops and refresh evidence artifacts (target DS-001..DS-010).
+    - [x] Execute the next 5-10 scenario closure loops and refresh evidence artifacts (target DS-011..DS-020).
+    - [x] Execute the next 5-10 scenario closure loops and refresh evidence artifacts (target DS-021..DS-030).
+    - [x] Execute the next 5-10 scenario closure loops and refresh evidence artifacts (target DS-031..DS-040).
+    - [x] Execute the next 5-10 scenario closure loops and refresh evidence artifacts (target DS-041..DS-050).
+    - [x] Execute the next 5-10 scenario closure loops and refresh evidence artifacts (target DS-051..DS-056).
+    - [x] Complete trace-evidence closure for all non-SUPERSEDED scenarios in TUI-Dashboard-Test-Scenarios.md.
+    - [x] Close DS-097 tmux startup regression (`server exited unexpectedly` on PATH-leading tmux) with fallback selection and smoke-launch verification.
+    - [ ] Keep scenario traces fresh as new regressions/behavior changes land.
