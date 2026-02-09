@@ -819,6 +819,40 @@
           };
         };
 
+      # Build ah-rest-server binary from the workspace
+      # This is the REST API server for agent-harbor with multi-tenant support
+      ah-rest-server-binary = pkgs.rustPlatform.buildRustPackage rec {
+        pname = "ah-rest-server";
+        version = "0.1.0";
+        src = rustWorkspaceSource;
+        cargoLock = {
+          lockFile = ../Cargo.lock;
+          outputHashes = {
+            "fuser-0.16.0" = "sha256-bBfrLExanTcggqipyyY70hEyBroa4gW9y9wWTJAe1M4=";
+            "tui-textarea-0.7.0" = "sha256-2FQHtQ35Mgw8tMTUNq8rEBgPzIUYLhxx6wZGG0zjvdc=";
+            "vt100-0.16.2" = "sha256-BjcSXGw2Xc1QTB1uU9a2IsWdpoQBSjGt2dJLkm4t2ZE=";
+            "agent-client-protocol-0.4.7" = "sha256-KL9+U1xbyfPHu7yrTi5KrCu/dLwZdqg/N27tpeFndVE=";
+          };
+        };
+        nativeBuildInputs = [ pkgs.pkg-config ];
+        buildInputs = [
+          pkgs.openssl
+          pkgs.zlib
+        ]
+        ++ pkgs.lib.optionals isLinux [ pkgs.libseccomp ];
+        cargoBuildFlags = [
+          "--bin"
+          "ah-rest-server"
+        ];
+        doCheck = false; # Skip tests for faster builds
+        meta = with pkgs.lib; {
+          description = "Agent Harbor REST API server with multi-tenant support";
+          license = licenses.agpl3Only;
+          mainProgram = "ah-rest-server";
+          platforms = platforms.linux;
+        };
+      };
+
       # Docker image for server deployments and CI pipelines.
       # Contains the `ah` CLI and `ah-fs-snapshots-daemon` binaries.
       # Built with `dockerTools.buildImage` which produces a tarball that can
@@ -905,6 +939,8 @@
         # Musl static builds (experimental) - fully static, no glibc dependency
         agentfs-fuse-musl = agentfs-fuse-musl;
         ah-musl = ah-musl;
+        # M8: REST API server for production deployments
+        ah-rest-server = ah-rest-server-binary;
       }
       // lib.optionalAttrs (isLinux && yaml-automation-runner != null) {
         yaml-automation-runner = yaml-automation-runner;
