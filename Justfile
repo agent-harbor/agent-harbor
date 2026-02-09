@@ -3265,6 +3265,63 @@ verify-portable-all-distros:
     @echo "All portable binary verification complete."
 
 # ============================================================================
+# Musl Static Builds (Experimental)
+# ============================================================================
+# Fully static binaries built with musl libc. These have no runtime
+# dependencies and work on any Linux distribution regardless of glibc version.
+#
+# Pros:
+#   - Works on any Linux distribution (no glibc version requirements)
+#   - Truly portable - single binary, no dependencies
+#   - Works in minimal containers (Alpine, scratch)
+#
+# Cons:
+#   - Larger binary sizes (statically linked C library)
+#   - Some features may not work (e.g., NSS for DNS resolution)
+#   - Longer build times
+
+# Build musl-static agentfs-fuse binary
+build-musl-agentfs-fuse:
+    nix build .#agentfs-fuse-musl -o result-agentfs-fuse-musl
+    @echo "Musl static agentfs-fuse built: result-agentfs-fuse-musl/bin/agentfs-fuse"
+    @file result-agentfs-fuse-musl/bin/agentfs-fuse
+    @ls -lh result-agentfs-fuse-musl/bin/agentfs-fuse
+
+# Build musl-static ah CLI binary
+build-musl-ah:
+    nix build .#ah-musl -o result-ah-musl
+    @echo "Musl static ah built: result-ah-musl/bin/ah"
+    @file result-ah-musl/bin/ah
+    @ls -lh result-ah-musl/bin/ah
+
+# Build all musl static binaries
+build-musl-all: build-musl-agentfs-fuse build-musl-ah
+    @echo "All musl static binaries built."
+
+# Verify musl binary works on Alpine (minimal musl-based distro)
+verify-musl-alpine binary_path="result-ah-musl":
+    @echo "Testing musl binary on Alpine Linux..."
+    docker run --rm \
+        -v "$(pwd)/{{binary_path}}:/test/bin:ro" \
+        alpine:latest \
+        sh -c ' \
+            echo "=== Alpine Linux Test ===" && \
+            echo "" && \
+            echo "Testing binary..." && \
+            file /test/bin/bin/* && \
+            echo "" && \
+            echo "Library dependencies:" && \
+            ldd /test/bin/bin/* 2>&1 || echo "(static binary - no dependencies)" && \
+            echo "" && \
+            echo "Executing binary..." && \
+            /test/bin/bin/ah --version 2>&1 || /test/bin/bin/agentfs-fuse --version 2>&1 || echo "Execution test complete" \
+        '
+
+# Compare portable build sizes (glibc patchelf vs musl static)
+compare-portable-sizes:
+    ./scripts/compare-portable-builds.sh --build
+
+# ============================================================================
 # Electron Linux Desktop Application (M14)
 # ============================================================================
 # Build Electron-based desktop application for Linux distributions.

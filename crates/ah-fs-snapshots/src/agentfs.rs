@@ -1928,10 +1928,11 @@ mod fuse {
                 },
             )?;
             let fd = file.as_raw_fd();
+            // Note: We use `as _` because ioctl request type differs between glibc and musl
             let result = unsafe {
                 libc::ioctl(
                     fd,
-                    AGENTFS_IOCTL_CMD,
+                    AGENTFS_IOCTL_CMD as _,
                     frame.as_mut_ptr() as *mut libc::c_void,
                 )
             };

@@ -166,10 +166,11 @@ async fn send_fuse_control_request(
     .map_err(|e| anyhow!("Failed to open control file: {}", e))?;
 
     // Call ioctl with buffer containing request, ioctl will overwrite with response
+    // Note: We use `as _` because ioctl request type differs between glibc and musl
     let result = unsafe {
         libc::ioctl(
             fd.as_raw_fd(),
-            AGENTFS_IOCTL_CMD as libc::c_ulong,
+            AGENTFS_IOCTL_CMD as _,
             buffer.as_mut_ptr() as *mut libc::c_void,
         )
     };

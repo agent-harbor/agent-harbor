@@ -89,10 +89,20 @@ if [[ "${DO_BUILD}" == "true" ]] && [[ "${ANALYZE_ONLY}" != "true" ]]; then
   nix build .#ai-coding-agents-portable -o result-ai-coding-agents-portable
 
   if [[ "${BUILD_MUSL}" == "true" ]]; then
-    warn "Musl builds not yet implemented in flake.nix"
-    warn "TODO: Add pkgsCross.musl64 support to nix/packages.nix"
+    header "Building Musl Static Binaries"
+    info "Building musl-static ah CLI..."
+    nix build .#ah-musl -o result-ah-musl
+
+    info "Building musl-static agentfs-fuse..."
+    nix build .#agentfs-fuse-musl -o result-agentfs-fuse-musl || warn "agentfs-fuse-musl build failed (fuse3 may not support static linking)"
   fi
 fi
+
+# Musl binaries to analyze
+MUSL_BINARIES=(
+  "result-ah-musl/bin/ah"
+  "result-agentfs-fuse-musl/bin/agentfs-fuse"
+)
 
 # Analysis functions
 get_file_size() {

@@ -4,18 +4,16 @@
 # nfpm configuration for agent-harbor-cli (CLI tools package)
 #
 # This produces a lightweight package containing the ah CLI and related tools.
-# It depends on agent-harbor-fs for FUSE mount support.
+# It depends on agent-harbor-fs for FUSE mount support and nodejs for claude-code-acp.
 #
 # Contents:
 #   /usr/bin/ah                        - Agent Harbor CLI
 #   /usr/bin/ah-fs-snapshots-daemon    - Filesystem snapshot daemon
 #   /usr/bin/codex                     - OpenAI Codex CLI
 #   /usr/bin/codex-acp                 - Codex with ACP support
+#   /usr/bin/claude-code-acp           - Claude Code with ACP support (Node.js)
 #   /usr/lib/agent-harbor/libseccomp.so.2 - Bundled libseccomp
-#
-# NOTE: claude-code-acp is excluded from lightweight packages because it's a
-# Node.js wrapper script that requires the Node.js runtime. Use the Nix bundler
-# packages (agent-harbor-cli-nix) to get claude-code-acp with bundled Node.js.
+#   /usr/lib/agent-harbor/claude-code-acp/ - Claude Code npm package
 #
 # Build with:
 #   nfpm package -f packaging/nfpm/agent-harbor-cli.yaml -p deb -t dist/
@@ -34,7 +32,7 @@ description: |
 
   Includes the ah CLI, snapshot daemon, and AI coding assistants
   (codex, codex-acp, claude-code-acp). Depends on agent-harbor-fs
-  for FUSE filesystem support.
+  for FUSE filesystem support and nodejs for claude-code-acp.
 vendor: "Schelling Point Labs Inc"
 homepage: "https://github.com/agent-harbor/agent-harbor"
 license: "AGPL-3.0-only"
@@ -44,6 +42,10 @@ priority: "optional"
 # Runtime dependencies
 depends:
   - agent-harbor-fs
+
+# Recommended packages (nodejs for claude-code-acp)
+recommends:
+  - nodejs
 
 # Package contents
 contents:
@@ -58,7 +60,7 @@ contents:
     file_info:
       mode: 0755
 
-  # AI coding assistants
+  # AI coding assistants (ELF binaries)
   - src: ${BINDIR}/codex
     dst: /usr/bin/codex
     file_info:
@@ -69,8 +71,21 @@ contents:
     file_info:
       mode: 0755
 
-  # NOTE: claude-code-acp excluded - requires Node.js runtime
-  # Use Nix bundler package (agent-harbor-cli-nix) for claude-code-acp
+  # claude-code-acp (Node.js wrapper script)
+  # Requires nodejs to be installed. Uses system Node.js via /usr/bin/env node.
+  - src: ${BINDIR}/claude-code-acp
+    dst: /usr/bin/claude-code-acp
+    file_info:
+      mode: 0755
+
+  # claude-code-acp npm package contents (dist/ and node_modules/)
+  - src: ${LIBDIR}/claude-code-acp
+    dst: /usr/lib/agent-harbor/claude-code-acp
+    type: tree
+    file_info:
+      mode: 0644
+    dir_info:
+      mode: 0755
 
   # Bundled libraries (not commonly available on older distros)
   - src: ${LIBDIR}/libseccomp.so.2

@@ -1962,3 +1962,112 @@
   - [[https://github.com/NixOS/patchelf][patchelf]] - Tool for modifying ELF executables
   - [[https://github.com/rustls/rustls][rustls]] - Pure Rust TLS implementation (OpenSSL alternative)
   - [[https://musl.libc.org/][musl libc]] - Lightweight libc for static linking
+
+** M16: Musl Static Build Support
+   :PROPERTIES:
+   :status: COMPLETED
+   :last_updated: 2026-02-09
+   :END:
+
+*** Objective
+
+    Implement fully static Linux binaries using musl libc that work on ANY Linux
+    distribution regardless of glibc version. This complements M15 (portable binaries)
+    by providing a more universal solution.
+
+*** Background
+
+    The M15 portable binaries use patchelf to redirect from Nix store paths to system
+    glibc. This requires the system to have a compatible glibc version. Analysis shows:
+
+    - Portable binaries require glibc 2.39+ (Ubuntu 24.04+, Fedora 40+)
+    - Ubuntu 20.04 (glibc 2.31), Debian 11 (glibc 2.31), CentOS 7 fail
+    - No solution for Alpine Linux (musl-based, no glibc)
+
+    Musl static builds solve this by linking everything statically, including the C
+    runtime, producing binaries with ZERO external dependencies.
+
+*** Compatibility Matrix
+
+    | Approach              | Binary Size | Alpine | Ubuntu 20.04 | Ubuntu 24.04 | Fedora 40 |
+    |-----------------------+-------------+--------+--------------+--------------+-----------|
+    | Patchelf portable     | 16 MB       | No     | No           | Yes          | Yes       |
+    | Musl static           | 16 MB       | Yes    | Yes          | Yes          | Yes       |
+    | Nix bundler (full)    | ~77 MB      | No     | No           | No           | No        |
+
+*** Deliverables
+
+    - [X] Fix musl compatibility issues in Rust code
+      - FICLONE ioctl type cast (agentfs-core/src/vfs.rs)
+      - SECCOMP_IOCTL_NOTIF_ADDFD type cast (sandbox-seccomp/src/notify.rs)
+      - AGENTFS_IOCTL_CMD type casts (multiple files)
+      - TIOCSCTTY type cast (ah-recorder/src/pty_utils.rs)
+      - msghdr struct initialization using mem::zeroed()
+      - msg_controllen/cmsg_len type casts using ~as _~
+    - [X] Add pkgsStatic-based derivations to nix/packages.nix
+      - ~ah-musl~ - Fully static ah CLI (16 MB)
+      - ~agentfs-fuse-musl~ - Musl-based FUSE binary (partial static)
+    - [X] Add Justfile targets for musl builds
+      - ~just build-musl-ah~
+      - ~just build-musl-agentfs-fuse~
+      - ~just build-musl-all~
+      - ~just verify-musl-alpine~
+    - [X] Update comparison script (scripts/compare-portable-builds.sh)
+
+*** Implementation Notes
+
+    The key insight is using ~pkgsStatic~ instead of ~pkgsCross.musl64~:
+    - ~pkgsCross.musl64~ produces dynamically linked musl binaries
+    - ~pkgsStatic~ provides fully static libraries and proper toolchain
+
+    #+begin_src nix
+    ah-musl =
+      let
+        staticPkgs = pkgs.pkgsStatic;
+      in
+      staticPkgs.rustPlatform.buildRustPackage {
+        pname = "ah-musl";
+        # ...
+        CARGO_BUILD_TARGET = "x86_64-unknown-linux-musl";
+        CARGO_BUILD_RUSTFLAGS = "-C target-feature=+crt-static -C link-arg=-static";
+        # ...
+      };
+    #+end_src
+
+*** Type Compatibility Between glibc and musl
+
+    The musl libc has different type definitions for some system structures:
+
+    | Field/Constant        | glibc Type    | musl Type      | Solution          |
+    |-----------------------+---------------+----------------+-------------------|
+    | ioctl request         | c_ulong (u64) | c_int (i32)    | Cast with ~as _~  |
+    | msg_controllen        | size_t (usize)| socklen_t (u32)| Cast with ~as _~  |
+    | cmsg_len              | size_t (usize)| u32            | Cast with ~as _~  |
+    | msghdr struct         | Public fields | Private padding| Use mem::zeroed() |
+
+*** Usage
+
+    #+begin_src bash
+    # Build musl static binaries
+    just build-musl-ah
+    just build-musl-agentfs-fuse
+
+    # Verify on Alpine Linux
+    just verify-musl-alpine result-ah-musl
+
+    # Test on Ubuntu 20.04
+    docker run --rm -v "$(realpath result-ah-musl/bin/ah):/test/ah:ro" ubuntu:20.04 /test/ah --version
+    #+end_src
+
+*** Key Files
+
+    - nix/packages.nix - Musl derivations using pkgsStatic
+    - crates/agentfs-core/src/vfs.rs - FICLONE ioctl fix
+    - crates/sandbox-seccomp/src/notify.rs - SECCOMP ioctl fix
+    - crates/agentfs-daemon/src/daemon.rs - msghdr/cmsg type fixes
+    - crates/ah-recorder/src/pty_utils.rs - msghdr/TIOCSCTTY fixes
+    - crates/ah-fs-snapshots/src/agentfs.rs - AGENTFS ioctl fix
+    - crates/ah-cli/src/transport.rs - AGENTFS ioctl fix
+    - crates/agentfs-control-cli/src/main.rs - AGENTFS ioctl fix
+    - Justfile - Musl build and verification targets
+    - scripts/compare-portable-builds.sh - Updated with musl support

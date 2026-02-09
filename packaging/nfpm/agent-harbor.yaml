@@ -3,11 +3,12 @@
 #
 # nfpm configuration for agent-harbor (complete package)
 #
-# This produces a lightweight deb/rpm package (~15-20MB) from portable binaries.
+# This produces a lightweight deb/rpm package (~80MB with claude-code-acp) from portable binaries.
 # Unlike the Nix bundler packages (~77MB), this package:
 #   - Uses the system dynamic linker (/lib64/ld-linux-x86-64.so.2)
 #   - Declares proper system package dependencies (fuse3)
 #   - Bundles only libseccomp.so.2 (not available on older distros)
+#   - Recommends nodejs for claude-code-acp
 #
 # Contents:
 #   /usr/bin/ah                        - Agent Harbor CLI
@@ -15,8 +16,9 @@
 #   /usr/bin/agentfs-fuse              - FUSE filesystem host
 #   /usr/bin/codex                     - OpenAI Codex CLI
 #   /usr/bin/codex-acp                 - Codex with ACP support
-#   /usr/bin/claude-code-acp           - Claude Code with ACP support
+#   /usr/bin/claude-code-acp           - Claude Code with ACP support (Node.js)
 #   /usr/lib/agent-harbor/libseccomp.so.2 - Bundled libseccomp
+#   /usr/lib/agent-harbor/claude-code-acp/ - Claude Code npm package
 #
 # Build with:
 #   nfpm package -f packaging/nfpm/agent-harbor.yaml -p deb -t dist/
@@ -35,6 +37,7 @@ description: |
 
   Includes the ah CLI, agentfs-fuse filesystem host, snapshot daemon,
   and AI coding assistants (codex, codex-acp, claude-code-acp).
+  Recommends nodejs for claude-code-acp.
 vendor: "Schelling Point Labs Inc"
 homepage: "https://github.com/agent-harbor/agent-harbor"
 license: "AGPL-3.0-only"
@@ -44,6 +47,10 @@ priority: "optional"
 # Runtime dependencies (system packages)
 depends:
   - fuse3
+
+# Recommended packages (nodejs for claude-code-acp)
+recommends:
+  - nodejs
 
 # Package contents
 contents:
@@ -63,7 +70,7 @@ contents:
     file_info:
       mode: 0755
 
-  # AI coding assistants
+  # AI coding assistants (ELF binaries)
   - src: ${BINDIR}/codex
     dst: /usr/bin/codex
     file_info:
@@ -74,9 +81,20 @@ contents:
     file_info:
       mode: 0755
 
+  # claude-code-acp (Node.js wrapper script)
+  # Requires nodejs to be installed. Uses system Node.js via /usr/bin/env node.
   - src: ${BINDIR}/claude-code-acp
     dst: /usr/bin/claude-code-acp
     file_info:
+      mode: 0755
+
+  # claude-code-acp npm package contents (dist/ and node_modules/)
+  - src: ${LIBDIR}/claude-code-acp
+    dst: /usr/lib/agent-harbor/claude-code-acp
+    type: tree
+    file_info:
+      mode: 0644
+    dir_info:
       mode: 0755
 
   # Bundled libraries (not commonly available on older distros)
