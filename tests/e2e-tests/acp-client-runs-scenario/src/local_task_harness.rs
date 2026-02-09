@@ -140,6 +140,7 @@ impl LocalTaskHarness {
 
         // Create LocalTaskManager so we can measure setup time separately from launch.
         let task_manager = GenericLocalTaskManager::new(config, multiplexer)
+            .await
             .context("Failed to create LocalTaskManager")?;
         info!(
             elapsed_ms = launch_start.elapsed().as_millis(),
@@ -639,7 +640,7 @@ mod tests {
             config_file: None,
             mcp_config_path: None,
         };
-        let result = GenericLocalTaskManager::new(config, mux);
+        let result = GenericLocalTaskManager::new(config, mux).await;
 
         assert!(
             result.is_ok(),

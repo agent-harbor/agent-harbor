@@ -69,7 +69,7 @@ async fn main() -> Result<()> {
     logging_args.init_with_default_level("agent-harbor", should_log_to_file, default_level)?;
 
     // Helper function to get TUI dependencies for record/replay commands
-    fn get_record_tui_dependencies(
+    async fn get_record_tui_dependencies(
         cli: &Cli,
         config: &ah_cli::config::Config,
         headless: bool,
@@ -83,6 +83,7 @@ async fn main() -> Result<()> {
                 cli.experimental_features.clone(),
                 config.tui().clone(),
             )
+            .await
         } else {
             // Full viewer mode uses normal dependency wiring (multiplexer, task manager, etc.)
             TuiArgs::get_tui_dependencies(
@@ -95,6 +96,7 @@ async fn main() -> Result<()> {
                 cli.experimental_features.clone(),
                 config.tui().clone(),
             )
+            .await
         }
     }
 
@@ -139,7 +141,7 @@ async fn main() -> Result<()> {
                 args.run().await
             }
             AgentCommands::Record(args) => {
-                let deps = get_record_tui_dependencies(&cli, &config_result.config, args.headless)?;
+                let deps = get_record_tui_dependencies(&cli, &config_result.config, args.headless).await?;
                 ah_tui::record::execute(deps, args.clone()).await
             }
             AgentCommands::Replay(args) => ah_tui::replay::execute(args.clone()).await,

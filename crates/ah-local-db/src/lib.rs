@@ -49,7 +49,9 @@ impl Error {
 }
 
 /// Database connection and management.
-pub use connection::{Database, DatabaseBackend, PoolConfig};
+pub use connection::{
+    Database, DatabaseBackend, HealthCheckResult, PoolConfig, PoolStats, PostgresConfig, SslMode,
+};
 
 /// Database models and operations.
 pub use models::{

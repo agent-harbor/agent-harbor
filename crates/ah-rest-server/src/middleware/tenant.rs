@@ -337,6 +337,8 @@ mod tests {
         let claims = Claims {
             sub: "user-123".to_string(),
             exp: 9999999999,
+            iss: None,
+            aud: None,
             tenant_id: Some("123e4567-e89b-12d3-a456-426614174000".to_string()),
             project_id: None,
             roles: vec![],
@@ -356,6 +358,8 @@ mod tests {
         let claims = Claims {
             sub: "user-123".to_string(),
             exp: 9999999999,
+            iss: None,
+            aud: None,
             tenant_id: None,
             project_id: None,
             roles: vec![],
@@ -376,6 +380,8 @@ mod tests {
         let claims = Claims {
             sub: "user-123".to_string(),
             exp: 9999999999,
+            iss: None,
+            aud: None,
             tenant_id: Some("not-a-valid-uuid".to_string()),
             project_id: None,
             roles: vec![],

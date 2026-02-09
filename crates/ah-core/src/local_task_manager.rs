@@ -62,9 +62,9 @@ where
     }
 
     /// Create a new generic local task manager with the specified multiplexer
-    pub fn new(config: crate::AgentExecutionConfig, multiplexer: M) -> anyhow::Result<Self> {
+    pub async fn new(config: crate::AgentExecutionConfig, multiplexer: M) -> anyhow::Result<Self> {
         let agent_executor = std::sync::Arc::new(crate::AgentExecutor::new(config));
-        let db_manager = DatabaseManager::new()?;
+        let db_manager = DatabaseManager::new().await?;
         let multiplexer = AwMultiplexer::new(multiplexer);
         let shared_listener = Arc::new(Mutex::new(None));
         let event_senders = Arc::new(Mutex::new(HashMap::new()));
@@ -807,7 +807,7 @@ where
 
     async fn get_initial_tasks(&self) -> (Vec<TaskInfo>, Vec<TaskExecution>) {
         // Get draft tasks from the database
-        match self.db_manager.list_drafts() {
+        match self.db_manager.list_drafts().await {
             Ok(draft_records) => {
                 let draft_tasks: Vec<TaskInfo> = draft_records
                     .into_iter()
@@ -869,7 +869,7 @@ where
             updated_at: now,
         };
 
-        match self.db_manager.save_draft(&draft_record) {
+        match self.db_manager.save_draft(&draft_record).await {
             Ok(()) => SaveDraftResult::Success,
             Err(e) => SaveDraftResult::Failure {
                 error: format!("Failed to save draft: {}", e),

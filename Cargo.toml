@@ -291,7 +291,9 @@ reqwest = { version = "0.12", default-features = false, features = [
   "rustls-tls",
 ] }
 rstest = "0.23"
-rusqlite = { version = "0.37", features = ["bundled"] }
+# Downgraded from 0.37 to 0.31 to be compatible with sqlx's libsqlite3-sys ^0.28.0 requirement
+# This is temporary until full migration to sqlx is complete (M1 milestone)
+rusqlite = { version = "0.31", features = ["bundled"] }
 rust-embed = "8"
 scopeguard = "1.2"
 serde = { version = "1.0", features = ["derive"] }
