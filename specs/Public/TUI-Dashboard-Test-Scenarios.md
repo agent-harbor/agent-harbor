@@ -1,7 +1,7 @@
 ---
 title: TUI Dashboard Test Scenarios Master List
 status: active
-last_updated: 2026-02-06
+last_updated: 2026-02-08
 ---
 
 # TUI Dashboard Test Scenarios Master List
@@ -215,6 +215,91 @@ Legend:
   Test: `agentfs_orphan_cleanup_on_restart`
 - `DS-079` AgentFS mount/unmount stub host restart path. `AUTO-PASS`  
   Test: `mount_and_unmount_stub_host`
+
+## K) Agent Pane Interaction and Mouse/Keyboard UX
+
+- `DS-085` Scrolling in dashboard works by default (keyboard scroll keys navigate task grid and session viewer). `MANUAL-PENDING`
+  Repro: Launch dashboard, create 5+ tasks to overflow grid. Arrow keys / PgUp / PgDn scroll the task list.
+- `DS-086` Scrolling in individual agent panes works by default (mouse wheel enters tmux copy-mode and scrolls). `MANUAL-PENDING`
+  Repro: Open an agent pane via "Open" button, use mouse wheel to scroll up through agent output. Content should scroll, not be swallowed.
+  Related: DS-069 (tmux wheel bindings), commit `2a4988e0` (crossterm mouse capture disabled during agent focus).
+- `DS-087` Pressing Tab in Codex agent window queues prompts (key forwarded to PTY, not consumed by dashboard). `AUTO-PASS`
+  Test: `key_forwarding_in_live_recording_mode` (`crates/ah-tui/tests/session_viewer_tests.rs`)
+  Related: commit `5d3eebd0` (forward Up/Down/Tab to agent PTY in LiveRecording mode).
+- `DS-088` Up arrow in agent window shows previous prompts (key forwarded to PTY, not consumed by dashboard). `AUTO-PASS`
+  Test: `key_forwarding_in_live_recording_mode` (`crates/ah-tui/tests/session_viewer_tests.rs`)
+  Related: commit `5d3eebd0`.
+- `DS-089` Text highlight in agent pane persists after mouse button release. User can click-drag to select, release, then copy. `MANUAL-PENDING`
+  Repro: Open agent pane, click and drag over text. Release button. Selection should remain highlighted (tmux copy-mode). Previously, crossterm mouse capture intercepted the release event and cleared selection.
+  Related: commit `2a4988e0` (disable crossterm mouse capture in session viewer for tmux text selection).
+- `DS-090` Double-click in Codex agent panes does not spawn "create new task" modal. `AUTO-PASS`
+  Test: `double_click_in_agent_pane_does_not_spawn_modal` (`crates/ah-tui/tests/prd_input_tests.rs`)
+  Related: commit `e80e1d46`, DS-009.
+- `DS-091` Mouse capture toggled off when entering agent pane, toggled back on when returning to dashboard via F2/F1. `AUTO-PASS`
+  Test: `open_task_window_disables_dashboard_mouse` (`crates/ah-tui/tests/prd_input_tests.rs`)
+  Related: DS-082.
+
+## L) Idle/Running Status Transitions
+
+- `DS-092` Running→Idle transition fires exactly once per prompt. For every prompt/reprompt, the agent card should transition to Running first, then to Idle exactly once. No oscillation. `MANUAL-PENDING`
+  Repro: Launch 4 tasks simultaneously (mix of short "hi"/"hello" and long "what is opencode"/"explain the borrow checker"). All 4 should show Running during work, then Idle when done — exactly one Running→Idle transition each.
+  Related: commit `4a6b9b0f` (repeat-partial stability threshold), PTY classifier in `local_task_manager.rs`.
+- `DS-093` Multiple prompt/reprompt cycles observed without accumulating spurious transitions. `MANUAL-PENDING`
+  Repro: After DS-092, reprompt an idle agent. Card should transition Idle→Running→Idle exactly once per reprompt.
+- `DS-094` Narrow tmux panes (4-task layout, ~23 columns) still detect idle correctly via repeat-partial mechanism. `AUTO-PASS`
+  Test: `repeat_partial_bypasses_stale_prompt_rule3_in_narrow_pane` (`crates/ah-core/src/local_task_manager.rs`)
+  Related: commit `4a6b9b0f`.
+- `DS-095` Repeat partial fast path does not fire during active work (no false Paused from brief work gaps). `AUTO-PASS`
+  Test: `repeat_partial_does_not_bypass_activity_marker_suppression` (`crates/ah-core/src/local_task_manager.rs`)
+  Related: REPEAT_STABLE_THRESHOLD (1.5s) in `local_task_manager.rs`.
+- `DS-096` PTY classifier recognizes Codex idle patterns (› prompt, "for shortcuts", "context left"). `AUTO-PASS`
+  Tests: `codex_idle_prompt_triggers_paused`, `codex_working_spinner_triggers_running` (`crates/ah-core/src/local_task_manager.rs`)
+  Related: commit `f603d14e`.
+- `DS-097` PTY classifier recognizes Claude Code idle patterns (❯ prompt, ● indicator, ─── separator). `AUTO-PASS`
+  Tests: `claude_code_idle_prompt_triggers_paused`, `claude_code_separator_line_triggers_paused` (`crates/ah-core/src/local_task_manager.rs`)
+  Related: commit `f603d14e`.
+- `DS-098` ACP agents use JSON-RPC PromptResponse for deterministic idle detection (stop_reason → Paused, not Completed). `AUTO-PASS`
+  Tests: `initial_prompt_emits_paused`, `mixed_partial_with_different_prompt_emits_paused` (`crates/ah-core/src/local_task_manager.rs`)
+  Related: commits `cbbdad48`, `736a6b6b`. Six status mapping locations must stay consistent.
+- `DS-099` Process exit is the only source of Completed status (Paused = idle-repromptable, Completed = sticky final). `AUTO-PASS`
+  Test: `completed_status_is_sticky_against_later_non_final_statuses` (`crates/ah-tui/tests/event_processing_tests.rs`)
+  Related: DS-045.
+
+## M) Session Viewer (Live Recording Mode)
+
+- `DS-100` Session viewer shows frame scrollback for cursor-addressed TUI agents (Codex, Claude Code) that never produce vt100 scrollback. `AUTO-PASS`
+  Test: `frame_scrollback_captures_screen_before_redraw` (`crates/ah-tui/tests/session_viewer_tests.rs`)
+  Related: commit `f7ad6fb8`.
+- `DS-101` Session viewer focus defaults to Terminal (not TaskEntry) in LiveRecording mode, so scroll keys work immediately. `AUTO-PASS`
+  Test: `session_viewer_initial_focus_is_terminal_in_live_recording` (`crates/ah-tui/tests/session_viewer_tests.rs`)
+  Related: commit `f7ad6fb8`.
+- `DS-102` ScrollUpOneScreen works correctly even when auto_follow is active (computes current position from total rows, not scroll_offset which is 0). `AUTO-PASS`
+  Test: `scroll_up_one_screen_when_auto_follow_is_on` (`crates/ah-tui/tests/session_viewer_tests.rs`)
+  Related: commit `f7ad6fb8`.
+- `DS-103` Viewer scroll keys (PgUp, PgDn, Home, End) are not forwarded to agent PTY — they're handled by the viewer itself. `AUTO-PASS`
+  Test: `scroll_keys_not_forwarded_to_pty` (`crates/ah-tui/tests/session_viewer_tests.rs`)
+  Related: commit `5d3eebd0`.
+- `DS-104` Codex synchronized output marker (ESC[?2026h) detected as frame boundary for scrollback capture. `AUTO-PASS`
+  Test: `codex_synchronized_output_detected_as_frame_boundary` (`crates/ah-tui/tests/session_viewer_tests.rs`)
+  Related: commit `f7ad6fb8`.
+
+## N) Navigation and Focus Management
+
+- `DS-105` Focus on agent with Enter key or "Open" button from dashboard, then return to dashboard with F1. `MANUAL-PENDING`
+  Repro: Select a task card on dashboard, press Enter (or click "Open"). Agent pane should appear. Press F1 to return to dashboard view.
+  Related: DS-076 (F1 binding), DS-082 (opening task window).
+- `DS-106` Interrupt button interrupts the agent (sends Ctrl+C) but does not kill it — agent remains alive for reprompt. `AUTO-PASS`
+  Test: `stop_task_sends_interrupt_only` (`crates/ah-core/src/local_task_manager.rs`)
+  Related: DS-055.
+- `DS-107` Clear button kills the agent (SIGTERM then SIGKILL escalation) and removes the card. `AUTO-PASS`
+  Test: `clear_task_sends_terminate_then_kill` (`crates/ah-core/src/local_task_manager.rs`)
+  Related: DS-056, DS-052.
+- `DS-108` Empty space in agent panes renders with the same background color as text area (no dark/light stripe artifacts). `MANUAL-PENDING`
+  Repro: Open an agent pane. Blank rows below agent output should match the background color of text rows.
+  Related: DS-083/DS-084 (tmux background consistency).
+- `DS-109` Agents and tmux windows/sessions are cleaned up when closing agent harbor (Ctrl+C or quit). No orphaned tmux processes remain. `MANUAL-PENDING`
+  Repro: Launch dashboard with 3+ agents. Close with Ctrl+C. Run `tmux list-sessions` — no `ah-task-*` or agent-harbor sessions should remain.
+  Related: DS-065, DS-067, plan file Issue 4 (orphaned tmux processes).
 
 ---
 
