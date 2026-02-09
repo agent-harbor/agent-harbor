@@ -44,15 +44,21 @@
 //! ## Current Implementation Status
 //!
 //! The Rust code has a `format_command_line` function in `agent_session_view.rs`
-//! (lines 544-633) that implements command syntax highlighting, but it's only
-//! available in `#[cfg(test)]` mode. The production rendering path in
-//! `format_activity_row` for ToolUse events currently renders commands as
-//! plain text using `ContentLine::plain`.
+//! that implements command syntax highlighting and pipeline coloring. This function
+//! is wired into the production rendering path in `format_activity_row` for ToolUse
+//! events. Commands are rendered with semantic coloring:
+//!
+//! - Per-segment coloring based on pipeline status (green=success, red=failure, gray=skipped)
+//! - $ prefix with muted color
+//! - Command names with primary color
+//! - Flags with accent color
+//! - Operators with warning color
+//! - Output size displayed next to each pipeline segment
 //!
 //! These tests:
-//! 1. Verify the current production behavior via snapshot tests
-//! 2. Document the expected behavior through comprehensive comments
-//! 3. Serve as a specification for future implementation
+//! 1. Verify the production behavior via snapshot tests
+//! 2. Verify semantic coloring is applied correctly
+//! 3. Document the expected behavior through comprehensive comments
 
 use ah_tui::settings::Settings;
 use ah_tui::theme::Theme;
