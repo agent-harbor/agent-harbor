@@ -134,11 +134,6 @@ fn enter_on_existing_task_focuses_task_window_like_open_button() {
 set -euo pipefail
 : "${FAKE_TMUX_LOG_FILE:?}"
 printf '%s\n' "$*" >> "$FAKE_TMUX_LOG_FILE"
-
-if [[ "${1:-}" == "-L" ]]; then
-  shift 2
-fi
-
 case "${1:-}" in
   list-windows)
     echo "sess:0:ah-task-task-1"
