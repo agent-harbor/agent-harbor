@@ -83,6 +83,7 @@ let
     HEALTH_CHECK_PATH="${cfg.draining.healthCheckPath}"
     SERVICE_TEMPLATE="${cfg.backend.serviceTemplate}"
     WEBHOOK_URL="${if cfg.alerting.webhookUrl != null then cfg.alerting.webhookUrl else ""}"
+    WEBHOOK_SECRET_FILE="${if cfg.alerting.webhookSecretFile != null then toString cfg.alerting.webhookSecretFile else ""}"
     LOG_FILE="/var/log/agent-harbor/autoscaler.log"
     STATE_DIR="/var/lib/agent-harbor/autoscaler"
 
@@ -114,6 +115,8 @@ let
       # See: https://prometheus.io/docs/prometheus/latest/querying/api/#instant-queries
       local result
       result=$(${pkgs.curl}/bin/curl -s -G \
+        --max-time 10 \
+        --connect-timeout 5 \
         --data-urlencode "query=$promql" \
         "$METRICS_ENDPOINT/api/v1/query" 2>/dev/null || echo "")
 
@@ -202,7 +205,10 @@ let
           # Check if instance still has active connections
           # This queries the health endpoint which should report active connection count
           local active_conns
-          active_conns=$(${pkgs.curl}/bin/curl -s "http://localhost:$((8080 + instance_num))$HEALTH_CHECK_PATH" 2>/dev/null | \
+          active_conns=$(${pkgs.curl}/bin/curl -s \
+            --max-time 5 \
+            --connect-timeout 2 \
+            "http://localhost:$((8080 + instance_num))$HEALTH_CHECK_PATH" 2>/dev/null | \
             ${pkgs.jq}/bin/jq -r '.active_connections // 0' 2>/dev/null || echo "0")
 
           if [ "$active_conns" -eq 0 ]; then
@@ -243,7 +249,13 @@ let
     # Send webhook notification for scaling events
     # Args: event_type instance_num old_count new_count
     send_webhook() {
-      if [ -z "$WEBHOOK_URL" ]; then
+      # Read webhook URL from secret file if configured
+      local webhook_url="$WEBHOOK_URL"
+      if [ -n "$WEBHOOK_SECRET_FILE" ] && [ -f "$WEBHOOK_SECRET_FILE" ]; then
+        webhook_url=$(cat "$WEBHOOK_SECRET_FILE")
+      fi
+
+      if [ -z "$webhook_url" ]; then
         return 0
       fi
 
@@ -268,9 +280,11 @@ let
         }')
 
       ${pkgs.curl}/bin/curl -s -X POST \
+        --max-time 5 \
+        --connect-timeout 2 \
         -H "Content-Type: application/json" \
         -d "$payload" \
-        "$WEBHOOK_URL" &>/dev/null || log "WARN" "Failed to send webhook notification"
+        "$webhook_url" &>/dev/null || log "WARN" "Failed to send webhook notification"
     }
 
     # Check if we're in cooldown period
@@ -706,7 +720,30 @@ in {
 
           Useful for integrating with Slack, Discord, PagerDuty, etc.
 
+          SECURITY WARNING: The URL is stored in the Nix store and may be
+          visible to all users. Use webhookSecretFile for URLs containing
+          sensitive tokens.
+
           Default: null (no webhook notifications)
+        '';
+      };
+
+      webhookSecretFile = lib.mkOption {
+        type = lib.types.nullOr lib.types.path;
+        default = null;
+        example = "/run/secrets/autoscaler-webhook-url";
+        description = ''
+          Path to file containing webhook URL.
+
+          This file should contain the full webhook URL including any
+          authentication tokens. The file must be readable by the
+          autoscaler user.
+
+          Using a secret file prevents webhook URLs from being stored
+          in the Nix store. If both webhookUrl and webhookSecretFile
+          are set, webhookSecretFile takes precedence.
+
+          Default: null (use webhookUrl if set)
         '';
       };
 
@@ -807,30 +844,59 @@ in {
 
     user = lib.mkOption {
       type = lib.types.str;
-      default = "root";
+      default = "agent-harbor-autoscaler";
       description = ''
         System user to run the autoscaler controller as.
 
         Must have permissions to start/stop systemd services.
-        Typically requires root or a user with appropriate systemd
-        privileges (via polkit rules).
+        The default user is a dedicated system user with minimal
+        privileges, granted via polkit rules for managing only
+        the target service instances.
 
-        Default: root
+        Default: agent-harbor-autoscaler (dedicated system user)
       '';
     };
 
     group = lib.mkOption {
       type = lib.types.str;
-      default = "root";
+      default = "agent-harbor-autoscaler";
       description = ''
         System group for the autoscaler controller user.
 
-        Default: root
+        Default: agent-harbor-autoscaler
       '';
     };
   };
 
   config = lib.mkIf cfg.enable {
+    # Create dedicated autoscaler user and group
+    users.users.agent-harbor-autoscaler = lib.mkIf (cfg.user == "agent-harbor-autoscaler") {
+      isSystemUser = true;
+      group = "agent-harbor-autoscaler";
+      description = "Agent Harbor Autoscaler service user";
+    };
+
+    users.groups.agent-harbor-autoscaler = lib.mkIf (cfg.user == "agent-harbor-autoscaler") {};
+
+    # Polkit rules to allow autoscaler user to manage service instances
+    # This enables non-root operation by granting specific systemd privileges
+    # See: https://www.freedesktop.org/software/polkit/docs/latest/polkit.8.html
+    security.polkit.extraConfig = lib.mkIf (cfg.user != "root") ''
+      polkit.addRule(function(action, subject) {
+        if (action.id == "org.freedesktop.systemd1.manage-units" &&
+            subject.user == "${cfg.user}") {
+          // Allow managing only the configured service template instances
+          // Match pattern: serviceTemplate + number + .service
+          // Example: ah-access-point@0.service, ah-access-point@1.service, etc.
+          var unit = action.lookup("unit");
+          if (unit && unit.match(/^${lib.escapeRegex cfg.backend.serviceTemplate}[0-9]+\.service$/)) {
+            return polkit.Result.YES;
+          }
+        }
+        return polkit.Result.NOT_HANDLED;
+      });
+    '';
+
     # Assertions for configuration validation
     assertions = [
       {
@@ -917,12 +983,22 @@ in {
           # Restart policy for oneshot service (don't restart)
           Restart = "no";
 
-          # Security hardening (relaxed because we need to manage systemd services)
+          # Security hardening
+          # See: https://www.freedesktop.org/software/systemd/man/systemd.exec.html
           NoNewPrivileges = true;
           PrivateTmp = true;
           ProtectSystem = "strict";
           ProtectHome = true;
           ReadWritePaths = [ "/var/lib/agent-harbor" "/var/log/agent-harbor" ];
+
+          # Additional hardening directives (M11-SEC security review)
+          ProtectKernelTunables = true;
+          ProtectKernelModules = true;
+          ProtectControlGroups = true;
+          RestrictNamespaces = true;
+          RestrictRealtime = true;
+          MemoryDenyWriteExecute = true;
+          LockPersonality = true;
 
           # Timeout for draining connections
           TimeoutStopSec = "${toString (cfg.draining.timeout + 30)}s";
