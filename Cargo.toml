@@ -119,6 +119,7 @@ members = [
   "tests/e2e-stackable-hooks-b",
   "tests/e2e-tests/acp-client-runs-scenario",
   "tests/e2e-tests/agent-activity-integration",
+  "tests/e2e-tests/ask-expert-integration",
   "tests/e2e-tests/claude-code-fork",
   "tests/e2e-tests/native-tui-mode",
   "tests/e2e-tests/task-executor-integration",
@@ -219,6 +220,7 @@ ah-test-scenarios = { path = "./crates/ah-test-scenarios" }
 ah-tui = { path = "./crates/ah-tui" }
 ah-tui-multiplexer = { path = "./crates/ah-tui-multiplexer" }
 ah-workflows = { path = "./crates/ah-workflows" }
+ask-expert-integration = { path = "./tests/e2e-tests/ask-expert-integration" }
 cgroup-enforcement = { path = "./tests/cgroup-enforcement" }
 cloud-automation-core = { path = "./crates/cloud-automation-core" }
 cloud-providers = { path = "./crates/cloud-providers" }

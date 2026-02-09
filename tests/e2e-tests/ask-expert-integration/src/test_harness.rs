@@ -390,7 +390,7 @@ mod tests {
             .collect();
 
         assert!(
-            text_events.len() >= 1,
+            !text_events.is_empty(),
             "Should have text delta events for streaming"
         );
     }
