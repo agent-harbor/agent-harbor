@@ -4,13 +4,18 @@
  *
  * DiffViewer -- Renders unified diff content with syntax highlighting.
  *
+ * **M4 Implementation**: Added intra-line highlighting and SessionDiffEvent support.
  * **M13 Implementation**: Added lazy loading support for performance.
  *
  * **Features**:
  * - Syntax highlighting for Rust code
- * - Intra-line diff highlighting
+ * - Intra-line diff highlighting for character-level changes
+ * - Line-level coloring (added=green bg #193223, removed=red bg #3c1923)
+ * - Intra-line highlighting (added=#285038, removed=#64283a)
+ * - Hunk headers with proper "@@ -old,count +new,count @@" format
  * - Lazy loading of large diff sections
  * - Reduced motion support
+ * - Support for SessionDiffEvent (old_text/new_text) payloads
  *
  * **Accessibility**:
  * - Semantic markup for diff lines
@@ -21,6 +26,7 @@
 import { For, JSX, Show, createMemo } from 'solid-js';
 import { useLazyLoad, useLazyLoadBatch } from '~/hooks/useLazyLoad';
 import { useReducedMotion } from '~/hooks/useAccessibility';
+import { DiffViewerVM, type HighlightRange } from '~/viewmodel/diff-viewer-vm';
 
 const highlightSyntax = (code: string) => {
   if (!code || code.trim() === '') {
@@ -119,14 +125,7 @@ const highlightSyntax = (code: string) => {
   );
 };
 
-/**
- * Represents a range of characters to highlight within a line.
- * Uses byte offsets for consistency with the Rust implementation.
- */
-type HighlightRange = {
-  start: number;
-  end: number;
-};
+// HighlightRange type is imported from the viewmodel
 
 /**
  * Compute intra-line diff between two strings.
@@ -290,11 +289,13 @@ const parseDiff = (diffContent: string): DiffLineProps[] => {
  * Render content with intra-line highlighting.
  *
  * Applies a brighter background color to the changed portions of the line.
+ * Uses inline styles for precise color control per M4 spec.
  */
 const renderContentWithHighlights = (
   content: string,
   highlightRanges: HighlightRange[] | undefined,
   highlightClass: string,
+  highlightStyle: Record<string, string>,
 ): JSX.Element => {
   if (!content || content.trim() === '') {
     return <span>{content || '\u00A0'}</span>;
@@ -335,7 +336,9 @@ const renderContentWithHighlights = (
       <For each={segments}>
         {segment =>
           segment.isHighlighted ? (
-            <span class={highlightClass}>{segment.text}</span>
+            <span class={highlightClass} style={highlightStyle}>
+              {segment.text}
+            </span>
           ) : (
             <span>{segment.text}</span>
           )
@@ -349,9 +352,23 @@ const renderContentWithHighlights = (
 // Types
 // =============================================================================
 
+/**
+ * Props for DiffViewer component.
+ *
+ * Supports two input modes:
+ * 1. Unified diff content (content prop)
+ * 2. SessionDiffEvent format (oldText/newText props)
+ *
+ * When oldText and newText are provided, the component will compute
+ * the diff automatically with intra-line highlighting.
+ */
 type DiffViewerProps = {
-  /** The unified diff content to display */
-  content: string;
+  /** The unified diff content to display (mutually exclusive with oldText/newText) */
+  content?: string;
+  /** Original text content from SessionDiffEvent */
+  oldText?: string;
+  /** New text content from SessionDiffEvent */
+  newText?: string;
   /** Whether to enable lazy loading for large diffs (default: true) */
   lazyLoad?: boolean;
   /** Number of lines to show initially when lazy loading (default: 50) */
@@ -377,20 +394,58 @@ const LAZY_LOAD_THRESHOLD = 100;
 // Base line and highlight classes
 // =============================================================================
 
-// Base line classes with background colors matching the TUI theme
-// Background colors: green bg rgb(25, 50, 35), red bg rgb(60, 25, 35)
+/**
+ * Line background colors matching the Agent Harbor dark theme palette.
+ *
+ * M4 Design Spec Colors:
+ * - bg_err (removed): #3c1923 (red-tinted background)
+ * - bg_acc (added): #193223 (green-tinted background)
+ * - bg_err_hl (removed highlight): #64283a (brighter red for changed chars)
+ * - bg_acc_hl (added highlight): #285038 (brighter green for changed chars)
+ *
+ * Uses JetBrains Mono for diff content (applied at container level).
+ */
 const lineClasses = {
+  /** Hunk header styling - distinct blue border for navigation */
   hunk: 'bg-gray-800 text-gray-400 px-2 py-1 text-xs border-l-4 border-blue-400',
-  addition: 'bg-green-900/30 text-green-300 border-l-4 border-green-400',
-  deletion: 'bg-red-900/30 text-red-300 border-l-4 border-red-400',
-  context: 'bg-gray-900 text-gray-400 border-l-4 border-gray-300',
+  /** Added lines - green-tinted background (#193223) */
+  addition: 'text-green-300 border-l-4 border-green-400',
+  /** Removed lines - red-tinted background (#3c1923) */
+  deletion: 'text-red-300 border-l-4 border-red-400',
+  /** Context lines - neutral dark background */
+  context: 'bg-gray-900 text-gray-400 border-l-4 border-gray-600',
 };
 
-// Highlight classes for intra-line changes (brighter backgrounds)
-// Highlight colors: green hl rgb(40, 80, 55), red hl rgb(100, 40, 55)
+/**
+ * Inline styles for precise color control per M4 spec.
+ * These hex values match the design system exactly.
+ */
+const lineStyles = {
+  /** Added line background: #193223 */
+  addition: { 'background-color': '#193223' },
+  /** Removed line background: #3c1923 */
+  deletion: { 'background-color': '#3c1923' },
+};
+
+/**
+ * Highlight classes for intra-line character changes.
+ * Uses brighter background colors to indicate exactly which characters changed.
+ */
 const highlightClasses = {
-  addition: 'bg-green-700/50 rounded px-0.5',
-  deletion: 'bg-red-700/50 rounded px-0.5',
+  /** Added character highlight: #285038 (brighter green) */
+  addition: 'rounded px-0.5',
+  /** Removed character highlight: #64283a (brighter red) */
+  deletion: 'rounded px-0.5',
+};
+
+/**
+ * Inline styles for highlight ranges per M4 spec.
+ */
+const highlightStyles = {
+  /** Brighter green for added characters: #285038 */
+  addition: { 'background-color': '#285038' },
+  /** Brighter red for removed characters: #64283a */
+  deletion: { 'background-color': '#64283a' },
 };
 
 // =============================================================================
@@ -424,12 +479,23 @@ function DiffLine(props: { line: DiffLineProps }): JSX.Element {
     }
   };
 
+  // Get inline style for line background (addition/deletion only)
+  const lineStyle = () => {
+    const type = lineType();
+    if (type === 'addition' || type === 'deletion') {
+      return lineStyles[type];
+    }
+    return undefined;
+  };
+
   return (
     <div
       class="flex"
       classList={{ [lineClasses[lineType()]]: true }}
+      style={lineStyle()}
       role="row"
       aria-label={ariaLabel()}
+      data-diff-line-type={lineType()}
     >
       <div
         class="w-12 pr-2 text-right text-gray-500 select-none"
@@ -446,6 +512,7 @@ function DiffLine(props: { line: DiffLineProps }): JSX.Element {
             lineContent() || '\u00A0',
             ranges(),
             highlightClasses[lineType() as 'addition' | 'deletion'],
+            highlightStyles[lineType() as 'addition' | 'deletion'],
           )
         ) : (
           highlightSyntax(lineContent() || '\u00A0')
@@ -497,17 +564,61 @@ function DiffPlaceholder(props: { lineCount: number }): JSX.Element {
  *
  * **Features**:
  * - Syntax highlighting for code
- * - Intra-line diff highlighting
+ * - Intra-line diff highlighting for character-level changes
+ * - Line-level background colors (green for additions, red for deletions)
+ * - Hunk headers with "@@ -old,count +new,count @@" format
  * - Progressive loading for large diffs
  * - Accessibility support with ARIA labels
+ * - Support for SessionDiffEvent (oldText/newText) input format
  *
  * **Performance**:
  * - Diffs with more than 100 lines are loaded progressively
  * - Initial batch loads immediately, subsequent batches on scroll
  * - Reduces initial render time for large diffs
+ *
+ * **Input Modes**:
+ * 1. Unified diff content via `content` prop
+ * 2. Raw text via `oldText` and `newText` props (SessionDiffEvent format)
  */
 export const DiffViewer = (props: DiffViewerProps) => {
-  const allLines = createMemo(() => parseDiff(props.content));
+  // Create ViewModel instance for computing diffs from old/new text
+  const vm = new DiffViewerVM({ files: [] });
+
+  // Compute diff lines based on input mode
+  const allLines = createMemo((): DiffLineProps[] => {
+    // Mode 1: oldText/newText provided - compute diff with intra-line highlighting
+    if (props.oldText !== undefined && props.newText !== undefined) {
+      const vmLines = vm.computeDiffFromText({
+        oldText: props.oldText,
+        newText: props.newText,
+      });
+      // Convert VMDiffLine to DiffLineProps
+      // Note: We must conditionally add optional properties to satisfy exactOptionalPropertyTypes
+      return vmLines.map(line => {
+        const lineNum = line.newLineNumber ?? line.oldLineNumber;
+        const result: DiffLineProps = {
+          type: line.type,
+          content: line.content,
+        };
+        if (lineNum !== null) {
+          result.lineNumber = lineNum;
+        }
+        if (line.highlightRanges) {
+          result.highlightRanges = line.highlightRanges;
+        }
+        return result;
+      });
+    }
+
+    // Mode 2: content provided - parse unified diff
+    if (props.content) {
+      return parseDiff(props.content);
+    }
+
+    // No input provided
+    return [];
+  });
+
   const totalLineCount = createMemo(() => allLines().length);
 
   // Determine if lazy loading should be enabled
