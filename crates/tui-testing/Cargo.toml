@@ -31,10 +31,12 @@ nix = { version = "0.27", features = ["signal"] }
 regex = "1.0"
 tempfile = "3.0"
 thiserror = { workspace = true }
-tmq = "0.5"
 tokio = { workspace = true, features = ["full", "process", "net", "io-util"] }
 tracing = { workspace = true }
 vt100 = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+tmq = "0.5"
 
 [dev-dependencies]
 tokio-test = "0.4"

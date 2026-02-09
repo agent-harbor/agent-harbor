@@ -6,6 +6,7 @@
 use clap::Parser;
 use std::io::{self, Write};
 use std::time::Duration;
+#[cfg(unix)]
 use tmq::{Context as TmqContext, request};
 
 /// Simple command-line client for sending commands to TUI test runner
@@ -29,6 +30,13 @@ struct Args {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    #[cfg(not(unix))]
+    {
+        anyhow::bail!("tui-testing-cmd is currently supported only on Unix platforms");
+    }
+
+    #[cfg(unix)]
+    {
     let args = Args::parse();
 
     // Get URI from command line or environment
@@ -85,5 +93,6 @@ async fn main() -> anyhow::Result<()> {
             writeln!(io::stderr(), "✗ Timeout waiting for response")?;
             std::process::exit(1);
         }
+    }
     }
 }
