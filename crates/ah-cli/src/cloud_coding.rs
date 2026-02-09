@@ -278,11 +278,12 @@ impl std::fmt::Display for ChatService {
 /// Arguments for ask-expert command (used by agent subcommand)
 ///
 /// Configuration precedence (highest to lowest):
-/// 1. CLI arguments (`--service`, `--browser-profile`, `--timeout`, `--stream`, `--browser-executable`)
+/// 1. CLI arguments (`--service`, `--browser-profile`, `--timeout`, `--stream`, `--browser-executable`, `--deep-research`)
 /// 2. Environment variables (`AGENT_RESEARCH_SERVICE`, `AGENT_RESEARCH_PROFILE`,
-///    `AGENT_RESEARCH_TIMEOUT`, `AGENT_RESEARCH_STREAM`, `AGENT_RESEARCH_BROWSER_EXECUTABLE`)
+///    `AGENT_RESEARCH_TIMEOUT`, `AGENT_RESEARCH_STREAM`, `AGENT_RESEARCH_BROWSER_EXECUTABLE`,
+///    `AGENT_RESEARCH_DEEP_RESEARCH`)
 /// 3. Configuration file (`[research]` section in ah.toml or ~/.config/agent-harbor/config.toml)
-/// 4. Built-in defaults (chatgpt, 300s timeout, no streaming, Electron browser)
+/// 4. Built-in defaults (chatgpt, 300s timeout, no streaming, Electron browser, no deep research)
 ///
 /// # Examples
 ///
@@ -300,6 +301,9 @@ impl std::fmt::Display for ChatService {
 ///
 /// # Use a custom browser executable (Chromium, Chrome, or Edge) instead of Electron
 /// echo "..." | ah agent ask-expert --browser-executable /usr/bin/chromium
+///
+/// # Use deep research mode for thorough multi-step web research (ChatGPT/Gemini only)
+/// echo "What are the latest AI developments?" | ah agent ask-expert --service chatgpt --deep-research
 /// ```
 #[derive(Args, Clone)]
 pub struct AskExpertArgs {
@@ -329,6 +333,14 @@ pub struct AskExpertArgs {
     /// Overrides AGENT_RESEARCH_BROWSER_EXECUTABLE env var and config file.
     #[arg(long, value_name = "PATH")]
     pub browser_executable: Option<std::path::PathBuf>,
+
+    /// Enable deep research mode.
+    /// When enabled, the chat service performs more thorough research with multi-step
+    /// web searches before responding. Supported by ChatGPT and Gemini.
+    /// Note: Deep research takes significantly longer than normal queries.
+    /// Overrides AGENT_RESEARCH_DEEP_RESEARCH env var and config file.
+    #[arg(long)]
+    pub deep_research: bool,
 }
 
 // =============================================================================
@@ -347,6 +359,8 @@ pub mod env_vars {
     pub const AGENT_RESEARCH_STREAM: &str = "AGENT_RESEARCH_STREAM";
     /// Path to alternative browser executable (Chromium, Chrome, or Edge)
     pub const AGENT_RESEARCH_BROWSER_EXECUTABLE: &str = "AGENT_RESEARCH_BROWSER_EXECUTABLE";
+    /// Enable deep research mode ("true" or "false")
+    pub const AGENT_RESEARCH_DEEP_RESEARCH: &str = "AGENT_RESEARCH_DEEP_RESEARCH";
 }
 
 /// Resolved configuration values for the ask-expert command.
@@ -366,6 +380,10 @@ pub struct ResolvedAskExpertConfig {
     /// Path to alternative browser executable (Chromium, Chrome, or Edge)
     /// When set, bypasses Electron and uses Playwright directly with the specified browser.
     pub browser_executable: Option<std::path::PathBuf>,
+    /// Whether to enable deep research mode.
+    /// When enabled, the chat service performs more thorough research with multi-step
+    /// web searches before responding. Supported by ChatGPT and Gemini.
+    pub deep_research: bool,
 }
 
 impl AskExpertArgs {
@@ -415,12 +433,23 @@ impl AskExpertArgs {
             .or_else(Self::env_browser_executable)
             .or_else(|| config.and_then(|c| c.browser_executable.clone()));
 
+        // Deep research resolution: CLI > env > config > default (false)
+        // Note: CLI --deep-research is a flag (bool), so we treat it as "true if provided"
+        let deep_research = if self.deep_research {
+            true
+        } else {
+            Self::env_deep_research()
+                .or_else(|| config.and_then(|c| c.deep_research))
+                .unwrap_or(false)
+        };
+
         ResolvedAskExpertConfig {
             service,
             browser_profile,
             timeout,
             stream,
             browser_executable,
+            deep_research,
         }
     }
 
@@ -492,6 +521,23 @@ impl AskExpertArgs {
         }
 
         Some(path)
+    }
+
+    /// Parse AGENT_RESEARCH_DEEP_RESEARCH environment variable
+    fn env_deep_research() -> Option<bool> {
+        let val = std::env::var(env_vars::AGENT_RESEARCH_DEEP_RESEARCH).ok()?;
+        match val.to_lowercase().as_str() {
+            "true" | "1" | "yes" => Some(true),
+            "false" | "0" | "no" => Some(false),
+            _ => {
+                warn!(
+                    "Invalid {} value '{}'. Expected: true/false, 1/0, yes/no",
+                    env_vars::AGENT_RESEARCH_DEEP_RESEARCH,
+                    val
+                );
+                None
+            }
+        }
     }
 
     /// Convert config ResearchService to CLI ChatService
@@ -583,6 +629,10 @@ struct SubmitResearchBriefOptions {
     /// When specified, bypasses Electron and uses Playwright directly with the specified browser.
     #[serde(skip_serializing_if = "Option::is_none")]
     browser_executable: Option<String>,
+    /// Enable deep research mode for more thorough research with multi-step web searches.
+    /// Supported by ChatGPT and Gemini.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    deep_research: Option<bool>,
 }
 
 /// Response from submitResearchBrief RPC method.
@@ -1928,6 +1978,7 @@ impl AskExpertArgs {
             browser_profile = ?resolved.browser_profile,
             timeout = resolved.timeout,
             stream = resolved.stream,
+            deep_research = resolved.deep_research,
             "Resolved ask-expert configuration"
         );
 
@@ -2004,6 +2055,11 @@ impl AskExpertArgs {
                     .browser_executable
                     .as_ref()
                     .map(|p| p.to_string_lossy().to_string()),
+                deep_research: if resolved.deep_research {
+                    Some(true)
+                } else {
+                    None
+                },
             }),
         };
 
@@ -2282,6 +2338,7 @@ mod profile_resolution_tests {
             timeout: Some(300),
             stream: false,
             browser_executable: None,
+            deep_research: false,
         }
     }
 
@@ -2662,6 +2719,7 @@ mod research_config_tests {
             (env_vars::AGENT_RESEARCH_STREAM, Some("true")),
             (env_vars::AGENT_RESEARCH_PROFILE, Some("env-profile")),
             (env_vars::AGENT_RESEARCH_BROWSER_EXECUTABLE, None),
+            (env_vars::AGENT_RESEARCH_DEEP_RESEARCH, Some("true")),
         ]);
 
         // Set up config file values
@@ -2671,6 +2729,7 @@ mod research_config_tests {
             timeout: Some(900),
             stream: Some(false),
             browser_executable: None,
+            deep_research: Some(false),
         };
 
         // CLI args override everything
@@ -2680,6 +2739,7 @@ mod research_config_tests {
             timeout: Some(120),
             stream: true, // CLI flag is set
             browser_executable: None,
+            deep_research: true, // CLI flag overrides env and config
         };
 
         let resolved = args.resolve_config(Some(&config));
@@ -2689,6 +2749,7 @@ mod research_config_tests {
         assert_eq!(resolved.timeout, 120);
         assert!(resolved.stream);
         assert!(resolved.browser_executable.is_none());
+        assert!(resolved.deep_research);
     }
 
     /// Test that environment variables override config file.
@@ -2703,6 +2764,7 @@ mod research_config_tests {
             (env_vars::AGENT_RESEARCH_STREAM, Some("true")),
             (env_vars::AGENT_RESEARCH_PROFILE, Some("env-profile")),
             (env_vars::AGENT_RESEARCH_BROWSER_EXECUTABLE, None),
+            (env_vars::AGENT_RESEARCH_DEEP_RESEARCH, Some("true")),
         ]);
 
         let config = ResearchConfig {
@@ -2711,6 +2773,7 @@ mod research_config_tests {
             timeout: Some(900),
             stream: Some(false),
             browser_executable: None,
+            deep_research: Some(false),
         };
 
         // No CLI args set
@@ -2720,6 +2783,7 @@ mod research_config_tests {
             timeout: None,
             stream: false,
             browser_executable: None,
+            deep_research: false,
         };
 
         let resolved = args.resolve_config(Some(&config));
@@ -2728,6 +2792,7 @@ mod research_config_tests {
         assert_eq!(resolved.browser_profile.as_deref(), Some("env-profile"));
         assert_eq!(resolved.timeout, 450);
         assert!(resolved.stream);
+        assert!(resolved.deep_research); // Env var overrides config
     }
 
     /// Test that config file values are used when env vars not set.
@@ -2744,6 +2809,7 @@ mod research_config_tests {
             (env_vars::AGENT_RESEARCH_PROFILE, None),
             (agent_browser_profiles::ENV_DEFAULT_PROFILE, None),
             (env_vars::AGENT_RESEARCH_BROWSER_EXECUTABLE, None),
+            (env_vars::AGENT_RESEARCH_DEEP_RESEARCH, None),
         ]);
 
         let config = ResearchConfig {
@@ -2752,6 +2818,7 @@ mod research_config_tests {
             timeout: Some(720),
             stream: Some(true),
             browser_executable: Some(PathBuf::from("/usr/bin/chromium")),
+            deep_research: Some(true),
         };
 
         let args = AskExpertArgs {
@@ -2760,6 +2827,7 @@ mod research_config_tests {
             timeout: None,
             stream: false,
             browser_executable: None,
+            deep_research: false,
         };
 
         let resolved = args.resolve_config(Some(&config));
@@ -2768,6 +2836,7 @@ mod research_config_tests {
         assert_eq!(resolved.browser_profile.as_deref(), Some("config-profile"));
         assert_eq!(resolved.timeout, 720);
         assert!(resolved.stream);
+        assert!(resolved.deep_research); // Config value is used
         // browser_executable from config should be used since CLI and env are not set
         // Note: env_browser_executable checks if path exists, so config path may be ignored
         // if it doesn't exist on this system
@@ -2787,6 +2856,7 @@ mod research_config_tests {
             (env_vars::AGENT_RESEARCH_PROFILE, None),
             (agent_browser_profiles::ENV_DEFAULT_PROFILE, None),
             (env_vars::AGENT_RESEARCH_BROWSER_EXECUTABLE, None),
+            (env_vars::AGENT_RESEARCH_DEEP_RESEARCH, None),
         ]);
 
         let args = AskExpertArgs {
@@ -2795,6 +2865,7 @@ mod research_config_tests {
             timeout: None,
             stream: false,
             browser_executable: None,
+            deep_research: false,
         };
 
         let resolved = args.resolve_config(None);
@@ -2804,6 +2875,7 @@ mod research_config_tests {
         assert_eq!(resolved.timeout, 300);
         assert!(!resolved.stream);
         assert!(resolved.browser_executable.is_none());
+        assert!(!resolved.deep_research); // Default is false
     }
 
     /// Test that AGENT_BROWSER_PROFILE is used as fallback for profile.
@@ -2823,6 +2895,7 @@ mod research_config_tests {
                 Some("fallback-profile"),
             ),
             (env_vars::AGENT_RESEARCH_BROWSER_EXECUTABLE, None),
+            (env_vars::AGENT_RESEARCH_DEEP_RESEARCH, None),
         ]);
 
         let args = AskExpertArgs {
@@ -2831,6 +2904,7 @@ mod research_config_tests {
             timeout: None,
             stream: false,
             browser_executable: None,
+            deep_research: false,
         };
 
         let resolved = args.resolve_config(None);
@@ -2854,6 +2928,7 @@ mod research_config_tests {
                 Some("fallback-profile"),
             ),
             (env_vars::AGENT_RESEARCH_BROWSER_EXECUTABLE, None),
+            (env_vars::AGENT_RESEARCH_DEEP_RESEARCH, None),
         ]);
 
         let args = AskExpertArgs {
@@ -2862,6 +2937,7 @@ mod research_config_tests {
             timeout: None,
             stream: false,
             browser_executable: None,
+            deep_research: false,
         };
 
         let resolved = args.resolve_config(None);
@@ -2883,6 +2959,7 @@ mod research_config_tests {
             (env_vars::AGENT_RESEARCH_TIMEOUT, Some("not-a-number")),
             (env_vars::AGENT_RESEARCH_STREAM, Some("maybe")),
             (env_vars::AGENT_RESEARCH_BROWSER_EXECUTABLE, None),
+            (env_vars::AGENT_RESEARCH_DEEP_RESEARCH, Some("maybe")), // Invalid
         ]);
 
         let args = AskExpertArgs {
@@ -2891,6 +2968,7 @@ mod research_config_tests {
             timeout: None,
             stream: false,
             browser_executable: None,
+            deep_research: false,
         };
 
         let config = ResearchConfig {
@@ -2899,6 +2977,7 @@ mod research_config_tests {
             stream: Some(true),
             browser_profile: None,
             browser_executable: None,
+            deep_research: Some(true),
         };
 
         // Invalid env values should be ignored, config values should be used
@@ -2907,6 +2986,7 @@ mod research_config_tests {
         assert_eq!(resolved.service, ChatService::Claude);
         assert_eq!(resolved.timeout, 600);
         assert!(resolved.stream);
+        assert!(resolved.deep_research); // Config value used since env is invalid
     }
 
     /// Test that stream flag from CLI always wins (it's a boolean flag).
@@ -2918,6 +2998,7 @@ mod research_config_tests {
         let _guard = EnvGuard::set(&[
             (env_vars::AGENT_RESEARCH_STREAM, Some("false")),
             (env_vars::AGENT_RESEARCH_BROWSER_EXECUTABLE, None),
+            (env_vars::AGENT_RESEARCH_DEEP_RESEARCH, None),
         ]);
 
         let config = ResearchConfig {
@@ -2932,6 +3013,7 @@ mod research_config_tests {
             timeout: None,
             stream: true,
             browser_executable: None,
+            deep_research: false,
         };
 
         let resolved = args.resolve_config(Some(&config));
@@ -2944,6 +3026,7 @@ mod research_config_tests {
             timeout: None,
             stream: false,
             browser_executable: None,
+            deep_research: false,
         };
 
         let resolved2 = args2.resolve_config(Some(&config));
@@ -2967,10 +3050,13 @@ mod research_config_tests {
         std::fs::write(&env_exe, "mock").unwrap();
         std::fs::write(&config_exe, "mock").unwrap();
 
-        let _guard = EnvGuard::set(&[(
-            env_vars::AGENT_RESEARCH_BROWSER_EXECUTABLE,
-            Some(env_exe.to_str().unwrap()),
-        )]);
+        let _guard = EnvGuard::set(&[
+            (
+                env_vars::AGENT_RESEARCH_BROWSER_EXECUTABLE,
+                Some(env_exe.to_str().unwrap()),
+            ),
+            (env_vars::AGENT_RESEARCH_DEEP_RESEARCH, None),
+        ]);
 
         let config = ResearchConfig {
             browser_executable: Some(config_exe.clone()),
@@ -2984,6 +3070,7 @@ mod research_config_tests {
             timeout: None,
             stream: false,
             browser_executable: Some(cli_exe.clone()),
+            deep_research: false,
         };
 
         let resolved = args.resolve_config(Some(&config));
@@ -3006,10 +3093,13 @@ mod research_config_tests {
         std::fs::write(&env_exe, "mock").unwrap();
         std::fs::write(&config_exe, "mock").unwrap();
 
-        let _guard = EnvGuard::set(&[(
-            env_vars::AGENT_RESEARCH_BROWSER_EXECUTABLE,
-            Some(env_exe.to_str().unwrap()),
-        )]);
+        let _guard = EnvGuard::set(&[
+            (
+                env_vars::AGENT_RESEARCH_BROWSER_EXECUTABLE,
+                Some(env_exe.to_str().unwrap()),
+            ),
+            (env_vars::AGENT_RESEARCH_DEEP_RESEARCH, None),
+        ]);
 
         let config = ResearchConfig {
             browser_executable: Some(config_exe.clone()),
@@ -3023,6 +3113,7 @@ mod research_config_tests {
             timeout: None,
             stream: false,
             browser_executable: None,
+            deep_research: false,
         };
 
         let resolved = args.resolve_config(Some(&config));
@@ -3041,7 +3132,10 @@ mod research_config_tests {
         let config_exe = temp_dir.path().join("config-chromium");
         std::fs::write(&config_exe, "mock").unwrap();
 
-        let _guard = EnvGuard::set(&[(env_vars::AGENT_RESEARCH_BROWSER_EXECUTABLE, None)]);
+        let _guard = EnvGuard::set(&[
+            (env_vars::AGENT_RESEARCH_BROWSER_EXECUTABLE, None),
+            (env_vars::AGENT_RESEARCH_DEEP_RESEARCH, None),
+        ]);
 
         let config = ResearchConfig {
             browser_executable: Some(config_exe.clone()),
@@ -3054,6 +3148,7 @@ mod research_config_tests {
             timeout: None,
             stream: false,
             browser_executable: None,
+            deep_research: false,
         };
 
         let resolved = args.resolve_config(Some(&config));
@@ -3068,10 +3163,13 @@ mod research_config_tests {
         let _log_path = write_log("test_browser_executable_nonexistent_env_ignored");
 
         // Set env var to a non-existent path
-        let _guard = EnvGuard::set(&[(
-            env_vars::AGENT_RESEARCH_BROWSER_EXECUTABLE,
-            Some("/nonexistent/path/to/chromium"),
-        )]);
+        let _guard = EnvGuard::set(&[
+            (
+                env_vars::AGENT_RESEARCH_BROWSER_EXECUTABLE,
+                Some("/nonexistent/path/to/chromium"),
+            ),
+            (env_vars::AGENT_RESEARCH_DEEP_RESEARCH, None),
+        ]);
 
         // Create a temp file for the config executable
         let temp_dir = tempfile::TempDir::new().unwrap();
@@ -3089,12 +3187,174 @@ mod research_config_tests {
             timeout: None,
             stream: false,
             browser_executable: None,
+            deep_research: false,
         };
 
         let resolved = args.resolve_config(Some(&config));
 
         // Non-existent env value should be ignored, config value should be used
         assert_eq!(resolved.browser_executable, Some(config_exe));
+    }
+
+    /// Test deep_research CLI flag takes precedence over env and config.
+    #[test]
+    #[serial]
+    fn test_deep_research_cli_precedence() {
+        let _log_path = write_log("test_deep_research_cli_precedence");
+
+        let _guard = EnvGuard::set(&[
+            (env_vars::AGENT_RESEARCH_DEEP_RESEARCH, Some("false")),
+            (env_vars::AGENT_RESEARCH_BROWSER_EXECUTABLE, None),
+        ]);
+
+        let config = ResearchConfig {
+            deep_research: Some(false),
+            ..Default::default()
+        };
+
+        // CLI --deep-research flag is set (true) - should win
+        let args = AskExpertArgs {
+            service: None,
+            browser_profile: None,
+            timeout: None,
+            stream: false,
+            browser_executable: None,
+            deep_research: true,
+        };
+
+        let resolved = args.resolve_config(Some(&config));
+        assert!(resolved.deep_research);
+    }
+
+    /// Test deep_research env var is used when CLI is not set.
+    #[test]
+    #[serial]
+    fn test_deep_research_env_over_config() {
+        let _log_path = write_log("test_deep_research_env_over_config");
+
+        let _guard = EnvGuard::set(&[
+            (env_vars::AGENT_RESEARCH_DEEP_RESEARCH, Some("true")),
+            (env_vars::AGENT_RESEARCH_BROWSER_EXECUTABLE, None),
+        ]);
+
+        let config = ResearchConfig {
+            deep_research: Some(false),
+            ..Default::default()
+        };
+
+        // CLI --deep-research flag is NOT set (false) - env should be used
+        let args = AskExpertArgs {
+            service: None,
+            browser_profile: None,
+            timeout: None,
+            stream: false,
+            browser_executable: None,
+            deep_research: false,
+        };
+
+        let resolved = args.resolve_config(Some(&config));
+        assert!(resolved.deep_research); // Env var "true" wins over config false
+    }
+
+    /// Test deep_research config is used when CLI and env are not set.
+    #[test]
+    #[serial]
+    fn test_deep_research_config_used() {
+        let _log_path = write_log("test_deep_research_config_used");
+
+        let _guard = EnvGuard::set(&[
+            (env_vars::AGENT_RESEARCH_DEEP_RESEARCH, None),
+            (env_vars::AGENT_RESEARCH_BROWSER_EXECUTABLE, None),
+        ]);
+
+        let config = ResearchConfig {
+            deep_research: Some(true),
+            ..Default::default()
+        };
+
+        let args = AskExpertArgs {
+            service: None,
+            browser_profile: None,
+            timeout: None,
+            stream: false,
+            browser_executable: None,
+            deep_research: false,
+        };
+
+        let resolved = args.resolve_config(Some(&config));
+        assert!(resolved.deep_research); // Config value is used
+    }
+
+    /// Test deep_research defaults to false when not configured.
+    #[test]
+    #[serial]
+    fn test_deep_research_defaults_to_false() {
+        let _log_path = write_log("test_deep_research_defaults_to_false");
+
+        let _guard = EnvGuard::set(&[
+            (env_vars::AGENT_RESEARCH_DEEP_RESEARCH, None),
+            (env_vars::AGENT_RESEARCH_BROWSER_EXECUTABLE, None),
+        ]);
+
+        let config = ResearchConfig {
+            // deep_research not set (None)
+            ..Default::default()
+        };
+
+        let args = AskExpertArgs {
+            service: None,
+            browser_profile: None,
+            timeout: None,
+            stream: false,
+            browser_executable: None,
+            deep_research: false,
+        };
+
+        let resolved = args.resolve_config(Some(&config));
+        assert!(!resolved.deep_research); // Default is false
+    }
+
+    /// Test deep_research flag behavior (similar to stream flag behavior).
+    #[test]
+    #[serial]
+    fn test_deep_research_flag_behavior() {
+        let _log_path = write_log("test_deep_research_flag_behavior");
+
+        let _guard = EnvGuard::set(&[
+            (env_vars::AGENT_RESEARCH_DEEP_RESEARCH, Some("false")),
+            (env_vars::AGENT_RESEARCH_BROWSER_EXECUTABLE, None),
+        ]);
+
+        let config = ResearchConfig {
+            deep_research: Some(false),
+            ..Default::default()
+        };
+
+        // CLI --deep-research flag is set (true)
+        let args1 = AskExpertArgs {
+            service: None,
+            browser_profile: None,
+            timeout: None,
+            stream: false,
+            browser_executable: None,
+            deep_research: true,
+        };
+
+        let resolved1 = args1.resolve_config(Some(&config));
+        assert!(resolved1.deep_research);
+
+        // CLI --deep-research flag is NOT set (false) - env should be used
+        let args2 = AskExpertArgs {
+            service: None,
+            browser_profile: None,
+            timeout: None,
+            stream: false,
+            browser_executable: None,
+            deep_research: false,
+        };
+
+        let resolved2 = args2.resolve_config(Some(&config));
+        assert!(!resolved2.deep_research);
     }
 }
 
@@ -3325,6 +3585,7 @@ mod ask_expert_tests {
                 timeout: 300,
                 stream: true,
                 browser_executable: None,
+                deep_research: None,
             }),
         };
 
@@ -3339,6 +3600,8 @@ mod ask_expert_tests {
         assert_eq!(parsed["options"]["stream"], true);
         // browser_executable should not be present when None
         assert!(parsed["options"]["browserExecutable"].is_null());
+        // deep_research should not be present when None
+        assert!(parsed["options"]["deepResearch"].is_null());
     }
 
     /// Verifies SubmitResearchBriefParams serialization includes browserExecutable when set.
@@ -3354,6 +3617,7 @@ mod ask_expert_tests {
                 timeout: 600,
                 stream: false,
                 browser_executable: Some("/usr/bin/chromium".to_string()),
+                deep_research: None,
             }),
         };
 
@@ -3365,6 +3629,59 @@ mod ask_expert_tests {
         assert_eq!(parsed["options"]["timeout"], 600);
         assert_eq!(parsed["options"]["stream"], false);
         assert_eq!(parsed["options"]["browserExecutable"], "/usr/bin/chromium");
+    }
+
+    /// Verifies SubmitResearchBriefParams serialization includes deepResearch when set.
+    #[test]
+    fn test_submit_research_brief_params_with_deep_research() {
+        let _log_path = write_log("test_submit_research_brief_params_with_deep_research");
+
+        let params = SubmitResearchBriefParams {
+            provider: "gemini".to_string(),
+            profile_path: "/path/to/profile".to_string(),
+            research_brief: "Research the latest AI developments".to_string(),
+            options: Some(SubmitResearchBriefOptions {
+                timeout: 900,
+                stream: true,
+                browser_executable: None,
+                deep_research: Some(true),
+            }),
+        };
+
+        let json = serde_json::to_string(&params).expect("serialize");
+        let parsed: serde_json::Value = serde_json::from_str(&json).expect("parse");
+
+        // Verify camelCase field names including deepResearch
+        assert_eq!(parsed["provider"], "gemini");
+        assert_eq!(parsed["options"]["timeout"], 900);
+        assert_eq!(parsed["options"]["stream"], true);
+        assert_eq!(parsed["options"]["deepResearch"], true);
+        // browser_executable should not be present when None
+        assert!(parsed["options"]["browserExecutable"].is_null());
+    }
+
+    /// Verifies deepResearch is not serialized when false (uses skip_serializing_if).
+    #[test]
+    fn test_submit_research_brief_params_deep_research_none() {
+        let _log_path = write_log("test_submit_research_brief_params_deep_research_none");
+
+        let params = SubmitResearchBriefParams {
+            provider: "chatgpt".to_string(),
+            profile_path: "/path/to/profile".to_string(),
+            research_brief: "Simple question".to_string(),
+            options: Some(SubmitResearchBriefOptions {
+                timeout: 300,
+                stream: false,
+                browser_executable: None,
+                deep_research: None, // Not set, should be omitted
+            }),
+        };
+
+        let json = serde_json::to_string(&params).expect("serialize");
+        let parsed: serde_json::Value = serde_json::from_str(&json).expect("parse");
+
+        // deepResearch should be null/not present when None (skip_serializing_if)
+        assert!(parsed["options"]["deepResearch"].is_null());
     }
 
     /// Verifies SubmitResearchBriefResponse deserialization with camelCase.

@@ -85,6 +85,13 @@ pub struct ResearchConfig {
     /// This is useful for testing without Electron installed or in CI/CD environments.
     /// Supports Chromium-based browsers: Chromium, Google Chrome, Microsoft Edge.
     pub browser_executable: Option<std::path::PathBuf>,
+
+    /// Enable deep research mode for supported services.
+    /// When enabled, the chat service performs more thorough research with multi-step
+    /// web searches before responding. This is supported by ChatGPT and Gemini.
+    /// Note: Deep research takes significantly longer than normal queries.
+    /// Defaults to false if not specified.
+    pub deep_research: Option<bool>,
 }
 
 impl ResearchConfig {
@@ -105,6 +112,11 @@ impl ResearchConfig {
     pub fn stream_enabled(&self) -> bool {
         self.stream.unwrap_or(false)
     }
+
+    /// Get whether deep research mode is enabled (defaults to false).
+    pub fn deep_research_enabled(&self) -> bool {
+        self.deep_research.unwrap_or(false)
+    }
 }
 
 #[cfg(test)]
@@ -117,6 +129,7 @@ mod tests {
         assert_eq!(config.service_or_default(), ResearchService::Chatgpt);
         assert_eq!(config.timeout_or_default(), 300);
         assert!(!config.stream_enabled());
+        assert!(!config.deep_research_enabled());
     }
 
     #[test]
@@ -127,10 +140,12 @@ mod tests {
             timeout: Some(600),
             stream: Some(true),
             browser_executable: Some(std::path::PathBuf::from("/usr/bin/chromium")),
+            deep_research: Some(true),
         };
         assert_eq!(config.service_or_default(), ResearchService::Claude);
         assert_eq!(config.timeout_or_default(), 600);
         assert!(config.stream_enabled());
+        assert!(config.deep_research_enabled());
         assert_eq!(config.browser_profile.as_deref(), Some("my-profile"));
         assert_eq!(
             config.browser_executable.as_deref().map(|p| p.to_str().unwrap()),
@@ -154,6 +169,7 @@ mod tests {
             timeout: Some(600),
             stream: Some(true),
             browser_executable: Some(std::path::PathBuf::from("/usr/bin/chromium")),
+            deep_research: Some(true),
         };
 
         let json = serde_json::to_value(&config).unwrap();
@@ -162,6 +178,7 @@ mod tests {
         assert_eq!(json["timeout"], 600);
         assert_eq!(json["stream"], true);
         assert_eq!(json["browser-executable"], "/usr/bin/chromium");
+        assert_eq!(json["deep-research"], true);
     }
 
     #[test]
@@ -171,7 +188,8 @@ mod tests {
             "browser-profile": "research",
             "timeout": 900,
             "stream": true,
-            "browser-executable": "/opt/google/chrome/chrome"
+            "browser-executable": "/opt/google/chrome/chrome",
+            "deep-research": true
         });
 
         let config: ResearchConfig = serde_json::from_value(json).unwrap();
@@ -183,6 +201,7 @@ mod tests {
             config.browser_executable.as_deref().map(|p| p.to_str().unwrap()),
             Some("/opt/google/chrome/chrome")
         );
+        assert_eq!(config.deep_research, Some(true));
     }
 
     #[test]
@@ -195,5 +214,31 @@ mod tests {
         let config: ResearchConfig = serde_json::from_value(json).unwrap();
         assert_eq!(config.service, Some(ResearchService::Claude));
         assert!(config.browser_executable.is_none());
+    }
+
+    #[test]
+    fn test_research_config_deep_research_optional() {
+        // Test that deep_research can be omitted and defaults to false
+        let json = serde_json::json!({
+            "service": "chatgpt"
+        });
+
+        let config: ResearchConfig = serde_json::from_value(json).unwrap();
+        assert_eq!(config.service, Some(ResearchService::Chatgpt));
+        assert!(config.deep_research.is_none());
+        assert!(!config.deep_research_enabled());
+    }
+
+    #[test]
+    fn test_research_config_deep_research_explicit_false() {
+        // Test that deep_research can be explicitly set to false
+        let json = serde_json::json!({
+            "service": "gemini",
+            "deep-research": false
+        });
+
+        let config: ResearchConfig = serde_json::from_value(json).unwrap();
+        assert_eq!(config.deep_research, Some(false));
+        assert!(!config.deep_research_enabled());
     }
 }
