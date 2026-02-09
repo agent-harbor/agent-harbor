@@ -2023,6 +2023,12 @@ pub enum Msg {
         generation: u64,
         result: SaveDraftResult,
     },
+    /// Bracketed paste event — bulk text pasted from clipboard.
+    /// Received when bracketed paste mode is enabled and the terminal delivers
+    /// a paste block (ESC[200~ ... ESC[201~) as a single `Event::Paste` instead
+    /// of individual key events. This allows efficient bulk text insertion and
+    /// avoids paste-induced command execution in the textarea.
+    Paste(String),
     /// Periodic timer tick for animations/updates
     Tick,
     /// Application lifecycle events
@@ -2724,6 +2730,18 @@ impl ViewModel {
                 result,
             } => {
                 self.apply_save_result(draft_id, request_id, generation, result);
+            }
+            Msg::Paste(text) => {
+                // Route pasted text to the focused draft card's textarea, if any.
+                // Bracketed paste delivers the entire clipboard content as a single
+                // string, so we insert it in bulk rather than synthesizing per-char
+                // key events.
+                if let Some(idx) = self.focused_textarea_index() {
+                    if let Some(card) = self.draft_cards.get_mut(idx) {
+                        card.description.insert_str(&text);
+                        self.needs_redraw = true;
+                    }
+                }
             }
             Msg::Tick => {
                 // Handle periodic updates (activity simulation, etc.)

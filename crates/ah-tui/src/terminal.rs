@@ -10,8 +10,8 @@
 use crossterm::{
     ExecutableCommand,
     event::{
-        DisableMouseCapture, EnableMouseCapture, KeyboardEnhancementFlags,
-        PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+        DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+        KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
     },
     terminal::{EnterAlternateScreen, LeaveAlternateScreen},
 };
@@ -35,6 +35,7 @@ static RAW_MODE_ENABLED: AtomicBool = AtomicBool::new(false);
 static ALTERNATE_SCREEN_ACTIVE: AtomicBool = AtomicBool::new(false);
 static KB_FLAGS_PUSHED: AtomicBool = AtomicBool::new(false);
 static MOUSE_CAPTURE_ENABLED: AtomicBool = AtomicBool::new(false);
+static BRACKETED_PASTE_ENABLED: AtomicBool = AtomicBool::new(false);
 
 /// Terminal setup configuration
 #[derive(Debug, Clone)]
@@ -47,6 +48,11 @@ pub struct TerminalConfig {
     pub keyboard_enhancement: bool,
     /// Enable mouse capture
     pub mouse_capture: bool,
+    /// Enable bracketed paste mode for proper handling of pasted text.
+    /// When enabled, the terminal emits `Event::Paste` instead of individual key events
+    /// for pasted content, preventing paste-triggered command execution and allowing
+    /// efficient bulk text insertion.
+    pub bracketed_paste: bool,
     /// Install signal handlers for graceful shutdown
     pub install_signal_handlers: bool,
     /// Running flag to control application lifecycle (used by signal handlers)
@@ -60,6 +66,7 @@ impl Default for TerminalConfig {
             alternate_screen: true,
             keyboard_enhancement: true,
             mouse_capture: true,
+            bracketed_paste: true,
             install_signal_handlers: true,
             running_flag: None,
         }
@@ -74,6 +81,7 @@ impl TerminalConfig {
             alternate_screen: true,
             keyboard_enhancement: false,
             mouse_capture: false,
+            bracketed_paste: false,
             install_signal_handlers: false,
             running_flag: None,
         }
@@ -130,6 +138,11 @@ pub fn setup_terminal(config: TerminalConfig) -> Result<(), Box<dyn std::error::
         MOUSE_CAPTURE_ENABLED.store(true, Ordering::SeqCst);
     }
 
+    if config.bracketed_paste {
+        stdout.execute(EnableBracketedPaste)?;
+        BRACKETED_PASTE_ENABLED.store(true, Ordering::SeqCst);
+    }
+
     // Install signal handlers if requested
     if config.install_signal_handlers {
         // Install signal handler for graceful shutdown
@@ -170,6 +183,11 @@ pub fn cleanup_terminal() {
     if KB_FLAGS_PUSHED.load(Ordering::SeqCst) {
         let _ = stdout.execute(PopKeyboardEnhancementFlags);
         KB_FLAGS_PUSHED.store(false, Ordering::SeqCst);
+    }
+
+    if BRACKETED_PASTE_ENABLED.load(Ordering::SeqCst) {
+        let _ = stdout.execute(DisableBracketedPaste);
+        BRACKETED_PASTE_ENABLED.store(false, Ordering::SeqCst);
     }
 
     if MOUSE_CAPTURE_ENABLED.load(Ordering::SeqCst) {
