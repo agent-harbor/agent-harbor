@@ -721,6 +721,31 @@
       file: crates/ah-cli/src/cloud_coding.rs
       status: passing
 
+    - test_name: test_browser_executable_chromium_integration
+      description: Integration test verifying browserExecutable works with actual Chromium browser (ignored by default)
+      file: tests/e2e-tests/ask-expert-integration/tests/browser_executable_tests.rs
+      status: passing
+
+    - test_name: test_browser_executable_rpc_params_structure
+      description: Verify RPC params structure when browserExecutable is provided
+      file: tests/e2e-tests/ask-expert-integration/tests/browser_executable_tests.rs
+      status: passing
+
+    - test_name: test_browser_executable_absent_when_not_specified
+      description: Verify browserExecutable is not present in RPC params when not specified
+      file: tests/e2e-tests/ask-expert-integration/tests/browser_executable_tests.rs
+      status: passing
+
+    - test_name: test_browser_discovery_utilities
+      description: Verify browser discovery utilities work correctly
+      file: tests/e2e-tests/ask-expert-integration/tests/browser_executable_tests.rs
+      status: passing
+
+    - test_name: test_browser_executable_full_workflow
+      description: Full workflow integration test with actual browser (ignored by default)
+      file: tests/e2e-tests/ask-expert-integration/tests/browser_executable_tests.rs
+      status: passing
+
 *** Implementation Details
     When --browser-executable is specified:
     1. Skip Electron app launch in automation-rpc.ts
@@ -753,7 +778,7 @@
 
 *** Outstanding Tasks
     - [X] Document browser compatibility requirements (see docs/Ask-Expert-Troubleshooting.md)
-    - [ ] Add integration test with actual Chromium binary (requires CI setup)
+    - [X] Add integration test with actual Chromium binary (test is ignored by default, run with --ignored flag)
 
 * References
   - [[file:Cloud-Automation.status.md][Cloud-Automation.status.md]] - Browser automation implementation status
