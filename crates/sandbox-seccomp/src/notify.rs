@@ -941,8 +941,11 @@ impl NotificationHandler {
         //
         // SAFETY: We're calling ioctl with a valid fd and properly initialized structure.
         // The structure is repr(C) and matches the kernel's expected layout.
+        // Note: We cast the ioctl constant to `_` because:
+        // - glibc ioctl expects `unsigned long` (c_ulong)
+        // - musl ioctl expects `int` (c_int)
         let result =
-            unsafe { libc::ioctl(notify_fd, SECCOMP_IOCTL_NOTIF_ADDFD, &addfd_req as *const _) };
+            unsafe { libc::ioctl(notify_fd, SECCOMP_IOCTL_NOTIF_ADDFD as _, &addfd_req as *const _) };
 
         // Close our copy of the fd - it's now been transferred to the target
         // SAFETY: supervisor_fd is a valid fd we opened above

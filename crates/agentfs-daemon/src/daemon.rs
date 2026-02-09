@@ -3101,14 +3101,12 @@ fn send_fd_via_scmsg(stream: &UnixStream, fd: RawFd) -> Result<(), String> {
         unsafe { libc::CMSG_SPACE(std::mem::size_of::<RawFd>() as libc::c_uint) } as usize;
     let mut cmsg_buf = vec![0u8; cmsg_space];
     msg.msg_control = cmsg_buf.as_mut_ptr() as *mut libc::c_void;
-    #[cfg(target_os = "linux")]
-    {
-        msg.msg_controllen = cmsg_buf.len() as usize;
-    }
-    #[cfg(target_os = "macos")]
-    {
-        msg.msg_controllen = cmsg_buf.len() as libc::c_uint;
-    }
+    // Note: msg_controllen type differs between libc implementations:
+    // - glibc: size_t (usize)
+    // - musl: socklen_t (u32)
+    // - macOS: socklen_t (u32)
+    // Using `as _` lets Rust infer the correct type.
+    msg.msg_controllen = cmsg_buf.len() as _;
 
     let cmsg = unsafe { libc::CMSG_FIRSTHDR(&msg) };
     if cmsg.is_null() {
@@ -3116,14 +3114,10 @@ fn send_fd_via_scmsg(stream: &UnixStream, fd: RawFd) -> Result<(), String> {
     }
 
     unsafe {
-        #[cfg(target_os = "linux")]
-        {
-            (*cmsg).cmsg_len = std::mem::size_of::<libc::cmsghdr>() + std::mem::size_of::<RawFd>();
-        }
-        #[cfg(target_os = "macos")]
-        {
-            (*cmsg).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<RawFd>() as libc::c_uint);
-        }
+        // Note: cmsg_len type also differs between libc implementations.
+        // Using CMSG_LEN and `as _` for portability.
+        (*cmsg).cmsg_len =
+            libc::CMSG_LEN(std::mem::size_of::<RawFd>() as libc::c_uint) as _;
         (*cmsg).cmsg_level = libc::SOL_SOCKET;
         (*cmsg).cmsg_type = libc::SCM_RIGHTS;
         *(libc::CMSG_DATA(cmsg) as *mut RawFd) = fd;
@@ -3183,14 +3177,12 @@ pub fn send_fd_response(stream: &UnixStream, response: &Response, fd: RawFd) -> 
         unsafe { libc::CMSG_SPACE(std::mem::size_of::<RawFd>() as libc::c_uint) } as usize;
     let mut cmsg_buf = vec![0u8; cmsg_space];
     msg.msg_control = cmsg_buf.as_mut_ptr() as *mut libc::c_void;
-    #[cfg(target_os = "linux")]
-    {
-        msg.msg_controllen = cmsg_buf.len() as usize;
-    }
-    #[cfg(target_os = "macos")]
-    {
-        msg.msg_controllen = cmsg_buf.len() as libc::c_uint;
-    }
+    // Note: msg_controllen type differs between libc implementations:
+    // - glibc: size_t (usize)
+    // - musl: socklen_t (u32)
+    // - macOS: socklen_t (u32)
+    // Using `as _` lets Rust infer the correct type.
+    msg.msg_controllen = cmsg_buf.len() as _;
 
     let cmsg = unsafe { libc::CMSG_FIRSTHDR(&msg) };
     if cmsg.is_null() {
@@ -3198,15 +3190,10 @@ pub fn send_fd_response(stream: &UnixStream, response: &Response, fd: RawFd) -> 
     }
 
     unsafe {
-        #[cfg(target_os = "linux")]
-        {
-            (*cmsg).cmsg_len =
-                libc::CMSG_LEN(std::mem::size_of::<RawFd>() as libc::c_uint) as usize;
-        }
-        #[cfg(target_os = "macos")]
-        {
-            (*cmsg).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<RawFd>() as libc::c_uint);
-        }
+        // Note: cmsg_len type also differs between libc implementations.
+        // Using CMSG_LEN and `as _` for portability.
+        (*cmsg).cmsg_len =
+            libc::CMSG_LEN(std::mem::size_of::<RawFd>() as libc::c_uint) as _;
         (*cmsg).cmsg_level = libc::SOL_SOCKET;
         (*cmsg).cmsg_type = libc::SCM_RIGHTS;
         *(libc::CMSG_DATA(cmsg) as *mut RawFd) = fd;

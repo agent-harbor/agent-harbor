@@ -115,17 +115,25 @@ if [[ ! -d "${PACKAGE_PATH}" ]]; then
   exit 1
 fi
 
-# Check for binaries (ELF binaries only)
-# NOTE: claude-code-acp is excluded because it's a Node.js wrapper script
-# that cannot be made portable with patchelf. Use Nix bundler packages for
-# claude-code-acp with bundled Node.js.
-BINARIES=("codex" "codex-acp")
-for bin in "${BINARIES[@]}"; do
+# Check for binaries
+# ELF binaries: codex, codex-acp (can be verified with ldd)
+# Node.js scripts: claude-code-acp (requires nodejs to run)
+ELF_BINARIES=("codex" "codex-acp")
+NODEJS_BINARIES=("claude-code-acp")
+
+for bin in "${ELF_BINARIES[@]}"; do
   if [[ ! -f "${PACKAGE_PATH}/bin/${bin}" ]]; then
     error "Binary not found: ${PACKAGE_PATH}/bin/${bin}"
     exit 1
   fi
 done
+
+# Check for claude-code-acp (optional - may not be present in minimal builds)
+HAVE_CLAUDE_CODE_ACP=false
+if [[ -f "${PACKAGE_PATH}/bin/claude-code-acp" ]]; then
+  HAVE_CLAUDE_CODE_ACP=true
+  info "claude-code-acp found (requires nodejs)"
+fi
 
 # Get absolute path
 PACKAGE_ABS="$(cd "${PACKAGE_PATH}" && pwd)"

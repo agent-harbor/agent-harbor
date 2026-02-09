@@ -2819,10 +2819,14 @@ impl FsCore {
 
             // Try FICLONE ioctl first (works on Btrfs, XFS with reflink)
             // FICLONE = 0x40049409
+            // Note: We use `as _` for the ioctl request parameter because:
+            // - glibc expects `unsigned long` (c_ulong)
+            // - musl expects `int` (c_int)
+            // The `as _` cast lets Rust infer the correct type for each target.
             const FICLONE: libc::c_ulong = 0x40049409;
 
             let result =
-                unsafe { libc::ioctl(dst_file.as_raw_fd(), FICLONE, src_file.as_raw_fd()) };
+                unsafe { libc::ioctl(dst_file.as_raw_fd(), FICLONE as _, src_file.as_raw_fd()) };
 
             if result == 0 {
                 return Ok(());

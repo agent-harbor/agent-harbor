@@ -141,11 +141,15 @@ collect_binaries() {
   cp "${daemon_portable}/bin/ah-fs-snapshots-daemon" "${staging_dir}/bin/"
   cp "${agentfs_portable}/bin/agentfs-fuse" "${staging_dir}/bin/"
 
-  # Copy AI tools (ELF binaries only)
-  # NOTE: claude-code-acp is excluded - it's a Node.js wrapper script that
-  # requires the Node.js runtime. Use Nix bundler packages for claude-code-acp.
+  # Copy AI tools (ELF binaries)
   cp "${ai_tools_portable}/bin/codex" "${staging_dir}/bin/"
   cp "${ai_tools_portable}/bin/codex-acp" "${staging_dir}/bin/"
+
+  # Copy claude-code-acp (Node.js wrapper + npm package)
+  # This requires nodejs to be installed on the target system.
+  cp "${ai_tools_portable}/bin/claude-code-acp" "${staging_dir}/bin/"
+  mkdir -p "${staging_dir}/lib/claude-code-acp"
+  cp -r "${ai_tools_portable}/lib/claude-code-acp/"* "${staging_dir}/lib/claude-code-acp/"
 
   # Copy bundled libraries
   cp "${ah_portable}/lib/libseccomp.so.2" "${staging_dir}/lib/"
