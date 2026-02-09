@@ -3,12 +3,9 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-export type ModifiedFile = {
-  path: string;
-  status: string;
-  linesAdded: number;
-  linesRemoved: number;
-};
+// Re-export the canonical ModifiedFile type from file-types for backwards compatibility
+export type { ModifiedFile } from './file-types';
+import type { ModifiedFile } from './file-types';
 
 // Static mock data for milestone 4.6.1 - lexicographically sorted
 export const mockModifiedFiles: ModifiedFile[] = [
@@ -225,47 +222,5 @@ export const getDiffContentForFile = (filePath: string) => {
   }
 };
 
-export const getStatusBadge = (status: string) => {
-  switch (status) {
-    case 'added':
-      return {
-        bg: 'bg-green-100',
-        text: 'text-green-800',
-        border: 'border-green-200',
-        icon: '●',
-        label: 'Added',
-      };
-    case 'modified':
-      return {
-        bg: 'bg-blue-100',
-        text: 'text-blue-800',
-        border: 'border-blue-200',
-        icon: '○',
-        label: 'Modified',
-      };
-    case 'deleted':
-      return {
-        bg: 'bg-red-100',
-        text: 'text-red-800',
-        border: 'border-red-200',
-        icon: '✕',
-        label: 'Deleted',
-      };
-    case 'renamed':
-      return {
-        bg: 'bg-yellow-100',
-        text: 'text-yellow-800',
-        border: 'border-yellow-200',
-        icon: '→',
-        label: 'Renamed',
-      };
-    default:
-      return {
-        bg: 'bg-gray-100',
-        text: 'text-gray-800',
-        border: 'border-gray-200',
-        icon: '?',
-        label: 'Unknown',
-      };
-  }
-};
+// Re-export the canonical getStatusBadge from file-types for backwards compatibility
+export { getStatusBadge } from './file-types';

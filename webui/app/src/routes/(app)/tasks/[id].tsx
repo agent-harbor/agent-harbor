@@ -1,6 +1,22 @@
 /**
  * Copyright 2025 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
+ *
+ * Task Details Page
+ *
+ * Displays a session's details including modified files, agent activity,
+ * and file diffs. Integrates with SSE events via `useSessionDetails` for
+ * live updates when a session is active, falling back to mock data when
+ * the SSE connection has no file data (e.g., for completed sessions where
+ * we haven't yet implemented historical event replay).
+ *
+ * **M0.5 Integration**: The `useSessionDetails` hook orchestrates two
+ * SSE-to-ViewModel adapters:
+ * - `useActivityTimeline` -> powers the AgentActivity panel
+ * - `useModifiedFiles` -> powers the ModifiedFiles panel and file diffs
+ *
+ * The SSE manager deduplicates connections, so both hooks share a single
+ * EventSource per session.
  */
 
 import {
@@ -21,10 +37,13 @@ import {
   mockModifiedFiles,
   getDiffContentForFile,
 } from '../../../components/task-details/mock-data';
+import type { ModifiedFile } from '../../../components/task-details/file-types';
 import { ModifiedFiles } from '../../../components/task-details/ModifiedFiles';
 import { AgentActivity } from '../../../components/task-details/AgentActivity';
 import { ChatBox } from '../../../components/task-details/ChatBox';
 import { FileDiff } from '../../../components/task-details/FileDiff';
+import { useSessionDetails } from '../../../hooks/useSessionDetails';
+import type { StatusFilter } from '../../../viewmodel/modified-files-vm';
 
 export default function TaskDetailsPage() {
   const params = useParams();
@@ -33,8 +52,9 @@ export default function TaskDetailsPage() {
 
   const taskId = createMemo(() => params['id']);
   const [searchQuery, setSearchQuery] = createSignal('');
-  const [statusFilter, setStatusFilter] = createSignal('all');
+  const [statusFilter, setStatusFilter] = createSignal<string>('all');
 
+  // Fetch session metadata from the REST API
   const [taskData] = createResource(taskId, async id => {
     if (!id) return null;
     try {
@@ -46,6 +66,19 @@ export default function TaskDetailsPage() {
   });
   const task = () => taskData();
 
+  // SSE-driven state: subscribes to live session events for both
+  // the activity timeline and modified files panels.
+  const sessionDetails = useSessionDetails(taskId, {
+    autoSubscribe: true,
+    onError: err => {
+      console.error('[TaskDetails] SSE error:', err);
+    },
+    onConnectionStateChange: state => {
+      console.log('[TaskDetails] SSE connection:', state);
+    },
+  });
+
+  // Breadcrumb management
   createEffect(() => {
     const currentTask = task();
     const currentTaskId = taskId();
@@ -72,7 +105,49 @@ export default function TaskDetailsPage() {
     setBreadcrumbs([]);
   });
 
-  const filteredModifiedFiles = createMemo(() => {
+  // Synchronize the search query and status filter with the ModifiedFilesVM.
+  // The VM handles filtering/sorting internally, so we push filter state
+  // into the VM and then read the filtered results back.
+  createEffect(() => {
+    const vm = sessionDetails.modifiedFiles();
+    vm.setFilterQuery(searchQuery());
+
+    const status = statusFilter();
+    // The VM uses a StatusFilter union type; 'all' is a valid value
+    vm.setStatusFilter(status as StatusFilter);
+  });
+
+  /**
+   * Whether the SSE-driven ModifiedFilesVM has any files.
+   *
+   * When the SSE connection is active and file_edit events have been
+   * received, this will be true. For completed sessions or when no
+   * file edits have arrived yet, this will be false and we fall back
+   * to mock data.
+   */
+  const hasLiveFiles = createMemo(() => {
+    // Access the update trigger to establish a reactive dependency
+    // so this memo re-evaluates when SSE events arrive
+    sessionDetails.filesUpdateTrigger();
+    return sessionDetails.modifiedFiles().hasFiles;
+  });
+
+  /**
+   * The list of modified files to display, drawn from either live SSE
+   * data or mock data.
+   *
+   * When live SSE data is available (at least one file_edit event has
+   * been received), uses the VM's filtered and sorted results. Otherwise,
+   * applies the search query and status filter manually to mock data.
+   */
+  const filteredModifiedFiles = createMemo((): ModifiedFile[] => {
+    if (hasLiveFiles()) {
+      // Use SSE-driven VM data (already filtered and sorted by the VM)
+      sessionDetails.filesUpdateTrigger(); // reactive dependency
+      return sessionDetails.modifiedFiles().filteredFiles;
+    }
+
+    // Fallback: use mock data with manual filtering
     const query = searchQuery().toLowerCase();
     const status = statusFilter();
 

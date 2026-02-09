@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-import { getStatusBadge, ModifiedFile } from './mock-data';
+import { getStatusBadge, type ModifiedFile } from './file-types';
 import { DiffViewer } from './DiffViewer';
 
 type FileDiffProps = {

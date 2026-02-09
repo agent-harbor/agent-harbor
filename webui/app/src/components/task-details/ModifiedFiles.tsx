@@ -5,7 +5,7 @@
 
 import { For, Show } from 'solid-js';
 
-import { getStatusBadge, ModifiedFile } from './mock-data';
+import { getStatusBadge, type ModifiedFile } from './file-types';
 
 type ModifiedFilesProps = {
   files: ModifiedFile[];
