@@ -2299,14 +2299,40 @@ DESCRIPTION
   AI service using browser automation, and outputs the response to stdout. This
   enables pipeline integration with other tools.
 
+  Supported chat services:
+  - chatgpt: OpenAI ChatGPT (default)
+  - claude: Anthropic Claude
+  - gemini: Google Gemini
+  - grok: X.AI Grok
+
 OPTIONS
-  --service <NAME>             Chat service to query (chatgpt, gemini, grok, claude)
+  --service <SERVICE>         Chat service to query (chatgpt, claude, gemini, grok)
+                              Overrides AGENT_RESEARCH_SERVICE env var and config file.
                               Default: chatgpt
   --browser-profile <NAME>    Browser profile for authentication
-                              Default: from configuration or 'default'
-  --timeout <SEC>             Response timeout in seconds (default: 120)
+                              Overrides AGENT_RESEARCH_PROFILE/AGENT_BROWSER_PROFILE
+                              env vars and config file.
+  --timeout <SECONDS>         Response timeout in seconds
+                              Overrides AGENT_RESEARCH_TIMEOUT env var and config file.
+                              Default: 300
   --stream                    Stream response tokens as they arrive to stderr
-                              while still outputting complete response to stdout
+                              while still outputting complete response to stdout.
+                              Overrides AGENT_RESEARCH_STREAM env var and config file.
+  --browser-executable <PATH> Path to a browser executable (Chromium, Chrome, or Edge)
+                              to use instead of Electron. When specified, bypasses
+                              Electron and uses Playwright directly with the browser.
+                              Useful for testing without Electron or in CI/CD.
+                              Overrides AGENT_RESEARCH_BROWSER_EXECUTABLE env var
+                              and config file.
+  --deep-research             Enable deep research mode. The chat service performs
+                              more thorough research with multi-step web searches
+                              before responding. Supported by ChatGPT and Gemini.
+                              Note: Takes significantly longer than normal queries.
+                              Overrides AGENT_RESEARCH_DEEP_RESEARCH env var
+                              and config file.
+
+ARGUMENTS
+  None. Research brief is read from stdin.
 
 EXAMPLES
   # Submit research brief and capture response
@@ -2318,20 +2344,52 @@ EXAMPLES
   # Stream progress to stderr while capturing full response
   ah agent ask-expert --service claude --stream < brief.txt > answer.md
 
+  # Use a custom browser executable instead of Electron
+  echo "Research brief..." | ah agent ask-expert --browser-executable /usr/bin/chromium
+
+  # Use deep research mode for thorough multi-step web research
+  echo "What are the latest AI developments?" | ah agent ask-expert --service chatgpt --deep-research
+
+  # Use environment variables for defaults
+  export AGENT_RESEARCH_SERVICE=claude
+  export AGENT_RESEARCH_STREAM=true
+  echo "..." | ah agent ask-expert
+
 CONFIGURATION
-  Default service and browser profile can be configured in ah.toml:
+  Default values can be configured in ah.toml or ~/.config/agent-harbor/config.toml:
 
   [research]
   service = "chatgpt"
-  browser_profile = "research-agent"
-  timeout = "120"
+  browser-profile = "research-agent"
+  timeout = 300
+  stream = false
+  browser-executable = "/usr/bin/chromium"
+  deep-research = false
+
+  Configuration precedence (highest to lowest):
+  1. CLI arguments
+  2. Environment variables
+  3. Configuration file
+  4. Built-in defaults
+
+ENVIRONMENT VARIABLES
+  AGENT_RESEARCH_SERVICE            Default chat service (chatgpt, claude, gemini, grok)
+  AGENT_RESEARCH_PROFILE            Browser profile name for authentication
+  AGENT_BROWSER_PROFILE             Fallback browser profile if AGENT_RESEARCH_PROFILE
+                                    is not set
+  AGENT_RESEARCH_TIMEOUT            Request timeout in seconds
+  AGENT_RESEARCH_STREAM             Enable streaming output ("true" or "false")
+  AGENT_RESEARCH_BROWSER_EXECUTABLE Path to alternative browser executable
+  AGENT_RESEARCH_DEEP_RESEARCH      Enable deep research mode ("true" or "false")
 
 NOTES
-  - Requires browser automation with authenticated profile (see ah profile login)
+  - Requires browser automation with authenticated profile (see browser profiles)
   - Input is read from stdin until EOF
   - Output is written to stdout (use --stream to show progress on stderr)
   - Exit code 0 on success, non-zero on failure
   - Designed for programmatic integration with research workflows
+  - Deep research mode is only supported by ChatGPT and Gemini
+  - Browser executable option supports Chromium-based browsers: Chromium, Chrome, Edge
 ```
 
 - Filesystem (AgentFS) snapshot/branch utilities:
