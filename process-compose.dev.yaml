@@ -1,0 +1,91 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# Development services for Agent Harbor multi-tenant mode.
+#
+# This file defines services needed for local PostgreSQL development.
+# Worktree isolation is achieved through environment variables set by the
+# setup script (scripts/dev-postgres-setup.sh).
+#
+# Usage:
+#   just dev-services-start   # Start all development services
+#   just dev-services-stop    # Stop all development services
+#   just dev-services-logs    # View service logs
+
+version: '0.5'
+
+log_level: info
+
+processes:
+  # PostgreSQL setup process - runs once to initialize the database if needed
+  postgres-init:
+    command: |
+      set -e
+      if [ ! -f "$AH_DEV_PGDATA/PG_VERSION" ]; then
+        echo "Initializing PostgreSQL database at $AH_DEV_PGDATA..."
+        initdb --locale=C.UTF-8 --encoding=UTF8 --auth=trust -D "$AH_DEV_PGDATA"
+        # Configure for local development
+        echo "listen_addresses = '127.0.0.1'" >> "$AH_DEV_PGDATA/postgresql.conf"
+        echo "port = $AH_DEV_PGPORT" >> "$AH_DEV_PGDATA/postgresql.conf"
+        echo "unix_socket_directories = '$AH_DEV_PGDATA'" >> "$AH_DEV_PGDATA/postgresql.conf"
+        # Enable logging for development
+        echo "log_statement = 'all'" >> "$AH_DEV_PGDATA/postgresql.conf"
+        echo "log_connections = on" >> "$AH_DEV_PGDATA/postgresql.conf"
+        echo "log_disconnections = on" >> "$AH_DEV_PGDATA/postgresql.conf"
+      else
+        echo "PostgreSQL database already exists at $AH_DEV_PGDATA"
+      fi
+    availability:
+      restart: no
+
+  # PostgreSQL server process
+  postgres:
+    command: postgres -D "$AH_DEV_PGDATA"
+    depends_on:
+      postgres-init:
+        condition: process_completed_successfully
+    readiness_probe:
+      exec:
+        command: pg_isready -h 127.0.0.1 -p $AH_DEV_PGPORT
+      initial_delay_seconds: 1
+      period_seconds: 1
+      timeout_seconds: 5
+      success_threshold: 1
+      failure_threshold: 30
+    shutdown:
+      signal: SIGTERM
+      timeout_seconds: 30
+
+  # Database creation process - runs once after postgres is healthy
+  postgres-create-db:
+    command: |
+      set -e
+      # Create the agent_harbor database if it doesn't exist
+      if ! psql -h 127.0.0.1 -p "$AH_DEV_PGPORT" -lqt | cut -d \| -f 1 | grep -qw agent_harbor; then
+        echo "Creating agent_harbor database..."
+        createdb -h 127.0.0.1 -p "$AH_DEV_PGPORT" agent_harbor
+        echo "Database created successfully."
+      else
+        echo "Database agent_harbor already exists."
+      fi
+    depends_on:
+      postgres:
+        condition: process_healthy
+    availability:
+      restart: no
+
+  # Run database migrations
+  postgres-migrate:
+    command: |
+      set -e
+      echo "Running database migrations..."
+      # The migrations are run automatically when the app connects,
+      # but we can also run them explicitly here.
+      # For now, just verify connectivity
+      psql -h 127.0.0.1 -p "$AH_DEV_PGPORT" -d agent_harbor -c "SELECT 1"
+      echo "PostgreSQL is ready for connections at: postgres://localhost:$AH_DEV_PGPORT/agent_harbor"
+    depends_on:
+      postgres-create-db:
+        condition: process_completed_successfully
+    availability:
+      restart: no

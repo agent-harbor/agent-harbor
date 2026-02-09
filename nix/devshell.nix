@@ -103,6 +103,9 @@
           pkgs.fzf
           pkgs.sqlite # For examining the databases of Cursor and VS Code
 
+          # PostgreSQL for multi-tenant development mode
+          pkgs.postgresql_16 # PostgreSQL server and client tools
+
           # ASCII art tools for logo conversion
           pkgs.chafa
 
