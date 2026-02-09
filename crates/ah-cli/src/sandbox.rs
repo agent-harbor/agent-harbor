@@ -1374,8 +1374,14 @@ pub async fn prepare_workspace_with_fallback(
                     tracing::info!(
                         target: "ah::sandbox::agentfs",
                         socket = %effective_socket.display(),
-                        transport = if cfg!(target_os = "linux") { "fuse" } else { "interpose" },
-                        "Connecting to existing AgentFS daemon"
+                        transport = if cfg!(target_os = "linux") {
+                            "fuse"
+                        } else if cfg!(target_os = "windows") {
+                            "winfsp"
+                        } else {
+                            "interpose"
+                        },
+                        "Connecting to existing AgentFS control endpoint"
                     );
                     let mode = WorkingCopyMode::CowOverlay; // Default for socket reuse
                     match provider.prepare_writable_workspace_with_socket(
@@ -1399,8 +1405,14 @@ pub async fn prepare_workspace_with_fallback(
                                 agentfs_socket = %socket_path.display(),
                                 exec_path = %workspace.exec_path.display(),
                                 cleanup_token = %workspace.cleanup_token,
-                                transport = if cfg!(target_os = "linux") { "fuse" } else { "interpose" },
-                                "Successfully prepared AgentFS workspace with existing daemon"
+                                transport = if cfg!(target_os = "linux") {
+                                    "fuse"
+                                } else if cfg!(target_os = "windows") {
+                                    "winfsp"
+                                } else {
+                                    "interpose"
+                                },
+                                "Successfully prepared AgentFS workspace with existing control endpoint"
                             );
                             return Ok(workspace);
                         }

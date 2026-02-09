@@ -49,15 +49,20 @@ path = "../ah-fs-snapshots-traits"
 [dev-dependencies]
 ah-logging = { workspace = true, features = ["test-utils"] }
 ah-repo = { workspace = true }
+libc = "0.2"
+regex = "1.10"
+serial_test = { version = "3", features = ["file_locks"] }
+
+[target.'cfg(target_os = "windows")'.dev-dependencies]
+fs-snapshots-test-harness = { workspace = true, features = ["git", "agentfs"] }
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dev-dependencies]
 fs-snapshots-test-harness = { workspace = true, features = [
   "git",
   "zfs",
   "btrfs",
   "agentfs",
 ] }
-libc = "0.2"
-regex = "1.10"
-serial_test = { version = "3", features = ["file_locks"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 agentfs = { workspace = true }

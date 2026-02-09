@@ -467,6 +467,84 @@ fn provider_core_behavior_agentfs() {
     );
 }
 
+/// Tests AgentFS provider core behavior on Windows through the WinFSP control file.
+///
+/// This requires an existing AgentFS WinFSP mount exposing `.agentfs\\control`.
+/// The control path is resolved from:
+/// 1. `AGENTFS_CONTROL_PATH` env var
+/// 2. `<cwd>\\.agentfs\\control`
+#[cfg(all(feature = "agentfs", target_os = "windows"))]
+#[test]
+fn provider_core_behavior_agentfs_windows() {
+    use ah_fs_snapshots::{AgentFsProvider, FsSnapshotProvider};
+    use ah_fs_snapshots_traits::WorkingCopyMode;
+    use std::path::PathBuf;
+
+    let repo = std::env::current_dir().expect("current_dir");
+    let control_path = std::env::var("AGENTFS_CONTROL_PATH")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| repo.join(".agentfs").join("control"));
+
+    if !control_path.exists() {
+        let _ = writeln!(
+            io::stdout(),
+            "Skipping AgentFS Windows provider core test: control file missing at {}. \
+Set AGENTFS_CONTROL_PATH or run inside a WinFSP AgentFS mount.",
+            control_path.display()
+        );
+        return;
+    }
+
+    let provider = AgentFsProvider::new();
+    let ws = match provider.prepare_writable_workspace_with_socket(
+        &repo,
+        WorkingCopyMode::CowOverlay,
+        &control_path,
+    ) {
+        Ok(ws) => ws,
+        Err(err) => {
+            panic!(
+                "failed to prepare AgentFS workspace via Windows control path {}: {}",
+                control_path.display(),
+                err
+            );
+        }
+    };
+
+    let snap = provider
+        .snapshot_now(&ws, Some("windows-provider-core"))
+        .expect("snapshot_now should succeed on Windows control path");
+    assert!(
+        !snap.id.is_empty(),
+        "snapshot id should be non-empty after snapshot_now"
+    );
+
+    let snapshots = provider
+        .list_snapshots(&repo)
+        .expect("list_snapshots should succeed on Windows control path");
+    assert!(
+        snapshots.iter().any(|info| info.snapshot.id == snap.id),
+        "snapshot list should include the created snapshot {}",
+        snap.id
+    );
+
+    let branch = provider
+        .branch_from_snapshot(&snap, WorkingCopyMode::CowOverlay)
+        .expect("branch_from_snapshot should succeed on Windows control path");
+    assert!(
+        branch.exec_path.exists(),
+        "branched workspace path should exist: {}",
+        branch.exec_path.display()
+    );
+
+    provider
+        .cleanup(&branch.cleanup_token)
+        .expect("cleanup should succeed for branched workspace");
+    provider
+        .cleanup(&ws.cleanup_token)
+        .expect("cleanup should succeed for initial workspace");
+}
+
 #[cfg(all(feature = "agentfs", target_os = "macos"))]
 fn extract_path_from_line(line: &str) -> PathBuf {
     let path_str = line
