@@ -8,9 +8,7 @@
 
 #[cfg(test)]
 mod tests {
-    use crate::db::partitions::{
-        create_tenant_partition, drop_tenant_partition, partition_name_for_tenant,
-    };
+    use crate::db::partitions::{create_tenant_partition, drop_tenant_partition, partition_name_for_tenant};
     use ah_local_db::TenantId;
     use sqlx::PgPool;
 
@@ -42,9 +40,7 @@ mod tests {
     async fn test_create_tenant_partition_no_partitioned_tables() {
         // Skip if not in PostgreSQL test environment
         let Some(pool) = get_test_pool().await else {
-            tracing::info!(
-                "Skipping PostgreSQL partition test: TEST_DATABASE_URL not set or not PostgreSQL"
-            );
+            eprintln!("Skipping PostgreSQL partition test: TEST_DATABASE_URL not set or not PostgreSQL");
             return;
         };
 
@@ -53,11 +49,7 @@ mod tests {
         // This should succeed even if tables aren't partitioned yet
         // (the function checks if tables are partitioned before creating partitions)
         let result = create_tenant_partition(&pool, &tenant_id).await;
-        assert!(
-            result.is_ok(),
-            "create_tenant_partition should succeed: {:?}",
-            result
-        );
+        assert!(result.is_ok(), "create_tenant_partition should succeed: {:?}", result);
     }
 
     #[tokio::test]
@@ -65,25 +57,17 @@ mod tests {
         let tenant_id = TenantId::new("123e4567-e89b-12d3-a456-426614174000").unwrap();
 
         let tasks_partition = partition_name_for_tenant(&tenant_id, "tasks");
-        assert_eq!(
-            tasks_partition,
-            "tasks_tenant_123e4567e89b12d3a456426614174000"
-        );
+        assert_eq!(tasks_partition, "tasks_tenant_123e4567e89b12d3a456426614174000");
 
         let sessions_partition = partition_name_for_tenant(&tenant_id, "sessions");
-        assert_eq!(
-            sessions_partition,
-            "sessions_tenant_123e4567e89b12d3a456426614174000"
-        );
+        assert_eq!(sessions_partition, "sessions_tenant_123e4567e89b12d3a456426614174000");
     }
 
     #[tokio::test]
     async fn test_drop_tenant_partition_idempotent() {
         // Skip if not in PostgreSQL test environment
         let Some(pool) = get_test_pool().await else {
-            tracing::info!(
-                "Skipping PostgreSQL partition test: TEST_DATABASE_URL not set or not PostgreSQL"
-            );
+            eprintln!("Skipping PostgreSQL partition test: TEST_DATABASE_URL not set or not PostgreSQL");
             return;
         };
 
@@ -91,28 +75,18 @@ mod tests {
 
         // Dropping non-existent partitions should be idempotent (no error)
         let result = drop_tenant_partition(&pool, &tenant_id).await;
-        assert!(
-            result.is_ok(),
-            "drop_tenant_partition should be idempotent: {:?}",
-            result
-        );
+        assert!(result.is_ok(), "drop_tenant_partition should be idempotent: {:?}", result);
 
         // Dropping again should also succeed
         let result = drop_tenant_partition(&pool, &tenant_id).await;
-        assert!(
-            result.is_ok(),
-            "drop_tenant_partition should be idempotent on second call: {:?}",
-            result
-        );
+        assert!(result.is_ok(), "drop_tenant_partition should be idempotent on second call: {:?}", result);
     }
 
     #[tokio::test]
     async fn test_create_and_drop_partition_lifecycle() {
         // Skip if not in PostgreSQL test environment
         let Some(pool) = get_test_pool().await else {
-            tracing::info!(
-                "Skipping PostgreSQL partition test: TEST_DATABASE_URL not set or not PostgreSQL"
-            );
+            eprintln!("Skipping PostgreSQL partition test: TEST_DATABASE_URL not set or not PostgreSQL");
             return;
         };
 
@@ -130,13 +104,7 @@ mod tests {
     #[tokio::test]
     async fn test_partition_name_valid_postgres_identifier() {
         let tenant_id = TenantId::new("123e4567-e89b-12d3-a456-426614174000").unwrap();
-        let tables = vec![
-            "tasks",
-            "sessions",
-            "events",
-            "fs_snapshots",
-            "audit_events",
-        ];
+        let tables = vec!["tasks", "sessions", "events", "fs_snapshots", "audit_events"];
 
         for table in tables {
             let partition_name = partition_name_for_tenant(&tenant_id, table);
@@ -171,9 +139,6 @@ mod tests {
         let tenant_id = TenantId::default(); // 00000000-0000-0000-0000-000000000000
         let partition_name = partition_name_for_tenant(&tenant_id, "tasks");
 
-        assert_eq!(
-            partition_name,
-            "tasks_tenant_00000000000000000000000000000000"
-        );
+        assert_eq!(partition_name, "tasks_tenant_00000000000000000000000000000000");
     }
 }

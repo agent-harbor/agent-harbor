@@ -64,8 +64,8 @@
 //! - https://www.postgresql.org/docs/current/high-availability.html
 
 use sqlx::PgPool;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 
 /// Configuration for read replica pools.
 #[derive(Debug, Clone, Default)]
@@ -216,11 +216,7 @@ impl ReplicaAwarePool {
                     replicas.push(pool);
                 }
                 Err(e) => {
-                    log::warn!(
-                        "Failed to connect to replica {}: {}. Skipping.",
-                        Self::sanitize_url(url),
-                        e
-                    );
+                    log::warn!("Failed to connect to replica {}: {}. Skipping.", Self::sanitize_url(url), e);
                 }
             }
         }
@@ -396,10 +392,7 @@ mod tests {
 
     #[test]
     fn test_replica_config_new() {
-        let urls = vec![
-            "postgres://r1/db".to_string(),
-            "postgres://r2/db".to_string(),
-        ];
+        let urls = vec!["postgres://r1/db".to_string(), "postgres://r2/db".to_string()];
         let config = ReplicaConfig::new(urls.clone());
         assert_eq!(config.replica_urls, urls);
         assert_eq!(config.max_connections_per_replica, 10);
@@ -459,14 +452,8 @@ mod tests {
     fn test_sanitize_url() {
         // Test password removal
         let sanitized = ReplicaAwarePool::sanitize_url("postgres://user:password@host/db");
-        assert!(
-            sanitized.contains("***"),
-            "Password should be replaced with ***"
-        );
-        assert!(
-            !sanitized.contains("password"),
-            "Password should not be visible"
-        );
+        assert!(sanitized.contains("***"), "Password should be replaced with ***");
+        assert!(!sanitized.contains("password"), "Password should not be visible");
 
         // Test URL without password
         assert_eq!(
@@ -476,6 +463,9 @@ mod tests {
 
         // Test URL with user but no password - no change expected
         let url_no_pass = "postgres://user@host/db";
-        assert_eq!(ReplicaAwarePool::sanitize_url(url_no_pass), url_no_pass);
+        assert_eq!(
+            ReplicaAwarePool::sanitize_url(url_no_pass),
+            url_no_pass
+        );
     }
 }
