@@ -13,6 +13,7 @@
 root-dir := justfile_directory()
 
 set shell := ["./scripts/nix-env.sh", "-c"]
+set windows-shell := ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "./scripts/pixi-env.ps1"]
 
 # Define REPOMIX_OUT_DIR with a default value
 REPOMIX_OUT_DIR := env('REPOMIX_OUT_DIR', 'repomix')
@@ -96,6 +97,29 @@ CARGO_BUILD_RUST_TEST_BINARIES := \
   CARGO_BUILD_AH_ACCESS_POINTD + " " + \
   CARGO_BUILD_CGROUP_ENFORCEMENT_TESTS + " " + \
   CARGO_BUILD_OVERLAY_ENFORCEMENT_TESTS
+
+# Windows currently excludes AgentFS/FUSE-oriented packages until AgentFS core
+# platform abstraction is completed.
+CARGO_BUILD_RUST_TEST_BINARIES_WINDOWS := \
+  CARGO_BUILD_SBX_HELPER + " " + \
+  CARGO_BUILD_AGENT_ACTIVITY_INTEGRATION + " " + \
+  CARGO_BUILD_E2E_CALL_REAL_SHIM + " " + \
+  CARGO_BUILD_E2E_SHIM_A + " " + \
+  CARGO_BUILD_E2E_SHIM_B + " " + \
+  CARGO_BUILD_AH_COMMAND_TRACE_SHIM
+
+RUST_TEST_EXCLUDES_WINDOWS := \
+  "--exclude ah-cli --exclude ah-fs-snapshots " + \
+  "--exclude agentfs --exclude agentfs-backstore-macos --exclude agentfs-concurrency-stress-tests " + \
+  "--exclude agentfs-client --exclude agentfs-core --exclude agentfs-daemon --exclude agentfs-e2e-tests --exclude agentfs-ffi " + \
+  "--exclude agentfs-fskit-bridge --exclude agentfs-fskit-host --exclude agentfs-fuse-host " + \
+  "--exclude agentfs-fuse-stress --exclude agentfs-interpose-shim --exclude agentfs-winfsp-host " + \
+  "--exclude ah-fs-snapshots-daemon --exclude fs-snapshots-test-harness --exclude tests-agentfs-daemon-backstore-integration"
+
+CARGO_BUILD_RUST_TEST_BINARIES_PLATFORM := if os_family() == "windows" { CARGO_BUILD_RUST_TEST_BINARIES_WINDOWS } else { CARGO_BUILD_RUST_TEST_BINARIES }
+RUST_TEST_EXCLUDES_PLATFORM := if os_family() == "windows" { "" } else { "" }
+RUST_TEST_SELECTOR_WINDOWS := "-p ah-command-trace-e2e-tests -p ah-command-trace-server -p ah-command-trace-client -p ah-command-trace-proto -p stackable-hooks -p ah-core -p ah-agents"
+RUST_TEST_SELECTOR_PLATFORM := if os_family() == "windows" { RUST_TEST_SELECTOR_WINDOWS } else { "--workspace" }
 
 # IMPORTANT: Never use long scripts in Justfile recipes!
 # Long scripts set a custom shell, overriding our nix-env.sh setting.
@@ -419,7 +443,7 @@ check:
 
 # Build all test binaries needed for Rust workspace tests
 build-rust-test-binaries: build-fuse-test-binaries
-    cargo build {{CARGO_BUILD_RUST_TEST_BINARIES}}
+    cargo build {{CARGO_BUILD_RUST_TEST_BINARIES_PLATFORM}}
 
 # Clean up the CI skipped tests directory before running tests
 # This ensures we start with a fresh slate for tracking skipped tests
@@ -440,20 +464,20 @@ report-skipped-tests-github:
 
 # Run Rust tests
 test-rust *args: clean-ci-skipped-tests build-rust-test-binaries
-    CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" cargo nextest run --workspace {{args}}; \
+    CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" cargo nextest run {{RUST_TEST_SELECTOR_PLATFORM}} {{RUST_TEST_EXCLUDES_PLATFORM}} {{args}}; \
     status=$?; \
     "{{root-dir}}/scripts/collect-skipped-tests.sh" --format=text 2>/dev/null || true; \
     exit $status
 
 test-rust-single *args: clean-ci-skipped-tests build-rust-test-binaries
-    CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" cargo nextest run --workspace --profile single {{args}}; \
+    CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" cargo nextest run {{RUST_TEST_SELECTOR_PLATFORM}} {{RUST_TEST_EXCLUDES_PLATFORM}} --profile single {{args}}; \
     status=$?; \
     "{{root-dir}}/scripts/collect-skipped-tests.sh" --format=text 2>/dev/null || true; \
     exit $status
 
 # Run Rust tests with verbose output
 test-rust-verbose *args: clean-ci-skipped-tests build-rust-test-binaries
-    CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" cargo nextest run --workspace --verbose {{args}}; \
+    CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" cargo nextest run {{RUST_TEST_SELECTOR_PLATFORM}} {{RUST_TEST_EXCLUDES_PLATFORM}} --verbose {{args}}; \
     status=$?; \
     "{{root-dir}}/scripts/collect-skipped-tests.sh" --format=text 2>/dev/null || true; \
     exit $status
@@ -463,7 +487,7 @@ test-rust-verbose *args: clean-ci-skipped-tests build-rust-test-binaries
 # Example: just test-rust-shard 1 3  (runs shard 1 of 3)
 # NOTE: For sharded CI, don't clean skipped tests here - clean once at start of CI run
 test-rust-shard shard total *args: build-rust-test-binaries
-    CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" cargo nextest run --workspace --partition hash:{{shard}}/{{total}} {{args}}
+    CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" cargo nextest run {{RUST_TEST_SELECTOR_PLATFORM}} {{RUST_TEST_EXCLUDES_PLATFORM}} --partition hash:{{shard}}/{{total}} {{args}}
 
 # Run ACP client-focused tests (Milestone 1 scaffold)
 test-acp-client:
@@ -724,7 +748,7 @@ insta-check:
 
 # Lint Rust code
 lint-rust:
-    cargo clippy --workspace
+    cargo clippy {{RUST_TEST_SELECTOR_PLATFORM}}
 
 # Format Rust code
 fmt-rust:
@@ -2747,7 +2771,7 @@ VENV_HARBOR := EVALS_VENV_DIR / "harbor"
 
 # LD_LIBRARY_PATH setup for pip packages with native extensions (numpy, pyarrow, etc.)
 # This ensures libstdc++.so.6 is available on NixOS even if direnv hasn't been reloaded
-EVALS_LD_LIBRARY_PATH := `c++ --print-file-name=libstdc++.so.6 | xargs dirname`
+EVALS_LD_LIBRARY_PATH := if os_family() == "windows" { "" } else { `c++ --print-file-name=libstdc++.so.6 | xargs dirname` }
 
 # Helper to run Python with proper LD_LIBRARY_PATH for native extensions
 [private]
