@@ -1157,6 +1157,22 @@ pub trait TaskManager: Send + Sync {
     fn task_events_receiver(&self, task_id: &str)
     -> tokio::sync::broadcast::Receiver<SessionEvent>;
 
+    /// Get a watch-channel receiver for the latest task status.
+    ///
+    /// Unlike `task_events_receiver()` (broadcast channel, can lag), the watch channel
+    /// uses latest-value semantics: receivers always see the most recent `TaskState`
+    /// regardless of how fast events arrive. This is used by TUI consumers to recover
+    /// after a `RecvError::Lagged` on the broadcast channel.
+    ///
+    /// Returns `None` if the implementation doesn't support watch channels (e.g. REST)
+    /// or if no task with the given ID exists.
+    fn task_status_watcher(
+        &self,
+        _task_id: &str,
+    ) -> Option<tokio::sync::watch::Receiver<TaskState>> {
+        None
+    }
+
     /// Get initial set of tasks to display in the UI
     ///
     /// Returns separate collections for draft tasks and completed tasks that should be shown

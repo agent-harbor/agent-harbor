@@ -1556,6 +1556,10 @@ impl ViewModel {
                                         let mut receiver = task_manager_for_session
                                             .task_events_receiver(&session_id);
 
+                                        // Get the watch-channel for lag recovery (latest-value semantics)
+                                        let status_watch_rx = task_manager_for_session
+                                            .task_status_watcher(&session_id);
+
                                         // Start a loop to consume events and directly update the task card
                                         loop {
                                             #[allow(unreachable_patterns)]
@@ -1586,12 +1590,28 @@ impl ViewModel {
                                                 break;
                                             }
                                             Err(
-                                                tokio::sync::broadcast::error::RecvError::Lagged(_),
+                                                tokio::sync::broadcast::error::RecvError::Lagged(n),
                                             ) => {
-                                                debug!(
-                                                    "Event receiver lagged for session {}, continuing",
-                                                    session_id
+                                                tracing::warn!(
+                                                    "Event receiver lagged for session {}, dropped {} events",
+                                                    session_id, n
                                                 );
+                                                // Recover current status from the watch channel
+                                                if let Some(ref watch_rx) = status_watch_rx {
+                                                    let latest_status = *watch_rx.borrow();
+                                                    if let Ok(mut task_card) =
+                                                        task_card_for_session.lock()
+                                                    {
+                                                        task_card.process_task_event_for_session(
+                                                            &session_id,
+                                                            SessionEvent::Status {
+                                                                status: latest_status,
+                                                                ts: chrono::Utc::now(),
+                                                            },
+                                                            &settings_for_session,
+                                                        );
+                                                    }
+                                                }
                                                 continue;
                                             }
                                             Err(e) => {
