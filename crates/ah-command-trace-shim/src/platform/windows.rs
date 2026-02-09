@@ -10,10 +10,13 @@ use ah_command_trace_proto::{CommandChunk, CommandStart};
 use ctor::ctor;
 use std::cell::RefCell;
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::SystemTime;
 use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE};
 use windows_sys::Win32::System::Threading::PROCESS_INFORMATION;
+
+static INITIAL_START_SENT: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
 static IN_TRACE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -121,6 +124,7 @@ fn initialize_client() -> Result<(), Box<dyn std::error::Error>> {
             CLIENT.with(|slot| {
                 *slot.borrow_mut() = Some(client);
             });
+            send_initial_self_start_if_needed();
             core::log_message(&state_clone, "command trace client initialized");
             debug("initialize_client: end ok");
             Ok(())
@@ -167,6 +171,43 @@ fn send_command_start(command_start: CommandStart) {
     }
 
     let _ = sent;
+}
+
+fn send_initial_self_start_if_needed() {
+    if INITIAL_START_SENT.swap(true, Ordering::SeqCst) {
+        return;
+    }
+
+    let pid = std::process::id();
+    let executable = std::env::current_exe()
+        .ok()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "<unknown>".to_string())
+        .into_bytes();
+    let args = std::env::args()
+        .skip(1)
+        .map(|a| a.into_bytes())
+        .collect::<Vec<Vec<u8>>>();
+    let cwd = std::env::current_dir()
+        .ok()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "<unknown>".to_string())
+        .into_bytes();
+
+    CLIENT.with(|slot| {
+        if let Some(client) = slot.borrow_mut().as_mut() {
+            let _ = client.send_command_start(CommandStart {
+                command_id: 0,
+                pid,
+                ppid: 0,
+                cwd,
+                executable,
+                args,
+                env: Vec::new(),
+                start_time_ns: now_ns(),
+            });
+        }
+    });
 }
 
 fn send_command_chunk(stream_type: u8, data: &[u8]) {
