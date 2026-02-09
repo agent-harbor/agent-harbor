@@ -24,4 +24,6 @@ tempfile = { workspace = true }
 
 # WinFsp dependencies (Windows only)
 [target.'cfg(target_os = "windows")'.dependencies]
-winfsp = "0.11"
+winfsp = { version = "0.11", default-features = false, features = ["stable", "windows-rs"] }
+winfsp-sys = "0.2"
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
