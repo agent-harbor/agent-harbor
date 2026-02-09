@@ -43,7 +43,7 @@ import {
 } from '../../../components/task-details/mock-data';
 import type { ModifiedFile } from '../../../components/task-details/file-types';
 import { ModifiedFiles } from '../../../components/task-details/ModifiedFiles';
-import { AgentActivity } from '../../../components/task-details/AgentActivity';
+import { ActivityTimeline } from '../../../components/task-details/ActivityTimeline';
 import { ChatBox } from '../../../components/task-details/ChatBox';
 import { FileDiff } from '../../../components/task-details/FileDiff';
 import { useSessionDetails } from '../../../hooks/useSessionDetails';
@@ -226,7 +226,7 @@ export default function TaskDetailsPage() {
               onStatusFilterChange={setStatusFilter}
               onFileSelect={file => handleFileClick(file.path)}
             />
-            <AgentActivity />
+            <ActivityTimeline sessionId={taskId() ?? ''} class="flex-1 min-h-0" />
             <ChatBox />
           </div>
           <div class="w-7/10 bg-[#0d1117]">
