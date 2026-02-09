@@ -125,6 +125,7 @@ describe('M0.6: ActivityTimeline Component Tests', () => {
     connectionState: 'connected',
     error: null,
     isAutoFollowPaused: false,
+    unseenEventCount: 0,
     onEventSelect: vi.fn(),
     onJumpToLatest: vi.fn(),
     onScroll: vi.fn(),
@@ -665,6 +666,151 @@ describe('M0.6: ActivityTimeline Component Tests', () => {
       const badge = screen.getByTestId('connection-status-badge');
       expect(badge.getAttribute('role')).toBe('status');
       expect(badge.getAttribute('aria-live')).toBe('polite');
+    });
+  });
+
+  // ===========================================================================
+  // M16: Auto-scroll and Auto-follow View Layer Integration Tests
+  // ===========================================================================
+
+  describe('M16: Auto-scroll and Auto-follow', () => {
+    it('test_auto_follow_pauses_on_scroll_up: shows paused indicator when auto-follow paused', () => {
+      // Verifies isAutoFollowPaused shows the paused indicator
+      const cards: ActivityCard[] = [createTestCard({ id: 'card-1' })];
+      const timeline = createTimelineWithCards(cards);
+      const props = createViewProps({
+        timeline,
+        isAutoFollowPaused: true,
+      });
+
+      render(() => <ActivityTimelineView {...props} />);
+
+      const pausedIndicator = screen.getByTestId('auto-follow-paused-indicator');
+      expect(pausedIndicator).toBeTruthy();
+      expect(pausedIndicator.textContent).toContain('Auto-follow paused');
+    });
+
+    it('test_auto_follow_resumes_at_bottom: hides paused indicator when auto-follow active', () => {
+      // Verifies paused indicator is hidden when auto-follow is active
+      const cards: ActivityCard[] = [createTestCard({ id: 'card-1' })];
+      const timeline = createTimelineWithCards(cards);
+      const props = createViewProps({
+        timeline,
+        isAutoFollowPaused: false,
+      });
+
+      render(() => <ActivityTimelineView {...props} />);
+
+      const pausedIndicator = screen.queryByTestId('auto-follow-paused-indicator');
+      expect(pausedIndicator).toBeFalsy();
+    });
+
+    it('test_new_events_indicator_when_paused: shows unseen event count on jump button', () => {
+      // Verifies "New events" indicator shows when paused with new events
+      const cards: ActivityCard[] = [createTestCard({ id: 'card-1' })];
+      const timeline = createTimelineWithCards(cards);
+      const props = createViewProps({
+        timeline,
+        isAutoFollowPaused: true,
+        unseenEventCount: 3,
+      });
+
+      render(() => <ActivityTimelineView {...props} />);
+
+      const unseenBadge = screen.getByTestId('unseen-event-count');
+      expect(unseenBadge).toBeTruthy();
+      expect(unseenBadge.textContent).toBe('3');
+    });
+
+    it('does not show unseen count when zero', () => {
+      const cards: ActivityCard[] = [createTestCard({ id: 'card-1' })];
+      const timeline = createTimelineWithCards(cards);
+      const props = createViewProps({
+        timeline,
+        isAutoFollowPaused: true,
+        unseenEventCount: 0,
+      });
+
+      render(() => <ActivityTimelineView {...props} />);
+
+      const unseenBadge = screen.queryByTestId('unseen-event-count');
+      expect(unseenBadge).toBeFalsy();
+    });
+
+    it('jump button aria-label includes event count when unseen events exist', () => {
+      const cards: ActivityCard[] = [createTestCard({ id: 'card-1' })];
+      const timeline = createTimelineWithCards(cards);
+      const props = createViewProps({
+        timeline,
+        isAutoFollowPaused: true,
+        unseenEventCount: 5,
+      });
+
+      render(() => <ActivityTimelineView {...props} />);
+
+      const jumpButton = screen.getByTestId('jump-to-latest-button');
+      expect(jumpButton.getAttribute('aria-label')).toBe('Jump to latest activity (5 new events)');
+    });
+
+    it('jump button aria-label singular for one event', () => {
+      const cards: ActivityCard[] = [createTestCard({ id: 'card-1' })];
+      const timeline = createTimelineWithCards(cards);
+      const props = createViewProps({
+        timeline,
+        isAutoFollowPaused: true,
+        unseenEventCount: 1,
+      });
+
+      render(() => <ActivityTimelineView {...props} />);
+
+      const jumpButton = screen.getByTestId('jump-to-latest-button');
+      expect(jumpButton.getAttribute('aria-label')).toBe('Jump to latest activity (1 new event)');
+    });
+
+    it('paused indicator has correct aria attributes', () => {
+      const cards: ActivityCard[] = [createTestCard({ id: 'card-1' })];
+      const timeline = createTimelineWithCards(cards);
+      const props = createViewProps({
+        timeline,
+        isAutoFollowPaused: true,
+      });
+
+      render(() => <ActivityTimelineView {...props} />);
+
+      const indicator = screen.getByTestId('auto-follow-paused-indicator');
+      expect(indicator.getAttribute('role')).toBe('status');
+      expect(indicator.getAttribute('aria-label')).toBe('Auto-follow paused');
+    });
+
+    it('jump button positioned at bottom-center', () => {
+      const cards: ActivityCard[] = [createTestCard({ id: 'card-1' })];
+      const timeline = createTimelineWithCards(cards);
+      const props = createViewProps({
+        timeline,
+        isAutoFollowPaused: true,
+      });
+
+      render(() => <ActivityTimelineView {...props} />);
+
+      const jumpButton = screen.getByTestId('jump-to-latest-button');
+      // Verify it has the positioning classes for bottom-center
+      expect(jumpButton.classList.contains('absolute')).toBe(true);
+      expect(jumpButton.classList.contains('bottom-4')).toBe(true);
+      expect(jumpButton.classList.contains('left-1/2')).toBe(true);
+      expect(jumpButton.classList.contains('-translate-x-1/2')).toBe(true);
+    });
+
+    it('neither paused indicator nor jump button shown when timeline is empty', () => {
+      const timeline = new ActivityTimelineVM({});
+      const props = createViewProps({
+        timeline,
+        isAutoFollowPaused: true,
+      });
+
+      render(() => <ActivityTimelineView {...props} />);
+
+      expect(screen.queryByTestId('auto-follow-paused-indicator')).toBeFalsy();
+      expect(screen.queryByTestId('jump-to-latest-button')).toBeFalsy();
     });
   });
 });
