@@ -335,8 +335,16 @@ pub fn key_event_to_bytes_with_features(
                     letter
                 )
             } else {
-                // Normal cursor mode: CSI [ 1 <mods> <letter>
-                format!("\x1b[1{}{}", mod_suffix(mods), letter)
+                // Normal cursor mode: CSI with optional modifier parameter.
+                // Unmodified: ESC [ A (just the letter — readline and most shells
+                // require this exact form for arrow keys).
+                // With modifiers: ESC [ 1 ; <mod> A (xterm-style modifier encoding).
+                let suffix = mod_suffix(mods);
+                if suffix.is_empty() {
+                    format!("\x1b[{}", letter)
+                } else {
+                    format!("\x1b[1{}{}", suffix, letter)
+                }
             };
             Some(seq.into_bytes())
         }
@@ -348,7 +356,14 @@ pub fn key_event_to_bytes_with_features(
                 KeyCode::End => 'F',
                 _ => unreachable!(),
             };
-            let seq = format!("\x1b[1{}{}", mod_suffix(mods), letter);
+            // Unmodified: ESC [ H / ESC [ F (standard xterm-style).
+            // With modifiers: ESC [ 1 ; <mod> H / ESC [ 1 ; <mod> F.
+            let suffix = mod_suffix(mods);
+            let seq = if suffix.is_empty() {
+                format!("\x1b[{}", letter)
+            } else {
+                format!("\x1b[1{}{}", suffix, letter)
+            };
             Some(seq.into_bytes())
         }
 
@@ -402,5 +417,105 @@ pub fn key_event_to_bytes_with_features(
         }
 
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    /// Regression: unmodified arrow keys must emit the short CSI form (e.g., `ESC [ A`)
+    /// that readline and most shells recognize. The longer `ESC [ 1 A` form was echoed
+    /// as literal `^[[1A` by bash, breaking prompt history and cursor movement.
+    #[test]
+    fn arrow_keys_emit_short_csi_without_modifiers() {
+        let log = std::fs::File::create("/tmp/ah-test-arrow-key-bytes.log").unwrap();
+        let _guard = log;
+
+        // Normal cursor mode (app_cursor_mode = false)
+        let up = KeyEvent::new(KeyCode::Up, KeyModifiers::NONE);
+        assert_eq!(
+            key_event_to_bytes_with_features(&up, false),
+            Some(b"\x1b[A".to_vec()),
+            "Up arrow (normal mode) must be ESC [ A"
+        );
+
+        let down = KeyEvent::new(KeyCode::Down, KeyModifiers::NONE);
+        assert_eq!(
+            key_event_to_bytes_with_features(&down, false),
+            Some(b"\x1b[B".to_vec()),
+            "Down arrow (normal mode) must be ESC [ B"
+        );
+
+        let right = KeyEvent::new(KeyCode::Right, KeyModifiers::NONE);
+        assert_eq!(
+            key_event_to_bytes_with_features(&right, false),
+            Some(b"\x1b[C".to_vec()),
+            "Right arrow (normal mode) must be ESC [ C"
+        );
+
+        let left = KeyEvent::new(KeyCode::Left, KeyModifiers::NONE);
+        assert_eq!(
+            key_event_to_bytes_with_features(&left, false),
+            Some(b"\x1b[D".to_vec()),
+            "Left arrow (normal mode) must be ESC [ D"
+        );
+    }
+
+    /// Arrow keys with modifiers must include the xterm modifier parameter.
+    #[test]
+    fn arrow_keys_emit_modifier_parameter() {
+        let log = std::fs::File::create("/tmp/ah-test-arrow-key-modifiers.log").unwrap();
+        let _guard = log;
+
+        let shift_up = KeyEvent::new(KeyCode::Up, KeyModifiers::SHIFT);
+        assert_eq!(
+            key_event_to_bytes_with_features(&shift_up, false),
+            Some(b"\x1b[1;2A".to_vec()),
+            "Shift+Up must be ESC [ 1 ; 2 A"
+        );
+
+        let ctrl_right = KeyEvent::new(KeyCode::Right, KeyModifiers::CONTROL);
+        assert_eq!(
+            key_event_to_bytes_with_features(&ctrl_right, false),
+            Some(b"\x1b[1;5C".to_vec()),
+            "Ctrl+Right must be ESC [ 1 ; 5 C"
+        );
+    }
+
+    /// Application cursor mode sends ESC O <letter> for unmodified arrows.
+    #[test]
+    fn arrow_keys_application_cursor_mode() {
+        let log = std::fs::File::create("/tmp/ah-test-arrow-key-app-cursor.log").unwrap();
+        let _guard = log;
+
+        let up = KeyEvent::new(KeyCode::Up, KeyModifiers::NONE);
+        assert_eq!(
+            key_event_to_bytes_with_features(&up, true),
+            Some(b"\x1bOA".to_vec()),
+            "Up arrow (app cursor mode) must be ESC O A"
+        );
+    }
+
+    /// Home/End keys without modifiers must emit the short form.
+    #[test]
+    fn home_end_emit_short_csi_without_modifiers() {
+        let log = std::fs::File::create("/tmp/ah-test-home-end-bytes.log").unwrap();
+        let _guard = log;
+
+        let home = KeyEvent::new(KeyCode::Home, KeyModifiers::NONE);
+        assert_eq!(
+            key_event_to_bytes_with_features(&home, false),
+            Some(b"\x1b[H".to_vec()),
+            "Home must be ESC [ H"
+        );
+
+        let end = KeyEvent::new(KeyCode::End, KeyModifiers::NONE);
+        assert_eq!(
+            key_event_to_bytes_with_features(&end, false),
+            Some(b"\x1b[F".to_vec()),
+            "End must be ESC [ F"
+        );
     }
 }

@@ -1331,3 +1331,95 @@ fn session_review_arrow_keys_are_claimed() {
         "Tab must be claimed in SessionReview mode"
     );
 }
+
+/// Regression test: `update_row_metadata_with_autofollow()` must keep scroll_offset at
+/// the bottom on every render frame when auto_follow is enabled.
+///
+/// In record.rs, the render loop calls `update_row_metadata_with_autofollow()` — NOT
+/// `handle_tick()` — to synchronize the scroll position. Before the fix, this function
+/// compared `total_rows()` against a `previous_total` captured in the *same* synchronous
+/// call, so the condition was always false and `scroll_to_bottom()` was never invoked.
+/// This caused the status bar to show a stale scroll position (e.g. "Scroll: 49/709"
+/// instead of the bottom) and broke scroll-up interactions in LiveRecording mode.
+///
+/// The test feeds data directly to the terminal state (bypassing `feed_lines` which
+/// triggers `handle_tick`) to isolate the `update_row_metadata_with_autofollow` path.
+#[test]
+fn auto_follow_keeps_scroll_offset_at_bottom_on_render() {
+    let log = std::fs::File::create("/tmp/ah-test-auto-follow-scroll-sync.log").unwrap();
+    let _guard = log;
+
+    use ah_tui::viewer::{ViewerConfig, update_row_metadata_with_autofollow};
+
+    let mut vm = create_test_view_model(80, 24, 1000);
+    let config = ViewerConfig {
+        terminal_cols: 80,
+        terminal_rows: 24,
+        scrollback: 1000,
+        gutter: GutterConfig::default(),
+        is_replay_mode: false,
+    };
+
+    // Feed data directly to terminal state WITHOUT triggering handle_tick.
+    // This simulates the record.rs path where PTY data arrives and is processed,
+    // then update_row_metadata_with_autofollow is called on the next render frame.
+    {
+        let mut ts = vm.recording_terminal_state.borrow_mut();
+        for i in 0..100 {
+            let data = format!("Line {}\n", i);
+            ts.process_data(data.as_bytes());
+        }
+    }
+
+    // auto_follow should still be true (no user scroll interaction)
+    assert!(vm.auto_follow, "auto_follow should be true initially");
+
+    // scroll_offset is 0 because handle_tick was never called
+    assert_eq!(
+        vm.scroll_offset.as_usize(),
+        0,
+        "scroll_offset should be 0 before render cycle (no Tick dispatched)"
+    );
+
+    // Simulate a render cycle — this is what record.rs calls on every frame
+    update_row_metadata_with_autofollow(&mut vm, &config);
+
+    // After the render cycle, scroll_offset must be at the bottom
+    let viewport_height = vm.display_rows() as usize;
+    let expected_bottom = vm.total_rows().saturating_sub(viewport_height);
+    assert_eq!(
+        vm.scroll_offset.as_usize(),
+        expected_bottom,
+        "scroll_offset must be at the bottom after auto-follow render: \
+         expected {} (total_rows={}, viewport={}), got {}",
+        expected_bottom,
+        vm.total_rows(),
+        viewport_height,
+        vm.scroll_offset.as_usize()
+    );
+
+    // auto_follow should still be true
+    assert!(
+        vm.auto_follow,
+        "auto_follow should remain true after scroll_to_bottom"
+    );
+
+    // Add more content directly and render again — scroll should track the new bottom
+    {
+        let mut ts = vm.recording_terminal_state.borrow_mut();
+        for i in 100..120 {
+            let data = format!("More line {}\n", i);
+            ts.process_data(data.as_bytes());
+        }
+    }
+    update_row_metadata_with_autofollow(&mut vm, &config);
+
+    let new_expected = vm.total_rows().saturating_sub(viewport_height);
+    assert_eq!(
+        vm.scroll_offset.as_usize(),
+        new_expected,
+        "scroll_offset must track new bottom after more content: expected {}, got {}",
+        new_expected,
+        vm.scroll_offset.as_usize()
+    );
+}

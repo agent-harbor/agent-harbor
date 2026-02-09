@@ -1390,9 +1390,7 @@ controlling TTY is available for tmux.",
                     "copy-selection",
                 ])
                 .status()
-                .with_context(|| {
-                    format!("Failed to bind tmux MouseDragEnd1Pane in {table}")
-                })?;
+                .with_context(|| format!("Failed to bind tmux MouseDragEnd1Pane in {table}"))?;
             if !status.success() {
                 anyhow::bail!("tmux bind-key failed for MouseDragEnd1Pane in {table}");
             }
@@ -1992,11 +1990,13 @@ printf '%s\n' "$*" >> "$FAKE_TMUX_LOG_FILE"
         // MouseDragEnd1Pane: keep copy-mode open after text selection (copy-selection
         // without cancel) so the visual highlight persists after mouse release.
         assert!(
-            tmux_log.contains("bind-key -T copy-mode MouseDragEnd1Pane send-keys -X copy-selection"),
+            tmux_log
+                .contains("bind-key -T copy-mode MouseDragEnd1Pane send-keys -X copy-selection"),
             "expected MouseDragEnd1Pane in copy-mode to use copy-selection (log: {log_hint})"
         );
         assert!(
-            tmux_log.contains("bind-key -T copy-mode-vi MouseDragEnd1Pane send-keys -X copy-selection"),
+            tmux_log
+                .contains("bind-key -T copy-mode-vi MouseDragEnd1Pane send-keys -X copy-selection"),
             "expected MouseDragEnd1Pane in copy-mode-vi to use copy-selection (log: {log_hint})"
         );
 
