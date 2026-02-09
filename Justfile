@@ -2871,6 +2871,53 @@ stats-test-catalog-json *args:
 start-rest-server-test:
     cargo run -p ah-rest-server --bin ah-rest-server -- --config configs/rest-server-test.toml
 
+# ============================================================================
+# PostgreSQL Development Environment
+# ============================================================================
+# These targets manage a local PostgreSQL instance for multi-tenant development.
+# Each git worktree gets its own isolated database to prevent migration conflicts.
+
+# Start PostgreSQL and other development services
+# The database is isolated per git worktree to prevent schema conflicts.
+dev-services-start:
+    @echo "Setting up PostgreSQL development environment..."
+    @source ./scripts/dev-postgres-setup.sh && \
+        process-compose -f process-compose.dev.yaml up -d
+    @echo "Development services started. Use 'just dev-services-logs' to view logs."
+
+# Stop PostgreSQL and other development services
+dev-services-stop:
+    @source ./scripts/dev-postgres-setup.sh && \
+        process-compose -f process-compose.dev.yaml down
+    @echo "Development services stopped."
+
+# View development services logs
+dev-services-logs:
+    @source ./scripts/dev-postgres-setup.sh && \
+        process-compose -f process-compose.dev.yaml logs -f
+
+# Show development services status
+dev-services-status:
+    @source ./scripts/dev-postgres-setup.sh && \
+        process-compose -f process-compose.dev.yaml ps
+
+# Print the PostgreSQL connection URL for this worktree
+dev-postgres-url:
+    @source ./scripts/dev-postgres-setup.sh && \
+        echo "$AH_DEV_DATABASE_URL"
+
+# Connect to the development PostgreSQL database with psql
+dev-psql:
+    @source ./scripts/dev-postgres-setup.sh && \
+        psql -h "$AH_DEV_PGHOST" -p "$AH_DEV_PGPORT" -d agent_harbor
+
+# Run the REST server in multi-tenant mode with local PostgreSQL
+start-rest-server-multi-tenant:
+    @source ./scripts/dev-postgres-setup.sh && \
+        DATABASE_URL="$AH_DEV_DATABASE_URL" \
+        cargo run -p ah-rest-server --bin ah-rest-server -- \
+            --config configs/rest-server-test.toml
+
 # Run manual test of M12 basic execution environment
 # See scripts/test-m12-basic-execution.sh for details
 test-m12-basic-execution:
