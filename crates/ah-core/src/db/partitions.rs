@@ -140,13 +140,7 @@ pub async fn create_tenant_partition(pool: &PgPool, tenant_id: &TenantId) -> cra
     // List of tables that support tenant partitioning
     // Note: Currently, tables are not partitioned by default. This is prepared
     // for future use when we enable native PostgreSQL partitioning.
-    let tables = vec![
-        "tasks",
-        "sessions",
-        "events",
-        "fs_snapshots",
-        "audit_events",
-    ];
+    let tables = vec!["tasks", "sessions", "events", "fs_snapshots", "audit_events"];
 
     for table in tables {
         let partition_name = partition_name_for_tenant(tenant_id, table);
@@ -196,9 +190,11 @@ pub async fn create_tenant_partition(pool: &PgPool, tenant_id: &TenantId) -> cra
             partition_name = partition_name
         );
 
-        sqlx::query(&sql).bind(tenant_id_str).execute(pool).await.map_err(|e| {
-            crate::Error::generic(format!("Failed to create partition for {}: {}", table, e))
-        })?;
+        sqlx::query(&sql)
+            .bind(tenant_id_str)
+            .execute(pool)
+            .await
+            .map_err(|e| crate::Error::generic(format!("Failed to create partition for {}: {}", table, e)))?;
     }
 
     Ok(())
@@ -235,13 +231,7 @@ pub async fn create_tenant_partition(pool: &PgPool, tenant_id: &TenantId) -> cra
 /// # }
 /// ```
 pub async fn drop_tenant_partition(pool: &PgPool, tenant_id: &TenantId) -> crate::Result<()> {
-    let tables = vec![
-        "tasks",
-        "sessions",
-        "events",
-        "fs_snapshots",
-        "audit_events",
-    ];
+    let tables = vec!["tasks", "sessions", "events", "fs_snapshots", "audit_events"];
 
     for table in tables {
         let partition_name = partition_name_for_tenant(tenant_id, table);
@@ -250,12 +240,10 @@ pub async fn drop_tenant_partition(pool: &PgPool, tenant_id: &TenantId) -> crate
         // PostgreSQL will handle CASCADE automatically for dependent objects
         let sql = format!("DROP TABLE IF EXISTS {} CASCADE", partition_name);
 
-        sqlx::query(&sql).execute(pool).await.map_err(|e| {
-            crate::Error::generic(format!(
-                "Failed to drop partition {}: {}",
-                partition_name, e
-            ))
-        })?;
+        sqlx::query(&sql)
+            .execute(pool)
+            .await
+            .map_err(|e| crate::Error::generic(format!("Failed to drop partition {}: {}", partition_name, e)))?;
     }
 
     Ok(())
