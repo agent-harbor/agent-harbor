@@ -103,6 +103,7 @@ CARGO_BUILD_RUST_TEST_BINARIES := \
 # Windows currently excludes AgentFS/FUSE-oriented packages until AgentFS core
 # platform abstraction is completed.
 CARGO_BUILD_RUST_TEST_BINARIES_WINDOWS := \
+  CARGO_BUILD_FS_SNAPSHOTS_HARNESS + " " + \
   CARGO_BUILD_SBX_HELPER + " " + \
   CARGO_BUILD_AGENT_ACTIVITY_INTEGRATION + " " + \
   CARGO_BUILD_E2E_CALL_REAL_SHIM + " " + \
@@ -111,7 +112,7 @@ CARGO_BUILD_RUST_TEST_BINARIES_WINDOWS := \
   CARGO_BUILD_AH_COMMAND_TRACE_SHIM
 
 RUST_TEST_EXCLUDES_WINDOWS := \
-  "--exclude ah-cli --exclude ah-fs-snapshots " + \
+  "--exclude ah-cli " + \
   "--exclude agentfs --exclude agentfs-backstore-macos --exclude agentfs-concurrency-stress-tests " + \
   "--exclude agentfs-client --exclude agentfs-core --exclude agentfs-daemon --exclude agentfs-e2e-tests --exclude agentfs-ffi " + \
   "--exclude agentfs-fskit-bridge --exclude agentfs-fskit-host --exclude agentfs-fuse-host " + \
@@ -120,7 +121,7 @@ RUST_TEST_EXCLUDES_WINDOWS := \
 
 CARGO_BUILD_RUST_TEST_BINARIES_PLATFORM := if os_family() == "windows" { CARGO_BUILD_RUST_TEST_BINARIES_WINDOWS } else { CARGO_BUILD_RUST_TEST_BINARIES }
 RUST_TEST_EXCLUDES_PLATFORM := if os_family() == "windows" { "" } else { "" }
-RUST_TEST_SELECTOR_WINDOWS := "-p ah-command-trace-e2e-tests -p ah-command-trace-server -p ah-command-trace-client -p ah-command-trace-proto -p stackable-hooks"
+RUST_TEST_SELECTOR_WINDOWS := "-p ah-command-trace-e2e-tests -p ah-command-trace-server -p ah-command-trace-client -p ah-command-trace-proto -p stackable-hooks -p ah-fs-snapshots"
 RUST_TEST_SELECTOR_PLATFORM := if os_family() == "windows" { RUST_TEST_SELECTOR_WINDOWS } else { "--workspace" }
 
 # IMPORTANT: Never use long scripts in Justfile recipes!
