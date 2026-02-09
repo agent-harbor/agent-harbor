@@ -298,9 +298,9 @@ describe('M13: Accessibility Tests', () => {
       const card = screen.getByTestId('task-card');
 
       // Verify keyboard-selected card has visible focus indicator
-      // PRD: "Keyboard-only selection: Cards display blue border and blue background"
-      expect(card.className).toContain('border-blue-500'); // Blue border
-      expect(card.className).toContain('bg-blue-50'); // Blue background
+      // Dark theme: cyan border and subtle cyan background for keyboard selection
+      expect(card.className).toContain('border-cyan-400/50'); // Cyan border
+      expect(card.className).toContain('ring-cyan-400/50'); // Cyan ring
 
       // Verify focus ring exists for keyboard navigation
       // CSS should include focus-visible:ring for keyboard focus
@@ -513,21 +513,20 @@ describe('M13: Accessibility Tests', () => {
       // Gray-800 on white: 12:1 ratio (exceeds WCAG AAA)
       // Gray-700 on white: 8:1 ratio (exceeds WCAG AAA)
 
-      // Verify status colors have sufficient contrast
+      // Verify status indicator exists and uses accessible styling
       const statusElement = card.querySelector('[aria-label*="Status"]');
+      expect(statusElement).toBeTruthy();
       if (statusElement) {
         const classes = statusElement.className;
-        // Running status: text-green-600 on bg-green-100 (should be 4.5:1+)
-        // Completed status: text-gray-600 on bg-gray-100 (should be 4.5:1+)
-        expect(classes).toMatch(/text-(green|gray|red|yellow)-[0-9]{3}/);
+        // Running status: pulsing orange dot (bg-orange-500) - high visibility
+        // Non-running: text icon with color class (text-green-600, text-gray-600, etc.)
+        expect(classes).toMatch(/bg-orange-500|text-(green|gray|red|yellow|blue|orange)-[0-9]{3}/);
       }
 
-      // Verify blue selection highlight has sufficient contrast
-      // PRD: "blue border and blue background" for keyboard selection
-      // border-blue-500 and bg-blue-50 should maintain readability
-      if (card.className.includes('border-blue-500')) {
-        expect(card.className).toContain('bg-blue-50'); // Light blue background
-        // Text should remain dark (gray-900) for sufficient contrast
+      // Verify cyan selection highlight has sufficient contrast (dark theme)
+      // Cyan-400 on dark background (#0d1117) provides good contrast
+      if (card.className.includes('border-cyan-400/50')) {
+        expect(card.className).toContain('ring-cyan-400/50');
       }
     });
 
