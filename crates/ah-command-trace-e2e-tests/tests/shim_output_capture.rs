@@ -87,26 +87,10 @@ async fn shim_captures_mixed_output() {
                 .collect();
 
             if chunks.is_empty() {
-                #[cfg(target_os = "windows")]
-                {
-                    // Windows shim currently does not emit CommandChunk events; validate
-                    // content via captured process stdout/stderr until chunk forwarding lands.
-                    let stdout_str = String::from_utf8_lossy(&output.stdout);
-                    let stderr_str = String::from_utf8_lossy(&output.stderr);
-                    assert!(stdout_str.contains("Hello stdout from mixed_output"));
-                    assert!(stderr_str.contains("Hello stderr from mixed_output"));
-                    assert!(stdout_str.contains("writev"));
-                    assert!(stdout_str.contains("Red Text"));
-                    assert!(stderr_str.contains('2'));
-                    return;
-                }
-                #[cfg(not(target_os = "windows"))]
-                {
-                    eprintln!("No output chunks received.");
-                    eprintln!("Stdout: {}", String::from_utf8_lossy(&output.stdout));
-                    eprintln!("Stderr: {}", String::from_utf8_lossy(&output.stderr));
-                    panic!("No output chunks received");
-                }
+                eprintln!("No output chunks received.");
+                eprintln!("Stdout: {}", String::from_utf8_lossy(&output.stdout));
+                eprintln!("Stderr: {}", String::from_utf8_lossy(&output.stderr));
+                panic!("No output chunks received");
             }
 
             // Reconstruct streams
@@ -143,6 +127,9 @@ async fn shim_captures_mixed_output() {
             assert!(b_count >= 4096, "Stderr missing 4K 'B's");
 
             // 4. Writev
+            #[cfg(target_os = "windows")]
+            assert!(stdout_str.contains("writev"), "Stdout missing writev output");
+            #[cfg(not(target_os = "windows"))]
             assert!(
                 stdout_str.contains("writev stdout"),
                 "Stdout missing writev output"

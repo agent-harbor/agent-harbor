@@ -244,6 +244,24 @@ fn now_ns() -> u64 {
         .as_nanos() as u64
 }
 
+#[repr(C)]
+struct IoStatusBlock {
+    _status_or_pointer: usize,
+    information: usize,
+}
+
+fn stream_type_for_handle(handle: HANDLE) -> Option<u8> {
+    let stdout_handle = unsafe { GetStdHandle(STD_OUTPUT_HANDLE) };
+    let stderr_handle = unsafe { GetStdHandle(STD_ERROR_HANDLE) };
+    if handle == stdout_handle {
+        Some(0u8)
+    } else if handle == stderr_handle {
+        Some(1u8)
+    } else {
+        None
+    }
+}
+
 stackable_hooks::hook! {
     unsafe fn CreateProcessW(
         lpApplicationName: *const u16,
@@ -325,6 +343,48 @@ stackable_hooks::hook! {
 }
 
 stackable_hooks::hook! {
+    unsafe fn NtWriteFile(
+        FileHandle: HANDLE,
+        Event: HANDLE,
+        ApcRoutine: *const c_void,
+        ApcContext: *const c_void,
+        IoStatusBlock: *mut IoStatusBlock,
+        Buffer: *const c_void,
+        Length: u32,
+        ByteOffset: *const i64,
+        Key: *const u32
+    ) -> i32 => my_NtWriteFile {
+        let status = stackable_hooks::call_next!(
+            FileHandle,
+            Event,
+            ApcRoutine,
+            ApcContext,
+            IoStatusBlock,
+            Buffer,
+            Length,
+            ByteOffset,
+            Key
+        );
+
+        if status >= 0 && !Buffer.is_null() {
+            if let Some(stream_type) = stream_type_for_handle(FileHandle) {
+                let written = if IoStatusBlock.is_null() {
+                    Length as usize
+                } else {
+                    (*IoStatusBlock).information
+                };
+                if written > 0 {
+                    let slice = std::slice::from_raw_parts(Buffer as *const u8, written);
+                    send_command_chunk(stream_type, slice);
+                }
+            }
+        }
+
+        status
+    }
+}
+
+stackable_hooks::hook! {
     unsafe fn WriteFile(
         hFile: HANDLE,
         lpBuffer: *const c_void,
@@ -341,17 +401,7 @@ stackable_hooks::hook! {
         );
 
         if result != 0 && !lpBuffer.is_null() {
-            let stdout_handle = GetStdHandle(STD_OUTPUT_HANDLE);
-            let stderr_handle = GetStdHandle(STD_ERROR_HANDLE);
-            let stream_type = if hFile == stdout_handle {
-                Some(0u8)
-            } else if hFile == stderr_handle {
-                Some(1u8)
-            } else {
-                None
-            };
-
-            if let Some(stream_type) = stream_type {
+            if let Some(stream_type) = stream_type_for_handle(hFile) {
                 let written = if lpNumberOfBytesWritten.is_null() {
                     nNumberOfBytesToWrite as usize
                 } else {
@@ -360,6 +410,77 @@ stackable_hooks::hook! {
                 if written > 0 {
                     let slice = std::slice::from_raw_parts(lpBuffer as *const u8, written);
                     send_command_chunk(stream_type, slice);
+                }
+            }
+        }
+
+        result
+    }
+}
+
+stackable_hooks::hook! {
+    unsafe fn WriteConsoleA(
+        hConsoleOutput: HANDLE,
+        lpBuffer: *const c_void,
+        nNumberOfCharsToWrite: u32,
+        lpNumberOfCharsWritten: *mut u32,
+        lpReserved: *const c_void
+    ) -> i32 => my_WriteConsoleA {
+        let result = stackable_hooks::call_next!(
+            hConsoleOutput,
+            lpBuffer,
+            nNumberOfCharsToWrite,
+            lpNumberOfCharsWritten,
+            lpReserved
+        );
+
+        if result != 0 && !lpBuffer.is_null() {
+            if let Some(stream_type) = stream_type_for_handle(hConsoleOutput) {
+                let written = if lpNumberOfCharsWritten.is_null() {
+                    nNumberOfCharsToWrite as usize
+                } else {
+                    *lpNumberOfCharsWritten as usize
+                };
+                if written > 0 {
+                    let slice = std::slice::from_raw_parts(lpBuffer as *const u8, written);
+                    send_command_chunk(stream_type, slice);
+                }
+            }
+        }
+
+        result
+    }
+}
+
+stackable_hooks::hook! {
+    unsafe fn WriteConsoleW(
+        hConsoleOutput: HANDLE,
+        lpBuffer: *const u16,
+        nNumberOfCharsToWrite: u32,
+        lpNumberOfCharsWritten: *mut u32,
+        lpReserved: *const c_void
+    ) -> i32 => my_WriteConsoleW {
+        let result = stackable_hooks::call_next!(
+            hConsoleOutput,
+            lpBuffer,
+            nNumberOfCharsToWrite,
+            lpNumberOfCharsWritten,
+            lpReserved
+        );
+
+        if result != 0 && !lpBuffer.is_null() {
+            if let Some(stream_type) = stream_type_for_handle(hConsoleOutput) {
+                let written = if lpNumberOfCharsWritten.is_null() {
+                    nNumberOfCharsToWrite as usize
+                } else {
+                    *lpNumberOfCharsWritten as usize
+                };
+                if written > 0 {
+                    let utf16_slice = std::slice::from_raw_parts(lpBuffer, written);
+                    let utf8 = String::from_utf16_lossy(utf16_slice).into_bytes();
+                    if !utf8.is_empty() {
+                        send_command_chunk(stream_type, &utf8);
+                    }
                 }
             }
         }
