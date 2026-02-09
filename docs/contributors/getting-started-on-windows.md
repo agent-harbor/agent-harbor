@@ -413,6 +413,8 @@ source ./scripts/env.sh
 Notes:
 - `cargo-nextest` and `just` are intentionally not installed by default in this path.
 - DIY installs pinned `prek` from GitHub releases and puts it on `PATH` for hook workflows.
+- Windows hook config lives at `scripts/windows-devenv/pre-commit-config.yaml`.
+  It mirrors the Nix hook intent with local/system hooks and is used by Windows `just` targets.
 - DIY installs a pinned LLVM/Clang toolchain from upstream releases and prepends it to `PATH`
   (`CC`/`CXX` default to `clang-cl`).
 - To use a non-default install root in PowerShell, set `WINDOWS_DIY_INSTALL_ROOT` before sourcing:

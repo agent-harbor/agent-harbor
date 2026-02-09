@@ -1,0 +1,97 @@
+# Windows-specific pre-commit/prek configuration.
+# Scope: native Windows development environments (DIY/Winget/Pixi) only.
+#
+# This mirrors the Nix hook intent as closely as practical with local/system hooks.
+repos:
+  - repo: local
+    hooks:
+      - id: check-merge-conflict
+        name: check merge conflict markers
+        entry: >-
+          bash -lc 'set -e; rc=0; for f in "$@"; do [ -f "$f" ] || continue; if rg -n
+          "^(<<<<<<<|=======|>>>>>>>)" --color never --hidden --glob "!*.rej"
+          --no-ignore-vcs -- "$f" >/dev/null; then echo "Merge conflict markers in $f";
+          rc=1; fi; done; exit $rc' --
+        language: system
+        pass_filenames: true
+        types: [text]
+
+      - id: check-added-large-files
+        name: check added large files (>1MB)
+        entry: >-
+          bash -lc 'set -e; limit=1048576; rc=0; for f in "$@"; do [ -f "$f" ] ||
+          continue; sz=$(wc -c < "$f" | tr -d " "); if [ "$sz" -gt "$limit" ];
+          then echo "File too large: $f ($sz bytes)"; rc=1; fi; done; exit $rc' --
+        language: system
+        pass_filenames: true
+
+      - id: markdownlint-fix
+        name: markdownlint-cli2 (fix)
+        entry: markdownlint-cli2 --fix
+        language: system
+        pass_filenames: true
+        files: '\.md$'
+
+      - id: lint-specs
+        name: Lint Markdown specs
+        entry: markdownlint-cli2 --no-globs
+        language: system
+        pass_filenames: true
+        files: '\.md$'
+
+      - id: cspell
+        name: cspell (cached)
+        entry: cspell --no-progress --cache --config .cspell.json --exclude .obsidian/**
+        language: system
+        pass_filenames: true
+        files: '\.(md)$'
+
+      - id: shfmt
+        name: shfmt
+        entry: shfmt -w
+        language: system
+        pass_filenames: true
+        files: '\.(sh|bash)$'
+
+      - id: taplo-fmt
+        name: taplo fmt
+        entry: taplo fmt
+        language: system
+        pass_filenames: true
+        files: '\.toml$'
+
+      - id: rustfmt
+        name: cargo fmt
+        entry: cargo fmt --
+        language: system
+        pass_filenames: true
+        files: '\.rs$'
+
+      - id: clippy
+        name: cargo clippy
+        entry: cargo clippy --workspace --exclude agent-client-protocol --tests --all-targets --no-deps -- -D warnings
+        language: system
+        pass_filenames: false
+        files: '\.(rs|toml)$'
+
+      - id: status-lint
+        name: Lint status.org files
+        entry: ah-status-lint --skip-test-check --skip-path-check
+        language: system
+        pass_filenames: true
+        files: '\.status\.org$'
+
+      - id: commitlint
+        name: commitlint
+        entry: yarn run -T commitlint --edit
+        language: system
+        pass_filenames: false
+        stages: [commit-msg]
+
+      - id: cargo-sort
+        name: cargo-sort
+        entry: cargo-sort --grouped --workspace .
+        language: system
+        pass_filenames: false
+        files: 'Cargo\.toml'
+        types: [file]

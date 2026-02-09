@@ -10,7 +10,11 @@ fi
 
 # Use prek when available (Windows DIY), otherwise pre-commit.
 if command -v prek >/dev/null 2>&1; then
-  prek run lint-specs --all-files
+  config_args=()
+  if [ -f "scripts/windows-devenv/pre-commit-config.yaml" ]; then
+    config_args=(-c scripts/windows-devenv/pre-commit-config.yaml)
+  fi
+  prek "${config_args[@]}" run lint-specs --all-files
 else
   pre-commit run lint-specs --all-files
 fi
