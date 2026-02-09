@@ -334,6 +334,7 @@ mod tests {
                 browser_profile: Some("research-profile".to_string()),
                 timeout: Some(600),
                 stream: Some(true),
+                browser_executable: None,
             }),
         };
 

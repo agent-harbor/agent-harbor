@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Implement alternative browser support (M7, optional)
+  :next_steps: All milestones completed. Optional: Add documentation for browser compatibility requirements.
   :last_updated: 2026-02-09
   :current_milestone: M7
   :END:
@@ -593,48 +593,80 @@
 
 ** M7: Alternative Browser Support (Optional)
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Support launching a different browser executable for testing purposes.
    This allows testing with standalone Chromium/Chrome instead of Electron WebViews.
 
 *** Deliverables
-    - [ ] Add --browser-executable CLI option
-    - [ ] Pass browser executable to Playwright (bypassing Electron)
-    - [ ] Support Chromium, Chrome, and Edge browsers
-    - [ ] Maintain profile compatibility across browsers
-    - [ ] Document browser compatibility requirements
+    - [X] Add --browser-executable CLI option
+    - [X] Pass browser executable to Playwright (bypassing Electron)
+    - [X] Support Chromium, Chrome, and Edge browsers
+    - [X] Maintain profile compatibility across browsers
+    - [X] Add AGENT_RESEARCH_BROWSER_EXECUTABLE environment variable
+    - [X] Add browser-executable config file option in [research] section
+    - [ ] Document browser compatibility requirements (deferred)
 
 *** Verification
-    - test_name: test_browser_executable_chromium
-      description: Verify --browser-executable works with Chromium
-      status: pending
+    - test_name: test_browser_executable_cli_precedence
+      description: Verify CLI --browser-executable takes precedence over env and config
+      file: crates/ah-cli/src/cloud_coding.rs
+      status: passing
 
-    - test_name: test_browser_executable_chrome
-      description: Verify --browser-executable works with Chrome
-      status: pending
+    - test_name: test_browser_executable_env_over_config
+      description: Verify AGENT_RESEARCH_BROWSER_EXECUTABLE env var overrides config
+      file: crates/ah-cli/src/cloud_coding.rs
+      status: passing
+
+    - test_name: test_browser_executable_config_used
+      description: Verify browser-executable config is used when CLI/env not set
+      file: crates/ah-cli/src/cloud_coding.rs
+      status: passing
+
+    - test_name: test_browser_executable_nonexistent_env_ignored
+      description: Verify non-existent browser executable env value is ignored
+      file: crates/ah-cli/src/cloud_coding.rs
+      status: passing
+
+    - test_name: test_submit_research_brief_params_with_browser_executable
+      description: Verify RPC params include browserExecutable when set
+      file: crates/ah-cli/src/cloud_coding.rs
+      status: passing
 
 *** Implementation Details
     When --browser-executable is specified:
-    1. Skip Electron app launch
-    2. Launch Playwright directly with specified browser
-    3. Use same profile directory structure
-    4. Run adapters in standalone Playwright context
+    1. Skip Electron app launch in automation-rpc.ts
+    2. Launch Playwright directly with specified browser via chromium.launchPersistentContext()
+    3. Use same profile directory structure (profilePath/browsers/chromium/)
+    4. Run adapters in standalone Playwright context with anti-detection flags
+
+    Configuration precedence (highest to lowest):
+    1. CLI argument: --browser-executable /path/to/chromium
+    2. Environment variable: AGENT_RESEARCH_BROWSER_EXECUTABLE=/path/to/chromium
+    3. Config file: [research] browser-executable = "/path/to/chromium"
+    4. Default: Use Electron (no browser_executable specified)
 
     This mode is primarily for:
     - Testing without Electron installed
     - CI/CD environments with headless browsers
     - Debugging browser automation issues
 
+    Anti-detection configuration applied in standalone mode:
+    - --disable-blink-features=AutomationControlled
+    - --disable-features=AutomationControlled
+    - --no-first-run
+    - --disable-infobars
+    - ignoreDefaultArgs: ['--enable-automation']
+
 *** Key Source Files
-    - crates/ah-cli/src/cloud_coding.rs - Browser executable option, ElectronRpcClient
-    - electron-app/src/main/browser-automation/playwright-manager.ts - Browser config
+    - crates/ah-cli/src/cloud_coding.rs - AskExpertArgs.browser_executable, resolve_config()
+    - crates/ah-config-types/src/research.rs - ResearchConfig.browser_executable
+    - electron-app/src/main/automation-rpc.ts - handleSubmitResearchBrief() standalone browser mode
 
 *** Outstanding Tasks
-    - [ ] Determine Playwright launch configuration
-    - [ ] Test profile compatibility
-    - [ ] Document browser requirements
+    - [ ] Document browser compatibility requirements
+    - [ ] Add integration test with actual Chromium binary (requires CI setup)
 
 * References
   - [[file:Cloud-Automation.status.md][Cloud-Automation.status.md]] - Browser automation implementation status
