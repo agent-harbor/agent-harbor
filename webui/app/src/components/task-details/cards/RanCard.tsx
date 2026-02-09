@@ -27,6 +27,7 @@
 import { createSignal, For, Show, type JSX } from 'solid-js';
 
 import { ActivityCard } from '../ActivityCard';
+import { OutputInspectionModal, type OutputLine } from '../OutputInspectionModal';
 import { Tooltip } from '~/components/common/Tooltip';
 import { highlightCommand } from '~/utils/commandSyntaxHighlight';
 
@@ -245,7 +246,7 @@ function CommandDisplay(props: { command: string }): JSX.Element {
 /**
  * Output display with stderr gutter indicator.
  */
-function OutputDisplay(props: { output: string }): JSX.Element {
+function OutputDisplay(props: { output: string; onInspect?: () => void }): JSX.Element {
   const [isExpanded, setIsExpanded] = createSignal(false);
   const lines = () => props.output.split('\n');
   const visibleLines = () => (isExpanded() ? lines() : lines().slice(0, 10));
@@ -324,8 +325,12 @@ function OutputDisplay(props: { output: string }): JSX.Element {
         </Show>
       </div>
 
-      {/* Output size indicator with tooltip (M14) */}
-      <OutputSizeIndicator output={props.output} lineCount={lines().length} />
+      {/* Output size indicator with tooltip (M14) and inspect button (M12) */}
+      <OutputSizeIndicator
+        output={props.output}
+        lineCount={lines().length}
+        {...(props.onInspect ? { onInspect: props.onInspect } : {})}
+      />
     </div>
   );
 }
@@ -334,7 +339,11 @@ function OutputDisplay(props: { output: string }): JSX.Element {
  * Output size indicator with detailed tooltip.
  * Shows bytes, lines, and estimated tokens on hover (M14).
  */
-function OutputSizeIndicator(props: { output: string; lineCount: number }): JSX.Element {
+function OutputSizeIndicator(props: {
+  output: string;
+  lineCount: number;
+  onInspect?: () => void;
+}): JSX.Element {
   const bytes = () => new TextEncoder().encode(props.output).length;
 
   // Estimate tokens (rough approximation: ~4 characters per token on average)
@@ -363,7 +372,32 @@ function OutputSizeIndicator(props: { output: string; lineCount: number }): JSX.
   );
 
   return (
-    <div class="mt-1 text-right" data-testid="output-size-indicator">
+    <div class="mt-1 flex items-center justify-end gap-2" data-testid="output-size-indicator">
+      <Show when={props.onInspect}>
+        <button
+          onClick={() => props.onInspect?.()}
+          class={`
+            inline-flex items-center gap-1
+            px-2 py-0.5 rounded
+            text-xs text-gray-400
+            bg-gray-800 border border-gray-700
+            hover:bg-gray-700 hover:text-gray-300
+            transition-colors duration-200
+          `}
+          title="Inspect full output"
+          data-testid="inspect-output-button"
+        >
+          <svg class="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+            <path
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              stroke-width="2"
+              d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z"
+            />
+          </svg>
+          <span>Inspect</span>
+        </button>
+      </Show>
       <Tooltip content={tooltipContent()} position="top">
         <span
           class="
@@ -396,6 +430,18 @@ function OutputSizeIndicator(props: { output: string; lineCount: number }): JSX.
  * - Stop button for running commands
  */
 export function RanCard(props: RanCardProps): JSX.Element {
+  // M12: Modal state for output inspection
+  const [isModalOpen, setIsModalOpen] = createSignal(false);
+
+  // Convert raw output string to OutputLine[] for the inspection modal
+  const outputLines = (): OutputLine[] => {
+    if (!props.output) return [];
+    return props.output.split('\n').map(line => ({
+      content: line,
+      isStderr: isStderrLine(line),
+    }));
+  };
+
   // Handle copy
   const handleCopy = () => {
     const lines: string[] = [];
@@ -495,7 +541,19 @@ export function RanCard(props: RanCardProps): JSX.Element {
 
         {/* Output display */}
         <Show when={props.output}>
-          <OutputDisplay output={props.output!} />
+          <OutputDisplay output={props.output!} onInspect={() => setIsModalOpen(true)} />
+        </Show>
+
+        {/* M12: Output inspection modal */}
+        <Show when={props.output}>
+          <OutputInspectionModal
+            isOpen={isModalOpen()}
+            onClose={() => setIsModalOpen(false)}
+            command={props.command}
+            lines={outputLines()}
+            totalBytes={new TextEncoder().encode(props.output!).length}
+            exitCode={props.exitCode ?? 0}
+          />
         </Show>
       </div>
     </ActivityCard>
