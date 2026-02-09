@@ -78,8 +78,8 @@ pub struct TuiSessionConfig {
     /// ACP protocol version (default: 1)
     pub protocol_version: u64,
 
-    /// Optional environment variables to pass to the agent subprocess
-    /// Used for command tracing (LD_PRELOAD, AH_CMDTRACE_SOCKET) and other integrations
+    /// Optional environment variables to pass to the agent subprocess.
+    /// Used for command tracing and other platform integrations.
     pub agent_env_vars: Vec<(String, String)>,
 }
 
