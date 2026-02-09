@@ -158,8 +158,8 @@ pub struct TerminalHandle {
     exit_status: Arc<Mutex<Option<ExitStatus>>>,
 
     /// Output statistics (available after completion).
-    /// Note: Currently PassthroughRecorder doesn't track output stats,
-    /// so this will be None until that functionality is added.
+    /// Contains total output bytes, line count, etc. Note that PTY output
+    /// merges stdout/stderr, so stdout_bytes contains combined output.
     output_stats: Arc<Mutex<Option<OutputStats>>>,
 }
 
@@ -450,7 +450,7 @@ impl TerminalCommandExecutor {
         let exit_status = Arc::new(Mutex::new(None));
         let exit_status_thread = exit_status.clone();
         let output_stats = Arc::new(Mutex::new(None));
-        let _output_stats_thread = output_stats.clone();
+        let output_stats_thread = output_stats.clone();
 
         // Clone values for the spawned thread
         let exec_id_clone = execution_id.clone();
@@ -535,17 +535,26 @@ impl TerminalCommandExecutor {
 
                         // Run the recorder until the command exits
                         match recorder.run().await {
-                            Ok(status) => {
+                            Ok(result) => {
                                 info!(
                                     execution_id = %exec_id_clone,
-                                    exit_code = ?status.code,
+                                    exit_code = ?result.exit_status.code,
+                                    total_output_bytes = result.stats.total_output_bytes,
+                                    total_lines = result.stats.total_lines,
                                     "Terminal execution completed"
                                 );
                                 // Capture the exit status
-                                *exit_status_thread.lock().await = Some(status);
+                                *exit_status_thread.lock().await = Some(result.exit_status);
 
-                                // TODO: Once PassthroughRecorder tracks output stats, populate them here
-                                // For now, we leave output_stats as None
+                                // Convert recording stats to OutputStats
+                                // Note: PTY output combines stdout/stderr, so we report all bytes
+                                // as stdout_bytes (cannot distinguish in PTY mode)
+                                *output_stats_thread.lock().await = Some(OutputStats {
+                                    stdout_bytes: result.stats.total_output_bytes,
+                                    stderr_bytes: 0, // PTY merges stdout/stderr
+                                    total_lines: result.stats.total_lines,
+                                    estimated_tokens: None, // Token estimation not implemented yet
+                                });
                             }
                             Err(e) => {
                                 warn!(
@@ -666,13 +675,16 @@ impl TerminalCommandExecutor {
 
     /// Get the output statistics of a terminal execution.
     ///
+    /// Returns `Some(OutputStats)` after the command completes, containing:
+    /// - `stdout_bytes`: Total bytes of PTY output (stdout and stderr combined, as PTY merges them)
+    /// - `stderr_bytes`: Always 0 (PTY cannot distinguish stderr from stdout)
+    /// - `total_lines`: Number of newlines seen in the output
+    /// - `estimated_tokens`: None (token estimation not yet implemented)
+    ///
     /// Returns None if:
     /// - The terminal doesn't exist
     /// - The terminal is still running
-    /// - Output stats tracking is not yet implemented in PassthroughRecorder
-    ///
-    /// Note: This currently returns None as PassthroughRecorder doesn't track
-    /// output statistics yet. This will be populated once that functionality is added.
+    /// - An error occurred before stats could be captured
     pub async fn get_output_stats(&self, execution_id: &str) -> Option<OutputStats> {
         if let Some(handle) = self.get_terminal(execution_id).await {
             handle.output_stats.lock().await.clone()
@@ -824,11 +836,18 @@ mod tests {
             "Should return None for non-existent execution"
         );
 
-        // Test get_output_stats (currently returns None)
+        // Test get_output_stats - should now return actual stats
         let output_stats = executor.get_output_stats(&execution_id).await;
         assert!(
-            output_stats.is_none(),
-            "Output stats should be None until PassthroughRecorder implements tracking"
+            output_stats.is_some(),
+            "Output stats should be populated after command execution"
+        );
+        let stats = output_stats.unwrap();
+        // Exit 42 produces no output, so bytes and lines should be minimal/zero
+        // But we still verify the stats structure is populated
+        assert_eq!(
+            stats.stderr_bytes, 0,
+            "stderr_bytes should be 0 (PTY merges stdout/stderr)"
         );
 
         // Cleanup
