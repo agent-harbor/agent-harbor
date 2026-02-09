@@ -8,8 +8,8 @@ use std::path::PathBuf;
 use ah_fs_snapshots_daemon::client::{
     AgentfsFuseBackstore, AgentfsFuseMountRequest, AgentfsFuseState, AgentfsFuseStatusData,
     AgentfsHostFsBackstore, AgentfsInterposeMountHints, AgentfsInterposeMountRequest,
-    AgentfsInterposeStatusData, AgentfsMaterializationMode, AgentfsRamDiskBackstore,
-    DaemonClient, get_default_socket_path,
+    AgentfsInterposeStatusData, AgentfsMaterializationMode, AgentfsRamDiskBackstore, DaemonClient,
+    get_default_socket_path,
 };
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
@@ -245,9 +245,7 @@ fn run() -> Result<()> {
     let cli = Cli::parse();
 
     // Use provided socket path or compute the default (which includes worktree isolation)
-    let socket_path = cli
-        .socket_path
-        .unwrap_or_else(|| PathBuf::from(get_default_socket_path()));
+    let socket_path = cli.socket_path.unwrap_or_else(|| PathBuf::from(get_default_socket_path()));
     let client = DaemonClient::with_socket_path(&socket_path);
 
     // If no command is given, default to ping

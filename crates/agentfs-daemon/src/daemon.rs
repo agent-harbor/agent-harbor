@@ -1527,11 +1527,7 @@ impl AgentFsDaemon {
         self.core
             .lock()
             .unwrap()
-            .dup_fd(
-                pid,
-                i64::from(old_fd),
-                i64::from(new_fd),
-            )
+            .dup_fd(pid, i64::from(old_fd), i64::from(new_fd))
             .map_err(|e| format!("Failed to dup dirfd: {}", e))
     }
 

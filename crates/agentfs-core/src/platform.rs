@@ -166,6 +166,19 @@ pub const fn permissions(mode: u32) -> u32 {
     mode & 0o7777
 }
 
+// =============================================================================
+// Convenience Aliases for Common Permission Combinations
+// =============================================================================
+
+/// Read, write, execute for user (owner).
+pub const S_IRWXU: u32 = S_IRUSR | S_IWUSR | S_IXUSR;
+
+/// Read, write, execute for group.
+pub const S_IRWXG: u32 = S_IRGRP | S_IWGRP | S_IXGRP;
+
+/// Read, write, execute for other.
+pub const S_IRWXO: u32 = S_IROTH | S_IWOTH | S_IXOTH;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -229,13 +242,3 @@ mod tests {
         assert_eq!(permissions(mode), 0o644);
     }
 }
-
-// Convenience aliases for common permission combinations
-/// Read, write, execute for user (owner).
-pub const S_IRWXU: u32 = S_IRUSR | S_IWUSR | S_IXUSR;
-
-/// Read, write, execute for group.
-pub const S_IRWXG: u32 = S_IRGRP | S_IWGRP | S_IXGRP;
-
-/// Read, write, execute for other.
-pub const S_IRWXO: u32 = S_IROTH | S_IWOTH | S_IXOTH;

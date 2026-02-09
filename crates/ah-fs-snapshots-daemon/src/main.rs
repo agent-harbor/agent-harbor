@@ -49,7 +49,8 @@ async fn main() -> Result<()> {
     } = Args::parse();
 
     // Use provided socket path or compute the default (which includes worktree isolation)
-    let socket_path = socket_path.unwrap_or_else(|| PathBuf::from(client::get_default_socket_path()));
+    let socket_path =
+        socket_path.unwrap_or_else(|| PathBuf::from(client::get_default_socket_path()));
 
     // Initialize logging with ah_logging
     // Initialize logging - fs-snapshots-daemon is not a TUI app

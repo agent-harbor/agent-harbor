@@ -239,7 +239,7 @@ impl StorageBackend for MockStorageBackend {
 /// Helper function to create a simple I/O error for testing.
 /// Uses the standard I/O error kind rather than platform-specific errno.
 pub fn eio_error() -> FsError {
-    FsError::Io(io::Error::new(io::ErrorKind::Other, "I/O error (simulated)"))
+    FsError::Io(io::Error::other("I/O error (simulated)"))
 }
 
 /// Helper function to create an ENOSPC error for testing
