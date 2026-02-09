@@ -44,7 +44,7 @@ import {
 import type { ModifiedFile } from '../../../components/task-details/file-types';
 import { ModifiedFiles } from '../../../components/task-details/ModifiedFiles';
 import { ActivityTimeline } from '../../../components/task-details/ActivityTimeline';
-import { ChatBox } from '../../../components/task-details/ChatBox';
+import { InstructionsCard } from '../../../components/task-details/InstructionsCard';
 import { FileDiff } from '../../../components/task-details/FileDiff';
 import { useSessionDetails } from '../../../hooks/useSessionDetails';
 import { useTokenUsage } from '../../../hooks/useTokenUsage';
@@ -227,7 +227,19 @@ export default function TaskDetailsPage() {
               onFileSelect={file => handleFileClick(file.path)}
             />
             <ActivityTimeline sessionId={taskId() ?? ''} class="flex-1 min-h-0" />
-            <ChatBox />
+            <div class="border-t border-gray-800">
+              <InstructionsCard
+                onSubmit={text => {
+                  console.log('[TaskDetails] Submit instructions:', text);
+                  // TODO: Wire to apiClient.submitInstructions(taskId(), text)
+                }}
+                onStop={() => {
+                  console.log('[TaskDetails] Stop requested');
+                  // TODO: Wire to apiClient.stopSession(taskId())
+                }}
+                isProcessing={false}
+              />
+            </div>
           </div>
           <div class="w-7/10 bg-[#0d1117]">
             <div class="h-full overflow-y-auto">
