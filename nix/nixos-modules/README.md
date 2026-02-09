@@ -4,6 +4,20 @@ This directory contains NixOS modules for deploying Agent Harbor services in pro
 
 ## Available Modules
 
+### `ah-postgresql` - PostgreSQL Database Service
+
+Production-ready PostgreSQL database with connection pooling, backups, and monitoring for Agent Harbor.
+
+**Features:**
+- PostgreSQL 16 with production-optimized settings
+- PgBouncer connection pooling (transaction mode)
+- pgBackRest automated backups with PITR support
+- postgres_exporter for Prometheus metrics
+- Automated schema initialization via sqlx migrations
+- Support for tenant-scoped data partitioning
+- SSL/TLS configuration for secure connections
+- Comprehensive backup retention policies
+
 ### `ah-access-point` - Access Point Service
 
 Production-ready systemd service for the Agent Harbor REST API server with multi-tenant support.
@@ -55,17 +69,41 @@ services.agent-harbor.access-point = {
 networking.firewall.allowedTCPPorts = [ 3000 ];
 ```
 
-### 3. Multi-tenant configuration (PostgreSQL)
+### 3. Production configuration (PostgreSQL + PgBouncer + Backups)
 
 ```nix
-# Enable PostgreSQL
-services.postgresql = {
+# Enable PostgreSQL with production features
+services.agent-harbor.postgresql = {
   enable = true;
-  ensureDatabases = [ "agent_harbor" ];
-  ensureUsers = [{
-    name = "agent-harbor";
-    ensureDBOwnership = true;
-  }];
+
+  database = {
+    maxConnections = 200;
+    sharedBuffers = "4GB";
+    effectiveCacheSize = "12GB";
+    workMem = "64MB";
+    maintenanceWorkMem = "512MB";
+  };
+
+  # Connection pooling for better performance
+  pgbouncer = {
+    enable = true;
+    poolMode = "transaction";
+    maxClientConn = 1000;
+    defaultPoolSize = 20;
+  };
+
+  # Automated backups with retention
+  backup = {
+    enable = true;
+    retentionFull = 2;  # Keep 2 weekly full backups
+    retentionDiff = 7;  # Keep 7 daily differential backups
+  };
+
+  # Prometheus monitoring
+  monitoring = {
+    enable = true;
+    port = 9187;
+  };
 };
 
 # Configure secrets with sops-nix
@@ -81,7 +119,8 @@ services.agent-harbor.access-point = {
   enable = true;
   settings = {
     port = 3000;
-    databaseUrl = "postgresql://agent-harbor@/agent_harbor?host=/run/postgresql";
+    # Connect via PgBouncer for connection pooling
+    databaseUrl = "postgresql://agent-harbor@/agent_harbor?host=/run/pgbouncer";
     deploymentMode = "multi-tenant";
 
     execution = {
@@ -124,6 +163,55 @@ AH_DATABASE_URL=postgresql://user:pass@host:port/dbname
 ```
 
 ## Configuration Options
+
+### `services.agent-harbor.postgresql`
+
+| Option | Type | Default | Description |
+|--------|------|---------|-------------|
+| `enable` | bool | false | Enable the PostgreSQL service |
+| `package` | package | `pkgs.postgresql_16` | PostgreSQL package to use |
+| `database.name` | string | "agent_harbor" | Database name |
+| `database.user` | string | "agent-harbor" | PostgreSQL user |
+| `database.port` | port | 5432 | PostgreSQL port |
+| `database.maxConnections` | int | 200 | Maximum connections |
+| `database.sharedBuffers` | string | "4GB" | Shared buffers (25% of RAM) |
+| `database.effectiveCacheSize` | string | "12GB" | Effective cache size (50-75% of RAM) |
+| `database.workMem` | string | "64MB" | Work memory per operation |
+| `database.maintenanceWorkMem` | string | "512MB" | Maintenance work memory |
+| `database.enableSSL` | bool | false | Enable SSL/TLS |
+| `database.sslCert` | path | null | SSL certificate path |
+| `database.sslKey` | path | null | SSL private key path |
+
+#### PgBouncer Options
+
+| Option | Type | Default | Description |
+|--------|------|---------|-------------|
+| `pgbouncer.enable` | bool | false | Enable PgBouncer connection pooling |
+| `pgbouncer.port` | port | 6432 | PgBouncer port |
+| `pgbouncer.poolMode` | enum | "transaction" | Pool mode (session/transaction/statement) |
+| `pgbouncer.maxClientConn` | int | 1000 | Maximum client connections |
+| `pgbouncer.defaultPoolSize` | int | 20 | Connections per database |
+| `pgbouncer.reservePoolSize` | int | 5 | Reserved connections |
+
+#### Backup Options
+
+| Option | Type | Default | Description |
+|--------|------|---------|-------------|
+| `backup.enable` | bool | false | Enable pgBackRest backups |
+| `backup.repositoryPath` | string | "/var/lib/pgbackrest" | Backup repository path |
+| `backup.retentionFull` | int | 2 | Full backups to retain |
+| `backup.retentionDiff` | int | 7 | Differential backups to retain |
+| `backup.schedule.full` | string | "Sun 02:00" | Full backup schedule |
+| `backup.schedule.differential` | string | "Mon-Sat 02:00" | Differential backup schedule |
+| `backup.schedule.incremental` | string | "*-*-* 02,08,14,20:00" | Incremental backup schedule |
+
+#### Monitoring Options
+
+| Option | Type | Default | Description |
+|--------|------|---------|-------------|
+| `monitoring.enable` | bool | false | Enable postgres_exporter |
+| `monitoring.port` | port | 9187 | Metrics endpoint port |
+| `monitoring.listenAddress` | string | "127.0.0.1" | Metrics listen address |
 
 ### `services.agent-harbor.access-point`
 
@@ -188,11 +276,127 @@ The service runs with extensive systemd security hardening:
 - No capabilities
 - Read-only root filesystem (except state directory)
 
+## PostgreSQL Backup and Recovery
+
+### Backup Types
+
+The module configures three types of backups:
+- **Full backup**: Complete database backup (weekly on Sunday)
+- **Differential backup**: Changes since last full backup (daily Mon-Sat)
+- **Incremental backup**: Changes since last backup (every 6 hours)
+
+### Recovery Procedures
+
+#### Point-in-Time Recovery (PITR)
+
+Restore database to a specific timestamp:
+
+```bash
+# Stop PostgreSQL service
+sudo systemctl stop postgresql.service
+
+# Restore to specific point in time
+sudo -u postgres pgbackrest --stanza=agent-harbor --delta \
+  --type=time --target="2026-02-09 12:30:00" restore
+
+# Start PostgreSQL
+sudo systemctl start postgresql.service
+```
+
+#### Latest Backup Restore
+
+Restore from the most recent backup:
+
+```bash
+# Stop PostgreSQL
+sudo systemctl stop postgresql.service
+
+# Restore latest backup
+sudo -u postgres pgbackrest --stanza=agent-harbor --delta restore
+
+# Start PostgreSQL
+sudo systemctl start postgresql.service
+```
+
+#### Verify Backup Integrity
+
+Check backup status and history:
+
+```bash
+# Show backup information
+sudo -u postgres pgbackrest --stanza=agent-harbor info
+
+# Verify backup can be restored (without actually restoring)
+sudo -u postgres pgbackrest --stanza=agent-harbor check
+```
+
+#### Manual Backup
+
+Trigger a manual backup:
+
+```bash
+# Full backup
+sudo -u postgres pgbackrest --stanza=agent-harbor --type=full backup
+
+# Differential backup
+sudo -u postgres pgbackrest --stanza=agent-harbor --type=diff backup
+
+# Incremental backup
+sudo -u postgres pgbackrest --stanza=agent-harbor --type=incr backup
+```
+
+### Monitoring Backups
+
+Check backup timers:
+
+```bash
+# List backup timers
+systemctl list-timers | grep pgbackrest
+
+# Check specific timer status
+systemctl status pgbackrest-full.timer
+systemctl status pgbackrest-diff.timer
+systemctl status pgbackrest-incr.timer
+```
+
+View backup logs:
+
+```bash
+# View backup service logs
+journalctl -u pgbackrest-full.service
+journalctl -u pgbackrest-diff.service
+journalctl -u pgbackrest-incr.service
+```
+
 ## Testing
 
-### NixOS VM Test
+### NixOS VM Test - PostgreSQL Module
 
-Run the comprehensive VM test:
+Run the PostgreSQL module test:
+
+```bash
+# Build the test
+nix build .#checks.x86_64-linux.ah-postgresql-test
+
+# Run interactively
+nix run .#checks.x86_64-linux.ah-postgresql-test.driverInteractive
+```
+
+The PostgreSQL test verifies:
+- PostgreSQL installation and configuration
+- Database and user creation
+- Schema migrations
+- Production performance settings
+- PgBouncer connection pooling
+- pgBackRest automated backups
+- postgres_exporter monitoring
+- SSL/TLS configuration
+- WAL archiving and PITR support
+- Data persistence across restarts
+
+### NixOS VM Test - Access Point Module
+
+Run the access point module test:
 
 ```bash
 # Build the test
@@ -202,7 +406,7 @@ nix build .#checks.x86_64-linux.ah-access-point-test
 nix run .#checks.x86_64-linux.ah-access-point-test.driverInteractive
 ```
 
-The test verifies:
+The access point test verifies:
 - Service starts in both single-user and multi-tenant modes
 - Database files are created correctly
 - Health check endpoints respond
