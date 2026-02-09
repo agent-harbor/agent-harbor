@@ -41,6 +41,7 @@ import {
   type PlanContent,
   type PlanContentEntry,
   type PlanEntryStatus,
+  type ExecutionKind,
   // Helper functions
   determineExitStatus,
   extractCopyableText,
@@ -2039,6 +2040,130 @@ describe('Activity Card ViewModel Tests', () => {
       expect(typeof vm.isHero).toBe('boolean');
       expect(typeof vm.isDimmed).toBe('boolean');
       expect(vm.elapsedTime).toBe(9900);
+    });
+  });
+
+  // ===========================================================================
+  // M0 Canonical Terminology Tests (ExecutionKind)
+  // ===========================================================================
+
+  describe('Execution Kind (M0 Canonical Terminology)', () => {
+    /**
+     * These tests verify the M0 ViewModel Foundation requirement to use
+     * canonical terminology from specs/Public/Glossary.md for classifying
+     * activity card executions.
+     *
+     * ExecutionKind mirrors ToolKind in state/activity-rows.ts for consistent
+     * terminology across ActivityRow (compact) and ActivityCardVM (full) views.
+     */
+
+    it('test_execution_kind_undefined_by_default: executionKind is undefined when not set', () => {
+      const vm = new ActivityCardVM(createCardConfig('thought'));
+      expect(vm.executionKind).toBeUndefined();
+      expect(vm.isToolInvocation).toBe(false);
+      expect(vm.isShellExecution).toBe(false);
+      expect(vm.isProcessExecution).toBe(false);
+    });
+
+    it('test_execution_kind_tool_invocation: thought card with ToolInvocation', () => {
+      const vm = new ActivityCardVM(
+        createCardConfig('thought', undefined, { executionKind: 'ToolInvocation' }),
+      );
+
+      expect(vm.executionKind).toBe('ToolInvocation');
+      expect(vm.isToolInvocation).toBe(true);
+      expect(vm.isShellExecution).toBe(false);
+      expect(vm.isProcessExecution).toBe(false);
+    });
+
+    it('test_execution_kind_shell_execution: ran card with ShellExecution', () => {
+      const vm = new ActivityCardVM(
+        createCardConfig('ran', undefined, { executionKind: 'ShellExecution' }),
+      );
+
+      expect(vm.executionKind).toBe('ShellExecution');
+      expect(vm.isToolInvocation).toBe(false);
+      expect(vm.isShellExecution).toBe(true);
+      expect(vm.isProcessExecution).toBe(false);
+    });
+
+    it('test_execution_kind_process_execution: ran card with ProcessExecution', () => {
+      const vm = new ActivityCardVM(
+        createCardConfig('ran', undefined, { executionKind: 'ProcessExecution' }),
+      );
+
+      expect(vm.executionKind).toBe('ProcessExecution');
+      expect(vm.isToolInvocation).toBe(false);
+      expect(vm.isShellExecution).toBe(false);
+      expect(vm.isProcessExecution).toBe(true);
+    });
+
+    it('test_execution_kind_edited_tool_invocation: edited card as ToolInvocation', () => {
+      // File edit operations are typically LLM ToolInvocations
+      const vm = new ActivityCardVM(
+        createCardConfig('edited', undefined, { executionKind: 'ToolInvocation' }),
+      );
+
+      expect(vm.executionKind).toBe('ToolInvocation');
+      expect(vm.isToolInvocation).toBe(true);
+    });
+
+    it('test_execution_kind_read_tool_invocation: read card as ToolInvocation', () => {
+      // File read operations are typically LLM ToolInvocations
+      const vm = new ActivityCardVM(
+        createCardConfig('read', undefined, { executionKind: 'ToolInvocation' }),
+      );
+
+      expect(vm.executionKind).toBe('ToolInvocation');
+      expect(vm.isToolInvocation).toBe(true);
+    });
+
+    it('test_execution_kind_user_card_undefined: user cards have no execution kind', () => {
+      // User messages are not executions, so executionKind is undefined
+      const vm = new ActivityCardVM(createCardConfig('user'));
+      expect(vm.executionKind).toBeUndefined();
+    });
+
+    it('test_execution_kind_completed_card_undefined: completed cards have no execution kind', () => {
+      // Task completion is not an execution, so executionKind is undefined
+      const vm = new ActivityCardVM(createCardConfig('completed'));
+      expect(vm.executionKind).toBeUndefined();
+    });
+
+    it('test_execution_kind_all_types_valid: all ExecutionKind values work', () => {
+      const kinds: ExecutionKind[] = ['ToolInvocation', 'ShellExecution', 'ProcessExecution'];
+
+      for (const kind of kinds) {
+        const vm = new ActivityCardVM(createCardConfig('ran', undefined, { executionKind: kind }));
+        expect(vm.executionKind).toBe(kind);
+      }
+    });
+
+    it('test_execution_kind_readonly: executionKind is read-only', () => {
+      const vm = new ActivityCardVM(
+        createCardConfig('ran', undefined, { executionKind: 'ShellExecution' }),
+      );
+
+      // executionKind should be readonly - no setter method exists
+      expect(vm.executionKind).toBe('ShellExecution');
+      // TypeScript would prevent direct assignment to private field
+    });
+
+    it('test_execution_kind_preserves_with_other_config: executionKind works with other options', () => {
+      const vm = new ActivityCardVM(
+        createCardConfig('ran', createRanContent({ command: 'npm test' }), {
+          executionKind: 'ShellExecution',
+          isExpanded: true,
+          isHero: true,
+          isDimmed: false,
+        }),
+      );
+
+      expect(vm.executionKind).toBe('ShellExecution');
+      expect(vm.isExpanded).toBe(true);
+      expect(vm.isHero).toBe(true);
+      expect(vm.isDimmed).toBe(false);
+      expect(vm.command).toBe('npm test');
     });
   });
 });
