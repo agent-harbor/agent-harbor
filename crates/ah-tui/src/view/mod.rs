@@ -66,6 +66,7 @@ pub struct TuiDependencies {
     /// Whether experimental features are enabled
     pub experimental_features: Vec<ah_domain_types::ExperimentalFeature>,
 }
+pub mod activity_card; // ActivityCard trait for card type abstraction
 pub mod agent_session_view; // Agent Activity mock mode rendering
 pub mod autocomplete; // Autocomplete rendering components
 pub mod card_rendering; // Specialized card rendering (markdown, code blocks, diff)
