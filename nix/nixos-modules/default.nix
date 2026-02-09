@@ -10,11 +10,20 @@
 #
 #   imports = [ /path/to/agent-harbor/nix/nixos-modules ];
 #
+#   # PostgreSQL database (recommended for production)
+#   services.agent-harbor.postgresql = {
+#     enable = true;
+#     pgbouncer.enable = true;
+#     backup.enable = true;
+#     monitoring.enable = true;
+#   };
+#
+#   # Access Point REST API server
 #   services.agent-harbor.access-point = {
 #     enable = true;
 #     settings = {
 #       port = 3000;
-#       databaseUrl = "postgresql://localhost/agent_harbor";
+#       databaseUrl = "postgresql://agent-harbor@/agent_harbor?host=/run/pgbouncer";
 #       deploymentMode = "multi-tenant";
 #     };
 #   };
@@ -22,5 +31,6 @@
 {
   imports = [
     ./ah-access-point.nix
+    ./ah-postgresql.nix
   ];
 }
