@@ -92,8 +92,8 @@ pub struct UnifiedSessionEntry {
     /// Working directory for terminal commands
     workspace_dir: Option<PathBuf>,
 
-    /// Session socket directory for terminal/create interception
-    /// Used to create Unix domain sockets for each terminal session
+    /// Session socket directory for terminal/create interception.
+    /// Used to create per-session IPC endpoints across platforms.
     session_socket_dir: PathBuf,
 
     /// Agent's original session ID (if different from ours)

@@ -113,8 +113,8 @@ pub struct AcpSessionConfig {
     /// integration with LocalTaskManager or RestTaskManager
     pub task_manager_socket: Option<PathBuf>,
 
-    /// Optional environment variables to pass to the agent subprocess
-    /// Used for command tracing (LD_PRELOAD, AH_CMDTRACE_SOCKET) and other integrations
+    /// Optional environment variables to pass to the agent subprocess.
+    /// Used for command tracing and other platform integrations.
     pub agent_env_vars: Vec<(String, String)>,
 }
 

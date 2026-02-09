@@ -61,8 +61,8 @@ pub struct AgentInitConfig {
     /// Some callers may want to use a specific ID for tracking purposes
     pub request_id: Option<i64>,
 
-    /// Optional environment variables to pass to the agent subprocess
-    /// Used for command tracing (LD_PRELOAD, AH_CMDTRACE_SOCKET) and other integrations
+    /// Optional environment variables to pass to the agent subprocess.
+    /// Used for command tracing and other platform integrations.
     pub env_vars: Vec<(String, String)>,
 }
 

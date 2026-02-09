@@ -859,7 +859,7 @@ mod tests {
 
     // Note: Full integration tests for TerminalCommandExecutor with actual
     // PassthroughRecorder execution should be in integration tests, not unit tests,
-    // as they require spawning real processes and Unix sockets.
+    // as they require spawning real processes and platform IPC endpoints.
 
     // =========================================================================
     // Sandbox Integration Tests
