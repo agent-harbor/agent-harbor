@@ -144,3 +144,4 @@ serde_yaml = { workspace = true }
 serial_test = "3"
 tempfile = { workspace = true }
 tracing-test = "0.2"
+urlencoding = "2.1"

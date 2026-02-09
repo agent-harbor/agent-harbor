@@ -1792,15 +1792,55 @@ impl std::fmt::Display for AuditEventId {
 /// Type of audit event.
 ///
 /// Categorizes the kind of operation that was audited.
+///
+/// # Security Event Types (M7: Security Audit and Hardening)
+///
+/// The following event types are used for security audit logging:
+///
+/// - `AuthSuccess`: Successful authentication (login, JWT validation)
+/// - `AuthFailure`: Failed authentication attempt
+/// - `AuthzFailure`: Authorization failure (access denied to resource)
+/// - `TenantSwitch`: Tenant context change
+/// - `RateLimitExceeded`: Rate limit exceeded
+/// - `ResourceCreated`: Security-relevant resource created
+/// - `ResourceDeleted`: Security-relevant resource deleted
+///
+/// See specs/Public/Multi-Tenant-Access-Point.status.org M7 for details.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AuditEventType {
+    // ==========================================================================
+    // Sandbox Events (existing)
+    // ==========================================================================
+
     /// Filesystem access decision (read, write, execute, etc.)
     FsAccessDecision,
     /// Process execution attempt
     ProcessExec,
     /// Network access attempt
     NetworkAccess,
+
+    // ==========================================================================
+    // Security Events (M7: Security Audit and Hardening)
+    // ==========================================================================
+
+    /// Successful authentication (login, JWT validation)
+    AuthSuccess,
+    /// Failed authentication attempt (invalid credentials, expired token)
+    AuthFailure,
+    /// Authorization failure (access denied to resource)
+    AuthzFailure,
+    /// Tenant context change (for tracking tenant switches)
+    TenantSwitch,
+    /// Rate limit exceeded for a tenant or IP
+    RateLimitExceeded,
+    /// Security-relevant resource created (task, session, etc.)
+    ResourceCreated,
+    /// Security-relevant resource deleted
+    ResourceDeleted,
+    /// API access (for audit trail of sensitive operations)
+    ApiAccess,
+
     /// Other/unknown event type
     Other(String),
 }
@@ -1808,9 +1848,19 @@ pub enum AuditEventType {
 impl std::fmt::Display for AuditEventType {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            // Sandbox events
             AuditEventType::FsAccessDecision => write!(f, "fs_access_decision"),
             AuditEventType::ProcessExec => write!(f, "process_exec"),
             AuditEventType::NetworkAccess => write!(f, "network_access"),
+            // Security events
+            AuditEventType::AuthSuccess => write!(f, "auth_success"),
+            AuditEventType::AuthFailure => write!(f, "auth_failure"),
+            AuditEventType::AuthzFailure => write!(f, "authz_failure"),
+            AuditEventType::TenantSwitch => write!(f, "tenant_switch"),
+            AuditEventType::RateLimitExceeded => write!(f, "rate_limit_exceeded"),
+            AuditEventType::ResourceCreated => write!(f, "resource_created"),
+            AuditEventType::ResourceDeleted => write!(f, "resource_deleted"),
+            AuditEventType::ApiAccess => write!(f, "api_access"),
             AuditEventType::Other(s) => write!(f, "{}", s),
         }
     }
@@ -1821,9 +1871,19 @@ impl FromStr for AuditEventType {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         Ok(match s.to_lowercase().as_str() {
+            // Sandbox events
             "fs_access_decision" => AuditEventType::FsAccessDecision,
             "process_exec" => AuditEventType::ProcessExec,
             "network_access" => AuditEventType::NetworkAccess,
+            // Security events
+            "auth_success" => AuditEventType::AuthSuccess,
+            "auth_failure" => AuditEventType::AuthFailure,
+            "authz_failure" => AuditEventType::AuthzFailure,
+            "tenant_switch" => AuditEventType::TenantSwitch,
+            "rate_limit_exceeded" => AuditEventType::RateLimitExceeded,
+            "resource_created" => AuditEventType::ResourceCreated,
+            "resource_deleted" => AuditEventType::ResourceDeleted,
+            "api_access" => AuditEventType::ApiAccess,
             other => AuditEventType::Other(other.to_string()),
         })
     }

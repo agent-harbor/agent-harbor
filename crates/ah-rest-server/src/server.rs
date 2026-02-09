@@ -59,6 +59,8 @@ impl Server {
         let auth_config = AuthConfig {
             api_key: config.api_key.clone(),
             jwt_secret: config.jwt_secret.clone(),
+            jwt_issuers: None,
+            jwt_audiences: None,
         };
 
         // Build tenant middleware config

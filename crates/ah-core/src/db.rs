@@ -7,9 +7,9 @@ use ah_local_db::models::{DraftRecord, DraftStore};
 use ah_local_db::{
     AgentRecord, AgentStore, Database, FsSnapshotRecord, FsSnapshotStore, RepoRecord, RepoStore,
     RuntimeStore, SessionRecord, SessionStore, TaskLaunchParamsRecord, TaskLaunchParamsStore,
+    TenantContext,
 };
 use ah_repo::VcsRepo;
-use std::path::Path;
 
 /// Database manager for AH core operations.
 #[derive(Clone)]
@@ -19,14 +19,14 @@ pub struct DatabaseManager {
 
 impl DatabaseManager {
     /// Create a new database manager with default database path.
-    pub fn new() -> crate::Result<Self> {
-        let db = Database::open_default()?;
+    pub async fn new() -> crate::Result<Self> {
+        let db = Database::open_default().await?;
         Ok(Self { db })
     }
 
     /// Create a new database manager with custom database path.
-    pub fn with_path<P: AsRef<Path>>(path: P) -> crate::Result<Self> {
-        let db = Database::open(path)?;
+    pub async fn with_path(url: &str) -> crate::Result<Self> {
+        let db = Database::open(url, &ah_local_db::PoolConfig::default()).await?;
         Ok(Self { db })
     }
 
@@ -36,18 +36,15 @@ impl DatabaseManager {
     }
 
     /// Get or create repository record.
-    pub fn get_or_create_repo(&self, repo: &VcsRepo) -> crate::Result<i64> {
+    pub async fn get_or_create_repo(&self, repo: &VcsRepo) -> crate::Result<i64> {
         let root_path = repo.root().to_string_lossy().to_string();
         let default_branch = repo.default_branch();
 
-        let conn = self.db.connection().lock().map_err(|e| {
-            crate::Error::generic(format!("Failed to acquire database lock: {}", e))
-        })?;
-
-        let repo_store = RepoStore::new(&conn);
+        let tenant = TenantContext::default();
+        let repo_store = RepoStore::new(self.db.pool(), &tenant);
 
         // Try to find existing repo
-        if let Some(existing) = repo_store.get_by_root_path(&root_path)? {
+        if let Some(existing) = repo_store.get_by_root_path(&root_path).await? {
             return Ok(existing.id);
         }
 
@@ -61,101 +58,87 @@ impl DatabaseManager {
             created_at: chrono::Utc::now().to_rfc3339(),
         };
 
-        Ok(repo_store.insert(&record)?)
+        Ok(repo_store.insert(&record).await?)
     }
 
     /// List all repositories.
-    pub fn list_repositories(&self) -> crate::Result<Vec<RepoRecord>> {
-        let conn = self.db.connection().lock().map_err(|e| {
-            crate::Error::generic(format!("Failed to acquire database lock: {}", e))
-        })?;
-
-        let repo_store = RepoStore::new(&conn);
+    pub async fn list_repositories(&self) -> crate::Result<Vec<RepoRecord>> {
+        let tenant = TenantContext::default();
+        let repo_store = RepoStore::new(self.db.pool(), &tenant);
         repo_store
             .list()
+            .await
             .map_err(|e| crate::Error::generic(format!("Failed to list repositories: {}", e)))
     }
 
     /// Get repository by ID.
-    pub fn get_repository_by_id(&self, id: i64) -> crate::Result<Option<RepoRecord>> {
-        let conn = self.db.connection().lock().map_err(|e| {
-            crate::Error::generic(format!("Failed to acquire database lock: {}", e))
-        })?;
-
-        let repo_store = RepoStore::new(&conn);
+    pub async fn get_repository_by_id(&self, id: i64) -> crate::Result<Option<RepoRecord>> {
+        let tenant = TenantContext::default();
+        let repo_store = RepoStore::new(self.db.pool(), &tenant);
         repo_store
             .get_by_id(id)
+            .await
             .map_err(|e| crate::Error::generic(format!("Failed to get repository by ID: {}", e)))
     }
 
     /// List all draft tasks.
-    pub fn list_drafts(&self) -> crate::Result<Vec<DraftRecord>> {
-        let conn = self.db.connection().lock().map_err(|e| {
-            crate::Error::generic(format!("Failed to acquire database lock: {}", e))
-        })?;
-
-        let draft_store = DraftStore::new(&conn);
+    pub async fn list_drafts(&self) -> crate::Result<Vec<DraftRecord>> {
+        let tenant = TenantContext::default();
+        let draft_store = DraftStore::new(self.db.pool(), &tenant);
         draft_store
             .list()
+            .await
             .map_err(|e| crate::Error::generic(format!("Failed to list drafts: {}", e)))
     }
 
     /// Get draft by ID.
-    pub fn get_draft_by_id(&self, id: &str) -> crate::Result<Option<DraftRecord>> {
-        let conn = self.db.connection().lock().map_err(|e| {
-            crate::Error::generic(format!("Failed to acquire database lock: {}", e))
-        })?;
-
-        let draft_store = DraftStore::new(&conn);
+    pub async fn get_draft_by_id(&self, id: &str) -> crate::Result<Option<DraftRecord>> {
+        let tenant = TenantContext::default();
+        let draft_store = DraftStore::new(self.db.pool(), &tenant);
         draft_store
             .get_by_id(id)
+            .await
             .map_err(|e| crate::Error::generic(format!("Failed to get draft by ID: {}", e)))
     }
 
     /// Save a draft task (insert or update).
-    pub fn save_draft(&self, record: &DraftRecord) -> crate::Result<()> {
-        let conn = self.db.connection().lock().map_err(|e| {
-            crate::Error::generic(format!("Failed to acquire database lock: {}", e))
-        })?;
-
-        let draft_store = DraftStore::new(&conn);
+    pub async fn save_draft(&self, record: &DraftRecord) -> crate::Result<()> {
+        let tenant = TenantContext::default();
+        let draft_store = DraftStore::new(self.db.pool(), &tenant);
 
         // Check if draft already exists
-        if draft_store.get_by_id(&record.id)?.is_some() {
+        if draft_store.get_by_id(&record.id).await?.is_some() {
             // Update existing draft
             draft_store
                 .update(record)
+                .await
                 .map_err(|e| crate::Error::generic(format!("Failed to update draft: {}", e)))
         } else {
             // Insert new draft
             draft_store
                 .insert(record)
+                .await
                 .map_err(|e| crate::Error::generic(format!("Failed to insert draft: {}", e)))
         }
     }
 
     /// Delete a draft task.
-    pub fn delete_draft(&self, id: &str) -> crate::Result<()> {
-        let conn = self.db.connection().lock().map_err(|e| {
-            crate::Error::generic(format!("Failed to acquire database lock: {}", e))
-        })?;
-
-        let draft_store = DraftStore::new(&conn);
+    pub async fn delete_draft(&self, id: &str) -> crate::Result<()> {
+        let tenant = TenantContext::default();
+        let draft_store = DraftStore::new(self.db.pool(), &tenant);
         draft_store
             .delete(id)
+            .await
             .map_err(|e| crate::Error::generic(format!("Failed to delete draft: {}", e)))
     }
 
     /// Get or create agent record.
-    pub fn get_or_create_agent(&self, name: &str, version: &str) -> crate::Result<i64> {
-        let conn = self.db.connection().lock().map_err(|e| {
-            crate::Error::generic(format!("Failed to acquire database lock: {}", e))
-        })?;
-
-        let agent_store = AgentStore::new(&conn);
+    pub async fn get_or_create_agent(&self, name: &str, version: &str) -> crate::Result<i64> {
+        let tenant = TenantContext::default();
+        let agent_store = AgentStore::new(self.db.pool(), &tenant);
 
         // Try to find existing agent
-        if let Some(existing) = agent_store.get_by_name_version(name, version)? {
+        if let Some(existing) = agent_store.get_by_name_version(name, version).await? {
             return Ok(existing.id);
         }
 
@@ -167,62 +150,47 @@ impl DatabaseManager {
             metadata: None,
         };
 
-        Ok(agent_store.insert(&record)?)
+        Ok(agent_store.insert(&record).await?)
     }
 
     /// Get or create runtime record (defaults to local).
-    pub fn get_or_create_local_runtime(&self) -> crate::Result<i64> {
-        let conn = self.db.connection().lock().map_err(|e| {
-            crate::Error::generic(format!("Failed to acquire database lock: {}", e))
-        })?;
-
-        let runtime_store = RuntimeStore::new(&conn);
-        Ok(runtime_store.get_or_insert_local()?)
+    pub async fn get_or_create_local_runtime(&self) -> crate::Result<i64> {
+        let tenant = TenantContext::default();
+        let runtime_store = RuntimeStore::new(self.db.pool(), &tenant);
+        Ok(runtime_store.get_or_insert_local().await?)
     }
 
     /// Create a new session record.
-    pub fn create_session(&self, session_record: &SessionRecord) -> crate::Result<()> {
-        let conn = self.db.connection().lock().map_err(|e| {
-            crate::Error::generic(format!("Failed to acquire database lock: {}", e))
-        })?;
-
-        let session_store = SessionStore::new(&conn);
-        Ok(session_store.insert(session_record)?)
+    pub async fn create_session(&self, session_record: &SessionRecord) -> crate::Result<()> {
+        let tenant = TenantContext::default();
+        let session_store = SessionStore::new(self.db.pool(), &tenant);
+        Ok(session_store.insert(session_record).await?)
     }
 
     /// Create a new task launch params record (legacy).
-    pub fn create_task_record(&self, task_record: &TaskLaunchParamsRecord) -> crate::Result<i64> {
-        let conn = self.db.connection().lock().map_err(|e| {
-            crate::Error::generic(format!("Failed to acquire database lock: {}", e))
-        })?;
-
-        let task_store = TaskLaunchParamsStore::new(&conn);
-        Ok(task_store.insert(task_record)?)
+    pub async fn create_task_record(&self, task_record: &TaskLaunchParamsRecord) -> crate::Result<i64> {
+        let tenant = TenantContext::default();
+        let task_store = TaskLaunchParamsStore::new(self.db.pool(), &tenant);
+        Ok(task_store.insert(task_record).await?)
     }
 
     /// Create a filesystem snapshot record.
-    pub fn create_fs_snapshot(&self, snapshot_record: &FsSnapshotRecord) -> crate::Result<i64> {
-        let conn = self.db.connection().lock().map_err(|e| {
-            crate::Error::generic(format!("Failed to acquire database lock: {}", e))
-        })?;
-
-        let snapshot_store = FsSnapshotStore::new(&conn);
-        Ok(snapshot_store.insert(snapshot_record)?)
+    pub async fn create_fs_snapshot(&self, snapshot_record: &FsSnapshotRecord) -> crate::Result<i64> {
+        let tenant = TenantContext::default();
+        let snapshot_store = FsSnapshotStore::new(self.db.pool(), &tenant);
+        Ok(snapshot_store.insert(snapshot_record).await?)
     }
 
     /// Update session status.
-    pub fn update_session_status(
+    pub async fn update_session_status(
         &self,
         session_id: &str,
         status: &str,
         ended_at: Option<&str>,
     ) -> crate::Result<()> {
-        let conn = self.db.connection().lock().map_err(|e| {
-            crate::Error::generic(format!("Failed to acquire database lock: {}", e))
-        })?;
-
-        let session_store = SessionStore::new(&conn);
-        Ok(session_store.update_status(session_id, status, ended_at)?)
+        let tenant = TenantContext::default();
+        let session_store = SessionStore::new(self.db.pool(), &tenant);
+        Ok(session_store.update_status(session_id, status, ended_at).await?)
     }
 
     /// Generate a new ULID-style session ID.
@@ -233,11 +201,5 @@ impl DatabaseManager {
     /// Get access to the underlying database for advanced operations.
     pub fn database(&self) -> &Database {
         &self.db
-    }
-}
-
-impl Default for DatabaseManager {
-    fn default() -> Self {
-        Self::new().expect("Failed to create default database manager")
     }
 }

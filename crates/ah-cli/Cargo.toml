@@ -91,7 +91,7 @@ ah-rest-client = { workspace = true }
 ah-rest-server = { workspace = true }
 ah-tui = { workspace = true }
 ah-workflows = { workspace = true }
-rusqlite = { version = "0.37", features = ["bundled"] }
+rusqlite = { workspace = true }
 sandbox-core = { workspace = true, features = [
   "cgroups",
   "seccomp",

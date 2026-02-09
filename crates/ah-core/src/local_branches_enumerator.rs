@@ -41,7 +41,7 @@ impl super::BranchesEnumerator for LocalBranchesEnumerator {
         };
 
         // Get repository from database
-        let repo_record = match self.db_manager.get_repository_by_id(repo_id) {
+        let repo_record = match self.db_manager.get_repository_by_id(repo_id).await {
             Ok(Some(record)) => record,
             Ok(None) => {
                 tracing::warn!("Repository with ID {} not found", repo_id);

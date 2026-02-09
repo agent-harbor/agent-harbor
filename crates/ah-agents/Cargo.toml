@@ -47,7 +47,7 @@ flate2 = "1.0"
 futures = { workspace = true }
 regex = "1.10"
 reqwest = { workspace = true, features = ["json"] }
-rusqlite = { version = "0.37", features = ["bundled"] }
+rusqlite = { workspace = true }
 # Workspace dependencies
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }

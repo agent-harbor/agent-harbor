@@ -165,7 +165,7 @@ pub async fn execute(args: AuditArgs) -> Result<()> {
 
 /// Execute the list command
 async fn execute_list(args: AuditListArgs) -> Result<()> {
-    let db = Database::open_default().context("Failed to open database")?;
+    let db = Database::open_default().await.context("Failed to open database")?;
     let query = AuditQuery::new(db);
 
     let filter = AuditEventFilter {
@@ -178,7 +178,7 @@ async fn execute_list(args: AuditListArgs) -> Result<()> {
         ..Default::default()
     };
 
-    let events = query.list(&filter).context("Failed to list audit events")?;
+    let events = query.list(&filter).await.context("Failed to list audit events")?;
 
     if events.is_empty() {
         println!("No audit events found matching the criteria.");
@@ -196,15 +196,16 @@ async fn execute_list(args: AuditListArgs) -> Result<()> {
 
 /// Execute the stats command
 async fn execute_stats(args: AuditStatsArgs) -> Result<()> {
-    let db = Database::open_default().context("Failed to open database")?;
+    let db = Database::open_default().await.context("Failed to open database")?;
     let query = AuditQuery::new(db);
 
     let stats = if let Some(session_id) = args.session {
         query
             .stats_by_session(&session_id)
+            .await
             .context("Failed to get session audit stats")?
     } else {
-        query.stats().context("Failed to get global audit stats")?
+        query.stats().await.context("Failed to get global audit stats")?
     };
 
     match args.format {
@@ -241,15 +242,13 @@ async fn execute_stats(args: AuditStatsArgs) -> Result<()> {
 
 /// Execute the show command
 async fn execute_show(args: AuditShowArgs) -> Result<()> {
-    let db = Database::open_default().context("Failed to open database")?;
-    let conn = db
-        .connection()
-        .lock()
-        .map_err(|e| anyhow::anyhow!("Failed to acquire database lock: {}", e))?;
+    let db = Database::open_default().await.context("Failed to open database")?;
 
-    let store = ah_local_db::AuditEventStore::new(&conn);
+    let tenant = ah_local_db::TenantContext::default();
+    let store = ah_local_db::AuditEventStore::new(db.pool(), &tenant);
     let event = store
         .get(ah_local_db::AuditEventId(args.id))
+        .await
         .context("Failed to get audit event")?
         .ok_or_else(|| anyhow::anyhow!("Audit event with ID {} not found", args.id))?;
 
@@ -269,7 +268,7 @@ async fn execute_show(args: AuditShowArgs) -> Result<()> {
 
 /// Execute the cleanup command
 async fn execute_cleanup(args: AuditCleanupArgs) -> Result<()> {
-    let db = Database::open_default().context("Failed to open database")?;
+    let db = Database::open_default().await.context("Failed to open database")?;
 
     // Calculate the cutoff timestamp
     let cutoff_secs = args.older_than_days * 24 * 60 * 60;
@@ -286,6 +285,7 @@ async fn execute_cleanup(args: AuditCleanupArgs) -> Result<()> {
             timestamp_end: Some(cutoff_timestamp),
             ..Default::default()
         })
+        .await
         .context("Failed to count events to delete")?;
 
     if events_to_delete.is_empty() {
@@ -317,6 +317,7 @@ async fn execute_cleanup(args: AuditCleanupArgs) -> Result<()> {
     // Perform the cleanup
     let deleted = query
         .delete_older_than(cutoff_timestamp)
+        .await
         .context("Failed to delete old audit events")?;
 
     println!("Deleted {} audit events.", deleted);

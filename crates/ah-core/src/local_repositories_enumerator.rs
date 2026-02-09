@@ -32,7 +32,7 @@ impl LocalRepositoriesEnumerator {
 impl RepositoriesEnumerator for LocalRepositoriesEnumerator {
     async fn list_repositories(&self) -> Vec<Repository> {
         // Get repositories from the local database
-        match self.db_manager.list_repositories() {
+        match self.db_manager.list_repositories().await {
             Ok(repos) => repos
                 .into_iter()
                 .map(|repo_record| {

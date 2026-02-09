@@ -365,7 +365,8 @@ impl TuiArgs {
                     fs_snapshots,
                     experimental_features,
                     tui_config,
-                )?;
+                )
+                .await?;
                 run_dashboard(deps).await.map_err(|e| anyhow::anyhow!("TUI error: {}", e))
             }
             Some(TuiSubcommands::AcpClient {
@@ -434,7 +435,8 @@ impl TuiArgs {
                     Some(fs_snapshots),
                     Some(experimental_features),
                     tui_config,
-                )?;
+                )
+                .await?;
                 run_dashboard(deps).await.map_err(|e| anyhow::anyhow!("TUI error: {}", e))
             }
             (Some(CliMultiplexerArg::Auto), MultiplexerChoice::InSupportedTerminal)
@@ -450,7 +452,8 @@ impl TuiArgs {
                     Some(fs_snapshots),
                     Some(experimental_features),
                     tui_config,
-                )?;
+                )
+                .await?;
                 run_dashboard(deps).await.map_err(|e| anyhow::anyhow!("TUI error: {}", e))
             }
             (Some(CliMultiplexerArg::Auto), MultiplexerChoice::UnsupportedEnvironment)
@@ -607,7 +610,8 @@ impl TuiArgs {
             Some(fs_snapshots),
             Some(vec![]), // Default to no experimental features for development mode
             tui_config.clone(),
-        )?;
+        )
+        .await?;
         run_dashboard(deps).await.map_err(|e| anyhow::anyhow!("TUI error: {}", e))
     }
 
@@ -653,7 +657,7 @@ impl TuiArgs {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn get_tui_dependencies(
+    pub async fn get_tui_dependencies(
         repo: Option<String>,
         remote_server: Option<String>,
         api_key: Option<String>,
@@ -690,11 +694,11 @@ impl TuiArgs {
 
         // Create database manager for enumerators
         let db_manager =
-            ah_core::DatabaseManager::new().expect("Failed to create database manager");
+            ah_core::DatabaseManager::new().await.expect("Failed to create database manager");
 
         // Register the detected repository in the database
         // Ignore errors - repository might already be registered
-        let _ = db_manager.get_or_create_repo(&vcs_repo);
+        let _ = db_manager.get_or_create_repo(&vcs_repo).await;
 
         // Create agent catalogs
         let remote_catalog = if let Some(server_url) = remote_server.clone() {
@@ -868,6 +872,7 @@ impl TuiArgs {
                 },
                 multiplexer_preference,
             )
+            .await
             .unwrap_or_else(|e| {
                 // Handle multi-line error messages properly by printing each line
                 eprintln!("Failed to create local task manager:");
@@ -903,7 +908,7 @@ impl TuiArgs {
 
     /// Lightweight dependency builder for headless recordings where no TUI viewer is rendered.
     /// Avoids multiplexer/LocalTaskManager initialization that requires terminal remote control.
-    pub fn get_headless_record_dependencies(
+    pub async fn get_headless_record_dependencies(
         repo: Option<String>,
         experimental_features: Option<Vec<ExperimentalFeature>>,
         tui_config: ah_tui::tui_config::TuiConfig,
@@ -923,8 +928,8 @@ impl TuiArgs {
 
         // Create database manager for enumerators and register repo
         let db_manager =
-            ah_core::DatabaseManager::new().expect("Failed to create database manager");
-        let _ = db_manager.get_or_create_repo(&vcs_repo);
+            ah_core::DatabaseManager::new().await.expect("Failed to create database manager");
+        let _ = db_manager.get_or_create_repo(&vcs_repo).await;
 
         // Local agent catalog (matches behaviour of normal local mode, but without mux)
         let local_config = ah_core::LocalAgentCatalogConfig {
@@ -970,7 +975,7 @@ impl TuiArgs {
     }
 
     /// Create TUI dependencies for the dashboard
-    fn create_dashboard_dependencies(
+    async fn create_dashboard_dependencies(
         remote_server: Option<String>,
         api_key: Option<String>,
         bearer_token: Option<String>,
@@ -989,6 +994,7 @@ impl TuiArgs {
             experimental_features,
             tui_config,
         )
+        .await
     }
 }
 

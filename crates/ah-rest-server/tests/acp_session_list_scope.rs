@@ -76,6 +76,8 @@ async fn acp_session_list_scopes_to_jwt_tenant() {
     let claims = Claims {
         sub: "user-1".into(),
         exp: (chrono::Utc::now().timestamp() + 300) as usize,
+        iss: None,
+        aud: None,
         tenant_id: Some("tenant-1".into()),
         project_id: Some("proj-1".into()),
         roles: vec![],
