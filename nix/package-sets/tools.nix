@@ -219,7 +219,6 @@
           pkgs.opencode
           pkgs.qwen-code
           pkgs.cursor-cli
-          pkgs.windsurf
           inputs'.codex.packages.codex-rs
           opencode-local-wrapper
           goose-local-wrapper
@@ -232,6 +231,9 @@
           inputs'.nix-ai-tools.packages.codex-acp
           inputs'.nix-ai-tools.packages.ccusage
           inputs'.nix-ai-tools.packages.ccusage-codex
+        ]
+        ++ pkgs.lib.optionals (system != "aarch64-linux") [
+          pkgs.windsurf
         ];
 
         # Terminal multiplexer applications
