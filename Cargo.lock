@@ -511,7 +511,9 @@ dependencies = [
  "thiserror 1.0.69",
  "tracing",
  "tracing-subscriber",
+ "windows-sys 0.59.0",
  "winfsp",
+ "winfsp-sys",
 ]
 
 [[package]]
@@ -739,6 +741,7 @@ dependencies = [
  "ah-command-trace-proto",
  "ah-command-trace-server",
  "ah-core",
+ "ah-ipc",
  "anyhow",
  "chrono",
  "ci-skip-tracker",
@@ -10027,6 +10030,7 @@ dependencies = [
  "libc",
  "paste",
  "tempfile",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
