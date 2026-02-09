@@ -10,6 +10,14 @@
   - `ah tui` now prefers a healthy tmux binary when PATH-leading tmux fails with `server exited unexpectedly` on default socket.
   - If all discovered tmux binaries fail on default socket but can start on isolated sockets, `ah tui` now falls back to a dedicated tmux socket (`AH_TMUX_SOCKET`, internally `tmux -L ...`).
   - Attach/help output now prints the correct socket-aware command when fallback is active.
+- full scenario loop refresh (sections A..K):
+  - Re-ran live baseline + baseline/fuzz loops for all runnable non-superseded dashboard scenarios with fresh 2026-02-09 trace bundles.
+  - User-directed skips applied for branch/options scenarios (`DS-010`, `DS-038`, `DS-039`, `DS-040`, `DS-077`).
+  - Linux-only AgentFS scenario (`DS-078`) was explicitly recorded as platform-skipped on this macOS host.
+  - Global audit summary: `artifacts/tui-dashboard-trace-loops/AUDIT/2026-02-09T05-59-27Z/SUMMARY.md` (`90 PASS / 7 SKIPPED / 0 FAIL`).
+- environment note for test execution on this host:
+  - `ah-tui` integration test binaries can deadlock in startup/list mode unless `STACKABLE_PROPAGATION_HOOKS=0` is set; loop runs used this env override consistently.
+  - even with `STACKABLE_PROPAGATION_HOOKS=0`, long `cargo-nextest` list/enumeration phases can still hang for workspace/package runs on this host (`just test-rust`, `just test-rust-package ah-tui ...`), and `just lint-rust` can stall in long-lived sleeping build scripts (`cargo-clippy -> cargo check`).
 - Repro/verification:
   - `env PATH=/opt/homebrew/bin:/usr/bin:/bin /opt/homebrew/bin/tmux list-sessions` still reproduces `server exited unexpectedly`.
   - `env PATH=/opt/homebrew/bin:/usr/bin:/bin ./target/debug/ah tui` now succeeds (in non-TTY env it prints socket-aware attach hint).

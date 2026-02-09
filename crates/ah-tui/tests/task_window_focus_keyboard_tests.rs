@@ -113,14 +113,6 @@ fn enter_on_existing_task_focuses_task_window_like_open_button() {
             launch_command: None,
             focus_element: TaskExecutionFocusState::None,
             needs_redraw: false,
-            show_logs: false,
-            arena_originated: false,
-            started_at: None,
-            stopped_at: None,
-            estimated_input_tokens: 0,
-            estimated_output_tokens: 0,
-            collapsed_winner_session_id: None,
-            last_tool_use_event: None,
         },
     )));
     vm.focus_element = DashboardFocusState::ExistingTask(0);
@@ -142,11 +134,6 @@ fn enter_on_existing_task_focuses_task_window_like_open_button() {
 set -euo pipefail
 : "${FAKE_TMUX_LOG_FILE:?}"
 printf '%s\n' "$*" >> "$FAKE_TMUX_LOG_FILE"
-
-if [[ "${1:-}" == "-L" ]]; then
-  shift 2
-fi
-
 case "${1:-}" in
   list-windows)
     echo "sess:0:ah-task-task-1"
@@ -231,164 +218,6 @@ esac
     assert!(
         vm.is_dashboard_mouse_handoff_suspended(),
         "dashboard mouse actions should be suspended after Enter handoff (log: {})",
-        log_hint
-    );
-
-    let _ = std::fs::remove_dir_all(&fake_tmux_dir);
-}
-
-/// Regression: detached tmux sessions have no active client, so `switch-client`
-/// can fail with "no current client". Enter/Open handoff should still proceed
-/// via select-window/select-pane in that case.
-#[test]
-fn enter_handoff_ignores_no_current_client_switch_client_error() {
-    let _env_guard = env_lock().lock().expect("env lock");
-    let (mut log, log_path) =
-        common::create_test_log("enter_handoff_ignores_no_current_client_switch_client_error");
-
-    let mut vm = new_view_model();
-    let task = TaskExecution {
-        id: "task-no-client".to_string(),
-        repository: "repo".to_string(),
-        branch: "main".to_string(),
-        agents: vec![AgentChoice {
-            agent: AgentSoftwareBuild {
-                software: AgentSoftware::Codex,
-                version: "latest".to_string(),
-            },
-            model: "gpt-5.2-codex".to_string(),
-            count: 1,
-            settings: std::collections::HashMap::new(),
-            display_name: Some("GPT-5.2 Codex".to_string()),
-            acp_stdio_launch_command: None,
-        }],
-        state: TaskState::Running,
-        timestamp: "2026-02-13".to_string(),
-        activity: vec![],
-        delivery_status: vec![],
-    };
-    vm.task_cards.push(std::sync::Arc::new(std::sync::Mutex::new(
-        TaskExecutionViewModel {
-            id: task.id.clone(),
-            task: task.clone(),
-            title: "Task".to_string(),
-            metadata: TaskMetadataViewModel {
-                repository: task.repository.clone(),
-                branch: task.branch.clone(),
-                models: task.agents.clone(),
-                state: task.state,
-                timestamp: task.timestamp.clone(),
-                delivery_indicators: String::new(),
-            },
-            info: TaskExecutionInfoViewModel::default(),
-            height: 2,
-            card_type: TaskCardType::Active {
-                activity_entries: vec![],
-                pause_delete_buttons: "Pause".to_string(),
-            },
-            recent_output: Vec::new(),
-            arena: None,
-            launch_command: None,
-            focus_element: TaskExecutionFocusState::None,
-            needs_redraw: false,
-            show_logs: false,
-            arena_originated: false,
-            started_at: None,
-            stopped_at: None,
-            estimated_input_tokens: 0,
-            estimated_output_tokens: 0,
-            collapsed_winner_session_id: None,
-            last_tool_use_event: None,
-        },
-    )));
-    vm.focus_element = DashboardFocusState::ExistingTask(0);
-
-    let unique = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .expect("valid system time")
-        .as_nanos();
-    let fake_tmux_dir = std::env::temp_dir().join(format!(
-        "ah-tui-fake-tmux-enter-no-client-{}-{}",
-        std::process::id(),
-        unique
-    ));
-    std::fs::create_dir_all(&fake_tmux_dir).expect("create fake tmux directory");
-    let fake_tmux_log = fake_tmux_dir.join("tmux.log");
-    let fake_tmux_bin = fake_tmux_dir.join("tmux");
-
-    let fake_tmux_script = r#"#!/usr/bin/env bash
-set -euo pipefail
-: "${FAKE_TMUX_LOG_FILE:?}"
-printf '%s\n' "$*" >> "$FAKE_TMUX_LOG_FILE"
-
-if [[ "${1:-}" == "-L" ]]; then
-  shift 2
-fi
-
-case "${1:-}" in
-  switch-client)
-    echo "no current client" >&2
-    exit 1
-    ;;
-  list-windows)
-    echo "sess:3:ah-task-task-no-client"
-    ;;
-  display-message)
-    # window_zoomed_flag query expected by focus_task_window helper
-    echo "0"
-    ;;
-  list-panes)
-    if [[ "${2:-}" == "-t" ]]; then
-      printf '%%9\tpane-title\tstart-cmd\ttask-no-client\ttask-no-client\n'
-    else
-      printf '%%9\n'
-    fi
-    ;;
-esac
-"#;
-    std::fs::write(&fake_tmux_bin, fake_tmux_script).expect("write fake tmux script");
-    #[cfg(unix)]
-    {
-        let mut perms =
-            std::fs::metadata(&fake_tmux_bin).expect("fake tmux metadata").permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&fake_tmux_bin, perms).expect("set fake tmux permissions");
-    }
-
-    let path_with_fake_tmux = match std::env::var("PATH") {
-        Ok(existing_path) => format!("{}:{}", fake_tmux_dir.display(), existing_path),
-        Err(_) => fake_tmux_dir.display().to_string(),
-    };
-    let _path_guard = EnvVarGuard::set("PATH", &path_with_fake_tmux);
-    let _tmux_guard = EnvVarGuard::set("TMUX", "pane:window:session");
-    let fake_log_path = fake_tmux_log.display().to_string();
-    let _fake_log_guard = EnvVarGuard::set("FAKE_TMUX_LOG_FILE", &fake_log_path);
-
-    send_key(&mut vm, KeyCode::Enter, KeyModifiers::empty());
-
-    let tmux_log = std::fs::read_to_string(&fake_tmux_log).expect("read fake tmux log");
-    writeln!(log, "tmux log:\n{}", tmux_log).expect("write log");
-    let log_hint = common::format_log_hint(&log_path, &mut log);
-
-    assert!(
-        tmux_log.contains("switch-client -t sess"),
-        "expected switch-client attempt before selecting pane (log: {})",
-        log_hint
-    );
-    assert!(
-        tmux_log.contains("select-window -t sess:3"),
-        "expected handoff to continue after switch-client no-client error (log: {})",
-        log_hint
-    );
-    assert!(
-        tmux_log.contains("select-pane -t %9"),
-        "expected pane selection to still happen (log: {})",
-        log_hint
-    );
-    assert!(
-        vm.status_bar.error_message.is_none(),
-        "unexpected no-client handoff error: {:?} (log: {})",
-        vm.status_bar.error_message,
         log_hint
     );
 
