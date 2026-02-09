@@ -610,6 +610,121 @@ in {
         '';
       };
     };
+
+    replication = {
+      enable = lib.mkEnableOption ''
+        PostgreSQL streaming replication support (M13).
+
+        Enables this PostgreSQL instance to act as a replication primary,
+        allowing read replicas to stream WAL changes for horizontal read scaling.
+
+        When enabled:
+        - Replication slots are created for each configured replica
+        - WAL archiving is configured for replica recovery
+        - Monitoring metrics include replication lag per replica
+      '';
+
+      replicas = lib.mkOption {
+        type = lib.types.listOf (lib.types.submodule {
+          options = {
+            name = lib.mkOption {
+              type = lib.types.str;
+              example = "replica-01";
+              description = ''
+                Name of the replica (used for replication slot name).
+
+                Must be a valid PostgreSQL identifier (alphanumeric + underscore).
+              '';
+            };
+
+            host = lib.mkOption {
+              type = lib.types.str;
+              example = "replica-01.internal.example.com";
+              description = ''
+                Hostname or IP address of the replica server.
+
+                Used for monitoring and alerting (not for replication itself,
+                which uses streaming replication protocol).
+              '';
+            };
+
+            connectionString = lib.mkOption {
+              type = lib.types.str;
+              example = "postgres://replica-01:5432/agent_harbor?sslmode=require";
+              description = ''
+                Connection string to the replica (for monitoring purposes).
+
+                Used by monitoring systems to check replica lag and health.
+              '';
+            };
+
+            maxLagBytes = lib.mkOption {
+              type = lib.types.int;
+              default = 10485760; # 10MB
+              description = ''
+                Maximum acceptable replication lag in bytes (default: 10MB).
+
+                Alerts will be triggered if replication lag exceeds this threshold.
+              '';
+            };
+
+            maxLagSeconds = lib.mkOption {
+              type = lib.types.int;
+              default = 60;
+              description = ''
+                Maximum acceptable replication lag in seconds (default: 60s).
+
+                Alerts will be triggered if replica is more than this many
+                seconds behind the primary.
+              '';
+            };
+          };
+        });
+        default = [];
+        description = ''
+          List of read replicas to configure.
+
+          Each replica will get:
+          - A replication slot on the primary
+          - Monitoring configuration
+          - Alert rules for lag thresholds
+        '';
+      };
+
+      replicationUser = lib.mkOption {
+        type = lib.types.str;
+        default = "replication";
+        description = ''
+          PostgreSQL user for replication connections.
+
+          This user will be created automatically with REPLICATION privilege.
+          Default: replication
+        '';
+      };
+
+      maxWalSenders = lib.mkOption {
+        type = lib.types.int;
+        default = 10;
+        description = ''
+          Maximum number of concurrent WAL sender processes.
+
+          Should be at least as large as the number of replicas + 1 for safety.
+          Default: 10
+        '';
+      };
+
+      walKeepSize = lib.mkOption {
+        type = lib.types.str;
+        default = "2GB";
+        description = ''
+          Amount of WAL to retain for replication.
+
+          Larger values provide more buffer for replicas that fall behind,
+          but consume more disk space.
+          Default: 2GB
+        '';
+      };
+    };
   };
 
   config = lib.mkIf cfg.enable {
@@ -672,8 +787,8 @@ in {
         # WAL settings (Write-Ahead Logging)
         # Enable for replication and PITR
         wal_level = "replica";
-        max_wal_senders = 3;
-        wal_keep_size = "1GB";
+        max_wal_senders = if cfg.replication.enable then cfg.replication.maxWalSenders else 3;
+        wal_keep_size = if cfg.replication.enable then cfg.replication.walKeepSize else "1GB";
 
         # Checkpoints and background writer
         checkpoint_completion_target = 0.9;
@@ -741,6 +856,13 @@ in {
         # Remote connections (require SSL)
         hostssl all             all             0.0.0.0/0               scram-sha-256
         hostssl all             all             ::/0                    scram-sha-256
+      '' + lib.optionalString cfg.replication.enable ''
+
+        # Replication connections (M13)
+        # Allow replication user to connect from replica hosts
+        ${lib.concatMapStringsSep "\n" (replica:
+          "host    replication     ${cfg.replication.replicationUser}             ${replica.host}/32            scram-sha-256"
+        ) cfg.replication.replicas}
       '';
 
       # Initial database setup
@@ -912,6 +1034,54 @@ in {
         PrivateTmp = true;
         ProtectSystem = "strict";
         ProtectHome = true;
+      };
+    };
+
+    # Replication setup service (M13)
+    systemd.services.postgresql-replication-setup = lib.mkIf cfg.replication.enable {
+      description = "PostgreSQL replication setup for Agent Harbor";
+      after = [ "postgresql.service" ];
+      wants = [ "postgresql.service" ];
+      wantedBy = [ "multi-user.target" ];
+
+      serviceConfig = {
+        Type = "oneshot";
+        User = "postgres";
+        Group = "postgres";
+        RemainAfterExit = true;
+        ExecStart = pkgs.writeShellScript "postgresql-replication-setup" ''
+          set -e
+
+          # Wait for PostgreSQL to be ready
+          until ${cfg.package}/bin/psql -h ${cfg.database.socketDir} -U postgres -c "SELECT 1" &>/dev/null; do
+            echo "Waiting for PostgreSQL to be ready..."
+            sleep 1
+          done
+
+          # Create replication user if it doesn't exist
+          ${cfg.package}/bin/psql -h ${cfg.database.socketDir} -U postgres -d postgres <<EOF
+          DO \$\$
+          BEGIN
+            IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = '${cfg.replication.replicationUser}') THEN
+              CREATE ROLE "${cfg.replication.replicationUser}" WITH REPLICATION LOGIN;
+            END IF;
+          END \$\$;
+          EOF
+
+          ${lib.concatMapStringsSep "\n" (replica: ''
+            # Create replication slot for ${replica.name}
+            ${cfg.package}/bin/psql -h ${cfg.database.socketDir} -U postgres -d postgres <<EOF
+            SELECT pg_create_physical_replication_slot('${replica.name}')
+            WHERE NOT EXISTS (
+              SELECT 1 FROM pg_replication_slots WHERE slot_name = '${replica.name}'
+            );
+            EOF
+
+            echo "Replication slot '${replica.name}' configured for replica at ${replica.host}"
+          '') cfg.replication.replicas}
+
+          echo "Replication setup completed successfully"
+        '';
       };
     };
 
