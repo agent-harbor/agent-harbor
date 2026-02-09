@@ -34,5 +34,6 @@
     ./ah-postgresql.nix
     ./ah-load-balancer.nix
     ./ah-autoscaler.nix
+    ./ah-observability.nix
   ];
 }
