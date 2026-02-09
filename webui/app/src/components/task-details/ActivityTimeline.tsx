@@ -62,6 +62,11 @@ import { HeroCard } from './HeroCard';
 import { TimelineSearchOverlay } from './TimelineSearchOverlay';
 import { ThoughtCard } from './cards/ThoughtCard';
 import { RanCard } from './cards/RanCard';
+import { EditedCard } from './cards/EditedCard';
+import { ReadCard } from './cards/ReadCard';
+import { DeletedCard } from './cards/DeletedCard';
+import { UserCard } from './cards/UserCard';
+import { TaskCompletedCard } from './cards/TaskCompletedCard';
 import { HeroCardVM } from '~/viewmodel/hero-card-vm';
 
 // =============================================================================
@@ -254,36 +259,13 @@ function renderCardContent(
           additions: number;
           deletions: number;
         }>) ?? [];
-      const fileInfo = files[0];
-      const title = fileInfo ? `Edited ${fileInfo.path}` : 'Edited file';
-
-      return (
-        <ActivityCard
-          type="edited"
-          title={title}
-          timestamp={timestamp}
-          isDimmed={isDimmed}
-          onCopy={() => {
-            const text = files.map(f => `${f.path} (+${f.additions} -${f.deletions})`).join('\n');
-            void navigator.clipboard.writeText(text);
-          }}
-        >
-          <div class="space-y-1">
-            <For each={files}>
-              {file => (
-                <div class="flex items-center justify-between text-sm">
-                  <span class="font-mono text-gray-300 truncate max-w-[70%]">{file.path}</span>
-                  <span class="text-xs">
-                    <span class="text-green-400">+{file.additions}</span>
-                    <span class="text-gray-500 mx-1">/</span>
-                    <span class="text-red-400">-{file.deletions}</span>
-                  </span>
-                </div>
-              )}
-            </For>
-          </div>
-        </ActivityCard>
-      );
+      // Map the SSE data shape (additions/deletions) to EditedCard's prop shape (linesAdded/linesRemoved)
+      const editedFiles = files.map(f => ({
+        path: f.path,
+        linesAdded: f.additions,
+        linesRemoved: f.deletions,
+      }));
+      return <EditedCard files={editedFiles} timestamp={timestamp} isDimmed={isDimmed} />;
     }
 
     case 'read': {
@@ -292,111 +274,44 @@ function renderCardContent(
           path: string;
           lineRange?: { start: number; end: number };
         }>) ?? [];
-      const fileInfo = files[0];
-      const title = fileInfo ? `Read ${fileInfo.path}` : 'Read file';
-
-      return (
-        <ActivityCard
-          type="read"
-          title={title}
-          timestamp={timestamp}
-          isDimmed={isDimmed}
-          onCopy={() => {
-            const text = files
-              .map(f => {
-                if (f.lineRange) {
-                  return `${f.path}:${f.lineRange.start}-${f.lineRange.end}`;
-                }
-                return f.path;
-              })
-              .join('\n');
-            void navigator.clipboard.writeText(text);
-          }}
-        >
-          <div class="space-y-1">
-            <For each={files}>
-              {file => (
-                <div class="flex items-center justify-between text-sm">
-                  <span class="font-mono text-gray-300 truncate max-w-[80%]">{file.path}</span>
-                  <Show when={file.lineRange}>
-                    <span class="text-xs text-gray-500">
-                      L{file.lineRange!.start}-{file.lineRange!.end}
-                    </span>
-                  </Show>
-                </div>
-              )}
-            </For>
-          </div>
-        </ActivityCard>
-      );
+      // Map lineRange to ReadCard's startLine/endLine format
+      const readFiles = files.map(f => ({
+        path: f.path,
+        ...(f.lineRange ? { startLine: f.lineRange.start, endLine: f.lineRange.end } : {}),
+      }));
+      return <ReadCard files={readFiles} timestamp={timestamp} isDimmed={isDimmed} />;
     }
 
     case 'deleted': {
       const files = (content['files'] as Array<{ path: string }>) ?? [];
-      const fileInfo = files[0];
-      const title = fileInfo ? `Deleted ${fileInfo.path}` : 'Deleted file';
-
       return (
-        <ActivityCard
-          type="deleted"
-          title={title}
-          timestamp={timestamp}
-          isDimmed={isDimmed}
-          onCopy={() => {
-            const text = files.map(f => f.path).join('\n');
-            void navigator.clipboard.writeText(text);
-          }}
-        >
-          <div class="space-y-1">
-            <For each={files}>
-              {file => <div class="text-sm font-mono text-red-400 truncate">{file.path}</div>}
-            </For>
-          </div>
-        </ActivityCard>
+        <DeletedCard files={files.map(f => f.path)} timestamp={timestamp} isDimmed={isDimmed} />
       );
     }
 
     case 'user': {
       const message = (content['message'] as string) ?? '';
+      const inputType = (content['inputType'] as 'text' | 'audio') ?? 'text';
+      const userName = content['userName'] as string | undefined;
+      const isConfirmed = content['isConfirmed'] as boolean | undefined;
 
-      return (
-        <ActivityCard
-          type="user"
-          title="User"
-          timestamp={timestamp}
-          isDimmed={isDimmed}
-          onCopy={() => void navigator.clipboard.writeText(message)}
-        >
-          <div class="text-sm text-gray-300 whitespace-pre-wrap">{message}</div>
-        </ActivityCard>
-      );
+      // Build props object, only including optional properties when defined
+      // (respects exactOptionalPropertyTypes)
+      const userProps: import('./cards/UserCard').UserCardProps = {
+        content: message,
+        inputType,
+        timestamp,
+      };
+      if (isDimmed) userProps.isDimmed = isDimmed;
+      if (userName !== undefined) userProps.userName = userName;
+      if (isConfirmed !== undefined) userProps.isConfirmed = isConfirmed;
+
+      return <UserCard {...userProps} />;
     }
 
     case 'completed': {
       const summary = (content['summary'] as string) ?? 'Task completed';
-      const accomplishments = (content['accomplishments'] as string[]) ?? [];
-
-      return (
-        <ActivityCard
-          type="completed"
-          title="Completed"
-          timestamp={timestamp}
-          isDimmed={isDimmed}
-          onCopy={() => {
-            const text = [summary, '', ...accomplishments.map(a => `- ${a}`)].join('\n');
-            void navigator.clipboard.writeText(text);
-          }}
-        >
-          <div class="space-y-2">
-            <div class="text-sm text-gray-300">{summary}</div>
-            <Show when={accomplishments.length > 0}>
-              <ul class="list-disc list-inside text-sm text-gray-400 space-y-1">
-                <For each={accomplishments}>{acc => <li>{acc}</li>}</For>
-              </ul>
-            </Show>
-          </div>
-        </ActivityCard>
-      );
+      return <TaskCompletedCard summary={summary} timestamp={timestamp} isDimmed={isDimmed} />;
     }
 
     default:
