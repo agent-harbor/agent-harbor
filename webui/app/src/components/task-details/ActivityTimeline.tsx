@@ -58,6 +58,7 @@ import type {
 } from '~/viewmodel/activity-timeline-vm';
 import { TimelineSearchVM } from '~/viewmodel/timeline-search-vm';
 import { ActivityCard } from './ActivityCard';
+import { BranchInsertionPoint } from './BranchInsertionPoint';
 import { HeroCard } from './HeroCard';
 import { TimelineSearchOverlay } from './TimelineSearchOverlay';
 import { ThoughtCard } from './cards/ThoughtCard';
@@ -125,6 +126,10 @@ export interface ActivityTimelineViewProps {
   heroIsRunning?: boolean;
   /** Callback when hero stop button is clicked */
   onHeroStop?: () => void;
+  /** Callback when a branch insertion point is clicked (M8) */
+  onBranch?: (position: number) => void;
+  /** Whether branching is disabled (e.g., during processing) */
+  branchingDisabled?: boolean;
 }
 
 // =============================================================================
@@ -666,6 +671,7 @@ export function ActivityTimelineView(props: ActivityTimelineViewProps): JSX.Elem
               );
 
               // Wrap in HeroCard if this is the hero (last active card)
+              let finalElement: JSX.Element;
               if (isHero) {
                 // Build HeroCard props, only adding onStop when defined
                 // (exactOptionalPropertyTypes forbids passing undefined)
@@ -678,10 +684,31 @@ export function ActivityTimelineView(props: ActivityTimelineViewProps): JSX.Elem
                   heroProps.onStop = props.onHeroStop;
                 }
 
-                return <HeroCard {...heroProps} />;
+                finalElement = <HeroCard {...heroProps} />;
+              } else {
+                finalElement = cardElement;
               }
 
-              return cardElement;
+              return (
+                <>
+                  {/* Branch insertion point before this card (except first) */}
+                  <Show when={index > 0 && props.onBranch}>
+                    {(() => {
+                      // Build props object to handle exactOptionalPropertyTypes:
+                      // only include `disabled` when branchingDisabled is defined.
+                      const bipProps: import('./BranchInsertionPoint').BranchInsertionPointProps = {
+                        position: index,
+                        onBranch: props.onBranch!,
+                      };
+                      if (props.branchingDisabled !== undefined) {
+                        bipProps.disabled = props.branchingDisabled;
+                      }
+                      return <BranchInsertionPoint {...bipProps} />;
+                    })()}
+                  </Show>
+                  {finalElement}
+                </>
+              );
             }}
           </For>
         </Show>
@@ -912,6 +939,14 @@ export function ActivityTimeline(props: ActivityTimelineProps): JSX.Element {
     props.onEventSelect?.(eventId);
   };
 
+  // Handle branch insertion point click (M8).
+  // Sets a fork position in the timeline VM, which triggers dimming of
+  // all cards after the fork point through the dimmedCardIds getter.
+  const handleBranch = (position: number) => {
+    const vm = timeline();
+    vm.setForkPosition(position);
+  };
+
   // ---------------------------------------------------------------------------
   // Timeline search (M11)
   // ---------------------------------------------------------------------------
@@ -1033,6 +1068,9 @@ export function ActivityTimeline(props: ActivityTimelineProps): JSX.Element {
   if (props.virtualScrollThreshold !== undefined) {
     viewProps.virtualScrollThreshold = props.virtualScrollThreshold;
   }
+
+  // Wire branch insertion point handler (M8)
+  viewProps.onBranch = handleBranch;
 
   // Wire hero card props when a hero card is active or completed
   if (heroCardId() !== null) {
