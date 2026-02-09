@@ -579,7 +579,7 @@
     - [X] [research] section with service, profile, timeout, stream defaults
     - [X] Environment variable overrides (AGENT_RESEARCH_*)
     - [X] Update CLI --help with examples
-    - [ ] User documentation for ask-expert command (deferred)
+    - [X] User documentation for ask-expert command (updated in CLI.md)
     - [ ] Developer documentation for extending adapters (deferred)
     - [ ] Troubleshooting guide for auth issues (deferred)
 
@@ -676,7 +676,7 @@
 *** Outstanding Tasks
     - [X] Design config schema
     - [X] Implement config loading
-    - [ ] Write user documentation (deferred to future milestone)
+    - [X] Write user documentation (completed in CLI.md)
 
 ** M7: Alternative Browser Support (Optional)
    :PROPERTIES:
