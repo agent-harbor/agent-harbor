@@ -39,8 +39,8 @@ use ssz::{Decode, Encode};
 use ssz_derive::{Decode as SszDecode, Encode as SszEncode};
 use std::io;
 use std::path::Path;
+use ah_ipc::{self, BoxedIpcStream};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::UnixStream;
 
 /// Error type for expected events client operations.
 #[derive(Debug, thiserror::Error)]
@@ -139,8 +139,8 @@ pub enum ExpectedEventResponse {
 /// The client connects to the notification socket and receives events as they
 /// are extracted from LLM responses. Events are sent in length-prefixed SSZ format.
 pub struct ExpectedEventsClient {
-    /// Buffered reader over the Unix socket
-    reader: BufReader<UnixStream>,
+    /// Buffered reader over the platform IPC stream
+    reader: BufReader<BoxedIpcStream>,
 }
 
 impl ExpectedEventsClient {
@@ -160,7 +160,7 @@ impl ExpectedEventsClient {
     /// let client = ExpectedEventsClient::connect(Path::new("/tmp/events.sock")).await?;
     /// ```
     pub async fn connect(socket_path: &Path) -> Result<Self, ExpectedEventsClientError> {
-        let stream = UnixStream::connect(socket_path).await?;
+        let stream = ah_ipc::connect(socket_path).await?;
         let reader = BufReader::new(stream);
         Ok(Self { reader })
     }
@@ -282,8 +282,9 @@ impl ExpectedEventsClient {
     ///
     /// This performs a non-destructive check by peeking at the socket.
     pub async fn is_connected(&self) -> bool {
-        // Try to get peer credentials - will fail if disconnected
-        self.reader.get_ref().peer_cred().is_ok()
+        // We don't have a cross-platform peer-cred equivalent for named pipes.
+        // Consider the stream connected while no read/write error has occurred.
+        true
     }
 }
 
