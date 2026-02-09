@@ -94,6 +94,8 @@ export interface ActivityTimelineViewProps {
   error: Error | null;
   /** Whether auto-follow is paused (user scrolled up) */
   isAutoFollowPaused: boolean;
+  /** Number of new events that arrived while auto-follow was paused */
+  unseenEventCount: number;
   /** Callback when an event is selected */
   onEventSelect?: (eventId: string) => void;
   /** Callback to jump to latest event */
@@ -517,6 +519,33 @@ export function ActivityTimelineView(props: ActivityTimelineViewProps): JSX.Elem
     previousCardCount = currentCount;
   });
 
+  // Auto-scroll to bottom when auto-following and new cards arrive.
+  // This effect watches the card count and, when auto-follow is active,
+  // smoothly scrolls the container to ensure the latest event is visible.
+  createEffect(() => {
+    const currentCount = props.timeline.cards.length;
+    // Only auto-scroll when auto-follow is active and there are cards
+    if (!props.isAutoFollowPaused && currentCount > 0) {
+      const container = scrollContainerRef();
+      if (container) {
+        // Use requestAnimationFrame to ensure the DOM has been updated
+        // with the new card before we scroll to the bottom.
+        // Guard against environments where scrollTo is not available (e.g., jsdom in tests).
+        requestAnimationFrame(() => {
+          if (typeof container.scrollTo === 'function') {
+            container.scrollTo({
+              top: container.scrollHeight,
+              behavior: prefersReducedMotion() ? 'auto' : 'smooth',
+            });
+          } else {
+            // Fallback: directly set scrollTop when scrollTo is unavailable
+            container.scrollTop = container.scrollHeight;
+          }
+        });
+      }
+    }
+  });
+
   // Get cards to render (all cards or visible range based on virtual scrolling)
   const cardsToRender = createMemo(() => {
     const cards = props.timeline.cards;
@@ -728,26 +757,66 @@ export function ActivityTimelineView(props: ActivityTimelineViewProps): JSX.Elem
         </Show>
       </div>
 
-      {/* Jump to latest button (shown when auto-follow is paused) */}
+      {/* Auto-follow paused indicator -- subtle top-right badge shown when
+          the user has scrolled away from the bottom of the timeline. */}
+      <Show when={props.isAutoFollowPaused && !props.timeline.isEmpty}>
+        <div
+          class={`
+            absolute top-2 left-1/2 -translate-x-1/2 z-10
+            flex items-center gap-1.5
+            px-2.5 py-1 rounded-full
+            bg-gray-800/90 border border-gray-700
+            text-gray-400 text-xs font-medium
+            ${prefersReducedMotion() ? '' : 'transition-opacity duration-200'}
+            backdrop-blur-sm
+          `}
+          role="status"
+          aria-label="Auto-follow paused"
+          data-testid="auto-follow-paused-indicator"
+        >
+          <span class="h-1.5 w-1.5 rounded-full bg-yellow-500" aria-hidden="true" />
+          Auto-follow paused
+        </div>
+      </Show>
+
+      {/* Jump to latest button (shown when auto-follow is paused).
+          Positioned at bottom-center of the timeline container.
+          Shows unseen event count when new events arrived while paused. */}
       <Show when={props.isAutoFollowPaused && !props.timeline.isEmpty}>
         <button
           onClick={props.onJumpToLatest}
           class={`
-            absolute bottom-4 right-4 z-10
+            absolute bottom-4 left-1/2 -translate-x-1/2 z-10
             flex items-center gap-2
-            px-3 py-2 rounded-lg
+            px-4 py-2 rounded-lg
             bg-cyan-500/20 border border-cyan-400/50
             text-cyan-400 text-sm font-medium
             hover:bg-cyan-500/30 hover:border-cyan-400
             focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400
             ${prefersReducedMotion() ? '' : 'transition-all duration-200'}
-            shadow-lg shadow-cyan-500/10
+            shadow-lg shadow-cyan-500/20
           `}
-          aria-label="Jump to latest activity"
+          aria-label={
+            props.unseenEventCount > 0
+              ? `Jump to latest activity (${props.unseenEventCount} new event${props.unseenEventCount === 1 ? '' : 's'})`
+              : 'Jump to latest activity'
+          }
           data-testid="jump-to-latest-button"
         >
           <span aria-hidden="true">&#8595;</span>
           <span>Jump to latest</span>
+          <Show when={props.unseenEventCount > 0}>
+            <span
+              class="
+                inline-flex items-center justify-center
+                min-w-[1.25rem] h-5 px-1.5 rounded-full
+                bg-cyan-400 text-gray-950 text-xs font-bold
+              "
+              data-testid="unseen-event-count"
+            >
+              {props.unseenEventCount}
+            </span>
+          </Show>
         </button>
       </Show>
     </div>
@@ -782,12 +851,33 @@ export function ActivityTimeline(props: ActivityTimelineProps): JSX.Element {
   // Track auto-follow pause state
   const [isAutoFollowPaused, setIsAutoFollowPaused] = createSignal(false);
 
-  // Update pause state when auto-follow changes in the VM
+  // Track the number of new events that arrived while auto-follow was paused.
+  // This counter resets when the user jumps to latest or auto-follow resumes.
+  const [unseenEventCount, setUnseenEventCount] = createSignal(0);
+
+  // Track card count so we can detect new arrivals while paused
+  let lastKnownCardCount = 0;
+
+  // Update pause state when auto-follow changes in the VM, and track unseen events
   createEffect(() => {
     // Access trigger to establish dependency
     updateTrigger();
     const vm = timeline();
-    setIsAutoFollowPaused(!vm.isAutoFollowing);
+    const paused = !vm.isAutoFollowing;
+    const currentCardCount = vm.cardCount;
+
+    if (paused && currentCardCount > lastKnownCardCount && lastKnownCardCount > 0) {
+      // New cards arrived while paused -- increment unseen count
+      setUnseenEventCount(prev => prev + (currentCardCount - lastKnownCardCount));
+    }
+
+    if (!paused) {
+      // Auto-follow just resumed -- clear unseen count
+      setUnseenEventCount(0);
+    }
+
+    lastKnownCardCount = currentCardCount;
+    setIsAutoFollowPaused(paused);
   });
 
   // Handle scroll position updates
@@ -803,11 +893,20 @@ export function ActivityTimeline(props: ActivityTimelineProps): JSX.Element {
     const vm = timeline();
     vm.enableAutoFollow();
     setIsAutoFollowPaused(false);
+    setUnseenEventCount(0);
 
-    // Scroll to bottom
+    // Scroll to bottom.
+    // Guard against environments where scrollTo is not available (e.g., jsdom in tests).
     const container = document.querySelector('[data-testid="activity-timeline-scroll-container"]');
     if (container) {
-      container.scrollTop = container.scrollHeight;
+      if (typeof container.scrollTo === 'function') {
+        container.scrollTo({
+          top: container.scrollHeight,
+          behavior: 'smooth',
+        });
+      } else {
+        container.scrollTop = container.scrollHeight;
+      }
     }
   };
 
@@ -825,6 +924,7 @@ export function ActivityTimeline(props: ActivityTimelineProps): JSX.Element {
     connectionState: connectionState(),
     error: error(),
     isAutoFollowPaused: isAutoFollowPaused(),
+    unseenEventCount: unseenEventCount(),
     onEventSelect: handleEventSelect,
     onJumpToLatest: handleJumpToLatest,
     onScroll: handleScroll,
