@@ -14,6 +14,7 @@ import { DraftProvider } from './contexts/DraftContext';
 import { FocusProvider } from './contexts/FocusContext';
 import { ToastProvider } from './contexts/ToastContext';
 import { BreadcrumbProvider } from './contexts/BreadcrumbContext';
+import { TokenUsageProvider } from './contexts/TokenUsageContext';
 import './app.css';
 
 export default function App() {
@@ -35,9 +36,11 @@ export default function App() {
           <DraftProvider>
             <FocusProvider>
               <BreadcrumbProvider>
-                <Router url={initialUrl} root={props => <Suspense>{props.children}</Suspense>}>
-                  <FileRoutes />
-                </Router>
+                <TokenUsageProvider>
+                  <Router url={initialUrl} root={props => <Suspense>{props.children}</Suspense>}>
+                    <FileRoutes />
+                  </Router>
+                </TokenUsageProvider>
               </BreadcrumbProvider>
             </FocusProvider>
           </DraftProvider>
