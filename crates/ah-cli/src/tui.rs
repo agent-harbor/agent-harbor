@@ -1467,6 +1467,21 @@ controlling TTY is available for tmux.",
             anyhow::bail!("tmux bind-key failed for WheelDownPane");
         }
 
+        // Reduce escape-time to prevent paste delays in agent panes.
+        // The default 500ms causes tmux to pause on every ESC character encountered
+        // during paste (bracketed paste markers contain ESC), producing truncation and
+        // input freezes for large pastes (~2-5 KB).
+        // 10ms is the standard recommendation (fast enough for paste throughput, high
+        // enough to catch legitimate escape sequences over slow SSH connections).
+        // Ref: https://github.com/tmux/tmux/wiki/FAQ#what-is-the-escape-time-option
+        let status = std::process::Command::new("tmux")
+            .args(["set-option", "-t", session_name, "escape-time", "10"])
+            .status()
+            .context("Failed to set tmux escape-time")?;
+        if !status.success() {
+            anyhow::bail!("tmux set-option failed for escape-time");
+        }
+
         Ok(())
     }
 

@@ -491,6 +491,14 @@ Legend:
   Scenario: Full lifecycle cycle: launch arena → reprompt each agent twice → select winner → clear card → repeat from scratch 3 times in the same dashboard session. Verify no resource leaks, no stale state, no tmux window accumulation.
   Focus: Full lifecycle cycling and cleanup.
 
+## Q) Large Paste and Input Handling
+
+- `DS-132` Large paste into agent pane causes partial paste and frozen input. `MANUAL-PENDING`
+  Scenario: Launch an agent (e.g. Claude Code) from the dashboard. Switch to its tmux pane. Copy a large block of text (~2-5 KB, e.g. a multi-paragraph prompt or code block) to the clipboard and paste it into the agent's input field. The paste should complete fully without truncation, the input window should remain responsive, and the agent pane should not freeze while the rest of the dashboard continues rendering.
+  Repro: Observed when pasting a large prompt (~3 KB) into Claude Code's input inside the dashboard tmux session. Only a portion of the text pastes, the input area freezes (no cursor movement, no further keystrokes accepted), while the surrounding TUI (status bar, other panes) continues to update normally.
+  Focus: Paste buffer handling, tmux send-keys throughput, bracketed paste mode interaction with TUI agents.
+  Possible causes: (1) tmux `buffer-limit` or `set-clipboard` settings truncating large pastes, (2) bracketed paste mode (`ESC[200~`...`ESC[201~`) interaction with the nested TUI agent, (3) crossterm event queue saturation when the dashboard processes a burst of paste characters as individual key events, (4) tmux `escape-time` causing partial sequence interpretation.
+
 ---
 
 Update protocol:

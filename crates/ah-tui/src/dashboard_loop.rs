@@ -360,6 +360,16 @@ pub async fn run_dashboard(deps: TuiDependencies) -> Result<(), Box<dyn std::err
                             refresh_ui(&mut view_model, &mut terminal, &mut view_cache, &mut hit_registry, &theme)?;
                         }
                     }
+                    Event::Paste(text) => {
+                        debug!(len = text.len(), "Bracketed paste received");
+                        if let Err(error) = view_model.update(ViewModelMsg::Paste(text)) {
+                            error!("Error handling paste event: {}", error);
+                        }
+                        if view_model.take_exit_request() {
+                            break;
+                        }
+                        refresh_ui(&mut view_model, &mut terminal, &mut view_cache, &mut hit_registry, &theme)?;
+                    }
                     Event::Resize(_width, _height) => {
                         let _ = terminal.autoresize();
                         view_model.needs_redraw = true;
