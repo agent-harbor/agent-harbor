@@ -302,6 +302,9 @@ uuid = { version = "1.18", features = ["v4", "serde"] }
 validator = { version = "0.20", features = ["derive"] }
 which = "7.0"
 
+# Concurrent hash maps with fine-grained locking
+dashmap = "6.1"
+
 # File path pattern matching (for cargo-test-catalog YAML discovery)
 glob = "0.3"
 
