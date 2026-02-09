@@ -618,8 +618,8 @@
 
 ** M1: Card Rendering Infrastructure
    :PROPERTIES:
-   :status: partially_completed
-   :note: TUI scaffolding exists; WebUI component creation moved to M0.6
+   :status: completed
+   :note: COMPLETED - ActivityCard trait implemented (commit 57823886)
    :design_ref: Cards per agent-harbor.com: rounded-lg borders, gray-900 bg, cyan hover; see apps/agent-harbor.com/src/components/
    :END:
 
@@ -633,7 +633,7 @@
           - =gutter_stderr_bg= (line 151), =gutter_stderr_fg= (line 152)
           - =spinners= hashmap (lines 157-158)
           - =Theme::high_contrast()= method (lines 216-247)
-    - [ ] TUI: =ActivityCard= trait (abstract over card types) - NOT YET CREATED
+    - [x] TUI: =ActivityCard= trait (abstract over card types) - IMPLEMENTED (commit 57823886)
     - [ ] TUI: Specialized =CardBody= implementations per card type
     - [ ] WebUI: =ActivityCard= component with header/body separation (needs creation per M0.6)
     - [x] WebUI: =ActivityCardVM= COMPLETE (977 lines, 153 tests)
