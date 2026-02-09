@@ -542,18 +542,20 @@ async fn execute_with_passthrough_api(args: RecordArgs) -> Result<()> {
         .context("Failed to start passthrough recorder")?;
 
     // Run until completion
-    let exit_status = recorder.run().await?;
+    let result = recorder.run().await?;
 
     info!(
-        exit_code = ?exit_status.code,
-        success = exit_status.success(),
+        exit_code = ?result.exit_status.code,
+        success = result.exit_status.success(),
+        total_output_bytes = result.stats.total_output_bytes,
+        total_lines = result.stats.total_lines,
         "Passthrough recording completed"
     );
 
-    if !exit_status.success() {
+    if !result.exit_status.success() {
         anyhow::bail!(
             "Process exited with non-zero status: {:?}",
-            exit_status.code
+            result.exit_status.code
         );
     }
 
