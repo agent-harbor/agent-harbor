@@ -3220,6 +3220,51 @@ verify-portable-ah-fs-snapshots-daemon binary_path="result-ah-fs-snapshots-daemo
     ./scripts/verify-portable-ah-fs-snapshots-daemon.sh "{{binary_path}}"
 
 # ============================================================================
+# Portable AI Tools (M16/M17)
+# ============================================================================
+# Verify portable AI tool binaries (codex, codex-acp, claude-code-acp) work
+# on various Linux distributions without Nix.
+#
+# Build:
+#   nix build .#ai-coding-agents-portable -o result-ai-coding-agents-portable
+#
+# Verification:
+#   just verify-portable-ai-tools              # Test on Ubuntu 24.04
+#   just verify-portable-ai-tools-all-distros  # Test on all supported distros
+
+# Build portable AI tools package
+build-portable-ai-tools:
+    nix build .#ai-coding-agents-portable -o result-ai-coding-agents-portable
+
+# Verify portable AI tools work on Ubuntu 24.04 (without Nix)
+verify-portable-ai-tools package_path="result-ai-coding-agents-portable":
+    ./scripts/verify-portable-ai-tools.sh "{{package_path}}"
+
+# Verify portable AI tools work on all supported distributions
+# Tests on: Ubuntu 24.04, 22.04, 20.04, Debian 12, 11, Fedora 40, 39
+verify-portable-ai-tools-all-distros package_path="result-ai-coding-agents-portable":
+    ./scripts/verify-portable-ai-tools.sh --all-distros "{{package_path}}"
+
+# Verify portable AI tools on a specific distribution
+# Usage: just verify-portable-ai-tools-distro ubuntu-20.04
+verify-portable-ai-tools-distro distro package_path="result-ai-coding-agents-portable":
+    ./scripts/verify-portable-ai-tools.sh --distro "{{distro}}" "{{package_path}}"
+
+# Verify all portable binaries on all distributions (comprehensive test)
+verify-portable-all-distros:
+    @echo "Testing all portable binaries on multiple distributions..."
+    @echo ""
+    @echo "=== Agent Harbor Core Binaries ==="
+    ./scripts/verify-portable-agentfs-fuse.sh
+    ./scripts/verify-portable-ah.sh
+    ./scripts/verify-portable-ah-fs-snapshots-daemon.sh
+    @echo ""
+    @echo "=== AI Tools (all distros) ==="
+    ./scripts/verify-portable-ai-tools.sh --all-distros
+    @echo ""
+    @echo "All portable binary verification complete."
+
+# ============================================================================
 # Electron Linux Desktop Application (M14)
 # ============================================================================
 # Build Electron-based desktop application for Linux distributions.

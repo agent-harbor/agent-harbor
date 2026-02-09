@@ -11,8 +11,11 @@
 #   /usr/bin/ah-fs-snapshots-daemon    - Filesystem snapshot daemon
 #   /usr/bin/codex                     - OpenAI Codex CLI
 #   /usr/bin/codex-acp                 - Codex with ACP support
-#   /usr/bin/claude-code-acp           - Claude Code with ACP support
 #   /usr/lib/agent-harbor/libseccomp.so.2 - Bundled libseccomp
+#
+# NOTE: claude-code-acp is excluded from lightweight packages because it's a
+# Node.js wrapper script that requires the Node.js runtime. Use the Nix bundler
+# packages (agent-harbor-cli-nix) to get claude-code-acp with bundled Node.js.
 #
 # Build with:
 #   nfpm package -f packaging/nfpm/agent-harbor-cli.yaml -p deb -t dist/
@@ -66,10 +69,8 @@ contents:
     file_info:
       mode: 0755
 
-  - src: ${BINDIR}/claude-code-acp
-    dst: /usr/bin/claude-code-acp
-    file_info:
-      mode: 0755
+  # NOTE: claude-code-acp excluded - requires Node.js runtime
+  # Use Nix bundler package (agent-harbor-cli-nix) for claude-code-acp
 
   # Bundled libraries (not commonly available on older distros)
   - src: ${LIBDIR}/libseccomp.so.2
