@@ -15,7 +15,11 @@
  * - `useActivityTimeline` -> powers the AgentActivity panel
  * - `useModifiedFiles` -> powers the ModifiedFiles panel and file diffs
  *
- * The SSE manager deduplicates connections, so both hooks share a single
+ * **M5 Integration**: The `useTokenUsage` hook subscribes to TurnComplete
+ * SSE events, accumulates token counts, and publishes snapshots to the
+ * TokenUsageContext so the Footer can display context window usage.
+ *
+ * The SSE manager deduplicates connections, so all hooks share a single
  * EventSource per session.
  */
 
@@ -43,6 +47,7 @@ import { AgentActivity } from '../../../components/task-details/AgentActivity';
 import { ChatBox } from '../../../components/task-details/ChatBox';
 import { FileDiff } from '../../../components/task-details/FileDiff';
 import { useSessionDetails } from '../../../hooks/useSessionDetails';
+import { useTokenUsage } from '../../../hooks/useTokenUsage';
 import type { StatusFilter } from '../../../viewmodel/modified-files-vm';
 
 export default function TaskDetailsPage() {
@@ -77,6 +82,11 @@ export default function TaskDetailsPage() {
       console.log('[TaskDetails] SSE connection:', state);
     },
   });
+
+  // M5: Token usage accumulation from TurnComplete SSE events.
+  // Subscribes to the same session's SSE stream (deduplicated by SSE manager)
+  // and publishes token snapshots to the TokenUsageContext for the Footer.
+  useTokenUsage(taskId);
 
   // Breadcrumb management
   createEffect(() => {

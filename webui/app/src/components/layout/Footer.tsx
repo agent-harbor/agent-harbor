@@ -8,15 +8,24 @@
  * - Compact text-[9px] monospace font
  * - Simple inline layout with bold key names
  * - Terminal-style dark background
+ *
+ * M5: Also displays token usage from TurnComplete events when a session
+ * is being viewed. Shows "Context: X%" with color coding:
+ * - Green (text-green-400): 0-79% (low usage)
+ * - Yellow (text-yellow-400): 80-94% (approaching limit)
+ * - Red (text-red-400): 95-100% (near/at limit)
+ * Token details (input/output breakdown) are shown in a title tooltip on hover.
  */
 import { Show, createMemo, createSignal, onCleanup, onMount } from 'solid-js';
 
 import { useDrafts } from '../../contexts/DraftContext';
 import { useFocus } from '../../contexts/FocusContext';
+import { useTokenUsageContext } from '../../contexts/TokenUsageContext';
 
 export const Footer = () => {
   const { createDraft } = useDrafts();
   const { focusState } = useFocus();
+  const { tokenUsage } = useTokenUsageContext();
   const [isMac, setIsMac] = createSignal(false);
 
   onMount(() => {
@@ -103,6 +112,29 @@ export const Footer = () => {
 
   const modKey = () => (isMac() ? '⌘' : 'Ctrl');
 
+  /**
+   * Maps the semantic usage level from TokenUsageVM to a Tailwind CSS color class.
+   *
+   * Thresholds (from M5 spec):
+   * - low (0-79%):    green — safe usage
+   * - medium (80-94%): yellow — approaching limit
+   * - high (95-100%):  red — near/at limit
+   */
+  const tokenUsageColorClass = createMemo(() => {
+    const usage = tokenUsage();
+    if (!usage) return '';
+
+    switch (usage.usageLevel) {
+      case 'high':
+        return 'text-red-400';
+      case 'medium':
+        return 'text-yellow-400';
+      case 'low':
+      default:
+        return 'text-green-400';
+    }
+  });
+
   return (
     <footer
       class={`
@@ -127,7 +159,7 @@ export const Footer = () => {
         </button>
       </div>
 
-      {/* Right side - Context-sensitive shortcuts */}
+      {/* Center - Context-sensitive shortcuts */}
       <div class="flex gap-4" role="toolbar" aria-label="Keyboard shortcuts">
         <Show when={footerContext() === 'task-feed'}>
           <span aria-label="Keyboard shortcut: Navigate between tasks">
@@ -160,6 +192,22 @@ export const Footer = () => {
           <span aria-label="Keyboard shortcut: Ctrl+? for help">
             <span class="text-gray-400 font-bold">{modKey()}+?</span> Shortcut help
           </span>
+        </Show>
+      </div>
+
+      {/* Right side - Token usage (M5) */}
+      <div class="flex items-center gap-3">
+        <Show when={tokenUsage()}>
+          {usage => (
+            <span
+              class={`font-bold ${tokenUsageColorClass()}`}
+              title={usage().tooltipContent}
+              aria-label={`Token usage: ${usage().percentage}% of context window used`}
+              data-testid="footer-token-usage"
+            >
+              {usage().displayText}
+            </span>
+          )}
         </Show>
       </div>
     </footer>
