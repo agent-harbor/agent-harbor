@@ -455,17 +455,16 @@ impl NotificationHandler {
         // Other handlers always return `Some(resp)` wrapped in `Ok(Some(...))`.
         // Check for open-related syscalls.
         // Note: SYS_open only exists on x86_64; aarch64 only has SYS_openat.
-        let is_open_syscall = req.data.nr == libc::SYS_openat as i32
-            || {
-                #[cfg(target_arch = "x86_64")]
-                {
-                    req.data.nr == libc::SYS_open as i32
-                }
-                #[cfg(not(target_arch = "x86_64"))]
-                {
-                    false
-                }
-            };
+        let is_open_syscall = req.data.nr == libc::SYS_openat as i32 || {
+            #[cfg(target_arch = "x86_64")]
+            {
+                req.data.nr == libc::SYS_open as i32
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                false
+            }
+        };
 
         // Check for stat-related syscalls.
         // Note: SYS_stat and SYS_lstat only exist on x86_64; aarch64 only has SYS_newfstatat.
@@ -484,17 +483,16 @@ impl NotificationHandler {
 
         // Check for access-related syscalls.
         // Note: SYS_access only exists on x86_64; aarch64 only has SYS_faccessat.
-        let is_access_syscall = req.data.nr == libc::SYS_faccessat as i32
-            || {
-                #[cfg(target_arch = "x86_64")]
-                {
-                    req.data.nr == libc::SYS_access as i32
-                }
-                #[cfg(not(target_arch = "x86_64"))]
-                {
-                    false
-                }
-            };
+        let is_access_syscall = req.data.nr == libc::SYS_faccessat as i32 || {
+            #[cfg(target_arch = "x86_64")]
+            {
+                req.data.nr == libc::SYS_access as i32
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                false
+            }
+        };
 
         let maybe_response: Option<seccomp_notif_resp> = if is_open_syscall {
             self.handle_open_request(&req, path_resolver).await?
@@ -944,8 +942,13 @@ impl NotificationHandler {
         // Note: We cast the ioctl constant to `_` because:
         // - glibc ioctl expects `unsigned long` (c_ulong)
         // - musl ioctl expects `int` (c_int)
-        let result =
-            unsafe { libc::ioctl(notify_fd, SECCOMP_IOCTL_NOTIF_ADDFD as _, &addfd_req as *const _) };
+        let result = unsafe {
+            libc::ioctl(
+                notify_fd,
+                SECCOMP_IOCTL_NOTIF_ADDFD as _,
+                &addfd_req as *const _,
+            )
+        };
 
         // Close our copy of the fd - it's now been transferred to the target
         // SAFETY: supervisor_fd is a valid fd we opened above

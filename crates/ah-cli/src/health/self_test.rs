@@ -44,7 +44,11 @@ impl SelfTestResult {
         }
     }
 
-    fn pass_with_message(name: impl Into<String>, duration: Duration, message: impl Into<String>) -> Self {
+    fn pass_with_message(
+        name: impl Into<String>,
+        duration: Duration,
+        message: impl Into<String>,
+    ) -> Self {
         Self {
             name: name.into(),
             passed: true,
@@ -130,8 +134,14 @@ pub async fn run_self_test() -> SelfTestReport {
     let total_duration = overall_start.elapsed();
 
     // Calculate summary
-    let passed_count = tests.iter().filter(|t| t.passed && t.message.as_ref().map_or(true, |m| !m.starts_with("Skipped"))).count();
-    let skipped_count = tests.iter().filter(|t| t.message.as_ref().map_or(false, |m| m.starts_with("Skipped"))).count();
+    let passed_count = tests
+        .iter()
+        .filter(|t| t.passed && t.message.as_ref().is_none_or(|m| !m.starts_with("Skipped")))
+        .count();
+    let skipped_count = tests
+        .iter()
+        .filter(|t| t.message.as_ref().is_some_and(|m| m.starts_with("Skipped")))
+        .count();
     let failed_count = tests.iter().filter(|t| !t.passed).count();
 
     let all_passed = failed_count == 0;
@@ -173,9 +183,7 @@ async fn test_binary_execution(binary: &str, args: &[&str]) -> SelfTestResult {
     let binary_path = binary_path.unwrap();
 
     // Try to execute with timeout
-    let result = Command::new(&binary_path)
-        .args(args)
-        .output();
+    let result = Command::new(&binary_path).args(args).output();
 
     let duration = start.elapsed();
 
@@ -252,9 +260,7 @@ async fn test_claude_code_acp() -> SelfTestResult {
     let claude_code_path = claude_code_path.unwrap();
 
     // Try to run it with --version
-    let result = Command::new(&claude_code_path)
-        .arg("--version")
-        .output();
+    let result = Command::new(&claude_code_path).arg("--version").output();
 
     let duration = start.elapsed();
 
@@ -293,8 +299,7 @@ async fn test_fuse_availability() -> SelfTestResult {
     debug!("Testing FUSE availability");
 
     // Check for fusermount3 (FUSE3) first, then fusermount (FUSE2)
-    let fusermount = which::which("fusermount3")
-        .or_else(|_| which::which("fusermount"));
+    let fusermount = which::which("fusermount3").or_else(|_| which::which("fusermount"));
 
     let duration = start.elapsed();
 
@@ -302,14 +307,12 @@ async fn test_fuse_availability() -> SelfTestResult {
         Ok(path) => {
             // Try to get version
             let version_output = Command::new(&path).arg("-V").output();
-            let version = version_output
-                .ok()
-                .and_then(|o| {
-                    let out = String::from_utf8_lossy(&o.stdout);
-                    let err = String::from_utf8_lossy(&o.stderr);
-                    let combined = format!("{}{}", out, err);
-                    combined.lines().next().map(|s| s.trim().to_string())
-                });
+            let version = version_output.ok().and_then(|o| {
+                let out = String::from_utf8_lossy(&o.stdout);
+                let err = String::from_utf8_lossy(&o.stderr);
+                let combined = format!("{}{}", out, err);
+                combined.lines().next().map(|s| s.trim().to_string())
+            });
 
             let mut result = SelfTestResult::pass_with_message(
                 test_name,
@@ -319,13 +322,11 @@ async fn test_fuse_availability() -> SelfTestResult {
             result.details.insert("path".to_string(), path.display().to_string());
             result
         }
-        Err(_) => {
-            SelfTestResult::fail(
-                test_name,
-                duration,
-                "fusermount3/fusermount not found - FUSE not available",
-            )
-        }
+        Err(_) => SelfTestResult::fail(
+            test_name,
+            duration,
+            "fusermount3/fusermount not found - FUSE not available",
+        ),
     }
 }
 
@@ -345,26 +346,33 @@ async fn test_sandbox_quick() -> SelfTestResult {
 
     // Try a minimal sandbox run with /bin/true or echo
     // This tests that libseccomp works and namespaces can be created
-    let result = Command::new("ah")
-        .args(["agent", "sandbox", "--", "true"])
-        .output();
+    let result = Command::new("ah").args(["agent", "sandbox", "--", "true"]).output();
 
     let duration = start.elapsed();
 
     match result {
         Ok(output) => {
             if output.status.success() {
-                SelfTestResult::pass_with_message(test_name, duration, "Sandbox executed successfully")
+                SelfTestResult::pass_with_message(
+                    test_name,
+                    duration,
+                    "Sandbox executed successfully",
+                )
             } else {
                 let stderr = String::from_utf8_lossy(&output.stderr);
                 let error_line = stderr.lines().next().unwrap_or("Unknown error").trim();
 
                 // Some sandbox failures are expected in certain environments
-                if stderr.contains("permission denied") || stderr.contains("Operation not permitted") {
+                if stderr.contains("permission denied")
+                    || stderr.contains("Operation not permitted")
+                {
                     SelfTestResult::fail(
                         test_name,
                         duration,
-                        format!("Sandbox permission error: {} (may need CAP_SYS_ADMIN or unprivileged user namespaces)", error_line),
+                        format!(
+                            "Sandbox permission error: {} (may need CAP_SYS_ADMIN or unprivileged user namespaces)",
+                            error_line
+                        ),
                     )
                 } else {
                     SelfTestResult::fail(test_name, duration, error_line)
@@ -393,12 +401,8 @@ async fn test_snapshot_daemon_connectivity() -> SelfTestResult {
         if socket.exists() {
             // Socket exists, daemon might be running
             // TODO: Actually try to connect and ping
-            SelfTestResult::pass_with_message(
-                test_name,
-                duration,
-                "Daemon socket found",
-            )
-            .with_detail("socket_path", socket.display().to_string())
+            SelfTestResult::pass_with_message(test_name, duration, "Daemon socket found")
+                .with_detail("socket_path", socket.display().to_string())
         } else {
             // Socket doesn't exist - daemon not running, which is OK
             SelfTestResult::skip(test_name, "Daemon not running (socket not found)")
@@ -419,7 +423,7 @@ pub fn format_human_readable(report: &SelfTestReport) -> String {
 
     for test in &report.tests {
         let status = if test.passed {
-            if test.message.as_ref().map_or(false, |m| m.starts_with("Skipped")) {
+            if test.message.as_ref().is_some_and(|m| m.starts_with("Skipped")) {
                 "SKIP"
             } else {
                 " OK "
@@ -429,9 +433,9 @@ pub fn format_human_readable(report: &SelfTestReport) -> String {
         };
 
         let status_colored = match status {
-            " OK " => format!("\x1b[32m{}\x1b[0m", status),  // Green
-            "SKIP" => format!("\x1b[33m{}\x1b[0m", status),  // Yellow
-            "FAIL" => format!("\x1b[31m{}\x1b[0m", status),  // Red
+            " OK " => format!("\x1b[32m{}\x1b[0m", status), // Green
+            "SKIP" => format!("\x1b[33m{}\x1b[0m", status), // Yellow
+            "FAIL" => format!("\x1b[31m{}\x1b[0m", status), // Red
             _ => status.to_string(),
         };
 
@@ -456,14 +460,19 @@ pub fn format_human_readable(report: &SelfTestReport) -> String {
         report.summary.failed,
         report.summary.skipped,
         report.total_duration_ms
-    ).unwrap();
+    )
+    .unwrap();
 
     if report.passed {
         writeln!(output).unwrap();
         writeln!(output, "\x1b[32mAll tests passed!\x1b[0m").unwrap();
     } else {
         writeln!(output).unwrap();
-        writeln!(output, "\x1b[31mSome tests failed. Check the output above for details.\x1b[0m").unwrap();
+        writeln!(
+            output,
+            "\x1b[31mSome tests failed. Check the output above for details.\x1b[0m"
+        )
+        .unwrap();
     }
 
     output

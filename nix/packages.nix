@@ -275,45 +275,46 @@
       # for AI-assisted development workflows.
       #
       # Dependency chain: agent-harbor-cli -> agent-harbor-fs -> fuse3
-      agent-harbor-cli = pkgs.runCommand "agent-harbor-cli"
-        {
-          nativeBuildInputs = [ pkgs.makeWrapper ];
-          passthru = {
-            propagatedPackages = [ agent-harbor-fs ];
-            runtimeDependencies = agent-harbor-fs.passthru.runtimeDependencies;
-            # Export the important binaries for bundler detection
-            binaries = [
-              "ah"
-              "ah-fs-snapshots-daemon"
-              "codex"
-              "codex-acp"
-              "claude-code-acp"
-            ];
-          };
-          meta = with pkgs.lib; {
-            description = "Agent Harbor command-line interface with AI coding assistants";
-            license = licenses.agpl3Only;
-            mainProgram = "ah";
-          };
-        }
-        ''
-          mkdir -p $out/bin
+      agent-harbor-cli =
+        pkgs.runCommand "agent-harbor-cli"
+          {
+            nativeBuildInputs = [ pkgs.makeWrapper ];
+            passthru = {
+              propagatedPackages = [ agent-harbor-fs ];
+              runtimeDependencies = agent-harbor-fs.passthru.runtimeDependencies;
+              # Export the important binaries for bundler detection
+              binaries = [
+                "ah"
+                "ah-fs-snapshots-daemon"
+                "codex"
+                "codex-acp"
+                "claude-code-acp"
+              ];
+            };
+            meta = with pkgs.lib; {
+              description = "Agent Harbor command-line interface with AI coding assistants";
+              license = licenses.agpl3Only;
+              mainProgram = "ah";
+            };
+          }
+          ''
+            mkdir -p $out/bin
 
-          # Create wrapper scripts for each important binary
-          # This ensures the NixOS bundler creates proper /usr/bin entries
+            # Create wrapper scripts for each important binary
+            # This ensures the NixOS bundler creates proper /usr/bin entries
 
-          # ah - main CLI (with sandbox tools path)
-          makeWrapper ${agent-harbor-cli-internal}/bin/ah $out/bin/ah \
-            --set AH_SANDBOX_TOOLS_DIR ${agent-harbor-cli-internal}
+            # ah - main CLI (with sandbox tools path)
+            makeWrapper ${agent-harbor-cli-internal}/bin/ah $out/bin/ah \
+              --set AH_SANDBOX_TOOLS_DIR ${agent-harbor-cli-internal}
 
-          # ah-fs-snapshots-daemon - snapshot management daemon
-          ln -s ${agent-harbor-cli-internal}/bin/ah-fs-snapshots-daemon $out/bin/ah-fs-snapshots-daemon
+            # ah-fs-snapshots-daemon - snapshot management daemon
+            ln -s ${agent-harbor-cli-internal}/bin/ah-fs-snapshots-daemon $out/bin/ah-fs-snapshots-daemon
 
-          # AI coding agents (M16)
-          ln -s ${agent-harbor-cli-internal}/bin/codex $out/bin/codex
-          ln -s ${agent-harbor-cli-internal}/bin/codex-acp $out/bin/codex-acp
-          ln -s ${agent-harbor-cli-internal}/bin/claude-code-acp $out/bin/claude-code-acp
-        '';
+            # AI coding agents (M16)
+            ln -s ${agent-harbor-cli-internal}/bin/codex $out/bin/codex
+            ln -s ${agent-harbor-cli-internal}/bin/codex-acp $out/bin/codex-acp
+            ln -s ${agent-harbor-cli-internal}/bin/claude-code-acp $out/bin/claude-code-acp
+          '';
 
       # agent-harbor: Meta package that combines all Agent Harbor components.
       # This is the "full" installation that includes all binaries:

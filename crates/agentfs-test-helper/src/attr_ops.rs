@@ -44,11 +44,9 @@ pub fn test_readlink(args: &[String]) {
         if result >= 0 {
             // If readlink succeeded unexpectedly, that's also fine
             let target_len = result as usize;
-            let target = std::str::from_utf8(std::slice::from_raw_parts(
-                buffer.as_ptr(),
-                target_len,
-            ))
-            .unwrap_or("<invalid utf8>");
+            let target =
+                std::str::from_utf8(std::slice::from_raw_parts(buffer.as_ptr(), target_len))
+                    .unwrap_or("<invalid utf8>");
             println!("readlink unexpectedly succeeded - target: {}", target);
         } else {
             // Expected case: readlink fails for non-existent symlink

@@ -74,32 +74,32 @@ PACKAGE_PATH=""
 # Parse arguments
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --distro)
-      DISTRO="$2"
-      shift 2
-      ;;
-    --all-distros)
-      ALL_DISTROS=true
-      shift
-      ;;
-    --help|-h)
-      echo "Usage: $0 [--distro <name>] [--all-distros] [package-dir]"
-      echo ""
-      echo "Options:"
-      echo "  --distro <name>   Test on specific distro (default: ubuntu-24.04)"
-      echo "  --all-distros     Test on all supported distributions"
-      echo ""
-      echo "Supported distros: ${!DISTRO_IMAGES[*]}"
-      exit 0
-      ;;
-    -*)
-      error "Unknown option: $1"
-      exit 1
-      ;;
-    *)
-      PACKAGE_PATH="$1"
-      shift
-      ;;
+  --distro)
+    DISTRO="$2"
+    shift 2
+    ;;
+  --all-distros)
+    ALL_DISTROS=true
+    shift
+    ;;
+  --help | -h)
+    echo "Usage: $0 [--distro <name>] [--all-distros] [package-dir]"
+    echo ""
+    echo "Options:"
+    echo "  --distro <name>   Test on specific distro (default: ubuntu-24.04)"
+    echo "  --all-distros     Test on all supported distributions"
+    echo ""
+    echo "Supported distros: ${!DISTRO_IMAGES[*]}"
+    exit 0
+    ;;
+  -*)
+    error "Unknown option: $1"
+    exit 1
+    ;;
+  *)
+    PACKAGE_PATH="$1"
+    shift
+    ;;
   esac
 done
 

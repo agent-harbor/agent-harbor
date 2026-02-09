@@ -52,11 +52,11 @@ package repositories. R2 provides:
 
 ## Prerequisites
 
-| Requirement                    | Notes                                         |
-| ------------------------------ | --------------------------------------------- |
-| Cloudflare account             | Free tier is sufficient                       |
-| Domain managed by Cloudflare   | For custom domain configuration               |
-| GitHub repository admin access | For managing repository secrets               |
+| Requirement                    | Notes                           |
+| ------------------------------ | ------------------------------- |
+| Cloudflare account             | Free tier is sufficient         |
+| Domain managed by Cloudflare   | For custom domain configuration |
+| GitHub repository admin access | For managing repository secrets |
 
 ## Step 1 — Create R2 Buckets
 
@@ -77,6 +77,7 @@ package repositories. R2 provides:
 ### Create the YUM Repository Bucket
 
 Repeat the above steps with:
+
 - **Bucket name:** `yum-agent-harbor`
 
 ## Step 2 — Enable Public Access
@@ -167,11 +168,11 @@ Or find it in **R2** > **Overview** page.
 Add these secrets to your GitHub repository (Settings > Secrets and variables >
 Actions):
 
-| Secret                     | Value                           | How to Obtain                    |
-| -------------------------- | ------------------------------- | -------------------------------- |
-| `CLOUDFLARE_ACCOUNT_ID`    | 32-character account ID         | Dashboard URL or R2 Overview     |
-| `CLOUDFLARE_R2_ACCESS_KEY` | R2 API Access Key ID            | From Step 4 token creation       |
-| `CLOUDFLARE_R2_SECRET_KEY` | R2 API Secret Access Key        | From Step 4 token creation       |
+| Secret                     | Value                    | How to Obtain                |
+| -------------------------- | ------------------------ | ---------------------------- |
+| `CLOUDFLARE_ACCOUNT_ID`    | 32-character account ID  | Dashboard URL or R2 Overview |
+| `CLOUDFLARE_R2_ACCESS_KEY` | R2 API Access Key ID     | From Step 4 token creation   |
+| `CLOUDFLARE_R2_SECRET_KEY` | R2 API Secret Access Key | From Step 4 token creation   |
 
 ### Adding Secrets via GitHub CLI
 
@@ -297,12 +298,12 @@ The release workflow uploads repositories using rclone:
 
 Cloudflare R2 pricing (as of 2024):
 
-| Resource         | Free Tier      | Beyond Free Tier          |
-| ---------------- | -------------- | ------------------------- |
-| Storage          | 10 GB/month    | $0.015/GB-month           |
-| Class A ops      | 1M/month       | $4.50/million             |
-| Class B ops      | 10M/month      | $0.36/million             |
-| Egress           | Unlimited      | Free (no egress charges)  |
+| Resource    | Free Tier   | Beyond Free Tier         |
+| ----------- | ----------- | ------------------------ |
+| Storage     | 10 GB/month | $0.015/GB-month          |
+| Class A ops | 1M/month    | $4.50/million            |
+| Class B ops | 10M/month   | $0.36/million            |
+| Egress      | Unlimited   | Free (no egress charges) |
 
 Package repositories typically fall well within the free tier for small to
 medium projects.
@@ -348,6 +349,7 @@ medium projects.
 **Problem:** Upload fails with bucket not found
 
 **Solution:** Verify bucket names match exactly (case-sensitive):
+
 - Bucket name: `apt-agent-harbor` (not `apt.agent-harbor`)
 - R2 path: `r2:apt-agent-harbor/` (note the colon, not slash)
 

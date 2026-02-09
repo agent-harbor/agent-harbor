@@ -602,9 +602,9 @@ test_all_packages() {
   for pkg_type in fs cli full; do
     local pattern
     case "${pkg_type}" in
-      fs) pattern="agent-harbor-fs*.deb" ;;
-      cli) pattern="agent-harbor-cli*.deb" ;;
-      full) pattern="agent-harbor_*.deb" ;;
+    fs) pattern="agent-harbor-fs*.deb" ;;
+    cli) pattern="agent-harbor-cli*.deb" ;;
+    full) pattern="agent-harbor_*.deb" ;;
     esac
 
     # Find matching packages (excluding gui packages for fs pattern)
@@ -624,9 +624,9 @@ test_all_packages() {
       info "Found ${pkg_type} package: ${basename}"
 
       case "${pkg_type}" in
-        fs) test_fs_package "${deb_file}" || failed_packages=$((failed_packages + 1)) ;;
-        cli) test_cli_package "${deb_file}" || failed_packages=$((failed_packages + 1)) ;;
-        full) test_combined_package "${deb_file}" || failed_packages=$((failed_packages + 1)) ;;
+      fs) test_fs_package "${deb_file}" || failed_packages=$((failed_packages + 1)) ;;
+      cli) test_cli_package "${deb_file}" || failed_packages=$((failed_packages + 1)) ;;
+      full) test_combined_package "${deb_file}" || failed_packages=$((failed_packages + 1)) ;;
       esac
     done < <(find "${dir}" -maxdepth 1 -name "${pattern}" -type f -print0 2>/dev/null)
   done
@@ -813,35 +813,35 @@ main() {
   # Parse arguments
   while [[ $# -gt 0 ]]; do
     case "$1" in
-      --test-fs)
-        test_mode="fs"
-        shift
-        ;;
-      --test-cli)
-        test_mode="cli"
-        shift
-        ;;
-      --test-combined)
-        test_mode="combined"
-        shift
-        ;;
-      --test-all)
-        test_mode="all"
-        shift
-        ;;
-      --help|-h)
-        usage
-        exit 0
-        ;;
-      -*)
-        error "Unknown option: $1"
-        usage
-        exit 1
-        ;;
-      *)
-        target_path="$1"
-        shift
-        ;;
+    --test-fs)
+      test_mode="fs"
+      shift
+      ;;
+    --test-cli)
+      test_mode="cli"
+      shift
+      ;;
+    --test-combined)
+      test_mode="combined"
+      shift
+      ;;
+    --test-all)
+      test_mode="all"
+      shift
+      ;;
+    --help | -h)
+      usage
+      exit 0
+      ;;
+    -*)
+      error "Unknown option: $1"
+      usage
+      exit 1
+      ;;
+    *)
+      target_path="$1"
+      shift
+      ;;
     esac
   done
 
@@ -891,14 +891,14 @@ main() {
 
     # Route to specific test functions for clearer output
     case "${package_type}" in
-      fs) test_fs_package "${target_path}" ;;
-      cli) test_cli_package "${target_path}" ;;
-      gui)
-        warn "GUI package testing should use scripts/verify-electron-linux.sh"
-        error "Cannot test GUI package with this script"
-        exit 1
-        ;;
-      *) test_combined_package "${target_path}" ;;
+    fs) test_fs_package "${target_path}" ;;
+    cli) test_cli_package "${target_path}" ;;
+    gui)
+      warn "GUI package testing should use scripts/verify-electron-linux.sh"
+      error "Cannot test GUI package with this script"
+      exit 1
+      ;;
+    *) test_combined_package "${target_path}" ;;
     esac
   fi
 }

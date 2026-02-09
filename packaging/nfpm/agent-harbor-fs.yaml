@@ -20,17 +20,17 @@ arch: ${ARCH}
 version: ${VERSION}
 release: 1
 epoch: 0
-maintainer: "Schelling Point Labs <support@schellingpoint.ai>"
+maintainer: 'Schelling Point Labs <support@schellingpoint.ai>'
 description: |
   Agent Harbor FUSE Filesystem Host
 
   Provides the agentfs-fuse binary for mounting agent workspaces as
   FUSE filesystems. This is the base layer for Agent Harbor installations.
-vendor: "Schelling Point Labs Inc"
-homepage: "https://github.com/agent-harbor/agent-harbor"
-license: "AGPL-3.0-only"
-section: "devel"
-priority: "optional"
+vendor: 'Schelling Point Labs Inc'
+homepage: 'https://github.com/agent-harbor/agent-harbor'
+license: 'AGPL-3.0-only'
+section: 'devel'
+priority: 'optional'
 
 # Runtime dependencies (system packages)
 depends:
@@ -45,7 +45,7 @@ contents:
 
 # RPM-specific settings
 rpm:
-  group: "Development/Tools"
+  group: 'Development/Tools'
   compression: xz
 
 # DEB-specific settings

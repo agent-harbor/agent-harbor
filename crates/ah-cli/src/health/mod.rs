@@ -11,7 +11,7 @@ mod self_test;
 mod terminal;
 mod types;
 
-pub use self_test::{run_self_test, SelfTestReport};
+pub use self_test::{SelfTestReport, run_self_test};
 
 use crate::SubcommandOverrides;
 use clap::Args;

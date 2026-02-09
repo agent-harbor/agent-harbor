@@ -69,7 +69,7 @@ DRY_RUN="${DRY_RUN:-false}"
 NO_COLOR="${NO_COLOR:-false}"
 SKIP_VERIFY="${SKIP_VERIFY:-false}"
 WITH_GUI="${WITH_GUI:-false}"
-USE_NIX="${USE_NIX:-false}"  # M18: Use Nix bundler packages instead of lightweight
+USE_NIX="${USE_NIX:-false}" # M18: Use Nix bundler packages instead of lightweight
 
 # Package variant selection (mutually exclusive: full, cli-only, fs-only)
 # Possible values: "agent-harbor" (full), "agent-harbor-cli", "agent-harbor-fs"

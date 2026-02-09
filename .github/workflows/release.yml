@@ -872,7 +872,14 @@ jobs:
   # --------------------------------------------------------------------------
   build-and-upload-repos:
     name: Build and upload package repositories
-    needs: [build-linux, verify-linux-packages, build-electron-linux-x64, build-electron-linux-arm64, verify-electron-linux]
+    needs:
+      [
+        build-linux,
+        verify-linux-packages,
+        build-electron-linux-x64,
+        build-electron-linux-arm64,
+        verify-electron-linux,
+      ]
     if: ${{ !inputs.dry_run }}
     runs-on: [self-hosted, nixos, x86-64-v3]
 
@@ -1057,12 +1064,12 @@ jobs:
       - name: Store package size benchmark
         uses: benchmark-action/github-action-benchmark@v1
         with:
-          name: "Package Sizes"
+          name: 'Package Sizes'
           tool: customSmallerIsBetter
           output-file-path: package-sizes.json
           gh-pages-branch: gh-pages
           benchmark-data-dir-path: dev/bench
-          alert-threshold: "200%"
+          alert-threshold: '200%'
           comment-on-alert: false
           fail-on-alert: false
           auto-push: true

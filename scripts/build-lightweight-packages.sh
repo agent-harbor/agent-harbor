@@ -196,12 +196,12 @@ build_package() {
   # Find the generated package
   local pkg_file
   case "${format}" in
-    deb)
-      pkg_file=$(find "${output_dir}" -name "${package}_${version}*_${arch}.deb" -type f | head -1)
-      ;;
-    rpm)
-      pkg_file=$(find "${output_dir}" -name "${package}-${version}*.${arch}.rpm" -type f | head -1)
-      ;;
+  deb)
+    pkg_file=$(find "${output_dir}" -name "${package}_${version}*_${arch}.deb" -type f | head -1)
+    ;;
+  rpm)
+    pkg_file=$(find "${output_dir}" -name "${package}-${version}*.${arch}.rpm" -type f | head -1)
+    ;;
   esac
 
   if [[ -n "${pkg_file}" ]] && [[ -f "${pkg_file}" ]]; then
@@ -227,12 +227,11 @@ main() {
   fi
 
   case "${format}" in
-    deb|rpm)
-      ;;
-    *)
-      error "Unsupported format: ${format}. Use 'deb' or 'rpm'."
-      exit 1
-      ;;
+  deb | rpm) ;;
+  *)
+    error "Unsupported format: ${format}. Use 'deb' or 'rpm'."
+    exit 1
+    ;;
   esac
 
   local valid_packages="agent-harbor agent-harbor-fs agent-harbor-cli all"

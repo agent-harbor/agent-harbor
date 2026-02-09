@@ -31,18 +31,18 @@ arch: ${ARCH}
 version: ${VERSION}
 release: 1
 epoch: 0
-maintainer: "Schelling Point Labs <support@schellingpoint.ai>"
+maintainer: 'Schelling Point Labs <support@schellingpoint.ai>'
 description: |
   Agent Harbor - Complete AI Agent Runtime Suite
 
   Includes the ah CLI, agentfs-fuse filesystem host, snapshot daemon,
   and AI coding assistants (codex, codex-acp, claude-code-acp).
   Recommends nodejs for claude-code-acp.
-vendor: "Schelling Point Labs Inc"
-homepage: "https://github.com/agent-harbor/agent-harbor"
-license: "AGPL-3.0-only"
-section: "devel"
-priority: "optional"
+vendor: 'Schelling Point Labs Inc'
+homepage: 'https://github.com/agent-harbor/agent-harbor'
+license: 'AGPL-3.0-only'
+section: 'devel'
+priority: 'optional'
 
 # Runtime dependencies (system packages)
 depends:
@@ -120,7 +120,7 @@ scripts:
 
 # RPM-specific settings
 rpm:
-  group: "Development/Tools"
+  group: 'Development/Tools'
   compression: xz
 
 # DEB-specific settings

@@ -67,12 +67,12 @@ jobs:
       - name: Store binary size benchmark
         uses: benchmark-action/github-action-benchmark@v1
         with:
-          name: "Binary Sizes"
+          name: 'Binary Sizes'
           tool: customSmallerIsBetter
           output-file-path: binary-sizes.json
           gh-pages-branch: gh-pages
           benchmark-data-dir-path: dev/bench
-          alert-threshold: "110%"
+          alert-threshold: '110%'
           comment-on-alert: true
           fail-on-alert: false
           auto-push: ${{ github.ref == 'refs/heads/main' }}

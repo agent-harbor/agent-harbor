@@ -60,11 +60,11 @@ curl -fsSL https://install.agentharbor.io | sh -s -- --help
 
 ## Prerequisites
 
-| Requirement                    | Notes                                     |
-| ------------------------------ | ----------------------------------------- |
-| Cloudflare account             | Free tier is sufficient                   |
-| Domain managed by Cloudflare   | For custom domain `install.agentharbor.io`|
-| GitHub repository admin access | For managing secrets (if using CI deploy) |
+| Requirement                    | Notes                                      |
+| ------------------------------ | ------------------------------------------ |
+| Cloudflare account             | Free tier is sufficient                    |
+| Domain managed by Cloudflare   | For custom domain `install.agentharbor.io` |
+| GitHub repository admin access | For managing secrets (if using CI deploy)  |
 
 ## Step 1 — Create Cloudflare Pages Project
 
@@ -117,6 +117,7 @@ EOF
 ### DNS Configuration
 
 If your domain (`agentharbor.io`) is managed by Cloudflare:
+
 - Cloudflare automatically creates the required CNAME record
 - Click **Activate domain**
 
@@ -191,10 +192,10 @@ For automatic updates when the install script changes, configure CI/CD deploymen
 
 Add these secrets to your repository:
 
-| Secret                  | Value                                |
-| ----------------------- | ------------------------------------ |
-| `CLOUDFLARE_API_TOKEN`  | API token from above                 |
-| `CLOUDFLARE_ACCOUNT_ID` | Your Cloudflare account ID           |
+| Secret                  | Value                      |
+| ----------------------- | -------------------------- |
+| `CLOUDFLARE_API_TOKEN`  | API token from above       |
+| `CLOUDFLARE_ACCOUNT_ID` | Your Cloudflare account ID |
 
 ### Add Workflow Job
 
@@ -204,7 +205,7 @@ Add this job to `.github/workflows/release.yml`:
 deploy-install-script:
   name: Deploy install script to Cloudflare Pages
   runs-on: ubuntu-latest
-  needs: [verify-linux-packages]  # Only deploy after packages are verified
+  needs: [verify-linux-packages] # Only deploy after packages are verified
 
   steps:
     - uses: actions/checkout@v5

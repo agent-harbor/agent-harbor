@@ -96,6 +96,7 @@
           pkgs.procps # For process management (pgrep, kill, etc.)
           pkgs.which # For command lookup (cargo-test-catalog Y004 rule)
           pkgs.process-compose # Process orchestration for API testing
+          pkgs.gawk # For awk in CI scripts (collect-size-metrics.sh)
 
           # Terminal recording and sharing
           pkgs.asciinema # Terminal session recorder
