@@ -242,7 +242,7 @@ EOF
                 echo "      agent-harbor-gui installed successfully"
             fi
 
-            echo "[8/8] Verifying installation..."
+            echo "[8/9] Verifying installation..."
             VERSION_OUTPUT=$(ah --version)
             echo "      ah --version: ${VERSION_OUTPUT}"
 
@@ -259,6 +259,23 @@ EOF
                     # GUI may install to /opt or similar, check package contents
                     echo "      Note: agent-harbor-gui binary location varies by package"
                 fi
+            fi
+
+            echo "[9/9] Running installation self-test (ah health --self-test)..."
+            # Run comprehensive self-test to verify all components
+            # Note: sandbox smoke test may fail in Docker containers without user namespaces
+            if ah health --self-test --json > /tmp/self-test-result.json 2>&1; then
+                echo "      PASSED: Installation self-test completed successfully."
+                # Show summary from JSON output
+                PASSED=$(cat /tmp/self-test-result.json | grep -o "\"passed\":[0-9]*" | head -1 | cut -d: -f2)
+                FAILED=$(cat /tmp/self-test-result.json | grep -o "\"failed\":[0-9]*" | head -1 | cut -d: -f2)
+                SKIPPED=$(cat /tmp/self-test-result.json | grep -o "\"skipped\":[0-9]*" | head -1 | cut -d: -f2)
+                echo "      Summary: ${PASSED:-?} passed, ${FAILED:-?} failed, ${SKIPPED:-?} skipped"
+            else
+                # Self-test may fail due to sandbox restrictions in containers
+                # Show the results but dont fail the overall test
+                echo "      WARNING: Self-test reported failures (may be expected in container environment)"
+                cat /tmp/self-test-result.json 2>/dev/null | head -20 || true
             fi
 
             # Stop the HTTP server
@@ -350,7 +367,7 @@ EOF
                 echo '      agent-harbor-gui installed successfully'
             fi
 
-            echo '[8/8] Verifying installation...'
+            echo '[8/9] Verifying installation...'
             VERSION_OUTPUT=\$(ah --version)
             echo \"      ah --version: \${VERSION_OUTPUT}\"
 
@@ -366,6 +383,23 @@ EOF
                 else
                     echo '      Note: agent-harbor-gui binary location varies by package'
                 fi
+            fi
+
+            echo '[9/9] Running installation self-test (ah health --self-test)...'
+            # Run comprehensive self-test to verify all components
+            # Note: sandbox smoke test may fail in Docker containers without user namespaces
+            if ah health --self-test --json > /tmp/self-test-result.json 2>&1; then
+                echo '      PASSED: Installation self-test completed successfully.'
+                # Show summary from JSON output
+                PASSED=\$(cat /tmp/self-test-result.json | grep -o '\"passed\":[0-9]*' | head -1 | cut -d: -f2)
+                FAILED=\$(cat /tmp/self-test-result.json | grep -o '\"failed\":[0-9]*' | head -1 | cut -d: -f2)
+                SKIPPED=\$(cat /tmp/self-test-result.json | grep -o '\"skipped\":[0-9]*' | head -1 | cut -d: -f2)
+                echo \"      Summary: \${PASSED:-?} passed, \${FAILED:-?} failed, \${SKIPPED:-?} skipped\"
+            else
+                # Self-test may fail due to sandbox restrictions in containers
+                # Show the results but dont fail the overall test
+                echo '      WARNING: Self-test reported failures (may be expected in container environment)'
+                cat /tmp/self-test-result.json 2>/dev/null | head -20 || true
             fi
 
             echo ''

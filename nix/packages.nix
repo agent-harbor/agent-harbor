@@ -256,29 +256,64 @@
       # Dependency chain: agent-harbor-cli -> agent-harbor-fs -> fuse3
       # When installing agent-harbor-cli, users also get agent-harbor-fs binaries
       # and transitively require fuse3 at runtime.
-      agent-harbor-cli = pkgs.symlinkJoin {
-        name = "agent-harbor-cli";
+      # Internal: symlinkJoin with all CLI components
+      agent-harbor-cli-internal = pkgs.symlinkJoin {
+        name = "agent-harbor-cli-internal";
         paths = [
           ah-binary
           ah-fs-snapshot-daemon-binary
           sandbox-tools
           ai-coding-agents # M16: Include AI coding assistants (codex, codex-acp, claude-code-acp)
         ];
-        # Express the dependency on agent-harbor-fs via passthru for packaging tools.
-        # This allows .deb/.rpm generators to create proper package dependencies.
-        passthru = {
-          # The agent-harbor-fs package is a required dependency that provides
-          # the agentfs-fuse binary needed for filesystem mount operations.
-          propagatedPackages = [ agent-harbor-fs ];
-          # Inherit runtime dependencies from agent-harbor-fs (fuse3)
-          runtimeDependencies = agent-harbor-fs.passthru.runtimeDependencies;
-        };
-        meta = with pkgs.lib; {
-          description = "Agent Harbor command-line interface with AI coding assistants";
-          license = licenses.agpl3Only;
-          mainProgram = "ah";
-        };
       };
+
+      # agent-harbor-cli: Package containing CLI tools (ah, ah-fs-snapshots-daemon).
+      # This wrapper creates explicit entry points for all important binaries so that
+      # the NixOS bundler (toDEB/toRPM) can create proper /usr/bin symlinks.
+      #
+      # M16: Now includes AI coding agents (codex, codex-acp, claude-code-acp)
+      # for AI-assisted development workflows.
+      #
+      # Dependency chain: agent-harbor-cli -> agent-harbor-fs -> fuse3
+      agent-harbor-cli = pkgs.runCommand "agent-harbor-cli"
+        {
+          nativeBuildInputs = [ pkgs.makeWrapper ];
+          passthru = {
+            propagatedPackages = [ agent-harbor-fs ];
+            runtimeDependencies = agent-harbor-fs.passthru.runtimeDependencies;
+            # Export the important binaries for bundler detection
+            binaries = [
+              "ah"
+              "ah-fs-snapshots-daemon"
+              "codex"
+              "codex-acp"
+              "claude-code-acp"
+            ];
+          };
+          meta = with pkgs.lib; {
+            description = "Agent Harbor command-line interface with AI coding assistants";
+            license = licenses.agpl3Only;
+            mainProgram = "ah";
+          };
+        }
+        ''
+          mkdir -p $out/bin
+
+          # Create wrapper scripts for each important binary
+          # This ensures the NixOS bundler creates proper /usr/bin entries
+
+          # ah - main CLI (with sandbox tools path)
+          makeWrapper ${agent-harbor-cli-internal}/bin/ah $out/bin/ah \
+            --set AH_SANDBOX_TOOLS_DIR ${agent-harbor-cli-internal}
+
+          # ah-fs-snapshots-daemon - snapshot management daemon
+          ln -s ${agent-harbor-cli-internal}/bin/ah-fs-snapshots-daemon $out/bin/ah-fs-snapshots-daemon
+
+          # AI coding agents (M16)
+          ln -s ${agent-harbor-cli-internal}/bin/codex $out/bin/codex
+          ln -s ${agent-harbor-cli-internal}/bin/codex-acp $out/bin/codex-acp
+          ln -s ${agent-harbor-cli-internal}/bin/claude-code-acp $out/bin/claude-code-acp
+        '';
 
       # agent-harbor: Meta package that combines all Agent Harbor components.
       # This is the "full" installation that includes all binaries:
@@ -602,35 +637,186 @@
             chmod -w $out/bin/codex-acp
           '';
 
-      # NOTE: claude-code-acp is a Node.js wrapper script, not an ELF binary.
-      # It cannot be made portable with patchelf because it requires:
-      #   1. Node.js runtime
-      #   2. The @zed-industries/claude-code-acp npm package
+      # claude-code-acp portable package for lightweight Linux packaging.
+      # Unlike codex and codex-acp (which are ELF binaries), claude-code-acp is a
+      # Node.js application. This package:
+      #   1. Bundles the npm package content (dist/ and node_modules/)
+      #   2. Creates a wrapper script using /usr/bin/env node (system Node.js)
       #
-      # For truly portable claude-code-acp, we would need to either:
-      #   - Bundle Node.js and all npm dependencies (large package size)
-      #   - Use pkg/nexe to create a single-file executable
-      #   - Require users to have Node.js installed
-      #
-      # For now, claude-code-acp is excluded from portable packages.
-      # Users can install it via: nix profile install .#claude-code-acp
-      # or use the full Nix bundler packages which include Node.js in the closure.
+      # The nfpm packages should declare nodejs as a dependency.
+      # Total size: ~65MB (mostly npm dependencies)
+      claude-code-acp-portable =
+        let
+          claude-code-acp = inputs'.nix-ai-tools.packages.claude-code-acp;
+        in
+        pkgs.runCommand "claude-code-acp-portable"
+          {
+            nativeBuildInputs = [ ];
+          }
+          ''
+            mkdir -p $out/bin $out/lib/claude-code-acp
+
+            # Copy the npm package contents (without the Nix wrapper)
+            cp -r ${claude-code-acp}/lib/node_modules/@zed-industries/claude-code-acp/* $out/lib/claude-code-acp/
+
+            # Create a wrapper script that uses system Node.js
+            cat > $out/bin/claude-code-acp << 'WRAPPER'
+            #!/usr/bin/env node
+            // claude-code-acp wrapper for system Node.js
+            // This wrapper loads the claude-code-acp npm package from /usr/lib/agent-harbor/claude-code-acp
+
+            const path = require('path');
+            const libPath = '/usr/lib/agent-harbor/claude-code-acp';
+            require(path.join(libPath, 'dist', 'index.js'));
+            WRAPPER
+
+            chmod +x $out/bin/claude-code-acp
+          '';
 
       # Combined portable AI tools package for lightweight packaging
-      # NOTE: Only includes ELF binaries that can be made portable with patchelf.
-      # claude-code-acp is excluded because it's a Node.js wrapper script.
+      # Includes ELF binaries (patchelf'd) and Node.js packages (wrapper scripts).
       ai-coding-agents-portable = pkgs.symlinkJoin {
         name = "ai-coding-agents-portable";
         paths = [
           codex-portable
           codex-acp-portable
-          # claude-code-acp-portable excluded - requires Node.js runtime
+          claude-code-acp-portable
         ];
         meta = with pkgs.lib; {
-          description = "Portable AI coding assistants for lightweight Linux packages (codex, codex-acp)";
+          description = "Portable AI coding assistants for lightweight Linux packages (codex, codex-acp, claude-code-acp)";
           license = licenses.mit;
         };
       };
+
+      # ==========================================================================
+      # Musl Static Builds (Experimental)
+      # ==========================================================================
+      # Fully static binaries built with musl libc. These have no runtime
+      # dependencies and work on any Linux distribution regardless of glibc version.
+      #
+      # Pros:
+      #   - Works on any Linux distribution (no glibc version requirements)
+      #   - Truly portable - single binary, no dependencies
+      #   - Works in minimal containers (Alpine, scratch)
+      #
+      # Cons:
+      #   - Larger binary sizes (statically linked C library)
+      #   - Some features may not work (e.g., NSS for DNS resolution)
+      #   - Longer build times
+      #
+      # These are built using pkgsCross.musl64 which cross-compiles to the
+      # x86_64-unknown-linux-musl target.
+      # ==========================================================================
+
+      # Musl-based static agentfs-fuse binary
+      # Note: Uses pkgsStatic for static linking but libfuse3 is dynamically linked
+      # because FUSE requires runtime kernel interaction.
+      agentfs-fuse-musl =
+        let
+          # pkgsStatic provides static musl libraries
+          staticPkgs = pkgs.pkgsStatic;
+        in
+        staticPkgs.rustPlatform.buildRustPackage rec {
+          pname = "agentfs-fuse-musl";
+          version = "0.1.0";
+          src = rustWorkspaceSource;
+          cargoLock = {
+            lockFile = ../Cargo.lock;
+            outputHashes = {
+              "fuser-0.16.0" = "sha256-bBfrLExanTcggqipyyY70hEyBroa4gW9y9wWTJAe1M4=";
+              "tui-textarea-0.7.0" = "sha256-2FQHtQ35Mgw8tMTUNq8rEBgPzIUYLhxx6wZGG0zjvdc=";
+              "vt100-0.16.2" = "sha256-BjcSXGw2Xc1QTB1uU9a2IsWdpoQBSjGt2dJLkm4t2ZE=";
+              "agent-client-protocol-0.4.7" = "sha256-KL9+U1xbyfPHu7yrTi5KrCu/dLwZdqg/N27tpeFndVE=";
+            };
+          };
+          cargoBuildFlags = [
+            "-p"
+            "agentfs-fuse"
+          ];
+          doCheck = false;
+
+          # Force static linking where possible
+          CARGO_BUILD_TARGET = "x86_64-unknown-linux-musl";
+          CARGO_BUILD_RUSTFLAGS = "-C target-feature=+crt-static";
+
+          nativeBuildInputs = with staticPkgs; [
+            pkg-config
+          ];
+          buildInputs = with staticPkgs; [
+            fuse3.dev
+            fuse3.out
+          ];
+
+          # Static linking flags (fuse3 may still be dynamic due to kernel interaction)
+          PKG_CONFIG_ALL_STATIC = "1";
+
+          meta = with pkgs.lib; {
+            description = "AgentFS FUSE filesystem host (musl static build)";
+            license = licenses.agpl3Only;
+            platforms = [ "x86_64-linux" ];
+          };
+        };
+
+      # Musl-based static ah CLI binary
+      # Note: Uses pkgsStatic for fully static linking. This produces a single
+      # binary with no external dependencies that works on any Linux system.
+      ah-musl =
+        let
+          # pkgsStatic provides fully static linking with musl
+          staticPkgs = pkgs.pkgsStatic;
+        in
+        staticPkgs.rustPlatform.buildRustPackage rec {
+          pname = "ah-musl";
+          version = "0.1.0";
+          src = rustWorkspaceSource;
+          cargoLock = {
+            lockFile = ../Cargo.lock;
+            outputHashes = {
+              "fuser-0.16.0" = "sha256-bBfrLExanTcggqipyyY70hEyBroa4gW9y9wWTJAe1M4=";
+              "tui-textarea-0.7.0" = "sha256-2FQHtQ35Mgw8tMTUNq8rEBgPzIUYLhxx6wZGG0zjvdc=";
+              "vt100-0.16.2" = "sha256-BjcSXGw2Xc1QTB1uU9a2IsWdpoQBSjGt2dJLkm4t2ZE=";
+              "agent-client-protocol-0.4.7" = "sha256-KL9+U1xbyfPHu7yrTi5KrCu/dLwZdqg/N27tpeFndVE=";
+            };
+          };
+          cargoBuildFlags = [
+            "-p"
+            "ah-cli"
+          ];
+          doCheck = false;
+
+          # Force static linking
+          CARGO_BUILD_TARGET = "x86_64-unknown-linux-musl";
+          # -C target-feature=+crt-static: Link CRT statically
+          # -C link-arg=-static: Tell linker to produce static binary
+          CARGO_BUILD_RUSTFLAGS = "-C target-feature=+crt-static -C link-arg=-static";
+
+          nativeBuildInputs = with staticPkgs; [
+            pkg-config
+          ];
+          buildInputs = with staticPkgs; [
+            # libseccomp for sandbox functionality
+            libseccomp.dev
+            libseccomp.lib
+            # openssl for TLS (if needed)
+            openssl.dev
+            openssl.out
+          ];
+
+          # Static linking flags
+          PKG_CONFIG_ALL_STATIC = "1";
+          OPENSSL_STATIC = "1";
+          LIBSECCOMP_STATIC = "1";
+          OPENSSL_NO_VENDOR = "1";
+
+          # Disable webui assets for smaller binary (can be re-enabled if needed)
+          AH_WEBUI_DIST = "";
+
+          meta = with pkgs.lib; {
+            description = "Agent Harbor CLI (musl static build)";
+            license = licenses.agpl3Only;
+            platforms = [ "x86_64-linux" ];
+          };
+        };
 
       # Docker image for server deployments and CI pipelines.
       # Contains the `ah` CLI and `ah-fs-snapshots-daemon` binaries.
@@ -710,10 +896,14 @@
         # M16: AI coding agents package for bundling (codex, codex-acp, claude-code-acp)
         ai-coding-agents = ai-coding-agents;
         # M17: Portable AI tool binaries for lightweight packaging
-        # NOTE: claude-code-acp-portable excluded - it's a Node.js wrapper script
         codex-portable = codex-portable;
         codex-acp-portable = codex-acp-portable;
+        # claude-code-acp-portable bundles the npm package with a system Node.js wrapper
+        claude-code-acp-portable = claude-code-acp-portable;
         ai-coding-agents-portable = ai-coding-agents-portable;
+        # Musl static builds (experimental) - fully static, no glibc dependency
+        agentfs-fuse-musl = agentfs-fuse-musl;
+        ah-musl = ah-musl;
       }
       // lib.optionalAttrs (isLinux && yaml-automation-runner != null) {
         yaml-automation-runner = yaml-automation-runner;

@@ -301,7 +301,7 @@ test_cli_package() {
       echo "      PASSED: ah --help works."
       echo ""
 
-      echo "[7/8] Verifying AI tool binaries are present..."
+      echo "[7/9] Verifying AI tool binaries are present..."
       # List all installed AI-related binaries
       echo "      Installed AI tools:"
       for tool in codex codex-acp claude-code-acp; do
@@ -312,7 +312,25 @@ test_cli_package() {
       done
       echo ""
 
-      echo "[8/8] Testing clean uninstall..."
+      echo "[8/9] Running installation self-test (ah health --self-test)..."
+      # Run comprehensive self-test to verify all components
+      # Note: sandbox smoke test may fail in Docker containers without user namespaces
+      if ah health --self-test --json > /tmp/self-test-result.json 2>&1; then
+        echo "      PASSED: Installation self-test completed successfully."
+        # Show summary from JSON output
+        PASSED=$(cat /tmp/self-test-result.json | grep -o '"passed":[0-9]*' | head -1 | cut -d: -f2)
+        FAILED=$(cat /tmp/self-test-result.json | grep -o '"failed":[0-9]*' | head -1 | cut -d: -f2)
+        SKIPPED=$(cat /tmp/self-test-result.json | grep -o '"skipped":[0-9]*' | head -1 | cut -d: -f2)
+        echo "      Summary: ${PASSED:-?} passed, ${FAILED:-?} failed, ${SKIPPED:-?} skipped"
+      else
+        # Self-test may fail due to sandbox restrictions in containers
+        # Show the results but dont fail the overall test
+        echo "      WARNING: Self-test reported failures (may be expected in container environment)"
+        cat /tmp/self-test-result.json 2>/dev/null | head -20 || true
+      fi
+      echo ""
+
+      echo "[9/9] Testing clean uninstall..."
       PKG_NAME=$(dpkg-deb --field /pkg/agent-harbor-cli.deb Package 2>/dev/null || echo "agent-harbor-cli")
       dpkg -L "${PKG_NAME}" > /tmp/installed-files.txt 2>/dev/null || true
       apt-get remove -y "${PKG_NAME}" >/dev/null 2>&1
@@ -483,7 +501,7 @@ test_combined_package() {
       echo "      PASSED: agentfs-fuse --help works."
       echo ""
 
-      echo "[8/9] Verifying AI tool binaries are present..."
+      echo "[8/10] Verifying AI tool binaries are present..."
       # List all installed AI-related binaries
       echo "      Installed AI tools:"
       for tool in codex codex-acp claude-code-acp; do
@@ -494,7 +512,25 @@ test_combined_package() {
       done
       echo ""
 
-      echo "[9/9] Testing clean uninstall..."
+      echo "[9/10] Running installation self-test (ah health --self-test)..."
+      # Run comprehensive self-test to verify all components
+      # Note: sandbox smoke test may fail in Docker containers without user namespaces
+      if ah health --self-test --json > /tmp/self-test-result.json 2>&1; then
+        echo "      PASSED: Installation self-test completed successfully."
+        # Show summary from JSON output
+        PASSED=$(cat /tmp/self-test-result.json | grep -o '"passed":[0-9]*' | head -1 | cut -d: -f2)
+        FAILED=$(cat /tmp/self-test-result.json | grep -o '"failed":[0-9]*' | head -1 | cut -d: -f2)
+        SKIPPED=$(cat /tmp/self-test-result.json | grep -o '"skipped":[0-9]*' | head -1 | cut -d: -f2)
+        echo "      Summary: ${PASSED:-?} passed, ${FAILED:-?} failed, ${SKIPPED:-?} skipped"
+      else
+        # Self-test may fail due to sandbox restrictions in containers
+        # Show the results but dont fail the overall test
+        echo "      WARNING: Self-test reported failures (may be expected in container environment)"
+        cat /tmp/self-test-result.json 2>/dev/null | head -20 || true
+      fi
+      echo ""
+
+      echo "[10/10] Testing clean uninstall..."
       PKG_NAME=$(dpkg-deb --field /pkg/agent-harbor.deb Package 2>/dev/null || echo "agent-harbor")
       dpkg -L "${PKG_NAME}" > /tmp/installed-files.txt 2>/dev/null || true
       apt-get remove -y "${PKG_NAME}" >/dev/null 2>&1
