@@ -251,7 +251,7 @@ start_dashboard() {
     # Create a new detached session with the requested terminal size
     tmux new-session -d -s "${TMUX_SESSION}" \
         -x "$TERMINAL_WIDTH" -y "$TERMINAL_HEIGHT" \
-        "AH_HOME='${QA_DIR}/ah_home' ${AH_BINARY} tui dashboard 2>'${QA_DIR}/dashboard-stderr.log'"
+        "AH_HOME='${QA_DIR}/ah_home' TMUX_TEST_SESSION='${TMUX_SESSION}' ${AH_BINARY} tui dashboard 2>'${QA_DIR}/dashboard-stderr.log'"
 
     # Wait for the dashboard to initialize (look for the textarea or "New Task")
     if ! wait_for_pattern "New Task|ARENA|Go" 15; then
