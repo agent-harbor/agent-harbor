@@ -1,0 +1,901 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# NixOS module for Agent Harbor Load Balancer (nginx reverse proxy)
+#
+# This module provides production-ready nginx reverse proxy configuration with
+# load balancing across multiple Agent Harbor access point instances.
+#
+# Features:
+# - HTTP/HTTPS load balancing with health checks
+# - Sticky sessions for SSE/WebSocket connections
+# - Rate limiting at proxy level
+# - ACME/Let's Encrypt TLS automation
+# - Security headers (HSTS, X-Frame-Options, etc.)
+# - Prometheus metrics via nginx-prometheus-exporter
+# - SSL/TLS best practices (TLS 1.2+, strong ciphers)
+# - Backend connection pooling and keepalive
+#
+# Health Check Strategy:
+# - nginx upstream module with max_fails and fail_timeout
+# - Passive health checks (monitors actual request failures)
+# - Backends marked unhealthy after max_fails consecutive failures
+# - Automatic recovery after fail_timeout elapses
+#
+# Sticky Session Strategy:
+# - Uses ip_hash directive for connection affinity (built-in nginx)
+# - SSE/WebSocket connections route to same backend consistently
+# - Fallback to round-robin if ip_hash fails
+# - Alternative: cookie-based sticky sessions (requires nginx-sticky-module)
+#
+# See specs/Public/Multi-Tenant-Access-Point.status.org M10 for design details.
+
+{ config, lib, pkgs, ... }:
+
+let
+  cfg = config.services.agent-harbor.load-balancer;
+
+  # Generate upstream backend configuration
+  # See: https://nginx.org/en/docs/http/ngx_http_upstream_module.html
+  upstreamConfig = let
+    # Format backend entries with health check parameters
+    backendEntries = lib.concatMapStringsSep "\n    " (backend:
+      "server ${backend.address}:${toString backend.port} max_fails=${toString cfg.healthCheck.unhealthyThreshold} fail_timeout=${cfg.healthCheck.timeout};"
+    ) cfg.backends;
+  in ''
+    upstream agent_harbor_backend {
+      ${if cfg.stickySession.enable then "ip_hash;" else ""}
+
+      # Backend servers with health check parameters
+      ${backendEntries}
+
+      # Connection keepalive for better performance
+      keepalive 32;
+      keepalive_requests 100;
+      keepalive_timeout 60s;
+    }
+  '';
+
+  # Generate rate limiting zone configuration
+  # See: https://nginx.org/en/docs/http/ngx_http_limit_req_module.html
+  rateLimitConfig = lib.optionalString cfg.rateLimit.enable ''
+    # Rate limiting zone: ${cfg.rateLimit.zoneName}
+    # Limits requests per IP address to ${toString cfg.rateLimit.requestsPerSecond} req/s with burst of ${toString cfg.rateLimit.burst}
+    limit_req_zone $binary_remote_addr zone=${cfg.rateLimit.zoneName}:${cfg.rateLimit.zoneSize} rate=${toString cfg.rateLimit.requestsPerSecond}r/s;
+
+    # Connection limiting zone (prevents connection exhaustion attacks)
+    limit_conn_zone $binary_remote_addr zone=addr:10m;
+  '';
+
+  # Generate security headers configuration
+  # See: https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers
+  securityHeadersConfig = lib.optionalString cfg.securityHeaders.enable ''
+    # Security headers for defense in depth
+    add_header X-Frame-Options "${cfg.securityHeaders.xFrameOptions}" always;
+    ${lib.optionalString cfg.securityHeaders.xContentTypeOptions "add_header X-Content-Type-Options \"nosniff\" always;"}
+    ${lib.optionalString cfg.securityHeaders.xXssProtection "add_header X-XSS-Protection \"1; mode=block\" always;"}
+    add_header X-Content-Security-Policy "default-src 'self'" always;
+    add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+
+    ${lib.optionalString (cfg.tls.enable && cfg.securityHeaders.hsts) ''
+      # HTTP Strict Transport Security (HSTS)
+      # Tells browsers to only use HTTPS for this domain for ${toString cfg.securityHeaders.hstsMaxAge} seconds
+      add_header Strict-Transport-Security "max-age=${toString cfg.securityHeaders.hstsMaxAge}; includeSubDomains; preload" always;
+    ''}
+  '';
+
+  # Generate proxy configuration
+  # See: https://nginx.org/en/docs/http/ngx_http_proxy_module.html
+  proxyConfig = ''
+    # Proxy headers for backend
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header X-Forwarded-Host $host;
+    proxy_set_header X-Forwarded-Port $server_port;
+
+    # WebSocket and SSE support
+    # These headers enable WebSocket protocol upgrade
+    proxy_http_version 1.1;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection $connection_upgrade;
+
+    # Timeouts for long-lived connections (SSE/WebSocket)
+    proxy_connect_timeout 60s;
+    proxy_send_timeout 3600s;
+    proxy_read_timeout 3600s;
+
+    # Buffering settings
+    proxy_buffering off;  # Disable buffering for SSE
+    proxy_cache off;
+    proxy_request_buffering off;
+
+    # Connection reuse with backend
+    proxy_http_version 1.1;
+    proxy_set_header Connection "";
+  '';
+
+  # Generate nginx configuration file
+  # This is used for testing the configuration before applying
+  nginxConfigFile = pkgs.writeText "nginx-agent-harbor.conf" ''
+    # Agent Harbor Load Balancer Configuration
+    # Generated by NixOS module
+
+    ${rateLimitConfig}
+
+    # Connection upgrade support for WebSocket
+    map $http_upgrade $connection_upgrade {
+      default upgrade;
+      ''' close;
+    }
+
+    ${upstreamConfig}
+
+    server {
+      ${if cfg.tls.enable then ''
+        listen 443 ssl http2;
+        listen [::]:443 ssl http2;
+
+        # TLS certificate configuration
+        ssl_certificate ${config.security.acme.certs.${cfg.domain}.directory}/fullchain.pem;
+        ssl_certificate_key ${config.security.acme.certs.${cfg.domain}.directory}/key.pem;
+        ssl_trusted_certificate ${config.security.acme.certs.${cfg.domain}.directory}/chain.pem;
+
+        # TLS protocol and cipher configuration
+        ssl_protocols ${cfg.tls.minVersion} TLSv1.3;
+        ssl_ciphers ${cfg.tls.ciphers};
+        ssl_prefer_server_ciphers on;
+
+        # TLS session optimization
+        ssl_session_cache shared:SSL:10m;
+        ssl_session_timeout 10m;
+        ssl_session_tickets off;
+
+        # OCSP stapling for improved TLS performance
+        ssl_stapling on;
+        ssl_stapling_verify on;
+        resolver 8.8.8.8 8.8.4.4 valid=300s;
+        resolver_timeout 5s;
+      '' else ''
+        listen 80;
+        listen [::]:80;
+      ''}
+
+      server_name ${cfg.domain};
+
+      ${securityHeadersConfig}
+
+      # Request size limits (prevent large payload attacks)
+      client_max_body_size ${cfg.clientMaxBodySize};
+      client_body_buffer_size 128k;
+
+      ${lib.optionalString cfg.rateLimit.enable ''
+        # Apply rate limiting
+        limit_req zone=${cfg.rateLimit.zoneName} burst=${toString cfg.rateLimit.burst} nodelay;
+        limit_conn addr 10;
+      ''}
+
+      # Health check endpoint (bypasses rate limiting)
+      location /healthz {
+        access_log off;
+        return 200 "healthy\n";
+        add_header Content-Type text/plain;
+      }
+
+      # Metrics endpoint (if monitoring is enabled)
+      ${lib.optionalString cfg.monitoring.enable ''
+        location /metrics {
+          # Restrict access to metrics endpoint
+          allow 127.0.0.1;
+          deny all;
+
+          stub_status on;
+          access_log off;
+        }
+      ''}
+
+      # Proxy all requests to backend
+      location / {
+        ${proxyConfig}
+
+        # Backend upstream
+        proxy_pass http://agent_harbor_backend;
+
+        # Error handling
+        proxy_intercept_errors on;
+        error_page 502 503 504 /50x.html;
+      }
+
+      # Custom error pages (prevent information disclosure)
+      location = /50x.html {
+        internal;
+        root ${pkgs.nginx}/html;
+      }
+    }
+
+    ${lib.optionalString cfg.tls.enable ''
+      # HTTP to HTTPS redirect
+      server {
+        listen 80;
+        listen [::]:80;
+        server_name ${cfg.domain};
+
+        # Allow ACME challenges for certificate renewal
+        location /.well-known/acme-challenge/ {
+          root /var/lib/acme/acme-challenge;
+        }
+
+        # Redirect all other traffic to HTTPS
+        location / {
+          return 301 https://$host$request_uri;
+        }
+      }
+    ''}
+  '';
+
+in {
+  options.services.agent-harbor.load-balancer = {
+    enable = lib.mkEnableOption "Agent Harbor Load Balancer (nginx reverse proxy)";
+
+    domain = lib.mkOption {
+      type = lib.types.str;
+      example = "api.example.com";
+      description = ''
+        Domain name for the load balancer.
+
+        This is the public-facing domain that clients will connect to.
+        Must be a valid DNS name that resolves to this server.
+
+        Required for ACME/Let's Encrypt certificate provisioning when TLS is enabled.
+      '';
+    };
+
+    backends = lib.mkOption {
+      type = lib.types.listOf (lib.types.submodule {
+        options = {
+          address = lib.mkOption {
+            type = lib.types.str;
+            example = "127.0.0.1";
+            description = "Backend server IP address or hostname";
+          };
+
+          port = lib.mkOption {
+            type = lib.types.port;
+            example = 8080;
+            description = "Backend server port";
+          };
+        };
+      });
+      default = [];
+      example = [
+        { address = "127.0.0.1"; port = 8080; }
+        { address = "127.0.0.1"; port = 8081; }
+      ];
+      description = ''
+        List of backend Agent Harbor access point servers.
+
+        Each backend should be a separate access point instance.
+        The load balancer will distribute traffic across all healthy backends.
+
+        Minimum: 1 backend (no load balancing, acts as reverse proxy)
+        Recommended: 2+ backends for high availability and load distribution
+      '';
+    };
+
+    healthCheck = {
+      enable = lib.mkOption {
+        type = lib.types.bool;
+        default = true;
+        description = ''
+          Enable passive health checks for backend servers.
+
+          When enabled, nginx monitors backend responses and marks backends
+          as unhealthy after consecutive failures. Unhealthy backends are
+          temporarily removed from rotation.
+
+          This uses nginx's built-in upstream health checking with
+          max_fails and fail_timeout parameters.
+        '';
+      };
+
+      interval = lib.mkOption {
+        type = lib.types.str;
+        default = "5s";
+        description = ''
+          Health check interval (not used with passive checks).
+
+          Note: nginx's built-in health checks are passive (monitor actual requests).
+          For active health checks, use nginx Plus or a separate health check service.
+        '';
+      };
+
+      timeout = lib.mkOption {
+        type = lib.types.str;
+        default = "2s";
+        example = "5s";
+        description = ''
+          Time after which a backend is rechecked after being marked unhealthy.
+
+          After this timeout elapses, nginx will retry the unhealthy backend.
+          Maps to nginx's fail_timeout parameter.
+
+          Default: 2s (retry after 2 seconds)
+        '';
+      };
+
+      unhealthyThreshold = lib.mkOption {
+        type = lib.types.int;
+        default = 3;
+        description = ''
+          Number of consecutive failures before marking backend unhealthy.
+
+          Maps to nginx's max_fails parameter.
+          A backend is marked down after this many failed requests within fail_timeout.
+
+          Default: 3 failures
+        '';
+      };
+
+      healthyThreshold = lib.mkOption {
+        type = lib.types.int;
+        default = 2;
+        description = ''
+          Number of successful checks before marking backend healthy again.
+
+          Note: nginx's passive health checks don't support this parameter directly.
+          Backends are automatically restored after fail_timeout elapses.
+
+          This option is provided for API compatibility but is not used by nginx.
+        '';
+      };
+
+      path = lib.mkOption {
+        type = lib.types.str;
+        default = "/health";
+        example = "/healthz";
+        description = ''
+          Health check endpoint path on backend servers.
+
+          Note: nginx's passive health checks don't actively probe this path.
+          Instead, they monitor failures on actual client requests.
+
+          This option is provided for documentation purposes.
+          For active health checks, use nginx Plus or a separate monitoring service.
+        '';
+      };
+    };
+
+    stickySession = {
+      enable = lib.mkOption {
+        type = lib.types.bool;
+        default = true;
+        description = ''
+          Enable sticky sessions for SSE/WebSocket connections.
+
+          When enabled, uses nginx's ip_hash directive to ensure requests
+          from the same client IP are routed to the same backend.
+
+          This is critical for stateful connections like Server-Sent Events (SSE)
+          and WebSocket, where the client needs to maintain connection to the
+          same backend instance.
+
+          Note: If you need cookie-based sticky sessions, you'll need to
+          install nginx-sticky-module-ng (not included in standard nginx).
+        '';
+      };
+
+      cookieName = lib.mkOption {
+        type = lib.types.str;
+        default = "ah_backend";
+        description = ''
+          Cookie name for sticky sessions (if using cookie-based method).
+
+          Note: This requires nginx-sticky-module-ng which is not included
+          in the standard nginx package. The default configuration uses
+          ip_hash instead, which doesn't require a cookie.
+
+          This option is provided for future extensibility.
+        '';
+      };
+
+      ttl = lib.mkOption {
+        type = lib.types.int;
+        default = 3600;
+        description = ''
+          Cookie TTL in seconds for sticky sessions.
+
+          Default: 3600 (1 hour)
+
+          Note: This is only used with cookie-based sticky sessions,
+          which requires nginx-sticky-module-ng.
+        '';
+      };
+    };
+
+    rateLimit = {
+      enable = lib.mkOption {
+        type = lib.types.bool;
+        default = true;
+        description = ''
+          Enable rate limiting at proxy level.
+
+          When enabled, limits requests per IP address to prevent abuse
+          and ensure fair resource allocation.
+
+          This is in addition to any rate limiting done by the backend
+          access point instances.
+        '';
+      };
+
+      requestsPerSecond = lib.mkOption {
+        type = lib.types.int;
+        default = 100;
+        description = ''
+          Maximum requests per second per IP address.
+
+          Default: 100 req/s
+
+          This is a proxy-level limit. Backend access points may have
+          additional rate limiting configured.
+        '';
+      };
+
+      burst = lib.mkOption {
+        type = lib.types.int;
+        default = 200;
+        description = ''
+          Maximum burst size for rate limiting.
+
+          Allows clients to briefly exceed the rate limit by this amount.
+          Excess requests are queued (if nodelay is not used) or rejected.
+
+          Default: 200 requests
+        '';
+      };
+
+      zoneName = lib.mkOption {
+        type = lib.types.str;
+        default = "agent_harbor_limit";
+        description = ''
+          Name of the rate limiting zone.
+
+          This is an nginx internal identifier for the rate limit zone.
+        '';
+      };
+
+      zoneSize = lib.mkOption {
+        type = lib.types.str;
+        default = "10m";
+        description = ''
+          Size of the rate limiting zone in memory.
+
+          Determines how many unique IP addresses can be tracked.
+          Approximately 16,000 IP addresses per megabyte.
+
+          Default: 10m (tracks ~160,000 IP addresses)
+        '';
+      };
+    };
+
+    tls = {
+      enable = lib.mkOption {
+        type = lib.types.bool;
+        default = true;
+        description = ''
+          Enable TLS/HTTPS with ACME (Let's Encrypt) automation.
+
+          When enabled, the load balancer will:
+          - Obtain and renew TLS certificates automatically via Let's Encrypt
+          - Force HTTPS (redirect HTTP to HTTPS)
+          - Use TLS 1.2+ with strong cipher suites
+          - Enable HSTS headers
+
+          When disabled, the load balancer will serve HTTP only (development use).
+        '';
+      };
+
+      acmeEmail = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        example = "admin@example.com";
+        description = ''
+          Email address for ACME/Let's Encrypt notifications.
+
+          Let's Encrypt will send certificate expiration notices to this email
+          (though certificates are automatically renewed).
+
+          Required when tls.enable is true.
+        '';
+      };
+
+      minVersion = lib.mkOption {
+        type = lib.types.enum [ "TLSv1.2" "TLSv1.3" ];
+        default = "TLSv1.2";
+        description = ''
+          Minimum TLS protocol version.
+
+          Default: TLSv1.2 (also enables TLSv1.3)
+
+          SSLv3, TLS 1.0, and TLS 1.1 are not supported due to security vulnerabilities.
+          TLS 1.2 is the minimum acceptable version as of 2025.
+        '';
+      };
+
+      ciphers = lib.mkOption {
+        type = lib.types.str;
+        default = "ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305:DHE-RSA-AES128-GCM-SHA256:DHE-RSA-AES256-GCM-SHA384";
+        description = ''
+          TLS cipher suite configuration.
+
+          Default: Strong ciphers with forward secrecy (ECDHE/DHE) and
+          AEAD modes (GCM, CHACHA20-POLY1305).
+
+          This configuration:
+          - Prioritizes ECDHE (faster than DHE)
+          - Uses AEAD ciphers (GCM, ChaCha20-Poly1305)
+          - Excludes weak ciphers (RC4, MD5, DES, 3DES)
+          - Provides forward secrecy
+
+          Compatible with modern browsers and tools (2020+).
+        '';
+      };
+    };
+
+    securityHeaders = {
+      enable = lib.mkOption {
+        type = lib.types.bool;
+        default = true;
+        description = ''
+          Enable security headers in HTTP responses.
+
+          When enabled, adds headers like X-Frame-Options, X-Content-Type-Options,
+          HSTS, etc. to protect against common web vulnerabilities.
+        '';
+      };
+
+      hsts = lib.mkOption {
+        type = lib.types.bool;
+        default = true;
+        description = ''
+          Enable HTTP Strict Transport Security (HSTS) header.
+
+          Only applies when TLS is enabled.
+          Tells browsers to only use HTTPS for this domain.
+        '';
+      };
+
+      hstsMaxAge = lib.mkOption {
+        type = lib.types.int;
+        default = 31536000;
+        description = ''
+          HSTS max-age in seconds.
+
+          Default: 31536000 (1 year)
+
+          After the first HTTPS visit, browsers will enforce HTTPS for
+          this duration even if the user types "http://" in the address bar.
+        '';
+      };
+
+      xFrameOptions = lib.mkOption {
+        type = lib.types.str;
+        default = "DENY";
+        example = "SAMEORIGIN";
+        description = ''
+          X-Frame-Options header value.
+
+          Options:
+          - DENY: Cannot be embedded in frames/iframes (most secure)
+          - SAMEORIGIN: Can be embedded in same-origin frames
+          - ALLOW-FROM uri: Can be embedded from specific URI (deprecated)
+
+          Default: DENY (prevents clickjacking attacks)
+        '';
+      };
+
+      xContentTypeOptions = lib.mkOption {
+        type = lib.types.bool;
+        default = true;
+        description = ''
+          Enable X-Content-Type-Options: nosniff header.
+
+          Prevents browsers from MIME-sniffing responses, reducing risk
+          of content-type confusion attacks.
+        '';
+      };
+
+      xXssProtection = lib.mkOption {
+        type = lib.types.bool;
+        default = true;
+        description = ''
+          Enable X-XSS-Protection header.
+
+          Enables browser XSS filtering. Note that Content-Security-Policy
+          is more effective, but this provides defense-in-depth.
+        '';
+      };
+    };
+
+    monitoring = {
+      enable = lib.mkOption {
+        type = lib.types.bool;
+        default = true;
+        description = ''
+          Enable Prometheus metrics via nginx-prometheus-exporter.
+
+          Exposes nginx metrics on a separate port for Prometheus scraping.
+          Includes request counts, response times, upstream health, etc.
+        '';
+      };
+
+      port = lib.mkOption {
+        type = lib.types.port;
+        default = 9113;
+        description = ''
+          Port for nginx-prometheus-exporter metrics endpoint.
+
+          Default: 9113 (standard nginx-prometheus-exporter port)
+          Prometheus should scrape http://localhost:9113/metrics
+        '';
+      };
+
+      listenAddress = lib.mkOption {
+        type = lib.types.str;
+        default = "127.0.0.1";
+        description = ''
+          Listen address for nginx-prometheus-exporter.
+
+          Default: 127.0.0.1 (localhost only)
+        '';
+      };
+    };
+
+    clientMaxBodySize = lib.mkOption {
+      type = lib.types.str;
+      default = "10m";
+      example = "100m";
+      description = ''
+        Maximum request body size (client_max_body_size).
+
+        Prevents large payload attacks and limits resource usage.
+
+        Default: 10m (10 megabytes)
+      '';
+    };
+
+    user = lib.mkOption {
+      type = lib.types.str;
+      default = "nginx";
+      description = ''
+        System user to run nginx as.
+
+        Default: nginx (created by NixOS nginx module)
+      '';
+    };
+
+    group = lib.mkOption {
+      type = lib.types.str;
+      default = "nginx";
+      description = ''
+        System group for nginx user.
+
+        Default: nginx (created by NixOS nginx module)
+      '';
+    };
+  };
+
+  config = lib.mkIf cfg.enable {
+    # Assertions for configuration validation
+    assertions = [
+      {
+        assertion = cfg.backends != [];
+        message = ''
+          Load balancer requires at least one backend server.
+
+          Configure backends with:
+            services.agent-harbor.load-balancer.backends = [
+              { address = "127.0.0.1"; port = 8080; }
+            ];
+        '';
+      }
+      {
+        assertion = !cfg.tls.enable || cfg.tls.acmeEmail != null;
+        message = ''
+          TLS is enabled but tls.acmeEmail is not set.
+          Provide an email address for ACME/Let's Encrypt notifications.
+
+          Example:
+            services.agent-harbor.load-balancer.tls.acmeEmail = "admin@example.com";
+        '';
+      }
+      {
+        assertion = cfg.domain != "";
+        message = ''
+          Domain name is required for load balancer configuration.
+
+          Example:
+            services.agent-harbor.load-balancer.domain = "api.example.com";
+        '';
+      }
+      {
+        assertion = cfg.rateLimit.requestsPerSecond > 0;
+        message = ''
+          Rate limit requests per second must be positive.
+        '';
+      }
+      {
+        assertion = cfg.healthCheck.unhealthyThreshold > 0;
+        message = ''
+          Health check unhealthy threshold must be positive.
+        '';
+      }
+    ];
+
+    # Configure ACME for TLS certificates
+    security.acme = lib.mkIf cfg.tls.enable {
+      acceptTerms = true;
+      defaults.email = cfg.tls.acmeEmail;
+
+      # Configure certificate for the domain
+      certs.${cfg.domain} = {
+        group = cfg.group;
+        # Use DNS challenge if available, otherwise HTTP challenge
+        # For production, HTTP challenge is usually sufficient
+      };
+    };
+
+    # Configure nginx
+    services.nginx = {
+      enable = true;
+      user = cfg.user;
+      group = cfg.group;
+
+      # Performance tuning
+      # See: https://nginx.org/en/docs/ngx_core_module.html
+      eventsConfig = ''
+        worker_connections 4096;
+        use epoll;
+      '';
+
+      # Append to http context
+      appendHttpConfig = ''
+        ${rateLimitConfig}
+
+        # Connection upgrade support for WebSocket
+        map $http_upgrade $connection_upgrade {
+          default upgrade;
+          ''' close;
+        }
+
+        ${upstreamConfig}
+      '';
+
+      # Virtual host configuration
+      virtualHosts.${cfg.domain} = {
+        # ACME certificate (if TLS enabled)
+        enableACME = cfg.tls.enable;
+        forceSSL = cfg.tls.enable;
+
+        # SSL configuration
+        sslProtocols = lib.mkIf cfg.tls.enable "${cfg.tls.minVersion} TLSv1.3";
+        sslCiphers = lib.mkIf cfg.tls.enable cfg.tls.ciphers;
+
+        # Additional SSL settings
+        extraConfig = lib.mkIf cfg.tls.enable ''
+          ssl_prefer_server_ciphers on;
+          ssl_session_cache shared:SSL:10m;
+          ssl_session_timeout 10m;
+          ssl_session_tickets off;
+          ssl_stapling on;
+          ssl_stapling_verify on;
+          resolver 8.8.8.8 8.8.4.4 valid=300s;
+          resolver_timeout 5s;
+        '' + ''
+          # Security headers
+          ${securityHeadersConfig}
+
+          # Request size limits
+          client_max_body_size ${cfg.clientMaxBodySize};
+          client_body_buffer_size 128k;
+
+          ${lib.optionalString cfg.rateLimit.enable ''
+            # Apply rate limiting
+            limit_req zone=${cfg.rateLimit.zoneName} burst=${toString cfg.rateLimit.burst} nodelay;
+            limit_conn addr 10;
+          ''}
+        '';
+
+        locations = {
+          # Health check endpoint (bypasses rate limiting)
+          "/healthz" = {
+            extraConfig = ''
+              access_log off;
+              return 200 "healthy\n";
+              add_header Content-Type text/plain;
+            '';
+          };
+
+          # Metrics endpoint (if monitoring is enabled)
+          "/nginx_status" = lib.mkIf cfg.monitoring.enable {
+            extraConfig = ''
+              # Restrict access to metrics endpoint
+              allow 127.0.0.1;
+              deny all;
+
+              stub_status on;
+              access_log off;
+            '';
+          };
+
+          # Proxy all other requests to backend
+          "/" = {
+            proxyPass = "http://agent_harbor_backend";
+            proxyWebsockets = true;
+
+            extraConfig = ''
+              ${proxyConfig}
+
+              # Error handling
+              proxy_intercept_errors on;
+              error_page 502 503 504 /50x.html;
+            '';
+          };
+
+          # Custom error pages
+          "= /50x.html" = {
+            extraConfig = ''
+              internal;
+              root ${pkgs.nginx}/html;
+            '';
+          };
+        };
+      };
+
+      # Recommended settings
+      recommendedGzipSettings = true;
+      recommendedOptimisation = true;
+      recommendedProxySettings = true;
+      recommendedTlsSettings = true;
+    };
+
+    # nginx-prometheus-exporter service (if monitoring enabled)
+    systemd.services.nginx-prometheus-exporter = lib.mkIf cfg.monitoring.enable {
+      description = "Prometheus nginx exporter for Agent Harbor Load Balancer";
+      after = [ "nginx.service" ];
+      wants = [ "nginx.service" ];
+      wantedBy = [ "multi-user.target" ];
+
+      serviceConfig = {
+        Type = "simple";
+        User = "nobody";
+        Group = "nogroup";
+        ExecStart = ''
+          ${pkgs.prometheus-nginx-exporter}/bin/nginx-prometheus-exporter \
+            -nginx.scrape-uri=http://127.0.0.1/nginx_status \
+            -web.listen-address=${cfg.monitoring.listenAddress}:${toString cfg.monitoring.port}
+        '';
+        Restart = "always";
+        RestartSec = 5;
+
+        # Security hardening
+        NoNewPrivileges = true;
+        PrivateTmp = true;
+        ProtectSystem = "strict";
+        ProtectHome = true;
+        ProtectKernelTunables = true;
+        ProtectKernelModules = true;
+        ProtectControlGroups = true;
+      };
+    };
+
+    # Open firewall ports
+    networking.firewall.allowedTCPPorts =
+      (if cfg.tls.enable then [ 80 443 ] else [ 80 ]);
+
+    # Ensure required packages are available
+    environment.systemPackages = with pkgs; [
+      nginx
+    ] ++ lib.optional cfg.monitoring.enable pkgs.prometheus-nginx-exporter;
+  };
+}

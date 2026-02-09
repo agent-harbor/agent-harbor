@@ -22,6 +22,7 @@
       # Individual module exports (for selective imports)
       ah-access-point = import ./nixos-modules/ah-access-point.nix;
       ah-postgresql = import ./nixos-modules/ah-postgresql.nix;
+      ah-load-balancer = import ./nixos-modules/ah-load-balancer.nix;
     };
   };
 
@@ -36,6 +37,11 @@
 
       # Test the PostgreSQL service module
       ah-postgresql-test = import ./nixos-modules/tests/ah-postgresql-test.nix {
+        inherit pkgs system;
+      };
+
+      # Test the load balancer service module
+      ah-load-balancer-test = import ./nixos-modules/tests/ah-load-balancer-test.nix {
         inherit pkgs system;
       };
     };
