@@ -5,7 +5,12 @@
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import type { SessionEvent } from '~/lib/api';
-import { applyEventSequence, reduceActivityRows, type ActivityRow } from '~/state/activity-rows';
+import {
+  applyEventSequence,
+  reduceActivityRows,
+  deriveToolKind,
+  type ActivityRow,
+} from '~/state/activity-rows';
 
 // Helper to generate a timestamp for test events
 const now = () => new Date().toISOString();
@@ -114,9 +119,18 @@ describe('Activity rows reducer (PRD rules)', () => {
 
     const rows = applyEventSequence(events);
     expect(rows).toEqual<ActivityRow[]>([
-      { kind: 'thinking', text: 'Analyzing the codebase structure' },
-      { kind: 'tool-output', toolName: 'search_codebase', text: 'Found 3 matches' },
-      { kind: 'thinking', text: 'Now examining the authentication flow' },
+      { kind: 'thinking', text: 'Analyzing the codebase structure', toolKind: 'ToolInvocation' },
+      {
+        kind: 'tool-output',
+        toolName: 'search_codebase',
+        text: 'Found 3 matches',
+        toolKind: 'ToolInvocation',
+      },
+      {
+        kind: 'thinking',
+        text: 'Now examining the authentication flow',
+        toolKind: 'ToolInvocation',
+      },
     ]);
   });
 
@@ -142,7 +156,12 @@ describe('Activity rows reducer (PRD rules)', () => {
     } as SessionEvent);
     let rows = applyEventSequence(seq);
     expect(rows.length).toBe(3);
-    expect(rows[2]).toEqual({ kind: 'last-line', toolName: 'grep', text: 'line 1' });
+    expect(rows[2]).toEqual({
+      kind: 'last-line',
+      toolName: 'grep',
+      text: 'line 1',
+      toolKind: 'ToolInvocation',
+    });
 
     // Another last_line should update in place (no scroll)
     rows = reduceActivityRows(rows, {
@@ -154,7 +173,12 @@ describe('Activity rows reducer (PRD rules)', () => {
       ts: now(),
     } as SessionEvent);
     expect(rows.length).toBe(3);
-    expect(rows[2]).toEqual({ kind: 'last-line', toolName: 'grep', text: 'line 2' });
+    expect(rows[2]).toEqual({
+      kind: 'last-line',
+      toolName: 'grep',
+      text: 'line 2',
+      toolKind: 'ToolInvocation',
+    });
 
     // Completion replaces last_line
     rows = reduceActivityRows(rows, {
@@ -166,7 +190,12 @@ describe('Activity rows reducer (PRD rules)', () => {
       tool_status: 'success',
       ts: now(),
     } as SessionEvent);
-    expect(rows[2]).toEqual({ kind: 'tool-output', toolName: 'grep', text: 'done' });
+    expect(rows[2]).toEqual({
+      kind: 'tool-output',
+      toolName: 'grep',
+      text: 'done',
+      toolKind: 'ToolInvocation',
+    });
   });
 });
 
@@ -213,13 +242,14 @@ describe('Activity rows scheduling with virtual timers', () => {
     expect(rows).toEqual([]);
 
     vi.advanceTimersByTime(100);
-    expect(rows).toEqual([{ kind: 'thinking', text: 'First' }]);
+    expect(rows).toEqual([{ kind: 'thinking', text: 'First', toolKind: 'ToolInvocation' }]);
 
     vi.advanceTimersByTime(100);
     expect(rows[rows.length - 1]).toEqual({
       kind: 'tool',
       toolName: 'build',
       text: 'Tool usage: build',
+      toolKind: 'ToolInvocation',
     });
 
     vi.advanceTimersByTime(50);
@@ -227,10 +257,16 @@ describe('Activity rows scheduling with virtual timers', () => {
       kind: 'last-line',
       toolName: 'build',
       text: 'Compiling...',
+      toolKind: 'ToolInvocation',
     });
 
     vi.advanceTimersByTime(150);
-    expect(rows[rows.length - 1]).toEqual({ kind: 'tool-output', toolName: 'build', text: 'OK' });
+    expect(rows[rows.length - 1]).toEqual({
+      kind: 'tool-output',
+      toolName: 'build',
+      text: 'OK',
+      toolKind: 'ToolInvocation',
+    });
   });
 });
 
@@ -268,9 +304,14 @@ describe('Activity rows - Fixed Three-Row Constraint Validation', () => {
     const rows = applyEventSequence(events);
     expect(rows.length).toBe(3);
     expect(rows).toEqual<ActivityRow[]>([
-      { kind: 'thinking', text: 'First thought' },
-      { kind: 'tool', toolName: 'read_file', text: 'Tool usage: read_file' },
-      { kind: 'thinking', text: 'Second thought' },
+      { kind: 'thinking', text: 'First thought', toolKind: 'ToolInvocation' },
+      {
+        kind: 'tool',
+        toolName: 'read_file',
+        text: 'Tool usage: read_file',
+        toolKind: 'ToolInvocation',
+      },
+      { kind: 'thinking', text: 'Second thought', toolKind: 'ToolInvocation' },
     ]);
   });
 
@@ -284,9 +325,9 @@ describe('Activity rows - Fixed Three-Row Constraint Validation', () => {
     const rows = applyEventSequence(events);
     expect(rows.length).toBe(3);
     // First event should have been discarded
-    expect(rows[0]).toEqual({ kind: 'thinking', text: 'Second' });
-    expect(rows[1]).toEqual({ kind: 'thinking', text: 'Third' });
-    expect(rows[2]).toEqual({ kind: 'thinking', text: 'Fourth' });
+    expect(rows[0]).toEqual({ kind: 'thinking', text: 'Second', toolKind: 'ToolInvocation' });
+    expect(rows[1]).toEqual({ kind: 'thinking', text: 'Third', toolKind: 'ToolInvocation' });
+    expect(rows[2]).toEqual({ kind: 'thinking', text: 'Fourth', toolKind: 'ToolInvocation' });
   });
 
   it('test_rows_cap_preserves_newest: After overflow, last 3 are the newest events', () => {
@@ -300,14 +341,15 @@ describe('Activity rows - Fixed Three-Row Constraint Validation', () => {
     const rows = applyEventSequence(events);
     expect(rows.length).toBe(3);
     // The last 3 events should be preserved (Middle thought, file edit, Newest thought)
-    expect(rows[0]).toEqual({ kind: 'thinking', text: 'Middle' });
+    expect(rows[0]).toEqual({ kind: 'thinking', text: 'Middle', toolKind: 'ToolInvocation' });
     expect(rows[1]).toEqual({
       kind: 'file-edit',
       filePath: '/path/to/file.ts',
       added: 10,
       removed: 5,
+      toolKind: 'ToolInvocation',
     });
-    expect(rows[2]).toEqual({ kind: 'thinking', text: 'Newest' });
+    expect(rows[2]).toEqual({ kind: 'thinking', text: 'Newest', toolKind: 'ToolInvocation' });
   });
 
   it('test_rows_many_events_still_three: 100 events still produce exactly 3 rows', () => {
@@ -318,9 +360,9 @@ describe('Activity rows - Fixed Three-Row Constraint Validation', () => {
     const rows = applyEventSequence(events);
     expect(rows.length).toBe(3);
     // Should have the last 3 thoughts
-    expect(rows[0]).toEqual({ kind: 'thinking', text: 'Thought 97' });
-    expect(rows[1]).toEqual({ kind: 'thinking', text: 'Thought 98' });
-    expect(rows[2]).toEqual({ kind: 'thinking', text: 'Thought 99' });
+    expect(rows[0]).toEqual({ kind: 'thinking', text: 'Thought 97', toolKind: 'ToolInvocation' });
+    expect(rows[1]).toEqual({ kind: 'thinking', text: 'Thought 98', toolKind: 'ToolInvocation' });
+    expect(rows[2]).toEqual({ kind: 'thinking', text: 'Thought 99', toolKind: 'ToolInvocation' });
   });
 });
 
@@ -337,7 +379,11 @@ describe('Activity rows - Scroll Direction (Newest at Bottom)', () => {
     ];
     const rows = applyEventSequence(events);
     // The newest event (latest thought) should be at the last index (bottom)
-    expect(rows[2]).toEqual({ kind: 'thinking', text: 'Latest thought' });
+    expect(rows[2]).toEqual({
+      kind: 'thinking',
+      text: 'Latest thought',
+      toolKind: 'ToolInvocation',
+    });
   });
 
   it('test_rows_oldest_at_top: Oldest visible event is at index 0 (top)', () => {
@@ -348,7 +394,7 @@ describe('Activity rows - Scroll Direction (Newest at Bottom)', () => {
     ];
     const rows = applyEventSequence(events);
     // The oldest visible event should be at index 0 (top)
-    expect(rows[0]).toEqual({ kind: 'thinking', text: 'First' });
+    expect(rows[0]).toEqual({ kind: 'thinking', text: 'First', toolKind: 'ToolInvocation' });
   });
 
   it('test_rows_order_preserved: Events maintain chronological order in array', () => {
@@ -360,9 +406,20 @@ describe('Activity rows - Scroll Direction (Newest at Bottom)', () => {
     const rows = applyEventSequence(events);
     // Events should be in the same chronological order they were added
     expect(rows).toEqual<ActivityRow[]>([
-      { kind: 'thinking', text: 'Analyzing code' },
-      { kind: 'tool', toolName: 'read_file', text: 'Tool usage: read_file' },
-      { kind: 'file-edit', filePath: '/src/index.ts', added: 5, removed: 2 },
+      { kind: 'thinking', text: 'Analyzing code', toolKind: 'ToolInvocation' },
+      {
+        kind: 'tool',
+        toolName: 'read_file',
+        text: 'Tool usage: read_file',
+        toolKind: 'ToolInvocation',
+      },
+      {
+        kind: 'file-edit',
+        filePath: '/src/index.ts',
+        added: 5,
+        removed: 2,
+        toolKind: 'ToolInvocation',
+      },
     ]);
   });
 });
@@ -384,7 +441,12 @@ describe('Activity rows - Tool Last Line In-Place Update', () => {
     // Add last_line event - should update the tool row in place
     rows = reduceActivityRows(rows, createLastLineEvent('grep', 'Found 5 matches'));
     expect(rows.length).toBe(2);
-    expect(rows[1]).toEqual({ kind: 'last-line', toolName: 'grep', text: 'Found 5 matches' });
+    expect(rows[1]).toEqual({
+      kind: 'last-line',
+      toolName: 'grep',
+      text: 'Found 5 matches',
+      toolKind: 'ToolInvocation',
+    });
   });
 
   it('test_rows_last_line_no_scroll: Updating last_line does not cause scroll (row count unchanged)', () => {
@@ -400,9 +462,14 @@ describe('Activity rows - Tool Last Line In-Place Update', () => {
     rows = reduceActivityRows(rows, createLastLineEvent('build', 'Compiling...'));
     expect(rows.length).toBe(3);
     // First two rows should remain unchanged
-    expect(rows[0]).toEqual({ kind: 'thinking', text: 'A' });
-    expect(rows[1]).toEqual({ kind: 'thinking', text: 'B' });
-    expect(rows[2]).toEqual({ kind: 'last-line', toolName: 'build', text: 'Compiling...' });
+    expect(rows[0]).toEqual({ kind: 'thinking', text: 'A', toolKind: 'ToolInvocation' });
+    expect(rows[1]).toEqual({ kind: 'thinking', text: 'B', toolKind: 'ToolInvocation' });
+    expect(rows[2]).toEqual({
+      kind: 'last-line',
+      toolName: 'build',
+      text: 'Compiling...',
+      toolKind: 'ToolInvocation',
+    });
   });
 
   it('test_rows_last_line_multiple_updates: Multiple last_line updates all in place', () => {
@@ -418,13 +485,24 @@ describe('Activity rows - Tool Last Line In-Place Update', () => {
       kind: 'last-line',
       toolName: 'npm',
       text: 'Installing dependencies...',
+      toolKind: 'ToolInvocation',
     });
 
     rows = reduceActivityRows(rows, createLastLineEvent('npm', 'Building...'));
-    expect(rows[1]).toEqual({ kind: 'last-line', toolName: 'npm', text: 'Building...' });
+    expect(rows[1]).toEqual({
+      kind: 'last-line',
+      toolName: 'npm',
+      text: 'Building...',
+      toolKind: 'ToolInvocation',
+    });
 
     rows = reduceActivityRows(rows, createLastLineEvent('npm', 'Running tests...'));
-    expect(rows[1]).toEqual({ kind: 'last-line', toolName: 'npm', text: 'Running tests...' });
+    expect(rows[1]).toEqual({
+      kind: 'last-line',
+      toolName: 'npm',
+      text: 'Running tests...',
+      toolKind: 'ToolInvocation',
+    });
 
     // Row count should never have changed
     expect(rows.length).toBe(2);
@@ -439,7 +517,12 @@ describe('Activity rows - Tool Last Line In-Place Update', () => {
     rows = reduceActivityRows(rows, createLastLineEvent('bash', 'Running command'));
     expect(rows.length).toBe(2);
     // The last row should now be bash, not grep
-    expect(rows[1]).toEqual({ kind: 'last-line', toolName: 'bash', text: 'Running command' });
+    expect(rows[1]).toEqual({
+      kind: 'last-line',
+      toolName: 'bash',
+      text: 'Running command',
+      toolKind: 'ShellExecution',
+    });
   });
 
   it('test_rows_last_line_no_existing_tool: last_line without prior tool uses last row', () => {
@@ -454,7 +537,12 @@ describe('Activity rows - Tool Last Line In-Place Update', () => {
     // last_line without prior tool row should replace the last row
     rows = reduceActivityRows(rows, createLastLineEvent('grep', 'Searching...'));
     expect(rows.length).toBe(2);
-    expect(rows[1]).toEqual({ kind: 'last-line', toolName: 'grep', text: 'Searching...' });
+    expect(rows[1]).toEqual({
+      kind: 'last-line',
+      toolName: 'grep',
+      text: 'Searching...',
+      toolKind: 'ToolInvocation',
+    });
   });
 });
 
@@ -472,11 +560,21 @@ describe('Activity rows - Tool Completion Replaces Last Line', () => {
     // Update tool row with last_line (in-place update)
     rows = reduceActivityRows(rows, createLastLineEvent('grep', 'Searching file 3/10'));
     expect(rows.length).toBe(2);
-    expect(rows[1]).toEqual({ kind: 'last-line', toolName: 'grep', text: 'Searching file 3/10' });
+    expect(rows[1]).toEqual({
+      kind: 'last-line',
+      toolName: 'grep',
+      text: 'Searching file 3/10',
+      toolKind: 'ToolInvocation',
+    });
 
     // tool_output should replace the last-line row
     rows = reduceActivityRows(rows, createToolOutputEvent('grep', 'Found 42 matches'));
-    expect(rows[1]).toEqual({ kind: 'tool-output', toolName: 'grep', text: 'Found 42 matches' });
+    expect(rows[1]).toEqual({
+      kind: 'tool-output',
+      toolName: 'grep',
+      text: 'Found 42 matches',
+      toolKind: 'ToolInvocation',
+    });
     expect(rows.length).toBe(2);
   });
 
@@ -487,7 +585,12 @@ describe('Activity rows - Tool Completion Replaces Last Line', () => {
 
     // Update to last-line
     rows = reduceActivityRows(rows, createLastLineEvent('read', 'Reading...'));
-    expect(rows[1]).toEqual({ kind: 'last-line', toolName: 'read', text: 'Reading...' });
+    expect(rows[1]).toEqual({
+      kind: 'last-line',
+      toolName: 'read',
+      text: 'Reading...',
+      toolKind: 'ToolInvocation',
+    });
 
     // Add a new thought to push tool to middle
     rows = reduceActivityRows(rows, createThinkingEvent('Another thought'));
@@ -495,7 +598,12 @@ describe('Activity rows - Tool Completion Replaces Last Line', () => {
 
     // Tool completion should update the tool row in its current position (index 1)
     rows = reduceActivityRows(rows, createToolOutputEvent('read', 'File contents'));
-    expect(rows[1]).toEqual({ kind: 'tool-output', toolName: 'read', text: 'File contents' });
+    expect(rows[1]).toEqual({
+      kind: 'tool-output',
+      toolName: 'read',
+      text: 'File contents',
+      toolKind: 'ToolInvocation',
+    });
     expect(rows.length).toBe(3);
   });
 
@@ -511,9 +619,14 @@ describe('Activity rows - Tool Completion Replaces Last Line', () => {
     rows = reduceActivityRows(rows, createToolOutputEvent('bash', 'Success'));
 
     // Other rows should be unchanged
-    expect(rows[0]).toEqual({ kind: 'thinking', text: 'Thought A' });
-    expect(rows[1]).toEqual({ kind: 'tool-output', toolName: 'bash', text: 'Success' });
-    expect(rows[2]).toEqual({ kind: 'thinking', text: 'Thought B' });
+    expect(rows[0]).toEqual({ kind: 'thinking', text: 'Thought A', toolKind: 'ToolInvocation' });
+    expect(rows[1]).toEqual({
+      kind: 'tool-output',
+      toolName: 'bash',
+      text: 'Success',
+      toolKind: 'ShellExecution',
+    });
+    expect(rows[2]).toEqual({ kind: 'thinking', text: 'Thought B', toolKind: 'ToolInvocation' });
   });
 });
 
@@ -528,6 +641,7 @@ describe('Activity rows - Event Type Formatting', () => {
     expect(rows[0]).toEqual({
       kind: 'thinking',
       text: 'Deep analysis of the problem',
+      toolKind: 'ToolInvocation',
     });
   });
 
@@ -538,6 +652,7 @@ describe('Activity rows - Event Type Formatting', () => {
       kind: 'tool',
       toolName: 'search_codebase',
       text: 'Tool usage: search_codebase',
+      toolKind: 'ToolInvocation',
     });
   });
 
@@ -549,6 +664,7 @@ describe('Activity rows - Event Type Formatting', () => {
       filePath: '/src/components/Button.tsx',
       added: 25,
       removed: 10,
+      toolKind: 'ToolInvocation',
     });
   });
 
@@ -559,6 +675,7 @@ describe('Activity rows - Event Type Formatting', () => {
     expect(rows[0]).toEqual({
       kind: 'file-edit',
       filePath: '/src/utils.ts',
+      toolKind: 'ToolInvocation',
     });
     // Ensure added and removed are not present
     expect((rows[0] as { added?: number }).added).toBeUndefined();
@@ -573,7 +690,7 @@ describe('Activity rows - Event Type Formatting', () => {
     ];
     const rows = applyEventSequence(events);
     expect(rows.length).toBe(1);
-    expect(rows[0]).toEqual({ kind: 'thinking', text: 'Start' });
+    expect(rows[0]).toEqual({ kind: 'thinking', text: 'Start', toolKind: 'ToolInvocation' });
   });
 
   it('test_rows_progress_ignored: Progress events do not create rows', () => {
@@ -584,7 +701,7 @@ describe('Activity rows - Event Type Formatting', () => {
     ];
     const rows = applyEventSequence(events);
     expect(rows.length).toBe(1);
-    expect(rows[0]).toEqual({ kind: 'thinking', text: 'Working' });
+    expect(rows[0]).toEqual({ kind: 'thinking', text: 'Working', toolKind: 'ToolInvocation' });
   });
 
   it('test_rows_status_ignored: Status events do not create rows', () => {
@@ -595,7 +712,7 @@ describe('Activity rows - Event Type Formatting', () => {
     ];
     const rows = applyEventSequence(events);
     expect(rows.length).toBe(1);
-    expect(rows[0]).toEqual({ kind: 'thinking', text: 'Processing' });
+    expect(rows[0]).toEqual({ kind: 'thinking', text: 'Processing', toolKind: 'ToolInvocation' });
   });
 });
 
@@ -608,7 +725,7 @@ describe('Activity rows - Edge Cases', () => {
     const events: SessionEvent[] = [createThinkingEvent('')];
     const rows = applyEventSequence(events);
     expect(rows.length).toBe(1);
-    expect(rows[0]).toEqual({ kind: 'thinking', text: '' });
+    expect(rows[0]).toEqual({ kind: 'thinking', text: '', toolKind: 'ToolInvocation' });
   });
 
   it('test_rows_empty_tool_name: Missing tool_name defaults to "tool"', () => {
@@ -625,6 +742,7 @@ describe('Activity rows - Edge Cases', () => {
       kind: 'tool',
       toolName: 'tool',
       text: 'Tool usage: tool',
+      toolKind: 'ToolInvocation',
     });
   });
 
@@ -638,6 +756,7 @@ describe('Activity rows - Edge Cases', () => {
       kind: 'tool-output',
       toolName: 'bash',
       text: '',
+      toolKind: 'ShellExecution',
     });
   });
 
@@ -651,9 +770,9 @@ describe('Activity rows - Edge Cases', () => {
     const rows = applyEventSequence(events);
     expect(rows.length).toBe(3);
     expect(rows).toEqual<ActivityRow[]>([
-      { kind: 'thinking', text: 'Thought 2' },
-      { kind: 'thinking', text: 'Thought 3' },
-      { kind: 'thinking', text: 'Thought 4' },
+      { kind: 'thinking', text: 'Thought 2', toolKind: 'ToolInvocation' },
+      { kind: 'thinking', text: 'Thought 3', toolKind: 'ToolInvocation' },
+      { kind: 'thinking', text: 'Thought 4', toolKind: 'ToolInvocation' },
     ]);
   });
 
@@ -670,9 +789,9 @@ describe('Activity rows - Edge Cases', () => {
     expect(rows.length).toBe(3);
     // Last 3 events should be visible
     expect(rows).toEqual<ActivityRow[]>([
-      { kind: 'tool', toolName: 'tool2', text: 'Tool usage: tool2' },
-      { kind: 'thinking', text: 'Think 3' },
-      { kind: 'tool', toolName: 'tool3', text: 'Tool usage: tool3' },
+      { kind: 'tool', toolName: 'tool2', text: 'Tool usage: tool2', toolKind: 'ToolInvocation' },
+      { kind: 'thinking', text: 'Think 3', toolKind: 'ToolInvocation' },
+      { kind: 'tool', toolName: 'tool3', text: 'Tool usage: tool3', toolKind: 'ToolInvocation' },
     ]);
   });
 
@@ -689,9 +808,23 @@ describe('Activity rows - Edge Cases', () => {
     const rows = applyEventSequence(events);
     expect(rows.length).toBe(3);
     // Should have the last 3 events (indices 47, 48, 49)
-    expect(rows[0]).toEqual({ kind: 'tool', toolName: 'tool_47', text: 'Tool usage: tool_47' });
-    expect(rows[1]).toEqual({ kind: 'thinking', text: 'Rapid thought 48' });
-    expect(rows[2]).toEqual({ kind: 'tool', toolName: 'tool_49', text: 'Tool usage: tool_49' });
+    expect(rows[0]).toEqual({
+      kind: 'tool',
+      toolName: 'tool_47',
+      text: 'Tool usage: tool_47',
+      toolKind: 'ToolInvocation',
+    });
+    expect(rows[1]).toEqual({
+      kind: 'thinking',
+      text: 'Rapid thought 48',
+      toolKind: 'ToolInvocation',
+    });
+    expect(rows[2]).toEqual({
+      kind: 'tool',
+      toolName: 'tool_49',
+      text: 'Tool usage: tool_49',
+      toolKind: 'ToolInvocation',
+    });
   });
 
   it('test_rows_unknown_event_type: Unknown event type does not modify rows', () => {
@@ -709,6 +842,240 @@ describe('Activity rows - Edge Cases', () => {
     rows = reduceActivityRows(rows, unknownEvent);
     // Rows should remain unchanged
     expect(rows.length).toBe(1);
-    expect(rows[0]).toEqual({ kind: 'thinking', text: 'Initial thought' });
+    expect(rows[0]).toEqual({
+      kind: 'thinking',
+      text: 'Initial thought',
+      toolKind: 'ToolInvocation',
+    });
+  });
+});
+
+// =============================================================================
+// ToolKind Mapping Tests (M0.1: Terminology Alignment)
+// =============================================================================
+
+describe('ToolKind mapping (deriveToolKind)', () => {
+  /**
+   * test_activity_row_tool_kind_mapping
+   *
+   * Verifies ToolKind is correctly assigned for different event types
+   * according to canonical terminology in specs/Public/Glossary.md:
+   *
+   * - ToolInvocation: LLM tool calls (thinking, file_edit, file_read, plan, diff, non-shell tool_execution)
+   * - ShellExecution: ACP terminal/create commands (bash, shell, terminal tool_execution)
+   * - ProcessExecution: Command-trace shim processes (future - not currently emitted)
+   */
+  describe('test_activity_row_tool_kind_mapping', () => {
+    it('returns ToolInvocation for thinking events', () => {
+      const event = createThinkingEvent('Analyzing code');
+      expect(deriveToolKind(event)).toBe('ToolInvocation');
+    });
+
+    it('returns ToolInvocation for file_edit events', () => {
+      const event = createFileEditEvent('/src/app.ts', 10, 5);
+      expect(deriveToolKind(event)).toBe('ToolInvocation');
+    });
+
+    it('returns ToolInvocation for file_read events', () => {
+      const event: SessionEvent = {
+        type: 'file_read',
+        sessionId: 's1',
+        file_path: '/src/config.ts',
+        ts: now(),
+      };
+      expect(deriveToolKind(event)).toBe('ToolInvocation');
+    });
+
+    it('returns ToolInvocation for plan events', () => {
+      const event: SessionEvent = {
+        type: 'plan',
+        sessionId: 's1',
+        entries: [{ content: 'Step 1', priority: 'high', status: 'pending' }],
+        is_update: false,
+        ts: now(),
+      };
+      expect(deriveToolKind(event)).toBe('ToolInvocation');
+    });
+
+    it('returns ToolInvocation for diff events', () => {
+      const event: SessionEvent = {
+        type: 'diff',
+        sessionId: 's1',
+        path: '/src/file.ts',
+        old_text: 'before',
+        new_text: 'after',
+        ts: now(),
+      };
+      expect(deriveToolKind(event)).toBe('ToolInvocation');
+    });
+
+    it('returns ToolInvocation for non-shell tool_execution events', () => {
+      const readEvent = createToolStartEvent('read_file');
+      expect(deriveToolKind(readEvent)).toBe('ToolInvocation');
+
+      const grepEvent = createToolStartEvent('grep');
+      expect(deriveToolKind(grepEvent)).toBe('ToolInvocation');
+
+      const searchEvent = createToolStartEvent('search_codebase');
+      expect(deriveToolKind(searchEvent)).toBe('ToolInvocation');
+    });
+
+    it('returns ShellExecution for bash tool_execution events', () => {
+      const event = createToolStartEvent('bash');
+      expect(deriveToolKind(event)).toBe('ShellExecution');
+    });
+
+    it('returns ShellExecution for Bash (capitalized) tool_execution events', () => {
+      const event = createToolStartEvent('Bash');
+      expect(deriveToolKind(event)).toBe('ShellExecution');
+    });
+
+    it('returns ShellExecution for shell tool_execution events', () => {
+      const event = createToolStartEvent('shell');
+      expect(deriveToolKind(event)).toBe('ShellExecution');
+    });
+
+    it('returns ShellExecution for terminal tool_execution events', () => {
+      const event = createToolStartEvent('terminal');
+      expect(deriveToolKind(event)).toBe('ShellExecution');
+    });
+
+    it('returns ShellExecution for execute tool_execution events', () => {
+      const event = createToolStartEvent('execute');
+      expect(deriveToolKind(event)).toBe('ShellExecution');
+    });
+
+    it('returns ShellExecution for run tool_execution events', () => {
+      const event = createToolStartEvent('run');
+      expect(deriveToolKind(event)).toBe('ShellExecution');
+    });
+
+    it('returns ShellExecution for command tool_execution events', () => {
+      const event = createToolStartEvent('command');
+      expect(deriveToolKind(event)).toBe('ShellExecution');
+    });
+
+    it('returns undefined for status events', () => {
+      const event = createStatusEvent('running');
+      expect(deriveToolKind(event)).toBeUndefined();
+    });
+
+    it('returns undefined for log events', () => {
+      const event = createLogEvent('Some log message');
+      expect(deriveToolKind(event)).toBeUndefined();
+    });
+
+    it('returns undefined for progress events', () => {
+      const event = createProgressEvent(50, 'Processing');
+      expect(deriveToolKind(event)).toBeUndefined();
+    });
+
+    it('returns undefined for user_input events', () => {
+      const event: SessionEvent = {
+        type: 'user_input',
+        sessionId: 's1',
+        content: 'User message',
+        input_type: 'text',
+        ts: now(),
+      };
+      expect(deriveToolKind(event)).toBeUndefined();
+    });
+
+    it('returns undefined for turn_complete events', () => {
+      const event: SessionEvent = {
+        type: 'turn_complete',
+        sessionId: 's1',
+        stop_reason: 'end_turn',
+        input_tokens: 100,
+        output_tokens: 50,
+        ts: now(),
+      };
+      expect(deriveToolKind(event)).toBeUndefined();
+    });
+
+    it('returns undefined for error events', () => {
+      const event: SessionEvent = {
+        type: 'error',
+        sessionId: 's1',
+        message: 'Something went wrong',
+        ts: now(),
+      };
+      expect(deriveToolKind(event)).toBeUndefined();
+    });
+
+    it('returns undefined for unknown event types', () => {
+      const event = {
+        type: 'unknown_type',
+        sessionId: 's1',
+        ts: now(),
+      } as unknown as SessionEvent;
+      expect(deriveToolKind(event)).toBeUndefined();
+    });
+  });
+});
+
+// =============================================================================
+// ActivityRow toolKind Field Tests
+// =============================================================================
+
+describe('ActivityRow toolKind field', () => {
+  it('thinking rows have toolKind set to ToolInvocation', () => {
+    const events: SessionEvent[] = [createThinkingEvent('Analyzing')];
+    const rows = applyEventSequence(events);
+    expect(rows[0]?.toolKind).toBe('ToolInvocation');
+  });
+
+  it('tool rows for non-shell tools have toolKind set to ToolInvocation', () => {
+    const events: SessionEvent[] = [createToolStartEvent('grep')];
+    const rows = applyEventSequence(events);
+    expect(rows[0]?.toolKind).toBe('ToolInvocation');
+  });
+
+  it('tool rows for shell tools have toolKind set to ShellExecution', () => {
+    const events: SessionEvent[] = [createToolStartEvent('bash')];
+    const rows = applyEventSequence(events);
+    expect(rows[0]?.toolKind).toBe('ShellExecution');
+  });
+
+  it('last-line rows preserve toolKind from the tool', () => {
+    const events: SessionEvent[] = [
+      createToolStartEvent('bash'),
+      createLastLineEvent('bash', 'Running...'),
+    ];
+    const rows = applyEventSequence(events);
+    expect(rows[0]?.toolKind).toBe('ShellExecution');
+  });
+
+  it('tool-output rows preserve toolKind from the tool', () => {
+    const events: SessionEvent[] = [
+      createToolStartEvent('bash'),
+      createToolOutputEvent('bash', 'Done'),
+    ];
+    const rows = applyEventSequence(events);
+    expect(rows[0]?.toolKind).toBe('ShellExecution');
+  });
+
+  it('file-edit rows have toolKind set to ToolInvocation', () => {
+    const events: SessionEvent[] = [createFileEditEvent('/src/file.ts', 5, 2)];
+    const rows = applyEventSequence(events);
+    expect(rows[0]?.toolKind).toBe('ToolInvocation');
+  });
+
+  it('mixed events have correct toolKind for each row', () => {
+    const events: SessionEvent[] = [
+      createThinkingEvent('Planning'),
+      createToolStartEvent('bash'),
+      createFileEditEvent('/src/app.ts', 10, 0),
+    ];
+    const rows = applyEventSequence(events);
+
+    expect(rows[0]?.kind).toBe('thinking');
+    expect(rows[0]?.toolKind).toBe('ToolInvocation');
+
+    expect(rows[1]?.kind).toBe('tool');
+    expect(rows[1]?.toolKind).toBe('ShellExecution');
+
+    expect(rows[2]?.kind).toBe('file-edit');
+    expect(rows[2]?.toolKind).toBe('ToolInvocation');
   });
 });
