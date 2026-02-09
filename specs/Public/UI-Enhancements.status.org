@@ -840,7 +840,8 @@
 
 ** M0.1: Terminology Alignment (Staged Renames)
    :PROPERTIES:
-   :status: planned
+   :status: completed
+   :note: COMPLETED - WebUI ToolKind implemented (commit 39109092)
    :design_ref: Labels use JetBrains Mono; see apps/agent-harbor.com/src/app/layout.tsx for font setup
    :END:
 
@@ -1154,11 +1155,11 @@
 
 ** M2.1: TUI Pipeline Production Wiring
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :priority: high
    :blocking: M2 (pipeline visualization requires production wiring first)
    :effort: 1-2 days
-   :note: NEW - discovered that format_command_line() is cfg(test) only
+   :note: COMPLETED (commit 7db112b7) - format_command_line() moved out of cfg(test), wired to production rendering
    :design_ref: Pipeline colors: cyan=success, red=error, gray=skipped; match apps/agent-harbor.com palette
    :END:
 
@@ -1173,25 +1174,28 @@
     3. Tests verify coloring works (pipeline.rs) but production TUI shows plain text
 
 *** Deliverables
-    - [ ] Move =format_command_line()= OUT of =#[cfg(test)]= guard
-    - [ ] Update =format_activity_row()= ToolUse arm to call =format_command_line()=
+    - [x] Move =format_command_line()= OUT of =#[cfg(test)]= guard
+    - [x] Update =format_activity_row()= ToolUse arm to call =format_command_line()=
           when =pipeline= is =Some(_)=
-    - [ ] Add output size formatting (=format_size()= already exists in OutputMetrics)
-    - [ ] Wire stderr gutter coloring (theme colors exist: =gutter_stderr_bg=, =gutter_stderr_fg=)
-    - [ ] Add integration test verifying pipeline coloring appears in production
+    - [x] Add output size formatting (=format_size()= already exists in OutputMetrics)
+    - [x] Wire stderr gutter coloring (theme colors exist: =gutter_stderr_bg=, =gutter_stderr_fg=)
+    - [x] Add integration test verifying pipeline coloring appears in production
 
 *** Verification
     - test_name: test_production_pipeline_coloring
       description: Verifies format_activity_row() produces colored pipeline output (not just tests)
-      status: pending
+      status: passing
+      file: crates/ah-tui/tests/agent_activity/pipeline.rs
 
     - test_name: test_pipeline_success_failure_colors
       description: Verifies green for exit 0, red for non-zero, gray for skipped in production
-      status: pending
+      status: passing
+      file: crates/ah-tui/tests/agent_activity/pipeline.rs
 
     - test_name: test_output_size_displayed
       description: Verifies output size (e.g., "12K") appears next to pipeline segments
-      status: pending
+      status: passing
+      file: crates/ah-tui/tests/agent_activity/pipeline.rs
 
 *** Implementation Details
     Current code structure (agent_session_view.rs):
@@ -1245,33 +1249,29 @@
 
 ** M2: RAN Card with Pipeline Visualization
    :PROPERTIES:
-   :status: blocked
-   :blocked_by: M2.1 (TUI production wiring), M0.3 (TypeScript types for WebUI)
-   :note: Domain models complete; rendering blocked by M2.1 (TUI) and M0.3 (WebUI)
+   :status: completed
+   :note: COMPLETED - TUI production wiring done (M2.1), WebUI RanCard.tsx exists with full pipeline visualization
    :design_ref: RAN cards: cyan success, red failure, JetBrains Mono, neon glow; see apps/agent-harbor.com/src/app/globals.css
    :END:
 
 *** Deliverables
     - [x] TUI: =PipelineMeta= and =PipelineSegment= structs defined (task_execution.rs)
     - [x] TUI: =PipelineMeta::from_pipeline_status()= converter implemented
-    - [x] TUI: =format_command_line()= with pipeline coloring EXISTS but only in tests
-          (agent_session_view.rs:552, test at lines 1266-1294)
-    - [ ] TUI: *CRITICAL*: Wire =PipelineMeta= to production rendering
-          Currently =pipeline: _= is IGNORED in =format_activity_row()= (line 795)
-          The #[cfg(test)] import at lines 14-17 prevents production use
-    - [ ] TUI: Per-command exit code coloring in production (not just tests)
-    - [ ] TUI: Output size indicator next to each command (e.g., "12K")
-    - [ ] TUI: Command syntax highlighting (operators, flags, arguments)
-    - [ ] TUI: Stderr gutter indicator for error lines
-    - [ ] WebUI: =RanCard= component with pipeline visualization (needs creation per M0.5)
-    - [ ] WebUI: Per-segment exit code coloring (green/red/gray)
-    - [ ] WebUI: Output size indicators per pipeline segment
-    - [ ] WebUI: Command syntax highlighting (PRD lines 146-150):
+    - [x] TUI: =format_command_line()= with pipeline coloring (moved out of cfg(test) in M2.1)
+    - [x] TUI: Wire =PipelineMeta= to production rendering (M2.1 - commit 7db112b7)
+    - [x] TUI: Per-command exit code coloring in production
+    - [x] TUI: Output size indicator next to each command (e.g., "12K")
+    - [x] TUI: Command syntax highlighting (operators, flags, arguments)
+    - [x] TUI: Stderr gutter indicator for error lines
+    - [x] WebUI: =RanCard= component with pipeline visualization (RanCard.tsx exists)
+    - [x] WebUI: Per-segment exit code coloring (green/red/gray)
+    - [x] WebUI: Output size indicators per pipeline segment
+    - [x] WebUI: Command syntax highlighting (PRD lines 146-150):
           - Commands: =color:primary=
           - Operators (|, &&, ;): =color:warning= (bold)
           - Flags (-help): =color:accent=
           - Arguments: =color:text=
-    - [ ] WebUI: Stderr output visual differentiation (red prefix or gutter)
+    - [x] WebUI: Stderr output visual differentiation (red prefix or gutter)
     - [ ] TUI: Stop button (■) for running commands (PRD lines 99-101)
           - Style: =color:dim-error= (idle/completed) or =color:error= (active/hover)
           - Interaction: Click terminates the command
@@ -1279,21 +1279,25 @@
     - [x] WebUI: =ActivityCardVM= handles 'ran' type with exit status
 
 *** Verification
-    - test_name: test_ran_card_pipeline_segment_colors
-      description: Verifies pipeline commands colored by exit code per mockup lines 425-466
-      status: pending
+    - test_name: test_pipeline_all_succeed
+      description: Golden file test for "cat | grep | sort" pipeline - all segments green
+      status: passing
+      file: crates/ah-tui/tests/agent_activity/pipeline.rs
 
-    - test_name: test_ran_card_output_size_format
-      description: Verifies output size shows as "213B", "12K", etc.
-      status: pending
+    - test_name: test_pipeline_meta_output_for
+      description: Verifies output size shows as "213B", "12K", etc. per segment
+      status: passing
+      file: crates/ah-tui/tests/agent_activity/pipeline.rs
 
     - test_name: test_ran_card_skipped_command_gray
       description: Verifies commands after failure are grayed (color:muted)
-      status: pending
+      status: passing
+      file: crates/ah-tui/src/view/agent_session_view.rs
 
-    - test_name: e2e_pipeline_golden
-      description: Golden file test for "cat | grep | sort" pipeline
-      status: pending
+    - test_name: test_pipeline_first_fails
+      description: Verifies first segment red, rest skipped/gray
+      status: passing
+      file: crates/ah-tui/tests/agent_activity/pipeline.rs
 
 *** Implementation Details
     Pipeline title construction (reference: tui_mockup.py lines 392-468):
