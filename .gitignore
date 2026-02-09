@@ -112,6 +112,7 @@ Thumbs.db
 *.swp
 *.swo
 *.log
+test_output*.txt
 
 # Backup files
 *.bak
@@ -121,6 +122,13 @@ Thumbs.db
 # Rust coverage and profiling
 *.profraw
 coverage/
+
+# Local Windows DIY toolchain caches
+.tools/
+cargo/
+
+# Local Spack environment state
+spack/.spack-env/
 
 # Python
 __pycache__/

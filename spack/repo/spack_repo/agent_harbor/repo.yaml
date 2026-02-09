@@ -1,0 +1,3 @@
+repo:
+  namespace: 'agent_harbor'
+  api: v2.4

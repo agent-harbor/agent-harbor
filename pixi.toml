@@ -1,0 +1,30 @@
+[workspace]
+name = "agent-harbor"
+channels = ["conda-forge"]
+platforms = ["win-arm64", "win-64"]
+# Keep version pins aligned with scripts/toolchain-versions.env.
+
+[dependencies]
+rust = "1.92.0.*"
+nodejs = "24.12.0.*"
+ninja = "1.13.2.*"
+openssl = "3.6.1.*"
+
+[target.win-64.dependencies]
+clang = "21.1.8.*"
+lld = "21.1.8.*"
+
+
+[tasks]
+verify-rust = "rustc --version"
+verify-node = "node --version"
+verify-ninja = "ninja --version"
+verify-openssl = "openssl version"
+install-just = "powershell -NoProfile -ExecutionPolicy Bypass -File .\\scripts\\install-just.ps1 -CargoHome .\\.pixi\\cargo -InstallRoot .\\.pixi\\bin -TargetDir .\\.pixi\\cargo\\target"
+install-nextest = "powershell -NoProfile -ExecutionPolicy Bypass -File .\\scripts\\install-cargo-nextest.ps1"
+build-rust = "powershell -NoProfile -ExecutionPolicy Bypass -File .\\scripts\\pixi-cargo-build.ps1"
+just = "cmd /V:ON /c \"set PATH=%CD%\\.pixi\\bin\\bin;%PATH%&& just\""
+test-rust = "cmd /V:ON /c \"set PATH=%CD%\\.pixi\\bin\\bin;%PATH%&& just test-rust\""
+just-version = "cmd /V:ON /c \"set PATH=%CD%\\.pixi\\bin\\bin;%PATH%&& just --version\""
+verify-nextest = "cmd /V:ON /c \"set PATH=%CD%\\.pixi\\bin\\bin;%PATH%&& cargo-nextest --version\""
+test-rust-nextest = "cmd /V:ON /c \"set PATH=%CD%\\.pixi\\bin\\bin;%PATH%&& cargo nextest run --workspace\""
