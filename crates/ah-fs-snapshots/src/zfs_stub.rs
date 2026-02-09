@@ -4,6 +4,7 @@
 //! Stub implementation for ZFS provider when the zfs feature is not enabled.
 
 use crate::*;
+use std::path::PathBuf;
 
 /// Stub ZFS provider that returns an error when used without the zfs feature.
 pub struct ZfsProvider;
@@ -15,7 +16,6 @@ impl ZfsProvider {
     }
 }
 
-#[async_trait::async_trait]
 impl FsSnapshotProvider for ZfsProvider {
     fn kind(&self) -> SnapshotProviderKind {
         SnapshotProviderKind::Zfs
@@ -31,7 +31,7 @@ impl FsSnapshotProvider for ZfsProvider {
         }
     }
 
-    async fn prepare_writable_workspace(
+    fn prepare_writable_workspace(
         &self,
         _repo: &Path,
         _mode: WorkingCopyMode,
@@ -41,7 +41,7 @@ impl FsSnapshotProvider for ZfsProvider {
         ))
     }
 
-    async fn snapshot_now(
+    fn snapshot_now(
         &self,
         _ws: &PreparedWorkspace,
         _label: Option<&str>,
@@ -51,13 +51,13 @@ impl FsSnapshotProvider for ZfsProvider {
         ))
     }
 
-    async fn mount_readonly(&self, _snap: &SnapshotRef) -> Result<PathBuf> {
+    fn mount_readonly(&self, _snap: &SnapshotRef) -> Result<PathBuf> {
         Err(Error::provider(
             "ZFS support not compiled in - enable the 'zfs' feature",
         ))
     }
 
-    async fn branch_from_snapshot(
+    fn branch_from_snapshot(
         &self,
         _snap: &SnapshotRef,
         _mode: WorkingCopyMode,
@@ -67,7 +67,13 @@ impl FsSnapshotProvider for ZfsProvider {
         ))
     }
 
-    async fn cleanup(&self, _token: &str) -> Result<()> {
+    fn list_snapshots(&self, _directory: &Path) -> Result<Vec<SnapshotInfo>> {
+        Err(Error::provider(
+            "ZFS snapshots are not available on this platform",
+        ))
+    }
+
+    fn cleanup(&self, _token: &str) -> Result<()> {
         Err(Error::provider(
             "ZFS support not compiled in - enable the 'zfs' feature",
         ))
