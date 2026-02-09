@@ -60,7 +60,8 @@ export type ActivityCardType =
   | 'read'
   | 'deleted'
   | 'completed'
-  | 'user';
+  | 'user'
+  | 'plan';
 
 /**
  * Exit status for 'ran' type cards.
@@ -200,6 +201,39 @@ export interface UserContent {
 }
 
 /**
+ * Status of a plan entry.
+ *
+ * Uses underscores to match the PlanCard component's expected values.
+ * - pending: Task not yet started
+ * - in_progress: Task currently being worked on
+ * - completed: Task finished
+ */
+export type PlanEntryStatus = 'pending' | 'in_progress' | 'completed';
+
+/** Priority level for a plan entry. */
+export type PlanEntryPriority = 'high' | 'medium' | 'low';
+
+/** A single entry in a plan / todo list. */
+export interface PlanContentEntry {
+  /** Description of the plan step */
+  content: string;
+  /** Current status of this step */
+  status: PlanEntryStatus;
+  /** Optional priority emphasis */
+  priority?: PlanEntryPriority;
+}
+
+/**
+ * Content for plan / todo list cards.
+ */
+export interface PlanContent {
+  /** Ordered list of plan entries */
+  entries: PlanContentEntry[];
+  /** Whether this card represents an update to a previous plan */
+  isUpdate?: boolean;
+}
+
+/**
  * Union type for all card content types.
  */
 export type CardContent =
@@ -209,7 +243,8 @@ export type CardContent =
   | ReadContent
   | DeletedContent
   | CompletedContent
-  | UserContent;
+  | UserContent
+  | PlanContent;
 
 // =============================================================================
 // Configuration
@@ -346,6 +381,13 @@ export function isUserContent(content: CardContent): content is UserContent {
   return 'message' in content && 'isConfirmed' in content;
 }
 
+/**
+ * Type guard for PlanContent.
+ */
+export function isPlanContent(content: CardContent): content is PlanContent {
+  return 'entries' in content && Array.isArray((content as PlanContent).entries);
+}
+
 // =============================================================================
 // Pure Helper Functions
 // =============================================================================
@@ -447,6 +489,10 @@ export function extractCopyableText(cardType: ActivityCardType, content: CardCon
       return userContent.message;
     }
 
+    case 'plan': {
+      const planContent = content as PlanContent;
+      return planContent.entries.map(e => `[${e.status}] ${e.content}`).join('\n');
+    }
     default:
       return JSON.stringify(content, null, 2);
   }
@@ -828,6 +874,16 @@ export class ActivityCardVM {
     return null;
   }
 
+  /**
+   * Gets the content as PlanContent (if applicable).
+   */
+  get planContent(): PlanContent | null {
+    if (this._cardType === 'plan' && isPlanContent(this._content)) {
+      return this._content;
+    }
+    return null;
+  }
+
   // ---------------------------------------------------------------------------
   // Content Copying
   // ---------------------------------------------------------------------------
@@ -969,6 +1025,18 @@ export class ActivityCardVM {
 
       case 'user':
         return 'User message';
+
+      case 'plan': {
+        if (isPlanContent(this._content)) {
+          const count = this._content.entries.length;
+          const isUpdate = this._content.isUpdate ?? false;
+          if (isUpdate) {
+            return `Plan updated (${count} item${count === 1 ? '' : 's'})`;
+          }
+          return `Agent plan (${count} item${count === 1 ? '' : 's'})`;
+        }
+        return 'Agent plan';
+      }
 
       default:
         return 'Activity';

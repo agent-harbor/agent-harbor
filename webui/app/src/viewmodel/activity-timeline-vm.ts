@@ -56,7 +56,8 @@ export type ActivityCardType =
   | 'read'
   | 'deleted'
   | 'completed'
-  | 'user';
+  | 'user'
+  | 'plan';
 
 /**
  * Represents a single activity card in the timeline.

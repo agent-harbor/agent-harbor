@@ -38,6 +38,9 @@ import {
   type CompletedContent,
   type UserContent,
   type OutputSize,
+  type PlanContent,
+  type PlanContentEntry,
+  type PlanEntryStatus,
   // Helper functions
   determineExitStatus,
   extractCopyableText,
@@ -50,6 +53,7 @@ import {
   isDeletedContent,
   isCompletedContent,
   isUserContent,
+  isPlanContent,
 } from '../activity-card-vm';
 
 // =============================================================================
@@ -142,6 +146,22 @@ function createUserContent(overrides?: Partial<UserContent>): UserContent {
 }
 
 /**
+ * Creates a plan content fixture.
+ *
+ * @param overrides - Optional overrides for the plan content
+ */
+function createPlanContent(overrides?: Partial<PlanContent>): PlanContent {
+  return {
+    entries: [
+      { content: 'Implement feature', status: 'completed' },
+      { content: 'Write tests', status: 'in_progress' },
+      { content: 'Update docs', status: 'pending' },
+    ],
+    ...overrides,
+  };
+}
+
+/**
  * Creates an activity card config for a specific type.
  */
 function createCardConfig(
@@ -157,6 +177,7 @@ function createCardConfig(
     deleted: createDeletedContent(),
     completed: createCompletedContent(),
     user: createUserContent(),
+    plan: createPlanContent(),
   };
 
   return {
@@ -398,6 +419,464 @@ describe('Activity Card ViewModel Tests', () => {
       expect(isUserContent(createUserContent())).toBe(true);
       expect(isUserContent(createThoughtContent())).toBe(false);
     });
+
+    it('test_is_plan_content: identifies plan content', () => {
+      expect(isPlanContent(createPlanContent())).toBe(true);
+      expect(isPlanContent(createThoughtContent())).toBe(false);
+      expect(isPlanContent(createRanContent())).toBe(false);
+    });
+
+    it('test_is_plan_content_empty_entries: handles empty entries array', () => {
+      const content: PlanContent = { entries: [] };
+      expect(isPlanContent(content)).toBe(true);
+    });
+
+    it('test_is_plan_content_with_is_update: handles isUpdate flag', () => {
+      const content: PlanContent = {
+        entries: [{ content: 'Task', status: 'pending' }],
+        isUpdate: true,
+      };
+      expect(isPlanContent(content)).toBe(true);
+    });
+
+    it('test_is_plan_content_not_array: rejects content without entries array', () => {
+      const notPlan = { entries: 'not an array' };
+      expect(isPlanContent(notPlan as unknown as CardContent)).toBe(false);
+    });
+
+    it('test_is_plan_content_missing_entries: rejects content without entries property', () => {
+      const notPlan = { text: 'some text' };
+      expect(isPlanContent(notPlan as unknown as CardContent)).toBe(false);
+    });
+  });
+
+  // ===========================================================================
+  // Plan Card Specific Tests (M3.1)
+  // ===========================================================================
+
+  describe('Plan Card VM Entry Status', () => {
+    it('test_plan_card_vm_entry_status_pending: tracks pending status', () => {
+      const content: PlanContent = {
+        entries: [
+          { content: 'Task 1', status: 'pending' },
+          { content: 'Task 2', status: 'pending' },
+        ],
+      };
+      const vm = new ActivityCardVM(createCardConfig('plan', content));
+
+      expect(vm.cardType).toBe('plan');
+      expect(vm.content).toEqual(content);
+
+      // Verify entries have correct status
+      const planContent = vm.content as PlanContent;
+      expect(planContent.entries[0]?.status).toBe('pending');
+      expect(planContent.entries[1]?.status).toBe('pending');
+    });
+
+    it('test_plan_card_vm_entry_status_in_progress: tracks in_progress status', () => {
+      const content: PlanContent = {
+        entries: [{ content: 'Active task', status: 'in_progress' }],
+      };
+      const vm = new ActivityCardVM(createCardConfig('plan', content));
+
+      const planContent = vm.content as PlanContent;
+      expect(planContent.entries[0]?.status).toBe('in_progress');
+    });
+
+    it('test_plan_card_vm_entry_status_completed: tracks completed status', () => {
+      const content: PlanContent = {
+        entries: [{ content: 'Done task', status: 'completed' }],
+      };
+      const vm = new ActivityCardVM(createCardConfig('plan', content));
+
+      const planContent = vm.content as PlanContent;
+      expect(planContent.entries[0]?.status).toBe('completed');
+    });
+
+    it('test_plan_card_vm_entry_status_mixed: tracks mixed statuses correctly', () => {
+      const content: PlanContent = {
+        entries: [
+          { content: 'Done', status: 'completed' },
+          { content: 'Doing', status: 'in_progress' },
+          { content: 'Todo', status: 'pending' },
+        ],
+      };
+      const vm = new ActivityCardVM(createCardConfig('plan', content));
+
+      const planContent = vm.content as PlanContent;
+      expect(planContent.entries.length).toBe(3);
+      expect(planContent.entries[0]?.status).toBe('completed');
+      expect(planContent.entries[1]?.status).toBe('in_progress');
+      expect(planContent.entries[2]?.status).toBe('pending');
+    });
+
+    it('test_plan_card_vm_entry_priority: tracks priority correctly', () => {
+      const content: PlanContent = {
+        entries: [
+          { content: 'High priority', status: 'in_progress', priority: 'high' },
+          { content: 'Medium priority', status: 'pending', priority: 'medium' },
+          { content: 'Low priority', status: 'pending', priority: 'low' },
+          { content: 'No priority', status: 'pending' },
+        ],
+      };
+      const vm = new ActivityCardVM(createCardConfig('plan', content));
+
+      const planContent = vm.content as PlanContent;
+      expect(planContent.entries[0]?.priority).toBe('high');
+      expect(planContent.entries[1]?.priority).toBe('medium');
+      expect(planContent.entries[2]?.priority).toBe('low');
+      expect(planContent.entries[3]?.priority).toBeUndefined();
+    });
+
+    it('test_plan_card_vm_is_update_true: tracks isUpdate flag as true', () => {
+      const content: PlanContent = {
+        entries: [{ content: 'Updated task', status: 'in_progress' }],
+        isUpdate: true,
+      };
+      const vm = new ActivityCardVM(createCardConfig('plan', content));
+
+      const planContent = vm.content as PlanContent;
+      expect(planContent.isUpdate).toBe(true);
+    });
+
+    it('test_plan_card_vm_is_update_false: tracks isUpdate flag as false', () => {
+      const content: PlanContent = {
+        entries: [{ content: 'New task', status: 'pending' }],
+        isUpdate: false,
+      };
+      const vm = new ActivityCardVM(createCardConfig('plan', content));
+
+      const planContent = vm.content as PlanContent;
+      expect(planContent.isUpdate).toBe(false);
+    });
+
+    it('test_plan_card_vm_is_update_undefined: handles undefined isUpdate', () => {
+      const content: PlanContent = {
+        entries: [{ content: 'Task', status: 'pending' }],
+      };
+      const vm = new ActivityCardVM(createCardConfig('plan', content));
+
+      const planContent = vm.content as PlanContent;
+      expect(planContent.isUpdate).toBeUndefined();
+    });
+  });
+
+  describe('Plan Card Status Icons', () => {
+    // These tests verify the ViewModel correctly tracks status values
+    // that the View layer will map to icons:
+    // - pending -> ○ (empty circle)
+    // - in_progress -> ● (filled circle)
+    // - completed -> ✓ (checkmark)
+
+    it('test_plan_card_status_icons_pending: pending status is preserved for icon mapping', () => {
+      const entry: PlanContentEntry = { content: 'Pending task', status: 'pending' };
+      const content: PlanContent = { entries: [entry] };
+      const vm = new ActivityCardVM(createCardConfig('plan', content));
+
+      const planContent = vm.content as PlanContent;
+      // ViewModel preserves 'pending' status which View maps to ○ icon
+      expect(planContent.entries[0]?.status).toBe('pending');
+    });
+
+    it('test_plan_card_status_icons_in_progress: in_progress status is preserved for icon mapping', () => {
+      const entry: PlanContentEntry = { content: 'Active task', status: 'in_progress' };
+      const content: PlanContent = { entries: [entry] };
+      const vm = new ActivityCardVM(createCardConfig('plan', content));
+
+      const planContent = vm.content as PlanContent;
+      // ViewModel preserves 'in_progress' status which View maps to ● icon with cyan color
+      expect(planContent.entries[0]?.status).toBe('in_progress');
+    });
+
+    it('test_plan_card_status_icons_completed: completed status is preserved for icon mapping', () => {
+      const entry: PlanContentEntry = { content: 'Done task', status: 'completed' };
+      const content: PlanContent = { entries: [entry] };
+      const vm = new ActivityCardVM(createCardConfig('plan', content));
+
+      const planContent = vm.content as PlanContent;
+      // ViewModel preserves 'completed' status which View maps to ✓ icon with green color
+      expect(planContent.entries[0]?.status).toBe('completed');
+    });
+
+    it('test_plan_card_status_icons_all_statuses: all status values are valid', () => {
+      const statuses: PlanEntryStatus[] = ['pending', 'in_progress', 'completed'];
+      const entries = statuses.map((status, i) => ({
+        content: `Task ${i + 1}`,
+        status,
+      }));
+      const content: PlanContent = { entries };
+      const vm = new ActivityCardVM(createCardConfig('plan', content));
+
+      const planContent = vm.content as PlanContent;
+      statuses.forEach((expectedStatus, i) => {
+        expect(planContent.entries[i]?.status).toBe(expectedStatus);
+      });
+    });
+  });
+
+  describe('Plan Card Incremental Update', () => {
+    it('test_plan_card_incremental_update_true: isUpdate=true shows as incremental update', () => {
+      const content: PlanContent = {
+        entries: [
+          { content: 'Original task', status: 'completed' },
+          { content: 'New task added', status: 'in_progress' },
+        ],
+        isUpdate: true,
+      };
+      const vm = new ActivityCardVM(createCardConfig('plan', content));
+
+      const planContent = vm.content as PlanContent;
+      expect(planContent.isUpdate).toBe(true);
+      // This flag indicates to the View layer to show "Plan Updated" title
+      // and the update badge UI element
+    });
+
+    it('test_plan_card_incremental_update_false: isUpdate=false is new plan', () => {
+      const content: PlanContent = {
+        entries: [{ content: 'Initial plan', status: 'pending' }],
+        isUpdate: false,
+      };
+      const vm = new ActivityCardVM(createCardConfig('plan', content));
+
+      const planContent = vm.content as PlanContent;
+      expect(planContent.isUpdate).toBe(false);
+      // This means View layer shows "Agent Plan" title without update badge
+    });
+
+    it('test_plan_card_incremental_update_with_progress: update shows progress changes', () => {
+      // Simulates a plan update where some tasks progressed
+      const content: PlanContent = {
+        entries: [
+          { content: 'Task 1', status: 'completed' },
+          { content: 'Task 2', status: 'completed' },
+          { content: 'Task 3', status: 'in_progress' },
+          { content: 'Task 4', status: 'pending' },
+        ],
+        isUpdate: true,
+      };
+      const vm = new ActivityCardVM(createCardConfig('plan', content));
+
+      const planContent = vm.content as PlanContent;
+      expect(planContent.isUpdate).toBe(true);
+      expect(planContent.entries.filter(e => e.status === 'completed').length).toBe(2);
+      expect(planContent.entries.filter(e => e.status === 'in_progress').length).toBe(1);
+      expect(planContent.entries.filter(e => e.status === 'pending').length).toBe(1);
+    });
+  });
+
+  describe('Plan Card extractCopyableText', () => {
+    it('test_extract_plan_basic: extracts plan entries as copyable text', () => {
+      const content = createPlanContent();
+      const text = extractCopyableText('plan', content);
+
+      expect(text).toContain('[completed] Implement feature');
+      expect(text).toContain('[in_progress] Write tests');
+      expect(text).toContain('[pending] Update docs');
+    });
+
+    it('test_extract_plan_empty: handles empty plan', () => {
+      const content: PlanContent = { entries: [] };
+      const text = extractCopyableText('plan', content);
+
+      expect(text).toBe('');
+    });
+
+    it('test_extract_plan_single_entry: handles single entry', () => {
+      const content: PlanContent = {
+        entries: [{ content: 'Single task', status: 'pending' }],
+      };
+      const text = extractCopyableText('plan', content);
+
+      expect(text).toBe('[pending] Single task');
+    });
+
+    it('test_extract_plan_all_statuses: includes all status values', () => {
+      const content: PlanContent = {
+        entries: [
+          { content: 'Done', status: 'completed' },
+          { content: 'Active', status: 'in_progress' },
+          { content: 'Todo', status: 'pending' },
+        ],
+      };
+      const text = extractCopyableText('plan', content);
+
+      const lines = text.split('\n');
+      expect(lines[0]).toBe('[completed] Done');
+      expect(lines[1]).toBe('[in_progress] Active');
+      expect(lines[2]).toBe('[pending] Todo');
+    });
+
+    it('test_extract_plan_preserves_order: entries are in original order', () => {
+      const content: PlanContent = {
+        entries: [
+          { content: 'First', status: 'pending' },
+          { content: 'Second', status: 'pending' },
+          { content: 'Third', status: 'pending' },
+        ],
+      };
+      const text = extractCopyableText('plan', content);
+
+      const lines = text.split('\n');
+      expect(lines[0]).toContain('First');
+      expect(lines[1]).toContain('Second');
+      expect(lines[2]).toContain('Third');
+    });
+
+    it('test_extract_plan_multiline_content: handles entries with spaces', () => {
+      const content: PlanContent = {
+        entries: [{ content: 'A task with multiple words and spaces', status: 'pending' }],
+      };
+      const text = extractCopyableText('plan', content);
+
+      expect(text).toBe('[pending] A task with multiple words and spaces');
+    });
+
+    it('test_extract_plan_special_characters: handles special characters', () => {
+      const content: PlanContent = {
+        entries: [{ content: 'Fix bug #123: "null pointer"', status: 'in_progress' }],
+      };
+      const text = extractCopyableText('plan', content);
+
+      expect(text).toBe('[in_progress] Fix bug #123: "null pointer"');
+    });
+  });
+
+  describe('Plan Card VM copyContent', () => {
+    it('test_copy_plan_content: copies plan entries via VM', () => {
+      const content = createPlanContent();
+      const vm = new ActivityCardVM(createCardConfig('plan', content));
+
+      const copied = vm.copyContent();
+      expect(copied).toContain('[completed] Implement feature');
+      expect(copied).toContain('[in_progress] Write tests');
+      expect(copied).toContain('[pending] Update docs');
+    });
+
+    it('test_copy_plan_empty: copies empty plan', () => {
+      const content: PlanContent = { entries: [] };
+      const vm = new ActivityCardVM(createCardConfig('plan', content));
+
+      const copied = vm.copyContent();
+      expect(copied).toBe('');
+    });
+
+    it('test_copy_plan_with_priority: copies plan (priority not included in text)', () => {
+      // Note: The current extractCopyableText implementation does not include priority
+      // in the copied text. This test documents that behavior.
+      const content: PlanContent = {
+        entries: [{ content: 'High priority task', status: 'in_progress', priority: 'high' }],
+      };
+      const vm = new ActivityCardVM(createCardConfig('plan', content));
+
+      const copied = vm.copyContent();
+      expect(copied).toBe('[in_progress] High priority task');
+      // Priority is not included in the text output
+    });
+  });
+
+  describe('Plan Card Integration', () => {
+    it('test_plan_card_all_features: card with all plan features', () => {
+      const content: PlanContent = {
+        entries: [
+          { content: 'Completed task', status: 'completed' },
+          { content: 'Active high priority', status: 'in_progress', priority: 'high' },
+          { content: 'Pending task', status: 'pending', priority: 'medium' },
+          { content: 'Low priority item', status: 'pending', priority: 'low' },
+        ],
+        isUpdate: true,
+      };
+      const timestamp = new Date('2025-06-15T14:30:00Z');
+      const vm = new ActivityCardVM(
+        createCardConfig('plan', content, {
+          id: 'plan-card-1',
+          timestamp,
+          isExpanded: true,
+        }),
+      );
+
+      // Identity
+      expect(vm.id).toBe('plan-card-1');
+      expect(vm.cardType).toBe('plan');
+      expect(vm.timestamp).toEqual(timestamp);
+
+      // Expansion state
+      expect(vm.isExpanded).toBe(true);
+
+      // Content structure
+      const planContent = vm.content as PlanContent;
+      expect(planContent.isUpdate).toBe(true);
+      expect(planContent.entries.length).toBe(4);
+
+      // Copy content works
+      const copied = vm.copyContent();
+      expect(copied).toContain('[completed]');
+      expect(copied).toContain('[in_progress]');
+      expect(copied).toContain('[pending]');
+    });
+
+    it('test_plan_card_type_guards_combination: plan content passes only isPlanContent', () => {
+      const planContent = createPlanContent();
+
+      expect(isPlanContent(planContent)).toBe(true);
+      expect(isThoughtContent(planContent)).toBe(false);
+      expect(isRanContent(planContent)).toBe(false);
+      expect(isEditedContent(planContent)).toBe(false);
+      expect(isReadContent(planContent)).toBe(false);
+      expect(isDeletedContent(planContent)).toBe(false);
+      expect(isCompletedContent(planContent)).toBe(false);
+      expect(isUserContent(planContent)).toBe(false);
+    });
+
+    it('test_plan_card_summary: returns plan summary', () => {
+      const content: PlanContent = {
+        entries: [
+          { content: 'Task 1', status: 'pending' },
+          { content: 'Task 2', status: 'pending' },
+          { content: 'Task 3', status: 'pending' },
+        ],
+      };
+      const vm = new ActivityCardVM(createCardConfig('plan', content));
+      expect(vm.summary).toBe('Agent plan (3 items)');
+    });
+
+    it('test_plan_card_summary_single_item: returns singular form', () => {
+      const content: PlanContent = {
+        entries: [{ content: 'Single task', status: 'pending' }],
+      };
+      const vm = new ActivityCardVM(createCardConfig('plan', content));
+      expect(vm.summary).toBe('Agent plan (1 item)');
+    });
+
+    it('test_plan_card_summary_update: includes update in summary', () => {
+      const content: PlanContent = {
+        entries: [
+          { content: 'Task 1', status: 'completed' },
+          { content: 'Task 2', status: 'in_progress' },
+        ],
+        isUpdate: true,
+      };
+      const vm = new ActivityCardVM(createCardConfig('plan', content));
+      expect(vm.summary).toBe('Plan updated (2 items)');
+    });
+
+    it('test_plan_card_summary_empty: handles empty plan', () => {
+      const content: PlanContent = { entries: [] };
+      const vm = new ActivityCardVM(createCardConfig('plan', content));
+      expect(vm.summary).toBe('Agent plan (0 items)');
+    });
+
+    it('test_plan_content_accessor: returns plan content via accessor', () => {
+      const content = createPlanContent();
+      const vm = new ActivityCardVM(createCardConfig('plan', content));
+
+      expect(vm.planContent).not.toBeNull();
+      expect(vm.planContent?.entries.length).toBe(3);
+    });
+
+    it('test_plan_content_accessor_null_for_other_types: returns null for non-plan', () => {
+      const vm = new ActivityCardVM(createCardConfig('thought'));
+      expect(vm.planContent).toBeNull();
+    });
   });
 
   // ===========================================================================
@@ -445,6 +924,12 @@ describe('Activity Card ViewModel Tests', () => {
       const vm = new ActivityCardVM(createCardConfig('user'));
       expect(vm.cardType).toBe('user');
       expect(vm.userContent).not.toBeNull();
+    });
+
+    it('test_create_plan_card: creates plan card', () => {
+      const vm = new ActivityCardVM(createCardConfig('plan'));
+      expect(vm.cardType).toBe('plan');
+      expect(vm.planContent).not.toBeNull();
     });
 
     it('test_card_id: stores and returns id', () => {
@@ -974,6 +1459,16 @@ describe('Activity Card ViewModel Tests', () => {
       expect(vm.deletedContent).toBeNull();
       expect(vm.completedContent).toBeNull();
       expect(vm.userContent).toBeNull();
+      expect(vm.planContent).toBeNull();
+    });
+
+    it('test_plan_content_accessor: returns plan content', () => {
+      const content = createPlanContent();
+      const vm = new ActivityCardVM(createCardConfig('plan', content));
+
+      expect(vm.planContent).toEqual(content);
+      expect(vm.thoughtContent).toBeNull();
+      expect(vm.ranContent).toBeNull();
     });
   });
 
@@ -1415,6 +1910,7 @@ describe('Activity Card ViewModel Tests', () => {
         'deleted',
         'completed',
         'user',
+        'plan',
       ];
 
       for (const type of types) {

@@ -68,6 +68,7 @@ import { ReadCard } from './cards/ReadCard';
 import { DeletedCard } from './cards/DeletedCard';
 import { UserCard } from './cards/UserCard';
 import { TaskCompletedCard } from './cards/TaskCompletedCard';
+import { PlanCard, type PlanEntry, type PlanEntryPriority } from './cards/PlanCard';
 import { HeroCardVM } from '~/viewmodel/hero-card-vm';
 
 // =============================================================================
@@ -202,6 +203,11 @@ function getCardSummary(card: ActivityCardType): string {
     case 'completed': {
       return (content['summary'] as string) ?? 'Task completed';
     }
+    case 'plan': {
+      const entries = (content['entries'] as Array<{ content: string }>) ?? [];
+      const first = entries[0]?.content ?? 'Plan';
+      return entries.length > 1 ? `${first} (+${entries.length - 1} more)` : first;
+    }
     default:
       return 'Activity';
   }
@@ -317,6 +323,35 @@ function renderCardContent(
     case 'completed': {
       const summary = (content['summary'] as string) ?? 'Task completed';
       return <TaskCompletedCard summary={summary} timestamp={timestamp} isDimmed={isDimmed} />;
+    }
+
+    case 'plan': {
+      const entries =
+        (content['entries'] as Array<{
+          content: string;
+          status: string;
+          priority?: string;
+        }>) ?? [];
+      const isUpdate = (content['isUpdate'] as boolean) ?? false;
+
+      const planEntries = entries.map((e): PlanEntry => {
+        const base = {
+          content: e.content,
+          status: (e.status as PlanEntry['status']) ?? 'pending',
+        };
+        return e.priority !== undefined
+          ? { ...base, priority: e.priority as PlanEntryPriority }
+          : base;
+      });
+
+      const planProps: import('./cards/PlanCard').PlanCardProps = {
+        entries: planEntries,
+        timestamp,
+        isDimmed,
+      };
+      if (isUpdate) planProps.isUpdate = isUpdate;
+
+      return <PlanCard {...planProps} />;
     }
 
     default:
@@ -978,6 +1013,10 @@ export function ActivityTimeline(props: ActivityTimelineProps): JSX.Element {
           return (content['message'] as string) ?? '';
         case 'completed':
           return (content['summary'] as string) ?? '';
+        case 'plan': {
+          const entries = (content['entries'] as Array<{ content: string }>) ?? [];
+          return entries.map(e => e.content).join(' ');
+        }
         default:
           return JSON.stringify(content);
       }
