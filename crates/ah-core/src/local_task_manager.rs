@@ -391,13 +391,24 @@ impl PtyStatusClassifier {
                     self.previous_line = Some(line.to_string());
                     return Some(TaskState::Paused);
                 }
-                // Not enough stability yet — fall through but keep tracking.
+                // Already Paused, or not enough stability yet — suppress.
+                //
+                // CRITICAL: do NOT fall through to the regular classification
+                // path. In narrow panes, the merged partial often starts with a
+                // `•` bullet (the agent's answer text) which `log_is_agent_
+                // activity_status_line()` misinterprets as a Running marker.
+                // The fast path's `has_activity` check (using the stricter
+                // `log_indicates_agent_turn_active()`) already confirmed that
+                // no genuine work indicators ("Working(" / "esc to interrupt")
+                // are present, so falling through would cause a false Running
+                // transition — and then the *next* repeat would re-fire Paused
+                // via the stability threshold, creating a Paused↔Running loop.
+                self.previous_line = Some(line.to_string());
+                return None;
             } else {
                 // Content has activity markers or no prompt → reset stability.
                 self.repeat_stable_since = None;
             }
-            // Already Paused, or not stable enough, or has activity markers —
-            // fall through to normal classification (which may detect Running).
         } else {
             // Content changed → reset repeat stability tracking.
             self.repeat_stable_since = None;
@@ -6812,5 +6823,63 @@ mod tests {
         );
 
         let _ = writeln!(log.file, "PASS: full pipeline works");
+    }
+
+    /// Regression test for oscillation bug: in narrow panes, the merged partial
+    /// contains both a `•` bullet (answer text) and a `›` prompt marker.
+    /// After the fast path fires Paused, subsequent repeats must NOT fall
+    /// through to regular classification which sees the `•` as an activity
+    /// marker and fires Running — creating a Paused↔Running loop.
+    ///
+    /// Observed in live testing with `• hello world›Find and fix a100% context le`.
+    #[test]
+    fn repeat_partial_no_oscillation_after_fast_path_paused() {
+        let mut log = TestLog::new("repeat_partial_no_oscillation_after_fast_path_paused");
+        let mut classifier = PtyStatusClassifier::new(TaskState::Running);
+
+        // The narrow-pane line: answer bullet + prompt, no spinner markers.
+        let line = "• hello world\u{203A}Find and fix a100% context le";
+
+        // 1. First repeat: starts stability timer but doesn't fire (not stable enough).
+        let r1 = classifier.classify_repeat_partial_line(line);
+        let _ = writeln!(log.file, "first_repeat: {r1:?}");
+        assert_eq!(r1, None, "first repeat: not stable enough yet → None");
+        assert_eq!(
+            classifier.current_state,
+            TaskState::Running,
+            "state stays Running while waiting for stability"
+        );
+
+        // 2. Simulate stability threshold elapsed.
+        classifier.simulate_stable_repeat_for_test();
+
+        // 3. Next repeat: fast path fires Paused.
+        let r2 = classifier.classify_repeat_partial_line(line);
+        let _ = writeln!(log.file, "stable_repeat: {r2:?}");
+        assert_eq!(
+            r2,
+            Some(TaskState::Paused),
+            "stable repeat → fast path fires Paused"
+        );
+
+        // 4. Subsequent repeats: MUST NOT oscillate back to Running.
+        //    This is the regression check — before the fix, the repeat
+        //    fell through to regular classification which saw `•` as an
+        //    activity marker and fired Running.
+        for i in 0..5 {
+            let r = classifier.classify_repeat_partial_line(line);
+            let _ = writeln!(log.file, "subsequent_repeat_{i}: {r:?}");
+            assert_eq!(
+                r, None,
+                "subsequent repeat {i}: already Paused → must return None, not Running"
+            );
+            assert_eq!(
+                classifier.current_state,
+                TaskState::Paused,
+                "state must stay Paused during repeat {i}"
+            );
+        }
+
+        let _ = writeln!(log.file, "PASS: no oscillation after fast path Paused");
     }
 }
