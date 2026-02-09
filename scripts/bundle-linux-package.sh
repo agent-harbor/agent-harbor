@@ -122,24 +122,38 @@ add_deb_symlinks() {
   # Extract the deb package
   dpkg-deb -R "${deb_file}" "${temp_dir}/pkg"
 
-  # Find the main binary to get the store path
-  local ah_target
-  ah_target=$(readlink -f "${temp_dir}/pkg/usr/bin/ah" 2>/dev/null || true)
-  if [[ -z "${ah_target}" ]]; then
-    echo "  Warning: Could not find /usr/bin/ah target, skipping symlink addition"
+  # Find the main binary symlink to get the store path
+  # The bundler may create symlinks in /bin or /usr/bin depending on version
+  local ah_link=""
+  local bin_dir=""
+
+  if [[ -L "${temp_dir}/pkg/bin/ah" ]]; then
+    ah_link=$(readlink "${temp_dir}/pkg/bin/ah")
+    bin_dir="${temp_dir}/pkg/bin"
+  elif [[ -L "${temp_dir}/pkg/usr/bin/ah" ]]; then
+    ah_link=$(readlink "${temp_dir}/pkg/usr/bin/ah")
+    bin_dir="${temp_dir}/pkg/usr/bin"
+  fi
+
+  if [[ -z "${ah_link}" ]]; then
+    echo "  Warning: Could not find ah symlink in /bin or /usr/bin, skipping"
     return 0
   fi
 
   # Extract the store path (e.g., /nix/store/xxx-agent-harbor-cli)
   local store_path
-  store_path=$(echo "${ah_target}" | sed 's|/bin/ah$||')
+  store_path=$(echo "${ah_link}" | sed 's|/bin/ah$||')
+
+  echo "  Store path: ${store_path}"
+  echo "  Bin dir: ${bin_dir}"
 
   # Add symlinks for additional binaries
   for bin in ${binaries}; do
     local target="${store_path}/bin/${bin}"
-    if [[ -e "${temp_dir}/pkg${target}" ]]; then
-      ln -sf "${target}" "${temp_dir}/pkg/usr/bin/${bin}"
-      echo "    Added: /usr/bin/${bin} -> ${target}"
+    # Check if the binary exists in the extracted package (in the nix store)
+    if [[ -e "${temp_dir}/pkg${target}" ]] || [[ -L "${temp_dir}/pkg${target}" ]]; then
+      ln -sf "${target}" "${bin_dir}/${bin}"
+      echo "    Added: ${bin} -> ${target}"
     else
       echo "    Warning: ${target} not found in package, skipping"
     fi
