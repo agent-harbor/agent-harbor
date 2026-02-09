@@ -1784,10 +1784,14 @@ impl ViewModel {
                                                     "Event receiver closed for session {}",
                                                     session_id
                                                 );
-                                                // Defensive fallback: if the stream closes before
-                                                // we observe a terminal status event, force a
-                                                // failed terminal state so the dashboard does not
-                                                // leave the task in "Running" indefinitely.
+                                                // Defensive fallback: if the broadcast stream closes
+                                                // before we observe a terminal status event, emit
+                                                // Completed rather than Failed. The agent may still
+                                                // be running in tmux — only the event connection was
+                                                // lost. If the agent truly failed, the PTY exit-code
+                                                // handler will report the failure separately.
+                                                // Completed is much better UX than Failed for
+                                                // ambiguous channel-close cases.
                                                 if let Ok(mut task_card) =
                                                     task_card_for_session.lock()
                                                 {
@@ -1803,7 +1807,7 @@ impl ViewModel {
                                                         task_card.process_task_event_for_session(
                                                             &session_id,
                                                             SessionEvent::Status {
-                                                                status: TaskState::Failed,
+                                                                status: TaskState::Completed,
                                                                 ts: chrono::Utc::now(),
                                                             },
                                                             &settings_for_session,

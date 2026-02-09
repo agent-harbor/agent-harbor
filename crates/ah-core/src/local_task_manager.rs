@@ -2219,7 +2219,10 @@ where
         // - Multi-session tasks (e.g., arena mode) get a dedicated task window so the
         //   related panes stay adjacent and easy to focus as a unit.
         let total_sessions = params.models().iter().map(|model| model.count).sum::<usize>();
-        let use_shared_tasks_window = is_tmux && total_sessions == 1;
+        // Disable shared-window mode: each agent gets its own dedicated tmux window (tab)
+        // so agents always appear fullscreen instead of in split-screen layouts.
+        // The shared-window code path is kept dormant for potential future use.
+        let use_shared_tasks_window = false;
         let tmux_shared_window_has_capacity = |window_id: &WindowId| -> bool {
             match self.multiplexer.inner().list_panes(window_id) {
                 Ok(panes) => {
@@ -3607,30 +3610,31 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn tmux_shared_window_splits_by_window_target_to_avoid_stale_panes() {
-        let mut log =
-            TestLog::new("tmux_shared_window_splits_by_window_target_to_avoid_stale_panes");
+    /// With shared window mode disabled, each single-agent launch should get its own
+    /// dedicated tmux window. This test verifies that three sequential launches produce
+    /// three separate windows with no split_pane calls (each window has a single pane).
+    async fn tmux_per_task_windows_avoid_stale_split_targets() {
+        let mut log = TestLog::new("tmux_per_task_windows_avoid_stale_split_targets");
 
         #[derive(Clone, Default, Debug)]
         struct SharedState {
-            panes: Vec<String>,
-            split_calls: usize,
             open_window_calls: usize,
-            split_targets: Vec<String>,
+            open_window_titles: Vec<String>,
+            split_calls: usize,
         }
 
         #[derive(Clone, Default)]
-        struct SharedWindowMux {
+        struct PerTaskMux {
             state: std::sync::Arc<std::sync::Mutex<SharedState>>,
         }
 
-        impl SharedWindowMux {
+        impl PerTaskMux {
             fn snapshot(&self) -> SharedState {
                 self.state.lock().expect("state lock").clone()
             }
         }
 
-        impl Multiplexer for SharedWindowMux {
+        impl Multiplexer for PerTaskMux {
             fn id(&self) -> &'static str {
                 "tmux"
             }
@@ -3646,54 +3650,23 @@ mod tests {
             fn open_window(&self, opts: &WindowOptions) -> Result<WindowId, MuxError> {
                 let mut state = self.state.lock().expect("state lock");
                 state.open_window_calls += 1;
-
-                // Allow only the initial shared window creation. Any fallback per-task windows
-                // should fail so this test catches stale split-source regressions.
-                if opts.title == Some(super::TMUX_TASKS_WINDOW_TITLE)
-                    && state.open_window_calls == 1
-                {
-                    state.panes = vec!["sess:1.0".to_string()];
-                    Ok("sess:1".to_string())
-                } else {
-                    Err(MuxError::CommandFailed(
-                        "unexpected open-window call".to_string(),
-                    ))
-                }
+                let title = opts.title.unwrap_or("").to_string();
+                state.open_window_titles.push(title);
+                Ok(format!("sess:{}", state.open_window_calls))
             }
 
             fn split_pane(
                 &self,
-                window: Option<&WindowId>,
-                target: Option<&PaneId>,
+                _window: Option<&WindowId>,
+                _target: Option<&PaneId>,
                 _dir: SplitDirection,
                 _percent: Option<u8>,
                 _opts: &CommandOptions,
                 _initial_cmd: Option<&str>,
             ) -> Result<PaneId, MuxError> {
                 let mut state = self.state.lock().expect("state lock");
-                let target_value = target.cloned().or_else(|| window.cloned()).unwrap_or_default();
-                state.split_targets.push(target_value.clone());
-
-                let target_is_valid = target_value == "sess:1"
-                    || state.panes.iter().any(|pane| pane == &target_value);
-                if !target_is_valid {
-                    return Err(MuxError::CommandFailed(format!(
-                        "invalid split target: {}",
-                        target_value
-                    )));
-                }
-
                 state.split_calls += 1;
-                let new_pane = format!("sess:1.{}", state.split_calls);
-
-                if state.split_calls == 1 {
-                    // Simulate the newly created pane closing before the next launch.
-                    state.panes = vec!["sess:1.0".to_string()];
-                } else {
-                    state.panes.push(new_pane.clone());
-                }
-
-                Ok(new_pane)
+                Ok(format!("pane-{}", state.split_calls))
             }
 
             fn run_command(
@@ -3713,24 +3686,16 @@ mod tests {
                 Ok(())
             }
 
-            fn list_windows(&self, title_substr: Option<&str>) -> Result<Vec<WindowId>, MuxError> {
-                let state = self.state.lock().expect("state lock");
-                if title_substr == Some(super::TMUX_TASKS_WINDOW_TITLE)
-                    && state.open_window_calls > 0
-                {
-                    Ok(vec!["sess:1".to_string()])
-                } else {
-                    Ok(Vec::new())
-                }
+            fn list_windows(&self, _title_substr: Option<&str>) -> Result<Vec<WindowId>, MuxError> {
+                Ok(Vec::new())
             }
 
             fn list_panes(&self, _window: &WindowId) -> Result<Vec<PaneId>, MuxError> {
-                let state = self.state.lock().expect("state lock");
-                Ok(state.panes.clone())
+                Ok(vec!["pane-0".to_string()])
             }
         }
 
-        let mux = SharedWindowMux::default();
+        let mux = PerTaskMux::default();
         let manager = super::GenericLocalTaskManager::new(
             crate::AgentExecutionConfig {
                 config_file: None,
@@ -3748,11 +3713,11 @@ mod tests {
             branch: "main".to_string(),
         };
 
-        for task_id in ["shared-1", "shared-2", "shared-3"] {
+        for task_id in ["task-1", "task-2", "task-3"] {
             let params = crate::task_manager::TaskLaunchParams::builder()
                 .starting_point(starting_point.clone())
                 .working_copy_mode(crate::WorkingCopyMode::InPlace)
-                .description("shared launch test".to_string())
+                .description("per-task window test".to_string())
                 .agents(vec![AgentChoice {
                     agent: AgentSoftwareBuild {
                         software: AgentSoftware::Codex,
@@ -3794,55 +3759,45 @@ mod tests {
 
         let snapshot = mux.snapshot();
         let _ = writeln!(log.file, "snapshot: {snapshot:#?}");
+        assert_eq!(
+            snapshot.open_window_calls, 3,
+            "each single-agent launch should open its own dedicated window"
+        );
+        assert_eq!(
+            snapshot.split_calls, 0,
+            "per-task windows should not require split_pane calls"
+        );
         assert!(
-            snapshot.split_targets.iter().all(|target| target == "sess:1"),
-            "expected shared-window splits to target the window id directly"
+            snapshot.open_window_titles.iter().all(|title| title.starts_with("ah-task-")),
+            "per-task windows should use the ah-task-<id> naming prefix"
         );
     }
 
     #[tokio::test]
-    async fn tmux_shared_window_rotates_when_existing_window_is_at_capacity() {
-        let mut log =
-            TestLog::new("tmux_shared_window_rotates_when_existing_window_is_at_capacity");
+    /// With shared window mode disabled, multiple sequential single-agent launches
+    /// should each get a dedicated window. No shared window rotation should occur.
+    async fn tmux_per_task_windows_no_shared_rotation_needed() {
+        let mut log = TestLog::new("tmux_per_task_windows_no_shared_rotation_needed");
 
         #[derive(Clone, Debug, Default)]
         struct State {
+            open_window_calls: usize,
             open_window_titles: Vec<String>,
-            split_window_targets: Vec<String>,
-            panes_by_window: std::collections::HashMap<String, Vec<String>>,
+            split_calls: usize,
         }
 
-        #[derive(Clone)]
-        struct CapacityAwareSharedMux {
+        #[derive(Clone, Default)]
+        struct PerTaskMux {
             state: std::sync::Arc<std::sync::Mutex<State>>,
         }
 
-        impl Default for CapacityAwareSharedMux {
-            fn default() -> Self {
-                let mut panes_by_window = std::collections::HashMap::new();
-                panes_by_window.insert(
-                    "sess:old".to_string(),
-                    (0..super::TMUX_SHARED_TASKS_MAX_PANES)
-                        .map(|idx| format!("sess:old.{idx}"))
-                        .collect(),
-                );
-                Self {
-                    state: std::sync::Arc::new(std::sync::Mutex::new(State {
-                        open_window_titles: Vec::new(),
-                        split_window_targets: Vec::new(),
-                        panes_by_window,
-                    })),
-                }
-            }
-        }
-
-        impl CapacityAwareSharedMux {
+        impl PerTaskMux {
             fn snapshot(&self) -> State {
                 self.state.lock().expect("state lock").clone()
             }
         }
 
-        impl Multiplexer for CapacityAwareSharedMux {
+        impl Multiplexer for PerTaskMux {
             fn id(&self) -> &'static str {
                 "tmux"
             }
@@ -3856,24 +3811,16 @@ mod tests {
             }
 
             fn open_window(&self, opts: &WindowOptions) -> Result<WindowId, MuxError> {
-                if opts.title != Some(super::TMUX_TASKS_WINDOW_TITLE) {
-                    return Err(MuxError::CommandFailed(
-                        "unexpected non-shared window open".to_string(),
-                    ));
-                }
-
                 let mut state = self.state.lock().expect("state lock");
-                state.open_window_titles.push(opts.title.unwrap_or_default().to_string());
-                state
-                    .panes_by_window
-                    .entry("sess:new".to_string())
-                    .or_insert_with(|| vec!["sess:new.0".to_string()]);
-                Ok("sess:new".to_string())
+                state.open_window_calls += 1;
+                let title = opts.title.unwrap_or("").to_string();
+                state.open_window_titles.push(title);
+                Ok(format!("sess:{}", state.open_window_calls))
             }
 
             fn split_pane(
                 &self,
-                window: Option<&WindowId>,
+                _window: Option<&WindowId>,
                 _target: Option<&PaneId>,
                 _dir: SplitDirection,
                 _percent: Option<u8>,
@@ -3881,12 +3828,8 @@ mod tests {
                 _initial_cmd: Option<&str>,
             ) -> Result<PaneId, MuxError> {
                 let mut state = self.state.lock().expect("state lock");
-                let window_id = window.cloned().unwrap_or_default();
-                state.split_window_targets.push(window_id.clone());
-                let panes = state.panes_by_window.entry(window_id.clone()).or_default();
-                let new_pane = format!("{}.{}", window_id, panes.len());
-                panes.push(new_pane.clone());
-                Ok(new_pane)
+                state.split_calls += 1;
+                Ok(format!("pane-{}", state.split_calls))
             }
 
             fn run_command(
@@ -3906,26 +3849,16 @@ mod tests {
                 Ok(())
             }
 
-            fn list_windows(&self, title_substr: Option<&str>) -> Result<Vec<WindowId>, MuxError> {
-                if title_substr != Some(super::TMUX_TASKS_WINDOW_TITLE) {
-                    return Ok(Vec::new());
-                }
-
-                let state = self.state.lock().expect("state lock");
-                let mut windows = vec!["sess:old".to_string()];
-                if state.panes_by_window.contains_key("sess:new") {
-                    windows.push("sess:new".to_string());
-                }
-                Ok(windows)
+            fn list_windows(&self, _title_substr: Option<&str>) -> Result<Vec<WindowId>, MuxError> {
+                Ok(Vec::new())
             }
 
-            fn list_panes(&self, window: &WindowId) -> Result<Vec<PaneId>, MuxError> {
-                let state = self.state.lock().expect("state lock");
-                Ok(state.panes_by_window.get(window).cloned().unwrap_or_default())
+            fn list_panes(&self, _window: &WindowId) -> Result<Vec<PaneId>, MuxError> {
+                Ok(vec!["pane-0".to_string()])
             }
         }
 
-        let mux = CapacityAwareSharedMux::default();
+        let mux = PerTaskMux::default();
         let manager = super::GenericLocalTaskManager::new(
             crate::AgentExecutionConfig {
                 config_file: None,
@@ -3947,7 +3880,7 @@ mod tests {
             let params = crate::task_manager::TaskLaunchParams::builder()
                 .starting_point(starting_point.clone())
                 .working_copy_mode(crate::WorkingCopyMode::InPlace)
-                .description("shared rotation test".to_string())
+                .description("per-task window test".to_string())
                 .agents(vec![AgentChoice {
                     agent: AgentSoftwareBuild {
                         software: AgentSoftware::Codex,
@@ -3990,18 +3923,16 @@ mod tests {
         let snapshot = mux.snapshot();
         let _ = writeln!(log.file, "snapshot: {snapshot:#?}");
         assert_eq!(
-            snapshot.open_window_titles,
-            vec![super::TMUX_TASKS_WINDOW_TITLE.to_string()],
-            "launch should create one fresh shared window when the old one is full"
+            snapshot.open_window_calls, 2,
+            "each single-agent launch should open its own dedicated window"
         );
         assert_eq!(
-            snapshot.split_window_targets,
-            vec!["sess:new".to_string()],
-            "follow-up launch should split only the fresh shared window"
+            snapshot.split_calls, 0,
+            "per-task windows should not require split_pane calls"
         );
         assert!(
-            snapshot.split_window_targets.iter().all(|window| window != "sess:old"),
-            "full shared window should never be split again"
+            snapshot.open_window_titles.iter().all(|title| title.starts_with("ah-task-")),
+            "per-task windows should use the ah-task-<id> naming prefix"
         );
     }
 
@@ -4248,12 +4179,17 @@ mod tests {
 
         let snapshot = mux.snapshot();
         let _ = writeln!(log.file, "snapshot: {snapshot:#?}");
+        // With shared window mode disabled, the single launch should create its own
+        // dedicated per-task window (ah-task-<id>) instead of a shared ah-tasks window.
         assert!(
-            snapshot
-                .open_window_titles
-                .iter()
-                .any(|title| title == super::TMUX_TASKS_WINDOW_TITLE),
-            "single launch after arena should create or reuse the shared ah-tasks window"
+            snapshot.open_window_titles.iter().any(|title| title.starts_with("ah-task-")),
+            "single launch after arena should create a dedicated per-task window"
+        );
+        // Arena + single = at least 2 windows (arena gets 1 dedicated, single gets 1 dedicated)
+        assert!(
+            snapshot.open_window_titles.len() >= 2,
+            "expected at least 2 windows (arena + single), got {}",
+            snapshot.open_window_titles.len()
         );
     }
 
@@ -4470,30 +4406,35 @@ mod tests {
 
         let snapshot = mux.snapshot();
         let _ = writeln!(log.file, "snapshot: {snapshot:#?}");
-        assert!(
-            snapshot
-                .open_window_titles
-                .iter()
-                .any(|title| title == super::TMUX_TASKS_WINDOW_TITLE),
-            "repeated single launches should create/reuse the shared ah-tasks window"
+        // With shared window mode disabled, each launch should open its own dedicated window.
+        assert_eq!(
+            snapshot.open_window_titles.len(),
+            6,
+            "repeated single launches should each open a dedicated per-task window"
         );
         assert!(
-            snapshot.split_targets.iter().all(|target| !target.contains('.')),
-            "single launches should split by window target (not pane target) to avoid stale-pane every-second failures"
+            snapshot.open_window_titles.iter().all(|title| title.starts_with("ah-task-")),
+            "all per-task windows should use the ah-task-<id> naming prefix"
+        );
+        // No split_pane calls should occur (each task has its own single-pane window).
+        assert!(
+            snapshot.split_targets.is_empty(),
+            "per-task windows should not require split_pane calls"
         );
 
         #[cfg(unix)]
         {
             let tmux_log = std::fs::read_to_string(&fake_tmux_log).expect("read fake tmux log");
             let _ = writeln!(log.file, "tmux log:\n{tmux_log}");
+            // Per-task windows should each have background style set.
             assert!(
-                tmux_log.contains("set-window-option -t sess:1 window-style bg=colour238"),
-                "expected shared task window style to be set (tmux log: {})",
+                tmux_log.contains("window-style bg=colour238"),
+                "expected per-task window style to be set (tmux log: {})",
                 fake_tmux_log.display()
             );
             assert!(
-                tmux_log.contains("set-window-option -t sess:1 window-active-style bg=colour238"),
-                "expected shared task active style to be set (tmux log: {})",
+                tmux_log.contains("window-active-style bg=colour238"),
+                "expected per-task active style to be set (tmux log: {})",
                 fake_tmux_log.display()
             );
         }
