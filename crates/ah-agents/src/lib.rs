@@ -128,6 +128,7 @@ pub mod message_rewriter;
 pub mod message_router;
 pub mod oauth_key_exchange;
 pub mod pending_request;
+pub(crate) mod paths;
 pub mod process_pool;
 pub mod session;
 pub mod session_entry;

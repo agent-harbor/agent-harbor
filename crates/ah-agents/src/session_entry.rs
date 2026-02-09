@@ -34,6 +34,7 @@ use std::time::Instant;
 use tokio::sync::{Mutex, broadcast};
 
 use crate::message_rewriter::MessageRewriter;
+use crate::paths::default_session_socket_dir;
 use crate::terminal_executor::{TerminalCommandExecutor, TerminalExecConfig};
 
 /// Unified session state shared between Access Point and ACP Pool architectures.
@@ -454,8 +455,7 @@ impl UnifiedSessionEntryBuilder {
     ///
     /// Panics if `session_socket_dir` is not set. Use `session_socket_dir()` to set it.
     pub fn build(self) -> UnifiedSessionEntry {
-        let session_socket_dir =
-            self.session_socket_dir.unwrap_or_else(|| PathBuf::from("/tmp/ah-sessions"));
+        let session_socket_dir = self.session_socket_dir.unwrap_or_else(default_session_socket_dir);
 
         // Create message rewriter
         let message_rewriter =

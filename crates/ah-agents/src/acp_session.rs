@@ -64,6 +64,7 @@ use tracing::{debug, error, info, warn};
 
 use crate::agent_init::{AgentInitConfig, spawn_and_initialize};
 use crate::message_rewriter::MessageRewriter;
+use crate::paths::default_session_socket_dir;
 use crate::session_entry::UnifiedSessionEntry;
 use crate::shared_process::SharedAgentProcess;
 use crate::terminal_executor::TerminalCommandExecutor;
@@ -123,7 +124,7 @@ impl Default for AcpSessionConfig {
             agent_command: AcpLaunchCommand::from_command_string("mock-agent")
                 .expect("default command"),
             workspace_dir: None,
-            session_socket_dir: PathBuf::from("/tmp/ah-sessions"),
+            session_socket_dir: default_session_socket_dir(),
             sandbox_config: None,
             initial_prompt: None,
             protocol_version: 1,
