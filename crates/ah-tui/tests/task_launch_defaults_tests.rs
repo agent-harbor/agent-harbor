@@ -855,10 +855,15 @@ async fn task_marks_failed_when_event_stream_closes_without_terminal_status() {
         common::format_log_hint(&log_path, &mut log)
     );
 
+    // When the broadcast channel closes before a terminal status event is observed,
+    // the fallback now emits Completed (not Failed). The agent may still be running
+    // in tmux — only the event connection was lost. If the agent truly failed, the
+    // PTY exit-code handler reports the failure separately. Completed is better UX
+    // than Failed for ambiguous channel-close cases.
     timeout(Duration::from_secs(2), async {
         loop {
             let state = vm.task_cards[0].lock().expect("task card lock").metadata.state;
-            if state == TaskState::Failed {
+            if state == TaskState::Completed {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -867,7 +872,7 @@ async fn task_marks_failed_when_event_stream_closes_without_terminal_status() {
     .await
     .unwrap_or_else(|_| {
         panic!(
-            "timed out waiting for failed terminal state (log: {})",
+            "timed out waiting for completed terminal state (log: {})",
             common::format_log_hint(&log_path, &mut log)
         )
     });
@@ -876,8 +881,8 @@ async fn task_marks_failed_when_event_stream_closes_without_terminal_status() {
     writeln!(log, "final_state={final_state:?}").expect("write log");
     assert_eq!(
         final_state,
-        TaskState::Failed,
-        "expected closed stream fallback to mark task failed (log: {})",
+        TaskState::Completed,
+        "expected closed stream fallback to mark task completed (log: {})",
         common::format_log_hint(&log_path, &mut log)
     );
 }
