@@ -286,6 +286,10 @@
       description: Global refresh audit at artifacts/tui-dashboard-trace-loops/AUDIT/2026-02-09T05-59-27Z reports 90 PASS / 7 SKIPPED / 0 FAIL, with skips fully explained (user directive branch/options, Linux-only DS-078, superseded DS-095).
       status: passing
 
+    - test_name: trace integrity audit all scenarios refresh (rebased head)
+      description: Full replay on rebased branch head completed at artifacts/tui-dashboard-trace-loops/AUDIT/2026-02-09T08-59-35Z with 90 PASS / 7 SKIPPED / 0 FAIL, preserving the same explicit skip set (branch/options directive, Linux-only DS-078, superseded DS-095).
+      status: passing
+
 *** Key Source Files
     - specs/Public/TUI-Dashboard-Test-Scenarios.md - Scenario source of truth.
     - specs/Public/TUI-Dashboard-UX.status.org - UX milestone and verification status.
