@@ -1223,6 +1223,9 @@ pub struct GenericLocalTaskManager<M: Multiplexer + Send + Sync + 'static> {
     shared_listener: Arc<Mutex<Option<Arc<UnixListener>>>>,
     /// Broadcast channels for distributing events to task subscribers
     event_senders: Arc<Mutex<HashMap<String, broadcast::Sender<SessionEvent>>>>,
+    /// Watch channels for latest-value task status (never lags, unlike broadcast).
+    /// Subscribers always see the most recent status even after broadcast Lagged errors.
+    status_watchers: Arc<Mutex<HashMap<String, tokio::sync::watch::Sender<TaskState>>>>,
     /// Channels for sending control/input messages back to recorders
     recorder_senders: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<TaskManagerMessage>>>>,
     /// Tracks sessions for which a stop was requested so we can map exit into Cancelled.
@@ -1254,6 +1257,7 @@ where
         let task_manager_socket_path = unique_task_manager_socket_path();
         let shared_listener = Arc::new(Mutex::new(None));
         let event_senders = Arc::new(Mutex::new(HashMap::new()));
+        let status_watchers = Arc::new(Mutex::new(HashMap::new()));
         let recorder_senders = Arc::new(Mutex::new(HashMap::new()));
         let stop_requested_sessions = Arc::new(Mutex::new(HashSet::new()));
         let accept_loop_running = Arc::new(Mutex::new(false));
@@ -1268,6 +1272,7 @@ where
             task_manager_socket_path,
             shared_listener,
             event_senders,
+            status_watchers,
             recorder_senders,
             stop_requested_sessions,
             accept_loop_running,
@@ -1319,6 +1324,7 @@ where
         // Clone the necessary Arcs for the accept loop
         let shared_listener = Arc::clone(&self.shared_listener);
         let event_senders = Arc::clone(&self.event_senders);
+        let status_watchers = Arc::clone(&self.status_watchers);
         let recorder_senders = Arc::clone(&self.recorder_senders);
         let stop_requested_sessions = Arc::clone(&self.stop_requested_sessions);
         let accept_loop_running = Arc::clone(&self.accept_loop_running);
@@ -1328,6 +1334,7 @@ where
             Self::run_accept_loop(
                 shared_listener,
                 event_senders,
+                status_watchers,
                 recorder_senders,
                 stop_requested_sessions,
                 accept_loop_running,
@@ -1348,6 +1355,7 @@ where
     async fn run_accept_loop(
         shared_listener: Arc<Mutex<Option<Arc<UnixListener>>>>,
         event_senders: Arc<Mutex<HashMap<String, broadcast::Sender<SessionEvent>>>>,
+        status_watchers: Arc<Mutex<HashMap<String, tokio::sync::watch::Sender<TaskState>>>>,
         recorder_senders: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<TaskManagerMessage>>>>,
         stop_requested_sessions: Arc<Mutex<HashSet<String>>>,
         accept_loop_running: Arc<Mutex<bool>>,
@@ -1374,6 +1382,7 @@ where
 
                     // Clone the event_senders for the connection handler
                     let event_senders = Arc::clone(&event_senders);
+                    let status_watchers = Arc::clone(&status_watchers);
                     let recorder_senders = Arc::clone(&recorder_senders);
                     let stop_requested_sessions = Arc::clone(&stop_requested_sessions);
 
@@ -1381,6 +1390,7 @@ where
                     tokio::spawn(Self::handle_recorder_connection(
                         stream,
                         event_senders,
+                        status_watchers,
                         recorder_senders,
                         stop_requested_sessions,
                     ));
@@ -1432,6 +1442,7 @@ where
     async fn handle_recorder_connection(
         mut stream: UnixStream,
         event_senders: Arc<Mutex<HashMap<String, broadcast::Sender<SessionEvent>>>>,
+        status_watchers: Arc<Mutex<HashMap<String, tokio::sync::watch::Sender<TaskState>>>>,
         recorder_senders: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<TaskManagerMessage>>>>,
         stop_requested_sessions: Arc<Mutex<HashSet<String>>>,
     ) {
@@ -1562,6 +1573,12 @@ where
                                     guard.remove(&session_id);
                                 }
                             }
+                            // Update the watch channel so lagged receivers can recover
+                            if let Ok(watchers) = status_watchers.lock() {
+                                if let Some(watch_tx) = watchers.get(&session_id) {
+                                    let _ = watch_tx.send(*status);
+                                }
+                            }
                         }
                         let _ = sender.send(task_event);
                     }
@@ -1609,6 +1626,11 @@ where
                                 prev_line = %prev_for_diag,
                                 "PTY status transition (full line)"
                             );
+                            if let Ok(watchers) = status_watchers.lock() {
+                                if let Some(watch_tx) = watchers.get(&session_id) {
+                                    let _ = watch_tx.send(new_state);
+                                }
+                            }
                             let _ = sender.send(SessionEvent::Status {
                                 status: new_state,
                                 ts: Utc::now(),
@@ -1656,6 +1678,11 @@ where
                                 prev_line = %prev_for_diag,
                                 "PTY status transition (partial line)"
                             );
+                            if let Ok(watchers) = status_watchers.lock() {
+                                if let Some(watch_tx) = watchers.get(&session_id) {
+                                    let _ = watch_tx.send(new_state);
+                                }
+                            }
                             let _ = sender.send(SessionEvent::Status {
                                 status: new_state,
                                 ts: Utc::now(),
@@ -1716,6 +1743,11 @@ where
                             tool_execution_id: None,
                             ts: Utc::now(),
                         });
+                        if let Ok(watchers) = status_watchers.lock() {
+                            if let Some(watch_tx) = watchers.get(&session_id) {
+                                let _ = watch_tx.send(status);
+                            }
+                        }
                         let _ = sender.send(SessionEvent::Status {
                             status,
                             ts: Utc::now(),
@@ -1768,6 +1800,11 @@ where
                             tool_execution_id: None,
                             ts: Utc::now(),
                         });
+                        if let Ok(watchers) = status_watchers.lock() {
+                            if let Some(watch_tx) = watchers.get(&session_id) {
+                                let _ = watch_tx.send(status);
+                            }
+                        }
                         let _ = sender.send(SessionEvent::Status {
                             status,
                             ts: Utc::now(),
@@ -1985,8 +2022,21 @@ where
                     // Create broadcast channel for this task's events
                     {
                         let mut event_senders = self.event_senders.lock().unwrap();
-                        let (tx, _rx) = broadcast::channel(100); // Buffer size of 100 events
+                        // Buffer size of 1000 events — large enough to avoid Lagged errors
+                        // when multiple concurrent agents produce high-volume PTY output.
+                        // Each event is relatively small (Status, Log, FileEdit, etc.) so
+                        // 1000 entries per session is well within memory budget.
+                        let (tx, _rx) = broadcast::channel(1000);
                         event_senders.insert(session_id.clone(), tx);
+                    }
+
+                    // Create watch channel for latest-value status (never lags).
+                    // Receivers always see the most recent TaskState even if they
+                    // missed broadcast events due to Lagged errors.
+                    {
+                        let mut watchers = self.status_watchers.lock().unwrap();
+                        let (watch_tx, _) = tokio::sync::watch::channel(TaskState::Running);
+                        watchers.insert(session_id.clone(), watch_tx);
                     }
 
                     Some(name)
@@ -2017,6 +2067,8 @@ where
                         if params.record() {
                             let mut event_senders = self.event_senders.lock().unwrap();
                             event_senders.remove(&session_id);
+                            let mut watchers = self.status_watchers.lock().unwrap();
+                            watchers.remove(&session_id);
                         }
                         errors.push(format!(
                             "Failed to generate agent command for {}: {}",
@@ -2484,6 +2536,8 @@ where
                         if params.record() {
                             let mut event_senders = self.event_senders.lock().unwrap();
                             event_senders.remove(&session_id);
+                            let mut watchers = self.status_watchers.lock().unwrap();
+                            watchers.remove(&session_id);
                         }
                         tracing::error!("Task launch failed for {}: {}", session_id, e);
                         errors.push(format!(
@@ -2503,6 +2557,8 @@ where
                 if params.record() {
                     let mut event_senders = self.event_senders.lock().unwrap();
                     event_senders.remove(&session_id);
+                    let mut watchers = self.status_watchers.lock().unwrap();
+                    watchers.remove(&session_id);
                 }
                 continue;
             };
@@ -2690,6 +2746,14 @@ where
             drop(tx); // Close the sender immediately
             rx
         }
+    }
+
+    fn task_status_watcher(
+        &self,
+        task_id: &str,
+    ) -> Option<tokio::sync::watch::Receiver<TaskState>> {
+        let watchers = self.status_watchers.lock().unwrap();
+        watchers.get(task_id).map(|tx| tx.subscribe())
     }
 
     async fn get_initial_tasks(&self) -> (Vec<TaskInfo>, Vec<TaskExecution>) {
@@ -4910,6 +4974,7 @@ mod tests {
             super::GenericLocalTaskManager::<NoopMux>::handle_recorder_connection(
                 server,
                 std::sync::Arc::clone(&event_senders),
+                std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
                 std::sync::Arc::clone(&recorder_senders),
                 std::sync::Arc::clone(&stop_requested),
             ),
@@ -4966,6 +5031,7 @@ mod tests {
             super::GenericLocalTaskManager::<NoopMux>::handle_recorder_connection(
                 server,
                 std::sync::Arc::clone(&event_senders),
+                std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
                 std::sync::Arc::clone(&recorder_senders),
                 std::sync::Arc::clone(&stop_requested),
             ),
@@ -5185,6 +5251,7 @@ mod tests {
             super::GenericLocalTaskManager::<NoopMux>::handle_recorder_connection(
                 server,
                 std::sync::Arc::clone(&event_senders),
+                std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
                 std::sync::Arc::clone(&recorder_senders),
                 std::sync::Arc::clone(&stop_requested),
             ),

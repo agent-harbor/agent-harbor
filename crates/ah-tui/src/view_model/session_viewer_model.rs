@@ -20,7 +20,7 @@ use crate::view_model::task_entry::{
 use crate::view_model::{ButtonStyle, ButtonViewModel, DraftSaveState};
 use ah_recorder::{LineIndex, Snapshot, TerminalState};
 use chrono::Utc;
-use ratatui::crossterm::event::{KeyCode, KeyEvent};
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::style::{Modifier, Style};
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -404,6 +404,14 @@ impl SessionViewerViewModel {
     /// for prompt history, Tab for completion) are NOT claimed — they pass through to
     /// the agent PTY instead.
     pub fn resolves_key(&self, key: &KeyEvent) -> bool {
+        // Ctrl+Up/Down (without Shift) are always handled as 3-line scroll
+        // from tmux mouse wheel. Claim them so record.rs doesn't forward to PTY.
+        // Ctrl+Shift+Up/Down are snapshot navigation and handled by SESSION_VIEWER_MODE.
+        if key.modifiers == KeyModifiers::CONTROL && matches!(key.code, KeyCode::Up | KeyCode::Down)
+        {
+            return true;
+        }
+
         let settings = crate::Settings::default();
 
         // Check TERMINAL_NAVIGATION_MODE
@@ -461,6 +469,18 @@ impl SessionViewerViewModel {
         if !matches!(key.code, KeyCode::Esc) {
             self.exit_confirmation_armed = false;
             self.status_bar.exit_confirmation_message = None;
+        }
+
+        // Ctrl+Up/Down (without Shift) → 3-line scroll. Triggered by tmux
+        // WheelUpPane/WheelDownPane bindings which send C-Up/C-Down to
+        // alternate-screen panes (where tmux copy-mode has no scrollback buffer).
+        // We must NOT intercept Ctrl+Shift+Up/Down, which are used for snapshot navigation.
+        if key.modifiers == KeyModifiers::CONTROL {
+            match key.code {
+                KeyCode::Up => return self.handle_mouse_scroll_up(),
+                KeyCode::Down => return self.handle_mouse_scroll_down(),
+                _ => {}
+            }
         }
 
         let settings = crate::Settings::default();

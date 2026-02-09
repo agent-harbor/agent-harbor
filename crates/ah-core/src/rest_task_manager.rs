@@ -352,7 +352,7 @@ where
         let client = self.client.clone();
 
         // Create a broadcast channel for this task's events
-        let (tx, rx) = broadcast::channel(100);
+        let (tx, rx) = broadcast::channel(1000);
 
         // Spawn a task to consume the REST stream and forward events to the broadcast channel
         tokio::spawn(async move {
