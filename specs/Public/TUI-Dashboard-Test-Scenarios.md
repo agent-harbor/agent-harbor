@@ -493,11 +493,21 @@ Legend:
 
 ## Q) Large Paste and Input Handling
 
-- `DS-132` Large paste into agent pane causes partial paste and frozen input. `MANUAL-PENDING`
+- `DS-132` Large paste into agent pane causes partial paste and frozen input. `QA-PASS`
   Scenario: Launch an agent (e.g. Claude Code) from the dashboard. Switch to its tmux pane. Copy a large block of text (~2-5 KB, e.g. a multi-paragraph prompt or code block) to the clipboard and paste it into the agent's input field. The paste should complete fully without truncation, the input window should remain responsive, and the agent pane should not freeze while the rest of the dashboard continues rendering.
-  Repro: Observed when pasting a large prompt (~3 KB) into Claude Code's input inside the dashboard tmux session. Only a portion of the text pastes, the input area freezes (no cursor movement, no further keystrokes accepted), while the surrounding TUI (status bar, other panes) continues to update normally.
-  Focus: Paste buffer handling, tmux send-keys throughput, bracketed paste mode interaction with TUI agents.
-  Possible causes: (1) tmux `buffer-limit` or `set-clipboard` settings truncating large pastes, (2) bracketed paste mode (`ESC[200~`...`ESC[201~`) interaction with the nested TUI agent, (3) crossterm event queue saturation when the dashboard processes a burst of paste characters as individual key events, (4) tmux `escape-time` causing partial sequence interpretation.
+  Root cause: tmux default `escape-time` of 500ms causes a pause on every ESC character encountered during paste (bracketed paste markers `ESC[200~`/`ESC[201~` contain ESC). For a ~3 KB paste this produced multi-second delays and apparent freezes.
+  Fix: Set `escape-time 10` during tmux session setup (`install_tmux_mouse_pane_navigation_bindings`). Additionally enabled crossterm bracketed paste mode in the dashboard TUI as defense-in-depth, routing `Event::Paste` to bulk `insert_str()` in the focused textarea.
+  QA test: `run_ds132` in `scripts/qa-arena-live.sh` — sends ~3 KB literal text via `tmux send-keys -l`, verifies end marker appears (no truncation), verifies pane responsiveness.
+  Focus: tmux escape-time, paste buffer handling, bracketed paste mode.
+
+## R) SSH and Git Operations from Agent Panes
+
+- `DS-133` Git push via SSH fails from agent running inside tmux window. `GAP`
+  Scenario: Launch an AI coding agent (e.g. Claude Code) from the dashboard. The agent attempts `git push` via SSH (e.g. `git@github.com:...`). The push fails with "Permission denied (publickey)" because the SSH agent socket (`SSH_AUTH_SOCK`) is not forwarded into the tmux session environment.
+  Repro: Observed when an agent running inside a dashboard tmux window tries to push. The parent shell has `ssh-agent` running with keys loaded, but the tmux session created by `create_and_enter_multiplexer_session` does not inherit `SSH_AUTH_SOCK` (tmux captures the environment at session creation time and does not update it for new windows).
+  Expected: Agents should be able to perform SSH-authenticated git operations (push, fetch, clone) using the user's existing SSH agent.
+  Possible fixes: (1) Pass `SSH_AUTH_SOCK` explicitly via `tmux set-environment` at session creation, (2) Use `tmux update-environment` to include `SSH_AUTH_SOCK` in the list of variables that tmux refreshes on attach, (3) Forward the socket path into the agent's environment when spawning agent processes.
+  Focus: SSH agent forwarding, tmux environment inheritance, git push from nested sessions.
 
 ---
 
