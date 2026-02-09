@@ -148,11 +148,14 @@ exit 0
 
     tokio::fs::write(&script_path, script_content).await?;
 
-    // Make executable
-    use std::os::unix::fs::PermissionsExt;
-    let mut perms = tokio::fs::metadata(&script_path).await?.permissions();
-    perms.set_mode(0o755);
-    tokio::fs::set_permissions(&script_path, perms).await?;
+    // Make executable on Unix hosts.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = tokio::fs::metadata(&script_path).await?.permissions();
+        perms.set_mode(0o755);
+        tokio::fs::set_permissions(&script_path, perms).await?;
+    }
 
     // Note: We need to keep temp_dir alive, so we return the path
     // In real usage, the caller should keep the TempDir alive
