@@ -48,6 +48,20 @@
 export type DiffLineType = 'context' | 'addition' | 'deletion' | 'hunk';
 
 /**
+ * Represents a range of characters to highlight within a line.
+ * Used for intra-line diff highlighting to show exactly which
+ * characters changed between old and new versions.
+ *
+ * Uses character offsets (0-indexed) within the line content.
+ */
+export interface HighlightRange {
+  /** Start offset (inclusive, 0-indexed) */
+  start: number;
+  /** End offset (exclusive) */
+  end: number;
+}
+
+/**
  * A single parsed diff line with semantic type and line number information.
  */
 export interface DiffLine {
@@ -59,6 +73,19 @@ export interface DiffLine {
   oldLineNumber: number | null;
   /** Line number in the new file (null for deletions and hunk headers) */
   newLineNumber: number | null;
+  /** Highlight ranges for intra-line diff (character offsets within content) */
+  highlightRanges?: HighlightRange[];
+}
+
+/**
+ * Input format for computing diff from old and new text.
+ * Matches the SessionDiffEvent payload structure from the REST API.
+ */
+export interface DiffInput {
+  /** Full previous text content */
+  oldText: string;
+  /** Full new text content */
+  newText: string;
 }
 
 /**
@@ -616,4 +643,460 @@ export class DiffViewerVM {
       ...state,
     };
   }
+
+  // ---------------------------------------------------------------------------
+  // Diff generation from old/new text (SessionDiffEvent support)
+  // ---------------------------------------------------------------------------
+
+  /**
+   * Computes a unified diff from old and new text content.
+   *
+   * This method accepts the raw text from a SessionDiffEvent (old_text/new_text)
+   * and produces structured DiffLine objects with intra-line highlighting.
+   *
+   * Uses the Myers diff algorithm variant to compute line-level changes,
+   * then applies intra-line highlighting for paired change lines.
+   *
+   * @param input - Object with oldText and newText strings
+   * @returns Array of DiffLine objects ready for rendering
+   */
+  computeDiffFromText(input: DiffInput): DiffLine[] {
+    const { oldText, newText } = input;
+
+    // Split into lines (preserving empty lines)
+    const oldLines = oldText.split('\n');
+    const newLines = newText.split('\n');
+
+    // Compute line-level diff using longest common subsequence
+    const lcs = computeLCS(oldLines, newLines);
+    const operations = backtrackLCS(oldLines, newLines, lcs);
+
+    // Generate diff lines with hunk headers
+    return generateDiffLines(oldLines, newLines, operations);
+  }
+}
+
+// =============================================================================
+// Pure utility functions for diff computation
+// =============================================================================
+
+/**
+ * Represents a diff operation for a line.
+ * - 'keep': Line exists in both old and new (context)
+ * - 'delete': Line only in old (deletion)
+ * - 'insert': Line only in new (addition)
+ */
+type DiffOperation = {
+  type: 'keep' | 'delete' | 'insert';
+  oldIndex?: number;
+  newIndex?: number;
+  content: string;
+};
+
+/**
+ * Computes the Longest Common Subsequence (LCS) matrix for two arrays of lines.
+ *
+ * Uses dynamic programming to find the longest sequence of lines that appear
+ * in both arrays in the same order.
+ *
+ * Time complexity: O(n*m) where n and m are the lengths of the input arrays.
+ * Space complexity: O(n*m) for the matrix.
+ *
+ * Reference: https://en.wikipedia.org/wiki/Longest_common_subsequence_problem
+ *
+ * @param oldLines - Array of lines from the old text
+ * @param newLines - Array of lines from the new text
+ * @returns 2D matrix where lcs[i][j] is the LCS length for oldLines[0..i-1] and newLines[0..j-1]
+ */
+function computeLCS(oldLines: string[], newLines: string[]): number[][] {
+  const m = oldLines.length;
+  const n = newLines.length;
+
+  // Create matrix initialized with zeros
+  const lcs: number[][] = Array.from({ length: m + 1 }, () => Array(n + 1).fill(0) as number[]);
+
+  // Fill the matrix
+  for (let i = 1; i <= m; i++) {
+    for (let j = 1; j <= n; j++) {
+      if (oldLines[i - 1] === newLines[j - 1]) {
+        lcs[i]![j] = lcs[i - 1]![j - 1]! + 1;
+      } else {
+        lcs[i]![j] = Math.max(lcs[i - 1]![j]!, lcs[i]![j - 1]!);
+      }
+    }
+  }
+
+  return lcs;
+}
+
+/**
+ * Backtracks through the LCS matrix to extract diff operations.
+ *
+ * Walks backwards through the matrix to determine which lines are:
+ * - Kept (in both old and new)
+ * - Deleted (only in old)
+ * - Inserted (only in new)
+ *
+ * @param oldLines - Array of lines from the old text
+ * @param newLines - Array of lines from the new text
+ * @param lcs - LCS matrix from computeLCS
+ * @returns Array of diff operations in forward order
+ */
+function backtrackLCS(oldLines: string[], newLines: string[], lcs: number[][]): DiffOperation[] {
+  const operations: DiffOperation[] = [];
+  let i = oldLines.length;
+  let j = newLines.length;
+
+  while (i > 0 || j > 0) {
+    if (i > 0 && j > 0 && oldLines[i - 1] === newLines[j - 1]) {
+      // Lines match - keep (context)
+      operations.unshift({
+        type: 'keep',
+        oldIndex: i - 1,
+        newIndex: j - 1,
+        content: oldLines[i - 1]!,
+      });
+      i--;
+      j--;
+    } else if (j > 0 && (i === 0 || lcs[i]![j - 1]! >= lcs[i - 1]![j]!)) {
+      // Line only in new - insert
+      operations.unshift({
+        type: 'insert',
+        newIndex: j - 1,
+        content: newLines[j - 1]!,
+      });
+      j--;
+    } else if (i > 0) {
+      // Line only in old - delete
+      operations.unshift({
+        type: 'delete',
+        oldIndex: i - 1,
+        content: oldLines[i - 1]!,
+      });
+      i--;
+    }
+  }
+
+  return operations;
+}
+
+/**
+ * Generates DiffLine objects from diff operations, including hunk headers.
+ *
+ * Groups consecutive changes into hunks and generates proper unified diff
+ * format with "@@ -old,count +new,count @@" headers.
+ *
+ * @param oldLines - Array of lines from the old text
+ * @param newLines - Array of lines from the new text
+ * @param operations - Array of diff operations from backtrackLCS
+ * @returns Array of DiffLine objects ready for rendering
+ */
+function generateDiffLines(
+  oldLines: string[],
+  newLines: string[],
+  operations: DiffOperation[],
+): DiffLine[] {
+  if (operations.length === 0) {
+    return [];
+  }
+
+  const result: DiffLine[] = [];
+  const contextSize = 3;
+
+  // Group operations into hunks based on context
+  const hunks = groupIntoHunks(operations, contextSize);
+
+  for (const hunk of hunks) {
+    // Calculate hunk header values
+    const oldStart = hunk.oldStart + 1; // 1-indexed
+    const newStart = hunk.newStart + 1; // 1-indexed
+
+    // Generate hunk header
+    const hunkHeader = formatHunkHeader(oldStart, hunk.oldCount, newStart, hunk.newCount);
+    result.push({
+      type: 'hunk',
+      content: hunkHeader,
+      oldLineNumber: null,
+      newLineNumber: null,
+    });
+
+    // Process operations in this hunk with intra-line highlighting
+    let oldLineNum = oldStart;
+    let newLineNum = newStart;
+    let i = 0;
+
+    while (i < hunk.operations.length) {
+      const op = hunk.operations[i]!;
+
+      if (op.type === 'keep') {
+        result.push({
+          type: 'context',
+          content: op.content,
+          oldLineNumber: oldLineNum,
+          newLineNumber: newLineNum,
+        });
+        oldLineNum++;
+        newLineNum++;
+        i++;
+      } else if (op.type === 'delete') {
+        // Check for paired deletion/insertion for intra-line highlighting
+        const nextOp = hunk.operations[i + 1];
+        if (nextOp && nextOp.type === 'insert') {
+          // Paired change - compute intra-line highlighting
+          const [oldRanges, newRanges] = computeIntralineDiff(op.content, nextOp.content);
+
+          // Build deletion line (only include highlightRanges if non-empty)
+          const deletionLine: DiffLine = {
+            type: 'deletion',
+            content: op.content,
+            oldLineNumber: oldLineNum,
+            newLineNumber: null,
+          };
+          if (oldRanges.length > 0) {
+            deletionLine.highlightRanges = oldRanges;
+          }
+          result.push(deletionLine);
+          oldLineNum++;
+
+          // Build addition line (only include highlightRanges if non-empty)
+          const additionLine: DiffLine = {
+            type: 'addition',
+            content: nextOp.content,
+            oldLineNumber: null,
+            newLineNumber: newLineNum,
+          };
+          if (newRanges.length > 0) {
+            additionLine.highlightRanges = newRanges;
+          }
+          result.push(additionLine);
+          newLineNum++;
+
+          i += 2;
+        } else {
+          // Standalone deletion
+          result.push({
+            type: 'deletion',
+            content: op.content,
+            oldLineNumber: oldLineNum,
+            newLineNumber: null,
+          });
+          oldLineNum++;
+          i++;
+        }
+      } else if (op.type === 'insert') {
+        // Standalone insertion (not paired with deletion)
+        result.push({
+          type: 'addition',
+          content: op.content,
+          oldLineNumber: null,
+          newLineNumber: newLineNum,
+        });
+        newLineNum++;
+        i++;
+      } else {
+        i++;
+      }
+    }
+  }
+
+  return result;
+}
+
+/**
+ * Represents a hunk of changes with surrounding context.
+ */
+interface Hunk {
+  operations: DiffOperation[];
+  oldStart: number;
+  oldCount: number;
+  newStart: number;
+  newCount: number;
+}
+
+/**
+ * Groups diff operations into hunks based on context lines.
+ *
+ * Hunks are separated when there are more than 2*contextSize context
+ * lines between changes.
+ *
+ * @param operations - Array of diff operations
+ * @param contextSize - Number of context lines to include before/after changes
+ * @returns Array of hunks
+ */
+function groupIntoHunks(operations: DiffOperation[], contextSize: number): Hunk[] {
+  if (operations.length === 0) {
+    return [];
+  }
+
+  // Find indices of all change operations (not 'keep')
+  const changeIndices: number[] = [];
+  for (let i = 0; i < operations.length; i++) {
+    if (operations[i]!.type !== 'keep') {
+      changeIndices.push(i);
+    }
+  }
+
+  if (changeIndices.length === 0) {
+    // No changes, no hunks needed
+    return [];
+  }
+
+  const hunks: Hunk[] = [];
+  let hunkStart = Math.max(0, changeIndices[0]! - contextSize);
+  let lastChangeEnd = changeIndices[0]!;
+
+  for (let i = 1; i < changeIndices.length; i++) {
+    const changeIdx = changeIndices[i]!;
+    const gap = changeIdx - lastChangeEnd - 1;
+
+    if (gap > 2 * contextSize) {
+      // Gap is large enough to split into separate hunks
+      const hunkEnd = Math.min(operations.length, lastChangeEnd + contextSize + 1);
+      hunks.push(createHunk(operations, hunkStart, hunkEnd));
+      hunkStart = Math.max(0, changeIdx - contextSize);
+    }
+
+    lastChangeEnd = changeIdx;
+  }
+
+  // Add final hunk
+  const hunkEnd = Math.min(operations.length, lastChangeEnd + contextSize + 1);
+  hunks.push(createHunk(operations, hunkStart, hunkEnd));
+
+  return hunks;
+}
+
+/**
+ * Creates a Hunk from a slice of operations.
+ */
+function createHunk(operations: DiffOperation[], start: number, end: number): Hunk {
+  const hunkOps = operations.slice(start, end);
+
+  // Calculate line counts
+  let oldCount = 0;
+  let newCount = 0;
+  let oldStart = 0;
+  let newStart = 0;
+
+  // Find first operation with valid indices
+  for (const op of hunkOps) {
+    if (op.type === 'keep' || op.type === 'delete') {
+      if (op.oldIndex !== undefined) {
+        oldStart = op.oldIndex;
+        break;
+      }
+    }
+  }
+
+  for (const op of hunkOps) {
+    if (op.type === 'keep' || op.type === 'insert') {
+      if (op.newIndex !== undefined) {
+        newStart = op.newIndex;
+        break;
+      }
+    }
+  }
+
+  for (const op of hunkOps) {
+    if (op.type === 'keep') {
+      oldCount++;
+      newCount++;
+    } else if (op.type === 'delete') {
+      oldCount++;
+    } else if (op.type === 'insert') {
+      newCount++;
+    }
+  }
+
+  return {
+    operations: hunkOps,
+    oldStart,
+    oldCount,
+    newStart,
+    newCount,
+  };
+}
+
+/**
+ * Formats a unified diff hunk header.
+ *
+ * Format: @@ -<old_start>,<old_count> +<new_start>,<new_count> @@
+ *
+ * Examples:
+ * - @@ -1,5 +1,7 @@
+ * - @@ -15,7 +15,10 @@
+ *
+ * @param oldStart - Starting line number in old file (1-indexed)
+ * @param oldCount - Number of lines from old file in this hunk
+ * @param newStart - Starting line number in new file (1-indexed)
+ * @param newCount - Number of lines in new file in this hunk
+ * @returns Formatted hunk header string
+ */
+export function formatHunkHeader(
+  oldStart: number,
+  oldCount: number,
+  newStart: number,
+  newCount: number,
+): string {
+  return `@@ -${oldStart},${oldCount} +${newStart},${newCount} @@`;
+}
+
+/**
+ * Computes intra-line diff between two strings.
+ *
+ * Returns highlight ranges for both old and new strings indicating which
+ * character positions differ. Uses a longest common prefix/suffix algorithm
+ * to find the minimal changed region.
+ *
+ * Algorithm:
+ * 1. Find the longest common prefix
+ * 2. Find the longest common suffix (after the prefix)
+ * 3. Everything in the middle is considered changed
+ *
+ * @param oldLine - The original line content
+ * @param newLine - The new line content
+ * @returns Tuple of [oldRanges, newRanges] with highlight ranges
+ */
+export function computeIntralineDiff(
+  oldLine: string,
+  newLine: string,
+): [HighlightRange[], HighlightRange[]] {
+  // Find common prefix length
+  let prefixLen = 0;
+  const minLen = Math.min(oldLine.length, newLine.length);
+  while (prefixLen < minLen && oldLine[prefixLen] === newLine[prefixLen]) {
+    prefixLen++;
+  }
+
+  // If strings are identical
+  if (prefixLen === oldLine.length && prefixLen === newLine.length) {
+    return [[], []];
+  }
+
+  // Find common suffix length (starting after the prefix)
+  let suffixLen = 0;
+  const oldRemaining = oldLine.length - prefixLen;
+  const newRemaining = newLine.length - prefixLen;
+  const maxSuffix = Math.min(oldRemaining, newRemaining);
+
+  while (
+    suffixLen < maxSuffix &&
+    oldLine[oldLine.length - 1 - suffixLen] === newLine[newLine.length - 1 - suffixLen]
+  ) {
+    suffixLen++;
+  }
+
+  // Calculate change ranges
+  const oldChangeStart = prefixLen;
+  const oldChangeEnd = oldLine.length - suffixLen;
+  const newChangeStart = prefixLen;
+  const newChangeEnd = newLine.length - suffixLen;
+
+  const oldRanges: HighlightRange[] =
+    oldChangeEnd > oldChangeStart ? [{ start: oldChangeStart, end: oldChangeEnd }] : [];
+
+  const newRanges: HighlightRange[] =
+    newChangeEnd > newChangeStart ? [{ start: newChangeStart, end: newChangeEnd }] : [];
+
+  return [oldRanges, newRanges];
 }

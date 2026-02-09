@@ -19,7 +19,13 @@
  */
 
 import { describe, it, expect } from 'vitest';
-import { DiffViewerVM, type DiffViewerConfig, type DiffFile } from '../diff-viewer-vm';
+import {
+  DiffViewerVM,
+  type DiffViewerConfig,
+  type DiffFile,
+  computeIntralineDiff,
+  formatHunkHeader,
+} from '../diff-viewer-vm';
 
 // =============================================================================
 // Test Fixtures
@@ -927,6 +933,290 @@ describe('Diff Viewer ViewModel Tests', () => {
 
       // Assert
       expect(vm.contextLines).toBe(7);
+    });
+  });
+
+  // ---------------------------------------------------------------------------
+  // M4 Verification Tests: Diff Visualization
+  // ---------------------------------------------------------------------------
+  describe('M4 Verification Tests', () => {
+    /**
+     * M4 Verification: test_diff_hunk_header_format
+     *
+     * Verifies that diff shows "@@ -15,7 +15,10 @@" header format.
+     * The hunk header must follow the unified diff format specification.
+     *
+     * Reference: https://www.gnu.org/software/diffutils/manual/html_node/Detailed-Unified.html
+     */
+    it('test_diff_hunk_header_format: verifies diff shows proper hunk header format', () => {
+      // Arrange: Create old and new text that will generate a diff starting at line 15
+      const vm = new DiffViewerVM({ files: [] });
+
+      // Create text with 14 unchanged lines, then changes
+      const contextLines = Array.from({ length: 14 }, (_, i) => `line ${i + 1}`);
+      const oldText = [...contextLines, 'old line 15', 'old line 16', 'old line 17'].join('\n');
+      const newText = [
+        ...contextLines,
+        'new line 15',
+        'new line 16',
+        'new line 17',
+        'added line 18',
+      ].join('\n');
+
+      // Act
+      const lines = vm.computeDiffFromText({ oldText, newText });
+
+      // Assert: Find hunk header
+      const hunkLines = lines.filter(l => l.type === 'hunk');
+      expect(hunkLines.length).toBeGreaterThan(0);
+
+      // Verify header format matches "@@ -X,Y +X,Z @@" pattern
+      const hunkHeader = hunkLines[0]!.content;
+      expect(hunkHeader).toMatch(/^@@ -\d+,\d+ \+\d+,\d+ @@$/);
+
+      // Verify it captures the changes around line 15
+      // The exact numbers depend on context size, but format must be correct
+      const headerMatch = hunkHeader.match(/@@ -(\d+),(\d+) \+(\d+),(\d+) @@/);
+      expect(headerMatch).not.toBeNull();
+
+      // Verify header components are valid numbers
+      const [, oldStart, oldCount, newStart, newCount] = headerMatch!;
+      expect(parseInt(oldStart!, 10)).toBeGreaterThan(0);
+      expect(parseInt(oldCount!, 10)).toBeGreaterThan(0);
+      expect(parseInt(newStart!, 10)).toBeGreaterThan(0);
+      expect(parseInt(newCount!, 10)).toBeGreaterThan(0);
+    });
+
+    /**
+     * M4 Verification: test_diff_line_background_colors
+     *
+     * Verifies that added lines have green background and removed lines have red background.
+     * This test validates the line type assignment which determines the background color.
+     *
+     * Design spec colors:
+     * - bg_acc (added): #193223 (green-tinted background)
+     * - bg_err (removed): #3c1923 (red-tinted background)
+     */
+    it('test_diff_line_background_colors: verifies added lines are green, removed are red', () => {
+      // Arrange
+      const vm = new DiffViewerVM({ files: [] });
+      const oldText = 'line 1\nremoved line\nline 3';
+      const newText = 'line 1\nadded line\nline 3';
+
+      // Act
+      const lines = vm.computeDiffFromText({ oldText, newText });
+
+      // Assert: Filter by line types
+      const deletionLines = lines.filter(l => l.type === 'deletion');
+      const additionLines = lines.filter(l => l.type === 'addition');
+      const contextLines = lines.filter(l => l.type === 'context');
+      const hunkLines = lines.filter(l => l.type === 'hunk');
+
+      // Must have at least one of each relevant type
+      expect(deletionLines.length).toBeGreaterThan(0);
+      expect(additionLines.length).toBeGreaterThan(0);
+      expect(contextLines.length).toBeGreaterThan(0);
+      expect(hunkLines.length).toBeGreaterThan(0);
+
+      // Verify deletion line contains expected content
+      const deletionLine = deletionLines.find(l => l.content.includes('removed'));
+      expect(deletionLine).toBeDefined();
+      expect(deletionLine!.type).toBe('deletion');
+
+      // Verify addition line contains expected content
+      const additionLine = additionLines.find(l => l.content.includes('added'));
+      expect(additionLine).toBeDefined();
+      expect(additionLine!.type).toBe('addition');
+
+      // Verify context lines are correctly typed
+      for (const line of contextLines) {
+        expect(line.type).toBe('context');
+      }
+
+      // The line types directly map to CSS classes in the component:
+      // - 'deletion' -> red background (#3c1923)
+      // - 'addition' -> green background (#193223)
+      // - 'context' -> neutral background
+    });
+
+    /**
+     * M4 Verification: test_diff_intraline_highlight_ranges
+     *
+     * Verifies that changed characters have brighter background highlighting.
+     * When lines are modified (not purely added/removed), the specific characters
+     * that changed should have highlight ranges for visual emphasis.
+     *
+     * Design spec colors:
+     * - bg_acc_hl (added highlight): #285038 (brighter green)
+     * - bg_err_hl (removed highlight): #64283a (brighter red)
+     */
+    it('test_diff_intraline_highlight_ranges: verifies changed characters are highlighted', () => {
+      // Arrange
+      const vm = new DiffViewerVM({ files: [] });
+
+      // Create a change where only part of the line is modified
+      const oldText = 'function calculateTotal(items) {\n  return items.sum();\n}';
+      const newText = 'function calculateSum(items) {\n  return items.sum();\n}';
+
+      // Act
+      const lines = vm.computeDiffFromText({ oldText, newText });
+
+      // Assert: Find the deletion and addition lines with highlight ranges
+      const deletionWithHighlight = lines.find(
+        l => l.type === 'deletion' && l.highlightRanges && l.highlightRanges.length > 0,
+      );
+      const additionWithHighlight = lines.find(
+        l => l.type === 'addition' && l.highlightRanges && l.highlightRanges.length > 0,
+      );
+
+      // Both the old and new versions of the changed line should have highlights
+      expect(deletionWithHighlight).toBeDefined();
+      expect(additionWithHighlight).toBeDefined();
+
+      // Verify highlight ranges have valid structure
+      expect(deletionWithHighlight!.highlightRanges!.length).toBeGreaterThan(0);
+      expect(additionWithHighlight!.highlightRanges!.length).toBeGreaterThan(0);
+
+      // Verify each range has start < end
+      for (const range of deletionWithHighlight!.highlightRanges!) {
+        expect(range.start).toBeLessThan(range.end);
+        expect(range.start).toBeGreaterThanOrEqual(0);
+        expect(range.end).toBeLessThanOrEqual(deletionWithHighlight!.content.length);
+      }
+
+      for (const range of additionWithHighlight!.highlightRanges!) {
+        expect(range.start).toBeLessThan(range.end);
+        expect(range.start).toBeGreaterThanOrEqual(0);
+        expect(range.end).toBeLessThanOrEqual(additionWithHighlight!.content.length);
+      }
+
+      // Verify the highlight covers the changed portion ("Total" -> "Sum")
+      // The change is at position 18-23 (calculateTotal vs calculateSum)
+      const deletionRange = deletionWithHighlight!.highlightRanges![0]!;
+      const additionRange = additionWithHighlight!.highlightRanges![0]!;
+
+      // The highlighted portion should be around the changed word
+      expect(deletionWithHighlight!.content.slice(deletionRange.start, deletionRange.end)).toBe(
+        'Total',
+      );
+      expect(additionWithHighlight!.content.slice(additionRange.start, additionRange.end)).toBe(
+        'Sum',
+      );
+    });
+
+    /**
+     * Additional M4 test: computeIntralineDiff function
+     *
+     * Tests the pure utility function for computing character-level differences.
+     */
+    it('test_intraline_diff_computation: verifies character-level diff algorithm', () => {
+      // Use the imported computeIntralineDiff function
+
+      // Test case 1: Simple word change
+      const [oldRanges1, newRanges1] = computeIntralineDiff('Hello World', 'Hello Universe');
+      expect(oldRanges1).toHaveLength(1);
+      expect(newRanges1).toHaveLength(1);
+      expect(oldRanges1[0]).toEqual({ start: 6, end: 11 }); // "World"
+      expect(newRanges1[0]).toEqual({ start: 6, end: 14 }); // "Universe"
+
+      // Test case 2: Identical strings
+      const [oldRanges2, newRanges2] = computeIntralineDiff('same', 'same');
+      expect(oldRanges2).toHaveLength(0);
+      expect(newRanges2).toHaveLength(0);
+
+      // Test case 3: Completely different strings
+      const [oldRanges3, newRanges3] = computeIntralineDiff('abc', 'xyz');
+      expect(oldRanges3).toHaveLength(1);
+      expect(newRanges3).toHaveLength(1);
+      expect(oldRanges3[0]).toEqual({ start: 0, end: 3 });
+      expect(newRanges3[0]).toEqual({ start: 0, end: 3 });
+
+      // Test case 4: Prefix match
+      const [oldRanges4, newRanges4] = computeIntralineDiff('prefix_old', 'prefix_new');
+      expect(oldRanges4).toHaveLength(1);
+      expect(newRanges4).toHaveLength(1);
+      expect(oldRanges4[0]).toEqual({ start: 7, end: 10 }); // "old"
+      expect(newRanges4[0]).toEqual({ start: 7, end: 10 }); // "new"
+
+      // Test case 5: Suffix match
+      const [oldRanges5, newRanges5] = computeIntralineDiff('old_suffix', 'new_suffix');
+      expect(oldRanges5).toHaveLength(1);
+      expect(newRanges5).toHaveLength(1);
+      expect(oldRanges5[0]).toEqual({ start: 0, end: 3 }); // "old"
+      expect(newRanges5[0]).toEqual({ start: 0, end: 3 }); // "new"
+    });
+
+    /**
+     * Additional M4 test: formatHunkHeader function
+     *
+     * Tests the hunk header formatting utility.
+     */
+    it('test_hunk_header_formatting: verifies hunk header format function', () => {
+      // Use the imported formatHunkHeader function
+
+      // Standard format
+      expect(formatHunkHeader(1, 5, 1, 10)).toBe('@@ -1,5 +1,10 @@');
+      expect(formatHunkHeader(15, 7, 15, 10)).toBe('@@ -15,7 +15,10 @@');
+      expect(formatHunkHeader(100, 20, 105, 25)).toBe('@@ -100,20 +105,25 @@');
+
+      // Edge cases
+      expect(formatHunkHeader(1, 1, 1, 1)).toBe('@@ -1,1 +1,1 @@');
+      expect(formatHunkHeader(1, 0, 1, 5)).toBe('@@ -1,0 +1,5 @@'); // Pure addition
+      expect(formatHunkHeader(1, 5, 1, 0)).toBe('@@ -1,5 +1,0 @@'); // Pure deletion
+    });
+
+    /**
+     * Additional M4 test: computeDiffFromText with various scenarios
+     */
+    it('test_compute_diff_from_text_scenarios: tests various diff scenarios', () => {
+      const vm = new DiffViewerVM({ files: [] });
+
+      // Scenario 1: Single line change
+      const result1 = vm.computeDiffFromText({
+        oldText: 'old',
+        newText: 'new',
+      });
+      expect(result1.filter(l => l.type === 'hunk')).toHaveLength(1);
+      expect(result1.filter(l => l.type === 'deletion')).toHaveLength(1);
+      expect(result1.filter(l => l.type === 'addition')).toHaveLength(1);
+
+      // Scenario 2: Multiple additions
+      const result2 = vm.computeDiffFromText({
+        oldText: 'line 1',
+        newText: 'line 1\nline 2\nline 3',
+      });
+      const additions2 = result2.filter(l => l.type === 'addition');
+      expect(additions2.length).toBe(2);
+
+      // Scenario 3: Multiple deletions
+      const result3 = vm.computeDiffFromText({
+        oldText: 'line 1\nline 2\nline 3',
+        newText: 'line 1',
+      });
+      const deletions3 = result3.filter(l => l.type === 'deletion');
+      expect(deletions3.length).toBe(2);
+
+      // Scenario 4: Empty to content (new file)
+      const result4 = vm.computeDiffFromText({
+        oldText: '',
+        newText: 'new content\nmore content',
+      });
+      expect(result4.filter(l => l.type === 'addition').length).toBeGreaterThan(0);
+
+      // Scenario 5: Content to empty (file deletion)
+      const result5 = vm.computeDiffFromText({
+        oldText: 'old content\nmore old',
+        newText: '',
+      });
+      expect(result5.filter(l => l.type === 'deletion').length).toBeGreaterThan(0);
+
+      // Scenario 6: No changes
+      const result6 = vm.computeDiffFromText({
+        oldText: 'same\ncontent',
+        newText: 'same\ncontent',
+      });
+      // No changes means no hunks
+      expect(result6.filter(l => l.type === 'hunk')).toHaveLength(0);
     });
   });
 });
