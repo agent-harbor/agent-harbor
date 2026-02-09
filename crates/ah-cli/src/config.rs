@@ -335,6 +335,7 @@ mod tests {
                 timeout: Some(600),
                 stream: Some(true),
                 browser_executable: None,
+                deep_research: None,
             }),
         };
 

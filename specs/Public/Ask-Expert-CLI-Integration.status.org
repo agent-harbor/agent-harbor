@@ -228,7 +228,7 @@
 *** Outstanding Tasks
     - [X] Decide between combined vs separate RPC methods (chose combined submitResearchBrief)
     - [X] Design error response format for auth failures (AuthenticationFailed error code -32003)
-    - [ ] Implement deep research mode support (future enhancement)
+    - [X] Implement deep research mode support (--deep-research CLI flag, AGENT_RESEARCH_DEEP_RESEARCH env var, config file)
 
 ** M3: CLI ask-expert Implementation
    :PROPERTIES:
@@ -559,6 +559,36 @@
       file: crates/ah-config-types/src/research.rs
       status: passing
 
+    - test_name: test_deep_research_cli_precedence
+      description: Verify --deep-research CLI flag takes precedence over env and config
+      file: crates/ah-cli/src/cloud_coding.rs
+      status: passing
+
+    - test_name: test_deep_research_env_over_config
+      description: Verify AGENT_RESEARCH_DEEP_RESEARCH env var overrides config
+      file: crates/ah-cli/src/cloud_coding.rs
+      status: passing
+
+    - test_name: test_deep_research_config_used
+      description: Verify deep-research config is used when CLI/env not set
+      file: crates/ah-cli/src/cloud_coding.rs
+      status: passing
+
+    - test_name: test_deep_research_defaults_to_false
+      description: Verify deep research defaults to false when not configured
+      file: crates/ah-cli/src/cloud_coding.rs
+      status: passing
+
+    - test_name: test_submit_research_brief_params_with_deep_research
+      description: Verify RPC params include deepResearch when set
+      file: crates/ah-cli/src/cloud_coding.rs
+      status: passing
+
+    - test_name: test_research_config_deep_research_optional
+      description: Verify deep_research config field is optional and defaults to false
+      file: crates/ah-config-types/src/research.rs
+      status: passing
+
 *** Implementation Details
     Configuration precedence (highest to lowest):
     1. CLI arguments (--service, --browser-profile, --timeout, --stream)
@@ -573,6 +603,7 @@
     browser-profile = "research-agent"
     timeout = 600
     stream = true
+    deep-research = false
     #+END_SRC
 
     Environment variables:
@@ -580,6 +611,7 @@
     - AGENT_RESEARCH_PROFILE: Browser profile name (falls back to AGENT_BROWSER_PROFILE)
     - AGENT_RESEARCH_TIMEOUT: Request timeout in seconds
     - AGENT_RESEARCH_STREAM: Enable streaming output ("true" or "false")
+    - AGENT_RESEARCH_DEEP_RESEARCH: Enable deep research mode ("true" or "false")
 
 *** Key Source Files
     - crates/ah-config-types/src/research.rs - ResearchConfig and ResearchService types

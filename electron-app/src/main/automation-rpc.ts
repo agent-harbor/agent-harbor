@@ -230,6 +230,12 @@ export interface SubmitResearchBriefRequest {
      * or in CI/CD environments with headless browsers.
      */
     browserExecutable?: string;
+    /**
+     * Enable deep research mode for more thorough research with multi-step
+     * web searches. Supported by ChatGPT and Gemini.
+     * Note: Deep research takes significantly longer than normal queries.
+     */
+    deepResearch?: boolean;
   };
 }
 
@@ -1036,7 +1042,15 @@ export class AutomationRpcServer {
       let durationMs: number | undefined;
       const startTime = Date.now();
 
-      for await (const event of adapter.submitPrompt(frame, request.researchBrief)) {
+      // Determine whether to use deep research mode
+      const useDeepResearch = request.options?.deepResearch === true;
+
+      // Get the appropriate event generator based on mode
+      const eventGenerator = useDeepResearch
+        ? adapter.startDeepResearch(frame, request.researchBrief)
+        : adapter.submitPrompt(frame, request.researchBrief);
+
+      for await (const event of eventGenerator) {
         // Stream event to client if streaming is enabled
         if (shouldStream) {
           this.sendNotification('researchBriefEvent', {
@@ -1226,6 +1240,13 @@ export class AutomationRpcServer {
         throw new RpcError(
           JsonRpcErrorCode.InvalidParams,
           'options.browserExecutable must be a string',
+        );
+      }
+
+      if (options.deepResearch !== undefined && typeof options.deepResearch !== 'boolean') {
+        throw new RpcError(
+          JsonRpcErrorCode.InvalidParams,
+          'options.deepResearch must be a boolean',
         );
       }
     }
