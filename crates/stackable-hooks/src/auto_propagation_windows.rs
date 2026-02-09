@@ -59,11 +59,14 @@ pub fn disable_auto_propagation() {
     PROPAGATION_ENABLED.store(false, Ordering::Release);
 }
 
-pub(crate) fn libraries_to_inject() -> Vec<CString> {
+pub fn libraries_to_inject() -> Vec<String> {
     if !PROPAGATION_ENABLED.load(Ordering::Acquire) {
         return Vec::new();
     }
-    current_dll_path().cloned().into_iter().collect()
+    current_dll_path()
+        .into_iter()
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect()
 }
 
 #[cfg(test)]

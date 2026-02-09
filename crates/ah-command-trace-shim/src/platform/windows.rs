@@ -10,17 +10,41 @@ use ah_command_trace_proto::{CommandChunk, CommandStart};
 use ctor::ctor;
 use stackable_hooks::{disable_auto_propagation, enable_auto_propagation};
 use std::cell::RefCell;
-use std::ffi::c_void;
+use std::ffi::{CString, c_void};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::SystemTime;
 use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE};
 use windows_sys::Win32::System::Threading::PROCESS_INFORMATION;
+use windows_sys::Win32::System::Threading::STARTUPINFOW;
 
 static INITIAL_START_SENT: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
 static IN_TRACE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+thread_local! {
+    static IN_CREATE_WITH_DLLS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[link(name = "detours", kind = "static")]
+unsafe extern "system" {
+    fn DetourCreateProcessWithDllsW(
+        lpApplicationName: *const u16,
+        lpCommandLine: *mut u16,
+        lpProcessAttributes: *const windows_sys::Win32::Security::SECURITY_ATTRIBUTES,
+        lpThreadAttributes: *const windows_sys::Win32::Security::SECURITY_ATTRIBUTES,
+        bInheritHandles: i32,
+        dwCreationFlags: u32,
+        lpEnvironment: *const c_void,
+        lpCurrentDirectory: *const u16,
+        lpStartupInfo: *const STARTUPINFOW,
+        lpProcessInformation: *mut PROCESS_INFORMATION,
+        nDlls: u32,
+        rlpDlls: *mut *const i8,
+        pfCreateProcessW: *const c_void,
+    ) -> i32;
 }
 
 struct TraceGuard;
@@ -316,18 +340,95 @@ stackable_hooks::hook! {
         lpStartupInfo: *const windows_sys::Win32::System::Threading::STARTUPINFOW,
         lpProcessInformation: *mut PROCESS_INFORMATION
     ) -> i32 => my_CreateProcessW {
-        let result = stackable_hooks::call_next!(
-            lpApplicationName,
-            lpCommandLine,
-            lpProcessAttributes,
-            lpThreadAttributes,
-            bInheritHandles,
-            dwCreationFlags,
-            lpEnvironment,
-            lpCurrentDirectory,
-            lpStartupInfo,
-            lpProcessInformation
-        );
+        let result = IN_CREATE_WITH_DLLS.with(|in_progress| {
+            if in_progress.get() {
+                return stackable_hooks::call_next!(
+                    lpApplicationName,
+                    lpCommandLine,
+                    lpProcessAttributes,
+                    lpThreadAttributes,
+                    bInheritHandles,
+                    dwCreationFlags,
+                    lpEnvironment,
+                    lpCurrentDirectory,
+                    lpStartupInfo,
+                    lpProcessInformation
+                );
+            }
+
+            let dlls = stackable_hooks::libraries_to_inject();
+            if dlls.is_empty() {
+                return stackable_hooks::call_next!(
+                    lpApplicationName,
+                    lpCommandLine,
+                    lpProcessAttributes,
+                    lpThreadAttributes,
+                    bInheritHandles,
+                    dwCreationFlags,
+                    lpEnvironment,
+                    lpCurrentDirectory,
+                    lpStartupInfo,
+                    lpProcessInformation
+                );
+            }
+
+            let dll_cstrings = dlls
+                .into_iter()
+                .filter_map(|dll| CString::new(dll).ok())
+                .collect::<Vec<CString>>();
+            if dll_cstrings.is_empty() {
+                return stackable_hooks::call_next!(
+                    lpApplicationName,
+                    lpCommandLine,
+                    lpProcessAttributes,
+                    lpThreadAttributes,
+                    bInheritHandles,
+                    dwCreationFlags,
+                    lpEnvironment,
+                    lpCurrentDirectory,
+                    lpStartupInfo,
+                    lpProcessInformation
+                );
+            }
+
+            let mut dll_ptrs = dll_cstrings.iter().map(|s| s.as_ptr()).collect::<Vec<*const i8>>();
+            in_progress.set(true);
+            let create_with_dlls = unsafe {
+                DetourCreateProcessWithDllsW(
+                    lpApplicationName,
+                    lpCommandLine,
+                    lpProcessAttributes,
+                    lpThreadAttributes,
+                    bInheritHandles,
+                    dwCreationFlags,
+                    lpEnvironment,
+                    lpCurrentDirectory,
+                    lpStartupInfo,
+                    lpProcessInformation,
+                    dll_ptrs.len() as u32,
+                    dll_ptrs.as_mut_ptr(),
+                    std::ptr::null(),
+                )
+            };
+            in_progress.set(false);
+
+            if create_with_dlls != 0 {
+                return create_with_dlls;
+            }
+
+            stackable_hooks::call_next!(
+                lpApplicationName,
+                lpCommandLine,
+                lpProcessAttributes,
+                lpThreadAttributes,
+                bInheritHandles,
+                dwCreationFlags,
+                lpEnvironment,
+                lpCurrentDirectory,
+                lpStartupInfo,
+                lpProcessInformation
+            )
+        });
 
         if result != 0 && !lpProcessInformation.is_null() {
             let child_pid = (*lpProcessInformation).dwProcessId;
