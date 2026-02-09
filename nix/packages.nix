@@ -250,6 +250,9 @@
       # agent-harbor-cli: Package containing CLI tools (ah, ah-fs-snapshots-daemon).
       # Depends on agent-harbor-fs for FUSE mount support.
       #
+      # M16: Now includes AI coding agents (codex, codex-acp, claude-code-acp)
+      # for AI-assisted development workflows.
+      #
       # Dependency chain: agent-harbor-cli -> agent-harbor-fs -> fuse3
       # When installing agent-harbor-cli, users also get agent-harbor-fs binaries
       # and transitively require fuse3 at runtime.
@@ -259,6 +262,7 @@
           ah-binary
           ah-fs-snapshot-daemon-binary
           sandbox-tools
+          ai-coding-agents # M16: Include AI coding assistants (codex, codex-acp, claude-code-acp)
         ];
         # Express the dependency on agent-harbor-fs via passthru for packaging tools.
         # This allows .deb/.rpm generators to create proper package dependencies.
@@ -270,7 +274,7 @@
           runtimeDependencies = agent-harbor-fs.passthru.runtimeDependencies;
         };
         meta = with pkgs.lib; {
-          description = "Agent Harbor command-line interface";
+          description = "Agent Harbor command-line interface with AI coding assistants";
           license = licenses.agpl3Only;
           mainProgram = "ah";
         };
@@ -509,6 +513,132 @@
             chmod -w $out/bin/ah-fs-snapshots-daemon $out/lib/libseccomp.so.2
           '';
 
+      # ==========================================================================
+      # M16: Third-Party AI Coding Agents for Bundled Packages
+      # ==========================================================================
+      # This package bundles third-party AI coding assistants for inclusion in
+      # agent-harbor-cli and agent-harbor packages. These tools enable AI-assisted
+      # development workflows directly from the Agent Harbor installation.
+      #
+      # Included tools:
+      #   - codex (from codex-rs): OpenAI's Codex CLI for AI-assisted coding
+      #   - codex-acp: Codex with Agent Client Protocol support
+      #   - claude-code-acp: Claude Code with Agent Client Protocol support
+      #
+      # These binaries are sourced from flake inputs:
+      #   - inputs'.codex.packages.codex-rs
+      #   - inputs'.nix-ai-tools.packages.codex-acp
+      #   - inputs'.nix-ai-tools.packages.claude-code-acp
+      # ==========================================================================
+      ai-coding-agents = pkgs.symlinkJoin {
+        name = "ai-coding-agents";
+        paths = [
+          inputs'.codex.packages.codex-rs
+          inputs'.nix-ai-tools.packages.codex-acp
+          inputs'.nix-ai-tools.packages.claude-code-acp
+        ];
+        meta = with pkgs.lib; {
+          description = "AI coding assistants bundled with Agent Harbor (codex, codex-acp, claude-code-acp)";
+          license = licenses.mit;
+        };
+      };
+
+      # ==========================================================================
+      # M17: Portable AI Tool Binaries for Lightweight Packaging
+      # ==========================================================================
+      # These derivations create portable versions of AI coding tools that can run
+      # on standard Linux distributions without requiring the Nix store.
+      # They use patchelf to:
+      #   1. Set the interpreter to /lib64/ld-linux-x86-64.so.2 (standard location)
+      #   2. Remove Nix store rpath references
+      #
+      # The resulting binaries have minimal dependencies (glibc, libgcc_s) that are
+      # available on all major Linux distributions (Ubuntu, Debian, Fedora, etc.).
+      # ==========================================================================
+
+      # Portable codex binary (from codex-rs)
+      codex-portable =
+        pkgs.runCommand "codex-portable"
+          {
+            nativeBuildInputs = [ pkgs.patchelf ];
+            codex = inputs'.codex.packages.codex-rs;
+          }
+          ''
+            mkdir -p $out/bin
+
+            # Copy the codex binary
+            cp $codex/bin/codex $out/bin/codex
+            chmod +w $out/bin/codex
+
+            # Patch the interpreter to use the standard system dynamic linker
+            patchelf --set-interpreter /lib64/ld-linux-x86-64.so.2 $out/bin/codex
+
+            # Remove rpath references to Nix store paths
+            patchelf --remove-rpath $out/bin/codex || true
+
+            chmod -w $out/bin/codex
+          '';
+
+      # Portable codex-acp binary
+      codex-acp-portable =
+        pkgs.runCommand "codex-acp-portable"
+          {
+            nativeBuildInputs = [ pkgs.patchelf ];
+            codexAcp = inputs'.nix-ai-tools.packages.codex-acp;
+          }
+          ''
+            mkdir -p $out/bin
+
+            # Copy the codex-acp binary
+            cp $codexAcp/bin/codex-acp $out/bin/codex-acp
+            chmod +w $out/bin/codex-acp
+
+            # Patch the interpreter to use the standard system dynamic linker
+            patchelf --set-interpreter /lib64/ld-linux-x86-64.so.2 $out/bin/codex-acp
+
+            # Remove rpath references to Nix store paths
+            patchelf --remove-rpath $out/bin/codex-acp || true
+
+            chmod -w $out/bin/codex-acp
+          '';
+
+      # Portable claude-code-acp binary
+      claude-code-acp-portable =
+        pkgs.runCommand "claude-code-acp-portable"
+          {
+            nativeBuildInputs = [ pkgs.patchelf ];
+            claudeCodeAcp = inputs'.nix-ai-tools.packages.claude-code-acp;
+          }
+          ''
+            mkdir -p $out/bin
+
+            # Copy the claude-code-acp binary
+            cp $claudeCodeAcp/bin/claude-code-acp $out/bin/claude-code-acp
+            chmod +w $out/bin/claude-code-acp
+
+            # Patch the interpreter to use the standard system dynamic linker
+            patchelf --set-interpreter /lib64/ld-linux-x86-64.so.2 $out/bin/claude-code-acp
+
+            # Remove rpath references to Nix store paths
+            patchelf --remove-rpath $out/bin/claude-code-acp || true
+
+            chmod -w $out/bin/claude-code-acp
+          '';
+
+      # Combined portable AI tools package for lightweight packaging
+      ai-coding-agents-portable = pkgs.symlinkJoin {
+        name = "ai-coding-agents-portable";
+        paths = [
+          codex-portable
+          codex-acp-portable
+          claude-code-acp-portable
+        ];
+        meta = with pkgs.lib; {
+          description = "Portable AI coding assistants for lightweight Linux packages";
+          license = licenses.mit;
+        };
+      };
+
       # Docker image for server deployments and CI pipelines.
       # Contains the `ah` CLI and `ah-fs-snapshots-daemon` binaries.
       # Built with `dockerTools.buildImage` which produces a tarball that can
@@ -584,6 +714,13 @@
         agent-harbor-cli = agent-harbor-cli;
         agent-harbor = agent-harbor;
         docker-image = docker-image;
+        # M16: AI coding agents package for bundling (codex, codex-acp, claude-code-acp)
+        ai-coding-agents = ai-coding-agents;
+        # M17: Portable AI tool binaries for lightweight packaging
+        codex-portable = codex-portable;
+        codex-acp-portable = codex-acp-portable;
+        claude-code-acp-portable = claude-code-acp-portable;
+        ai-coding-agents-portable = ai-coding-agents-portable;
       }
       // lib.optionalAttrs (isLinux && yaml-automation-runner != null) {
         yaml-automation-runner = yaml-automation-runner;

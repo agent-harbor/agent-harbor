@@ -1,0 +1,110 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# nfpm configuration for agent-harbor (complete package)
+#
+# This produces a lightweight deb/rpm package (~15-20MB) from portable binaries.
+# Unlike the Nix bundler packages (~77MB), this package:
+#   - Uses the system dynamic linker (/lib64/ld-linux-x86-64.so.2)
+#   - Declares proper system package dependencies (fuse3)
+#   - Bundles only libseccomp.so.2 (not available on older distros)
+#
+# Contents:
+#   /usr/bin/ah                        - Agent Harbor CLI
+#   /usr/bin/ah-fs-snapshots-daemon    - Filesystem snapshot daemon
+#   /usr/bin/agentfs-fuse              - FUSE filesystem host
+#   /usr/bin/codex                     - OpenAI Codex CLI
+#   /usr/bin/codex-acp                 - Codex with ACP support
+#   /usr/bin/claude-code-acp           - Claude Code with ACP support
+#   /usr/lib/agent-harbor/libseccomp.so.2 - Bundled libseccomp
+#
+# Build with:
+#   nfpm package -f packaging/nfpm/agent-harbor.yaml -p deb -t dist/
+#   nfpm package -f packaging/nfpm/agent-harbor.yaml -p rpm -t dist/
+#
+# See: https://nfpm.goreleaser.com/configuration/
+
+name: agent-harbor
+arch: ${ARCH}
+version: ${VERSION}
+release: 1
+epoch: 0
+maintainer: "Schelling Point Labs <support@schellingpoint.ai>"
+description: |
+  Agent Harbor - Complete AI Agent Runtime Suite
+
+  Includes the ah CLI, agentfs-fuse filesystem host, snapshot daemon,
+  and AI coding assistants (codex, codex-acp, claude-code-acp).
+vendor: "Schelling Point Labs Inc"
+homepage: "https://github.com/agent-harbor/agent-harbor"
+license: "AGPL-3.0-only"
+section: "devel"
+priority: "optional"
+
+# Runtime dependencies (system packages)
+depends:
+  - fuse3
+
+# Package contents
+contents:
+  # Agent Harbor binaries
+  - src: ${BINDIR}/ah
+    dst: /usr/bin/ah
+    file_info:
+      mode: 0755
+
+  - src: ${BINDIR}/ah-fs-snapshots-daemon
+    dst: /usr/bin/ah-fs-snapshots-daemon
+    file_info:
+      mode: 0755
+
+  - src: ${BINDIR}/agentfs-fuse
+    dst: /usr/bin/agentfs-fuse
+    file_info:
+      mode: 0755
+
+  # AI coding assistants
+  - src: ${BINDIR}/codex
+    dst: /usr/bin/codex
+    file_info:
+      mode: 0755
+
+  - src: ${BINDIR}/codex-acp
+    dst: /usr/bin/codex-acp
+    file_info:
+      mode: 0755
+
+  - src: ${BINDIR}/claude-code-acp
+    dst: /usr/bin/claude-code-acp
+    file_info:
+      mode: 0755
+
+  # Bundled libraries (not commonly available on older distros)
+  - src: ${LIBDIR}/libseccomp.so.2
+    dst: /usr/lib/agent-harbor/libseccomp.so.2
+    file_info:
+      mode: 0644
+
+# Set library path for binaries that need bundled libs
+scripts:
+  postinstall: |
+    #!/bin/sh
+    # Add agent-harbor lib path to ld.so.conf if not already present
+    if [ -d /etc/ld.so.conf.d ]; then
+      echo '/usr/lib/agent-harbor' > /etc/ld.so.conf.d/agent-harbor.conf
+      ldconfig 2>/dev/null || true
+    fi
+  preremove: |
+    #!/bin/sh
+    # Remove library path configuration
+    rm -f /etc/ld.so.conf.d/agent-harbor.conf
+    ldconfig 2>/dev/null || true
+
+# RPM-specific settings
+rpm:
+  group: "Development/Tools"
+  compression: xz
+
+# DEB-specific settings
+deb:
+  compression: xz

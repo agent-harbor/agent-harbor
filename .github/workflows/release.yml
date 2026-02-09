@@ -73,9 +73,19 @@ jobs:
   # --------------------------------------------------------------------------
   # Linux Packages (.deb, .rpm, AppImage)
   #
-  # Each format is built via `nix bundle` through the Justfile targets defined
-  # in scripts/bundle-linux-package.sh. Output symlinks (result-deb, etc.)
-  # point into the Nix store; we dereference them into dist/ for upload.
+  # M18: Two package variants are built:
+  #   1. Lightweight packages (~15-20MB): Built with nfpm from portable binaries
+  #      - Named: agent-harbor_*.deb, agent-harbor_*.rpm
+  #      - Use system dynamic linker, declare fuse3 dependency
+  #      - Recommended for standard distribution
+  #
+  #   2. Nix bundler packages (~77MB): Built with NixOS/bundlers
+  #      - Named: agent-harbor-nix_*.deb, agent-harbor-nix_*.rpm
+  #      - Fully self-contained with Nix store closure
+  #      - Use for offline/air-gapped environments
+  #
+  # Lightweight packages output directly to dist/. Nix bundler packages create
+  # symlinks (result-*-nix) that are dereferenced into dist/ for upload.
   # --------------------------------------------------------------------------
   build-linux:
     name: Build Linux packages
@@ -92,28 +102,52 @@ jobs:
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
           substituters: ${{ vars.SUBSTITUTERS }}
 
-      # Build split packages for modular installation (M13).
+      # =======================================================================
+      # Lightweight packages (M17/M18) - Built with nfpm from portable binaries
+      # These are smaller (~15-20MB) and use system dynamic linker.
       # Dependency chain: agent-harbor -> agent-harbor-cli -> agent-harbor-fs -> fuse3
-      - name: Build agent-harbor-fs .deb package
+      # =======================================================================
+      - name: Build lightweight agent-harbor-fs .deb package
         run: nix develop -c just bundle-deb-fs
 
-      - name: Build agent-harbor-fs .rpm package
+      - name: Build lightweight agent-harbor-fs .rpm package
         run: nix develop -c just bundle-rpm-fs
 
-      - name: Build agent-harbor-cli .deb package
+      - name: Build lightweight agent-harbor-cli .deb package
         run: nix develop -c just bundle-deb-cli
 
-      - name: Build agent-harbor-cli .rpm package
+      - name: Build lightweight agent-harbor-cli .rpm package
         run: nix develop -c just bundle-rpm-cli
 
-      # Build combined packages for backwards compatibility
-      - name: Build agent-harbor .deb package
+      - name: Build lightweight agent-harbor .deb package
         run: nix develop -c just bundle-deb
 
-      - name: Build agent-harbor .rpm package
+      - name: Build lightweight agent-harbor .rpm package
         run: nix develop -c just bundle-rpm
 
-      - name: Build agent-harbor AppImage
+      # =======================================================================
+      # Nix bundler packages (M18) - Fully self-contained (~77MB)
+      # These bundle the entire Nix store closure for offline/air-gapped use.
+      # =======================================================================
+      - name: Build Nix bundler agent-harbor-fs .deb package
+        run: nix develop -c just bundle-deb-fs-nix
+
+      - name: Build Nix bundler agent-harbor-fs .rpm package
+        run: nix develop -c just bundle-rpm-fs-nix
+
+      - name: Build Nix bundler agent-harbor-cli .deb package
+        run: nix develop -c just bundle-deb-cli-nix
+
+      - name: Build Nix bundler agent-harbor-cli .rpm package
+        run: nix develop -c just bundle-rpm-cli-nix
+
+      - name: Build Nix bundler agent-harbor .deb package
+        run: nix develop -c just bundle-deb-nix
+
+      - name: Build Nix bundler agent-harbor .rpm package
+        run: nix develop -c just bundle-rpm-nix
+
+      - name: Build agent-harbor AppImage (Nix bundler)
         run: nix develop -c just bundle-appimage
 
       # Build portable binaries for distribution without package managers.
@@ -169,18 +203,31 @@ jobs:
       - name: Collect artifacts
         run: |
           mkdir -p dist
-          # Nix bundle outputs are symlinks into the store; dereference them.
-          # Split packages (M13)
-          cp -L result-deb-agent-harbor-fs/* dist/ 2>/dev/null || true
-          cp -L result-rpm-agent-harbor-fs/* dist/ 2>/dev/null || true
-          cp -L result-deb-agent-harbor-cli/* dist/ 2>/dev/null || true
-          cp -L result-rpm-agent-harbor-cli/* dist/ 2>/dev/null || true
-          # Combined packages (backwards compatibility)
-          cp -L result-deb/* dist/ 2>/dev/null || true
-          cp -L result-rpm/* dist/ 2>/dev/null || true
+
+          # Lightweight packages (M17/M18) are already in dist/ from nfpm build.
+          # They're named: agent-harbor_*.deb, agent-harbor-cli_*.deb, etc.
+
+          # Nix bundler packages (M18) are symlinks into the store; dereference them.
+          # They're named with -nix suffix: agent-harbor-nix_*.deb, etc.
+          # Split packages
+          cp -L result-deb-agent-harbor-fs-nix/* dist/ 2>/dev/null || true
+          cp -L result-rpm-agent-harbor-fs-nix/* dist/ 2>/dev/null || true
+          cp -L result-deb-agent-harbor-cli-nix/* dist/ 2>/dev/null || true
+          cp -L result-rpm-agent-harbor-cli-nix/* dist/ 2>/dev/null || true
+          # Combined packages
+          cp -L result-deb-nix/* dist/ 2>/dev/null || true
+          cp -L result-rpm-nix/* dist/ 2>/dev/null || true
+          # AppImage (Nix bundler only, no lightweight variant)
           cp -L result-appimage/* dist/ 2>/dev/null || true
+
           echo "Built packages:"
           ls -la dist/
+          echo ""
+          echo "Lightweight packages (recommended for standard use):"
+          ls dist/*.deb dist/*.rpm 2>/dev/null | grep -v '\-nix' || echo "  (none)"
+          echo ""
+          echo "Nix bundler packages (for offline/air-gapped environments):"
+          ls dist/*-nix*.deb dist/*-nix*.rpm 2>/dev/null || echo "  (none)"
 
       - name: Upload Linux artifacts
         uses: actions/upload-artifact@v4
@@ -961,6 +1008,24 @@ jobs:
 
       - name: List release artifacts
         run: ls -la dist/
+
+      # Track package sizes over time using github-action-benchmark
+      - name: Collect package size metrics
+        run: ./scripts/collect-size-metrics.sh --packages > package-sizes.json
+
+      - name: Store package size benchmark
+        uses: benchmark-action/github-action-benchmark@v1
+        with:
+          name: "Package Sizes"
+          tool: customSmallerIsBetter
+          output-file-path: package-sizes.json
+          gh-pages-branch: gh-pages
+          benchmark-data-dir-path: dev/bench
+          alert-threshold: "200%"
+          comment-on-alert: false
+          fail-on-alert: false
+          auto-push: true
+          github-token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
