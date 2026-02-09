@@ -39,6 +39,9 @@ env:
 jobs:
   lint:
     runs-on: [self-hosted, nixos, x86-64-v3]
+    permissions:
+      contents: write
+      pull-requests: write
 
     steps:
       - uses: actions/checkout@v5
@@ -53,6 +56,27 @@ jobs:
 
       - name: Run Lint
         run: nix develop -c sh -c 'yarn && prek run --all-files'
+
+      # Binary size tracking - build release binaries and track sizes over time
+      - name: Build release binaries
+        run: nix develop -c cargo build --release -p ah-cli -p agentfs-fuse -p ah-fs-snapshots-daemon -p sbx-helper
+
+      - name: Collect binary size metrics
+        run: ./scripts/collect-size-metrics.sh --binaries > binary-sizes.json
+
+      - name: Store binary size benchmark
+        uses: benchmark-action/github-action-benchmark@v1
+        with:
+          name: "Binary Sizes"
+          tool: customSmallerIsBetter
+          output-file-path: binary-sizes.json
+          gh-pages-branch: gh-pages
+          benchmark-data-dir-path: dev/bench
+          alert-threshold: "110%"
+          comment-on-alert: true
+          fail-on-alert: false
+          auto-push: ${{ github.ref == 'refs/heads/main' }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
 
   build-and-cache-devshell:
     strategy:
