@@ -118,8 +118,9 @@ Legend:
 
 - `DS-041` Event stream terminal status transitions task to Completed. `AUTO-PASS`  
   Test: `task_transitions_to_completed_when_event_stream_reports_terminal_status` (`crates/ah-tui/tests/task_launch_defaults_tests.rs`)
-- `DS-042` Closed stream without terminal status transitions task to Failed. `AUTO-PASS`  
+- `DS-042` Closed stream without terminal status transitions task to Completed (defensive fallback). `AUTO-PASS`
   Test: `task_marks_failed_when_event_stream_closes_without_terminal_status` (`crates/ah-tui/tests/task_launch_defaults_tests.rs`)
+  Note: Test name retained for history; assertion updated to expect Completed (not Failed). The agent may still be running in tmux — only the event connection was lost. If the agent truly failed, the PTY exit-code handler will report the failure separately.
 - `DS-043` Raw ACP `end_turn` marks task completed. `AUTO-PASS`  
   Test: `raw_acp_end_turn_marks_task_completed` (`crates/ah-tui/tests/event_processing_tests.rs`)
 - `DS-044` Raw ACP non-terminal stop reason does not complete task. `AUTO-PASS`  
@@ -154,10 +155,12 @@ Legend:
 
 ## G) tmux Launch, Focus, and Cleanup Reliability
 
-- `DS-057` Shared tmux window splits by window target (not stale pane target). `AUTO-PASS`  
-  Test: `tmux_shared_window_splits_by_window_target_to_avoid_stale_panes` (`crates/ah-core/src/local_task_manager.rs`)
-- `DS-058` Shared tmux window rotates when pane cap reached. `AUTO-PASS`  
-  Test: `tmux_shared_window_rotates_when_existing_window_is_at_capacity` (`crates/ah-core/src/local_task_manager.rs`)
+- `DS-057` Per-task tmux windows: each agent gets a dedicated window (no shared split panes). `AUTO-PASS`
+  Test: `tmux_per_task_windows_avoid_stale_split_targets` (`crates/ah-core/src/local_task_manager.rs`)
+  Note: Renamed from shared-window test. Shared window mode disabled (`use_shared_tasks_window = false`).
+- `DS-058` Per-task tmux windows: no shared rotation needed (dormant shared code path). `AUTO-PASS`
+  Test: `tmux_per_task_windows_no_shared_rotation_needed` (`crates/ah-core/src/local_task_manager.rs`)
+  Note: Renamed from shared-window test. Each task gets its own `ah-task-*` tmux window.
 - `DS-059` Single launch succeeds after arena launch sequence. `AUTO-PASS`  
   Tests: `tmux_single_launch_succeeds_after_arena_launch` (`crates/ah-core/src/local_task_manager.rs`) and core regression commit `16713951`
 - `DS-060` Multi-session tmux launch uses dedicated task window. `AUTO-PASS`  
@@ -184,8 +187,9 @@ Legend:
   Test: `open_task_window_keeps_arena_unzoomed_so_both_panes_stay_visible` (`crates/ah-tui/tests/prd_input_tests.rs`)
 - `DS-083` tmux task windows keep a consistent background style so blank rows do not render darker than text rows. `AUTO-PASS`  
   Test: `tmux_multi_session_launch_uses_dedicated_task_window` (`crates/ah-core/src/local_task_manager.rs`)
-- `DS-084` Shared tmux task windows also keep consistent background style across repeated single-task launches. `AUTO-PASS`  
+- `DS-084` Per-task tmux windows keep consistent background style across repeated single-task launches. `AUTO-PASS`
   Test: `tmux_repeated_single_launches_succeed_without_arena` (`crates/ah-core/src/local_task_manager.rs`)
+  Note: Test updated to expect 6 separate `open_window` calls with `ah-task-*` naming and 0 `split_pane` calls.
 
 ## H) Cross-Provider Auth and Live Reliability
 
@@ -300,6 +304,27 @@ Legend:
 - `DS-109` Agents and tmux windows/sessions are cleaned up when closing agent harbor (Ctrl+C or quit). No orphaned tmux processes remain. `MANUAL-PENDING`
   Repro: Launch dashboard with 3+ agents. Close with Ctrl+C. Run `tmux list-sessions` — no `ah-task-*` or agent-harbor sessions should remain.
   Related: DS-065, DS-067, plan file Issue 4 (orphaned tmux processes).
+
+## O) Button Clickability After Mouse Handoff
+
+- `DS-110` Allowed mouse actions (Info/Open/Stop) auto-clear handoff suspension on click. `LIVE-QA-PASS`
+  Live QA: Clicked "Open" (triggers suspension) → clicked "Info" → Info dialog opened.
+  Code: `dashboard_loop.rs` checks `mouse_action_allowed_when_suspended()` BEFORE
+  the `!mouse_enabled` guard. If the action is allowed, suspension is auto-cleared.
+  Related: DS-082, DS-091.
+- `DS-111` Key events auto-clear mouse handoff suspension when returning to dashboard. `CODE-REVIEW-PASS`
+  Code: `dashboard_loop.rs` checks `is_dashboard_mouse_handoff_suspended()` on every
+  key event and calls `clear_dashboard_mouse_handoff_suspension()` + re-enables crossterm
+  mouse capture if the user has returned to the dashboard via F1 (tmux `run-shell` binding).
+  Related: DS-091.
+- `DS-112` Channel-close fallback emits Completed (not Failed) when broadcast stream closes. `AUTO-PASS`
+  Test: `task_marks_failed_when_event_stream_closes_without_terminal_status` (`crates/ah-tui/tests/task_launch_defaults_tests.rs`)
+  Note: Test name retained for history; assertion updated to expect `TaskState::Completed`.
+  Related: DS-042.
+- `DS-113` Per-task tmux windows: single-session agents each get a dedicated window (no split screen). `AUTO-PASS`
+  Tests: `tmux_per_task_windows_avoid_stale_split_targets`, `tmux_per_task_windows_no_shared_rotation_needed`, `tmux_repeated_single_launches_succeed_without_arena` (`crates/ah-core/src/local_task_manager.rs`)
+  Live QA: Launched 2-4 tasks → each in own `ah-task-*` tmux window, 1 pane each, no splits.
+  Related: DS-057, DS-058, DS-084.
 
 ---
 
