@@ -1,0 +1,109 @@
+/**
+ * Copyright 2025 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ *
+ * Shared types and utilities for modified file display.
+ *
+ * This module provides the canonical `ModifiedFile` type and related
+ * utilities used by components in the task details view. It decouples
+ * component types from mock data, enabling both mock and SSE-driven
+ * data sources to feed the same components.
+ *
+ * The `ModifiedFile` type is intentionally a superset that includes
+ * the `id` field from `ModifiedFileEntry` (from the ViewModel layer)
+ * while remaining compatible with legacy mock data that may omit `id`.
+ */
+
+// =============================================================================
+// Types
+// =============================================================================
+
+/**
+ * A modified file with status and line change information.
+ *
+ * This type is used by view components (ModifiedFiles, FileDiff) for
+ * display purposes. It is compatible with both:
+ * - `ModifiedFileEntry` from `modified-files-vm.ts` (SSE-driven)
+ * - Legacy mock data (which may omit `id`)
+ */
+export type ModifiedFile = {
+  /** Unique identifier for the file (optional for backwards compatibility) */
+  id?: string;
+  /** File path */
+  path: string;
+  /** Modification status (e.g., 'added', 'modified', 'deleted', 'renamed') */
+  status: string;
+  /** Number of lines added */
+  linesAdded: number;
+  /** Number of lines removed */
+  linesRemoved: number;
+};
+
+// =============================================================================
+// Utilities
+// =============================================================================
+
+/**
+ * Status badge configuration for displaying file modification status.
+ */
+export interface StatusBadge {
+  bg: string;
+  text: string;
+  border: string;
+  icon: string;
+  label: string;
+}
+
+/**
+ * Returns the badge configuration for a given file status.
+ *
+ * Provides color, icon, and label information for rendering status
+ * indicators in the file list and diff views.
+ *
+ * @param status - The file modification status string
+ * @returns Badge configuration with CSS classes and display text
+ */
+export function getStatusBadge(status: string): StatusBadge {
+  switch (status) {
+    case 'added':
+      return {
+        bg: 'bg-green-100',
+        text: 'text-green-800',
+        border: 'border-green-200',
+        icon: '\u25CF',
+        label: 'Added',
+      };
+    case 'modified':
+      return {
+        bg: 'bg-blue-100',
+        text: 'text-blue-800',
+        border: 'border-blue-200',
+        icon: '\u25CB',
+        label: 'Modified',
+      };
+    case 'deleted':
+      return {
+        bg: 'bg-red-100',
+        text: 'text-red-800',
+        border: 'border-red-200',
+        icon: '\u2715',
+        label: 'Deleted',
+      };
+    case 'renamed':
+      return {
+        bg: 'bg-yellow-100',
+        text: 'text-yellow-800',
+        border: 'border-yellow-200',
+        icon: '\u2192',
+        label: 'Renamed',
+      };
+    default:
+      return {
+        bg: 'bg-gray-100',
+        text: 'text-gray-800',
+        border: 'border-gray-200',
+        icon: '?',
+        label: 'Unknown',
+      };
+  }
+}
