@@ -1286,89 +1286,21 @@ pub async fn prepare_workspace_with_fallback(
                 if let Some(socket_path) = agentfs_socket {
                     let effective_socket: PathBuf = socket_path.to_path_buf();
 
-                    // Export the supplied socket so downstream steps (hints, shim) see it.
-                    std::env::set_var("AGENTFS_INTERPOSE_SOCKET", &effective_socket);
-                    if let Some(parent) = effective_socket.parent() {
-                        std::env::set_var("AGENTFS_INTERPOSE_RUNTIME_DIR", parent);
-                    }
-
-                    // On Linux with FUSE transport, the prepare_writable_workspace_with_socket
-                    // expects the FUSE control file path, not the daemon socket path.
-                    // We need to translate daemon socket paths to the FUSE control file.
-                    //
-                    // The daemon socket is at: $BASE/agentfsd/ah-fs-snapshots-daemon
-                    // The FUSE control file is at: $BASE/agentfs/.agentfs/control
-                    //
-                    // We check two locations:
-                    // 1. workspace_path/.agentfs/control - for when workspace IS the FUSE mount
-                    // 2. Derived from daemon socket path - for external workspaces
-                    #[cfg(target_os = "linux")]
-                    let effective_socket = {
-                        // First, check if the workspace itself has a control file
-                        // (i.e., workspace_path IS the FUSE mount)
-                        let workspace_control = workspace_path.join(".agentfs/control");
-                        if workspace_control.exists() {
-                            tracing::debug!(
-                                target: "ah::sandbox::agentfs",
-                                daemon_socket = %effective_socket.display(),
-                                fuse_control = %workspace_control.display(),
-                                "Using FUSE control file at workspace path"
-                            );
-                            workspace_control
-                        } else {
-                            // For external workspaces, derive the FUSE mount from daemon socket.
-                            // Handle both old and worktree-isolated path patterns:
-                            //
-                            // Old pattern:
-                            //   Socket: $BASE/agentfsd/ah-fs-snapshots-daemon
-                            //   Mount:  $BASE/agentfs
-                            //
-                            // Worktree-isolated pattern:
-                            //   Socket: $BASE/agentfsd/worktree-<hash>/ah-fs-snapshots-daemon
-                            //   Mount:  $BASE/agentfs-worktree-<hash>
-                            let derived_control = effective_socket
-                                .parent() // $BASE/agentfsd or $BASE/agentfsd/worktree-<hash>
-                                .and_then(|socket_dir| {
-                                    let dir_name = socket_dir.file_name()?.to_str()?;
-                                    if dir_name.starts_with("worktree-") {
-                                        // Worktree-isolated: socket_dir/.. is $BASE/agentfsd, so go up twice
-                                        let base = socket_dir.parent()?.parent()?;
-                                        Some(
-                                            base.join(format!("agentfs-{}", dir_name))
-                                                .join(".agentfs/control"),
-                                        )
-                                    } else {
-                                        // Old pattern: socket_dir is $BASE/agentfsd
-                                        let base = socket_dir.parent()?;
-                                        Some(base.join("agentfs/.agentfs/control"))
-                                    }
-                                });
-
-                            match derived_control {
-                                Some(ref fuse_control) if fuse_control.exists() => {
-                                    tracing::debug!(
-                                        target: "ah::sandbox::agentfs",
-                                        daemon_socket = %effective_socket.display(),
-                                        fuse_control = %fuse_control.display(),
-                                        "Derived FUSE control file from daemon socket path"
-                                    );
-                                    fuse_control.clone()
-                                }
-                                _ => {
-                                    // If we couldn't find the FUSE control file, keep the original socket
-                                    // (this may fail downstream, but preserves old behavior for debugging)
-                                    tracing::debug!(
-                                        target: "ah::sandbox::agentfs",
-                                        daemon_socket = %effective_socket.display(),
-                                        workspace_control = %workspace_control.display(),
-                                        derived_control = ?derived_control,
-                                        "Could not find FUSE control file, using daemon socket as-is"
-                                    );
-                                    effective_socket
-                                }
-                            }
+                    #[cfg(not(target_os = "windows"))]
+                    {
+                        // Export the supplied socket so downstream steps (hints, shim) see it.
+                        std::env::set_var("AGENTFS_INTERPOSE_SOCKET", &effective_socket);
+                        if let Some(parent) = effective_socket.parent() {
+                            std::env::set_var("AGENTFS_INTERPOSE_RUNTIME_DIR", parent);
                         }
-                    };
+                    }
+                    let effective_socket =
+                        normalize_agentfs_control_endpoint(workspace_path, &effective_socket);
+
+                    #[cfg(target_os = "windows")]
+                    {
+                        std::env::set_var("AGENTFS_CONTROL_PATH", &effective_socket);
+                    }
 
                     // Use existing daemon socket
                     tracing::info!(
@@ -1392,11 +1324,14 @@ pub async fn prepare_workspace_with_fallback(
                         Ok(workspace) => {
                             // Propagate the actual socket/runtime into the parent env so the
                             // shim sees it even if the original env lacked these vars.
-                            if effective_socket != socket_path {
-                                std::env::set_var("AGENTFS_INTERPOSE_SOCKET", &effective_socket);
-                            }
-                            if let Some(parent) = effective_socket.parent() {
-                                std::env::set_var("AGENTFS_INTERPOSE_RUNTIME_DIR", parent);
+                            #[cfg(not(target_os = "windows"))]
+                            {
+                                if effective_socket != socket_path {
+                                    std::env::set_var("AGENTFS_INTERPOSE_SOCKET", &effective_socket);
+                                }
+                                if let Some(parent) = effective_socket.parent() {
+                                    std::env::set_var("AGENTFS_INTERPOSE_RUNTIME_DIR", parent);
+                                }
                             }
                             tracing::info!(
                                 target: "ah::sandbox::agentfs",
@@ -1480,7 +1415,13 @@ pub async fn prepare_workspace_with_fallback(
                                         mode = ?mode,
                                         exec_path = %workspace.exec_path.display(),
                                         cleanup_token = %workspace.cleanup_token,
-                                        transport = if cfg!(target_os = "linux") { "fuse" } else { "interpose" },
+                                        transport = if cfg!(target_os = "linux") {
+                                            "fuse"
+                                        } else if cfg!(target_os = "windows") {
+                                            "winfsp"
+                                        } else {
+                                            "interpose"
+                                        },
                                         branch_reused = branch_id.is_some(),
                                         "Successfully prepared AgentFS sandbox workspace"
                                     );
@@ -1501,10 +1442,8 @@ pub async fn prepare_workspace_with_fallback(
                 }
                 return Err(anyhow::anyhow!(
                     "AgentFS provider explicitly requested but not available or failed to initialize. \
-                     Troubleshooting hints: \
-                     1. Ensure daemon is running: just start-ah-fs-snapshots-daemon \
-                     2. Check mount: ls /tmp/agentfs/.agentfs/control \
-                     3. View daemon logs: just check-ah-fs-snapshots-daemon"
+                     Check that an AgentFS control endpoint is available for this platform \
+                     (for Windows WinFSP mounts, this is typically <drive>:\\.agentfs\\control)."
                 ));
             }
             #[cfg(not(feature = "agentfs"))]
@@ -3303,6 +3242,75 @@ pub fn parse_bool_flag(s: &str) -> Result<bool> {
             "Invalid boolean value: '{}'. Expected yes/no, true/false, or 1/0",
             s
         )),
+    }
+}
+
+/// Normalize an AgentFS control endpoint path for the current platform.
+fn normalize_agentfs_control_endpoint(workspace_path: &Path, endpoint: &Path) -> PathBuf {
+#[cfg(target_os = "linux")]
+    {
+        let workspace_control = workspace_path.join(".agentfs/control");
+        if workspace_control.exists() {
+            return workspace_control;
+        }
+
+        let derived_control = endpoint.parent().and_then(|socket_dir| {
+            let dir_name = socket_dir.file_name()?.to_str()?;
+            if dir_name.starts_with("worktree-") {
+                let base = socket_dir.parent()?.parent()?;
+                Some(
+                    base.join(format!("agentfs-{}", dir_name))
+                        .join(".agentfs/control"),
+                )
+            } else {
+                let base = socket_dir.parent()?;
+                Some(base.join("agentfs/.agentfs/control"))
+            }
+        });
+
+        if let Some(fuse_control) = derived_control {
+            if fuse_control.exists() {
+                return fuse_control;
+            }
+        }
+        return endpoint.to_path_buf();
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let endpoint_str = endpoint.to_string_lossy();
+        if endpoint_str.ends_with("\\.agentfs\\control") || endpoint_str.ends_with("/.agentfs/control")
+        {
+            return endpoint.to_path_buf();
+        }
+
+        let workspace_control = workspace_path.join(".agentfs").join("control");
+        if workspace_control.exists() {
+            return workspace_control;
+        }
+
+        let drive = endpoint_str.trim_end_matches('\\').trim_end_matches('/');
+        let drive = drive.trim_end_matches(':');
+        if drive.len() == 1 {
+            let mut chars = drive.chars();
+            if chars.next().map(|c| c.is_ascii_alphabetic()).unwrap_or(false) {
+                return PathBuf::from(format!("{}:\\.agentfs\\control", drive));
+            }
+        }
+
+        if endpoint.is_dir() {
+            let candidate = endpoint.join(".agentfs").join("control");
+            if candidate.exists() {
+                return candidate;
+            }
+        }
+        return endpoint.to_path_buf();
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    {
+        let _ = workspace_path;
+        endpoint.to_path_buf()
     }
 }
 
