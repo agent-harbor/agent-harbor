@@ -91,6 +91,8 @@ in makeTest {
           name = "agent_harbor";
           user = "agent-harbor";
           maxConnections = 100;
+          # Disable SSL for basic test (no certificates configured)
+          enableSSL = false;
         };
       };
     };
@@ -105,6 +107,8 @@ in makeTest {
           maxConnections = 200;
           sharedBuffers = "2GB";
           effectiveCacheSize = "6GB";
+          # Disable SSL for test (no certificates configured)
+          enableSSL = false;
         };
         pgbouncer = {
           enable = true;
@@ -127,6 +131,8 @@ in makeTest {
           effectiveCacheSize = "12GB";
           workMem = "64MB";
           maintenanceWorkMem = "512MB";
+          # Disable SSL for test (no certificates configured)
+          enableSSL = false;
         };
         pgbouncer = {
           enable = true;
@@ -138,6 +144,8 @@ in makeTest {
           enable = true;
           retentionFull = 2;
           retentionDiff = 7;
+          # Disable encryption for test (no passphrase configured)
+          encryption.enable = false;
         };
         monitoring = {
           enable = true;

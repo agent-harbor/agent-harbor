@@ -80,8 +80,8 @@ let
     listen_addr = ${cfg.pgbouncer.listenAddress}
     listen_port = ${toString cfg.pgbouncer.port}
     unix_socket_dir = ${cfg.pgbouncer.socketDir}
-    auth_type = trust
-    auth_file = ${pgbouncerUserlist}
+    auth_type = hba
+    auth_hba_file = ${pgbouncerHbaFile}
     pool_mode = ${cfg.pgbouncer.poolMode}
     max_client_conn = ${toString cfg.pgbouncer.maxClientConn}
     default_pool_size = ${toString cfg.pgbouncer.defaultPoolSize}
@@ -102,12 +102,22 @@ let
     admin_users = postgres
   '';
 
-  # PgBouncer userlist file (for auth_file)
-  # Format: "username" "password" or "username" ""
-  # We use trust auth on unix socket, but auth_file is required
-  pgbouncerUserlist = pkgs.writeText "userlist.txt" ''
-    "agent-harbor" ""
-    "postgres" ""
+  # PgBouncer HBA configuration file
+  # Use HBA-style authentication matching PostgreSQL pg_hba.conf
+  # See: https://www.pgbouncer.org/config.html#auth_hba_file
+  pgbouncerHbaFile = pkgs.writeText "pgbouncer_hba.conf" ''
+    # TYPE  DATABASE   USER        ADDRESS        METHOD
+
+    # Local connections via Unix socket
+    # Use peer auth for postgres, password auth for other users
+    local   all        postgres                   peer
+    local   all        all                        scram-sha-256
+
+    # IPv4 local connections
+    host    all        all         127.0.0.1/32   scram-sha-256
+
+    # IPv6 local connections
+    host    all        all         ::1/128        scram-sha-256
   '';
 
   # pgBackRest configuration file
@@ -117,7 +127,9 @@ let
     repo1-path=${cfg.backup.repositoryPath}
     repo1-retention-full=${toString cfg.backup.retentionFull}
     repo1-retention-diff=${toString cfg.backup.retentionDiff}
-    log-level-console=info
+    ${lib.optionalString (cfg.backup.enable && cfg.backup.encryption.enable && cfg.backup.encryption.cipherType != "none") ''
+    repo1-cipher-type=${cfg.backup.encryption.cipherType}
+    ''}log-level-console=info
     log-level-file=debug
     start-fast=y
 
@@ -318,14 +330,17 @@ in {
 
       enableSSL = lib.mkOption {
         type = lib.types.bool;
-        default = false;
+        default = true;
         description = ''
           Enable SSL/TLS for PostgreSQL connections.
 
           When true, PostgreSQL will require SSL for remote connections.
-          Unix socket connections (local) remain unencrypted.
+          Unix socket connections (local) remain unencrypted but use peer auth.
 
           You must provide SSL certificates via the sslCert and sslKey options.
+
+          For production deployments, SSL is strongly recommended and enabled
+          by default. Set to false only for development/testing environments.
         '';
       };
 
@@ -479,6 +494,60 @@ in {
         '';
       };
 
+      encryption = {
+        enable = lib.mkOption {
+          type = lib.types.bool;
+          default = true;
+          description = ''
+            Enable encryption for backups.
+
+            Strongly recommended for production deployments to protect
+            backup data at rest. Requires encryption.passphraseFile to
+            be set when enabled.
+
+            Uses AES-256-CBC encryption by default.
+          '';
+        };
+
+        cipherType = lib.mkOption {
+          type = lib.types.enum [ "aes-256-cbc" "none" ];
+          default = "aes-256-cbc";
+          description = ''
+            Encryption cipher for backups.
+
+            - aes-256-cbc: AES-256 encryption in CBC mode (recommended)
+            - none: No encryption (not recommended for production)
+
+            Default: aes-256-cbc
+          '';
+        };
+
+        passphraseFile = lib.mkOption {
+          type = lib.types.nullOr lib.types.path;
+          default = null;
+          example = "/run/secrets/pgbackrest-passphrase";
+          description = ''
+            Path to file containing the backup encryption passphrase.
+
+            This file should contain a single line with the encryption passphrase.
+            The file must be readable by the postgres user.
+
+            IMPORTANT: Keep this passphrase secure and backed up separately.
+            Without it, encrypted backups cannot be restored.
+
+            Example with sops-nix:
+              services.agent-harbor.postgresql.backup.encryption.passphraseFile =
+                config.sops.secrets."pgbackrest-passphrase".path;
+
+              sops.secrets."pgbackrest-passphrase" = {
+                owner = "postgres";
+                group = "postgres";
+                mode = "0400";
+              };
+          '';
+        };
+      };
+
       schedule = {
         full = lib.mkOption {
           type = lib.types.str;
@@ -561,6 +630,16 @@ in {
           Increase maxConnections or reduce defaultPoolSize.
         '';
       }
+      {
+        assertion = !cfg.backup.enable || !cfg.backup.encryption.enable ||
+                    cfg.backup.encryption.cipherType == "none" ||
+                    cfg.backup.encryption.passphraseFile != null;
+        message = ''
+          Backup encryption is enabled but encryption.passphraseFile is not set.
+          Provide a path to a file containing the encryption passphrase, or
+          disable encryption by setting backup.encryption.enable = false.
+        '';
+      }
     ];
 
     # PostgreSQL service configuration
@@ -635,6 +714,8 @@ in {
         ssl_cert_file = cfg.database.sslCert;
         ssl_key_file = cfg.database.sslKey;
         ssl_prefer_server_ciphers = true;
+        ssl_min_protocol_version = "TLSv1.2";
+        ssl_ciphers = "HIGH:!aNULL:!MD5";
       } // lib.optionalAttrs cfg.backup.enable {
         # Enable WAL archiving for pgBackRest
         archive_mode = "on";
@@ -645,8 +726,10 @@ in {
       authentication = lib.mkOverride 10 ''
         # TYPE  DATABASE        USER            ADDRESS                 METHOD
 
-        # Local connections via Unix socket (trust for simplicity)
-        local   all             all                                     trust
+        # Local connections via Unix socket
+        # Use peer auth for postgres superuser, scram-sha-256 for other users
+        local   all             postgres                                peer
+        local   all             all                                     scram-sha-256
 
         # IPv4 local connections
         host    all             all             127.0.0.1/32            scram-sha-256
@@ -697,6 +780,10 @@ in {
       wants = [ "postgresql.service" ];
       wantedBy = [ "multi-user.target" ];
 
+      environment = lib.mkIf (cfg.backup.encryption.enable && cfg.backup.encryption.passphraseFile != null) {
+        PGBACKREST_REPO1_CIPHER_PASS_FILE = cfg.backup.encryption.passphraseFile;
+      };
+
       serviceConfig = {
         Type = "oneshot";
         User = "postgres";
@@ -725,6 +812,10 @@ in {
       after = [ "postgresql.service" "pgbackrest-stanza-create.service" ];
       wants = [ "postgresql.service" ];
 
+      environment = lib.mkIf (cfg.backup.encryption.enable && cfg.backup.encryption.passphraseFile != null) {
+        PGBACKREST_REPO1_CIPHER_PASS_FILE = cfg.backup.encryption.passphraseFile;
+      };
+
       serviceConfig = {
         Type = "oneshot";
         User = "postgres";
@@ -747,6 +838,10 @@ in {
       after = [ "postgresql.service" "pgbackrest-stanza-create.service" ];
       wants = [ "postgresql.service" ];
 
+      environment = lib.mkIf (cfg.backup.encryption.enable && cfg.backup.encryption.passphraseFile != null) {
+        PGBACKREST_REPO1_CIPHER_PASS_FILE = cfg.backup.encryption.passphraseFile;
+      };
+
       serviceConfig = {
         Type = "oneshot";
         User = "postgres";
@@ -768,6 +863,10 @@ in {
       description = "pgBackRest incremental backup for Agent Harbor";
       after = [ "postgresql.service" "pgbackrest-stanza-create.service" ];
       wants = [ "postgresql.service" ];
+
+      environment = lib.mkIf (cfg.backup.encryption.enable && cfg.backup.encryption.passphraseFile != null) {
+        PGBACKREST_REPO1_CIPHER_PASS_FILE = cfg.backup.encryption.passphraseFile;
+      };
 
       serviceConfig = {
         Type = "oneshot";
