@@ -86,6 +86,7 @@ export type {
   PlanStatus,
   SessionTurnCompleteEvent,
   SessionDiffEvent,
+  SessionErrorEvent,
   OutputMetrics,
   PipelineStage,
   SessionEventHandler,
@@ -122,4 +123,5 @@ export {
   isPlanEvent,
   isTurnCompleteEvent,
   isDiffEvent,
+  isErrorEvent,
 } from './types.js';

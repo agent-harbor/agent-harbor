@@ -27,6 +27,7 @@ import type {
   SessionPlanEntry,
   SessionTurnCompleteEvent,
   SessionDiffEvent,
+  SessionErrorEvent,
   OutputMetrics,
   PipelineStage,
 } from '../src/types.js';
@@ -42,6 +43,7 @@ import {
   isPlanEvent,
   isTurnCompleteEvent,
   isDiffEvent,
+  isErrorEvent,
 } from '../src/types.js';
 
 // =============================================================================
@@ -171,6 +173,13 @@ const sampleDiffEvent: SessionDiffEvent = {
   ts: '2026-01-20T10:00:11Z',
 };
 
+const sampleErrorEvent: SessionErrorEvent = {
+  type: 'error',
+  sessionId: 'session-123',
+  message: 'Agent encountered an unexpected error during execution',
+  ts: '2026-01-20T10:00:13Z',
+};
+
 const sampleTruncatedDiffEvent: SessionDiffEvent = {
   type: 'diff',
   sessionId: 'session-123',
@@ -202,6 +211,7 @@ describe('SessionEvent Type Guards', () => {
     samplePlanEvent,
     sampleTurnCompleteEvent,
     sampleDiffEvent,
+    sampleErrorEvent,
   ];
 
   describe('isStatusEvent', () => {
@@ -346,6 +356,19 @@ describe('SessionEvent Type Guards', () => {
       }
     });
   });
+
+  describe('isErrorEvent', () => {
+    it('returns true for error events', () => {
+      expect(isErrorEvent(sampleErrorEvent)).toBe(true);
+    });
+
+    it('returns false for other event types', () => {
+      const nonErrorEvents = allEvents.filter(e => e.type !== 'error');
+      for (const event of nonErrorEvents) {
+        expect(isErrorEvent(event)).toBe(false);
+      }
+    });
+  });
 });
 
 // =============================================================================
@@ -461,6 +484,15 @@ describe('SSE Event Parsing', () => {
       if (isDiffEvent(parsed)) {
         expect(parsed.path).toBe('/src/utils.ts');
         expect(parsed.truncated).toBe(false);
+      }
+    });
+
+    it('parses error event from JSON', () => {
+      const json = JSON.stringify(sampleErrorEvent);
+      const parsed = parseSSEEvent(json);
+      expect(isErrorEvent(parsed)).toBe(true);
+      if (isErrorEvent(parsed)) {
+        expect(parsed.message).toContain('unexpected error');
       }
     });
   });
@@ -792,6 +824,7 @@ describe('Backwards Compatibility', () => {
       samplePlanEvent,
       sampleTurnCompleteEvent,
       sampleDiffEvent,
+      sampleErrorEvent,
     ];
 
     for (const event of events) {
@@ -809,6 +842,8 @@ describe('Backwards Compatibility', () => {
         expect(event.input_tokens).toBeDefined();
       } else if (isDiffEvent(event)) {
         expect(event.path).toBeDefined();
+      } else if (isErrorEvent(event)) {
+        expect(event.message).toBeDefined();
       }
     }
   });
@@ -982,5 +1017,19 @@ describe('test_typescript_types_match_rust_contract', () => {
     expect('exit_code' in event).toBe(true);
     expect('output_metrics' in event).toBe(true);
     expect('pipeline_stages' in event).toBe(true);
+  });
+
+  it('SessionErrorEvent includes all Rust contract fields', () => {
+    const event: SessionErrorEvent = {
+      type: 'error',
+      sessionId: 'session-123',
+      message: 'Something went wrong',
+      ts: '2026-01-20T12:00:00Z',
+    };
+
+    expect(event.type).toBe('error');
+    expect('sessionId' in event).toBe(true);
+    expect('message' in event).toBe(true);
+    expect('ts' in event).toBe(true);
   });
 });

@@ -445,31 +445,29 @@ export class ApiClient {
 
     const eventSource = new EventSource(`${this.baseUrl}/sessions/${id}/events`);
 
-    // Handle all event types sent by the server
-    const handleEvent = (event: MessageEvent<string>) => {
+    // The Rust REST server sends all SessionEvent variants as SSE events with
+    // event type "session" (see crates/ah-rest-server/src/handlers/sessions.rs).
+    // The JSON payload contains a "type" discriminator field produced by
+    // serde's `#[serde(tag = "type", rename_all = "snake_case")]` on the
+    // SessionEvent enum. We parse that JSON and forward it directly -- the
+    // `type` field inside the JSON IS the discriminator, so we must NOT
+    // overwrite it with the SSE event name.
+    const handleSessionEvent = (event: MessageEvent<string>) => {
       try {
-        const parsedData = JSON.parse(event.data) as Record<string, unknown>;
-        // Add type field based on SSE event type for discriminated union
-        const data = {
-          ...parsedData,
-          type: event.type,
-        } as Parameters<SessionEventHandler>[0];
+        const data = JSON.parse(event.data) as Parameters<SessionEventHandler>[0];
         onEvent(data);
       } catch (error) {
         console.error('Failed to parse SSE event:', error);
       }
     };
 
-    // Listen for specific event types
-    eventSource.addEventListener('status', handleEvent);
-    eventSource.addEventListener('thinking', handleEvent);
-    eventSource.addEventListener('tool_execution', handleEvent);
-    eventSource.addEventListener('file_edit', handleEvent);
-    eventSource.addEventListener('progress', handleEvent);
-    eventSource.addEventListener('log', handleEvent);
+    // Primary listener: the Rust server emits all session events with
+    // SSE event type "session".
+    eventSource.addEventListener('session', handleSessionEvent);
 
-    // Fallback for generic messages
-    eventSource.onmessage = handleEvent;
+    // Fallback: also handle unnamed messages (for mock servers or future
+    // SSE implementations that send events without a named event type).
+    eventSource.onmessage = handleSessionEvent;
 
     eventSource.onerror = error => {
       console.error('SSE connection error:', error);
