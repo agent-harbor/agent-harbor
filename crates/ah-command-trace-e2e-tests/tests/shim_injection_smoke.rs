@@ -4,8 +4,6 @@
 use ah_command_trace_server::test_utils::TestServer;
 use ci_skip_tracker::skip_in_ci_async;
 use serial_test::serial;
-use ci_skip_tracker::skip_in_ci_async;
-use serial_test::serial;
 use std::io::{self, Write};
 use std::path::PathBuf;
 use tempfile::TempDir;
