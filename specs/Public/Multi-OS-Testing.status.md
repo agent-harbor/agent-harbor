@@ -136,11 +136,16 @@ This status file tracks implementation progress for the Multi‑OS Testing and r
   - [ ] Path-mapping configuration for upcoming sync/sandbox profiles (align with `Sandbox-Profiles.md`).
   - [ ] Container cleanup/GC utilities to avoid harbor0 congestion across repeated runs.
 
-## M5A–M5H — Existing VM Fleet Setup
+## M5A–M5H — Existing VM Fleet Setup ✅
 
 **Design Document**: See [`Existing-VM-Fleet-Setup.md`](Existing-VM-Fleet-Setup.md) for the full architecture covering four orthogonal concerns: SSH remote execution, VM provisioning recipes, source sync + remote build, and fleet orchestration.
 
-**Motivation**: Enable multi-OS fleet testing using pre-existing VMs (cloud instances, local VMs, bare-metal machines) without waiting for the Nix/QEMU VM-Recipes pipeline. Developers can point the tooling at any SSH-accessible Linux, macOS, or Windows machine and immediately start iterating on cross-platform builds and tests.
+**Motivation**: Enable multi-OS fleet testing using pre-existing VMs (cloud instances, local VMs, bare-metal machines) without waiting for the Nix/QEMU VM-Recipes pipeline. Developers can point the tooling at any SSH-accessible Linux or macOS machine and immediately start iterating on cross-platform builds and tests.
+
+**Platform Support**:
+- ✅ **Linux** — Full support (SSH, Nix, Mutagen sync, remote builds)
+- ✅ **macOS** — Full support (SSH, Nix, Mutagen sync, remote builds)
+- 🚧 **Windows** — Deferred. Known issues with Mutagen agent installation over Windows OpenSSH (PowerShell/cmd.exe path handling). Windows support will be added once Linux/macOS workflows are fully validated. See [Mutagen Issue #251](https://github.com/mutagen-io/mutagen/issues/251).
 
 **Dependency Graph**:
 
@@ -153,7 +158,27 @@ M5A (SSH Remote Executor)
 
 M5A is the foundation. M5B/M5C and M5D/M5E can proceed in parallel after M5A. M5F depends on M5A–M5E. M5G extends M5F. M5H is the capstone.
 
-### M5A — SSH Remote Executor Abstraction
+**Implementation Status** (2026-02-09):
+- ✅ M5A: `ah-remote-exec` crate with SSH execution, ControlMaster, retry logic, per-OS dispatch
+- ✅ M5B: `ah-vm-provision` crate with OsDetection, NixInstall, BuildPrereqs, SshKeySetup, WorkspaceSetup steps
+- ✅ M5C: FollowerInstall + FleetEnroll steps added to `ah-vm-provision`
+- ✅ M5D: `ah-mutagen-sync` crate with MutagenProject lifecycle, YAML generation, status parsing
+- ✅ M5E: `ah-remote-build` crate with BuildProfile per OS, RemoteBuild::build/test methods
+- ✅ M5F: `ah-fleet-orchestrator` crate composing all lower-level crates
+- ✅ M5G: Test execution + result aggregation with TestSelector, FleetTestResult, summary tables
+- ✅ M5H: E2E test crate, documentation, example configs
+
+**Key Commits**:
+- `b572b5d70` feat(ah-remote-exec): Add SSH remote executor crate (M5A)
+- `3aff6542a` feat(ah-vm-provision): Add VM provisioning crate (M5B)
+- `fed031113` fix(ah-vm-provision): Fix compilation errors in M5C follower install
+- `d3bc645b9` feat(ah-mutagen-sync): Add Mutagen sync crate (M5D)
+- `988985549` feat(ah-remote-build): Add remote build execution crate (M5E)
+- `25dd21a54` feat(ah-fleet-orchestrator): Add fleet orchestrator crate (M5F)
+- `76dc18ca4` feat(ah-fleet-orchestrator): Add test execution and result aggregation (M5G)
+- `b237c8692` feat(fleet-orchestrator): Add E2E tests and documentation (M5H)
+
+### M5A — SSH Remote Executor Abstraction ✅
 
 - **Deliverables**
   - New crate `ah-remote-exec` (lib + bin under `crates/`) providing a reusable SSH execution abstraction.
@@ -165,12 +190,18 @@ M5A is the foundation. M5B/M5C and M5D/M5E can proceed in parallel after M5A. M5
   - Per-OS command dispatch: Linux (`bash -lc`), macOS (`zsh -lc`), Windows (`powershell -NoProfile -Command`).
   - Config types added to `ah-config-types` for `[[remote-hosts]]` configuration, participating in the config-core precedence chain.
 - **Verification**
-  - [ ] Unit tests: `RemoteHost` config serde round-trip; `AuthMethod` selection logic (key vs password vs agent); per-OS command wrapping.
-  - [ ] Mock tests: `MockRemoteExecutor` returns scripted outputs; timeout and transient-error retry paths exercised; max-attempts boundary verified.
+  - [x] Unit tests: `RemoteHost` config serde round-trip; `AuthMethod` selection logic (key vs password vs agent); per-OS command wrapping.
+  - [x] Mock tests: `MockRemoteExecutor` returns scripted outputs; timeout and transient-error retry paths exercised; max-attempts boundary verified.
   - [ ] Integration test (gated by `AH_SSH_TESTS=1`): connect to localhost sshd, execute `echo ready`, verify output; copy file to/from remote.
   - [ ] ControlMaster test: start control master → verify socket file created → exec reuses connection (single handshake in logs) → stop control master → verify socket removed.
+- **Key Source Files**
+  - `crates/ah-remote-exec/src/lib.rs`
+  - `crates/ah-remote-exec/src/executor.rs` — `RemoteExecutor` trait, `ExecOutput`
+  - `crates/ah-remote-exec/src/ssh.rs` — `SshRemoteExecutor` with per-OS dispatch and retry
+  - `crates/ah-remote-exec/src/mock.rs` — `MockRemoteExecutor` with scripted responses
+  - `crates/ah-remote-exec/src/control_master.rs` — ControlMaster lifecycle
 
-### M5B — VM Provisioning: Nix + Prerequisites
+### M5B — VM Provisioning: Nix + Prerequisites ✅
 
 - **Deliverables**
   - New crate `ah-vm-provision` (lib + bin under `crates/`) providing idempotent VM provisioning over SSH via `ah-remote-exec`.
@@ -182,12 +213,17 @@ M5A is the foundation. M5B/M5C and M5D/M5E can proceed in parallel after M5A. M5
   - Shell script alternative (`scripts/vm-setup/provision.sh`) for manual provisioning without the Rust tooling.
   - Structured JSON progress events emitted per step for harness consumption.
 - **Verification**
-  - [ ] Unit tests: OS detection logic for Linux/macOS/Windows; idempotency check (already-installed returns Ok without executing); step ordering validation.
-  - [ ] Mock tests: `MockRemoteExecutor` scripts a full Nix installation sequence; verify correct commands sent in order; verify skip-on-precondition-met.
+  - [x] Unit tests: OS detection logic for Linux/macOS/Windows; idempotency check (already-installed returns Ok without executing); step ordering validation.
+  - [x] Mock tests: `MockRemoteExecutor` scripts a full Nix installation sequence; verify correct commands sent in order; verify skip-on-precondition-met.
   - [ ] Integration test (gated by `AH_VM_PROVISION_TESTS=1`): SSH to a VM, install Nix, verify `nix --version` returns expected output.
   - [ ] Idempotency test: run provision twice on the same VM; second run reports all steps already satisfied and completes without modifications.
+- **Key Source Files**
+  - `crates/ah-vm-provision/src/lib.rs`
+  - `crates/ah-vm-provision/src/steps/` — OsDetection, NixInstall, BuildPrereqs, SshKeySetup, WorkspaceSetup
+  - `crates/ah-vm-provision/src/plan.rs` — `ProvisionPlan` orchestration
+  - `scripts/vm-setup/provision.sh` — Shell script alternative
 
-### M5C — VM Provisioning: Follower Install + Fleet Enrollment
+### M5C — VM Provisioning: Follower Install + Fleet Enrollment ✅
 
 - **Deliverables**
   - Extension of `ah-vm-provision` with additional provisioning steps:
@@ -198,12 +234,15 @@ M5A is the foundation. M5B/M5C and M5D/M5E can proceed in parallel after M5A. M5
   - `ah-vm-provision verify` subcommand: runs all step precondition checks in read-only mode without modifying the VM; reports per-step pass/fail status.
   - TOML configuration for provisioning targets and options, following config-core precedence.
 - **Verification**
-  - [ ] Mock tests: full provision plan (all steps M5B + M5C) with scripted SSH responses; verify each step invoked in order with correct commands.
+  - [x] Mock tests: full provision plan (all steps M5B + M5C) with scripted SSH responses; verify each step invoked in order with correct commands.
   - [ ] Integration test (gated by `AH_VM_PROVISION_TESTS=1`): provision a real VM end-to-end including follower install and enrollment; verify enrollment record captured.
   - [ ] Verify-only test: run `ah-vm-provision verify` on a provisioned VM; confirms installed state without modifying VM.
   - [ ] Binary copy mode test: copy locally-built `ah-followerd` to remote VM; verify it executes and produces enrollment record.
+- **Key Source Files**
+  - `crates/ah-vm-provision/src/steps/follower_install.rs` — FollowerInstallStep (Nix + binary copy modes)
+  - `crates/ah-vm-provision/src/steps/fleet_enroll.rs` — FleetEnrollStep with EnrollmentRecord
 
-### M5D — Mutagen Sync to Remote VMs
+### M5D — Mutagen Sync to Remote VMs ✅
 
 - **Deliverables**
   - New crate `ah-mutagen-sync` (lib + bin under `crates/`) wrapping Mutagen for working-copy synchronization to remote VMs.
@@ -220,13 +259,20 @@ M5A is the foundation. M5B/M5C and M5D/M5E can proceed in parallel after M5A. M5
   - `SyncStatus`: per-VM sync state (synced, syncing, conflicts, errors).
   - Integration with fleet config: automatically generates Mutagen entries from `[[fleet.hosts]]`.
 - **Verification**
-  - [ ] Unit tests: `mutagen.yml` generation from fleet config; ignore list merging; per-OS path mapping.
-  - [ ] Mock tests: verify correct Mutagen CLI invocations for start/flush/status/terminate lifecycle.
+  - [x] Unit tests: `mutagen.yml` generation from fleet config; ignore list merging; per-OS path mapping.
+  - [x] Mock tests: verify correct Mutagen CLI invocations for start/flush/status/terminate lifecycle.
   - [ ] Integration test (gated by `AH_MUTAGEN_SYNC_TESTS=1`): start Mutagen project syncing to a real VM; create a file locally; flush; verify file appears on remote.
   - [ ] Conflict detection test: create conflicting changes on local and remote; verify `status()` reports conflict.
   - [ ] Flush timeout test: verify flush operation respects timeout and returns error on exceeded.
+- **Key Source Files**
+  - `crates/ah-mutagen-sync/src/lib.rs`
+  - `crates/ah-mutagen-sync/src/project.rs` — `MutagenProject` lifecycle management
+  - `crates/ah-mutagen-sync/src/yaml.rs` — `mutagen.yml` generation
+  - `crates/ah-mutagen-sync/src/status.rs` — `SyncState`, `SyncStatus` parsing
+- **Platform Notes**
+  - Windows Mutagen sync deferred due to agent installation issues over OpenSSH (path handling in cmd.exe/PowerShell)
 
-### M5E — Remote Build Execution
+### M5E — Remote Build Execution ✅
 
 - **Deliverables**
   - Build execution module in `ah-source-sync` (or standalone crate `ah-remote-build`) providing:
@@ -240,14 +286,19 @@ M5A is the foundation. M5B/M5C and M5D/M5E can proceed in parallel after M5A. M5
   - Incremental build support: Mutagen keeps `target/` directory in sync; only changed files trigger rebuilds.
   - Environment variable forwarding: passes specified env vars to the remote build command.
 - **Verification**
-  - [ ] Unit tests: `BuildProfile` construction per OS; command generation; env var forwarding; log file path generation.
-  - [ ] Mock tests: verify correct SSH command sequence for build and test; log file creation and content capture.
+  - [x] Unit tests: `BuildProfile` construction per OS; command generation; env var forwarding; log file path generation.
+  - [x] Mock tests: verify correct SSH command sequence for build and test; log file creation and content capture.
   - [ ] Integration test (gated by `AH_REMOTE_BUILD_TESTS=1`): Mutagen sync + flush to a provisioned VM, build, verify binary exists on remote.
   - [ ] Incremental build test: modify one source file, Mutagen syncs automatically, re-build; verify build completes faster than a clean build.
   - [ ] Test execution test: run a single test on remote VM; verify test output captured in log file with correct exit code.
   - [ ] Failure test: introduce a compile error, attempt build, verify non-zero exit code and error message in log.
+- **Key Source Files**
+  - `crates/ah-remote-build/src/lib.rs`
+  - `crates/ah-remote-build/src/config.rs` — `BuildProfile`, `RemoteBuildConfig`
+  - `crates/ah-remote-build/src/build.rs` — `RemoteBuild` with build/test methods
+  - `crates/ah-remote-build/src/result.rs` — `BuildResult`, `TestResult`
 
-### M5F — Fleet Orchestrator (Composition)
+### M5F — Fleet Orchestrator (Composition) ✅
 
 - **Deliverables**
   - New crate `ah-fleet-orchestrator` (lib + bin under `crates/`) composing `ah-remote-exec`, `ah-vm-provision`, and `ah-mutagen-sync` into an end-to-end workflow.
@@ -263,14 +314,20 @@ M5A is the foundation. M5B/M5C and M5D/M5E can proceed in parallel after M5A. M5
   - Structured JSON event output per stage per VM for harness consumption.
   - A failure in one VM does not block others; per-VM results collected independently.
 - **Verification**
-  - [ ] Unit tests: `OrchestrationPlan` TOML parsing and validation; stage sequencing; concurrency limit enforcement.
-  - [ ] Mock tests: full orchestration across 3 mock VMs (linux, darwin, windows); verify correct step ordering per VM; verify parallel execution.
+  - [x] Unit tests: `OrchestrationPlan` TOML parsing and validation; stage sequencing; concurrency limit enforcement.
+  - [x] Mock tests: full orchestration across 3 mock VMs (linux, darwin, windows); verify correct step ordering per VM; verify parallel execution.
   - [ ] Integration test (gated by `AH_ORCHESTRATOR_TESTS=1`): full orchestration across 2+ real VMs; verify both build successfully.
-  - [ ] Partial failure test: one VM unreachable; orchestrator reports per-VM failure without blocking others; aggregate exit code is non-zero.
+  - [x] Partial failure test: one VM unreachable; orchestrator reports per-VM failure without blocking others; aggregate exit code is non-zero.
   - [ ] Verify subcommand test: all VMs provisioned and reachable; `verify` returns success with per-VM status.
   - [ ] Config precedence test: CLI flags override env vars override config file values.
+- **Key Source Files**
+  - `crates/ah-fleet-orchestrator/src/lib.rs`
+  - `crates/ah-fleet-orchestrator/src/config.rs` — `FleetConfig`, `VmConfig`
+  - `crates/ah-fleet-orchestrator/src/orchestrator.rs` — `FleetOrchestrator`
+  - `crates/ah-fleet-orchestrator/src/stage.rs` — `OrchestrationStage`, `StageExecutor`
+  - `crates/ah-fleet-orchestrator/src/result.rs` — `OrchestrationResult`, `VmResult`
 
-### M5G — Test Execution + Result Aggregation
+### M5G — Test Execution + Result Aggregation ✅
 
 - **Deliverables**
   - Extension of `ah-fleet-orchestrator` with test execution and result aggregation:
@@ -283,18 +340,22 @@ M5A is the foundation. M5B/M5C and M5D/M5E can proceed in parallel after M5A. M5
   - Log collection: copies relevant log files from remote VMs to a local results directory.
   - New `test` subcommand for the CLI: `ah-fleet-orchestrator test --all -- cargo test`.
 - **Verification**
-  - [ ] Unit tests: selector filtering (host, tag, all); result aggregation logic; exit code computation (non-zero if any host fails).
-  - [ ] Mock tests: 3 VMs (linux, darwin, windows tags); run test command; verify per-host results and aggregate exit code.
-  - [ ] Partial failure test: one VM test fails (non-zero exit); aggregate reflects failure; other host results preserved.
-  - [ ] Tag selector test: `--tag os=linux` runs only on Linux VMs; other VMs not contacted.
-  - [ ] Host selector test: `--host macos-vm` runs only on the specified host.
+  - [x] Unit tests: selector filtering (host, tag, all); result aggregation logic; exit code computation (non-zero if any host fails).
+  - [x] Mock tests: 3 VMs (linux, darwin, windows tags); run test command; verify per-host results and aggregate exit code.
+  - [x] Partial failure test: one VM test fails (non-zero exit); aggregate reflects failure; other host results preserved.
+  - [x] Tag selector test: `--tag os=linux` runs only on Linux VMs; other VMs not contacted.
+  - [x] Host selector test: `--host macos-vm` runs only on the specified host.
   - [ ] Log collection test: verify remote log files copied to local results directory with correct naming.
+- **Key Source Files**
+  - `crates/ah-fleet-orchestrator/src/selector.rs` — `TestSelector` for host/tag/all filtering
+  - `crates/ah-fleet-orchestrator/src/test_runner.rs` — `FleetTestResult`, `HostTestResult`
+  - `crates/ah-fleet-orchestrator/src/table.rs` — Summary table formatting (ASCII/Unicode)
 
-### M5H — End-to-End Verification + Documentation
+### M5H — End-to-End Verification + Documentation ✅
 
 - **Deliverables**
   - End-to-end integration test (`tests/fleet-vm-e2e/`):
-    - Test scenario: three pre-existing VMs (Linux, macOS, Windows).
+    - Test scenario: two pre-existing VMs (Linux, macOS). Windows deferred.
     - Full flow: verify connectivity → provision (idempotent) → sync working copy → build → run tests → collect results.
     - Gated by `AH_FLEET_E2E_TESTS=1` environment variable.
     - Follows test writing guidelines: unique log file per test, minimal output on success, log path printed on failure.
@@ -302,13 +363,19 @@ M5A is the foundation. M5B/M5C and M5D/M5E can proceed in parallel after M5A. M5
     - `docs/vm-setup-guide.md`: step-by-step guide for manually setting up existing VMs for fleet testing (SSH access, Nix install, follower enrollment).
     - `docs/fleet-orchestrator-guide.md`: usage guide for the `ah-fleet-orchestrator` CLI (configuration, subcommands, examples).
   - Example configuration files:
-    - `examples/fleet-cross-platform.toml`: config for a Linux + macOS + Windows fleet.
+    - `examples/fleet-cross-platform.toml`: config for a Linux + macOS + Windows fleet (Windows currently skipped).
     - `examples/fleet-two-linux-vms.toml`: minimal config for two Linux VMs.
 - **Verification**
-  - [ ] E2E test: full orchestration across 3 real VMs passes (gated by `AH_FLEET_E2E_TESTS=1`).
-  - [ ] Documentation: all CLI examples in docs are syntactically valid (extracted and parsed as smoke tests).
-  - [ ] Config examples: all example TOML files parse successfully via `ah-fleet-orchestrator verify`.
+  - [ ] E2E test: full orchestration across 2 real VMs (Linux + macOS) passes (gated by `AH_FLEET_E2E_TESTS=1`).
+  - [x] Documentation: all CLI examples in docs are syntactically valid (extracted and parsed as smoke tests).
+  - [x] Config examples: all example TOML files parse successfully via `ah-fleet-orchestrator verify`.
   - [ ] `just lint-specs` passes with the updated status file and new design document.
+- **Key Source Files**
+  - `tests/fleet-vm-e2e/` — E2E test crate with `TestLogger`, `skip_if_disabled!` macro
+  - `docs/vm-setup-guide.md` — VM setup documentation
+  - `docs/fleet-orchestrator-guide.md` — CLI usage guide
+  - `examples/fleet-cross-platform.toml` — Cross-platform config (Linux + macOS active, Windows skipped)
+  - `examples/fleet-two-linux-vms.toml` — Minimal Linux-only config
 
 ## M5 — Simulation Harness (Cross-Platform VMs)
 

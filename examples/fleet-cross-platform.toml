@@ -56,7 +56,7 @@ tags = ["linux", "primary", "build"]
 
 [[vms]]
 name = "vm-macbook-macos"
-hostname = "10.211.55.5"
+hostname = "10.211.55.6"
 username = "zahary"
 port = 22
 os = "macos"
@@ -64,25 +64,28 @@ workspace = "~/workspace/agent-harbor"
 tags = ["macos", "darwin", "secondary"]
 
 # ============================================================================
-# Windows VM Configuration
+# Windows VM Configuration (DEFERRED)
 # ============================================================================
-# This VM runs Windows with WSL2. SSH connects to the Windows host,
-# but build commands use WSL2 for Nix support.
-
-[[vms]]
-name = "vm-macbook-windows"
-hostname = "10.211.55.4"
-username = "zahary"
-port = 22
-os = "windows"
-workspace = "C:\\Users\\zahary\\workspace\\agent-harbor"
-tags = ["windows", "secondary"]
-
-# Windows requires special handling for commands
-[vms.build-overrides]
-# Use WSL for Nix-based builds
-build-command = "wsl -e bash -c 'cd ~/workspace/agent-harbor && nix develop -c cargo build'"
-test-command = "wsl -e bash -c 'cd ~/workspace/agent-harbor && nix develop -c cargo test'"
+# Windows support is deferred due to Mutagen agent installation issues over
+# Windows OpenSSH (path handling in cmd.exe/PowerShell).
+# See: https://github.com/mutagen-io/mutagen/issues/251
+#
+# Uncomment below once Windows Mutagen issues are resolved:
+#
+# [[vms]]
+# name = "vm-macbook-windows"
+# hostname = "10.211.55.4"
+# username = "zahary"
+# port = 22
+# os = "windows"
+# workspace = "C:\\Users\\zahary\\workspace\\agent-harbor"
+# tags = ["windows", "secondary"]
+#
+# # Windows requires special handling for commands
+# [vms.build-overrides]
+# # Use WSL for Nix-based builds
+# build-command = "wsl -e bash -c 'cd ~/workspace/agent-harbor && nix develop -c cargo build'"
+# test-command = "wsl -e bash -c 'cd ~/workspace/agent-harbor && nix develop -c cargo test'"
 
 # ============================================================================
 # Build Settings
