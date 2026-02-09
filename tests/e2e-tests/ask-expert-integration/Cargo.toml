@@ -23,6 +23,11 @@ name = "e2e_scenarios"
 path = "tests/e2e_scenarios.rs"
 harness = true
 
+[[test]]
+name = "browser_executable_tests"
+path = "tests/browser_executable_tests.rs"
+harness = true
+
 [dependencies]
 # Agent Harbor CLI (for types and utilities)
 ah-cli = { workspace = true }

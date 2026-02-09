@@ -340,14 +340,22 @@ impl MockRpcServer {
 }
 
 /// JSON-RPC request structure for parsing incoming requests.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct JsonRpcRequest {
     #[allow(dead_code)]
     pub jsonrpc: String,
     pub method: String,
-    #[allow(dead_code)]
     pub params: Option<serde_json::Value>,
     pub id: u64,
+}
+
+/// Result of a simulated RPC session that includes the captured request.
+#[derive(Debug)]
+pub struct SimulatedSessionResult {
+    /// The captured JSON-RPC request from the client.
+    pub request: JsonRpcRequest,
+    /// The full output that was written (ready notification, streaming events, response).
+    pub output: String,
 }
 
 /// Simulates a mock RPC server session for testing.
@@ -405,6 +413,76 @@ pub fn simulate_rpc_session<R: BufRead, W: Write>(
         .map_err(|e| TestError::MockServer(format!("Failed to flush: {}", e)))?;
 
     Ok(())
+}
+
+/// Simulates a mock RPC server session and captures the incoming request.
+///
+/// This variant of `simulate_rpc_session` returns the captured request along with
+/// the session output, which is useful for testing that specific parameters
+/// (like `browserExecutable`) are passed correctly.
+///
+/// # Arguments
+///
+/// * `server` - The mock RPC server configuration
+/// * `reader` - Input stream to read the JSON-RPC request from
+/// * `writer` - Output stream to write responses and notifications to
+///
+/// # Returns
+///
+/// A `SimulatedSessionResult` containing the captured request and full output.
+pub fn simulate_rpc_session_capturing<R: BufRead, W: Write>(
+    server: &MockRpcServer,
+    reader: &mut R,
+    writer: &mut W,
+) -> Result<SimulatedSessionResult> {
+    // Send ready notification
+    if server.should_send_ready() {
+        writeln!(writer, "{}", server.ready_notification())
+            .map_err(|e| TestError::MockServer(format!("Failed to write ready: {}", e)))?;
+        writer
+            .flush()
+            .map_err(|e| TestError::MockServer(format!("Failed to flush: {}", e)))?;
+    }
+
+    // Read request
+    let mut line = String::new();
+    reader
+        .read_line(&mut line)
+        .map_err(|e| TestError::MockServer(format!("Failed to read request: {}", e)))?;
+
+    let request: JsonRpcRequest = serde_json::from_str(&line)
+        .map_err(|e| TestError::Protocol(format!("Invalid JSON-RPC request: {}", e)))?;
+
+    // Apply response delay if configured
+    if let Some(delay) = server.response_delay() {
+        std::thread::sleep(delay);
+    }
+
+    // Send streaming notifications
+    for notification in server.streaming_notifications() {
+        writeln!(writer, "{}", notification)
+            .map_err(|e| TestError::MockServer(format!("Failed to write notification: {}", e)))?;
+        writer
+            .flush()
+            .map_err(|e| TestError::MockServer(format!("Failed to flush: {}", e)))?;
+    }
+
+    // Send response
+    let response = server.response_for(&request.method, request.id);
+    writeln!(writer, "{}", response)
+        .map_err(|e| TestError::MockServer(format!("Failed to write response: {}", e)))?;
+    writer
+        .flush()
+        .map_err(|e| TestError::MockServer(format!("Failed to flush: {}", e)))?;
+
+    // Capture output from writer (this requires the writer to support reading back)
+    // For Vec<u8> writers, we can't easily get the output here, so callers should
+    // convert their writer to a string after this function returns.
+    // We return an empty output here; the caller is responsible for reading the writer.
+    Ok(SimulatedSessionResult {
+        request,
+        output: String::new(), // Caller should read from their writer
+    })
 }
 
 #[cfg(test)]

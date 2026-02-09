@@ -79,7 +79,10 @@ pub mod test_harness;
 use std::path::PathBuf;
 
 // Re-export commonly used types
-pub use mock_server::{MockResponse, MockRpcServer, MockRpcServerConfig};
+pub use mock_server::{
+    JsonRpcRequest, MockResponse, MockRpcServer, MockRpcServerConfig, SimulatedSessionResult,
+    simulate_rpc_session_capturing,
+};
 pub use scenarios::{Scenario, ScenarioBuilder};
 pub use test_harness::{TestHarness, TestHarnessConfig};
 
