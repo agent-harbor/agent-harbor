@@ -6,12 +6,15 @@
 // fork/exec hop.
 
 use ah_command_trace_e2e_tests::{find_shim_path, platform::inject_shim_and_run};
-use ah_command_trace_proto::{CommandChunk, Request};
+#[cfg(not(windows))]
+use ah_command_trace_proto::CommandChunk;
+use ah_command_trace_proto::Request;
 use ah_command_trace_server::test_utils::TestServer;
 use tempfile::TempDir;
 use tokio::task::JoinHandle;
 use tokio::time::{Duration, sleep};
 
+#[cfg(not(windows))]
 fn chunk_contains(requests: &[Request], needle: &str) -> bool {
     requests.iter().any(|r| {
         if let Request::CommandChunk(CommandChunk { data, .. }) = r {
