@@ -50,6 +50,7 @@ impl std::fmt::Display for ResearchService {
 /// browser-profile = "research-agent"
 /// timeout = 600
 /// stream = true
+/// browser-executable = "/usr/bin/chromium"
 /// ```
 ///
 /// Environment variable overrides:
@@ -57,6 +58,7 @@ impl std::fmt::Display for ResearchService {
 /// - `AGENT_RESEARCH_PROFILE`: Browser profile name (falls back to `AGENT_BROWSER_PROFILE`)
 /// - `AGENT_RESEARCH_TIMEOUT`: Request timeout in seconds
 /// - `AGENT_RESEARCH_STREAM`: Enable streaming output ("true" or "false")
+/// - `AGENT_RESEARCH_BROWSER_EXECUTABLE`: Path to alternative browser executable
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, Default)]
 #[serde(rename_all = "kebab-case")]
 pub struct ResearchConfig {
@@ -77,6 +79,12 @@ pub struct ResearchConfig {
     /// When enabled, response text is streamed to stderr as it arrives.
     /// Defaults to false if not specified.
     pub stream: Option<bool>,
+
+    /// Path to alternative browser executable (Chromium, Chrome, or Edge).
+    /// When specified, bypasses Electron and uses Playwright directly with the specified browser.
+    /// This is useful for testing without Electron installed or in CI/CD environments.
+    /// Supports Chromium-based browsers: Chromium, Google Chrome, Microsoft Edge.
+    pub browser_executable: Option<std::path::PathBuf>,
 }
 
 impl ResearchConfig {
@@ -118,11 +126,16 @@ mod tests {
             browser_profile: Some("my-profile".to_string()),
             timeout: Some(600),
             stream: Some(true),
+            browser_executable: Some(std::path::PathBuf::from("/usr/bin/chromium")),
         };
         assert_eq!(config.service_or_default(), ResearchService::Claude);
         assert_eq!(config.timeout_or_default(), 600);
         assert!(config.stream_enabled());
         assert_eq!(config.browser_profile.as_deref(), Some("my-profile"));
+        assert_eq!(
+            config.browser_executable.as_deref().map(|p| p.to_str().unwrap()),
+            Some("/usr/bin/chromium")
+        );
     }
 
     #[test]
@@ -140,6 +153,7 @@ mod tests {
             browser_profile: Some("test".to_string()),
             timeout: Some(600),
             stream: Some(true),
+            browser_executable: Some(std::path::PathBuf::from("/usr/bin/chromium")),
         };
 
         let json = serde_json::to_value(&config).unwrap();
@@ -147,6 +161,7 @@ mod tests {
         assert_eq!(json["browser-profile"], "test");
         assert_eq!(json["timeout"], 600);
         assert_eq!(json["stream"], true);
+        assert_eq!(json["browser-executable"], "/usr/bin/chromium");
     }
 
     #[test]
@@ -155,7 +170,8 @@ mod tests {
             "service": "gemini",
             "browser-profile": "research",
             "timeout": 900,
-            "stream": true
+            "stream": true,
+            "browser-executable": "/opt/google/chrome/chrome"
         });
 
         let config: ResearchConfig = serde_json::from_value(json).unwrap();
@@ -163,5 +179,21 @@ mod tests {
         assert_eq!(config.browser_profile.as_deref(), Some("research"));
         assert_eq!(config.timeout, Some(900));
         assert_eq!(config.stream, Some(true));
+        assert_eq!(
+            config.browser_executable.as_deref().map(|p| p.to_str().unwrap()),
+            Some("/opt/google/chrome/chrome")
+        );
+    }
+
+    #[test]
+    fn test_research_config_browser_executable_optional() {
+        // Test that browser_executable can be omitted
+        let json = serde_json::json!({
+            "service": "claude"
+        });
+
+        let config: ResearchConfig = serde_json::from_value(json).unwrap();
+        assert_eq!(config.service, Some(ResearchService::Claude));
+        assert!(config.browser_executable.is_none());
     }
 }

@@ -16,7 +16,7 @@
 import { app, BrowserWindow } from 'electron';
 import { createInterface, Interface } from 'readline';
 import { randomUUID } from 'crypto';
-import type { Frame } from 'playwright';
+import { chromium, type BrowserContext, type Frame, type Page } from 'playwright';
 import { AutomationShell, AutomationShellOptions } from './browser-automation/automation-shell';
 import { PlaywrightManager } from './browser-automation/playwright-manager';
 import {
@@ -27,6 +27,32 @@ import {
   GrokAdapter,
   chatStreamEventToJson,
 } from './browser-automation/adapters';
+
+// ============================================================================
+// Standalone Browser Configuration
+// ============================================================================
+
+/**
+ * Anti-detection arguments for standalone Chromium browser.
+ * These flags help bypass Cloudflare bot detection when using browserExecutable.
+ *
+ * @see https://github.com/nickvdyck/playwright-extra/issues/68
+ */
+const ANTI_DETECTION_ARGS = [
+  // Disable automation-related Blink features
+  '--disable-blink-features=AutomationControlled',
+  // Disable automation-related Chrome features
+  '--disable-features=AutomationControlled',
+  // Skip first-run dialogs
+  '--no-first-run',
+  // Hide "Chrome is being controlled by automated test software" infobar
+  '--disable-infobars',
+];
+
+/**
+ * Default arguments that Playwright adds which should be removed for anti-detection.
+ */
+const IGNORED_DEFAULT_ARGS = ['--enable-automation'];
 
 // ============================================================================
 // JSON-RPC 2.0 Types
@@ -197,6 +223,13 @@ export interface SubmitResearchBriefRequest {
     width?: number;
     /** Window height. Default: 900 */
     height?: number;
+    /**
+     * Path to alternative browser executable (Chromium, Chrome, or Edge).
+     * When specified, bypasses Electron and uses Playwright directly with
+     * the specified browser. This is useful for testing without Electron
+     * or in CI/CD environments with headless browsers.
+     */
+    browserExecutable?: string;
   };
 }
 
@@ -223,7 +256,7 @@ interface AutomationSession {
   profilePath: string;
   state: SessionState;
   error?: string;
-  shell: AutomationShell;
+  shell: AutomationShell | null;
   window: BrowserWindow | null;
   startedAt: Date;
   timeout: number;
@@ -234,6 +267,10 @@ interface AutomationSession {
   frame?: Frame;
   /** Playwright manager instance. */
   playwrightManager?: PlaywrightManager;
+  /** Standalone browser context (used when browserExecutable is specified). */
+  standaloneBrowserContext?: BrowserContext;
+  /** Standalone browser page (used when browserExecutable is specified). */
+  standalonePage?: Page;
 }
 
 // ============================================================================
@@ -837,15 +874,19 @@ export class AutomationRpcServer {
     // Calculate timeout in milliseconds (default: 300 seconds = 5 minutes)
     const timeoutMs = (request.options?.timeout ?? 300) * 1000;
     const shouldStream = request.options?.stream !== false;
+    const browserExecutable = request.options?.browserExecutable;
 
-    // Create PlaywrightManager for this session
-    const playwrightManager = new PlaywrightManager();
+    // Determine if we should use standalone browser mode (bypass Electron)
+    const useStandaloneBrowser = !!browserExecutable;
 
-    // Create automation shell for this session
-    const shell = new AutomationShell();
+    // Create PlaywrightManager for Electron mode (null for standalone mode)
+    const playwrightManager = useStandaloneBrowser ? null : new PlaywrightManager();
 
-    // Create adapter based on provider
-    const adapter = this.createAdapter(request.provider, playwrightManager);
+    // Create automation shell for Electron mode (null for standalone mode)
+    const shell = useStandaloneBrowser ? null : new AutomationShell();
+
+    // Create adapter based on provider (playwrightManager can be null for standalone)
+    const adapter = this.createAdapter(request.provider, playwrightManager as PlaywrightManager);
 
     // Create session record
     const session: AutomationSession = {
@@ -858,7 +899,7 @@ export class AutomationRpcServer {
       startedAt: new Date(),
       timeout: timeoutMs,
       adapter,
-      playwrightManager,
+      playwrightManager: playwrightManager ?? undefined,
     };
 
     this.sessions.set(sessionId, session);
@@ -874,27 +915,81 @@ export class AutomationRpcServer {
         this.sendNotification('researchBriefStarting', {
           sessionId,
           provider: request.provider,
+          browserExecutable: browserExecutable ?? undefined,
         });
       }
 
       // Determine start URL
       const startUrl = PROVIDER_URLS[request.provider];
 
-      // Create the window
-      const windowOpts: AutomationShellOptions = {
-        show: false, // Always start hidden for research briefs
-        width: request.options?.width ?? 1280,
-        height: request.options?.height ?? 900,
-      };
+      // Frame/Page reference for the adapter (either from Electron webview or standalone browser)
+      let frame: Frame | Page;
 
-      const window = await shell.ensureWindow(windowOpts);
-      session.window = window;
+      if (useStandaloneBrowser) {
+        // ============================================================
+        // Standalone Browser Mode (using browserExecutable)
+        // ============================================================
+        // This mode bypasses Electron entirely and uses Playwright directly
+        // with the specified browser executable (Chromium, Chrome, or Edge).
+        // Useful for testing without Electron or in CI/CD environments.
+        // ============================================================
 
-      // Load the target URL
-      await shell.loadTarget(startUrl);
+        console.log(`[AutomationRpcServer] Using standalone browser: ${browserExecutable}`);
 
-      // Create automation context to get the Frame
-      const { webview: frame } = await playwrightManager.createAutomationContext(startUrl, false);
+        // Construct the chromium profile path from the agent browser profile
+        // The profile structure is: <profilePath>/browsers/chromium/
+        const chromiumProfilePath = `${request.profilePath}/browsers/chromium`;
+
+        // Launch persistent browser context with anti-detection flags
+        const browserContext = await chromium.launchPersistentContext(chromiumProfilePath, {
+          headless: true, // Always headless for research briefs via CLI
+          executablePath: browserExecutable,
+          timeout: timeoutMs,
+          args: ANTI_DETECTION_ARGS,
+          ignoreDefaultArgs: IGNORED_DEFAULT_ARGS,
+          viewport: {
+            width: request.options?.width ?? 1280,
+            height: request.options?.height ?? 900,
+          },
+          locale: 'en-US',
+        });
+
+        session.standaloneBrowserContext = browserContext;
+
+        // Get or create the first page
+        const pages = browserContext.pages();
+        const page = pages.length > 0 ? pages[0] : await browserContext.newPage();
+        session.standalonePage = page;
+
+        // Navigate to the provider URL
+        await page.goto(startUrl, { waitUntil: 'domcontentloaded', timeout: timeoutMs });
+
+        // Use the page directly as the frame interface
+        // The adapters use Page-compatible Frame interface
+        frame = page.mainFrame();
+      } else {
+        // ============================================================
+        // Electron Mode (default)
+        // ============================================================
+
+        // Create the window
+        const windowOpts: AutomationShellOptions = {
+          show: false, // Always start hidden for research briefs
+          width: request.options?.width ?? 1280,
+          height: request.options?.height ?? 900,
+        };
+
+        const window = await shell!.ensureWindow(windowOpts);
+        session.window = window;
+
+        // Load the target URL
+        await shell!.loadTarget(startUrl);
+
+        // Create automation context to get the Frame
+        const { webview } = await playwrightManager!.createAutomationContext(startUrl, false);
+        frame = webview;
+      }
+
       session.frame = frame;
 
       // Update session state
@@ -1123,6 +1218,16 @@ export class AutomationRpcServer {
       if (options.height !== undefined && typeof options.height !== 'number') {
         throw new RpcError(JsonRpcErrorCode.InvalidParams, 'options.height must be a number');
       }
+
+      if (
+        options.browserExecutable !== undefined &&
+        typeof options.browserExecutable !== 'string'
+      ) {
+        throw new RpcError(
+          JsonRpcErrorCode.InvalidParams,
+          'options.browserExecutable must be a string',
+        );
+      }
     }
 
     return params as SubmitResearchBriefRequest;
@@ -1203,7 +1308,19 @@ export class AutomationRpcServer {
     // Update state
     session.state = 'closed';
 
-    // Shutdown PlaywrightManager if it exists
+    // Close standalone browser context if it exists (alternative browser mode)
+    if (session.standaloneBrowserContext) {
+      try {
+        await session.standaloneBrowserContext.close();
+      } catch (error) {
+        console.error(
+          `[AutomationRpcServer] Error closing standalone browser for session ${sessionId}:`,
+          error,
+        );
+      }
+    }
+
+    // Shutdown PlaywrightManager if it exists (Electron mode)
     if (session.playwrightManager) {
       try {
         await session.playwrightManager.shutdown();
@@ -1215,7 +1332,7 @@ export class AutomationRpcServer {
       }
     }
 
-    // Close the window if it exists
+    // Close the window if it exists (Electron mode)
     if (session.window && !session.window.isDestroyed()) {
       session.window.close();
     }

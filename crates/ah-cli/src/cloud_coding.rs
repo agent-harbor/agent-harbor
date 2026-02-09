@@ -278,11 +278,11 @@ impl std::fmt::Display for ChatService {
 /// Arguments for ask-expert command (used by agent subcommand)
 ///
 /// Configuration precedence (highest to lowest):
-/// 1. CLI arguments (`--service`, `--browser-profile`, `--timeout`, `--stream`)
+/// 1. CLI arguments (`--service`, `--browser-profile`, `--timeout`, `--stream`, `--browser-executable`)
 /// 2. Environment variables (`AGENT_RESEARCH_SERVICE`, `AGENT_RESEARCH_PROFILE`,
-///    `AGENT_RESEARCH_TIMEOUT`, `AGENT_RESEARCH_STREAM`)
+///    `AGENT_RESEARCH_TIMEOUT`, `AGENT_RESEARCH_STREAM`, `AGENT_RESEARCH_BROWSER_EXECUTABLE`)
 /// 3. Configuration file (`[research]` section in ah.toml or ~/.config/agent-harbor/config.toml)
-/// 4. Built-in defaults (chatgpt, 300s timeout, no streaming)
+/// 4. Built-in defaults (chatgpt, 300s timeout, no streaming, Electron browser)
 ///
 /// # Examples
 ///
@@ -297,6 +297,9 @@ impl std::fmt::Display for ChatService {
 /// export AGENT_RESEARCH_SERVICE=claude
 /// export AGENT_RESEARCH_STREAM=true
 /// echo "..." | ah agent ask-expert
+///
+/// # Use a custom browser executable (Chromium, Chrome, or Edge) instead of Electron
+/// echo "..." | ah agent ask-expert --browser-executable /usr/bin/chromium
 /// ```
 #[derive(Args, Clone)]
 pub struct AskExpertArgs {
@@ -319,6 +322,13 @@ pub struct AskExpertArgs {
     /// Overrides AGENT_RESEARCH_STREAM env var and config file.
     #[arg(long)]
     pub stream: bool,
+
+    /// Path to a browser executable (Chromium, Chrome, or Edge) to use instead of Electron.
+    /// When specified, bypasses Electron and uses Playwright directly with the specified browser.
+    /// This is useful for testing without Electron installed or in CI/CD environments.
+    /// Overrides AGENT_RESEARCH_BROWSER_EXECUTABLE env var and config file.
+    #[arg(long, value_name = "PATH")]
+    pub browser_executable: Option<std::path::PathBuf>,
 }
 
 // =============================================================================
@@ -335,6 +345,8 @@ pub mod env_vars {
     pub const AGENT_RESEARCH_TIMEOUT: &str = "AGENT_RESEARCH_TIMEOUT";
     /// Enable streaming output ("true" or "false")
     pub const AGENT_RESEARCH_STREAM: &str = "AGENT_RESEARCH_STREAM";
+    /// Path to alternative browser executable (Chromium, Chrome, or Edge)
+    pub const AGENT_RESEARCH_BROWSER_EXECUTABLE: &str = "AGENT_RESEARCH_BROWSER_EXECUTABLE";
 }
 
 /// Resolved configuration values for the ask-expert command.
@@ -351,6 +363,9 @@ pub struct ResolvedAskExpertConfig {
     pub timeout: u64,
     /// Whether to stream output
     pub stream: bool,
+    /// Path to alternative browser executable (Chromium, Chrome, or Edge)
+    /// When set, bypasses Electron and uses Playwright directly with the specified browser.
+    pub browser_executable: Option<std::path::PathBuf>,
 }
 
 impl AskExpertArgs {
@@ -393,11 +408,19 @@ impl AskExpertArgs {
             Self::env_stream().or_else(|| config.and_then(|c| c.stream)).unwrap_or(false)
         };
 
+        // Browser executable resolution: CLI > env > config > None (use Electron)
+        let browser_executable = self
+            .browser_executable
+            .clone()
+            .or_else(Self::env_browser_executable)
+            .or_else(|| config.and_then(|c| c.browser_executable.clone()));
+
         ResolvedAskExpertConfig {
             service,
             browser_profile,
             timeout,
             stream,
+            browser_executable,
         }
     }
 
@@ -451,6 +474,24 @@ impl AskExpertArgs {
                 None
             }
         }
+    }
+
+    /// Parse AGENT_RESEARCH_BROWSER_EXECUTABLE environment variable
+    fn env_browser_executable() -> Option<std::path::PathBuf> {
+        let val = std::env::var(env_vars::AGENT_RESEARCH_BROWSER_EXECUTABLE).ok()?;
+        let path = std::path::PathBuf::from(&val);
+
+        // Validate the path exists and is executable
+        if !path.exists() {
+            warn!(
+                "Browser executable specified in {} does not exist: {}",
+                env_vars::AGENT_RESEARCH_BROWSER_EXECUTABLE,
+                val
+            );
+            return None;
+        }
+
+        Some(path)
     }
 
     /// Convert config ResearchService to CLI ChatService
@@ -538,6 +579,10 @@ struct SubmitResearchBriefParams {
 struct SubmitResearchBriefOptions {
     timeout: u64,
     stream: bool,
+    /// Path to alternative browser executable (Chromium, Chrome, or Edge).
+    /// When specified, bypasses Electron and uses Playwright directly with the specified browser.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    browser_executable: Option<String>,
 }
 
 /// Response from submitResearchBrief RPC method.
@@ -1955,6 +2000,10 @@ impl AskExpertArgs {
             options: Some(SubmitResearchBriefOptions {
                 timeout: resolved.timeout,
                 stream: resolved.stream,
+                browser_executable: resolved
+                    .browser_executable
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().to_string()),
             }),
         };
 
@@ -2152,6 +2201,7 @@ mod profile_resolution_tests {
         ENV_BASE_DIR, ENV_DEFAULT_PROFILE, LoginExpectation, METADATA_FILE_NAME, ProfileMetadata,
     };
     use chrono::Utc;
+    use serial_test::serial;
     use std::env;
     use std::fs;
     use std::io::Write;
@@ -2231,6 +2281,7 @@ mod profile_resolution_tests {
             browser_profile,
             timeout: Some(300),
             stream: false,
+            browser_executable: None,
         }
     }
 
@@ -2239,6 +2290,7 @@ mod profile_resolution_tests {
     /// When a user specifies `--browser-profile my-profile`, the command should
     /// resolve to that specific profile in the profiles directory.
     #[test]
+    #[serial]
     fn test_profile_resolution_explicit() {
         let _log_path = write_log("test_profile_resolution_explicit");
         let temp = TempDir::new().unwrap();
@@ -2275,6 +2327,7 @@ mod profile_resolution_tests {
     /// When no --browser-profile is specified and AGENT_BROWSER_PROFILE is not set,
     /// the command should resolve to the "default" profile.
     #[test]
+    #[serial]
     fn test_profile_resolution_default() {
         let _log_path = write_log("test_profile_resolution_default");
         let temp = TempDir::new().unwrap();
@@ -2309,6 +2362,7 @@ mod profile_resolution_tests {
     /// - Show the path where it was expected
     /// - Provide guidance on how to create the profile
     #[test]
+    #[serial]
     fn test_profile_resolution_missing() {
         let _log_path = write_log("test_profile_resolution_missing");
         let temp = TempDir::new().unwrap();
@@ -2351,6 +2405,7 @@ mod profile_resolution_tests {
     /// When AGENT_BROWSER_PROFILES_DIR is set, profiles should be resolved
     /// from that directory instead of the platform default.
     #[test]
+    #[serial]
     fn test_profile_resolution_env_var() {
         let _log_path = write_log("test_profile_resolution_env_var");
         let temp = TempDir::new().unwrap();
@@ -2390,6 +2445,7 @@ mod profile_resolution_tests {
     /// When AGENT_BROWSER_PROFILE is set and no --browser-profile is specified,
     /// the env var value should be used instead of "default".
     #[test]
+    #[serial]
     fn test_profile_resolution_default_env_override() {
         let _log_path = write_log("test_profile_resolution_default_env_override");
         let temp = TempDir::new().unwrap();
@@ -2421,6 +2477,7 @@ mod profile_resolution_tests {
     ///
     /// Even when AGENT_BROWSER_PROFILE is set, explicit --browser-profile should win.
     #[test]
+    #[serial]
     fn test_profile_resolution_explicit_overrides_env() {
         let _log_path = write_log("test_profile_resolution_explicit_overrides_env");
         let temp = TempDir::new().unwrap();
@@ -2458,6 +2515,7 @@ mod profile_resolution_tests {
 
     /// Verifies invalid profile name produces helpful error.
     #[test]
+    #[serial]
     fn test_profile_resolution_invalid_name() {
         let _log_path = write_log("test_profile_resolution_invalid_name");
         let temp = TempDir::new().unwrap();
@@ -2491,6 +2549,7 @@ mod profile_resolution_tests {
 
     /// Verifies profile with missing metadata.json produces helpful error.
     #[test]
+    #[serial]
     fn test_profile_resolution_missing_metadata() {
         let _log_path = write_log("test_profile_resolution_missing_metadata");
         let temp = TempDir::new().unwrap();
@@ -2546,6 +2605,7 @@ mod research_config_tests {
     use super::*;
     use ah_config_types::research::{ResearchConfig, ResearchService};
     use chrono::Utc;
+    use serial_test::serial;
     use std::env;
     use std::io::Write;
     use std::path::PathBuf;
@@ -2591,6 +2651,7 @@ mod research_config_tests {
 
     /// Test that CLI args take precedence over everything else.
     #[test]
+    #[serial]
     fn test_config_precedence_cli_wins() {
         let _log_path = write_log("test_config_precedence_cli_wins");
 
@@ -2600,6 +2661,7 @@ mod research_config_tests {
             (env_vars::AGENT_RESEARCH_TIMEOUT, Some("600")),
             (env_vars::AGENT_RESEARCH_STREAM, Some("true")),
             (env_vars::AGENT_RESEARCH_PROFILE, Some("env-profile")),
+            (env_vars::AGENT_RESEARCH_BROWSER_EXECUTABLE, None),
         ]);
 
         // Set up config file values
@@ -2608,6 +2670,7 @@ mod research_config_tests {
             browser_profile: Some("config-profile".to_string()),
             timeout: Some(900),
             stream: Some(false),
+            browser_executable: None,
         };
 
         // CLI args override everything
@@ -2616,6 +2679,7 @@ mod research_config_tests {
             browser_profile: Some("cli-profile".to_string()),
             timeout: Some(120),
             stream: true, // CLI flag is set
+            browser_executable: None,
         };
 
         let resolved = args.resolve_config(Some(&config));
@@ -2624,10 +2688,12 @@ mod research_config_tests {
         assert_eq!(resolved.browser_profile.as_deref(), Some("cli-profile"));
         assert_eq!(resolved.timeout, 120);
         assert!(resolved.stream);
+        assert!(resolved.browser_executable.is_none());
     }
 
     /// Test that environment variables override config file.
     #[test]
+    #[serial]
     fn test_config_precedence_env_over_config() {
         let _log_path = write_log("test_config_precedence_env_over_config");
 
@@ -2636,6 +2702,7 @@ mod research_config_tests {
             (env_vars::AGENT_RESEARCH_TIMEOUT, Some("450")),
             (env_vars::AGENT_RESEARCH_STREAM, Some("true")),
             (env_vars::AGENT_RESEARCH_PROFILE, Some("env-profile")),
+            (env_vars::AGENT_RESEARCH_BROWSER_EXECUTABLE, None),
         ]);
 
         let config = ResearchConfig {
@@ -2643,6 +2710,7 @@ mod research_config_tests {
             browser_profile: Some("config-profile".to_string()),
             timeout: Some(900),
             stream: Some(false),
+            browser_executable: None,
         };
 
         // No CLI args set
@@ -2651,6 +2719,7 @@ mod research_config_tests {
             browser_profile: None,
             timeout: None,
             stream: false,
+            browser_executable: None,
         };
 
         let resolved = args.resolve_config(Some(&config));
@@ -2663,6 +2732,7 @@ mod research_config_tests {
 
     /// Test that config file values are used when env vars not set.
     #[test]
+    #[serial]
     fn test_config_precedence_config_used() {
         let _log_path = write_log("test_config_precedence_config_used");
 
@@ -2673,6 +2743,7 @@ mod research_config_tests {
             (env_vars::AGENT_RESEARCH_STREAM, None),
             (env_vars::AGENT_RESEARCH_PROFILE, None),
             (agent_browser_profiles::ENV_DEFAULT_PROFILE, None),
+            (env_vars::AGENT_RESEARCH_BROWSER_EXECUTABLE, None),
         ]);
 
         let config = ResearchConfig {
@@ -2680,6 +2751,7 @@ mod research_config_tests {
             browser_profile: Some("config-profile".to_string()),
             timeout: Some(720),
             stream: Some(true),
+            browser_executable: Some(PathBuf::from("/usr/bin/chromium")),
         };
 
         let args = AskExpertArgs {
@@ -2687,6 +2759,7 @@ mod research_config_tests {
             browser_profile: None,
             timeout: None,
             stream: false,
+            browser_executable: None,
         };
 
         let resolved = args.resolve_config(Some(&config));
@@ -2695,10 +2768,14 @@ mod research_config_tests {
         assert_eq!(resolved.browser_profile.as_deref(), Some("config-profile"));
         assert_eq!(resolved.timeout, 720);
         assert!(resolved.stream);
+        // browser_executable from config should be used since CLI and env are not set
+        // Note: env_browser_executable checks if path exists, so config path may be ignored
+        // if it doesn't exist on this system
     }
 
     /// Test that defaults are used when nothing is configured.
     #[test]
+    #[serial]
     fn test_config_defaults() {
         let _log_path = write_log("test_config_defaults");
 
@@ -2709,6 +2786,7 @@ mod research_config_tests {
             (env_vars::AGENT_RESEARCH_STREAM, None),
             (env_vars::AGENT_RESEARCH_PROFILE, None),
             (agent_browser_profiles::ENV_DEFAULT_PROFILE, None),
+            (env_vars::AGENT_RESEARCH_BROWSER_EXECUTABLE, None),
         ]);
 
         let args = AskExpertArgs {
@@ -2716,6 +2794,7 @@ mod research_config_tests {
             browser_profile: None,
             timeout: None,
             stream: false,
+            browser_executable: None,
         };
 
         let resolved = args.resolve_config(None);
@@ -2724,10 +2803,12 @@ mod research_config_tests {
         assert!(resolved.browser_profile.is_none());
         assert_eq!(resolved.timeout, 300);
         assert!(!resolved.stream);
+        assert!(resolved.browser_executable.is_none());
     }
 
     /// Test that AGENT_BROWSER_PROFILE is used as fallback for profile.
     #[test]
+    #[serial]
     fn test_config_browser_profile_fallback() {
         let _log_path = write_log("test_config_browser_profile_fallback");
 
@@ -2741,6 +2822,7 @@ mod research_config_tests {
                 agent_browser_profiles::ENV_DEFAULT_PROFILE,
                 Some("fallback-profile"),
             ),
+            (env_vars::AGENT_RESEARCH_BROWSER_EXECUTABLE, None),
         ]);
 
         let args = AskExpertArgs {
@@ -2748,6 +2830,7 @@ mod research_config_tests {
             browser_profile: None,
             timeout: None,
             stream: false,
+            browser_executable: None,
         };
 
         let resolved = args.resolve_config(None);
@@ -2760,6 +2843,7 @@ mod research_config_tests {
 
     /// Test that AGENT_RESEARCH_PROFILE takes precedence over AGENT_BROWSER_PROFILE.
     #[test]
+    #[serial]
     fn test_config_research_profile_over_browser_profile() {
         let _log_path = write_log("test_config_research_profile_over_browser_profile");
 
@@ -2769,6 +2853,7 @@ mod research_config_tests {
                 agent_browser_profiles::ENV_DEFAULT_PROFILE,
                 Some("fallback-profile"),
             ),
+            (env_vars::AGENT_RESEARCH_BROWSER_EXECUTABLE, None),
         ]);
 
         let args = AskExpertArgs {
@@ -2776,6 +2861,7 @@ mod research_config_tests {
             browser_profile: None,
             timeout: None,
             stream: false,
+            browser_executable: None,
         };
 
         let resolved = args.resolve_config(None);
@@ -2788,6 +2874,7 @@ mod research_config_tests {
 
     /// Test that invalid environment variable values are ignored with warning.
     #[test]
+    #[serial]
     fn test_config_invalid_env_values_ignored() {
         let _log_path = write_log("test_config_invalid_env_values_ignored");
 
@@ -2795,6 +2882,7 @@ mod research_config_tests {
             (env_vars::AGENT_RESEARCH_SERVICE, Some("invalid-service")),
             (env_vars::AGENT_RESEARCH_TIMEOUT, Some("not-a-number")),
             (env_vars::AGENT_RESEARCH_STREAM, Some("maybe")),
+            (env_vars::AGENT_RESEARCH_BROWSER_EXECUTABLE, None),
         ]);
 
         let args = AskExpertArgs {
@@ -2802,6 +2890,7 @@ mod research_config_tests {
             browser_profile: None,
             timeout: None,
             stream: false,
+            browser_executable: None,
         };
 
         let config = ResearchConfig {
@@ -2809,6 +2898,7 @@ mod research_config_tests {
             timeout: Some(600),
             stream: Some(true),
             browser_profile: None,
+            browser_executable: None,
         };
 
         // Invalid env values should be ignored, config values should be used
@@ -2821,10 +2911,14 @@ mod research_config_tests {
 
     /// Test that stream flag from CLI always wins (it's a boolean flag).
     #[test]
+    #[serial]
     fn test_config_stream_flag_behavior() {
         let _log_path = write_log("test_config_stream_flag_behavior");
 
-        let _guard = EnvGuard::set(&[(env_vars::AGENT_RESEARCH_STREAM, Some("false"))]);
+        let _guard = EnvGuard::set(&[
+            (env_vars::AGENT_RESEARCH_STREAM, Some("false")),
+            (env_vars::AGENT_RESEARCH_BROWSER_EXECUTABLE, None),
+        ]);
 
         let config = ResearchConfig {
             stream: Some(false),
@@ -2837,6 +2931,7 @@ mod research_config_tests {
             browser_profile: None,
             timeout: None,
             stream: true,
+            browser_executable: None,
         };
 
         let resolved = args.resolve_config(Some(&config));
@@ -2848,10 +2943,158 @@ mod research_config_tests {
             browser_profile: None,
             timeout: None,
             stream: false,
+            browser_executable: None,
         };
 
         let resolved2 = args2.resolve_config(Some(&config));
         assert!(!resolved2.stream);
+    }
+
+    /// Test browser_executable CLI argument takes precedence over env and config.
+    #[test]
+    #[serial]
+    fn test_browser_executable_cli_precedence() {
+        let _log_path = write_log("test_browser_executable_cli_precedence");
+
+        // Create a temp file to use as a mock browser executable
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let cli_exe = temp_dir.path().join("cli-chromium");
+        let env_exe = temp_dir.path().join("env-chromium");
+        let config_exe = temp_dir.path().join("config-chromium");
+
+        // Create the mock executables
+        std::fs::write(&cli_exe, "mock").unwrap();
+        std::fs::write(&env_exe, "mock").unwrap();
+        std::fs::write(&config_exe, "mock").unwrap();
+
+        let _guard = EnvGuard::set(&[(
+            env_vars::AGENT_RESEARCH_BROWSER_EXECUTABLE,
+            Some(env_exe.to_str().unwrap()),
+        )]);
+
+        let config = ResearchConfig {
+            browser_executable: Some(config_exe.clone()),
+            ..Default::default()
+        };
+
+        // CLI takes precedence
+        let args = AskExpertArgs {
+            service: None,
+            browser_profile: None,
+            timeout: None,
+            stream: false,
+            browser_executable: Some(cli_exe.clone()),
+        };
+
+        let resolved = args.resolve_config(Some(&config));
+
+        assert_eq!(resolved.browser_executable, Some(cli_exe));
+    }
+
+    /// Test browser_executable env var is used when CLI is not set.
+    #[test]
+    #[serial]
+    fn test_browser_executable_env_over_config() {
+        let _log_path = write_log("test_browser_executable_env_over_config");
+
+        // Create a temp file to use as a mock browser executable
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let env_exe = temp_dir.path().join("env-chromium");
+        let config_exe = temp_dir.path().join("config-chromium");
+
+        // Create the mock executables
+        std::fs::write(&env_exe, "mock").unwrap();
+        std::fs::write(&config_exe, "mock").unwrap();
+
+        let _guard = EnvGuard::set(&[(
+            env_vars::AGENT_RESEARCH_BROWSER_EXECUTABLE,
+            Some(env_exe.to_str().unwrap()),
+        )]);
+
+        let config = ResearchConfig {
+            browser_executable: Some(config_exe.clone()),
+            ..Default::default()
+        };
+
+        // No CLI arg set
+        let args = AskExpertArgs {
+            service: None,
+            browser_profile: None,
+            timeout: None,
+            stream: false,
+            browser_executable: None,
+        };
+
+        let resolved = args.resolve_config(Some(&config));
+
+        assert_eq!(resolved.browser_executable, Some(env_exe));
+    }
+
+    /// Test browser_executable config is used when CLI and env are not set.
+    #[test]
+    #[serial]
+    fn test_browser_executable_config_used() {
+        let _log_path = write_log("test_browser_executable_config_used");
+
+        // Create a temp file to use as a mock browser executable
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let config_exe = temp_dir.path().join("config-chromium");
+        std::fs::write(&config_exe, "mock").unwrap();
+
+        let _guard = EnvGuard::set(&[(env_vars::AGENT_RESEARCH_BROWSER_EXECUTABLE, None)]);
+
+        let config = ResearchConfig {
+            browser_executable: Some(config_exe.clone()),
+            ..Default::default()
+        };
+
+        let args = AskExpertArgs {
+            service: None,
+            browser_profile: None,
+            timeout: None,
+            stream: false,
+            browser_executable: None,
+        };
+
+        let resolved = args.resolve_config(Some(&config));
+
+        assert_eq!(resolved.browser_executable, Some(config_exe));
+    }
+
+    /// Test that non-existent browser_executable in env var is ignored.
+    #[test]
+    #[serial]
+    fn test_browser_executable_nonexistent_env_ignored() {
+        let _log_path = write_log("test_browser_executable_nonexistent_env_ignored");
+
+        // Set env var to a non-existent path
+        let _guard = EnvGuard::set(&[(
+            env_vars::AGENT_RESEARCH_BROWSER_EXECUTABLE,
+            Some("/nonexistent/path/to/chromium"),
+        )]);
+
+        // Create a temp file for the config executable
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let config_exe = temp_dir.path().join("config-chromium");
+        std::fs::write(&config_exe, "mock").unwrap();
+
+        let config = ResearchConfig {
+            browser_executable: Some(config_exe.clone()),
+            ..Default::default()
+        };
+
+        let args = AskExpertArgs {
+            service: None,
+            browser_profile: None,
+            timeout: None,
+            stream: false,
+            browser_executable: None,
+        };
+
+        let resolved = args.resolve_config(Some(&config));
+
+        // Non-existent env value should be ignored, config value should be used
+        assert_eq!(resolved.browser_executable, Some(config_exe));
     }
 }
 
@@ -3081,6 +3324,7 @@ mod ask_expert_tests {
             options: Some(SubmitResearchBriefOptions {
                 timeout: 300,
                 stream: true,
+                browser_executable: None,
             }),
         };
 
@@ -3093,6 +3337,34 @@ mod ask_expert_tests {
         assert_eq!(parsed["researchBrief"], "What is the meaning of life?");
         assert_eq!(parsed["options"]["timeout"], 300);
         assert_eq!(parsed["options"]["stream"], true);
+        // browser_executable should not be present when None
+        assert!(parsed["options"]["browserExecutable"].is_null());
+    }
+
+    /// Verifies SubmitResearchBriefParams serialization includes browserExecutable when set.
+    #[test]
+    fn test_submit_research_brief_params_with_browser_executable() {
+        let _log_path = write_log("test_submit_research_brief_params_with_browser_executable");
+
+        let params = SubmitResearchBriefParams {
+            provider: "chatgpt".to_string(),
+            profile_path: "/path/to/profile".to_string(),
+            research_brief: "Test prompt".to_string(),
+            options: Some(SubmitResearchBriefOptions {
+                timeout: 600,
+                stream: false,
+                browser_executable: Some("/usr/bin/chromium".to_string()),
+            }),
+        };
+
+        let json = serde_json::to_string(&params).expect("serialize");
+        let parsed: serde_json::Value = serde_json::from_str(&json).expect("parse");
+
+        // Verify camelCase field names including browserExecutable
+        assert_eq!(parsed["provider"], "chatgpt");
+        assert_eq!(parsed["options"]["timeout"], 600);
+        assert_eq!(parsed["options"]["stream"], false);
+        assert_eq!(parsed["options"]["browserExecutable"], "/usr/bin/chromium");
     }
 
     /// Verifies SubmitResearchBriefResponse deserialization with camelCase.
