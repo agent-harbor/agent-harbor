@@ -93,17 +93,32 @@
 //! - Event delivery is asynchronous and doesn't block client operations
 
 use std::collections::HashMap;
-use std::ffi::CString;
-use std::io::{Read, Write};
-use std::os::fd::AsRawFd;
-use std::os::unix::io::RawFd;
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 
 use tempfile::TempDir;
 use tracing::{debug, error, info, trace, warn};
+
+#[cfg(unix)]
+use std::ffi::CString;
+#[cfg(unix)]
+use std::io::{Read, Write};
+#[cfg(unix)]
+use std::os::fd::AsRawFd;
+#[cfg(unix)]
+use std::os::unix::io::RawFd;
+#[cfg(unix)]
+use std::os::unix::net::UnixStream;
+#[cfg(not(unix))]
+type RawFd = i32;
+#[cfg(not(unix))]
+type UnixStream = std::net::TcpStream;
+
+#[cfg(unix)]
+type ConnectionStream = UnixStream;
+#[cfg(not(unix))]
+type ConnectionStream = ();
 
 // AgentFS core imports
 use agentfs_core::{
@@ -212,7 +227,7 @@ pub struct AgentFsDaemon {
     processes: HashMap<u32, PID>,       // pid -> registered PID
     opened_files: HashMap<String, u32>, // path -> open count (for testing)
     opened_dirs: HashMap<String, u32>,  // path -> open count (for testing)
-    connections: HashMap<u32, std::sync::Mutex<std::os::unix::net::UnixStream>>, // pid -> connection stream
+    connections: HashMap<u32, std::sync::Mutex<ConnectionStream>>, // pid -> connection stream
     #[cfg(target_os = "macos")]
     fsevents_ports: HashMap<u32, CFMessagePortWrapper>, // pid -> CFMessagePort for FSEvents
     readonly_exports: HashMap<String, ReadonlyExport>,
@@ -435,8 +450,14 @@ impl AgentFsDaemon {
     }
 
     /// Register a connection for sending unsolicited messages to a process
-    pub fn register_connection(&mut self, pid: u32, stream: std::os::unix::net::UnixStream) {
+    #[cfg(unix)]
+    pub fn register_connection(&mut self, pid: u32, stream: UnixStream) {
         self.connections.insert(pid, std::sync::Mutex::new(stream));
+    }
+
+    #[cfg(not(unix))]
+    pub fn register_connection(&mut self, pid: u32, _stream: UnixStream) {
+        self.connections.insert(pid, std::sync::Mutex::new(()));
     }
 
     /// Unregister a connection
@@ -480,6 +501,7 @@ impl AgentFsDaemon {
     }
 
     /// Send an unsolicited message to a specific process
+    #[cfg(unix)]
     pub fn send_to_process(&self, pid: u32, response: Response) -> Result<(), String> {
         if let Some(stream_mutex) = self.connections.get(&pid) {
             let mut stream = stream_mutex
@@ -487,6 +509,15 @@ impl AgentFsDaemon {
                 .map_err(|e| format!("Failed to lock stream for pid {}: {}", pid, e))?;
             send_response(&mut stream, &response);
             Ok(())
+        } else {
+            Err(format!("No connection registered for pid {}", pid))
+        }
+    }
+
+    #[cfg(not(unix))]
+    pub fn send_to_process(&self, pid: u32, _response: Response) -> Result<(), String> {
+        if self.connections.contains_key(&pid) {
+            Err("send_to_process is not supported on this platform".to_string())
         } else {
             Err(format!("No connection registered for pid {}", pid))
         }
@@ -1767,6 +1798,7 @@ fn set_owner_and_mode(path: &Path, uid: u32, gid: u32, is_dir: bool) -> std::io:
 }
 
 #[allow(dead_code)]
+#[cfg(unix)]
 fn handle_client(mut stream: UnixStream, daemon: Arc<Mutex<AgentFsDaemon>>, client_pid: u32) {
     // Register the process with the daemon
     {
@@ -3139,6 +3171,7 @@ fn send_fd_via_scmsg(_stream: &UnixStream, _fd: RawFd) -> Result<(), String> {
     Err("send_fd_via_scmsg is not supported on this platform".to_string())
 }
 
+#[cfg(unix)]
 fn send_response(stream: &mut UnixStream, response: &Response) {
     let encoded = encode_ssz_message(&response);
     let len_bytes = (encoded.len() as u32).to_le_bytes();
