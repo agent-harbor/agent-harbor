@@ -49,6 +49,7 @@ config = "0.15"
 # Additional utilities
 ah-core = { workspace = true }
 ah-domain-types = { workspace = true }
+ah-ipc = { workspace = true }
 ah-scenario-format = { workspace = true }
 base64 = "0.22"
 

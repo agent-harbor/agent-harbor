@@ -6413,6 +6413,7 @@ version = "0.1.0"
 dependencies = [
  "ah-core",
  "ah-domain-types",
+ "ah-ipc",
  "ah-scenario-format",
  "anthropic-ai-sdk",
  "anyhow",
