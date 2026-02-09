@@ -205,3 +205,6 @@ chat-exports/
 
 # Compiled TypeScript files in scripts directory
 scripts/*.js
+
+# Build output
+dist/
