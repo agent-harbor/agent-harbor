@@ -20,10 +20,14 @@ use agentfs_proto::{
 use anyhow::{Context, Result, anyhow};
 use std::fs;
 use std::io::{Read, Write};
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 use tracing::debug;
+
+#[cfg(unix)]
+use std::os::unix::net::UnixStream;
+#[cfg(not(unix))]
+type UnixStream = std::net::TcpStream;
 
 /// Configuration describing how a client should identify itself to the daemon.
 #[derive(Clone, Debug)]
@@ -196,9 +200,18 @@ impl ProcessConfig {
 
     pub fn current_process() -> Result<Self> {
         let pid = std::process::id();
+        #[cfg(unix)]
         let ppid = unsafe { libc::getppid() as u32 };
+        #[cfg(not(unix))]
+        let ppid = 0;
+        #[cfg(unix)]
         let uid = unsafe { libc::geteuid() as u32 };
+        #[cfg(not(unix))]
+        let uid = 0;
+        #[cfg(unix)]
         let gid = unsafe { libc::getegid() as u32 };
+        #[cfg(not(unix))]
+        let gid = 0;
 
         let exe_path = std::env::current_exe()
             .or_else(|_| {
@@ -241,6 +254,16 @@ pub struct AgentFsClient {
 impl AgentFsClient {
     /// Establish a handshake and return a ready-to-use client.
     pub fn connect(socket_path: &Path, config: &ClientConfig) -> Result<Self> {
+        #[cfg(not(unix))]
+        {
+            let _ = (socket_path, config);
+            return Err(anyhow!(
+                "AgentFsClient::connect is not implemented on this platform yet"
+            ));
+        }
+
+        #[cfg(unix)]
+        {
         let socket_display = socket_path.display();
         let mut stream = UnixStream::connect(socket_path)
             .with_context(|| format!("failed to connect to {}", socket_display))?;
@@ -278,6 +301,7 @@ impl AgentFsClient {
             stream,
             handshake_ack: ack_buf,
         })
+        }
     }
 
     /// Raw access to the underlying socket (consumes the client).
