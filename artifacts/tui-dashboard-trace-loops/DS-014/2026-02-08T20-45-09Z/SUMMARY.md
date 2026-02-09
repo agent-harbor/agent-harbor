@@ -1,0 +1,24 @@
+# DS-014 Trace Summary
+
+- test_name: ds_014_trace_bundle_2026_02_08
+- Scenario: Reprompt/login-complete task has visible completion cue.
+- Trace source:
+  - `test_dashboard_completed_task_has_done_visual_cue` (binary: `dashboard_grid_render`)
+  - `completed_task_uses_success_color` (binary: `dashboard_grid_render`)
+  - `completed_task_renders_clear_action` (binary: `dashboard_grid_render`)
+- Command log: `artifacts/tui-dashboard-trace-loops/DS-014/2026-02-08T20-45-09Z/command-output.log`
+- Result: PASS
+
+## Assessment
+
+- Baseline scenario passed under live-dashboard fail-fast loop conditions.
+- Mutation/fuzz paths remained stable with no regressions detected.
+
+## Fuzz/Mutation Coverage
+
+- Mutation 1: success-color mutation remains stable.
+- Mutation 2: clear-action rendering mutation remains stable.
+
+## Runner Notes
+
+- Used direct `cargo test` fallback for this batch because `just test-rust-*` (nextest) is currently stalling in child test listing on this machine.

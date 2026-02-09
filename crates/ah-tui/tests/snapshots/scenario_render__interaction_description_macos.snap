@@ -1,0 +1,28 @@
+---
+source: crates/ah-tui/tests/scenario_render.rs
+expression: description_screen
+---
+  ╭──────────╮                                                                  
+╭─┤ New Task ├─────────────────────────────────────────────────────────────────╮
+│ ╰──────────╯                                                                 │
+│ Test task description                                                        │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│ ╭─────────┬─────────────────┬──────────────────╮                    ╭──────╮ │
+╰─┤ ⚔ ARENA │ 📁 agent-harbor │ 🤖 GPT-5.2 Codex ├────────────────────┤ ⏎ GO ├─╯
+  ╰─────────┴─────────────────┴──────────────────╯                    ╰──────╯  
+──┤ Existing Tasks ├────────────────┤ Repo: All │ Status: All │ Creator: All ├──
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+  Delete Delete character forward • Backspace Delete character backward • Ctrl+Z[CURSOR_POS]

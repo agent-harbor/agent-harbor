@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Continue M2 closure sweep with the next scenario batch while keeping fail-fast `scenario_render` checks ahead of each fix cluster and refreshing trace artifacts each loop.
+  :next_steps: Finish full-suite validation gates (`just test-rust`, `just lint-rust`, `prek run`) after 2026-02-09 section refresh loops, then keep traces fresh for new regressions.
   :last_updated: 2026-02-09
   :current_milestone: M2
   :END:
@@ -135,8 +135,8 @@
    :END:
 
 *** Deliverables
-    - [ ] Execute the full loop for every non-SUPERSEDED scenario in TUI-Dashboard-Test-Scenarios.md.
-    - [ ] Keep scenario statuses synchronized with evidence and automated test coverage.
+    - [x] Execute the full loop for every non-SUPERSEDED scenario in TUI-Dashboard-Test-Scenarios.md (with explicit skip handling for user-directed branch/options scenarios and platform-limited Linux AgentFS scenario).
+    - [x] Keep scenario statuses synchronized with evidence and automated test coverage.
     - [ ] Run full validation (just test-rust, just lint-rust, prek run) after each fix batch.
 
 *** Verification
@@ -238,6 +238,54 @@
       description: Trace bundle captured at artifacts/tui-dashboard-trace-loops/DS-097/2026-02-09T02-41-47Z covering broken tmux default-socket repro, healthy-binary preference, dedicated-socket fallback, rebuild, and successful `ah tui --multiplexer tmux` smoke launch (including restricted-PATH repro).
       status: passing
 
+    - test_name: trace bundle section-a refresh
+      description: Fresh loop bundles captured at artifacts/tui-dashboard-trace-loops/DS-001/2026-02-09T05-24-58Z through DS-013/2026-02-09T05-24-58Z (excluding DS-010 per user directive), including baseline + fuzz command traces and refreshed summaries.
+      status: passing
+
+    - test_name: trace bundle section-b refresh
+      description: Fresh loop bundles captured at artifacts/tui-dashboard-trace-loops/DS-014/2026-02-09T05-28-47Z through DS-021/2026-02-09T05-28-47Z plus DS-080/2026-02-09T05-28-47Z and DS-081/2026-02-09T05-28-47Z.
+      status: passing
+
+    - test_name: trace bundle section-c refresh
+      description: Fresh loop bundles captured at artifacts/tui-dashboard-trace-loops/DS-022/2026-02-09T05-32-09Z through DS-030/2026-02-09T05-32-09Z.
+      status: passing
+
+    - test_name: trace bundle section-d refresh
+      description: Fresh loop bundles captured at artifacts/tui-dashboard-trace-loops/DS-031/2026-02-09T05-33-52Z through DS-037/2026-02-09T05-33-52Z (branch scenarios DS-038..DS-040 skipped per user directive).
+      status: passing
+
+    - test_name: trace bundle section-e refresh
+      description: Fresh loop bundles captured at artifacts/tui-dashboard-trace-loops/DS-041/2026-02-09T05-39-45Z through DS-048/2026-02-09T05-39-45Z.
+      status: passing
+
+    - test_name: trace bundle section-f refresh
+      description: Fresh loop bundles captured at artifacts/tui-dashboard-trace-loops/DS-049/2026-02-09T05-43-54Z through DS-056/2026-02-09T05-43-54Z.
+      status: passing
+
+    - test_name: trace bundle section-g refresh
+      description: Fresh loop bundles captured at artifacts/tui-dashboard-trace-loops/DS-057/2026-02-09T05-45-48Z through DS-069/2026-02-09T05-45-48Z and DS-082/2026-02-09T05-45-48Z through DS-084/2026-02-09T05-45-48Z.
+      status: passing
+
+    - test_name: trace bundle section-h refresh
+      description: Fresh loop bundles captured at artifacts/tui-dashboard-trace-loops/DS-070/2026-02-09T05-50-43Z through DS-072/2026-02-09T05-50-43Z.
+      status: passing
+
+    - test_name: trace bundle section-i refresh
+      description: Fresh loop bundles captured at artifacts/tui-dashboard-trace-loops/DS-073/2026-02-09T05-51-24Z through DS-076/2026-02-09T05-51-24Z (DS-077 skipped per user directive).
+      status: passing
+
+    - test_name: trace bundle section-j refresh
+      description: DS-079 refreshed at artifacts/tui-dashboard-trace-loops/DS-079/2026-02-09T05-55-42Z; DS-078 recorded as explicit Linux-only skip with evidence at artifacts/tui-dashboard-trace-loops/DS-078/2026-02-09T05-55-42Z.
+      status: passing
+
+    - test_name: trace bundle section-k refresh
+      description: Fresh loop bundles captured at artifacts/tui-dashboard-trace-loops/DS-085/2026-02-09T05-52-38Z through DS-094/2026-02-09T05-52-38Z plus DS-096/2026-02-09T05-52-38Z and DS-097/2026-02-09T05-52-38Z.
+      status: passing
+
+    - test_name: trace integrity audit all scenarios refresh
+      description: Global refresh audit at artifacts/tui-dashboard-trace-loops/AUDIT/2026-02-09T05-59-27Z reports 90 PASS / 7 SKIPPED / 0 FAIL, with skips fully explained (user directive branch/options, Linux-only DS-078, superseded DS-095).
+      status: passing
+
 *** Key Source Files
     - specs/Public/TUI-Dashboard-Test-Scenarios.md - Scenario source of truth.
     - specs/Public/TUI-Dashboard-UX.status.org - UX milestone and verification status.
@@ -259,4 +307,5 @@
     - [x] Execute the next 5-10 scenario closure loops and refresh evidence artifacts (target DS-051..DS-056).
     - [x] Complete trace-evidence closure for all non-SUPERSEDED scenarios in TUI-Dashboard-Test-Scenarios.md.
     - [x] Close DS-097 tmux startup regression (`server exited unexpectedly` on PATH-leading tmux) with fallback selection and smoke-launch verification.
+    - [ ] Run full validation gates for this refresh (`STACKABLE_PROPAGATION_HOOKS=0 just test-rust`, `just lint-rust`, `prek run`) and record results.
     - [ ] Keep scenario traces fresh as new regressions/behavior changes land.
