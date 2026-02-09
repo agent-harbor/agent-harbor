@@ -9,10 +9,20 @@
 use std::env;
 use std::process::{Command, Stdio};
 
+#[cfg(windows)]
+fn write_len(len: usize) -> u32 {
+    len as u32
+}
+
+#[cfg(not(windows))]
+fn write_len(len: usize) -> usize {
+    len
+}
+
 fn log_stderr(msg: &str) {
     let bytes = msg.as_bytes();
     unsafe {
-        libc::write(2, bytes.as_ptr() as *const libc::c_void, bytes.len());
+        libc::write(2, bytes.as_ptr() as *const libc::c_void, write_len(bytes.len()));
     }
 }
 
