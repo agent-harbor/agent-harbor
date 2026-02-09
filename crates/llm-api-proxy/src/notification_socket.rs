@@ -64,7 +64,6 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::io::{AsyncWriteExt, BufReader};
-use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::broadcast;
 use tracing::{debug, error, info, warn};
 
@@ -250,13 +249,14 @@ impl ExpectedEventData {
 /// event_tx.send(event_data)?;
 /// ```
 pub struct NotificationSocketServer {
-    /// Unix socket listener for accepting client connections
-    listener: UnixListener,
+    /// Cross-platform IPC listener for accepting client connections.
+    listener: ah_ipc::IpcListener,
     /// Broadcast channel for publishing events to all connection handlers
     event_tx: broadcast::Sender<ExpectedEventData>,
     /// Shutdown flag for graceful termination
     shutdown: Arc<AtomicBool>,
-    /// Path to the socket file (for cleanup)
+    /// Path to the socket file (for Unix cleanup)
+    #[cfg(unix)]
     socket_path: std::path::PathBuf,
 }
 
@@ -282,6 +282,7 @@ impl NotificationSocketServer {
     /// let server = NotificationSocketServer::bind(Path::new("/tmp/events.sock")).await?;
     /// ```
     pub async fn bind(socket_path: &Path) -> Result<Self, io::Error> {
+        #[cfg(unix)]
         // Remove existing socket if present (stale from previous run)
         if socket_path.exists() {
             let _ = std::fs::remove_file(socket_path);
@@ -294,7 +295,7 @@ impl NotificationSocketServer {
             }
         }
 
-        let listener = UnixListener::bind(socket_path)?;
+        let listener = ah_ipc::IpcListener::bind(socket_path)?;
         // 256 channel capacity provides good buffer for bursty tool calls
         let (event_tx, _) = broadcast::channel(256);
         let shutdown = Arc::new(AtomicBool::new(false));
@@ -305,6 +306,7 @@ impl NotificationSocketServer {
             listener,
             event_tx,
             shutdown,
+            #[cfg(unix)]
             socket_path: socket_path.to_path_buf(),
         })
     }
@@ -329,7 +331,7 @@ impl NotificationSocketServer {
     /// # Errors
     ///
     /// Returns an error if the listener encounters an unrecoverable error.
-    pub async fn run(self) -> Result<(), io::Error> {
+    pub async fn run(mut self) -> Result<(), io::Error> {
         info!("Notification socket server starting accept loop");
 
         loop {
@@ -340,7 +342,7 @@ impl NotificationSocketServer {
             tokio::select! {
                 accept_result = self.listener.accept() => {
                     match accept_result {
-                        Ok((stream, _addr)) => {
+                        Ok(stream) => {
                             debug!("Notification socket accepted new connection");
                             let event_rx = self.event_tx.subscribe();
                             let shutdown = self.shutdown.clone();
@@ -366,7 +368,8 @@ impl NotificationSocketServer {
             }
         }
 
-        // Cleanup socket file
+        // Cleanup Unix socket file.
+        #[cfg(unix)]
         let _ = std::fs::remove_file(&self.socket_path);
         info!("Notification socket server shut down");
 
@@ -387,7 +390,7 @@ impl NotificationSocketServer {
 /// Receives events from the broadcast channel and forwards them to the client
 /// using length-prefixed SSZ encoding. Optionally waits for acknowledgments.
 async fn handle_client_connection(
-    stream: UnixStream,
+    stream: ah_ipc::BoxedIpcStream,
     mut event_rx: broadcast::Receiver<ExpectedEventData>,
     shutdown: Arc<AtomicBool>,
 ) -> io::Result<()> {
@@ -730,7 +733,9 @@ mod tests {
         tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
 
         // Connect a client
-        let mut client = UnixStream::connect(&socket_path).await.expect("Failed to connect client");
+        let mut client = ah_ipc::connect(&socket_path)
+            .await
+            .expect("Failed to connect client");
 
         // Wait for the server to accept the connection and set up the subscriber.
         // The connection handler spawns a task that subscribes to the broadcast channel.
