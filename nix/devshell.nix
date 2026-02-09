@@ -408,7 +408,7 @@
         shellHook = ''
           # Install git pre-commit hook invoking our Nix-defined hooks.
           ${config.pre-commit.settings.installationScript}
-          echo "Agent harbor hooks shell loaded (${system})."
+          echo "Agent harbor hooks shell loaded."
         '';
       };
     };
