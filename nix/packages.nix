@@ -602,39 +602,32 @@
             chmod -w $out/bin/codex-acp
           '';
 
-      # Portable claude-code-acp binary
-      claude-code-acp-portable =
-        pkgs.runCommand "claude-code-acp-portable"
-          {
-            nativeBuildInputs = [ pkgs.patchelf ];
-            claudeCodeAcp = inputs'.nix-ai-tools.packages.claude-code-acp;
-          }
-          ''
-            mkdir -p $out/bin
-
-            # Copy the claude-code-acp binary
-            cp $claudeCodeAcp/bin/claude-code-acp $out/bin/claude-code-acp
-            chmod +w $out/bin/claude-code-acp
-
-            # Patch the interpreter to use the standard system dynamic linker
-            patchelf --set-interpreter /lib64/ld-linux-x86-64.so.2 $out/bin/claude-code-acp
-
-            # Remove rpath references to Nix store paths
-            patchelf --remove-rpath $out/bin/claude-code-acp || true
-
-            chmod -w $out/bin/claude-code-acp
-          '';
+      # NOTE: claude-code-acp is a Node.js wrapper script, not an ELF binary.
+      # It cannot be made portable with patchelf because it requires:
+      #   1. Node.js runtime
+      #   2. The @zed-industries/claude-code-acp npm package
+      #
+      # For truly portable claude-code-acp, we would need to either:
+      #   - Bundle Node.js and all npm dependencies (large package size)
+      #   - Use pkg/nexe to create a single-file executable
+      #   - Require users to have Node.js installed
+      #
+      # For now, claude-code-acp is excluded from portable packages.
+      # Users can install it via: nix profile install .#claude-code-acp
+      # or use the full Nix bundler packages which include Node.js in the closure.
 
       # Combined portable AI tools package for lightweight packaging
+      # NOTE: Only includes ELF binaries that can be made portable with patchelf.
+      # claude-code-acp is excluded because it's a Node.js wrapper script.
       ai-coding-agents-portable = pkgs.symlinkJoin {
         name = "ai-coding-agents-portable";
         paths = [
           codex-portable
           codex-acp-portable
-          claude-code-acp-portable
+          # claude-code-acp-portable excluded - requires Node.js runtime
         ];
         meta = with pkgs.lib; {
-          description = "Portable AI coding assistants for lightweight Linux packages";
+          description = "Portable AI coding assistants for lightweight Linux packages (codex, codex-acp)";
           license = licenses.mit;
         };
       };
@@ -717,9 +710,9 @@
         # M16: AI coding agents package for bundling (codex, codex-acp, claude-code-acp)
         ai-coding-agents = ai-coding-agents;
         # M17: Portable AI tool binaries for lightweight packaging
+        # NOTE: claude-code-acp-portable excluded - it's a Node.js wrapper script
         codex-portable = codex-portable;
         codex-acp-portable = codex-acp-portable;
-        claude-code-acp-portable = claude-code-acp-portable;
         ai-coding-agents-portable = ai-coding-agents-portable;
       }
       // lib.optionalAttrs (isLinux && yaml-automation-runner != null) {
