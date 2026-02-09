@@ -58,9 +58,11 @@ import type {
 } from '~/viewmodel/activity-timeline-vm';
 import { TimelineSearchVM } from '~/viewmodel/timeline-search-vm';
 import { ActivityCard } from './ActivityCard';
+import { HeroCard } from './HeroCard';
 import { TimelineSearchOverlay } from './TimelineSearchOverlay';
 import { ThoughtCard } from './cards/ThoughtCard';
 import { RanCard } from './cards/RanCard';
+import { HeroCardVM } from '~/viewmodel/hero-card-vm';
 
 // =============================================================================
 // Types
@@ -110,6 +112,14 @@ export interface ActivityTimelineViewProps {
   enableVirtualScroll?: boolean;
   /** Threshold for enabling virtual scrolling */
   virtualScrollThreshold?: number;
+  /** ID of the hero card (last active card) or null */
+  heroCardId?: string | null;
+  /** Elapsed time in ms for the hero card */
+  heroElapsedMs?: number;
+  /** Whether the hero card is actively running */
+  heroIsRunning?: boolean;
+  /** Callback when hero stop button is clicked */
+  onHeroStop?: () => void;
 }
 
 // =============================================================================
@@ -703,6 +713,7 @@ export function ActivityTimelineView(props: ActivityTimelineViewProps): JSX.Elem
             {({ card, index }) => {
               const isDimmed = dimmedCardIds().has(card.id);
               const isFocused = focusManager.isFocused(index);
+              const isHero = props.heroCardId === card.id;
               const timestamp = formatTimestamp(card.timestamp);
               const ariaLabel = generateCardAriaLabel(
                 card.type,
@@ -712,7 +723,7 @@ export function ActivityTimelineView(props: ActivityTimelineViewProps): JSX.Elem
                 cardCount(),
               );
 
-              return (
+              const cardElement = (
                 <div
                   data-card-id={card.id}
                   role="article"
@@ -738,6 +749,24 @@ export function ActivityTimelineView(props: ActivityTimelineViewProps): JSX.Elem
                   {renderCardContent(card, isDimmed, props.onEventSelect)}
                 </div>
               );
+
+              // Wrap in HeroCard if this is the hero (last active card)
+              if (isHero) {
+                // Build HeroCard props, only adding onStop when defined
+                // (exactOptionalPropertyTypes forbids passing undefined)
+                const heroProps: import('./HeroCard').HeroCardProps = {
+                  elapsedMs: props.heroElapsedMs ?? 0,
+                  isRunning: props.heroIsRunning ?? false,
+                  children: cardElement,
+                };
+                if (props.onHeroStop !== undefined) {
+                  heroProps.onStop = props.onHeroStop;
+                }
+
+                return <HeroCard {...heroProps} />;
+              }
+
+              return cardElement;
             }}
           </For>
         </Show>
@@ -880,6 +909,55 @@ export function ActivityTimeline(props: ActivityTimelineProps): JSX.Element {
 
     lastKnownCardCount = currentCardCount;
     setIsAutoFollowPaused(paused);
+  });
+
+  // ---------------------------------------------------------------------------
+  // Hero card state (M7)
+  // ---------------------------------------------------------------------------
+
+  const [heroElapsedMs, setHeroElapsedMs] = createSignal(0);
+  const [heroCardId, setHeroCardId] = createSignal<string | null>(null);
+
+  const heroVM = new HeroCardVM({
+    onStop: cardId => {
+      console.log('[ActivityTimeline] Stop requested for card:', cardId);
+      // TODO: Wire to session stop API
+    },
+  });
+
+  // Tick the hero timer every second while active
+  const heroInterval = setInterval(() => {
+    if (heroVM.state === 'active') {
+      heroVM.tick(Date.now());
+      setHeroElapsedMs(heroVM.elapsedMs);
+    }
+  }, 1000);
+  onCleanup(() => clearInterval(heroInterval));
+
+  // Track the hero card (last card when connected/loading)
+  createEffect(() => {
+    updateTrigger(); // reactive dependency on SSE updates
+    const vm = timeline();
+    const cards = vm.cards;
+    const state = connectionState();
+
+    // The last card is the hero when the session is actively connected
+    const isActive = state === 'connected' || state === 'connecting';
+
+    if (isActive && cards.length > 0) {
+      const lastCard = cards[cards.length - 1]!;
+      if (lastCard.id !== heroCardId()) {
+        // New hero card
+        heroVM.setCard(lastCard.id, lastCard.type, lastCard.timestamp.getTime());
+        setHeroCardId(lastCard.id);
+        setHeroElapsedMs(heroVM.elapsedMs);
+      }
+    } else if (!isActive && heroCardId() !== null) {
+      // Session is no longer active, complete the hero
+      heroVM.complete();
+      setHeroElapsedMs(heroVM.elapsedMs);
+      // Don't clear heroCardId - keep showing the completed hero
+    }
   });
 
   // Handle scroll position updates
@@ -1039,6 +1117,14 @@ export function ActivityTimeline(props: ActivityTimelineProps): JSX.Element {
   }
   if (props.virtualScrollThreshold !== undefined) {
     viewProps.virtualScrollThreshold = props.virtualScrollThreshold;
+  }
+
+  // Wire hero card props when a hero card is active or completed
+  if (heroCardId() !== null) {
+    viewProps.heroCardId = heroCardId();
+    viewProps.heroElapsedMs = heroElapsedMs();
+    viewProps.heroIsRunning = heroVM.state === 'active';
+    viewProps.onHeroStop = () => heroVM.stop();
   }
 
   return (
