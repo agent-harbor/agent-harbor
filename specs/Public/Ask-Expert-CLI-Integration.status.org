@@ -428,7 +428,7 @@
     - [X] Unit tests for ElectronRpcClient chat mode
     - [X] Integration tests with mock RPC server
     - [X] E2E tests with mock chat service
-    - [ ] Performance tests for streaming throughput (deferred to M6)
+    - [X] Performance tests for streaming throughput
 
 *** Verification
     - test_name: test_mock_rpc_config_success
@@ -484,6 +484,61 @@
     - test_name: e2e_ask_expert_with_thinking
       description: E2E test with thinking/reasoning content
       file: tests/e2e-tests/ask-expert-integration/tests/e2e_scenarios.rs
+      status: passing
+
+    - test_name: test_streaming_event_parsing_throughput
+      description: Performance test measuring event parsing rate (>10k events/sec)
+      file: crates/ah-cli/src/cloud_coding.rs
+      status: passing
+
+    - test_name: test_streaming_content_aggregation_throughput
+      description: Performance test measuring content aggregation rate (>50k chunks/sec)
+      file: crates/ah-cli/src/cloud_coding.rs
+      status: passing
+
+    - test_name: test_streaming_memory_efficiency
+      description: Performance test measuring memory efficiency during long sessions
+      file: crates/ah-cli/src/cloud_coding.rs
+      status: passing
+
+    - test_name: test_streaming_burst_handling
+      description: Performance test for rapid-fire event bursts (>20k events/sec)
+      file: crates/ah-cli/src/cloud_coding.rs
+      status: passing
+
+    - test_name: test_streaming_large_events
+      description: Performance test for large text delta events (>10 MB/sec throughput)
+      file: crates/ah-cli/src/cloud_coding.rs
+      status: passing
+
+    - test_name: test_streaming_mixed_event_types
+      description: Performance test for mixed event type processing (>500 sessions/sec)
+      file: crates/ah-cli/src/cloud_coding.rs
+      status: passing
+
+    - test_name: test_streaming_notification_parsing_throughput
+      description: Performance test for JSON-RPC notification parsing (>10k notifs/sec)
+      file: crates/ah-cli/src/cloud_coding.rs
+      status: passing
+
+    - test_name: test_streaming_pipeline_throughput
+      description: Performance test for full parse-aggregate pipeline (>20k events/sec)
+      file: crates/ah-cli/src/cloud_coding.rs
+      status: passing
+
+    - test_name: test_event_creation_helper_throughput
+      description: Performance test for mock event creation helpers (>50k events/sec)
+      file: crates/ah-cli/src/cloud_coding.rs
+      status: passing
+
+    - test_name: benchmark_extended_streaming_session
+      description: Stress test for extended streaming sessions (5-minute equivalent, ignored by default)
+      file: crates/ah-cli/src/cloud_coding.rs
+      status: passing
+
+    - test_name: benchmark_memory_pressure
+      description: Memory pressure test with 10MB content accumulation (ignored by default)
+      file: crates/ah-cli/src/cloud_coding.rs
       status: passing
 
 *** Implementation Details

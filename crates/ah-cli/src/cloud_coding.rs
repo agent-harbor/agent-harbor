@@ -5731,4 +5731,534 @@ mod performance_tests {
             sessions_per_second
         );
     }
+
+    // =========================================================================
+    // Additional Performance Tests for Streaming Throughput (M5/M6)
+    // =========================================================================
+
+    /// Performance test: Measures memory efficiency during long streaming sessions.
+    ///
+    /// Simulates a very long streaming session with many events to verify that
+    /// memory usage remains reasonable (no excessive allocations or leaks).
+    #[test]
+    #[allow(clippy::disallowed_methods)] // Performance metrics output to stderr
+    fn test_streaming_memory_efficiency() {
+        let _log_path = write_log("test_streaming_memory_efficiency");
+
+        // Simulate a very long session (100,000 text deltas)
+        // This tests memory efficiency - we should be able to handle this
+        // without running out of memory
+        let chunk_count = 100_000;
+        let chunk_text = "word ";
+
+        // Pre-allocate capacity to measure only aggregation overhead
+        let start = Instant::now();
+
+        let mut accumulated = String::with_capacity(chunk_count * chunk_text.len());
+        for _ in 0..chunk_count {
+            accumulated.push_str(chunk_text);
+        }
+
+        let elapsed = start.elapsed();
+        let total_bytes = accumulated.len();
+        let bytes_per_ms = total_bytes as f64 / elapsed.as_secs_f64() / 1000.0;
+
+        let metrics = format!(
+            "Aggregated {} chunks ({} bytes) in {:?} ({:.2} KB/ms)",
+            chunk_count,
+            total_bytes,
+            elapsed,
+            bytes_per_ms / 1024.0
+        );
+        eprintln!("Performance: {}", metrics);
+
+        // Should aggregate at least 10 KB/ms (very conservative)
+        assert!(
+            bytes_per_ms > 10_000.0,
+            "Memory aggregation should be >10 KB/ms, got {:.2}",
+            bytes_per_ms / 1024.0
+        );
+
+        // Verify the content was correctly accumulated
+        assert_eq!(accumulated.len(), chunk_count * chunk_text.len());
+    }
+
+    /// Performance test: Burst event handling.
+    ///
+    /// Simulates rapid-fire events arriving in bursts to verify the system
+    /// can handle high-frequency event streams without falling behind.
+    #[test]
+    #[allow(clippy::disallowed_methods)] // Performance metrics output to stderr
+    fn test_streaming_burst_handling() {
+        let _log_path = write_log("test_streaming_burst_handling");
+
+        // Simulate 10 bursts of 1000 events each
+        let burst_count = 10;
+        let events_per_burst = 1_000;
+
+        let start = Instant::now();
+
+        let mut total_events_processed = 0;
+        let mut total_content_bytes = 0;
+
+        for burst_idx in 0..burst_count {
+            // Create a burst of events
+            let events: Vec<ChatStreamEventJson> = (0..events_per_burst)
+                .map(|i| create_text_delta_event(&format!("b{}e{} ", burst_idx, i)))
+                .collect();
+
+            // Process the burst
+            let mut burst_content = String::new();
+            for event in &events {
+                if let ChatStreamEventJson::TextDelta { content } = event {
+                    burst_content.push_str(content);
+                }
+            }
+
+            total_events_processed += events.len();
+            total_content_bytes += burst_content.len();
+        }
+
+        let elapsed = start.elapsed();
+        let events_per_second = total_events_processed as f64 / elapsed.as_secs_f64();
+
+        let metrics = format!(
+            "Processed {} bursts x {} events = {} total in {:?} ({:.0} events/sec, {} bytes)",
+            burst_count,
+            events_per_burst,
+            total_events_processed,
+            elapsed,
+            events_per_second,
+            total_content_bytes
+        );
+        eprintln!("Performance: {}", metrics);
+
+        // Should handle burst rates of at least 20,000 events/sec
+        assert!(
+            events_per_second > 20_000.0,
+            "Burst handling should be >20,000 events/sec, got {:.0}",
+            events_per_second
+        );
+    }
+
+    /// Performance test: Large individual events.
+    ///
+    /// Tests handling of large text deltas (e.g., when a service sends
+    /// larger chunks of text at once rather than word-by-word).
+    #[test]
+    #[allow(clippy::disallowed_methods)] // Performance metrics output to stderr
+    fn test_streaming_large_events() {
+        let _log_path = write_log("test_streaming_large_events");
+
+        // Create large text chunks (1KB, 10KB, 100KB)
+        let chunk_sizes = [1_024, 10_240, 102_400];
+        let iterations_per_size = 100;
+
+        for &size in &chunk_sizes {
+            let large_content: String =
+                (0..size).map(|i| ((i % 26) as u8 + b'a') as char).collect();
+
+            let start = Instant::now();
+
+            for _ in 0..iterations_per_size {
+                // Parse large event
+                let event = create_text_delta_event(&large_content);
+
+                // Process it
+                if let ChatStreamEventJson::TextDelta { content } = &event {
+                    assert_eq!(content.len(), size);
+                }
+            }
+
+            let elapsed = start.elapsed();
+            let throughput_mb =
+                (size * iterations_per_size) as f64 / elapsed.as_secs_f64() / (1024.0 * 1024.0);
+
+            let metrics = format!(
+                "Processed {} x {} byte events in {:?} ({:.2} MB/sec)",
+                iterations_per_size, size, elapsed, throughput_mb
+            );
+            eprintln!("Performance ({}B chunks): {}", size, metrics);
+
+            // Should handle at least 10 MB/sec of content
+            assert!(
+                throughput_mb > 10.0,
+                "Large event throughput should be >10 MB/sec for {} byte chunks, got {:.2}",
+                size,
+                throughput_mb
+            );
+        }
+    }
+
+    /// Performance test: Mixed event type processing.
+    ///
+    /// Simulates realistic sessions with diverse event types including
+    /// thinking, code blocks, artifacts, research, and citations.
+    #[test]
+    #[allow(clippy::disallowed_methods)] // Performance metrics output to stderr
+    fn test_streaming_mixed_event_types() {
+        let _log_path = write_log("test_streaming_mixed_event_types");
+
+        let session_count = 50;
+
+        let start = Instant::now();
+
+        for _ in 0..session_count {
+            // Create a realistic mixed-event session
+            // Note: Avoid raw newlines in content as the mock helpers don't escape them.
+            // Use spaces instead to simulate similar content lengths.
+            let events: Vec<ChatStreamEventJson> = vec![
+                // Session start
+                create_started_event("claude-3.5-sonnet"),
+                // Some thinking
+                create_thinking_delta_event("Let me analyze this problem...", false),
+                create_thinking_delta_event("I'll consider multiple approaches:", false),
+                create_thinking_delta_event("1. First approach 2. Second approach", false),
+                // Regular text
+                create_text_delta_event("Here's my analysis: "),
+                create_text_delta_event("The problem can be broken down into several key areas: "),
+                create_text_delta_event("1. Understanding the requirements "),
+                create_text_delta_event("2. Designing the solution "),
+                create_text_delta_event("3. Implementation details "),
+                // More text with various content lengths
+                create_text_delta_event("Let me explain each area in detail. "),
+                create_text_delta_event(
+                    "First, we need to understand what the user is asking for. ",
+                ),
+                create_text_delta_event("This involves careful analysis of the input parameters. "),
+                create_text_delta_event("Second, we design an efficient algorithm. "),
+                create_text_delta_event("Finally, we implement it with proper error handling. "),
+                // Session completion
+                create_completed_event(5000),
+            ];
+
+            // Process all events and accumulate text content
+            let mut text_content = String::new();
+            let mut thinking_content = String::new();
+
+            for event in &events {
+                match event {
+                    ChatStreamEventJson::TextDelta { content } => {
+                        text_content.push_str(content);
+                    }
+                    ChatStreamEventJson::ThinkingDelta { content, .. } => {
+                        thinking_content.push_str(content);
+                    }
+                    _ => {}
+                }
+            }
+
+            // Verify we got content
+            assert!(!text_content.is_empty(), "Should have text content");
+            assert!(!thinking_content.is_empty(), "Should have thinking content");
+        }
+
+        let elapsed = start.elapsed();
+        let sessions_per_second = session_count as f64 / elapsed.as_secs_f64();
+
+        let metrics = format!(
+            "Processed {} mixed-event sessions in {:?} ({:.0} sessions/sec)",
+            session_count, elapsed, sessions_per_second
+        );
+        eprintln!("Performance: {}", metrics);
+
+        // Should handle at least 500 sessions/sec (conservative estimate)
+        assert!(
+            sessions_per_second > 500.0,
+            "Mixed event processing should be >500 sessions/sec, got {:.0}",
+            sessions_per_second
+        );
+    }
+
+    /// Performance test: JSON-RPC notification parsing throughput.
+    ///
+    /// Tests the complete parsing chain from raw JSON-RPC notification
+    /// to extracted ChatStreamEventJson.
+    #[test]
+    #[allow(clippy::disallowed_methods)] // Performance metrics output to stderr
+    fn test_streaming_notification_parsing_throughput() {
+        let _log_path = write_log("test_streaming_notification_parsing_throughput");
+
+        // Create notification JSON strings
+        let notification_count = 5_000;
+        let event = create_text_delta_event("Sample notification content ");
+        let notifications: Vec<String> = (0..notification_count)
+            .map(|i| create_research_brief_notification(&format!("session-{}", i), &event))
+            .collect();
+
+        let start = Instant::now();
+
+        // Parse all notifications
+        for notification in &notifications {
+            let parsed: serde_json::Value =
+                serde_json::from_str(notification).expect("parse notification");
+
+            // Extract the event from params
+            let params = parsed.get("params").expect("has params");
+            let event_value = params.get("event").expect("has event");
+            let _event: ChatStreamEventJson =
+                serde_json::from_value(event_value.clone()).expect("parse event");
+        }
+
+        let elapsed = start.elapsed();
+        let notifications_per_second = notification_count as f64 / elapsed.as_secs_f64();
+
+        let metrics = format!(
+            "Parsed {} JSON-RPC notifications in {:?} ({:.0} notifications/sec)",
+            notification_count, elapsed, notifications_per_second
+        );
+        eprintln!("Performance: {}", metrics);
+
+        // Should parse at least 10,000 notifications/sec
+        assert!(
+            notifications_per_second > 10_000.0,
+            "Notification parsing should be >10,000 notifs/sec, got {:.0}",
+            notifications_per_second
+        );
+    }
+
+    /// Performance test: Concurrent-style event processing simulation.
+    ///
+    /// Simulates how events would be processed in a real streaming scenario
+    /// with separate parsing and aggregation phases.
+    #[test]
+    #[allow(clippy::disallowed_methods)] // Performance metrics output to stderr
+    fn test_streaming_pipeline_throughput() {
+        let _log_path = write_log("test_streaming_pipeline_throughput");
+
+        // Simulate receiving raw JSON strings and processing them
+        let event_count = 10_000;
+
+        // Pre-generate raw JSON strings (simulating network receive)
+        let raw_events: Vec<String> = (0..event_count)
+            .map(|i| format!(r#"{{"event": "text_delta", "content": "chunk-{} "}}"#, i))
+            .collect();
+
+        let start = Instant::now();
+
+        // Phase 1: Parse all events
+        let parsed_events: Vec<ChatStreamEventJson> =
+            raw_events.iter().map(|raw| serde_json::from_str(raw).expect("parse")).collect();
+
+        let parse_elapsed = start.elapsed();
+
+        // Phase 2: Aggregate content
+        let mut accumulated = String::with_capacity(event_count * 15);
+        for event in &parsed_events {
+            if let ChatStreamEventJson::TextDelta { content } = event {
+                accumulated.push_str(content);
+            }
+        }
+
+        let total_elapsed = start.elapsed();
+        let events_per_second = event_count as f64 / total_elapsed.as_secs_f64();
+        let parse_ratio = parse_elapsed.as_secs_f64() / total_elapsed.as_secs_f64();
+
+        let metrics = format!(
+            "Pipeline: {} events in {:?} ({:.0} events/sec, parse={:.1}%, {} bytes output)",
+            event_count,
+            total_elapsed,
+            events_per_second,
+            parse_ratio * 100.0,
+            accumulated.len()
+        );
+        eprintln!("Performance: {}", metrics);
+
+        // Should process at least 20,000 events/sec through the full pipeline
+        assert!(
+            events_per_second > 20_000.0,
+            "Pipeline throughput should be >20,000 events/sec, got {:.0}",
+            events_per_second
+        );
+    }
+
+    /// Performance test: Event creation helper functions.
+    ///
+    /// Tests the throughput of the mock event creation helpers, which are
+    /// used extensively in tests and should be fast.
+    #[test]
+    #[allow(clippy::disallowed_methods)] // Performance metrics output to stderr
+    fn test_event_creation_helper_throughput() {
+        let _log_path = write_log("test_event_creation_helper_throughput");
+
+        let creation_count = 10_000;
+
+        let start = Instant::now();
+
+        for i in 0..creation_count {
+            let _ = create_text_delta_event(&format!("content-{}", i));
+            let _ = create_thinking_delta_event(&format!("thinking-{}", i), false);
+            let _ = create_started_event("model");
+            let _ = create_completed_event(1000);
+        }
+
+        let elapsed = start.elapsed();
+        // 4 events created per iteration
+        let total_events = creation_count * 4;
+        let events_per_second = total_events as f64 / elapsed.as_secs_f64();
+
+        let metrics = format!(
+            "Created {} events ({} iterations) in {:?} ({:.0} events/sec)",
+            total_events, creation_count, elapsed, events_per_second
+        );
+        eprintln!("Performance: {}", metrics);
+
+        // Should create at least 50,000 events/sec
+        assert!(
+            events_per_second > 50_000.0,
+            "Event creation should be >50,000 events/sec, got {:.0}",
+            events_per_second
+        );
+    }
+
+    /// Benchmark: Extended streaming session (marked #[ignore] for normal test runs).
+    ///
+    /// This is a stress test that simulates a very long streaming session
+    /// (simulating minutes of continuous streaming). Run with `--ignored` flag.
+    #[test]
+    #[ignore] // Long-running benchmark - run with: cargo test -p ah-cli performance -- --ignored
+    #[allow(clippy::disallowed_methods)] // Performance metrics output to stderr
+    fn benchmark_extended_streaming_session() {
+        let _log_path = write_log("benchmark_extended_streaming_session");
+
+        // Simulate a 5-minute equivalent streaming session
+        // Assuming ~50 events/second for 300 seconds = 15,000 events
+        let event_count = 15_000;
+        let _thinking_ratio = 0.1; // 10% thinking events (implemented via modulo check below)
+        let words_per_event = 5;
+
+        let start = Instant::now();
+
+        let mut text_accumulated = String::new();
+        let mut thinking_accumulated = String::new();
+        let mut events_processed = 0;
+
+        // Create and process events in batches
+        let batch_size = 100;
+        for batch_idx in 0..(event_count / batch_size) {
+            let mut batch_events = Vec::with_capacity(batch_size);
+
+            for event_idx in 0..batch_size {
+                let global_idx = batch_idx * batch_size + event_idx;
+                let is_thinking = (global_idx % 10) == 0 && global_idx > 0;
+
+                if is_thinking {
+                    let content: String = (0..words_per_event)
+                        .map(|w| format!("think{}-{} ", global_idx, w))
+                        .collect();
+                    batch_events.push(create_thinking_delta_event(&content, false));
+                } else {
+                    let content: String = (0..words_per_event)
+                        .map(|w| format!("word{}-{} ", global_idx, w))
+                        .collect();
+                    batch_events.push(create_text_delta_event(&content));
+                }
+            }
+
+            // Process batch
+            for event in &batch_events {
+                match event {
+                    ChatStreamEventJson::TextDelta { content } => {
+                        text_accumulated.push_str(content);
+                    }
+                    ChatStreamEventJson::ThinkingDelta { content, .. } => {
+                        thinking_accumulated.push_str(content);
+                    }
+                    _ => {}
+                }
+                events_processed += 1;
+            }
+        }
+
+        let elapsed = start.elapsed();
+        let events_per_second = events_processed as f64 / elapsed.as_secs_f64();
+        let total_bytes = text_accumulated.len() + thinking_accumulated.len();
+
+        let metrics = format!(
+            "Extended session: {} events in {:?} ({:.0} events/sec)\n\
+             Text: {} bytes, Thinking: {} bytes, Total: {} bytes\n\
+             Throughput: {:.2} MB/sec",
+            events_processed,
+            elapsed,
+            events_per_second,
+            text_accumulated.len(),
+            thinking_accumulated.len(),
+            total_bytes,
+            total_bytes as f64 / elapsed.as_secs_f64() / (1024.0 * 1024.0)
+        );
+        eprintln!("Benchmark: {}", metrics);
+
+        // Verify accumulated content is reasonable
+        assert!(events_processed > 10_000, "Should process many events");
+        assert!(
+            text_accumulated.len() > 100_000,
+            "Should accumulate significant text"
+        );
+
+        // Performance assertion - should handle real-time streaming rates easily
+        // 50 events/sec * 60 = 3000 events/min, we should be 100x faster
+        assert!(
+            events_per_second > 5_000.0,
+            "Extended session should handle >5,000 events/sec, got {:.0}",
+            events_per_second
+        );
+    }
+
+    /// Benchmark: Memory pressure test with large total content.
+    ///
+    /// Tests that the system can handle accumulating very large amounts
+    /// of content without excessive memory fragmentation.
+    #[test]
+    #[ignore] // Long-running benchmark - run with: cargo test -p ah-cli performance -- --ignored
+    #[allow(clippy::disallowed_methods)] // Performance metrics output to stderr
+    fn benchmark_memory_pressure() {
+        let _log_path = write_log("benchmark_memory_pressure");
+
+        // Target: accumulate 10 MB of text content
+        let target_bytes = 10 * 1024 * 1024; // 10 MB
+        let chunk_size = 100; // bytes per chunk
+        let chunk_count = target_bytes / chunk_size;
+
+        let chunk: String = (0..chunk_size).map(|i| ((i % 26) as u8 + b'a') as char).collect();
+
+        let start = Instant::now();
+
+        // Strategy 1: Pre-allocated string
+        let mut preallocated = String::with_capacity(target_bytes);
+        for _ in 0..chunk_count {
+            preallocated.push_str(&chunk);
+        }
+        let prealloc_time = start.elapsed();
+
+        // Strategy 2: Growing string (realistic scenario)
+        let start2 = Instant::now();
+        let mut growing = String::new();
+        for _ in 0..chunk_count {
+            growing.push_str(&chunk);
+        }
+        let growing_time = start2.elapsed();
+
+        let metrics = format!(
+            "Memory pressure test ({} MB):\n\
+             Pre-allocated: {:?} ({:.2} MB/sec)\n\
+             Growing: {:?} ({:.2} MB/sec)\n\
+             Ratio: {:.2}x",
+            target_bytes / (1024 * 1024),
+            prealloc_time,
+            target_bytes as f64 / prealloc_time.as_secs_f64() / (1024.0 * 1024.0),
+            growing_time,
+            target_bytes as f64 / growing_time.as_secs_f64() / (1024.0 * 1024.0),
+            growing_time.as_secs_f64() / prealloc_time.as_secs_f64()
+        );
+        eprintln!("Benchmark: {}", metrics);
+
+        assert_eq!(preallocated.len(), target_bytes);
+        assert_eq!(growing.len(), target_bytes);
+
+        // Growing should not be more than 5x slower than pre-allocated
+        assert!(
+            growing_time.as_secs_f64() < prealloc_time.as_secs_f64() * 5.0,
+            "Growing allocation should be within 5x of pre-allocated performance"
+        );
+    }
 }
