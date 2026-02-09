@@ -124,7 +124,6 @@ async fn shim_forwards_indirect_child_output() {
 
             #[cfg(windows)]
             {
-                // Windows child-process output forwarding currently depends on stdio mode.
                 // Verify propagation by observing parent output and child/grandchild starts.
                 assert!(
                     out.contains("parent:before-fork") && out.contains("parent:after-wait"),
@@ -133,8 +132,8 @@ async fn shim_forwards_indirect_child_output() {
                 );
                 let starts = count_command_starts_for(&requests, "fork_writer");
                 assert!(
-                    starts >= 2,
-                    "expected at least parent/child CommandStart events, got {} from {:?}",
+                    starts >= 3,
+                    "expected at least parent/child/grandchild CommandStart events, got {} from {:?}",
                     starts,
                     requests
                 );

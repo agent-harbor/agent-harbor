@@ -36,7 +36,9 @@ pub use auto_propagation::{disable_auto_propagation, enable_auto_propagation};
 #[cfg(windows)]
 pub mod auto_propagation_windows;
 #[cfg(windows)]
-pub use auto_propagation_windows::{disable_auto_propagation, enable_auto_propagation};
+pub use auto_propagation_windows::{
+    disable_auto_propagation, enable_auto_propagation, libraries_to_inject,
+};
 #[cfg(not(any(target_env = "gnu", any(target_os = "macos", target_os = "ios"))))]
 #[cfg(not(windows))]
 pub fn enable_auto_propagation() {}
@@ -56,6 +58,3 @@ pub mod sip_rewrite;
 #[cfg(feature = "propagation-hooks")]
 #[cfg(any(target_env = "gnu", any(target_os = "macos", target_os = "ios")))]
 mod propagation_hooks;
-#[cfg(feature = "propagation-hooks")]
-#[cfg(windows)]
-mod propagation_hooks_windows;
