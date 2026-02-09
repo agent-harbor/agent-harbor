@@ -7,17 +7,40 @@
  * Container ViewModel for the activity timeline, managing scroll behavior,
  * auto-follow, card list state, hero card docking, forking, and search.
  *
- * **Architecture Pattern**: This is a pure ViewModel with no framework dependencies.
+ * ## M0 Foundation: Canonical Terminology
+ *
+ * This timeline renders `ActivityCard` entries that can be classified using
+ * the canonical terminology from specs/Public/Glossary.md:
+ *
+ * - **ToolInvocation**: LLM-initiated tool call (thought, edited, read, deleted cards)
+ * - **ShellExecution**: Shell command via terminal/create (ran cards for bash/shell)
+ * - **ProcessExecution**: Command-trace shim process (augments parent ShellExecution)
+ *
+ * Individual cards are managed by `ActivityCardVM` (M-ENH-5), which includes
+ * an `executionKind` field for canonical classification.
+ *
+ * ## Related State Models
+ *
+ * - `state/activity-rows.ts`: Compact ActivityRow for task card 3-line summary
+ * - `viewmodel/activity-card-vm.ts`: Full ActivityCardVM for timeline cards
+ *
+ * Both use compatible canonical terminology (ToolKind / ExecutionKind).
+ *
+ * ## Architecture Pattern
+ *
+ * This is a pure ViewModel with no framework dependencies.
  * All logic (auto-follow, forking, dimming, search) is synchronous state management.
  * The View layer handles actual scrolling, rendering, and visual effects.
  *
- * **Key Behaviors**:
+ * ## Key Behaviors
+ *
  * - Auto-follow disables when user scrolls up, re-enables when scrolled to bottom
  * - Fork position determines which cards are dimmed (cards after fork point)
  * - Hero card docking happens when the active card scrolls out of view
  * - Search navigates through matching cards
  *
- * **Usage**:
+ * ## Usage
+ *
  * ```typescript
  * const timeline = new ActivityTimelineVM({
  *   onCardSelect: (id) => handleCardSelect(id),
@@ -30,6 +53,10 @@
  * timeline.setForkPosition(0);
  * timeline.startSearch('test');
  * ```
+ *
+ * @see specs/Public/Glossary.md for canonical terminology
+ * @see state/activity-rows.ts for ActivityRow (compact summary)
+ * @see viewmodel/activity-card-vm.ts for ActivityCardVM (full card)
  */
 
 // =============================================================================
