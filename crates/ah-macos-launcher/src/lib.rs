@@ -6,12 +6,18 @@
 //! Provides functionality to launch processes in a macOS sandbox using
 //! Seatbelt profiles, chroot, and exec.
 
+#[cfg(target_os = "macos")]
 use ah_sandbox_macos::{SbplBuilder, apply_builder};
 use anyhow::{Context, Result, bail};
+#[cfg(target_os = "macos")]
 use libc::{chdir, chroot, execv};
+#[cfg(target_os = "macos")]
 use std::ffi::CString;
+#[cfg(target_os = "macos")]
 use std::fs;
+#[cfg(target_os = "macos")]
 use std::io;
+#[cfg(target_os = "macos")]
 use std::path::PathBuf;
 
 /// Executable mmap policy
@@ -156,6 +162,7 @@ impl LauncherConfig {
 ///
 /// This function applies the sandbox configuration and executes the specified command.
 /// It does not return on success (the process is replaced via exec).
+#[cfg(target_os = "macos")]
 pub fn launch_in_sandbox(config: LauncherConfig) -> Result<()> {
     // Optional chroot into AgentFS view
     if let Some(root) = config.root.as_deref() {
@@ -242,6 +249,12 @@ pub fn launch_in_sandbox(config: LauncherConfig) -> Result<()> {
     bail!("execv returned unexpectedly")
 }
 
+#[cfg(not(target_os = "macos"))]
+pub fn launch_in_sandbox(_config: LauncherConfig) -> Result<()> {
+    bail!("ah-macos-launcher is only supported on macOS")
+}
+
+#[cfg(target_os = "macos")]
 fn resolve_in_path(cmd: &str) -> Option<PathBuf> {
     if let Ok(path) = std::env::var("PATH") {
         for dir in path.split(':') {
@@ -256,7 +269,7 @@ fn resolve_in_path(cmd: &str) -> Option<PathBuf> {
     None
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "macos")]
 fn is_executable(path: &PathBuf) -> bool {
     use std::os::unix::fs::PermissionsExt;
     if let Ok(meta) = fs::metadata(path) {
