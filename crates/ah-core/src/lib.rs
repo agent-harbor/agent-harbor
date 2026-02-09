@@ -73,8 +73,14 @@ pub use devshell::devshell_names;
 /// Push operations and remote management utilities.
 pub use push::{PushHandler, PushOptions, parse_push_to_remote_flag};
 
-/// Database integration for persistence.
+/// Database integration for persistence and utilities.
 pub use db::DatabaseManager;
+
+/// Database utilities (partitioning, read replicas).
+pub use db::{
+    PoolStats, ReplicaAwarePool, ReplicaConfig, create_tenant_partition, drop_tenant_partition,
+    partition_name_for_tenant, sanitize_tenant_id,
+};
 
 /// Re-export SplitMode from ah-mux-core for convenience
 pub use ah_mux_core::SplitMode;
