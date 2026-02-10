@@ -2,8 +2,8 @@
 
 * Document
   :PROPERTIES:
-  :current_milestone: M14
-  :next_steps: Complete Admin Dashboard milestones
+  :current_milestone: M17
+  :next_steps: Deploy to production using NixOS modules
   :last_updated: 2026-02-10
   :security_reviews: Every milestone has a security review checkpoint
   :END:
@@ -2853,6 +2853,108 @@
 *** Gate Criteria
     This is the final admin dashboard security review milestone. Passing
     this milestone indicates the admin dashboard is ready for production.
+
+** M17: NixOS Deployment Modules
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M16-SEC
+   :completed_date: 2026-02-10
+   :END:
+
+   Create NixOS modules for deploying the admin dashboard services in
+   production environments. These modules provide declarative configuration
+   for the Admin API backend and WebUI frontend.
+
+*** Deliverables
+    - [X] Create ~ah-admin-api.nix~ NixOS module for admin backend
+    - [X] Create ~ah-webui.nix~ NixOS module for frontend + nginx
+    - [X] Add modules to ~nix/nixos-modules/default.nix~
+    - [X] Create VM tests for both modules
+    - [X] Add ~ah-admin-api~ package to ~nix/packages.nix~
+    - [X] Document example configurations
+
+*** Key Source Files
+    - nix/nixos-modules/ah-admin-api.nix - Admin API service module
+    - nix/nixos-modules/ah-webui.nix - WebUI service module (Node.js + nginx)
+    - nix/nixos-modules/tests/ah-admin-api-test.nix - Admin API integration tests
+    - nix/nixos-modules/tests/ah-webui-test.nix - WebUI integration tests
+    - nix/packages.nix - Package definitions including ah-admin-api
+
+*** Module Features
+
+**** ah-admin-api.nix
+
+     - Systemd service for Admin API backend
+     - PostgreSQL database integration (required)
+     - JWT authentication configuration via secretsFile
+     - Security hardening with systemd sandboxing
+     - Rate limiting and audit logging configuration
+     - Dedicated service user (~agent-harbor-admin~)
+
+**** ah-webui.nix
+
+     - Node.js SSR server for SolidJS application
+     - Nginx reverse proxy with TLS/ACME automation
+     - Static asset caching with immutable cache headers
+     - Security headers (CSP, HSTS, X-Frame-Options)
+     - Health check endpoints for load balancers
+     - Prometheus metrics via nginx status
+
+*** Example Configuration
+
+    #+BEGIN_SRC nix
+    {
+      imports = [ /path/to/agent-harbor/nix/nixos-modules ];
+
+      # Admin API for tenant management
+      services.agent-harbor.admin-api = {
+        enable = true;
+        settings = {
+          port = 3001;
+          databaseUrl = "postgresql://agent-harbor-admin@/agent_harbor?host=/run/pgbouncer";
+        };
+        secretsFile = config.sops.secrets."agent-harbor/admin-secrets".path;
+      };
+
+      # WebUI (Admin Dashboard + Tenant Portal)
+      services.agent-harbor.webui = {
+        enable = true;
+        settings = {
+          apiBaseUrl = "http://127.0.0.1:3000";
+          adminApiBaseUrl = "http://127.0.0.1:3001";
+        };
+        nginx = {
+          domain = "app.example.com";
+          tls.acmeEmail = "admin@example.com";
+        };
+      };
+    }
+    #+END_SRC
+
+*** Integration with ~/blocksense/infra
+
+    The created modules are designed to be easily integrated into the
+    ~/blocksense/infra repository:
+
+    1. Add agent-harbor as a flake input:
+       #+BEGIN_SRC nix
+       inputs.agent-harbor.url = "github:blocksense-network/agent-harbor";
+       #+END_SRC
+
+    2. Import the modules in machine configuration:
+       #+BEGIN_SRC nix
+       imports = [
+         inputs.agent-harbor.nixosModules.default
+       ];
+       #+END_SRC
+
+    3. Configure services using sops-nix or agenix for secrets
+
+    The modules follow the same patterns as existing infra modules:
+    - Per-service system users with minimal privileges
+    - Secrets via environment files (compatible with sops-nix)
+    - Systemd hardening (PrivateTmp, NoNewPrivileges, etc.)
+    - Optional nginx integration with ACME
 
 * References
 
