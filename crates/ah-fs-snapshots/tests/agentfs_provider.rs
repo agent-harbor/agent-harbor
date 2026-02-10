@@ -276,6 +276,70 @@ fn agentfs_prepare_snapshot_and_cleanup_cycle_fskit() -> Result<()> {
     Ok(())
 }
 
+/// Tests the full AgentFS lifecycle on Windows using an explicit WinFSP control path.
+#[cfg(all(feature = "agentfs", target_os = "windows"))]
+#[test]
+fn agentfs_prepare_snapshot_and_cleanup_cycle_winfsp() -> Result<()> {
+    use std::path::PathBuf;
+
+    std::env::set_var("AH_ENABLE_AGENTFS_PROVIDER", "1");
+
+    let cwd = std::env::current_dir()?;
+    let control_path = std::env::var("AGENTFS_CONTROL_PATH")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| cwd.join(".agentfs").join("control"));
+
+    if !control_path.exists() {
+        tracing::info!(
+            "Skipping AgentFS WinFSP provider test: control file missing at {}",
+            control_path.display()
+        );
+        return Ok(());
+    }
+
+    let temp_repo = tempfile::TempDir::new()?;
+    std::fs::write(
+        temp_repo.path().join("README.md"),
+        "AgentFS WinFSP provider smoke test",
+    )?;
+    std::fs::write(temp_repo.path().join("config.toml"), "key = \"value\"")?;
+
+    let provider = AgentFsProvider::new();
+    let workspace = provider.prepare_writable_workspace_with_socket(
+        temp_repo.path(),
+        WorkingCopyMode::CowOverlay,
+        &control_path,
+    )?;
+    assert_eq!(workspace.provider, SnapshotProviderKind::AgentFs);
+    assert!(workspace.exec_path.exists());
+    assert!(
+        workspace.exec_path.starts_with(
+            control_path
+                .parent()
+                .and_then(|p| p.parent())
+                .unwrap_or_else(|| std::path::Path::new("")),
+        ),
+        "expected workspace to resolve inside WinFSP mount, got {}",
+        workspace.exec_path.display()
+    );
+
+    let snapshot = provider.snapshot_now(&workspace, Some("initial-checkpoint"))?;
+    assert_eq!(snapshot.provider, SnapshotProviderKind::AgentFs);
+    assert_eq!(snapshot.label.as_deref(), Some("initial-checkpoint"));
+
+    let branch_workspace = provider.branch_from_snapshot(&snapshot, WorkingCopyMode::CowOverlay)?;
+    assert_eq!(branch_workspace.provider, SnapshotProviderKind::AgentFs);
+    assert!(branch_workspace.exec_path.exists());
+
+    let snapshots = provider.list_snapshots(temp_repo.path())?;
+    assert!(!snapshots.is_empty());
+
+    provider.cleanup(&branch_workspace.cleanup_token)?;
+    provider.cleanup(&workspace.cleanup_token)?;
+
+    Ok(())
+}
+
 /// Verifies that AgentFS provider rejects invalid repository paths.
 #[serial_test::file_serial(agentfs)]
 #[test]

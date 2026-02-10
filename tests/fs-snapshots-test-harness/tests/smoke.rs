@@ -541,12 +541,11 @@ fn agentfs_provider_matrix_runs_successfully() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Verifies AgentFS provider gracefully reports unsupported on non-macOS platforms.
-/// On Linux with the `agentfs` feature, the driver attempts the FUSE transport which
-/// requires a running daemon — not available in CI.
-#[cfg(all(feature = "agentfs", not(target_os = "macos")))]
+/// Verifies AgentFS provider matrix exits successfully on Linux.
+/// On Linux this may still skip internally when the FUSE daemon is unavailable.
+#[cfg(all(feature = "agentfs", target_os = "linux"))]
 #[test]
-fn agentfs_provider_matrix_reports_unsupported() -> anyhow::Result<()> {
+fn agentfs_provider_matrix_linux() -> anyhow::Result<()> {
     skip_in_ci_result!("AgentFS FUSE daemon not available in CI");
 
     let driver = assert_driver_exists()?;
@@ -561,6 +560,46 @@ fn agentfs_provider_matrix_reports_unsupported() -> anyhow::Result<()> {
         output.status.success(),
         "driver exited with status {:?}",
         output.status.code()
+    );
+
+    Ok(())
+}
+
+/// Verifies AgentFS provider matrix on Windows through a WinFSP control path.
+#[cfg(all(feature = "agentfs", target_os = "windows"))]
+#[test]
+fn agentfs_provider_matrix_windows() -> anyhow::Result<()> {
+    use std::path::PathBuf;
+
+    let cwd = std::env::current_dir().context("failed to resolve current directory")?;
+    let control_path = std::env::var("AGENTFS_CONTROL_PATH")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| cwd.join(".agentfs").join("control"));
+
+    if !control_path.exists() {
+        info!(
+            "Skipping AgentFS provider matrix on Windows: missing control file at {}",
+            control_path.display()
+        );
+        return Ok(());
+    }
+
+    let driver = assert_driver_exists()?;
+    let output = StdCommand::new(driver)
+        .arg("provider-matrix")
+        .arg("--provider")
+        .arg("agentfs")
+        .env("AGENTFS_TRANSPORT", "fuse")
+        .env("AGENTFS_CONTROL_PATH", control_path.as_os_str())
+        .output()
+        .context("failed to run harness driver provider-matrix agentfs (windows)")?;
+
+    assert!(
+        output.status.success(),
+        "driver exited with status {:?}\nstdout:\n{}\nstderr:\n{}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
     );
 
     Ok(())
