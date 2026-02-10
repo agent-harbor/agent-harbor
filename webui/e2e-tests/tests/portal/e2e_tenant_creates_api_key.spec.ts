@@ -65,9 +65,7 @@ test.describe('Tenant Creates API Key', () => {
 
     // Verify API keys page is displayed
     await expect(page.locator('h1:has-text("API Keys")')).toBeVisible();
-    await expect(
-      page.locator('text=Manage your API keys for programmatic access'),
-    ).toBeVisible();
+    await expect(page.locator('text=Manage your API keys for programmatic access')).toBeVisible();
   });
 
   test('should show create key button', async ({ page }) => {

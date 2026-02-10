@@ -79,9 +79,7 @@ function DocSection(props: {
     );
   }
 
-  return (
-    <div class="rounded-lg border border-gray-200 bg-white p-6 shadow-sm">{content}</div>
-  );
+  return <div class="rounded-lg border border-gray-200 bg-white p-6 shadow-sm">{content}</div>;
 }
 
 /**
@@ -235,9 +233,7 @@ export function PortalDocs(props: PortalDocsProps) {
       {/* API Endpoints Overview */}
       <div class="rounded-lg border border-gray-200 bg-white p-6 shadow-sm">
         <h2 class="text-lg font-medium text-gray-900">API Endpoints Overview</h2>
-        <p class="mt-2 text-sm text-gray-500">
-          Key endpoints available for your integration.
-        </p>
+        <p class="mt-2 text-sm text-gray-500">Key endpoints available for your integration.</p>
 
         <div class="mt-4 overflow-hidden rounded-lg border border-gray-200">
           <table class="min-w-full divide-y divide-gray-200">
@@ -308,9 +304,7 @@ export function PortalDocs(props: PortalDocsProps) {
       {/* SDKs and Libraries */}
       <div class="rounded-lg border border-gray-200 bg-white p-6 shadow-sm">
         <h2 class="text-lg font-medium text-gray-900">SDKs and Libraries</h2>
-        <p class="mt-2 text-sm text-gray-500">
-          Client libraries to make integration easier.
-        </p>
+        <p class="mt-2 text-sm text-gray-500">Client libraries to make integration easier.</p>
 
         <div class="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
           <div class="rounded-lg border border-gray-200 p-4">

@@ -5,7 +5,7 @@
 //!
 //! These tests verify the full request/response cycle for all admin endpoints.
 
-use ah_admin_api::{create_admin_router, AdminApiState};
+use ah_admin_api::{AdminApiState, create_admin_router};
 use ah_local_db::Database;
 use axum::{
     body::Body,
@@ -389,7 +389,10 @@ async fn test_soft_delete_preserves_audit_trail() {
         .fetch_optional(db.pool())
         .await
         .unwrap();
-    assert!(exists_after.is_some(), "Tenant should still exist in database");
+    assert!(
+        exists_after.is_some(),
+        "Tenant should still exist in database"
+    );
 
     let status_after: String = exists_after.unwrap().get("status");
     assert_eq!(status_after, "deleted", "Status should be 'deleted'");
@@ -407,7 +410,10 @@ async fn test_soft_delete_preserves_audit_trail() {
 
     let tenants = list_response["tenants"].as_array().unwrap();
     let deleted_in_list = tenants.iter().any(|t| t["id"] == tenant_id);
-    assert!(!deleted_in_list, "Deleted tenant should not appear in listings");
+    assert!(
+        !deleted_in_list,
+        "Deleted tenant should not appear in listings"
+    );
 
     // Verify we can still retrieve the tenant directly (for audit purposes)
     let get_req = Request::builder()

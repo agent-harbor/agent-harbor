@@ -19,11 +19,13 @@
 This security review evaluates the Admin Dashboard Backend API implementation (M14), which provides REST API endpoints for administering multi-tenant Agent Harbor deployments. The implementation includes tenant management, quota configuration, API key generation, usage statistics, and audit log querying.
 
 **Critical Issues Found and Fixed:**
+
 1. **SQL Injection in `list_tenants`** - LIMIT and OFFSET values were directly interpolated into SQL query string
 2. **SQL Injection in `query_audit_logs`** - LIMIT and OFFSET values were directly interpolated into SQL query string
 3. **Weak Random Number Generator for API Keys** - Used `rand::thread_rng()` instead of cryptographically secure `OsRng`
 
 **Design Issues Requiring Future Work:**
+
 1. **Missing Authentication Middleware** - Admin endpoints lack role-based access control
 2. **Missing Rate Limiting** - Admin API does not integrate with existing rate limiting middleware
 3. **Missing CSRF Protection** - State-changing endpoints lack CSRF tokens
@@ -38,6 +40,7 @@ This security review evaluates the Admin Dashboard Backend API implementation (M
 **Finding:** The Admin API endpoints do not implement any authentication or authorization checks. The code contains documentation claiming "Requires admin role authentication" but no actual middleware enforces this.
 
 **Evidence:**
+
 ```rust
 // From lib.rs - No authentication middleware applied
 let api_routes = Router::new()
@@ -50,12 +53,14 @@ let api_routes = Router::new()
 **Severity:** HIGH
 
 **Risk:** Any client with network access to the admin API can:
+
 - Create, modify, or delete any tenant
 - Generate API keys for any tenant
 - View all audit logs and usage statistics
 - Modify quotas for any tenant
 
 **Recommendation:**
+
 1. Integrate with the existing `auth_middleware` from `ah-rest-server`
 2. Add role-based access control requiring `admin` role in JWT claims
 3. Consider scoped admin access (tenant-admin vs super-admin)
@@ -67,6 +72,7 @@ let api_routes = Router::new()
 **Finding:** The API properly validates tenant UUIDs using `TenantId::new()` which rejects malformed UUIDs. SQL queries use parameterized queries for tenant lookups.
 
 **Evidence:**
+
 ```rust
 // UUID validation prevents IDOR attacks with malformed IDs
 let _tenant_id = TenantId::new(&id)?;
@@ -93,6 +99,7 @@ let row = sqlx::query("SELECT ... FROM tenants WHERE id = ?")
 **Issue Found and Fixed:** The original implementation used `rand::thread_rng()` which, while seeded from system entropy, is a PRNG and may not provide continuous cryptographic randomness in all scenarios.
 
 **Fix Applied:**
+
 ```rust
 // Before (potentially weak)
 use rand::Rng;
@@ -106,6 +113,7 @@ OsRng.fill_bytes(&mut bytes);
 ```
 
 **Positive Findings:**
+
 - Argon2id hashing with random salt (line 63-73 in api_keys.rs)
 - Key prefix extraction for display without exposing full key
 - Only hash stored in database, plaintext returned only once
@@ -120,6 +128,7 @@ OsRng.fill_bytes(&mut bytes);
 **Critical SQL Injection Vulnerabilities Found and Fixed:**
 
 **Issue 1: `list_tenants` in tenants.rs**
+
 ```rust
 // Before (VULNERABLE)
 let query = format!(
@@ -139,6 +148,7 @@ let rows = sqlx::query(
 ```
 
 **Issue 2: `query_audit_logs` in audit.rs**
+
 ```rust
 // Before (VULNERABLE)
 let select_query = format!(
@@ -155,6 +165,7 @@ select_q = select_q.bind(query.offset as i64);
 ```
 
 **Other Input Validation (Already Secure):**
+
 - Tenant name: 1-255 character length validation
 - Tenant slug: Regex validation for lowercase alphanumeric with hyphens
 - Pagination: Limit validated to 1-100 range
@@ -174,11 +185,13 @@ select_q = select_q.bind(query.offset as i64);
 **Severity:** MEDIUM
 
 **Risk:**
+
 - Brute force attacks on tenant creation/deletion
 - API key generation abuse
 - DoS attacks against admin functionality
 
 **Recommendation:**
+
 1. Apply the existing `RateLimitState` middleware from `ah-rest-server`
 2. Consider stricter rate limits for admin endpoints (e.g., 30/minute vs 100/minute for regular API)
 3. Add exponential backoff for failed operations
@@ -201,11 +214,13 @@ info!("Created API key {} for tenant {}", key_id, id);
 **Severity:** MEDIUM
 
 **Risk:**
+
 - No audit trail of who made administrative changes
 - Cannot investigate security incidents involving admin access
 - Compliance requirements may not be met
 
 **Recommendation:**
+
 1. Add `AdminAuditEvent` struct with actor identity
 2. Log all state-changing operations to `audit_events` table
 3. Include admin user ID, IP address, and operation details
@@ -218,12 +233,14 @@ info!("Created API key {} for tenant {}", key_id, id);
 **Finding:** API responses properly avoid disclosing sensitive information.
 
 **Positive Findings:**
+
 - Plaintext API keys returned only once during creation
 - API key list shows only prefix (`ah_a1b2c3d4...`), not full key
 - Error responses for database errors show generic message, log full error internally
 - Deleted tenants remain accessible for audit but marked as deleted
 
 **Evidence:**
+
 ```rust
 // Error handling hides internal details
 AdminApiError::Database(err) => {
@@ -243,6 +260,7 @@ AdminApiError::Database(err) => {
 **Risk:** If the admin dashboard is accessed via a browser, attackers could trick authenticated admins into making unwanted changes.
 
 **Recommendation:**
+
 1. If browser-based: Implement CSRF tokens using `tower-cookies` and double-submit pattern
 2. If API-only: Document that clients must not include cookies and use header-based authentication only
 3. Consider `SameSite=Strict` cookie attribute for session cookies
@@ -266,6 +284,7 @@ AdminApiError::Database(err) => {
 **Severity:** LOW (Incomplete feature)
 
 **Recommendation:**
+
 1. Complete the API key listing implementation
 2. Add expiration checking in key validation flow
 3. Consider background job to clean up expired keys
@@ -274,11 +293,11 @@ AdminApiError::Database(err) => {
 
 ## Summary of Changes Made
 
-| File | Change | Severity Fixed |
-|------|--------|----------------|
-| `tenants.rs` | Converted LIMIT/OFFSET from string interpolation to parameterized query | CRITICAL |
-| `audit.rs` | Converted LIMIT/OFFSET from string interpolation to parameterized query | CRITICAL |
-| `api_keys.rs` | Replaced `rand::thread_rng()` with `OsRng` for cryptographically secure key generation | MEDIUM |
+| File          | Change                                                                                 | Severity Fixed |
+| ------------- | -------------------------------------------------------------------------------------- | -------------- |
+| `tenants.rs`  | Converted LIMIT/OFFSET from string interpolation to parameterized query                | CRITICAL       |
+| `audit.rs`    | Converted LIMIT/OFFSET from string interpolation to parameterized query                | CRITICAL       |
+| `api_keys.rs` | Replaced `rand::thread_rng()` with `OsRng` for cryptographically secure key generation | MEDIUM         |
 
 ## Recommendations Summary
 
@@ -311,5 +330,5 @@ This security review identifies significant design gaps in authentication and au
 
 ---
 
-*Reviewed by: Claude Opus 4.5*
-*Review Date: 2026-02-10*
+_Reviewed by: Claude Opus 4.5_
+_Review Date: 2026-02-10_

@@ -41,7 +41,10 @@ const STATUS_COLORS: Record<TenantStatus, string> = {
 /**
  * Status actions configuration.
  */
-const STATUS_ACTIONS: Record<TenantStatus, { label: string; nextStatus: TenantStatus; color: string }[]> = {
+const STATUS_ACTIONS: Record<
+  TenantStatus,
+  { label: string; nextStatus: TenantStatus; color: string }[]
+> = {
   active: [
     { label: 'Suspend', nextStatus: 'suspended', color: 'text-yellow-600 hover:text-yellow-700' },
     { label: 'Delete', nextStatus: 'deleted', color: 'text-red-600 hover:text-red-700' },
@@ -330,7 +333,12 @@ export function TenantDetail(props: TenantDetailProps) {
                           class="rounded p-1 text-gray-400 hover:bg-gray-100 hover:text-gray-600"
                           aria-label="Edit name"
                         >
-                          <svg class="h-4 w-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                          <svg
+                            class="h-4 w-4"
+                            fill="none"
+                            stroke="currentColor"
+                            viewBox="0 0 24 24"
+                          >
                             <path
                               stroke-linecap="round"
                               stroke-linejoin="round"

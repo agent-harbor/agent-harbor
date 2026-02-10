@@ -229,9 +229,7 @@ export function AuditLogViewer(props: AuditLogViewerProps) {
 
       const csvContent = [
         headers.join(','),
-        ...rows.map(row =>
-          row.map(cell => `"${String(cell).replace(/"/g, '""')}"`).join(','),
-        ),
+        ...rows.map(row => row.map(cell => `"${String(cell).replace(/"/g, '""')}"`).join(',')),
       ].join('\n');
 
       // Create and download file
@@ -494,7 +492,10 @@ export function AuditLogViewer(props: AuditLogViewerProps) {
                           {entry.event_type}
                         </span>
                       </td>
-                      <td class="max-w-xs truncate px-4 py-3 text-sm text-gray-900" title={entry.path}>
+                      <td
+                        class="max-w-xs truncate px-4 py-3 text-sm text-gray-900"
+                        title={entry.path}
+                      >
                         <code class="rounded bg-gray-100 px-1 py-0.5 text-xs">
                           {entry.path.length > 50 ? `...${entry.path.slice(-47)}` : entry.path}
                         </code>

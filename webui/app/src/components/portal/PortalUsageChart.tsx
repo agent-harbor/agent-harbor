@@ -351,7 +351,8 @@ export function PortalUsageChart(props: PortalUsageChartProps) {
                     />
                   </svg>
                   <p class="mt-2 text-sm">
-                    Historical usage data will be available once the backend tracking is implemented.
+                    Historical usage data will be available once the backend tracking is
+                    implemented.
                   </p>
                 </div>
               </div>

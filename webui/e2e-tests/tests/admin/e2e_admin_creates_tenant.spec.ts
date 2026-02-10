@@ -39,10 +39,13 @@ test.describe('Admin Creates Tenant', () => {
    */
   async function waitForLoading(page: Page) {
     // Wait for any loading spinners to disappear
-    await page.waitForFunction(() => {
-      const spinners = document.querySelectorAll('[class*="animate-spin"]');
-      return spinners.length === 0;
-    }, { timeout: 10000 });
+    await page.waitForFunction(
+      () => {
+        const spinners = document.querySelectorAll('[class*="animate-spin"]');
+        return spinners.length === 0;
+      },
+      { timeout: 10000 },
+    );
   }
 
   test('should display admin dashboard', async ({ page }) => {

@@ -116,9 +116,7 @@ export default function PortalLayout(props: RouteSectionProps) {
                   >
                     <svg
                       class={`mr-3 h-5 w-5 ${
-                        isActive(item)
-                          ? 'text-teal-500'
-                          : 'text-gray-400 group-hover:text-gray-500'
+                        isActive(item) ? 'text-teal-500' : 'text-gray-400 group-hover:text-gray-500'
                       }`}
                       fill="none"
                       stroke="currentColor"
