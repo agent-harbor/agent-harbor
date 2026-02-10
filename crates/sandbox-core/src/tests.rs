@@ -685,33 +685,20 @@ fn test_sandbox_getpwuid_works() {
     }
 }
 
-/// Verify that USER, HOME, and LOGNAME environment variables are correctly set.
+/// Verify that `getgrgid(getgid())` works inside the sandbox.
 ///
-/// This test validates that the standard user identity environment variables
-/// match the real user's values (devcontainer behavior), not some arbitrary
-/// values like root or UID 1.
-///
-/// See: specs/Private/Sandbox-User-Identity.status.md (F5.3)
+/// This complements the getpwuid test by ensuring /etc/group is visible/readable
+/// and that the mapped GID resolves to a valid group entry.
 #[test]
 #[serial_test::file_serial]
-fn test_sandbox_user_env_vars() {
-    // Get expected values from current environment (before entering sandbox)
-    let expected_user = std::env::var("USER").unwrap_or_default();
-    let expected_home = std::env::var("HOME").unwrap_or_default();
-
-    // Skip test if we can't determine expected values
-    if expected_user.is_empty() || expected_home.is_empty() {
-        // Skip test - USER or HOME not set in environment
-        return;
-    }
-
-    // Test that each environment variable is correctly set inside the sandbox
+fn test_sandbox_getgrgid_works() {
+    // Use Python to call getgrgid(getgid()) and print the group name
+    // This will fail with KeyError if /etc/group doesn't contain the GID
     let config = ProcessConfig {
         command: vec![
-            "sh".to_string(),
+            "python3".to_string(),
             "-c".to_string(),
-            // Output format: "USER=x HOME=y LOGNAME=z"
-            "echo \"USER=$USER HOME=$HOME LOGNAME=$LOGNAME\"".to_string(),
+            "import grp, os; g = grp.getgrgid(os.getgid()); print(g.gr_name)".to_string(),
         ],
         working_dir: None,
         env: vec![],
@@ -736,14 +723,112 @@ fn test_sandbox_user_env_vars() {
     let manager = ProcessManager::with_config(config).with_namespace_config(namespace_config);
     let result = manager.exec_as_pid1();
 
-    // The command should succeed - env vars should be set
     match result {
         Ok(()) => {
-            // Command succeeded - output was printed (we can't capture it easily in this
-            // test framework, but successful execution indicates the vars are accessible)
+            // getgrgid succeeded - group identity resolution works with bound /etc/group
         }
         Err(e) => {
-            panic!("Environment variable test failed: {:?}", e);
+            let err_str = format!("{:?}", e);
+            // Python KeyError indicates getgrgid failed
+            if err_str.contains("KeyError") {
+                panic!(
+                    "getgrgid(getgid()) failed with KeyError - /etc/group not correctly bound or GID not mapped. \
+                     Error: {}",
+                    e
+                );
+            }
+            // Python not available is acceptable in minimal environments
+            if err_str.contains("No such file") || err_str.contains("not found") {
+                tracing::error!(
+                    "Warning: python3 not available, skipping getgrgid test. \
+                     Consider installing Python for complete test coverage."
+                );
+                return;
+            }
+            panic!("getgrgid test failed unexpectedly: {}", e);
+        }
+    }
+}
+
+/// Verify that USER, HOME, and LOGNAME environment variables are correctly set.
+///
+/// This test validates that the standard user identity environment variables
+/// match the real user's values (devcontainer behavior), not some arbitrary
+/// values like root or UID 1.
+///
+/// See: specs/Private/Sandbox-User-Identity.status.md (F5.3)
+#[test]
+#[serial_test::file_serial]
+fn test_sandbox_user_env_vars() {
+    // Get expected values from current environment (before entering sandbox)
+    let expected_user = std::env::var("USER").unwrap_or_default();
+    let expected_home = std::env::var("HOME").unwrap_or_default();
+    let expected_logname = std::env::var("LOGNAME").unwrap_or_else(|_| expected_user.clone());
+    let expected_container = "agent-harbor-sandbox".to_string();
+
+    // Skip test if we can't determine expected values
+    if expected_user.is_empty() || expected_home.is_empty() {
+        // Skip test - USER or HOME not set in environment
+        return;
+    }
+
+    // Test that each environment variable is correctly set inside the sandbox
+    let check_script = r#"
+        if [ "$USER" = "$EXPECT_USER" ] \
+           && [ "$LOGNAME" = "$EXPECT_LOGNAME" ] \
+           && [ "$HOME" = "$EXPECT_HOME" ] \
+           && [ "${container:-}" = "$EXPECT_CONTAINER" ]; then
+            exit 0
+        else
+            echo "USER=$USER LOGNAME=$LOGNAME HOME=$HOME container=${container:-<unset>}" >&2
+            exit 1
+        fi
+    "#;
+
+    let config = ProcessConfig {
+        command: vec![
+            "sh".to_string(),
+            "-c".to_string(),
+            // Output format: "USER=x HOME=y LOGNAME=z"
+            check_script.to_string(),
+        ],
+        working_dir: None,
+        env: vec![
+            ("EXPECT_USER".to_string(), expected_user.clone()),
+            ("EXPECT_HOME".to_string(), expected_home.clone()),
+            ("EXPECT_LOGNAME".to_string(), expected_logname.clone()),
+            ("EXPECT_CONTAINER".to_string(), expected_container.clone()),
+        ],
+        tmpfs_size: None,
+        net_isolation: true,
+        allow_internet: false,
+        agentfs_overlay: None,
+    };
+
+    let namespace_config = NamespaceConfig {
+        user_ns: true,
+        mount_ns: true,
+        pid_ns: true,
+        uts_ns: false,
+        ipc_ns: false,
+        net_ns: true,
+        time_ns: false,
+        uid_map: None,
+        gid_map: None,
+    };
+
+    let manager = ProcessManager::with_config(config).with_namespace_config(namespace_config);
+    let result = manager.exec_as_pid1();
+
+    match result {
+        Ok(()) => {
+            // Command succeeded - the environment values matched expected host values
+        }
+        Err(e) => {
+            panic!(
+                "Environment variable test failed: {:?} (expected USER={}, LOGNAME={}, HOME={}, container={})",
+                e, expected_user, expected_logname, expected_home, expected_container
+            );
         }
     }
 }

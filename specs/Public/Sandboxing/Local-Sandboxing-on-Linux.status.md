@@ -151,6 +151,7 @@ All crates target stable Rust; Linux‑only crates gated behind `cfg(target_os =
   - `test_sandbox_proc_shows_only_sandbox_pids` - verifies `/proc` shows isolated PIDs
   - `test_sandbox_user_has_real_uid` - verifies real UID/GID mapping (devcontainer behavior)
   - `test_sandbox_getpwuid_works` - validates `/etc/passwd` binding + real UID mapping allow username resolution
+  - `test_sandbox_getgrgid_works` - validates `/etc/group` binding + real GID mapping allow group resolution
   - `test_sandbox_user_env_vars` - verifies `USER`, `HOME`, and `LOGNAME` match the host values
   - `test_sandbox_not_running_as_root_with_subuid` - checks privilege dropping when subordinate ID ranges are available
   - `test_sandbox_basic_command_execution` - verifies basic sandbox functionality
