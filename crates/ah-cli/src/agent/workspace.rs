@@ -59,6 +59,15 @@ pub struct WorkspacePrepareArgs {
     /// branch from the start, enabling easier PR creation and task tracking.
     #[arg(long)]
     pub task_id: Option<String>,
+
+    /// Base branch to create the task branch from.
+    ///
+    /// When provided along with `--task-id`, the new task branch will be created
+    /// from this branch instead of the current HEAD. This ensures the task branch
+    /// is based on the user-selected branch from the TUI, not whatever branch
+    /// happens to be checked out in the repository.
+    #[arg(long)]
+    pub base_branch: Option<String>,
 }
 
 impl WorkspaceArgs {
@@ -91,7 +100,7 @@ impl WorkspacePrepareArgs {
                     task_id = %task_id,
                     "Creating task branch in in-place mode. Note: This modifies the original repository."
                 );
-                match ensure_task_branch(&cwd, task_id) {
+                match ensure_task_branch(&cwd, task_id, self.base_branch.as_deref()) {
                     Ok(()) => {
                         tracing::info!(task_id = %task_id, "Created/checked out task branch");
                         Some(task_id.clone())
@@ -286,9 +295,10 @@ impl WorkspacePrepareArgs {
             tracing::info!(
                 task_id = %task_id,
                 workspace_path = %workspace.exec_path.display(),
+                base_branch = ?self.base_branch,
                 "Creating task branch in prepared workspace"
             );
-            match ensure_task_branch(&workspace.exec_path, task_id) {
+            match ensure_task_branch(&workspace.exec_path, task_id, self.base_branch.as_deref()) {
                 Ok(()) => {
                     tracing::info!(
                         task_id = %task_id,
@@ -356,6 +366,8 @@ impl WorkspacePrepareArgs {
 /// # Arguments
 /// * `working_dir` - The directory containing the git repository
 /// * `task_id` - The task ID to use as the branch name
+/// * `base_branch` - Optional base branch to create the task branch from. If None,
+///   creates from the current HEAD.
 ///
 /// # Returns
 /// * `Ok(())` if the branch was successfully created/checked out
@@ -365,10 +377,16 @@ impl WorkspacePrepareArgs {
 /// - Returns an error if the directory is not a git repository
 /// - Returns an error if git operations fail (checkout, branch creation)
 /// - Returns an error if branch names contain invalid characters
-pub fn ensure_task_branch(working_dir: &Path, task_id: &str) -> anyhow::Result<()> {
+/// - Returns an error if the specified base branch does not exist
+pub fn ensure_task_branch(
+    working_dir: &Path,
+    task_id: &str,
+    base_branch: Option<&str>,
+) -> anyhow::Result<()> {
     tracing::debug!(
         working_dir = %working_dir.display(),
         task_id = %task_id,
+        base_branch = ?base_branch,
         "Ensuring task branch exists"
     );
 
@@ -381,6 +399,32 @@ pub fn ensure_task_branch(working_dir: &Path, task_id: &str) -> anyhow::Result<(
 
     if !git_check.status.success() {
         anyhow::bail!("Not a git repository: {}", working_dir.display());
+    }
+
+    // If a base branch is specified, verify it exists
+    if let Some(base) = base_branch {
+        let base_exists = Command::new("git")
+            .args(["rev-parse", "--verify", &format!("refs/heads/{}", base)])
+            .current_dir(working_dir)
+            .output()
+            .context("Failed to check if base branch exists")?;
+
+        if !base_exists.status.success() {
+            // Also check for remote tracking branch (e.g., origin/main)
+            let remote_base_exists = Command::new("git")
+                .args(["rev-parse", "--verify", &format!("refs/remotes/origin/{}", base)])
+                .current_dir(working_dir)
+                .output()
+                .context("Failed to check if remote base branch exists")?;
+
+            if !remote_base_exists.status.success() {
+                anyhow::bail!(
+                    "Base branch '{}' does not exist locally or as origin/{}",
+                    base,
+                    base
+                );
+            }
+        }
     }
 
     // Check for uncommitted changes before attempting to switch branches
@@ -423,20 +467,40 @@ pub fn ensure_task_branch(working_dir: &Path, task_id: &str) -> anyhow::Result<(
 
         tracing::info!(task_id = %task_id, "Checked out existing task branch");
     } else {
-        // Branch doesn't exist, create and checkout
-        tracing::debug!(task_id = %task_id, "Creating new branch");
+        // Branch doesn't exist, create and checkout from base branch (or current HEAD)
+        tracing::debug!(
+            task_id = %task_id,
+            base_branch = ?base_branch,
+            "Creating new branch"
+        );
+
+        // Build the checkout command: git checkout -b <task_id> [<base_branch>]
+        let mut create_args = vec!["checkout", "-b", task_id];
+        if let Some(base) = base_branch {
+            create_args.push(base);
+        }
+
         let create = Command::new("git")
-            .args(["checkout", "-b", task_id])
+            .args(&create_args)
             .current_dir(working_dir)
             .output()
             .context("Failed to create new branch")?;
 
         if !create.status.success() {
             let stderr = String::from_utf8_lossy(&create.stderr);
-            anyhow::bail!("Failed to create branch '{}': {}", task_id, stderr);
+            anyhow::bail!(
+                "Failed to create branch '{}' from '{}': {}",
+                task_id,
+                base_branch.unwrap_or("HEAD"),
+                stderr
+            );
         }
 
-        tracing::info!(task_id = %task_id, "Created and checked out new task branch");
+        tracing::info!(
+            task_id = %task_id,
+            base_branch = ?base_branch,
+            "Created and checked out new task branch"
+        );
     }
 
     Ok(())
