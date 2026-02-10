@@ -46,6 +46,7 @@ pub mod task_manager;
 pub mod task_manager_init;
 pub mod task_manager_ipc;
 pub mod task_manager_wire;
+pub mod user_home;
 pub mod workspace_files_enumerator;
 pub mod workspace_terms_enumerator;
 
@@ -274,3 +275,9 @@ pub use task_executor::{
     AgentHarborExecutor, ExecutorConfig, ExecutorConfigBuilder, ExecutorOutput, ExecutorResult,
     NativeExecutor, TaskExecutor, TaskExecutorError, create_executor, create_executor_with_options,
 };
+
+/// Real user home directory resolution, bypassing `$HOME`.
+///
+/// Critical for credential copying when Agent Harbor runs inside a sandboxed
+/// environment (e.g., Claude Code sets HOME to its agent sandbox directory).
+pub use user_home::resolve_real_user_home;

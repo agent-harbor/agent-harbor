@@ -94,7 +94,7 @@ pub async fn prepare_session_claude_home(
         #[cfg(not(target_os = "macos"))]
         {
             // On Linux/other platforms, copy from file system
-            if let Some(system_home) = dirs::home_dir() {
+            if let Some(system_home) = ah_core::resolve_real_user_home() {
                 if system_home != session_home {
                     let paths = credential_paths();
                     if let Err(e) =
@@ -219,7 +219,7 @@ impl ClaudeAgent {
             debug!("Retrieving Claude credentials from Linux credentials file");
             let home = if let Some(h) = home_dir {
                 h.to_path_buf()
-            } else if let Some(h) = dirs::home_dir() {
+            } else if let Some(h) = ah_core::resolve_real_user_home() {
                 h
             } else {
                 warn!("Could not determine home directory for Linux credentials");
@@ -498,7 +498,7 @@ impl ClaudeAgent {
             }
             #[cfg(target_os = "linux")]
             {
-                if let Some(home_dir) = dirs::home_dir() {
+                if let Some(home_dir) = ah_core::resolve_real_user_home() {
                     let credentials_path = home_dir.join(".claude").join(".credentials.json");
                     return credentials_path.to_string_lossy().to_string();
                 }
