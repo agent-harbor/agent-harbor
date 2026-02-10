@@ -18,10 +18,17 @@
 #
 # Usage:
 #   ./scripts/verify-deb-install.sh <path-to-deb>
+#   ./scripts/verify-deb-install.sh --distro debian:12 <path-to-deb>
 #   ./scripts/verify-deb-install.sh --test-fs <path-to-agent-harbor-fs.deb>
 #   ./scripts/verify-deb-install.sh --test-cli <path-to-agent-harbor-cli.deb>
 #   ./scripts/verify-deb-install.sh --test-combined <path-to-agent-harbor.deb>
 #   ./scripts/verify-deb-install.sh --test-all <directory-with-debs>
+#
+# Supported distros:
+#   - ${DISTRO} (default)
+#   - ubuntu:22.04
+#   - debian:12
+#   - debian:11
 #
 # Prerequisites:
 #   - Docker (or a compatible container runtime) must be available.
@@ -40,6 +47,17 @@
 #   - test_combined_package: Test agent-harbor (full) installation
 
 set -euo pipefail
+
+# Default distro for testing (can be overridden with --distro flag)
+DEFAULT_DISTRO="ubuntu:24.04"
+
+# Supported Debian-based distros for .deb package testing
+SUPPORTED_DISTROS=(
+  "ubuntu:24.04"
+  "ubuntu:22.04"
+  "debian:12"
+  "debian:11"
+)
 
 # Color output helpers (disabled if NO_COLOR is set or not a terminal)
 if [[ -t 1 ]] && [[ -z "${NO_COLOR:-}" ]]; then
@@ -67,6 +85,8 @@ usage() {
 Usage: $0 [OPTIONS] <path-to-deb-or-directory>
 
 Options:
+  --distro DISTRO  Use a specific distro for testing (default: ${DEFAULT_DISTRO})
+                   Supported: ${SUPPORTED_DISTROS[*]}
   --test-fs        Test agent-harbor-fs package specifically
   --test-cli       Test agent-harbor-cli package specifically
   --test-combined  Test agent-harbor (combined) package specifically
@@ -75,6 +95,7 @@ Options:
 
 Examples:
   $0 agent-harbor_1.0.0_amd64.deb
+  $0 --distro debian:12 agent-harbor_1.0.0_amd64.deb
   $0 --test-fs agent-harbor-fs_1.0.0_amd64.deb
   $0 --test-all ./dist/
 EOF
@@ -105,7 +126,7 @@ test_fs_package() {
 
   docker run --rm \
     -v "${deb_abs}:/pkg/agent-harbor-fs.deb:ro" \
-    ubuntu:24.04 \
+    ${DISTRO} \
     bash -c '
       set -euo pipefail
 
@@ -189,7 +210,7 @@ test_cli_package() {
 
   docker run --rm \
     -v "${deb_abs}:/pkg/agent-harbor-cli.deb:ro" \
-    ubuntu:24.04 \
+    ${DISTRO} \
     bash -c '
       set -euo pipefail
 
@@ -385,7 +406,7 @@ test_combined_package() {
 
   docker run --rm \
     -v "${deb_abs}:/pkg/agent-harbor.deb:ro" \
-    ubuntu:24.04 \
+    ${DISTRO} \
     bash -c '
       set -euo pipefail
 
@@ -654,7 +675,7 @@ test_single_package() {
   local deb_abs
   deb_abs="$(cd "$(dirname "${deb_path}")" && pwd)/$(basename "${deb_path}")"
 
-  info "Verifying .deb installation in Ubuntu 24.04 container"
+  info "Verifying .deb installation in ${DISTRO} container"
   info "Package: ${deb_abs}"
   info "Package type: ${package_type}"
   echo ""
@@ -662,7 +683,7 @@ test_single_package() {
   docker run --rm \
     -v "${deb_abs}:/pkg/agent-harbor.deb:ro" \
     -e PACKAGE_TYPE="${package_type}" \
-    ubuntu:24.04 \
+    ${DISTRO} \
     bash -c '
     set -euo pipefail
 
@@ -805,6 +826,9 @@ test_single_package() {
   success ".deb package verification complete."
 }
 
+# Global distro variable (set via --distro flag)
+DISTRO="${DEFAULT_DISTRO}"
+
 # Main entry point
 main() {
   local test_mode=""
@@ -813,6 +837,15 @@ main() {
   # Parse arguments
   while [[ $# -gt 0 ]]; do
     case "$1" in
+    --distro)
+      if [[ -z "${2:-}" ]]; then
+        error "--distro requires a value"
+        usage
+        exit 1
+      fi
+      DISTRO="$2"
+      shift 2
+      ;;
     --test-fs)
       test_mode="fs"
       shift
@@ -844,6 +877,8 @@ main() {
       ;;
     esac
   done
+
+  info "Using distro: ${DISTRO}"
 
   # Validate target path
   if [[ -z "${target_path}" ]]; then

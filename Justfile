@@ -3052,15 +3052,41 @@ bundle-rpm-all-nix:
 bundle-appimage:
     ./scripts/bundle-linux-package.sh appimage
 
-# Verify a .deb package installs correctly in an Ubuntu container
-# Usage: just verify-deb <path-to-deb>
-verify-deb path:
-    ./scripts/verify-deb-install.sh "{{path}}"
+# Verify a .deb package installs correctly in a Debian-based container
+# Usage: just verify-deb <path-to-deb> [distro]
+# Supported distros: ubuntu:24.04 (default), ubuntu:22.04, debian:12, debian:11
+verify-deb path distro="ubuntu:24.04":
+    ./scripts/verify-deb-install.sh --distro "{{distro}}" "{{path}}"
 
-# Verify an .rpm package installs correctly in a Fedora container
-# Usage: just verify-rpm <path-to-rpm>
-verify-rpm path:
-    ./scripts/verify-rpm-install.sh "{{path}}"
+# Verify an .rpm package installs correctly in an RPM-based container
+# Usage: just verify-rpm <path-to-rpm> [distro]
+# Supported distros: fedora:40 (default), fedora:41, rockylinux:9, almalinux:9
+verify-rpm path distro="fedora:40":
+    ./scripts/verify-rpm-install.sh --distro "{{distro}}" "{{path}}"
+
+# Verify .deb package across all supported distros
+# Usage: just verify-deb-all-distros <path-to-deb>
+verify-deb-all-distros path:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    distros=("ubuntu:24.04" "ubuntu:22.04" "debian:12" "debian:11")
+    for distro in "${distros[@]}"; do
+        echo "=== Testing on $distro ==="
+        ./scripts/verify-deb-install.sh --distro "$distro" "{{path}}"
+    done
+    echo "=== All distros passed ==="
+
+# Verify .rpm package across all supported distros
+# Usage: just verify-rpm-all-distros <path-to-rpm>
+verify-rpm-all-distros path:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    distros=("fedora:40" "fedora:41" "rockylinux:9" "almalinux:9")
+    for distro in "${distros[@]}"; do
+        echo "=== Testing on $distro ==="
+        ./scripts/verify-rpm-install.sh --distro "$distro" "{{path}}"
+    done
+    echo "=== All distros passed ==="
 
 # Verify an AppImage runs correctly in an Ubuntu container
 # Usage: just verify-appimage <path-to-appimage>
