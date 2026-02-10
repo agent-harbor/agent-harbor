@@ -89,13 +89,13 @@ contents:
       mode: 0755
 
   # claude-code-acp npm package contents (dist/ and node_modules/)
+  # Note: For tree type, nfpm uses default directory permissions (0755).
+  # File mode specified applies to regular files only.
   - src: ${LIBDIR}/claude-code-acp
     dst: /usr/lib/agent-harbor/claude-code-acp
     type: tree
     file_info:
       mode: 0644
-    dir_info:
-      mode: 0755
 
   # Bundled libraries (not commonly available on older distros)
   - src: ${LIBDIR}/libseccomp.so.2
