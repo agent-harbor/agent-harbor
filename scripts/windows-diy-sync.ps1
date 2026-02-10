@@ -46,6 +46,7 @@ function Download-File {
 $versions = Get-Versions -Path (Join-Path $PSScriptRoot "toolchain-versions.env")
 $rustVersion = $versions["RUST_VERSION"]
 $nodeVersion = $versions["DIY_NODE_VERSION"]
+$yarnVersion = $versions["DIY_YARN_VERSION"]
 $pythonVersion = $versions["PYTHON_VERSION"]
 $uvVersion = $versions["UV_VERSION"]
 $llvmVersion = $versions["DIY_LLVM_VERSION"]
@@ -63,6 +64,7 @@ $llvmDir = Join-Path $InstallRoot "llvm\$llvmVersion"
 $prekDir = Join-Path $InstallRoot "prek\$prekVersion"
 $neovimDir = Join-Path $InstallRoot "neovim\$neovimVersion"
 $windowsTerminalDir = Join-Path $InstallRoot "windows-terminal\$windowsTerminalVersion"
+$corepackHome = Join-Path $InstallRoot "corepack"
 $tempDir = Join-Path $InstallRoot "tmp"
 
 Ensure-Dir $nodeDir
@@ -74,6 +76,7 @@ Ensure-Dir $llvmDir
 Ensure-Dir $prekDir
 Ensure-Dir $neovimDir
 Ensure-Dir $windowsTerminalDir
+Ensure-Dir $corepackHome
 Ensure-Dir $tempDir
 
 $nodeFile = "node-v$nodeVersion-$($targets.Node).zip"
@@ -83,6 +86,27 @@ $nodeExe = Join-Path $nodeDir "node-v$nodeVersion-$($targets.Node)\node.exe"
 if ($Force -or -not (Test-Path $nodeExe)) {
   Download-File -Url $nodeUrl -OutFile $nodeZip
   Expand-Archive -Path $nodeZip -DestinationPath $nodeDir -Force
+}
+
+$nodeInstallDir = Split-Path -Parent $nodeExe
+$corepackCmd = Join-Path $nodeInstallDir "corepack.cmd"
+$yarnCmd = Join-Path $nodeInstallDir "yarn.cmd"
+if (-not (Test-Path $corepackCmd)) {
+  throw "corepack.cmd not found at $corepackCmd after Node sync."
+}
+$env:COREPACK_HOME = $corepackHome
+if ($Force -or -not (Test-Path $yarnCmd)) {
+  & $corepackCmd enable
+  if ($LASTEXITCODE -ne 0) {
+    throw "corepack enable failed with exit code $LASTEXITCODE"
+  }
+  & $corepackCmd prepare "yarn@$yarnVersion" --activate
+  if ($LASTEXITCODE -ne 0) {
+    throw "corepack prepare yarn@$yarnVersion failed with exit code $LASTEXITCODE"
+  }
+}
+if (-not (Test-Path $yarnCmd)) {
+  throw "yarn.cmd not found at $yarnCmd after Corepack sync."
 }
 
 $rustcExe = Join-Path $cargoHome "bin\rustc.exe"
@@ -199,6 +223,7 @@ if (-not $wtExe) {
 Write-Host "DIY toolchain synced under: $InstallRoot"
 Write-Host "Rust: $rustVersion"
 Write-Host "Node: $nodeVersion"
+Write-Host "Yarn: $yarnVersion"
 Write-Host "Python: $pythonVersion"
 Write-Host "LLVM/Clang: $llvmVersion"
 Write-Host "Prek: $prekVersion"

@@ -38,6 +38,7 @@ ensure_synced() {
   set -euo pipefail
   local rustc="$install_root/cargo/bin/rustc.exe"
   local node_glob="$install_root/node/$DIY_NODE_VERSION/node-v$DIY_NODE_VERSION-*/node.exe"
+  local yarn_glob="$install_root/node/$DIY_NODE_VERSION/node-v$DIY_NODE_VERSION-*/yarn.cmd"
   local python_glob="$install_root/python/**/python.exe"
   local llvm_glob="$install_root/llvm/$DIY_LLVM_VERSION/clang+llvm-$DIY_LLVM_VERSION-*/bin/clang.exe"
   local neovim_glob="$install_root/neovim/$DIY_NEOVIM_VERSION/**/nvim.exe"
@@ -48,13 +49,14 @@ ensure_synced() {
   fi
   shopt -s nullglob
   local node_matches=( $node_glob )
+  local yarn_matches=( $yarn_glob )
   shopt -s globstar
   local python_matches=( $python_glob )
   local llvm_matches=( $llvm_glob )
   local neovim_matches=( $neovim_glob )
   local wt_matches=( $wt_glob )
   shopt -u globstar nullglob
-  if [[ ${#node_matches[@]} -eq 0 || ${#python_matches[@]} -eq 0 || ${#llvm_matches[@]} -eq 0 || ${#neovim_matches[@]} -eq 0 || ${#wt_matches[@]} -eq 0 ]]; then
+  if [[ ${#node_matches[@]} -eq 0 || ${#yarn_matches[@]} -eq 0 || ${#python_matches[@]} -eq 0 || ${#llvm_matches[@]} -eq 0 || ${#neovim_matches[@]} -eq 0 || ${#wt_matches[@]} -eq 0 ]]; then
     powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$(to_windows_path "$script_dir/windows-diy-sync.ps1")" -InstallRoot "$(to_windows_path "$install_root")"
   fi
 }
@@ -74,6 +76,11 @@ activate_env() {
     return 1
   fi
   local node_dir="${node_matches[0]}"
+  local yarn_cmd="$node_dir/yarn.cmd"
+  if [[ ! -f "$yarn_cmd" ]]; then
+    echo "Yarn $DIY_YARN_VERSION not found under $install_root/node/$DIY_NODE_VERSION" >&2
+    return 1
+  fi
   local py_suffixes=("windows-x86_64-none")
   local system_type
   system_type="$(powershell.exe -NoProfile -Command "(Get-CimInstance Win32_ComputerSystem).SystemType" | tr -d '\r' | tr '[:upper:]' '[:lower:]')"
