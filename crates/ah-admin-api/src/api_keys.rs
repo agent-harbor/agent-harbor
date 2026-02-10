@@ -36,13 +36,18 @@ use validator::Validate;
 /// Example: `ah_a1b2c3d4e5f6...` (64 hex characters after the prefix)
 ///
 /// # Security
-/// - Uses OsRng for cryptographically secure randomness
+/// - Uses OsRng for cryptographically secure randomness (not thread_rng which may
+///   use a PRNG seeded from system entropy but not continuously refreshed)
 /// - 256 bits of entropy (32 bytes = 64 hex chars)
 /// - Prefix "ah_" makes the key type easily identifiable
+///
+/// # References
+/// - https://docs.rs/rand/latest/rand/rngs/struct.OsRng.html
+/// - https://rust-random.github.io/book/guide-rngs.html#cryptographically-secure-pseudo-random-number-generators-csprngs
 fn generate_api_key() -> String {
-    use rand::Rng;
-    let mut rng = rand::thread_rng();
-    let bytes: [u8; 32] = rng.gen(); // 32 bytes = 256 bits
+    use rand::RngCore;
+    let mut bytes = [0u8; 32]; // 32 bytes = 256 bits
+    OsRng.fill_bytes(&mut bytes);
     format!("ah_{}", hex::encode(bytes))
 }
 

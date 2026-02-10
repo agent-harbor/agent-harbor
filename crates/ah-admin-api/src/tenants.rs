@@ -83,17 +83,22 @@ pub async fn list_tenants(
     };
 
     // Query tenants from database
-    let query = format!(
+    // Security note: Using parameterized queries to prevent SQL injection.
+    // The limit and offset values are validated by the Validate trait before reaching here.
+    let limit_with_extra = (pagination.limit + 1) as i64;
+    let offset_val = offset as i64;
+
+    let rows = sqlx::query(
         "SELECT id, name, slug, status, settings, created_at, updated_at
          FROM tenants
          WHERE status != 'deleted'
          ORDER BY created_at DESC
-         LIMIT {} OFFSET {}",
-        pagination.limit + 1, // Fetch one extra to determine if there's a next page
-        offset
-    );
-
-    let rows = sqlx::query(&query).fetch_all(state.db.pool()).await?;
+         LIMIT ? OFFSET ?",
+    )
+    .bind(limit_with_extra)
+    .bind(offset_val)
+    .fetch_all(state.db.pool())
+    .await?;
 
     // Check if there are more results
     let has_more = rows.len() > pagination.limit;
