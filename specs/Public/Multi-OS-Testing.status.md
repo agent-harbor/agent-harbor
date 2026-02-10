@@ -642,8 +642,12 @@ ah-fleetctl (lib)       ──┬──→ ah-fleetctl (bin) [standalone]
   - Full QUIC listener implementation with `run_fleet_service()` using quinn for the QUIC server and rcgen for self-signed TLS certificates.
   - `ExecutorRegistry` struct for tracking enrolled executors with add/remove/list/prune_disconnected operations.
   - `handle_executor_connection()` implements the enrollment protocol: Hello → HelloAck → Heartbeat loop → Goodbye.
-  - Control message serialization via `ah_connectivity::control_messages` (Hello, HelloAck, Heartbeat, Goodbye).
-  - 17 unit tests cover CLI parsing, config loading, QUIC server config generation, executor registry operations, and control message serialization.
+  - Control message serialization via `ah_connectivity::control_messages` (Hello, HelloAck, Heartbeat, Goodbye, OpenTunnel, TunnelReady, TunnelError).
+  - HTTP CONNECT bridge via `--fleet-connect-listen` flag: accepts HTTP CONNECT requests, looks up executor in registry, opens QUIC stream, bridges TCP↔QUIC bidirectionally.
+  - Tunnel control messages: `OpenTunnel` (request tunnel to target:port), `TunnelReady` (tunnel established), `TunnelError` (tunnel failed with reason/code).
+  - Executor-side tunnel handling in enrollment code: validates localhost-only targets, connects to local sshd, bridges QUIC stream to TCP socket.
+  - 39 unit tests cover CLI parsing, config loading, QUIC server config generation, executor registry operations, control message serialization, HTTP CONNECT request parsing, authority parsing, and tunnel messages.
+  - SSH-over-CONNECT in ah-fleetctl: `SshConnectConfig` with proxy, user, port, identity, timeout; `build_ssh_command()` with ProxyCommand; `wrap_command_for_os()` for per-OS adaptation.
   - Backward compatible: without `--fleet-listen` flag, behaves exactly as current ACP-only mode.
 - **Key Source Files**
   - `crates/ah-cli/src/agent/access_point.rs` — Enhanced with fleet integration and QUIC listener (2000+ lines)
@@ -652,7 +656,7 @@ ah-fleetctl (lib)       ──┬──→ ah-fleetctl (bin) [standalone]
 - **Outstanding Tasks**
   - [x] Full QUIC listener for executor connections
   - [x] Executor enrollment and connection registry
-  - [ ] HTTP CONNECT bridge for SSH tunneling
+  - [x] HTTP CONNECT bridge for SSH tunneling
 
 ### M11.2 — ah agent enroll (Follower Registration) ✅
 
