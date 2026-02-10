@@ -235,24 +235,25 @@ mod tests {
     /// Verifies that version() returns a valid version string when Neovim is available.
     #[test]
     fn test_version_returns_value() {
+        if !NeovimMultiplexer::is_available() {
+            return;
+        }
+
         // Test that version() returns Some value when neovim is available
         // This is a simple sanity check that the function works
-        let mux = NeovimMultiplexer::new().unwrap();
+        let mux = NeovimMultiplexer::new().expect("neovim should be available");
         let version = mux.version();
 
-        // If neovim is installed, we should get a version
-        if std::process::Command::new("nvim").arg("--version").output().is_ok() {
-            assert!(
-                version.is_some(),
-                "version() should return Some when neovim is available"
-            );
-            let v = version.unwrap();
-            assert!(!v.is_empty(), "version string should not be empty");
-            // Version should contain at least one digit
-            assert!(
-                v.chars().any(|c| c.is_numeric()),
-                "version should contain numbers"
-            );
-        }
+        assert!(
+            version.is_some(),
+            "version() should return Some when neovim is available"
+        );
+        let v = version.unwrap();
+        assert!(!v.is_empty(), "version string should not be empty");
+        // Version should contain at least one digit
+        assert!(
+            v.chars().any(|c| c.is_numeric()),
+            "version should contain numbers"
+        );
     }
 }

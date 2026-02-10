@@ -912,7 +912,7 @@ mod tests {
             .unwrap()
             .as_millis();
         let session_name = format!("test-split-h-{}", timestamp);
-        if TmuxMultiplexer::new().is_ok() {
+        if TmuxMultiplexer::default().is_available() {
             // Start continuous tmux session for visual testing
             let _ = snapshot_testing::start_continuous_session(&session_name);
 
@@ -1096,7 +1096,7 @@ mod tests {
             .unwrap()
             .as_millis();
         let session_name = format!("test-cmd-{}", timestamp);
-        if TmuxMultiplexer::new().is_ok() {
+        if TmuxMultiplexer::default().is_available() {
             // Start continuous tmux session for visual testing
             let _ = snapshot_testing::start_continuous_session(&session_name);
 
@@ -1331,7 +1331,7 @@ mod tests {
             .unwrap()
             .as_millis();
         let session_name = format!("test-complex-{}", timestamp);
-        if TmuxMultiplexer::new().is_ok() {
+        if TmuxMultiplexer::default().is_available() {
             // Start continuous tmux session for visual testing
             let _ = snapshot_testing::start_continuous_session(&session_name);
 
@@ -1492,10 +1492,10 @@ mod tests {
 
             // These operations should return NotAvailable error
             let result = tmux.open_window(&WindowOptions::default());
-            assert!(matches!(result, Err(MuxError::CommandFailed(_))));
+            assert!(matches!(result, Err(MuxError::NotAvailable("tmux"))));
 
             let result = tmux.list_windows(None);
-            assert!(matches!(result, Err(MuxError::CommandFailed(_))));
+            assert!(matches!(result, Err(MuxError::NotAvailable("tmux"))));
         }
     }
 
