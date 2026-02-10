@@ -802,10 +802,10 @@ impl Multiplexer for ZellijMultiplexer {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(windows)))]
 #[allow(clippy::disallowed_methods)]
 mod tests {
-    use ci_skip_tracker::skip_in_ci;
+    use ci_skip_tracker::{skip_in_ci, skip_void};
     use std::{env, thread, time::Duration};
 
     use super::*;
@@ -830,6 +830,12 @@ mod tests {
     /// Helper to start a detached Zellij session and return its session name
     /// Returns None if Zellij is not available or fails to start
     fn start_zellij_session(name: &str) -> Option<String> {
+        #[cfg(windows)]
+        {
+            let _ = name;
+            return None;
+        }
+
         use std::process::{Command, Stdio};
 
         // 1) Check if zellij is runnable at all
@@ -949,7 +955,7 @@ mod tests {
     #[test]
     fn test_version_returns_value() {
         if ZellijMultiplexer::new().is_err() {
-            return;
+            skip_void!("zellij binary not available");
         }
 
         // Test that version() returns Some value when zellij is available
@@ -1107,7 +1113,7 @@ mod tests {
         let session_name = format!("test-open-in-{}", std::process::id());
 
         let Some(session) = start_zellij_session(&session_name) else {
-            return;
+            skip_void!("zellij session setup failed or binary unavailable");
         };
 
         env::set_var("ZELLIJ_SESSION_NAME", &session);
@@ -1151,7 +1157,7 @@ mod tests {
         let session_name = format!("test-open-cwd-{}", std::process::id());
 
         let Some(session) = start_zellij_session(&session_name) else {
-            return;
+            skip_void!("zellij session setup failed or binary unavailable");
         };
 
         env::set_var("ZELLIJ_SESSION_NAME", &session);
@@ -1186,7 +1192,7 @@ mod tests {
         let session_name = format!("test-open-existing-{}", std::process::id());
 
         let Some(session) = start_zellij_session(&session_name) else {
-            return;
+            skip_void!("zellij session setup failed or binary unavailable");
         };
 
         env::set_var("ZELLIJ_SESSION_NAME", &session);
@@ -1226,7 +1232,7 @@ mod tests {
 
         let session = match start_zellij_session(&session_name) {
             Some(s) => s,
-            None => return,
+            None => skip_void!("zellij session setup failed or binary unavailable"),
         };
 
         env::set_var("ZELLIJ_SESSION_NAME", &session);
@@ -1265,7 +1271,7 @@ mod tests {
 
         let session = match start_zellij_session(&session_name) {
             Some(s) => s,
-            None => return,
+            None => skip_void!("zellij session setup failed or binary unavailable"),
         };
 
         env::set_var("ZELLIJ_SESSION_NAME", &session);
@@ -1304,7 +1310,7 @@ mod tests {
 
         let session = match start_zellij_session(&session_name) {
             Some(s) => s,
-            None => return,
+            None => skip_void!("zellij session setup failed or binary unavailable"),
         };
 
         env::set_var("ZELLIJ_SESSION_NAME", &session);
@@ -1344,7 +1350,7 @@ mod tests {
 
         let session = match start_zellij_session(&session_name) {
             Some(s) => s,
-            None => return,
+            None => skip_void!("zellij session setup failed or binary unavailable"),
         };
 
         env::set_var("ZELLIJ_SESSION_NAME", &session);
@@ -1383,7 +1389,7 @@ mod tests {
 
         let session = match start_zellij_session(&session_name) {
             Some(s) => s,
-            None => return,
+            None => skip_void!("zellij session setup failed or binary unavailable"),
         };
 
         env::set_var("ZELLIJ_SESSION_NAME", &session);
@@ -1423,7 +1429,7 @@ mod tests {
 
         let session = match start_zellij_session(&session_name) {
             Some(s) => s,
-            None => return,
+            None => skip_void!("zellij session setup failed or binary unavailable"),
         };
 
         env::set_var("ZELLIJ_SESSION_NAME", &session);
@@ -1463,7 +1469,7 @@ mod tests {
 
         let session = match start_zellij_session(&session_name) {
             Some(s) => s,
-            None => return,
+            None => skip_void!("zellij session setup failed or binary unavailable"),
         };
 
         env::set_var("ZELLIJ_SESSION_NAME", &session);
@@ -1496,7 +1502,7 @@ mod tests {
 
         let session = match start_zellij_session(&session_name) {
             Some(s) => s,
-            None => return,
+            None => skip_void!("zellij session setup failed or binary unavailable"),
         };
 
         env::set_var("ZELLIJ_SESSION_NAME", &session);
@@ -1530,7 +1536,7 @@ mod tests {
 
         let session = match start_zellij_session(&session_name) {
             Some(s) => s,
-            None => return,
+            None => skip_void!("zellij session setup failed or binary unavailable"),
         };
 
         env::set_var("ZELLIJ_SESSION_NAME", &session);
@@ -1595,7 +1601,7 @@ mod tests {
 
         let session = match start_zellij_session(&session_name) {
             Some(s) => s,
-            None => return,
+            None => skip_void!("zellij session setup failed or binary unavailable"),
         };
 
         env::set_var("ZELLIJ_SESSION_NAME", &session);
@@ -1623,7 +1629,7 @@ mod tests {
 
         let session = match start_zellij_session(&session_name) {
             Some(s) => s,
-            None => return,
+            None => skip_void!("zellij session setup failed or binary unavailable"),
         };
 
         env::set_var("ZELLIJ_SESSION_NAME", &session);
@@ -1651,7 +1657,7 @@ mod tests {
 
         let session = match start_zellij_session(&session_name) {
             Some(s) => s,
-            None => return,
+            None => skip_void!("zellij session setup failed or binary unavailable"),
         };
 
         env::set_var("ZELLIJ_SESSION_NAME", &session);
@@ -1715,7 +1721,7 @@ mod tests {
 
         let session = match start_zellij_session(&session_name) {
             Some(s) => s,
-            None => return,
+            None => skip_void!("zellij session setup failed or binary unavailable"),
         };
 
         let mux = ZellijMultiplexer::new().expect("Failed to create ZellijMultiplexer");
@@ -1742,7 +1748,7 @@ mod tests {
 
         let session = match start_zellij_session(&session_name) {
             Some(s) => s,
-            None => return,
+            None => skip_void!("zellij session setup failed or binary unavailable"),
         };
 
         let mux = ZellijMultiplexer::new().expect("Failed to create ZellijMultiplexer");
@@ -1789,7 +1795,7 @@ mod tests {
 
         let session = match start_zellij_session(&session_name) {
             Some(s) => s,
-            None => return,
+            None => skip_void!("zellij session setup failed or binary unavailable"),
         };
 
         if let Ok(mux) = ZellijMultiplexer::new() {
@@ -1828,7 +1834,7 @@ mod tests {
 
         let session = match start_zellij_session(&session_name) {
             Some(s) => s,
-            None => return,
+            None => skip_void!("zellij session setup failed or binary unavailable"),
         };
 
         env::set_var("ZELLIJ_SESSION_NAME", &session);
@@ -1861,7 +1867,7 @@ mod tests {
 
         let session = match start_zellij_session(&session_name) {
             Some(s) => s,
-            None => return,
+            None => skip_void!("zellij session setup failed or binary unavailable"),
         };
 
         env::set_var("ZELLIJ_SESSION_NAME", &session);
@@ -1894,7 +1900,7 @@ mod tests {
 
         let session = match start_zellij_session(&session_name) {
             Some(s) => s,
-            None => return,
+            None => skip_void!("zellij session setup failed or binary unavailable"),
         };
 
         env::set_var("ZELLIJ_SESSION_NAME", &session);
@@ -1927,7 +1933,7 @@ mod tests {
 
         let session = match start_zellij_session(&session_name) {
             Some(s) => s,
-            None => return,
+            None => skip_void!("zellij session setup failed or binary unavailable"),
         };
 
         env::set_var("ZELLIJ_SESSION_NAME", &session);
@@ -1960,7 +1966,7 @@ mod tests {
 
         let session = match start_zellij_session(&session_name) {
             Some(s) => s,
-            None => return,
+            None => skip_void!("zellij session setup failed or binary unavailable"),
         };
 
         env::set_var("ZELLIJ_SESSION_NAME", &session);
@@ -1994,7 +2000,7 @@ mod tests {
         // 1. Start Zellij session
         let session = match start_zellij_session(&session_name) {
             Some(s) => s,
-            None => return,
+            None => skip_void!("zellij session setup failed or binary unavailable"),
         };
 
         env::set_var("ZELLIJ_SESSION_NAME", &session);
@@ -2090,7 +2096,7 @@ mod tests {
         // Start Zellij session
         let session = match start_zellij_session(&session_name) {
             Some(s) => s,
-            None => return,
+            None => skip_void!("zellij session setup failed or binary unavailable"),
         };
 
         env::set_var("ZELLIJ_SESSION_NAME", &session);
@@ -2145,7 +2151,7 @@ mod tests {
         // Start Zellij session
         let session = match start_zellij_session(&session_name) {
             Some(s) => s,
-            None => return,
+            None => skip_void!("zellij session setup failed or binary unavailable"),
         };
 
         env::set_var("ZELLIJ_SESSION_NAME", &session);
