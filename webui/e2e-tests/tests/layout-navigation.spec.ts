@@ -176,13 +176,15 @@ test.describe('Layout and Navigation Tests', () => {
       '[data-testid="task-details"]',
     );
 
-    // Verify key sections are present: Modified Files panel, Agent Activity, Chat Box
-    // The task details page has a two-column layout with file list and diff viewer
+    // Verify key sections are present: Modified Files panel and two-column layout
+    // The task details page has a two-column layout with file list and activity timeline
     const modifiedFilesPanel = page.locator('text=Modified Files');
     await expect(modifiedFilesPanel).toBeVisible({ timeout: 10000 });
 
-    const agentActivity = page.locator('text=Agent Activity');
-    await expect(agentActivity).toBeVisible({ timeout: 10000 });
+    // The activity timeline section should be present (rendered by ActivityTimeline component)
+    // Check that the two-column layout exists with the proper widths
+    const leftPanel = page.locator('.w-3\\/10');
+    await expect(leftPanel).toBeVisible({ timeout: 10000 });
 
     await context.cleanup();
   });

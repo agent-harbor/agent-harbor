@@ -266,6 +266,22 @@ export class TestContext {
     const fullSessions = sessions.map(session => {
       const sessionId = session.id || `session-${Date.now()}`;
 
+      // Map test-friendly agent types to valid Rust AgentSoftware enum values.
+      // The Rust enum expects: Codex, Claude, Copilot, Gemini, Opencode, Qwen, CursorCli, Goose, Acp, etc.
+      const agentSoftwareMap: Record<string, string> = {
+        'opencode-local': 'Opencode',
+        opencode: 'Opencode',
+        'claude-code': 'Claude',
+        claude: 'Claude',
+        copilot: 'Copilot',
+        gemini: 'Gemini',
+        codex: 'Codex',
+        qwen: 'Qwen',
+        cursor: 'CursorCli',
+        goose: 'Goose',
+        acp: 'Acp',
+      };
+
       // Transform agent format if needed
       // Old format: { type: 'opencode-local', version: 'latest', count: 1 }
       // New format: { agent: { software: 'Opencode', version: 'latest' }, model: 'sonnet', count: 1, settings: {} }
@@ -273,13 +289,21 @@ export class TestContext {
       if (session.agent) {
         const agentAny = session.agent as any;
         if (agentAny.agent && agentAny.model) {
-          // Already in new format
-          agent = session.agent;
+          // Already in new format - validate software is a valid enum value
+          const software = agentAny.agent.software;
+          agent = {
+            ...session.agent,
+            agent: {
+              ...agentAny.agent,
+              software: agentSoftwareMap[software.toLowerCase()] || software,
+            },
+          };
         } else if (agentAny.type) {
-          // Old format - transform it
+          // Old format - transform it to new format with valid enum value
+          const software = agentSoftwareMap[agentAny.type.toLowerCase()] || 'Opencode';
           agent = {
             agent: {
-              software: 'Opencode', // Map type to software (simplified for now)
+              software,
               version: agentAny.version || 'latest',
             },
             model: 'sonnet', // Default model
@@ -371,13 +395,73 @@ export class TestContext {
    * @param drafts - Array of draft task objects
    */
   async setDraftsState(drafts: MockDraftInput[]): Promise<void> {
-    const fullDrafts = drafts.map(draft => ({
-      id: draft.id || `draft-${Date.now()}`,
-      prompt: draft.prompt || 'Test draft',
-      agents: draft.agents || ['opencode-local'],
-      created_at: draft.createdAt || new Date().toISOString(),
-      updated_at: draft.updatedAt || new Date().toISOString(),
-    }));
+    // Map test-friendly agent types to valid Rust AgentSoftware enum values.
+    const agentSoftwareMap: Record<string, string> = {
+      'opencode-local': 'Opencode',
+      opencode: 'Opencode',
+      'claude-code': 'Claude',
+      claude: 'Claude',
+      copilot: 'Copilot',
+      gemini: 'Gemini',
+      codex: 'Codex',
+      qwen: 'Qwen',
+      cursor: 'CursorCli',
+      goose: 'Goose',
+      acp: 'Acp',
+    };
+
+    // Transform drafts to match Rust DraftTask struct:
+    // { id, description, repository, branch, selected_agents: Vec<AgentChoice>, created_at }
+    const fullDrafts = drafts.map(draft => {
+      // Transform agents to AgentChoice format
+      const selectedAgents: Array<{
+        agent: { software: string; version: string };
+        model: string;
+        count: number;
+        settings: Record<string, unknown>;
+      }> = [];
+
+      if (draft.agents) {
+        for (const agent of draft.agents) {
+          if (typeof agent === 'string') {
+            // Simple string format: 'opencode-local'
+            const software = agentSoftwareMap[agent.toLowerCase()] || 'Opencode';
+            selectedAgents.push({
+              agent: { software, version: 'latest' },
+              model: 'sonnet',
+              count: 1,
+              settings: {},
+            });
+          } else {
+            // Object format: { type, version, instances }
+            const software = agentSoftwareMap[agent.type.toLowerCase()] || 'Opencode';
+            selectedAgents.push({
+              agent: { software, version: agent.version || 'latest' },
+              model: 'sonnet',
+              count: agent.instances || 1,
+              settings: {},
+            });
+          }
+        }
+      } else {
+        // Default agent
+        selectedAgents.push({
+          agent: { software: 'Opencode', version: 'latest' },
+          model: 'sonnet',
+          count: 1,
+          settings: {},
+        });
+      }
+
+      return {
+        id: draft.id || `draft-${Date.now()}`,
+        description: draft.prompt || 'Test draft', // Rust uses 'description', not 'prompt'
+        repository: 'https://github.com/test/repo', // Required field
+        branch: 'main', // Required field
+        selected_agents: selectedAgents, // Rust uses 'selected_agents', not 'agents'
+        created_at: draft.createdAt || new Date().toISOString(),
+      };
+    });
 
     const response = await this.fetchWithRetry(`${this.baseUrl}/__mock__/state`, {
       method: 'POST',
@@ -393,7 +477,10 @@ export class TestContext {
     });
 
     if (!response.ok) {
-      throw new Error(`Failed to set drafts state: ${response.statusText}`);
+      const errorText = await response.text();
+      throw new Error(
+        `Failed to set drafts state: ${response.status} ${response.statusText}\n${errorText}`,
+      );
     }
   }
 
