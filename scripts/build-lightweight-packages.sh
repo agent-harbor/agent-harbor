@@ -181,17 +181,31 @@ build_package() {
 
   info "Building ${package}.${format}..."
 
-  # Export environment variables for nfpm config
-  export VERSION="${version}"
-  export ARCH="${arch}"
-  export BINDIR="${staging_dir}/bin"
-  export LIBDIR="${staging_dir}/lib"
+  # Set environment variables for config expansion
+  local VERSION="${version}"
+  local ARCH="${arch}"
+  local BINDIR="${staging_dir}/bin"
+  local LIBDIR="${staging_dir}/lib"
+  local SCRIPTS_DIR="${PROJECT_ROOT}/packaging/nfpm/scripts"
+
+  # nfpm only expands env vars at top level, not in contents[].src paths.
+  # Use sed to expand the specific variables we use in the config.
+  local expanded_config
+  expanded_config=$(mktemp -t nfpm-config.XXXXXX.yaml)
+  sed -e "s|\${VERSION}|${VERSION}|g" \
+    -e "s|\${ARCH}|${ARCH}|g" \
+    -e "s|\${BINDIR}|${BINDIR}|g" \
+    -e "s|\${LIBDIR}|${LIBDIR}|g" \
+    -e "s|\${SCRIPTS_DIR}|${SCRIPTS_DIR}|g" \
+    "${config_file}" >"${expanded_config}"
 
   # Build the package
   nfpm package \
-    --config "${config_file}" \
+    --config "${expanded_config}" \
     --packager "${format}" \
     --target "${output_dir}/"
+
+  rm -f "${expanded_config}"
 
   # Find the generated package
   local pkg_file
