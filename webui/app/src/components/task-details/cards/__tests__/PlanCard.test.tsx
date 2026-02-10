@@ -423,4 +423,174 @@ describe('M0.6: PlanCard Component Tests', () => {
       expect(fill.getAttribute('aria-valuemax')).toBe('2');
     });
   });
+
+  // ---------------------------------------------------------------------------
+  // M3.1 Verification Tests - Plan Card
+  // ---------------------------------------------------------------------------
+
+  describe('M3.1 Verification Tests', () => {
+    /**
+     * M3.1 Verification: test_plan_card_vm_entry_status
+     *
+     * Verifies that PlanCard correctly renders entries with different statuses:
+     * - pending: Empty circle (○)
+     * - in_progress: Filled circle (●) with cyan color and pulse animation
+     * - completed: Checkmark (✓) with green color
+     *
+     * This is a component-level test that verifies the View layer correctly
+     * displays the status values from the ViewModel.
+     */
+    it('test_plan_card_vm_entry_status: renders all status types correctly', () => {
+      const entries: PlanEntry[] = [
+        { content: 'Pending task', status: 'pending' },
+        { content: 'In progress task', status: 'in_progress' },
+        { content: 'Completed task', status: 'completed' },
+      ];
+
+      render(() => <PlanCard entries={entries} timestamp="10:30:00" />);
+
+      // Verify pending entry
+      const pendingEntry = screen.getByTestId('plan-entry-0');
+      expect(pendingEntry.getAttribute('data-status')).toBe('pending');
+      const pendingIcon = screen.getByTestId('plan-entry-icon-0');
+      expect(pendingIcon.textContent).toBe('○');
+
+      // Verify in_progress entry
+      const inProgressEntry = screen.getByTestId('plan-entry-1');
+      expect(inProgressEntry.getAttribute('data-status')).toBe('in_progress');
+      const inProgressIcon = screen.getByTestId('plan-entry-icon-1');
+      expect(inProgressIcon.textContent).toBe('●');
+      expect(inProgressIcon.classList.contains('text-cyan-400')).toBe(true);
+
+      // Verify completed entry
+      const completedEntry = screen.getByTestId('plan-entry-2');
+      expect(completedEntry.getAttribute('data-status')).toBe('completed');
+      const completedIcon = screen.getByTestId('plan-entry-icon-2');
+      expect(completedIcon.textContent).toBe('✓');
+      expect(completedIcon.classList.contains('text-green-400')).toBe(true);
+    });
+
+    /**
+     * M3.1 Verification: test_plan_card_status_icons
+     *
+     * Verifies the correct icons are displayed for each status:
+     * - pending: ○ (empty circle) - gray color
+     * - in_progress: ● (filled circle) - cyan color with pulse animation
+     * - completed: ✓ (checkmark) - green color
+     *
+     * These icons provide immediate visual feedback about task progress.
+     */
+    it('test_plan_card_status_icons: displays correct icons for each status', () => {
+      // Test pending icon
+      render(() => (
+        <PlanCard entries={[{ content: 'Task', status: 'pending' }]} timestamp="10:30:00" />
+      ));
+
+      let icon = screen.getByTestId('plan-entry-icon-0');
+      expect(icon.textContent).toBe('○');
+      expect(icon.classList.contains('text-gray-500')).toBe(true);
+
+      cleanup();
+
+      // Test in_progress icon
+      render(() => (
+        <PlanCard entries={[{ content: 'Task', status: 'in_progress' }]} timestamp="10:30:00" />
+      ));
+
+      icon = screen.getByTestId('plan-entry-icon-0');
+      expect(icon.textContent).toBe('●');
+      expect(icon.classList.contains('text-cyan-400')).toBe(true);
+      expect(icon.classList.contains('animate-pulse')).toBe(true);
+      expect(icon.classList.contains('font-bold')).toBe(true);
+
+      cleanup();
+
+      // Test completed icon
+      render(() => (
+        <PlanCard entries={[{ content: 'Task', status: 'completed' }]} timestamp="10:30:00" />
+      ));
+
+      icon = screen.getByTestId('plan-entry-icon-0');
+      expect(icon.textContent).toBe('✓');
+      expect(icon.classList.contains('text-green-400')).toBe(true);
+    });
+
+    /**
+     * M3.1 Verification: test_plan_card_incremental_update
+     *
+     * Verifies that when isUpdate=true, the PlanCard displays:
+     * 1. "Plan Updated" as the title instead of "Agent Plan"
+     * 2. An update badge indicating this is an incremental update
+     *
+     * This helps users distinguish between a new plan and updates to an existing plan.
+     */
+    it('test_plan_card_incremental_update: shows update indicators when isUpdate is true', () => {
+      const entries: PlanEntry[] = [
+        { content: 'Original task', status: 'completed' },
+        { content: 'New task added', status: 'in_progress' },
+      ];
+
+      render(() => <PlanCard entries={entries} isUpdate={true} timestamp="10:30:00" />);
+
+      // Should show "Plan Updated" title
+      const title = screen.getByTestId('card-title');
+      expect(title.textContent).toBe('Plan Updated');
+
+      // Should have update badge
+      const updateBadge = screen.getByTestId('plan-update-badge');
+      expect(updateBadge).toBeTruthy();
+      expect(updateBadge.textContent).toContain('Plan updated');
+    });
+
+    /**
+     * Additional test: New plan without update flag
+     *
+     * Verifies that when isUpdate is false or not set, the PlanCard displays:
+     * 1. "Agent Plan" as the title
+     * 2. No update badge
+     */
+    it('test_plan_card_new_plan: shows standard title when isUpdate is false', () => {
+      const entries: PlanEntry[] = [
+        { content: 'Task 1', status: 'pending' },
+        { content: 'Task 2', status: 'pending' },
+      ];
+
+      render(() => <PlanCard entries={entries} isUpdate={false} timestamp="10:30:00" />);
+
+      // Should show "Agent Plan" title
+      const title = screen.getByTestId('card-title');
+      expect(title.textContent).toBe('Agent Plan');
+
+      // Should not have update badge
+      const updateBadge = screen.queryByTestId('plan-update-badge');
+      expect(updateBadge).toBeFalsy();
+    });
+
+    /**
+     * Additional test: Active badge for in_progress items
+     *
+     * Verifies that in_progress items display an "Active" badge
+     * to highlight the currently executing task.
+     */
+    it('test_plan_card_active_badge: shows Active badge for in_progress items', () => {
+      const entries: PlanEntry[] = [
+        { content: 'Completed task', status: 'completed' },
+        { content: 'Active task', status: 'in_progress' },
+        { content: 'Pending task', status: 'pending' },
+      ];
+
+      render(() => <PlanCard entries={entries} timestamp="10:30:00" />);
+
+      // Completed task should not have Active badge
+      expect(screen.queryByTestId('plan-entry-active-badge-0')).toBeFalsy();
+
+      // In progress task should have Active badge
+      const activeBadge = screen.getByTestId('plan-entry-active-badge-1');
+      expect(activeBadge).toBeTruthy();
+      expect(activeBadge.textContent).toBe('Active');
+
+      // Pending task should not have Active badge
+      expect(screen.queryByTestId('plan-entry-active-badge-2')).toBeFalsy();
+    });
+  });
 });

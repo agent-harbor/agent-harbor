@@ -359,4 +359,87 @@ code
       expect(bullet).toBeTruthy();
     });
   });
+
+  // ---------------------------------------------------------------------------
+  // M3 Verification Tests - Card Types (Thought)
+  // ---------------------------------------------------------------------------
+
+  describe('M3 Verification Tests', () => {
+    /**
+     * M3 Verification: test_thought_card_markdown_bullet_points
+     *
+     * Verifies that thought cards render "- " markdown syntax as bullet points
+     * using the bullet character "•" instead of the raw dash.
+     *
+     * This is a key UX requirement for readable agent reasoning display.
+     */
+    it('test_thought_card_markdown_bullet_points: renders dash syntax as bullet points', () => {
+      render(() => (
+        <ThoughtCard
+          thought={`- First point
+- Second point
+- Third point`}
+          timestamp="10:30:00"
+        />
+      ));
+
+      // Should have a bullet list
+      const list = screen.getByTestId('bullet-list');
+      expect(list).toBeTruthy();
+
+      // Should have bullet markers (• characters)
+      const bullets = list.querySelectorAll('span.text-cyan-400');
+      expect(bullets.length).toBe(3);
+
+      // Each bullet should contain the • character
+      bullets.forEach(bullet => {
+        expect(bullet.textContent).toBe('•');
+      });
+
+      // List items should contain the original text (without the dash prefix)
+      const listItems = list.querySelectorAll('li');
+      expect(listItems.length).toBe(3);
+      expect(listItems[0]?.textContent).toContain('First point');
+      expect(listItems[1]?.textContent).toContain('Second point');
+      expect(listItems[2]?.textContent).toContain('Third point');
+    });
+
+    /**
+     * M3 Verification: test_thought_card_code_block_header
+     *
+     * Verifies that code blocks in thought cards have:
+     * 1. A language header showing the detected/specified language
+     * 2. A copy button for copying the code content
+     *
+     * Uses the shared CodeBlock component for consistent styling.
+     */
+    it('test_thought_card_code_block_header: renders code block with language header and copy button', () => {
+      render(() => (
+        <ThoughtCard
+          thought={`\`\`\`typescript
+const greeting = "Hello, World!";
+console.log(greeting);
+\`\`\``}
+          timestamp="10:30:00"
+        />
+      ));
+
+      // Should have a code block
+      const codeBlock = screen.getByTestId('code-block');
+      expect(codeBlock).toBeTruthy();
+
+      // Should display the language name (TypeScript, not typescript)
+      // The CodeBlock component capitalizes/formats language names
+      expect(codeBlock.textContent).toContain('TypeScript');
+
+      // Should have a copy button
+      const copyButton = screen.getByTestId('code-block-copy-button');
+      expect(copyButton).toBeTruthy();
+      expect(copyButton.textContent).toContain('Copy');
+
+      // Should contain the code content
+      expect(codeBlock.textContent).toContain('const greeting');
+      expect(codeBlock.textContent).toContain('Hello, World!');
+    });
+  });
 });
