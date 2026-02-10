@@ -369,11 +369,17 @@ impl ViewModel {
 
             self.close_modal(false); // Dismiss overlay - discard changes
 
-            // Restore focus after closing the modal
+            // Restore focus after closing the modal.
+            // Guard: only target DraftTask(0) when a draft card actually exists,
+            // otherwise fall back to FilterBarLine (e.g., after the only draft was deleted).
             if let Some(focus_element) = focus_element_to_restore {
-                self.change_focus(DashboardFocusState::DraftTask(0));
-                if let Some(card) = self.draft_cards.get_mut(0) {
-                    card.focus_element = focus_element;
+                if !self.draft_cards.is_empty() {
+                    self.change_focus(DashboardFocusState::DraftTask(0));
+                    if let Some(card) = self.draft_cards.get_mut(0) {
+                        card.focus_element = focus_element;
+                    }
+                } else {
+                    self.change_focus(DashboardFocusState::FilterBarLine);
                 }
             }
 
@@ -1259,9 +1265,13 @@ impl ViewModel {
                         self.close_modal(true); // Close modal (config already saved above)
 
                         // Restore focus to TaskDescription after launching with shortcut
-                        self.change_focus(DashboardFocusState::DraftTask(0));
-                        if let Some(card) = self.draft_cards.get_mut(0) {
-                            card.focus_element = CardFocusElement::TaskDescription;
+                        if !self.draft_cards.is_empty() {
+                            self.change_focus(DashboardFocusState::DraftTask(0));
+                            if let Some(card) = self.draft_cards.get_mut(0) {
+                                card.focus_element = CardFocusElement::TaskDescription;
+                            }
+                        } else {
+                            self.change_focus(DashboardFocusState::FilterBarLine);
                         }
 
                         return true;
@@ -2765,10 +2775,22 @@ impl ViewModel {
     /// When `TMUX_TEST_SOCKET` is set (dev/test isolation), adds `-L <socket>`
     /// so cleanup and query operations only affect the isolated tmux server,
     /// not the default one used by the release daily-driver dashboard.
+    ///
+    /// Safety net: when running inside `cargo nextest` (detected via the `NEXTEST`
+    /// env var) and `TMUX_TEST_SOCKET` is *not* set, we force an isolated socket
+    /// `ah-test-guard` to prevent test code from accidentally operating on the
+    /// production tmux server — e.g. killing `ah-task-*` sessions that host
+    /// live agent recorder processes.
     pub(crate) fn tmux_command() -> Command {
         let mut cmd = Command::new("tmux");
         if let Ok(socket) = std::env::var("TMUX_TEST_SOCKET") {
             cmd.args(["-L", &socket]);
+        } else if std::env::var("NEXTEST").is_ok() {
+            tracing::warn!(
+                "tmux_command() called inside cargo-nextest without TMUX_TEST_SOCKET; \
+                 using isolated socket 'ah-test-guard' to protect production sessions"
+            );
+            cmd.args(["-L", "ah-test-guard"]);
         }
         cmd
     }
@@ -5475,9 +5497,13 @@ impl ViewModel {
 
                                 // Close modal and restore focus
                                 self.close_modal(true);
-                                self.change_focus(DashboardFocusState::DraftTask(0));
-                                if let Some(card) = self.draft_cards.get_mut(0) {
-                                    card.focus_element = CardFocusElement::TaskDescription;
+                                if !self.draft_cards.is_empty() {
+                                    self.change_focus(DashboardFocusState::DraftTask(0));
+                                    if let Some(card) = self.draft_cards.get_mut(0) {
+                                        card.focus_element = CardFocusElement::TaskDescription;
+                                    }
+                                } else {
+                                    self.change_focus(DashboardFocusState::FilterBarLine);
                                 }
 
                                 self.clear_exit_confirmation();
@@ -5544,9 +5570,13 @@ impl ViewModel {
 
                                     // Close modal and restore focus to draft description
                                     self.close_modal(false);
-                                    self.change_focus(DashboardFocusState::DraftTask(0));
-                                    if let Some(card) = self.draft_cards.get_mut(0) {
-                                        card.focus_element = CardFocusElement::TaskDescription;
+                                    if !self.draft_cards.is_empty() {
+                                        self.change_focus(DashboardFocusState::DraftTask(0));
+                                        if let Some(card) = self.draft_cards.get_mut(0) {
+                                            card.focus_element = CardFocusElement::TaskDescription;
+                                        }
+                                    } else {
+                                        self.change_focus(DashboardFocusState::FilterBarLine);
                                     }
 
                                     self.clear_exit_confirmation();
@@ -5634,9 +5664,13 @@ impl ViewModel {
 
                         // Close modal and restore focus to draft description
                         self.close_modal(false);
-                        self.change_focus(DashboardFocusState::DraftTask(0));
-                        if let Some(card) = self.draft_cards.get_mut(0) {
-                            card.focus_element = CardFocusElement::TaskDescription;
+                        if !self.draft_cards.is_empty() {
+                            self.change_focus(DashboardFocusState::DraftTask(0));
+                            if let Some(card) = self.draft_cards.get_mut(0) {
+                                card.focus_element = CardFocusElement::TaskDescription;
+                            }
+                        } else {
+                            self.change_focus(DashboardFocusState::FilterBarLine);
                         }
 
                         self.clear_exit_confirmation();
@@ -5652,9 +5686,13 @@ impl ViewModel {
                         }
                         self.close_modal(false);
                         // Restore focus to task description input after closing settings
-                        self.change_focus(DashboardFocusState::DraftTask(0));
-                        if let Some(card) = self.draft_cards.get_mut(0) {
-                            card.focus_element = CardFocusElement::TaskDescription;
+                        if !self.draft_cards.is_empty() {
+                            self.change_focus(DashboardFocusState::DraftTask(0));
+                            if let Some(card) = self.draft_cards.get_mut(0) {
+                                card.focus_element = CardFocusElement::TaskDescription;
+                            }
+                        } else {
+                            self.change_focus(DashboardFocusState::FilterBarLine);
                         }
                         return true;
                     }
@@ -7999,7 +8037,9 @@ impl ViewModel {
         self.last_textarea_area = Some(*textarea_area);
 
         // Focus on the draft task description if not already focused
-        if !matches!(self.focus_element, DashboardFocusState::DraftTask(0)) {
+        if !self.draft_cards.is_empty()
+            && !matches!(self.focus_element, DashboardFocusState::DraftTask(0))
+        {
             self.change_focus(DashboardFocusState::DraftTask(0));
         }
 
@@ -8470,9 +8510,13 @@ impl ViewModel {
                         self.close_modal(true); // Save changes
 
                         // Restore focus to TaskDescription (as per PRD)
-                        self.focus_element = DashboardFocusState::DraftTask(0);
-                        if let Some(card) = self.draft_cards.first_mut() {
-                            card.focus_element = CardFocusElement::TaskDescription;
+                        if !self.draft_cards.is_empty() {
+                            self.focus_element = DashboardFocusState::DraftTask(0);
+                            if let Some(card) = self.draft_cards.first_mut() {
+                                card.focus_element = CardFocusElement::TaskDescription;
+                            }
+                        } else {
+                            self.focus_element = DashboardFocusState::FilterBarLine;
                         }
                     }
                 }
@@ -9470,9 +9514,10 @@ impl ViewModel {
     pub fn navigate_down_hierarchy(&mut self) -> bool {
         let new_focus = match self.focus_element {
             DashboardFocusState::DraftTask(idx) => {
-                if idx >= self.draft_cards.len() - 1 {
-                    // Last draft, go to filter bar line if we have existing tasks
-                    if !self.task_cards.is_empty() {
+                if self.draft_cards.is_empty() || idx >= self.draft_cards.len().saturating_sub(1) {
+                    // Last (or no) draft — move to filter bar if tasks exist,
+                    // or if drafts were emptied by a delete operation.
+                    if !self.task_cards.is_empty() || self.draft_cards.is_empty() {
                         DashboardFocusState::FilterBarLine
                     } else {
                         // No existing tasks, stay on last draft
@@ -9495,10 +9540,14 @@ impl ViewModel {
                 }
             }
             DashboardFocusState::ExistingTask(idx) => {
-                if idx >= self.task_cards.len() - 1 {
+                if self.task_cards.is_empty()
+                    || idx >= self.task_cards.len().saturating_sub(1)
+                {
                     // Last existing task, wrap to first draft or stay here
                     if !self.draft_cards.is_empty() {
                         DashboardFocusState::DraftTask(0)
+                    } else if self.task_cards.is_empty() {
+                        DashboardFocusState::FilterBarLine
                     } else {
                         DashboardFocusState::ExistingTask(idx)
                     }
@@ -10792,5 +10841,70 @@ fn create_status_bar_view_model(
         connection_status: "Connected".to_string(),
         error_message: error_message.cloned(),
         status_message: status_message.cloned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Regression test for DS-160: tests must never operate on the production
+    /// tmux server.
+    ///
+    /// `tmux_command()` must always produce an isolated `-L <socket>` command
+    /// when running inside cargo-nextest (detected via the `NEXTEST` env var)
+    /// to prevent `best_effort_kill_all_ah_tmux_sessions()` from killing live
+    /// agent recorder processes.
+    ///
+    /// Root cause: overlay_tests and model_viewmodel_tests called
+    /// `take_exit_request()` → `best_effort_kill_all_ah_tmux_sessions()` which
+    /// ran bare `tmux kill-session` on the default server, killing `ah-task-*`
+    /// sessions hosting live agent recorders. The recorders received SIGHUP and
+    /// died silently.
+    #[test]
+    fn tmux_command_uses_isolated_socket_when_nextest_is_set() {
+        // Under `just test-rust` (which uses cargo-nextest), the `NEXTEST`
+        // env var is always present. Verify that `tmux_command()` adds
+        // `-L` isolation so it never targets the production tmux server.
+        //
+        // We also test the explicit `TMUX_TEST_SOCKET` path to ensure it
+        // takes priority over the NEXTEST fallback.
+
+        // Case 1: NEXTEST is set (the default in our CI/dev test runner),
+        // TMUX_TEST_SOCKET is unset → should use "ah-test-guard" socket.
+        std::env::remove_var("TMUX_TEST_SOCKET");
+        std::env::set_var("NEXTEST", "1");
+
+        let cmd = ViewModel::tmux_command();
+        let args: Vec<&std::ffi::OsStr> = cmd.get_args().collect();
+        assert!(
+            args.contains(&std::ffi::OsStr::new("-L")),
+            "tmux_command() must include -L flag when NEXTEST is set, got args: {:?}",
+            args
+        );
+        assert!(
+            args.contains(&std::ffi::OsStr::new("ah-test-guard")),
+            "tmux_command() must target 'ah-test-guard' socket as NEXTEST fallback, got args: {:?}",
+            args
+        );
+
+        // Case 2: TMUX_TEST_SOCKET is explicitly set → should use that socket
+        // and it takes priority over the NEXTEST fallback.
+        std::env::set_var("TMUX_TEST_SOCKET", "my-custom-test-socket");
+        let cmd = ViewModel::tmux_command();
+        let args: Vec<&std::ffi::OsStr> = cmd.get_args().collect();
+        assert!(
+            args.contains(&std::ffi::OsStr::new("-L")),
+            "tmux_command() must include -L flag when TMUX_TEST_SOCKET is set, got args: {:?}",
+            args
+        );
+        assert!(
+            args.contains(&std::ffi::OsStr::new("my-custom-test-socket")),
+            "tmux_command() must use TMUX_TEST_SOCKET value, got args: {:?}",
+            args
+        );
+
+        // Cleanup
+        std::env::remove_var("TMUX_TEST_SOCKET");
     }
 }
