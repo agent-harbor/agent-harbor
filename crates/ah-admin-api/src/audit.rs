@@ -115,20 +115,25 @@ pub async fn query_audit_logs(
     let total: i64 = total_row.get("count");
 
     // Query audit events
+    // Security note: Using parameterized queries to prevent SQL injection.
+    // The limit and offset are added as bound parameters, not string interpolation.
     let select_query = format!(
         "SELECT id, tenant_id, session_id, timestamp, event_type, path, operation,
                 pid, allowed, reason, details, created_at
          FROM audit_events
          {}
          ORDER BY timestamp DESC
-         LIMIT {} OFFSET {}",
-        where_clause, query.limit, query.offset
+         LIMIT ? OFFSET ?",
+        where_clause
     );
 
     let mut select_q = sqlx::query(&select_query);
     for param in &params {
         select_q = select_q.bind(param);
     }
+    // Bind limit and offset as parameters to prevent SQL injection
+    select_q = select_q.bind(query.limit as i64);
+    select_q = select_q.bind(query.offset as i64);
 
     let rows = select_q.fetch_all(state.db.pool()).await?;
 
