@@ -2,6 +2,26 @@
 
 Agent Harbor runs on macOS and Linux.
 
+## Quick Install (Recommended)
+
+The easiest way to install Agent Harbor is using our install script, which handles Nix installation and Agent Harbor setup automatically:
+
+```bash
+curl -fsSL https://install.agent-harbor.com/install.sh | bash
+```
+
+Or with a GitHub token for private repository access:
+
+```bash
+curl -fsSL https://install.agent-harbor.com/install.sh | GITHUB_TOKEN=xxx bash
+```
+
+This script will:
+
+1. Install Nix package manager (if not already installed)
+2. Configure Cachix binary cache for fast downloads
+3. Install the Agent Harbor CLI (`ah`)
+
 ## Install via Nix
 
 ### Prerequisites

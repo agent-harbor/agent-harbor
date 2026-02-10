@@ -6,11 +6,13 @@
 # Works across multiple Linux distributions
 #
 # Usage:
-#   curl -fsSL https://your-domain.com/install.sh | bash
+#   curl -fsSL https://install.agent-harbor.com/install.sh | bash
 #   # or with GitHub token for private repos:
-#   curl -fsSL https://your-domain.com/install.sh | GITHUB_TOKEN=xxx bash
+#   curl -fsSL https://install.agent-harbor.com/install.sh | GITHUB_TOKEN=xxx bash
+#   # or to install a specific version:
+#   curl -fsSL https://install.agent-harbor.com/install.sh | VERSION=v1.2.3 bash
 #
-# Supported distros: Ubuntu, Debian, Fedora, RHEL/CentOS/Alma/Rocky, Arch, Alpine
+# Supported distros: Ubuntu, Debian, Fedora, RHEL/CentOS/Alma/Rocky, Arch, Alpine, NixOS
 
 set -euo pipefail
 
@@ -22,15 +24,11 @@ CACHIX_URL="https://agent-harbor.cachix.org"
 CACHIX_KEY="agent-harbor.cachix.org-1:2x123W9OUoHUzXoSvPv2CRXPo7rjLKAOd6/MkaHFNRA="
 NIXPKGS_KEY="cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY="
 
-# Store path for agent-harbor-cli (update this when releasing new versions)
-# These are the pre-built store paths - update for each release
-declare -A STORE_PATHS=(
-  ["x86_64-linux"]="/nix/store/zvg8if66s3w9kybf7zds0iyvspccffws-agent-harbor-cli-0.1.0"
-  # Add more architectures as needed:
-  # ["aarch64-linux"]="/nix/store/..."
-  # ["x86_64-darwin"]="/nix/store/..."
-  # ["aarch64-darwin"]="/nix/store/..."
-)
+# GitHub repository for fetching store paths and as flake fallback
+GITHUB_REPO="blocksense-network/agent-harbor"
+
+# Allow overriding the version to install via environment variable
+VERSION="${VERSION:-latest}"
 
 # ============================================================================
 # Logging utilities
@@ -48,13 +46,27 @@ die() {
 # OS/Architecture detection
 # ============================================================================
 
-detect_arch() {
-  local arch
+detect_platform() {
+  local arch os
   arch=$(uname -m)
-  case "$arch" in
-  x86_64 | amd64) echo "x86_64-linux" ;;
-  aarch64 | arm64) echo "aarch64-linux" ;;
-  *) die "Unsupported architecture: $arch" ;;
+  os=$(uname -s | tr '[:upper:]' '[:lower:]')
+
+  case "$os" in
+  linux)
+    case "$arch" in
+    x86_64 | amd64) echo "x86_64-linux" ;;
+    aarch64 | arm64) echo "aarch64-linux" ;;
+    *) die "Unsupported Linux architecture: $arch" ;;
+    esac
+    ;;
+  darwin)
+    case "$arch" in
+    x86_64 | amd64) echo "x86_64-darwin" ;;
+    aarch64 | arm64) echo "aarch64-darwin" ;;
+    *) die "Unsupported macOS architecture: $arch" ;;
+    esac
+    ;;
+  *) die "Unsupported operating system: $os" ;;
   esac
 }
 
@@ -71,12 +83,104 @@ detect_os() {
 }
 
 # ============================================================================
+# Store path fetching
+# ============================================================================
+
+# Extract a value from simple JSON string using sed.
+# Usage: json_extract '{"key": "value"}' "key"
+json_extract() {
+  local json="$1"
+  local key="$2"
+  # Use sed to extract the value for the given key
+  # Handles simple string values only
+  echo "$json" | sed -n 's/.*"'$key'": *"\([^"]*\)".*/\1/p'
+}
+
+# Fetch store paths from the GitHub release API.
+# This allows the install script to get the correct store paths at runtime
+# instead of having them hardcoded.
+fetch_store_paths() {
+  local version="$1"
+  local platform
+  platform=$(detect_platform)
+
+  info "Fetching store paths for version: $version"
+
+  # Determine the release API URL
+  local api_url
+  if [[ "$version" == "latest" ]]; then
+    api_url="https://api.github.com/repos/${GITHUB_REPO}/releases/latest"
+  else
+    api_url="https://api.github.com/repos/${GITHUB_REPO}/releases/tags/${version}"
+  fi
+
+  # Set up curl authentication if GitHub token is provided
+  local curl_auth=()
+  if [[ -n "${GITHUB_TOKEN:-}" ]]; then
+    curl_auth=(-H "Authorization: Bearer ${GITHUB_TOKEN}")
+  fi
+
+  # Fetch the release information
+  local release_json
+  if ! release_json=$(curl -fsSL "${curl_auth[@]}" "$api_url" 2>/dev/null); then
+    warn "Failed to fetch release info from GitHub API"
+    return 1
+  fi
+
+  # Find the store-paths.json asset URL
+  local asset_url
+  # Parse the assets array to find store-paths.json
+  # The GitHub API returns assets in a JSON array
+  asset_url=$(echo "$release_json" | tr ',' '\n' | grep '"browser_download_url"' | grep 'store-paths\.json' | head -1 | sed 's/.*"browser_download_url": *"\([^"]*\)".*/\1/')
+
+  if [[ -z "$asset_url" ]]; then
+    warn "store-paths.json not found in release assets"
+    return 1
+  fi
+
+  # Download the store-paths.json
+  local store_paths_json
+  if ! store_paths_json=$(curl -fsSL "${curl_auth[@]}" "$asset_url" 2>/dev/null); then
+    warn "Failed to download store-paths.json"
+    return 1
+  fi
+
+  # Extract the store path for this platform from store_paths object
+  local store_path
+  # First extract from the store_paths object which contains platform mappings
+  store_path=$(echo "$store_paths_json" | tr ',' '\n' | grep "\"$platform\"" | head -1 | sed 's/.*"'$platform'": *"\([^"]*\)".*/\1/')
+
+  if [[ -z "$store_path" ]]; then
+    warn "No store path found for platform: $platform"
+    return 1
+  fi
+
+  echo "$store_path"
+}
+
+# ============================================================================
 # Package manager abstraction
 # ============================================================================
 
 install_native_deps() {
   local os=$1
   local deps="curl git xz-utils"
+
+  # NixOS uses nix for package management, no native package manager needed
+  case "$os" in
+  nixos)
+    info "Detected NixOS - using nix for dependencies"
+    return 0
+    ;;
+  esac
+
+  # macOS doesn't need native package manager setup for Nix
+  case "$os" in
+  darwin | macos)
+    info "Detected macOS - skipping native package manager setup"
+    return 0
+    ;;
+  esac
 
   info "Installing native dependencies for $os..."
 
@@ -122,15 +226,37 @@ install_nix() {
     return 0
   fi
 
+  # NixOS already has nix installed system-wide
+  local os
+  os=$(detect_os)
+  if [[ "$os" == "nixos" ]]; then
+    die "NixOS detected but nix command not found - this should not happen"
+  fi
+
   info "Installing Nix package manager..."
 
-  # Use the official installer
-  curl -sSfL https://artifacts.nixos.org/nix-installer | sh -s -- install linux --no-confirm --init none
+  # Detect platform for correct installer
+  local platform
+  platform=$(uname -s | tr '[:upper:]' '[:lower:]')
 
-  # Source the Nix environment
-  # shellcheck source=/dev/null
-  if [[ -f /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh ]]; then
-    . /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh
+  case "$platform" in
+  linux)
+    curl -sSfL https://artifacts.nixos.org/nix-installer | sh -s -- install linux --no-confirm --init none
+    ;;
+  darwin)
+    curl -sSfL https://artifacts.nixos.org/nix-installer | sh -s -- install macos --no-confirm
+    ;;
+  *)
+    die "Unsupported platform for Nix installation: $platform"
+    ;;
+  esac
+
+  # Source the Nix environment (Linux only - macOS uses different paths)
+  if [[ "$platform" == "linux" ]]; then
+    # shellcheck source=/dev/null
+    if [[ -f /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh ]]; then
+      . /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh
+    fi
   fi
 
   # Configure Nix
@@ -154,45 +280,95 @@ EOF
 }
 
 # ============================================================================
+# Nix profile installation helper
+# ============================================================================
+
+# Try different nix profile commands in order of preference:
+# 1. nix profile install (newer nix versions)
+# 2. nix profile add (older nix versions)
+# 3. nix-env -i (legacy, always works)
+nix_profile_install() {
+  local target="$1"
+  local extra_args=("${@:2}")
+
+  # Try nix profile install first (modern versions)
+  if nix profile install --help >/dev/null 2>&1; then
+    info "Using 'nix profile install' (modern nix)"
+    nix profile install "$target" "${extra_args[@]}"
+    return 0
+  fi
+
+  # Fall back to nix profile add (older nix 2.4+)
+  if nix profile --help 2>/dev/null | grep -q "add"; then
+    info "Using 'nix profile add' (older nix)"
+    nix profile add "$target" "${extra_args[@]}"
+    return 0
+  fi
+
+  # Fall back to nix-env (legacy, always available)
+  info "Using 'nix-env -i' (legacy nix-env)"
+  # nix-env doesn't support the same --option syntax, so we filter those out
+  nix-env -i "$target"
+  return 0
+}
+
+# ============================================================================
 # Agent Harbor installation
 # ============================================================================
 
 install_agent_harbor() {
-  local arch store_path
+  local platform store_path
 
-  arch=$(detect_arch)
-  store_path="${STORE_PATHS[$arch]:-}"
+  platform=$(detect_platform)
 
-  if [[ -z "$store_path" ]]; then
-    die "No pre-built package available for architecture: $arch"
+  # Try to fetch the store path from the GitHub release
+  info "Fetching store path for $platform..."
+  if ! store_path=$(fetch_store_paths "$VERSION"); then
+    warn "Could not fetch store path dynamically, will use fallback installation"
+    store_path=""
   fi
 
-  info "Installing Agent Harbor CLI ($arch)..."
-  info "Store path: $store_path"
+  if [[ -n "$store_path" ]]; then
+    info "Installing Agent Harbor CLI ($platform) from store path..."
 
-  # Method 1: Try nix-store -r (fastest, directly pulls from cache)
-  if nix-store -r "$store_path" \
-    --option extra-substituters "$CACHIX_URL" \
-    --option trusted-public-keys "$NIXPKGS_KEY $CACHIX_KEY" \
-    --option narinfo-cache-negative-ttl 0 2>/dev/null; then
+    # Method 1: Try nix-store -r (fastest, directly pulls from cache)
+    info "Attempting to fetch from binary cache..."
+    if nix-store -r "$store_path" \
+      --option extra-substituters "$CACHIX_URL" \
+      --option trusted-public-keys "$NIXPKGS_KEY $CACHIX_KEY" \
+      --option narinfo-cache-negative-ttl 0; then
 
-    # Add to user profile
-    nix profile add "$store_path" 2>/dev/null || {
-      # Fallback for older nix - use nix-env
-      nix-env -i "$store_path" 2>/dev/null || true
-    }
+      # Add to user profile using appropriate method for installed nix version
+      nix_profile_install "$store_path" \
+        --option extra-substituters "$CACHIX_URL" \
+        --option trusted-public-keys "$NIXPKGS_KEY $CACHIX_KEY" || {
+        warn "Profile install failed, binary is still available at: $store_path"
+      }
 
-  else
-    # Method 2: Fallback to building from flake (slower but works)
-    warn "Binary cache fetch failed, trying flake installation..."
+    else
+      warn "Binary cache fetch failed, falling back to flake installation..."
+      store_path="" # Clear store_path to trigger fallback
+    fi
+  fi
 
-    local flake_url="github:blocksense-network/agent-harbor"
-    if [[ -n "${GITHUB_TOKEN:-}" ]]; then
-      # Use token-authenticated access
-      flake_url="git+https://oauth2:$GITHUB_TOKEN@github.com/blocksense-network/agent-harbor"
+  # Fallback: Build from flake if store path method failed or was unavailable
+  if [[ -z "$store_path" ]]; then
+    warn "Installing from flake (this may take longer)..."
+
+    local flake_ref="github:${GITHUB_REPO}"
+    if [[ "$VERSION" != "latest" ]]; then
+      flake_ref="github:${GITHUB_REPO}/${VERSION}"
     fi
 
-    nix profile install "$flake_url#ah" \
+    if [[ -n "${GITHUB_TOKEN:-}" ]]; then
+      # Use token-authenticated access
+      flake_ref="git+https://oauth2:$GITHUB_TOKEN@github.com/${GITHUB_REPO}"
+      if [[ "$VERSION" != "latest" ]]; then
+        flake_ref="git+https://oauth2:$GITHUB_TOKEN@github.com/${GITHUB_REPO}?ref=${VERSION}"
+      fi
+    fi
+
+    nix profile install "${flake_ref}#ah" \
       --option extra-substituters "$CACHIX_URL" \
       --option trusted-public-keys "$NIXPKGS_KEY $CACHIX_KEY" ||
       die "Failed to install Agent Harbor CLI"
@@ -203,15 +379,17 @@ install_agent_harbor() {
     info "Agent Harbor CLI installed successfully!"
     ah --version
   else
-    # Try to find the binary in the store path
-    local ah_binary="$store_path/bin/ah"
-    if [[ -x "$ah_binary" ]]; then
-      warn "'ah' not in PATH, but available at: $ah_binary"
-      warn "Add the following to your shell profile:"
-      warn "  export PATH=\"$store_path/bin:\$PATH\""
-    else
-      die "Installation verification failed - 'ah' command not found"
+    # Try to find the binary in the store path (if we have one)
+    if [[ -n "${store_path:-}" ]]; then
+      local ah_binary="$store_path/bin/ah"
+      if [[ -x "$ah_binary" ]]; then
+        warn "'ah' not in PATH, but available at: $ah_binary"
+        warn "Add the following to your shell profile:"
+        warn "  export PATH=\"$store_path/bin:\$PATH\""
+        return 0
+      fi
     fi
+    die "Installation verification failed - 'ah' command not found"
   fi
 }
 
@@ -229,9 +407,9 @@ setup_docker_env() {
 
     # Set up global Nix config in container
     if [[ -d /etc/nix ]]; then
-      echo "experimental-features = nix-command flakes" >>/etc/nix/nix.conf 2>/dev/null || true
-      echo "extra-substituters = $CACHIX_URL" >>/etc/nix/nix.conf 2>/dev/null || true
-      echo "extra-trusted-public-keys = $NIXPKGS_KEY $CACHIX_KEY" >>/etc/nix/nix.conf 2>/dev/null || true
+      echo "experimental-features = nix-command flakes" >>/etc/nix/nix.conf || true
+      echo "extra-substituters = $CACHIX_URL" >>/etc/nix/nix.conf || true
+      echo "extra-trusted-public-keys = $NIXPKGS_KEY $CACHIX_KEY" >>/etc/nix/nix.conf || true
     fi
   fi
 }
@@ -244,12 +422,14 @@ main() {
   info "Agent Harbor Installer"
   info "======================"
 
-  local os
+  local os platform
   os=$(detect_os)
+  platform=$(detect_platform)
   info "Detected OS: $os"
-  info "Architecture: $(uname -m)"
+  info "Platform: $platform"
 
   # Handle environment variables
+  [[ -n "${VERSION:-}" ]] && [[ "$VERSION" != "latest" ]] && info "Version: $VERSION"
   [[ -n "${GITHUB_TOKEN:-}" ]] && info "GitHub token provided"
 
   setup_docker_env

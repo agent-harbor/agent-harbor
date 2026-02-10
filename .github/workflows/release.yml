@@ -989,6 +989,62 @@ jobs:
           rm -rf ~/.gnupg/gpg-agent.conf ~/.gnupg/gpg.conf 2>/dev/null || true
 
   # --------------------------------------------------------------------------
+  # Generate Install Manifest
+  #
+  # Evaluates nix store paths for all supported platforms in one job,
+  # then generates store-paths.json for the install script to use.
+  # This avoids needing to capture outputs from multiple architecture-specific jobs.
+  # --------------------------------------------------------------------------
+  generate-install-manifest:
+    name: Generate install manifest
+    runs-on: [self-hosted, nixos, x86-64-v3]
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Setup Nix
+        uses: metacraft-labs/nixos-modules/.github/setup-nix@main
+        with:
+          cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
+          cachix-cache: ${{ vars.CACHIX_CACHE }}
+          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
+          substituters: ${{ vars.SUBSTITUTERS }}
+
+      - name: Evaluate store paths for all platforms
+        run: |
+          mkdir -p dist
+
+          # Evaluate store paths for all platforms using nix eval
+          X86_64_LINUX_PATH=$(nix eval --json .#packages.x86_64-linux.ah.outPath | jq -r '.')
+          AARCH64_LINUX_PATH=$(nix eval --json .#packages.aarch64-linux.ah.outPath | jq -r '.')
+          AARCH64_DARWIN_PATH=$(nix eval --json .#packages.aarch64-darwin.ah.outPath | jq -r '.')
+
+          CREATED_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+
+          # Generate store-paths.json
+          cat > dist/store-paths.json <<EOF
+          {
+            "version": "${GITHUB_REF_NAME}",
+            "created_at": "${CREATED_AT}",
+            "store_paths": {
+              "x86_64-linux": "${X86_64_LINUX_PATH}",
+              "aarch64-linux": "${AARCH64_LINUX_PATH}",
+              "aarch64-darwin": "${AARCH64_DARWIN_PATH}"
+            }
+          }
+          EOF
+
+          echo "Generated store-paths.json:"
+          cat dist/store-paths.json
+
+      - name: Upload store-paths.json
+        uses: actions/upload-artifact@v4
+        with:
+          name: store-paths-json
+          path: dist/store-paths.json
+          retention-days: 7
+
+  # --------------------------------------------------------------------------
   # Publish GitHub Release
   #
   # Collects all artifacts from the build jobs and publishes them as a GitHub
@@ -1009,6 +1065,7 @@ jobs:
         build-macos,
         verify-linux-packages,
         build-and-upload-repos,
+        generate-install-manifest,
       ]
     if: ${{ !inputs.dry_run && startsWith(github.ref, 'refs/tags/v') }}
     runs-on: [self-hosted, nixos, x86-64-v3]
@@ -1046,6 +1103,12 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: macos-cli-tarball
+          path: dist/
+
+      - name: Download store-paths.json
+        uses: actions/download-artifact@v4
+        with:
+          name: store-paths-json
           path: dist/
 
       - name: Download portable Linux binaries
