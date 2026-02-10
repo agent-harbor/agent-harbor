@@ -41,10 +41,7 @@ fn test_project_creates_config_file() {
     assert!(project.config_path().exists());
 
     // Should be in the alpha directory
-    assert_eq!(
-        project.config_path(),
-        temp_dir.path().join("mutagen.yml")
-    );
+    assert_eq!(project.config_path(), temp_dir.path().join("mutagen.yml"));
 
     // Content should be valid YAML
     let content = std::fs::read_to_string(project.config_path()).unwrap();
@@ -70,7 +67,10 @@ fn test_project_from_missing_config() {
         MutagenConfig::default(),
     );
 
-    assert!(matches!(result, Err(MutagenSyncError::ConfigNotFound { .. })));
+    assert!(matches!(
+        result,
+        Err(MutagenSyncError::ConfigNotFound { .. })
+    ));
 }
 
 /// Test MutagenProject::from_existing_config with existing file.
@@ -201,17 +201,10 @@ fn test_config_contains_all_entries() {
 fn test_config_includes_ignores() {
     let temp_dir = TempDir::new().unwrap();
 
-    let config = FleetSyncConfig::new("ignore-test")
-        .with_local_path(temp_dir.path())
-        .with_entry(
-            SyncEntry::new(
-                "vm1",
-                "user@vm1",
-                "~/workspace",
-                OperatingSystem::Linux,
-            )
+    let config = FleetSyncConfig::new("ignore-test").with_local_path(temp_dir.path()).with_entry(
+        SyncEntry::new("vm1", "user@vm1", "~/workspace", OperatingSystem::Linux)
             .with_extra_ignores(vec!["custom-ignore/".to_string()]),
-        );
+    );
 
     let project = MutagenProject::from_fleet_config(&config).unwrap();
     let content = std::fs::read_to_string(project.config_path()).unwrap();
@@ -231,14 +224,9 @@ fn test_config_sync_mode() {
     let temp_dir = TempDir::new().unwrap();
 
     // Default mode
-    let config = FleetSyncConfig::new("mode-test")
-        .with_local_path(temp_dir.path())
-        .with_entry(SyncEntry::new(
-            "vm1",
-            "u@vm1",
-            "~/workspace",
-            OperatingSystem::Linux,
-        ));
+    let config = FleetSyncConfig::new("mode-test").with_local_path(temp_dir.path()).with_entry(
+        SyncEntry::new("vm1", "u@vm1", "~/workspace", OperatingSystem::Linux),
+    );
 
     let project = MutagenProject::from_fleet_config(&config).unwrap();
     let content = std::fs::read_to_string(project.config_path()).unwrap();
@@ -251,8 +239,7 @@ fn test_config_sync_mode() {
 fn test_config_custom_sync_mode() {
     let temp_dir = TempDir::new().unwrap();
 
-    let mutagen_config = MutagenConfig::default()
-        .with_sync_mode("one-way-safe");
+    let mutagen_config = MutagenConfig::default().with_sync_mode("one-way-safe");
 
     let config = FleetSyncConfig::new("custom-mode")
         .with_local_path(temp_dir.path())
@@ -330,10 +317,7 @@ fn test_mutagen_config_flush_timeout() {
         ..MutagenConfig::default()
     };
 
-    assert_eq!(
-        config.flush_timeout(),
-        std::time::Duration::from_secs(60)
-    );
+    assert_eq!(config.flush_timeout(), std::time::Duration::from_secs(60));
 }
 
 /// Test FleetSyncConfig builders.
@@ -379,8 +363,7 @@ fn test_fleet_sync_config_local_path_or_current() {
     );
 
     let temp_dir = TempDir::new().unwrap();
-    let config_with_path = FleetSyncConfig::new("test")
-        .with_local_path(temp_dir.path());
+    let config_with_path = FleetSyncConfig::new("test").with_local_path(temp_dir.path());
     assert_eq!(
         config_with_path.local_path_or_current(),
         temp_dir.path().to_path_buf()
@@ -423,10 +406,7 @@ fn test_sync_entry_beta_url() {
         OperatingSystem::Linux,
     );
 
-    assert_eq!(
-        entry.beta_url(),
-        "user@192.168.1.100:~/workspace/project"
-    );
+    assert_eq!(entry.beta_url(), "user@192.168.1.100:~/workspace/project");
 }
 
 /// Test SyncEntry::with_extra_ignores.

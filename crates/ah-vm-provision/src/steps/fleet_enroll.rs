@@ -109,7 +109,13 @@ impl EnrollmentRecord {
         let sanitized: String = self
             .host_name
             .chars()
-            .map(|c| if c.is_alphanumeric() || c == '-' { c } else { '_' })
+            .map(|c| {
+                if c.is_alphanumeric() || c == '-' {
+                    c
+                } else {
+                    '_'
+                }
+            })
             .collect();
         format!("{}.json", sanitized)
     }
@@ -255,7 +261,13 @@ impl FleetEnrollStep {
         let sanitized: String = self
             .host_name
             .chars()
-            .map(|c| if c.is_alphanumeric() || c == '-' { c } else { '_' })
+            .map(|c| {
+                if c.is_alphanumeric() || c == '-' {
+                    c
+                } else {
+                    '_'
+                }
+            })
             .collect();
         self.enrollment_dir.join(format!("{}.json", sanitized))
     }
@@ -343,7 +355,11 @@ impl FleetEnrollStep {
                 // Parse the output to check enrollment status.
                 let stdout = output.stdout_trimmed();
                 if stdout.contains("enrolled") || stdout.contains("active") {
-                    tracing::debug!("Host {} is already enrolled in fleet {}", self.host_name, self.fleet_name);
+                    tracing::debug!(
+                        "Host {} is already enrolled in fleet {}",
+                        self.host_name,
+                        self.fleet_name
+                    );
                     Ok(true)
                 } else {
                     tracing::debug!("Host {} is not enrolled: {}", self.host_name, stdout);
@@ -374,7 +390,11 @@ impl FleetEnrollStep {
         os: OperatingSystem,
     ) -> Result<EnrollmentRecord> {
         let cmd = self.enrollment_command(os);
-        tracing::info!("Enrolling host {} in fleet {}", self.host_name, self.fleet_name);
+        tracing::info!(
+            "Enrolling host {} in fleet {}",
+            self.host_name,
+            self.fleet_name
+        );
 
         let result = executor.exec(&cmd, ENROLLMENT_TIMEOUT).await?;
 
@@ -388,15 +408,9 @@ impl FleetEnrollStep {
                 parsed
             } else {
                 // If not JSON, create a record based on our inputs.
-                tracing::debug!(
-                    "Enrollment output was not JSON, creating record from inputs"
-                );
-                let mut record = EnrollmentRecord::new(
-                    &self.host_name,
-                    &self.fleet_name,
-                    os,
-                    self.tags.clone(),
-                );
+                tracing::debug!("Enrollment output was not JSON, creating record from inputs");
+                let mut record =
+                    EnrollmentRecord::new(&self.host_name, &self.fleet_name, os, self.tags.clone());
                 if let Some(host) = self.get_remote_host().await {
                     record = record.with_remote_host(host);
                 }
@@ -495,12 +509,8 @@ impl ProvisionStep for FleetEnrollStep {
         // Check remote enrollment.
         if self.is_enrolled_remotely(executor, os).await? {
             // Create a record from what we know.
-            let mut record = EnrollmentRecord::new(
-                &self.host_name,
-                &self.fleet_name,
-                os,
-                self.tags.clone(),
-            );
+            let mut record =
+                EnrollmentRecord::new(&self.host_name, &self.fleet_name, os, self.tags.clone());
             if let Some(host) = self.get_remote_host().await {
                 record = record.with_remote_host(host);
             }
@@ -597,7 +607,8 @@ mod tests {
     use ah_remote_exec::{MockRemoteExecutor, ScriptedResponse};
     use tempfile::TempDir;
 
-    const NIX_SOURCE: &str = ". /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh 2>/dev/null || true";
+    const NIX_SOURCE: &str =
+        ". /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh 2>/dev/null || true";
 
     #[test]
     fn test_enrollment_record_new() {
@@ -617,33 +628,20 @@ mod tests {
 
     #[test]
     fn test_enrollment_record_with_remote_host() {
-        let record = EnrollmentRecord::new(
-            "test-host",
-            "dev-fleet",
-            OperatingSystem::Linux,
-            vec![],
-        )
-        .with_remote_host("192.168.1.100");
+        let record =
+            EnrollmentRecord::new("test-host", "dev-fleet", OperatingSystem::Linux, vec![])
+                .with_remote_host("192.168.1.100");
 
         assert_eq!(record.remote_host, Some("192.168.1.100".to_string()));
     }
 
     #[test]
     fn test_enrollment_record_filename() {
-        let record = EnrollmentRecord::new(
-            "my-test-host",
-            "fleet",
-            OperatingSystem::Linux,
-            vec![],
-        );
+        let record = EnrollmentRecord::new("my-test-host", "fleet", OperatingSystem::Linux, vec![]);
         assert_eq!(record.filename(), "my-test-host.json");
 
-        let record2 = EnrollmentRecord::new(
-            "host with spaces",
-            "fleet",
-            OperatingSystem::Linux,
-            vec![],
-        );
+        let record2 =
+            EnrollmentRecord::new("host with spaces", "fleet", OperatingSystem::Linux, vec![]);
         assert_eq!(record2.filename(), "host_with_spaces.json");
     }
 
@@ -685,11 +683,7 @@ mod tests {
 
     #[test]
     fn test_fleet_enroll_step_new() {
-        let step = FleetEnrollStep::new(
-            "dev-fleet",
-            "test-host",
-            vec!["arch=x86_64".to_string()],
-        );
+        let step = FleetEnrollStep::new("dev-fleet", "test-host", vec!["arch=x86_64".to_string()]);
 
         assert_eq!(step.fleet_name(), "dev-fleet");
         assert_eq!(step.host_name(), "test-host");
@@ -698,19 +692,15 @@ mod tests {
 
     #[test]
     fn test_fleet_enroll_step_with_enrollment_dir() {
-        let step = FleetEnrollStep::new("fleet", "host", vec![])
-            .with_enrollment_dir("/custom/path");
+        let step =
+            FleetEnrollStep::new("fleet", "host", vec![]).with_enrollment_dir("/custom/path");
 
         assert_eq!(step.enrollment_dir(), &PathBuf::from("/custom/path"));
     }
 
     #[test]
     fn test_enrollment_command_linux() {
-        let step = FleetEnrollStep::new(
-            "dev-fleet",
-            "test-host",
-            vec!["arch=x86_64".to_string()],
-        );
+        let step = FleetEnrollStep::new("dev-fleet", "test-host", vec!["arch=x86_64".to_string()]);
 
         let cmd = step.enrollment_command(OperatingSystem::Linux);
         assert!(cmd.contains(NIX_SOURCE));
@@ -723,11 +713,7 @@ mod tests {
 
     #[test]
     fn test_enrollment_command_windows() {
-        let step = FleetEnrollStep::new(
-            "dev-fleet",
-            "test-host",
-            vec!["arch=x86_64".to_string()],
-        );
+        let step = FleetEnrollStep::new("dev-fleet", "test-host", vec!["arch=x86_64".to_string()]);
 
         let cmd = step.enrollment_command(OperatingSystem::Windows);
         assert!(!cmd.contains(NIX_SOURCE));
@@ -746,12 +732,8 @@ mod tests {
         assert!(!step.has_local_enrollment_record());
 
         // Create a record.
-        let record = EnrollmentRecord::new(
-            "test-host",
-            "dev-fleet",
-            OperatingSystem::Linux,
-            vec![],
-        );
+        let record =
+            EnrollmentRecord::new("test-host", "dev-fleet", OperatingSystem::Linux, vec![]);
         record.save(temp_dir.path()).unwrap();
 
         // Now record exists.
@@ -765,12 +747,8 @@ mod tests {
             .with_enrollment_dir(temp_dir.path());
 
         // Create a matching record.
-        let record = EnrollmentRecord::new(
-            "test-host",
-            "dev-fleet",
-            OperatingSystem::Linux,
-            vec![],
-        );
+        let record =
+            EnrollmentRecord::new("test-host", "dev-fleet", OperatingSystem::Linux, vec![]);
         record.save(temp_dir.path()).unwrap();
 
         let mock = MockRemoteExecutor::new("test-host", "testuser");
@@ -784,12 +762,8 @@ mod tests {
             .with_enrollment_dir(temp_dir.path());
 
         // Create a record for a different fleet.
-        let record = EnrollmentRecord::new(
-            "test-host",
-            "other-fleet",
-            OperatingSystem::Linux,
-            vec![],
-        );
+        let record =
+            EnrollmentRecord::new("test-host", "other-fleet", OperatingSystem::Linux, vec![]);
         record.save(temp_dir.path()).unwrap();
 
         let mut mock = MockRemoteExecutor::new("test-host", "testuser");
@@ -814,12 +788,8 @@ mod tests {
         step.set_os(OperatingSystem::Linux).await;
 
         // Create a matching record.
-        let record = EnrollmentRecord::new(
-            "test-host",
-            "dev-fleet",
-            OperatingSystem::Linux,
-            vec![],
-        );
+        let record =
+            EnrollmentRecord::new("test-host", "dev-fleet", OperatingSystem::Linux, vec![]);
         record.save(temp_dir.path()).unwrap();
 
         let mock = MockRemoteExecutor::new("test-host", "testuser");

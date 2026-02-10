@@ -6,11 +6,11 @@
 //! These tests verify that FleetConfig and VmConfig can be correctly parsed
 //! from TOML and that validation catches invalid configurations.
 
-use ah_fleet_orchestrator::{
-    FleetConfig, FleetSettings, OrchestrationStage, OrchestratorError, VmConfig,
-    DEFAULT_BUILD_TIMEOUT_SECS, DEFAULT_CONCURRENCY, DEFAULT_CONNECT_TIMEOUT_SECS,
-};
 use ah_domain_types::OperatingSystem;
+use ah_fleet_orchestrator::{
+    DEFAULT_BUILD_TIMEOUT_SECS, DEFAULT_CONCURRENCY, DEFAULT_CONNECT_TIMEOUT_SECS, FleetConfig,
+    FleetSettings, OrchestrationStage, OrchestratorError, VmConfig,
+};
 use std::io::Write;
 use tempfile::NamedTempFile;
 
@@ -114,7 +114,10 @@ workspace = "/workspace"
 
     // Verify defaults are applied
     assert_eq!(config.fleet.concurrency, DEFAULT_CONCURRENCY);
-    assert_eq!(config.fleet.connect_timeout_secs, DEFAULT_CONNECT_TIMEOUT_SECS);
+    assert_eq!(
+        config.fleet.connect_timeout_secs,
+        DEFAULT_CONNECT_TIMEOUT_SECS
+    );
     assert_eq!(config.fleet.build_timeout_secs, DEFAULT_BUILD_TIMEOUT_SECS);
 }
 
@@ -160,7 +163,10 @@ workspace = "/ws2"
 
     assert!(result.is_err());
     let err = result.unwrap_err();
-    assert!(matches!(err, OrchestratorError::ConfigValidationFailed { .. }));
+    assert!(matches!(
+        err,
+        OrchestratorError::ConfigValidationFailed { .. }
+    ));
     assert!(err.to_string().contains("Duplicate VM name"));
 }
 
@@ -238,7 +244,10 @@ workspace = "/workspace"
 fn test_load_nonexistent_file() {
     let result = FleetConfig::from_file(std::path::Path::new("/nonexistent/path/fleet.toml"));
     assert!(result.is_err());
-    assert!(matches!(result.unwrap_err(), OrchestratorError::ConfigLoadFailed { .. }));
+    assert!(matches!(
+        result.unwrap_err(),
+        OrchestratorError::ConfigLoadFailed { .. }
+    ));
 }
 
 /// Test error handling for invalid TOML.
@@ -251,16 +260,25 @@ fn test_load_invalid_toml() {
 
     let result = FleetConfig::from_file(file.path());
     assert!(result.is_err());
-    assert!(matches!(result.unwrap_err(), OrchestratorError::ConfigLoadFailed { .. }));
+    assert!(matches!(
+        result.unwrap_err(),
+        OrchestratorError::ConfigLoadFailed { .. }
+    ));
 }
 
 /// Test VmConfig builder methods.
 #[test]
 fn test_vm_config_builder() {
-    let vm = VmConfig::new("builder-vm", "10.0.0.1", "admin", OperatingSystem::Macos, "/ws")
-        .with_port(2222)
-        .with_tag("primary")
-        .with_tag("fast");
+    let vm = VmConfig::new(
+        "builder-vm",
+        "10.0.0.1",
+        "admin",
+        OperatingSystem::Macos,
+        "/ws",
+    )
+    .with_port(2222)
+    .with_tag("primary")
+    .with_tag("fast");
 
     assert_eq!(vm.name, "builder-vm");
     assert_eq!(vm.hostname, "10.0.0.1");
@@ -275,7 +293,13 @@ fn test_vm_config_builder() {
 /// Test connection string generation.
 #[test]
 fn test_vm_connection_string() {
-    let vm = VmConfig::new("test", "example.com", "testuser", OperatingSystem::Linux, "/ws");
+    let vm = VmConfig::new(
+        "test",
+        "example.com",
+        "testuser",
+        OperatingSystem::Linux,
+        "/ws",
+    );
     assert_eq!(vm.connection_string(), "testuser@example.com");
 }
 

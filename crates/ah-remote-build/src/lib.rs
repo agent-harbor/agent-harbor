@@ -147,9 +147,9 @@ pub mod result;
 // Re-export commonly used types at the crate root for convenience.
 pub use build::RemoteBuild;
 pub use config::{
-    BuildProfile, HostOverride, RemoteBuildConfig,
-    DEFAULT_BUILD_COMMAND_LINUX, DEFAULT_BUILD_COMMAND_MACOS, DEFAULT_BUILD_COMMAND_WINDOWS,
-    DEFAULT_BUILD_TIMEOUT_SECS, DEFAULT_FLUSH_TIMEOUT_SECS, DEFAULT_TEST_TIMEOUT_SECS,
+    BuildProfile, DEFAULT_BUILD_COMMAND_LINUX, DEFAULT_BUILD_COMMAND_MACOS,
+    DEFAULT_BUILD_COMMAND_WINDOWS, DEFAULT_BUILD_TIMEOUT_SECS, DEFAULT_FLUSH_TIMEOUT_SECS,
+    DEFAULT_TEST_TIMEOUT_SECS, HostOverride, RemoteBuildConfig,
 };
 pub use error::{RemoteBuildError, Result};
 pub use result::{BuildResult, TestResult};

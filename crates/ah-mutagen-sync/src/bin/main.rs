@@ -159,8 +159,7 @@ fn load_config(args: &Args) -> Result<FleetSyncConfig, MutagenSyncError> {
             .unwrap_or("project")
             .to_string();
 
-        let config = FleetSyncConfig::new(project_name)
-            .with_local_path(&args.project_dir);
+        let config = FleetSyncConfig::new(project_name).with_local_path(&args.project_dir);
 
         Ok(config)
     }
@@ -216,7 +215,12 @@ fn print_status_text(statuses: &[ah_mutagen_sync::SyncStatus]) {
             SyncState::Error(_) => "[ER]",
         };
 
-        println!("{} {}: {}", state_icon, status.name, status.state.description());
+        println!(
+            "{} {}: {}",
+            state_icon,
+            status.name,
+            status.state.description()
+        );
 
         if !status.conflicts.is_empty() {
             println!("    Conflicts:");
@@ -239,17 +243,12 @@ async fn main() -> ExitCode {
 
     // Initialize logging
     let filter = if args.verbose {
-        EnvFilter::from_default_env()
-            .add_directive("ah_mutagen_sync=debug".parse().unwrap())
+        EnvFilter::from_default_env().add_directive("ah_mutagen_sync=debug".parse().unwrap())
     } else {
-        EnvFilter::from_default_env()
-            .add_directive("ah_mutagen_sync=info".parse().unwrap())
+        EnvFilter::from_default_env().add_directive("ah_mutagen_sync=info".parse().unwrap())
     };
 
-    tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_target(false)
-        .init();
+    tracing_subscriber::fmt().with_env_filter(filter).with_target(false).init();
 
     let result = run_command(&args).await;
 
@@ -304,7 +303,10 @@ async fn run_command(args: &Args) -> Result<(), MutagenSyncError> {
             let project = create_project(args).await?;
 
             if args.json {
-                println!(r#"{{"status": "starting", "config": "{}"}}"#, project.config_path().display());
+                println!(
+                    r#"{{"status": "starting", "config": "{}"}}"#,
+                    project.config_path().display()
+                );
             } else {
                 println!("Starting Mutagen sync...");
             }
@@ -420,9 +422,8 @@ async fn run_command(args: &Args) -> Result<(), MutagenSyncError> {
 
             let yaml_content = generate_yaml_string(&config)?;
 
-            let output_path = output
-                .clone()
-                .unwrap_or_else(|| args.project_dir.join("mutagen.yml"));
+            let output_path =
+                output.clone().unwrap_or_else(|| args.project_dir.join("mutagen.yml"));
 
             std::fs::write(&output_path, &yaml_content).map_err(|e| {
                 MutagenSyncError::ConfigWriteFailed {
@@ -449,14 +450,10 @@ async fn run_command(args: &Args) -> Result<(), MutagenSyncError> {
             )
             .unwrap_or_else(|_| {
                 // Create a temporary project just to check Mutagen availability
-                let config = FleetSyncConfig::new("check")
-                    .with_local_path(&args.project_dir)
-                    .with_entry(SyncEntry::new(
-                        "dummy",
-                        "user@localhost",
-                        "/tmp",
-                        OperatingSystem::Linux,
-                    ));
+                let config =
+                    FleetSyncConfig::new("check").with_local_path(&args.project_dir).with_entry(
+                        SyncEntry::new("dummy", "user@localhost", "/tmp", OperatingSystem::Linux),
+                    );
                 MutagenProject::from_fleet_config(&config).unwrap()
             });
 
@@ -485,7 +482,12 @@ async fn run_command(args: &Args) -> Result<(), MutagenSyncError> {
             }
         }
 
-        Command::Add { name, host, path, os } => {
+        Command::Add {
+            name,
+            host,
+            path,
+            os,
+        } => {
             let os = parse_os(os)?;
 
             // Load existing config or create new

@@ -373,8 +373,12 @@ impl FleetSyncConfig {
 
     /// Add a sync entry with default path based on OS.
     pub fn add_host(&mut self, name: &str, host: &str, os: OperatingSystem) {
-        self.entries
-            .push(SyncEntry::with_default_path(name, host, &self.project_name, os));
+        self.entries.push(SyncEntry::with_default_path(
+            name,
+            host,
+            &self.project_name,
+            os,
+        ));
     }
 
     /// Get the local path, defaulting to current directory.
@@ -423,8 +427,12 @@ mod tests {
 
     #[test]
     fn test_sync_entry_with_default_path() {
-        let entry =
-            SyncEntry::with_default_path("win-vm", "admin@win-server", "my-project", OperatingSystem::Windows);
+        let entry = SyncEntry::with_default_path(
+            "win-vm",
+            "admin@win-server",
+            "my-project",
+            OperatingSystem::Windows,
+        );
 
         assert_eq!(entry.name, "win-vm");
         assert_eq!(entry.remote_path, "C:\\workspace\\my-project");
@@ -439,7 +447,10 @@ mod tests {
             OperatingSystem::Linux,
         );
 
-        assert_eq!(entry.beta_url(), "user@host.example.com:~/workspace/project");
+        assert_eq!(
+            entry.beta_url(),
+            "user@host.example.com:~/workspace/project"
+        );
     }
 
     #[test]

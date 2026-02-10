@@ -88,7 +88,6 @@ impl SyncState {
     }
 }
 
-
 impl std::fmt::Display for SyncState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -348,16 +347,13 @@ pub fn parse_status_json(json_output: &str) -> Result<Vec<SyncStatus>> {
     let mut statuses = Vec::new();
 
     for session in output.sessions {
-        let name = session.name.unwrap_or_else(|| {
-            session.identifier.clone().unwrap_or_else(|| "unknown".to_string())
-        });
+        let name = session
+            .name
+            .unwrap_or_else(|| session.identifier.clone().unwrap_or_else(|| "unknown".to_string()));
 
         // Parse conflicts
-        let conflicts: Vec<String> = session
-            .conflicts
-            .iter()
-            .filter_map(|c| c.path.clone())
-            .collect();
+        let conflicts: Vec<String> =
+            session.conflicts.iter().filter_map(|c| c.path.clone()).collect();
 
         // Determine state from status string
         let state = parse_state_from_status(session.status.as_deref(), &conflicts);
@@ -365,30 +361,14 @@ pub fn parse_status_json(json_output: &str) -> Result<Vec<SyncStatus>> {
         // Parse endpoint statuses
         let alpha_status = session.alpha.as_ref().map(|ep| EndpointStatus {
             connected: ep.connected.unwrap_or(false),
-            staged_files: ep
-                .staging_status
-                .as_ref()
-                .and_then(|s| s.files)
-                .unwrap_or(0),
-            staged_bytes: ep
-                .staging_status
-                .as_ref()
-                .and_then(|s| s.total_size)
-                .unwrap_or(0),
+            staged_files: ep.staging_status.as_ref().and_then(|s| s.files).unwrap_or(0),
+            staged_bytes: ep.staging_status.as_ref().and_then(|s| s.total_size).unwrap_or(0),
         });
 
         let beta_status = session.beta.as_ref().map(|ep| EndpointStatus {
             connected: ep.connected.unwrap_or(false),
-            staged_files: ep
-                .staging_status
-                .as_ref()
-                .and_then(|s| s.files)
-                .unwrap_or(0),
-            staged_bytes: ep
-                .staging_status
-                .as_ref()
-                .and_then(|s| s.total_size)
-                .unwrap_or(0),
+            staged_files: ep.staging_status.as_ref().and_then(|s| s.files).unwrap_or(0),
+            staged_bytes: ep.staging_status.as_ref().and_then(|s| s.total_size).unwrap_or(0),
         });
 
         statuses.push(SyncStatus {
@@ -567,11 +547,10 @@ mod tests {
 
     #[test]
     fn test_sync_status_with_endpoints() {
-        let status = SyncStatus::watching("test")
-            .with_endpoints(
-                Some(EndpointStatus::connected().with_staged(5, 1024)),
-                Some(EndpointStatus::connected()),
-            );
+        let status = SyncStatus::watching("test").with_endpoints(
+            Some(EndpointStatus::connected().with_staged(5, 1024)),
+            Some(EndpointStatus::connected()),
+        );
 
         assert!(status.alpha_status.is_some());
         let alpha = status.alpha_status.unwrap();

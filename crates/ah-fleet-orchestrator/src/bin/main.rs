@@ -30,9 +30,9 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
-use ah_fleet_orchestrator::{FleetConfig, FleetOrchestratorBuilder};
 use ah_fleet_orchestrator::selector::TestSelector;
-use ah_fleet_orchestrator::table::{format_table, format_summary, TableStyle};
+use ah_fleet_orchestrator::table::{TableStyle, format_summary, format_table};
+use ah_fleet_orchestrator::{FleetConfig, FleetOrchestratorBuilder};
 use clap::{Parser, Subcommand};
 use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
@@ -131,9 +131,9 @@ async fn main() -> ExitCode {
     };
 
     tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| {
-            EnvFilter::new(filter)
-        }))
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(filter)),
+        )
         .with_target(false)
         .init();
 

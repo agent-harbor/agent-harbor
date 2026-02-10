@@ -235,18 +235,12 @@ impl TestSelector {
     pub fn select<'a>(&self, vms: &'a [VmConfig]) -> Vec<&'a VmConfig> {
         // Priority 1: Explicit host names
         if !self.hosts.is_empty() {
-            return vms
-                .iter()
-                .filter(|vm| self.hosts.contains(&vm.name))
-                .collect();
+            return vms.iter().filter(|vm| self.hosts.contains(&vm.name)).collect();
         }
 
         // Priority 2: Tag filters
         if !self.tags.is_empty() {
-            return vms
-                .iter()
-                .filter(|vm| self.matches_tags(vm))
-                .collect();
+            return vms.iter().filter(|vm| self.matches_tags(vm)).collect();
         }
 
         // Priority 3: All VMs
@@ -320,15 +314,33 @@ mod tests {
 
     fn create_test_vms() -> Vec<VmConfig> {
         vec![
-            VmConfig::new("linux-vm", "192.168.1.100", "user", OperatingSystem::Linux, "/ws")
-                .with_tag("os=linux")
-                .with_tag("primary"),
-            VmConfig::new("macos-vm", "192.168.1.101", "user", OperatingSystem::Macos, "/ws")
-                .with_tag("os=macos")
-                .with_tag("secondary"),
-            VmConfig::new("windows-vm", "192.168.1.102", "admin", OperatingSystem::Windows, "C:\\ws")
-                .with_tag("os=windows")
-                .with_tag("secondary"),
+            VmConfig::new(
+                "linux-vm",
+                "192.168.1.100",
+                "user",
+                OperatingSystem::Linux,
+                "/ws",
+            )
+            .with_tag("os=linux")
+            .with_tag("primary"),
+            VmConfig::new(
+                "macos-vm",
+                "192.168.1.101",
+                "user",
+                OperatingSystem::Macos,
+                "/ws",
+            )
+            .with_tag("os=macos")
+            .with_tag("secondary"),
+            VmConfig::new(
+                "windows-vm",
+                "192.168.1.102",
+                "admin",
+                OperatingSystem::Windows,
+                "C:\\ws",
+            )
+            .with_tag("os=windows")
+            .with_tag("secondary"),
         ]
     }
 
@@ -405,8 +417,8 @@ mod tests {
         // Hosts should take priority over tags
         let selector = TestSelector {
             hosts: vec!["linux-vm".to_string()],
-            tags: vec!["os=macos".to_string()],  // Should be ignored
-            all: true,  // Should also be ignored
+            tags: vec!["os=macos".to_string()], // Should be ignored
+            all: true,                          // Should also be ignored
         };
 
         let selected = selector.select(&vms);
@@ -421,7 +433,7 @@ mod tests {
         let selector = TestSelector {
             hosts: Vec::new(),
             tags: vec!["os=linux".to_string()],
-            all: true,  // Should be ignored
+            all: true, // Should be ignored
         };
 
         let selected = selector.select(&vms);
@@ -467,22 +479,24 @@ mod tests {
     #[test]
     fn test_selector_description() {
         assert_eq!(TestSelector::all().description(), "all VMs");
-        assert_eq!(TestSelector::host("linux-vm").description(), "hosts: [linux-vm]");
-        assert_eq!(TestSelector::tag("os", "linux").description(), "tags: [os=linux]");
+        assert_eq!(
+            TestSelector::host("linux-vm").description(),
+            "hosts: [linux-vm]"
+        );
+        assert_eq!(
+            TestSelector::tag("os", "linux").description(),
+            "tags: [os=linux]"
+        );
         assert_eq!(TestSelector::default().description(), "none");
     }
 
     #[test]
     fn test_selector_builder() {
-        let selector = TestSelector::default()
-            .with_host("linux-vm")
-            .with_host("macos-vm");
+        let selector = TestSelector::default().with_host("linux-vm").with_host("macos-vm");
 
         assert_eq!(selector.hosts.len(), 2);
 
-        let selector = TestSelector::default()
-            .with_tag("os", "linux")
-            .with_tag("env", "test");
+        let selector = TestSelector::default().with_tag("os", "linux").with_tag("env", "test");
 
         assert_eq!(selector.tags.len(), 2);
         assert!(selector.tags.contains(&"os=linux".to_string()));

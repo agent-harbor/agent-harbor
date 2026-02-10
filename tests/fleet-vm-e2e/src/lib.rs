@@ -61,9 +61,7 @@ static INIT: Once = Once::new();
 /// }
 /// ```
 pub fn is_e2e_enabled() -> bool {
-    env::var(ENV_E2E_ENABLED)
-        .map(|v| v == "1")
-        .unwrap_or(false)
+    env::var(ENV_E2E_ENABLED).map(|v| v == "1").unwrap_or(false)
 }
 
 /// Get the configuration file path for E2E tests.
@@ -85,10 +83,8 @@ pub fn config_path() -> PathBuf {
             .unwrap_or_else(|_| PathBuf::from("."));
 
         // tests/fleet-vm-e2e is 2 levels deep from the workspace root
-        let workspace_root = manifest_dir
-            .parent()
-            .and_then(|p| p.parent())
-            .unwrap_or(Path::new("."));
+        let workspace_root =
+            manifest_dir.parent().and_then(|p| p.parent()).unwrap_or(Path::new("."));
 
         workspace_root.join(DEFAULT_CONFIG_PATH)
     }
@@ -175,9 +171,7 @@ impl TestLogger {
     /// This is called when a test fails to print the log path and size
     /// for easy debugging.
     pub fn report_failure(&self, error: &str) {
-        let size = fs::metadata(&self.path)
-            .map(|m| m.len())
-            .unwrap_or(0);
+        let size = fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);
 
         eprintln!();
         eprintln!("TEST FAILED: {error}");
@@ -215,10 +209,7 @@ pub fn init_test_logging() {
 
 /// Skip message to print when E2E tests are disabled.
 pub fn skip_message() -> String {
-    format!(
-        "Skipping E2E test (set {}=1 to run)",
-        ENV_E2E_ENABLED
-    )
+    format!("Skipping E2E test (set {}=1 to run)", ENV_E2E_ENABLED)
 }
 
 /// Macro to skip a test if E2E tests are not enabled.

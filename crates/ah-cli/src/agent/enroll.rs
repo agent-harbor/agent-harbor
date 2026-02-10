@@ -305,20 +305,18 @@ impl EnrollArgs {
             .unwrap_or_else(|| "default".to_string());
 
         // Resolve follower configuration
-        let follower_cfg = self
-            .resolve_follower(&cfg.fleet_followers, &fleet)?
-            .unwrap_or_else(|| FollowerConfig {
-                name: self
-                    .name
-                    .clone()
-                    .unwrap_or_else(|| format!("{fleet}-follower")),
-                os: self.os,
-                tags: self.tags.clone(),
-                transports: if self.transports.is_empty() {
-                    TransportMethod::preference_order()
-                } else {
-                    self.transports.clone()
-                },
+        let follower_cfg =
+            self.resolve_follower(&cfg.fleet_followers, &fleet)?.unwrap_or_else(|| {
+                FollowerConfig {
+                    name: self.name.clone().unwrap_or_else(|| format!("{fleet}-follower")),
+                    os: self.os,
+                    tags: self.tags.clone(),
+                    transports: if self.transports.is_empty() {
+                        TransportMethod::preference_order()
+                    } else {
+                        self.transports.clone()
+                    },
+                }
             });
 
         // Build host descriptor
@@ -341,12 +339,10 @@ impl EnrollArgs {
         );
 
         // Parse the remote server URL
-        let server_url = url::Url::parse(&self.remote_server)
-            .context("failed to parse remote server URL")?;
+        let server_url =
+            url::Url::parse(&self.remote_server).context("failed to parse remote server URL")?;
 
-        let server_host = server_url
-            .host_str()
-            .context("remote server URL must have a host")?;
+        let server_host = server_url.host_str().context("remote server URL must have a host")?;
 
         let server_port = server_url.port().unwrap_or(4433);
         let server_addr: SocketAddr = format!("{}:{}", server_host, server_port)
@@ -533,8 +529,9 @@ impl EnrollArgs {
                 let cert_path = self.cert_file.as_ref().unwrap();
                 let key_path = self.key_file.as_ref().unwrap();
 
-                let cert_pem = std::fs::read(cert_path)
-                    .with_context(|| format!("failed to read certificate file: {}", cert_path.display()))?;
+                let cert_pem = std::fs::read(cert_path).with_context(|| {
+                    format!("failed to read certificate file: {}", cert_path.display())
+                })?;
                 let key_pem = std::fs::read(key_path)
                     .with_context(|| format!("failed to read key file: {}", key_path.display()))?;
 
@@ -1034,7 +1031,10 @@ mod tests {
 
     #[test]
     fn test_parse_transport_connect() {
-        assert_eq!(parse_transport("connect").unwrap(), TransportMethod::Connect);
+        assert_eq!(
+            parse_transport("connect").unwrap(),
+            TransportMethod::Connect
+        );
     }
 
     #[test]

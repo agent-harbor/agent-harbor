@@ -260,7 +260,10 @@ impl BuildPrerequisitesStep {
         } else {
             Err(ProvisionError::step_failed(
                 "BuildPrerequisites",
-                format!("Failed to install some prerequisites: {}", failures.join(", ")),
+                format!(
+                    "Failed to install some prerequisites: {}",
+                    failures.join(", ")
+                ),
             ))
         }
     }
@@ -413,9 +416,15 @@ mod tests {
     #[tokio::test]
     async fn test_all_prerequisites_installed() {
         let mut mock = MockRemoteExecutor::new("test-host", "testuser");
-        mock.script_response("git --version", ScriptedResponse::success("git version 2.40.0\n"));
+        mock.script_response(
+            "git --version",
+            ScriptedResponse::success("git version 2.40.0\n"),
+        );
         mock.script_response("curl --version", ScriptedResponse::success("curl 8.0.0\n"));
-        mock.script_response("rsync --version", ScriptedResponse::success("rsync version 3.2.7\n"));
+        mock.script_response(
+            "rsync --version",
+            ScriptedResponse::success("rsync version 3.2.7\n"),
+        );
 
         let step = BuildPrerequisitesStep::with_os(OperatingSystem::Linux);
         step.set_nix_available(true).await;
@@ -431,9 +440,15 @@ mod tests {
         let mut mock = MockRemoteExecutor::new("test-host", "testuser");
 
         // Initial checks - git missing.
-        mock.script_response("git --version", ScriptedResponse::failure(127, "command not found"));
+        mock.script_response(
+            "git --version",
+            ScriptedResponse::failure(127, "command not found"),
+        );
         mock.script_response("curl --version", ScriptedResponse::success("curl 8.0.0\n"));
-        mock.script_response("rsync --version", ScriptedResponse::success("rsync version 3.2.7\n"));
+        mock.script_response(
+            "rsync --version",
+            ScriptedResponse::success("rsync version 3.2.7\n"),
+        );
 
         // Installation.
         mock.script_response(
@@ -460,9 +475,15 @@ mod tests {
         let mut mock = MockRemoteExecutor::new("test-host", "testuser");
 
         // Initial checks - git missing.
-        mock.script_response("git --version", ScriptedResponse::failure(127, "command not found"));
+        mock.script_response(
+            "git --version",
+            ScriptedResponse::failure(127, "command not found"),
+        );
         mock.script_response("curl --version", ScriptedResponse::success("curl 8.0.0\n"));
-        mock.script_response("rsync --version", ScriptedResponse::success("rsync version 3.2.7\n"));
+        mock.script_response(
+            "rsync --version",
+            ScriptedResponse::success("rsync version 3.2.7\n"),
+        );
 
         // Winget installation.
         mock.script_response(
@@ -481,9 +502,15 @@ mod tests {
     #[tokio::test]
     async fn test_is_satisfied_when_all_installed() {
         let mut mock = MockRemoteExecutor::new("test-host", "testuser");
-        mock.script_response("git --version", ScriptedResponse::success("git version 2.40.0\n"));
+        mock.script_response(
+            "git --version",
+            ScriptedResponse::success("git version 2.40.0\n"),
+        );
         mock.script_response("curl --version", ScriptedResponse::success("curl 8.0.0\n"));
-        mock.script_response("rsync --version", ScriptedResponse::success("rsync version 3.2.7\n"));
+        mock.script_response(
+            "rsync --version",
+            ScriptedResponse::success("rsync version 3.2.7\n"),
+        );
 
         let step = BuildPrerequisitesStep::new();
         assert!(step.is_satisfied(&mock).await.unwrap());
@@ -492,9 +519,15 @@ mod tests {
     #[tokio::test]
     async fn test_is_satisfied_when_missing() {
         let mut mock = MockRemoteExecutor::new("test-host", "testuser");
-        mock.script_response("git --version", ScriptedResponse::failure(127, "command not found"));
+        mock.script_response(
+            "git --version",
+            ScriptedResponse::failure(127, "command not found"),
+        );
         mock.script_response("curl --version", ScriptedResponse::success("curl 8.0.0\n"));
-        mock.script_response("rsync --version", ScriptedResponse::success("rsync version 3.2.7\n"));
+        mock.script_response(
+            "rsync --version",
+            ScriptedResponse::success("rsync version 3.2.7\n"),
+        );
 
         let step = BuildPrerequisitesStep::new();
         assert!(!step.is_satisfied(&mock).await.unwrap());
@@ -505,9 +538,15 @@ mod tests {
         let mut mock = MockRemoteExecutor::new("test-host", "testuser");
 
         // Some tools missing.
-        mock.script_response("git --version", ScriptedResponse::failure(127, "command not found"));
+        mock.script_response(
+            "git --version",
+            ScriptedResponse::failure(127, "command not found"),
+        );
         mock.script_response("curl --version", ScriptedResponse::success("curl 8.0.0\n"));
-        mock.script_response("rsync --version", ScriptedResponse::success("rsync version 3.2.7\n"));
+        mock.script_response(
+            "rsync --version",
+            ScriptedResponse::success("rsync version 3.2.7\n"),
+        );
 
         let step = BuildPrerequisitesStep::new();
         // Don't set OS.

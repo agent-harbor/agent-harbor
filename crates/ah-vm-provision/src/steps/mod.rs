@@ -24,7 +24,7 @@ pub mod workspace_setup;
 
 pub use build_prereqs::BuildPrerequisitesStep;
 pub use fleet_enroll::{EnrollmentRecord, FleetEnrollStep};
-pub use follower_install::{FollowerInstallMode, FollowerInstallStep, DEFAULT_FLAKE_REF};
+pub use follower_install::{DEFAULT_FLAKE_REF, FollowerInstallMode, FollowerInstallStep};
 pub use nix_install::NixInstallStep;
 pub use os_detection::{DetectedOs, OsDetectionStep};
 pub use ssh_key_setup::SshKeySetupStep;

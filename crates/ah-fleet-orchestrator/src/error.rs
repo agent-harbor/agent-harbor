@@ -194,10 +194,7 @@ impl OrchestratorError {
 
     /// Check if this error indicates a transient failure that might succeed on retry.
     pub fn is_transient(&self) -> bool {
-        matches!(
-            self,
-            Self::VmUnreachable { .. } | Self::StageTimeout { .. }
-        )
+        matches!(self, Self::VmUnreachable { .. } | Self::StageTimeout { .. })
     }
 
     /// Get the VM name associated with this error, if any.
@@ -219,7 +216,8 @@ mod tests {
 
     #[test]
     fn test_error_creation_helpers() {
-        let err = OrchestratorError::vm_unreachable("linux-vm", "192.168.1.100", "Connection refused");
+        let err =
+            OrchestratorError::vm_unreachable("linux-vm", "192.168.1.100", "Connection refused");
         assert!(matches!(err, OrchestratorError::VmUnreachable { .. }));
         assert_eq!(err.vm_name(), Some("linux-vm"));
         assert!(err.is_transient());

@@ -300,11 +300,7 @@ impl FollowerInstallStep {
     }
 
     /// Install via Nix profile.
-    async fn install_nix(
-        &self,
-        executor: &dyn RemoteExecutor,
-        flake_ref: &str,
-    ) -> Result<()> {
+    async fn install_nix(&self, executor: &dyn RemoteExecutor, flake_ref: &str) -> Result<()> {
         // Source Nix profile and install.
         let install_cmd = format!(
             ". /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh 2>/dev/null || true; nix profile install {}",
@@ -355,7 +351,10 @@ impl FollowerInstallStep {
             .map(|p| p.to_string_lossy().to_string())
             .unwrap_or_else(|| "/usr/local/bin".to_string());
 
-        let mkdir_cmd = format!("sudo mkdir -p {} 2>/dev/null || mkdir -p {}", parent_dir, parent_dir);
+        let mkdir_cmd = format!(
+            "sudo mkdir -p {} 2>/dev/null || mkdir -p {}",
+            parent_dir, parent_dir
+        );
         let _ = executor.exec(&mkdir_cmd, Duration::from_secs(30)).await;
 
         // Copy the file. We'll use the executor's copy_file_to_remote method if available,
@@ -396,10 +395,7 @@ impl FollowerInstallStep {
             } else {
                 return Err(ProvisionError::step_failed(
                     "FollowerInstall",
-                    format!(
-                        "Failed to move staged binary: {}",
-                        result.stderr_trimmed()
-                    ),
+                    format!("Failed to move staged binary: {}", result.stderr_trimmed()),
                 ));
             }
         }
@@ -441,11 +437,17 @@ impl FollowerInstallStep {
 
         // Check for staged binary.
         let staged_path = "C:\\Temp\\ah-followerd-staged.exe";
-        let check_staged = format!("if (Test-Path '{}') {{ Write-Output 'staged' }}", staged_path);
+        let check_staged = format!(
+            "if (Test-Path '{}') {{ Write-Output 'staged' }}",
+            staged_path
+        );
         let staged_result = executor.exec(&check_staged, Duration::from_secs(10)).await;
 
         if staged_result.as_ref().is_ok_and(|o| o.stdout.contains("staged")) {
-            let move_cmd = format!("Move-Item -Path '{}' -Destination '{}' -Force", staged_path, remote_path);
+            let move_cmd = format!(
+                "Move-Item -Path '{}' -Destination '{}' -Force",
+                staged_path, remote_path
+            );
             let result = executor.exec(&move_cmd, COPY_TIMEOUT).await?;
 
             if result.is_success() {
@@ -556,19 +558,18 @@ impl ProvisionStep for FollowerInstallStep {
             .emit();
 
         let install_result = match &self.mode {
-            FollowerInstallMode::Nix { flake_ref } => {
-                self.install_nix(executor, flake_ref).await
-            }
-            FollowerInstallMode::BinaryCopy { local_path, remote_path } => {
-                match os {
-                    OperatingSystem::Windows => {
-                        self.install_binary_copy_windows(executor, local_path, remote_path).await
-                    }
-                    OperatingSystem::Linux | OperatingSystem::Macos => {
-                        self.install_binary_copy_unix(executor, local_path, remote_path).await
-                    }
+            FollowerInstallMode::Nix { flake_ref } => self.install_nix(executor, flake_ref).await,
+            FollowerInstallMode::BinaryCopy {
+                local_path,
+                remote_path,
+            } => match os {
+                OperatingSystem::Windows => {
+                    self.install_binary_copy_windows(executor, local_path, remote_path).await
                 }
-            }
+                OperatingSystem::Linux | OperatingSystem::Macos => {
+                    self.install_binary_copy_unix(executor, local_path, remote_path).await
+                }
+            },
         };
 
         if let Err(e) = install_result {
@@ -601,7 +602,10 @@ impl ProvisionStep for FollowerInstallStep {
         let duration = start.elapsed();
         let message = match &self.mode {
             FollowerInstallMode::Nix { flake_ref } => {
-                format!("ah-followerd installed successfully via Nix from {}", flake_ref)
+                format!(
+                    "ah-followerd installed successfully via Nix from {}",
+                    flake_ref
+                )
             }
             FollowerInstallMode::BinaryCopy { remote_path, .. } => {
                 format!("ah-followerd installed successfully at {}", remote_path)
@@ -621,7 +625,8 @@ mod tests {
     use super::*;
     use ah_remote_exec::{MockRemoteExecutor, ScriptedResponse};
 
-    const NIX_SOURCE: &str = ". /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh 2>/dev/null || true";
+    const NIX_SOURCE: &str =
+        ". /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh 2>/dev/null || true";
 
     #[test]
     fn test_default_mode_is_nix() {
@@ -647,7 +652,10 @@ mod tests {
             "/usr/local/bin/ah-followerd",
         );
         match step.mode() {
-            FollowerInstallMode::BinaryCopy { local_path, remote_path } => {
+            FollowerInstallMode::BinaryCopy {
+                local_path,
+                remote_path,
+            } => {
                 assert_eq!(local_path, &PathBuf::from("/local/path/ah-followerd"));
                 assert_eq!(remote_path, "/usr/local/bin/ah-followerd");
             }

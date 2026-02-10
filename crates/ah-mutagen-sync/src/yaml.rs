@@ -104,7 +104,10 @@ pub struct PermissionsConfig {
     pub default_file_mode: Option<String>,
 
     /// Default directory mode (e.g., "0755").
-    #[serde(rename = "defaultDirectoryMode", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "defaultDirectoryMode",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub default_directory_mode: Option<String>,
 }
 
@@ -227,11 +230,7 @@ impl MutagenYamlBuilder {
     }
 
     /// Add a sync session.
-    pub fn add_session(
-        mut self,
-        name: impl Into<String>,
-        session: SyncSessionYaml,
-    ) -> Self {
+    pub fn add_session(mut self, name: impl Into<String>, session: SyncSessionYaml) -> Self {
         self.sessions.insert(name.into(), session);
         self
     }
@@ -335,13 +334,12 @@ mod tests {
 
     #[test]
     fn test_generate_mutagen_yaml_single_entry() {
-        let config = FleetSyncConfig::new("agent-harbor")
-            .with_entry(SyncEntry::new(
-                "linux-vm",
-                "user@linux-vm",
-                "~/workspace/agent-harbor",
-                OperatingSystem::Linux,
-            ));
+        let config = FleetSyncConfig::new("agent-harbor").with_entry(SyncEntry::new(
+            "linux-vm",
+            "user@linux-vm",
+            "~/workspace/agent-harbor",
+            OperatingSystem::Linux,
+        ));
 
         let yaml = generate_mutagen_yaml(&config).unwrap();
 
@@ -399,16 +397,15 @@ mod tests {
 
     #[test]
     fn test_generate_yaml_with_extra_ignores() {
-        let config = FleetSyncConfig::new("agent-harbor")
-            .with_entry(
-                SyncEntry::new(
-                    "test-vm",
-                    "user@host",
-                    "~/workspace/project",
-                    OperatingSystem::Linux,
-                )
-                .with_extra_ignores(vec!["*.log".to_string(), "tmp/".to_string()]),
-            );
+        let config = FleetSyncConfig::new("agent-harbor").with_entry(
+            SyncEntry::new(
+                "test-vm",
+                "user@host",
+                "~/workspace/project",
+                OperatingSystem::Linux,
+            )
+            .with_extra_ignores(vec!["*.log".to_string(), "tmp/".to_string()]),
+        );
 
         let yaml = generate_mutagen_yaml(&config).unwrap();
         let session = &yaml.sync["test-vm"];
@@ -421,13 +418,12 @@ mod tests {
 
     #[test]
     fn test_serialize_yaml() {
-        let config = FleetSyncConfig::new("test-project")
-            .with_entry(SyncEntry::new(
-                "vm1",
-                "user@vm1",
-                "~/workspace/test",
-                OperatingSystem::Linux,
-            ));
+        let config = FleetSyncConfig::new("test-project").with_entry(SyncEntry::new(
+            "vm1",
+            "user@vm1",
+            "~/workspace/test",
+            OperatingSystem::Linux,
+        ));
 
         let yaml = generate_mutagen_yaml(&config).unwrap();
         let yaml_string = serialize_yaml(&yaml).unwrap();
@@ -484,9 +480,8 @@ mod tests {
         let session1 = SyncSessionBuilder::new("user@vm1:~/workspace")
             .ignores(vec![".git/".to_string()])
             .build();
-        let session2 = SyncSessionBuilder::new("user@vm2:~/workspace")
-            .mode("one-way-replica")
-            .build();
+        let session2 =
+            SyncSessionBuilder::new("user@vm2:~/workspace").mode("one-way-replica").build();
 
         let yaml = MutagenYamlBuilder::new()
             .add_session("vm1", session1)
@@ -510,13 +505,12 @@ mod tests {
         let temp_dir = tempfile::tempdir().unwrap();
         let yaml_path = temp_dir.path().join("mutagen.yml");
 
-        let config = FleetSyncConfig::new("test-project")
-            .with_entry(SyncEntry::new(
-                "vm1",
-                "user@vm1",
-                "~/workspace/test",
-                OperatingSystem::Linux,
-            ));
+        let config = FleetSyncConfig::new("test-project").with_entry(SyncEntry::new(
+            "vm1",
+            "user@vm1",
+            "~/workspace/test",
+            OperatingSystem::Linux,
+        ));
 
         write_mutagen_yaml(&config, &yaml_path).unwrap();
 

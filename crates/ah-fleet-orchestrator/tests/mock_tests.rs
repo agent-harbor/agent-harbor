@@ -9,8 +9,8 @@
 //! - Parallel execution with concurrency limits
 //! - Failure isolation between VMs
 
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use ah_domain_types::OperatingSystem;
@@ -74,9 +74,7 @@ fn test_orchestrator_creation_with_three_vms() {
 #[test]
 fn test_orchestrator_builder_concurrency() {
     let config = create_three_vm_config();
-    let orchestrator = FleetOrchestratorBuilder::new(config)
-        .with_concurrency(1)
-        .build();
+    let orchestrator = FleetOrchestratorBuilder::new(config).with_concurrency(1).build();
 
     assert_eq!(orchestrator.config().fleet.concurrency, 1);
 }
@@ -298,33 +296,20 @@ async fn test_parallel_execution_independence() {
 fn test_concurrency_limit_enforcement() {
     // With concurrency = 2 and 3 VMs, only 2 should run at a time
     let config = create_three_vm_config();
-    let orchestrator = FleetOrchestratorBuilder::new(config.clone())
-        .with_concurrency(2)
-        .build();
+    let orchestrator = FleetOrchestratorBuilder::new(config.clone()).with_concurrency(2).build();
 
     // Effective concurrency should be min(concurrency, vm_count)
-    let effective = orchestrator
-        .config()
-        .fleet
-        .effective_concurrency(3);
+    let effective = orchestrator.config().fleet.effective_concurrency(3);
     assert_eq!(effective, 2);
 
     // With concurrency = 5 and 3 VMs, all 3 run at once
-    let orchestrator = FleetOrchestratorBuilder::new(config.clone())
-        .with_concurrency(5)
-        .build();
-    let effective = orchestrator
-        .config()
-        .fleet
-        .effective_concurrency(3);
+    let orchestrator = FleetOrchestratorBuilder::new(config.clone()).with_concurrency(5).build();
+    let effective = orchestrator.config().fleet.effective_concurrency(3);
     assert_eq!(effective, 3);
 
     // With concurrency = 0 (unlimited) and 3 VMs, all 3 run at once
     let orchestrator = FleetOrchestrator::new(config);
-    let effective = orchestrator
-        .config()
-        .fleet
-        .effective_concurrency(3);
+    let effective = orchestrator.config().fleet.effective_concurrency(3);
     assert_eq!(effective, 3);
 }
 
@@ -537,10 +522,7 @@ name = "empty"
     config.vms = vec![]; // Bypass validation
 
     let orchestrator = FleetOrchestrator::new(config);
-    let result = orchestrator
-        .execute(vec![OrchestrationStage::Connect])
-        .await
-        .unwrap();
+    let result = orchestrator.execute(vec![OrchestrationStage::Connect]).await.unwrap();
 
     assert!(result.success);
     assert_eq!(result.success_count, 0);
@@ -616,7 +598,10 @@ fn test_mock_three_vms_all_pass() {
     fleet_result.finalize();
 
     // Verify aggregate results
-    assert!(fleet_result.is_success(), "All VMs passed, result should be success");
+    assert!(
+        fleet_result.is_success(),
+        "All VMs passed, result should be success"
+    );
     assert_eq!(fleet_result.aggregate_exit_code, 0);
     assert_eq!(fleet_result.host_count, 3);
     assert_eq!(fleet_result.success_count, 3);
@@ -669,7 +654,10 @@ fn test_mock_three_vms_partial_failure() {
     // Verify aggregate reflects the failure
     assert!(!fleet_result.is_success(), "Should fail when any VM fails");
     assert!(fleet_result.is_failure());
-    assert_eq!(fleet_result.aggregate_exit_code, 1, "Aggregate should be non-zero");
+    assert_eq!(
+        fleet_result.aggregate_exit_code, 1,
+        "Aggregate should be non-zero"
+    );
 
     // Verify counts
     assert_eq!(fleet_result.host_count, 3);

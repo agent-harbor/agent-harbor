@@ -177,7 +177,9 @@ async fn main() -> Result<()> {
                     args.clone().run().await
                 }
                 ah_cli::agent::followers::FollowersCommands::List(args) => args.clone().run().await,
-                ah_cli::agent::followers::FollowersCommands::Slurp(args) => args.clone().run().await,
+                ah_cli::agent::followers::FollowersCommands::Slurp(args) => {
+                    args.clone().run().await
+                }
             },
         },
         Commands::ShowSandboxExecution(args) => args.run().await,

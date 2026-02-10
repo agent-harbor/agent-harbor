@@ -12,15 +12,18 @@
 
 use ah_remote_exec::{MockRemoteExecutor, ScriptedResponse};
 use ah_vm_provision::{
-    steps::{FleetEnrollStep, FollowerInstallStep, NixInstallStep, OsDetectionStep, WorkspaceSetupStep},
     EnrollmentConfig, FollowerConfig, PlanSummary, ProvisionPlan, ProvisionStep, StepStatus,
+    steps::{
+        FleetEnrollStep, FollowerInstallStep, NixInstallStep, OsDetectionStep, WorkspaceSetupStep,
+    },
 };
 use std::path::PathBuf;
 use std::sync::Arc;
 use tempfile::TempDir;
 
 const TEST_PUBLIC_KEY: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI... test@example.com";
-const NIX_SOURCE: &str = ". /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh 2>/dev/null || true";
+const NIX_SOURCE: &str =
+    ". /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh 2>/dev/null || true";
 
 /// Script a mock executor for a complete Linux provisioning sequence.
 fn script_linux_provisioning_sequence(mock: &mut MockRemoteExecutor) {
@@ -35,9 +38,15 @@ fn script_linux_provisioning_sequence(mock: &mut MockRemoteExecutor) {
     );
 
     // Build prerequisites already installed.
-    mock.script_response("git --version", ScriptedResponse::success("git version 2.40.0\n"));
+    mock.script_response(
+        "git --version",
+        ScriptedResponse::success("git version 2.40.0\n"),
+    );
     mock.script_response("curl --version", ScriptedResponse::success("curl 8.0.0\n"));
-    mock.script_response("rsync --version", ScriptedResponse::success("rsync version 3.2.7\n"));
+    mock.script_response(
+        "rsync --version",
+        ScriptedResponse::success("rsync version 3.2.7\n"),
+    );
 
     // SSH key already in authorized_keys.
     let key_id = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI...";
@@ -195,8 +204,16 @@ fn test_plan_summary_aggregation() {
 
     let results = vec![
         StepResult::completed("OsDetection", "Detected Linux", Duration::from_secs(1)),
-        StepResult::skipped("NixInstall", "Already installed", Duration::from_millis(100)),
-        StepResult::skipped("BuildPrerequisites", "All present", Duration::from_millis(200)),
+        StepResult::skipped(
+            "NixInstall",
+            "Already installed",
+            Duration::from_millis(100),
+        ),
+        StepResult::skipped(
+            "BuildPrerequisites",
+            "All present",
+            Duration::from_millis(200),
+        ),
         StepResult::failed("SshKeySetup", "Permission denied", Duration::from_secs(2)),
         StepResult::unsupported("SomeStep", "Not supported", Duration::from_millis(10)),
     ];
@@ -220,7 +237,11 @@ fn test_plan_summary_success() {
 
     let results = vec![
         StepResult::completed("OsDetection", "Done", Duration::from_secs(1)),
-        StepResult::skipped("NixInstall", "Already installed", Duration::from_millis(100)),
+        StepResult::skipped(
+            "NixInstall",
+            "Already installed",
+            Duration::from_millis(100),
+        ),
         StepResult::unsupported("WindowsOnly", "Not supported", Duration::from_millis(10)),
     ];
 
@@ -303,7 +324,10 @@ async fn test_windows_nix_unsupported() {
     // Build prereqs check.
     mock.script_response("git --version", ScriptedResponse::success("git 2.40.0\n"));
     mock.script_response("curl --version", ScriptedResponse::success("curl 8.0.0\n"));
-    mock.script_response("rsync --version", ScriptedResponse::success("rsync 3.2.7\n"));
+    mock.script_response(
+        "rsync --version",
+        ScriptedResponse::success("rsync 3.2.7\n"),
+    );
 
     // SSH key check (Windows path).
     let key_id = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI...";
@@ -347,9 +371,15 @@ fn script_full_provisioning_sequence(mock: &mut MockRemoteExecutor) {
     );
 
     // Build prerequisites already installed.
-    mock.script_response("git --version", ScriptedResponse::success("git version 2.40.0\n"));
+    mock.script_response(
+        "git --version",
+        ScriptedResponse::success("git version 2.40.0\n"),
+    );
     mock.script_response("curl --version", ScriptedResponse::success("curl 8.0.0\n"));
-    mock.script_response("rsync --version", ScriptedResponse::success("rsync version 3.2.7\n"));
+    mock.script_response(
+        "rsync --version",
+        ScriptedResponse::success("rsync version 3.2.7\n"),
+    );
 
     // SSH key already in authorized_keys.
     let key_id = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI...";
@@ -375,7 +405,10 @@ fn script_full_provisioning_sequence(mock: &mut MockRemoteExecutor) {
 
     // Fleet enrollment - host already enrolled (status check).
     mock.script_response(
-        &format!("{}; ah-followerd status --fleet 'dev-fleet' --name 'test-host'", NIX_SOURCE),
+        &format!(
+            "{}; ah-followerd status --fleet 'dev-fleet' --name 'test-host'",
+            NIX_SOURCE
+        ),
         ScriptedResponse::success("enrolled\n"),
     );
 }
@@ -491,7 +524,10 @@ async fn test_fleet_enrollment_saves_record() {
 
     // Not enrolled yet (status check fails).
     mock.script_response(
-        &format!("{}; ah-followerd status --fleet 'dev-fleet' --name 'test-host'", NIX_SOURCE),
+        &format!(
+            "{}; ah-followerd status --fleet 'dev-fleet' --name 'test-host'",
+            NIX_SOURCE
+        ),
         ScriptedResponse::failure(1, "not enrolled"),
     );
 
@@ -549,18 +585,27 @@ async fn test_full_plan_verify_mode() {
     // Build prereqs.
     mock.script_response("git --version", ScriptedResponse::success("git 2.40.0\n"));
     mock.script_response("curl --version", ScriptedResponse::success("curl 8.0.0\n"));
-    mock.script_response("rsync --version", ScriptedResponse::success("rsync 3.2.7\n"));
+    mock.script_response(
+        "rsync --version",
+        ScriptedResponse::success("rsync 3.2.7\n"),
+    );
 
     // SSH key.
     let key_id = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI...";
     mock.script_response(
-        &format!("grep -F '{}' ~/.ssh/authorized_keys 2>/dev/null || true", key_id),
+        &format!(
+            "grep -F '{}' ~/.ssh/authorized_keys 2>/dev/null || true",
+            key_id
+        ),
         ScriptedResponse::success(&format!("{}\n", TEST_PUBLIC_KEY)),
     );
 
     // Fleet enrollment - status check.
     mock.script_response(
-        &format!("{}; ah-followerd status --fleet 'dev-fleet' --name 'test-host'", NIX_SOURCE),
+        &format!(
+            "{}; ah-followerd status --fleet 'dev-fleet' --name 'test-host'",
+            NIX_SOURCE
+        ),
         ScriptedResponse::failure(1, "not enrolled"),
     );
 

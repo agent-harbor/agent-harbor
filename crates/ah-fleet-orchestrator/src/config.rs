@@ -353,18 +353,16 @@ pub struct SyncSettings {
 impl FleetConfig {
     /// Load configuration from a TOML file.
     pub fn from_file(path: &Path) -> Result<Self> {
-        let content = std::fs::read_to_string(path).map_err(|e| {
-            OrchestratorError::config_load_failed(path, e.to_string())
-        })?;
+        let content = std::fs::read_to_string(path)
+            .map_err(|e| OrchestratorError::config_load_failed(path, e.to_string()))?;
 
         Self::from_str(&content, path)
     }
 
     /// Parse configuration from a TOML string.
     pub fn from_str(content: &str, path: &Path) -> Result<Self> {
-        let config: Self = toml::from_str(content).map_err(|e| {
-            OrchestratorError::config_load_failed(path, e.to_string())
-        })?;
+        let config: Self = toml::from_str(content)
+            .map_err(|e| OrchestratorError::config_load_failed(path, e.to_string()))?;
 
         config.validate()?;
         Ok(config)
@@ -429,10 +427,7 @@ impl FleetConfig {
             return self.vms.iter().collect();
         }
 
-        self.vms
-            .iter()
-            .filter(|vm| tags.iter().any(|t| vm.has_tag(t)))
-            .collect()
+        self.vms.iter().filter(|vm| tags.iter().any(|t| vm.has_tag(t))).collect()
     }
 
     /// Get VMs filtered by operating system.
@@ -557,10 +552,16 @@ workspace = "/ws"
 
     #[test]
     fn test_vm_config_builder() {
-        let vm = VmConfig::new("test-vm", "192.168.1.100", "admin", OperatingSystem::Linux, "/ws")
-            .with_port(2222)
-            .with_tag("primary")
-            .with_tag("build");
+        let vm = VmConfig::new(
+            "test-vm",
+            "192.168.1.100",
+            "admin",
+            OperatingSystem::Linux,
+            "/ws",
+        )
+        .with_port(2222)
+        .with_tag("primary")
+        .with_tag("build");
 
         assert_eq!(vm.name, "test-vm");
         assert_eq!(vm.port, 2222);
@@ -610,7 +611,13 @@ workspace = "/ws"
 
     #[test]
     fn test_connection_string() {
-        let vm = VmConfig::new("test", "192.168.1.100", "admin", OperatingSystem::Linux, "/ws");
+        let vm = VmConfig::new(
+            "test",
+            "192.168.1.100",
+            "admin",
+            OperatingSystem::Linux,
+            "/ws",
+        );
         assert_eq!(vm.connection_string(), "admin@192.168.1.100");
     }
 

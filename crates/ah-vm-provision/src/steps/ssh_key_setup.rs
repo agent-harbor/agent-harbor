@@ -322,9 +322,7 @@ impl ProvisionStep for SshKeySetupStep {
             .emit();
 
         let setup_result = match os {
-            OperatingSystem::Linux | OperatingSystem::Macos => {
-                self.setup_unix(executor, os).await
-            }
+            OperatingSystem::Linux | OperatingSystem::Macos => self.setup_unix(executor, os).await,
             OperatingSystem::Windows => self.setup_windows(executor).await,
         };
 
@@ -387,7 +385,10 @@ mod tests {
     async fn test_key_already_present() {
         let mut mock = MockRemoteExecutor::new("test-host", "testuser");
         mock.script_response(
-            &format!("grep -F '{}' ~/.ssh/authorized_keys 2>/dev/null || true", TEST_KEY_ID),
+            &format!(
+                "grep -F '{}' ~/.ssh/authorized_keys 2>/dev/null || true",
+                TEST_KEY_ID
+            ),
             ScriptedResponse::success(&format!("{}\n", TEST_KEY)),
         );
 
@@ -404,7 +405,10 @@ mod tests {
 
         // Key not present initially.
         mock.script_response(
-            &format!("grep -F '{}' ~/.ssh/authorized_keys 2>/dev/null || true", TEST_KEY_ID),
+            &format!(
+                "grep -F '{}' ~/.ssh/authorized_keys 2>/dev/null || true",
+                TEST_KEY_ID
+            ),
             ScriptedResponse::success(""),
         );
 
@@ -438,7 +442,10 @@ mod tests {
     async fn test_is_satisfied_when_present() {
         let mut mock = MockRemoteExecutor::new("test-host", "testuser");
         mock.script_response(
-            &format!("grep -F '{}' ~/.ssh/authorized_keys 2>/dev/null || true", TEST_KEY_ID),
+            &format!(
+                "grep -F '{}' ~/.ssh/authorized_keys 2>/dev/null || true",
+                TEST_KEY_ID
+            ),
             ScriptedResponse::success(&format!("{}\n", TEST_KEY)),
         );
 
@@ -450,7 +457,10 @@ mod tests {
     async fn test_is_satisfied_when_missing() {
         let mut mock = MockRemoteExecutor::new("test-host", "testuser");
         mock.script_response(
-            &format!("grep -F '{}' ~/.ssh/authorized_keys 2>/dev/null || true", TEST_KEY_ID),
+            &format!(
+                "grep -F '{}' ~/.ssh/authorized_keys 2>/dev/null || true",
+                TEST_KEY_ID
+            ),
             ScriptedResponse::success(""),
         );
 

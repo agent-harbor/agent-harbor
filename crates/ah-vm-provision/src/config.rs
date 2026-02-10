@@ -145,7 +145,9 @@ impl TargetConfig {
             return Err(ProvisionError::invalid_config("Target host is required"));
         }
         if self.username.is_empty() {
-            return Err(ProvisionError::invalid_config("Target username is required"));
+            return Err(ProvisionError::invalid_config(
+                "Target username is required",
+            ));
         }
         if self.port == 0 {
             return Err(ProvisionError::invalid_config("Target port cannot be 0"));
@@ -625,7 +627,10 @@ skip_enrollment = false
 
         let config = ProvisionConfig::from_toml(toml).unwrap();
 
-        assert_eq!(config.provisioning.follower.mode, FollowerInstallModeConfig::Nix);
+        assert_eq!(
+            config.provisioning.follower.mode,
+            FollowerInstallModeConfig::Nix
+        );
         assert_eq!(
             config.provisioning.follower.flake_ref,
             "github:example/repo#ah-followerd"

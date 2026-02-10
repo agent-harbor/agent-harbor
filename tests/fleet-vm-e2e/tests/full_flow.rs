@@ -37,10 +37,9 @@ use std::time::Duration;
 
 use ah_domain_types::OperatingSystem;
 use ah_fleet_orchestrator::{
-    FleetConfig, FleetOrchestrator, FleetOrchestratorBuilder,
-    OrchestrationStage, TestSelector,
+    FleetConfig, FleetOrchestrator, FleetOrchestratorBuilder, OrchestrationStage, TestSelector,
 };
-use fleet_vm_e2e::{skip_if_disabled, TestLogger, config_path, init_test_logging};
+use fleet_vm_e2e::{TestLogger, config_path, init_test_logging, skip_if_disabled};
 
 /// Test full fleet orchestration flow.
 ///
@@ -70,11 +69,13 @@ async fn test_full_fleet_orchestration() {
 
     let config = match FleetConfig::from_file(&config_file) {
         Ok(c) => {
-            logger.log(&format!(
-                "Loaded fleet '{}' with {} VMs",
-                c.fleet.name,
-                c.vms.len()
-            )).unwrap();
+            logger
+                .log(&format!(
+                    "Loaded fleet '{}' with {} VMs",
+                    c.fleet.name,
+                    c.vms.len()
+                ))
+                .unwrap();
             c
         }
         Err(e) => {
@@ -107,10 +108,12 @@ async fn test_full_fleet_orchestration() {
         ));
         panic!("Connectivity check failed");
     }
-    logger.log(&format!(
-        "Connectivity verified: {} VMs reachable",
-        verify_result.success_count
-    )).unwrap();
+    logger
+        .log(&format!(
+            "Connectivity verified: {} VMs reachable",
+            verify_result.success_count
+        ))
+        .unwrap();
 
     // Phase 2: Full orchestration (provision + sync + build)
     logger.log("Phase 2: Running full orchestration").unwrap();
@@ -124,14 +127,20 @@ async fn test_full_fleet_orchestration() {
 
     // Log per-VM results
     for vm_result in &full_result.vm_results {
-        let status = if vm_result.is_success() { "SUCCESS" } else { "FAILED" };
-        logger.log(&format!(
-            "  {} [{:?}]: {} in {:.2}s",
-            vm_result.vm_name,
-            vm_result.os,
-            status,
-            vm_result.total_duration.as_secs_f64()
-        )).unwrap();
+        let status = if vm_result.is_success() {
+            "SUCCESS"
+        } else {
+            "FAILED"
+        };
+        logger
+            .log(&format!(
+                "  {} [{:?}]: {} in {:.2}s",
+                vm_result.vm_name,
+                vm_result.os,
+                status,
+                vm_result.total_duration.as_secs_f64()
+            ))
+            .unwrap();
 
         if let Some(error) = vm_result.last_error() {
             logger.log(&format!("    Error: {error}")).unwrap();
@@ -148,12 +157,14 @@ async fn test_full_fleet_orchestration() {
         panic!("Orchestration failed");
     }
 
-    logger.log(&format!(
-        "Full orchestration completed: {} succeeded, {} failed, duration: {:.2}s",
-        full_result.success_count,
-        full_result.failure_count,
-        full_result.total_duration.as_secs_f64()
-    )).unwrap();
+    logger
+        .log(&format!(
+            "Full orchestration completed: {} succeeded, {} failed, duration: {:.2}s",
+            full_result.success_count,
+            full_result.failure_count,
+            full_result.total_duration.as_secs_f64()
+        ))
+        .unwrap();
 
     // Success - finalize log
     match logger.finalize() {
@@ -280,11 +291,13 @@ async fn test_idempotent_provisioning() {
     // Verify second run was faster (indicates idempotence)
     let duration1 = result1.total_duration;
     let duration2 = result2.total_duration;
-    logger.log(&format!(
-        "First run: {:.2}s, Second run: {:.2}s",
-        duration1.as_secs_f64(),
-        duration2.as_secs_f64()
-    )).unwrap();
+    logger
+        .log(&format!(
+            "First run: {:.2}s, Second run: {:.2}s",
+            duration1.as_secs_f64(),
+            duration2.as_secs_f64()
+        ))
+        .unwrap();
 
     match logger.finalize() {
         Ok(_) => println!("test_idempotent_provisioning: PASSED"),
@@ -322,12 +335,15 @@ async fn test_run_tests_on_fleet() {
 
     // Run a simple echo command as a "test"
     // This verifies the test runner infrastructure works correctly
-    let test_result = match orchestrator.run_tests(
-        TestSelector::all(),
-        "echo 'Hello from fleet test'",
-        Duration::from_secs(60),
-        None,
-    ).await {
+    let test_result = match orchestrator
+        .run_tests(
+            TestSelector::all(),
+            "echo 'Hello from fleet test'",
+            Duration::from_secs(60),
+            None,
+        )
+        .await
+    {
         Ok(r) => r,
         Err(e) => {
             logger.report_failure(&format!("Test execution failed: {e}"));
@@ -337,14 +353,17 @@ async fn test_run_tests_on_fleet() {
 
     // Log results
     for host_result in &test_result.host_results {
-        let status = if host_result.exit_code == 0 { "PASS" } else { "FAIL" };
-        logger.log(&format!(
-            "  {} [{:?}]: {} (exit code: {})",
-            host_result.hostname,
-            host_result.os,
-            status,
-            host_result.exit_code
-        )).unwrap();
+        let status = if host_result.exit_code == 0 {
+            "PASS"
+        } else {
+            "FAIL"
+        };
+        logger
+            .log(&format!(
+                "  {} [{:?}]: {} (exit code: {})",
+                host_result.hostname, host_result.os, status, host_result.exit_code
+            ))
+            .unwrap();
     }
 
     // Verify all hosts succeeded
@@ -354,11 +373,12 @@ async fn test_run_tests_on_fleet() {
         test_result.failed_hosts()
     );
 
-    logger.log(&format!(
-        "Test run completed: {} passed, {} failed",
-        test_result.success_count,
-        test_result.failure_count
-    )).unwrap();
+    logger
+        .log(&format!(
+            "Test run completed: {} passed, {} failed",
+            test_result.success_count, test_result.failure_count
+        ))
+        .unwrap();
 
     match logger.finalize() {
         Ok(_) => println!("test_run_tests_on_fleet: PASSED"),
@@ -454,12 +474,12 @@ async fn test_custom_stages() {
         }
     };
 
-    logger.log(&format!(
-        "Custom stages {:?} completed: {} succeeded, {} failed",
-        stages,
-        result.success_count,
-        result.failure_count
-    )).unwrap();
+    logger
+        .log(&format!(
+            "Custom stages {:?} completed: {} succeeded, {} failed",
+            stages, result.success_count, result.failure_count
+        ))
+        .unwrap();
 
     assert!(result.success, "Custom stage execution failed");
 

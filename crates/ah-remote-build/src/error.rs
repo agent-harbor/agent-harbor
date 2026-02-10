@@ -136,9 +136,7 @@ impl RemoteBuildError {
             }
             Self::RemoteExecFailed { message } => {
                 let lower = message.to_lowercase();
-                lower.contains("connection")
-                    || lower.contains("timeout")
-                    || lower.contains("reset")
+                lower.contains("connection") || lower.contains("timeout") || lower.contains("reset")
             }
             Self::MutagenError(e) => e.is_transient(),
             Self::RemoteExecError(e) => e.is_transient(),
@@ -147,7 +145,11 @@ impl RemoteBuildError {
     }
 
     /// Create a build failed error.
-    pub fn build_failed(exit_code: i32, stdout: impl Into<String>, stderr: impl Into<String>) -> Self {
+    pub fn build_failed(
+        exit_code: i32,
+        stdout: impl Into<String>,
+        stderr: impl Into<String>,
+    ) -> Self {
         Self::BuildFailed {
             exit_code,
             stdout: stdout.into(),
@@ -156,7 +158,11 @@ impl RemoteBuildError {
     }
 
     /// Create a test failed error.
-    pub fn test_failed(exit_code: i32, stdout: impl Into<String>, stderr: impl Into<String>) -> Self {
+    pub fn test_failed(
+        exit_code: i32,
+        stdout: impl Into<String>,
+        stderr: impl Into<String>,
+    ) -> Self {
         Self::TestFailed {
             exit_code,
             stdout: stdout.into(),
