@@ -64,7 +64,10 @@ async fn test_os_detection_windows() {
     let mut mock = MockRemoteExecutor::new("test-host", "testuser");
 
     // uname fails on Windows.
-    mock.script_response("uname -s", ScriptedResponse::failure(1, "command not found"));
+    mock.script_response(
+        "uname -s",
+        ScriptedResponse::failure(1, "command not found"),
+    );
 
     // PowerShell succeeds.
     mock.script_response(
@@ -92,7 +95,10 @@ async fn test_os_detection_windows() {
 #[tokio::test]
 async fn test_os_detection_failure() {
     let mut mock = MockRemoteExecutor::new("test-host", "testuser");
-    mock.script_response("uname -s", ScriptedResponse::failure(1, "command not found"));
+    mock.script_response(
+        "uname -s",
+        ScriptedResponse::failure(1, "command not found"),
+    );
     mock.script_response(
         "powershell -Command \"Write-Output Windows\"",
         ScriptedResponse::failure(1, "command not found"),
@@ -173,9 +179,15 @@ async fn test_nix_install_unsupported_on_windows() {
 #[tokio::test]
 async fn test_build_prereqs_skipped_when_all_present() {
     let mut mock = MockRemoteExecutor::new("test-host", "testuser");
-    mock.script_response("git --version", ScriptedResponse::success("git version 2.40.0\n"));
+    mock.script_response(
+        "git --version",
+        ScriptedResponse::success("git version 2.40.0\n"),
+    );
     mock.script_response("curl --version", ScriptedResponse::success("curl 8.0.0\n"));
-    mock.script_response("rsync --version", ScriptedResponse::success("rsync version 3.2.7\n"));
+    mock.script_response(
+        "rsync --version",
+        ScriptedResponse::success("rsync version 3.2.7\n"),
+    );
 
     let step = BuildPrerequisitesStep::with_os(OperatingSystem::Linux);
     step.set_nix_available(true).await;
@@ -194,9 +206,15 @@ async fn test_build_prereqs_skipped_when_all_present() {
 #[tokio::test]
 async fn test_build_prereqs_not_satisfied_when_missing() {
     let mut mock = MockRemoteExecutor::new("test-host", "testuser");
-    mock.script_response("git --version", ScriptedResponse::failure(127, "command not found"));
+    mock.script_response(
+        "git --version",
+        ScriptedResponse::failure(127, "command not found"),
+    );
     mock.script_response("curl --version", ScriptedResponse::success("curl 8.0.0\n"));
-    mock.script_response("rsync --version", ScriptedResponse::success("rsync version 3.2.7\n"));
+    mock.script_response(
+        "rsync --version",
+        ScriptedResponse::success("rsync version 3.2.7\n"),
+    );
 
     let step = BuildPrerequisitesStep::new();
     let satisfied = step.is_satisfied(&mock).await.unwrap();
@@ -376,8 +394,8 @@ fn test_detected_os_helpers() {
 
 #[test]
 fn test_detected_os_with_kernel_version() {
-    let detected = DetectedOs::new(OperatingSystem::Linux, "Linux")
-        .with_kernel_version("5.15.0-generic");
+    let detected =
+        DetectedOs::new(OperatingSystem::Linux, "Linux").with_kernel_version("5.15.0-generic");
 
     assert_eq!(detected.kernel_version, Some("5.15.0-generic".to_string()));
 }
@@ -386,7 +404,8 @@ fn test_detected_os_with_kernel_version() {
 // M5C: Follower Install Tests
 // ===========================================================================
 
-const NIX_SOURCE: &str = ". /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh 2>/dev/null || true";
+const NIX_SOURCE: &str =
+    ". /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh 2>/dev/null || true";
 
 /// Verify follower install is skipped when already installed.
 #[tokio::test]
@@ -483,10 +502,8 @@ async fn test_follower_install_binary_copy_version_check() {
         ScriptedResponse::success("ah-followerd 1.0.0\n"),
     );
 
-    let step = FollowerInstallStep::with_binary_copy(
-        "/local/path/ah-followerd",
-        "/opt/ah-followerd",
-    );
+    let step =
+        FollowerInstallStep::with_binary_copy("/local/path/ah-followerd", "/opt/ah-followerd");
     step.set_os(OperatingSystem::Linux).await;
 
     let is_satisfied = step.is_satisfied(&mock).await.unwrap();
@@ -538,12 +555,15 @@ async fn test_fleet_enroll_skipped_when_enrolled_remotely() {
     let mut mock = MockRemoteExecutor::new("test-host", "testuser");
 
     mock.script_response(
-        &format!("{}; ah-followerd status --fleet 'dev-fleet' --name 'test-host'", NIX_SOURCE),
+        &format!(
+            "{}; ah-followerd status --fleet 'dev-fleet' --name 'test-host'",
+            NIX_SOURCE
+        ),
         ScriptedResponse::success("enrolled\n"),
     );
 
-    let step = FleetEnrollStep::new("dev-fleet", "test-host", vec![])
-        .with_enrollment_dir(temp_dir.path());
+    let step =
+        FleetEnrollStep::new("dev-fleet", "test-host", vec![]).with_enrollment_dir(temp_dir.path());
     step.set_os(OperatingSystem::Linux).await;
 
     let result = step.execute(&mock).await.unwrap();
@@ -564,7 +584,10 @@ async fn test_fleet_enroll_executes_when_not_enrolled() {
 
     // Status check - not enrolled.
     mock.script_response(
-        &format!("{}; ah-followerd status --fleet 'dev-fleet' --name 'test-host'", NIX_SOURCE),
+        &format!(
+            "{}; ah-followerd status --fleet 'dev-fleet' --name 'test-host'",
+            NIX_SOURCE
+        ),
         ScriptedResponse::failure(1, "not enrolled"),
     );
 
@@ -577,8 +600,8 @@ async fn test_fleet_enroll_executes_when_not_enrolled() {
         ScriptedResponse::success(""),
     );
 
-    let step = FleetEnrollStep::new("dev-fleet", "test-host", vec![])
-        .with_enrollment_dir(temp_dir.path());
+    let step =
+        FleetEnrollStep::new("dev-fleet", "test-host", vec![]).with_enrollment_dir(temp_dir.path());
     step.set_os(OperatingSystem::Linux).await;
 
     let result = step.execute(&mock).await.unwrap();
@@ -603,7 +626,10 @@ async fn test_fleet_enroll_with_tags() {
 
     // Status check - not enrolled.
     mock.script_response(
-        &format!("{}; ah-followerd status --fleet 'dev-fleet' --name 'test-host'", NIX_SOURCE),
+        &format!(
+            "{}; ah-followerd status --fleet 'dev-fleet' --name 'test-host'",
+            NIX_SOURCE
+        ),
         ScriptedResponse::failure(1, "not enrolled"),
     );
 

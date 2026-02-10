@@ -17,13 +17,9 @@ fn create_test_host(name: &str, os: OperatingSystem) -> RemoteHost {
 
 /// Create a test configuration with a unique log directory.
 fn create_test_config(test_name: &str) -> RemoteBuildConfig {
-    let log_dir = std::env::temp_dir()
-        .join("ah-remote-build-tests")
-        .join(test_name);
+    let log_dir = std::env::temp_dir().join("ah-remote-build-tests").join(test_name);
 
-    RemoteBuildConfig::for_testing()
-        .with_skip_flush(true)
-        .with_log_dir(log_dir)
+    RemoteBuildConfig::for_testing().with_skip_flush(true).with_log_dir(log_dir)
 }
 
 /// Test: Correct SSH command sequence for Linux build.
@@ -40,12 +36,8 @@ async fn test_build_command_sequence_linux() {
     let host = create_test_host("linux-vm", OperatingSystem::Linux);
     let config = create_test_config("build_linux");
 
-    let remote_build = RemoteBuild::without_sync(
-        Box::new(mock.clone()),
-        host,
-        "/home/user/workspace",
-        config,
-    );
+    let remote_build =
+        RemoteBuild::without_sync(Box::new(mock.clone()), host, "/home/user/workspace", config);
 
     let result = remote_build.build(Duration::from_secs(60)).await.unwrap();
 
@@ -128,12 +120,8 @@ async fn test_test_command_sequence() {
     let host = create_test_host("linux-vm", OperatingSystem::Linux);
     let config = create_test_config("test_all");
 
-    let remote_build = RemoteBuild::without_sync(
-        Box::new(mock.clone()),
-        host,
-        "/workspace",
-        config,
-    );
+    let remote_build =
+        RemoteBuild::without_sync(Box::new(mock.clone()), host, "/workspace", config);
 
     let result = remote_build.test(None, Duration::from_secs(60)).await.unwrap();
 
@@ -158,17 +146,10 @@ async fn test_test_command_with_name_filter() {
     let host = create_test_host("linux-vm", OperatingSystem::Linux);
     let config = create_test_config("test_specific");
 
-    let remote_build = RemoteBuild::without_sync(
-        Box::new(mock.clone()),
-        host,
-        "/workspace",
-        config,
-    );
+    let remote_build =
+        RemoteBuild::without_sync(Box::new(mock.clone()), host, "/workspace", config);
 
-    let result = remote_build
-        .test(Some("specific_test"), Duration::from_secs(60))
-        .await
-        .unwrap();
+    let result = remote_build.test(Some("specific_test"), Duration::from_secs(60)).await.unwrap();
 
     assert!(result.is_success());
     assert_eq!(result.test_name, Some("specific_test".to_string()));
@@ -184,12 +165,7 @@ async fn test_log_file_creation_success() {
     let host = create_test_host("linux-vm", OperatingSystem::Linux);
     let config = create_test_config("log_success");
 
-    let remote_build = RemoteBuild::without_sync(
-        Box::new(mock),
-        host,
-        "/workspace",
-        config,
-    );
+    let remote_build = RemoteBuild::without_sync(Box::new(mock), host, "/workspace", config);
 
     let result = remote_build.build(Duration::from_secs(60)).await.unwrap();
 
@@ -199,25 +175,29 @@ async fn test_log_file_creation_success() {
     // Log file should have content
     let log_content = std::fs::read_to_string(&result.log_path).unwrap();
     assert!(log_content.contains("Build Log"), "Log should have header");
-    assert!(log_content.contains("STDOUT"), "Log should have stdout section");
-    assert!(log_content.contains("Build output here"), "Log should contain command output");
+    assert!(
+        log_content.contains("STDOUT"),
+        "Log should have stdout section"
+    );
+    assert!(
+        log_content.contains("Build output here"),
+        "Log should contain command output"
+    );
 }
 
 /// Test: Log file is created for failed build with error details.
 #[tokio::test]
 async fn test_log_file_creation_failure() {
     let mut mock = MockRemoteExecutor::new("linux-vm", "testuser");
-    mock.set_default_response(ScriptedResponse::failure(1, "error[E0308]: mismatched types"));
+    mock.set_default_response(ScriptedResponse::failure(
+        1,
+        "error[E0308]: mismatched types",
+    ));
 
     let host = create_test_host("linux-vm", OperatingSystem::Linux);
     let config = create_test_config("log_failure");
 
-    let remote_build = RemoteBuild::without_sync(
-        Box::new(mock),
-        host,
-        "/workspace",
-        config,
-    );
+    let remote_build = RemoteBuild::without_sync(Box::new(mock), host, "/workspace", config);
 
     let result = remote_build.build(Duration::from_secs(60)).await.unwrap();
 
@@ -245,12 +225,7 @@ async fn test_log_file_captures_both_streams() {
     let host = create_test_host("linux-vm", OperatingSystem::Linux);
     let config = create_test_config("log_both_streams");
 
-    let remote_build = RemoteBuild::without_sync(
-        Box::new(mock),
-        host,
-        "/workspace",
-        config,
-    );
+    let remote_build = RemoteBuild::without_sync(Box::new(mock), host, "/workspace", config);
 
     let result = remote_build.build(Duration::from_secs(60)).await.unwrap();
 
@@ -273,15 +248,10 @@ async fn test_build_with_env_vars() {
     );
 
     let host = create_test_host("linux-vm", OperatingSystem::Linux);
-    let config = create_test_config("build_env")
-        .with_global_env("RUST_BACKTRACE", "1");
+    let config = create_test_config("build_env").with_global_env("RUST_BACKTRACE", "1");
 
-    let remote_build = RemoteBuild::without_sync(
-        Box::new(mock.clone()),
-        host,
-        "/workspace",
-        config,
-    );
+    let remote_build =
+        RemoteBuild::without_sync(Box::new(mock.clone()), host, "/workspace", config);
 
     let result = remote_build.build(Duration::from_secs(60)).await.unwrap();
 
@@ -297,19 +267,10 @@ async fn test_multiple_builds_unique_logs() {
     let host = create_test_host("linux-vm", OperatingSystem::Linux);
     let config = create_test_config("unique_logs");
 
-    let remote_build1 = RemoteBuild::without_sync(
-        Box::new(mock1),
-        host.clone(),
-        "/workspace",
-        config.clone(),
-    );
+    let remote_build1 =
+        RemoteBuild::without_sync(Box::new(mock1), host.clone(), "/workspace", config.clone());
 
-    let remote_build2 = RemoteBuild::without_sync(
-        Box::new(mock2),
-        host,
-        "/workspace",
-        config,
-    );
+    let remote_build2 = RemoteBuild::without_sync(Box::new(mock2), host, "/workspace", config);
 
     let result1 = remote_build1.build(Duration::from_secs(60)).await.unwrap();
 
@@ -333,12 +294,7 @@ async fn test_build_result_metadata() {
     let host = create_test_host("linux-vm", OperatingSystem::Linux);
     let config = create_test_config("result_metadata");
 
-    let remote_build = RemoteBuild::without_sync(
-        Box::new(mock),
-        host,
-        "/workspace",
-        config,
-    );
+    let remote_build = RemoteBuild::without_sync(Box::new(mock), host, "/workspace", config);
 
     let result = remote_build.build(Duration::from_secs(60)).await.unwrap();
 
@@ -362,18 +318,13 @@ test module::test_three ... FAILED
 test module::test_four ... ignored
 
 test result: FAILED. 12 passed; 1 failed; 2 ignored; 0 measured; 0 filtered out
-"#
+"#,
     ));
 
     let host = create_test_host("linux-vm", OperatingSystem::Linux);
     let config = create_test_config("parse_counts");
 
-    let remote_build = RemoteBuild::without_sync(
-        Box::new(mock),
-        host,
-        "/workspace",
-        config,
-    );
+    let remote_build = RemoteBuild::without_sync(Box::new(mock), host, "/workspace", config);
 
     let result = remote_build.test(None, Duration::from_secs(60)).await.unwrap();
 
@@ -388,15 +339,15 @@ test result: FAILED. 12 passed; 1 failed; 2 ignored; 0 measured; 0 filtered out
 async fn test_debug_output_no_sensitive_info() {
     let mock = MockRemoteExecutor::new("linux-vm", "testuser");
 
-    let host = RemoteHost::with_password("linux-vm", "testuser", "secret-password", OperatingSystem::Linux);
+    let host = RemoteHost::with_password(
+        "linux-vm",
+        "testuser",
+        "secret-password",
+        OperatingSystem::Linux,
+    );
     let config = create_test_config("debug_safe");
 
-    let remote_build = RemoteBuild::without_sync(
-        Box::new(mock),
-        host,
-        "/workspace",
-        config,
-    );
+    let remote_build = RemoteBuild::without_sync(Box::new(mock), host, "/workspace", config);
 
     let debug_str = format!("{:?}", remote_build);
 
@@ -424,12 +375,7 @@ async fn test_build_handles_command_failure() {
     let host = create_test_host("linux-vm", OperatingSystem::Linux);
     let config = create_test_config("handle_failure");
 
-    let remote_build = RemoteBuild::without_sync(
-        Box::new(mock),
-        host,
-        "/workspace",
-        config,
-    );
+    let remote_build = RemoteBuild::without_sync(Box::new(mock), host, "/workspace", config);
 
     let result = remote_build.build(Duration::from_secs(60)).await.unwrap();
 
@@ -447,12 +393,7 @@ async fn test_result_summary_success() {
     let host = create_test_host("linux-vm", OperatingSystem::Linux);
     let config = create_test_config("summary_success");
 
-    let remote_build = RemoteBuild::without_sync(
-        Box::new(mock),
-        host,
-        "/workspace",
-        config,
-    );
+    let remote_build = RemoteBuild::without_sync(Box::new(mock), host, "/workspace", config);
 
     let result = remote_build.build(Duration::from_secs(60)).await.unwrap();
     let summary = result.summary();
@@ -470,12 +411,7 @@ async fn test_result_summary_failure() {
     let host = create_test_host("linux-vm", OperatingSystem::Linux);
     let config = create_test_config("summary_failure");
 
-    let remote_build = RemoteBuild::without_sync(
-        Box::new(mock),
-        host,
-        "/workspace",
-        config,
-    );
+    let remote_build = RemoteBuild::without_sync(Box::new(mock), host, "/workspace", config);
 
     let result = remote_build.build(Duration::from_secs(60)).await.unwrap();
     let summary = result.summary();

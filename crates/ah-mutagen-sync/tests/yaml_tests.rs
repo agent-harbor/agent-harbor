@@ -11,8 +11,8 @@
 
 use ah_domain_types::OperatingSystem;
 use ah_mutagen_sync::{
-    FleetSyncConfig, MutagenConfig, SyncEntry, generate_mutagen_yaml, generate_yaml_string,
-    write_mutagen_yaml, MutagenYamlBuilder, SyncSessionBuilder, DEFAULT_IGNORES,
+    DEFAULT_IGNORES, FleetSyncConfig, MutagenConfig, MutagenYamlBuilder, SyncEntry,
+    SyncSessionBuilder, generate_mutagen_yaml, generate_yaml_string, write_mutagen_yaml,
 };
 use tempfile::TempDir;
 
@@ -50,13 +50,12 @@ fn test_yaml_generation_includes_all_entries() {
 /// Test that YAML generation uses correct alpha path.
 #[test]
 fn test_yaml_generation_alpha_path() {
-    let config = FleetSyncConfig::new("project")
-        .with_entry(SyncEntry::new(
-            "vm1",
-            "user@vm1",
-            "~/workspace/project",
-            OperatingSystem::Linux,
-        ));
+    let config = FleetSyncConfig::new("project").with_entry(SyncEntry::new(
+        "vm1",
+        "user@vm1",
+        "~/workspace/project",
+        OperatingSystem::Linux,
+    ));
 
     let yaml = generate_mutagen_yaml(&config).unwrap();
 
@@ -123,21 +122,18 @@ fn test_per_os_default_path_mapping() {
     assert!(yaml.sync["macos-vm"].beta.contains("~/workspace/agent-harbor"));
 
     // Windows should use Windows-style paths
-    assert!(yaml.sync["windows-vm"]
-        .beta
-        .contains("C:\\workspace\\agent-harbor"));
+    assert!(yaml.sync["windows-vm"].beta.contains("C:\\workspace\\agent-harbor"));
 }
 
 /// Test that default ignores are included in generated YAML.
 #[test]
 fn test_yaml_includes_default_ignores() {
-    let config = FleetSyncConfig::new("project")
-        .with_entry(SyncEntry::new(
-            "vm1",
-            "user@vm1",
-            "~/workspace/project",
-            OperatingSystem::Linux,
-        ));
+    let config = FleetSyncConfig::new("project").with_entry(SyncEntry::new(
+        "vm1",
+        "user@vm1",
+        "~/workspace/project",
+        OperatingSystem::Linux,
+    ));
 
     let yaml = generate_mutagen_yaml(&config).unwrap();
 
@@ -153,20 +149,19 @@ fn test_yaml_includes_default_ignores() {
 /// Test that custom ignores are merged with defaults.
 #[test]
 fn test_yaml_merges_custom_ignores() {
-    let config = FleetSyncConfig::new("project")
-        .with_entry(
-            SyncEntry::new(
-                "vm1",
-                "user@vm1",
-                "~/workspace/project",
-                OperatingSystem::Linux,
-            )
-            .with_extra_ignores(vec![
-                "*.log".to_string(),
-                "tmp/".to_string(),
-                "secrets/".to_string(),
-            ]),
-        );
+    let config = FleetSyncConfig::new("project").with_entry(
+        SyncEntry::new(
+            "vm1",
+            "user@vm1",
+            "~/workspace/project",
+            OperatingSystem::Linux,
+        )
+        .with_extra_ignores(vec![
+            "*.log".to_string(),
+            "tmp/".to_string(),
+            "secrets/".to_string(),
+        ]),
+    );
 
     let yaml = generate_mutagen_yaml(&config).unwrap();
 
@@ -186,21 +181,18 @@ fn test_yaml_merges_custom_ignores() {
 #[test]
 fn test_yaml_custom_mutagen_config_ignores() {
     let mutagen_config = MutagenConfig {
-        default_ignores: vec![
-            "custom-only/".to_string(),
-            ".custom".to_string(),
-        ],
+        default_ignores: vec!["custom-only/".to_string(), ".custom".to_string()],
         ..MutagenConfig::default()
     };
 
-    let config = FleetSyncConfig::new("project")
-        .with_mutagen_config(mutagen_config)
-        .with_entry(SyncEntry::new(
+    let config = FleetSyncConfig::new("project").with_mutagen_config(mutagen_config).with_entry(
+        SyncEntry::new(
             "vm1",
             "user@vm1",
             "~/workspace/project",
             OperatingSystem::Linux,
-        ));
+        ),
+    );
 
     let yaml = generate_mutagen_yaml(&config).unwrap();
 
@@ -217,13 +209,12 @@ fn test_yaml_custom_mutagen_config_ignores() {
 /// Test that sync mode is correctly set in YAML.
 #[test]
 fn test_yaml_sync_mode() {
-    let config = FleetSyncConfig::new("project")
-        .with_entry(SyncEntry::new(
-            "vm1",
-            "user@vm1",
-            "~/workspace/project",
-            OperatingSystem::Linux,
-        ));
+    let config = FleetSyncConfig::new("project").with_entry(SyncEntry::new(
+        "vm1",
+        "user@vm1",
+        "~/workspace/project",
+        OperatingSystem::Linux,
+    ));
 
     let yaml = generate_mutagen_yaml(&config).unwrap();
 
@@ -233,17 +224,16 @@ fn test_yaml_sync_mode() {
 /// Test that custom sync mode is used.
 #[test]
 fn test_yaml_custom_sync_mode() {
-    let mutagen_config = MutagenConfig::default()
-        .with_sync_mode("one-way-safe");
+    let mutagen_config = MutagenConfig::default().with_sync_mode("one-way-safe");
 
-    let config = FleetSyncConfig::new("project")
-        .with_mutagen_config(mutagen_config)
-        .with_entry(SyncEntry::new(
+    let config = FleetSyncConfig::new("project").with_mutagen_config(mutagen_config).with_entry(
+        SyncEntry::new(
             "vm1",
             "user@vm1",
             "~/workspace/project",
             OperatingSystem::Linux,
-        ));
+        ),
+    );
 
     let yaml = generate_mutagen_yaml(&config).unwrap();
 
@@ -253,13 +243,12 @@ fn test_yaml_custom_sync_mode() {
 /// Test YAML string generation.
 #[test]
 fn test_yaml_string_generation() {
-    let config = FleetSyncConfig::new("project")
-        .with_entry(SyncEntry::new(
-            "vm1",
-            "user@vm1",
-            "~/workspace/project",
-            OperatingSystem::Linux,
-        ));
+    let config = FleetSyncConfig::new("project").with_entry(SyncEntry::new(
+        "vm1",
+        "user@vm1",
+        "~/workspace/project",
+        OperatingSystem::Linux,
+    ));
 
     let yaml_string = generate_yaml_string(&config).unwrap();
 
@@ -278,13 +267,12 @@ fn test_yaml_file_writing() {
     let temp_dir = TempDir::new().unwrap();
     let yaml_path = temp_dir.path().join("mutagen.yml");
 
-    let config = FleetSyncConfig::new("project")
-        .with_entry(SyncEntry::new(
-            "vm1",
-            "user@vm1",
-            "~/workspace/project",
-            OperatingSystem::Linux,
-        ));
+    let config = FleetSyncConfig::new("project").with_entry(SyncEntry::new(
+        "vm1",
+        "user@vm1",
+        "~/workspace/project",
+        OperatingSystem::Linux,
+    ));
 
     write_mutagen_yaml(&config, &yaml_path).unwrap();
 
@@ -312,10 +300,7 @@ fn test_yaml_builder() {
         .ignores(vec![".git/".to_string(), "target/".to_string()])
         .build();
 
-    let yaml = MutagenYamlBuilder::new()
-        .add_session("vm1", session)
-        .build()
-        .unwrap();
+    let yaml = MutagenYamlBuilder::new().add_session("vm1", session).build().unwrap();
 
     assert_eq!(yaml.sync.len(), 1);
     assert_eq!(yaml.sync["vm1"].mode, "two-way-safe");

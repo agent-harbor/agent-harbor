@@ -100,8 +100,7 @@ impl NixInstallStep {
         // Source the Nix profile and check version.
         // The profile sourcing is needed because the Nix binaries might not
         // be in PATH for non-login shells on fresh installations.
-        let check_cmd =
-            ". /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh 2>/dev/null || true; nix --version";
+        let check_cmd = ". /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh 2>/dev/null || true; nix --version";
 
         let result = executor.exec(check_cmd, VERSION_CHECK_TIMEOUT).await;
 
@@ -166,10 +165,7 @@ impl NixInstallStep {
         // - The multi-user installation creates a daemon that manages the Nix store
         //
         // Note: This requires root/sudo access on the target system.
-        let install_cmd = format!(
-            "curl -L {} | sh -s -- --daemon --yes",
-            NIX_INSTALLER_URL
-        );
+        let install_cmd = format!("curl -L {} | sh -s -- --daemon --yes", NIX_INSTALLER_URL);
 
         tracing::info!("Installing Nix with command: {}", install_cmd);
 

@@ -21,10 +21,10 @@ path = "src/bin/main.rs"
 [dependencies]
 # Workspace dependencies
 ah-domain-types = { workspace = true }
-ah-remote-exec = { workspace = true }
-ah-vm-provision = { workspace = true }
 ah-mutagen-sync = { workspace = true }
 ah-remote-build = { workspace = true }
+ah-remote-exec = { workspace = true }
+ah-vm-provision = { workspace = true }
 
 # Standard dependencies
 async-trait = { workspace = true }

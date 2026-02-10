@@ -79,7 +79,7 @@ use tracing::{debug, info, warn};
 
 use crate::config::{FleetSyncConfig, MutagenConfig, SyncEntry};
 use crate::error::{MutagenSyncError, Result};
-use crate::status::{parse_status_json, parse_status_text, SyncStatus};
+use crate::status::{SyncStatus, parse_status_json, parse_status_text};
 use crate::yaml::write_mutagen_yaml;
 
 /// Default timeout for Mutagen commands (excluding flush).
@@ -218,7 +218,12 @@ impl MutagenProject {
         }
 
         let output = self
-            .run_mutagen_command(&["project", "start", "-f", &self.config_path.to_string_lossy()])
+            .run_mutagen_command(&[
+                "project",
+                "start",
+                "-f",
+                &self.config_path.to_string_lossy(),
+            ])
             .await?;
 
         if !output.status.success() {
@@ -389,12 +394,7 @@ impl MutagenProject {
     /// `true` if the project has active sync sessions, `false` otherwise.
     pub async fn is_running(&self) -> Result<bool> {
         let output = self
-            .run_mutagen_command(&[
-                "project",
-                "list",
-                "-f",
-                &self.config_path.to_string_lossy(),
-            ])
+            .run_mutagen_command(&["project", "list", "-f", &self.config_path.to_string_lossy()])
             .await?;
 
         // Project is running if the list command succeeds and produces output
@@ -504,11 +504,7 @@ impl MutagenProject {
     async fn run_mutagen_command(&self, args: &[&str]) -> Result<std::process::Output> {
         let mutagen_path = &self.mutagen_config.mutagen_path;
 
-        debug!(
-            "Running: {} {}",
-            mutagen_path.display(),
-            args.join(" ")
-        );
+        debug!("Running: {} {}", mutagen_path.display(), args.join(" "));
 
         let mut cmd = Command::new(mutagen_path);
         cmd.args(args)
@@ -634,14 +630,10 @@ impl MutagenProjectBuilder {
         }
 
         let alpha_path = self.alpha_path.unwrap_or_else(|| PathBuf::from("."));
-        let config_path = self
-            .config_path
-            .unwrap_or_else(|| alpha_path.join("mutagen.yml"));
+        let config_path = self.config_path.unwrap_or_else(|| alpha_path.join("mutagen.yml"));
 
         // Build the fleet config for YAML generation
-        let project_name = self
-            .project_name
-            .unwrap_or_else(|| "project".to_string());
+        let project_name = self.project_name.unwrap_or_else(|| "project".to_string());
 
         let fleet_config = FleetSyncConfig {
             project_name,
@@ -712,7 +704,10 @@ mod tests {
             MutagenConfig::default(),
         );
 
-        assert!(matches!(result, Err(MutagenSyncError::ConfigNotFound { .. })));
+        assert!(matches!(
+            result,
+            Err(MutagenSyncError::ConfigNotFound { .. })
+        ));
     }
 
     #[test]

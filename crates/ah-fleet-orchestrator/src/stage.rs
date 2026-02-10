@@ -148,77 +148,71 @@ impl StageExecutor {
         let config = SshConfig::for_testing();
 
         match SshRemoteExecutor::new(host, config).await {
-            Ok(executor) => {
-                match executor.is_reachable(timeout).await {
-                    Ok(true) => {
-                        let duration = start.elapsed();
-                        info!(
-                            "{} is reachable (took {:?})",
-                            self.vm_config.name, duration
-                        );
+            Ok(executor) => match executor.is_reachable(timeout).await {
+                Ok(true) => {
+                    let duration = start.elapsed();
+                    info!("{} is reachable (took {:?})", self.vm_config.name, duration);
 
-                        StageEvent::new(stage, StagePhase::Completed)
-                            .with_vm(&self.vm_config.name)
-                            .with_message("VM is reachable")
-                            .emit();
+                    StageEvent::new(stage, StagePhase::Completed)
+                        .with_vm(&self.vm_config.name)
+                        .with_message("VM is reachable")
+                        .emit();
 
-                        StageResult::success(
-                            &self.vm_config.name,
-                            stage,
-                            format!(
-                                "Connected to {} in {:?}",
-                                self.vm_config.connection_string(),
-                                duration
-                            ),
-                            duration,
-                            started_at,
-                        )
-                    }
-                    Ok(false) => {
-                        let duration = start.elapsed();
-                        warn!("{} is not reachable", self.vm_config.name);
-
-                        StageEvent::new(stage, StagePhase::Failed)
-                            .with_vm(&self.vm_config.name)
-                            .with_message("VM is not reachable")
-                            .emit();
-
-                        StageResult::failed(
-                            &self.vm_config.name,
-                            stage,
-                            "Connection check failed",
-                            format!(
-                                "VM {} at {} is not reachable",
-                                self.vm_config.name,
-                                self.vm_config.hostname
-                            ),
-                            duration,
-                            started_at,
-                        )
-                    }
-                    Err(e) => {
-                        let duration = start.elapsed();
-                        warn!(
-                            "Error checking reachability for {}: {}",
-                            self.vm_config.name, e
-                        );
-
-                        StageEvent::new(stage, StagePhase::Failed)
-                            .with_vm(&self.vm_config.name)
-                            .with_message(&e.to_string())
-                            .emit();
-
-                        StageResult::failed(
-                            &self.vm_config.name,
-                            stage,
-                            "Connection check failed",
-                            e.to_string(),
-                            duration,
-                            started_at,
-                        )
-                    }
+                    StageResult::success(
+                        &self.vm_config.name,
+                        stage,
+                        format!(
+                            "Connected to {} in {:?}",
+                            self.vm_config.connection_string(),
+                            duration
+                        ),
+                        duration,
+                        started_at,
+                    )
                 }
-            }
+                Ok(false) => {
+                    let duration = start.elapsed();
+                    warn!("{} is not reachable", self.vm_config.name);
+
+                    StageEvent::new(stage, StagePhase::Failed)
+                        .with_vm(&self.vm_config.name)
+                        .with_message("VM is not reachable")
+                        .emit();
+
+                    StageResult::failed(
+                        &self.vm_config.name,
+                        stage,
+                        "Connection check failed",
+                        format!(
+                            "VM {} at {} is not reachable",
+                            self.vm_config.name, self.vm_config.hostname
+                        ),
+                        duration,
+                        started_at,
+                    )
+                }
+                Err(e) => {
+                    let duration = start.elapsed();
+                    warn!(
+                        "Error checking reachability for {}: {}",
+                        self.vm_config.name, e
+                    );
+
+                    StageEvent::new(stage, StagePhase::Failed)
+                        .with_vm(&self.vm_config.name)
+                        .with_message(&e.to_string())
+                        .emit();
+
+                    StageResult::failed(
+                        &self.vm_config.name,
+                        stage,
+                        "Connection check failed",
+                        e.to_string(),
+                        duration,
+                        started_at,
+                    )
+                }
+            },
             Err(e) => {
                 let duration = start.elapsed();
                 warn!(
@@ -450,8 +444,7 @@ impl StageExecutor {
         };
 
         // Create build configuration
-        let mut build_config = ah_remote_build::RemoteBuildConfig::default()
-            .with_skip_flush(true); // Skip Mutagen flush since we handle it separately
+        let mut build_config = ah_remote_build::RemoteBuildConfig::default().with_skip_flush(true); // Skip Mutagen flush since we handle it separately
 
         // Apply VM-specific build overrides if present
         if let Some(ref overrides) = self.vm_config.build_overrides {

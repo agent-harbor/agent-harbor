@@ -68,7 +68,12 @@ struct Args {
     key: Option<PathBuf>,
 
     /// SSH password (not recommended - use key file instead).
-    #[arg(long, env = "AH_PROVISION_PASSWORD", hide_env_values = true, global = true)]
+    #[arg(
+        long,
+        env = "AH_PROVISION_PASSWORD",
+        hide_env_values = true,
+        global = true
+    )]
     password: Option<String>,
 
     /// SSH public key to add to authorized_keys.
@@ -199,15 +204,13 @@ impl Args {
         }
 
         // Build config from CLI arguments.
-        let host = self
-            .host
-            .as_ref()
-            .ok_or_else(|| ProvisionError::invalid_config("Host is required (use --host or --config)"))?;
+        let host = self.host.as_ref().ok_or_else(|| {
+            ProvisionError::invalid_config("Host is required (use --host or --config)")
+        })?;
 
-        let user = self
-            .user
-            .as_ref()
-            .ok_or_else(|| ProvisionError::invalid_config("User is required (use --user or --config)"))?;
+        let user = self.user.as_ref().ok_or_else(|| {
+            ProvisionError::invalid_config("User is required (use --user or --config)")
+        })?;
 
         let public_key = self.public_key.as_ref().ok_or_else(|| {
             ProvisionError::invalid_config("Public key is required (use --public-key or --config)")
@@ -297,10 +300,7 @@ async fn main() -> ExitCode {
             .add_directive("ah_remote_exec=warn".parse().unwrap())
     };
 
-    tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_target(false)
-        .init();
+    tracing_subscriber::fmt().with_env_filter(filter).with_target(false).init();
 
     // Parse configuration.
     let config = match args.to_config() {

@@ -171,7 +171,10 @@ fn test_cli_parsing_enroll_follower_settings() {
         Commands::Agent { ref subcommand } => match subcommand.as_ref() {
             AgentCommands::Enroll(enroll_args) => {
                 assert_eq!(enroll_args.name, Some("my-follower".to_string()));
-                assert_eq!(enroll_args.os, Some(ah_domain_types::OperatingSystem::Linux));
+                assert_eq!(
+                    enroll_args.os,
+                    Some(ah_domain_types::OperatingSystem::Linux)
+                );
                 assert_eq!(enroll_args.tags.len(), 2);
                 assert_eq!(enroll_args.fleet, Some("my-fleet".to_string()));
             }
@@ -402,12 +405,10 @@ fn test_parity_follower_config_resolution() {
         exec_command: None,
         name: Some("test-follower".to_string()),
         os: Some(OperatingSystem::Linux),
-        tags: vec![
-            Tag {
-                key: "env".to_string(),
-                value: "test".to_string(),
-            },
-        ],
+        tags: vec![Tag {
+            key: "env".to_string(),
+            value: "test".to_string(),
+        }],
         transports: vec![TransportMethod::Connect, TransportMethod::Relay],
         fleet: Some("test-fleet".to_string()),
         real_exec: false,
@@ -421,12 +422,10 @@ fn test_parity_follower_config_resolution() {
     let expected_config = FollowerConfig {
         name: "test-follower".to_string(),
         os: Some(OperatingSystem::Linux),
-        tags: vec![
-            Tag {
-                key: "env".to_string(),
-                value: "test".to_string(),
-            },
-        ],
+        tags: vec![Tag {
+            key: "env".to_string(),
+            value: "test".to_string(),
+        }],
         transports: vec![TransportMethod::Connect, TransportMethod::Relay],
     };
 

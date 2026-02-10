@@ -97,7 +97,10 @@ impl WorkspaceSetupStep {
 
         let check_cmd = match os {
             OperatingSystem::Windows => {
-                format!("if (Test-Path '{}' -PathType Container) {{ Write-Output 'exists' }}", path)
+                format!(
+                    "if (Test-Path '{}' -PathType Container) {{ Write-Output 'exists' }}",
+                    path
+                )
             }
             OperatingSystem::Linux | OperatingSystem::Macos => {
                 format!("test -d {} && echo 'exists' || true", path)
@@ -208,9 +211,7 @@ impl ProvisionStep for WorkspaceSetupStep {
             OperatingSystem::Linux | OperatingSystem::Macos => {
                 self.create_directory_unix(executor, &path).await?
             }
-            OperatingSystem::Windows => {
-                self.create_directory_windows(executor, &path).await?
-            }
+            OperatingSystem::Windows => self.create_directory_windows(executor, &path).await?,
         };
 
         if !success {
@@ -259,14 +260,8 @@ mod tests {
     fn test_workspace_paths() {
         let step = WorkspaceSetupStep::new();
 
-        assert_eq!(
-            step.workspace_path(OperatingSystem::Linux),
-            "~/workspace"
-        );
-        assert_eq!(
-            step.workspace_path(OperatingSystem::Macos),
-            "~/workspace"
-        );
+        assert_eq!(step.workspace_path(OperatingSystem::Linux), "~/workspace");
+        assert_eq!(step.workspace_path(OperatingSystem::Macos), "~/workspace");
         assert_eq!(
             step.workspace_path(OperatingSystem::Windows),
             "C:\\workspace"
@@ -313,10 +308,7 @@ mod tests {
         );
 
         // mkdir succeeds.
-        mock.script_response(
-            "mkdir -p ~/workspace",
-            ScriptedResponse::success(""),
-        );
+        mock.script_response("mkdir -p ~/workspace", ScriptedResponse::success(""));
 
         // Verification shows it exists (would need more sophisticated mocking in reality).
         let step = WorkspaceSetupStep::with_os(OperatingSystem::Linux);

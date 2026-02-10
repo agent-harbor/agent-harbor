@@ -167,7 +167,7 @@ impl HostTestResult {
         Self {
             hostname: hostname.into(),
             os,
-            exit_code: -1,  // Special value indicating execution failure
+            exit_code: -1, // Special value indicating execution failure
             stdout_log_path: None,
             stderr_log_path: None,
             duration,
@@ -336,7 +336,8 @@ impl FleetTestResult {
     /// Finalize the result with completion timestamp and total duration.
     pub fn finalize(&mut self) {
         self.completed_at = Utc::now();
-        let duration_ms = self.completed_at
+        let duration_ms = self
+            .completed_at
             .signed_duration_since(self.started_at)
             .num_milliseconds()
             .max(0) as u64;
@@ -656,7 +657,7 @@ mod tests {
         let started = Utc::now();
         let fleet_result = FleetTestResult::new("cargo test", started);
 
-        assert!(fleet_result.is_success());  // Empty = success (no failures)
+        assert!(fleet_result.is_success()); // Empty = success (no failures)
         assert_eq!(fleet_result.host_count, 0);
         assert!(fleet_result.failed_hosts().is_empty());
         assert!(fleet_result.successful_hosts().is_empty());
@@ -681,7 +682,7 @@ mod tests {
         fleet_result.add_result(HostTestResult::new(
             "vm2",
             OperatingSystem::Macos,
-            42,  // Non-zero
+            42, // Non-zero
             Duration::from_secs(10),
             started,
         ));
@@ -730,8 +731,14 @@ mod tests {
             "macOS"
         );
         assert_eq!(
-            HostTestResult::new("vm", OperatingSystem::Windows, 0, Duration::ZERO, Utc::now())
-                .os_display(),
+            HostTestResult::new(
+                "vm",
+                OperatingSystem::Windows,
+                0,
+                Duration::ZERO,
+                Utc::now()
+            )
+            .os_display(),
             "Windows"
         );
     }

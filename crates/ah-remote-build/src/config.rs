@@ -132,9 +132,15 @@ impl BuildProfile {
     /// Create the default profile for an operating system.
     pub fn for_os(os: OperatingSystem) -> Self {
         match os {
-            OperatingSystem::Linux => Self::new(DEFAULT_BUILD_COMMAND_LINUX, DEFAULT_TEST_COMMAND_LINUX),
-            OperatingSystem::Macos => Self::new(DEFAULT_BUILD_COMMAND_MACOS, DEFAULT_TEST_COMMAND_MACOS),
-            OperatingSystem::Windows => Self::new(DEFAULT_BUILD_COMMAND_WINDOWS, DEFAULT_TEST_COMMAND_WINDOWS),
+            OperatingSystem::Linux => {
+                Self::new(DEFAULT_BUILD_COMMAND_LINUX, DEFAULT_TEST_COMMAND_LINUX)
+            }
+            OperatingSystem::Macos => {
+                Self::new(DEFAULT_BUILD_COMMAND_MACOS, DEFAULT_TEST_COMMAND_MACOS)
+            }
+            OperatingSystem::Windows => {
+                Self::new(DEFAULT_BUILD_COMMAND_WINDOWS, DEFAULT_TEST_COMMAND_WINDOWS)
+            }
         }
     }
 
@@ -210,7 +216,12 @@ impl BuildProfile {
     }
 
     /// Generate a command with environment setup and working directory.
-    fn generate_command(&self, workspace_path: &str, base_command: &str, extra_args: &[String]) -> String {
+    fn generate_command(
+        &self,
+        workspace_path: &str,
+        base_command: &str,
+        extra_args: &[String],
+    ) -> String {
         let mut parts = Vec::new();
 
         // Change to the workspace directory
@@ -385,9 +396,18 @@ fn default_log_dir() -> PathBuf {
 
 fn default_profiles() -> HashMap<String, BuildProfile> {
     let mut profiles = HashMap::new();
-    profiles.insert("linux".to_string(), BuildProfile::for_os(OperatingSystem::Linux));
-    profiles.insert("macos".to_string(), BuildProfile::for_os(OperatingSystem::Macos));
-    profiles.insert("windows".to_string(), BuildProfile::for_os(OperatingSystem::Windows));
+    profiles.insert(
+        "linux".to_string(),
+        BuildProfile::for_os(OperatingSystem::Linux),
+    );
+    profiles.insert(
+        "macos".to_string(),
+        BuildProfile::for_os(OperatingSystem::Macos),
+    );
+    profiles.insert(
+        "windows".to_string(),
+        BuildProfile::for_os(OperatingSystem::Windows),
+    );
     profiles
 }
 
@@ -440,10 +460,7 @@ impl RemoteBuildConfig {
     /// Returns the configured profile or a default one if not found.
     pub fn profile_for_os(&self, os: OperatingSystem) -> BuildProfile {
         let key = os_to_key(os);
-        self.profiles
-            .get(&key)
-            .cloned()
-            .unwrap_or_else(|| BuildProfile::for_os(os))
+        self.profiles.get(&key).cloned().unwrap_or_else(|| BuildProfile::for_os(os))
     }
 
     /// Get the effective profile for a specific host and OS.
@@ -593,8 +610,8 @@ mod tests {
 
     #[test]
     fn test_build_profile_with_working_dir() {
-        let profile = BuildProfile::for_os(OperatingSystem::Linux)
-            .with_working_dir("crates/my-crate");
+        let profile =
+            BuildProfile::for_os(OperatingSystem::Linux).with_working_dir("crates/my-crate");
 
         let cmd = profile.generate_build_command("/workspace");
         assert!(cmd.contains("cd '/workspace/crates/my-crate'"));
@@ -637,14 +654,16 @@ mod tests {
         let config = RemoteBuildConfig::default()
             .with_global_env("GLOBAL_VAR", "global_value")
             .with_host_override(
-                HostOverride::new("special-vm")
-                    .with_build_command("special build command")
+                HostOverride::new("special-vm").with_build_command("special build command"),
             );
 
         // Regular host should use default profile with global env
         let profile = config.profile_for_host("regular-vm", OperatingSystem::Linux);
         assert!(profile.build_command.contains("nix develop"));
-        assert_eq!(profile.env.get("GLOBAL_VAR"), Some(&"global_value".to_string()));
+        assert_eq!(
+            profile.env.get("GLOBAL_VAR"),
+            Some(&"global_value".to_string())
+        );
 
         // Special host should have overridden command
         let profile = config.profile_for_host("special-vm", OperatingSystem::Linux);

@@ -156,9 +156,10 @@ fn load_config(args: &Args) -> Result<RemoteBuildConfig, RemoteBuildError> {
 
 /// Create a remote host configuration from CLI args.
 fn create_remote_host(args: &Args) -> Result<RemoteHost, RemoteBuildError> {
-    let host_str = args.host.as_ref().ok_or_else(|| {
-        RemoteBuildError::invalid_config("--host is required")
-    })?;
+    let host_str = args
+        .host
+        .as_ref()
+        .ok_or_else(|| RemoteBuildError::invalid_config("--host is required"))?;
 
     let os = parse_os(&args.os)?;
 
@@ -185,9 +186,9 @@ fn create_remote_host(args: &Args) -> Result<RemoteHost, RemoteBuildError> {
 
 /// Get workspace path from args or error.
 fn get_workspace_path(args: &Args) -> Result<String, RemoteBuildError> {
-    args.workspace.clone().ok_or_else(|| {
-        RemoteBuildError::invalid_config("--workspace is required")
-    })
+    args.workspace
+        .clone()
+        .ok_or_else(|| RemoteBuildError::invalid_config("--workspace is required"))
 }
 
 // Allow println!/eprintln! for CLI user interface output.
@@ -203,14 +204,10 @@ async fn main() -> ExitCode {
             .add_directive("ah_remote_exec=debug".parse().unwrap())
             .add_directive("ah_mutagen_sync=debug".parse().unwrap())
     } else {
-        EnvFilter::from_default_env()
-            .add_directive("ah_remote_build=info".parse().unwrap())
+        EnvFilter::from_default_env().add_directive("ah_remote_build=info".parse().unwrap())
     };
 
-    tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_target(false)
-        .init();
+    tracing_subscriber::fmt().with_env_filter(filter).with_target(false).init();
 
     let result = run_command(&args).await;
 
@@ -256,7 +253,10 @@ fn error_type_name(e: &RemoteBuildError) -> &'static str {
 #[allow(clippy::disallowed_methods)]
 async fn run_command(args: &Args) -> Result<(), RemoteBuildError> {
     match &args.command {
-        Command::Build { timeout, extra_args: _ } => {
+        Command::Build {
+            timeout,
+            extra_args: _,
+        } => {
             let config = load_config(args)?;
             let host = create_remote_host(args)?;
             let workspace = get_workspace_path(args)?;
@@ -265,12 +265,14 @@ async fn run_command(args: &Args) -> Result<(), RemoteBuildError> {
             // Real SSH executor would be created here in production
             let executor: Box<dyn ah_remote_exec::RemoteExecutor> = if args.mock {
                 let mut mock = MockRemoteExecutor::new(&host.host, &host.username);
-                mock.set_default_response(ScriptedResponse::success("Build completed successfully"));
+                mock.set_default_response(ScriptedResponse::success(
+                    "Build completed successfully",
+                ));
                 Box::new(mock)
             } else {
                 // For now, error out - full SSH support would require async executor creation
                 return Err(RemoteBuildError::invalid_config(
-                    "Direct SSH execution not yet implemented in CLI. Use --mock for testing."
+                    "Direct SSH execution not yet implemented in CLI. Use --mock for testing.",
                 ));
             };
 
@@ -289,7 +291,11 @@ async fn run_command(args: &Args) -> Result<(), RemoteBuildError> {
                 println!("Log: {}", result.log_path.display());
             } else {
                 println!("Build failed with exit code {}", result.exit_code);
-                println!("Log: {} ({} bytes)", result.log_path.display(), result.log_file_size().unwrap_or(0));
+                println!(
+                    "Log: {} ({} bytes)",
+                    result.log_path.display(),
+                    result.log_file_size().unwrap_or(0)
+                );
                 if !result.stderr.is_empty() {
                     println!("\nStderr (last 10 lines):");
                     let lines: Vec<_> = result.stderr_lines().collect();
@@ -300,7 +306,11 @@ async fn run_command(args: &Args) -> Result<(), RemoteBuildError> {
             }
         }
 
-        Command::Test { timeout, name, extra_args: _ } => {
+        Command::Test {
+            timeout,
+            name,
+            extra_args: _,
+        } => {
             let config = load_config(args)?;
             let host = create_remote_host(args)?;
             let workspace = get_workspace_path(args)?;
@@ -313,7 +323,7 @@ async fn run_command(args: &Args) -> Result<(), RemoteBuildError> {
                 Box::new(mock)
             } else {
                 return Err(RemoteBuildError::invalid_config(
-                    "Direct SSH execution not yet implemented in CLI. Use --mock for testing."
+                    "Direct SSH execution not yet implemented in CLI. Use --mock for testing.",
                 ));
             };
 
@@ -321,7 +331,11 @@ async fn run_command(args: &Args) -> Result<(), RemoteBuildError> {
 
             let test_desc = name.as_deref().unwrap_or("all tests");
             if !args.json {
-                println!("Running {} on {}...", test_desc, remote_build.remote_host().host);
+                println!(
+                    "Running {} on {}...",
+                    test_desc,
+                    remote_build.remote_host().host
+                );
             }
 
             let result = remote_build.test(name.as_deref(), Duration::from_secs(*timeout)).await?;
@@ -336,7 +350,11 @@ async fn run_command(args: &Args) -> Result<(), RemoteBuildError> {
                 println!("Log: {}", result.log_path.display());
             } else {
                 println!("Tests failed with exit code {}", result.exit_code);
-                println!("Log: {} ({} bytes)", result.log_path.display(), result.log_file_size().unwrap_or(0));
+                println!(
+                    "Log: {} ({} bytes)",
+                    result.log_path.display(),
+                    result.log_file_size().unwrap_or(0)
+                );
             }
         }
 
@@ -369,7 +387,10 @@ async fn run_command(args: &Args) -> Result<(), RemoteBuildError> {
             std::fs::write(output, &toml_content)?;
 
             if args.json {
-                println!(r#"{{"status": "generated", "path": "{}"}}"#, output.display());
+                println!(
+                    r#"{{"status": "generated", "path": "{}"}}"#,
+                    output.display()
+                );
             } else {
                 println!("Generated config file: {}", output.display());
             }

@@ -2186,13 +2186,7 @@ fn m7_interpose_fd_open_reflink_1gb_file() -> Result<(), Box<dyn std::error::Err
 
             // Verify file content via direct fd access
             let mut buf = vec![0u8; 1024];
-            let n = unsafe {
-                libc::read(
-                    raw_fd,
-                    buf.as_mut_ptr() as *mut libc::c_void,
-                    buf.len(),
-                )
-            };
+            let n = unsafe { libc::read(raw_fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
             assert!(n > 0);
             assert_eq!(&buf[..n as usize], &gb_content[..n as usize]);
 

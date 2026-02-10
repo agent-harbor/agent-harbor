@@ -126,10 +126,7 @@ impl OsDetectionStep {
                     "Darwin" => OperatingSystem::Macos,
                     _ => {
                         // Unknown Unix-like system, treat as Linux.
-                        tracing::warn!(
-                            "Unknown uname output '{}', treating as Linux",
-                            kernel_name
-                        );
+                        tracing::warn!("Unknown uname output '{}', treating as Linux", kernel_name);
                         OperatingSystem::Linux
                     }
                 };
@@ -337,7 +334,10 @@ mod tests {
     async fn test_detect_windows() {
         let mut mock = MockRemoteExecutor::new("test-host", "testuser");
         // uname fails on Windows.
-        mock.script_response("uname -s", ScriptedResponse::failure(1, "command not found"));
+        mock.script_response(
+            "uname -s",
+            ScriptedResponse::failure(1, "command not found"),
+        );
         // PowerShell succeeds.
         mock.script_response(
             "powershell -Command \"Write-Output Windows\"",
@@ -364,7 +364,10 @@ mod tests {
     async fn test_detect_unknown_fails() {
         let mut mock = MockRemoteExecutor::new("test-host", "testuser");
         // Both uname and PowerShell fail.
-        mock.script_response("uname -s", ScriptedResponse::failure(1, "command not found"));
+        mock.script_response(
+            "uname -s",
+            ScriptedResponse::failure(1, "command not found"),
+        );
         mock.script_response(
             "powershell -Command \"Write-Output Windows\"",
             ScriptedResponse::failure(1, "command not found"),
@@ -399,8 +402,7 @@ mod tests {
         assert!(step.detected_os().await.is_none());
 
         // Set manually.
-        step.set_detected_os(DetectedOs::new(OperatingSystem::Linux, "Linux"))
-            .await;
+        step.set_detected_os(DetectedOs::new(OperatingSystem::Linux, "Linux")).await;
 
         let detected = step.detected_os().await.unwrap();
         assert_eq!(detected.os, OperatingSystem::Linux);

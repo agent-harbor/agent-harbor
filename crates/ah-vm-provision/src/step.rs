@@ -387,8 +387,11 @@ mod tests {
         assert!(failed.is_failure());
         assert_eq!(failed.status, StepStatus::Failed);
 
-        let unsupported =
-            StepResult::unsupported("TestStep", "Not supported on Windows", Duration::from_millis(10));
+        let unsupported = StepResult::unsupported(
+            "TestStep",
+            "Not supported on Windows",
+            Duration::from_millis(10),
+        );
         assert!(!unsupported.is_success());
         assert!(!unsupported.is_failure());
         assert_eq!(unsupported.status, StepStatus::Unsupported);
@@ -396,7 +399,11 @@ mod tests {
 
     #[test]
     fn test_step_result_display() {
-        let result = StepResult::completed("NixInstall", "Installed successfully", Duration::from_secs(30));
+        let result = StepResult::completed(
+            "NixInstall",
+            "Installed successfully",
+            Duration::from_secs(30),
+        );
         let display = result.to_string();
         assert!(display.contains("completed"));
         assert!(display.contains("NixInstall"));
@@ -434,6 +441,9 @@ mod tests {
     fn test_step_progress_event_with_message() {
         let event = StepProgressEvent::new("NixInstall", StepPhase::Failed)
             .with_message("Installation script returned error");
-        assert_eq!(event.message, Some("Installation script returned error".to_string()));
+        assert_eq!(
+            event.message,
+            Some("Installation script returned error".to_string())
+        );
     }
 }

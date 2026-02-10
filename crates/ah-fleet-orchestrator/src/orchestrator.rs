@@ -47,7 +47,7 @@ use crate::selector::TestSelector;
 use crate::stage::{OrchestrationStage, StageExecutor};
 use crate::test_runner::{FleetTestResult, HostTestResult};
 
-use ah_remote_exec::{RemoteExecutor, SshConfig, SshRemoteExecutor, RemoteHost};
+use ah_remote_exec::{RemoteExecutor, RemoteHost, SshConfig, SshRemoteExecutor};
 
 /// Fleet orchestrator for multi-VM operations.
 ///
@@ -64,9 +64,7 @@ pub struct FleetOrchestrator {
 impl FleetOrchestrator {
     /// Create a new fleet orchestrator from configuration.
     pub fn new(config: FleetConfig) -> Self {
-        let concurrency = config
-            .fleet
-            .effective_concurrency(config.vms.len());
+        let concurrency = config.fleet.effective_concurrency(config.vms.len());
         let semaphore = Arc::new(Semaphore::new(concurrency));
 
         info!(
@@ -208,12 +206,15 @@ impl FleetOrchestrator {
         result.finalize();
 
         // Emit completion event
-        StageEvent::new(stages.last().copied().unwrap_or(OrchestrationStage::Connect), StagePhase::Completed)
-            .with_message(&format!(
-                "Orchestration completed: {} succeeded, {} failed",
-                result.success_count, result.failure_count
-            ))
-            .emit();
+        StageEvent::new(
+            stages.last().copied().unwrap_or(OrchestrationStage::Connect),
+            StagePhase::Completed,
+        )
+        .with_message(&format!(
+            "Orchestration completed: {} succeeded, {} failed",
+            result.success_count, result.failure_count
+        ))
+        .emit();
 
         info!(
             "Orchestration completed: {} VMs succeeded, {} VMs failed, total time: {:?}",
@@ -306,7 +307,10 @@ impl FleetOrchestrator {
         let selected_vms = selector.select(&self.config.vms);
 
         if selected_vms.is_empty() {
-            warn!("No VMs selected for test execution (selector: {})", selector.description());
+            warn!(
+                "No VMs selected for test execution (selector: {})",
+                selector.description()
+            );
             fleet_result.finalize();
             return Ok(fleet_result);
         }
@@ -334,7 +338,7 @@ impl FleetOrchestrator {
             .into_iter()
             .map(|vm| {
                 let vm_config = vm.clone();
-                let _settings = self.config.fleet.clone();  // Reserved for future timeout configuration
+                let _settings = self.config.fleet.clone(); // Reserved for future timeout configuration
                 let semaphore = Arc::clone(&self.semaphore);
                 let cmd = command.to_string();
                 let vm_results_dir = results_base.as_ref().map(|b| b.join(&vm_config.name));
@@ -456,9 +460,7 @@ impl FleetOrchestrator {
 
         info!(
             "Test run completed: {} passed, {} failed, total time: {:?}",
-            fleet_result.success_count,
-            fleet_result.failure_count,
-            fleet_result.total_duration
+            fleet_result.success_count, fleet_result.failure_count, fleet_result.total_duration
         );
 
         Ok(fleet_result)
@@ -471,23 +473,18 @@ impl FleetOrchestrator {
 /// into the remote executor's host representation.
 fn create_remote_host(vm_config: &VmConfig) -> RemoteHost {
     let mut host = match vm_config.effective_auth() {
-        ah_remote_exec::AuthMethod::KeyFile { path } => RemoteHost::with_key_file(
-            &vm_config.hostname,
-            &vm_config.username,
-            path,
-            vm_config.os,
-        ),
+        ah_remote_exec::AuthMethod::KeyFile { path } => {
+            RemoteHost::with_key_file(&vm_config.hostname, &vm_config.username, path, vm_config.os)
+        }
         ah_remote_exec::AuthMethod::Password { password } => RemoteHost::with_password(
             &vm_config.hostname,
             &vm_config.username,
             password,
             vm_config.os,
         ),
-        ah_remote_exec::AuthMethod::Agent => RemoteHost::with_agent(
-            &vm_config.hostname,
-            &vm_config.username,
-            vm_config.os,
-        ),
+        ah_remote_exec::AuthMethod::Agent => {
+            RemoteHost::with_agent(&vm_config.hostname, &vm_config.username, vm_config.os)
+        }
     };
 
     host.port = vm_config.port;
@@ -504,7 +501,8 @@ fn truncate_output(output: &str, max_len: usize) -> String {
         output.to_string()
     } else {
         // Keep the last max_len characters
-        let truncated: String = output.chars().rev().take(max_len).collect::<String>().chars().rev().collect();
+        let truncated: String =
+            output.chars().rev().take(max_len).collect::<String>().chars().rev().collect();
         format!("...[truncated]...\n{}", truncated)
     }
 }
@@ -595,9 +593,7 @@ workspace = "C:\\workspace"
     #[test]
     fn test_orchestrator_builder() {
         let config = create_test_config();
-        let orchestrator = FleetOrchestratorBuilder::new(config)
-            .with_concurrency(1)
-            .build();
+        let orchestrator = FleetOrchestratorBuilder::new(config).with_concurrency(1).build();
 
         assert_eq!(orchestrator.config.fleet.concurrency, 1);
     }

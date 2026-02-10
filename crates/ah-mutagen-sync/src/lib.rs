@@ -160,16 +160,16 @@ pub mod yaml;
 
 // Re-export commonly used types at the crate root.
 pub use config::{
-    default_remote_path, FleetSyncConfig, MutagenConfig, SyncEntry, DEFAULT_FLUSH_TIMEOUT_SECS,
-    DEFAULT_IGNORES, DEFAULT_MUTAGEN_BINARY, DEFAULT_SYNC_MODE,
+    DEFAULT_FLUSH_TIMEOUT_SECS, DEFAULT_IGNORES, DEFAULT_MUTAGEN_BINARY, DEFAULT_SYNC_MODE,
+    FleetSyncConfig, MutagenConfig, SyncEntry, default_remote_path,
 };
 pub use error::{MutagenSyncError, Result};
 pub use project::{MutagenProject, MutagenProjectBuilder};
 pub use status::{EndpointStatus, SyncState, SyncStatus};
 pub use yaml::{
-    generate_mutagen_yaml, generate_yaml_string, serialize_yaml, write_mutagen_yaml,
     IgnoreConfig, MutagenYaml, MutagenYamlBuilder, PermissionsConfig, SyncSessionBuilder,
-    SyncSessionYaml, WatchConfig,
+    SyncSessionYaml, WatchConfig, generate_mutagen_yaml, generate_yaml_string, serialize_yaml,
+    write_mutagen_yaml,
 };
 
 // Re-export domain types that are part of our public API.

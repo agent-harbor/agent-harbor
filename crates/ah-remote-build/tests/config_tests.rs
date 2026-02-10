@@ -9,8 +9,8 @@ use std::path::PathBuf;
 
 use ah_domain_types::OperatingSystem;
 use ah_remote_build::{
-    BuildProfile, HostOverride, RemoteBuildConfig,
-    DEFAULT_BUILD_COMMAND_LINUX, DEFAULT_BUILD_COMMAND_MACOS, DEFAULT_BUILD_COMMAND_WINDOWS,
+    BuildProfile, DEFAULT_BUILD_COMMAND_LINUX, DEFAULT_BUILD_COMMAND_MACOS,
+    DEFAULT_BUILD_COMMAND_WINDOWS, HostOverride, RemoteBuildConfig,
 };
 
 /// Test: BuildProfile::for_os creates correct default profiles for each OS.
@@ -65,8 +65,7 @@ fn test_command_generation() {
 /// Test: BuildProfile command generation with working directory.
 #[test]
 fn test_command_generation_with_working_dir() {
-    let profile = BuildProfile::for_os(OperatingSystem::Linux)
-        .with_working_dir("crates/my-crate");
+    let profile = BuildProfile::for_os(OperatingSystem::Linux).with_working_dir("crates/my-crate");
 
     let cmd = profile.generate_build_command("/workspace");
 
@@ -79,8 +78,11 @@ fn test_command_generation_with_working_dir() {
 /// Test: BuildProfile command generation with extra build args.
 #[test]
 fn test_command_generation_with_extra_args() {
-    let profile = BuildProfile::for_os(OperatingSystem::Linux)
-        .with_extra_build_args(vec!["--release".to_string(), "--features".to_string(), "feature1".to_string()]);
+    let profile = BuildProfile::for_os(OperatingSystem::Linux).with_extra_build_args(vec![
+        "--release".to_string(),
+        "--features".to_string(),
+        "feature1".to_string(),
+    ]);
 
     let cmd = profile.generate_build_command("/workspace");
 
@@ -201,12 +203,11 @@ fn test_config_profile_for_os() {
 /// Test: RemoteBuildConfig applies host overrides correctly.
 #[test]
 fn test_config_host_overrides() {
-    let config = RemoteBuildConfig::default()
-        .with_host_override(
-            HostOverride::new("special-linux")
-                .with_build_command("make build")
-                .with_test_command("make test")
-        );
+    let config = RemoteBuildConfig::default().with_host_override(
+        HostOverride::new("special-linux")
+            .with_build_command("make build")
+            .with_test_command("make test"),
+    );
 
     // Regular host should use default profile
     let regular = config.profile_for_host("regular-vm", OperatingSystem::Linux);
@@ -227,8 +228,14 @@ fn test_config_global_env() {
 
     let profile = config.profile_for_host("any-host", OperatingSystem::Linux);
 
-    assert_eq!(profile.env.get("GLOBAL_VAR"), Some(&"global_value".to_string()));
-    assert_eq!(profile.env.get("ANOTHER_VAR"), Some(&"another_value".to_string()));
+    assert_eq!(
+        profile.env.get("GLOBAL_VAR"),
+        Some(&"global_value".to_string())
+    );
+    assert_eq!(
+        profile.env.get("ANOTHER_VAR"),
+        Some(&"another_value".to_string())
+    );
 }
 
 /// Test: RemoteBuildConfig TOML serialization roundtrip.
@@ -255,27 +262,38 @@ fn test_host_override_env_merge() {
     profile_env.insert("PROFILE_VAR".to_string(), "profile_value".to_string());
     profile_env.insert("SHARED_VAR".to_string(), "profile_shared".to_string());
 
-    let profile = BuildProfile::new("cargo build", "cargo test")
-        .with_envs(profile_env.into_iter());
+    let profile = BuildProfile::new("cargo build", "cargo test").with_envs(profile_env.into_iter());
 
-    let override_config = HostOverride::new("test-host")
-        .with_build_command("custom build");
+    let override_config = HostOverride::new("test-host").with_build_command("custom build");
 
     // Add env to override manually
     let mut override_with_env = override_config;
-    override_with_env.env.insert("OVERRIDE_VAR".to_string(), "override_value".to_string());
-    override_with_env.env.insert("SHARED_VAR".to_string(), "override_shared".to_string());
+    override_with_env
+        .env
+        .insert("OVERRIDE_VAR".to_string(), "override_value".to_string());
+    override_with_env
+        .env
+        .insert("SHARED_VAR".to_string(), "override_shared".to_string());
 
     let merged = override_with_env.apply_to(profile);
 
     // Profile var should be preserved
-    assert_eq!(merged.env.get("PROFILE_VAR"), Some(&"profile_value".to_string()));
+    assert_eq!(
+        merged.env.get("PROFILE_VAR"),
+        Some(&"profile_value".to_string())
+    );
 
     // Override var should be added
-    assert_eq!(merged.env.get("OVERRIDE_VAR"), Some(&"override_value".to_string()));
+    assert_eq!(
+        merged.env.get("OVERRIDE_VAR"),
+        Some(&"override_value".to_string())
+    );
 
     // Shared var should be overridden
-    assert_eq!(merged.env.get("SHARED_VAR"), Some(&"override_shared".to_string()));
+    assert_eq!(
+        merged.env.get("SHARED_VAR"),
+        Some(&"override_shared".to_string())
+    );
 }
 
 /// Test: BuildProfile with_envs accepts iterator.
@@ -286,8 +304,7 @@ fn test_build_profile_with_envs() {
         ("VAR2".to_string(), "value2".to_string()),
     ];
 
-    let profile = BuildProfile::for_os(OperatingSystem::Linux)
-        .with_envs(envs);
+    let profile = BuildProfile::for_os(OperatingSystem::Linux).with_envs(envs);
 
     assert_eq!(profile.env.get("VAR1"), Some(&"value1".to_string()));
     assert_eq!(profile.env.get("VAR2"), Some(&"value2".to_string()));

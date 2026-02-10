@@ -397,9 +397,10 @@ impl RemoteBuild {
             info!("Flushing Mutagen sync...");
             let flush_start = Instant::now();
 
-            project.flush(self.config.flush_timeout()).await.map_err(|e| {
-                RemoteBuildError::sync_flush_failed(e.to_string())
-            })?;
+            project
+                .flush(self.config.flush_timeout())
+                .await
+                .map_err(|e| RemoteBuildError::sync_flush_failed(e.to_string()))?;
 
             let flush_duration = flush_start.elapsed();
             debug!("Mutagen flush completed in {:?}", flush_duration);
@@ -437,16 +438,21 @@ impl RemoteBuild {
 
     /// Create a log file for writing.
     fn create_log_file(&self, path: &Path) -> Result<std::fs::File> {
-        std::fs::File::create(path).map_err(|e| {
-            RemoteBuildError::log_file_creation_failed(path, e.to_string())
-        })
+        std::fs::File::create(path)
+            .map_err(|e| RemoteBuildError::log_file_creation_failed(path, e.to_string()))
     }
 }
 
 /// Sanitize a hostname for use in filenames.
 fn sanitize_hostname(host: &str) -> String {
     host.chars()
-        .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .map(|c| {
+            if c.is_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect()
 }
 
@@ -485,12 +491,8 @@ mod tests {
         let host = create_test_host();
         let config = RemoteBuildConfig::for_testing();
 
-        let remote_build = RemoteBuild::without_sync(
-            Box::new(mock),
-            host.clone(),
-            "/home/user/workspace",
-            config,
-        );
+        let remote_build =
+            RemoteBuild::without_sync(Box::new(mock), host.clone(), "/home/user/workspace", config);
 
         assert_eq!(remote_build.workspace_path(), "/home/user/workspace");
         assert_eq!(remote_build.remote_host().host, "test-host");
@@ -503,12 +505,8 @@ mod tests {
         let config = RemoteBuildConfig::for_testing()
             .with_log_dir(std::env::temp_dir().join("ah-remote-build-test"));
 
-        let remote_build = RemoteBuild::without_sync(
-            Box::new(mock),
-            host,
-            "/home/user/workspace",
-            config,
-        );
+        let remote_build =
+            RemoteBuild::without_sync(Box::new(mock), host, "/home/user/workspace", config);
 
         let path = remote_build.create_log_path("build").unwrap();
         assert!(path.to_string_lossy().contains("build"));
@@ -528,12 +526,8 @@ mod tests {
             .with_skip_flush(true)
             .with_log_dir(std::env::temp_dir().join("ah-remote-build-test-build"));
 
-        let remote_build = RemoteBuild::without_sync(
-            Box::new(mock),
-            host,
-            "/home/user/workspace",
-            config,
-        );
+        let remote_build =
+            RemoteBuild::without_sync(Box::new(mock), host, "/home/user/workspace", config);
 
         let result = remote_build.build(Duration::from_secs(60)).await.unwrap();
         assert!(result.is_success());
@@ -553,12 +547,8 @@ mod tests {
             .with_skip_flush(true)
             .with_log_dir(std::env::temp_dir().join("ah-remote-build-test-fail"));
 
-        let remote_build = RemoteBuild::without_sync(
-            Box::new(mock),
-            host,
-            "/home/user/workspace",
-            config,
-        );
+        let remote_build =
+            RemoteBuild::without_sync(Box::new(mock), host, "/home/user/workspace", config);
 
         let result = remote_build.build(Duration::from_secs(60)).await.unwrap();
         assert!(!result.is_success());
@@ -580,12 +570,8 @@ mod tests {
             .with_skip_flush(true)
             .with_log_dir(std::env::temp_dir().join("ah-remote-build-test-tests"));
 
-        let remote_build = RemoteBuild::without_sync(
-            Box::new(mock),
-            host,
-            "/home/user/workspace",
-            config,
-        );
+        let remote_build =
+            RemoteBuild::without_sync(Box::new(mock), host, "/home/user/workspace", config);
 
         let result = remote_build.test(None, Duration::from_secs(60)).await.unwrap();
         assert!(result.is_success());
@@ -606,12 +592,8 @@ mod tests {
             .with_skip_flush(true)
             .with_log_dir(std::env::temp_dir().join("ah-remote-build-test-named"));
 
-        let remote_build = RemoteBuild::without_sync(
-            Box::new(mock),
-            host,
-            "/home/user/workspace",
-            config,
-        );
+        let remote_build =
+            RemoteBuild::without_sync(Box::new(mock), host, "/home/user/workspace", config);
 
         let result = remote_build
             .test(Some("my_specific_test"), Duration::from_secs(60))

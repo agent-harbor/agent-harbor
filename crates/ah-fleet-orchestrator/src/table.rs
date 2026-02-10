@@ -83,16 +83,16 @@ impl BorderChars {
 
     fn unicode() -> Self {
         Self {
-            tl: "\u{256d}",  // rounded top-left
-            tr: "\u{256e}",  // rounded top-right
-            bl: "\u{2570}",  // rounded bottom-left
-            br: "\u{256f}",  // rounded bottom-right
-            h: "\u{2500}",   // horizontal
-            v: "\u{2502}",   // vertical
-            tt: "\u{252c}",  // top T
-            bt: "\u{2534}",  // bottom T
-            lt: "\u{251c}",  // left T
-            rt: "\u{2524}",  // right T
+            tl: "\u{256d}",    // rounded top-left
+            tr: "\u{256e}",    // rounded top-right
+            bl: "\u{2570}",    // rounded bottom-left
+            br: "\u{256f}",    // rounded bottom-right
+            h: "\u{2500}",     // horizontal
+            v: "\u{2502}",     // vertical
+            tt: "\u{252c}",    // top T
+            bt: "\u{2534}",    // bottom T
+            lt: "\u{251c}",    // left T
+            rt: "\u{2524}",    // right T
             cross: "\u{253c}", // cross
         }
     }
@@ -250,7 +250,6 @@ pub fn format_table(result: &FleetTestResult, style: TableStyle) -> String {
         .unwrap_or(0)
         .max(MIN_DURATION_WIDTH)
         .max(display_width("Duration"));
-
 
     // Top border
     let _ = write!(
@@ -539,7 +538,7 @@ mod tests {
         result.finalize();
 
         let summary = format_summary(&result);
-        assert!(summary.contains("1 host passed"));  // Singular
+        assert!(summary.contains("1 host passed")); // Singular
     }
 
     #[test]

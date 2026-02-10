@@ -23,8 +23,8 @@ name = "config_verification"
 path = "tests/config_verification.rs"
 
 [dependencies]
-ah-fleet-orchestrator = { workspace = true }
 ah-domain-types = { workspace = true }
+ah-fleet-orchestrator = { workspace = true }
 
 anyhow = { workspace = true }
 chrono = { workspace = true }

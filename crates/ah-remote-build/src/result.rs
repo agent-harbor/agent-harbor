@@ -125,7 +125,11 @@ impl BuildResult {
 
     /// Format a summary of the build result.
     pub fn summary(&self) -> String {
-        let status = if self.is_success() { "SUCCESS" } else { "FAILED" };
+        let status = if self.is_success() {
+            "SUCCESS"
+        } else {
+            "FAILED"
+        };
         format!(
             "{}: {} on {} ({:?}) - log: {} ({} bytes)",
             status,
@@ -286,7 +290,11 @@ impl TestResult {
 
     /// Format a summary of the test result.
     pub fn summary(&self) -> String {
-        let status = if self.is_success() { "PASSED" } else { "FAILED" };
+        let status = if self.is_success() {
+            "PASSED"
+        } else {
+            "FAILED"
+        };
         let test_desc = self.test_name.as_deref().unwrap_or("all tests");
 
         let counts = match (self.tests_passed, self.tests_failed) {
@@ -453,7 +461,8 @@ mod tests {
             0,
             Duration::from_secs(60),
             PathBuf::from("/tmp/test.log"),
-            "test result: ok. 10 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out".to_string(),
+            "test result: ok. 10 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out"
+                .to_string(),
             String::new(),
             "linux-vm".to_string(),
             "linux".to_string(),

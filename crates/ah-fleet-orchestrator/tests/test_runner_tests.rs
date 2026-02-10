@@ -13,8 +13,8 @@ use std::time::Duration;
 
 use ah_domain_types::OperatingSystem;
 use ah_fleet_orchestrator::{
-    FleetTestResult, HostTestResult, TestSelector, VmConfig,
-    format_table, format_summary, TableStyle,
+    FleetTestResult, HostTestResult, TableStyle, TestSelector, VmConfig, format_summary,
+    format_table,
 };
 use chrono::Utc;
 
@@ -25,18 +25,36 @@ use chrono::Utc;
 /// Create test VMs for selector tests.
 fn create_test_vms() -> Vec<VmConfig> {
     vec![
-        VmConfig::new("linux-vm", "192.168.1.100", "user", OperatingSystem::Linux, "/ws")
-            .with_tag("os=linux")
-            .with_tag("primary")
-            .with_tag("tier=1"),
-        VmConfig::new("macos-vm", "192.168.1.101", "user", OperatingSystem::Macos, "/ws")
-            .with_tag("os=macos")
-            .with_tag("secondary")
-            .with_tag("tier=2"),
-        VmConfig::new("windows-vm", "192.168.1.102", "admin", OperatingSystem::Windows, "C:\\ws")
-            .with_tag("os=windows")
-            .with_tag("secondary")
-            .with_tag("tier=2"),
+        VmConfig::new(
+            "linux-vm",
+            "192.168.1.100",
+            "user",
+            OperatingSystem::Linux,
+            "/ws",
+        )
+        .with_tag("os=linux")
+        .with_tag("primary")
+        .with_tag("tier=1"),
+        VmConfig::new(
+            "macos-vm",
+            "192.168.1.101",
+            "user",
+            OperatingSystem::Macos,
+            "/ws",
+        )
+        .with_tag("os=macos")
+        .with_tag("secondary")
+        .with_tag("tier=2"),
+        VmConfig::new(
+            "windows-vm",
+            "192.168.1.102",
+            "admin",
+            OperatingSystem::Windows,
+            "C:\\ws",
+        )
+        .with_tag("os=windows")
+        .with_tag("secondary")
+        .with_tag("tier=2"),
     ]
 }
 
@@ -94,7 +112,11 @@ fn test_selector_tag_tier() {
     let selector = TestSelector::tag("tier", "2");
 
     let selected = selector.select(&vms);
-    assert_eq!(selected.len(), 2, "macos-vm and windows-vm should match tier=2");
+    assert_eq!(
+        selected.len(),
+        2,
+        "macos-vm and windows-vm should match tier=2"
+    );
 
     let names: Vec<&str> = selected.iter().map(|v| v.name.as_str()).collect();
     assert!(names.contains(&"macos-vm"));
@@ -112,7 +134,11 @@ fn test_selector_simple_tag_without_key() {
     };
 
     let selected = selector.select(&vms);
-    assert_eq!(selected.len(), 2, "macos-vm and windows-vm have 'secondary' tag");
+    assert_eq!(
+        selected.len(),
+        2,
+        "macos-vm and windows-vm have 'secondary' tag"
+    );
 
     let names: Vec<&str> = selected.iter().map(|v| v.name.as_str()).collect();
     assert!(names.contains(&"macos-vm"));
@@ -252,7 +278,10 @@ fn test_aggregate_one_fail() {
 
     assert!(!result.is_success());
     assert!(result.is_failure());
-    assert_eq!(result.aggregate_exit_code, 1, "Aggregate should be non-zero when any host fails");
+    assert_eq!(
+        result.aggregate_exit_code, 1,
+        "Aggregate should be non-zero when any host fails"
+    );
     assert_eq!(result.host_count, 3);
     assert_eq!(result.success_count, 2);
     assert_eq!(result.failure_count, 1);
@@ -351,7 +380,10 @@ fn test_exit_code_one_when_any_fails() {
         Duration::from_secs(10),
         started,
     ));
-    assert_eq!(result.aggregate_exit_code, 1, "Aggregate should remain 1 after first failure");
+    assert_eq!(
+        result.aggregate_exit_code, 1,
+        "Aggregate should remain 1 after first failure"
+    );
 }
 
 #[test]
@@ -610,9 +642,7 @@ fn test_json_contains_expected_fields() {
 
 #[test]
 fn test_selector_builder_with_host() {
-    let selector = TestSelector::default()
-        .with_host("vm1")
-        .with_host("vm2");
+    let selector = TestSelector::default().with_host("vm1").with_host("vm2");
 
     assert_eq!(selector.hosts.len(), 2);
     assert!(selector.hosts.contains(&"vm1".to_string()));
@@ -621,9 +651,7 @@ fn test_selector_builder_with_host() {
 
 #[test]
 fn test_selector_builder_with_tag() {
-    let selector = TestSelector::default()
-        .with_tag("os", "linux")
-        .with_tag("env", "test");
+    let selector = TestSelector::default().with_tag("os", "linux").with_tag("env", "test");
 
     assert_eq!(selector.tags.len(), 2);
     assert!(selector.tags.contains(&"os=linux".to_string()));
@@ -642,10 +670,15 @@ fn test_selector_is_valid() {
 fn test_selector_description() {
     assert_eq!(TestSelector::all().description(), "all VMs");
     assert_eq!(TestSelector::host("vm1").description(), "hosts: [vm1]");
-    assert!(TestSelector::hosts(vec!["vm1".to_string(), "vm2".to_string()])
-        .description()
-        .contains("vm1, vm2"));
-    assert_eq!(TestSelector::tag("os", "linux").description(), "tags: [os=linux]");
+    assert!(
+        TestSelector::hosts(vec!["vm1".to_string(), "vm2".to_string()])
+            .description()
+            .contains("vm1, vm2")
+    );
+    assert_eq!(
+        TestSelector::tag("os", "linux").description(),
+        "tags: [os=linux]"
+    );
     assert_eq!(TestSelector::default().description(), "none");
 }
 
@@ -663,7 +696,13 @@ fn test_host_result_status_string() {
     let fail = HostTestResult::new("vm", OperatingSystem::Linux, 1, Duration::ZERO, started);
     assert_eq!(fail.status_string(), "FAIL");
 
-    let error = HostTestResult::execution_error("vm", OperatingSystem::Linux, "err", Duration::ZERO, started);
+    let error = HostTestResult::execution_error(
+        "vm",
+        OperatingSystem::Linux,
+        "err",
+        Duration::ZERO,
+        started,
+    );
     assert_eq!(error.status_string(), "ERROR");
 }
 

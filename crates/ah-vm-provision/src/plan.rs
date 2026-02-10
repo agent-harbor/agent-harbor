@@ -138,10 +138,7 @@ impl ProvisionPlan {
                 flake_ref: follower_config.flake_ref.clone(),
             },
             FollowerInstallModeConfig::BinaryCopy => FollowerInstallMode::BinaryCopy {
-                local_path: follower_config
-                    .local_binary_path
-                    .clone()
-                    .unwrap_or_default(),
+                local_path: follower_config.local_binary_path.clone().unwrap_or_default(),
                 remote_path: follower_config
                     .remote_binary_path
                     .clone()
@@ -287,7 +284,12 @@ impl ProvisionPlan {
 
         for (index, step) in self.steps.iter().enumerate() {
             let step_name = step.name();
-            tracing::info!("Executing step {}/{}: {}", index + 1, self.steps.len(), step_name);
+            tracing::info!(
+                "Executing step {}/{}: {}",
+                index + 1,
+                self.steps.len(),
+                step_name
+            );
 
             // Execute the step.
             let result = step.execute(executor).await?;
@@ -641,9 +643,17 @@ mod tests {
     fn test_plan_summary_from_results() {
         let results = vec![
             StepResult::completed("Step1", "Done", std::time::Duration::from_secs(1)),
-            StepResult::skipped("Step2", "Already done", std::time::Duration::from_millis(50)),
+            StepResult::skipped(
+                "Step2",
+                "Already done",
+                std::time::Duration::from_millis(50),
+            ),
             StepResult::failed("Step3", "Error", std::time::Duration::from_secs(2)),
-            StepResult::unsupported("Step4", "Not supported", std::time::Duration::from_millis(10)),
+            StepResult::unsupported(
+                "Step4",
+                "Not supported",
+                std::time::Duration::from_millis(10),
+            ),
         ];
 
         let summary = PlanSummary::from_results(results, std::time::Duration::from_secs(5));

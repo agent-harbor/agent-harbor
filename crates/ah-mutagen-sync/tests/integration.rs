@@ -71,7 +71,11 @@ impl IntegrationConfig {
             }
         };
 
-        Some(Self { host, remote_path, os })
+        Some(Self {
+            host,
+            remote_path,
+            os,
+        })
     }
 }
 
@@ -449,14 +453,14 @@ async fn test_integration_start_stop_cycle() {
 
     let temp_dir = TempDir::new().unwrap();
 
-    let config = FleetSyncConfig::new("cycle-test")
-        .with_local_path(temp_dir.path())
-        .with_entry(SyncEntry::new(
+    let config = FleetSyncConfig::new("cycle-test").with_local_path(temp_dir.path()).with_entry(
+        SyncEntry::new(
             "test-vm",
             &env_config.host,
             &env_config.remote_path,
             env_config.os,
-        ));
+        ),
+    );
 
     let project = MutagenProject::from_fleet_config(&config).unwrap();
 
@@ -490,10 +494,7 @@ async fn test_integration_start_stop_cycle() {
     let is_running = project.is_running().await.expect("Should check running");
     assert!(is_running, "Project should be running after second start");
 
-    project
-        .terminate()
-        .await
-        .expect("Second terminate should succeed");
+    project.terminate().await.expect("Second terminate should succeed");
 
     println!("Start/stop cycle test completed");
 }

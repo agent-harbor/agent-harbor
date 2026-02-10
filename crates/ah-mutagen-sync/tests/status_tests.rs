@@ -10,7 +10,7 @@
 //! - Conflict detection and reporting
 
 use ah_mutagen_sync::status::{
-    parse_status_json, parse_status_text, EndpointStatus, SyncState, SyncStatus,
+    EndpointStatus, SyncState, SyncStatus, parse_status_json, parse_status_text,
 };
 use chrono::Utc;
 
