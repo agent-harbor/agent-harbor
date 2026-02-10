@@ -129,6 +129,7 @@ async fn main() -> Result<()> {
             }
             #[cfg(unix)]
             AgentCommands::AccessPoint(ref args) => args.clone().run().await,
+            AgentCommands::Enroll(ref args) => args.clone().run().await,
             AgentCommands::Start(ref args) => {
                 let mut args = args.clone();
                 // Apply global --non-interactive flag
