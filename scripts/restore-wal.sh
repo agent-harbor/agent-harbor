@@ -44,86 +44,86 @@ STORAGE_BACKEND="${STORAGE_BACKEND:-s3}"
 
 # Logging
 log() {
-    echo "[$(date +'%Y-%m-%d %H:%M:%S')] restore-wal: $*" >&2
+  echo "[$(date +'%Y-%m-%d %H:%M:%S')] restore-wal: $*" >&2
 }
 
 error() {
-    log "ERROR: $*" >&2
+  log "ERROR: $*" >&2
 }
 
 # Validate arguments
 if [[ -z "$WAL_FILE" || -z "$TARGET_PATH" ]]; then
-    error "Usage: $0 <wal_file> <target_path>"
-    exit 1
+  error "Usage: $0 <wal_file> <target_path>"
+  exit 1
 fi
 
 log "Restoring WAL file: $WAL_FILE"
 
 # Try to restore from local archive (uncompressed)
 if [[ -f "$WAL_ARCHIVE_DIR/$WAL_FILE" ]]; then
-    log "Found WAL file in local archive (uncompressed)"
-    cp "$WAL_ARCHIVE_DIR/$WAL_FILE" "$TARGET_PATH" || {
-        error "Failed to copy WAL file from local archive"
-        exit 1
-    }
-    log "WAL file restored from local archive"
-    exit 0
+  log "Found WAL file in local archive (uncompressed)"
+  cp "$WAL_ARCHIVE_DIR/$WAL_FILE" "$TARGET_PATH" || {
+    error "Failed to copy WAL file from local archive"
+    exit 1
+  }
+  log "WAL file restored from local archive"
+  exit 0
 fi
 
 # Try to restore from local archive (compressed)
 if [[ -f "$WAL_ARCHIVE_DIR/$WAL_FILE.gz" ]]; then
-    log "Found WAL file in local archive (compressed)"
-    gunzip -c "$WAL_ARCHIVE_DIR/$WAL_FILE.gz" > "$TARGET_PATH" || {
-        error "Failed to decompress WAL file from local archive"
-        exit 1
-    }
-    log "WAL file restored from local archive (compressed)"
-    exit 0
+  log "Found WAL file in local archive (compressed)"
+  gunzip -c "$WAL_ARCHIVE_DIR/$WAL_FILE.gz" >"$TARGET_PATH" || {
+    error "Failed to decompress WAL file from local archive"
+    exit 1
+  }
+  log "WAL file restored from local archive (compressed)"
+  exit 0
 fi
 
 # Try to restore from cloud storage
 log "WAL file not found in local archive, trying cloud storage..."
 
 case "$STORAGE_BACKEND" in
-    s3)
-        if [[ -n "$AWS_S3_BUCKET" ]]; then
-            log "Downloading from S3: $AWS_S3_BUCKET"
+s3)
+  if [[ -n "$AWS_S3_BUCKET" ]]; then
+    log "Downloading from S3: $AWS_S3_BUCKET"
 
-            local aws_cmd="aws s3 cp"
-            [[ -n "${AWS_PROFILE:-}" ]] && aws_cmd="$aws_cmd --profile $AWS_PROFILE"
+    local aws_cmd="aws s3 cp"
+    [[ -n "${AWS_PROFILE:-}" ]] && aws_cmd="$aws_cmd --profile $AWS_PROFILE"
 
-            if $aws_cmd "${AWS_S3_BUCKET}/${WAL_FILE}" "$TARGET_PATH" 2>/dev/null; then
-                log "WAL file restored from S3"
-                exit 0
-            fi
+    if $aws_cmd "${AWS_S3_BUCKET}/${WAL_FILE}" "$TARGET_PATH" 2>/dev/null; then
+      log "WAL file restored from S3"
+      exit 0
+    fi
 
-            # Try compressed version
-            if $aws_cmd "${AWS_S3_BUCKET}/${WAL_FILE}.gz" "${TARGET_PATH}.gz" 2>/dev/null; then
-                gunzip -c "${TARGET_PATH}.gz" > "$TARGET_PATH" && rm -f "${TARGET_PATH}.gz"
-                log "WAL file restored from S3 (compressed)"
-                exit 0
-            fi
-        fi
-        ;;
-    rclone)
-        if [[ -n "$RCLONE_REMOTE" ]]; then
-            log "Downloading via rclone: $RCLONE_REMOTE"
+    # Try compressed version
+    if $aws_cmd "${AWS_S3_BUCKET}/${WAL_FILE}.gz" "${TARGET_PATH}.gz" 2>/dev/null; then
+      gunzip -c "${TARGET_PATH}.gz" >"$TARGET_PATH" && rm -f "${TARGET_PATH}.gz"
+      log "WAL file restored from S3 (compressed)"
+      exit 0
+    fi
+  fi
+  ;;
+rclone)
+  if [[ -n "$RCLONE_REMOTE" ]]; then
+    log "Downloading via rclone: $RCLONE_REMOTE"
 
-            if rclone copy "$RCLONE_REMOTE/$WAL_FILE" "$(dirname "$TARGET_PATH")" 2>/dev/null; then
-                mv "$(dirname "$TARGET_PATH")/$WAL_FILE" "$TARGET_PATH"
-                log "WAL file restored via rclone"
-                exit 0
-            fi
+    if rclone copy "$RCLONE_REMOTE/$WAL_FILE" "$(dirname "$TARGET_PATH")" 2>/dev/null; then
+      mv "$(dirname "$TARGET_PATH")/$WAL_FILE" "$TARGET_PATH"
+      log "WAL file restored via rclone"
+      exit 0
+    fi
 
-            # Try compressed version
-            if rclone copy "$RCLONE_REMOTE/$WAL_FILE.gz" "$(dirname "$TARGET_PATH")" 2>/dev/null; then
-                gunzip -c "$(dirname "$TARGET_PATH")/$WAL_FILE.gz" > "$TARGET_PATH"
-                rm -f "$(dirname "$TARGET_PATH")/$WAL_FILE.gz"
-                log "WAL file restored via rclone (compressed)"
-                exit 0
-            fi
-        fi
-        ;;
+    # Try compressed version
+    if rclone copy "$RCLONE_REMOTE/$WAL_FILE.gz" "$(dirname "$TARGET_PATH")" 2>/dev/null; then
+      gunzip -c "$(dirname "$TARGET_PATH")/$WAL_FILE.gz" >"$TARGET_PATH"
+      rm -f "$(dirname "$TARGET_PATH")/$WAL_FILE.gz"
+      log "WAL file restored via rclone (compressed)"
+      exit 0
+    fi
+  fi
+  ;;
 esac
 
 # WAL file not found anywhere

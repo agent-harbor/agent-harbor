@@ -232,8 +232,9 @@ async fn run_viewer_mode(ahr_path: &PathBuf, gutter: &CliGutterPosition) -> Resu
         build_session_viewer_view_model(recording_terminal_state, &config, None, &Theme::default());
 
     // Create local task manager for instruction-based task creation
-    let task_manager =
-        ah_core::create_session_viewer_task_manager().await.expect("Failed to create local task manager");
+    let task_manager = ah_core::create_session_viewer_task_manager()
+        .await
+        .expect("Failed to create local task manager");
 
     // Create event loop for the viewer (replay doesn't receive new snapshots)
     let mut event_loop =

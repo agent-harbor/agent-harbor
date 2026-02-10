@@ -141,7 +141,8 @@ async fn main() -> Result<()> {
                 args.run().await
             }
             AgentCommands::Record(args) => {
-                let deps = get_record_tui_dependencies(&cli, &config_result.config, args.headless).await?;
+                let deps =
+                    get_record_tui_dependencies(&cli, &config_result.config, args.headless).await?;
                 ah_tui::record::execute(deps, args.clone()).await
             }
             AgentCommands::Replay(args) => ah_tui::replay::execute(args.clone()).await,

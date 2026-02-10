@@ -199,12 +199,10 @@ mod tests {
         let state = RateLimitState::new(config);
 
         // Create two different tenant contexts
-        let tenant_a = TenantContext::new(
-            TenantId::new("11111111-1111-1111-1111-111111111111").unwrap()
-        );
-        let tenant_b = TenantContext::new(
-            TenantId::new("22222222-2222-2222-2222-222222222222").unwrap()
-        );
+        let tenant_a =
+            TenantContext::new(TenantId::new("11111111-1111-1111-1111-111111111111").unwrap());
+        let tenant_b =
+            TenantContext::new(TenantId::new("22222222-2222-2222-2222-222222222222").unwrap());
 
         // Build keys for both tenants
         let key_a = RateLimitState::build_rate_limit_key(Some(&tenant_a), "192.168.1.1");
@@ -217,7 +215,10 @@ mod tests {
 
         // Exhaust tenant A's rate limit
         for _ in 0..5 {
-            assert!(state.check_rate_limit(&key_a).await, "Tenant A should be allowed");
+            assert!(
+                state.check_rate_limit(&key_a).await,
+                "Tenant A should be allowed"
+            );
         }
 
         // Verify tenant A is now rate limited
@@ -243,13 +244,15 @@ mod tests {
 
     #[tokio::test]
     async fn test_rate_limit_key_format_with_tenant() {
-        let tenant = TenantContext::new(
-            TenantId::new("123e4567-e89b-12d3-a456-426614174000").unwrap()
-        );
+        let tenant =
+            TenantContext::new(TenantId::new("123e4567-e89b-12d3-a456-426614174000").unwrap());
         let key = RateLimitState::build_rate_limit_key(Some(&tenant), "10.0.0.1");
 
         assert_eq!(key, "tenant:123e4567-e89b-12d3-a456-426614174000");
-        assert!(!key.contains("10.0.0.1"), "Tenant key should not contain IP");
+        assert!(
+            !key.contains("10.0.0.1"),
+            "Tenant key should not contain IP"
+        );
     }
 
     #[tokio::test]
@@ -312,9 +315,8 @@ mod tests {
         let state = RateLimitState::new(config);
 
         let default_tenant = TenantContext::default();
-        let custom_tenant = TenantContext::new(
-            TenantId::new("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee").unwrap()
-        );
+        let custom_tenant =
+            TenantContext::new(TenantId::new("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee").unwrap());
 
         let default_key = RateLimitState::build_rate_limit_key(Some(&default_tenant), "127.0.0.1");
         let custom_key = RateLimitState::build_rate_limit_key(Some(&custom_tenant), "127.0.0.1");

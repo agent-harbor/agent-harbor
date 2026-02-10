@@ -39,14 +39,18 @@ use thiserror::Error;
 #[derive(Debug, Clone, Error)]
 pub enum TenantValidationError {
     /// Task tenant does not match executor tenant.
-    #[error("Tenant mismatch: task belongs to tenant '{task_tenant}' but executor is bound to tenant '{executor_tenant}'")]
+    #[error(
+        "Tenant mismatch: task belongs to tenant '{task_tenant}' but executor is bound to tenant '{executor_tenant}'"
+    )]
     TaskExecutorMismatch {
         task_tenant: String,
         executor_tenant: String,
     },
 
     /// Fleet tenant does not match executor tenant.
-    #[error("Fleet homogeneity violation: executor belongs to tenant '{executor_tenant}' but fleet is bound to tenant '{fleet_tenant}'")]
+    #[error(
+        "Fleet homogeneity violation: executor belongs to tenant '{executor_tenant}' but fleet is bound to tenant '{fleet_tenant}'"
+    )]
     FleetHomogeneityViolation {
         executor_tenant: String,
         fleet_tenant: String,

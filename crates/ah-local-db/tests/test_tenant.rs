@@ -76,19 +76,16 @@ async fn test_task_store_tenant_isolation() {
     assert!(tasks_b.iter().all(|t| t.prompt.starts_with("Tenant B")));
 
     // Verify task_a1 is visible to tenant A
-    let found = store_a
-        .get(&TaskId::from_string("task-a1"))
-        .await
-        .unwrap();
+    let found = store_a.get(&TaskId::from_string("task-a1")).await.unwrap();
     assert!(found.is_some());
     assert_eq!(found.unwrap().prompt, "Tenant A task 1");
 
     // Verify task_a1 is NOT visible to tenant B
-    let not_found = store_b
-        .get(&TaskId::from_string("task-a1"))
-        .await
-        .unwrap();
-    assert!(not_found.is_none(), "Tenant B should not see tenant A's task");
+    let not_found = store_b.get(&TaskId::from_string("task-a1")).await.unwrap();
+    assert!(
+        not_found.is_none(),
+        "Tenant B should not see tenant A's task"
+    );
 }
 
 /// Test that getting another tenant's record by ID returns None.
@@ -100,8 +97,10 @@ async fn test_cross_tenant_get_by_id_returns_none() {
     let db = Database::open_in_memory().await.unwrap();
 
     // Create two tenants
-    let tenant_a = TenantContext::new(TenantId::new("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa").unwrap());
-    let tenant_b = TenantContext::new(TenantId::new("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb").unwrap());
+    let tenant_a =
+        TenantContext::new(TenantId::new("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa").unwrap());
+    let tenant_b =
+        TenantContext::new(TenantId::new("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb").unwrap());
 
     // Create a task for tenant A
     let store_a = TaskStore::new(db.pool(), &tenant_a);
@@ -113,21 +112,18 @@ async fn test_cross_tenant_get_by_id_returns_none() {
     store_a.create(&task).await.unwrap();
 
     // Verify tenant A can retrieve it
-    let found = store_a
-        .get(&TaskId::from_string("task-a-secret"))
-        .await
-        .unwrap();
+    let found = store_a.get(&TaskId::from_string("task-a-secret")).await.unwrap();
     assert!(found.is_some());
 
     // Tenant B tries to access tenant A's task by ID
     let store_b = TaskStore::new(db.pool(), &tenant_b);
-    let result = store_b
-        .get(&TaskId::from_string("task-a-secret"))
-        .await
-        .unwrap();
+    let result = store_b.get(&TaskId::from_string("task-a-secret")).await.unwrap();
 
     // Should return None (not Found error) - no information leakage
-    assert!(result.is_none(), "Cross-tenant access should return None, not error");
+    assert!(
+        result.is_none(),
+        "Cross-tenant access should return None, not error"
+    );
 }
 
 /// Test that updating another tenant's record fails silently.
@@ -139,8 +135,10 @@ async fn test_cross_tenant_update_fails() {
     let db = Database::open_in_memory().await.unwrap();
 
     // Create two tenants
-    let tenant_a = TenantContext::new(TenantId::new("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa").unwrap());
-    let tenant_b = TenantContext::new(TenantId::new("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb").unwrap());
+    let tenant_a =
+        TenantContext::new(TenantId::new("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa").unwrap());
+    let tenant_b =
+        TenantContext::new(TenantId::new("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb").unwrap());
 
     // Create a task for tenant A
     let store_a = TaskStore::new(db.pool(), &tenant_a);
@@ -164,18 +162,14 @@ async fn test_cross_tenant_update_fails() {
         .await;
 
     // The update should fail because tenant B can't see the task
-    assert!(
-        update_result.is_err(),
-        "Cross-tenant update should fail"
-    );
+    assert!(update_result.is_err(), "Cross-tenant update should fail");
 
     // Verify the task was NOT modified
-    let unchanged = store_a
-        .get(&TaskId::from_string("task-a1"))
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(unchanged.status, "pending", "Task status should be unchanged");
+    let unchanged = store_a.get(&TaskId::from_string("task-a1")).await.unwrap().unwrap();
+    assert_eq!(
+        unchanged.status, "pending",
+        "Task status should be unchanged"
+    );
 }
 
 /// Test that deleting another tenant's record fails silently.
@@ -187,8 +181,10 @@ async fn test_cross_tenant_delete_fails() {
     let db = Database::open_in_memory().await.unwrap();
 
     // Create two tenants
-    let tenant_a = TenantContext::new(TenantId::new("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa").unwrap());
-    let tenant_b = TenantContext::new(TenantId::new("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb").unwrap());
+    let tenant_a =
+        TenantContext::new(TenantId::new("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa").unwrap());
+    let tenant_b =
+        TenantContext::new(TenantId::new("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb").unwrap());
 
     // Create a task for tenant A
     let store_a = TaskStore::new(db.pool(), &tenant_a);
@@ -207,11 +203,11 @@ async fn test_cross_tenant_delete_fails() {
     assert!(delete_result.is_ok(), "Delete should succeed silently");
 
     // Verify the task still exists for tenant A
-    let still_exists = store_a
-        .get(&TaskId::from_string("task-a1"))
-        .await
-        .unwrap();
-    assert!(still_exists.is_some(), "Task should still exist for tenant A");
+    let still_exists = store_a.get(&TaskId::from_string("task-a1")).await.unwrap();
+    assert!(
+        still_exists.is_some(),
+        "Task should still exist for tenant A"
+    );
 }
 
 /// Test that INSERT automatically uses tenant_id from TenantContext.
@@ -249,9 +245,8 @@ async fn test_insert_uses_tenant_from_context() {
     assert!(found.is_some());
 
     // Verify the task is NOT visible through a different tenant context
-    let other_tenant = TenantContext::new(
-        TenantId::new("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb").unwrap()
-    );
+    let other_tenant =
+        TenantContext::new(TenantId::new("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb").unwrap());
     let other_store = TaskStore::new(db.pool(), &other_tenant);
     let not_found = other_store.get(&TaskId::from_string("task-1")).await.unwrap();
     assert!(not_found.is_none());

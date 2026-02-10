@@ -16,7 +16,10 @@
 # Or run interactively:
 #   nix run .#checks.x86_64-linux.ah-postgresql-replication-test.driverInteractive
 
-{ pkgs ? import <nixpkgs> { }, system ? builtins.currentSystem }:
+{
+  pkgs ? import <nixpkgs> { },
+  system ? builtins.currentSystem,
+}:
 
 let
   # Import the nixosTest function from nixpkgs
@@ -63,7 +66,8 @@ let
     echo "Replication configuration tests passed!"
   '';
 
-in makeTest {
+in
+makeTest {
   name = "agent-harbor-postgresql-replication";
 
   meta = with pkgs.lib; {
@@ -73,48 +77,50 @@ in makeTest {
 
   nodes = {
     # Primary PostgreSQL server with replication enabled
-    primary = { config, pkgs, ... }: {
-      imports = [
-        ../ah-postgresql.nix
-      ];
+    primary =
+      { config, pkgs, ... }:
+      {
+        imports = [
+          ../ah-postgresql.nix
+        ];
 
-      services.agent-harbor.postgresql = {
-        enable = true;
-        package = pkgs.postgresql_16;
-
-        database = {
-          name = "agent_harbor";
-          user = "agent-harbor";
-          port = 5432;
-          maxConnections = 100;
-          enableSSL = false; # Disabled for test simplicity
-        };
-
-        replication = {
+        services.agent-harbor.postgresql = {
           enable = true;
-          replicationUser = "replication";
-          maxWalSenders = 10;
-          walKeepSize = "1GB";
+          package = pkgs.postgresql_16;
 
-          replicas = [
-            {
-              name = "replica_01";
-              host = "192.168.1.101";
-              connectionString = "postgres://replica-01:5432/agent_harbor";
-              maxLagBytes = 10485760; # 10MB
-              maxLagSeconds = 60;
-            }
-            {
-              name = "replica_02";
-              host = "192.168.1.102";
-              connectionString = "postgres://replica-02:5432/agent_harbor";
-              maxLagBytes = 10485760; # 10MB
-              maxLagSeconds = 60;
-            }
-          ];
+          database = {
+            name = "agent_harbor";
+            user = "agent-harbor";
+            port = 5432;
+            maxConnections = 100;
+            enableSSL = false; # Disabled for test simplicity
+          };
+
+          replication = {
+            enable = true;
+            replicationUser = "replication";
+            maxWalSenders = 10;
+            walKeepSize = "1GB";
+
+            replicas = [
+              {
+                name = "replica_01";
+                host = "192.168.1.101";
+                connectionString = "postgres://replica-01:5432/agent_harbor";
+                maxLagBytes = 10485760; # 10MB
+                maxLagSeconds = 60;
+              }
+              {
+                name = "replica_02";
+                host = "192.168.1.102";
+                connectionString = "postgres://replica-02:5432/agent_harbor";
+                maxLagBytes = 10485760; # 10MB
+                maxLagSeconds = 60;
+              }
+            ];
+          };
         };
       };
-    };
   };
 
   testScript = ''

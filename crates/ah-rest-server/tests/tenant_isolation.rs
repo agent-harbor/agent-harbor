@@ -18,10 +18,9 @@ use std::net::TcpListener;
 use std::time::Duration;
 
 use ah_rest_server::{
-    DeploymentMode, Server, ServerConfig,
-    mock_dependencies::MockServerDependencies,
+    DeploymentMode, Server, ServerConfig, mock_dependencies::MockServerDependencies,
 };
-use jsonwebtoken::{encode, EncodingKey, Header};
+use jsonwebtoken::{EncodingKey, Header, encode};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use tokio::task::JoinHandle;
@@ -55,12 +54,8 @@ async fn spawn_server_with_config(config: ServerConfig) -> (String, JoinHandle<(
     let mut config = config;
     config.bind_addr = addr;
 
-    let deps = MockServerDependencies::new(config.clone())
-        .await
-        .expect("mock deps");
-    let server = Server::with_state(config, deps.into_state())
-        .await
-        .expect("server");
+    let deps = MockServerDependencies::new(config.clone()).await.expect("mock deps");
+    let server = Server::with_state(config, deps.into_state()).await.expect("server");
     let bind = format!("http://{}", addr);
 
     let handle = tokio::spawn(async move {
@@ -264,7 +259,8 @@ async fn test_jwt_missing_tenant_id_returns_403() {
     let message = body.get("message").and_then(|v| v.as_str()).unwrap_or("");
     assert!(
         message.contains("tenant_id"),
-        "Error message should mention missing tenant_id: {}", message
+        "Error message should mention missing tenant_id: {}",
+        message
     );
 
     handle.abort();
@@ -324,11 +320,8 @@ async fn test_health_endpoints_exempt_from_tenant_middleware() {
 
     // Health endpoints should work without authentication
     for endpoint in &["/api/v1/healthz", "/api/v1/readyz", "/api/v1/version"] {
-        let response = client
-            .get(format!("{}{}", base_url, endpoint))
-            .send()
-            .await
-            .expect("request");
+        let response =
+            client.get(format!("{}{}", base_url, endpoint)).send().await.expect("request");
 
         assert_eq!(
             response.status().as_u16(),
@@ -489,7 +482,7 @@ async fn test_api_list_only_shows_tenant_tasks() {
 // - specs/Public/Multi-Tenant-Access-Point.status.org (M5 section)
 
 use ah_rest_server::middleware::tenant_validation::{
-    validate_fleet_homogeneity, validate_task_executor_tenant, TenantValidationError,
+    TenantValidationError, validate_fleet_homogeneity, validate_task_executor_tenant,
 };
 
 /// M5-T1: test_executor_enrollment_requires_tenant
@@ -610,10 +603,7 @@ async fn test_executor_list_returns_tenant_id() {
         let tenant_id = executor.get("tenantId");
         // In single-user mode, tenant_id should be the default tenant
         if let Some(tid) = tenant_id {
-            assert!(
-                tid.is_string(),
-                "tenantId should be a string when present"
-            );
+            assert!(tid.is_string(), "tenantId should be a string when present");
         }
     }
 
@@ -625,8 +615,8 @@ async fn test_executor_list_returns_tenant_id() {
 /// Verifies that enrollment records include the tenant_id.
 #[test]
 fn test_enrollment_record_includes_tenant() {
-    use ah_followerd::{enroll, enroll_default_tenant, DEFAULT_TENANT_ID};
     use ah_domain_types::{FleetHost, OperatingSystem, TransportMethod};
+    use ah_followerd::{DEFAULT_TENANT_ID, enroll, enroll_default_tenant};
 
     let host = FleetHost {
         name: "test-executor".to_string(),
@@ -863,12 +853,24 @@ async fn test_cross_tenant_api_fuzzing() {
         ("123e4567-e89b-12d3-a456-42661417400", "short UUID"),
         ("123e4567-e89b-12d3-a456-4266141740000", "long UUID"),
         // Injection attempts
-        ("123e4567-e89b-12d3-a456-426614174000; DROP TABLE", "SQL in UUID"),
+        (
+            "123e4567-e89b-12d3-a456-426614174000; DROP TABLE",
+            "SQL in UUID",
+        ),
         ("../../../etc/passwd", "path traversal"),
-        ("%00123e4567-e89b-12d3-a456-426614174000", "null byte prefix"),
-        ("123e4567-e89b-12d3-a456-426614174000%00", "null byte suffix"),
+        (
+            "%00123e4567-e89b-12d3-a456-426614174000",
+            "null byte prefix",
+        ),
+        (
+            "123e4567-e89b-12d3-a456-426614174000%00",
+            "null byte suffix",
+        ),
         // Unicode confusion
-        ("\u{FF11}23e4567-e89b-12d3-a456-426614174000", "fullwidth digit"),
+        (
+            "\u{FF11}23e4567-e89b-12d3-a456-426614174000",
+            "fullwidth digit",
+        ),
     ];
 
     for (malicious_tenant, description) in &tenant_fuzzing_payloads {
@@ -946,8 +948,8 @@ async fn test_rate_limit_per_tenant_isolation() {
 
     use ah_local_db::TenantContext;
     use ah_local_db::TenantId;
-    use ah_rest_server::middleware::rate_limit::RateLimitState;
     use ah_rest_server::config::RateLimitConfig;
+    use ah_rest_server::middleware::rate_limit::RateLimitState;
 
     // Create a rate limiter with a very low limit for testing
     let config = RateLimitConfig {
@@ -957,12 +959,10 @@ async fn test_rate_limit_per_tenant_isolation() {
     let state = RateLimitState::new(config);
 
     // Create tenant contexts
-    let tenant_a = TenantContext::new(
-        TenantId::new("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa").unwrap()
-    );
-    let tenant_b = TenantContext::new(
-        TenantId::new("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb").unwrap()
-    );
+    let tenant_a =
+        TenantContext::new(TenantId::new("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa").unwrap());
+    let tenant_b =
+        TenantContext::new(TenantId::new("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb").unwrap());
 
     // Build keys using the public API
     let key_a = RateLimitState::build_rate_limit_key(Some(&tenant_a), "10.0.0.1");
@@ -977,7 +977,10 @@ async fn test_rate_limit_per_tenant_isolation() {
     for _ in 0..3 {
         assert!(state.check_rate_limit(&key_a).await);
     }
-    assert!(!state.check_rate_limit(&key_a).await, "Tenant A should be rate limited");
+    assert!(
+        !state.check_rate_limit(&key_a).await,
+        "Tenant A should be rate limited"
+    );
 
     // Tenant B should NOT be affected
     assert!(

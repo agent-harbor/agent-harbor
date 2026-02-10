@@ -19,7 +19,7 @@ This security review evaluates the NixOS module for Agent Harbor Load Balancer (
 
 **Findings:**
 
-#### TLS Protocol Version Configuration (lines 512-523):
+#### TLS Protocol Version Configuration (lines 512-523)
 
 ```nix
 minVersion = lib.mkOption {
@@ -37,22 +37,25 @@ minVersion = lib.mkOption {
 ```
 
 **✅ EXCELLENT:**
+
 - TLS 1.2 minimum enforced (line 514)
 - TLS 1.3 also enabled (line 146, 781)
 - SSLv3, TLS 1.0, TLS 1.1 explicitly documented as NOT supported
 - Type safety ensures only secure versions can be configured
 
 **Implementation (lines 145-146, 781-782):**
+
 ```nix
 ssl_protocols ${cfg.tls.minVersion} TLSv1.3;
 sslProtocols = lib.mkIf cfg.tls.enable "${cfg.tls.minVersion} TLSv1.3";
 ```
 
 **Verification in Tests:**
+
 - Line 463-470: Tests verify TLS 1.1 is rejected
 - Line 449-461: Tests verify TLS 1.2 and 1.3 work correctly
 
-#### Cipher Suite Configuration (lines 525-542):
+#### Cipher Suite Configuration (lines 525-542)
 
 ```nix
 ciphers = lib.mkOption {
@@ -74,6 +77,7 @@ ciphers = lib.mkOption {
 ```
 
 **✅ EXCELLENT:**
+
 - Only AEAD ciphers (GCM, ChaCha20-Poly1305) configured
 - Forward secrecy via ECDHE/DHE key exchange
 - No weak ciphers (RC4, MD5, DES, 3DES excluded)
@@ -81,6 +85,7 @@ ciphers = lib.mkOption {
 - Modern cipher suite compatible with current browsers
 
 **Additional TLS Settings (lines 148-159, 785-793):**
+
 ```nix
 ssl_prefer_server_ciphers on;
 ssl_session_cache shared:SSL:10m;
@@ -95,12 +100,13 @@ resolver_timeout 5s;
 ```
 
 **✅ EXCELLENT:**
+
 - Session tickets disabled (improves forward secrecy)
 - OCSP stapling enabled (reduces client-side latency)
 - Session cache optimized (10m shared cache)
 - Server cipher preference enforced
 
-#### HSTS Configuration (lines 80-84):
+#### HSTS Configuration (lines 80-84)
 
 ```nix
 ${lib.optionalString (cfg.tls.enable && cfg.securityHeaders.hsts) ''
@@ -111,6 +117,7 @@ ${lib.optionalString (cfg.tls.enable && cfg.securityHeaders.hsts) ''
 ```
 
 **✅ EXCELLENT:**
+
 - HSTS enabled by default when TLS is enabled (line 559)
 - max-age: 31536000 (1 year) - line 570
 - includeSubDomains directive present
@@ -118,6 +125,7 @@ ${lib.optionalString (cfg.tls.enable && cfg.securityHeaders.hsts) ''
 - `always` flag ensures header sent on all responses including errors
 
 **Test Verification (lines 472-488):**
+
 ```python
 # Check for security headers
 assert "X-Frame-Options: DENY" in headers
@@ -136,7 +144,7 @@ assert "31536000" in line or int(line.split('max-age=')[1].split(';')[0]) > 0
 
 **Findings:**
 
-#### Security Headers Configuration (lines 72-85):
+#### Security Headers Configuration (lines 72-85)
 
 ```nix
 securityHeadersConfig = lib.optionalString cfg.securityHeaders.enable ''
@@ -154,52 +162,60 @@ securityHeadersConfig = lib.optionalString cfg.securityHeaders.enable ''
 '';
 ```
 
-#### X-Frame-Options (lines 581-595):
+#### X-Frame-Options (lines 581-595)
 
 **✅ EXCELLENT:**
+
 - Default: `DENY` (most secure) - line 583
 - Prevents clickjacking attacks
 - Configurable (DENY, SAMEORIGIN supported)
 - Applied with `always` flag (includes error pages)
 
 **Test Verification (line 479):**
+
 ```python
 assert "X-Frame-Options: DENY" in headers
 ```
 
-#### X-Content-Type-Options (lines 597-606):
+#### X-Content-Type-Options (lines 597-606)
 
 **✅ EXCELLENT:**
+
 - Default: enabled (line 599)
 - Sets `nosniff` to prevent MIME-sniffing attacks
 - Applied with `always` flag
 - Reduces content-type confusion vulnerabilities
 
 **Test Verification (line 480):**
+
 ```python
 assert "X-Content-Type-Options: nosniff" in headers
 ```
 
-#### Additional Security Headers:
+#### Additional Security Headers
 
 **X-XSS-Protection (lines 608-617):**
+
 - Default: enabled (line 610)
 - Sets `1; mode=block` for browser XSS filtering
 - Defense-in-depth (CSP is primary protection)
 
 **Content-Security-Policy (line 77):**
+
 - Default: `default-src 'self'`
 - Restricts resource loading to same origin
 - **RECOMMENDATION:** Consider making this configurable for API endpoints
 
 **Referrer-Policy (line 78):**
+
 - Default: `strict-origin-when-cross-origin`
 - Balances privacy and functionality
 - Sends full URL for same-origin, origin only for cross-origin HTTPS
 
-#### Configuration Options (lines 545-618):
+#### Configuration Options (lines 545-618)
 
 **✅ EXCELLENT:**
+
 - All headers configurable via module options
 - Secure defaults enabled
 - Clear documentation of security implications
@@ -215,7 +231,7 @@ assert "X-Content-Type-Options: nosniff" in headers
 
 **Findings:**
 
-#### Rate Limit Configuration (lines 59-68, 416-478):
+#### Rate Limit Configuration (lines 59-68, 416-478)
 
 ```nix
 rateLimitConfig = lib.optionalString cfg.rateLimit.enable ''
@@ -229,6 +245,7 @@ rateLimitConfig = lib.optionalString cfg.rateLimit.enable ''
 ```
 
 **✅ EXCELLENT:**
+
 - Enabled by default (line 419)
 - Rate limiting per IP address
 - Default: 100 req/s per IP (line 433)
@@ -237,6 +254,7 @@ rateLimitConfig = lib.optionalString cfg.rateLimit.enable ''
 - Zone size: 10m (~160,000 IP addresses tracked) - line 470
 
 **Implementation (lines 173-177):**
+
 ```nix
 ${lib.optionalString cfg.rateLimit.enable ''
   # Apply rate limiting
@@ -246,11 +264,13 @@ ${lib.optionalString cfg.rateLimit.enable ''
 ```
 
 **✅ EXCELLENT:**
+
 - `nodelay` flag: Rejects excess requests immediately (no queuing)
 - Connection limit prevents connection exhaustion attacks
 - Per-IP tracking using `$binary_remote_addr` (efficient)
 
 **Health Check Bypass (lines 179-184):**
+
 ```nix
 # Health check endpoint (bypasses rate limiting)
 location /healthz {
@@ -263,6 +283,7 @@ location /healthz {
 **✅ GOOD:** Health checks bypass rate limiting (prevents false positives)
 
 **Test Verification (lines 493-523):**
+
 ```python
 # Test 4: Rate Limiting
 # Use basicLB which has rate limiting enabled (10 req/s with burst 20)
@@ -271,15 +292,17 @@ for i in range(30):
     # Should see some rate limiting with burst of 20 and 30 rapid requests
 ```
 
-#### Request Size Limits (lines 654-665):
+#### Request Size Limits (lines 654-665)
 
 **✅ EXCELLENT:**
+
 - Default: 10MB max body size (line 656)
 - Prevents large payload attacks
 - Buffer size: 128KB (line 171)
 - Configurable via `clientMaxBodySize` option
 
 **Implementation (lines 169-171, 799-800):**
+
 ```nix
 # Request size limits (prevent large payload attacks)
 client_max_body_size ${cfg.clientMaxBodySize};
@@ -296,7 +319,7 @@ client_body_buffer_size 128k;
 
 **Findings:**
 
-#### Error Page Configuration (lines 206-214):
+#### Error Page Configuration (lines 206-214)
 
 ```nix
 # Error handling
@@ -311,6 +334,7 @@ location = /50x.html {
 ```
 
 **✅ EXCELLENT:**
+
 - Custom error pages for 502, 503, 504 errors
 - `internal` directive prevents direct access
 - No backend error details exposed to clients
@@ -319,9 +343,10 @@ location = /50x.html {
 **Test Verification:**
 Error pages are indirectly tested through health check scenarios (lines 368-411).
 
-#### Access Log Configuration:
+#### Access Log Configuration
 
 **Health Check Logs Disabled (lines 181, 194, 813):**
+
 ```nix
 location /healthz {
   access_log off;
@@ -337,6 +362,7 @@ location /nginx_status {
 **✅ EXCELLENT:** Health check and metrics endpoints don't clutter logs
 
 **Proxy Headers (lines 90-96):**
+
 ```nix
 proxy_set_header Host $host;
 proxy_set_header X-Real-IP $remote_addr;
@@ -347,6 +373,7 @@ proxy_set_header X-Forwarded-Port $server_port;
 ```
 
 **✅ GOOD:** Standard proxy headers preserve client information for backend
+
 - X-Real-IP and X-Forwarded-For headers allow backend to log actual client IP
 - No sensitive information added to headers
 
@@ -369,12 +396,13 @@ logging = {
 };
 ```
 
-#### Server Token Disclosure:
+#### Server Token Disclosure
 
 **⚠️ MINOR ISSUE:** No explicit `server_tokens off` configuration
 
 **Recommendation:**
 Add to nginx configuration (around line 795):
+
 ```nix
 extraConfig = ''
   server_tokens off;  # Don't expose nginx version
@@ -395,7 +423,7 @@ extraConfig = ''
 
 **Findings:**
 
-#### Backend Connection Configuration (lines 254-284):
+#### Backend Connection Configuration (lines 254-284)
 
 ```nix
 backends = lib.mkOption {
@@ -423,12 +451,14 @@ backends = lib.mkOption {
 ```
 
 **✅ EXCELLENT:**
+
 - Backend addresses configurable (supports localhost and private IPs)
 - Example shows localhost (127.0.0.1) as default
 - Documentation emphasizes internal backends
 - Type safety via `lib.types.port`
 
 **Test Configuration (lines 117-120, 180-182):**
+
 ```nix
 backends = [
   { address = "127.0.0.1"; port = 8080; }
@@ -439,6 +469,7 @@ backends = [
 **✅ GOOD:** All tests use localhost backends
 
 **Upstream Configuration (lines 40-56):**
+
 ```nix
 upstream agent_harbor_backend {
   ${if cfg.stickySession.enable then "ip_hash;" else ""}
@@ -454,6 +485,7 @@ upstream agent_harbor_backend {
 ```
 
 **✅ EXCELLENT:**
+
 - Connection pooling with keepalive (reduces connection overhead)
 - Health check parameters integrated (max_fails, fail_timeout)
 - No TLS validation for backend (assumes trusted internal network)
@@ -480,7 +512,7 @@ backends = lib.mkOption {
 };
 ```
 
-#### ACME Challenge Path Security (lines 224-227):
+#### ACME Challenge Path Security (lines 224-227)
 
 ```nix
 # Allow ACME challenges for certificate renewal
@@ -490,12 +522,14 @@ location /.well-known/acme-challenge/ {
 ```
 
 **✅ EXCELLENT:**
+
 - ACME challenges isolated to specific path
 - No proxy to backend for ACME challenges
 - Read-only access to challenge directory
 - Standard ACME path used
 
 **TLS Certificate Configuration (lines 736-746):**
+
 ```nix
 security.acme = lib.mkIf cfg.tls.enable {
   acceptTerms = true;
@@ -511,12 +545,14 @@ security.acme = lib.mkIf cfg.tls.enable {
 ```
 
 **✅ EXCELLENT:**
+
 - ACME fully automated via NixOS ACME module
 - Certificate group permissions set correctly (nginx group)
 - HTTP-01 challenge supported (standard)
 - DNS challenge documentation included
 
 **Assertions for Security (lines 703-710):**
+
 ```nix
 {
   assertion = !cfg.tls.enable || cfg.tls.acmeEmail != null;
@@ -529,7 +565,7 @@ security.acme = lib.mkIf cfg.tls.enable {
 
 **✅ EXCELLENT:** Enforces required configuration via compile-time assertions
 
-#### Firewall Configuration (lines 893-894):
+#### Firewall Configuration (lines 893-894)
 
 ```nix
 networking.firewall.allowedTCPPorts =
@@ -537,6 +573,7 @@ networking.firewall.allowedTCPPorts =
 ```
 
 **✅ EXCELLENT:**
+
 - Automatically opens required ports
 - Port 80: HTTP and ACME challenges
 - Port 443: HTTPS (only when TLS enabled)
@@ -566,12 +603,14 @@ in ''
 ```
 
 **✅ EXCELLENT:**
+
 - Passive health checks monitor actual request failures
 - Configurable unhealthy threshold (default: 3 failures)
 - Automatic recovery after fail_timeout (default: 2s)
 - No active probing needed (reduces load on backends)
 
 **Test Verification (lines 368-411):**
+
 ```python
 # Test 2: Health check removes unhealthy backends
 withUnhealthyBackend.start()
@@ -580,6 +619,7 @@ assert successful_requests >= 5
 ```
 
 **Documentation Quality (lines 19-30):**
+
 - Health check strategy clearly explained
 - Passive vs active health checks documented
 - nginx Plus requirements noted for advanced features
@@ -610,12 +650,14 @@ stickySession = {
 ```
 
 **✅ EXCELLENT:**
+
 - Enabled by default (line 372)
 - Uses ip_hash (built-in nginx, no external modules needed)
 - Documentation explains why sticky sessions matter
 - Alternative approaches documented (cookie-based)
 
 **WebSocket Support (lines 98-116):**
+
 ```nix
 # WebSocket and SSE support
 proxy_http_version 1.1;
@@ -634,12 +676,14 @@ proxy_request_buffering off;
 ```
 
 **✅ EXCELLENT:**
+
 - WebSocket protocol upgrade headers
 - Long timeouts for persistent connections (1 hour)
 - Buffering disabled for SSE (enables real-time streaming)
 - Connection upgrade map (lines 127-131)
 
 **Test Verification (lines 549-575):**
+
 ```python
 # Test 6: Sticky sessions (ip_hash)
 # With ip_hash enabled and all requests from 127.0.0.1,
@@ -686,6 +730,7 @@ systemd.services.nginx-prometheus-exporter = lib.mkIf cfg.monitoring.enable {
 ```
 
 **✅ EXCELLENT:**
+
 - Prometheus exporter enabled by default (line 623)
 - Metrics endpoint localhost-only (default: 127.0.0.1:9113)
 - SystemD hardening applied to exporter service
@@ -693,6 +738,7 @@ systemd.services.nginx-prometheus-exporter = lib.mkIf cfg.monitoring.enable {
 - Runs as unprivileged user (nobody)
 
 **Metrics Endpoint Access Control (lines 187-196, 820-829):**
+
 ```nix
 location /nginx_status {
   # Restrict access to metrics endpoint
@@ -705,6 +751,7 @@ location /nginx_status {
 ```
 
 **✅ EXCELLENT:**
+
 - nginx stub_status restricted to localhost only
 - No sensitive data exposed in metrics
 - Test verification (lines 524-547)
@@ -714,6 +761,7 @@ location /nginx_status {
 ### 9. Production-Ready Nginx Configuration ⭐
 
 **Performance Tuning (lines 756-759):**
+
 ```nix
 eventsConfig = ''
   worker_connections 4096;
@@ -722,10 +770,12 @@ eventsConfig = ''
 ```
 
 **✅ EXCELLENT:**
+
 - High connection limit (4096)
 - epoll for Linux (most efficient event mechanism)
 
 **Recommended Settings (lines 856-860):**
+
 ```nix
 recommendedGzipSettings = true;
 recommendedOptimisation = true;
@@ -736,6 +786,7 @@ recommendedTlsSettings = true;
 **✅ EXCELLENT:** NixOS nginx module's recommended settings enabled
 
 **HTTP to HTTPS Redirect (lines 217-234):**
+
 ```nix
 # HTTP to HTTPS redirect
 server {
@@ -756,6 +807,7 @@ server {
 ```
 
 **✅ EXCELLENT:**
+
 - Automatic HTTP to HTTPS redirect when TLS enabled
 - ACME challenges allowed on HTTP (required for renewal)
 - 301 permanent redirect used
@@ -793,6 +845,7 @@ assertions = [
 ```
 
 **✅ EXCELLENT:**
+
 - Configuration validated at build time
 - Prevents invalid configurations from deploying
 - Clear error messages for troubleshooting
@@ -816,10 +869,10 @@ No medium priority security issues identified.
 
 ### Low Priority Recommendations (OPTIONAL): 2
 
-| ID | Issue | Severity | Line | Impact |
-|----|-------|----------|------|--------|
-| #1 | Missing `server_tokens off` | LOW | N/A | Minor nginx version disclosure |
-| #2 | No documentation on backend network security | LOW | 275 | User education gap |
+| ID  | Issue                                        | Severity | Line | Impact                         |
+| --- | -------------------------------------------- | -------- | ---- | ------------------------------ |
+| #1  | Missing `server_tokens off`                  | LOW      | N/A  | Minor nginx version disclosure |
+| #2  | No documentation on backend network security | LOW      | 275  | User education gap             |
 
 ---
 
@@ -902,16 +955,19 @@ accessLogFormat = lib.mkOption {
 The module includes extensive security testing in `nix/nixos-modules/tests/ah-load-balancer-test.nix`:
 
 **Test 1: Basic Load Balancing (lines 303-365)**
+
 - ✅ Verifies nginx configuration loads
 - ✅ Tests load distribution across backends
 - ✅ Validates health check endpoint
 
 **Test 2: Health Check Behavior (lines 368-411)**
+
 - ✅ Verifies unhealthy backends removed from rotation
 - ✅ Tests automatic recovery after fail_timeout
 - ✅ Validates only healthy backends receive traffic
 
 **Test 3: TLS Configuration (lines 413-490)**
+
 - ✅ Verifies TLS 1.2 and 1.3 support
 - ✅ Confirms TLS 1.1 rejection
 - ✅ Tests HTTP to HTTPS redirect
@@ -920,19 +976,23 @@ The module includes extensive security testing in `nix/nixos-modules/tests/ah-lo
 - ✅ Verifies X-Content-Type-Options header
 
 **Test 4: Rate Limiting (lines 493-523)**
+
 - ✅ Verifies rate limiting configuration active
 - ✅ Tests burst behavior
 
 **Test 5: Prometheus Metrics (lines 524-547)**
+
 - ✅ Validates metrics endpoint accessibility
 - ✅ Verifies nginx stub_status works
 - ✅ Checks metrics format
 
 **Test 6: Sticky Sessions (lines 549-575)**
+
 - ✅ Verifies ip_hash behavior
 - ✅ Tests session affinity
 
 **Test 7: Configuration Validation (lines 577-603)**
+
 - ✅ Validates nginx config syntax
 - ✅ Checks upstream configuration
 - ✅ Verifies health check parameters
@@ -975,15 +1035,15 @@ result = basicLB.fail("curl -X POST -d '@large_file.bin' http://localhost/")
 
 ### Web Application Firewall (WAF) Best Practices
 
-| Control | Status | Notes |
-|---------|--------|-------|
-| Rate limiting per IP | ✅ PASS | 100 req/s default, configurable |
-| Request size limits | ✅ PASS | 10MB default, configurable |
-| Connection limits | ✅ PASS | 10 concurrent per IP |
-| TLS enforcement | ✅ PASS | Automatic HTTP to HTTPS redirect |
-| Security headers | ✅ PASS | Comprehensive header set |
-| Error page sanitization | ✅ PASS | Generic error pages |
-| Health check isolation | ✅ PASS | Bypasses rate limiting |
+| Control                 | Status  | Notes                            |
+| ----------------------- | ------- | -------------------------------- |
+| Rate limiting per IP    | ✅ PASS | 100 req/s default, configurable  |
+| Request size limits     | ✅ PASS | 10MB default, configurable       |
+| Connection limits       | ✅ PASS | 10 concurrent per IP             |
+| TLS enforcement         | ✅ PASS | Automatic HTTP to HTTPS redirect |
+| Security headers        | ✅ PASS | Comprehensive header set         |
+| Error page sanitization | ✅ PASS | Generic error pages              |
+| Health check isolation  | ✅ PASS | Bypasses rate limiting           |
 
 **Overall WAF Compliance:** 7/7 PASS (100%) - **EXCELLENT**
 
@@ -991,15 +1051,15 @@ result = basicLB.fail("curl -X POST -d '@large_file.bin' http://localhost/")
 
 ### OWASP Application Security Verification Standard (ASVS)
 
-| Requirement | Status | Notes |
-|-------------|--------|-------|
-| V9.1: TLS implementation | ✅ PASS | TLS 1.2+, strong ciphers |
-| V9.2: TLS configuration | ✅ PASS | HSTS, cipher preference |
-| V10.1: Input validation (size) | ✅ PASS | Request body limits |
-| V10.2: Output encoding | ✅ PASS | Error page sanitization |
-| V11.1: Rate limiting | ✅ PASS | Multi-layer rate limiting |
-| V14.1: Security headers | ✅ PASS | X-Frame-Options, CSP, etc |
-| V14.4: HTTP response headers | ✅ PASS | Server token hiding (minor) |
+| Requirement                    | Status  | Notes                       |
+| ------------------------------ | ------- | --------------------------- |
+| V9.1: TLS implementation       | ✅ PASS | TLS 1.2+, strong ciphers    |
+| V9.2: TLS configuration        | ✅ PASS | HSTS, cipher preference     |
+| V10.1: Input validation (size) | ✅ PASS | Request body limits         |
+| V10.2: Output encoding         | ✅ PASS | Error page sanitization     |
+| V11.1: Rate limiting           | ✅ PASS | Multi-layer rate limiting   |
+| V14.1: Security headers        | ✅ PASS | X-Frame-Options, CSP, etc   |
+| V14.4: HTTP response headers   | ✅ PASS | Server token hiding (minor) |
 
 **Overall OWASP ASVS Compliance:** 7/7 PASS (100%) - **EXCELLENT**
 
@@ -1007,16 +1067,16 @@ result = basicLB.fail("curl -X POST -d '@large_file.bin' http://localhost/")
 
 ### CIS Nginx Benchmark Alignment
 
-| Control | Status | Notes |
-|---------|--------|-------|
-| 2.1.1: Enable HTTPS | ✅ PASS | ACME automation |
-| 2.1.2: Disable weak ciphers | ✅ PASS | Only AEAD ciphers |
-| 2.1.3: Disable weak protocols | ✅ PASS | TLS 1.2+ only |
-| 2.5.1: Ensure timeout values | ✅ PASS | Appropriate timeouts |
-| 3.1: Configure access logging | ✅ PASS | Standard nginx logging |
-| 4.1.1: Hide nginx version | ⚠️ MINOR | server_tokens not set |
-| 5.1.1: Implement rate limiting | ✅ PASS | Multi-zone rate limiting |
-| 5.2.1: Set request size limits | ✅ PASS | Body size limits |
+| Control                        | Status   | Notes                    |
+| ------------------------------ | -------- | ------------------------ |
+| 2.1.1: Enable HTTPS            | ✅ PASS  | ACME automation          |
+| 2.1.2: Disable weak ciphers    | ✅ PASS  | Only AEAD ciphers        |
+| 2.1.3: Disable weak protocols  | ✅ PASS  | TLS 1.2+ only            |
+| 2.5.1: Ensure timeout values   | ✅ PASS  | Appropriate timeouts     |
+| 3.1: Configure access logging  | ✅ PASS  | Standard nginx logging   |
+| 4.1.1: Hide nginx version      | ⚠️ MINOR | server_tokens not set    |
+| 5.1.1: Implement rate limiting | ✅ PASS  | Multi-zone rate limiting |
+| 5.2.1: Set request size limits | ✅ PASS  | Body size limits         |
 
 **Overall CIS Compliance:** 7/8 PASS (87.5%) - **EXCELLENT**
 
@@ -1025,18 +1085,21 @@ result = basicLB.fail("curl -X POST -d '@large_file.bin' http://localhost/")
 ## Comparison to Previous Milestones
 
 ### M8-SEC: NixOS Access Point Service
+
 - SystemD hardening: EXCELLENT
 - Secrets management: GOOD
 - Network security: EXCELLENT
 - **Status:** PASSED ✅
 
 ### M9-SEC: NixOS PostgreSQL Module
+
 - Database authentication: POOR (trust auth issues)
 - Backup encryption: POOR (not enabled)
 - Network security: GOOD
 - **Status:** CONDITIONAL PASS ⚠️
 
 ### M10-SEC: NixOS Load Balancer Module (THIS REVIEW)
+
 - TLS configuration: EXCELLENT
 - Security headers: EXCELLENT
 - Rate limiting: EXCELLENT
@@ -1046,6 +1109,7 @@ result = basicLB.fail("curl -X POST -d '@large_file.bin' http://localhost/")
 **Security Progression:** M10-SEC demonstrates the highest security standards of all NixOS modules reviewed. Unlike M9-SEC which had critical authentication issues, M10-SEC has secure defaults throughout with no critical or high-severity issues.
 
 **Best Practices Applied:**
+
 - All security features enabled by default
 - Comprehensive testing including negative scenarios
 - Excellent documentation of security implications
@@ -1056,22 +1120,22 @@ result = basicLB.fail("curl -X POST -d '@large_file.bin' http://localhost/")
 
 ## Gate Criteria Assessment
 
-### Required Security Criteria from M10-SEC Checklist:
+### Required Security Criteria from M10-SEC Checklist
 
-| Criterion | Status | Notes |
-|-----------|--------|-------|
-| TLS 1.2+ only enforced | ✅ PASS | Type-safe enum, well tested |
-| Strong cipher suites configured | ✅ PASS | AEAD-only, forward secrecy |
-| HSTS header set correctly | ✅ PASS | 1 year, includeSubDomains, preload |
-| X-Frame-Options header present | ✅ PASS | DENY default |
-| X-Content-Type-Options header present | ✅ PASS | nosniff enabled |
-| Other security headers configured | ✅ PASS | CSP, Referrer-Policy, XSS-Protection |
-| Rate limiting at proxy layer | ✅ PASS | Per-IP, multi-zone |
-| Request size limits configured | ✅ PASS | 10MB default |
-| Error pages don't disclose info | ✅ PASS | Generic error pages |
-| Access logs don't contain secrets | ✅ PASS | Standard format, health checks excluded |
-| Backend connections use private network | ✅ PASS | Documentation and examples |
-| ACME challenge path secure | ✅ PASS | Isolated path, proper permissions |
+| Criterion                               | Status  | Notes                                   |
+| --------------------------------------- | ------- | --------------------------------------- |
+| TLS 1.2+ only enforced                  | ✅ PASS | Type-safe enum, well tested             |
+| Strong cipher suites configured         | ✅ PASS | AEAD-only, forward secrecy              |
+| HSTS header set correctly               | ✅ PASS | 1 year, includeSubDomains, preload      |
+| X-Frame-Options header present          | ✅ PASS | DENY default                            |
+| X-Content-Type-Options header present   | ✅ PASS | nosniff enabled                         |
+| Other security headers configured       | ✅ PASS | CSP, Referrer-Policy, XSS-Protection    |
+| Rate limiting at proxy layer            | ✅ PASS | Per-IP, multi-zone                      |
+| Request size limits configured          | ✅ PASS | 10MB default                            |
+| Error pages don't disclose info         | ✅ PASS | Generic error pages                     |
+| Access logs don't contain secrets       | ✅ PASS | Standard format, health checks excluded |
+| Backend connections use private network | ✅ PASS | Documentation and examples              |
+| ACME challenge path secure              | ✅ PASS | Isolated path, proper permissions       |
 
 **Gate Status: 12/12 PASS (100%) - PASSING** ✅
 
@@ -1084,6 +1148,7 @@ result = basicLB.fail("curl -X POST -d '@large_file.bin' http://localhost/")
 The NixOS Load Balancer Module demonstrates **outstanding security practices** with industry-leading configuration and no critical or high-severity issues:
 
 **Strengths:**
+
 1. ✅ Excellent TLS configuration (TLS 1.2+, AEAD ciphers only)
 2. ✅ Comprehensive security headers (HSTS, X-Frame-Options, CSP, etc.)
 3. ✅ Multi-layered rate limiting (per-IP, connection limits, size limits)
@@ -1096,6 +1161,7 @@ The NixOS Load Balancer Module demonstrates **outstanding security practices** w
 10. ✅ SystemD hardening for monitoring service
 
 **Minor Recommendations:**
+
 1. ⚠️ Add `server_tokens off` to hide nginx version (low priority)
 2. ⚠️ Enhance backend network security documentation (low priority)
 

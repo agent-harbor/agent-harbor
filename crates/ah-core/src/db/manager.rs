@@ -168,14 +168,20 @@ impl DatabaseManager {
     }
 
     /// Create a new task launch params record (legacy).
-    pub async fn create_task_record(&self, task_record: &TaskLaunchParamsRecord) -> crate::Result<i64> {
+    pub async fn create_task_record(
+        &self,
+        task_record: &TaskLaunchParamsRecord,
+    ) -> crate::Result<i64> {
         let tenant = TenantContext::default();
         let task_store = TaskLaunchParamsStore::new(self.db.pool(), &tenant);
         Ok(task_store.insert(task_record).await?)
     }
 
     /// Create a filesystem snapshot record.
-    pub async fn create_fs_snapshot(&self, snapshot_record: &FsSnapshotRecord) -> crate::Result<i64> {
+    pub async fn create_fs_snapshot(
+        &self,
+        snapshot_record: &FsSnapshotRecord,
+    ) -> crate::Result<i64> {
         let tenant = TenantContext::default();
         let snapshot_store = FsSnapshotStore::new(self.db.pool(), &tenant);
         Ok(snapshot_store.insert(snapshot_record).await?)

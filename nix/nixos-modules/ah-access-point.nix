@@ -17,56 +17,67 @@
 #
 # See specs/Public/Multi-Tenant-Access-Point.status.org for design details.
 
-{ config, lib, pkgs, ... }:
+{
+  config,
+  lib,
+  pkgs,
+  ...
+}:
 
 let
   cfg = config.services.agent-harbor.access-point;
 
   # Generate TOML configuration file from Nix options
-  configFile = pkgs.writeText "ah-access-point.toml" (lib.generators.toINI {} {
-    server = {
-      port = cfg.settings.port;
-      database_path = cfg.settings.databaseUrl;
-      cors = cfg.settings.enableCors;
-      deployment_mode = if cfg.settings.deploymentMode == "multi-tenant"
-                       then "multi_tenant"
-                       else "single_user";
-    } // lib.optionalAttrs (cfg.settings.bindAddress != null) {
-      bind_addr = cfg.settings.bindAddress;
-    };
+  configFile = pkgs.writeText "ah-access-point.toml" (
+    lib.generators.toINI { } {
+      server = {
+        port = cfg.settings.port;
+        database_path = cfg.settings.databaseUrl;
+        cors = cfg.settings.enableCors;
+        deployment_mode =
+          if cfg.settings.deploymentMode == "multi-tenant" then "multi_tenant" else "single_user";
+      }
+      // lib.optionalAttrs (cfg.settings.bindAddress != null) {
+        bind_addr = cfg.settings.bindAddress;
+      };
 
-    execution = {
-      sandbox_enabled = cfg.settings.execution.sandboxEnabled;
-      fs_snapshots_enabled = cfg.settings.execution.fsSnapshotsEnabled;
-    } // lib.optionalAttrs (cfg.settings.execution.allowedWorkspacePrefixes != []) {
-      allowed_workspace_prefixes = cfg.settings.execution.allowedWorkspacePrefixes;
-    } // lib.optionalAttrs (cfg.settings.execution.defaultAgent != null) {
-      default_agent = cfg.settings.execution.defaultAgent;
-    } // lib.optionalAttrs (cfg.settings.execution.defaultModel != null) {
-      default_model = cfg.settings.execution.defaultModel;
-    } // lib.optionalAttrs (cfg.settings.execution.defaultWorkingCopyMode != null) {
-      default_working_copy_mode = cfg.settings.execution.defaultWorkingCopyMode;
-    };
+      execution = {
+        sandbox_enabled = cfg.settings.execution.sandboxEnabled;
+        fs_snapshots_enabled = cfg.settings.execution.fsSnapshotsEnabled;
+      }
+      // lib.optionalAttrs (cfg.settings.execution.allowedWorkspacePrefixes != [ ]) {
+        allowed_workspace_prefixes = cfg.settings.execution.allowedWorkspacePrefixes;
+      }
+      // lib.optionalAttrs (cfg.settings.execution.defaultAgent != null) {
+        default_agent = cfg.settings.execution.defaultAgent;
+      }
+      // lib.optionalAttrs (cfg.settings.execution.defaultModel != null) {
+        default_model = cfg.settings.execution.defaultModel;
+      }
+      // lib.optionalAttrs (cfg.settings.execution.defaultWorkingCopyMode != null) {
+        default_working_copy_mode = cfg.settings.execution.defaultWorkingCopyMode;
+      };
 
-    acp = {
-      enabled = cfg.settings.acp.enable;
-    } // lib.optionalAttrs (cfg.settings.acp.port != null) {
-      bind_addr = "127.0.0.1:${toString cfg.settings.acp.port}";
-    };
+      acp = {
+        enabled = cfg.settings.acp.enable;
+      }
+      // lib.optionalAttrs (cfg.settings.acp.port != null) {
+        bind_addr = "127.0.0.1:${toString cfg.settings.acp.port}";
+      };
 
-    rate_limit = {
-      requests_per_second = cfg.settings.rateLimit.requestsPerSecond;
-      burst_size = cfg.settings.rateLimit.burstSize;
-    };
-  });
+      rate_limit = {
+        requests_per_second = cfg.settings.rateLimit.requestsPerSecond;
+        burst_size = cfg.settings.rateLimit.burstSize;
+      };
+    }
+  );
 
   # Environment variables for runtime configuration
   # Secrets should be injected via environment variables, not config files
-  environmentFile = if cfg.secretsFile != null
-                   then cfg.secretsFile
-                   else null;
+  environmentFile = if cfg.secretsFile != null then cfg.secretsFile else null;
 
-in {
+in
+{
   options.services.agent-harbor.access-point = {
     enable = lib.mkEnableOption "Agent Harbor Access Point service";
 
@@ -141,10 +152,12 @@ in {
       };
 
       deploymentMode = lib.mkOption {
-        type = lib.types.enum [ "single-user" "multi-tenant" ];
-        default = if lib.hasPrefix "postgres" cfg.settings.databaseUrl
-                  then "multi-tenant"
-                  else "single-user";
+        type = lib.types.enum [
+          "single-user"
+          "multi-tenant"
+        ];
+        default =
+          if lib.hasPrefix "postgres" cfg.settings.databaseUrl then "multi-tenant" else "single-user";
         defaultText = lib.literalExpression ''
           Auto-detected from databaseUrl:
           - PostgreSQL URLs default to "multi-tenant"
@@ -172,8 +185,11 @@ in {
       execution = {
         allowedWorkspacePrefixes = lib.mkOption {
           type = lib.types.listOf lib.types.str;
-          default = [];
-          example = [ "/tmp/" "/var/lib/agent-harbor/workspaces/" ];
+          default = [ ];
+          example = [
+            "/tmp/"
+            "/var/lib/agent-harbor/workspaces/"
+          ];
           description = ''
             Allowed workspace path prefixes for safety validation.
 
@@ -414,8 +430,9 @@ in {
         '';
       }
       {
-        assertion = cfg.settings.execution.allowedWorkspacePrefixes != [] ||
-                   cfg.settings.deploymentMode == "single-user";
+        assertion =
+          cfg.settings.execution.allowedWorkspacePrefixes != [ ]
+          || cfg.settings.deploymentMode == "single-user";
         message = ''
           Multi-tenant deployments should set execution.allowedWorkspacePrefixes
           to prevent workspace path confusion attacks.
@@ -437,7 +454,7 @@ in {
       createHome = true;
     };
 
-    users.groups.${cfg.group} = {};
+    users.groups.${cfg.group} = { };
 
     # State directory with proper permissions
     systemd.tmpfiles.rules = [
@@ -450,8 +467,10 @@ in {
       description = "Agent Harbor Access Point";
       documentation = [ "https://github.com/blocksense-network/agent-harbor" ];
 
-      after = [ "network.target" ]
-           ++ lib.optional (lib.hasPrefix "postgres" cfg.settings.databaseUrl) "postgresql.service";
+      after = [
+        "network.target"
+      ]
+      ++ lib.optional (lib.hasPrefix "postgres" cfg.settings.databaseUrl) "postgresql.service";
       wants = [ "network-online.target" ];
       wantedBy = [ "multi-user.target" ];
 
@@ -498,10 +517,18 @@ in {
         ReadWritePaths = [ cfg.stateDir ] ++ cfg.settings.execution.allowedWorkspacePrefixes;
 
         # Network access
-        RestrictAddressFamilies = [ "AF_INET" "AF_INET6" "AF_UNIX" ];
+        RestrictAddressFamilies = [
+          "AF_INET"
+          "AF_INET6"
+          "AF_UNIX"
+        ];
 
         # System calls
-        SystemCallFilter = [ "@system-service" "~@privileged" "~@resources" ];
+        SystemCallFilter = [
+          "@system-service"
+          "~@privileged"
+          "~@resources"
+        ];
         SystemCallErrorNumber = "EPERM";
 
         # Capabilities

@@ -411,7 +411,8 @@ impl AuditQuery {
             denied_only: true,
             limit,
             ..Default::default()
-        }).await
+        })
+        .await
     }
 
     /// List events for a specific path prefix.
@@ -424,7 +425,8 @@ impl AuditQuery {
             path_prefix: Some(path_prefix.to_string()),
             limit,
             ..Default::default()
-        }).await
+        })
+        .await
     }
 
     /// Delete audit events older than a given timestamp.

@@ -263,10 +263,10 @@ mod tests {
     fn test_tenant_id_rejects_invalid() {
         // Invalid formats should be rejected
         let invalid_inputs = vec![
-            "",                    // Empty string
-            "not-a-uuid",          // Non-UUID string
-            "123",                 // Too short
-            "123e4567-e89b-12d3",  // Incomplete UUID
+            "",                   // Empty string
+            "not-a-uuid",         // Non-UUID string
+            "123",                // Too short
+            "123e4567-e89b-12d3", // Incomplete UUID
             // Note: "123e4567e89b12d3a456426614174000" is actually valid (UUID without hyphens)
             "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx", // Invalid hex
             "zzzzzzzz-zzzz-zzzz-zzzz-zzzzzzzzzzzz", // Non-hex characters
@@ -315,23 +315,28 @@ mod tests {
         let context = TenantContext::new(tenant_id.clone());
 
         assert_eq!(context.tenant_id(), &tenant_id);
-        assert_eq!(context.tenant_id().as_str(), "123e4567-e89b-12d3-a456-426614174000");
+        assert_eq!(
+            context.tenant_id().as_str(),
+            "123e4567-e89b-12d3-a456-426614174000"
+        );
     }
 
     #[test]
     fn test_tenant_context_default() {
         let context = TenantContext::default();
         assert_eq!(context.tenant_id().as_str(), DEFAULT_TENANT_ID);
-        assert_eq!(context.tenant_id().as_str(), "00000000-0000-0000-0000-000000000000");
+        assert_eq!(
+            context.tenant_id().as_str(),
+            "00000000-0000-0000-0000-000000000000"
+        );
     }
 
     #[test]
     fn test_tenant_context_equality() {
         let ctx1 = TenantContext::new(TenantId::default());
         let ctx2 = TenantContext::default();
-        let ctx3 = TenantContext::new(
-            TenantId::new("123e4567-e89b-12d3-a456-426614174000").unwrap()
-        );
+        let ctx3 =
+            TenantContext::new(TenantId::new("123e4567-e89b-12d3-a456-426614174000").unwrap());
 
         assert_eq!(ctx1, ctx2);
         assert_ne!(ctx1, ctx3);
@@ -339,9 +344,8 @@ mod tests {
 
     #[test]
     fn test_tenant_context_clone() {
-        let ctx1 = TenantContext::new(
-            TenantId::new("123e4567-e89b-12d3-a456-426614174000").unwrap()
-        );
+        let ctx1 =
+            TenantContext::new(TenantId::new("123e4567-e89b-12d3-a456-426614174000").unwrap());
         let ctx2 = ctx1.clone();
         assert_eq!(ctx1, ctx2);
     }

@@ -20,7 +20,10 @@
 # Or run interactively:
 #   nix run .#checks.x86_64-linux.ah-load-balancer-test.driverInteractive
 
-{ pkgs ? import <nixpkgs> { }, system ? builtins.currentSystem }:
+{
+  pkgs ? import <nixpkgs> { },
+  system ? builtins.currentSystem,
+}:
 
 let
   # Import the nixosTest function from nixpkgs
@@ -28,76 +31,81 @@ let
 
   # Simple HTTP server that responds with its port number
   # This allows us to verify load balancing is working
-  mockBackendServer = port: pkgs.writeShellScript "mock-backend-${toString port}" ''
-    PORT=${toString port}
+  mockBackendServer =
+    port:
+    pkgs.writeShellScript "mock-backend-${toString port}" ''
+      PORT=${toString port}
 
-    # Simple HTTP server using Python
-    ${pkgs.python3}/bin/python3 -c "
-    from http.server import HTTPServer, BaseHTTPRequestHandler
-    import json
-    import time
+      # Simple HTTP server using Python
+      ${pkgs.python3}/bin/python3 -c "
+      from http.server import HTTPServer, BaseHTTPRequestHandler
+      import json
+      import time
 
-    class Handler(BaseHTTPRequestHandler):
-        def log_message(self, format, *args):
-            # Log to stderr so we can see it in test output
-            print(f'Backend $PORT: {format % args}')
+      class Handler(BaseHTTPRequestHandler):
+          def log_message(self, format, *args):
+              # Log to stderr so we can see it in test output
+              print(f'Backend $PORT: {format % args}')
 
-        def do_GET(self):
-            if self.path == '/healthz' or self.path == '/health':
-                self.send_response(200)
-                self.send_header('Content-Type', 'application/json')
-                self.end_headers()
-                response = json.dumps({
-                    'status': 'healthy',
-                    'port': $PORT,
-                    'timestamp': int(time.time())
-                })
-                self.wfile.write(response.encode())
-            elif self.path == '/':
-                self.send_response(200)
-                self.send_header('Content-Type', 'application/json')
-                self.end_headers()
-                response = json.dumps({
-                    'message': 'Hello from backend',
-                    'port': $PORT,
-                    'timestamp': int(time.time())
-                })
-                self.wfile.write(response.encode())
-            else:
-                self.send_response(404)
-                self.end_headers()
+          def do_GET(self):
+              if self.path == '/healthz' or self.path == '/health':
+                  self.send_response(200)
+                  self.send_header('Content-Type', 'application/json')
+                  self.end_headers()
+                  response = json.dumps({
+                      'status': 'healthy',
+                      'port': $PORT,
+                      'timestamp': int(time.time())
+                  })
+                  self.wfile.write(response.encode())
+              elif self.path == '/':
+                  self.send_response(200)
+                  self.send_header('Content-Type', 'application/json')
+                  self.end_headers()
+                  response = json.dumps({
+                      'message': 'Hello from backend',
+                      'port': $PORT,
+                      'timestamp': int(time.time())
+                  })
+                  self.wfile.write(response.encode())
+              else:
+                  self.send_response(404)
+                  self.end_headers()
 
-    httpd = HTTPServer(('127.0.0.1', $PORT), Handler)
-    print(f'Mock backend server listening on port $PORT', flush=True)
-    httpd.serve_forever()
-    "
-  '';
+      httpd = HTTPServer(('127.0.0.1', $PORT), Handler)
+      print(f'Mock backend server listening on port $PORT', flush=True)
+      httpd.serve_forever()
+      "
+    '';
 
   # Unhealthy backend that always returns 500
-  unhealthyBackendServer = port: pkgs.writeShellScript "unhealthy-backend-${toString port}" ''
-    PORT=${toString port}
+  unhealthyBackendServer =
+    port:
+    pkgs.writeShellScript "unhealthy-backend-${toString port}" ''
+      PORT=${toString port}
 
-    ${pkgs.python3}/bin/python3 -c "
-    from http.server import HTTPServer, BaseHTTPRequestHandler
+      ${pkgs.python3}/bin/python3 -c "
+      from http.server import HTTPServer, BaseHTTPRequestHandler
 
-    class Handler(BaseHTTPRequestHandler):
-        def log_message(self, format, *args):
-            print(f'Unhealthy backend $PORT: {format % args}')
+      class Handler(BaseHTTPRequestHandler):
+          def log_message(self, format, *args):
+              print(f'Unhealthy backend $PORT: {format % args}')
 
-        def do_GET(self):
-            # Always return 500 (simulate unhealthy backend)
-            self.send_response(500)
-            self.send_header('Content-Type', 'text/plain')
-            self.end_headers()
-            self.wfile.write(b'Internal Server Error')
+          def do_GET(self):
+              # Always return 500 (simulate unhealthy backend)
+              self.send_response(500)
+              self.send_header('Content-Type', 'text/plain')
+              self.end_headers()
+              self.wfile.write(b'Internal Server Error')
 
-    httpd = HTTPServer(('127.0.0.1', $PORT), Handler)
-    print(f'Unhealthy backend server listening on port $PORT', flush=True)
-    httpd.serve_forever()
-    "
-  '';
+      httpd = HTTPServer(('127.0.0.1', $PORT), Handler)
+      print(f'Unhealthy backend server listening on port $PORT', flush=True)
+      httpd.serve_forever()
+      "
+    '';
 
-in makeTest {
+in
+makeTest {
   name = "agent-harbor-load-balancer";
 
   meta = with pkgs.lib; {
@@ -107,192 +115,213 @@ in makeTest {
 
   nodes = {
     # Test basic load balancing with HTTP (no TLS)
-    basicLB = { config, pkgs, ... }: {
-      imports = [ ../ah-load-balancer.nix ];
+    basicLB =
+      { config, pkgs, ... }:
+      {
+        imports = [ ../ah-load-balancer.nix ];
 
-      services.agent-harbor.load-balancer = {
-        enable = true;
-        domain = "test.local";
-
-        backends = [
-          { address = "127.0.0.1"; port = 8080; }
-          { address = "127.0.0.1"; port = 8081; }
-        ];
-
-        healthCheck = {
+        services.agent-harbor.load-balancer = {
           enable = true;
-          timeout = "2s";
-          unhealthyThreshold = 3;
+          domain = "test.local";
+
+          backends = [
+            {
+              address = "127.0.0.1";
+              port = 8080;
+            }
+            {
+              address = "127.0.0.1";
+              port = 8081;
+            }
+          ];
+
+          healthCheck = {
+            enable = true;
+            timeout = "2s";
+            unhealthyThreshold = 3;
+          };
+
+          stickySession = {
+            enable = true;
+          };
+
+          rateLimit = {
+            enable = true;
+            requestsPerSecond = 10;
+            burst = 20;
+          };
+
+          tls = {
+            enable = false; # Disable TLS for basic test
+          };
+
+          monitoring = {
+            enable = true;
+            port = 9113;
+          };
         };
 
-        stickySession = {
-          enable = true;
+        # Start mock backend servers
+        systemd.services.mock-backend-8080 = {
+          description = "Mock backend server on port 8080";
+          after = [ "network.target" ];
+          wantedBy = [ "multi-user.target" ];
+          serviceConfig = {
+            Type = "simple";
+            ExecStart = "${mockBackendServer 8080}";
+            Restart = "always";
+          };
         };
 
-        rateLimit = {
-          enable = true;
-          requestsPerSecond = 10;
-          burst = 20;
-        };
-
-        tls = {
-          enable = false;  # Disable TLS for basic test
-        };
-
-        monitoring = {
-          enable = true;
-          port = 9113;
+        systemd.services.mock-backend-8081 = {
+          description = "Mock backend server on port 8081";
+          after = [ "network.target" ];
+          wantedBy = [ "multi-user.target" ];
+          serviceConfig = {
+            Type = "simple";
+            ExecStart = "${mockBackendServer 8081}";
+            Restart = "always";
+          };
         };
       };
-
-      # Start mock backend servers
-      systemd.services.mock-backend-8080 = {
-        description = "Mock backend server on port 8080";
-        after = [ "network.target" ];
-        wantedBy = [ "multi-user.target" ];
-        serviceConfig = {
-          Type = "simple";
-          ExecStart = "${mockBackendServer 8080}";
-          Restart = "always";
-        };
-      };
-
-      systemd.services.mock-backend-8081 = {
-        description = "Mock backend server on port 8081";
-        after = [ "network.target" ];
-        wantedBy = [ "multi-user.target" ];
-        serviceConfig = {
-          Type = "simple";
-          ExecStart = "${mockBackendServer 8081}";
-          Restart = "always";
-        };
-      };
-    };
 
     # Test load balancing with unhealthy backend
-    withUnhealthyBackend = { config, pkgs, ... }: {
-      imports = [ ../ah-load-balancer.nix ];
+    withUnhealthyBackend =
+      { config, pkgs, ... }:
+      {
+        imports = [ ../ah-load-balancer.nix ];
 
-      services.agent-harbor.load-balancer = {
-        enable = true;
-        domain = "test.local";
-
-        backends = [
-          { address = "127.0.0.1"; port = 8080; }  # Healthy
-          { address = "127.0.0.1"; port = 8082; }  # Unhealthy (will fail)
-        ];
-
-        healthCheck = {
+        services.agent-harbor.load-balancer = {
           enable = true;
-          timeout = "2s";
-          unhealthyThreshold = 2;  # Mark unhealthy after 2 failures
+          domain = "test.local";
+
+          backends = [
+            {
+              address = "127.0.0.1";
+              port = 8080;
+            } # Healthy
+            {
+              address = "127.0.0.1";
+              port = 8082;
+            } # Unhealthy (will fail)
+          ];
+
+          healthCheck = {
+            enable = true;
+            timeout = "2s";
+            unhealthyThreshold = 2; # Mark unhealthy after 2 failures
+          };
+
+          stickySession.enable = false; # Disable for this test
+          rateLimit.enable = false; # Disable for this test
+          tls.enable = false;
+          monitoring.enable = false;
         };
 
-        stickySession.enable = false;  # Disable for this test
-        rateLimit.enable = false;  # Disable for this test
-        tls.enable = false;
-        monitoring.enable = false;
-      };
+        # Healthy backend
+        systemd.services.mock-backend-8080 = {
+          description = "Healthy backend server";
+          after = [ "network.target" ];
+          wantedBy = [ "multi-user.target" ];
+          serviceConfig = {
+            Type = "simple";
+            ExecStart = "${mockBackendServer 8080}";
+            Restart = "always";
+          };
+        };
 
-      # Healthy backend
-      systemd.services.mock-backend-8080 = {
-        description = "Healthy backend server";
-        after = [ "network.target" ];
-        wantedBy = [ "multi-user.target" ];
-        serviceConfig = {
-          Type = "simple";
-          ExecStart = "${mockBackendServer 8080}";
-          Restart = "always";
+        # Unhealthy backend (always returns 500)
+        systemd.services.unhealthy-backend-8082 = {
+          description = "Unhealthy backend server";
+          after = [ "network.target" ];
+          wantedBy = [ "multi-user.target" ];
+          serviceConfig = {
+            Type = "simple";
+            ExecStart = "${unhealthyBackendServer 8082}";
+            Restart = "always";
+          };
         };
       };
-
-      # Unhealthy backend (always returns 500)
-      systemd.services.unhealthy-backend-8082 = {
-        description = "Unhealthy backend server";
-        after = [ "network.target" ];
-        wantedBy = [ "multi-user.target" ];
-        serviceConfig = {
-          Type = "simple";
-          ExecStart = "${unhealthyBackendServer 8082}";
-          Restart = "always";
-        };
-      };
-    };
 
     # Test TLS configuration with self-signed certificate
-    withTLS = { config, pkgs, ... }: {
-      imports = [ ../ah-load-balancer.nix ];
+    withTLS =
+      { config, pkgs, ... }:
+      {
+        imports = [ ../ah-load-balancer.nix ];
 
-      # Generate self-signed certificate for testing
-      systemd.services.generate-test-cert = {
-        description = "Generate self-signed certificate for testing";
-        before = [ "nginx.service" ];
-        wantedBy = [ "nginx.service" ];
-        serviceConfig = {
-          Type = "oneshot";
-          RemainAfterExit = true;
+        # Generate self-signed certificate for testing
+        systemd.services.generate-test-cert = {
+          description = "Generate self-signed certificate for testing";
+          before = [ "nginx.service" ];
+          wantedBy = [ "nginx.service" ];
+          serviceConfig = {
+            Type = "oneshot";
+            RemainAfterExit = true;
+          };
+          script = ''
+            mkdir -p /var/lib/acme/test.local
+            cd /var/lib/acme/test.local
+
+            if [ ! -f key.pem ]; then
+              ${pkgs.openssl}/bin/openssl req -new -x509 -days 365 -nodes -text \
+                -out fullchain.pem \
+                -keyout key.pem \
+                -subj "/CN=test.local"
+              cp fullchain.pem chain.pem
+              chmod 640 key.pem fullchain.pem chain.pem
+              chown nginx:nginx key.pem fullchain.pem chain.pem
+            fi
+          '';
         };
-        script = ''
-          mkdir -p /var/lib/acme/test.local
-          cd /var/lib/acme/test.local
 
-          if [ ! -f key.pem ]; then
-            ${pkgs.openssl}/bin/openssl req -new -x509 -days 365 -nodes -text \
-              -out fullchain.pem \
-              -keyout key.pem \
-              -subj "/CN=test.local"
-            cp fullchain.pem chain.pem
-            chmod 640 key.pem fullchain.pem chain.pem
-            chown nginx:nginx key.pem fullchain.pem chain.pem
-          fi
-        '';
-      };
-
-      services.agent-harbor.load-balancer = {
-        enable = true;
-        domain = "test.local";
-
-        backends = [
-          { address = "127.0.0.1"; port = 8080; }
-        ];
-
-        healthCheck.enable = true;
-        stickySession.enable = false;
-        rateLimit.enable = false;
-
-        tls = {
+        services.agent-harbor.load-balancer = {
           enable = true;
-          acmeEmail = "test@example.com";
-          minVersion = "TLSv1.2";
+          domain = "test.local";
+
+          backends = [
+            {
+              address = "127.0.0.1";
+              port = 8080;
+            }
+          ];
+
+          healthCheck.enable = true;
+          stickySession.enable = false;
+          rateLimit.enable = false;
+
+          tls = {
+            enable = true;
+            acmeEmail = "test@example.com";
+            minVersion = "TLSv1.2";
+          };
+
+          securityHeaders = {
+            enable = true;
+            hsts = true;
+            hstsMaxAge = 31536000;
+            xFrameOptions = "DENY";
+          };
+
+          monitoring.enable = false;
         };
 
-        securityHeaders = {
-          enable = true;
-          hsts = true;
-          hstsMaxAge = 31536000;
-          xFrameOptions = "DENY";
+        # Mock backend
+        systemd.services.mock-backend-8080 = {
+          description = "Mock backend server";
+          after = [ "network.target" ];
+          wantedBy = [ "multi-user.target" ];
+          serviceConfig = {
+            Type = "simple";
+            ExecStart = "${mockBackendServer 8080}";
+            Restart = "always";
+          };
         };
 
-        monitoring.enable = false;
-      };
-
-      # Mock backend
-      systemd.services.mock-backend-8080 = {
-        description = "Mock backend server";
-        after = [ "network.target" ];
-        wantedBy = [ "multi-user.target" ];
-        serviceConfig = {
-          Type = "simple";
-          ExecStart = "${mockBackendServer 8080}";
-          Restart = "always";
+        # Disable actual ACME (use self-signed cert instead)
+        security.acme.certs."test.local" = {
+          group = "nginx";
         };
       };
-
-      # Disable actual ACME (use self-signed cert instead)
-      security.acme.certs."test.local" = {
-        group = "nginx";
-      };
-    };
   };
 
   testScript = ''

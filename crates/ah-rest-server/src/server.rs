@@ -3,13 +3,16 @@
 
 //! Main server implementation
 
+use crate::auth::AuthConfig;
 #[cfg(test)]
 use crate::config::AcpConfig;
-use crate::auth::AuthConfig;
 use crate::dependencies::DefaultServerDependencies;
 use crate::error::ServerResult;
 use crate::handlers;
-use crate::middleware::{RateLimitState, TenantMiddlewareConfig, create_tenant_layer, rate_limit_middleware, tenant_middleware};
+use crate::middleware::{
+    RateLimitState, TenantMiddlewareConfig, create_tenant_layer, rate_limit_middleware,
+    tenant_middleware,
+};
 use crate::state::AppState;
 use crate::{acp::AcpGateway, config::ServerConfig, error::ServerError};
 use axum::{

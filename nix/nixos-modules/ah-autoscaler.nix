@@ -46,7 +46,12 @@
 #
 # See specs/Public/Multi-Tenant-Access-Point.status.org M11 for design details.
 
-{ config, lib, pkgs, ... }:
+{
+  config,
+  lib,
+  pkgs,
+  ...
+}:
 
 let
   cfg = config.services.agent-harbor.autoscaler;
@@ -83,7 +88,9 @@ let
     HEALTH_CHECK_PATH="${cfg.draining.healthCheckPath}"
     SERVICE_TEMPLATE="${cfg.backend.serviceTemplate}"
     WEBHOOK_URL="${if cfg.alerting.webhookUrl != null then cfg.alerting.webhookUrl else ""}"
-    WEBHOOK_SECRET_FILE="${if cfg.alerting.webhookSecretFile != null then toString cfg.alerting.webhookSecretFile else ""}"
+    WEBHOOK_SECRET_FILE="${
+      if cfg.alerting.webhookSecretFile != null then toString cfg.alerting.webhookSecretFile else ""
+    }"
     LOG_FILE="/var/log/agent-harbor/autoscaler.log"
     STATE_DIR="/var/lib/agent-harbor/autoscaler"
 
@@ -464,7 +471,8 @@ let
               description: "Running {{ $value }} instances (min: ${toString cfg.instances.min}) but CPU usage is high. Consider increasing min_instances."
   '';
 
-in {
+in
+{
   options.services.agent-harbor.autoscaler = {
     enable = lib.mkEnableOption "Agent Harbor Auto-Scaler";
 
@@ -655,13 +663,17 @@ in {
     };
 
     draining = {
-      enable = lib.mkEnableOption ''
-        Connection draining before instance termination.
+      enable =
+        lib.mkEnableOption ''
+          Connection draining before instance termination.
 
-        When enabled, the autoscaler waits for active connections to
-        complete before stopping an instance. This ensures graceful
-        shutdown without interrupting in-flight requests.
-      '' // { default = true; };
+          When enabled, the autoscaler waits for active connections to
+          complete before stopping an instance. This ensures graceful
+          shutdown without interrupting in-flight requests.
+        ''
+        // {
+          default = true;
+        };
 
       timeout = lib.mkOption {
         type = lib.types.ints.positive;
@@ -694,12 +706,16 @@ in {
     };
 
     alerting = {
-      enable = lib.mkEnableOption ''
-        Alerting for scaling events.
+      enable =
+        lib.mkEnableOption ''
+          Alerting for scaling events.
 
-        When enabled, generates Prometheus alerting rules for scaling
-        events (high load, max instances reached, etc.)
-      '' // { default = true; };
+          When enabled, generates Prometheus alerting rules for scaling
+          events (high load, max instances reached, etc.)
+        ''
+        // {
+          default = true;
+        };
 
       webhookUrl = lib.mkOption {
         type = lib.types.nullOr lib.types.str;
@@ -769,7 +785,13 @@ in {
 
     backend = {
       type = lib.mkOption {
-        type = lib.types.enum [ "systemd" "docker" "libvirt" "aws" "gcp" ];
+        type = lib.types.enum [
+          "systemd"
+          "docker"
+          "libvirt"
+          "aws"
+          "gcp"
+        ];
         default = "systemd";
         description = ''
           Backend type for managing instances.
@@ -809,7 +831,7 @@ in {
 
       cloudConfig = lib.mkOption {
         type = lib.types.attrs;
-        default = {};
+        default = { };
         example = {
           region = "us-west-2";
           instanceType = "t3.medium";
@@ -876,7 +898,7 @@ in {
       description = "Agent Harbor Autoscaler service user";
     };
 
-    users.groups.agent-harbor-autoscaler = lib.mkIf (cfg.user == "agent-harbor-autoscaler") {};
+    users.groups.agent-harbor-autoscaler = lib.mkIf (cfg.user == "agent-harbor-autoscaler") { };
 
     # Polkit rules to allow autoscaler user to manage service instances
     # This enables non-root operation by granting specific systemd privileges
@@ -907,7 +929,8 @@ in {
         '';
       }
       {
-        assertion = cfg.instances.initial >= cfg.instances.min && cfg.instances.initial <= cfg.instances.max;
+        assertion =
+          cfg.instances.initial >= cfg.instances.min && cfg.instances.initial <= cfg.instances.max;
         message = ''
           Autoscaler initial instances (${toString cfg.instances.initial}) must be
           between min (${toString cfg.instances.min}) and max (${toString cfg.instances.max}).
@@ -921,14 +944,16 @@ in {
         '';
       }
       {
-        assertion = cfg.scaling.scaleDownThreshold.memoryPercent < cfg.scaling.scaleUpThreshold.memoryPercent;
+        assertion =
+          cfg.scaling.scaleDownThreshold.memoryPercent < cfg.scaling.scaleUpThreshold.memoryPercent;
         message = ''
           Scale-down memory threshold (${toString cfg.scaling.scaleDownThreshold.memoryPercent}%)
           must be less than scale-up threshold (${toString cfg.scaling.scaleUpThreshold.memoryPercent}%).
         '';
       }
       {
-        assertion = cfg.scaling.scaleDownThreshold.requestsPerSecond < cfg.scaling.scaleUpThreshold.requestsPerSecond;
+        assertion =
+          cfg.scaling.scaleDownThreshold.requestsPerSecond < cfg.scaling.scaleUpThreshold.requestsPerSecond;
         message = ''
           Scale-down request rate threshold (${toString cfg.scaling.scaleDownThreshold.requestsPerSecond})
           must be less than scale-up threshold (${toString cfg.scaling.scaleUpThreshold.requestsPerSecond}).
@@ -962,7 +987,7 @@ in {
 
         # Don't start automatically - use timer instead
         # This prevents the service from running continuously
-        wantedBy = [];
+        wantedBy = [ ];
 
         serviceConfig = {
           Type = "oneshot";
@@ -989,7 +1014,10 @@ in {
           PrivateTmp = true;
           ProtectSystem = "strict";
           ProtectHome = true;
-          ReadWritePaths = [ "/var/lib/agent-harbor" "/var/log/agent-harbor" ];
+          ReadWritePaths = [
+            "/var/lib/agent-harbor"
+            "/var/log/agent-harbor"
+          ];
 
           # Additional hardening directives (M11-SEC security review)
           ProtectKernelTunables = true;
@@ -1013,10 +1041,10 @@ in {
 
       timerConfig = {
         # Run every checkInterval seconds
-        OnBootSec = "30s";  # Wait 30 seconds after boot before first run
+        OnBootSec = "30s"; # Wait 30 seconds after boot before first run
         OnUnitActiveSec = "${toString cfg.checkInterval}s";
         Unit = "agent-harbor-autoscaler.service";
-        Persistent = true;  # Catch up if system was down
+        Persistent = true; # Catch up if system was down
       };
     };
 

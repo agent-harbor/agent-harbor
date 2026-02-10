@@ -160,7 +160,8 @@ impl<'a> TaskStore<'a> {
         .execute(self.pool)
         .await?;
 
-        self.get(&id).await?
+        self.get(&id)
+            .await?
             .ok_or_else(|| crate::Error::generic("Failed to retrieve created task"))
     }
 
@@ -190,9 +191,14 @@ impl<'a> TaskStore<'a> {
     ///
     /// Only updates the task if it belongs to the current tenant.
     /// Returns an error if the task doesn't exist or belongs to a different tenant.
-    pub async fn update(&self, id: &TaskId, params: &UpdateTaskParams) -> crate::Result<TaskRecord> {
+    pub async fn update(
+        &self,
+        id: &TaskId,
+        params: &UpdateTaskParams,
+    ) -> crate::Result<TaskRecord> {
         let current = self
-            .get(id).await?
+            .get(id)
+            .await?
             .ok_or_else(|| crate::Error::generic(format!("Task {} not found", id)))?;
 
         let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
@@ -215,7 +221,8 @@ impl<'a> TaskStore<'a> {
         .execute(self.pool)
         .await?;
 
-        self.get(id).await?
+        self.get(id)
+            .await?
             .ok_or_else(|| crate::Error::generic("Failed to retrieve updated task"))
     }
 
@@ -1484,7 +1491,8 @@ impl<'a> FeedbackRequestStore<'a> {
 
         let id: i64 = row.try_get(0)?;
         let id = FeedbackRequestId(id);
-        self.get(id).await?
+        self.get(id)
+            .await?
             .ok_or_else(|| crate::Error::generic("Failed to retrieve created feedback request"))
     }
 
@@ -1522,7 +1530,8 @@ impl<'a> FeedbackRequestStore<'a> {
     ) -> crate::Result<FeedbackRequestRecord> {
         // First, fetch the current record to merge with updates
         let current = self
-            .get(id).await?
+            .get(id)
+            .await?
             .ok_or_else(|| crate::Error::generic(format!("Feedback request {} not found", id)))?;
 
         let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
@@ -1549,7 +1558,8 @@ impl<'a> FeedbackRequestStore<'a> {
         .execute(self.pool)
         .await?;
 
-        self.get(id).await?
+        self.get(id)
+            .await?
             .ok_or_else(|| crate::Error::generic("Failed to retrieve updated feedback request"))
     }
 
@@ -1652,7 +1662,10 @@ impl<'a> FeedbackRequestStore<'a> {
     /// Get pending feedback requests for a task.
     ///
     /// Only returns feedback requests that belong to the current tenant.
-    pub async fn list_pending_by_task(&self, task_id: &str) -> crate::Result<Vec<FeedbackRequestRecord>> {
+    pub async fn list_pending_by_task(
+        &self,
+        task_id: &str,
+    ) -> crate::Result<Vec<FeedbackRequestRecord>> {
         let rows = sqlx::query(
             r#"
             SELECT id, task_id, feedback_type, question, options,
@@ -1694,7 +1707,8 @@ impl<'a> FeedbackRequestStore<'a> {
                 status: Some(FeedbackStatus::Withdrawn),
                 ..Default::default()
             },
-        ).await
+        )
+        .await
     }
 
     /// Submit a response to a feedback request.
@@ -1705,7 +1719,8 @@ impl<'a> FeedbackRequestStore<'a> {
     ) -> crate::Result<FeedbackRequestRecord> {
         // Verify the request is pending
         let request = self
-            .get(id).await?
+            .get(id)
+            .await?
             .ok_or_else(|| crate::Error::generic(format!("Feedback request {} not found", id)))?;
 
         if !request.is_pending() {
@@ -1721,7 +1736,8 @@ impl<'a> FeedbackRequestStore<'a> {
                 status: Some(FeedbackStatus::Answered),
                 response: Some(response),
             },
-        ).await
+        )
+        .await
     }
 
     /// Expire feedback requests that have passed their expiration time.
@@ -1812,7 +1828,6 @@ pub enum AuditEventType {
     // ==========================================================================
     // Sandbox Events (existing)
     // ==========================================================================
-
     /// Filesystem access decision (read, write, execute, etc.)
     FsAccessDecision,
     /// Process execution attempt
@@ -1823,7 +1838,6 @@ pub enum AuditEventType {
     // ==========================================================================
     // Security Events (M7: Security Audit and Hardening)
     // ==========================================================================
-
     /// Successful authentication (login, JWT validation)
     AuthSuccess,
     /// Failed authentication attempt (invalid credentials, expired token)
@@ -2091,7 +2105,8 @@ impl<'a> AuditEventStore<'a> {
         .await?;
 
         let id = AuditEventId(row.try_get::<i64, _>(0)?);
-        self.get(id).await?
+        self.get(id)
+            .await?
             .ok_or_else(|| crate::Error::generic("Failed to retrieve created audit event"))
     }
 
@@ -2632,7 +2647,10 @@ mod tests {
             .unwrap();
 
         // First response succeeds
-        feedback_store.respond(feedback.id, serde_json::json!("First answer")).await.unwrap();
+        feedback_store
+            .respond(feedback.id, serde_json::json!("First answer"))
+            .await
+            .unwrap();
 
         // Second response should fail
         let result = feedback_store.respond(feedback.id, serde_json::json!("Second answer")).await;
@@ -3586,8 +3604,17 @@ mod tests {
 
         // Verify all tables have tenant_id column by querying their schemas
         let tables_with_tenant_id = vec![
-            "repos", "workspaces", "agents", "runtimes", "tasks", "sessions",
-            "drafts", "events", "fs_snapshots", "feedback_requests", "audit_events"
+            "repos",
+            "workspaces",
+            "agents",
+            "runtimes",
+            "tasks",
+            "sessions",
+            "drafts",
+            "events",
+            "fs_snapshots",
+            "feedback_requests",
+            "audit_events",
         ];
 
         for table_name in tables_with_tenant_id {
@@ -3624,7 +3651,7 @@ mod tests {
         // Verify that we can insert a task with a valid tenant_id (the default tenant)
         let result = sqlx::query(
             "INSERT INTO tasks (id, tenant_id, prompt, status, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?)"
+             VALUES (?, ?, ?, ?, ?, ?)",
         )
         .bind("test-task-valid-tenant")
         .bind("00000000-0000-0000-0000-000000000000") // Default tenant
@@ -3656,7 +3683,7 @@ mod tests {
         // Note: We can't actually omit the column in a raw INSERT, so we try NULL
         let result = sqlx::query(
             "INSERT INTO tasks (id, tenant_id, prompt, status, created_at, updated_at)
-             VALUES (?, NULL, ?, ?, ?, ?)"
+             VALUES (?, NULL, ?, ?, ?, ?)",
         )
         .bind("test-task-null-tenant")
         .bind("Test prompt")
@@ -3719,8 +3746,7 @@ mod tests {
             assert!(
                 found,
                 "Index {} should exist on table {}",
-                index_name,
-                table_name
+                index_name, table_name
             );
         }
     }

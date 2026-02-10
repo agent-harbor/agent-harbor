@@ -45,7 +45,9 @@
 //! System-level events (like rate limiting before tenant identification) use
 //! the default tenant context.
 
-use ah_local_db::{AuditEventStore, AuditEventType, CreateAuditEventParams, FsOperation, TenantContext, Database};
+use ah_local_db::{
+    AuditEventStore, AuditEventType, CreateAuditEventParams, Database, FsOperation, TenantContext,
+};
 use serde_json::json;
 
 /// Security audit logger for recording security-relevant events.
@@ -372,7 +374,11 @@ impl<'a> SecurityAuditLogger<'a> {
             operation: FsOperation::Other(method.to_string()),
             pid: 0,
             allowed: success,
-            reason: if success { None } else { Some("API access failed".to_string()) },
+            reason: if success {
+                None
+            } else {
+                Some("API access failed".to_string())
+            },
             details: Some(json!({
                 "endpoint": endpoint,
                 "method": method,
@@ -446,18 +452,32 @@ mod tests {
     async fn test_audit_log_completeness() {
         // test_audit_log_completeness: All security operations create audit entries
         let db = Database::open_in_memory().await.unwrap();
-        let tenant_ctx = TenantContext::new(
-            TenantId::new("11111111-1111-1111-1111-111111111111").unwrap()
-        );
+        let tenant_ctx =
+            TenantContext::new(TenantId::new("11111111-1111-1111-1111-111111111111").unwrap());
         let logger = SecurityAuditLogger::new(&db, &tenant_ctx);
 
         // Log various security events
-        logger.log_auth_success("10.0.0.1", "admin", Some("JWT".to_string())).await.unwrap();
+        logger
+            .log_auth_success("10.0.0.1", "admin", Some("JWT".to_string()))
+            .await
+            .unwrap();
         logger.log_auth_failure("10.0.0.2", "Expired token", None).await.unwrap();
-        logger.log_authz_failure("10.0.0.3", "user-1", "/api/v1/tasks", "DELETE", "Not authorized").await.unwrap();
+        logger
+            .log_authz_failure(
+                "10.0.0.3",
+                "user-1",
+                "/api/v1/tasks",
+                "DELETE",
+                "Not authorized",
+            )
+            .await
+            .unwrap();
         logger.log_rate_limit_exceeded("10.0.0.4", "tenant:123").await.unwrap();
         logger.log_resource_created("task", "task-001", Some("user-1")).await.unwrap();
-        logger.log_resource_deleted("session", "sess-001", Some("user-1")).await.unwrap();
+        logger
+            .log_resource_deleted("session", "sess-001", Some("user-1"))
+            .await
+            .unwrap();
 
         // Verify all events were logged with tenant context
         let store = AuditEventStore::new(db.pool(), &tenant_ctx);
@@ -472,30 +492,30 @@ mod tests {
             if let Some(details) = &event.details {
                 // All events should have tenant context in details
                 assert!(
-                    details.get("tenant_id").is_some() ||
-                    details.get("target_tenant").is_some(),
-                    "Event should have tenant context: {:?}", event.event_type
+                    details.get("tenant_id").is_some() || details.get("target_tenant").is_some(),
+                    "Event should have tenant context: {:?}",
+                    event.event_type
                 );
             }
         }
 
         // Count by event type to ensure completeness
-        let auth_success_count = events.iter()
-            .filter(|e| e.event_type == AuditEventType::AuthSuccess)
-            .count();
-        let auth_failure_count = events.iter()
-            .filter(|e| e.event_type == AuditEventType::AuthFailure)
-            .count();
-        let authz_failure_count = events.iter()
-            .filter(|e| e.event_type == AuditEventType::AuthzFailure)
-            .count();
-        let rate_limit_count = events.iter()
+        let auth_success_count =
+            events.iter().filter(|e| e.event_type == AuditEventType::AuthSuccess).count();
+        let auth_failure_count =
+            events.iter().filter(|e| e.event_type == AuditEventType::AuthFailure).count();
+        let authz_failure_count =
+            events.iter().filter(|e| e.event_type == AuditEventType::AuthzFailure).count();
+        let rate_limit_count = events
+            .iter()
             .filter(|e| e.event_type == AuditEventType::RateLimitExceeded)
             .count();
-        let resource_created_count = events.iter()
+        let resource_created_count = events
+            .iter()
             .filter(|e| e.event_type == AuditEventType::ResourceCreated)
             .count();
-        let resource_deleted_count = events.iter()
+        let resource_deleted_count = events
+            .iter()
             .filter(|e| e.event_type == AuditEventType::ResourceDeleted)
             .count();
 
@@ -503,8 +523,14 @@ mod tests {
         assert_eq!(auth_failure_count, 1, "Should have 1 auth failure event");
         assert_eq!(authz_failure_count, 1, "Should have 1 authz failure event");
         assert_eq!(rate_limit_count, 1, "Should have 1 rate limit event");
-        assert_eq!(resource_created_count, 1, "Should have 1 resource created event");
-        assert_eq!(resource_deleted_count, 1, "Should have 1 resource deleted event");
+        assert_eq!(
+            resource_created_count, 1,
+            "Should have 1 resource created event"
+        );
+        assert_eq!(
+            resource_deleted_count, 1,
+            "Should have 1 resource deleted event"
+        );
     }
 
     #[tokio::test]
@@ -512,12 +538,10 @@ mod tests {
         // Verify audit logs are scoped to their tenant
         let db = Database::open_in_memory().await.unwrap();
 
-        let tenant_a = TenantContext::new(
-            TenantId::new("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa").unwrap()
-        );
-        let tenant_b = TenantContext::new(
-            TenantId::new("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb").unwrap()
-        );
+        let tenant_a =
+            TenantContext::new(TenantId::new("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa").unwrap());
+        let tenant_b =
+            TenantContext::new(TenantId::new("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb").unwrap());
 
         // Log event for tenant A
         let logger_a = SecurityAuditLogger::new(&db, &tenant_a);

@@ -117,10 +117,10 @@ impl utoipa::Modify for SecurityAddon {
                             - `project_id`: Project scope\n\
                             - `roles`: User roles array\n\n\
                             Note: In single-user mode (SQLite), authentication is not required \
-                            and all requests use the default tenant."
+                            and all requests use the default tenant.",
                         ))
-                        .build()
-                )
+                        .build(),
+                ),
             );
         }
     }

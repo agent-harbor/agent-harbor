@@ -23,31 +23,32 @@ Agent Harbor supports both SQLite (for development and single-user deployments) 
 - **Recommended:** PostgreSQL 15 or 16
 
 PostgreSQL 14+ is required for:
+
 - Improved partitioning performance
 - Better query planning
 - Enhanced security features
 
 ### Hardware Recommendations
 
-| Deployment Size | vCPU | Memory | Storage | IOPS |
-|-----------------|------|--------|---------|------|
-| Small (<100 concurrent users) | 2 | 4GB | 50GB SSD | 3000 |
-| Medium (100-1000 concurrent users) | 4 | 16GB | 200GB SSD | 6000 |
-| Large (1000+ concurrent users) | 8+ | 32GB+ | 500GB+ SSD | 10000+ |
+| Deployment Size                    | vCPU | Memory | Storage    | IOPS   |
+| ---------------------------------- | ---- | ------ | ---------- | ------ |
+| Small (<100 concurrent users)      | 2    | 4GB    | 50GB SSD   | 3000   |
+| Medium (100-1000 concurrent users) | 4    | 16GB   | 200GB SSD  | 6000   |
+| Large (1000+ concurrent users)     | 8+   | 32GB+  | 500GB+ SSD | 10000+ |
 
 ## Configuration
 
 ### Environment Variables
 
-| Variable | Description | Default | Required |
-|----------|-------------|---------|----------|
-| `DATABASE_URL` | PostgreSQL connection URL | - | Yes |
-| `DATABASE_SSL_MODE` | SSL mode (prefer, require, verify-ca, verify-full) | prefer | No |
-| `DATABASE_SSL_ROOT_CERT` | Path to SSL CA certificate | - | For verify-ca/verify-full |
-| `DATABASE_MAX_CONNECTIONS` | Maximum pool connections | 50 | No |
-| `DATABASE_MIN_CONNECTIONS` | Minimum pool connections | 5 | No |
-| `DATABASE_CONNECT_TIMEOUT` | Connection timeout (seconds) | 10 | No |
-| `DATABASE_STATEMENT_TIMEOUT` | Statement timeout (seconds) | 30 | No |
+| Variable                     | Description                                        | Default | Required                  |
+| ---------------------------- | -------------------------------------------------- | ------- | ------------------------- |
+| `DATABASE_URL`               | PostgreSQL connection URL                          | -       | Yes                       |
+| `DATABASE_SSL_MODE`          | SSL mode (prefer, require, verify-ca, verify-full) | prefer  | No                        |
+| `DATABASE_SSL_ROOT_CERT`     | Path to SSL CA certificate                         | -       | For verify-ca/verify-full |
+| `DATABASE_MAX_CONNECTIONS`   | Maximum pool connections                           | 50      | No                        |
+| `DATABASE_MIN_CONNECTIONS`   | Minimum pool connections                           | 5       | No                        |
+| `DATABASE_CONNECT_TIMEOUT`   | Connection timeout (seconds)                       | 10      | No                        |
+| `DATABASE_STATEMENT_TIMEOUT` | Statement timeout (seconds)                        | 30      | No                        |
 
 ### Connection URL Format
 
@@ -56,6 +57,7 @@ postgres://username:password@hostname:5432/database_name?sslmode=require
 ```
 
 Example:
+
 ```
 postgres://agent_harbor:secret@db.example.com:5432/agent_harbor_prod?sslmode=require
 ```
@@ -64,12 +66,12 @@ postgres://agent_harbor:secret@db.example.com:5432/agent_harbor_prod?sslmode=req
 
 For production deployments, SSL is **required**. Configure SSL mode based on your security requirements:
 
-| SSL Mode | Description | Use Case |
-|----------|-------------|----------|
-| `disable` | No SSL (NOT RECOMMENDED) | Local development only |
-| `prefer` | Use SSL if available | Development |
-| `require` | Require SSL, don't verify cert | Internal networks |
-| `verify-ca` | Require SSL, verify CA | Production |
+| SSL Mode      | Description                       | Use Case                 |
+| ------------- | --------------------------------- | ------------------------ |
+| `disable`     | No SSL (NOT RECOMMENDED)          | Local development only   |
+| `prefer`      | Use SSL if available              | Development              |
+| `require`     | Require SSL, don't verify cert    | Internal networks        |
+| `verify-ca`   | Require SSL, verify CA            | Production               |
 | `verify-full` | Require SSL, verify CA + hostname | High-security production |
 
 Example configuration in Rust:
@@ -141,13 +143,13 @@ are located in `crates/ah-local-db/migrations/postgres/`.
 
 ### Key Differences from SQLite
 
-| Feature | SQLite | PostgreSQL |
-|---------|--------|------------|
-| Primary keys | `INTEGER AUTOINCREMENT` | `SERIAL` |
-| Timestamps | `TEXT` (ISO 8601) | `TIMESTAMPTZ` |
-| JSON storage | `TEXT` | `JSONB` |
-| UUID columns | `TEXT` | `UUID` |
-| Boolean | `INTEGER` (0/1) | `BOOLEAN` |
+| Feature      | SQLite                  | PostgreSQL    |
+| ------------ | ----------------------- | ------------- |
+| Primary keys | `INTEGER AUTOINCREMENT` | `SERIAL`      |
+| Timestamps   | `TEXT` (ISO 8601)       | `TIMESTAMPTZ` |
+| JSON storage | `TEXT`                  | `JSONB`       |
+| UUID columns | `TEXT`                  | `UUID`        |
+| Boolean      | `INTEGER` (0/1)         | `BOOLEAN`     |
 
 ### Recommended Indexes
 
@@ -172,6 +174,7 @@ if !health.is_healthy() {
 ```
 
 The health check returns:
+
 - Connection status (healthy/unhealthy)
 - Query latency
 - Pool statistics (total connections, idle connections)
@@ -220,12 +223,12 @@ pg_basebackup -D /backup/path -Ft -z -P
 
 ### Backup Schedule
 
-| Backup Type | Frequency | Retention |
-|-------------|-----------|-----------|
-| WAL archives | Continuous | 7 days |
-| Full backup | Daily | 30 days |
-| Weekly backup | Weekly | 90 days |
-| Monthly backup | Monthly | 1 year |
+| Backup Type    | Frequency  | Retention |
+| -------------- | ---------- | --------- |
+| WAL archives   | Continuous | 7 days    |
+| Full backup    | Daily      | 30 days   |
+| Weekly backup  | Weekly     | 90 days   |
+| Monthly backup | Monthly    | 1 year    |
 
 ### Encryption
 

@@ -29,33 +29,35 @@
   };
 
   # Per-system outputs (tests, etc.)
-  perSystem = { pkgs, system, ... }: {
-    # NixOS VM tests
-    checks = pkgs.lib.optionalAttrs (system == "x86_64-linux" || system == "aarch64-linux") {
-      # Test the access point service module
-      ah-access-point-test = import ./nixos-modules/tests/ah-access-point-test.nix {
-        inherit pkgs system;
-      };
+  perSystem =
+    { pkgs, system, ... }:
+    {
+      # NixOS VM tests
+      checks = pkgs.lib.optionalAttrs (system == "x86_64-linux" || system == "aarch64-linux") {
+        # Test the access point service module
+        ah-access-point-test = import ./nixos-modules/tests/ah-access-point-test.nix {
+          inherit pkgs system;
+        };
 
-      # Test the PostgreSQL service module
-      ah-postgresql-test = import ./nixos-modules/tests/ah-postgresql-test.nix {
-        inherit pkgs system;
-      };
+        # Test the PostgreSQL service module
+        ah-postgresql-test = import ./nixos-modules/tests/ah-postgresql-test.nix {
+          inherit pkgs system;
+        };
 
-      # Test the load balancer service module
-      ah-load-balancer-test = import ./nixos-modules/tests/ah-load-balancer-test.nix {
-        inherit pkgs system;
-      };
+        # Test the load balancer service module
+        ah-load-balancer-test = import ./nixos-modules/tests/ah-load-balancer-test.nix {
+          inherit pkgs system;
+        };
 
-      # Test the autoscaler service module
-      ah-autoscaler-test = import ./nixos-modules/tests/ah-autoscaler-test.nix {
-        inherit pkgs system;
-      };
+        # Test the autoscaler service module
+        ah-autoscaler-test = import ./nixos-modules/tests/ah-autoscaler-test.nix {
+          inherit pkgs system;
+        };
 
-      # Test the observability service module
-      ah-observability-test = import ./nixos-modules/tests/ah-observability-test.nix {
-        inherit pkgs system;
+        # Test the observability service module
+        ah-observability-test = import ./nixos-modules/tests/ah-observability-test.nix {
+          inherit pkgs system;
+        };
       };
     };
-  };
 }

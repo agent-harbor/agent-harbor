@@ -1,3 +1,6 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
 # Docker Compose configuration for Agent Harbor with PostgreSQL
 #
 # This configuration provides a production-like PostgreSQL setup for local development
@@ -21,7 +24,7 @@
 # Connection URL for applications:
 #   postgres://agent_harbor:agent_harbor_dev@localhost:5432/agent_harbor
 
-version: "3.9"
+version: '3.9'
 
 services:
   postgres:
@@ -34,13 +37,13 @@ services:
       POSTGRES_PASSWORD: agent_harbor_dev
       POSTGRES_DB: agent_harbor
       # Performance tuning
-      POSTGRES_INITDB_ARGS: "--encoding=UTF8 --locale=C"
+      POSTGRES_INITDB_ARGS: '--encoding=UTF8 --locale=C'
       # Data directory (inside container)
       PGDATA: /var/lib/postgresql/data/pgdata
 
     ports:
       # Expose PostgreSQL on the host for local development
-      - "5432:5432"
+      - '5432:5432'
 
     volumes:
       # Persistent data volume
@@ -56,14 +59,14 @@ services:
     deploy:
       resources:
         limits:
-          cpus: "2"
+          cpus: '2'
           memory: 1G
         reservations:
-          cpus: "0.5"
+          cpus: '0.5'
           memory: 256M
 
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U agent_harbor -d agent_harbor"]
+      test: ['CMD-SHELL', 'pg_isready -U agent_harbor -d agent_harbor']
       interval: 10s
       timeout: 5s
       retries: 5
@@ -71,10 +74,10 @@ services:
 
     # Logging configuration
     logging:
-      driver: "json-file"
+      driver: 'json-file'
       options:
-        max-size: "10m"
-        max-file: "3"
+        max-size: '10m'
+        max-file: '3'
 
     # Security: run as non-root user
     # Note: postgres image already runs as postgres user by default
@@ -82,29 +85,29 @@ services:
 
     # Custom PostgreSQL configuration via command line
     command:
-      - "postgres"
-      - "-c"
-      - "max_connections=200"
-      - "-c"
-      - "shared_buffers=256MB"
-      - "-c"
-      - "effective_cache_size=512MB"
-      - "-c"
-      - "work_mem=16MB"
-      - "-c"
-      - "maintenance_work_mem=64MB"
-      - "-c"
-      - "statement_timeout=30000"
-      - "-c"
-      - "idle_in_transaction_session_timeout=60000"
-      - "-c"
-      - "log_statement=ddl"
-      - "-c"
-      - "log_min_duration_statement=1000"
+      - 'postgres'
+      - '-c'
+      - 'max_connections=200'
+      - '-c'
+      - 'shared_buffers=256MB'
+      - '-c'
+      - 'effective_cache_size=512MB'
+      - '-c'
+      - 'work_mem=16MB'
+      - '-c'
+      - 'maintenance_work_mem=64MB'
+      - '-c'
+      - 'statement_timeout=30000'
+      - '-c'
+      - 'idle_in_transaction_session_timeout=60000'
+      - '-c'
+      - 'log_statement=ddl'
+      - '-c'
+      - 'log_min_duration_statement=1000'
       # SSL configuration (disabled for local development)
       # For production, mount certificates and enable SSL
-      - "-c"
-      - "ssl=off"
+      - '-c'
+      - 'ssl=off'
 
   # Optional: pgAdmin for database administration
   pgadmin:
@@ -112,16 +115,16 @@ services:
     container_name: agent-harbor-pgadmin
     restart: unless-stopped
     profiles:
-      - admin  # Only start with: docker compose --profile admin up
+      - admin # Only start with: docker compose --profile admin up
 
     environment:
       PGADMIN_DEFAULT_EMAIL: admin@localhost
       PGADMIN_DEFAULT_PASSWORD: admin
-      PGADMIN_CONFIG_SERVER_MODE: "False"
-      PGADMIN_CONFIG_MASTER_PASSWORD_REQUIRED: "False"
+      PGADMIN_CONFIG_SERVER_MODE: 'False'
+      PGADMIN_CONFIG_MASTER_PASSWORD_REQUIRED: 'False'
 
     ports:
-      - "5050:80"
+      - '5050:80'
 
     volumes:
       - pgadmin-data:/var/lib/pgadmin
@@ -131,10 +134,10 @@ services:
         condition: service_healthy
 
     logging:
-      driver: "json-file"
+      driver: 'json-file'
       options:
-        max-size: "5m"
-        max-file: "2"
+        max-size: '5m'
+        max-file: '2'
 
   # Optional: PostgreSQL metrics exporter for Prometheus
   postgres-exporter:
@@ -142,23 +145,23 @@ services:
     container_name: agent-harbor-postgres-exporter
     restart: unless-stopped
     profiles:
-      - monitoring  # Only start with: docker compose --profile monitoring up
+      - monitoring # Only start with: docker compose --profile monitoring up
 
     environment:
-      DATA_SOURCE_NAME: "postgresql://agent_harbor:agent_harbor_dev@postgres:5432/agent_harbor?sslmode=disable"
+      DATA_SOURCE_NAME: 'postgresql://agent_harbor:agent_harbor_dev@postgres:5432/agent_harbor?sslmode=disable'
 
     ports:
-      - "9187:9187"
+      - '9187:9187'
 
     depends_on:
       postgres:
         condition: service_healthy
 
     logging:
-      driver: "json-file"
+      driver: 'json-file'
       options:
-        max-size: "5m"
-        max-file: "2"
+        max-size: '5m'
+        max-file: '2'
 
 volumes:
   postgres-data:

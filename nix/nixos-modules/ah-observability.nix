@@ -48,7 +48,12 @@
 #
 # See specs/Public/Multi-Tenant-Access-Point.status.org M12 for design details.
 
-{ config, lib, pkgs, ... }:
+{
+  config,
+  lib,
+  pkgs,
+  ...
+}:
 
 let
   cfg = config.services.agent-harbor.observability;
@@ -56,290 +61,442 @@ let
   # Grafana dashboard JSON files
   # Dashboard: Access Point Overview
   # Metrics: HTTP request rate, latency percentiles, error rates
-  accessPointDashboard = pkgs.writeText "access-point-dashboard.json" (builtins.toJSON {
-    title = "Agent Harbor - Access Point Overview";
-    uid = "ah-access-point";
-    timezone = "browser";
-    schemaVersion = 38;
-    version = 1;
-    refresh = "30s";
+  accessPointDashboard = pkgs.writeText "access-point-dashboard.json" (
+    builtins.toJSON {
+      title = "Agent Harbor - Access Point Overview";
+      uid = "ah-access-point";
+      timezone = "browser";
+      schemaVersion = 38;
+      version = 1;
+      refresh = "30s";
 
-    panels = [
-      {
-        id = 1;
-        title = "Request Rate";
-        type = "graph";
-        gridPos = { x = 0; y = 0; w = 12; h = 8; };
-        targets = [{
-          expr = "rate(ah_http_requests_total{job=\"access-point\"}[5m])";
-          legendFormat = "{{method}} {{status}}";
-        }];
-        yaxes = [
-          { format = "reqps"; label = "Requests/sec"; }
-          { format = "short"; }
-        ];
-      }
-      {
-        id = 2;
-        title = "Request Latency (p50, p95, p99)";
-        type = "graph";
-        gridPos = { x = 12; y = 0; w = 12; h = 8; };
-        targets = [
-          {
-            expr = "histogram_quantile(0.50, rate(ah_http_request_duration_seconds_bucket{job=\"access-point\"}[5m]))";
-            legendFormat = "p50";
-          }
-          {
-            expr = "histogram_quantile(0.95, rate(ah_http_request_duration_seconds_bucket{job=\"access-point\"}[5m]))";
-            legendFormat = "p95";
-          }
-          {
-            expr = "histogram_quantile(0.99, rate(ah_http_request_duration_seconds_bucket{job=\"access-point\"}[5m]))";
-            legendFormat = "p99";
-          }
-        ];
-        yaxes = [
-          { format = "s"; label = "Duration"; }
-          { format = "short"; }
-        ];
-      }
-      {
-        id = 3;
-        title = "Error Rate";
-        type = "graph";
-        gridPos = { x = 0; y = 8; w = 12; h = 8; };
-        targets = [{
-          expr = "rate(ah_http_requests_total{job=\"access-point\",status=~\"5..\"}[5m]) / rate(ah_http_requests_total{job=\"access-point\"}[5m])";
-          legendFormat = "Error Rate";
-        }];
-        yaxes = [
-          { format = "percentunit"; label = "Error %"; }
-          { format = "short"; }
-        ];
-      }
-      {
-        id = 4;
-        title = "Active Connections";
-        type = "graph";
-        gridPos = { x = 12; y = 8; w = 12; h = 8; };
-        targets = [{
-          expr = "ah_active_connections{job=\"access-point\"}";
-          legendFormat = "{{instance}}";
-        }];
-        yaxes = [
-          { format = "short"; label = "Connections"; }
-          { format = "short"; }
-        ];
-      }
-    ];
-  });
+      panels = [
+        {
+          id = 1;
+          title = "Request Rate";
+          type = "graph";
+          gridPos = {
+            x = 0;
+            y = 0;
+            w = 12;
+            h = 8;
+          };
+          targets = [
+            {
+              expr = "rate(ah_http_requests_total{job=\"access-point\"}[5m])";
+              legendFormat = "{{method}} {{status}}";
+            }
+          ];
+          yaxes = [
+            {
+              format = "reqps";
+              label = "Requests/sec";
+            }
+            { format = "short"; }
+          ];
+        }
+        {
+          id = 2;
+          title = "Request Latency (p50, p95, p99)";
+          type = "graph";
+          gridPos = {
+            x = 12;
+            y = 0;
+            w = 12;
+            h = 8;
+          };
+          targets = [
+            {
+              expr = "histogram_quantile(0.50, rate(ah_http_request_duration_seconds_bucket{job=\"access-point\"}[5m]))";
+              legendFormat = "p50";
+            }
+            {
+              expr = "histogram_quantile(0.95, rate(ah_http_request_duration_seconds_bucket{job=\"access-point\"}[5m]))";
+              legendFormat = "p95";
+            }
+            {
+              expr = "histogram_quantile(0.99, rate(ah_http_request_duration_seconds_bucket{job=\"access-point\"}[5m]))";
+              legendFormat = "p99";
+            }
+          ];
+          yaxes = [
+            {
+              format = "s";
+              label = "Duration";
+            }
+            { format = "short"; }
+          ];
+        }
+        {
+          id = 3;
+          title = "Error Rate";
+          type = "graph";
+          gridPos = {
+            x = 0;
+            y = 8;
+            w = 12;
+            h = 8;
+          };
+          targets = [
+            {
+              expr = "rate(ah_http_requests_total{job=\"access-point\",status=~\"5..\"}[5m]) / rate(ah_http_requests_total{job=\"access-point\"}[5m])";
+              legendFormat = "Error Rate";
+            }
+          ];
+          yaxes = [
+            {
+              format = "percentunit";
+              label = "Error %";
+            }
+            { format = "short"; }
+          ];
+        }
+        {
+          id = 4;
+          title = "Active Connections";
+          type = "graph";
+          gridPos = {
+            x = 12;
+            y = 8;
+            w = 12;
+            h = 8;
+          };
+          targets = [
+            {
+              expr = "ah_active_connections{job=\"access-point\"}";
+              legendFormat = "{{instance}}";
+            }
+          ];
+          yaxes = [
+            {
+              format = "short";
+              label = "Connections";
+            }
+            { format = "short"; }
+          ];
+        }
+      ];
+    }
+  );
 
   # Dashboard: PostgreSQL Performance
-  postgresqlDashboard = pkgs.writeText "postgresql-dashboard.json" (builtins.toJSON {
-    title = "Agent Harbor - PostgreSQL Performance";
-    uid = "ah-postgresql";
-    timezone = "browser";
-    schemaVersion = 38;
-    version = 1;
-    refresh = "30s";
+  postgresqlDashboard = pkgs.writeText "postgresql-dashboard.json" (
+    builtins.toJSON {
+      title = "Agent Harbor - PostgreSQL Performance";
+      uid = "ah-postgresql";
+      timezone = "browser";
+      schemaVersion = 38;
+      version = 1;
+      refresh = "30s";
 
-    panels = [
-      {
-        id = 1;
-        title = "Active Connections";
-        type = "graph";
-        gridPos = { x = 0; y = 0; w = 8; h = 8; };
-        targets = [{
-          expr = "pg_stat_activity_count{job=\"postgresql\"}";
-          legendFormat = "{{state}}";
-        }];
-      }
-      {
-        id = 2;
-        title = "Connection Pool Usage";
-        type = "graph";
-        gridPos = { x = 8; y = 0; w = 8; h = 8; };
-        targets = [
-          {
-            expr = "pg_stat_database_numbackends{job=\"postgresql\"}";
-            legendFormat = "{{datname}}";
-          }
-          {
-            expr = "pg_settings_max_connections{job=\"postgresql\"}";
-            legendFormat = "Max Connections";
-          }
-        ];
-      }
-      {
-        id = 3;
-        title = "Query Duration (p95)";
-        type = "graph";
-        gridPos = { x = 16; y = 0; w = 8; h = 8; };
-        targets = [{
-          expr = "pg_stat_statements_mean_exec_time_seconds{job=\"postgresql\"}";
-          legendFormat = "{{query}}";
-        }];
-        yaxes = [
-          { format = "s"; label = "Duration"; }
-          { format = "short"; }
-        ];
-      }
-      {
-        id = 4;
-        title = "Replication Lag";
-        type = "graph";
-        gridPos = { x = 0; y = 8; w = 12; h = 8; };
-        targets = [{
-          expr = "pg_replication_lag{job=\"postgresql\"}";
-          legendFormat = "{{application_name}}";
-        }];
-        yaxes = [
-          { format = "s"; label = "Lag"; }
-          { format = "short"; }
-        ];
-      }
-      {
-        id = 5;
-        title = "Database Size";
-        type = "graph";
-        gridPos = { x = 12; y = 8; w = 12; h = 8; };
-        targets = [{
-          expr = "pg_database_size_bytes{job=\"postgresql\"}";
-          legendFormat = "{{datname}}";
-        }];
-        yaxes = [
-          { format = "bytes"; label = "Size"; }
-          { format = "short"; }
-        ];
-      }
-    ];
-  });
+      panels = [
+        {
+          id = 1;
+          title = "Active Connections";
+          type = "graph";
+          gridPos = {
+            x = 0;
+            y = 0;
+            w = 8;
+            h = 8;
+          };
+          targets = [
+            {
+              expr = "pg_stat_activity_count{job=\"postgresql\"}";
+              legendFormat = "{{state}}";
+            }
+          ];
+        }
+        {
+          id = 2;
+          title = "Connection Pool Usage";
+          type = "graph";
+          gridPos = {
+            x = 8;
+            y = 0;
+            w = 8;
+            h = 8;
+          };
+          targets = [
+            {
+              expr = "pg_stat_database_numbackends{job=\"postgresql\"}";
+              legendFormat = "{{datname}}";
+            }
+            {
+              expr = "pg_settings_max_connections{job=\"postgresql\"}";
+              legendFormat = "Max Connections";
+            }
+          ];
+        }
+        {
+          id = 3;
+          title = "Query Duration (p95)";
+          type = "graph";
+          gridPos = {
+            x = 16;
+            y = 0;
+            w = 8;
+            h = 8;
+          };
+          targets = [
+            {
+              expr = "pg_stat_statements_mean_exec_time_seconds{job=\"postgresql\"}";
+              legendFormat = "{{query}}";
+            }
+          ];
+          yaxes = [
+            {
+              format = "s";
+              label = "Duration";
+            }
+            { format = "short"; }
+          ];
+        }
+        {
+          id = 4;
+          title = "Replication Lag";
+          type = "graph";
+          gridPos = {
+            x = 0;
+            y = 8;
+            w = 12;
+            h = 8;
+          };
+          targets = [
+            {
+              expr = "pg_replication_lag{job=\"postgresql\"}";
+              legendFormat = "{{application_name}}";
+            }
+          ];
+          yaxes = [
+            {
+              format = "s";
+              label = "Lag";
+            }
+            { format = "short"; }
+          ];
+        }
+        {
+          id = 5;
+          title = "Database Size";
+          type = "graph";
+          gridPos = {
+            x = 12;
+            y = 8;
+            w = 12;
+            h = 8;
+          };
+          targets = [
+            {
+              expr = "pg_database_size_bytes{job=\"postgresql\"}";
+              legendFormat = "{{datname}}";
+            }
+          ];
+          yaxes = [
+            {
+              format = "bytes";
+              label = "Size";
+            }
+            { format = "short"; }
+          ];
+        }
+      ];
+    }
+  );
 
   # Dashboard: Tenant Activity
-  tenantActivityDashboard = pkgs.writeText "tenant-activity-dashboard.json" (builtins.toJSON {
-    title = "Agent Harbor - Tenant Activity";
-    uid = "ah-tenant-activity";
-    timezone = "browser";
-    schemaVersion = 38;
-    version = 1;
-    refresh = "1m";
+  tenantActivityDashboard = pkgs.writeText "tenant-activity-dashboard.json" (
+    builtins.toJSON {
+      title = "Agent Harbor - Tenant Activity";
+      uid = "ah-tenant-activity";
+      timezone = "browser";
+      schemaVersion = 38;
+      version = 1;
+      refresh = "1m";
 
-    panels = [
-      {
-        id = 1;
-        title = "Requests per Tenant";
-        type = "graph";
-        gridPos = { x = 0; y = 0; w = 12; h = 8; };
-        targets = [{
-          expr = "rate(ah_http_requests_total{job=\"access-point\"}[5m])";
-          legendFormat = "{{tenant_id}}";
-        }];
-      }
-      {
-        id = 2;
-        title = "Active Tasks per Tenant";
-        type = "graph";
-        gridPos = { x = 12; y = 0; w = 12; h = 8; };
-        targets = [{
-          expr = "ah_active_tasks{job=\"access-point\"}";
-          legendFormat = "{{tenant_id}}";
-        }];
-      }
-      {
-        id = 3;
-        title = "Tenant Latency (p95)";
-        type = "graph";
-        gridPos = { x = 0; y = 8; w = 12; h = 8; };
-        targets = [{
-          expr = "histogram_quantile(0.95, rate(ah_http_request_duration_seconds_bucket{job=\"access-point\"}[5m]))";
-          legendFormat = "{{tenant_id}}";
-        }];
-        yaxes = [
-          { format = "s"; label = "Duration"; }
-          { format = "short"; }
-        ];
-      }
-      {
-        id = 4;
-        title = "Rate Limited Requests";
-        type = "graph";
-        gridPos = { x = 12; y = 8; w = 12; h = 8; };
-        targets = [{
-          expr = "rate(ah_rate_limited_requests_total{job=\"access-point\"}[5m])";
-          legendFormat = "{{tenant_id}}";
-        }];
-      }
-    ];
-  });
+      panels = [
+        {
+          id = 1;
+          title = "Requests per Tenant";
+          type = "graph";
+          gridPos = {
+            x = 0;
+            y = 0;
+            w = 12;
+            h = 8;
+          };
+          targets = [
+            {
+              expr = "rate(ah_http_requests_total{job=\"access-point\"}[5m])";
+              legendFormat = "{{tenant_id}}";
+            }
+          ];
+        }
+        {
+          id = 2;
+          title = "Active Tasks per Tenant";
+          type = "graph";
+          gridPos = {
+            x = 12;
+            y = 0;
+            w = 12;
+            h = 8;
+          };
+          targets = [
+            {
+              expr = "ah_active_tasks{job=\"access-point\"}";
+              legendFormat = "{{tenant_id}}";
+            }
+          ];
+        }
+        {
+          id = 3;
+          title = "Tenant Latency (p95)";
+          type = "graph";
+          gridPos = {
+            x = 0;
+            y = 8;
+            w = 12;
+            h = 8;
+          };
+          targets = [
+            {
+              expr = "histogram_quantile(0.95, rate(ah_http_request_duration_seconds_bucket{job=\"access-point\"}[5m]))";
+              legendFormat = "{{tenant_id}}";
+            }
+          ];
+          yaxes = [
+            {
+              format = "s";
+              label = "Duration";
+            }
+            { format = "short"; }
+          ];
+        }
+        {
+          id = 4;
+          title = "Rate Limited Requests";
+          type = "graph";
+          gridPos = {
+            x = 12;
+            y = 8;
+            w = 12;
+            h = 8;
+          };
+          targets = [
+            {
+              expr = "rate(ah_rate_limited_requests_total{job=\"access-point\"}[5m])";
+              legendFormat = "{{tenant_id}}";
+            }
+          ];
+        }
+      ];
+    }
+  );
 
   # Dashboard: Auto-Scaler Status
-  autoscalerDashboard = pkgs.writeText "autoscaler-dashboard.json" (builtins.toJSON {
-    title = "Agent Harbor - Auto-Scaler Status";
-    uid = "ah-autoscaler";
-    timezone = "browser";
-    schemaVersion = 38;
-    version = 1;
-    refresh = "30s";
+  autoscalerDashboard = pkgs.writeText "autoscaler-dashboard.json" (
+    builtins.toJSON {
+      title = "Agent Harbor - Auto-Scaler Status";
+      uid = "ah-autoscaler";
+      timezone = "browser";
+      schemaVersion = 38;
+      version = 1;
+      refresh = "30s";
 
-    panels = [
-      {
-        id = 1;
-        title = "Instance Count";
-        type = "graph";
-        gridPos = { x = 0; y = 0; w = 12; h = 8; };
-        targets = [{
-          expr = "count(up{job=\"access-point\"} == 1)";
-          legendFormat = "Active Instances";
-        }];
-      }
-      {
-        id = 2;
-        title = "Scaling Events";
-        type = "graph";
-        gridPos = { x = 12; y = 0; w = 12; h = 8; };
-        targets = [
-          {
-            expr = "rate(ah_autoscaler_scale_up_total[5m])";
-            legendFormat = "Scale Up";
-          }
-          {
-            expr = "rate(ah_autoscaler_scale_down_total[5m])";
-            legendFormat = "Scale Down";
-          }
-        ];
-      }
-      {
-        id = 3;
-        title = "Average CPU Usage";
-        type = "graph";
-        gridPos = { x = 0; y = 8; w = 8; h = 8; };
-        targets = [{
-          expr = "avg(ah_cpu_percent{job=\"access-point\"})";
-          legendFormat = "CPU %";
-        }];
-      }
-      {
-        id = 4;
-        title = "Average Memory Usage";
-        type = "graph";
-        gridPos = { x = 8; y = 8; w = 8; h = 8; };
-        targets = [{
-          expr = "avg(ah_memory_percent{job=\"access-point\"})";
-          legendFormat = "Memory %";
-        }];
-      }
-      {
-        id = 5;
-        title = "Total Request Rate";
-        type = "graph";
-        gridPos = { x = 16; y = 8; w = 8; h = 8; };
-        targets = [{
-          expr = "sum(rate(ah_http_requests_total{job=\"access-point\"}[5m]))";
-          legendFormat = "Requests/sec";
-        }];
-      }
-    ];
-  });
+      panels = [
+        {
+          id = 1;
+          title = "Instance Count";
+          type = "graph";
+          gridPos = {
+            x = 0;
+            y = 0;
+            w = 12;
+            h = 8;
+          };
+          targets = [
+            {
+              expr = "count(up{job=\"access-point\"} == 1)";
+              legendFormat = "Active Instances";
+            }
+          ];
+        }
+        {
+          id = 2;
+          title = "Scaling Events";
+          type = "graph";
+          gridPos = {
+            x = 12;
+            y = 0;
+            w = 12;
+            h = 8;
+          };
+          targets = [
+            {
+              expr = "rate(ah_autoscaler_scale_up_total[5m])";
+              legendFormat = "Scale Up";
+            }
+            {
+              expr = "rate(ah_autoscaler_scale_down_total[5m])";
+              legendFormat = "Scale Down";
+            }
+          ];
+        }
+        {
+          id = 3;
+          title = "Average CPU Usage";
+          type = "graph";
+          gridPos = {
+            x = 0;
+            y = 8;
+            w = 8;
+            h = 8;
+          };
+          targets = [
+            {
+              expr = "avg(ah_cpu_percent{job=\"access-point\"})";
+              legendFormat = "CPU %";
+            }
+          ];
+        }
+        {
+          id = 4;
+          title = "Average Memory Usage";
+          type = "graph";
+          gridPos = {
+            x = 8;
+            y = 8;
+            w = 8;
+            h = 8;
+          };
+          targets = [
+            {
+              expr = "avg(ah_memory_percent{job=\"access-point\"})";
+              legendFormat = "Memory %";
+            }
+          ];
+        }
+        {
+          id = 5;
+          title = "Total Request Rate";
+          type = "graph";
+          gridPos = {
+            x = 16;
+            y = 8;
+            w = 8;
+            h = 8;
+          };
+          targets = [
+            {
+              expr = "sum(rate(ah_http_requests_total{job=\"access-point\"}[5m]))";
+              legendFormat = "Requests/sec";
+            }
+          ];
+        }
+      ];
+    }
+  );
 
   # Prometheus alerting rules
   # See: https://prometheus.io/docs/prometheus/latest/configuration/alerting_rules/
@@ -700,20 +857,20 @@ let
       receiver: 'default'
       routes:
         ${lib.optionalString cfg.alertmanager.slack.enable ''
-        - match:
-            severity: critical
-          receiver: 'slack-critical'
-          continue: true
-        - match:
-            severity: warning
-          receiver: 'slack-warning'
-          continue: true
+          - match:
+              severity: critical
+            receiver: 'slack-critical'
+            continue: true
+          - match:
+              severity: warning
+            receiver: 'slack-warning'
+            continue: true
         ''}
         ${lib.optionalString cfg.alertmanager.pagerduty.enable ''
-        - match:
-            severity: critical
-          receiver: 'pagerduty'
-          continue: true
+          - match:
+              severity: critical
+            receiver: 'pagerduty'
+            continue: true
         ''}
 
     receivers:
@@ -721,49 +878,49 @@ let
         # Default receiver (no-op if no other receivers configured)
 
       ${lib.optionalString cfg.alertmanager.slack.enable ''
-      - name: 'slack-critical'
-        slack_configs:
-          - api_url: '${cfg.alertmanager.slack.webhookUrl}'
-            channel: '${cfg.alertmanager.slack.channel}'
-            title: ':fire: [{{ .Status | toUpper }}] {{ .GroupLabels.alertname }}'
-            text: |-
-              {{ range .Alerts }}
-                *Alert:* {{ .Annotations.summary }}
-                *Description:* {{ .Annotations.description }}
-                *Severity:* {{ .Labels.severity }}
-                *Component:* {{ .Labels.component }}
-                {{ if .Annotations.runbook }}*Runbook:*
-                {{ .Annotations.runbook }}{{ end }}
-              {{ end }}
-            send_resolved: true
-            color: '{{ if eq .Status "firing" }}danger{{ else }}good{{ end }}'
+        - name: 'slack-critical'
+          slack_configs:
+            - api_url: '${cfg.alertmanager.slack.webhookUrl}'
+              channel: '${cfg.alertmanager.slack.channel}'
+              title: ':fire: [{{ .Status | toUpper }}] {{ .GroupLabels.alertname }}'
+              text: |-
+                {{ range .Alerts }}
+                  *Alert:* {{ .Annotations.summary }}
+                  *Description:* {{ .Annotations.description }}
+                  *Severity:* {{ .Labels.severity }}
+                  *Component:* {{ .Labels.component }}
+                  {{ if .Annotations.runbook }}*Runbook:*
+                  {{ .Annotations.runbook }}{{ end }}
+                {{ end }}
+              send_resolved: true
+              color: '{{ if eq .Status "firing" }}danger{{ else }}good{{ end }}'
 
-      - name: 'slack-warning'
-        slack_configs:
-          - api_url: '${cfg.alertmanager.slack.webhookUrl}'
-            channel: '${cfg.alertmanager.slack.channel}'
-            title: ':warning: [{{ .Status | toUpper }}] {{ .GroupLabels.alertname }}'
-            text: |-
-              {{ range .Alerts }}
-                *Alert:* {{ .Annotations.summary }}
-                *Description:* {{ .Annotations.description }}
-                *Severity:* {{ .Labels.severity }}
-                *Component:* {{ .Labels.component }}
-              {{ end }}
-            send_resolved: true
-            color: '{{ if eq .Status "firing" }}warning{{ else }}good{{ end }}'
+        - name: 'slack-warning'
+          slack_configs:
+            - api_url: '${cfg.alertmanager.slack.webhookUrl}'
+              channel: '${cfg.alertmanager.slack.channel}'
+              title: ':warning: [{{ .Status | toUpper }}] {{ .GroupLabels.alertname }}'
+              text: |-
+                {{ range .Alerts }}
+                  *Alert:* {{ .Annotations.summary }}
+                  *Description:* {{ .Annotations.description }}
+                  *Severity:* {{ .Labels.severity }}
+                  *Component:* {{ .Labels.component }}
+                {{ end }}
+              send_resolved: true
+              color: '{{ if eq .Status "firing" }}warning{{ else }}good{{ end }}'
       ''}
 
       ${lib.optionalString cfg.alertmanager.pagerduty.enable ''
-      - name: 'pagerduty'
-        pagerduty_configs:
-          - service_key: '${cfg.alertmanager.pagerduty.serviceKey}'
-            description: '{{ .GroupLabels.alertname }}'
-            details:
-              summary: '{{ .Annotations.summary }}'
-              description: '{{ .Annotations.description }}'
-              severity: '{{ .Labels.severity }}'
-              component: '{{ .Labels.component }}'
+        - name: 'pagerduty'
+          pagerduty_configs:
+            - service_key: '${cfg.alertmanager.pagerduty.serviceKey}'
+              description: '{{ .GroupLabels.alertname }}'
+              details:
+                summary: '{{ .Annotations.summary }}'
+                description: '{{ .Annotations.description }}'
+                severity: '{{ .Labels.severity }}'
+                component: '{{ .Labels.component }}'
       ''}
 
     inhibit_rules:
@@ -775,7 +932,8 @@ let
         equal: ['alertname', 'instance']
   '';
 
-in {
+in
+{
   options.services.agent-harbor.observability = {
     enable = lib.mkEnableOption "Agent Harbor Observability Stack";
 
@@ -813,7 +971,7 @@ in {
 
       scrapeConfigs = lib.mkOption {
         type = lib.types.listOf lib.types.attrs;
-        default = [];
+        default = [ ];
         description = ''
           Additional Prometheus scrape configurations.
 
@@ -1116,11 +1274,15 @@ in {
       retentionTime = "${toString cfg.prometheus.retentionDays}d";
 
       # AlertManager integration
-      alertmanagers = lib.mkIf cfg.alertmanager.enable [{
-        static_configs = [{
-          targets = [ "localhost:${toString cfg.alertmanager.port}" ];
-        }];
-      }];
+      alertmanagers = lib.mkIf cfg.alertmanager.enable [
+        {
+          static_configs = [
+            {
+              targets = [ "localhost:${toString cfg.alertmanager.port}" ];
+            }
+          ];
+        }
+      ];
 
       # AlertManager configuration (if enabled)
       alertmanager = lib.mkIf cfg.alertmanager.enable {
@@ -1132,27 +1294,38 @@ in {
             resolve_timeout = "5m";
           };
           route = {
-            group_by = [ "alertname" "cluster" "service" ];
+            group_by = [
+              "alertname"
+              "cluster"
+              "service"
+            ];
             group_wait = "10s";
             group_interval = "10s";
             repeat_interval = "12h";
             receiver = "default";
-            routes = []
+            routes =
+              [ ]
               ++ lib.optionals cfg.alertmanager.slack.enable [
                 {
-                  match = { severity = "critical"; };
+                  match = {
+                    severity = "critical";
+                  };
                   receiver = "slack-critical";
                   continue = true;
                 }
                 {
-                  match = { severity = "warning"; };
+                  match = {
+                    severity = "warning";
+                  };
                   receiver = "slack-warning";
                   continue = true;
                 }
               ]
               ++ lib.optionals cfg.alertmanager.pagerduty.enable [
                 {
-                  match = { severity = "critical"; };
+                  match = {
+                    severity = "critical";
+                  };
                   receiver = "pagerduty";
                   continue = true;
                 }
@@ -1160,60 +1333,76 @@ in {
           };
           receivers = [
             { name = "default"; }
-          ] ++ lib.optional cfg.alertmanager.slack.enable {
+          ]
+          ++ lib.optional cfg.alertmanager.slack.enable {
             name = "slack-critical";
-            slack_configs = [{
-              api_url = cfg.alertmanager.slack.webhookUrl;
-              channel = cfg.alertmanager.slack.channel;
-              title = ":fire: [{{ .Status | toUpper }}] {{ .GroupLabels.alertname }}";
-              text = ''
-                {{ range .Alerts }}
-                  *Alert:* {{ .Annotations.summary }}
-                  *Description:* {{ .Annotations.description }}
-                  *Severity:* {{ .Labels.severity }}
-                  *Component:* {{ .Labels.component }}
-                  {{ if .Annotations.runbook }}*Runbook:*
-                  {{ .Annotations.runbook }}{{ end }}
-                {{ end }}
-              '';
-              send_resolved = true;
-              color = "{{ if eq .Status \"firing\" }}danger{{ else }}good{{ end }}";
-            }];
-          } ++ lib.optional cfg.alertmanager.slack.enable {
+            slack_configs = [
+              {
+                api_url = cfg.alertmanager.slack.webhookUrl;
+                channel = cfg.alertmanager.slack.channel;
+                title = ":fire: [{{ .Status | toUpper }}] {{ .GroupLabels.alertname }}";
+                text = ''
+                  {{ range .Alerts }}
+                    *Alert:* {{ .Annotations.summary }}
+                    *Description:* {{ .Annotations.description }}
+                    *Severity:* {{ .Labels.severity }}
+                    *Component:* {{ .Labels.component }}
+                    {{ if .Annotations.runbook }}*Runbook:*
+                    {{ .Annotations.runbook }}{{ end }}
+                  {{ end }}
+                '';
+                send_resolved = true;
+                color = "{{ if eq .Status \"firing\" }}danger{{ else }}good{{ end }}";
+              }
+            ];
+          }
+          ++ lib.optional cfg.alertmanager.slack.enable {
             name = "slack-warning";
-            slack_configs = [{
-              api_url = cfg.alertmanager.slack.webhookUrl;
-              channel = cfg.alertmanager.slack.channel;
-              title = ":warning: [{{ .Status | toUpper }}] {{ .GroupLabels.alertname }}";
-              text = ''
-                {{ range .Alerts }}
-                  *Alert:* {{ .Annotations.summary }}
-                  *Description:* {{ .Annotations.description }}
-                  *Severity:* {{ .Labels.severity }}
-                  *Component:* {{ .Labels.component }}
-                {{ end }}
-              '';
-              send_resolved = true;
-              color = "{{ if eq .Status \"firing\" }}warning{{ else }}good{{ end }}";
-            }];
-          } ++ lib.optional cfg.alertmanager.pagerduty.enable {
+            slack_configs = [
+              {
+                api_url = cfg.alertmanager.slack.webhookUrl;
+                channel = cfg.alertmanager.slack.channel;
+                title = ":warning: [{{ .Status | toUpper }}] {{ .GroupLabels.alertname }}";
+                text = ''
+                  {{ range .Alerts }}
+                    *Alert:* {{ .Annotations.summary }}
+                    *Description:* {{ .Annotations.description }}
+                    *Severity:* {{ .Labels.severity }}
+                    *Component:* {{ .Labels.component }}
+                  {{ end }}
+                '';
+                send_resolved = true;
+                color = "{{ if eq .Status \"firing\" }}warning{{ else }}good{{ end }}";
+              }
+            ];
+          }
+          ++ lib.optional cfg.alertmanager.pagerduty.enable {
             name = "pagerduty";
-            pagerduty_configs = [{
-              service_key = cfg.alertmanager.pagerduty.serviceKey;
-              description = "{{ .GroupLabels.alertname }}";
-              details = {
-                summary = "{{ .Annotations.summary }}";
-                description = "{{ .Annotations.description }}";
-                severity = "{{ .Labels.severity }}";
-                component = "{{ .Labels.component }}";
-              };
-            }];
+            pagerduty_configs = [
+              {
+                service_key = cfg.alertmanager.pagerduty.serviceKey;
+                description = "{{ .GroupLabels.alertname }}";
+                details = {
+                  summary = "{{ .Annotations.summary }}";
+                  description = "{{ .Annotations.description }}";
+                  severity = "{{ .Labels.severity }}";
+                  component = "{{ .Labels.component }}";
+                };
+              }
+            ];
           };
           inhibit_rules = [
             {
-              source_match = { severity = "critical"; };
-              target_match = { severity = "warning"; };
-              equal = [ "alertname" "instance" ];
+              source_match = {
+                severity = "critical";
+              };
+              target_match = {
+                severity = "warning";
+              };
+              equal = [
+                "alertname"
+                "instance"
+              ];
             }
           ];
         };
@@ -1228,35 +1417,50 @@ in {
         # Prometheus self-monitoring
         {
           job_name = "prometheus";
-          static_configs = [{
-            targets = [ "localhost:${toString cfg.prometheus.port}" ];
-          }];
+          static_configs = [
+            {
+              targets = [ "localhost:${toString cfg.prometheus.port}" ];
+            }
+          ];
         }
-      ] ++ lib.optional (config.services.agent-harbor.postgresql.monitoring.enable or false) {
+      ]
+      ++ lib.optional (config.services.agent-harbor.postgresql.monitoring.enable or false) {
         # PostgreSQL metrics (postgres_exporter)
         job_name = "postgresql";
-        static_configs = [{
-          targets = [ "localhost:${toString config.services.agent-harbor.postgresql.monitoring.port}" ];
-        }];
-      } ++ lib.optional (config.services.agent-harbor.postgresql.pgbouncer.enable or false) {
+        static_configs = [
+          {
+            targets = [ "localhost:${toString config.services.agent-harbor.postgresql.monitoring.port}" ];
+          }
+        ];
+      }
+      ++ lib.optional (config.services.agent-harbor.postgresql.pgbouncer.enable or false) {
         # PgBouncer metrics (pgbouncer_exporter)
         job_name = "pgbouncer";
-        static_configs = [{
-          targets = [ "localhost:9127" ];  # Standard pgbouncer_exporter port
-        }];
-      } ++ lib.optional (config.services.agent-harbor.load-balancer.monitoring.enable or false) {
+        static_configs = [
+          {
+            targets = [ "localhost:9127" ]; # Standard pgbouncer_exporter port
+          }
+        ];
+      }
+      ++ lib.optional (config.services.agent-harbor.load-balancer.monitoring.enable or false) {
         # Nginx metrics (nginx-prometheus-exporter)
         job_name = "nginx";
-        static_configs = [{
-          targets = [ "localhost:${toString config.services.agent-harbor.load-balancer.monitoring.port}" ];
-        }];
-      } ++ lib.optional (config.services.agent-harbor.access-point.enable or false) {
+        static_configs = [
+          {
+            targets = [ "localhost:${toString config.services.agent-harbor.load-balancer.monitoring.port}" ];
+          }
+        ];
+      }
+      ++ lib.optional (config.services.agent-harbor.access-point.enable or false) {
         # Access Point metrics (if metrics endpoint is implemented)
         job_name = "access-point";
-        static_configs = [{
-          targets = [ "localhost:${toString config.services.agent-harbor.access-point.settings.port}" ];
-        }];
-      } ++ cfg.prometheus.scrapeConfigs;  # User-provided scrape configs
+        static_configs = [
+          {
+            targets = [ "localhost:${toString config.services.agent-harbor.access-point.settings.port}" ];
+          }
+        ];
+      }
+      ++ cfg.prometheus.scrapeConfigs; # User-provided scrape configs
 
       # Global configuration
       globalConfig = {
@@ -1273,15 +1477,18 @@ in {
         server = {
           http_port = cfg.grafana.port;
           domain = if cfg.grafana.domain != null then cfg.grafana.domain else "localhost";
-          root_url = if cfg.grafana.domain != null
-                     then "https://${cfg.grafana.domain}"
-                     else "http://localhost:${toString cfg.grafana.port}";
+          root_url =
+            if cfg.grafana.domain != null then
+              "https://${cfg.grafana.domain}"
+            else
+              "http://localhost:${toString cfg.grafana.port}";
         };
 
         security = {
           admin_user = cfg.grafana.adminUser;
-          admin_password = lib.mkIf (cfg.grafana.adminPasswordFile != null)
-            "$__file{${cfg.grafana.adminPasswordFile}}";
+          admin_password = lib.mkIf (
+            cfg.grafana.adminPasswordFile != null
+          ) "$__file{${cfg.grafana.adminPasswordFile}}";
         };
 
         analytics = {
@@ -1302,12 +1509,14 @@ in {
             url = "http://localhost:${toString cfg.prometheus.port}";
             isDefault = true;
           }
-        ] ++ lib.optional cfg.loki.enable {
+        ]
+        ++ lib.optional cfg.loki.enable {
           name = "Loki";
           type = "loki";
           access = "proxy";
           url = "http://localhost:${toString cfg.loki.port}";
-        } ++ lib.optional cfg.tempo.enable {
+        }
+        ++ lib.optional cfg.tempo.enable {
           name = "Tempo";
           type = "tempo";
           access = "proxy";
@@ -1315,25 +1524,23 @@ in {
         };
 
         # Provision dashboards
-        dashboards.settings.providers = [{
-          name = "Agent Harbor";
-          type = "file";
-          options.path = "/var/lib/grafana/dashboards";
-        }];
+        dashboards.settings.providers = [
+          {
+            name = "Agent Harbor";
+            type = "file";
+            options.path = "/var/lib/grafana/dashboards";
+          }
+        ];
       };
     };
 
     # Create dashboard files in Grafana's dashboard directory
     systemd.tmpfiles.rules = lib.mkIf cfg.grafana.enable (
       [ "d /var/lib/grafana/dashboards 0755 grafana grafana -" ]
-      ++ lib.optional cfg.grafana.dashboards.accessPoint
-         "L+ /var/lib/grafana/dashboards/access-point.json - - - - ${accessPointDashboard}"
-      ++ lib.optional cfg.grafana.dashboards.postgresql
-         "L+ /var/lib/grafana/dashboards/postgresql.json - - - - ${postgresqlDashboard}"
-      ++ lib.optional cfg.grafana.dashboards.tenantActivity
-         "L+ /var/lib/grafana/dashboards/tenant-activity.json - - - - ${tenantActivityDashboard}"
-      ++ lib.optional cfg.grafana.dashboards.autoscaler
-         "L+ /var/lib/grafana/dashboards/autoscaler.json - - - - ${autoscalerDashboard}"
+      ++ lib.optional cfg.grafana.dashboards.accessPoint "L+ /var/lib/grafana/dashboards/access-point.json - - - - ${accessPointDashboard}"
+      ++ lib.optional cfg.grafana.dashboards.postgresql "L+ /var/lib/grafana/dashboards/postgresql.json - - - - ${postgresqlDashboard}"
+      ++ lib.optional cfg.grafana.dashboards.tenantActivity "L+ /var/lib/grafana/dashboards/tenant-activity.json - - - - ${tenantActivityDashboard}"
+      ++ lib.optional cfg.grafana.dashboards.autoscaler "L+ /var/lib/grafana/dashboards/autoscaler.json - - - - ${autoscalerDashboard}"
     );
 
     # Loki service configuration
@@ -1370,7 +1577,7 @@ in {
       description = "Loki service user";
     };
 
-    users.groups.loki = lib.mkIf cfg.loki.enable {};
+    users.groups.loki = lib.mkIf cfg.loki.enable { };
 
     # Promtail service configuration
     systemd.services.promtail = lib.mkIf cfg.promtail.enable {
@@ -1395,7 +1602,10 @@ in {
         PrivateTmp = true;
         ProtectSystem = "strict";
         ProtectHome = true;
-        ReadWritePaths = [ "/var/lib/promtail" "/var/log" ];
+        ReadWritePaths = [
+          "/var/lib/promtail"
+          "/var/log"
+        ];
 
         # Grant access to systemd journal
         SupplementaryGroups = [ "systemd-journal" ];
@@ -1409,7 +1619,7 @@ in {
       description = "Promtail service user";
     };
 
-    users.groups.promtail = lib.mkIf cfg.promtail.enable {};
+    users.groups.promtail = lib.mkIf cfg.promtail.enable { };
 
     # Tempo service configuration
     systemd.services.tempo = lib.mkIf cfg.tempo.enable {
@@ -1445,7 +1655,7 @@ in {
       description = "Tempo service user";
     };
 
-    users.groups.tempo = lib.mkIf cfg.tempo.enable {};
+    users.groups.tempo = lib.mkIf cfg.tempo.enable { };
 
     # Firewall configuration (optional - users should explicitly open ports)
     # networking.firewall.allowedTCPPorts = [

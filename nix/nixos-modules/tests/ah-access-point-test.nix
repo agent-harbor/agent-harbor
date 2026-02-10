@@ -16,7 +16,10 @@
 # Or run interactively:
 #   nix run .#checks.x86_64-linux.ah-access-point-test.driverInteractive
 
-{ pkgs ? import <nixpkgs> { }, system ? builtins.currentSystem }:
+{
+  pkgs ? import <nixpkgs> { },
+  system ? builtins.currentSystem,
+}:
 
 let
   # Import the nixosTest function from nixpkgs
@@ -31,7 +34,8 @@ let
     AH_API_KEY=test-api-key
   '';
 
-in makeTest {
+in
+makeTest {
   name = "agent-harbor-access-point";
 
   meta = with pkgs.lib; {
@@ -41,86 +45,97 @@ in makeTest {
 
   nodes = {
     # Test single-user mode with SQLite
-    singleUser = { config, pkgs, ... }: {
-      imports = [ ../ah-access-point.nix ];
+    singleUser =
+      { config, pkgs, ... }:
+      {
+        imports = [ ../ah-access-point.nix ];
 
-      services.agent-harbor.access-point = {
-        enable = true;
-        package = pkgs.ah-rest-server;
-        settings = {
-          port = 3000;
-          databaseUrl = "/var/lib/agent-harbor/test.sqlite";
-          deploymentMode = "single-user";
-          enableCors = true;
-          execution = {
-            sandboxEnabled = false;  # Disable sandbox for VM testing
-            fsSnapshotsEnabled = false;
-            allowedWorkspacePrefixes = [ "/tmp/" ];
-          };
-          acp = {
-            enable = false;
+        services.agent-harbor.access-point = {
+          enable = true;
+          package = pkgs.ah-rest-server;
+          settings = {
+            port = 3000;
+            databaseUrl = "/var/lib/agent-harbor/test.sqlite";
+            deploymentMode = "single-user";
+            enableCors = true;
+            execution = {
+              sandboxEnabled = false; # Disable sandbox for VM testing
+              fsSnapshotsEnabled = false;
+              allowedWorkspacePrefixes = [ "/tmp/" ];
+            };
+            acp = {
+              enable = false;
+            };
           };
         };
       };
-    };
 
     # Test multi-tenant mode with SQLite and JWT auth
-    multiTenant = { config, pkgs, ... }: {
-      imports = [ ../ah-access-point.nix ];
+    multiTenant =
+      { config, pkgs, ... }:
+      {
+        imports = [ ../ah-access-point.nix ];
 
-      services.agent-harbor.access-point = {
-        enable = true;
-        package = pkgs.ah-rest-server;
-        settings = {
-          port = 3000;
-          databaseUrl = "/var/lib/agent-harbor/test.sqlite";
-          deploymentMode = "multi-tenant";
-          enableCors = false;
-          execution = {
-            sandboxEnabled = false;
-            fsSnapshotsEnabled = false;
-            allowedWorkspacePrefixes = [ "/tmp/" "/var/lib/agent-harbor/workspaces/" ];
+        services.agent-harbor.access-point = {
+          enable = true;
+          package = pkgs.ah-rest-server;
+          settings = {
+            port = 3000;
+            databaseUrl = "/var/lib/agent-harbor/test.sqlite";
+            deploymentMode = "multi-tenant";
+            enableCors = false;
+            execution = {
+              sandboxEnabled = false;
+              fsSnapshotsEnabled = false;
+              allowedWorkspacePrefixes = [
+                "/tmp/"
+                "/var/lib/agent-harbor/workspaces/"
+              ];
+            };
+            acp = {
+              enable = true;
+              port = 8081;
+            };
           };
-          acp = {
-            enable = true;
-            port = 8081;
-          };
+          secretsFile = testSecretsFile;
         };
-        secretsFile = testSecretsFile;
       };
-    };
 
     # Test with PostgreSQL backend (multi-tenant mode)
-    withPostgres = { config, pkgs, ... }: {
-      imports = [ ../ah-access-point.nix ];
+    withPostgres =
+      { config, pkgs, ... }:
+      {
+        imports = [ ../ah-access-point.nix ];
 
-      # Enable PostgreSQL
-      services.postgresql = {
-        enable = true;
-        ensureDatabases = [ "agent_harbor" ];
-        ensureUsers = [{
-          name = "agent-harbor";
-          ensureDBOwnership = true;
-        }];
-      };
-
-      services.agent-harbor.access-point = {
-        enable = true;
-        package = pkgs.ah-rest-server;
-        settings = {
-          port = 3000;
-          databaseUrl = "postgresql://agent-harbor@/agent_harbor?host=/run/postgresql";
-          deploymentMode = "multi-tenant";
-          execution = {
-            sandboxEnabled = false;
-            fsSnapshotsEnabled = false;
-            allowedWorkspacePrefixes = [ "/var/lib/agent-harbor/workspaces/" ];
-          };
-          acp.enable = false;
+        # Enable PostgreSQL
+        services.postgresql = {
+          enable = true;
+          ensureDatabases = [ "agent_harbor" ];
+          ensureUsers = [
+            {
+              name = "agent-harbor";
+              ensureDBOwnership = true;
+            }
+          ];
         };
-        secretsFile = testSecretsFile;
+
+        services.agent-harbor.access-point = {
+          enable = true;
+          package = pkgs.ah-rest-server;
+          settings = {
+            port = 3000;
+            databaseUrl = "postgresql://agent-harbor@/agent_harbor?host=/run/postgresql";
+            deploymentMode = "multi-tenant";
+            execution = {
+              sandboxEnabled = false;
+              fsSnapshotsEnabled = false;
+              allowedWorkspacePrefixes = [ "/var/lib/agent-harbor/workspaces/" ];
+            };
+            acp.enable = false;
+          };
+          secretsFile = testSecretsFile;
+        };
       };
-    };
   };
 
   testScript = ''

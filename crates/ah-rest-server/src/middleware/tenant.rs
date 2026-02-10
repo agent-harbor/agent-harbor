@@ -55,7 +55,7 @@ use ah_local_db::{TenantContext, TenantId};
 use axum::{
     body::Body,
     extract::Request,
-    http::{header, StatusCode},
+    http::{StatusCode, header},
     middleware::Next,
     response::{IntoResponse, Response},
 };
@@ -171,10 +171,7 @@ fn resolve_tenant_from_jwt(
     config: &TenantMiddlewareConfig,
 ) -> Result<TenantContext, TenantError> {
     // Extract the Authorization header
-    let auth_header = req
-        .headers()
-        .get(header::AUTHORIZATION)
-        .and_then(|h| h.to_str().ok());
+    let auth_header = req.headers().get(header::AUTHORIZATION).and_then(|h| h.to_str().ok());
 
     let token = match auth_header {
         Some(auth) if auth.starts_with("Bearer ") => auth.trim_start_matches("Bearer "),
@@ -195,9 +192,10 @@ fn resolve_tenant_from_jwt(
     };
 
     // Validate JWT and extract claims
-    let claims = config.auth_config.validate_jwt(token).map_err(|e| {
-        TenantError::Unauthorized(format!("Invalid JWT token: {}", e))
-    })?;
+    let claims = config
+        .auth_config
+        .validate_jwt(token)
+        .map_err(|e| TenantError::Unauthorized(format!("Invalid JWT token: {}", e)))?;
 
     // Extract tenant_id from claims
     extract_tenant_from_claims(&claims)
@@ -213,9 +211,8 @@ fn extract_tenant_from_claims(claims: &Claims) -> Result<TenantContext, TenantEr
     })?;
 
     // Validate tenant_id format (must be valid UUID)
-    let tenant_id = TenantId::new(tenant_id_str).map_err(|e| {
-        TenantError::Forbidden(format!("Invalid tenant_id in JWT claims: {}", e))
-    })?;
+    let tenant_id = TenantId::new(tenant_id_str)
+        .map_err(|e| TenantError::Forbidden(format!("Invalid tenant_id in JWT claims: {}", e)))?;
 
     Ok(TenantContext::new(tenant_id))
 }
@@ -275,10 +272,7 @@ mod tests {
             auth_config: AuthConfig::default(),
         };
 
-        let req = HttpRequest::builder()
-            .uri("/api/v1/tasks")
-            .body(Body::empty())
-            .unwrap();
+        let req = HttpRequest::builder().uri("/api/v1/tasks").body(Body::empty()).unwrap();
 
         let result = resolve_tenant_context(&req, &config);
         assert!(result.is_ok());
@@ -297,10 +291,7 @@ mod tests {
             auth_config: AuthConfig::default(),
         };
 
-        let req = HttpRequest::builder()
-            .uri("/api/v1/tasks")
-            .body(Body::empty())
-            .unwrap();
+        let req = HttpRequest::builder().uri("/api/v1/tasks").body(Body::empty()).unwrap();
 
         let result = resolve_tenant_context(&req, &config);
         assert!(result.is_err());

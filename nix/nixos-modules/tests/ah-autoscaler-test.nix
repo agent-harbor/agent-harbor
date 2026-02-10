@@ -19,7 +19,10 @@
 # Or run interactively:
 #   nix run .#checks.x86_64-linux.ah-autoscaler-test.driverInteractive
 
-{ pkgs ? import <nixpkgs> { }, system ? builtins.currentSystem }:
+{
+  pkgs ? import <nixpkgs> { },
+  system ? builtins.currentSystem,
+}:
 
 let
   # Import the nixosTest function from nixpkgs
@@ -30,76 +33,76 @@ let
   prometheusMockScript = pkgs.writeTextFile {
     name = "prometheus-mock.py";
     text = ''
-from http.server import HTTPServer, BaseHTTPRequestHandler
-import json
-import urllib.parse
-import time
+      from http.server import HTTPServer, BaseHTTPRequestHandler
+      import json
+      import urllib.parse
+      import time
 
-METRICS_FILE = "/tmp/prometheus-metrics.json"
+      METRICS_FILE = "/tmp/prometheus-metrics.json"
 
-class PrometheusHandler(BaseHTTPRequestHandler):
-    def log_message(self, format, *args):
-        print(f'Prometheus mock: {format % args}')
+      class PrometheusHandler(BaseHTTPRequestHandler):
+          def log_message(self, format, *args):
+              print(f'Prometheus mock: {format % args}')
 
-    def do_GET(self):
-        parsed = urllib.parse.urlparse(self.path)
-        query_params = urllib.parse.parse_qs(parsed.query)
+          def do_GET(self):
+              parsed = urllib.parse.urlparse(self.path)
+              query_params = urllib.parse.parse_qs(parsed.query)
 
-        if parsed.path == '/api/v1/query':
-            query_list = query_params.get('query', [])
-            query = query_list[0] if query_list else ""
+              if parsed.path == '/api/v1/query':
+                  query_list = query_params.get('query', [])
+                  query = query_list[0] if query_list else ""
 
-            with open(METRICS_FILE, 'r') as f:
-                metrics = json.load(f)
+                  with open(METRICS_FILE, 'r') as f:
+                      metrics = json.load(f)
 
-            value = 0
-            if 'ah_cpu_percent' in query:
-                value = metrics.get('cpu', 20)
-            elif 'ah_memory_percent' in query:
-                value = metrics.get('memory', 30)
-            elif 'rate(ah_http_requests_total' in query:
-                value = metrics.get('rps', 50)
+                  value = 0
+                  if 'ah_cpu_percent' in query:
+                      value = metrics.get('cpu', 20)
+                  elif 'ah_memory_percent' in query:
+                      value = metrics.get('memory', 30)
+                  elif 'rate(ah_http_requests_total' in query:
+                      value = metrics.get('rps', 50)
 
-            response = {
-                'status': 'success',
-                'data': {
-                    'resultType': 'vector',
-                    'result': [{
-                        'metric': {'job': 'agent-harbor'},
-                        'value': [int(time.time()), str(value)]
-                    }]
-                }
-            }
+                  response = {
+                      'status': 'success',
+                      'data': {
+                          'resultType': 'vector',
+                          'result': [{
+                              'metric': {'job': 'agent-harbor'},
+                              'value': [int(time.time()), str(value)]
+                          }]
+                      }
+                  }
 
-            self.send_response(200)
-            self.send_header('Content-Type', 'application/json')
-            self.end_headers()
-            self.wfile.write(json.dumps(response).encode())
+                  self.send_response(200)
+                  self.send_header('Content-Type', 'application/json')
+                  self.end_headers()
+                  self.wfile.write(json.dumps(response).encode())
 
-        elif parsed.path == '/set_metrics':
-            content_length = int(self.headers.get('Content-Length', 0))
-            if content_length > 0:
-                body = self.rfile.read(content_length)
-                new_metrics = json.loads(body.decode())
-                with open(METRICS_FILE, 'w') as f:
-                    json.dump(new_metrics, f)
-                self.send_response(200)
-                self.send_header('Content-Type', 'application/json')
-                self.end_headers()
-                self.wfile.write(json.dumps({'status': 'ok'}).encode())
-            else:
-                self.send_response(400)
-                self.end_headers()
-        else:
-            self.send_response(404)
-            self.end_headers()
+              elif parsed.path == '/set_metrics':
+                  content_length = int(self.headers.get('Content-Length', 0))
+                  if content_length > 0:
+                      body = self.rfile.read(content_length)
+                      new_metrics = json.loads(body.decode())
+                      with open(METRICS_FILE, 'w') as f:
+                          json.dump(new_metrics, f)
+                      self.send_response(200)
+                      self.send_header('Content-Type', 'application/json')
+                      self.end_headers()
+                      self.wfile.write(json.dumps({'status': 'ok'}).encode())
+                  else:
+                      self.send_response(400)
+                      self.end_headers()
+              else:
+                  self.send_response(404)
+                  self.end_headers()
 
-    def do_POST(self):
-        self.do_GET()
+          def do_POST(self):
+              self.do_GET()
 
-httpd = HTTPServer(('127.0.0.1', 9090), PrometheusHandler)
-print('Mock Prometheus server listening on port 9090', flush=True)
-httpd.serve_forever()
+      httpd = HTTPServer(('127.0.0.1', 9090), PrometheusHandler)
+      print('Mock Prometheus server listening on port 9090', flush=True)
+      httpd.serve_forever()
     '';
   };
 
@@ -125,110 +128,112 @@ httpd.serve_forever()
   mockAccessPointScript = pkgs.writeTextFile {
     name = "access-point-mock.py";
     text = ''
-from http.server import HTTPServer, BaseHTTPRequestHandler
-import json
-import time
-import sys
+      from http.server import HTTPServer, BaseHTTPRequestHandler
+      import json
+      import time
+      import sys
 
-PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 8080
-CONNECTIONS_FILE = f"/tmp/instance_{PORT}.connections"
+      PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 8080
+      CONNECTIONS_FILE = f"/tmp/instance_{PORT}.connections"
 
-class Handler(BaseHTTPRequestHandler):
-    def log_message(self, format, *args):
-        print(f'Access Point {PORT}: {format % args}')
+      class Handler(BaseHTTPRequestHandler):
+          def log_message(self, format, *args):
+              print(f'Access Point {PORT}: {format % args}')
 
-    def do_GET(self):
-        if self.path == '/health' or self.path == '/healthz':
-            with open(CONNECTIONS_FILE, 'r') as f:
-                active_conns = int(f.read().strip())
+          def do_GET(self):
+              if self.path == '/health' or self.path == '/healthz':
+                  with open(CONNECTIONS_FILE, 'r') as f:
+                      active_conns = int(f.read().strip())
 
-            self.send_response(200)
-            self.send_header('Content-Type', 'application/json')
-            self.end_headers()
+                  self.send_response(200)
+                  self.send_header('Content-Type', 'application/json')
+                  self.end_headers()
 
-            response = json.dumps({
-                'status': 'healthy',
-                'port': PORT,
-                'active_connections': active_conns,
-                'timestamp': int(time.time())
-            })
-            self.wfile.write(response.encode())
+                  response = json.dumps({
+                      'status': 'healthy',
+                      'port': PORT,
+                      'active_connections': active_conns,
+                      'timestamp': int(time.time())
+                  })
+                  self.wfile.write(response.encode())
 
-        elif self.path == '/set_connections':
-            with open(CONNECTIONS_FILE, 'r') as f:
-                current = int(f.read().strip())
+              elif self.path == '/set_connections':
+                  with open(CONNECTIONS_FILE, 'r') as f:
+                      current = int(f.read().strip())
 
-            new_count = max(0, current - 1)
-            with open(CONNECTIONS_FILE, 'w') as f:
-                f.write(str(new_count))
+                  new_count = max(0, current - 1)
+                  with open(CONNECTIONS_FILE, 'w') as f:
+                      f.write(str(new_count))
 
-            self.send_response(200)
-            self.send_header('Content-Type', 'application/json')
-            self.end_headers()
-            self.wfile.write(json.dumps({'connections': new_count}).encode())
+                  self.send_response(200)
+                  self.send_header('Content-Type', 'application/json')
+                  self.end_headers()
+                  self.wfile.write(json.dumps({'connections': new_count}).encode())
 
-        elif self.path == '/':
-            self.send_response(200)
-            self.send_header('Content-Type', 'application/json')
-            self.end_headers()
-            response = json.dumps({
-                'message': 'Hello from access point',
-                'port': PORT,
-                'timestamp': int(time.time())
-            })
-            self.wfile.write(response.encode())
-        else:
-            self.send_response(404)
-            self.end_headers()
+              elif self.path == '/':
+                  self.send_response(200)
+                  self.send_header('Content-Type', 'application/json')
+                  self.end_headers()
+                  response = json.dumps({
+                      'message': 'Hello from access point',
+                      'port': PORT,
+                      'timestamp': int(time.time())
+                  })
+                  self.wfile.write(response.encode())
+              else:
+                  self.send_response(404)
+                  self.end_headers()
 
-httpd = HTTPServer(('127.0.0.1', PORT), Handler)
-print(f'Mock access point server listening on port {PORT}', flush=True)
-httpd.serve_forever()
+      httpd = HTTPServer(('127.0.0.1', PORT), Handler)
+      print(f'Mock access point server listening on port {PORT}', flush=True)
+      httpd.serve_forever()
     '';
   };
 
   # Mock access point instance that reports health and active connections
-  mockAccessPointServer = port: pkgs.writeShellScript "mock-access-point-${toString port}" ''
-    PORT=${toString port}
-    CONNECTIONS_FILE="/tmp/instance_$PORT.connections"
+  mockAccessPointServer =
+    port:
+    pkgs.writeShellScript "mock-access-point-${toString port}" ''
+      PORT=${toString port}
+      CONNECTIONS_FILE="/tmp/instance_$PORT.connections"
 
-    # Initialize with some active connections
-    echo "5" > "$CONNECTIONS_FILE"
+      # Initialize with some active connections
+      echo "5" > "$CONNECTIONS_FILE"
 
-    ${pkgs.python3}/bin/python3 ${mockAccessPointScript} $PORT
-  '';
+      ${pkgs.python3}/bin/python3 ${mockAccessPointScript} $PORT
+    '';
 
   # Webhook receiver Python script
   webhookReceiverScript = pkgs.writeTextFile {
     name = "webhook-receiver.py";
     text = ''
-from http.server import HTTPServer, BaseHTTPRequestHandler
-import json
+      from http.server import HTTPServer, BaseHTTPRequestHandler
+      import json
 
-LOG_FILE = "/tmp/webhook-events.log"
+      LOG_FILE = "/tmp/webhook-events.log"
 
-class WebhookHandler(BaseHTTPRequestHandler):
-    def log_message(self, format, *args):
-        print(f'Webhook: {format % args}')
+      class WebhookHandler(BaseHTTPRequestHandler):
+          def log_message(self, format, *args):
+              print(f'Webhook: {format % args}')
 
-    def do_POST(self):
-        content_length = int(self.headers.get('Content-Length', 0))
-        body = self.rfile.read(content_length)
+          def do_POST(self):
+              content_length = int(self.headers.get('Content-Length', 0))
+              body = self.rfile.read(content_length)
 
-        with open(LOG_FILE, 'a') as f:
-            f.write(body.decode() + '\n')
+              with open(LOG_FILE, 'a') as f:
+                  f.write(body.decode() + '\n')
 
-        event = json.loads(body.decode())
-        print(f'Webhook received: {event}', flush=True)
+              event = json.loads(body.decode())
+              print(f'Webhook received: {event}', flush=True)
 
-        self.send_response(200)
-        self.send_header('Content-Type', 'application/json')
-        self.end_headers()
-        self.wfile.write(json.dumps({'status': 'received'}).encode())
+              self.send_response(200)
+              self.send_header('Content-Type', 'application/json')
+              self.end_headers()
+              self.wfile.write(json.dumps({'status': 'received'}).encode())
 
-httpd = HTTPServer(('127.0.0.1', 8888), WebhookHandler)
-print('Webhook receiver listening on port 8888', flush=True)
-httpd.serve_forever()
+      httpd = HTTPServer(('127.0.0.1', 8888), WebhookHandler)
+      print('Webhook receiver listening on port 8888', flush=True)
+      httpd.serve_forever()
     '';
   };
 
@@ -242,7 +247,8 @@ httpd.serve_forever()
     ${pkgs.python3}/bin/python3 ${webhookReceiverScript}
   '';
 
-in makeTest {
+in
+makeTest {
   name = "agent-harbor-autoscaler";
 
   meta = with pkgs.lib; {
@@ -252,238 +258,244 @@ in makeTest {
 
   nodes = {
     # Test basic autoscaling with scale-up and scale-down
-    autoscaler = { config, pkgs, ... }: {
-      imports = [
-        ../ah-autoscaler.nix
-      ];
+    autoscaler =
+      { config, pkgs, ... }:
+      {
+        imports = [
+          ../ah-autoscaler.nix
+        ];
 
-      # Configure autoscaler with test-friendly settings
-      services.agent-harbor.autoscaler = {
-        enable = true;
+        # Configure autoscaler with test-friendly settings
+        services.agent-harbor.autoscaler = {
+          enable = true;
 
-        metricsEndpoint = "http://localhost:9090";
+          metricsEndpoint = "http://localhost:9090";
 
-        instances = {
-          min = 1;
-          max = 5;
-          initial = 2;
-        };
-
-        scaling = {
-          scaleUpThreshold = {
-            cpuPercent = 80;
-            memoryPercent = 85;
-            requestsPerSecond = 1000;
+          instances = {
+            min = 1;
+            max = 5;
+            initial = 2;
           };
 
-          scaleDownThreshold = {
-            cpuPercent = 20;
-            memoryPercent = 30;
-            requestsPerSecond = 100;
+          scaling = {
+            scaleUpThreshold = {
+              cpuPercent = 80;
+              memoryPercent = 85;
+              requestsPerSecond = 1000;
+            };
+
+            scaleDownThreshold = {
+              cpuPercent = 20;
+              memoryPercent = 30;
+              requestsPerSecond = 100;
+            };
+
+            scaleUpCooldown = 10; # Short cooldown for testing
+            scaleDownCooldown = 15;
+
+            evaluationPeriods = 1; # Quick evaluation for testing
           };
 
-          scaleUpCooldown = 10;  # Short cooldown for testing
-          scaleDownCooldown = 15;
+          draining = {
+            enable = true;
+            timeout = 10; # Short timeout for testing
+            healthCheckPath = "/health";
+          };
 
-          evaluationPeriods = 1;  # Quick evaluation for testing
+          alerting = {
+            enable = true;
+            webhookUrl = "http://localhost:8888/webhook";
+            prometheusRules = true;
+          };
+
+          backend = {
+            type = "systemd";
+            serviceTemplate = "mock-access-point@";
+          };
+
+          checkInterval = 10; # Check every 10 seconds for testing
         };
 
-        draining = {
-          enable = true;
-          timeout = 10;  # Short timeout for testing
-          healthCheckPath = "/health";
+        # Create systemd service template for mock access points
+        # This is what the autoscaler will instantiate
+        systemd.services."mock-access-point@" = {
+          description = "Mock Access Point Instance %i";
+          after = [ "network.target" ];
+
+          serviceConfig = {
+            Type = "simple";
+            # Calculate port as 8080 + instance number
+            ExecStart = "${pkgs.bash}/bin/bash -c '${mockAccessPointServer 8080} | ${pkgs.gnused}/bin/sed \"s/8080/$(( 8080 + %i ))/g\" | ${pkgs.bash}/bin/bash'";
+            Restart = "always";
+            RestartSec = 3;
+          };
         };
 
-        alerting = {
-          enable = true;
-          webhookUrl = "http://localhost:8888/webhook";
-          prometheusRules = true;
+        # Start mock Prometheus server
+        systemd.services.mock-prometheus = {
+          description = "Mock Prometheus server for testing";
+          after = [ "network.target" ];
+          wantedBy = [ "multi-user.target" ];
+
+          serviceConfig = {
+            Type = "simple";
+            ExecStart = "${mockPrometheusServer}";
+            Restart = "always";
+          };
         };
 
-        backend = {
-          type = "systemd";
-          serviceTemplate = "mock-access-point@";
-        };
+        # Start webhook receiver
+        systemd.services.webhook-receiver = {
+          description = "Webhook receiver for testing";
+          after = [ "network.target" ];
+          wantedBy = [ "multi-user.target" ];
 
-        checkInterval = 10;  # Check every 10 seconds for testing
-      };
-
-      # Create systemd service template for mock access points
-      # This is what the autoscaler will instantiate
-      systemd.services."mock-access-point@" = {
-        description = "Mock Access Point Instance %i";
-        after = [ "network.target" ];
-
-        serviceConfig = {
-          Type = "simple";
-          # Calculate port as 8080 + instance number
-          ExecStart = "${pkgs.bash}/bin/bash -c '${mockAccessPointServer 8080} | ${pkgs.gnused}/bin/sed \"s/8080/$(( 8080 + %i ))/g\" | ${pkgs.bash}/bin/bash'";
-          Restart = "always";
-          RestartSec = 3;
-        };
-      };
-
-      # Start mock Prometheus server
-      systemd.services.mock-prometheus = {
-        description = "Mock Prometheus server for testing";
-        after = [ "network.target" ];
-        wantedBy = [ "multi-user.target" ];
-
-        serviceConfig = {
-          Type = "simple";
-          ExecStart = "${mockPrometheusServer}";
-          Restart = "always";
-        };
-      };
-
-      # Start webhook receiver
-      systemd.services.webhook-receiver = {
-        description = "Webhook receiver for testing";
-        after = [ "network.target" ];
-        wantedBy = [ "multi-user.target" ];
-
-        serviceConfig = {
-          Type = "simple";
-          ExecStart = "${webhookReceiverServer}";
-          Restart = "always";
+          serviceConfig = {
+            Type = "simple";
+            ExecStart = "${webhookReceiverServer}";
+            Restart = "always";
+          };
         };
       };
-    };
 
     # Test with min/max limits
-    withLimits = { config, pkgs, ... }: {
-      imports = [ ../ah-autoscaler.nix ];
+    withLimits =
+      { config, pkgs, ... }:
+      {
+        imports = [ ../ah-autoscaler.nix ];
 
-      services.agent-harbor.autoscaler = {
-        enable = true;
+        services.agent-harbor.autoscaler = {
+          enable = true;
 
-        metricsEndpoint = "http://localhost:9090";
+          metricsEndpoint = "http://localhost:9090";
 
-        instances = {
-          min = 2;
-          max = 3;
-          initial = 2;
-        };
-
-        scaling = {
-          scaleUpThreshold = {
-            cpuPercent = 50;
-            memoryPercent = 50;
-            requestsPerSecond = 100;
+          instances = {
+            min = 2;
+            max = 3;
+            initial = 2;
           };
 
-          scaleDownThreshold = {
-            cpuPercent = 10;
-            memoryPercent = 10;
-            requestsPerSecond = 10;
+          scaling = {
+            scaleUpThreshold = {
+              cpuPercent = 50;
+              memoryPercent = 50;
+              requestsPerSecond = 100;
+            };
+
+            scaleDownThreshold = {
+              cpuPercent = 10;
+              memoryPercent = 10;
+              requestsPerSecond = 10;
+            };
+
+            scaleUpCooldown = 5;
+            scaleDownCooldown = 10;
+            evaluationPeriods = 1;
           };
 
-          scaleUpCooldown = 5;
-          scaleDownCooldown = 10;
-          evaluationPeriods = 1;
+          draining.enable = false; # Disable for this test
+          alerting.enable = false;
+
+          backend = {
+            type = "systemd";
+            serviceTemplate = "mock-access-point@";
+          };
+
+          checkInterval = 5;
         };
 
-        draining.enable = false;  # Disable for this test
-        alerting.enable = false;
+        systemd.services."mock-access-point@" = {
+          description = "Mock Access Point Instance %i";
+          after = [ "network.target" ];
 
-        backend = {
-          type = "systemd";
-          serviceTemplate = "mock-access-point@";
+          serviceConfig = {
+            Type = "simple";
+            ExecStart = "${pkgs.bash}/bin/bash -c '${mockAccessPointServer 8080} | ${pkgs.gnused}/bin/sed \"s/8080/$(( 8080 + %i ))/g\" | ${pkgs.bash}/bin/bash'";
+            Restart = "always";
+          };
         };
 
-        checkInterval = 5;
-      };
+        systemd.services.mock-prometheus = {
+          description = "Mock Prometheus server";
+          after = [ "network.target" ];
+          wantedBy = [ "multi-user.target" ];
 
-      systemd.services."mock-access-point@" = {
-        description = "Mock Access Point Instance %i";
-        after = [ "network.target" ];
-
-        serviceConfig = {
-          Type = "simple";
-          ExecStart = "${pkgs.bash}/bin/bash -c '${mockAccessPointServer 8080} | ${pkgs.gnused}/bin/sed \"s/8080/$(( 8080 + %i ))/g\" | ${pkgs.bash}/bin/bash'";
-          Restart = "always";
-        };
-      };
-
-      systemd.services.mock-prometheus = {
-        description = "Mock Prometheus server";
-        after = [ "network.target" ];
-        wantedBy = [ "multi-user.target" ];
-
-        serviceConfig = {
-          Type = "simple";
-          ExecStart = "${mockPrometheusServer}";
-          Restart = "always";
+          serviceConfig = {
+            Type = "simple";
+            ExecStart = "${mockPrometheusServer}";
+            Restart = "always";
+          };
         };
       };
-    };
 
     # Test connection draining
-    withDraining = { config, pkgs, ... }: {
-      imports = [ ../ah-autoscaler.nix ];
+    withDraining =
+      { config, pkgs, ... }:
+      {
+        imports = [ ../ah-autoscaler.nix ];
 
-      services.agent-harbor.autoscaler = {
-        enable = true;
-
-        metricsEndpoint = "http://localhost:9090";
-
-        instances = {
-          min = 1;
-          max = 3;
-          initial = 2;
-        };
-
-        scaling = {
-          scaleUpThreshold.cpuPercent = 90;
-          scaleUpThreshold.memoryPercent = 90;
-          scaleUpThreshold.requestsPerSecond = 5000;
-
-          scaleDownThreshold.cpuPercent = 20;
-          scaleDownThreshold.memoryPercent = 20;
-          scaleDownThreshold.requestsPerSecond = 50;
-
-          scaleUpCooldown = 5;
-          scaleDownCooldown = 10;
-          evaluationPeriods = 1;
-        };
-
-        draining = {
+        services.agent-harbor.autoscaler = {
           enable = true;
-          timeout = 20;
-          healthCheckPath = "/health";
+
+          metricsEndpoint = "http://localhost:9090";
+
+          instances = {
+            min = 1;
+            max = 3;
+            initial = 2;
+          };
+
+          scaling = {
+            scaleUpThreshold.cpuPercent = 90;
+            scaleUpThreshold.memoryPercent = 90;
+            scaleUpThreshold.requestsPerSecond = 5000;
+
+            scaleDownThreshold.cpuPercent = 20;
+            scaleDownThreshold.memoryPercent = 20;
+            scaleDownThreshold.requestsPerSecond = 50;
+
+            scaleUpCooldown = 5;
+            scaleDownCooldown = 10;
+            evaluationPeriods = 1;
+          };
+
+          draining = {
+            enable = true;
+            timeout = 20;
+            healthCheckPath = "/health";
+          };
+
+          backend = {
+            type = "systemd";
+            serviceTemplate = "mock-access-point@";
+          };
+
+          checkInterval = 5;
         };
 
-        backend = {
-          type = "systemd";
-          serviceTemplate = "mock-access-point@";
+        systemd.services."mock-access-point@" = {
+          description = "Mock Access Point Instance %i";
+          after = [ "network.target" ];
+
+          serviceConfig = {
+            Type = "simple";
+            ExecStart = "${pkgs.bash}/bin/bash -c '${mockAccessPointServer 8080} | ${pkgs.gnused}/bin/sed \"s/8080/$(( 8080 + %i ))/g\" | ${pkgs.bash}/bin/bash'";
+            Restart = "always";
+          };
         };
 
-        checkInterval = 5;
+        systemd.services.mock-prometheus = {
+          description = "Mock Prometheus server";
+          after = [ "network.target" ];
+          wantedBy = [ "multi-user.target" ];
+
+          serviceConfig = {
+            Type = "simple";
+            ExecStart = "${mockPrometheusServer}";
+            Restart = "always";
+          };
+        };
       };
-
-      systemd.services."mock-access-point@" = {
-        description = "Mock Access Point Instance %i";
-        after = [ "network.target" ];
-
-        serviceConfig = {
-          Type = "simple";
-          ExecStart = "${pkgs.bash}/bin/bash -c '${mockAccessPointServer 8080} | ${pkgs.gnused}/bin/sed \"s/8080/$(( 8080 + %i ))/g\" | ${pkgs.bash}/bin/bash'";
-          Restart = "always";
-        };
-      };
-
-      systemd.services.mock-prometheus = {
-        description = "Mock Prometheus server";
-        after = [ "network.target" ];
-        wantedBy = [ "multi-user.target" ];
-
-        serviceConfig = {
-          Type = "simple";
-          ExecStart = "${mockPrometheusServer}";
-          Restart = "always";
-        };
-      };
-    };
   };
 
   testScript = ''
