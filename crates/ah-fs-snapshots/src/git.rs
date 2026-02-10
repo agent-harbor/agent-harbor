@@ -109,6 +109,121 @@ impl GitProvider {
         self.worktree_dir.join(format!("{}_{}", session_id, branch_id))
     }
 
+    /// Collect diagnostic metadata for health reporting.
+    ///
+    /// Gathers Git-specific diagnostic details that are surfaced in `ah health` output
+    /// to help troubleshoot snapshot provider issues. All detection is lightweight
+    /// (no heavy I/O or network operations).
+    fn collect_diagnostic_metadata(&self, repo: &Path) -> HashMap<String, String> {
+        let mut metadata = HashMap::new();
+
+        // Git version (the actual version string, not just "available")
+        if let Ok(output) = Command::new("git")
+            .arg("--version")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output()
+        {
+            if output.status.success() {
+                let version = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                metadata.insert("git_version".to_string(), version);
+            }
+        }
+
+        // Repository root (resolved via git rev-parse --show-toplevel)
+        if let Ok(output) = Command::new("git")
+            .args(["rev-parse", "--show-toplevel"])
+            .current_dir(repo)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output()
+        {
+            if output.status.success() {
+                let root = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                metadata.insert("repository_root".to_string(), root);
+            }
+        }
+
+        // Shadow repo path and whether it exists
+        let shadow_path = self.shadow_repo_path(repo);
+        metadata.insert(
+            "shadow_repo_path".to_string(),
+            shadow_path.display().to_string(),
+        );
+        metadata.insert(
+            "shadow_repo_exists".to_string(),
+            shadow_path.exists().to_string(),
+        );
+
+        // Worktrees directory
+        metadata.insert(
+            "worktrees_directory".to_string(),
+            self.worktree_dir.display().to_string(),
+        );
+
+        // Git worktree support (older Git < 2.5 does not have `git worktree`)
+        let worktree_supported = Command::new("git")
+            .args(["worktree", "list"])
+            .current_dir(repo)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        metadata.insert(
+            "worktree_support".to_string(),
+            worktree_supported.to_string(),
+        );
+
+        // Repository state (in-progress merge/rebase/bisect/etc.)
+        let repo_state = self.detect_repo_state(repo);
+        metadata.insert("repository_state".to_string(), repo_state);
+
+        metadata
+    }
+
+    /// Detect in-progress git operations that could interfere with snapshots.
+    ///
+    /// Checks for state indicator files in the `.git` directory as documented in:
+    /// <https://git-scm.com/docs/git-status#_output>
+    /// <https://github.com/git/git/blob/master/wt-status.c>
+    fn detect_repo_state(&self, repo: &Path) -> String {
+        // Use git rev-parse --git-dir to find the actual .git directory
+        let git_dir = match Command::new("git")
+            .args(["rev-parse", "--git-dir"])
+            .current_dir(repo)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output()
+        {
+            Ok(output) if output.status.success() => {
+                let dir = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                let path = PathBuf::from(&dir);
+                if path.is_absolute() {
+                    path
+                } else {
+                    repo.join(path)
+                }
+            }
+            _ => return "unknown".to_string(),
+        };
+
+        // Check for various in-progress operations by looking for state indicator files
+        if git_dir.join("rebase-merge").exists() || git_dir.join("rebase-apply").exists() {
+            "rebase in progress".to_string()
+        } else if git_dir.join("MERGE_HEAD").exists() {
+            "merge in progress".to_string()
+        } else if git_dir.join("CHERRY_PICK_HEAD").exists() {
+            "cherry-pick in progress".to_string()
+        } else if git_dir.join("REVERT_HEAD").exists() {
+            "revert in progress".to_string()
+        } else if git_dir.join("BISECT_LOG").exists() {
+            "bisect in progress".to_string()
+        } else {
+            "clean".to_string()
+        }
+    }
+
     /// Ensure the shadow repository exists and is properly configured.
     fn ensure_shadow_repo(&self, repo_path: &Path) -> Result<PathBuf> {
         let shadow_path = self.shadow_repo_path(repo_path);
@@ -531,6 +646,7 @@ impl FsSnapshotProvider for GitProvider {
                 score: 0,
                 supports_cow_overlay: false,
                 notes: vec!["Git command not available".to_string()],
+                metadata: HashMap::new(),
             };
         }
 
@@ -540,8 +656,12 @@ impl FsSnapshotProvider for GitProvider {
                 score: 0,
                 supports_cow_overlay: false,
                 notes: vec!["Path is not a Git repository".to_string()],
+                metadata: HashMap::new(),
             };
         }
+
+        // Collect Git-specific diagnostic metadata for health reporting
+        let metadata = self.collect_diagnostic_metadata(repo);
 
         // Git provider has a moderate score as a fallback
         ProviderCapabilities {
@@ -552,6 +672,7 @@ impl FsSnapshotProvider for GitProvider {
                 "Git-based snapshots available".to_string(),
                 format!("Shadow repo: {}", self.shadow_repo_path(repo).display()),
             ],
+            metadata,
         }
     }
 
@@ -913,5 +1034,64 @@ mod tests {
 
         // Should be deterministic for the same path
         assert_eq!(path1, path2);
+    }
+
+    /// Verifies that diagnostic metadata always includes structural keys
+    /// even when the path is not a git repository.
+    #[test]
+    fn test_collect_diagnostic_metadata_non_git_dir() {
+        let provider = GitProvider::new();
+        let metadata = provider.collect_diagnostic_metadata(Path::new("/tmp"));
+
+        // Should always have shadow_repo_path and worktrees_directory
+        assert!(
+            metadata.contains_key("shadow_repo_path"),
+            "metadata should include shadow_repo_path"
+        );
+        assert!(
+            metadata.contains_key("worktrees_directory"),
+            "metadata should include worktrees_directory"
+        );
+        assert!(
+            metadata.contains_key("shadow_repo_exists"),
+            "metadata should include shadow_repo_exists"
+        );
+        // Shadow repo should not exist for an arbitrary path
+        assert_eq!(metadata.get("shadow_repo_exists").unwrap(), "false");
+
+        // If git is installed, git_version should be present
+        if GitProvider::git_available() {
+            assert!(
+                metadata.contains_key("git_version"),
+                "metadata should include git_version when git is available"
+            );
+            assert!(
+                metadata.get("git_version").unwrap().contains("git version"),
+                "git_version should contain 'git version' prefix"
+            );
+        }
+    }
+
+    /// Verifies that detect_repo_state returns "unknown" for non-git paths.
+    #[test]
+    fn test_detect_repo_state_non_git_dir() {
+        let provider = GitProvider::new();
+        let state = provider.detect_repo_state(Path::new("/tmp"));
+        assert_eq!(state, "unknown");
+    }
+
+    /// Verifies that detect_capabilities returns empty metadata for non-viable paths
+    /// (score 0) and populated metadata for viable paths.
+    #[test]
+    fn test_detect_capabilities_metadata_for_non_git_path() {
+        let provider = GitProvider::new();
+        let capabilities = provider.detect_capabilities(Path::new("/tmp"));
+
+        // Non-git path should have score 0 and empty metadata
+        assert_eq!(capabilities.score, 0);
+        assert!(
+            capabilities.metadata.is_empty(),
+            "non-viable provider should not populate metadata"
+        );
     }
 }

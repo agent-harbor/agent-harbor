@@ -27,6 +27,7 @@ impl FsSnapshotProvider for ZfsProvider {
             score: 0,
             supports_cow_overlay: false,
             notes: vec!["ZFS support not compiled in".to_string()],
+            metadata: std::collections::HashMap::new(),
         }
     }
 

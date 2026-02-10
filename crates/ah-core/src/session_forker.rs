@@ -667,6 +667,7 @@ mod tests {
                 score: 100,
                 supports_cow_overlay: true,
                 notes: vec!["Mock provider".to_string()],
+                metadata: std::collections::HashMap::new(),
             }
         }
 

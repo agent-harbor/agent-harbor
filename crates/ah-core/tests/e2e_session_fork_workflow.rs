@@ -149,6 +149,7 @@ impl FsSnapshotProvider for MockSnapshotProvider {
             score: 100,
             supports_cow_overlay: true,
             notes: vec!["Mock provider for E2E testing".to_string()],
+            metadata: HashMap::new(),
         }
     }
 
