@@ -239,6 +239,7 @@ pub fn task_event_to_notification(
             command,
             cwd,
             session_socket_path,
+            shell_pid,
             ts,
         } => (
             agent_chunk(&format!("[sandbox] Starting: {command}")),
@@ -248,6 +249,7 @@ pub fn task_event_to_notification(
                 "command": command,
                 "cwd": cwd.as_ref().map(|p| p.display().to_string()),
                 "sessionSocketPath": session_socket_path.as_ref().map(|p| p.display().to_string()),
+                "shellPid": shell_pid,
                 "timestamp": ts.timestamp_millis(),
             }),
         ),

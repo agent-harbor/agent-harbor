@@ -8,6 +8,7 @@
 //! - CommandEnd updates ToolUse.status based on exit_code/signal
 //! - CommandChunk data updates ToolUse.last_line
 //! - ToolResult with metrics is correctly forwarded
+//! - Shell/Process correlation via shell_pid and parent_pid fields
 //!
 //! See `specs/Public/UI-Enhancements.status.org` for milestone details.
 
@@ -37,6 +38,7 @@ fn test_tool_use_pipeline_status_from_sandbox_completed() {
         command: "cat data.txt | grep pattern | wc -l".to_string(),
         cwd: Some(PathBuf::from("/workspace")),
         session_socket_path: None,
+        shell_pid: Some(1000), // Shell PID for correlation with child processes
         ts: Utc::now(),
     };
     process_activity_event(&mut activity_entries, &start_event, 1000);
@@ -605,5 +607,375 @@ fn test_passthrough_recorder_frames_to_activity_rows() {
         assert!(end_time.is_some(), "end_time should be set");
     } else {
         panic!("Expected ToolUse");
+    }
+}
+
+/// M0 Verification: Shell Execution to Process Execution correlation.
+///
+/// This test verifies that Process Execution events (from the command-trace shim)
+/// can be correlated with their parent Shell Execution events (from ACP terminal/create)
+/// using the `shell_pid` and `parent_pid` fields.
+///
+/// The correlation enables:
+/// - Attaching child process activity to the parent shell card in the timeline
+/// - Linking fine-grained command trace events to the high-level shell execution
+/// - Enabling hierarchical display of nested command executions
+///
+/// ## Event Flow
+///
+/// ```text
+/// SandboxCommandStarted { shell_pid: 1000 }
+///    └── CommandStart { parent_pid: 1000, pid: 1001 }  // Direct child
+///        └── CommandStart { parent_pid: 1001, pid: 1002 }  // Nested child
+/// ```
+#[test]
+fn test_shell_process_correlation() {
+    use std::collections::HashMap;
+
+    // =========================================================================
+    // Part 1: Test shell_pid correlation with direct child process
+    // =========================================================================
+
+    // Create a Shell Execution event with a known shell_pid
+    let shell_pid: u32 = 1000;
+    let shell_execution_id = "shell-exec-001";
+
+    let shell_event = SessionEvent::SandboxCommandStarted {
+        execution_id: shell_execution_id.to_string(),
+        command: "npm install".to_string(),
+        cwd: Some(PathBuf::from("/workspace")),
+        session_socket_path: None,
+        shell_pid: Some(shell_pid),
+        ts: Utc::now(),
+    };
+
+    // Build a correlation map: shell_pid -> shell_execution_id
+    // This simulates what a real correlation engine would maintain
+    let mut shell_pid_to_execution: HashMap<u32, String> = HashMap::new();
+
+    // Extract shell_pid from the event and store the correlation
+    if let SessionEvent::SandboxCommandStarted {
+        shell_pid: Some(pid),
+        execution_id,
+        ..
+    } = &shell_event
+    {
+        shell_pid_to_execution.insert(*pid, execution_id.clone());
+    }
+
+    assert!(
+        shell_pid_to_execution.contains_key(&shell_pid),
+        "Shell PID should be tracked in correlation map"
+    );
+    assert_eq!(
+        shell_pid_to_execution.get(&shell_pid),
+        Some(&shell_execution_id.to_string()),
+        "Shell PID should map to correct execution ID"
+    );
+
+    // Create a child Process Execution event (from command-trace shim)
+    // This simulates the actual npm process spawned by the shell
+    let child_event = SessionEvent::CommandStart {
+        execution_id: "cmd-trace-001".to_string(),
+        executable: "/usr/bin/npm".to_string(),
+        args: vec!["install".to_string()],
+        pid: 1001,
+        parent_pid: Some(shell_pid), // Links back to shell
+        cwd: Some("/workspace".to_string()),
+        ts: Utc::now(),
+    };
+
+    // Verify correlation: child's parent_pid matches tracked shell_pid
+    if let SessionEvent::CommandStart {
+        parent_pid: Some(ppid),
+        execution_id: child_exec_id,
+        ..
+    } = &child_event
+    {
+        let parent_shell = shell_pid_to_execution.get(ppid);
+        assert!(
+            parent_shell.is_some(),
+            "Child process parent_pid={} should match a tracked shell execution",
+            ppid
+        );
+        assert_eq!(
+            parent_shell,
+            Some(&shell_execution_id.to_string()),
+            "Child execution {} should correlate to shell execution {}",
+            child_exec_id,
+            shell_execution_id
+        );
+    } else {
+        panic!("Expected CommandStart with parent_pid");
+    }
+
+    // =========================================================================
+    // Part 2: Test nested process correlation (grandchild process)
+    // =========================================================================
+
+    // Track the direct child's PID for nested correlation
+    let mut process_tree: HashMap<u32, (String, Option<u32>)> = HashMap::new();
+
+    if let SessionEvent::CommandStart {
+        pid,
+        parent_pid,
+        execution_id,
+        ..
+    } = &child_event
+    {
+        process_tree.insert(*pid, (execution_id.clone(), *parent_pid));
+    }
+
+    // Create a grandchild process (e.g., npm spawning node)
+    let grandchild_event = SessionEvent::CommandStart {
+        execution_id: "cmd-trace-002".to_string(),
+        executable: "/usr/bin/node".to_string(),
+        args: vec!["scripts/install.js".to_string()],
+        pid: 1002,
+        parent_pid: Some(1001), // Parent is the npm process
+        cwd: Some("/workspace".to_string()),
+        ts: Utc::now(),
+    };
+
+    // Verify we can trace grandchild back to root shell
+    if let SessionEvent::CommandStart {
+        parent_pid: Some(ppid),
+        execution_id: grandchild_exec_id,
+        ..
+    } = &grandchild_event
+    {
+        // Find the direct parent
+        let parent_info = process_tree.get(ppid);
+        assert!(
+            parent_info.is_some(),
+            "Grandchild process should have a tracked parent"
+        );
+
+        // Trace back to shell: grandchild -> child -> shell
+        let (parent_exec_id, grandparent_pid) = parent_info.unwrap();
+        assert_eq!(
+            parent_exec_id, "cmd-trace-001",
+            "Grandchild should link to child execution"
+        );
+
+        // Verify we can reach the root shell
+        let root_shell = grandparent_pid.and_then(|gp| shell_pid_to_execution.get(&gp));
+        assert_eq!(
+            root_shell,
+            Some(&shell_execution_id.to_string()),
+            "Grandchild {} should trace back to root shell execution {}",
+            grandchild_exec_id,
+            shell_execution_id
+        );
+    }
+
+    // =========================================================================
+    // Part 3: Verify activity row creation with correlation
+    // =========================================================================
+
+    let mut activity_entries: Vec<AgentActivityRow> = Vec::new();
+
+    // Process shell event (creates sandbox tool entry)
+    process_activity_event(&mut activity_entries, &shell_event, 1000);
+
+    // Process child command event (creates command tool entry)
+    process_activity_event(&mut activity_entries, &child_event, 1000);
+
+    // Process grandchild command event
+    process_activity_event(&mut activity_entries, &grandchild_event, 1000);
+
+    assert_eq!(
+        activity_entries.len(),
+        3,
+        "Should have 3 activity entries (shell + 2 processes)"
+    );
+
+    // Verify the shell entry
+    if let AgentActivityRow::ToolUse {
+        tool_name,
+        tool_execution_id,
+        ..
+    } = &activity_entries[0]
+    {
+        assert_eq!(tool_name, "sandbox");
+        assert_eq!(tool_execution_id, shell_execution_id);
+    } else {
+        panic!("First entry should be sandbox ToolUse");
+    }
+
+    // Verify the child process entry includes PID in tool_name
+    if let AgentActivityRow::ToolUse {
+        tool_name,
+        tool_execution_id,
+        ..
+    } = &activity_entries[1]
+    {
+        assert!(
+            tool_name.contains("1001"),
+            "Child process tool_name should contain PID 1001"
+        );
+        assert_eq!(tool_execution_id, "cmd-trace-001");
+    } else {
+        panic!("Second entry should be command ToolUse");
+    }
+
+    // =========================================================================
+    // Part 4: Test correlation survives shell completion
+    // =========================================================================
+
+    // Complete the shell execution
+    let shell_complete = SessionEvent::SandboxCommandCompleted {
+        execution_id: shell_execution_id.to_string(),
+        exit_code: Some(0),
+        signal: None,
+        stats: OutputStats {
+            stdout_bytes: 1024,
+            stderr_bytes: 0,
+            total_lines: 10,
+            estimated_tokens: None,
+        },
+        pipeline_status: None,
+        ts: Utc::now(),
+    };
+
+    process_activity_event(&mut activity_entries, &shell_complete, 1000);
+
+    // Verify shell entry is now completed
+    if let AgentActivityRow::ToolUse {
+        completed, status, ..
+    } = &activity_entries[0]
+    {
+        assert!(*completed, "Shell entry should be marked completed");
+        assert_eq!(
+            *status,
+            ToolStatus::Completed,
+            "Shell status should be Completed"
+        );
+    }
+
+    // Complete the child processes
+    let child_end = SessionEvent::CommandEnd {
+        execution_id: "cmd-trace-001".to_string(),
+        exit_code: Some(0),
+        signal: None,
+        ts: Utc::now(),
+    };
+    process_activity_event(&mut activity_entries, &child_end, 1000);
+
+    let grandchild_end = SessionEvent::CommandEnd {
+        execution_id: "cmd-trace-002".to_string(),
+        exit_code: Some(0),
+        signal: None,
+        ts: Utc::now(),
+    };
+    process_activity_event(&mut activity_entries, &grandchild_end, 1000);
+
+    // Verify all entries are completed
+    for (idx, entry) in activity_entries.iter().enumerate() {
+        if let AgentActivityRow::ToolUse { completed, .. } = entry {
+            assert!(*completed, "Activity entry {} should be completed", idx);
+        }
+    }
+}
+
+/// M0 Verification: Shell Execution without shell_pid (backward compatibility).
+///
+/// This test verifies that the system gracefully handles Shell Execution events
+/// without the `shell_pid` field set. This ensures backward compatibility with
+/// older event sources that don't provide process correlation data.
+#[test]
+fn test_shell_process_correlation_without_shell_pid() {
+    // Create a Shell Execution event without shell_pid
+    let shell_event = SessionEvent::SandboxCommandStarted {
+        execution_id: "shell-no-pid".to_string(),
+        command: "echo hello".to_string(),
+        cwd: Some(PathBuf::from("/workspace")),
+        session_socket_path: None,
+        shell_pid: None, // No shell PID available
+        ts: Utc::now(),
+    };
+
+    // Process the event - should work without shell_pid
+    let mut activity_entries: Vec<AgentActivityRow> = Vec::new();
+    process_activity_event(&mut activity_entries, &shell_event, 1000);
+
+    assert_eq!(activity_entries.len(), 1, "Should create activity entry");
+
+    if let AgentActivityRow::ToolUse {
+        tool_name,
+        tool_execution_id,
+        ..
+    } = &activity_entries[0]
+    {
+        assert_eq!(tool_name, "sandbox");
+        assert_eq!(tool_execution_id, "shell-no-pid");
+    } else {
+        panic!("Expected sandbox ToolUse entry");
+    }
+
+    // Verify shell_pid extraction returns None
+    if let SessionEvent::SandboxCommandStarted { shell_pid, .. } = &shell_event {
+        assert!(
+            shell_pid.is_none(),
+            "shell_pid should be None for backward compatibility test"
+        );
+    }
+}
+
+/// M0 Verification: Process without parent_pid (orphan process).
+///
+/// This test verifies that Process Execution events without a parent_pid
+/// (orphan processes or processes with PPID=0) are handled correctly and
+/// don't cause correlation errors.
+#[test]
+fn test_shell_process_correlation_orphan_process() {
+    // Create a CommandStart event without parent_pid (orphan)
+    let orphan_event = SessionEvent::CommandStart {
+        execution_id: "orphan-cmd".to_string(),
+        executable: "/usr/bin/daemon".to_string(),
+        args: vec!["--background".to_string()],
+        pid: 5000,
+        parent_pid: None, // No parent (e.g., init or daemon process)
+        cwd: Some("/".to_string()),
+        ts: Utc::now(),
+    };
+
+    // Process the event - should work without parent_pid
+    let mut activity_entries: Vec<AgentActivityRow> = Vec::new();
+    process_activity_event(&mut activity_entries, &orphan_event, 1000);
+
+    assert_eq!(
+        activity_entries.len(),
+        1,
+        "Should create activity entry for orphan process"
+    );
+
+    // Verify the orphan process entry is created correctly
+    if let AgentActivityRow::ToolUse {
+        tool_name,
+        tool_execution_id,
+        last_line,
+        ..
+    } = &activity_entries[0]
+    {
+        assert!(
+            tool_name.contains("5000"),
+            "Orphan process tool_name should contain PID"
+        );
+        assert_eq!(tool_execution_id, "orphan-cmd");
+        assert!(
+            last_line.as_ref().map(|l| l.contains("daemon")).unwrap_or(false),
+            "last_line should show the daemon command"
+        );
+    } else {
+        panic!("Expected ToolUse entry for orphan process");
+    }
+
+    // Verify parent_pid extraction returns None
+    if let SessionEvent::CommandStart { parent_pid, .. } = &orphan_event {
+        assert!(
+            parent_pid.is_none(),
+            "Orphan process should have no parent_pid"
+        );
     }
 }

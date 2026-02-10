@@ -969,6 +969,10 @@ pub enum SessionEvent {
         /// Session socket path for followers to connect in access point mode
         /// Only populated when the consumer needs to provide follower access
         session_socket_path: Option<PathBuf>,
+        /// Shell process ID for correlating child process events from command-trace shim.
+        /// When available, this enables linking `CommandStart` events (which include
+        /// `parent_pid`) back to the shell execution that spawned them.
+        shell_pid: Option<u32>,
         ts: DateTime<Utc>,
     },
     /// A sandbox command completed execution
