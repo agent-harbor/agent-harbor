@@ -56,7 +56,6 @@
     ./ah-access-point.nix
     ./ah-postgresql.nix
     ./ah-load-balancer.nix
-    ./ah-autoscaler.nix
     ./ah-observability.nix
     ./ah-admin-api.nix
     ./ah-webui.nix
