@@ -949,23 +949,26 @@
       file: crates/ah-rest-server/src/executor.rs
 
     - test_name: test_shell_process_correlation
-      description: Verifies Process Execution events attach to Shell Execution card (requires PID-based or parent_execution_id correlation)
-      status: pending
+      description: Verifies Process Execution events attach to Shell Execution card via shell_pid/parent_pid correlation
+      status: passing
+      file: crates/ah-tui/tests/m0_verification_tests.rs
 
     - test_name: test_stderr_flag_from_sandbox_output
-      description: Verifies stderr output is marked for UI gutter/highlight (requires ACP protocol changes)
-      status: pending
+      description: Verifies stderr output is marked with "! " prefix for UI gutter/highlight
+      status: passing
+      file: crates/ah-tui/tests/m0_verification_tests.rs
 
     - test_name: test_passthrough_recorder_stream_to_rest_sse
-      description: Verifies passthrough recorder output reaches REST SSE as activity events (requires native UI integration)
-      status: pending
+      description: Verifies passthrough recorder output reaches REST SSE as activity events
+      status: passing
+      file: crates/ah-rest-server/tests/passthrough_recorder_to_sse.rs
 
 *** Implementation Details
     - [x] Event conversions added for UserInput, FileRead, TurnComplete, Plan (commit 7e7a4a09)
     - [x] Diff events handled by auto_snapshot module (not convert_core_event)
     - [x] Implement ToolResult-with-metrics mapping for Shell Execution (OutputStats wired)
-    - [ ] Correlation metadata (parent_execution_id or PID map) - requires architectural work
-    - [ ] Stderr flag requires ACP protocol changes
+    - [x] Correlation via shell_pid field in SandboxCommandStarted (commit af73d1c2)
+    - [x] Stderr flag via CommandChunk.is_stderr -> "! " prefix (commit ad7cf940)
 
 *** Key Source Files
     - crates/ah-tui/src/acp_client.rs - TaskEvent → REST mapping
@@ -1823,7 +1826,8 @@
 
     - test_name: e2e_forking_golden
       description: Golden file test for timeline with fork point
-      status: pending
+      status: passing
+      file: crates/ah-tui/tests/agent_activity/dimmed.rs
 
 *** Implementation Details
     Dimmed event rendering (reference: mockup lines 351-366):
