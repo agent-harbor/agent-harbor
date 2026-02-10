@@ -128,8 +128,11 @@ pub fn render_branch_selector(
     // Options section
     let options_area = layout[1];
 
-    // Show loading message if branches are being loaded
-    if view_model.is_loading {
+    // Handle in-place mode restriction - show special message with current branch only
+    if view_model.is_in_place_restricted {
+        render_in_place_restriction(frame, view_model, options_area, theme, hit_registry);
+    } else if view_model.is_loading {
+        // Show loading message if branches are being loaded
         let loading_text = "Loading branches...";
         let loading_paragraph = Paragraph::new(loading_text)
             .style(Style::default().fg(theme.muted))
@@ -189,6 +192,119 @@ pub fn render_branch_selector(
         height: 1,
     };
     frame.render_widget(footer_paragraph, footer_rect);
+}
+
+/// Render the in-place mode restriction view.
+///
+/// When working copy mode is set to "in-place", the agent works directly on the
+/// repository without creating an isolated copy. This means the user can only
+/// work on the currently checked-out branch.
+///
+/// This function renders:
+/// 1. The current branch (the only available option)
+/// 2. A message explaining why branch selection is restricted
+/// 3. A hint on how to enable branch selection by changing the working copy mode
+fn render_in_place_restriction(
+    frame: &mut Frame,
+    view_model: &BranchSelectorViewModel,
+    area: Rect,
+    theme: &Theme,
+    hit_registry: &mut HitTestRegistry<MouseAction>,
+) {
+    // Layout: current branch row, spacing, info message, hint text
+    let layout = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1), // Current branch
+            Constraint::Length(1), // Spacing
+            Constraint::Length(2), // "Branch selection unavailable" message
+            Constraint::Length(1), // Spacing
+            Constraint::Min(0),    // Hint message (multi-line, word-wrapped)
+        ])
+        .split(area);
+
+    // Render the current branch row (if available)
+    if let Some(branch) = view_model.filtered_branches.first() {
+        render_branch_row(
+            frame,
+            branch,
+            true,
+            layout[0].x,
+            layout[0].y,
+            layout[0].width,
+            theme,
+        );
+        hit_registry.register(layout[0], MouseAction::ModalSelectOption(0));
+    } else {
+        // No current branch found - show placeholder
+        let no_branch_text = "(current branch unknown)";
+        let no_branch_paragraph = Paragraph::new(no_branch_text)
+            .style(Style::default().fg(theme.muted))
+            .alignment(Alignment::Left);
+        frame.render_widget(no_branch_paragraph, layout[0]);
+    }
+
+    // Render restriction message with warning icon
+    let restriction_line_1 = Line::from(vec![
+        Span::styled("⚠ ", Style::default().fg(theme.warning)),
+        Span::styled(
+            "Branch selection unavailable",
+            Style::default().fg(theme.warning).add_modifier(Modifier::BOLD),
+        ),
+    ]);
+    let restriction_line_2 = Line::from(vec![Span::styled(
+        "  In-place mode works directly on your repository.",
+        Style::default().fg(theme.muted),
+    )]);
+    let restriction_paragraph =
+        Paragraph::new(vec![restriction_line_1, restriction_line_2]).alignment(Alignment::Left);
+    frame.render_widget(restriction_paragraph, layout[2]);
+
+    // Render hint message (word-wrapped)
+    if let Some(hint) = &view_model.restriction_hint {
+        let hint_lines: Vec<Line> = wrap_text(hint, layout[4].width as usize)
+            .into_iter()
+            .map(|line| Line::from(Span::styled(line, Style::default().fg(theme.primary))))
+            .collect();
+        let hint_paragraph = Paragraph::new(hint_lines).alignment(Alignment::Left);
+        frame.render_widget(hint_paragraph, layout[4]);
+    }
+}
+
+/// Simple word-wrapping utility for hint messages.
+/// Splits text into lines that fit within the specified width.
+fn wrap_text(text: &str, max_width: usize) -> Vec<String> {
+    if max_width == 0 {
+        return vec![text.to_string()];
+    }
+
+    let mut lines = Vec::new();
+    let mut current_line = String::new();
+
+    for word in text.split_whitespace() {
+        let word_len = word.chars().count();
+        let current_len = current_line.chars().count();
+
+        if current_len == 0 {
+            // First word on the line
+            current_line = word.to_string();
+        } else if current_len + 1 + word_len <= max_width {
+            // Word fits on current line with a space
+            current_line.push(' ');
+            current_line.push_str(word);
+        } else {
+            // Word doesn't fit, start a new line
+            lines.push(current_line);
+            current_line = word.to_string();
+        }
+    }
+
+    // Don't forget the last line
+    if !current_line.is_empty() {
+        lines.push(current_line);
+    }
+
+    lines
 }
 
 /// Render the branch list with virtual scrolling (no scrollbar, matching repository selection style)
@@ -463,5 +579,37 @@ mod tests {
         assert_eq!(BranchIcon::Active.as_char(), '🌱');
         assert_eq!(BranchIcon::Merged.as_char(), '🪴');
         assert_eq!(BranchIcon::Stale.as_char(), '🍂');
+    }
+
+    #[test]
+    fn test_wrap_text_simple() {
+        let result = wrap_text("hello world", 20);
+        assert_eq!(result, vec!["hello world"]);
+    }
+
+    #[test]
+    fn test_wrap_text_wraps_correctly() {
+        let result = wrap_text("hello world how are you", 12);
+        assert_eq!(result, vec!["hello world", "how are you"]);
+    }
+
+    #[test]
+    fn test_wrap_text_long_word() {
+        let result = wrap_text("superlongword short", 10);
+        // Long words that exceed max_width are kept on their own line
+        assert_eq!(result, vec!["superlongword", "short"]);
+    }
+
+    #[test]
+    fn test_wrap_text_empty() {
+        let result = wrap_text("", 20);
+        assert!(result.is_empty());
+    }
+
+    #[test]
+    fn test_wrap_text_zero_width() {
+        // Zero width should return the text as-is (single line)
+        let result = wrap_text("hello world", 0);
+        assert_eq!(result, vec!["hello world"]);
     }
 }

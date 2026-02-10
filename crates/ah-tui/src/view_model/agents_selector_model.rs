@@ -6877,9 +6877,31 @@ impl ViewModel {
                         .map(|card| card.repository.clone())
                         .unwrap_or_default();
 
+                    // Get the currently selected branch from the draft card
+                    let current_branch = self
+                        .get_focused_draft_card()
+                        .map(|card| card.branch.clone())
+                        .unwrap_or_default();
+
+                    // Get working copy mode from draft card's advanced options (or defaults).
+                    // If the card has no advanced_options, we use AdvancedLaunchOptions::default()
+                    // to stay consistent with what the user would see in the Launch Options modal.
+                    // The default is "in-place" mode.
+                    let default_mode = AdvancedLaunchOptions::default().working_copy_mode;
+                    let working_copy_mode = self
+                        .get_focused_draft_card()
+                        .map(|card| {
+                            card.advanced_options
+                                .as_ref()
+                                .map(|opts| opts.working_copy_mode.clone())
+                                .unwrap_or_else(|| default_mode.clone())
+                        })
+                        .unwrap_or_else(|| default_mode.clone());
+                    tracing::debug!("Async branch load: working_copy_mode={}", working_copy_mode);
+
                     // Update the branch selector with rich branch data
                     // This includes is_current (for ✓ indicator), ahead/behind, timestamps, state
-                    let new_selector =
+                    let mut new_selector =
                         crate::view_model::BranchSelectorViewModel::from_domain_branches(
                             self.available_branches.clone(),
                             None, // repo_id not needed for display
@@ -6889,6 +6911,21 @@ impl ViewModel {
                                 Some(repo_path.as_str())
                             },
                         );
+
+                    // Check if working copy mode is set to "in-place"
+                    // In-place mode works directly on the repository without isolation,
+                    // so the user can only work on the currently checked-out branch.
+                    let is_in_place_mode = working_copy_mode == "in-place";
+
+                    if is_in_place_mode {
+                        let current_branch_ref = if current_branch.is_empty() {
+                            None
+                        } else {
+                            Some(current_branch.as_str())
+                        };
+                        new_selector.set_in_place_restricted(current_branch_ref);
+                    }
+
                     // The is_current flag is already set in the branch data, so the ✓
                     // will appear on the correct branch (the one checked out in git)
                     self.branch_selector = Some(new_selector);
@@ -7723,6 +7760,30 @@ impl ViewModel {
                 .map(|card| card.repository.clone())
                 .unwrap_or_default();
 
+            // Get the currently selected branch from the draft card
+            let current_branch = self
+                .get_focused_draft_card()
+                .map(|card| card.branch.clone())
+                .unwrap_or_default();
+
+            // Get working copy mode from draft card's advanced options (or defaults).
+            // If the card has no advanced_options, we use AdvancedLaunchOptions::default()
+            // to stay consistent with what the user would see in the Launch Options modal.
+            // The default is "in-place" mode.
+            let working_copy_mode: String = self
+                .get_focused_draft_card()
+                .map(|card| {
+                    card.advanced_options
+                        .as_ref()
+                        .map(|opts| opts.working_copy_mode.clone())
+                        .unwrap_or_else(|| AdvancedLaunchOptions::default().working_copy_mode)
+                })
+                .unwrap_or_else(|| AdvancedLaunchOptions::default().working_copy_mode);
+            tracing::debug!(
+                "BranchSearch modal: working_copy_mode={}",
+                working_copy_mode
+            );
+
             // Trigger branch loading for the selected repository using the filesystem path
             // The LocalBranchesEnumerator accepts paths directly to discover branches
             if !repo_path.is_empty() {
@@ -7731,7 +7792,7 @@ impl ViewModel {
 
             // Create the specialized BranchSelectorViewModel from rich branch data
             // The is_current flag in the branch data will show ✓ on the correct branch
-            self.branch_selector = Some(
+            let mut branch_selector =
                 crate::view_model::BranchSelectorViewModel::from_domain_branches(
                     self.available_branches.clone(),
                     None, // repo_id not needed for display
@@ -7740,8 +7801,23 @@ impl ViewModel {
                     } else {
                         Some(repo_path.as_str())
                     },
-                ),
-            );
+                );
+
+            // Check if working copy mode is set to "in-place"
+            // In-place mode works directly on the repository without isolation,
+            // so the user can only work on the currently checked-out branch.
+            let is_in_place_mode = working_copy_mode == "in-place";
+
+            if is_in_place_mode {
+                let current_branch_ref = if current_branch.is_empty() {
+                    None
+                } else {
+                    Some(current_branch.as_str())
+                };
+                branch_selector.set_in_place_restricted(current_branch_ref);
+            }
+
+            self.branch_selector = Some(branch_selector);
         } else {
             // Clear branch selector for other modals
             self.branch_selector = None;

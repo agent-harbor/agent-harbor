@@ -202,6 +202,16 @@ pub struct BranchSelectorViewModel {
 
     /// Whether to show remote branches
     pub show_remote_branches: bool,
+
+    /// Whether the branch selector is restricted to the current branch only.
+    /// This is set to `true` when the working copy mode is "in-place",
+    /// which means the agent works directly on the repository without isolation
+    /// and therefore cannot switch branches.
+    pub is_in_place_restricted: bool,
+
+    /// Hint message to display when the selector is in restricted mode.
+    /// Explains why branch selection is disabled and how to enable it.
+    pub restriction_hint: Option<String>,
 }
 
 impl Default for BranchSelectorViewModel {
@@ -220,6 +230,8 @@ impl Default for BranchSelectorViewModel {
             repository_id: None,
             repository_name: None,
             show_remote_branches: false,
+            is_in_place_restricted: false,
+            restriction_hint: None,
         }
     }
 }
@@ -771,11 +783,45 @@ impl BranchSelectorViewModel {
 
     /// Get display text for the modal title
     pub fn get_title(&self) -> String {
-        if let Some(repo_name) = &self.repository_name {
+        if self.is_in_place_restricted {
+            "Branch Selection (In-Place Mode)".to_string()
+        } else if let Some(repo_name) = &self.repository_name {
             format!("Select Branch — {}", repo_name)
         } else {
             "Select Branch".to_string()
         }
+    }
+
+    /// Configure the selector for in-place working copy mode.
+    ///
+    /// When the working copy mode is "in-place", the agent works directly on the
+    /// original repository without creating any isolated copy (worktree, cow-overlay, etc.).
+    /// This means the user can only work on the currently checked-out branch.
+    ///
+    /// This method restricts the branch list to show only the current branch and
+    /// sets a hint message explaining how to enable branch selection.
+    pub fn set_in_place_restricted(&mut self, current_branch: Option<&str>) {
+        self.is_in_place_restricted = true;
+        self.restriction_hint = Some(
+            "In-place mode works directly on your repository. \
+            To select a different branch, change 'Working Copy Mode' \
+            in Settings ( ⚙ ) to 'worktree', 'cow-overlay', etc."
+                .to_string(),
+        );
+
+        // Filter branches to only show the current branch
+        if let Some(current) = current_branch {
+            self.filtered_branches.retain(|b| b.is_current || b.name == current);
+            self.all_branches.retain(|b| b.is_current || b.name == current);
+        } else {
+            // If no current branch known, keep only branches marked as current
+            self.filtered_branches.retain(|b| b.is_current);
+            self.all_branches.retain(|b| b.is_current);
+        }
+
+        // Ensure selection is valid
+        self.selected_index = 0;
+        self.scroll_offset = 0;
     }
 
     /// Format tip commit time as relative time string
@@ -1086,6 +1132,68 @@ mod tests {
 
         vm.repository_name = Some("my-repo".to_string());
         assert_eq!(vm.get_title(), "Select Branch — my-repo");
+
+        // In-place restricted mode overrides the title
+        vm.is_in_place_restricted = true;
+        assert_eq!(vm.get_title(), "Branch Selection (In-Place Mode)");
+    }
+
+    #[test]
+    fn test_set_in_place_restricted() {
+        let mut vm = BranchSelectorViewModel::new();
+        vm.all_branches = vec![
+            make_test_branch("main", true, true),
+            make_test_branch("develop", false, false),
+            make_test_branch("feature/x", false, false),
+        ];
+        vm.filtered_branches = vm.all_branches.clone();
+
+        // Initial state
+        assert!(!vm.is_in_place_restricted);
+        assert!(vm.restriction_hint.is_none());
+        assert_eq!(vm.filtered_count(), 3);
+
+        // Set in-place restriction with a specific current branch
+        vm.set_in_place_restricted(Some("main"));
+
+        // Should now be restricted
+        assert!(vm.is_in_place_restricted);
+        assert!(vm.restriction_hint.is_some());
+        assert!(vm.restriction_hint.as_ref().unwrap().contains("In-place mode"));
+        assert!(vm.restriction_hint.as_ref().unwrap().contains("Settings"));
+
+        // Should only show branches that are current or match the specified name
+        assert_eq!(vm.filtered_count(), 1);
+        assert_eq!(vm.filtered_branches[0].name, "main");
+
+        // Selection should be reset
+        assert_eq!(vm.selected_index, 0);
+        assert_eq!(vm.scroll_offset, 0);
+    }
+
+    #[test]
+    fn test_set_in_place_restricted_with_is_current_flag() {
+        let mut vm = BranchSelectorViewModel::new();
+
+        // Create branches where is_current is set on "develop" branch
+        let mut develop = make_test_branch("develop", true, false);
+        develop.is_current = true;
+
+        vm.all_branches = vec![
+            make_test_branch("main", false, true),
+            develop,
+            make_test_branch("feature/x", false, false),
+        ];
+        vm.filtered_branches = vm.all_branches.clone();
+
+        // Set in-place restriction without specifying current branch name
+        // It should use the is_current flag
+        vm.set_in_place_restricted(None);
+
+        assert!(vm.is_in_place_restricted);
+        // Only the branch with is_current=true should remain
+        assert_eq!(vm.filtered_count(), 1);
+        assert_eq!(vm.filtered_branches[0].name, "develop");
     }
 
     #[test]
