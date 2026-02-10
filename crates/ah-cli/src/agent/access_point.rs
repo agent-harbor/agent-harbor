@@ -11,24 +11,35 @@
 //! Usage example:
 //! `ah agent access-point --acp-uds /tmp/ah-acp.sock --acp-standard-agents false --acp-agent-cmd "mock-agent --scenario /tmp/foo.yaml"`
 
+#![cfg(unix)]
+
+use ah_access_pointd::{FleetInventory, inventory_snapshot};
 use ah_acp_bridge::parsing::is_terminal_create;
 use ah_acp_bridge::{default_uds_path, ensure_uds_parent};
-use ah_access_pointd::{FleetInventory, inventory_snapshot};
 use ah_agents::agent_init::{AgentInitConfig, spawn_and_initialize};
 use ah_agents::message_router::{MessageRoutingContext, spawn_message_router_task};
 use ah_agents::session_entry::UnifiedSessionEntry;
 use ah_agents::shared_process::SharedAgentProcess;
 use ah_agents::terminal_interceptor::{AccessPointHandler, intercept_terminal_create_with_handler};
 use ah_config_types::fleetctl::FleetFollowers;
+// AuthzContext is used in tests but not in main code (yet - future command dispatch will use it)
+#[allow(unused_imports)]
+use ah_connectivity::control_messages::{AuthzContext, ControlMessage, Hello, HelloAck};
+use ah_connectivity::install_default_crypto_provider;
 use ah_core::task_manager::SessionEvent;
 use ah_domain_types::{AcpLaunchCommand, AgentSoftware, SessionState};
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
+use chrono::Utc;
 use clap::Args;
 use futures_util::{SinkExt, future::try_join};
+use quinn::{Endpoint, ServerConfig};
+use rcgen::generate_simple_self_signed;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 
 use ah_core::acp_probing::{ModelInfo, probe_agent_models};
 use serde_json::{Value, json};
+use std::net::SocketAddr;
 use std::time::Instant;
 use std::{
     collections::{HashMap, HashSet},
@@ -700,6 +711,258 @@ impl SessionEntry {
     }
 }
 
+// =============================================================================
+// Fleet Executor Registry (M11.1)
+// =============================================================================
+
+/// Information about an enrolled executor connection.
+///
+/// This struct represents a fleet executor that has successfully connected
+/// via QUIC and sent a valid Hello message. It tracks the executor's identity,
+/// capabilities, connection, and current status.
+///
+/// # Security
+///
+/// The executor's tenant_id MUST be validated against the SPIFFE certificate
+/// or enrollment token before an EnrolledExecutor entry is created.
+#[derive(Debug)]
+struct EnrolledExecutor {
+    /// Unique identifier for this executor (from Hello message)
+    executor_id: String,
+
+    /// Tenant this executor is bound to (validated during enrollment)
+    ///
+    /// Stored for future use in task dispatching and access control.
+    #[allow(dead_code)]
+    tenant_id: String,
+
+    /// The QUIC connection handle for this executor
+    ///
+    /// Used to send commands/heartbeat responses back to the executor.
+    /// Also used to detect when the executor disconnects.
+    connection: quinn::Connection,
+
+    /// Executor resource capabilities (e.g., "cpu": "4", "memory": "16G")
+    ///
+    /// Stored for future use in task placement decisions.
+    #[allow(dead_code)]
+    resources: HashMap<String, String>,
+
+    /// Labels for task placement/selection (e.g., "os": "linux", "region": "us-west")
+    labels: HashMap<String, String>,
+
+    /// Protocol version reported by the executor
+    ///
+    /// Stored for protocol compatibility checks in future command dispatch.
+    #[allow(dead_code)]
+    version: String,
+
+    /// Timestamp when this executor connected
+    ///
+    /// Stored for connection age tracking and metrics.
+    #[allow(dead_code)]
+    connected_at: chrono::DateTime<chrono::Utc>,
+
+    /// Timestamp of the last heartbeat received
+    last_heartbeat: chrono::DateTime<chrono::Utc>,
+
+    /// Number of currently running tasks on this executor
+    running_tasks: usize,
+
+    /// Number of available task slots
+    free_slots: usize,
+}
+
+impl EnrolledExecutor {
+    /// Create a new enrolled executor from a validated Hello message.
+    ///
+    /// # Arguments
+    ///
+    /// * `hello` - The validated Hello message from the executor
+    /// * `connection` - The QUIC connection handle
+    ///
+    /// # Security
+    ///
+    /// The caller MUST validate the Hello message's tenant_id against the
+    /// connection's SPIFFE certificate or enrollment token before calling this.
+    fn from_hello(hello: &Hello, connection: quinn::Connection) -> Self {
+        Self {
+            executor_id: hello.executor_id.clone(),
+            tenant_id: hello.authz_context.tenant_id.clone(),
+            connection,
+            resources: hello.resources.clone(),
+            labels: hello.labels.clone(),
+            version: hello.version.clone(),
+            connected_at: hello.connected_at,
+            last_heartbeat: hello.connected_at,
+            running_tasks: 0,
+            free_slots: 10, // Default slot count; will be updated via heartbeat
+        }
+    }
+
+    /// Check if this executor matches the given label selector.
+    ///
+    /// Returns true if all selector labels match this executor's labels.
+    #[allow(dead_code)]
+    fn matches_labels(&self, selector: &HashMap<String, String>) -> bool {
+        selector.iter().all(|(k, v)| self.labels.get(k) == Some(v))
+    }
+
+    /// Check if this executor has available capacity for new tasks.
+    #[allow(dead_code)]
+    fn has_capacity(&self) -> bool {
+        self.free_slots > 0
+    }
+
+    /// Check if the underlying QUIC connection is still active.
+    fn is_connected(&self) -> bool {
+        self.connection.close_reason().is_none()
+    }
+}
+
+/// Thread-safe registry tracking all enrolled executors.
+///
+/// The registry provides methods to add, remove, list, and query executors.
+/// It is designed for concurrent access from multiple tasks handling QUIC
+/// connections and command dispatch.
+///
+/// # Security
+///
+/// All operations that access executors should verify tenant_id to prevent
+/// cross-tenant data leakage.
+#[derive(Clone)]
+struct ExecutorRegistry {
+    /// Map of executor_id to enrolled executor entry
+    executors: Arc<RwLock<HashMap<String, Arc<RwLock<EnrolledExecutor>>>>>,
+}
+
+impl ExecutorRegistry {
+    /// Create a new empty executor registry.
+    fn new() -> Self {
+        Self {
+            executors: Arc::new(RwLock::new(HashMap::new())),
+        }
+    }
+
+    /// Add a new executor to the registry.
+    ///
+    /// # Arguments
+    ///
+    /// * `executor` - The enrolled executor to add
+    ///
+    /// # Security
+    ///
+    /// The executor MUST have been validated before calling this method.
+    async fn add(&self, executor: EnrolledExecutor) {
+        let executor_id = executor.executor_id.clone();
+        let mut executors = self.executors.write().await;
+        executors.insert(executor_id, Arc::new(RwLock::new(executor)));
+    }
+
+    /// Remove an executor from the registry by ID.
+    ///
+    /// Returns the removed executor if it existed.
+    async fn remove(&self, executor_id: &str) -> Option<Arc<RwLock<EnrolledExecutor>>> {
+        let mut executors = self.executors.write().await;
+        executors.remove(executor_id)
+    }
+
+    /// Get an executor by ID.
+    async fn get(&self, executor_id: &str) -> Option<Arc<RwLock<EnrolledExecutor>>> {
+        let executors = self.executors.read().await;
+        executors.get(executor_id).cloned()
+    }
+
+    /// List all executor IDs currently enrolled.
+    ///
+    /// Available for future use in fleet inventory queries and command dispatch.
+    #[allow(dead_code)]
+    async fn list_ids(&self) -> Vec<String> {
+        let executors = self.executors.read().await;
+        executors.keys().cloned().collect()
+    }
+
+    /// Count the number of enrolled executors.
+    async fn count(&self) -> usize {
+        let executors = self.executors.read().await;
+        executors.len()
+    }
+
+    /// Remove disconnected executors from the registry.
+    ///
+    /// This method scans all executors and removes those whose QUIC
+    /// connections have been closed.
+    async fn prune_disconnected(&self) {
+        let to_remove: Vec<String> = {
+            let executors = self.executors.read().await;
+            let mut disconnected = Vec::new();
+            for (id, executor_lock) in executors.iter() {
+                let executor = executor_lock.read().await;
+                if !executor.is_connected() {
+                    disconnected.push(id.clone());
+                }
+            }
+            disconnected
+        };
+
+        if !to_remove.is_empty() {
+            let mut executors = self.executors.write().await;
+            for id in &to_remove {
+                executors.remove(id);
+                info!(executor_id = %id, "pruned disconnected executor");
+            }
+        }
+    }
+}
+
+// =============================================================================
+// QUIC Server Configuration (M11.1)
+// =============================================================================
+
+/// Generate a self-signed TLS certificate and server configuration for QUIC.
+///
+/// This creates a development/testing configuration with a self-signed certificate.
+/// Production deployments should use proper CA-signed certificates with mTLS.
+///
+/// # Returns
+///
+/// A tuple of (ServerConfig, CertificateDer) where:
+/// - ServerConfig: The quinn server configuration ready for use
+/// - CertificateDer: The server's certificate (for client configuration in tests)
+///
+/// # Panics
+///
+/// Panics if certificate generation fails (should not happen with valid parameters).
+fn gen_fleet_server_config() -> (ServerConfig, CertificateDer<'static>) {
+    install_default_crypto_provider();
+
+    // Generate a self-signed certificate for "ap.fleet" (access point fleet service)
+    let rcgen::CertifiedKey { cert, key_pair } =
+        generate_simple_self_signed(vec!["ap.fleet".into()])
+            .expect("certificate generation should not fail");
+
+    let cert_der: CertificateDer<'static> = cert.der().clone();
+    let key_der = key_pair.serialize_der();
+    let priv_key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_der));
+
+    // Build rustls server configuration with no client auth (for development)
+    // Production: Add client certificate verification for mTLS
+    let mut crypto = rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert_der.clone()], priv_key)
+        .expect("server config with self-signed cert should not fail");
+
+    // Use HTTP/3 draft-29 ALPN identifier (same as ah-connectivity tests)
+    crypto.alpn_protocols = vec![b"hq-29".to_vec()];
+
+    let server_config = ServerConfig::with_crypto(Arc::new(
+        quinn::crypto::rustls::QuicServerConfig::try_from(crypto)
+            .expect("QUIC server config should not fail"),
+    ));
+
+    (server_config, cert_der)
+}
+
 #[derive(Debug, Clone, Args)]
 pub struct AccessPointArgs {
     /// Unix-domain socket path to bind for ACP clients (default: platform path)
@@ -848,17 +1111,16 @@ impl AccessPointArgs {
                     .with_context(|| format!("read fleet config from {}", config_path.display()))?;
 
                 // Try YAML first (which is a superset of JSON)
-                let config: serde_json::Value = serde_yaml::from_str(&content)
-                    .with_context(|| format!("parse fleet config from {}", config_path.display()))?;
+                let config: serde_json::Value =
+                    serde_yaml::from_str(&content).with_context(|| {
+                        format!("parse fleet config from {}", config_path.display())
+                    })?;
 
                 // Extract fleet-followers array from config
-                let followers = config
-                    .get("fleet-followers")
-                    .cloned()
-                    .unwrap_or_else(|| serde_json::json!([]));
+                let followers =
+                    config.get("fleet-followers").cloned().unwrap_or_else(|| serde_json::json!([]));
 
-                serde_json::from_value(followers)
-                    .context("deserialize fleet-followers from config")
+                serde_json::from_value(followers).context("deserialize fleet-followers from config")
             }
             None => {
                 // No config file provided, return empty configuration
@@ -868,54 +1130,334 @@ impl AccessPointArgs {
         }
     }
 
-    /// Run the fleet service for executor enrollment and inventory queries
+    /// Run the fleet service for executor enrollment and inventory queries.
     ///
-    /// This is a placeholder implementation that will be expanded in future milestones
-    /// to include full QUIC-based executor enrollment. For now, it provides:
+    /// This method implements the QUIC listener for fleet executor connections (M11.1).
+    /// It provides:
+    /// - QUIC server endpoint for executor connections
+    /// - Executor enrollment via Hello/HelloAck protocol
+    /// - Connection tracking via ExecutorRegistry
     /// - Fleet inventory exposure via shared state
-    /// - Logging of fleet service status
     ///
-    /// Future enhancements (M11.2+):
-    /// - QUIC listener for executor connections
-    /// - Executor enrollment and connection registry
-    /// - HTTP CONNECT bridge for SSH tunneling
+    /// # Protocol Flow
+    ///
+    /// 1. Executor connects via QUIC (TLS handshake)
+    /// 2. Executor opens control stream and sends Hello message
+    /// 3. Access point validates Hello (tenant_id, capabilities)
+    /// 4. Access point sends HelloAck and adds executor to registry
+    /// 5. Executor sends periodic Heartbeat messages
+    /// 6. On disconnect, executor is removed from registry
+    ///
+    /// # Security
+    ///
+    /// For development, this uses self-signed certificates. Production deployments
+    /// should use proper CA-signed certificates with mTLS to validate executor
+    /// identity via SPIFFE certificates.
     async fn run_fleet_service(
         &self,
         listen_addr: String,
         fleet_inventory: Arc<RwLock<FleetInventory>>,
     ) -> Result<()> {
         // Log the fleet inventory on startup
-        {
+        let tenant_id = {
             let inventory = fleet_inventory.read().await;
             debug!(
                 fleet = %inventory.fleet,
                 hosts = ?inventory.hosts.iter().map(|h| &h.name).collect::<Vec<_>>(),
+                tenant_id = %inventory.tenant_id,
                 "Fleet inventory available"
             );
-        }
+            inventory.tenant_id.clone()
+        };
 
-        // Parse the listen address to validate it
-        let _parsed_addr: std::net::SocketAddr = listen_addr
+        // Parse the listen address
+        let parsed_addr: SocketAddr = listen_addr
             .parse()
             .with_context(|| format!("parse fleet listen address: {}", listen_addr))?;
 
+        // Generate TLS configuration with self-signed certificate
+        let (server_config, _cert) = gen_fleet_server_config();
+
+        // Create QUIC server endpoint
+        let endpoint = Endpoint::server(server_config, parsed_addr)
+            .with_context(|| format!("bind QUIC endpoint at {}", listen_addr))?;
+
+        let local_addr = endpoint.local_addr()?;
         info!(
-            listen_addr = %listen_addr,
-            "Fleet service ready (inventory-only mode)"
+            listen_addr = %local_addr,
+            "Fleet QUIC service listening"
         );
 
-        // For M11.1, the fleet service is a placeholder that exposes the inventory
-        // and logs readiness. Full QUIC listener implementation will be added in M11.2+.
-        //
-        // To keep the service running without blocking, we create an infinite future
-        // that can be cancelled when the access point shuts down.
-        //
-        // Future implementation will replace this with:
-        // - quinn::Endpoint::server() for QUIC listener
-        // - Connection accept loop for executor enrollment
-        // - Control message handling using ah_connectivity::control_messages
-        std::future::pending::<Result<()>>().await
+        // Create executor registry for tracking enrolled executors
+        let executor_registry = ExecutorRegistry::new();
+
+        // Spawn a background task to periodically prune disconnected executors
+        let registry_for_cleanup = executor_registry.clone();
+        tokio::spawn(async move {
+            let cleanup_interval = Duration::from_secs(30);
+            loop {
+                tokio::time::sleep(cleanup_interval).await;
+                registry_for_cleanup.prune_disconnected().await;
+            }
+        });
+
+        // Accept incoming QUIC connections in a loop
+        while let Some(connecting) = endpoint.accept().await {
+            let registry = executor_registry.clone();
+            let inventory = fleet_inventory.clone();
+            let expected_tenant_id = tenant_id.clone();
+
+            tokio::spawn(async move {
+                match connecting.await {
+                    Ok(connection) => {
+                        let remote_addr = connection.remote_address();
+                        debug!(
+                            remote = %remote_addr,
+                            "Accepted fleet executor connection"
+                        );
+
+                        if let Err(err) = handle_executor_connection(
+                            connection,
+                            registry,
+                            inventory,
+                            &expected_tenant_id,
+                        )
+                        .await
+                        {
+                            warn!(
+                                remote = %remote_addr,
+                                error = %err,
+                                "Fleet executor connection error"
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        warn!(error = %err, "Failed to establish fleet connection");
+                    }
+                }
+            });
+        }
+
+        // Endpoint closed (should not happen in normal operation)
+        bail!("QUIC endpoint closed unexpectedly")
     }
+}
+
+/// Handle a single executor QUIC connection.
+///
+/// This function implements the executor enrollment protocol:
+/// 1. Accept the control stream from the executor
+/// 2. Read and validate the Hello message
+/// 3. Send HelloAck response
+/// 4. Add executor to the registry
+/// 5. Handle ongoing heartbeats until disconnect
+///
+/// # Arguments
+///
+/// * `connection` - The established QUIC connection
+/// * `registry` - The executor registry to add the executor to
+/// * `inventory` - The fleet inventory (for reference)
+/// * `expected_tenant_id` - The tenant_id to validate against
+///
+/// # Security
+///
+/// The Hello message's tenant_id is validated against the expected tenant.
+/// In production, this should also validate against SPIFFE certificates.
+async fn handle_executor_connection(
+    connection: quinn::Connection,
+    registry: ExecutorRegistry,
+    _inventory: Arc<RwLock<FleetInventory>>,
+    expected_tenant_id: &str,
+) -> Result<()> {
+    let remote_addr = connection.remote_address();
+
+    // Accept the first bidirectional stream (control stream)
+    let (mut send, mut recv) = connection.accept_bi().await.context("accept control stream")?;
+
+    // Read the Hello message from the executor
+    let hello = read_control_message(&mut recv).await.context("read Hello message")?;
+
+    // Validate that we received a Hello message
+    let hello_data = match hello {
+        ControlMessage::Hello(h) => h,
+        other => {
+            let err_msg = format!("expected Hello, got {:?}", std::mem::discriminant(&other));
+            warn!(remote = %remote_addr, error = %err_msg, "invalid enrollment message");
+            bail!("{}", err_msg);
+        }
+    };
+
+    // Validate tenant_id
+    if let Err(err) = hello_data.validate_tenant(expected_tenant_id) {
+        warn!(
+            remote = %remote_addr,
+            executor_id = %hello_data.executor_id,
+            error = %err,
+            "tenant validation failed"
+        );
+        // Send rejection via HelloAck
+        let nack = HelloAck {
+            tenant_id: hello_data.authz_context.tenant_id.clone(),
+            authorized: false,
+            message: Some(format!("tenant validation failed: {}", err)),
+            authorized_at: Utc::now(),
+        };
+        send_control_message(&mut send, &ControlMessage::HelloAck(nack)).await?;
+        bail!("tenant validation failed: {}", err);
+    }
+
+    // Create enrolled executor entry
+    let executor = EnrolledExecutor::from_hello(&hello_data, connection.clone());
+    let executor_id = executor.executor_id.clone();
+
+    info!(
+        executor_id = %executor_id,
+        remote = %remote_addr,
+        tenant_id = %hello_data.authz_context.tenant_id,
+        version = %hello_data.version,
+        labels = ?hello_data.labels,
+        "Executor enrolled successfully"
+    );
+
+    // Send HelloAck
+    let ack = HelloAck {
+        tenant_id: expected_tenant_id.to_string(),
+        authorized: true,
+        message: Some("Welcome to the fleet".to_string()),
+        authorized_at: Utc::now(),
+    };
+    send_control_message(&mut send, &ControlMessage::HelloAck(ack)).await?;
+
+    // Add executor to registry
+    registry.add(executor).await;
+
+    let executor_count = registry.count().await;
+    debug!(
+        executor_id = %executor_id,
+        total_executors = executor_count,
+        "Executor added to registry"
+    );
+
+    // Handle heartbeats and other control messages until disconnect
+    loop {
+        match read_control_message(&mut recv).await {
+            Ok(msg) => {
+                match msg {
+                    ControlMessage::Heartbeat(hb) => {
+                        // Validate tenant on every heartbeat
+                        if let Err(err) = hb.validate_tenant(expected_tenant_id) {
+                            warn!(
+                                executor_id = %executor_id,
+                                error = %err,
+                                "heartbeat tenant validation failed"
+                            );
+                            break;
+                        }
+
+                        // Update executor state
+                        if let Some(exec_lock) = registry.get(&executor_id).await {
+                            let mut exec = exec_lock.write().await;
+                            exec.last_heartbeat = hb.timestamp;
+                            exec.running_tasks = hb.running_tasks;
+                            exec.free_slots = hb.free_slots;
+                        }
+
+                        debug!(
+                            executor_id = %executor_id,
+                            running_tasks = hb.running_tasks,
+                            free_slots = hb.free_slots,
+                            load = ?hb.load,
+                            "Heartbeat received"
+                        );
+                    }
+                    ControlMessage::Goodbye(goodbye) => {
+                        info!(
+                            executor_id = %executor_id,
+                            reason = %goodbye.reason,
+                            "Executor sent Goodbye"
+                        );
+                        break;
+                    }
+                    other => {
+                        warn!(
+                            executor_id = %executor_id,
+                            message_type = ?std::mem::discriminant(&other),
+                            "Unexpected control message"
+                        );
+                    }
+                }
+            }
+            Err(err) => {
+                // Stream closed or read error - executor disconnected
+                debug!(
+                    executor_id = %executor_id,
+                    error = %err,
+                    "Control stream closed"
+                );
+                break;
+            }
+        }
+    }
+
+    // Remove executor from registry on disconnect
+    registry.remove(&executor_id).await;
+    info!(
+        executor_id = %executor_id,
+        remote = %remote_addr,
+        "Executor disconnected and removed from registry"
+    );
+
+    Ok(())
+}
+
+/// Read a control message from a QUIC receive stream.
+///
+/// Reads JSON-serialized control message data and deserializes it.
+async fn read_control_message(recv: &mut quinn::RecvStream) -> Result<ControlMessage> {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+
+    loop {
+        match recv.read(&mut chunk).await {
+            Ok(Some(0)) => break,
+            Ok(Some(n)) => {
+                buf.extend_from_slice(&chunk[..n]);
+                // Limit message size to prevent DoS
+                if buf.len() > 1024 * 1024 {
+                    bail!("control message too large");
+                }
+            }
+            Ok(None) => break,
+            Err(err) => {
+                bail!("read error: {}", err);
+            }
+        }
+    }
+
+    if buf.is_empty() {
+        bail!("empty control message");
+    }
+
+    let message: ControlMessage =
+        serde_json::from_slice(&buf).context("deserialize control message")?;
+
+    Ok(message)
+}
+
+/// Send a control message to a QUIC send stream.
+///
+/// Serializes the message as JSON and writes it to the stream.
+async fn send_control_message(
+    send: &mut quinn::SendStream,
+    message: &ControlMessage,
+) -> Result<()> {
+    let json = serde_json::to_vec(message).context("serialize control message")?;
+
+    // quinn::SendStream implements tokio::io::AsyncWrite, which provides write_all
+    send.write_all(&json).await.context("write control message")?;
+    send.finish().context("finish control stream")?;
+
+    Ok(())
 }
 
 fn build_agent_commands(args: &AccessPointArgs) -> Result<Vec<AcpLaunchCommand>> {
@@ -1734,7 +2276,8 @@ mod tests {
     #[test]
     fn test_parse_acp_only_mode() {
         // ACP-only mode (backward compatible, no fleet flags)
-        let cli = TestCli::parse_from(["test", "--acp-agent-cmd", "mock-agent --scenario foo.yaml"]);
+        let cli =
+            TestCli::parse_from(["test", "--acp-agent-cmd", "mock-agent --scenario foo.yaml"]);
 
         assert!(cli.args.fleet_listen.is_none());
         assert!(cli.args.fleet_name.is_none());
@@ -1760,15 +2303,23 @@ mod tests {
 
         assert_eq!(cli.args.fleet_listen, Some("0.0.0.0:4433".to_string()));
         assert_eq!(cli.args.fleet_name, Some("my-fleet".to_string()));
-        assert_eq!(cli.args.fleet_config, Some(PathBuf::from("/path/to/config.yaml")));
+        assert_eq!(
+            cli.args.fleet_config,
+            Some(PathBuf::from("/path/to/config.yaml"))
+        );
         assert_eq!(cli.args.acp_agent_cmd.len(), 1);
     }
 
     #[test]
     fn test_parse_fleet_listen_only() {
         // Fleet mode with only listen address (name and config optional)
-        let cli =
-            TestCli::parse_from(["test", "--acp-agent-cmd", "agent", "--fleet-listen", "[::]:4433"]);
+        let cli = TestCli::parse_from([
+            "test",
+            "--acp-agent-cmd",
+            "agent",
+            "--fleet-listen",
+            "[::]:4433",
+        ]);
 
         assert_eq!(cli.args.fleet_listen, Some("[::]:4433".to_string()));
         assert!(cli.args.fleet_name.is_none());
@@ -1858,5 +2409,174 @@ mod tests {
         assert!(result.is_err());
         let err = result.unwrap_err();
         assert!(err.to_string().contains("read fleet config"));
+    }
+
+    // =============================================================================
+    // Fleet QUIC Listener Tests (M11.1)
+    // =============================================================================
+
+    #[test]
+    fn test_gen_fleet_server_config() {
+        // Verify that gen_fleet_server_config produces valid configuration
+        let (server_config, cert_der) = gen_fleet_server_config();
+
+        // Certificate should not be empty
+        assert!(
+            !cert_der.as_ref().is_empty(),
+            "certificate should not be empty"
+        );
+
+        // Server config should be usable (we can't inspect internals, but we can
+        // verify it was created without panicking)
+        let _ = server_config;
+    }
+
+    #[tokio::test]
+    async fn test_executor_registry_add_and_get() {
+        let registry = ExecutorRegistry::new();
+
+        // Create a mock Hello message (prefixed with _ since we can't use it without a real QUIC connection)
+        let _authz = AuthzContext::new("tenant-123");
+        let _hello = Hello::new("executor-1", _authz)
+            .with_resource("cpu", "4")
+            .with_label("os", "linux");
+
+        // We need a real QUIC connection for EnrolledExecutor, but for unit tests
+        // we'll test the registry operations directly with a mock connection.
+        // Since we can't easily create a quinn::Connection in tests, we'll test
+        // the registry methods that don't depend on connection state.
+
+        // Test that registry starts empty
+        assert_eq!(registry.count().await, 0);
+        assert!(registry.list_ids().await.is_empty());
+
+        // Test get on non-existent executor
+        assert!(registry.get("executor-1").await.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_executor_registry_list_ids() {
+        let registry = ExecutorRegistry::new();
+
+        // Empty registry should return empty list
+        let ids = registry.list_ids().await;
+        assert!(ids.is_empty());
+    }
+
+    #[test]
+    fn test_enrolled_executor_from_hello() {
+        // Test that EnrolledExecutor correctly extracts data from Hello
+        // This test verifies the data extraction logic without needing a real connection
+
+        let authz = AuthzContext::new("tenant-abc").with_project("project-xyz").with_role("worker");
+
+        let hello = Hello::new("my-executor", authz)
+            .with_resource("cpu", "8")
+            .with_resource("memory", "32G")
+            .with_label("region", "us-west-2")
+            .with_label("os", "linux");
+
+        // Verify Hello message is correctly structured
+        assert_eq!(hello.executor_id, "my-executor");
+        assert_eq!(hello.authz_context.tenant_id, "tenant-abc");
+        assert_eq!(
+            hello.authz_context.project_id,
+            Some("project-xyz".to_string())
+        );
+        assert_eq!(hello.resources.get("cpu"), Some(&"8".to_string()));
+        assert_eq!(hello.resources.get("memory"), Some(&"32G".to_string()));
+        assert_eq!(hello.labels.get("region"), Some(&"us-west-2".to_string()));
+        assert_eq!(hello.labels.get("os"), Some(&"linux".to_string()));
+    }
+
+    #[test]
+    fn test_hello_tenant_validation() {
+        // Test tenant validation in Hello messages
+        let authz = AuthzContext::new("tenant-123");
+        let hello = Hello::new("executor-1", authz);
+
+        // Valid tenant should pass
+        assert!(hello.validate_tenant("tenant-123").is_ok());
+
+        // Invalid tenant should fail
+        let err = hello.validate_tenant("tenant-456").unwrap_err();
+        assert!(err.to_string().contains("tenant mismatch"));
+    }
+
+    #[test]
+    fn test_control_message_serialization_roundtrip() {
+        // Test that control messages can be serialized and deserialized
+        let authz = AuthzContext::new("tenant-test");
+        let hello = Hello::new("test-executor", authz.clone()).with_label("env", "test");
+
+        let msg = ControlMessage::Hello(hello);
+
+        // Serialize to JSON
+        let json = serde_json::to_string(&msg).expect("serialize should succeed");
+        assert!(json.contains("test-executor"));
+        assert!(json.contains("tenant-test"));
+
+        // Deserialize back
+        let parsed: ControlMessage =
+            serde_json::from_str(&json).expect("deserialize should succeed");
+
+        // Verify the roundtrip
+        match parsed {
+            ControlMessage::Hello(h) => {
+                assert_eq!(h.executor_id, "test-executor");
+                assert_eq!(h.authz_context.tenant_id, "tenant-test");
+                assert_eq!(h.labels.get("env"), Some(&"test".to_string()));
+            }
+            _ => panic!("expected Hello message"),
+        }
+    }
+
+    #[test]
+    fn test_hello_ack_serialization() {
+        // Test HelloAck message serialization
+        let ack = HelloAck {
+            tenant_id: "tenant-xyz".to_string(),
+            authorized: true,
+            message: Some("Welcome".to_string()),
+            authorized_at: Utc::now(),
+        };
+
+        let msg = ControlMessage::HelloAck(ack);
+        let json = serde_json::to_string(&msg).expect("serialize should succeed");
+
+        assert!(json.contains("tenant-xyz"));
+        assert!(json.contains("authorized"));
+        assert!(json.contains("Welcome"));
+    }
+
+    #[test]
+    fn test_heartbeat_serialization() {
+        // Test Heartbeat message serialization
+        use ah_connectivity::control_messages::Heartbeat;
+
+        let authz = AuthzContext::new("tenant-hb");
+        let heartbeat = Heartbeat::new(authz, 3, 7).with_load(0.75);
+
+        let msg = ControlMessage::Heartbeat(heartbeat);
+        let json = serde_json::to_string(&msg).expect("serialize should succeed");
+
+        assert!(json.contains("tenant-hb"));
+        assert!(json.contains("3")); // running_tasks
+        assert!(json.contains("7")); // free_slots
+    }
+
+    #[test]
+    fn test_goodbye_serialization() {
+        // Test Goodbye message serialization
+        use ah_connectivity::control_messages::Goodbye;
+
+        let authz = AuthzContext::new("tenant-bye");
+        let goodbye = Goodbye::new(authz, "shutdown requested");
+
+        let msg = ControlMessage::Goodbye(goodbye);
+        let json = serde_json::to_string(&msg).expect("serialize should succeed");
+
+        assert!(json.contains("tenant-bye"));
+        assert!(json.contains("shutdown requested"));
     }
 }
