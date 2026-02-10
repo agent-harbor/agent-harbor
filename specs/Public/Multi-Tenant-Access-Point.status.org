@@ -2588,6 +2588,322 @@
     This is the final security review milestone. Passing this milestone
     indicates the multi-tenant system is ready for production deployment.
 
+* Admin Dashboard
+
+  This section covers milestones for the multi-tenant admin dashboard, which
+  provides a web interface for managing tenants (third-party users), their
+  quotas, API keys, and usage analytics.
+
+** M14: Admin Dashboard Backend API
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M13-SEC
+   :END:
+
+   Implement REST API endpoints for tenant administration, including CRUD
+   operations, quota management, and usage statistics.
+
+*** Deliverables
+    - [ ] Create ~ah-admin-api~ crate with axum handlers
+    - [ ] Implement tenant CRUD endpoints (create, read, update, delete, list)
+    - [ ] Add quota management endpoints (set limits, view usage)
+    - [ ] Implement API key management (generate, revoke, rotate)
+    - [ ] Add usage statistics endpoints (requests, storage, active sessions)
+    - [ ] Create audit log endpoints for compliance
+    - [ ] Document API with OpenAPI/Swagger specification
+
+*** Verification
+
+**** Unit Tests
+
+     - test_name: test_tenant_crud_validation
+       description: Validate tenant creation/update input sanitization
+       status: pending
+       notes: Test name validation, email format, unique constraints
+
+     - test_name: test_quota_enforcement_accuracy
+       description: Quota calculations match actual usage
+       status: pending
+
+     - test_name: test_api_key_generation_entropy
+       description: Generated API keys have sufficient entropy
+       status: pending
+       notes: Verify 256-bit minimum entropy
+
+**** Integration Tests
+
+     - test_name: test_admin_cannot_access_other_admin_tenants
+       description: Admin users isolated to their own tenant hierarchy
+       status: pending
+
+     - test_name: test_soft_delete_preserves_audit_trail
+       description: Deleted tenants retain audit logs for compliance
+       status: pending
+
+*** Implementation Details
+
+    Admin API endpoints:
+
+    | Endpoint | Method | Description |
+    |----------|--------|-------------|
+    | ~/admin/tenants~ | GET | List all tenants (paginated) |
+    | ~/admin/tenants~ | POST | Create new tenant |
+    | ~/admin/tenants/{id}~ | GET | Get tenant details |
+    | ~/admin/tenants/{id}~ | PUT | Update tenant |
+    | ~/admin/tenants/{id}~ | DELETE | Soft-delete tenant |
+    | ~/admin/tenants/{id}/quotas~ | GET/PUT | Manage quotas |
+    | ~/admin/tenants/{id}/api-keys~ | GET/POST/DELETE | Manage API keys |
+    | ~/admin/tenants/{id}/usage~ | GET | Usage statistics |
+    | ~/admin/audit-logs~ | GET | Query audit logs |
+
+    Quota types:
+    - ~max_requests_per_day~: Rate limit ceiling
+    - ~max_storage_bytes~: Total storage allocation
+    - ~max_concurrent_sessions~: Simultaneous session limit
+    - ~max_executors~: Maximum registered executors
+
+*** Key Source Files
+    - crates/ah-admin-api/src/lib.rs - Admin API handlers (to be created)
+    - crates/ah-admin-api/src/tenants.rs - Tenant CRUD (to be created)
+    - crates/ah-admin-api/src/quotas.rs - Quota management (to be created)
+
+*** Outstanding Tasks
+    - [ ] Define pagination strategy for tenant list
+    - [ ] Design audit log retention policy
+    - [ ] Determine API versioning approach
+
+** M14-SEC: Security Review of Admin API
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M14
+   :END:
+
+   Security review of admin dashboard backend API.
+
+*** Deliverables
+    - [ ] Review admin authentication and authorization
+    - [ ] Verify input validation and SQL injection prevention
+    - [ ] Review API key generation security
+    - [ ] Verify audit logging completeness
+    - [ ] Sign off on admin API security
+
+*** Verification
+
+**** Manual Review
+     - test_name: security_review_m14_admin_api
+       description: Security review of admin dashboard backend API
+       status: pending
+       checklist:
+         - Verify admin endpoints require admin role authentication
+         - Verify tenant isolation in admin queries (no cross-tenant data leaks)
+         - Verify API key secrets are hashed before storage (bcrypt/argon2)
+         - Verify rate limiting on admin endpoints
+         - Verify sensitive operations logged with actor identity
+         - Verify no sensitive data in API responses (passwords, key secrets)
+         - Test privilege escalation attempts
+         - Verify CSRF protection on state-changing endpoints
+
+*** Gate Criteria
+    This milestone MUST pass before M15 implementation begins.
+
+** M15: Admin Dashboard Frontend
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M14-SEC
+   :END:
+
+   Implement web-based admin dashboard UI for tenant management with
+   real-time updates and intuitive UX.
+
+*** Deliverables
+    - [ ] Create React/TypeScript admin dashboard application
+    - [ ] Implement tenant list view with search, filter, pagination
+    - [ ] Build tenant detail page with quota and usage graphs
+    - [ ] Add API key management UI with copy/reveal functionality
+    - [ ] Implement usage analytics dashboard with charts
+    - [ ] Add audit log viewer with filtering and export
+    - [ ] Create tenant onboarding wizard
+
+*** Verification
+
+**** E2E Tests
+
+     - test_name: e2e_admin_creates_tenant
+       description: Admin can create a new tenant through UI
+       status: pending
+       notes: Playwright test covering full onboarding flow
+
+     - test_name: e2e_quota_update_reflects_immediately
+       description: Quota changes visible without page refresh
+       status: pending
+       notes: Test real-time updates via WebSocket/SSE
+
+     - test_name: e2e_api_key_rotation
+       description: API key rotation flow works correctly
+       status: pending
+       notes: Old key invalidated, new key works
+
+**** Accessibility Tests
+
+     - test_name: a11y_dashboard_wcag_compliance
+       description: Dashboard meets WCAG 2.1 AA standards
+       status: pending
+
+*** Implementation Details
+
+    Dashboard pages:
+
+    | Page | Description |
+    |------|-------------|
+    | ~/admin~ | Overview with key metrics |
+    | ~/admin/tenants~ | Tenant list with actions |
+    | ~/admin/tenants/:id~ | Tenant detail view |
+    | ~/admin/tenants/:id/api-keys~ | API key management |
+    | ~/admin/tenants/:id/usage~ | Usage analytics |
+    | ~/admin/audit~ | Audit log viewer |
+    | ~/admin/settings~ | Admin preferences |
+
+    Technology stack:
+    - React 18 with TypeScript
+    - TanStack Query for data fetching
+    - Recharts or Victory for usage graphs
+    - Tailwind CSS for styling
+    - Playwright for E2E testing
+
+*** Key Source Files
+    - webui/admin-dashboard/src/App.tsx - Main application (to be created)
+    - webui/admin-dashboard/src/pages/ - Page components (to be created)
+    - webui/admin-dashboard/src/api/ - API client (to be created)
+
+*** Outstanding Tasks
+    - [ ] Design dashboard wireframes
+    - [ ] Choose charting library
+    - [ ] Define color scheme and branding
+
+** M15-SEC: Security Review of Admin Frontend
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M15
+   :END:
+
+   Security review of admin dashboard frontend.
+
+*** Deliverables
+    - [ ] Review XSS prevention measures
+    - [ ] Verify authentication flow security
+    - [ ] Review sensitive data handling in browser
+    - [ ] Sign off on frontend security
+
+*** Verification
+
+**** Manual Review
+     - test_name: security_review_m15_frontend
+       description: Security review of admin dashboard frontend
+       status: pending
+       checklist:
+         - Verify CSP headers prevent XSS attacks
+         - Verify authentication tokens stored securely (httpOnly cookies)
+         - Verify sensitive data not logged to browser console
+         - Verify API keys masked by default, reveal requires action
+         - Verify session timeout and automatic logout
+         - Verify no sensitive data in URL parameters
+         - Test for DOM-based XSS vulnerabilities
+         - Verify secure cookie flags (Secure, SameSite)
+
+*** Gate Criteria
+    This milestone MUST pass before M16 implementation begins.
+
+** M16: Tenant Self-Service Portal
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M15-SEC
+   :END:
+
+   Provide tenant users with a self-service portal for managing their own
+   API keys, viewing usage, and accessing documentation.
+
+*** Deliverables
+    - [ ] Create tenant-facing portal application
+    - [ ] Implement API key self-management (create, revoke own keys)
+    - [ ] Add usage dashboard for tenants
+    - [ ] Integrate interactive API documentation
+    - [ ] Implement billing/invoice viewing (if applicable)
+    - [ ] Add support ticket submission interface
+    - [ ] Create getting started guide and tutorials
+
+*** Verification
+
+**** E2E Tests
+
+     - test_name: e2e_tenant_creates_api_key
+       description: Tenant user can create their own API key
+       status: pending
+
+     - test_name: e2e_tenant_views_usage
+       description: Tenant can view their usage statistics
+       status: pending
+
+     - test_name: e2e_tenant_cannot_access_other_tenants
+       description: Tenant portal enforces strict isolation
+       status: pending
+       notes: Security test - attempt to access other tenant data
+
+*** Implementation Details
+
+    Portal pages:
+
+    | Page | Description |
+    |------|-------------|
+    | ~/portal~ | Tenant overview dashboard |
+    | ~/portal/api-keys~ | Self-service API key management |
+    | ~/portal/usage~ | Usage statistics and graphs |
+    | ~/portal/docs~ | Interactive API documentation |
+    | ~/portal/support~ | Support ticket interface |
+    | ~/portal/billing~ | Invoice history (if applicable) |
+
+*** Key Source Files
+    - webui/tenant-portal/src/App.tsx - Portal application (to be created)
+    - webui/tenant-portal/src/pages/ - Page components (to be created)
+
+*** Outstanding Tasks
+    - [ ] Define tenant user roles (admin, developer, viewer)
+    - [ ] Design support ticket workflow
+    - [ ] Integrate with billing system (if needed)
+
+** M16-SEC: Security Review of Tenant Portal
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M16
+   :END:
+
+   Security review of tenant self-service portal.
+
+*** Deliverables
+    - [ ] Review tenant isolation in portal
+    - [ ] Verify API key scoping
+    - [ ] Review session management
+    - [ ] Sign off on portal security
+
+*** Verification
+
+**** Manual Review
+     - test_name: security_review_m16_portal
+       description: Security review of tenant self-service portal
+       status: pending
+       checklist:
+         - Verify tenant users cannot access other tenants' data
+         - Verify API keys created via portal are properly scoped
+         - Verify password reset flow is secure
+         - Verify MFA option available for tenant accounts
+         - Verify session invalidation on password change
+         - Verify rate limiting on authentication endpoints
+         - Test for IDOR vulnerabilities in portal endpoints
+         - Verify tenant cannot elevate to admin privileges
+
+*** Gate Criteria
+    This is the final admin dashboard security review milestone. Passing
+    this milestone indicates the admin dashboard is ready for production.
+
 * References
 
   - [[file:Multi-OS-Testing.md][Multi-OS Testing]] - Worker/executor architecture (single-tenant)
