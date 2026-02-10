@@ -13,11 +13,10 @@
  * - Quick links to common actions
  */
 
-import { createSignal, createResource, Show, For, Suspense } from 'solid-js';
+import { createResource, Show, For, Suspense } from 'solid-js';
 import { Title } from '@solidjs/meta';
 import { A } from '@solidjs/router';
-import { adminApiClient, AdminApiError } from '~/services/admin/api';
-import type { DashboardSummary, Tenant } from '~/services/admin/types';
+import { adminApiClient } from '~/services/admin/api';
 
 /**
  * Fetch dashboard summary data.

@@ -13,7 +13,7 @@
  * - Usage: Statistics and analytics
  */
 
-import { createSignal, createMemo, Show, onMount, JSX } from 'solid-js';
+import { createSignal, Show, onMount } from 'solid-js';
 import { A } from '@solidjs/router';
 import type { Tenant, TenantStatus } from '~/services/admin/types';
 import { adminApiClient, AdminApiError } from '~/services/admin/api';

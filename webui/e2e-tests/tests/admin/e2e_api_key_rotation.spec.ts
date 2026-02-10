@@ -290,7 +290,7 @@ test.describe('API Key Rotation', () => {
 
     // If there are keys in the list, they should show the prefix format
     const keyPrefixes = page.locator('code:has-text("ah_")');
-    const hasKeys = await keyPrefixes.count();
+    const _hasKeys = await keyPrefixes.count();
 
     // Note: This test just verifies the format if keys exist
     // The actual key prefix would be like "ah_a1b2c3d4..."

@@ -20,12 +20,10 @@ import type {
   UpdateTenantRequest,
   Quotas,
   QuotasRequest,
-  ApiKey,
   ApiKeyListResponse,
   CreateApiKeyRequest,
   CreateApiKeyResponse,
   UsageStats,
-  AuditLogEntry,
   AuditLogResponse,
   AuditLogQuery,
   PaginationQuery,
@@ -211,7 +209,7 @@ export function createAdminApiClient(config: AdminApiClientConfig = {}) {
      * @throws AdminApiError if tenant not found (404)
      */
     async deleteTenant(id: string): Promise<void> {
-      return request<void>('DELETE', `/tenants/${encodeURIComponent(id)}`);
+      await request<undefined>('DELETE', `/tenants/${encodeURIComponent(id)}`);
     },
 
     // =========================================================================
@@ -293,7 +291,7 @@ export function createAdminApiClient(config: AdminApiClientConfig = {}) {
      * @throws AdminApiError if tenant or key not found (404)
      */
     async revokeApiKey(tenantId: string, keyId: string): Promise<void> {
-      return request<void>(
+      await request<undefined>(
         'DELETE',
         `/tenants/${encodeURIComponent(tenantId)}/api-keys/${encodeURIComponent(keyId)}`,
       );

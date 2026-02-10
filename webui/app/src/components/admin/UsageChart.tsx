@@ -13,7 +13,7 @@
  * like solid-chartjs or uplot for SolidJS.
  */
 
-import { createSignal, Show, onMount, For } from 'solid-js';
+import { createSignal, Show, onMount } from 'solid-js';
 import type { UsageStats, Quotas } from '~/services/admin/types';
 import { adminApiClient, AdminApiError } from '~/services/admin/api';
 

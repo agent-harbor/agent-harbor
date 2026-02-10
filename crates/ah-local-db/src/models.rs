@@ -248,10 +248,10 @@ impl<'a> TaskStore<'a> {
         // LIMIT/OFFSET cannot use prepared statement parameters (database limitation)
         // Validate explicitly to prevent SQL injection
         if let Some(limit) = filter.limit {
-            if limit < 0 || limit > 10000 {
+            if !(0..=10000).contains(&limit) {
                 return Err(crate::Error::generic("Invalid limit value"));
             }
-            sql.push_str(&format!(" LIMIT {}", limit));
+            sql.push_str(&format!(" LIMIT {limit}"));
         }
 
         if let Some(offset) = filter.offset {
@@ -723,16 +723,16 @@ impl<'a> SessionStore<'a> {
         .bind(&record.id)
         .bind(self.tenant.tenant_id().as_str())
         .bind(&record.task_id)
-        .bind(&record.repo_id)
-        .bind(&record.workspace_id)
-        .bind(&record.agent_id)
-        .bind(&record.runtime_id)
+        .bind(record.repo_id)
+        .bind(record.workspace_id)
+        .bind(record.agent_id)
+        .bind(record.runtime_id)
         .bind(&record.multiplexer_kind)
         .bind(&record.mux_session)
-        .bind(&record.mux_window)
+        .bind(record.mux_window)
         .bind(&record.pane_left)
         .bind(&record.pane_right)
-        .bind(&record.pid_agent)
+        .bind(record.pid_agent)
         .bind(&record.status)
         .bind(&record.log_path)
         .bind(&record.workspace_path)
@@ -855,16 +855,16 @@ impl<'a> SessionStore<'a> {
             "#,
         )
         .bind(&record.task_id)
-        .bind(&record.repo_id)
-        .bind(&record.workspace_id)
-        .bind(&record.agent_id)
-        .bind(&record.runtime_id)
+        .bind(record.repo_id)
+        .bind(record.workspace_id)
+        .bind(record.agent_id)
+        .bind(record.runtime_id)
         .bind(&record.multiplexer_kind)
         .bind(&record.mux_session)
-        .bind(&record.mux_window)
+        .bind(record.mux_window)
         .bind(&record.pane_left)
         .bind(&record.pane_right)
-        .bind(&record.pid_agent)
+        .bind(record.pid_agent)
         .bind(&record.status)
         .bind(&record.log_path)
         .bind(&record.workspace_path)
@@ -948,9 +948,9 @@ impl<'a> TaskLaunchParamsStore<'a> {
         .bind(&record.branch)
         .bind(&record.commit)
         .bind(&record.delivery)
-        .bind(&record.instances)
+        .bind(record.instances)
         .bind(&record.labels)
-        .bind(&record.browser_automation)
+        .bind(record.browser_automation)
         .bind(&record.browser_profile)
         .bind(&record.chatgpt_username)
         .bind(&record.codex_workspace)
@@ -1029,7 +1029,7 @@ impl<'a> FsSnapshotStore<'a> {
         .bind(&record.provider)
         .bind(&record.ref_)
         .bind(&record.path)
-        .bind(&record.parent_id)
+        .bind(record.parent_id)
         .bind(&record.metadata)
         .fetch_one(self.pool)
         .await?;
@@ -1620,10 +1620,10 @@ impl<'a> FeedbackRequestStore<'a> {
         // LIMIT/OFFSET cannot use prepared statement parameters (database limitation)
         // Validate explicitly to prevent SQL injection
         if let Some(limit) = filter.limit {
-            if limit < 0 || limit > 10000 {
+            if !(0..=10000).contains(&limit) {
                 return Err(crate::Error::generic("Invalid limit value"));
             }
-            sql.push_str(&format!(" LIMIT {}", limit));
+            sql.push_str(&format!(" LIMIT {limit}"));
         }
 
         if let Some(offset) = filter.offset {
@@ -2235,10 +2235,10 @@ impl<'a> AuditEventStore<'a> {
         // LIMIT/OFFSET cannot use prepared statement parameters (database limitation)
         // Validate explicitly to prevent SQL injection
         if let Some(limit) = filter.limit {
-            if limit < 0 || limit > 10000 {
+            if !(0..=10000).contains(&limit) {
                 return Err(crate::Error::generic("Invalid limit value"));
             }
-            sql.push_str(&format!(" LIMIT {}", limit));
+            sql.push_str(&format!(" LIMIT {limit}"));
         }
 
         if let Some(offset) = filter.offset {
@@ -3625,7 +3625,7 @@ mod tests {
             ))
             .fetch_one(pool)
             .await
-            .expect(&format!("Failed to query schema for table {}", table_name));
+            .unwrap_or_else(|e| panic!("Failed to query schema for table {}: {}", table_name, e));
 
             let sql: String = result.try_get(0).unwrap();
             assert!(

@@ -37,7 +37,7 @@ test.describe('Admin Creates Tenant', () => {
   /**
    * Helper to wait for loading indicators to disappear.
    */
-  async function waitForLoading(page: Page) {
+  async function _waitForLoading(page: Page) {
     // Wait for any loading spinners to disappear
     await page.waitForFunction(
       () => {
