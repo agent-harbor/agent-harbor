@@ -23,8 +23,12 @@ echo "DEBUG: Directory created, exists=$(test -d "$TEST_RUN_DIR" && echo yes || 
 
 # Kill any existing server processes
 echo "Killing any existing server processes..."
-pkill -f "yarn.*dev" || true
-pkill -f "mock_server.*3001" || true
+if command -v pkill >/dev/null 2>&1; then
+  pkill -f "yarn.*dev" || true
+  pkill -f "mock_server.*3001" || true
+else
+  echo "pkill not found; skipping pre-test process cleanup"
+fi
 sleep 2
 
 # Start Rust mock server (port 3001)
@@ -112,7 +116,12 @@ fi
 # The Nix devshell should set PLAYWRIGHT_CHROMIUM_EXECUTABLE, but if it points to
 # a stale revision or wrong directory structure, auto-detect from PLAYWRIGHT_BROWSERS_PATH
 if [ -n "${PLAYWRIGHT_BROWSERS_PATH:-}" ] && { [ -z "${PLAYWRIGHT_CHROMIUM_EXECUTABLE:-}" ] || [ ! -x "${PLAYWRIGHT_CHROMIUM_EXECUTABLE:-}" ]; }; then
-  CHROMIUM_DIR=$(ls -d "${PLAYWRIGHT_BROWSERS_PATH}"/chromium-* 2>/dev/null | grep -v headless | head -1)
+  CHROMIUM_DIR="$(ls -d "${PLAYWRIGHT_BROWSERS_PATH}"/chromium-* 2>/dev/null | grep -v headless | head -1 || true)"
+  if [ -z "$CHROMIUM_DIR" ]; then
+    echo "ℹ️  No local Playwright Chromium found. Installing Chromium..."
+    yarn playwright install chromium
+    CHROMIUM_DIR="$(ls -d "${PLAYWRIGHT_BROWSERS_PATH}"/chromium-* 2>/dev/null | grep -v headless | head -1 || true)"
+  fi
   if [ -n "$CHROMIUM_DIR" ]; then
     # Linux: chrome-linux64/chrome, macOS: chrome-mac*/Google Chrome for Testing
     if [ -x "$CHROMIUM_DIR/chrome-linux64/chrome" ]; then
@@ -120,6 +129,12 @@ if [ -n "${PLAYWRIGHT_BROWSERS_PATH:-}" ] && { [ -z "${PLAYWRIGHT_CHROMIUM_EXECU
       echo "ℹ️  Auto-detected PLAYWRIGHT_CHROMIUM_EXECUTABLE: $PLAYWRIGHT_CHROMIUM_EXECUTABLE"
     elif [ -x "$CHROMIUM_DIR/chrome-linux/chrome" ]; then
       export PLAYWRIGHT_CHROMIUM_EXECUTABLE="$CHROMIUM_DIR/chrome-linux/chrome"
+      echo "ℹ️  Auto-detected PLAYWRIGHT_CHROMIUM_EXECUTABLE: $PLAYWRIGHT_CHROMIUM_EXECUTABLE"
+    elif [ -x "$CHROMIUM_DIR/chrome-win/chrome.exe" ]; then
+      export PLAYWRIGHT_CHROMIUM_EXECUTABLE="$CHROMIUM_DIR/chrome-win/chrome.exe"
+      echo "ℹ️  Auto-detected PLAYWRIGHT_CHROMIUM_EXECUTABLE: $PLAYWRIGHT_CHROMIUM_EXECUTABLE"
+    elif [ -x "$CHROMIUM_DIR/chrome-win64/chrome.exe" ]; then
+      export PLAYWRIGHT_CHROMIUM_EXECUTABLE="$CHROMIUM_DIR/chrome-win64/chrome.exe"
       echo "ℹ️  Auto-detected PLAYWRIGHT_CHROMIUM_EXECUTABLE: $PLAYWRIGHT_CHROMIUM_EXECUTABLE"
     fi
   fi
