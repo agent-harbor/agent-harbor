@@ -14,6 +14,7 @@ mod types;
 pub use self_test::{SelfTestReport, run_self_test};
 
 use crate::SubcommandOverrides;
+use crate::tui::FsSnapshotsType;
 use clap::Args;
 use formatters::{HumanReadableFormatter, JsonFormatter};
 use std::path::PathBuf;
@@ -77,8 +78,13 @@ pub struct HealthArgs {
 }
 
 impl HealthArgs {
-    /// Run the health check command
-    pub async fn run(self) -> anyhow::Result<()> {
+    /// Run the health check command.
+    ///
+    /// The `fs_snapshots` parameter is the global `--fs-snapshots` CLI flag. When set to a
+    /// specific provider (e.g. `Git`), health detection uses that provider directly instead
+    /// of running the auto-detection scoring algorithm. When `None` or `Auto`, auto-detection
+    /// is used (the default).
+    pub async fn run(self, fs_snapshots: Option<FsSnapshotsType>) -> anyhow::Result<()> {
         // Handle self-test mode
         if self.self_test {
             return self.run_self_test().await;
@@ -103,7 +109,10 @@ impl HealthArgs {
         } else {
             let path =
                 self.path.clone().unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
-            Some(fs_snapshot::collect_fs_snapshot_health(&path))
+            Some(fs_snapshot::collect_fs_snapshot_health(
+                &path,
+                fs_snapshots.as_ref(),
+            ))
         };
 
         // Determine credential display and exit behavior based on check level
