@@ -164,7 +164,7 @@ async fn main() -> Result<()> {
             )
             .await
         }
-        Commands::Health(args) => args.run().await,
+        Commands::Health(args) => args.run(cli.fs_snapshots).await,
         Commands::Credentials(args) => args.run(&config_result).await,
         Commands::Webui(args) => args.run().await,
         // Handled via early return above; this arm is unreachable but required
