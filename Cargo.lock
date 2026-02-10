@@ -1033,6 +1033,7 @@ dependencies = [
  "ah-domain-types",
  "ah-followerd",
  "ah-logging",
+ "ah-mutagen-sync",
  "ah-ssh-bridge",
  "anyhow",
  "assert_cmd",
@@ -1046,6 +1047,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror 1.0.69",
+ "tokio",
  "tracing",
 ]
 
@@ -1058,6 +1060,7 @@ dependencies = [
  "ah-logging",
  "anyhow",
  "assert_cmd",
+ "async-trait",
  "chrono",
  "clap",
  "config-core",
@@ -1066,6 +1069,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror 1.0.69",
+ "tokio",
  "tracing",
 ]
 

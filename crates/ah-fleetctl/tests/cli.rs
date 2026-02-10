@@ -124,7 +124,8 @@ fn config_precedence_respects_flag_over_env_over_repo() -> Result<()> {
         "env override should enable mock exec"
     );
 
-    // CLI flag flips back to false, overriding env.
+    // CLI flag flips back to false (real execution), overriding env.
+    // With real execution, the command actually runs and produces output.
     let cli_log = unique_log(&tmp, "precedence-cli");
     let mut cli_cmd = Command::new(assert_cmd::cargo::cargo_bin!("ah-fleetctl"));
     let cli_output = cli_cmd
@@ -138,7 +139,8 @@ fn config_precedence_respects_flag_over_env_over_repo() -> Result<()> {
         .arg("--host")
         .arg("repo-host")
         .arg("--")
-        .arg("ls")
+        .arg("echo")
+        .arg("real-exec-test")
         .output()?;
     if !cli_output.status.success() {
         panic_with_logs("cli override run failed", &cli_log, &cli_output);
@@ -147,9 +149,15 @@ fn config_precedence_respects_flag_over_env_over_repo() -> Result<()> {
     let stdout = String::from_utf8(cli_output.stdout)?;
     let outcome_line = stdout.lines().nth(1).context("missing outcome line for cli override")?;
     let outcome: RunEverywhereOutcome = serde_json::from_str(outcome_line)?;
+    // Real execution should produce actual output, not mock output
+    let result_stdout = outcome.results[0].stdout.as_deref().unwrap_or("");
     assert!(
-        outcome.results[0].stdout.is_none(),
-        "CLI flag should disable mock exec even when env enables it"
+        result_stdout.contains("real-exec-test"),
+        "CLI flag --mock-exec=false should enable real exec; expected 'real-exec-test' in stdout, got: {result_stdout}"
+    );
+    assert!(
+        !result_stdout.contains("mock exec"),
+        "Real exec should not contain mock text"
     );
 
     Ok(())

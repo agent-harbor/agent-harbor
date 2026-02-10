@@ -6,7 +6,8 @@ use ah_logging::{CliLogLevel, CliLoggingArgs};
 use anyhow::Result;
 use clap::Parser;
 
-fn main() -> Result<()> {
+#[tokio::main]
+async fn main() -> Result<()> {
     let cli = Cli::parse();
     let logging = cli.logging.clone();
     // Logging defaults to console for this non-TUI binary.
@@ -18,5 +19,5 @@ fn main() -> Result<()> {
     }
     .init_with_default_level("ah-fleetctl", false, CliLogLevel::Info)?;
 
-    run_cli(cli)
+    run_cli(cli).await
 }

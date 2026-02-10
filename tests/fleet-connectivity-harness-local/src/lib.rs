@@ -193,13 +193,16 @@ impl LocalHarness {
             .arg("--repo")
             .arg(self.repo_path())
             .arg("--fleet")
-            .arg(&self.fleet)
-            .arg("--mock-exec=true")
-            .arg("--log-file")
-            .arg(log_path)
-            .arg("--log-format")
-            .arg("json")
-            .arg("exec");
+            .arg(&self.fleet);
+
+        // Choose execution mode: real or mock
+        if spec.real_exec {
+            cmd.arg("--real-exec");
+        } else {
+            cmd.arg("--mock-exec=true");
+        }
+
+        cmd.arg("--log-file").arg(log_path).arg("--log-format").arg("json").arg("exec");
 
         for host in &spec.hosts {
             cmd.arg("--host").arg(host);
@@ -275,6 +278,8 @@ pub struct ExecSpec {
     pub transports: Vec<ah_domain_types::TransportMethod>,
     pub command: Vec<String>,
     pub fail_hosts: Vec<String>,
+    /// If true, use real command execution instead of mock.
+    pub real_exec: bool,
 }
 
 impl ExecSpec {
@@ -286,6 +291,20 @@ impl ExecSpec {
             transports: Vec::new(),
             command,
             fail_hosts: Vec::new(),
+            real_exec: false,
+        }
+    }
+
+    /// Create an ExecSpec with real execution enabled.
+    pub fn with_real_exec(command: Vec<String>) -> Self {
+        Self {
+            hosts: Vec::new(),
+            tags: Vec::new(),
+            all: false,
+            transports: Vec::new(),
+            command,
+            fail_hosts: Vec::new(),
+            real_exec: true,
         }
     }
 
@@ -293,6 +312,12 @@ impl ExecSpec {
         self.hosts = selector.hosts;
         self.tags = selector.tags;
         self.all = selector.all;
+        self
+    }
+
+    /// Enable real execution for this spec.
+    pub fn enable_real_exec(mut self) -> Self {
+        self.real_exec = true;
         self
     }
 }

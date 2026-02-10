@@ -135,6 +135,92 @@ fn selector_filters_and_empty_selector_errors() -> Result<()> {
     Ok(())
 }
 
+/// Tests that real execution actually runs commands and captures output.
+///
+/// This test verifies M4.2: Local Process E2E with Real Execution.
+/// When `real_exec` is enabled, commands should be executed on the local host
+/// and produce actual output (not mock output).
+#[test]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn scenario_real_exec_captures_actual_output() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let log_path = unique_log(&tmp, "real-exec");
+
+    let harness = LocalHarness::new(
+        "real-exec-fleet",
+        vec![FollowerSpec::linux("worker-1", vec![tag("env", "test")])],
+    )?;
+
+    harness.inventory(&log_path)?;
+    harness.enroll_followers(&log_path)?;
+
+    // Use real execution to run `echo real-test-output`
+    let exec_spec = ExecSpec::with_real_exec(vec!["echo".into(), "real-test-output".into()])
+        .with_targets(ah_domain_types::TargetSelector {
+            hosts: Vec::new(),
+            tags: Vec::new(),
+            all: true,
+        });
+
+    let exec = harness.run_exec(exec_spec, &log_path)?;
+
+    assert_eq!(exec.outcome.results.len(), 1, "should have one result");
+    let result = &exec.outcome.results[0];
+    assert_eq!(result.exit_code, 0, "command should succeed");
+
+    // Verify real output (not mock output)
+    let stdout = result.stdout.as_deref().unwrap_or("");
+    assert!(
+        stdout.contains("real-test-output"),
+        "real execution should capture actual output; got: {}",
+        stdout
+    );
+    assert!(
+        !stdout.contains("mock exec"),
+        "real execution should not contain mock text; got: {}",
+        stdout
+    );
+
+    Ok(())
+}
+
+/// Tests that real execution propagates exit codes correctly.
+#[test]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn scenario_real_exec_propagates_exit_code() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let log_path = unique_log(&tmp, "real-exec-exit");
+
+    let harness = LocalHarness::new(
+        "exit-code-fleet",
+        vec![FollowerSpec::linux("worker-1", vec![])],
+    )?;
+
+    harness.inventory(&log_path)?;
+    harness.enroll_followers(&log_path)?;
+
+    // Run a command that exits with code 42
+    let exec_spec = ExecSpec::with_real_exec(vec!["exit".into(), "42".into()]).with_targets(
+        ah_domain_types::TargetSelector {
+            hosts: Vec::new(),
+            tags: Vec::new(),
+            all: true,
+        },
+    );
+
+    let exec = harness.run_exec(exec_spec, &log_path)?;
+
+    assert_eq!(exec.outcome.results.len(), 1, "should have one result");
+    let result = &exec.outcome.results[0];
+    assert_eq!(result.exit_code, 42, "exit code should be propagated");
+    assert_eq!(
+        exec.aggregate_exit, 1,
+        "aggregate exit should be non-zero on failure"
+    );
+
+    Ok(())
+}
+
 /// Tests concurrent execs maintain session reuse without losing timeline events.
 #[test]
 fn concurrent_execs_reuse_session_without_event_loss() -> Result<()> {
