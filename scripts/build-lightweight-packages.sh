@@ -102,19 +102,30 @@ check_nfpm() {
 }
 
 # Get version from git or environment
+# Returns a version string compatible with deb/rpm package managers.
+# Package versions must start with a digit (e.g., "1.2.3", not "abc123").
 get_version() {
+  local version
   if [[ -n "${VERSION:-}" ]]; then
-    echo "${VERSION}"
+    version="${VERSION}"
   else
     # Capture git output to avoid double printing (condition + body)
     local tag_version
     tag_version=$(git describe --tags --always 2>/dev/null) || true
     if [[ -n "${tag_version}" ]]; then
-      echo "${tag_version}" | sed 's/^v//'
+      version=$(echo "${tag_version}" | sed 's/^v//')
     else
-      echo "0.1.0"
+      version="0.1.0"
     fi
   fi
+
+  # Ensure version starts with a digit (required by deb/rpm).
+  # If it starts with a letter (e.g., commit hash), prefix with "0.0.0+".
+  if [[ ! "${version}" =~ ^[0-9] ]]; then
+    version="0.0.0+${version}"
+  fi
+
+  echo "${version}"
 }
 
 # Collect portable binaries from Nix store
