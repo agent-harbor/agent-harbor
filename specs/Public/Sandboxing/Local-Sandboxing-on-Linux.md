@@ -151,9 +151,9 @@
 
 - **Capabilities:** drop to minimal or empty set for workloads after setup; clear ambient.
 
-- **Privilege dropping in user namespaces**: After mount operations complete (which require UID 0 inside the namespace), processes automatically drop from UID 0 to UID 1. This prevents processes from appearing as root (EUID=0) which some tools reject for security reasons, while maintaining security since UID 1 inside the namespace maps to the unprivileged user outside.
+- **Devcontainer‑style user identity**: Prefer `newuidmap/newgidmap` with `/etc/subuid` + `/etc/subgid` to map namespace UID 0 → subordinate UID while mapping the **real UID/GID → themselves**. After mount setup, drop from UID 0 to the real UID/GID so `id -u`, `getpwuid(getuid())`, and tools that validate identity all see the host user. If subordinate ranges are unavailable or helper binaries are missing, fall back to single‑UID mapping (process may appear as UID 0 inside but maps to the unprivileged host user).
 
-- **Container environment signaling**: Set environment variables (`container=agent-harbor-sandbox`, `SUDO_USER=<host_uid>`) to help tools understand the sandboxed context and avoid refusing to run due to apparent root privileges.
+- **User identity plumbing**: Bind‑mount `/etc/passwd`, `/etc/group`, and `/etc/nsswitch.conf` read‑only into the sandbox so libc name lookups keep working with the mapped UID/GID. Propagate `USER`, `LOGNAME`, and `HOME` from the host; set `container=agent-harbor-sandbox` to signal the contained context. `SUDO_*` indirection is not required when the real UID is mapped directly.
 
 - **/sys** and `/proc/sys`: not mounted or mounted RO; kernel tunables not writable from inside.
 
