@@ -402,10 +402,10 @@ jobs:
       #   env:
       #     BASE_URL: http://localhost:3000
 
-  # Verify Linux packages build and install correctly
+  # Build Linux packages once, then test across multiple distros
   # This provides continuous validation of the packaging infrastructure
-  verify-linux-packages:
-    name: Verify Linux packages
+  build-linux-packages:
+    name: Build Linux packages
     runs-on: [self-hosted, nixos, x86-64-v3]
 
     steps:
@@ -427,25 +427,106 @@ jobs:
       - name: Build lightweight .deb package
         run: just bundle-deb
 
-      - name: Verify .deb package (Ubuntu 24.04)
+      - name: Build lightweight .rpm package
+        run: just bundle-rpm
+
+      - name: Upload packages as artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-packages
+          path: |
+            dist/packages/*.deb
+            dist/packages/*.rpm
+          retention-days: 1
+
+  # Test .deb packages across multiple Debian-based distros
+  verify-deb-packages:
+    name: Verify .deb | ${{ matrix.distro }}
+    needs: build-linux-packages
+    runs-on: [self-hosted, nixos, x86-64-v3]
+    strategy:
+      fail-fast: false
+      matrix:
+        distro:
+          - ubuntu:24.04
+          - ubuntu:22.04
+          - debian:12
+          - debian:11
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Download packages
+        uses: actions/download-artifact@v4
+        with:
+          name: linux-packages
+          path: dist/packages
+
+      - name: Setup Nix
+        uses: metacraft-labs/nixos-modules/.github/setup-nix@main
+        with:
+          cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
+          cachix-cache: ${{ vars.CACHIX_CACHE }}
+          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
+          substituters: ${{ vars.SUBSTITUTERS }}
+
+      - name: Build & activate the Nix Dev Shell
+        run: |
+          direnv allow .
+          direnv export gha > "$GITHUB_ENV"
+
+      - name: Verify .deb package (${{ matrix.distro }})
         run: |
           DEB_FILE=$(find dist/packages -name "agent-harbor_*.deb" -type f | head -1)
           if [ -z "$DEB_FILE" ]; then
             echo "Error: No .deb package found in dist/packages/"
             exit 1
           fi
-          echo "Testing package: $DEB_FILE"
-          just verify-deb "$DEB_FILE"
+          echo "Testing package: $DEB_FILE on ${{ matrix.distro }}"
+          ./scripts/verify-deb-install.sh --distro "${{ matrix.distro }}" "$DEB_FILE"
 
-      - name: Build lightweight .rpm package
-        run: just bundle-rpm
+  # Test .rpm packages across multiple RPM-based distros
+  verify-rpm-packages:
+    name: Verify .rpm | ${{ matrix.distro }}
+    needs: build-linux-packages
+    runs-on: [self-hosted, nixos, x86-64-v3]
+    strategy:
+      fail-fast: false
+      matrix:
+        distro:
+          - fedora:40
+          - fedora:41
+          - rockylinux:9
+          - almalinux:9
 
-      - name: Verify .rpm package (Fedora 40)
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Download packages
+        uses: actions/download-artifact@v4
+        with:
+          name: linux-packages
+          path: dist/packages
+
+      - name: Setup Nix
+        uses: metacraft-labs/nixos-modules/.github/setup-nix@main
+        with:
+          cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
+          cachix-cache: ${{ vars.CACHIX_CACHE }}
+          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
+          substituters: ${{ vars.SUBSTITUTERS }}
+
+      - name: Build & activate the Nix Dev Shell
+        run: |
+          direnv allow .
+          direnv export gha > "$GITHUB_ENV"
+
+      - name: Verify .rpm package (${{ matrix.distro }})
         run: |
           RPM_FILE=$(find dist/packages -name "agent-harbor-*.rpm" -type f | head -1)
           if [ -z "$RPM_FILE" ]; then
             echo "Error: No .rpm package found in dist/packages/"
             exit 1
           fi
-          echo "Testing package: $RPM_FILE"
-          just verify-rpm "$RPM_FILE"
+          echo "Testing package: $RPM_FILE on ${{ matrix.distro }}"
+          ./scripts/verify-rpm-install.sh --distro "${{ matrix.distro }}" "$RPM_FILE"
