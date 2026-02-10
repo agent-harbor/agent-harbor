@@ -297,6 +297,146 @@ impl Goodbye {
     }
 }
 
+/// Request to open a TCP tunnel to a target host and port.
+///
+/// Sent by the access point to an executor when a client initiates an HTTP CONNECT
+/// request to reach a service on the executor (typically SSH on port 22).
+///
+/// # Protocol Flow
+///
+/// 1. Client sends `CONNECT executor-hostname:22 HTTP/1.1` to access point
+/// 2. Access point opens a new QUIC bidirectional stream to the executor
+/// 3. Access point sends `OpenTunnel` message on that stream
+/// 4. Executor connects to the specified target (localhost:22 for SSH)
+/// 5. Executor responds with `TunnelReady` or `TunnelError`
+/// 6. On success, both sides pump bytes bidirectionally until EOF
+///
+/// # Security
+///
+/// The executor SHOULD validate that the requested target is allowed.
+/// Typically only localhost connections are permitted (e.g., localhost:22 for SSH).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OpenTunnel {
+    /// Target host to connect to (e.g., "127.0.0.1" or "localhost").
+    ///
+    /// For security, executors should typically only allow localhost connections.
+    pub target_host: String,
+
+    /// Target port to connect to (e.g., 22 for SSH).
+    pub target_port: u16,
+
+    /// Optional reason/description for the tunnel (e.g., "ssh").
+    ///
+    /// Used for logging and auditing purposes.
+    pub reason: Option<String>,
+}
+
+impl OpenTunnel {
+    /// Create a new tunnel request for SSH access.
+    ///
+    /// This is the most common use case: tunneling to the executor's local SSH daemon.
+    pub fn ssh() -> Self {
+        Self {
+            target_host: "127.0.0.1".to_string(),
+            target_port: 22,
+            reason: Some("ssh".to_string()),
+        }
+    }
+
+    /// Create a new tunnel request for a custom target.
+    pub fn new(target_host: impl Into<String>, target_port: u16) -> Self {
+        Self {
+            target_host: target_host.into(),
+            target_port,
+            reason: None,
+        }
+    }
+
+    /// Add a reason/description to the tunnel request.
+    pub fn with_reason(mut self, reason: impl Into<String>) -> Self {
+        self.reason = Some(reason.into());
+        self
+    }
+
+    /// Check if this is a localhost connection (allowed by default).
+    ///
+    /// Returns true if the target_host is localhost, 127.0.0.1, or ::1.
+    pub fn is_localhost(&self) -> bool {
+        matches!(self.target_host.as_str(), "localhost" | "127.0.0.1" | "::1")
+    }
+}
+
+/// Confirmation that a TCP tunnel has been established.
+///
+/// Sent by the executor after successfully connecting to the requested target.
+/// After receiving this message, both sides should begin bidirectional byte copying.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TunnelReady {
+    /// The actual target that was connected to (may differ from requested if resolved).
+    pub connected_to: String,
+}
+
+impl TunnelReady {
+    /// Create a new TunnelReady response.
+    pub fn new(connected_to: impl Into<String>) -> Self {
+        Self {
+            connected_to: connected_to.into(),
+        }
+    }
+}
+
+/// Error response when a tunnel cannot be established.
+///
+/// Sent by the executor if it cannot connect to the requested target.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TunnelError {
+    /// Human-readable reason for the failure.
+    pub reason: String,
+
+    /// Optional error code for programmatic handling.
+    pub code: Option<String>,
+}
+
+impl TunnelError {
+    /// Create a new tunnel error with the given reason.
+    pub fn new(reason: impl Into<String>) -> Self {
+        Self {
+            reason: reason.into(),
+            code: None,
+        }
+    }
+
+    /// Create a tunnel error for connection refused.
+    pub fn connection_refused(target: &str) -> Self {
+        Self {
+            reason: format!("connection refused: {}", target),
+            code: Some("ECONNREFUSED".to_string()),
+        }
+    }
+
+    /// Create a tunnel error for permission denied.
+    pub fn permission_denied(reason: impl Into<String>) -> Self {
+        Self {
+            reason: reason.into(),
+            code: Some("EPERM".to_string()),
+        }
+    }
+
+    /// Create a tunnel error for target not allowed.
+    pub fn target_not_allowed(target: &str) -> Self {
+        Self {
+            reason: format!("target not allowed: {}", target),
+            code: Some("EACCES".to_string()),
+        }
+    }
+
+    /// Add an error code.
+    pub fn with_code(mut self, code: impl Into<String>) -> Self {
+        self.code = Some(code.into());
+        self
+    }
+}
+
 /// Envelope for control messages over QUIC streams.
 ///
 /// All control messages are wrapped in this envelope for protocol versioning
@@ -315,18 +455,35 @@ pub enum ControlMessage {
 
     /// Graceful connection termination.
     Goodbye(Goodbye),
+
+    /// Request to open a TCP tunnel (access point -> executor).
+    OpenTunnel(OpenTunnel),
+
+    /// Tunnel established successfully (executor -> access point).
+    TunnelReady(TunnelReady),
+
+    /// Tunnel establishment failed (executor -> access point).
+    TunnelError(TunnelError),
 }
 
 impl ControlMessage {
     /// Extract the tenant_id from this control message, if present.
     ///
     /// Used by the access point to validate tenant binding.
+    ///
+    /// Note: Tunnel messages (OpenTunnel, TunnelReady, TunnelError) do not carry
+    /// tenant_id as they are sent on streams that are already authenticated by
+    /// the connection-level tenant binding.
     pub fn tenant_id(&self) -> Option<&str> {
         match self {
             ControlMessage::Hello(h) => Some(&h.authz_context.tenant_id),
             ControlMessage::HelloAck(ack) => Some(&ack.tenant_id),
             ControlMessage::Heartbeat(hb) => Some(&hb.authz_context.tenant_id),
             ControlMessage::Goodbye(g) => Some(&g.authz_context.tenant_id),
+            // Tunnel messages don't carry tenant_id - the connection itself is tenant-bound
+            ControlMessage::OpenTunnel(_) => None,
+            ControlMessage::TunnelReady(_) => None,
+            ControlMessage::TunnelError(_) => None,
         }
     }
 
@@ -336,6 +493,9 @@ impl ControlMessage {
     ///
     /// The access point MUST call this on every received control message
     /// to prevent tenant spoofing attacks.
+    ///
+    /// Note: Tunnel messages always pass validation as they don't carry tenant_id.
+    /// The tenant is validated at the connection level when the Hello message is received.
     pub fn validate_tenant(&self, expected_tenant_id: &str) -> Result<(), TenantValidationError> {
         match self {
             ControlMessage::Hello(h) => h.validate_tenant(expected_tenant_id),
@@ -358,6 +518,10 @@ impl ControlMessage {
                 }
                 Ok(())
             }
+            // Tunnel messages don't need tenant validation - the connection is already validated
+            ControlMessage::OpenTunnel(_) => Ok(()),
+            ControlMessage::TunnelReady(_) => Ok(()),
+            ControlMessage::TunnelError(_) => Ok(()),
         }
     }
 }
@@ -454,5 +618,124 @@ mod tests {
         // Deserialize back
         let deserialized: ControlMessage = serde_json::from_str(&json).unwrap();
         assert_eq!(deserialized, hello);
+    }
+
+    // =========================================================================
+    // Tunnel Message Tests
+    // =========================================================================
+
+    #[test]
+    fn test_open_tunnel_ssh() {
+        let tunnel = OpenTunnel::ssh();
+        assert_eq!(tunnel.target_host, "127.0.0.1");
+        assert_eq!(tunnel.target_port, 22);
+        assert_eq!(tunnel.reason, Some("ssh".to_string()));
+        assert!(tunnel.is_localhost());
+    }
+
+    #[test]
+    fn test_open_tunnel_custom() {
+        let tunnel = OpenTunnel::new("192.168.1.1", 8080).with_reason("http");
+        assert_eq!(tunnel.target_host, "192.168.1.1");
+        assert_eq!(tunnel.target_port, 8080);
+        assert_eq!(tunnel.reason, Some("http".to_string()));
+        assert!(!tunnel.is_localhost());
+    }
+
+    #[test]
+    fn test_open_tunnel_is_localhost() {
+        // localhost variations
+        assert!(OpenTunnel::new("localhost", 22).is_localhost());
+        assert!(OpenTunnel::new("127.0.0.1", 22).is_localhost());
+        assert!(OpenTunnel::new("::1", 22).is_localhost());
+
+        // Non-localhost
+        assert!(!OpenTunnel::new("192.168.1.1", 22).is_localhost());
+        assert!(!OpenTunnel::new("example.com", 22).is_localhost());
+    }
+
+    #[test]
+    fn test_tunnel_ready() {
+        let ready = TunnelReady::new("127.0.0.1:22");
+        assert_eq!(ready.connected_to, "127.0.0.1:22");
+    }
+
+    #[test]
+    fn test_tunnel_error_variants() {
+        let err1 = TunnelError::new("generic error");
+        assert_eq!(err1.reason, "generic error");
+        assert!(err1.code.is_none());
+
+        let err2 = TunnelError::connection_refused("localhost:22");
+        assert!(err2.reason.contains("connection refused"));
+        assert_eq!(err2.code, Some("ECONNREFUSED".to_string()));
+
+        let err3 = TunnelError::permission_denied("not authorized");
+        assert_eq!(err3.reason, "not authorized");
+        assert_eq!(err3.code, Some("EPERM".to_string()));
+
+        let err4 = TunnelError::target_not_allowed("192.168.1.1:22");
+        assert!(err4.reason.contains("not allowed"));
+        assert_eq!(err4.code, Some("EACCES".to_string()));
+
+        let err5 = TunnelError::new("custom").with_code("CUSTOM_CODE");
+        assert_eq!(err5.code, Some("CUSTOM_CODE".to_string()));
+    }
+
+    #[test]
+    fn test_tunnel_message_serialization() {
+        // OpenTunnel
+        let open = ControlMessage::OpenTunnel(OpenTunnel::ssh());
+        let json = serde_json::to_string(&open).unwrap();
+        assert!(json.contains("open-tunnel"));
+        assert!(json.contains("127.0.0.1"));
+        assert!(json.contains("22"));
+
+        let deserialized: ControlMessage = serde_json::from_str(&json).unwrap();
+        assert_eq!(deserialized, open);
+
+        // TunnelReady
+        let ready = ControlMessage::TunnelReady(TunnelReady::new("127.0.0.1:22"));
+        let json = serde_json::to_string(&ready).unwrap();
+        assert!(json.contains("tunnel-ready"));
+
+        let deserialized: ControlMessage = serde_json::from_str(&json).unwrap();
+        assert_eq!(deserialized, ready);
+
+        // TunnelError
+        let error = ControlMessage::TunnelError(TunnelError::connection_refused("localhost:22"));
+        let json = serde_json::to_string(&error).unwrap();
+        assert!(json.contains("tunnel-error"));
+        assert!(json.contains("ECONNREFUSED"));
+
+        let deserialized: ControlMessage = serde_json::from_str(&json).unwrap();
+        assert_eq!(deserialized, error);
+    }
+
+    #[test]
+    fn test_tunnel_messages_no_tenant_id() {
+        // Tunnel messages should return None for tenant_id
+        let open = ControlMessage::OpenTunnel(OpenTunnel::ssh());
+        assert_eq!(open.tenant_id(), None);
+
+        let ready = ControlMessage::TunnelReady(TunnelReady::new("127.0.0.1:22"));
+        assert_eq!(ready.tenant_id(), None);
+
+        let error = ControlMessage::TunnelError(TunnelError::new("error"));
+        assert_eq!(error.tenant_id(), None);
+    }
+
+    #[test]
+    fn test_tunnel_messages_tenant_validation_always_passes() {
+        // Tunnel messages always pass tenant validation since they are
+        // sent on already-authenticated connections
+        let open = ControlMessage::OpenTunnel(OpenTunnel::ssh());
+        assert!(open.validate_tenant("any-tenant").is_ok());
+
+        let ready = ControlMessage::TunnelReady(TunnelReady::new("127.0.0.1:22"));
+        assert!(ready.validate_tenant("any-tenant").is_ok());
+
+        let error = ControlMessage::TunnelError(TunnelError::new("error"));
+        assert!(error.validate_tenant("any-tenant").is_ok());
     }
 }
