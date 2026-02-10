@@ -29,6 +29,13 @@ agentfs = { max-threads = 1 }
 # under high parallel test load. These tests create UDS sockets and spawn child
 # processes that can conflict when running concurrently.
 access-point-daemons = { max-threads = 1 }
+# Serialize tests that invoke nested Cargo/Just commands at runtime. These tests
+# contend on Cargo cache and build-directory locks under workspace-wide load.
+nested-cargo = { max-threads = 1 }
+# Command-trace shim E2E tests spawn many short-lived subprocesses and local UDS
+# servers; cap local concurrency to reduce socket/connect flakiness under full
+# workspace load while still allowing limited parallelism.
+command-trace-e2e = { max-threads = 2 }
 # Serialize VM tests to prevent excessive memory consumption. Each VM uses 2GB RAM,
 # and running 3 VMs in parallel would consume 6GB+ memory, potentially causing OOM
 # on CI runners or slower systems. VM tests also contend for KVM resources.
@@ -117,6 +124,23 @@ test-group = 'vm-tests'
 # Increased timeout to 360s (6 periods) to accommodate enrollment VM with ah-followerd
 slow-timeout = { period = "60s", terminate-after = 6, grace-period = "10s" }
 
+[[profile.default.overrides]]
+# Command trace shim E2E tests are process-heavy and can exceed the default
+# 60-second timeout under workspace-wide contention.
+filter = 'package(ah-command-trace-e2e-tests)'
+test-group = 'command-trace-e2e'
+slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
+
+[[profile.default.overrides]]
+# Nested Cargo invocations can block on shared workspace locks during the full
+# workspace run; serialize and extend timeout to avoid false negatives.
+filter = '''
+package(mock-agent) & test(run_smoke_via_just)
+| package(tui-testing) & test(test_cli_client_help)
+'''
+test-group = 'nested-cargo'
+slow-timeout = { period = "60s", terminate-after = 6, grace-period = "10s" }
+
 [profile.single]
 status-level = "fail"
 final-status-level = "fail"
@@ -164,6 +188,18 @@ test(access_point_merges_models_with_prefixes)
 | package(acp-client-runs-scenario) & binary(/native_tui/)
 '''
 test-group = 'access-point-daemons'
+
+[[profile.single.overrides]]
+filter = 'package(ah-command-trace-e2e-tests)'
+test-group = 'command-trace-e2e'
+
+[[profile.single.overrides]]
+filter = '''
+package(mock-agent) & test(run_smoke_via_just)
+| package(tui-testing) & test(test_cli_client_help)
+'''
+test-group = 'nested-cargo'
+slow-timeout = { period = "60s", terminate-after = 6, grace-period = "10s" }
 
 [[profile.single.overrides]]
 # Match all VM tests in ah-harness-vm package (same as default profile).

@@ -97,7 +97,7 @@ fn test_libah_expected_events_notifier_rust_api() {
         while server_running_clone.load(Ordering::SeqCst) {
             match listener.accept() {
                 Ok((mut stream, _)) => {
-                    stream.set_read_timeout(Some(Duration::from_millis(100))).ok();
+                    stream.set_read_timeout(Some(Duration::from_secs(1))).ok();
 
                     while server_running_clone.load(Ordering::SeqCst) {
                         if let Some(request) = read_message(&mut stream) {
@@ -111,7 +111,8 @@ fn test_libah_expected_events_notifier_rust_api() {
                             }
                             received_events_clone.lock().unwrap().push(request);
                         } else {
-                            break;
+                            // Keep the connection alive across short scheduler stalls.
+                            thread::sleep(Duration::from_millis(5));
                         }
                     }
                 }
@@ -254,7 +255,7 @@ fn test_libah_expected_events_notifier_ffi() {
         while server_running_clone.load(Ordering::SeqCst) {
             match listener.accept() {
                 Ok((mut stream, _)) => {
-                    stream.set_read_timeout(Some(Duration::from_millis(100))).ok();
+                    stream.set_read_timeout(Some(Duration::from_secs(1))).ok();
 
                     while server_running_clone.load(Ordering::SeqCst) {
                         if let Some(request) = read_message(&mut stream) {
@@ -263,7 +264,8 @@ fn test_libah_expected_events_notifier_ffi() {
                             }
                             received_events_clone.lock().unwrap().push(request);
                         } else {
-                            break;
+                            // Keep the connection alive across short scheduler stalls.
+                            thread::sleep(Duration::from_millis(5));
                         }
                     }
                 }

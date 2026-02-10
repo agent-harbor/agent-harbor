@@ -68,12 +68,43 @@ fn check_test_program(name: &str) -> bool {
 }
 
 /// Checks if a system command is available.
-fn check_system_command(name: &str) -> bool {
-    std::process::Command::new("which")
-        .arg(name)
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+fn resolve_traceable_system_command(name: &str) -> Option<String> {
+    let output = std::process::Command::new("which").arg("-a").arg(name).output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+
+    let candidates: Vec<String> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(ToString::to_string)
+        .collect();
+
+    #[cfg(target_os = "macos")]
+    {
+        for candidate in &candidates {
+            let is_sip_protected = candidate.starts_with("/usr/bin/")
+                || candidate.starts_with("/bin/")
+                || candidate.starts_with("/System/");
+            if !is_sip_protected {
+                return Some(candidate.clone());
+            }
+        }
+
+        if let Some(first) = candidates.first() {
+            eprintln!(
+                "Skipping test - only SIP-protected '{}' found at {}",
+                name, first
+            );
+        }
+        None
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        candidates.first().cloned()
+    }
 }
 
 /// Gets the path to the test scripts directory.
@@ -396,12 +427,14 @@ async fn test_s14_e2e_python_interpreter_tracing() {
         None => return,
     };
 
-    // Check if Python3 is available
-    if !check_system_command("python3") {
-        eprintln!("Skipping test - python3 not available");
-        harness.shutdown().await;
-        return;
-    }
+    let python_cmd = match resolve_traceable_system_command("python3") {
+        Some(cmd) => cmd,
+        None => {
+            eprintln!("Skipping test - no traceable python3 available");
+            harness.shutdown().await;
+            return;
+        }
+    };
 
     // Get the path to the Python test script
     let scripts_dir = get_scripts_dir();
@@ -417,7 +450,7 @@ async fn test_s14_e2e_python_interpreter_tracing() {
     }
 
     // Run the Python script under the shim
-    let result = harness.run_command("python3", &[python_script.to_str().unwrap()]).await;
+    let result = harness.run_command(&python_cmd, &[python_script.to_str().unwrap()]).await;
 
     let result = match result {
         Ok(r) => r,
@@ -506,12 +539,14 @@ async fn test_s14_e2e_bash_interpreter_tracing() {
         None => return,
     };
 
-    // Check if Bash is available
-    if !check_system_command("bash") {
-        eprintln!("Skipping test - bash not available");
-        harness.shutdown().await;
-        return;
-    }
+    let bash_cmd = match resolve_traceable_system_command("bash") {
+        Some(cmd) => cmd,
+        None => {
+            eprintln!("Skipping test - no traceable bash available");
+            harness.shutdown().await;
+            return;
+        }
+    };
 
     // Get the path to the Bash test script
     let scripts_dir = get_scripts_dir();
@@ -524,7 +559,7 @@ async fn test_s14_e2e_bash_interpreter_tracing() {
     }
 
     // Run the Bash script under the shim
-    let result = harness.run_command("bash", &[bash_script.to_str().unwrap()]).await;
+    let result = harness.run_command(&bash_cmd, &[bash_script.to_str().unwrap()]).await;
 
     let result = match result {
         Ok(r) => r,
@@ -619,10 +654,19 @@ async fn test_s14_e2e_simple_shell_tracing() {
         None => return,
     };
 
+    let sh_cmd = match resolve_traceable_system_command("sh") {
+        Some(cmd) => cmd,
+        None => {
+            eprintln!("Skipping test - no traceable sh available");
+            harness.shutdown().await;
+            return;
+        }
+    };
+
     // Run a simple shell command that spawns subprocesses
     let result = harness
         .run_command(
-            "sh",
+            &sh_cmd,
             &["-c", "echo 'shell-started'; true; echo 'shell-completed'"],
         )
         .await;
@@ -686,10 +730,19 @@ async fn test_s14_e2e_shell_pipeline_tracing() {
         None => return,
     };
 
+    let sh_cmd = match resolve_traceable_system_command("sh") {
+        Some(cmd) => cmd,
+        None => {
+            eprintln!("Skipping test - no traceable sh available");
+            harness.shutdown().await;
+            return;
+        }
+    };
+
     // Run a shell pipeline: echo | grep | wc
     let result = harness
         .run_command(
-            "sh",
+            &sh_cmd,
             &["-c", "echo -e 'line1\\nline2\\nline3' | grep line | wc -l"],
         )
         .await;
@@ -781,10 +834,14 @@ async fn test_e2e_comprehensive_tracing_workflow() {
         eprintln!("Skipping step 2 - test-child-spawner not available");
     }
 
-    // Step 3: Run a shell command (always runs)
-    let result = harness.run_command("sh", &["-c", "echo 'step3-output'"]).await;
-    assert!(result.is_ok(), "Step 3 should succeed");
-    steps_run += 1;
+    // Step 3: Run a shell command
+    if let Some(sh_cmd) = resolve_traceable_system_command("sh") {
+        let result = harness.run_command(&sh_cmd, &["-c", "echo 'step3-output'"]).await;
+        assert!(result.is_ok(), "Step 3 should succeed");
+        steps_run += 1;
+    } else {
+        eprintln!("Skipping step 3 - no traceable sh available");
+    }
 
     // Collect all events
     let events = harness.events();

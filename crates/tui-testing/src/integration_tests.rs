@@ -64,12 +64,33 @@ fn test_protocol_types() {
 fn test_cli_client_help() {
     use std::process::Command;
 
-    // Test that the CLI client shows help correctly
-    let output = Command::new("cargo")
-        .args(["run", "--bin", "tui-testing-cmd", "--", "--help"])
-        .current_dir(env!("CARGO_MANIFEST_DIR"))
-        .output()
-        .expect("Failed to execute CLI client");
+    let cli_bin = std::env::var("CARGO_BIN_EXE_tui-testing-cmd")
+        .map(std::path::PathBuf::from)
+        .or_else(|_| {
+            let target_dir = std::env::var("CARGO_TARGET_DIR").unwrap_or_else(|_| "target".into());
+            let debug_candidate =
+                std::path::Path::new(&target_dir).join("debug").join("tui-testing-cmd");
+            if debug_candidate.exists() {
+                Ok(debug_candidate)
+            } else {
+                Err(std::env::VarError::NotPresent)
+            }
+        });
+
+    // Prefer running the already-built binary directly to avoid nested Cargo
+    // invocations that can contend on workspace locks during full nextest runs.
+    let output = if let Ok(cli_bin) = cli_bin {
+        Command::new(cli_bin)
+            .arg("--help")
+            .output()
+            .expect("Failed to execute tui-testing-cmd binary")
+    } else {
+        Command::new("cargo")
+            .args(["run", "--bin", "tui-testing-cmd", "--", "--help"])
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .output()
+            .expect("Failed to execute CLI client")
+    };
 
     // Check that the command succeeded and shows help
     assert!(

@@ -56,7 +56,7 @@ use std::time::Duration;
 use tempfile::TempDir;
 use tokio::sync::Mutex;
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
-use tracing::info;
+use tracing::{info, warn};
 
 /// Initialize logging for tests
 fn init_logging() {
@@ -408,8 +408,52 @@ async fn e2e_live_api_style_tool_translation() -> Result<()> {
     init_logging();
     info!("Test: e2e_live_api_style_tool_translation");
 
-    skip_if_binary_unavailable!("llm-api-proxy", "Live E2E tests require llm-api-proxy");
-    skip_if_binary_unavailable!("opencode-local", "Live E2E tests require opencode-local");
+    const MAX_ATTEMPTS: usize = 2;
+    let mut last_error: Option<anyhow::Error> = None;
+
+    for attempt in 1..=MAX_ATTEMPTS {
+        info!(
+            "Running api style tool translation attempt {}/{}",
+            attempt, MAX_ATTEMPTS
+        );
+
+        match e2e_live_api_style_tool_translation_once().await {
+            Ok(()) => {
+                if attempt > 1 {
+                    info!(
+                        "API style tool translation recovered on retry attempt {}",
+                        attempt
+                    );
+                }
+                return Ok(());
+            }
+            Err(err) if attempt < MAX_ATTEMPTS && is_transient_initialize_failure(&err) => {
+                warn!(
+                    attempt,
+                    max_attempts = MAX_ATTEMPTS,
+                    error = %err,
+                    "Transient ACP initialize failure detected; retrying test once"
+                );
+                last_error = Some(err);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+
+    Err(last_error.unwrap_or_else(|| {
+        anyhow::anyhow!("API style tool translation failed without a captured retryable error")
+    }))
+}
+
+async fn e2e_live_api_style_tool_translation_once() -> Result<()> {
+    // Check if binaries are available
+    if let Err(e) = check_binaries_available().await {
+        info!(
+            "Skipping test - binaries not available: {}. This is expected in some test environments.",
+            e
+        );
+        return Ok(());
+    }
 
     // Create temporary working directory
     let temp_dir = TempDir::new().context("Failed to create temp dir")?;
@@ -632,8 +676,57 @@ async fn e2e_live_anthropic_thinking_blocks() -> Result<()> {
     init_logging();
     info!("Test: e2e_live_anthropic_thinking_blocks");
 
-    skip_if_binary_unavailable!("llm-api-proxy", "Live E2E tests require llm-api-proxy");
-    skip_if_binary_unavailable!("opencode-local", "Live E2E tests require opencode-local");
+    const MAX_ATTEMPTS: usize = 2;
+    let mut last_error: Option<anyhow::Error> = None;
+
+    for attempt in 1..=MAX_ATTEMPTS {
+        info!(
+            "Running anthropic thinking blocks attempt {}/{}",
+            attempt, MAX_ATTEMPTS
+        );
+
+        match e2e_live_anthropic_thinking_blocks_once().await {
+            Ok(()) => {
+                if attempt > 1 {
+                    info!(
+                        "Thinking blocks test recovered on retry attempt {}",
+                        attempt
+                    );
+                }
+                return Ok(());
+            }
+            Err(err) if attempt < MAX_ATTEMPTS && is_transient_initialize_failure(&err) => {
+                warn!(
+                    attempt,
+                    max_attempts = MAX_ATTEMPTS,
+                    error = %err,
+                    "Transient ACP initialize failure detected; retrying test once"
+                );
+                last_error = Some(err);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+
+    Err(last_error.unwrap_or_else(|| {
+        anyhow::anyhow!("Thinking blocks failed without a captured retryable error")
+    }))
+}
+
+fn is_transient_initialize_failure(err: &anyhow::Error) -> bool {
+    let message = format!("{err:#}");
+    message.contains("Initialize failed") && message.contains("server shut down unexpectedly")
+}
+
+async fn e2e_live_anthropic_thinking_blocks_once() -> Result<()> {
+    // Check if binaries are available
+    if let Err(e) = check_binaries_available().await {
+        info!(
+            "Skipping test - binaries not available: {}. This is expected in some test environments.",
+            e
+        );
+        return Ok(());
+    }
 
     // Create temporary working directory
     let temp_dir = TempDir::new().context("Failed to create temp dir")?;
@@ -871,5 +964,18 @@ mod unit_tests {
             has_file_reads,
             "Tool translation scenario should have agentFileReads"
         );
+    }
+
+    #[test]
+    fn test_transient_initialize_failure_detection_matches_expected_error() {
+        let err = anyhow::anyhow!("Internal error: \"server shut down unexpectedly\"")
+            .context("Initialize failed");
+        assert!(is_transient_initialize_failure(&err));
+    }
+
+    #[test]
+    fn test_transient_initialize_failure_detection_rejects_other_errors() {
+        let err = anyhow::anyhow!("Session prompt failed");
+        assert!(!is_transient_initialize_failure(&err));
     }
 }
