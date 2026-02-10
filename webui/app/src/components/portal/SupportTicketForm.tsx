@@ -267,6 +267,7 @@ export function SupportTicketForm(props: SupportTicketFormProps) {
                 placeholder="Please provide as much detail as possible about your issue..."
                 rows={6}
                 required
+                maxLength={10000}
                 class="mt-1 block w-full rounded-md border border-gray-300 px-3 py-2 shadow-sm focus:border-teal-500 focus:outline-none focus:ring-1 focus:ring-teal-500"
               />
               <p class="mt-1 text-xs text-gray-500">
