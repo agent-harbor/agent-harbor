@@ -411,6 +411,16 @@ impl AgentStartArgs {
         // Validate command-line arguments
         self.validate_args()?;
 
+        // Scrub AH-internal env vars so they don't leak to agent-spawned child processes.
+        // The values have already been captured in CLI arg fields (self.task_manager_socket,
+        // self.session_id). Leaving them in the environment causes interference when agents
+        // run test suites or other tools that spawn `ah` binaries — those children read the
+        // env fallback, connect to the REAL dashboard's task manager socket, and their eventual
+        // exit/watchdog triggers corrupt the real agent's recorder socket connection.
+        // See: DS-159 — agent crash caused by env var leakage to `just test-rust`.
+        std::env::remove_var("AH_TASK_MANAGER_SOCKET");
+        std::env::remove_var("AH_SESSION_ID");
+
         // Get the agent executor from the abstraction layer
         let agent: Box<dyn AgentExecutor> = match agent_software {
             AgentSoftware::Claude => Box::new(ah_agents::claude()),

@@ -2715,10 +2715,16 @@ mod mouse {
         let fake_tmux_log = fake_tmux_dir.join("tmux.log");
         let fake_tmux_bin = fake_tmux_dir.join("tmux");
 
+        // The fake tmux script must handle the `-L <socket>` prefix that
+        // `tmux_command()` adds when `TMUX_TEST_SOCKET` or `NEXTEST` is set.
         let fake_tmux_script = r#"#!/usr/bin/env bash
 set -euo pipefail
 : "${FAKE_TMUX_LOG_FILE:?}"
 printf '%s\n' "$*" >> "$FAKE_TMUX_LOG_FILE"
+# Skip optional -L <socket> args added by tmux_command() isolation.
+if [[ "${1:-}" == "-L" ]]; then
+    shift 2
+fi
 case "${1:-}" in
   list-windows)
     echo "sess:0:ah-task-task-arena"
@@ -2751,6 +2757,8 @@ esac
         };
         let _path_guard = EnvVarGuard::set("PATH", &path_with_fake_tmux);
         let _tmux_guard = EnvVarGuard::set("TMUX", "pane:window:session");
+        // Set TMUX_TEST_SOCKET so tmux_command() uses a known isolated socket.
+        let _tmux_socket_guard = EnvVarGuard::set("TMUX_TEST_SOCKET", "ah-test-fake-tmux");
         let fake_log_path = fake_tmux_log.display().to_string();
         let _fake_log_guard = EnvVarGuard::set("FAKE_TMUX_LOG_FILE", &fake_log_path);
 
@@ -2894,10 +2902,16 @@ esac
         let fake_tmux_log = fake_tmux_dir.join("tmux.log");
         let fake_tmux_bin = fake_tmux_dir.join("tmux");
 
+        // The fake tmux script must handle the `-L <socket>` prefix that
+        // `tmux_command()` adds when `TMUX_TEST_SOCKET` or `NEXTEST` is set.
         let fake_tmux_script = r#"#!/usr/bin/env bash
 set -euo pipefail
 : "${FAKE_TMUX_LOG_FILE:?}"
 printf '%s\n' "$*" >> "$FAKE_TMUX_LOG_FILE"
+# Skip optional -L <socket> args added by tmux_command() isolation.
+if [[ "${1:-}" == "-L" ]]; then
+    shift 2
+fi
 case "${1:-}" in
   list-windows)
     # No matching task window on purpose.
@@ -2923,6 +2937,8 @@ esac
         };
         let _path_guard = EnvVarGuard::set("PATH", &path_with_fake_tmux);
         let _tmux_guard = EnvVarGuard::set("TMUX", "pane:window:session");
+        // Set TMUX_TEST_SOCKET so tmux_command() uses a known isolated socket.
+        let _tmux_socket_guard = EnvVarGuard::set("TMUX_TEST_SOCKET", "ah-test-fake-tmux");
         let fake_log_path = fake_tmux_log.display().to_string();
         let _fake_log_guard = EnvVarGuard::set("FAKE_TMUX_LOG_FILE", &fake_log_path);
 
@@ -4125,6 +4141,7 @@ esac
         EnvVarGuard,
         EnvVarGuard,
         EnvVarGuard,
+        EnvVarGuard,
     ) {
         let unique = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -4139,11 +4156,18 @@ esac
         let fake_tmux_log = fake_tmux_dir.join("tmux.log");
         let fake_tmux_bin = fake_tmux_dir.join("tmux");
 
+        // The fake tmux script must handle the `-L <socket>` prefix that
+        // `tmux_command()` adds when `TMUX_TEST_SOCKET` or `NEXTEST` is set.
+        // We shift past `-L <socket>` before inspecting the subcommand.
         let fake_tmux_script = format!(
             r#"#!/usr/bin/env bash
 set -euo pipefail
 : "${{FAKE_TMUX_LOG_FILE:?}}"
 printf '%s\n' "$*" >> "$FAKE_TMUX_LOG_FILE"
+# Skip optional -L <socket> args added by tmux_command() isolation.
+if [[ "${{1:-}}" == "-L" ]]; then
+    shift 2
+fi
 if [[ "${{1:-}}" == "list-windows" ]]; then
 cat <<'EOF'
 {list_windows_output}
@@ -4177,6 +4201,10 @@ fi
         };
         let path_guard = EnvVarGuard::set("PATH", &path_with_fake_tmux);
         let tmux_guard = EnvVarGuard::set("TMUX", "pane:window:session");
+        // Set TMUX_TEST_SOCKET so tmux_command() uses a known isolated socket
+        // rather than relying on the NEXTEST fallback. This ensures the fake
+        // tmux binary receives predictable `-L` args.
+        let tmux_socket_guard = EnvVarGuard::set("TMUX_TEST_SOCKET", "ah-test-fake-tmux");
         let fake_log_path = fake_tmux_log.display().to_string();
         let fake_log_guard = EnvVarGuard::set("FAKE_TMUX_LOG_FILE", &fake_log_path);
 
@@ -4185,6 +4213,7 @@ fi
             fake_tmux_log,
             path_guard,
             tmux_guard,
+            tmux_socket_guard,
             fake_log_guard,
         )
     }
@@ -4279,7 +4308,7 @@ fi
         push_completed_task_card(&mut vm, "task-2", "Task 2");
         vm.focus_element = DashboardFocusState::ExistingTask(0);
 
-        let (fake_tmux_dir, fake_tmux_log, _path_guard, _tmux_guard, _fake_log_guard) =
+        let (fake_tmux_dir, fake_tmux_log, _path_guard, _tmux_guard, _tmux_socket_guard, _fake_log_guard) =
             setup_fake_tmux_for_delete_and_exit_tests(
                 "sess:0:ah-task-task-1\nsess:1:ah-task-task-2\nsess:2:ah-tasks\nsess:3:shell\n",
                 "",
@@ -4326,7 +4355,7 @@ fi
         push_completed_task_card(&mut vm, "task-1", "Task 1");
         vm.focus_element = DashboardFocusState::ExistingTask(0);
 
-        let (fake_tmux_dir, fake_tmux_log, _path_guard, _tmux_guard, _fake_log_guard) =
+        let (fake_tmux_dir, fake_tmux_log, _path_guard, _tmux_guard, _tmux_socket_guard, _fake_log_guard) =
             setup_fake_tmux_for_delete_and_exit_tests(
                 "sess:0:ah-task-task-1\nsess:1:ah-tasks\nsess:3:shell\n",
                 "",
@@ -4368,7 +4397,7 @@ fi
         let mut vm = new_view_model();
         vm.exit_requested = true;
 
-        let (fake_tmux_dir, fake_tmux_log, _path_guard, _tmux_guard, _fake_log_guard) =
+        let (fake_tmux_dir, fake_tmux_log, _path_guard, _tmux_guard, _tmux_socket_guard, _fake_log_guard) =
             setup_fake_tmux_for_delete_and_exit_tests(
                 "sess:0:ah-task-task-1\nsess:1:ah-tasks\nsess:3:shell\n",
                 "",
@@ -4413,7 +4442,7 @@ fi
         push_completed_task_card(&mut vm, "task-1", "Task 1");
         vm.focus_element = DashboardFocusState::ExistingTask(0);
 
-        let (fake_tmux_dir, fake_tmux_log, _path_guard, _tmux_guard, _fake_log_guard) =
+        let (fake_tmux_dir, fake_tmux_log, _path_guard, _tmux_guard, _tmux_socket_guard, _fake_log_guard) =
             setup_fake_tmux_for_delete_and_exit_tests(
                 "sess:3:shell\n",
                 "sess:9\tunrelated\t\t\nsess:4\tpane-title\ttask-1\ttask-1\n",
@@ -4453,7 +4482,7 @@ fi
         push_completed_task_card(&mut vm, "task-1", "Task 1");
         vm.focus_element = DashboardFocusState::ExistingTask(0);
 
-        let (fake_tmux_dir, fake_tmux_log, _path_guard, _tmux_guard, _fake_log_guard) =
+        let (fake_tmux_dir, fake_tmux_log, _path_guard, _tmux_guard, _tmux_socket_guard, _fake_log_guard) =
             setup_fake_tmux_for_delete_and_exit_tests(
                 "sess:0:ah-task-task-1\n",
                 "",

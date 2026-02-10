@@ -601,6 +601,13 @@ mod viewmodel_tests {
             vm.exit_requested,
             "second ESC requests exit (log: {log_hint})"
         );
+
+        // Isolate tmux operations to a test-only socket so that take_exit_request()
+        // (which calls best_effort_kill_all_ah_tmux_sessions()) never kills
+        // production agent panes when this test runs inside a dashboard tmux session.
+        // See: DS-160 — tests killing production tmux sessions.
+        std::env::set_var("TMUX_TEST_SOCKET", "ah-test-viewmodel");
+
         assert!(
             vm.take_exit_request(),
             "take_exit_request returns true (log: {log_hint})"
