@@ -99,6 +99,23 @@ impl From<VcsBranchState> for BranchState {
     }
 }
 
+impl std::str::FromStr for BranchState {
+    type Err = std::convert::Infallible;
+
+    /// Parses a branch state from a string representation.
+    ///
+    /// Accepts lowercase state names: "active", "merged", "stale", "unknown".
+    /// Returns `Unknown` for any unrecognized value (never fails).
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Ok(match s.to_lowercase().as_str() {
+            "active" => Self::Active,
+            "merged" => Self::Merged,
+            "stale" => Self::Stale,
+            _ => Self::Unknown,
+        })
+    }
+}
+
 /// Icon indicators for branch state
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum BranchIcon {
@@ -479,6 +496,36 @@ impl BranchSelectorViewModel {
 
         // State-based icons
         match state {
+            BranchState::Active => BranchIcon::Active,
+            BranchState::Merged => BranchIcon::Merged,
+            BranchState::Stale => BranchIcon::Stale,
+            BranchState::Unknown => BranchIcon::Unknown,
+        }
+    }
+
+    /// Determine the appropriate icon for an `ah_domain_types::Branch`.
+    ///
+    /// This is a public helper for use by other view models that work with the
+    /// domain types directly (e.g., updating draft cards when branches load).
+    pub fn determine_icon_for_branch(branch: &ah_domain_types::Branch) -> BranchIcon {
+        // Current branch takes priority
+        if branch.is_current {
+            return BranchIcon::Active;
+        }
+
+        // Protected branches next
+        if branch.is_protected {
+            return BranchIcon::Protected;
+        }
+
+        // Default branch
+        if branch.is_default {
+            return BranchIcon::Default;
+        }
+
+        // State-based icons
+        // SAFETY: BranchState::from_str is infallible (uses Infallible error type)
+        match branch.state.parse::<BranchState>().unwrap() {
             BranchState::Active => BranchIcon::Active,
             BranchState::Merged => BranchIcon::Merged,
             BranchState::Stale => BranchIcon::Stale,
