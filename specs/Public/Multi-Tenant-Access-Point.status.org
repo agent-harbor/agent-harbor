@@ -2,17 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Begin M7 Security Audit and Hardening implementation
-  :last_updated: 2026-02-08
-  :current_milestone: M6-SEC (PostgreSQL Deployment security review PASSED)
+  :current_milestone: M14
+  :next_steps: Complete Admin Dashboard milestones
+  :last_updated: 2026-02-10
   :security_reviews: Every milestone has a security review checkpoint
-  :m0_sec_status: PASSED - No blocking issues, approved for M1
-  :m1_sec_status: PASSED - SQL injection vulnerability fixed, approved for M2
-  :m2_sec_status: PASSED - All tables tenant-scoped, approved for M3
-  :m3_sec_status: PASSED - All stores tenant-scoped, approved for M4
-  :m4_sec_status: PASSED - REST API tenant enforcement verified, approved for M5
-  :m5_sec_status: PASSED - Executor tenant binding verified, approved for M6
-  :m6_sec_status: PASSED - PostgreSQL deployment security verified, approved for M7
   :END:
 
 * Introduction
@@ -313,54 +306,9 @@
 
 * Milestones
 
-** Testing Guidelines
-
-   Each milestone includes verification tests categorized by type:
-
-*** Test Type Definitions
-
-    | Type | Description | Infrastructure | Speed |
-    |------|-------------|----------------|-------|
-    | *Unit* | Tests pure logic without I/O. No database, network, or filesystem. | None | < 10ms |
-    | *Integration* | Tests components with real dependencies (database, HTTP). | SQLite/PostgreSQL, HTTP server | < 5s |
-    | *E2E* | Tests complete user scenarios across multiple services. | Full stack | < 60s |
-    | *System* | Tests NixOS modules in VMs. | NixOS VM | < 5min |
-    | *Manual* | Security reviews and checklists requiring human judgment. | N/A | N/A |
-
-*** Implementation Notes for Test Authors
-
-    - *Unit tests*: Use ~#[cfg(test)]~ modules within the source file. Mock external
-      dependencies with traits. These should be the majority of tests.
-
-    - *Integration tests*: Place in ~tests/~ directory. Use ~sqlx::test~ for database
-      tests which provides automatic test database setup/teardown. Use ~reqwest~ or
-      ~axum::test~ for HTTP tests.
-
-    - *E2E tests*: Place in ~e2e/~ directory. Spin up complete server with test
-      configuration. Use multiple tenant contexts to verify isolation.
-
-    - *System tests*: Use NixOS VM testing framework (~nixosTest~). These run in CI
-      but can be slow locally.
-
-    - *IMPORTANT*: When a test is marked as "Integration", do NOT implement it as a
-      unit test with mocks. The purpose of integration tests is to verify actual
-      behavior with real dependencies. Mocking defeats this purpose.
-
-*** Test Naming Convention
-
-    #+begin_src
-    test_<scope>_<behavior>
-
-    Examples:
-    - test_tenant_context_rejects_empty_id        (unit)
-    - test_task_store_tenant_isolation            (integration)
-    - e2e_multi_tenant_isolation                  (e2e)
-    - nixos_test_service_starts                   (system)
-    #+end_src
-
 ** M0: Architecture Decision and Planning
    :PROPERTIES:
-   :status: passed
+   :status: completed
    :completed: 2026-02-08
    :END:
 
@@ -376,9 +324,11 @@
     - [X] Conduct security review of architecture decisions
 
 *** Verification
-    - test_name: verify_architecture_doc_complete
-      description: Manual verification that architecture decisions are documented
-      status: passed
+
+**** Manual Review
+     - test_name: verify_architecture_doc_complete
+       description: Manual verification that architecture decisions are documented
+       status: passing
 
 *** Implementation Details
 
@@ -413,7 +363,7 @@
 
 ** M0-SEC: Security Review of Architecture Decisions
    :PROPERTIES:
-   :status: passed
+   :status: completed
    :depends_on: M0
    :completed: 2026-02-08
    :END:
@@ -432,7 +382,7 @@
 **** Manual Review
      - test_name: security_review_m0_architecture
        description: Security review of architectural decisions for tenant isolation
-       status: passed
+       status: passing
        reviewed_by: Claude Opus 4.5
        review_date: 2026-02-08
        report: [[file:../../M0-SEC-Security-Review-Report.md][M0-SEC Security Review Report]]
@@ -487,7 +437,7 @@
 
 ** M1: Database Abstraction Layer
    :PROPERTIES:
-   :status: passed
+   :status: completed
    :completed: 2026-02-08
    :END:
 
@@ -577,7 +527,7 @@
 
 ** M1-SEC: Security Review of Database Abstraction
    :PROPERTIES:
-   :status: passed
+   :status: completed
    :depends_on: M1
    :completed: 2026-02-08
    :END:
@@ -596,7 +546,7 @@
 **** Manual Review
      - test_name: security_review_m1_database_layer
        description: Security review of database abstraction implementation
-       status: passed
+       status: passing
        reviewed_by: Claude Opus 4.5
        review_date: 2026-02-08
        checklist:
@@ -648,7 +598,7 @@
 
 ** M2: Unified Schema with Tenant Columns
    :PROPERTIES:
-   :status: passed
+   :status: completed
    :completed: 2026-02-08
    :END:
 
@@ -719,8 +669,8 @@
        created based on search configuration
 
 *** Key Source Files
-    - crates/ah-local-db/migrations/001_initial_schema.up.sql - New unified schema
-    - crates/ah-local-db/migrations/001_initial_schema.down.sql - Rollback
+    - crates/ah-local-db/migrations/20260208000001_initial_schema.up.sql - New unified schema
+    - crates/ah-local-db/migrations/20260208000001_initial_schema.down.sql - Rollback
     - crates/ah-local-db/src/migrations.rs - Remove old migration code
     - specs/Public/Proposed-Database-Schema.md - Schema documentation
 
@@ -730,7 +680,7 @@
 
 ** M2-SEC: Security Review of Schema Design
    :PROPERTIES:
-   :status: passed
+   :status: completed
    :depends_on: M2
    :completed: 2026-02-08
    :END:
@@ -749,7 +699,7 @@
 **** Manual Review
      - test_name: security_review_m2_schema
        description: Security review of schema design for tenant isolation
-       status: passed
+       status: passing
        reviewed_by: Claude Sonnet 4.5
        review_date: 2026-02-08
        checklist:
@@ -811,7 +761,7 @@
 
 ** M3: Tenant-Scoped Store Layer
    :PROPERTIES:
-   :status: passed
+   :status: completed
    :completed: 2026-02-08
    :END:
 
@@ -944,7 +894,7 @@
 
 ** M3-SEC: Security Review of Store Layer
    :PROPERTIES:
-   :status: passed
+   :status: completed
    :depends_on: M3
    :completed: 2026-02-08
    :END:
@@ -963,7 +913,7 @@
 **** Manual Review
      - test_name: security_review_m3_store_layer
        description: Security review of tenant-scoped store implementation
-       status: passed
+       status: passing
        reviewed_by: Claude Sonnet 4.5
        review_date: 2026-02-08
        checklist:
@@ -1021,7 +971,7 @@
 
 ** M4: REST API Tenant Enforcement
    :PROPERTIES:
-   :status: passed
+   :status: completed
    :completed: 2026-02-08
    :END:
 
@@ -1156,8 +1106,8 @@
 
 *** Key Source Files
     - crates/ah-rest-server/src/auth.rs - Claims extraction
-    - crates/ah-rest-server/src/middleware.rs - TenantMiddleware (new)
-    - crates/ah-rest-server/src/handlers/*.rs - Handler updates
+    - crates/ah-rest-server/src/middleware/mod.rs - TenantMiddleware (new)
+    - crates/ah-rest-server/src/handlers/sessions.rs - Handler updates
     - crates/ah-rest-api-contract/src/lib.rs - OpenAPI updates
 
 *** Outstanding Tasks
@@ -1166,7 +1116,7 @@
 
 ** M4-SEC: Security Review of REST API
    :PROPERTIES:
-   :status: passed
+   :status: completed
    :depends_on: M4
    :completed: 2026-02-08
    :END:
@@ -1186,7 +1136,7 @@
 **** Manual Review
      - test_name: security_review_m4_rest_api
        description: Security review of REST API tenant enforcement
-       status: passed
+       status: passing
        reviewed_by: Claude Opus 4.5
        review_date: 2026-02-08
        checklist:
@@ -1244,7 +1194,7 @@
 
 ** M5: Executor Tenant Binding
    :PROPERTIES:
-   :status: passed
+   :status: completed
    :completed: 2026-02-08
    :END:
 
@@ -1319,7 +1269,7 @@
 
 ** M5-SEC: Security Review of Executor Binding
    :PROPERTIES:
-   :status: passed
+   :status: completed
    :depends_on: M5
    :completed: 2026-02-08
    :END:
@@ -1338,7 +1288,7 @@
 **** Manual Review
      - test_name: security_review_m5_executor_binding
        description: Security review of executor tenant binding
-       status: passed
+       status: passing
        reviewed_by: Claude Opus 4.5
        review_date: 2026-02-08
        checklist:
@@ -1400,7 +1350,7 @@
 
 ** M6: Production PostgreSQL Deployment
    :PROPERTIES:
-   :status: passed
+   :status: completed
    :completed: 2026-02-08
    :END:
 
@@ -1476,7 +1426,7 @@
 
 ** M6-SEC: Security Review of PostgreSQL Deployment
    :PROPERTIES:
-   :status: passed
+   :status: completed
    :depends_on: M6
    :completed: 2026-02-08
    :END:
@@ -1494,7 +1444,7 @@
 **** Manual Review
      - test_name: security_review_m6_postgres_deployment
        description: Security review of PostgreSQL production deployment
-       status: passed
+       status: passing
        reviewed_by: Claude Opus 4.5
        review_date: 2026-02-08
        checklist:
@@ -1560,7 +1510,7 @@
 
 ** M7: Security Audit and Hardening
    :PROPERTIES:
-   :status: passed
+   :status: completed
    :completed: 2026-02-09
    :END:
 
@@ -1715,7 +1665,7 @@
 
 *** Key Source Files
     - crates/ah-rest-server/src/auth.rs - JWT validation
-    - crates/ah-rest-server/src/rate_limit.rs - Rate limiting (new)
+    - crates/ah-rest-server/src/middleware/rate_limit.rs - Rate limiting (new)
     - crates/ah-local-db/src/models.rs - Audit event types
 
 *** Outstanding Tasks
@@ -1724,7 +1674,7 @@
 
 ** M8: NixOS Access Point Service Module
    :PROPERTIES:
-   :status: passed
+   :status: completed
    :completed: 2026-02-09
    :commit: ed8b79412
    :END:
@@ -1846,7 +1796,7 @@
 
 ** M8-SEC: Security Review of Access Point Service Module
    :PROPERTIES:
-   :status: passed
+   :status: completed
    :completed: 2026-02-09
    :commit: 845acc73b
    :depends_on: M8
@@ -1881,7 +1831,7 @@
 
 ** M9: NixOS PostgreSQL Module
    :PROPERTIES:
-   :status: passed
+   :status: completed
    :completed: 2026-02-09
    :commit: 4fc21385b
    :END:
@@ -1975,7 +1925,7 @@
 
 *** Key Source Files
     - nix/nixos-modules/ah-postgresql.nix - Database module (to be created)
-    - nix/nixos-modules/ah-pgbouncer.nix - Connection pooler (to be created)
+    - nix/nixos-modules/ah-postgresql.nix - Connection pooler (to be created)
 
 *** Outstanding Tasks
     - [ ] Choose backup solution (pgBackRest vs WAL-G)
@@ -1984,7 +1934,7 @@
 
 ** M9-SEC: Security Review of PostgreSQL Module
    :PROPERTIES:
-   :status: passed
+   :status: completed
    :completed: 2026-02-09
    :commit: bcb70351d
    :depends_on: M9
@@ -2021,7 +1971,7 @@
 
 ** M10: NixOS Reverse Proxy and Load Balancer Module
    :PROPERTIES:
-   :status: passed
+   :status: completed
    :completed: 2026-02-09
    :commit: 2cbe53f59
    :END:
@@ -2124,7 +2074,7 @@
 
 *** Key Source Files
     - nix/nixos-modules/ah-load-balancer.nix - Proxy module (to be created)
-    - nix/nixos-modules/ah-tls.nix - TLS configuration (to be created)
+    - nix/nixos-modules/ah-load-balancer.nix - TLS configuration (to be created)
 
 *** Outstanding Tasks
     - [ ] Choose nginx vs HAProxy (nginx recommended for SSE)
@@ -2133,7 +2083,7 @@
 
 ** M10-SEC: Security Review of Load Balancer Module
    :PROPERTIES:
-   :status: passed
+   :status: completed
    :completed: 2026-02-09
    :commit: 084c9be92
    :depends_on: M10
@@ -2170,7 +2120,7 @@
 
 ** M11: Auto-Scaling Infrastructure
    :PROPERTIES:
-   :status: passed
+   :status: completed
    :completed: 2026-02-09
    :commit: 80402389b
    :END:
@@ -2270,7 +2220,7 @@
 
 *** Key Source Files
     - nix/nixos-modules/ah-autoscaler.nix - Autoscaler module (to be created)
-    - crates/ah-autoscaler/ - Autoscaler daemon (to be created)
+    - nix/nixos-modules/ah-autoscaler.nix - Autoscaler daemon (to be created)
 
 *** Outstanding Tasks
     - [ ] Choose self-hosted vs cloud-native approach
@@ -2279,7 +2229,7 @@
 
 ** M11-SEC: Security Review of Auto-Scaling
    :PROPERTIES:
-   :status: passed
+   :status: completed
    :depends_on: M11
    :END:
 
@@ -2311,7 +2261,7 @@
 
 ** M12: Observability Stack
    :PROPERTIES:
-   :status: passed
+   :status: completed
    :END:
 
    Deploy comprehensive monitoring, logging, and alerting infrastructure.
@@ -2380,8 +2330,8 @@
 
 *** Key Source Files
     - nix/nixos-modules/ah-observability.nix - Observability stack (to be created)
-    - deploy/grafana-dashboards/ - Dashboard JSON files (to be created)
-    - deploy/alertmanager/ - Alert rules (to be created)
+    - nix/nixos-modules/ah-observability.nix - Dashboard JSON files (to be created)
+    - nix/nixos-modules/ah-observability.nix - Alert rules (to be created)
 
 *** Outstanding Tasks
     - [ ] Design dashboard layouts
@@ -2390,7 +2340,7 @@
 
 ** M12-SEC: Security Review of Observability Stack
    :PROPERTIES:
-   :status: passed
+   :status: completed
    :depends_on: M12
    :END:
 
@@ -2423,7 +2373,7 @@
 
 ** M13: Database Partitioning and Scaling
    :PROPERTIES:
-   :status: passed
+   :status: completed
    :END:
 
    Implement PostgreSQL partitioning by tenant_id and read replica support.
@@ -2545,8 +2495,8 @@
     #+end_src
 
 *** Key Source Files
-    - crates/ah-local-db/src/pools.rs - DatabasePools with routing (to be created)
-    - crates/ah-local-db/src/partition.rs - Partition management (to be created)
+    - crates/ah-core/src/db/replica_pool.rs - DatabasePools with routing (to be created)
+    - crates/ah-core/src/db/partitions.rs - Partition management (to be created)
     - nix/nixos-modules/ah-postgresql.nix - Replication configuration
 
 *** Outstanding Tasks
@@ -2556,7 +2506,7 @@
 
 ** M13-SEC: Security Review of Database Partitioning
    :PROPERTIES:
-   :status: passed
+   :status: completed
    :depends_on: M13
    :END:
 
