@@ -50,6 +50,8 @@ $pythonVersion = $versions["PYTHON_VERSION"]
 $uvVersion = $versions["UV_VERSION"]
 $llvmVersion = $versions["DIY_LLVM_VERSION"]
 $prekVersion = $versions["PREK_VERSION"]
+$neovimVersion = $versions["DIY_NEOVIM_VERSION"]
+$windowsTerminalVersion = $versions["DIY_WINDOWS_TERMINAL_VERSION"]
 
 $targets = Get-HostArchTarget
 $nodeDir = Join-Path $InstallRoot "node\$nodeVersion"
@@ -59,6 +61,8 @@ $pythonRoot = Join-Path $InstallRoot "python"
 $uvDir = Join-Path $InstallRoot "uv\$uvVersion"
 $llvmDir = Join-Path $InstallRoot "llvm\$llvmVersion"
 $prekDir = Join-Path $InstallRoot "prek\$prekVersion"
+$neovimDir = Join-Path $InstallRoot "neovim\$neovimVersion"
+$windowsTerminalDir = Join-Path $InstallRoot "windows-terminal\$windowsTerminalVersion"
 $tempDir = Join-Path $InstallRoot "tmp"
 
 Ensure-Dir $nodeDir
@@ -68,6 +72,8 @@ Ensure-Dir $pythonRoot
 Ensure-Dir $uvDir
 Ensure-Dir $llvmDir
 Ensure-Dir $prekDir
+Ensure-Dir $neovimDir
+Ensure-Dir $windowsTerminalDir
 Ensure-Dir $tempDir
 
 $nodeFile = "node-v$nodeVersion-$($targets.Node).zip"
@@ -161,9 +167,40 @@ if (-not (Test-Path $prekExe)) {
   throw "prek.exe not found at $prekExe after prek sync."
 }
 
+$neovimTarget = if ($targets.Rust -eq "aarch64-pc-windows-msvc") { "nvim-win-arm64.zip" } else { "nvim-win64.zip" }
+$neovimExe = Get-ChildItem -Path $neovimDir -Filter "nvim.exe" -Recurse -File -ErrorAction SilentlyContinue | Select-Object -First 1
+if ($Force -or -not $neovimExe) {
+  $neovimTag = if ($neovimVersion.StartsWith("v")) { $neovimVersion } else { "v$neovimVersion" }
+  $neovimZip = Join-Path $tempDir ("neovim-" + [Guid]::NewGuid().ToString("N") + ".zip")
+  $neovimUrl = "https://github.com/neovim/neovim/releases/download/$neovimTag/$neovimTarget"
+  Download-File -Url $neovimUrl -OutFile $neovimZip
+  Expand-Archive -Path $neovimZip -DestinationPath $neovimDir -Force
+  $neovimExe = Get-ChildItem -Path $neovimDir -Filter "nvim.exe" -Recurse -File -ErrorAction SilentlyContinue | Select-Object -First 1
+}
+if (-not $neovimExe) {
+  throw "nvim.exe not found under $neovimDir after Neovim sync."
+}
+
+$windowsTerminalArch = if ($targets.Rust -eq "aarch64-pc-windows-msvc") { "arm64" } else { "x64" }
+$windowsTerminalAsset = "Microsoft.WindowsTerminal_$windowsTerminalVersion" + "_$windowsTerminalArch.zip"
+$wtExe = Get-ChildItem -Path $windowsTerminalDir -Filter "wt.exe" -Recurse -File -ErrorAction SilentlyContinue | Select-Object -First 1
+if ($Force -or -not $wtExe) {
+  $windowsTerminalTag = if ($windowsTerminalVersion.StartsWith("v")) { $windowsTerminalVersion } else { "v$windowsTerminalVersion" }
+  $windowsTerminalZip = Join-Path $tempDir ("windows-terminal-" + [Guid]::NewGuid().ToString("N") + ".zip")
+  $windowsTerminalUrl = "https://github.com/microsoft/terminal/releases/download/$windowsTerminalTag/$windowsTerminalAsset"
+  Download-File -Url $windowsTerminalUrl -OutFile $windowsTerminalZip
+  Expand-Archive -Path $windowsTerminalZip -DestinationPath $windowsTerminalDir -Force
+  $wtExe = Get-ChildItem -Path $windowsTerminalDir -Filter "wt.exe" -Recurse -File -ErrorAction SilentlyContinue | Select-Object -First 1
+}
+if (-not $wtExe) {
+  throw "wt.exe not found under $windowsTerminalDir after Windows Terminal sync."
+}
+
 Write-Host "DIY toolchain synced under: $InstallRoot"
 Write-Host "Rust: $rustVersion"
 Write-Host "Node: $nodeVersion"
 Write-Host "Python: $pythonVersion"
 Write-Host "LLVM/Clang: $llvmVersion"
 Write-Host "Prek: $prekVersion"
+Write-Host "Neovim: $neovimVersion"
+Write-Host "Windows Terminal: $windowsTerminalVersion"
