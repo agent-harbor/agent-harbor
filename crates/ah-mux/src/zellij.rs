@@ -637,6 +637,126 @@ impl Multiplexer for ZellijMultiplexer {
         // `None` and higher-level code should avoid split-mode layouts.
         Ok(std::env::var("ZELLIJ_SESSION_NAME").ok())
     }
+
+    /// Start a Zellij session or attach to an existing one.
+    ///
+    /// If a session named `session_name` does not exist, creates it (in
+    /// detached mode) and optionally sends `command` to its initial pane.
+    /// Then attaches the current terminal to the session – the call blocks
+    /// until the user detaches or the session terminates.
+    ///
+    /// Uses `zellij attach --create` when no initial command is needed.
+    /// For new sessions with a command, creates the session first and
+    /// sends keystrokes via `zellij action write-chars`.
+    #[instrument(skip(self, opts), fields(
+        component = "ah-mux",
+        operation = "zellij_start_session",
+        session_name = %session_name,
+        has_command = %command.is_some(),
+    ))]
+    fn start_session(
+        &self,
+        session_name: &str,
+        command: Option<&str>,
+        opts: &WindowOptions,
+    ) -> Result<(), MuxError> {
+        info!("Starting Zellij session");
+
+        let already_exists = self.session_exists(session_name);
+
+        if !already_exists {
+            if let Some(cmd) = command {
+                // We need to create the session in the background first so we
+                // can send the initial command before attaching.
+                info!("Session does not exist – creating detached and sending command");
+                self.ensure_session(session_name)?;
+
+                // Send the initial command to the session's first pane.
+                let full_cmd = format!("{}\n", cmd);
+                let send_result = Command::new("zellij")
+                    .args([
+                        "--session",
+                        session_name,
+                        "action",
+                        "write-chars",
+                        &full_cmd,
+                    ])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+
+                match send_result {
+                    Ok(status) if status.success() => {
+                        debug!("Initial command sent successfully");
+                    }
+                    Ok(status) => {
+                        warn!(
+                            exit_code = ?status.code(),
+                            "write-chars returned non-zero, command may not have been sent"
+                        );
+                    }
+                    Err(e) => {
+                        warn!(error = %e, "Failed to send initial command to session");
+                    }
+                }
+
+                // Now attach to the session (blocking).
+                let mut attach_cmd = Command::new("zellij");
+                attach_cmd.arg("attach").arg(session_name);
+                if let Some(cwd) = opts.cwd {
+                    attach_cmd.current_dir(cwd);
+                }
+
+                info!("Attaching to Zellij session (blocking until detach)");
+                let status = attach_cmd.status().map_err(MuxError::Io)?;
+
+                if !status.success() {
+                    return Err(MuxError::CommandFailed(format!(
+                        "zellij attach '{}' failed",
+                        session_name
+                    )));
+                }
+            } else {
+                // No initial command – use `zellij attach --create` which
+                // creates-or-attaches in a single step.
+                info!("No initial command – using attach --create");
+
+                let mut cmd = Command::new("zellij");
+                cmd.arg("attach").arg(session_name).arg("--create");
+                if let Some(cwd) = opts.cwd {
+                    cmd.current_dir(cwd);
+                }
+
+                let status = cmd.status().map_err(MuxError::Io)?;
+                if !status.success() {
+                    return Err(MuxError::CommandFailed(format!(
+                        "zellij attach --create '{}' failed",
+                        session_name
+                    )));
+                }
+            }
+        } else {
+            // Session already exists – just attach.
+            info!("Session already exists – attaching");
+
+            let mut cmd = Command::new("zellij");
+            cmd.arg("attach").arg(session_name);
+            if let Some(cwd) = opts.cwd {
+                cmd.current_dir(cwd);
+            }
+
+            let status = cmd.status().map_err(MuxError::Io)?;
+            if !status.success() {
+                return Err(MuxError::CommandFailed(format!(
+                    "zellij attach '{}' failed",
+                    session_name
+                )));
+            }
+        }
+
+        info!("Detached from Zellij session");
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -2059,5 +2179,129 @@ mod tests {
 
         env::remove_var("ZELLIJ_SESSION_NAME");
         kill_zellij_session(&session);
+    }
+
+    // -- Multiplexer::start_session tests ------------------------------------
+
+    /// Verifies that `start_session` creates a new Zellij session when no
+    /// session with the given name exists.
+    ///
+    /// `start_session` blocks on `zellij attach`, so the call is spawned in a
+    /// background thread.  We poll `zellij list-sessions` until the session
+    /// appears, then force-delete it to unblock the thread.
+    #[test]
+    fn test_start_session_creates_new_session() {
+        init_tracing();
+        skip_in_ci!("zellij not available in CI environment");
+
+        match ZellijMultiplexer::new() {
+            Ok(m) if m.is_available() => {}
+            _ => return,
+        };
+
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis();
+        let session_name = format!("test-ss-zj-{}", ts);
+
+        // Ensure clean slate.
+        kill_zellij_session(&session_name);
+
+        let name_for_thread = session_name.clone();
+        let handle = thread::spawn(move || {
+            let mux = ZellijMultiplexer::new().unwrap();
+            let opts = WindowOptions {
+                cwd: Some(std::path::Path::new("/tmp")),
+                ..Default::default()
+            };
+            mux.start_session(
+                &name_for_thread,
+                Some("echo hello-zellij-start-session"),
+                &opts,
+            )
+        });
+
+        // Poll until the session appears (up to 8 seconds — Zellij can be slow
+        // to start).
+        let mut found = false;
+        for _ in 0..40 {
+            thread::sleep(Duration::from_millis(200));
+            let ls = Command::new("zellij").arg("list-sessions").output();
+            if let Ok(output) = ls {
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                if stdout.contains(&session_name) {
+                    found = true;
+                    break;
+                }
+            }
+        }
+
+        assert!(
+            found,
+            "start_session must create a Zellij session before attempting attach"
+        );
+
+        // Clean up: force-delete session to unblock the thread.
+        kill_zellij_session(&session_name);
+
+        let _ = handle.join().expect("start_session thread must not panic");
+    }
+
+    /// Verifies that `start_session` does NOT create a duplicate when the
+    /// session already exists.
+    #[test]
+    fn test_start_session_no_duplicate_for_existing_session() {
+        init_tracing();
+        skip_in_ci!("zellij not available in CI environment");
+
+        match ZellijMultiplexer::new() {
+            Ok(m) if m.is_available() => {}
+            _ => return,
+        };
+
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis();
+        let session_name = format!("test-ss-zjdup-{}", ts);
+
+        // Pre-create the session via the test helper.
+        let session = match start_zellij_session(&session_name) {
+            Some(s) => s,
+            None => return, // zellij not usable, skip
+        };
+
+        // Count how many sessions match our name.
+        let count_sessions = || -> usize {
+            let name = session_name.clone();
+            Command::new("zellij")
+                .arg("list-sessions")
+                .output()
+                .map(|o| {
+                    String::from_utf8_lossy(&o.stdout).lines().filter(|l| l.contains(&name)).count()
+                })
+                .unwrap_or(0)
+        };
+        let before = count_sessions();
+
+        let name_for_thread = session_name.clone();
+        let handle = thread::spawn(move || {
+            let mux = ZellijMultiplexer::new().unwrap();
+            let opts = WindowOptions::default();
+            mux.start_session(&name_for_thread, Some("echo should-not-run"), &opts)
+        });
+
+        thread::sleep(Duration::from_millis(500));
+        let after = count_sessions();
+
+        assert_eq!(
+            before, after,
+            "start_session must not create a duplicate Zellij session"
+        );
+
+        // Clean up.
+        kill_zellij_session(&session);
+        let _ = handle.join();
     }
 }
