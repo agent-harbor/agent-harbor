@@ -3,8 +3,10 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 #
 # Pre-removal script for agent-harbor packages.
-# Removes the agent-harbor library path from the dynamic linker configuration.
+#
+# Note: Core binaries are statically linked, so no cleanup is needed.
 
-# Remove library path configuration
-rm -f /etc/ld.so.conf.d/agent-harbor.conf
-ldconfig 2>/dev/null || true
+# Clean up any legacy ld.so.conf file from older package versions
+rm -f /etc/ld.so.conf.d/agent-harbor.conf 2>/dev/null || true
+
+exit 0

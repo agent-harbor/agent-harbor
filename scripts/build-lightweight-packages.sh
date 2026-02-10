@@ -167,8 +167,7 @@ collect_binaries() {
   mkdir -p "${staging_dir}/lib/claude-code-acp"
   cp -r "${ai_tools_portable}/lib/claude-code-acp/"* "${staging_dir}/lib/claude-code-acp/"
 
-  # Copy bundled libraries
-  cp "${ah_portable}/lib/libseccomp.so.2" "${staging_dir}/lib/"
+  # Note: No bundled libraries needed - musl static binaries are self-contained
 
   success "Binaries collected to ${staging_dir}"
 

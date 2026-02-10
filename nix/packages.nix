@@ -439,114 +439,38 @@
       # and removes Nix store rpath references, allowing it to run on any x86_64 Linux distribution
       # (e.g., Ubuntu, Debian, Fedora) without requiring the Nix store.
       #
-      # The binary has minimal runtime dependencies (just glibc and libgcc_s) which are present
-      # on all standard Linux distributions.
+      # Uses the musl static build for maximum portability - no glibc version dependencies.
+      # Note: FUSE binaries still require libfuse3 to be installed on the target system.
       agentfs-fuse-portable =
         pkgs.runCommand "agentfs-fuse-portable"
-          {
-            nativeBuildInputs = [ pkgs.patchelf ];
-          }
+          { }
           ''
             mkdir -p $out/bin
-            cp ${agentfs-fuse-binary}/bin/agentfs-fuse $out/bin/agentfs-fuse
-            chmod +w $out/bin/agentfs-fuse
-
-            # Patch the interpreter to use the standard system dynamic linker
-            # This path (/lib64/ld-linux-x86-64.so.2) is standard on x86_64 Linux distributions
-            patchelf --set-interpreter /lib64/ld-linux-x86-64.so.2 $out/bin/agentfs-fuse
-
-            # Remove rpath references to Nix store paths
-            # The binary only needs glibc and libgcc_s which are available system-wide
-            patchelf --remove-rpath $out/bin/agentfs-fuse || true
-
-            chmod -w $out/bin/agentfs-fuse
+            # Use the musl static build - fully self-contained, no glibc dependency
+            cp ${agentfs-fuse-musl}/bin/agentfs-fuse $out/bin/agentfs-fuse
           '';
 
       # Portable ah CLI binary for non-Nix Linux systems
-      # This creates a self-contained distribution with the ah binary and bundled libseccomp.
-      # The binary is patched to use the standard system dynamic linker (/lib64/ld-linux-x86-64.so.2)
-      # and has its rpath set to find the bundled libseccomp relative to the binary location.
-      #
-      # Structure:
-      #   $out/bin/ah           - The CLI binary
-      #   $out/lib/libseccomp.so.2 - Bundled libseccomp library
-      #
-      # The binary has these runtime dependencies:
-      #   - libc.so.6 (glibc) - system library, present on all Linux distributions
-      #   - libm.so.6 (math) - part of glibc
-      #   - libgcc_s.so.1 (GCC runtime) - typically available on all distributions
-      #   - libseccomp.so.2 - bundled in lib/ directory
-      #
-      # Note: We use ah-binary-unwrapped to get the raw binary without the wrapper
-      # script that sets AH_SANDBOX_TOOLS_DIR (which references Nix store paths).
+      # Uses the musl static build for maximum portability - no glibc version dependencies.
+      # The binary is fully self-contained with libseccomp statically linked.
       ah-portable =
         pkgs.runCommand "ah-portable"
-          {
-            nativeBuildInputs = [ pkgs.patchelf ];
-          }
+          { }
           ''
-            mkdir -p $out/bin $out/lib
-
-            # Copy the ah binary from the unwrapped version (no Nix wrapper script)
-            cp ${ah-binary-unwrapped}/bin/ah $out/bin/ah
-            chmod +w $out/bin/ah
-
-            # Copy libseccomp - required for sandbox functionality
-            cp ${pkgs.libseccomp.lib}/lib/libseccomp.so.2 $out/lib/
-            chmod +w $out/lib/libseccomp.so.2
-
-            # Patch the interpreter to use the standard system dynamic linker
-            # This path (/lib64/ld-linux-x86-64.so.2) is standard on x86_64 Linux distributions
-            patchelf --set-interpreter /lib64/ld-linux-x86-64.so.2 $out/bin/ah
-
-            # Set rpath to find bundled libraries relative to the binary location
-            # $ORIGIN resolves to the directory containing the binary at runtime
-            patchelf --set-rpath '$ORIGIN/../lib' $out/bin/ah
-
-            # Make files read-only for distribution
-            chmod -w $out/bin/ah $out/lib/libseccomp.so.2
+            mkdir -p $out/bin
+            # Use the musl static build - fully self-contained, no external dependencies
+            cp ${ah-musl}/bin/ah $out/bin/ah
           '';
 
       # Portable ah-fs-snapshots-daemon binary for non-Nix Linux systems
-      # This creates a self-contained distribution with the daemon binary and bundled libseccomp.
-      # The binary is patched to use the standard system dynamic linker (/lib64/ld-linux-x86-64.so.2)
-      # and has its rpath set to find the bundled libseccomp relative to the binary location.
-      #
-      # Structure:
-      #   $out/bin/ah-fs-snapshots-daemon - The daemon binary
-      #   $out/lib/libseccomp.so.2        - Bundled libseccomp library
-      #
-      # The binary has these runtime dependencies:
-      #   - libc.so.6 (glibc) - system library, present on all Linux distributions
-      #   - libm.so.6 (math) - part of glibc
-      #   - libgcc_s.so.1 (GCC runtime) - typically available on all distributions
-      #   - libseccomp.so.2 - bundled in lib/ directory
+      # Uses the musl static build for maximum portability - no glibc version dependencies.
       ah-fs-snapshots-daemon-portable =
         pkgs.runCommand "ah-fs-snapshots-daemon-portable"
-          {
-            nativeBuildInputs = [ pkgs.patchelf ];
-          }
+          { }
           ''
-            mkdir -p $out/bin $out/lib
-
-            # Copy the daemon binary
-            cp ${ah-fs-snapshot-daemon-binary}/bin/ah-fs-snapshots-daemon $out/bin/ah-fs-snapshots-daemon
-            chmod +w $out/bin/ah-fs-snapshots-daemon
-
-            # Copy libseccomp - required for sandbox functionality
-            cp ${pkgs.libseccomp.lib}/lib/libseccomp.so.2 $out/lib/
-            chmod +w $out/lib/libseccomp.so.2
-
-            # Patch the interpreter to use the standard system dynamic linker
-            # This path (/lib64/ld-linux-x86-64.so.2) is standard on x86_64 Linux distributions
-            patchelf --set-interpreter /lib64/ld-linux-x86-64.so.2 $out/bin/ah-fs-snapshots-daemon
-
-            # Set rpath to find bundled libraries relative to the binary location
-            # $ORIGIN resolves to the directory containing the binary at runtime
-            patchelf --set-rpath '$ORIGIN/../lib' $out/bin/ah-fs-snapshots-daemon
-
-            # Make files read-only for distribution
-            chmod -w $out/bin/ah-fs-snapshots-daemon $out/lib/libseccomp.so.2
+            mkdir -p $out/bin
+            # Use the musl static build - fully self-contained, no external dependencies
+            cp ${ah-fs-snapshots-daemon-musl}/bin/ah-fs-snapshots-daemon $out/bin/ah-fs-snapshots-daemon
           '';
 
       # ==========================================================================
@@ -892,6 +816,53 @@
         };
       };
 
+      # Musl-based static ah-fs-snapshots-daemon binary
+      # Fully static binary with no external dependencies.
+      ah-fs-snapshots-daemon-musl =
+        let
+          staticPkgs = pkgs.pkgsStatic;
+        in
+        staticPkgs.rustPlatform.buildRustPackage rec {
+          pname = "ah-fs-snapshots-daemon-musl";
+          version = "0.1.0";
+          src = rustWorkspaceSource;
+          cargoLock = {
+            lockFile = ../Cargo.lock;
+            outputHashes = {
+              "fuser-0.16.0" = "sha256-bBfrLExanTcggqipyyY70hEyBroa4gW9y9wWTJAe1M4=";
+              "tui-textarea-0.7.0" = "sha256-2FQHtQ35Mgw8tMTUNq8rEBgPzIUYLhxx6wZGG0zjvdc=";
+              "vt100-0.16.2" = "sha256-BjcSXGw2Xc1QTB1uU9a2IsWdpoQBSjGt2dJLkm4t2ZE=";
+              "agent-client-protocol-0.4.7" = "sha256-KL9+U1xbyfPHu7yrTi5KrCu/dLwZdqg/N27tpeFndVE=";
+            };
+          };
+          cargoBuildFlags = [
+            "-p"
+            "ah-fs-snapshots-daemon"
+          ];
+          doCheck = false;
+
+          # Force static linking
+          CARGO_BUILD_TARGET = "x86_64-unknown-linux-musl";
+          CARGO_BUILD_RUSTFLAGS = "-C target-feature=+crt-static -C link-arg=-static";
+
+          nativeBuildInputs = with staticPkgs; [
+            pkg-config
+          ];
+          buildInputs = with staticPkgs; [
+            libseccomp.dev
+            libseccomp.lib
+          ];
+
+          PKG_CONFIG_ALL_STATIC = "1";
+          LIBSECCOMP_STATIC = "1";
+
+          meta = with pkgs.lib; {
+            description = "Agent Harbor filesystem snapshots daemon (musl static build)";
+            license = licenses.agpl3Only;
+            platforms = [ "x86_64-linux" ];
+          };
+        };
+
       # Docker image for server deployments and CI pipelines.
       # Contains the `ah` CLI and `ah-fs-snapshots-daemon` binaries.
       # Built with `dockerTools.buildImage` which produces a tarball that can
@@ -1019,13 +990,14 @@
         # claude-code-acp-portable bundles the npm package with a system Node.js wrapper
         claude-code-acp-portable = claude-code-acp-portable;
         ai-coding-agents-portable = ai-coding-agents-portable;
-        # Musl static builds (experimental) - fully static, no glibc dependency
+        # Musl static builds - fully static, no glibc dependency
         agentfs-fuse-musl = agentfs-fuse-musl;
         ah-musl = ah-musl;
         # M8: REST API server for production deployments
         ah-rest-server = ah-rest-server-binary;
         # M14: Admin Dashboard Backend API for tenant management
         ah-admin-api = ah-admin-api-binary;
+        ah-fs-snapshots-daemon-musl = ah-fs-snapshots-daemon-musl;
       }
       // lib.optionalAttrs (isLinux && yaml-automation-runner != null) {
         yaml-automation-runner = yaml-automation-runner;
