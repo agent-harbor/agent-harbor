@@ -351,6 +351,17 @@ impl BranchSelectorViewModel {
         }
     }
 
+    /// Convert domain Branch to BranchDisplayItem (public accessor for other modules)
+    ///
+    /// This is a public wrapper around the private conversion function, allowing
+    /// other view models (like BranchCreationViewModel) to convert domain branches
+    /// to display items without duplicating the conversion logic.
+    pub fn domain_branch_to_display_item_public(
+        branch: &ah_domain_types::Branch,
+    ) -> BranchDisplayItem {
+        Self::domain_branch_to_display_item(branch)
+    }
+
     /// Create view model from a list of VcsBranchInfo objects
     pub fn from_branches(
         branches: Vec<VcsBranchInfo>,

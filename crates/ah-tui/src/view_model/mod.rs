@@ -58,6 +58,7 @@
 pub mod agent_session_model;
 pub mod agents_selector_model;
 pub mod autocomplete;
+pub mod branch_creation_model;
 pub mod branch_selector_model;
 pub mod dashboard_model;
 pub mod input;
@@ -76,6 +77,9 @@ pub use agents_selector_model::{
     TaskCardTypeEnum, TaskItem, ViewModel, create_draft_card_from_task,
 };
 pub use autocomplete::{AutocompleteKeyResult, InlineAutocomplete, Item, MenuContext, Trigger};
+pub use branch_creation_model::{
+    BranchCreationFocus, BranchCreationParams, BranchCreationViewModel, BranchNameValidation,
+};
 pub use branch_selector_model::{
     BranchDisplayItem, BranchIcon, BranchSelectorViewModel, BranchSortOrder, BranchState,
 };
@@ -108,6 +112,7 @@ pub enum ModalState {
     None,
     RepositorySearch,
     BranchSearch,
+    BranchCreation,
     ModelSearch,
     Settings,
     LaunchOptions,
