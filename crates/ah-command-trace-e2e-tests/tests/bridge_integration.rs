@@ -32,9 +32,7 @@ fn init_tracing() {
 fn find_test_helper_path() -> String {
     static TEST_HELPER_PATH: OnceLock<String> = OnceLock::new();
     TEST_HELPER_PATH
-        .get_or_init(|| {
-            resolve_test_binary_path("test_helper", &["dummy"], "Dummy command executed")
-        })
+        .get_or_init(|| resolve_test_binary_path("test_helper", &["dummy"], "Dummy command executed"))
         .clone()
 }
 

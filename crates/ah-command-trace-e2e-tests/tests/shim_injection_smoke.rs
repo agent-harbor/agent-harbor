@@ -38,18 +38,14 @@ async fn wait_for_socket(socket_path: &Path) {
     );
 }
 
-async fn run_with_managed_server<T, F, Fut>(
-    socket_path: &Path,
-    scenario: F,
-) -> (Vec<ah_command_trace_proto::Request>, T)
+async fn run_with_managed_server<T, F, Fut>(socket_path: &Path, scenario: F) -> (Vec<ah_command_trace_proto::Request>, T)
 where
     F: FnOnce() -> Fut,
     Fut: Future<Output = T>,
 {
     use ah_command_trace_proto::{HandshakeResponse, Request, Response};
 
-    let requests: Arc<tokio::sync::Mutex<Vec<Request>>> =
-        Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    let requests: Arc<tokio::sync::Mutex<Vec<Request>>> = Arc::new(tokio::sync::Mutex::new(Vec::new()));
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
     let mut server = ah_command_trace_server::CommandTraceServer::new(socket_path);
     let requests_for_handler = Arc::clone(&requests);
@@ -156,6 +152,7 @@ async fn shim_injection_smoke_with_socket() {
 
     match result {
         Ok((messages, _output)) => {
+
             // Verify we received at least one message from the shim
             assert!(!messages.is_empty(), "No messages received from shim");
         }
@@ -209,6 +206,7 @@ async fn shim_disabled_dormant() {
 
     match result {
         Ok((messages, _output)) => {
+
             // Verify no messages were received
             assert!(
                 messages.is_empty(),
@@ -261,6 +259,7 @@ async fn shim_teardown_clean_exit() {
 
     match result {
         Ok((messages, _output)) => {
+
             // Verify we received the handshake message
             assert!(!messages.is_empty(), "No messages received from shim");
 
@@ -312,6 +311,7 @@ async fn shim_teardown_underscore_exit() {
 
     match result {
         Ok((messages, _output)) => {
+
             // Verify we received the handshake message
             assert!(!messages.is_empty(), "No messages received from shim");
         }
@@ -481,6 +481,7 @@ async fn shim_records_spawn_tree() {
 
     match result {
         Ok((messages, _output)) => {
+
             // Verify we received messages from the shim
             assert!(!messages.is_empty(), "No messages received from shim");
 
@@ -571,6 +572,7 @@ async fn shim_stress_test_burst_subprocesses() {
 
     match result {
         Ok((messages, _output)) => {
+
             // Verify we received messages from the shim
             assert!(!messages.is_empty(), "No messages received from shim");
 
@@ -648,6 +650,7 @@ async fn shim_shell_and_interpreter_coverage() {
 
     match result {
         Ok((messages, _output)) => {
+
             // Verify we received messages from the shim
             assert!(!messages.is_empty(), "No messages received from shim");
 
