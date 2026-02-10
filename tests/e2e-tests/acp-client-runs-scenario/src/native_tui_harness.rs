@@ -98,7 +98,7 @@ impl portable_pty::Child for WaitableChild {
     #[cfg(windows)]
     fn as_raw_handle(&self) -> Option<std::os::windows::io::RawHandle> {
         use std::os::windows::io::AsRawHandle;
-        Some(self.inner.as_raw_handle())
+        Some(AsRawHandle::as_raw_handle(&self.inner))
     }
 }
 

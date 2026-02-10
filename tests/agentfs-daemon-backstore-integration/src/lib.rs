@@ -7,9 +7,10 @@
 //! backstore configurations and provides correct backstore status information.
 
 use std::io::{Read, Write};
-use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::{Child, Command};
+#[cfg(unix)]
+use std::os::unix::net::UnixStream;
 
 use agentfs_core::config::BackstoreMode;
 use agentfs_daemon::handshake::{
@@ -135,6 +136,7 @@ impl BackstoreTestRunner {
     }
 
     /// Query backstore status from a running daemon
+    #[cfg(unix)]
     pub fn query_backstore_status(socket_path: &PathBuf) -> Result<BackstoreStatus, String> {
         debug!(path = %socket_path.display(), "Connecting to daemon socket");
         let mut stream = UnixStream::connect(socket_path)
@@ -217,6 +219,11 @@ impl BackstoreTestRunner {
             },
             _ => Err("Expected daemon state response".to_string()),
         }
+    }
+
+    #[cfg(not(unix))]
+    pub fn query_backstore_status(_socket_path: &PathBuf) -> Result<BackstoreStatus, String> {
+        Err("query_backstore_status is not supported on non-Unix platforms".to_string())
     }
 }
 

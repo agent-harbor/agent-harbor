@@ -7,10 +7,12 @@
 //! within the sandbox environment.
 
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use tracing::{error, info};
 
+#[cfg(unix)]
 fn main() -> anyhow::Result<()> {
     // Initialize tracing
     tracing_subscriber::fmt::init();
@@ -54,4 +56,11 @@ fn main() -> anyhow::Result<()> {
             std::process::exit(1);
         }
     }
+}
+
+#[cfg(not(unix))]
+fn main() -> anyhow::Result<()> {
+    tracing_subscriber::fmt::init();
+    info!("kvm_device_tester is only supported on Unix platforms; skipping on this platform");
+    Ok(())
 }

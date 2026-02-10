@@ -7,12 +7,15 @@
 //! due to namespace isolation even in debug mode.
 
 use clap::Parser;
+#[cfg(unix)]
 use nix::sys::ptrace;
+#[cfg(unix)]
 use nix::unistd::Pid;
 use std::fs;
 use std::process;
 use tracing::{error, info};
 
+#[cfg(unix)]
 #[derive(Parser, Debug)]
 #[command(author, version, about, long_about = None)]
 struct Args {
@@ -21,6 +24,7 @@ struct Args {
     host_pid: i32,
 }
 
+#[cfg(unix)]
 fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt::init();
 
@@ -71,4 +75,13 @@ fn main() -> anyhow::Result<()> {
             }
         }
     }
+}
+
+#[cfg(not(unix))]
+fn main() -> anyhow::Result<()> {
+    tracing_subscriber::fmt::init();
+    info!(
+        "process_visibility_tester is only supported on Unix platforms; skipping on this platform"
+    );
+    Ok(())
 }

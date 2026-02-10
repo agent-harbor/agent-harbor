@@ -58,11 +58,11 @@
 //! ```
 
 use crate::access_point_handle::AccessPointHandle;
+use crate::access_point_handle::AccessPointStream;
 use crate::port_allocator::allocate_port;
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-use tokio::net::UnixStream;
 use tracing::{debug, info, warn};
 
 /// Default timeout for spawning processes (30 seconds)
@@ -285,7 +285,7 @@ impl FullStackOrchestrator {
     /// Connect to the access-point Unix domain socket
     ///
     /// Returns a UnixStream for ACP JSON-RPC communication.
-    pub async fn connect(&self) -> Result<UnixStream> {
+    pub async fn connect(&self) -> Result<AccessPointStream> {
         self.access_point.connect().await
     }
 

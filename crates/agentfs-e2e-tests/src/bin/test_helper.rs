@@ -13,8 +13,10 @@
 use agentfs_e2e_tests::macos;
 
 // Use filesystem-agnostic test commands from agentfs-test-helper
+#[cfg(unix)]
 use agentfs_test_helper::{attr_ops, dir_ops, file_ops, special};
 
+#[cfg(unix)]
 fn main() {
     let args: Vec<String> = std::env::args().collect();
 
@@ -54,6 +56,12 @@ fn main() {
             std::process::exit(1);
         }
     }
+}
+
+#[cfg(not(unix))]
+fn main() {
+    eprintln!("agentfs-e2e-test-helper is only supported on Unix platforms");
+    std::process::exit(0);
 }
 
 fn print_usage(program: &str) {
