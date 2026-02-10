@@ -35,11 +35,11 @@
 //! }
 //! ```
 
+use ah_ipc::{self, BoxedIpcStream};
 use ssz::{Decode, Encode};
 use ssz_derive::{Decode as SszDecode, Encode as SszEncode};
 use std::io;
 use std::path::Path;
-use ah_ipc::{self, BoxedIpcStream};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 
 /// Error type for expected events client operations.
