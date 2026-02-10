@@ -549,6 +549,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-admin-api"
+version = "0.1.0"
+dependencies = [
+ "ah-domain-types",
+ "ah-local-db",
+ "anyhow",
+ "argon2",
+ "axum 0.7.9",
+ "chrono",
+ "hex",
+ "http 1.4.0",
+ "http-body-util",
+ "hyper 1.8.1",
+ "lazy_static",
+ "rand 0.8.5",
+ "regex",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tokio",
+ "tower",
+ "tracing",
+ "utoipa",
+ "utoipa-swagger-ui",
+ "uuid",
+ "validator 0.20.0",
+]
+
+[[package]]
 name = "ah-agents"
 version = "0.1.0"
 dependencies = [

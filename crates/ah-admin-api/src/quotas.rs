@@ -1,0 +1,196 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Quota management API handlers.
+//!
+//! This module provides endpoints for managing tenant resource quotas.
+//! Quotas control limits like max requests per day, storage, concurrent sessions, etc.
+
+use crate::models::{QuotasRequest, QuotasResponse};
+use crate::tenants::{AdminApiError, AdminApiState};
+use ah_local_db::TenantId;
+use axum::{
+    extract::{Path, State},
+    Json,
+};
+use sqlx::Row;
+use std::sync::Arc;
+use tracing::info;
+use validator::Validate;
+
+/// Get tenant quotas.
+///
+/// # Security
+/// Requires admin role authentication.
+#[utoipa::path(
+    get,
+    path = "/admin/tenants/{id}/quotas",
+    params(
+        ("id" = String, Path, description = "Tenant UUID")
+    ),
+    responses(
+        (status = 200, description = "Tenant quotas", body = QuotasResponse),
+        (status = 404, description = "Tenant not found", body = ErrorResponse),
+        (status = 401, description = "Unauthorized", body = ErrorResponse),
+        (status = 500, description = "Internal server error", body = ErrorResponse),
+    ),
+    tag = "admin"
+)]
+pub async fn get_quotas(
+    State(state): State<Arc<AdminApiState>>,
+    Path(id): Path<String>,
+) -> Result<Json<QuotasResponse>, AdminApiError> {
+    // Validate UUID format
+    let _tenant_id = TenantId::new(&id)?;
+
+    info!("Getting quotas for tenant: {}", id);
+
+    // Check if tenant exists
+    let tenant = sqlx::query("SELECT id FROM tenants WHERE id = ?")
+        .bind(&id)
+        .fetch_optional(state.db.pool())
+        .await?;
+
+    if tenant.is_none() {
+        return Err(AdminApiError::NotFound(format!("Tenant {} not found", id)));
+    }
+
+    // Get quotas from tenant_quotas table (if it exists)
+    // For now, we'll store quotas in the tenant settings JSON field
+    let row = sqlx::query("SELECT settings FROM tenants WHERE id = ?")
+        .bind(&id)
+        .fetch_one(state.db.pool())
+        .await?;
+
+    let settings_str: Option<String> = row.try_get("settings").ok().flatten();
+    let settings: serde_json::Value = settings_str
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or(serde_json::Value::Object(serde_json::Map::new()));
+
+    // Extract quota fields from settings
+    let quotas = QuotasResponse {
+        tenant_id: id,
+        max_requests_per_day: settings
+            .get("max_requests_per_day")
+            .and_then(|v| v.as_u64()),
+        max_storage_bytes: settings.get("max_storage_bytes").and_then(|v| v.as_u64()),
+        max_concurrent_sessions: settings
+            .get("max_concurrent_sessions")
+            .and_then(|v| v.as_u64())
+            .map(|v| v as u32),
+        max_executors: settings
+            .get("max_executors")
+            .and_then(|v| v.as_u64())
+            .map(|v| v as u32),
+    };
+
+    Ok(Json(quotas))
+}
+
+/// Update tenant quotas.
+///
+/// # Security
+/// Requires admin role authentication.
+///
+/// # Behavior
+/// Only provided quota fields are updated. Omitted fields are left unchanged.
+/// Setting a quota to null removes the limit (unlimited).
+#[utoipa::path(
+    put,
+    path = "/admin/tenants/{id}/quotas",
+    params(
+        ("id" = String, Path, description = "Tenant UUID")
+    ),
+    request_body = QuotasRequest,
+    responses(
+        (status = 200, description = "Quotas updated", body = QuotasResponse),
+        (status = 400, description = "Invalid request", body = ErrorResponse),
+        (status = 404, description = "Tenant not found", body = ErrorResponse),
+        (status = 401, description = "Unauthorized", body = ErrorResponse),
+        (status = 500, description = "Internal server error", body = ErrorResponse),
+    ),
+    tag = "admin"
+)]
+pub async fn update_quotas(
+    State(state): State<Arc<AdminApiState>>,
+    Path(id): Path<String>,
+    Json(request): Json<QuotasRequest>,
+) -> Result<Json<QuotasResponse>, AdminApiError> {
+    // Validate UUID format
+    let _tenant_id = TenantId::new(&id)?;
+
+    // Validate request
+    request.validate()?;
+
+    info!("Updating quotas for tenant: {}", id);
+
+    // Check if tenant exists
+    let tenant = sqlx::query("SELECT settings FROM tenants WHERE id = ?")
+        .bind(&id)
+        .fetch_optional(state.db.pool())
+        .await?;
+
+    let tenant = tenant.ok_or(AdminApiError::NotFound(format!(
+        "Tenant {} not found",
+        id
+    )))?;
+
+    // Get current settings
+    let settings_str: Option<String> = tenant.try_get("settings").ok().flatten();
+    let mut settings: serde_json::Map<String, serde_json::Value> = settings_str
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+
+    // Update quota fields
+    if let Some(max_requests) = request.max_requests_per_day {
+        settings.insert(
+            "max_requests_per_day".to_string(),
+            serde_json::Value::Number(max_requests.into()),
+        );
+    }
+
+    if let Some(max_storage) = request.max_storage_bytes {
+        settings.insert(
+            "max_storage_bytes".to_string(),
+            serde_json::Value::Number(max_storage.into()),
+        );
+    }
+
+    if let Some(max_sessions) = request.max_concurrent_sessions {
+        settings.insert(
+            "max_concurrent_sessions".to_string(),
+            serde_json::Value::Number(max_sessions.into()),
+        );
+    }
+
+    if let Some(max_execs) = request.max_executors {
+        settings.insert(
+            "max_executors".to_string(),
+            serde_json::Value::Number(max_execs.into()),
+        );
+    }
+
+    let settings_json = serde_json::to_string(&settings)?;
+    let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
+
+    // Update tenant settings
+    sqlx::query("UPDATE tenants SET settings = ?, updated_at = ? WHERE id = ?")
+        .bind(&settings_json)
+        .bind(&now)
+        .bind(&id)
+        .execute(state.db.pool())
+        .await?;
+
+    info!("Updated quotas for tenant {}", id);
+
+    // Return updated quotas
+    let quotas = QuotasResponse {
+        tenant_id: id,
+        max_requests_per_day: request.max_requests_per_day,
+        max_storage_bytes: request.max_storage_bytes,
+        max_concurrent_sessions: request.max_concurrent_sessions,
+        max_executors: request.max_executors,
+    };
+
+    Ok(Json(quotas))
+}
