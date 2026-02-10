@@ -3215,6 +3215,33 @@ push-docker version:
     docker push "ghcr.io/blocksense-network/agent-harbor:latest"
     @echo "Pushed ghcr.io/blocksense-network/agent-harbor:{{version}} and :latest"
 
+# Build Admin API Docker image via Nix (outputs a tarball)
+build-docker-admin-api:
+    nix build .#docker-image-admin-api -o result-docker-admin-api
+    @echo "Admin API Docker image built: result-docker-admin-api"
+    @echo "Load with: docker load < result-docker-admin-api"
+
+# Build and load the Admin API Docker image into the local Docker daemon
+load-docker-admin-api: build-docker-admin-api
+    docker load < result-docker-admin-api
+    @echo "Admin API Docker image loaded. Run with:"
+    @echo "  docker run --rm -e DATABASE_URL=... -p 3001:3001 ghcr.io/blocksense-network/ah-admin-api:latest"
+
+# Push Admin API Docker image to GHCR (requires authentication)
+# Usage: just push-docker-admin-api <version>
+push-docker-admin-api version:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [[ ! -f result-docker-admin-api ]]; then
+        echo "Error: result-docker-admin-api not found. Run 'just build-docker-admin-api' first." >&2
+        exit 1
+    fi
+    docker load < result-docker-admin-api
+    docker tag ghcr.io/blocksense-network/ah-admin-api:latest "ghcr.io/blocksense-network/ah-admin-api:{{version}}"
+    docker push "ghcr.io/blocksense-network/ah-admin-api:{{version}}"
+    docker push "ghcr.io/blocksense-network/ah-admin-api:latest"
+    @echo "Pushed ghcr.io/blocksense-network/ah-admin-api:{{version}} and :latest"
+
 # ============================================================================
 # Binary and Package Size Metrics
 # ============================================================================

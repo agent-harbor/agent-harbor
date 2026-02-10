@@ -935,6 +935,48 @@
         };
       };
 
+      # Docker image for the Admin API server.
+      # Contains the ah-admin-api binary for tenant management, quotas, API keys,
+      # usage statistics, and audit logs in multi-tenant deployments.
+      #
+      # This image is typically deployed alongside the main agent-harbor image
+      # but can run on a separate host (doesn't require Kubernetes autoscaling).
+      #
+      # Build: nix build .#docker-image-admin-api
+      # Load: docker load < result-docker-image-admin-api
+      # Run: docker run -e DATABASE_URL=... -p 3001:3001 ghcr.io/blocksense-network/ah-admin-api
+      docker-image-admin-api = pkgs.dockerTools.buildImage {
+        name = "ghcr.io/blocksense-network/ah-admin-api";
+        tag = "latest";
+
+        copyToRoot = pkgs.buildEnv {
+          name = "admin-api-image-root";
+          paths = [
+            ah-admin-api-binary
+            # Provide TLS/SSL certificate authority bundle for outbound HTTPS
+            pkgs.cacert
+          ];
+          pathsToLink = [
+            "/bin"
+            "/etc"
+          ];
+        };
+
+        config = {
+          Cmd = [ "/bin/ah-admin-api" ];
+          ExposedPorts = {
+            "3001/tcp" = { };
+          };
+          Env = [
+            "PATH=/bin"
+            "SSL_CERT_FILE=/etc/ssl/certs/ca-bundle.crt"
+            # Default bind address (can be overridden via CLI args or env vars)
+            "BIND_ADDRESS=0.0.0.0"
+            "PORT=3001"
+          ];
+        };
+      };
+
     in
     {
       # Expose ah-followerd via legacyPackages so it can be consumed by other modules
@@ -967,6 +1009,8 @@
         agent-harbor-cli = agent-harbor-cli;
         agent-harbor = agent-harbor;
         docker-image = docker-image;
+        # M18: Admin API Docker image for multi-tenant deployments
+        docker-image-admin-api = docker-image-admin-api;
         # M16: AI coding agents package for bundling (codex, codex-acp, claude-code-acp)
         ai-coding-agents = ai-coding-agents;
         # M17: Portable AI tool binaries for lightweight packaging
