@@ -292,36 +292,44 @@ test_cli_package() {
       echo ""
 
       echo "[5/9] Testing ah webui smoke test..."
-      dnf install -y -q curl >/dev/null 2>&1
-
-      ah webui --port 18080 --host 127.0.0.1 &
-      WEBUI_PID=$!
-      sleep 3
-
-      if ! kill -0 ${WEBUI_PID} 2>/dev/null; then
-        echo "ERROR: ah webui process died unexpectedly" >&2
-        exit 1
+      # Install curl if not present (try curl-minimal for RHEL-based distros first)
+      if ! command -v curl >/dev/null 2>&1; then
+        if ! dnf install -y curl-minimal 2>/dev/null && ! dnf install -y curl 2>/dev/null; then
+          echo "      SKIPPED: curl not available for webui smoke test"
+          echo ""
+        fi
       fi
 
-      # Use timeout to prevent curl from hanging
-      HTTP_CODE=$(curl --max-time 10 -s -o /dev/null -w "%{http_code}" http://127.0.0.1:18080/health || echo "000")
+      if command -v curl >/dev/null 2>&1; then
+        ah webui --port 18080 --host 127.0.0.1 &
+        WEBUI_PID=$!
+        sleep 3
 
-      # Force kill with SIGKILL after SIGTERM to ensure cleanup
-      kill ${WEBUI_PID} 2>/dev/null || true
-      sleep 1
-      kill -9 ${WEBUI_PID} 2>/dev/null || true
-      wait ${WEBUI_PID} 2>/dev/null || true
+        if ! kill -0 ${WEBUI_PID} 2>/dev/null; then
+          echo "ERROR: ah webui process died unexpectedly" >&2
+          exit 1
+        fi
 
-      # Accept 200 (server running with assets) or server responding (process stayed up)
-      if [[ "${HTTP_CODE}" == "200" ]]; then
-        echo "      PASSED: ah webui serves content (HTTP 200)."
-      elif [[ "${HTTP_CODE}" != "000" ]]; then
-        echo "      PASSED: ah webui responds (HTTP ${HTTP_CODE}, assets may not be embedded)."
-      else
-        echo "ERROR: ah webui not responding (HTTP ${HTTP_CODE})" >&2
-        exit 1
+        # Use timeout to prevent curl from hanging
+        HTTP_CODE=$(curl --max-time 10 -s -o /dev/null -w "%{http_code}" http://127.0.0.1:18080/health || echo "000")
+
+        # Force kill with SIGKILL after SIGTERM to ensure cleanup
+        kill ${WEBUI_PID} 2>/dev/null || true
+        sleep 1
+        kill -9 ${WEBUI_PID} 2>/dev/null || true
+        wait ${WEBUI_PID} 2>/dev/null || true
+
+        # Accept 200 (server running with assets) or server responding (process stayed up)
+        if [[ "${HTTP_CODE}" == "200" ]]; then
+          echo "      PASSED: ah webui serves content (HTTP 200)."
+        elif [[ "${HTTP_CODE}" != "000" ]]; then
+          echo "      PASSED: ah webui responds (HTTP ${HTTP_CODE}, assets may not be embedded)."
+        else
+          echo "ERROR: ah webui not responding (HTTP ${HTTP_CODE})" >&2
+          exit 1
+        fi
+        echo ""
       fi
-      echo ""
 
       echo "[6/9] Testing ah --help..."
       HELP_OUTPUT=$(ah --help 2>&1 || true)
@@ -502,36 +510,44 @@ test_combined_package() {
       echo ""
 
       echo "[6/9] Testing ah webui smoke test..."
-      dnf install -y -q curl >/dev/null 2>&1
-
-      ah webui --port 18080 --host 127.0.0.1 &
-      WEBUI_PID=$!
-      sleep 3
-
-      if ! kill -0 ${WEBUI_PID} 2>/dev/null; then
-        echo "ERROR: ah webui process died unexpectedly" >&2
-        exit 1
+      # Install curl if not present (try curl-minimal for RHEL-based distros first)
+      if ! command -v curl >/dev/null 2>&1; then
+        if ! dnf install -y curl-minimal 2>/dev/null && ! dnf install -y curl 2>/dev/null; then
+          echo "      SKIPPED: curl not available for webui smoke test"
+          echo ""
+        fi
       fi
 
-      # Use timeout to prevent curl from hanging
-      HTTP_CODE=$(curl --max-time 10 -s -o /dev/null -w "%{http_code}" http://127.0.0.1:18080/health || echo "000")
+      if command -v curl >/dev/null 2>&1; then
+        ah webui --port 18080 --host 127.0.0.1 &
+        WEBUI_PID=$!
+        sleep 3
 
-      # Force kill with SIGKILL after SIGTERM to ensure cleanup
-      kill ${WEBUI_PID} 2>/dev/null || true
-      sleep 1
-      kill -9 ${WEBUI_PID} 2>/dev/null || true
-      wait ${WEBUI_PID} 2>/dev/null || true
+        if ! kill -0 ${WEBUI_PID} 2>/dev/null; then
+          echo "ERROR: ah webui process died unexpectedly" >&2
+          exit 1
+        fi
 
-      # Accept 200 (server running with assets) or server responding (process stayed up)
-      if [[ "${HTTP_CODE}" == "200" ]]; then
-        echo "      PASSED: ah webui serves content (HTTP 200)."
-      elif [[ "${HTTP_CODE}" != "000" ]]; then
-        echo "      PASSED: ah webui responds (HTTP ${HTTP_CODE}, assets may not be embedded)."
-      else
-        echo "ERROR: ah webui not responding (HTTP ${HTTP_CODE})" >&2
-        exit 1
+        # Use timeout to prevent curl from hanging
+        HTTP_CODE=$(curl --max-time 10 -s -o /dev/null -w "%{http_code}" http://127.0.0.1:18080/health || echo "000")
+
+        # Force kill with SIGKILL after SIGTERM to ensure cleanup
+        kill ${WEBUI_PID} 2>/dev/null || true
+        sleep 1
+        kill -9 ${WEBUI_PID} 2>/dev/null || true
+        wait ${WEBUI_PID} 2>/dev/null || true
+
+        # Accept 200 (server running with assets) or server responding (process stayed up)
+        if [[ "${HTTP_CODE}" == "200" ]]; then
+          echo "      PASSED: ah webui serves content (HTTP 200)."
+        elif [[ "${HTTP_CODE}" != "000" ]]; then
+          echo "      PASSED: ah webui responds (HTTP ${HTTP_CODE}, assets may not be embedded)."
+        else
+          echo "ERROR: ah webui not responding (HTTP ${HTTP_CODE})" >&2
+          exit 1
+        fi
+        echo ""
       fi
-      echo ""
 
       echo "[7/9] Testing agentfs-fuse --help..."
       HELP_OUTPUT=$(agentfs-fuse --help 2>&1 || true)
@@ -729,42 +745,49 @@ test_single_package() {
       echo ""
 
       echo "[4/5] Testing ah webui smoke test..."
-      # Install curl for testing (not a dependency of the package itself)
-      dnf install -y -q curl >/dev/null 2>&1
-
-      # Start webui server in background
-      # Use a non-standard port to avoid conflicts and specify bind address
-      ah webui --port 18080 --host 127.0.0.1 &
-      WEBUI_PID=$!
-
-      # Give the server time to start
-      sleep 3
-
-      # Check if the server is still running
-      if ! kill -0 ${WEBUI_PID} 2>/dev/null; then
-        echo "ERROR: ah webui process died unexpectedly" >&2
-        exit 1
+      # Install curl if not present (try curl-minimal for RHEL-based distros first)
+      if ! command -v curl >/dev/null 2>&1; then
+        if ! dnf install -y curl-minimal 2>/dev/null && ! dnf install -y curl 2>/dev/null; then
+          echo "      SKIPPED: curl not available for webui smoke test"
+          echo ""
+        fi
       fi
 
-      # Try to fetch the health endpoint with timeout
-      HTTP_CODE=$(curl --max-time 10 -s -o /dev/null -w "%{http_code}" http://127.0.0.1:18080/health || echo "000")
+      if command -v curl >/dev/null 2>&1; then
+        # Start webui server in background
+        # Use a non-standard port to avoid conflicts and specify bind address
+        ah webui --port 18080 --host 127.0.0.1 &
+        WEBUI_PID=$!
 
-      # Force kill with SIGKILL after SIGTERM to ensure cleanup
-      kill ${WEBUI_PID} 2>/dev/null || true
-      sleep 1
-      kill -9 ${WEBUI_PID} 2>/dev/null || true
-      wait ${WEBUI_PID} 2>/dev/null || true
+        # Give the server time to start
+        sleep 3
 
-      # Accept 200 (server running with assets) or server responding (process stayed up)
-      if [[ "${HTTP_CODE}" == "200" ]]; then
-        echo "      PASSED: ah webui serves content (HTTP 200)."
-      elif [[ "${HTTP_CODE}" != "000" ]]; then
-        echo "      PASSED: ah webui responds (HTTP ${HTTP_CODE}, assets may not be embedded)."
-      else
-        echo "ERROR: ah webui not responding (HTTP ${HTTP_CODE})" >&2
-        exit 1
+        # Check if the server is still running
+        if ! kill -0 ${WEBUI_PID} 2>/dev/null; then
+          echo "ERROR: ah webui process died unexpectedly" >&2
+          exit 1
+        fi
+
+        # Try to fetch the health endpoint with timeout
+        HTTP_CODE=$(curl --max-time 10 -s -o /dev/null -w "%{http_code}" http://127.0.0.1:18080/health || echo "000")
+
+        # Force kill with SIGKILL after SIGTERM to ensure cleanup
+        kill ${WEBUI_PID} 2>/dev/null || true
+        sleep 1
+        kill -9 ${WEBUI_PID} 2>/dev/null || true
+        wait ${WEBUI_PID} 2>/dev/null || true
+
+        # Accept 200 (server running with assets) or server responding (process stayed up)
+        if [[ "${HTTP_CODE}" == "200" ]]; then
+          echo "      PASSED: ah webui serves content (HTTP 200)."
+        elif [[ "${HTTP_CODE}" != "000" ]]; then
+          echo "      PASSED: ah webui responds (HTTP ${HTTP_CODE}, assets may not be embedded)."
+        else
+          echo "ERROR: ah webui not responding (HTTP ${HTTP_CODE})" >&2
+          exit 1
+        fi
+        echo ""
       fi
-      echo ""
     else
       echo "[3/5] SKIPPED: ah --version test (not in fs-only package)"
       echo ""
