@@ -27,6 +27,29 @@
 #       deploymentMode = "multi-tenant";
 #     };
 #   };
+#
+#   # Admin API for tenant management (M14)
+#   services.agent-harbor.admin-api = {
+#     enable = true;
+#     settings = {
+#       port = 3001;
+#       databaseUrl = "postgresql://agent-harbor-admin@/agent_harbor?host=/run/pgbouncer";
+#     };
+#     secretsFile = config.sops.secrets."agent-harbor/admin-secrets".path;
+#   };
+#
+#   # WebUI (Admin Dashboard + Tenant Portal) (M15-M16)
+#   services.agent-harbor.webui = {
+#     enable = true;
+#     settings = {
+#       apiBaseUrl = "http://127.0.0.1:3000";
+#       adminApiBaseUrl = "http://127.0.0.1:3001";
+#     };
+#     nginx = {
+#       domain = "app.example.com";
+#       tls.acmeEmail = "admin@example.com";
+#     };
+#   };
 
 {
   imports = [
@@ -35,5 +58,7 @@
     ./ah-load-balancer.nix
     ./ah-autoscaler.nix
     ./ah-observability.nix
+    ./ah-admin-api.nix
+    ./ah-webui.nix
   ];
 }

@@ -853,6 +853,45 @@
         };
       };
 
+      # ==========================================================================
+      # M14: Admin Dashboard Backend API
+      # ==========================================================================
+      # Build ah-admin-api binary from the workspace.
+      # This is the Admin Dashboard Backend API for managing tenants, quotas,
+      # API keys, usage statistics, and audit logs in multi-tenant deployments.
+      # ==========================================================================
+      ah-admin-api-binary = pkgs.rustPlatform.buildRustPackage rec {
+        pname = "ah-admin-api";
+        version = "0.1.0";
+        src = rustWorkspaceSource;
+        cargoLock = {
+          lockFile = ../Cargo.lock;
+          outputHashes = {
+            "fuser-0.16.0" = "sha256-bBfrLExanTcggqipyyY70hEyBroa4gW9y9wWTJAe1M4=";
+            "tui-textarea-0.7.0" = "sha256-2FQHtQ35Mgw8tMTUNq8rEBgPzIUYLhxx6wZGG0zjvdc=";
+            "vt100-0.16.2" = "sha256-BjcSXGw2Xc1QTB1uU9a2IsWdpoQBSjGt2dJLkm4t2ZE=";
+            "agent-client-protocol-0.4.7" = "sha256-KL9+U1xbyfPHu7yrTi5KrCu/dLwZdqg/N27tpeFndVE=";
+          };
+        };
+        nativeBuildInputs = [ pkgs.pkg-config ];
+        buildInputs = [
+          pkgs.openssl
+          pkgs.zlib
+        ]
+        ++ pkgs.lib.optionals isLinux [ pkgs.libseccomp ];
+        cargoBuildFlags = [
+          "-p"
+          "ah-admin-api"
+        ];
+        doCheck = false; # Skip tests for faster builds
+        meta = with pkgs.lib; {
+          description = "Agent Harbor Admin Dashboard Backend API for tenant management";
+          license = licenses.agpl3Only;
+          mainProgram = "ah-admin-api";
+          platforms = platforms.linux;
+        };
+      };
+
       # Docker image for server deployments and CI pipelines.
       # Contains the `ah` CLI and `ah-fs-snapshots-daemon` binaries.
       # Built with `dockerTools.buildImage` which produces a tarball that can
@@ -941,6 +980,8 @@
         ah-musl = ah-musl;
         # M8: REST API server for production deployments
         ah-rest-server = ah-rest-server-binary;
+        # M14: Admin Dashboard Backend API for tenant management
+        ah-admin-api = ah-admin-api-binary;
       }
       // lib.optionalAttrs (isLinux && yaml-automation-runner != null) {
         yaml-automation-runner = yaml-automation-runner;
