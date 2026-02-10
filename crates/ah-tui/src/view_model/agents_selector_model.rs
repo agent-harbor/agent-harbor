@@ -5971,12 +5971,7 @@ impl ViewModel {
                             }
                         }
                         _ => {
-                            // For search modals, try to use the highlighted suggestion
-                            // first (DS-157: arrow keys navigate suggestions, Enter
-                            // accepts the highlighted one). Fall back to typed path
-                            // validation for repository search, or free-text branch
-                            // entry when no suggestions exist.
-                            let selection = modal
+                            let selected_option = modal
                                 .filtered_options
                                 .iter()
                                 .find(|opt| {
@@ -5984,18 +5979,12 @@ impl ViewModel {
                                 })
                                 .and_then(|opt| {
                                     if let FilteredOption::Option { text, .. } = opt {
-                                        Some((modal.modal_type.clone(), text.clone()))
+                                        Some(text.clone())
                                     } else {
                                         None
                                     }
                                 });
 
-                            if let Some((modal_type, selected_option)) = selection {
-                                self.apply_modal_selection(modal_type, selected_option);
-                                return true;
-                            }
-
-                            // No suggestion selected — try typed path for repository modal.
                             if matches!(modal.modal_type, ModalType::Search { .. })
                                 && self.modal_state == ModalState::RepositorySearch
                             {
@@ -6009,6 +5998,26 @@ impl ViewModel {
                                     }
                                     Ok(None) => {}
                                     Err(err) => {
+                                        // If the highlighted option changed away from the current
+                                        // repository (for example via Up/Down navigation over path
+                                        // suggestions), treat Enter as selecting that option rather
+                                        // than rejecting the typed prefix.
+                                        if let Some(selected_option) = selected_option.clone() {
+                                            let current_repository = self
+                                                .draft_cards
+                                                .first()
+                                                .map(|card| card.repository.as_str());
+                                            if current_repository != Some(selected_option.as_str())
+                                            {
+                                                let modal_type = modal.modal_type.clone();
+                                                self.apply_modal_selection(
+                                                    modal_type,
+                                                    selected_option,
+                                                );
+                                                return true;
+                                            }
+                                        }
+
                                         self.status_bar.error_message = Some(err);
                                         self.needs_redraw = true;
                                         return true;
@@ -6016,7 +6025,6 @@ impl ViewModel {
                                 }
                             }
 
-                            // No suggestion selected — try free-text branch entry.
                             if matches!(modal.modal_type, ModalType::Search { .. })
                                 && self.modal_state == ModalState::BranchSearch
                                 && modal.filtered_options.is_empty()
@@ -6029,7 +6037,13 @@ impl ViewModel {
                                 }
                             }
 
-                            false
+                            if let Some(selected_option) = selected_option {
+                                let modal_type = modal.modal_type.clone();
+                                self.apply_modal_selection(modal_type, selected_option);
+                                true
+                            } else {
+                                false
+                            }
                         }
                     }
                 } else {

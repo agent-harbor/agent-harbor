@@ -184,7 +184,8 @@ Legend:
   Fix: (1) Auto-select the first suggestion (`Some(0)`) when suggestions are available,
   regardless of whether the query is empty. (2) Reorder the Enter handler to prefer
   the highlighted suggestion over typed-path validation.
-  Test: `repository_modal_arrow_key_selects_suggestion`,
+  Test: `repository_modal_accepts_arrow_selected_directory_suggestion`,
+  `repository_modal_arrow_key_selects_suggestion`,
   `repository_modal_up_arrow_wraps_to_last_suggestion` (`crates/ah-tui/tests/repository_path_entry_tests.rs`)
   Proptest: `fuzz_repository_modal_suggestion_navigation` (Category J, `fuzz_viewmodel_tests.rs`)
   Focus: agents_selector_model.rs (`build_repository_search_options`, `ActivateCurrentItem` handler).
@@ -201,7 +202,8 @@ Legend:
   Fix: (1) DS-157 fix auto-selects suggestions. (2) Mouse click handling for repository
   search modals confirmed working — `ModalSelectOption(index)` correctly calls
   `apply_modal_selection` with the clicked suggestion's text.
-  Test: `repository_modal_mouse_click_selects_suggestion` (`crates/ah-tui/tests/repository_path_entry_tests.rs`)
+  Test: `repository_modal_accepts_mouse_selected_directory_suggestion`,
+  `repository_modal_mouse_click_selects_suggestion` (`crates/ah-tui/tests/repository_path_entry_tests.rs`)
   Related: DS-157 (arrow key navigation), DS-035 (suggestions appear for typed prefix).
   Focus: agents_selector_model.rs (`MouseAction::ModalSelectOption`), modals.rs (hit registration).
 

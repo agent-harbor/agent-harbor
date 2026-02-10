@@ -537,6 +537,136 @@ fn repository_modal_arrow_key_selects_suggestion() {
     );
 }
 
+#[test]
+fn repository_modal_accepts_arrow_selected_directory_suggestion() {
+    let (mut log, log_path) =
+        common::create_test_log("repository_modal_accepts_arrow_selected_suggestion");
+
+    let root = tempfile::tempdir().expect("tempdir");
+    let alpha = root.path().join("alpha");
+    let amber = root.path().join("amber");
+    std::fs::create_dir_all(&alpha).expect("create alpha");
+    std::fs::create_dir_all(&amber).expect("create amber");
+
+    // Deliberately type a non-existent suffix so Enter must honor the
+    // highlighted suggestion instead of validating the raw input.
+    let typed_prefix = format!("{}/a", root.path().display());
+    let target_suggestion = amber.to_string_lossy().to_string();
+
+    let mut vm = common::build_view_model_with_repos();
+    vm.focus_element = DashboardFocusState::DraftTask(0);
+    vm.open_modal(ModalState::RepositorySearch);
+    for ch in typed_prefix.chars() {
+        vm.handle_char_input(ch);
+    }
+
+    let selected_option_text = |vm: &ah_tui::view_model::ViewModel| -> Option<String> {
+        vm.active_modal.as_ref().and_then(|modal| {
+            modal.filtered_options.iter().find_map(|option| match option {
+                FilteredOption::Option {
+                    text,
+                    selected: true,
+                    ..
+                } => Some(text.clone()),
+                _ => None,
+            })
+        })
+    };
+
+    let modal = vm.active_modal.as_ref().expect("repository modal should remain open");
+    let option_texts = modal
+        .filtered_options
+        .iter()
+        .filter_map(|option| match option {
+            FilteredOption::Option { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+
+    writeln!(log, "typed_prefix={typed_prefix}").expect("write log");
+    writeln!(log, "option_texts={option_texts:?}").expect("write log");
+    let log_hint = common::format_log_hint(&log_path, &mut log);
+
+    assert!(
+        option_texts.contains(&alpha.to_string_lossy().as_ref()),
+        "expected alpha suggestion (log: {})",
+        log_hint
+    );
+    assert!(
+        option_texts.contains(&target_suggestion.as_str()),
+        "expected amber suggestion (log: {})",
+        log_hint
+    );
+
+    let selected_before = selected_option_text(&vm);
+    writeln!(log, "selected_before={selected_before:?}").expect("write log");
+    let log_hint = common::format_log_hint(&log_path, &mut log);
+    assert_ne!(
+        selected_before.as_deref(),
+        Some(target_suggestion.as_str()),
+        "test setup expected target suggestion to require arrow navigation (log: {})",
+        log_hint
+    );
+
+    let moved = vm.handle_keyboard_operation(
+        KeyboardOperation::MoveToNextLine,
+        &KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+    );
+    let selected_after = selected_option_text(&vm);
+    writeln!(log, "moved={moved}").expect("write log");
+    writeln!(log, "selected_after={selected_after:?}").expect("write log");
+    let log_hint = common::format_log_hint(&log_path, &mut log);
+
+    assert!(
+        moved,
+        "expected arrow navigation to be handled by repository modal (log: {})",
+        log_hint
+    );
+    assert_eq!(
+        selected_after.as_deref(),
+        Some(target_suggestion.as_str()),
+        "expected Down arrow to highlight amber suggestion (log: {})",
+        log_hint
+    );
+
+    let handled = vm.handle_keyboard_operation(
+        KeyboardOperation::ActivateCurrentItem,
+        &KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+    );
+    writeln!(log, "activate_handled={handled}").expect("write log");
+    writeln!(log, "selected_repository={}", vm.draft_cards[0].repository).expect("write log");
+    writeln!(log, "modal_state={:?}", vm.modal_state).expect("write log");
+    writeln!(log, "error={:?}", vm.status_bar.error_message).expect("write log");
+    let log_hint = common::format_log_hint(&log_path, &mut log);
+
+    assert!(
+        handled,
+        "expected Enter handling in repository modal (log: {})",
+        log_hint
+    );
+    assert_eq!(
+        vm.draft_cards[0].repository, target_suggestion,
+        "expected highlighted suggestion to be applied (log: {})",
+        log_hint
+    );
+    assert_eq!(
+        vm.modal_state,
+        ModalState::None,
+        "expected modal to close after accepting suggestion (log: {})",
+        log_hint
+    );
+    assert!(
+        vm.active_modal.is_none(),
+        "expected active_modal to clear after accepting suggestion (log: {})",
+        log_hint
+    );
+    assert!(
+        vm.status_bar.error_message.is_none(),
+        "expected no error after accepting suggestion (log: {})",
+        log_hint
+    );
+}
+
 /// DS-157 regression: Up arrow wraps to last suggestion in repository modal.
 #[test]
 fn repository_modal_up_arrow_wraps_to_last_suggestion() {
@@ -637,6 +767,72 @@ fn repository_modal_mouse_click_selects_suggestion() {
     assert_eq!(
         vm.draft_cards[0].repository, bravo_str,
         "selected repository should be the clicked suggestion (log: {})",
+        log_hint
+    );
+}
+
+#[test]
+fn repository_modal_accepts_mouse_selected_directory_suggestion() {
+    let (mut log, log_path) =
+        common::create_test_log("repository_modal_accepts_mouse_selected_suggestion");
+
+    let root = tempfile::tempdir().expect("tempdir");
+    let alpha = root.path().join("alpha");
+    let amber = root.path().join("amber");
+    std::fs::create_dir_all(&alpha).expect("create alpha");
+    std::fs::create_dir_all(&amber).expect("create amber");
+
+    let typed_prefix = format!("{}/a", root.path().display());
+    let target_suggestion = alpha.to_string_lossy().to_string();
+
+    let mut vm = common::build_view_model_with_repos();
+    vm.focus_element = DashboardFocusState::DraftTask(0);
+    vm.open_modal(ModalState::RepositorySearch);
+    for ch in typed_prefix.chars() {
+        vm.handle_char_input(ch);
+    }
+
+    let modal = vm.active_modal.as_ref().expect("repository modal should remain open");
+    let option_index = modal
+        .filtered_options
+        .iter()
+        .position(|option| {
+            matches!(
+                option,
+                FilteredOption::Option { text, .. } if text == &target_suggestion
+            )
+        })
+        .expect("target suggestion should be present");
+
+    writeln!(log, "typed_prefix={typed_prefix}").expect("write log");
+    writeln!(log, "target_suggestion={target_suggestion}").expect("write log");
+    writeln!(log, "option_index={option_index}").expect("write log");
+
+    vm.perform_mouse_action(MouseAction::ModalSelectOption(option_index));
+    writeln!(log, "selected_repository={}", vm.draft_cards[0].repository).expect("write log");
+    writeln!(log, "modal_state={:?}", vm.modal_state).expect("write log");
+    writeln!(log, "error={:?}", vm.status_bar.error_message).expect("write log");
+    let log_hint = common::format_log_hint(&log_path, &mut log);
+
+    assert_eq!(
+        vm.draft_cards[0].repository, target_suggestion,
+        "expected clicked suggestion to be applied (log: {})",
+        log_hint
+    );
+    assert_eq!(
+        vm.modal_state,
+        ModalState::None,
+        "expected modal to close after mouse selection (log: {})",
+        log_hint
+    );
+    assert!(
+        vm.active_modal.is_none(),
+        "expected active_modal to clear after mouse selection (log: {})",
+        log_hint
+    );
+    assert!(
+        vm.status_bar.error_message.is_none(),
+        "expected no error after mouse selection (log: {})",
         log_hint
     );
 }
