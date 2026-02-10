@@ -70,7 +70,7 @@ fn postgres_available() -> bool {
 macro_rules! skip_if_no_postgres {
     () => {
         if !postgres_available() {
-            tracing::info!(
+            eprintln!(
                 "Skipping test: PostgreSQL not available (set DATABASE_URL to run this test)"
             );
             return;
@@ -111,8 +111,8 @@ async fn test_postgres_connection_pool() {
     let db = match Database::open_postgres(&url, &config).await {
         Ok(db) => db,
         Err(e) => {
-            tracing::info!("Failed to connect to PostgreSQL: {}", e);
-            tracing::info!("Make sure PostgreSQL is running and DATABASE_URL is correct");
+            eprintln!("Failed to connect to PostgreSQL: {}", e);
+            eprintln!("Make sure PostgreSQL is running and DATABASE_URL is correct");
             return;
         }
     };
@@ -204,7 +204,7 @@ async fn test_postgres_ssl_required() {
         Ok(db) => {
             // SSL connection succeeded - verify it's actually using SSL
             // The open_postgres method already checks ssl_is_used() when require_ssl is true
-            tracing::info!("SSL connection successful");
+            eprintln!("SSL connection successful");
 
             // Additional verification: query the SSL status
             let ssl_check: Result<(bool,), sqlx::Error> =
@@ -216,11 +216,11 @@ async fn test_postgres_ssl_required() {
                         is_ssl,
                         "Connection should be using SSL when require_ssl is true"
                     );
-                    tracing::info!("Verified: Connection is using SSL");
+                    eprintln!("Verified: Connection is using SSL");
                 }
                 Err(e) => {
                     // ssl_is_used() might not be available in some PostgreSQL configurations
-                    tracing::info!("Could not verify SSL status: {}", e);
+                    eprintln!("Could not verify SSL status: {}", e);
                 }
             }
 
@@ -236,13 +236,13 @@ async fn test_postgres_ssl_required() {
                 || err_msg.contains("ssl")
                 || err_msg.contains("not using SSL")
             {
-                tracing::info!(
+                eprintln!(
                     "SSL requirement correctly rejected non-SSL connection: {}",
                     e
                 );
             } else {
                 // Unexpected error - might be a configuration issue
-                tracing::info!(
+                eprintln!(
                     "Connection failed (may be expected if server doesn't support SSL): {}",
                     e
                 );
@@ -262,7 +262,7 @@ async fn test_postgres_ssl_required() {
         validation_result.is_err(),
         "Conflicting SSL configuration should fail validation"
     );
-    tracing::info!(
+    eprintln!(
         "Correctly rejected conflicting SSL configuration: {:?}",
         validation_result.err()
     );
@@ -280,7 +280,7 @@ async fn test_postgres_health_check() {
     let db = match Database::open_postgres(&url, &config).await {
         Ok(db) => db,
         Err(e) => {
-            tracing::info!("Failed to connect to PostgreSQL: {}", e);
+            eprintln!("Failed to connect to PostgreSQL: {}", e);
             return;
         }
     };
@@ -298,7 +298,7 @@ async fn test_postgres_health_check() {
         "Health check should complete in under 1 second"
     );
 
-    tracing::info!(
+    eprintln!(
         "Health check passed: latency={}ms, pool_size={}, idle={}",
         health.latency_ms(),
         health.pool_size,
@@ -384,7 +384,7 @@ async fn test_postgres_pool_statistics() {
     let db = match Database::open_postgres(&url, &config).await {
         Ok(db) => db,
         Err(e) => {
-            tracing::info!("Failed to connect to PostgreSQL: {}", e);
+            eprintln!("Failed to connect to PostgreSQL: {}", e);
             return;
         }
     };
@@ -395,10 +395,9 @@ async fn test_postgres_pool_statistics() {
 
     // The pool should have at least min_connections after opening
     // Note: This may take a moment to establish, so we give it some tolerance
-    tracing::info!(
+    eprintln!(
         "Initial pool stats: size={}, idle={}",
-        initial_stats.size,
-        initial_stats.idle
+        initial_stats.size, initial_stats.idle
     );
 
     // Execute a query to ensure connections are established
@@ -414,10 +413,9 @@ async fn test_postgres_pool_statistics() {
         "Pool should have at least 1 connection after query"
     );
 
-    tracing::info!(
+    eprintln!(
         "After query pool stats: size={}, idle={}",
-        after_query_stats.size,
-        after_query_stats.idle
+        after_query_stats.size, after_query_stats.idle
     );
 
     db.close().await;
