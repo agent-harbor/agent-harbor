@@ -18,6 +18,7 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
+ssz = { package = "ethereum_ssz", version = "0.8" }
 
 [dev-dependencies]
 tempfile = { workspace = true }

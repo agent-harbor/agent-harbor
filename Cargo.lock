@@ -507,6 +507,7 @@ dependencies = [
  "agentfs-proto",
  "anyhow",
  "clap",
+ "ethereum_ssz",
  "serde_json",
  "tempfile",
  "thiserror 1.0.69",
