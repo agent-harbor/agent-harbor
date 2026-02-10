@@ -231,7 +231,9 @@ async fn send_winfsp_control_request(
     buffer.extend_from_slice(&request_bytes);
     buffer.resize(4096, 0);
 
-    const AGENTFS_IOCTL_CMD: u32 = 0xD000_4146;
+    // WinFSP requires a control code with custom DeviceType bit 0x8000 set and METHOD_BUFFERED.
+    // Equivalent to CTL_CODE(0x8000, 0x800, METHOD_BUFFERED, FILE_ANY_ACCESS).
+    const AGENTFS_IOCTL_CMD: u32 = 0x8000_2000;
     let mut bytes_returned = 0u32;
     let result = unsafe {
         DeviceIoControl(

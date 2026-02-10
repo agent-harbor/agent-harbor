@@ -1796,7 +1796,9 @@ mod fuse {
     #[cfg(unix)]
     const AGENTFS_IOCTL_CMD: libc::c_ulong = 0xD000_4146;
     #[cfg(target_os = "windows")]
-    const AGENTFS_IOCTL_CMD: u32 = 0xD000_4146;
+    // WinFSP requires a control code with custom DeviceType bit 0x8000 set and METHOD_BUFFERED.
+    // Equivalent to CTL_CODE(0x8000, 0x800, METHOD_BUFFERED, FILE_ANY_ACCESS).
+    const AGENTFS_IOCTL_CMD: u32 = 0x8000_2000;
 
     #[derive(Clone)]
     pub struct ControlClient {

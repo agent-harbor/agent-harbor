@@ -11,7 +11,9 @@ use clap::Parser;
 
 #[cfg(target_os = "windows")]
 use {
-    agentfs_core::{BranchId, FsCore, HandleId, OpenOptions, PID, ShareMode},
+    agentfs_core::{BranchId, FsCore, FsError, HandleId, OpenOptions, PID, ShareMode},
+    agentfs_proto::{validate_request, BranchInfo, Request, Response, SnapshotInfo},
+    ssz::{Decode, Encode},
     std::{
         ffi::c_void,
         path::{Component, Path, PathBuf},
@@ -34,8 +36,9 @@ use {
 #[cfg(target_os = "windows")]
 use windows_sys::Win32::{
     Foundation::{
-        STATUS_ACCESS_DENIED, STATUS_INVALID_DEVICE_REQUEST, STATUS_NOT_A_DIRECTORY,
-        STATUS_NOT_SUPPORTED, STATUS_OBJECT_NAME_COLLISION, STATUS_OBJECT_NAME_NOT_FOUND,
+        STATUS_ACCESS_DENIED, STATUS_BUFFER_TOO_SMALL, STATUS_INVALID_DEVICE_REQUEST,
+        STATUS_NOT_A_DIRECTORY, STATUS_NOT_SUPPORTED, STATUS_OBJECT_NAME_COLLISION,
+        STATUS_OBJECT_NAME_NOT_FOUND,
     },
     Storage::FileSystem::{
         FILE_APPEND_DATA, FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_DIRECTORY, FILE_READ_DATA,
@@ -48,6 +51,11 @@ struct Args {
     /// Drive letter to mount (e.g. X:)
     mount_point: String,
 }
+
+#[cfg(target_os = "windows")]
+// WinFSP requires a control code with custom DeviceType bit 0x8000 set and METHOD_BUFFERED.
+// Equivalent to CTL_CODE(0x8000, 0x800, METHOD_BUFFERED, FILE_ANY_ACCESS).
+const AGENTFS_IOCTL_CMD: u32 = 0x8000_2000;
 
 #[cfg(target_os = "windows")]
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -260,6 +268,163 @@ impl AgentFsWinFsp {
         }
     }
 
+    fn fs_error_to_errno(err: &FsError) -> u32 {
+        match err {
+            FsError::NotFound => 2,               // ENOENT
+            FsError::AlreadyExists => 17,         // EEXIST
+            FsError::AccessDenied => 13,          // EACCES
+            FsError::OperationNotPermitted => 1,  // EPERM
+            FsError::InvalidArgument => 22,       // EINVAL
+            FsError::Busy => 16,                  // EBUSY
+            _ => 5,                               // EIO
+        }
+    }
+
+    fn extract_framed_payload(data: &[u8]) -> Result<&[u8], FspError> {
+        if data.len() < 4 {
+            return Err(FspError::NTSTATUS(STATUS_INVALID_DEVICE_REQUEST));
+        }
+        let mut len_bytes = [0u8; 4];
+        len_bytes.copy_from_slice(&data[..4]);
+        let payload_len = u32::from_le_bytes(len_bytes) as usize;
+        let end = 4 + payload_len;
+        if payload_len == 0 || end > data.len() {
+            return Err(FspError::NTSTATUS(STATUS_INVALID_DEVICE_REQUEST));
+        }
+        Ok(&data[4..end])
+    }
+
+    fn frame_response_bytes(mut payload: Vec<u8>) -> Vec<u8> {
+        let mut framed = Vec::with_capacity(payload.len() + 4);
+        framed.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        framed.append(&mut payload);
+        framed
+    }
+
+    fn handle_control_request(&self, input: &[u8]) -> WinFspResult<Vec<u8>> {
+        let payload = Self::extract_framed_payload(input)?;
+        let request = Request::from_ssz_bytes(payload)
+            .map_err(|_| FspError::NTSTATUS(STATUS_INVALID_DEVICE_REQUEST))?;
+
+        if let Err(err) = validate_request(&request) {
+            let response = Response::error(err.to_string(), Some(22));
+            return Ok(Self::frame_response_bytes(response.as_ssz_bytes()));
+        }
+
+        match request {
+            Request::SnapshotCreate((_, req)) => {
+                let name = req.name.as_ref().map(|n| String::from_utf8_lossy(n).to_string());
+                match self.core.snapshot_create(name.as_deref()) {
+                    Ok(snapshot_id) => {
+                        let snapshots = self.core.snapshot_list();
+                        let name = snapshots
+                            .iter()
+                            .find(|(id, _)| *id == snapshot_id)
+                            .and_then(|(_, snapshot_name)| snapshot_name.clone());
+                        let response = Response::snapshot_create(SnapshotInfo {
+                            id: snapshot_id.to_string().into_bytes(),
+                            name: name.map(|n| n.into_bytes()),
+                        });
+                        Ok(Self::frame_response_bytes(response.as_ssz_bytes()))
+                    }
+                    Err(err) => {
+                        let response =
+                            Response::error(format!("{:?}", err), Some(Self::fs_error_to_errno(&err)));
+                        Ok(Self::frame_response_bytes(response.as_ssz_bytes()))
+                    }
+                }
+            }
+            Request::SnapshotList(_) => {
+                let snapshots = self.core.snapshot_list();
+                let infos: Vec<SnapshotInfo> = snapshots
+                    .into_iter()
+                    .map(|(id, name)| SnapshotInfo {
+                        id: id.to_string().into_bytes(),
+                        name: name.map(|n| n.into_bytes()),
+                    })
+                    .collect();
+                let response = Response::snapshot_list(infos);
+                Ok(Self::frame_response_bytes(response.as_ssz_bytes()))
+            }
+            Request::BranchCreate((_, req)) => {
+                let from = String::from_utf8_lossy(&req.from);
+                let snapshot_id = from
+                    .parse()
+                    .map_err(|_| FspError::NTSTATUS(STATUS_INVALID_DEVICE_REQUEST))?;
+                let name = req.name.as_ref().map(|n| String::from_utf8_lossy(n).to_string());
+                match self.core.branch_create_from_snapshot(snapshot_id, name.as_deref()) {
+                    Ok(branch_id) => {
+                        let branches = self.core.branch_list();
+                        let branch = branches
+                            .iter()
+                            .find(|b| b.id == branch_id)
+                            .ok_or(FspError::NTSTATUS(STATUS_INVALID_DEVICE_REQUEST))?;
+                        let response = Response::branch_create(BranchInfo {
+                            id: branch.id.to_string().into_bytes(),
+                            name: branch.name.clone().map(|n| n.into_bytes()),
+                            parent: branch
+                                .parent
+                                .map(|p| p.to_string())
+                                .unwrap_or_default()
+                                .into_bytes(),
+                        });
+                        Ok(Self::frame_response_bytes(response.as_ssz_bytes()))
+                    }
+                    Err(err) => {
+                        let response =
+                            Response::error(format!("{:?}", err), Some(Self::fs_error_to_errno(&err)));
+                        Ok(Self::frame_response_bytes(response.as_ssz_bytes()))
+                    }
+                }
+            }
+            Request::BranchDelete((_, req)) => {
+                let branch = String::from_utf8_lossy(&req.branch);
+                let branch_id = branch
+                    .parse::<BranchId>()
+                    .map_err(|_| FspError::NTSTATUS(STATUS_INVALID_DEVICE_REQUEST))?;
+                match self.core.branch_delete(branch_id, req.force) {
+                    Ok(bytes_reclaimed) => {
+                        let response = Response::branch_delete(req.branch, bytes_reclaimed);
+                        Ok(Self::frame_response_bytes(response.as_ssz_bytes()))
+                    }
+                    Err(err) => {
+                        let response =
+                            Response::error(format!("{:?}", err), Some(Self::fs_error_to_errno(&err)));
+                        Ok(Self::frame_response_bytes(response.as_ssz_bytes()))
+                    }
+                }
+            }
+            Request::BranchList(_) => {
+                let branches = self.core.branch_list();
+                let infos: Vec<BranchInfo> = branches
+                    .into_iter()
+                    .map(|branch| BranchInfo {
+                        id: branch.id.to_string().into_bytes(),
+                        name: branch.name.map(|n| n.into_bytes()),
+                        parent: branch
+                            .parent
+                            .map(|p| p.to_string())
+                            .unwrap_or_default()
+                            .into_bytes(),
+                    })
+                    .collect();
+                let response = Response::branch_list(infos);
+                Ok(Self::frame_response_bytes(response.as_ssz_bytes()))
+            }
+            Request::BranchBind((_, _)) | Request::BranchUnbind((_, _)) => {
+                let response = Response::error(
+                    "Branch bind operations are not supported in WinFSP path mode".to_string(),
+                    Some(95),
+                );
+                Ok(Self::frame_response_bytes(response.as_ssz_bytes()))
+            }
+            _ => {
+                let response = Response::error("Unsupported operation".to_string(), Some(95));
+                Ok(Self::frame_response_bytes(response.as_ssz_bytes()))
+            }
+        }
+    }
+
     fn list_virtual_root(&self, buffer: &mut [u8]) -> WinFspResult<u32> {
         let mut cursor = 0;
 
@@ -449,6 +614,7 @@ impl FileSystemContext for AgentFsWinFsp {
                 })
             }
             ResolvedPath::ControlFile => {
+                info!(path = %file_name.to_string_lossy(), "opening control file");
                 file_info.as_mut().file_attributes = FILE_ATTRIBUTE_ARCHIVE;
                 Ok(FileContext {
                     handle_id: None,
@@ -762,8 +928,35 @@ impl FileSystemContext for AgentFsWinFsp {
         Ok(())
     }
 
-    fn control(&self, _context: &Self::FileContext, _control_code: u32, _input: &[u8], _output: &mut [u8]) -> WinFspResult<u32> {
-        Err(FspError::NTSTATUS(STATUS_NOT_SUPPORTED))
+    fn control(&self, context: &Self::FileContext, control_code: u32, input: &[u8], output: &mut [u8]) -> WinFspResult<u32> {
+        // Route control requests by handle identity instead of path text.
+        // For the control pseudo-file we always create a non-directory context
+        // with no backing core handle.
+        let is_control_handle = context.handle_id.is_none() && !context.is_dir;
+        info!(
+            path = %context.path,
+            code = control_code,
+            input_len = input.len(),
+            output_len = output.len(),
+            is_control_handle,
+            "control request"
+        );
+
+        if !is_control_handle {
+            return Err(FspError::NTSTATUS(STATUS_INVALID_DEVICE_REQUEST));
+        }
+
+        if control_code != AGENTFS_IOCTL_CMD {
+            info!(code = control_code, expected = AGENTFS_IOCTL_CMD, "unexpected control code");
+            return Err(FspError::NTSTATUS(STATUS_INVALID_DEVICE_REQUEST));
+        }
+
+        let response = self.handle_control_request(input)?;
+        if response.len() > output.len() {
+            return Err(FspError::NTSTATUS(STATUS_BUFFER_TOO_SMALL));
+        }
+        output[..response.len()].copy_from_slice(&response);
+        Ok(response.len() as u32)
     }
 
     fn get_security(&self, _context: &Self::FileContext, _security_descriptor: Option<&mut [c_void]>) -> WinFspResult<u64> {
