@@ -7,12 +7,11 @@
 # It depends on agent-harbor-fs for FUSE mount support and nodejs for claude-code-acp.
 #
 # Contents:
-#   /usr/bin/ah                        - Agent Harbor CLI
-#   /usr/bin/ah-fs-snapshots-daemon    - Filesystem snapshot daemon
+#   /usr/bin/ah                        - Agent Harbor CLI (musl static)
+#   /usr/bin/ah-fs-snapshots-daemon    - Filesystem snapshot daemon (musl static)
 #   /usr/bin/codex                     - OpenAI Codex CLI
 #   /usr/bin/codex-acp                 - Codex with ACP support
 #   /usr/bin/claude-code-acp           - Claude Code with ACP support (Node.js)
-#   /usr/lib/agent-harbor/libseccomp.so.2 - Bundled libseccomp
 #   /usr/lib/agent-harbor/claude-code-acp/ - Claude Code npm package
 #
 # Build with:
@@ -87,13 +86,8 @@ contents:
     file_info:
       mode: 0644
 
-  # Bundled libraries (not commonly available on older distros)
-  - src: ${LIBDIR}/libseccomp.so.2
-    dst: /usr/lib/agent-harbor/libseccomp.so.2
-    file_info:
-      mode: 0644
+  # Note: No bundled libraries needed - musl static binaries are self-contained
 
-# Set library path for binaries that need bundled libs
 scripts:
   postinstall: ${SCRIPTS_DIR}/postinstall.sh
   preremove: ${SCRIPTS_DIR}/preremove.sh
