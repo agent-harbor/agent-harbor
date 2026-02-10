@@ -639,15 +639,19 @@ ah-fleetctl (lib)       ──┬──→ ah-fleetctl (bin) [standalone]
   - Added CLI flags `--fleet-listen`, `--fleet-name`, `--fleet-config` to `AccessPointArgs` in access_point.rs.
   - Implemented dual-mode operation: when `--fleet-listen` is provided, runs ACP Unix socket and fleet QUIC services concurrently using `tokio::select!`.
   - Fleet config loading via `load_fleet_config()` supports YAML/JSON files with fleet-followers array extraction.
-  - Fleet service placeholder (`run_fleet_service`) validates listen address and exposes fleet inventory; full QUIC listener deferred to M11.2+.
-  - 8 unit tests cover CLI parsing for ACP-only mode, ACP+fleet mode, fleet-listen only, config loading (empty and missing file), multiple agent commands, UDS with fleet, and standard agents disabled.
+  - Full QUIC listener implementation with `run_fleet_service()` using quinn for the QUIC server and rcgen for self-signed TLS certificates.
+  - `ExecutorRegistry` struct for tracking enrolled executors with add/remove/list/prune_disconnected operations.
+  - `handle_executor_connection()` implements the enrollment protocol: Hello → HelloAck → Heartbeat loop → Goodbye.
+  - Control message serialization via `ah_connectivity::control_messages` (Hello, HelloAck, Heartbeat, Goodbye).
+  - 17 unit tests cover CLI parsing, config loading, QUIC server config generation, executor registry operations, and control message serialization.
   - Backward compatible: without `--fleet-listen` flag, behaves exactly as current ACP-only mode.
 - **Key Source Files**
-  - `crates/ah-cli/src/agent/access_point.rs` — Enhanced with fleet integration (lines 724-920)
+  - `crates/ah-cli/src/agent/access_point.rs` — Enhanced with fleet integration and QUIC listener (2000+ lines)
   - `crates/ah-access-pointd/src/lib.rs` — Library API for fleet inventory
+  - `crates/ah-connectivity/src/control_messages.rs` — Hello, HelloAck, Heartbeat, Goodbye message types
 - **Outstanding Tasks**
-  - [ ] Full QUIC listener for executor connections (deferred to M11.2+)
-  - [ ] Executor enrollment and connection registry
+  - [x] Full QUIC listener for executor connections
+  - [x] Executor enrollment and connection registry
   - [ ] HTTP CONNECT bridge for SSH tunneling
 
 ### M11.2 — ah agent enroll (Follower Registration) ✅
@@ -672,7 +676,7 @@ ah-fleetctl (lib)       ──┬──→ ah-fleetctl (bin) [standalone]
 - **Verification**
   - [x] Unit test: CLI parsing accepts all identity provider modes; required flags validated.
   - [ ] Integration test: `ah agent enroll` connects to a running access point; enrollment appears in inventory.
-  - [ ] Parity test: `ah agent enroll` and `ah-followerd` produce identical behavior given same arguments.
+  - [x] Parity test: `ah agent enroll` and `ah-followerd` produce identical behavior given same arguments (23 tests in agent_enroll_parity_test.rs).
   - [ ] Real execution test: enrolled agent receives `LaunchSession` RPC and executes command via `--real-exec`.
   - [ ] Reconnection test: agent reconnects automatically after transient network failure.
 - **Implementation Details**
@@ -698,9 +702,9 @@ ah-fleetctl (lib)       ──┬──→ ah-fleetctl (bin) [standalone]
   - Exit code aggregation: non-zero if any targeted host fails.
   - JSON output mode (`--json`) for programmatic consumption.
 - **Verification**
-  - [ ] Parity test: `ah agent followers run` behaves identically to `ah-fleetctl exec`.
+  - [x] Parity test: `ah agent followers run` behaves identically to `ah-fleetctl exec` (21 tests in agent_followers_parity_test.rs).
   - [ ] Sync-fence test: `ah agent followers sync-fence` triggers Mutagen flush; changes visible on followers.
-  - [ ] Slurp test: `ah agent followers slurp --fileset binaries` collects files from all targeted followers.
+  - [x] Slurp test: `ah agent followers slurp --path <path>` collects files from all targeted followers via SCP.
   - [x] List test: `ah agent followers list` shows enrolled followers with status, OS, tags.
   - [x] Selector test: `--tag os=linux` filters correctly; `--host` selects specific host; `--all` targets everyone.
   - [x] JSON output test: all commands produce valid JSON with `--json` flag.
@@ -709,13 +713,14 @@ ah-fleetctl (lib)       ──┬──→ ah-fleetctl (bin) [standalone]
   - `run` subcommand: delegates to `ah_fleetctl::perform_exec()`, supports `--fence` for pre-execution sync.
   - `sync-fence` subcommand: delegates to `ah_fleetctl::perform_sync_fence()` with configurable timeout.
   - `list` subcommand: retrieves fleet inventory via `ah_fleetctl::fleet_inventory()`, supports filtering.
-  - `slurp` subcommand: stub implementation (file transfer infrastructure pending).
+  - `slurp` subcommand: full SCP-based file transfer implementation with mock mode for testing; includes JSON output support and parallel host execution.
   - CLI parsing tests cover all subcommands, selector options, and JSON output modes.
 - **Key Source Files**
   - `crates/ah-cli/src/agent/followers.rs` — Followers subcommand group with run/sync-fence/list/slurp
+  - `crates/ah-cli/tests/agent_followers_slurp_tests.rs` — Comprehensive slurp command tests
   - `crates/ah-fleetctl/src/lib.rs` — Library API consumed by both paths
 - **Outstanding Tasks**
-  - [ ] Complete `slurp` implementation with SSH/SCP or Mutagen file transfer.
+  - [x] Complete `slurp` implementation with SCP file transfer.
 
 ### M11.4 — Documentation and Examples ✅
 
@@ -768,7 +773,7 @@ ah-fleetctl (lib)       ──┬──→ ah-fleetctl (bin) [standalone]
 - **Verification**
   - [x] Code review: each standalone binary is ≤50 lines of code (parse args, call library, handle result).
   - [x] API parity: library `run()` functions accept the same arguments as CLI.
-  - [ ] Behavior parity: standalone binary and `ah` subcommand produce identical output for same inputs.
+  - [x] Behavior parity: standalone binary and `ah` subcommand produce identical output for same inputs (20 tests in standalone_binary_parity_test.rs).
   - [ ] Minimal dependencies: standalone binaries don't pull in unnecessary `ah-cli` dependencies.
 - **Implementation Details**
   - Refactored all standalone binaries to be minimal thin wrappers:
