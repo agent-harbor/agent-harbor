@@ -116,6 +116,11 @@ pub enum AgentCommands {
     Sandbox(sandbox::SandboxRunArgs),
     #[cfg(unix)]
     AccessPoint(agent::access_point::AccessPointArgs),
+    /// Enroll this host as a follower with a remote access point.
+    ///
+    /// Establishes a persistent QUIC connection to the access point and
+    /// maintains it to receive and execute RPC commands.
+    Enroll(agent::enroll::EnrollArgs),
     Start(agent::start::AgentStartArgs),
     /// List available models for an agent
     Models(agent::models::AgentModelsArgs),
