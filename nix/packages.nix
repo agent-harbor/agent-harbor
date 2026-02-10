@@ -18,6 +18,12 @@
     let
       inherit (pkgs.stdenv.hostPlatform) isLinux;
 
+      # Import AI coding agents musl builds (for cross-distro compatibility)
+      aiMuslBuilds = import ./ai-coding-agents-musl.nix {
+        inherit pkgs;
+        codexInput = inputs'.codex;
+      };
+
       # Rust workspace source files
       fs = pkgs.lib.fileset;
       rustWorkspaceFiles = fs.unions [
@@ -441,37 +447,28 @@
       #
       # Uses the musl static build for maximum portability - no glibc version dependencies.
       # Note: FUSE binaries still require libfuse3 to be installed on the target system.
-      agentfs-fuse-portable =
-        pkgs.runCommand "agentfs-fuse-portable"
-          { }
-          ''
-            mkdir -p $out/bin
-            # Use the musl static build - fully self-contained, no glibc dependency
-            cp ${agentfs-fuse-musl}/bin/agentfs-fuse $out/bin/agentfs-fuse
-          '';
+      agentfs-fuse-portable = pkgs.runCommand "agentfs-fuse-portable" { } ''
+        mkdir -p $out/bin
+        # Use the musl static build - fully self-contained, no glibc dependency
+        cp ${agentfs-fuse-musl}/bin/agentfs-fuse $out/bin/agentfs-fuse
+      '';
 
       # Portable ah CLI binary for non-Nix Linux systems
       # Uses the musl static build for maximum portability - no glibc version dependencies.
       # The binary is fully self-contained with libseccomp statically linked.
-      ah-portable =
-        pkgs.runCommand "ah-portable"
-          { }
-          ''
-            mkdir -p $out/bin
-            # Use the musl static build - fully self-contained, no external dependencies
-            cp ${ah-musl}/bin/ah $out/bin/ah
-          '';
+      ah-portable = pkgs.runCommand "ah-portable" { } ''
+        mkdir -p $out/bin
+        # Use the musl static build - fully self-contained, no external dependencies
+        cp ${ah-musl}/bin/ah $out/bin/ah
+      '';
 
       # Portable ah-fs-snapshots-daemon binary for non-Nix Linux systems
       # Uses the musl static build for maximum portability - no glibc version dependencies.
-      ah-fs-snapshots-daemon-portable =
-        pkgs.runCommand "ah-fs-snapshots-daemon-portable"
-          { }
-          ''
-            mkdir -p $out/bin
-            # Use the musl static build - fully self-contained, no external dependencies
-            cp ${ah-fs-snapshots-daemon-musl}/bin/ah-fs-snapshots-daemon $out/bin/ah-fs-snapshots-daemon
-          '';
+      ah-fs-snapshots-daemon-portable = pkgs.runCommand "ah-fs-snapshots-daemon-portable" { } ''
+        mkdir -p $out/bin
+        # Use the musl static build - fully self-contained, no external dependencies
+        cp ${ah-fs-snapshots-daemon-musl}/bin/ah-fs-snapshots-daemon $out/bin/ah-fs-snapshots-daemon
+      '';
 
       # ==========================================================================
       # M16: Third-Party AI Coding Agents for Bundled Packages
@@ -508,59 +505,19 @@
       # ==========================================================================
       # These derivations create portable versions of AI coding tools that can run
       # on standard Linux distributions without requiring the Nix store.
-      # They use patchelf to:
-      #   1. Set the interpreter to /lib64/ld-linux-x86-64.so.2 (standard location)
-      #   2. Remove Nix store rpath references
       #
-      # The resulting binaries have minimal dependencies (glibc, libgcc_s) that are
-      # available on all major Linux distributions (Ubuntu, Debian, Fedora, etc.).
+      # For codex and codex-acp, we use musl static builds for maximum portability.
+      # These binaries are fully statically linked and work on any Linux distribution
+      # regardless of glibc version (Ubuntu, Debian, Fedora, RockyLinux, AlmaLinux, etc.)
       # ==========================================================================
 
-      # Portable codex binary (from codex-rs)
-      codex-portable =
-        pkgs.runCommand "codex-portable"
-          {
-            nativeBuildInputs = [ pkgs.patchelf ];
-            codex = inputs'.codex.packages.codex-rs;
-          }
-          ''
-            mkdir -p $out/bin
+      # Portable codex binary (musl static build)
+      # Fully static binary with no glibc dependencies.
+      codex-portable = aiMuslBuilds.codex-portable-musl;
 
-            # Copy the codex binary
-            cp $codex/bin/codex $out/bin/codex
-            chmod +w $out/bin/codex
-
-            # Patch the interpreter to use the standard system dynamic linker
-            patchelf --set-interpreter /lib64/ld-linux-x86-64.so.2 $out/bin/codex
-
-            # Remove rpath references to Nix store paths
-            patchelf --remove-rpath $out/bin/codex || true
-
-            chmod -w $out/bin/codex
-          '';
-
-      # Portable codex-acp binary
-      codex-acp-portable =
-        pkgs.runCommand "codex-acp-portable"
-          {
-            nativeBuildInputs = [ pkgs.patchelf ];
-            codexAcp = inputs'.nix-ai-tools.packages.codex-acp;
-          }
-          ''
-            mkdir -p $out/bin
-
-            # Copy the codex-acp binary
-            cp $codexAcp/bin/codex-acp $out/bin/codex-acp
-            chmod +w $out/bin/codex-acp
-
-            # Patch the interpreter to use the standard system dynamic linker
-            patchelf --set-interpreter /lib64/ld-linux-x86-64.so.2 $out/bin/codex-acp
-
-            # Remove rpath references to Nix store paths
-            patchelf --remove-rpath $out/bin/codex-acp || true
-
-            chmod -w $out/bin/codex-acp
-          '';
+      # Portable codex-acp binary (musl static build)
+      # Fully static binary with no glibc dependencies.
+      codex-acp-portable = aiMuslBuilds.codex-acp-portable-musl;
 
       # claude-code-acp portable package for lightweight Linux packaging.
       # Unlike codex and codex-acp (which are ELF binaries), claude-code-acp is a
@@ -998,6 +955,9 @@
         # M14: Admin Dashboard Backend API for tenant management
         ah-admin-api = ah-admin-api-binary;
         ah-fs-snapshots-daemon-musl = ah-fs-snapshots-daemon-musl;
+        # AI coding agents musl builds
+        codex-musl = aiMuslBuilds.codex-musl;
+        codex-acp-musl = aiMuslBuilds.codex-acp-musl;
       }
       // lib.optionalAttrs (isLinux && yaml-automation-runner != null) {
         yaml-automation-runner = yaml-automation-runner;
