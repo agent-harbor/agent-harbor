@@ -131,7 +131,8 @@ test_fs_package() {
       set -euo pipefail
 
       echo "[1/4] Installing agent-harbor-fs.rpm..."
-      rpm -i /pkg/agent-harbor-fs.rpm
+      # Use dnf to install, which handles dependency resolution automatically
+      dnf install -y /pkg/agent-harbor-fs.rpm
       echo "      Package installed successfully."
       echo ""
 
@@ -214,7 +215,8 @@ test_cli_package() {
       set -euo pipefail
 
       echo "[1/9] Installing agent-harbor-cli.rpm..."
-      rpm -i /pkg/agent-harbor-cli.rpm
+      # Use dnf to install, which handles dependency resolution automatically
+      dnf install -y /pkg/agent-harbor-cli.rpm
       echo "      Package installed successfully."
       echo ""
 
@@ -409,7 +411,8 @@ test_combined_package() {
       set -euo pipefail
 
       echo "[1/9] Installing agent-harbor.rpm..."
-      rpm -i /pkg/agent-harbor.rpm
+      # Use dnf to install, which handles dependency resolution automatically
+      dnf install -y /pkg/agent-harbor.rpm
       echo "      Package installed successfully."
       echo ""
 
@@ -687,7 +690,8 @@ test_single_package() {
     PACKAGE_TYPE="${PACKAGE_TYPE:-full}"
 
     echo "[1/5] Installing .rpm package..."
-    rpm -i /pkg/agent-harbor.rpm
+    # Use dnf to install, which handles dependency resolution automatically
+    dnf install -y /pkg/agent-harbor.rpm
     echo "      Package installed successfully."
     echo ""
 
