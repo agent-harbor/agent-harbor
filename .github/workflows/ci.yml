@@ -460,7 +460,8 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: linux-packages
-          # Downloads to project root, preserving dist/ structure from upload
+          # upload-artifact strips the dist/ prefix, so download to dist/
+          path: dist
 
       - name: Setup Nix
         uses: metacraft-labs/nixos-modules/.github/setup-nix@main
@@ -506,7 +507,8 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: linux-packages
-          # Downloads to project root, preserving dist/ structure from upload
+          # upload-artifact strips the dist/ prefix, so download to dist/
+          path: dist
 
       - name: Setup Nix
         uses: metacraft-labs/nixos-modules/.github/setup-nix@main
