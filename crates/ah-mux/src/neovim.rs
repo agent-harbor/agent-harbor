@@ -231,13 +231,12 @@ end
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ci_skip_tracker::skip_if_binary_unavailable;
 
     /// Verifies that version() returns a valid version string when Neovim is available.
     #[test]
-    fn test_version_returns_value() {
-        if !NeovimMultiplexer::is_available() {
-            return;
-        }
+    fn test_version_returns_value() -> anyhow::Result<()> {
+        skip_if_binary_unavailable!("nvim", "Neovim binary required for mux version test");
 
         // Test that version() returns Some value when neovim is available
         // This is a simple sanity check that the function works
@@ -255,5 +254,7 @@ mod tests {
             v.chars().any(|c| c.is_numeric()),
             "version should contain numbers"
         );
+
+        Ok(())
     }
 }

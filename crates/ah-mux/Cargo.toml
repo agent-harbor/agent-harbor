@@ -66,3 +66,4 @@ serde_json = "1.0"
 tokio-test = "0.4"
 tracing-subscriber = { workspace = true }
 vt100 = { workspace = true }
+which = { workspace = true }

@@ -952,9 +952,10 @@ impl TestMultiplexer for KittyMultiplexer {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(windows)))]
 mod tests {
     use super::*;
+    use ci_skip_tracker::skip_void;
     use std::path::Path;
     use std::sync::Mutex;
     use std::thread;
@@ -1116,7 +1117,7 @@ mod tests {
     }
 
     /// Stop the test Kitty instance
-    #[cfg(test)]
+    #[cfg(all(test, not(windows)))]
     fn stop_test_kitty() {
         let mut kitty_guard = TEST_KITTY.lock().unwrap();
         if let Some(mut child) = kitty_guard.take() {
@@ -1134,7 +1135,7 @@ mod tests {
         let _guard = setup_test_home_with_config(test_config);
 
         if !KittyMultiplexer::default().is_available() {
-            return;
+            skip_void!("kitty binary not available");
         }
 
         {
@@ -1175,7 +1176,7 @@ mod tests {
         match result {
             Err(MuxError::ConfigurationError(error_msg)) => {
                 if error_msg.contains("not installed") {
-                    return;
+                    skip_void!("kitty binary not available");
                 }
                 // The error message should contain all the configuration issues
                 assert!(
@@ -1257,7 +1258,7 @@ mod tests {
         match result {
             Err(MuxError::ConfigurationError(error_msg)) => {
                 if error_msg.contains("not installed") {
-                    return;
+                    skip_void!("kitty binary not available");
                 }
                 // Should mention all missing configuration items
                 assert!(
