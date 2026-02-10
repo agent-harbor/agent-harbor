@@ -13,11 +13,13 @@
 
 use ah_acp_bridge::parsing::is_terminal_create;
 use ah_acp_bridge::{default_uds_path, ensure_uds_parent};
+use ah_access_pointd::{FleetInventory, inventory_snapshot};
 use ah_agents::agent_init::{AgentInitConfig, spawn_and_initialize};
 use ah_agents::message_router::{MessageRoutingContext, spawn_message_router_task};
 use ah_agents::session_entry::UnifiedSessionEntry;
 use ah_agents::shared_process::SharedAgentProcess;
 use ah_agents::terminal_interceptor::{AccessPointHandler, intercept_terminal_create_with_handler};
+use ah_config_types::fleetctl::FleetFollowers;
 use ah_core::task_manager::SessionEvent;
 use ah_domain_types::{AcpLaunchCommand, AgentSoftware, SessionState};
 use anyhow::{Context, Result, bail};
@@ -716,6 +718,21 @@ pub struct AccessPointArgs {
         value_name = "BOOL"
     )]
     pub acp_standard_agents: bool,
+
+    // --- Fleet service flags (M11.1) ---
+    /// Address to listen for fleet executor connections (e.g., "0.0.0.0:4433").
+    /// When provided, enables fleet services alongside ACP.
+    #[arg(long = "fleet-listen")]
+    pub fleet_listen: Option<String>,
+
+    /// Fleet name for this access point (used in inventory responses).
+    #[arg(long = "fleet-name")]
+    pub fleet_name: Option<String>,
+
+    /// Path to fleet configuration file (YAML/JSON).
+    /// Contains fleet follower definitions for inventory resolution.
+    #[arg(long = "fleet-config")]
+    pub fleet_config: Option<PathBuf>,
 }
 
 impl AccessPointArgs {
@@ -753,6 +770,61 @@ impl AccessPointArgs {
             cleanup_stale_sessions(registry_cleanup).await;
         });
 
+        // If fleet services are enabled, start them concurrently with ACP
+        if let Some(fleet_listen_addr) = &self.fleet_listen {
+            info!(
+                fleet_listen = %fleet_listen_addr,
+                fleet_name = ?self.fleet_name,
+                fleet_config = ?self.fleet_config,
+                "Fleet services enabled"
+            );
+
+            // Load fleet configuration if provided
+            let fleet_config = self.load_fleet_config()?;
+            let fleet_name = self.fleet_name.clone().unwrap_or_else(|| "default".to_string());
+
+            // Create fleet inventory from configuration
+            let inventory = inventory_snapshot(&fleet_name, &fleet_config);
+            info!(
+                fleet = %inventory.fleet,
+                host_count = inventory.hosts.len(),
+                "Fleet inventory initialized"
+            );
+
+            // Share inventory for fleet service handlers
+            let fleet_inventory = Arc::new(RwLock::new(inventory));
+
+            // Run ACP and fleet services concurrently
+            let acp_future = self.run_acp_loop(listener, agents, idx, registry, agent_pool);
+            let fleet_future = self.run_fleet_service(fleet_listen_addr.clone(), fleet_inventory);
+
+            // Use tokio::select! to run both services concurrently
+            // Either service failing will cause the access point to shut down
+            tokio::select! {
+                result = acp_future => {
+                    error!("ACP service terminated unexpectedly");
+                    result
+                }
+                result = fleet_future => {
+                    error!("Fleet service terminated unexpectedly");
+                    result
+                }
+            }
+        } else {
+            // ACP-only mode (backward compatible)
+            self.run_acp_loop(listener, agents, idx, registry, agent_pool).await
+        }
+    }
+
+    /// Run the ACP Unix socket listener loop
+    async fn run_acp_loop(
+        &self,
+        listener: UnixListener,
+        agents: Arc<Vec<AgentDescriptor>>,
+        idx: Arc<Mutex<usize>>,
+        registry: SessionRegistry,
+        agent_pool: AgentProcessPool,
+    ) -> Result<()> {
         loop {
             let (stream, _) = listener.accept().await?;
             let cmds = agents.clone();
@@ -766,6 +838,83 @@ impl AccessPointArgs {
                 }
             });
         }
+    }
+
+    /// Load fleet configuration from the provided config file path
+    fn load_fleet_config(&self) -> Result<Vec<FleetFollowers>> {
+        match &self.fleet_config {
+            Some(config_path) => {
+                let content = std::fs::read_to_string(config_path)
+                    .with_context(|| format!("read fleet config from {}", config_path.display()))?;
+
+                // Try YAML first (which is a superset of JSON)
+                let config: serde_json::Value = serde_yaml::from_str(&content)
+                    .with_context(|| format!("parse fleet config from {}", config_path.display()))?;
+
+                // Extract fleet-followers array from config
+                let followers = config
+                    .get("fleet-followers")
+                    .cloned()
+                    .unwrap_or_else(|| serde_json::json!([]));
+
+                serde_json::from_value(followers)
+                    .context("deserialize fleet-followers from config")
+            }
+            None => {
+                // No config file provided, return empty configuration
+                // This will cause inventory_snapshot to use default fallback behavior
+                Ok(Vec::new())
+            }
+        }
+    }
+
+    /// Run the fleet service for executor enrollment and inventory queries
+    ///
+    /// This is a placeholder implementation that will be expanded in future milestones
+    /// to include full QUIC-based executor enrollment. For now, it provides:
+    /// - Fleet inventory exposure via shared state
+    /// - Logging of fleet service status
+    ///
+    /// Future enhancements (M11.2+):
+    /// - QUIC listener for executor connections
+    /// - Executor enrollment and connection registry
+    /// - HTTP CONNECT bridge for SSH tunneling
+    async fn run_fleet_service(
+        &self,
+        listen_addr: String,
+        fleet_inventory: Arc<RwLock<FleetInventory>>,
+    ) -> Result<()> {
+        // Log the fleet inventory on startup
+        {
+            let inventory = fleet_inventory.read().await;
+            debug!(
+                fleet = %inventory.fleet,
+                hosts = ?inventory.hosts.iter().map(|h| &h.name).collect::<Vec<_>>(),
+                "Fleet inventory available"
+            );
+        }
+
+        // Parse the listen address to validate it
+        let _parsed_addr: std::net::SocketAddr = listen_addr
+            .parse()
+            .with_context(|| format!("parse fleet listen address: {}", listen_addr))?;
+
+        info!(
+            listen_addr = %listen_addr,
+            "Fleet service ready (inventory-only mode)"
+        );
+
+        // For M11.1, the fleet service is a placeholder that exposes the inventory
+        // and logs readiness. Full QUIC listener implementation will be added in M11.2+.
+        //
+        // To keep the service running without blocking, we create an infinite future
+        // that can be cancelled when the access point shuts down.
+        //
+        // Future implementation will replace this with:
+        // - quinn::Endpoint::server() for QUIC listener
+        // - Connection accept loop for executor enrollment
+        // - Control message handling using ah_connectivity::control_messages
+        std::future::pending::<Result<()>>().await
     }
 }
 
@@ -1568,4 +1717,146 @@ async fn send_invalid_request(
     });
     client_writer.send(err.to_string()).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    /// Test container for parsing AccessPointArgs via clap
+    #[derive(Parser, Debug)]
+    struct TestCli {
+        #[command(flatten)]
+        args: AccessPointArgs,
+    }
+
+    #[test]
+    fn test_parse_acp_only_mode() {
+        // ACP-only mode (backward compatible, no fleet flags)
+        let cli = TestCli::parse_from(["test", "--acp-agent-cmd", "mock-agent --scenario foo.yaml"]);
+
+        assert!(cli.args.fleet_listen.is_none());
+        assert!(cli.args.fleet_name.is_none());
+        assert!(cli.args.fleet_config.is_none());
+        assert_eq!(cli.args.acp_agent_cmd.len(), 1);
+        assert!(cli.args.acp_standard_agents);
+    }
+
+    #[test]
+    fn test_parse_acp_plus_fleet_mode() {
+        // ACP + fleet mode with all fleet flags
+        let cli = TestCli::parse_from([
+            "test",
+            "--acp-agent-cmd",
+            "mock-agent",
+            "--fleet-listen",
+            "0.0.0.0:4433",
+            "--fleet-name",
+            "my-fleet",
+            "--fleet-config",
+            "/path/to/config.yaml",
+        ]);
+
+        assert_eq!(cli.args.fleet_listen, Some("0.0.0.0:4433".to_string()));
+        assert_eq!(cli.args.fleet_name, Some("my-fleet".to_string()));
+        assert_eq!(cli.args.fleet_config, Some(PathBuf::from("/path/to/config.yaml")));
+        assert_eq!(cli.args.acp_agent_cmd.len(), 1);
+    }
+
+    #[test]
+    fn test_parse_fleet_listen_only() {
+        // Fleet mode with only listen address (name and config optional)
+        let cli =
+            TestCli::parse_from(["test", "--acp-agent-cmd", "agent", "--fleet-listen", "[::]:4433"]);
+
+        assert_eq!(cli.args.fleet_listen, Some("[::]:4433".to_string()));
+        assert!(cli.args.fleet_name.is_none());
+        assert!(cli.args.fleet_config.is_none());
+    }
+
+    #[test]
+    fn test_parse_multiple_acp_agent_cmds() {
+        // Multiple agent commands with fleet services
+        let cli = TestCli::parse_from([
+            "test",
+            "--acp-agent-cmd",
+            "opencode-local",
+            "--acp-agent-cmd",
+            "goose",
+            "--fleet-listen",
+            "127.0.0.1:4433",
+        ]);
+
+        assert_eq!(cli.args.acp_agent_cmd.len(), 2);
+        assert_eq!(cli.args.acp_agent_cmd[0], "opencode-local");
+        assert_eq!(cli.args.acp_agent_cmd[1], "goose");
+        assert!(cli.args.fleet_listen.is_some());
+    }
+
+    #[test]
+    fn test_parse_acp_uds_with_fleet() {
+        // Custom UDS path with fleet services
+        let cli = TestCli::parse_from([
+            "test",
+            "--acp-uds",
+            "/tmp/custom.sock",
+            "--acp-agent-cmd",
+            "agent",
+            "--fleet-listen",
+            "0.0.0.0:5000",
+        ]);
+
+        assert_eq!(cli.args.acp_uds, Some(PathBuf::from("/tmp/custom.sock")));
+        assert_eq!(cli.args.fleet_listen, Some("0.0.0.0:5000".to_string()));
+    }
+
+    #[test]
+    fn test_parse_standard_agents_disabled() {
+        // Disable standard agent auto-discovery
+        let cli = TestCli::parse_from([
+            "test",
+            "--acp-standard-agents",
+            "false",
+            "--acp-agent-cmd",
+            "custom-agent",
+        ]);
+
+        assert!(!cli.args.acp_standard_agents);
+    }
+
+    #[test]
+    fn test_load_fleet_config_empty() {
+        // Test that load_fleet_config returns empty vec when no config provided
+        let args = AccessPointArgs {
+            acp_uds: None,
+            acp_agent_cmd: vec![],
+            acp_standard_agents: true,
+            fleet_listen: None,
+            fleet_name: None,
+            fleet_config: None,
+        };
+
+        let result = args.load_fleet_config();
+        assert!(result.is_ok());
+        assert!(result.unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_load_fleet_config_missing_file() {
+        // Test that load_fleet_config returns error for missing file
+        let args = AccessPointArgs {
+            acp_uds: None,
+            acp_agent_cmd: vec![],
+            acp_standard_agents: true,
+            fleet_listen: None,
+            fleet_name: None,
+            fleet_config: Some(PathBuf::from("/nonexistent/config.yaml")),
+        };
+
+        let result = args.load_fleet_config();
+        assert!(result.is_err());
+        let err = result.unwrap_err();
+        assert!(err.to_string().contains("read fleet config"));
+    }
 }

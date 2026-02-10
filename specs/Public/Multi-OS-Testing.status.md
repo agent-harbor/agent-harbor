@@ -136,6 +136,124 @@ This status file tracks implementation progress for the Multi‑OS Testing and r
   - [ ] Path-mapping configuration for upcoming sync/sandbox profiles (align with `Sandbox-Profiles.md`).
   - [ ] Container cleanup/GC utilities to avoid harbor0 congestion across repeated runs.
 
+## M4.1–M4.6 — Real Execution Layer + E2E Validation 🚧
+
+**Motivation**: Wire real command execution into the fleet architecture to validate E2E flows with local processes and containers before moving to multi-VM testing. M1-M4 currently use mock execution; these sub-milestones replace mocks with real shell dispatch.
+
+**Dependency Graph**:
+
+```
+M4.1 (Real Execution Layer)
+  │
+  ├──→ M4.2 (Local Process E2E)
+  │       │
+  │       └──→ M4.4 (Mutagen Sync Integration)
+  │               │
+  │               └──→ M4.5 (Run-Everywhere)
+  │                       │
+  │                       └──→ M4.6 (VM Fleet)
+  │
+  └──→ M4.3 (Container E2E)
+          │
+          └──→ M4.4 (Mutagen Sync Integration)
+```
+
+### M4.1 — Real Execution Layer in Follower ✅
+
+- **Deliverables**
+  - New `ExecutionBackend` trait in `ah-followerd` with pluggable backends for different execution strategies.
+  - `MockBackend`: Returns deterministic mock outputs without running commands (existing behavior).
+  - `LocalBackend`: Executes commands directly on the local host via shell spawn with per-OS shell selection (bash on Linux/macOS, PowerShell on Windows).
+  - CLI flag `--real-exec` to switch from mock to real backend; `--mock-exec` deprecated but still functional.
+  - Async execution with timeout support via `tokio::process::Command`.
+- **Verification**
+  - [x] Unit test: `ExecutionBackend` trait dispatch to mock vs local backend.
+  - [x] Unit test: Shell command construction for Linux, macOS, and Windows.
+  - [x] Integration test: `LocalBackend` runs `echo hello` and captures output on Unix.
+  - [x] Test: Exit codes propagated correctly (non-zero on command failure).
+  - [x] Test: Timeout handling returns appropriate error.
+- **Implementation Details**
+  - Added `execution` module to `ah-followerd` with `ExecutionBackend` trait, `MockBackend`, and `LocalBackend` implementations.
+  - `LocalBackend` uses `tokio::process::Command` with `bash -lc` on Linux/macOS and `powershell -NoProfile -Command` on Windows.
+  - Added `--real-exec` CLI flag; when set, `mock_exec` is forced to false.
+  - `execute_on_hosts` helper executes commands sequentially across matched hosts (concurrent execution deferred).
+  - All tests pass including real execution tests on Unix platforms.
+- **Key Source Files**
+  - `crates/ah-followerd/src/execution.rs` — `ExecutionBackend` trait, `MockBackend`, `LocalBackend`
+  - `crates/ah-followerd/src/lib.rs` — Module export
+  - `crates/ah-followerd/src/bin/ah-followerd.rs` — `--real-exec` flag handling
+
+### M4.2 — Local Process E2E with Real Execution ✅
+
+- **Deliverables**
+  - Update `ah-harness-local` to launch followers with `--real-exec`.
+  - E2E test: access point + 2 followers (local processes), dispatch `uname -a`, verify OS-specific output.
+  - Test scenarios: command success, command failure, selector filtering.
+- **Verification**
+  - [x] E2E test: `scenario_real_exec_captures_actual_output` — dispatch command, verify real output (not mock text).
+  - [x] E2E test: `scenario_real_exec_propagates_exit_code` — failing command returns non-zero exit code.
+  - [x] Existing mock tests continue to pass with mock execution.
+- **Implementation Details**
+  - Added `real_exec` field to `ExecSpec` with `with_real_exec()` constructor.
+  - Updated `run_exec` to pass `--real-exec` or `--mock-exec=true` based on the flag.
+  - Added `--real-exec` flag to `ah-fleetctl` with `execute_real_on_host()` for real command dispatch.
+  - Real execution uses `std::process::Command` with per-OS shell selection (bash on Unix, PowerShell on Windows).
+  - Tests verify actual command output and exit code propagation.
+- **Key Source Files**
+  - `tests/fleet-connectivity-harness-local/src/lib.rs` — `ExecSpec::with_real_exec()`, `real_exec` flag
+  - `tests/fleet-connectivity-harness-local/tests/local_harness.rs` — Real execution E2E tests
+  - `crates/ah-fleetctl/src/lib.rs` — `execute_real_on_host()`, `--real-exec` flag
+
+### M4.3 — Container E2E with Real Execution ✅
+
+- **Deliverables**
+  - Container followers launched with `--real-exec`.
+  - E2E test: build containers, enroll 2 followers, dispatch `whoami`, verify output matches container user.
+- **Verification**
+  - [x] Container E2E test: `container_scenario_real_exec` — real command execution in containers (gated by `AH_CONTAINER_TESTS=1`).
+  - [ ] Network failure test: stop one container mid-run → per-host failure, aggregate non-zero.
+  - [ ] Restart test: follower container restart triggers re-enroll and refreshed inventory.
+- **Implementation Details**
+  - Added `real_exec` field to `ExecSelector` with `all_real()` and `with_real_exec()` methods.
+  - Updated `exec_run` to pass `--real-exec` or `--mock-exec=true` based on the flag.
+  - Test verifies real command output and absence of mock indicators.
+- **Key Source Files**
+  - `crates/ah-harness-containers/src/lib.rs` — `ExecSelector::all_real()`, `container_scenario_real_exec` test
+
+### M4.4 — Mutagen Sync Integration 🚧
+
+- **Deliverables**
+  - Integrate `MutagenProject` from `ah-mutagen-sync` with `ah-fleetctl`.
+  - `ah-fleetctl sync-fence` command triggers Mutagen flush before execution.
+  - Harness tests for file sync before execution.
+- **Verification**
+  - [ ] Integration test: Mutagen sync from orchestrator to local follower process.
+  - [ ] Container test: Mutagen sync to containerized follower.
+  - [ ] Fence test: `ah-fleetctl exec --fence` triggers sync before command.
+
+### M4.5 — Run-Everywhere with Real Sync + Exec 🚧
+
+- **Deliverables**
+  - Implement `ah agent followers run` command in `ah-fleetctl`.
+  - Integration with Mutagen sync-fence before execution.
+  - Per-OS command adapters for cross-platform command dispatch.
+  - Exit code aggregation: non-zero if any host fails.
+- **Verification**
+  - [ ] E2E test: `followers_run_real_sync_exec` — sync files, run tests, aggregate results.
+  - [ ] Cross-container test: Linux container adapter selects correct shell.
+  - [ ] Partial failure: one container fails → aggregate non-zero, other results preserved.
+
+### M4.6 — VM Fleet with Real Execution 🚧
+
+- **Deliverables**
+  - Wire `ah-fleet-orchestrator` with `ah-fleetctl` for provisioning + enrollment.
+  - E2E test (gated `AH_FLEET_VM_E2E_TESTS=1`): provision 2 VMs (Linux + macOS), enroll as followers, dispatch command, verify real output.
+  - Mutagen sync from local to VMs via `ah-mutagen-sync`.
+- **Verification**
+  - [ ] VM E2E test: real VMs enrolled, real command execution, real output.
+  - [ ] Cross-platform: Linux + macOS VMs with platform-specific adapters.
+  - [ ] Sync test: Mutagen sync to VMs, verify file changes propagate.
+
 ## M5A–M5H — Existing VM Fleet Setup ✅
 
 **Design Document**: See [`Existing-VM-Fleet-Setup.md`](Existing-VM-Fleet-Setup.md) for the full architecture covering four orthogonal concerns: SSH remote execution, VM provisioning recipes, source sync + remote build, and fleet orchestration.
@@ -461,6 +579,154 @@ M5A is the foundation. M5B/M5C and M5D/M5E can proceed in parallel after M5A. M5
   - Harness test: running a scenario produces expected REST info payload; SSE stream includes path fixation and fence events in order; reqwest client (rustls-tls) consumes SSE.
   - Mocking test: wiremock-based regression catches breaking changes to response shape and required headers.
   - Backpressure test: SSE client disconnect/reconnect resumes without losing subsequent events.
+
+## M11 — Unified CLI Integration (ah agent fleet services)
+
+**Motivation**: The fleet access point, follower enrollment, and fleet control functionality currently exist as standalone binaries (`ah-access-pointd`, `ah-followerd`, `ah-fleetctl`). Per the Multi-OS Testing spec, these should be accessible via the unified `ah` CLI as `ah agent` subcommands, while the focused library crates remain the source of truth for implementation.
+
+**Architecture Principle**: Library-first design where:
+- Focused crates (`ah-access-pointd`, `ah-followerd`, `ah-fleetctl`) contain all business logic as libraries
+- Standalone binaries are thin wrappers delegating to the library APIs
+- The `ah` binary integrates the same library APIs as additional `ah agent` subcommands
+- No code duplication — both paths use the same underlying implementation
+
+**Dependency Graph**:
+
+```
+ah-access-pointd (lib)  ──┬──→ ah-access-pointd (bin) [standalone]
+                          └──→ ah agent access-point [unified CLI]
+
+ah-followerd (lib)      ──┬──→ ah-followerd (bin) [standalone]
+                          └──→ ah agent enroll [unified CLI]
+
+ah-fleetctl (lib)       ──┬──→ ah-fleetctl (bin) [standalone]
+                          └──→ ah agent followers run/sync-fence [unified CLI]
+```
+
+### M11.1 — Unified Access Point (ACP + Fleet Services) 🚧
+
+- **Deliverables**
+  - Enhance `ah agent access-point` to provide both ACP bridge (existing) and fleet access point (from `ah-access-pointd`) services.
+  - New CLI flags for fleet services:
+    - `--fleet-listen <addr>`: QUIC listener address for executor enrollment (default: disabled)
+    - `--fleet-name <name>`: Fleet name for this access point
+    - `--fleet-config <path>`: Fleet configuration file path
+  - When `--fleet-listen` is provided, the access point:
+    - Starts QUIC listener for executor connections (using `ah-connectivity` mTLS)
+    - Accepts executor enrollments and maintains connection registry
+    - Provides HTTP CONNECT bridge for SSH tunneling to enrolled executors
+    - Exposes fleet inventory via the existing REST API surface
+  - Backward compatible: without `--fleet-listen`, behaves exactly as current ACP-only mode.
+  - Integration uses `ah_access_pointd` library crate directly — no subprocess spawning.
+- **Verification**
+  - [ ] Unit test: CLI parsing accepts both ACP-only and ACP+fleet modes; flags validated.
+  - [ ] Integration test: start access point with `--fleet-listen`, enroll a follower via QUIC, verify enrollment record in inventory.
+  - [ ] Backward compatibility test: access point without `--fleet-listen` works identically to current behavior (ACP Unix socket only).
+  - [ ] HTTP CONNECT test: client can SSH to enrolled executor via the access point's CONNECT bridge.
+- **Key Source Files** (planned)
+  - `crates/ah-cli/src/agent/access_point.rs` — Enhanced with fleet integration
+  - `crates/ah-access-pointd/src/lib.rs` — Library API consumed by both paths
+
+### M11.2 — ah agent enroll (Follower Registration) 🚧
+
+- **Deliverables**
+  - New `ah agent enroll` subcommand wrapping `ah-followerd` library functionality.
+  - CLI interface matching the spec in `Executor-Enrollment.md`:
+    ```bash
+    ah agent enroll \
+      --remote-server https://ap.example.com \
+      --identity spiffe \
+      --spiffe-socket /run/spire/sockets/agent.sock \
+      --expected-server-id spiffe://example.org/ah/serve
+    ```
+  - Supports all identity providers from `ah-followerd`: SPIFFE (default), files, vault, exec.
+  - On successful enrollment:
+    - Maintains persistent QUIC connection to access point
+    - Responds to RPC commands (LaunchSession, StopSession, etc.)
+    - Exposes local SSH endpoint for command execution
+  - CLI flags mirror `ah-followerd` for consistency; environment variable overrides supported.
+  - Uses `ah_followerd` library crate directly — same implementation as standalone binary.
+- **Verification**
+  - [ ] Unit test: CLI parsing accepts all identity provider modes; required flags validated.
+  - [ ] Integration test: `ah agent enroll` connects to a running access point; enrollment appears in inventory.
+  - [ ] Parity test: `ah agent enroll` and `ah-followerd` produce identical behavior given same arguments.
+  - [ ] Real execution test: enrolled agent receives `LaunchSession` RPC and executes command via `--real-exec`.
+  - [ ] Reconnection test: agent reconnects automatically after transient network failure.
+- **Key Source Files** (planned)
+  - `crates/ah-cli/src/agent/enroll.rs` — New module for enrollment subcommand
+  - `crates/ah-followerd/src/lib.rs` — Library API consumed by both paths
+
+### M11.3 — ah agent followers Commands (Fleet Control) 🚧
+
+- **Deliverables**
+  - Complete the `ah agent followers` subcommand group with all fleet control operations:
+    - `ah agent followers run` — Execute commands on followers (already implemented in M4.5, needs verification)
+    - `ah agent followers sync-fence` — Trigger Mutagen sync fence before execution
+    - `ah agent followers slurp` — Fetch file sets from followers (per spec)
+    - `ah agent followers list` — Show enrolled followers and their status
+  - All commands delegate to `ah_fleetctl` library functions — no subprocess spawning.
+  - Selector options (`--host`, `--tag`, `--all`, `--transport`) consistent across all subcommands.
+  - Exit code aggregation: non-zero if any targeted host fails.
+  - JSON output mode (`--json`) for programmatic consumption.
+- **Verification**
+  - [ ] Parity test: `ah agent followers run` behaves identically to `ah-fleetctl exec`.
+  - [ ] Sync-fence test: `ah agent followers sync-fence` triggers Mutagen flush; changes visible on followers.
+  - [ ] Slurp test: `ah agent followers slurp --fileset binaries` collects files from all targeted followers.
+  - [ ] List test: `ah agent followers list` shows enrolled followers with status, OS, tags.
+  - [ ] Selector test: `--tag os=linux` filters correctly; `--host` selects specific host; `--all` targets everyone.
+  - [ ] JSON output test: all commands produce valid JSON with `--json` flag.
+- **Key Source Files** (planned)
+  - `crates/ah-cli/src/agent/followers.rs` — Enhanced with sync-fence, slurp, list
+  - `crates/ah-fleetctl/src/lib.rs` — Library API consumed by both paths
+
+### M11.4 — Documentation and Examples 🚧
+
+- **Deliverables**
+  - User-facing documentation in `apps/docs.agent-harbor.com/`:
+    - **Fleet Quick Start Guide**: Step-by-step walkthrough from zero to running cross-platform tests
+    - **Access Point Setup**: Configuration options, identity providers, network requirements
+    - **Follower Enrollment**: How to register executors with the access point
+    - **Fleet Commands Reference**: All `ah agent followers` subcommands with examples
+  - Example configurations in `examples/`:
+    - `fleet-local-dev.toml`: Local development fleet (access point + 2 local followers)
+    - `fleet-container.toml`: Containerized fleet with Docker/Podman
+    - `fleet-vm-cross-platform.toml`: Cross-platform VM fleet (Linux + macOS)
+  - CLI help text includes practical examples for each subcommand.
+  - NixOS module examples for production deployment (access point + executors).
+- **Verification**
+  - [ ] Documentation review: all CLI examples are syntactically valid and tested.
+  - [ ] Quick start test: following the guide from scratch results in working fleet.
+  - [ ] Example configs: all example TOML files parse successfully.
+  - [ ] NixOS modules: example configurations build without errors.
+- **Key Source Files** (planned)
+  - `apps/docs.agent-harbor.com/app/guides/workflows/fleet-quick-start/page.mdx`
+  - `apps/docs.agent-harbor.com/app/guides/workflows/fleet-access-point/page.mdx`
+  - `examples/fleet-local-dev.toml`
+  - `examples/fleet-container.toml`
+
+### M11.5 — Standalone Binary Thin Wrappers 🚧
+
+- **Deliverables**
+  - Ensure all standalone binaries are minimal wrappers over library APIs:
+    - `ah-access-pointd`: Thin wrapper calling `ah_access_pointd::run(args)`
+    - `ah-followerd`: Thin wrapper calling `ah_followerd::run(args)`
+    - `ah-fleetctl`: Thin wrapper calling `ah_fleetctl::run(args)`
+  - Library APIs expose async entry points suitable for both standalone and embedded use.
+  - Shared argument parsing: library crates define `Args` structs; binaries just parse and delegate.
+  - No business logic in `bin/` files — all logic lives in `lib.rs` and submodules.
+  - Standalone binaries remain useful for:
+    - Lightweight deployment on followers (don't need full `ah` binary)
+    - Testing components in isolation
+    - Containerized/VM deployments where minimal footprint matters
+- **Verification**
+  - [ ] Code review: each standalone binary is ≤50 lines of code (parse args, call library, handle result).
+  - [ ] API parity: library `run()` functions accept the same arguments as CLI.
+  - [ ] Behavior parity: standalone binary and `ah` subcommand produce identical output for same inputs.
+  - [ ] Minimal dependencies: standalone binaries don't pull in unnecessary `ah-cli` dependencies.
+- **Key Source Files**
+  - `crates/ah-access-pointd/src/bin/ah-access-pointd.rs` — Thin wrapper
+  - `crates/ah-followerd/src/bin/ah-followerd.rs` — Thin wrapper
+  - `crates/ah-fleetctl/src/bin/ah-fleetctl.rs` — Thin wrapper
 
 ## M10 — Status Maintenance
 
