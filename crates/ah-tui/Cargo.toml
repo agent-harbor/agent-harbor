@@ -83,6 +83,7 @@ ah-rest-mock-client = { workspace = true }
 ah-test-scenarios = { workspace = true }
 expectrl = "0.3"
 insta = { version = "1.40", features = ["json"] }
+proptest = "1.6"
 regex = "1.0"
 tokio-test = "0.4"
 tui-testing = { workspace = true }
