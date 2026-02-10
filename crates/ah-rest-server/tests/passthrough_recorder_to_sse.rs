@@ -159,6 +159,7 @@ impl PassthroughRecorderTestHarness {
                 flavor: OutputFlavorConfig::Native,
                 non_interactive: false,
             },
+            task_executor: None,
             webhooks: vec![],
         };
 
