@@ -18,9 +18,11 @@
 //!
 //! - [`backend`]: The [`AutocompleteBackend`] trait definition.
 //! - [`local_backend`]: Local mode implementation using filesystem + nucleo.
+//! - [`remote_backend`]: Remote REST service mode using HTTP API calls.
 
 pub mod backend;
 pub mod local_backend;
+pub mod remote_backend;
 
 use std::cmp::{Ordering, min};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -35,6 +37,7 @@ pub use backend::AutocompleteBackend;
 pub use local_backend::{
     AutocompleteDependencies, CacheState, LocalAutocompleteBackend, WorkspaceIndex,
 };
+pub use remote_backend::RemoteAutocompleteBackend;
 
 use local_backend::build_path_commands;
 

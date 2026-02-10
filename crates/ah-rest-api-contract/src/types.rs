@@ -1223,37 +1223,61 @@ pub struct RepositoryFilesResponse {
 // =============================================================================
 // Repository Autocomplete API Types
 // =============================================================================
-// These types support file/workflow autocomplete in the WebUI task creation dialog.
+// These types support unified autocomplete for all TUI/WebUI contexts:
+// files, workflows, workspace terms, absolute paths, and shell commands.
 // See: specs/Public/REST-Service/API.md - Repository Autocomplete
 
-/// Query parameters for repository autocomplete
+/// Query parameters for the unified repository autocomplete endpoint.
+///
+/// Supports all autocomplete triggers used by the TUI and WebUI:
+/// - `files`: Recursive workspace file search (`@` trigger)
+/// - `workflows`: Workflow definitions from `.agents/workflows/`
+/// - `workspace-terms`: Indexed dictionary for free-text completion
+/// - `paths`: OS absolute paths with immediate-children completion (`/` or `~` trigger)
+/// - `commands`: Shell commands and subcommands (`` ` `` trigger)
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct AutocompleteQuery {
-    /// Search query string (partial file path or workflow name)
+    /// Search query string (partial file path, workflow name, command, or term)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub q: Option<String>,
-    /// Comma-separated list of completion types: "files", "workflows", or "files,workflows"
-    /// Defaults to "files,workflows" if not specified
+    /// Comma-separated list of completion types to include.
+    ///
+    /// Valid values: `files`, `workflows`, `workspace-terms`, `paths`, `commands`.
+    /// Defaults to `"files,workflows"` if not specified.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub types: Option<String>,
     /// Maximum number of results per type (default: 10, max: 50)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub limit: Option<u32>,
+    /// Include hidden files/directories.
+    ///
+    /// Defaults to `false` for `paths`, `true` for `files`.
+    #[serde(rename = "include_hidden", skip_serializing_if = "Option::is_none")]
+    pub include_hidden: Option<bool>,
+    /// Current directory path for resolving relative paths (used with `paths` type).
+    #[serde(rename = "current_path", skip_serializing_if = "Option::is_none")]
+    pub current_path: Option<String>,
 }
 
-/// File match result for autocomplete
+/// File match result for autocomplete (recursive workspace search).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct AutocompleteFile {
     /// File path relative to repository root
     pub path: String,
+    /// Entry type: `"file"` or `"directory"`
+    #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
+    pub entry_type: Option<String>,
+    /// Filename or directory name (used for display and ranking)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub basename: Option<String>,
     /// Relevance score from 0.0 to 1.0 (higher is better match)
     #[serde(rename = "relevanceScore")]
     pub relevance_score: f64,
 }
 
-/// Workflow match result for autocomplete
+/// Workflow match result for autocomplete.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct AutocompleteWorkflow {
@@ -1269,7 +1293,58 @@ pub struct AutocompleteWorkflow {
     pub relevance_score: f64,
 }
 
-/// Unified response for repository autocomplete
+/// Workspace term match for free-text autocompletion (prefix-matched, case-insensitive).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct AutocompleteWorkspaceTerm {
+    /// Suggested term
+    pub term: String,
+    /// Source context (e.g. "function name", "variable", "common term")
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context: Option<String>,
+    /// Relevance score from 0.0 to 1.0 (higher is better match)
+    #[serde(rename = "relevanceScore")]
+    pub relevance_score: f64,
+}
+
+/// Absolute path match for filesystem completion (immediate children only).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct AutocompletePath {
+    /// Absolute path
+    pub path: String,
+    /// Entry type: `"file"` or `"directory"`
+    #[serde(rename = "type")]
+    pub entry_type: String,
+    /// Name of file/directory
+    pub basename: String,
+    /// Relevance score from 0.0 to 1.0 (higher is better match)
+    #[serde(rename = "relevanceScore")]
+    pub relevance_score: f64,
+}
+
+/// Shell command match for the command palette (prefix-matched, case-sensitive).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct AutocompleteCommand {
+    /// Canonical command name (no aliases)
+    pub command: String,
+    /// Available subcommands (empty array if none)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subcommands: Vec<String>,
+    /// Brief command description
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Relevance score from 0.0 to 1.0 (higher is better match)
+    #[serde(rename = "relevanceScore")]
+    pub relevance_score: f64,
+}
+
+/// Unified response for the repository autocomplete endpoint.
+///
+/// Each field is present only when the corresponding type was requested in the
+/// `types` query parameter. This avoids unnecessary serialization overhead when
+/// only a subset of completion contexts is needed.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct AutocompleteResponse {
@@ -1278,12 +1353,21 @@ pub struct AutocompleteResponse {
     pub repository_id: String,
     /// The search query that was used
     pub query: String,
-    /// Matching files (present when "files" type requested)
+    /// Matching files (present when `"files"` type requested)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub files: Option<Vec<AutocompleteFile>>,
-    /// Matching workflows (present when "workflows" type requested)
+    /// Matching workflows (present when `"workflows"` type requested)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub workflows: Option<Vec<AutocompleteWorkflow>>,
+    /// Matching workspace terms (present when `"workspace-terms"` type requested)
+    #[serde(rename = "workspace-terms", skip_serializing_if = "Option::is_none")]
+    pub workspace_terms: Option<Vec<AutocompleteWorkspaceTerm>>,
+    /// Matching absolute paths (present when `"paths"` type requested)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub paths: Option<Vec<AutocompletePath>>,
+    /// Matching commands (present when `"commands"` type requested)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub commands: Option<Vec<AutocompleteCommand>>,
 }
 
 /// Workspace summary
