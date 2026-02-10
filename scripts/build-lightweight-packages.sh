@@ -105,10 +105,15 @@ check_nfpm() {
 get_version() {
   if [[ -n "${VERSION:-}" ]]; then
     echo "${VERSION}"
-  elif git describe --tags --always 2>/dev/null; then
-    git describe --tags --always | sed 's/^v//'
   else
-    echo "0.1.0"
+    # Capture git output to avoid double printing (condition + body)
+    local tag_version
+    tag_version=$(git describe --tags --always 2>/dev/null) || true
+    if [[ -n "${tag_version}" ]]; then
+      echo "${tag_version}" | sed 's/^v//'
+    else
+      echo "0.1.0"
+    fi
   fi
 }
 
