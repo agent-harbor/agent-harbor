@@ -1038,11 +1038,18 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
 
     debug!("Input event handling configured");
 
-    // Set up signal handling for graceful shutdown
+    // Set up signal handling for graceful shutdown.
+    // Registering Tokio signal streams prevents the default disposition (process
+    // termination) for these signals.  SIGHUP is polled in the select! loop so
+    // that we can log the event before exiting — without a handler the kernel
+    // would kill the recorder silently, making post-mortem analysis very hard.
+    // (See DS-160: tmux pane closure sends SIGHUP to the session leader.)
     let _sigint = signal::unix::signal(signal::unix::SignalKind::interrupt())
-        .context("Failed to set up signal handler")?;
+        .context("Failed to set up SIGINT handler")?;
     let _sigterm = signal::unix::signal(signal::unix::SignalKind::terminate())
-        .context("Failed to set up signal handler")?;
+        .context("Failed to set up SIGTERM handler")?;
+    let mut sighup = signal::unix::signal(signal::unix::SignalKind::hangup())
+        .context("Failed to set up SIGHUP handler")?;
 
     debug!("Signal handling set up");
 
@@ -1460,7 +1467,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                         }
                     }
                     None => {
-                        debug!("PTY event channel closed");
+                        warn!("PTY event channel closed without Exit event — recorder may have been killed");
                         if !exited {
                             // Best-effort: ensure the task doesn't remain stuck in a running state
                             // if the PTY event stream closes without delivering an Exit event.
@@ -1522,6 +1529,20 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                         break;
                     }
                 }
+            }
+            // SIGHUP — sent by the kernel when the controlling terminal (tmux pane)
+            // is closed.  Without this handler the recorder would die silently,
+            // making post-mortem analysis impossible.  Log the event, kill the
+            // child, and exit the main loop so cleanup code can run normally.
+            _ = sighup.recv() => {
+                error!(
+                    session_id = args.session_id.as_deref().unwrap_or("unknown"),
+                    "Received SIGHUP — tmux pane was likely closed or killed"
+                );
+                if let Err(e) = session.kill_child() {
+                    error!("Failed to kill child process after SIGHUP: {}", e);
+                }
+                break;
             }
             // Periodic tick for UI animations (similar to dashboard_loop.rs ~60 FPS)
             // This enables smooth animations, blinking cursors, etc.

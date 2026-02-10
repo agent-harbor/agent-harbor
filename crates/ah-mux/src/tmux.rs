@@ -593,15 +593,20 @@ impl TestMultiplexer for TmuxMultiplexer {
         // stale sockets that prevent new tmux servers from starting
         Self::cleanup_stale_tmux_sockets();
 
-        // Kill any existing session with this name first
-        let _ = Command::new("tmux").args(["kill-session", "-t", name]).output();
+        // Use a unique socket name for this test session to ensure complete isolation.
+        // This prevents conflicts with user's existing tmux sessions.
+        // IMPORTANT: We must compute the socket name BEFORE any kill-session call
+        // so we target the isolated test server, never the user's default tmux server.
+        let socket_name = format!("test-{}", name);
+
+        // Kill any existing session with this name on the TEST socket only.
+        // Using -L ensures we never accidentally kill sessions on the default server.
+        let _ = Command::new("tmux")
+            .args(["-L", &socket_name, "kill-session", "-t", name])
+            .output();
 
         // Give it a moment to clean up
         thread::sleep(Duration::from_millis(100));
-
-        // Use a unique socket name for this test session to ensure complete isolation
-        // This prevents conflicts with user's existing tmux sessions
-        let socket_name = format!("test-{}", name);
 
         // Create a new detached session using a custom socket
         let create_output = Command::new("tmux")
@@ -644,16 +649,17 @@ impl TestMultiplexer for TmuxMultiplexer {
     fn stop_session(session_id: &str) {
         use std::process::Command;
 
-        // Try to find the socket name from environment
-        // If TMUX_TEST_SOCKET is set, use that socket to kill the session
-        if let Ok(socket_name) = std::env::var("TMUX_TEST_SOCKET") {
-            let _ = Command::new("tmux")
-                .args(["-L", &socket_name, "kill-session", "-t", session_id])
-                .output();
-        } else {
-            // Fall back to default socket
-            let _ = Command::new("tmux").args(["kill-session", "-t", session_id]).output();
-        }
+        // Determine the socket name: prefer TMUX_TEST_SOCKET env var (set by
+        // start_session), fall back to the convention "test-<session_id>".
+        // IMPORTANT: We NEVER target the default tmux server — only isolated
+        // test sockets. Falling back to the default server could accidentally
+        // kill user sessions running in the dashboard.
+        let socket_name = std::env::var("TMUX_TEST_SOCKET")
+            .unwrap_or_else(|_| format!("test-{}", session_id));
+
+        let _ = Command::new("tmux")
+            .args(["-L", &socket_name, "kill-session", "-t", session_id])
+            .output();
     }
 }
 
