@@ -107,9 +107,7 @@ export default function AdminLayout(props: RouteSectionProps) {
                   >
                     <svg
                       class={`mr-3 h-5 w-5 ${
-                        isActive(item)
-                          ? 'text-blue-500'
-                          : 'text-gray-400 group-hover:text-gray-500'
+                        isActive(item) ? 'text-blue-500' : 'text-gray-400 group-hover:text-gray-500'
                       }`}
                       fill="none"
                       stroke="currentColor"
@@ -131,10 +129,7 @@ export default function AdminLayout(props: RouteSectionProps) {
 
           {/* Back to main app */}
           <div class="absolute bottom-0 left-0 right-0 border-t border-gray-200 p-4">
-            <A
-              href="/"
-              class="flex items-center text-sm text-gray-500 hover:text-gray-700"
-            >
+            <A href="/" class="flex items-center text-sm text-gray-500 hover:text-gray-700">
               <svg class="mr-2 h-4 w-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                 <path
                   stroke-linecap="round"

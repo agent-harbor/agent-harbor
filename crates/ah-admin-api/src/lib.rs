@@ -27,8 +27,8 @@ pub mod usage;
 pub use tenants::{AdminApiError, AdminApiState};
 
 use axum::{
-    routing::{delete, get, post, put},
     Router,
+    routing::{delete, get, post, put},
 };
 use std::sync::Arc;
 use utoipa::OpenApi;
@@ -134,7 +134,10 @@ pub fn create_admin_router(state: Arc<AdminApiState>) -> Router {
         // API key management
         .route("/tenants/:id/api-keys", get(api_keys::list_api_keys))
         .route("/tenants/:id/api-keys", post(api_keys::create_api_key))
-        .route("/tenants/:id/api-keys/:key_id", delete(api_keys::revoke_api_key))
+        .route(
+            "/tenants/:id/api-keys/:key_id",
+            delete(api_keys::revoke_api_key),
+        )
         // Usage statistics
         .route("/tenants/:id/usage", get(usage::get_usage_stats))
         // Audit logs
@@ -142,13 +145,11 @@ pub fn create_admin_router(state: Arc<AdminApiState>) -> Router {
         .with_state(state);
 
     // Create Swagger UI for API documentation
-    let swagger = SwaggerUi::new("/admin/docs/swagger-ui")
-        .url("/admin/docs/openapi.json", ApiDoc::openapi());
+    let swagger =
+        SwaggerUi::new("/admin/docs/swagger-ui").url("/admin/docs/openapi.json", ApiDoc::openapi());
 
     // Combine API routes with Swagger UI
-    Router::new()
-        .nest("/admin", api_routes)
-        .merge(swagger)
+    Router::new().nest("/admin", api_routes).merge(swagger)
 }
 
 #[cfg(test)]

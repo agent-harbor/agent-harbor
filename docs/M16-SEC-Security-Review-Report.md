@@ -22,6 +22,7 @@ The portal implementation demonstrates strong security practices with proper ten
 ### Files Reviewed
 
 **Components:**
+
 - `/home/zahary/blocksense/agent-harbor/fleets/webui/app/src/components/portal/PortalDashboard.tsx`
 - `/home/zahary/blocksense/agent-harbor/fleets/webui/app/src/components/portal/PortalApiKeyManager.tsx`
 - `/home/zahary/blocksense/agent-harbor/fleets/webui/app/src/components/portal/PortalUsageChart.tsx`
@@ -30,6 +31,7 @@ The portal implementation demonstrates strong security practices with proper ten
 - `/home/zahary/blocksense/agent-harbor/fleets/webui/app/src/components/portal/index.ts`
 
 **Routes:**
+
 - `/home/zahary/blocksense/agent-harbor/fleets/webui/app/src/routes/portal.tsx`
 - `/home/zahary/blocksense/agent-harbor/fleets/webui/app/src/routes/portal/index.tsx`
 - `/home/zahary/blocksense/agent-harbor/fleets/webui/app/src/routes/portal/api-keys.tsx`
@@ -39,6 +41,7 @@ The portal implementation demonstrates strong security practices with proper ten
 - `/home/zahary/blocksense/agent-harbor/fleets/webui/app/src/routes/portal/billing.tsx`
 
 **Services:**
+
 - `/home/zahary/blocksense/agent-harbor/fleets/webui/app/src/services/portal/types.ts`
 - `/home/zahary/blocksense/agent-harbor/fleets/webui/app/src/services/portal/api.ts`
 
@@ -50,7 +53,7 @@ The portal implementation demonstrates strong security practices with proper ten
 
 **Status: SECURE**
 
-#### Findings:
+#### Findings
 
 1. **No tenant_id parameter exposure in portal API**: The portal API client (`services/portal/api.ts`) correctly does NOT expose any `tenant_id` parameters. All API endpoints are scoped to the authenticated user's tenant via session/token-based authentication on the backend.
 
@@ -69,7 +72,8 @@ The portal implementation demonstrates strong security practices with proper ten
    }
    ```
 
-#### Verification:
+#### Verification
+
 - Portal types explicitly document they are "scoped to the current tenant's data only"
 - No cross-tenant operations are exposed in the portal API interface
 - Backend must enforce tenant scoping via session authentication (out of scope for frontend review)
@@ -80,7 +84,7 @@ The portal implementation demonstrates strong security practices with proper ten
 
 **Status: SECURE**
 
-#### Findings:
+#### Findings
 
 1. **Key creation properly scoped**: The `createApiKey` method in the portal API does not accept a tenant_id parameter - keys are automatically scoped to the authenticated tenant by the backend.
 
@@ -99,9 +103,10 @@ The portal implementation demonstrates strong security practices with proper ten
 
 **Status: ACCEPTABLE (with recommendations)**
 
-#### Findings:
+#### Findings
 
 1. **Session handling delegated to backend**: The portal frontend relies on the backend for session management. The API client supports optional auth tokens:
+
    ```typescript
    if (config.authToken) {
      headers['Authorization'] = `Bearer ${config.authToken}`;
@@ -112,7 +117,8 @@ The portal implementation demonstrates strong security practices with proper ten
 
 3. **Window.confirm usage**: The `PortalApiKeyManager` uses `window.confirm()` for user confirmation (line 138), which is acceptable for this use case.
 
-#### Recommendations:
+#### Recommendations
+
 - **LOW-01**: Consider adding an explicit logout button in the portal layout that clears any client-side session state and redirects to login.
 
 ---
@@ -121,7 +127,7 @@ The portal implementation demonstrates strong security practices with proper ten
 
 **Status: SECURE**
 
-#### Findings:
+#### Findings
 
 1. **No dangerous patterns detected**:
    - No `innerHTML` usage
@@ -137,6 +143,7 @@ The portal implementation demonstrates strong security practices with proper ten
    - Ticket responses: `{ticket().message}`
 
 3. **Safe link handling**: External links properly use `rel="noopener noreferrer"`:
+
    ```tsx
    <a href={props.href} target="_blank" rel="noopener noreferrer" ...>
    ```
@@ -156,7 +163,7 @@ The portal implementation demonstrates strong security practices with proper ten
 
 **Status: ACCEPTABLE (with recommendations)**
 
-#### Findings:
+#### Findings
 
 1. **Support ticket form validation**:
    - Subject: `maxLength={200}`, `required` attribute
@@ -170,6 +177,7 @@ The portal implementation demonstrates strong security practices with proper ten
    - No required fields (both are optional)
 
 3. **Client-side validation implemented**:
+
    ```typescript
    if (!subject().trim()) {
      setError('Subject is required');
@@ -187,7 +195,8 @@ The portal implementation demonstrates strong security practices with proper ten
    description: description().trim(),
    ```
 
-#### Recommendations:
+#### Recommendations
+
 - **LOW-02**: Add `maxLength` constraint to the support ticket description textarea to prevent excessively long submissions. Suggested: `maxLength={10000}` or similar reasonable limit.
 
 ---
@@ -196,7 +205,7 @@ The portal implementation demonstrates strong security practices with proper ten
 
 **Status: SECURE**
 
-#### Findings:
+#### Findings
 
 1. **No admin functionality exposed**: The portal does not expose any admin-level operations:
    - No tenant creation/deletion
@@ -224,6 +233,7 @@ The portal implementation demonstrates strong security practices with proper ten
 **Risk:** Low - Session management is handled by backend, but explicit logout improves security hygiene.
 
 **Recommendation:** Add a logout button in the portal sidebar that:
+
 1. Calls a logout API endpoint
 2. Clears any client-side session state
 3. Redirects to the login page
@@ -270,6 +280,7 @@ Several security controls require backend enforcement which is out of scope for 
 ### INFO-02: Proper Error Handling
 
 The portal components implement proper error handling with user-friendly messages:
+
 - Errors are caught and displayed to users
 - Error messages don't expose sensitive technical details
 - Dismiss functionality is provided for error messages
@@ -277,6 +288,7 @@ The portal components implement proper error handling with user-friendly message
 ### INFO-03: Secure Clipboard Operations
 
 The API key copy-to-clipboard functionality uses the modern Clipboard API with proper error handling:
+
 ```typescript
 try {
   await navigator.clipboard.writeText(key);
@@ -295,17 +307,19 @@ try {
 
 The Tenant Self-Service Portal implementation demonstrates strong security practices:
 
-| Category | Status |
-|----------|--------|
-| Tenant Isolation | PASSED |
-| API Key Scoping | PASSED |
+| Category           | Status                        |
+| ------------------ | ----------------------------- |
+| Tenant Isolation   | PASSED                        |
+| API Key Scoping    | PASSED                        |
 | Session Management | PASSED (with recommendations) |
-| XSS Prevention | PASSED |
-| Input Validation | PASSED (with recommendations) |
-| Access Control | PASSED |
+| XSS Prevention     | PASSED                        |
+| Input Validation   | PASSED (with recommendations) |
+| Access Control     | PASSED                        |
 
 ### Critical/High Issues Found: 0
+
 ### Medium Issues Found: 0
+
 ### Low Issues Found: 3 (1 fixed during review)
 
 ### Conclusion
@@ -324,21 +338,21 @@ The Tenant Self-Service Portal is approved for deployment. During this review, L
 
 ## Appendix: Security Review Checklist
 
-| Check | Status | Notes |
-|-------|--------|-------|
-| No tenant_id parameter manipulation | PASS | Portal API has no tenant_id params |
-| API calls scoped to current tenant | PASS | Backend authentication required |
-| No IDOR vulnerabilities | PASS | URL encoding used, backend must validate |
-| API keys properly scoped to tenant | PASS | No cross-tenant key access possible |
-| Users can only revoke own keys | PASS | Backend must validate ownership |
-| Key creation includes tenant binding | PASS | Implicit via authentication |
-| Session timeout handling | DEFER | Backend responsibility |
-| Proper logout functionality | LOW-01 | Recommendation to add explicit logout |
-| Session tokens handled securely | PASS | No sensitive storage in browser |
-| No DOM-based XSS | PASS | SolidJS escapes by default |
-| User input sanitized | PASS | No unsafe rendering |
-| No dangerous patterns | PASS | No innerHTML, eval, etc. |
-| Support form validates input | PASS | Required fields, maxLength on subject |
-| No injection vulnerabilities | PASS | No raw SQL/command construction |
-| Portal doesn't expose admin features | PASS | Clean separation confirmed |
-| Privileged operations blocked | PASS | No admin API access |
+| Check                                | Status | Notes                                    |
+| ------------------------------------ | ------ | ---------------------------------------- |
+| No tenant_id parameter manipulation  | PASS   | Portal API has no tenant_id params       |
+| API calls scoped to current tenant   | PASS   | Backend authentication required          |
+| No IDOR vulnerabilities              | PASS   | URL encoding used, backend must validate |
+| API keys properly scoped to tenant   | PASS   | No cross-tenant key access possible      |
+| Users can only revoke own keys       | PASS   | Backend must validate ownership          |
+| Key creation includes tenant binding | PASS   | Implicit via authentication              |
+| Session timeout handling             | DEFER  | Backend responsibility                   |
+| Proper logout functionality          | LOW-01 | Recommendation to add explicit logout    |
+| Session tokens handled securely      | PASS   | No sensitive storage in browser          |
+| No DOM-based XSS                     | PASS   | SolidJS escapes by default               |
+| User input sanitized                 | PASS   | No unsafe rendering                      |
+| No dangerous patterns                | PASS   | No innerHTML, eval, etc.                 |
+| Support form validates input         | PASS   | Required fields, maxLength on subject    |
+| No injection vulnerabilities         | PASS   | No raw SQL/command construction          |
+| Portal doesn't expose admin features | PASS   | Clean separation confirmed               |
+| Privileged operations blocked        | PASS   | No admin API access                      |

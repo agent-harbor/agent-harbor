@@ -10,8 +10,8 @@ use crate::models::{QuotasRequest, QuotasResponse};
 use crate::tenants::{AdminApiError, AdminApiState};
 use ah_local_db::TenantId;
 use axum::{
-    extract::{Path, State},
     Json,
+    extract::{Path, State},
 };
 use sqlx::Row;
 use std::sync::Arc;
@@ -70,18 +70,13 @@ pub async fn get_quotas(
     // Extract quota fields from settings
     let quotas = QuotasResponse {
         tenant_id: id,
-        max_requests_per_day: settings
-            .get("max_requests_per_day")
-            .and_then(|v| v.as_u64()),
+        max_requests_per_day: settings.get("max_requests_per_day").and_then(|v| v.as_u64()),
         max_storage_bytes: settings.get("max_storage_bytes").and_then(|v| v.as_u64()),
         max_concurrent_sessions: settings
             .get("max_concurrent_sessions")
             .and_then(|v| v.as_u64())
             .map(|v| v as u32),
-        max_executors: settings
-            .get("max_executors")
-            .and_then(|v| v.as_u64())
-            .map(|v| v as u32),
+        max_executors: settings.get("max_executors").and_then(|v| v.as_u64()).map(|v| v as u32),
     };
 
     Ok(Json(quotas))
@@ -130,16 +125,12 @@ pub async fn update_quotas(
         .fetch_optional(state.db.pool())
         .await?;
 
-    let tenant = tenant.ok_or(AdminApiError::NotFound(format!(
-        "Tenant {} not found",
-        id
-    )))?;
+    let tenant = tenant.ok_or(AdminApiError::NotFound(format!("Tenant {} not found", id)))?;
 
     // Get current settings
     let settings_str: Option<String> = tenant.try_get("settings").ok().flatten();
-    let mut settings: serde_json::Map<String, serde_json::Value> = settings_str
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default();
+    let mut settings: serde_json::Map<String, serde_json::Value> =
+        settings_str.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
 
     // Update quota fields
     if let Some(max_requests) = request.max_requests_per_day {

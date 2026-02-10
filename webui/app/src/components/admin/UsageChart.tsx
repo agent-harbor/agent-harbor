@@ -65,8 +65,7 @@ function getProgressColor(percentage: number): string {
  * Simple bar chart component using SVG.
  */
 function ProgressBar(props: { value: number; max: number | undefined; label: string }) {
-  const percentage = () =>
-    props.max ? calculatePercentage(props.value, props.max) : 0;
+  const percentage = () => (props.max ? calculatePercentage(props.value, props.max) : 0);
   const colorClass = () => getProgressColor(percentage());
   const isUnlimited = () => !props.max;
 
@@ -94,9 +93,7 @@ function ProgressBar(props: { value: number; max: number | undefined; label: str
       <Show when={!isUnlimited()}>
         <div class="text-xs text-gray-500">
           {percentage().toFixed(1)}% used
-          {percentage() >= 90 && (
-            <span class="ml-2 font-medium text-red-600">Near limit!</span>
-          )}
+          {percentage() >= 90 && <span class="ml-2 font-medium text-red-600">Near limit!</span>}
         </div>
       </Show>
     </div>
@@ -114,8 +111,7 @@ function StatCard(props: {
   trend?: 'up' | 'down' | 'stable';
 }) {
   const iconPaths: Record<string, string> = {
-    requests:
-      'M13 10V3L4 14h7v7l9-11h-7z',
+    requests: 'M13 10V3L4 14h7v7l9-11h-7z',
     storage:
       'M4 7v10c0 2.21 3.582 4 8 4s8-1.79 8-4V7M4 7c0 2.21 3.582 4 8 4s8-1.79 8-4M4 7c0-2.21 3.582-4 8-4s8 1.79 8 4m0 5c0 2.21-3.582 4-8 4s-8-1.79-8-4',
     sessions:
@@ -134,9 +130,16 @@ function StatCard(props: {
   return (
     <div class="rounded-lg border border-gray-200 bg-white p-6 shadow-sm">
       <div class="flex items-center">
-        <div class={`flex h-12 w-12 items-center justify-center rounded-lg ${iconColors[props.icon]}`}>
+        <div
+          class={`flex h-12 w-12 items-center justify-center rounded-lg ${iconColors[props.icon]}`}
+        >
           <svg class="h-6 w-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={iconPaths[props.icon]} />
+            <path
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              stroke-width="2"
+              d={iconPaths[props.icon]}
+            />
           </svg>
         </div>
         <div class="ml-4 flex-1">
@@ -353,7 +356,8 @@ export function UsageChart(props: UsageChartProps) {
                     />
                   </svg>
                   <p class="mt-2 text-sm">
-                    Historical usage data will be available once the backend tracking is implemented.
+                    Historical usage data will be available once the backend tracking is
+                    implemented.
                   </p>
                 </div>
               </div>

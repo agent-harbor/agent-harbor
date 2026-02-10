@@ -382,7 +382,10 @@ export function TenantList(props: TenantListProps) {
               </p>
             </div>
             <div>
-              <nav class="isolate inline-flex -space-x-px rounded-md shadow-sm" aria-label="Pagination">
+              <nav
+                class="isolate inline-flex -space-x-px rounded-md shadow-sm"
+                aria-label="Pagination"
+              >
                 <button
                   onClick={loadFirstPage}
                   disabled={!currentCursor()}

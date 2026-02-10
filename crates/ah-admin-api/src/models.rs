@@ -410,10 +410,22 @@ mod tests {
 
     #[test]
     fn test_tenant_status_parsing() {
-        assert_eq!("active".parse::<TenantStatus>().unwrap(), TenantStatus::Active);
-        assert_eq!("suspended".parse::<TenantStatus>().unwrap(), TenantStatus::Suspended);
-        assert_eq!("deleted".parse::<TenantStatus>().unwrap(), TenantStatus::Deleted);
-        assert_eq!("Active".parse::<TenantStatus>().unwrap(), TenantStatus::Active); // case insensitive
+        assert_eq!(
+            "active".parse::<TenantStatus>().unwrap(),
+            TenantStatus::Active
+        );
+        assert_eq!(
+            "suspended".parse::<TenantStatus>().unwrap(),
+            TenantStatus::Suspended
+        );
+        assert_eq!(
+            "deleted".parse::<TenantStatus>().unwrap(),
+            TenantStatus::Deleted
+        );
+        assert_eq!(
+            "Active".parse::<TenantStatus>().unwrap(),
+            TenantStatus::Active
+        ); // case insensitive
         assert!("invalid".parse::<TenantStatus>().is_err());
     }
 

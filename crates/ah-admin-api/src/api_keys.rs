@@ -11,14 +11,14 @@ use crate::models::{ApiKeyListResponse, CreateApiKeyRequest, CreateApiKeyRespons
 use crate::tenants::{AdminApiError, AdminApiState};
 use ah_local_db::TenantId;
 use argon2::{
-    password_hash::{rand_core::OsRng, PasswordHasher, SaltString},
     Argon2,
+    password_hash::{PasswordHasher, SaltString, rand_core::OsRng},
 };
 use axum::{
+    Json,
     extract::{Path, State},
     http::StatusCode,
     response::IntoResponse,
-    Json,
 };
 use sqlx::Row;
 use std::sync::Arc;
@@ -70,9 +70,7 @@ fn hash_api_key(key: &str) -> Result<String, AdminApiError> {
 
     let hash = argon2
         .hash_password(key.as_bytes(), &salt)
-        .map_err(|e| {
-            AdminApiError::BadRequest(format!("Failed to hash API key: {}", e))
-        })?;
+        .map_err(|e| AdminApiError::BadRequest(format!("Failed to hash API key: {}", e)))?;
 
     Ok(hash.to_string())
 }

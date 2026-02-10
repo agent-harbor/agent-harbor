@@ -12,10 +12,10 @@ use crate::models::{
 };
 use ah_local_db::{Database, TenantId};
 use axum::{
+    Json,
     extract::{Path, Query, State},
     http::StatusCode,
     response::{IntoResponse, Response},
-    Json,
 };
 use sqlx::Row;
 use std::sync::Arc;
@@ -75,9 +75,9 @@ pub async fn list_tenants(
 
     // Parse cursor if provided
     let offset = if let Some(cursor) = &pagination.cursor {
-        cursor.parse::<usize>().map_err(|_| {
-            AdminApiError::BadRequest("Invalid cursor format".to_string())
-        })?
+        cursor
+            .parse::<usize>()
+            .map_err(|_| AdminApiError::BadRequest("Invalid cursor format".to_string()))?
     } else {
         0
     };
@@ -226,7 +226,10 @@ pub async fn create_tenant(
     // Validate request
     request.validate()?;
 
-    info!("Creating tenant: name={}, slug={}", request.name, request.slug);
+    info!(
+        "Creating tenant: name={}, slug={}",
+        request.name, request.slug
+    );
 
     // Check if slug already exists
     let existing = sqlx::query("SELECT id FROM tenants WHERE slug = ?")
@@ -245,11 +248,7 @@ pub async fn create_tenant(
     let tenant_id = uuid::Uuid::new_v4().to_string();
     let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
 
-    let settings_json = request
-        .settings
-        .as_ref()
-        .map(serde_json::to_string)
-        .transpose()?;
+    let settings_json = request.settings.as_ref().map(serde_json::to_string).transpose()?;
 
     // Insert tenant
     sqlx::query(
@@ -348,19 +347,14 @@ pub async fn update_tenant(
     }
 
     if updates.is_empty() {
-        return Err(AdminApiError::BadRequest(
-            "No fields to update".to_string(),
-        ));
+        return Err(AdminApiError::BadRequest("No fields to update".to_string()));
     }
 
     let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
     updates.push("updated_at = ?");
     query_params.push(now.clone());
 
-    let update_query = format!(
-        "UPDATE tenants SET {} WHERE id = ?",
-        updates.join(", ")
-    );
+    let update_query = format!("UPDATE tenants SET {} WHERE id = ?", updates.join(", "));
 
     let mut query = sqlx::query(&update_query);
     for param in &query_params {
@@ -437,10 +431,7 @@ pub async fn delete_tenant(
         .fetch_optional(state.db.pool())
         .await?;
 
-    let row = existing.ok_or(AdminApiError::NotFound(format!(
-        "Tenant {} not found",
-        id
-    )))?;
+    let row = existing.ok_or(AdminApiError::NotFound(format!("Tenant {} not found", id)))?;
 
     let current_status: String = row.get("status");
     if current_status == "deleted" {

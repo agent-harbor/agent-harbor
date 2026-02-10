@@ -10,8 +10,8 @@ use crate::models::UsageStatsResponse;
 use crate::tenants::{AdminApiError, AdminApiState};
 use ah_local_db::TenantId;
 use axum::{
-    extract::{Path, State},
     Json,
+    extract::{Path, State},
 };
 use std::sync::Arc;
 use tracing::info;
@@ -120,39 +120,33 @@ async fn calculate_storage_usage(
     let mut total_bytes = 0u64;
 
     // Count tasks (estimate 1KB per task)
-    let task_count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM tasks WHERE tenant_id = ?"
-    )
-    .bind(tenant_id)
-    .fetch_one(state.db.pool())
-    .await?;
+    let task_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tasks WHERE tenant_id = ?")
+        .bind(tenant_id)
+        .fetch_one(state.db.pool())
+        .await?;
     total_bytes += (task_count as u64) * 1024;
 
     // Count sessions (estimate 2KB per session)
-    let session_count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM sessions WHERE tenant_id = ?"
-    )
-    .bind(tenant_id)
-    .fetch_one(state.db.pool())
-    .await?;
+    let session_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM sessions WHERE tenant_id = ?")
+            .bind(tenant_id)
+            .fetch_one(state.db.pool())
+            .await?;
     total_bytes += (session_count as u64) * 2048;
 
     // Count events (estimate 512 bytes per event)
-    let event_count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM events WHERE tenant_id = ?"
-    )
-    .bind(tenant_id)
-    .fetch_one(state.db.pool())
-    .await?;
+    let event_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM events WHERE tenant_id = ?")
+        .bind(tenant_id)
+        .fetch_one(state.db.pool())
+        .await?;
     total_bytes += (event_count as u64) * 512;
 
     // Count audit events (estimate 512 bytes per event)
-    let audit_count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM audit_events WHERE tenant_id = ?"
-    )
-    .bind(tenant_id)
-    .fetch_one(state.db.pool())
-    .await?;
+    let audit_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM audit_events WHERE tenant_id = ?")
+            .bind(tenant_id)
+            .fetch_one(state.db.pool())
+            .await?;
     total_bytes += (audit_count as u64) * 512;
 
     Ok(total_bytes)
@@ -167,7 +161,7 @@ async fn count_active_sessions(
 ) -> Result<u32, AdminApiError> {
     let count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM sessions
-         WHERE tenant_id = ? AND status IN ('running', 'paused')"
+         WHERE tenant_id = ? AND status IN ('running', 'paused')",
     )
     .bind(tenant_id)
     .fetch_one(state.db.pool())

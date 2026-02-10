@@ -10,8 +10,8 @@
 use crate::models::{AuditLogEntry, AuditLogQuery, AuditLogResponse};
 use crate::tenants::{AdminApiError, AdminApiState};
 use axum::{
-    extract::{Query, State},
     Json,
+    extract::{Query, State},
 };
 use sqlx::Row;
 use std::sync::Arc;

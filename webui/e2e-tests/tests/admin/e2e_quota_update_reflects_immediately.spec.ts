@@ -209,7 +209,9 @@ test.describe('Quota Update Reflects Immediately', () => {
     await page.waitForLoadState('networkidle');
 
     // Verify we're on quotas tab (it should be highlighted)
-    const quotasTab = page.locator('a:has-text("Quotas")').filter({ has: page.locator('[class*="border-blue"]') });
+    const quotasTab = page
+      .locator('a:has-text("Quotas")')
+      .filter({ has: page.locator('[class*="border-blue"]') });
 
     // Click on API Keys tab
     await page.click('a:has-text("API Keys")');

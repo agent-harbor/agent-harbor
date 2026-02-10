@@ -139,9 +139,7 @@ test.describe('Tenant Views Usage Statistics', () => {
 
     // Verify historical chart placeholder
     await expect(page.locator('h3:has-text("Usage Trend (Last 7 Days)")')).toBeVisible();
-    await expect(
-      page.locator('text=Historical usage data will be available'),
-    ).toBeVisible();
+    await expect(page.locator('text=Historical usage data will be available')).toBeVisible();
   });
 
   test.skip('should display raw statistics section', async ({ page }) => {
