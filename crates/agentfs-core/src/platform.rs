@@ -88,8 +88,14 @@ pub const S_ISVTX: u32 = 0o1000;
 // =============================================================================
 // Open Flags (O_*)
 // =============================================================================
-// These match common Unix values but are defined independently.
+// These values differ between platforms! Linux and macOS have different values.
 // Reference: POSIX.1-2017 <fcntl.h>
+//
+// Linux values (from /usr/include/bits/fcntl-linux.h):
+//   O_RDONLY=0, O_WRONLY=1, O_RDWR=2, O_CREAT=0o100, O_TRUNC=0o1000, O_APPEND=0o2000
+//
+// macOS values (from /usr/include/sys/fcntl.h):
+//   O_RDONLY=0, O_WRONLY=1, O_RDWR=2, O_CREAT=0x200, O_TRUNC=0x400, O_APPEND=0x8
 
 /// Open for reading only.
 pub const O_RDONLY: u32 = 0;
@@ -101,13 +107,28 @@ pub const O_WRONLY: u32 = 1;
 pub const O_RDWR: u32 = 2;
 
 /// Create file if it does not exist.
-pub const O_CREAT: u32 = 0o0100;
+#[cfg(target_os = "macos")]
+pub const O_CREAT: u32 = 0x200; // 512
+#[cfg(target_os = "linux")]
+pub const O_CREAT: u32 = 0o0100; // 64
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub const O_CREAT: u32 = 0o0100; // Default to Linux value
 
 /// Truncate file to zero length.
-pub const O_TRUNC: u32 = 0o01000;
+#[cfg(target_os = "macos")]
+pub const O_TRUNC: u32 = 0x400; // 1024
+#[cfg(target_os = "linux")]
+pub const O_TRUNC: u32 = 0o01000; // 512
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub const O_TRUNC: u32 = 0o01000; // Default to Linux value
 
 /// Append to file on each write.
-pub const O_APPEND: u32 = 0o02000;
+#[cfg(target_os = "macos")]
+pub const O_APPEND: u32 = 0x8; // 8
+#[cfg(target_os = "linux")]
+pub const O_APPEND: u32 = 0o02000; // 1024
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub const O_APPEND: u32 = 0o02000; // Default to Linux value
 
 // =============================================================================
 // Directory Descriptor Flags (*at functions)

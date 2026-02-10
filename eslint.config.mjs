@@ -32,7 +32,12 @@ export default defineConfig(
         projectService: {
           noWarnOnMultipleProjects: true,
           defaultProject: 'tsconfig.eslint.json',
-          // Allow only root-level config files and small out-of-project files.
+          // The scripts/ directory contains ~40 TypeScript utility scripts that are
+          // not part of any project's tsconfig.json. We need to allow them to fall
+          // through to the default project for linting.
+          // See: https://typescript-eslint.io/troubleshooting/typed-linting#allowdefaultproject-glob-too-wide
+          maximumDefaultProjectFileMatchCount_THIS_WILL_SLOW_DOWN_LINTING: 50,
+          // Allow root-level config files, dist outputs, and utility scripts.
           // webui/app test files (*.test.ts, __tests__/*) are covered by
           // tsconfig.test.json via project references in webui/app/tsconfig.json.
           // See: https://typescript-eslint.io/blog/project-service/
