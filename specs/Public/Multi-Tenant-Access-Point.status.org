@@ -2,8 +2,8 @@
 
 * Document
   :PROPERTIES:
-  :current_milestone: M17
-  :next_steps: Deploy to production using NixOS modules
+  :current_milestone: M18
+  :next_steps: Deploy to production using Kubernetes Helm chart
   :last_updated: 2026-02-10
   :security_reviews: Every milestone has a security review checkpoint
   :END:
@@ -2956,6 +2956,122 @@
     - Systemd hardening (PrivateTmp, NoNewPrivileges, etc.)
     - Optional nginx integration with ACME
 
+** M18: Kubernetes Helm Chart with Auto-scaling
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M17
+   :completed_date: 2026-02-10
+   :END:
+
+   Create a Helm chart for deploying Agent Harbor to Kubernetes clusters with
+   native Horizontal Pod Autoscaler (HPA) support. This replaces the deprecated
+   single-machine autoscaler with proper cluster-level scaling.
+
+*** Rationale
+
+    The previous autoscaler design (~ah-autoscaler.nix~) only scaled processes on
+    a single NixOS host, which is not suitable for production workloads requiring
+    horizontal scalability across multiple nodes. Kubernetes provides:
+
+    - Native Horizontal Pod Autoscaler (HPA) - no external decision service needed
+    - Cluster Autoscaler for node-level scaling
+    - Pod Disruption Budgets for availability during updates
+    - Built-in service discovery and load balancing
+
+*** Deliverables
+    - [X] Remove deprecated ~ah-autoscaler.nix~ NixOS module
+    - [X] Create Helm chart at ~deploy/helm/agent-harbor/~
+    - [X] Create Deployment manifests for all services (access-point, admin-api, webui)
+    - [X] Create HorizontalPodAutoscaler manifests with CPU/memory metrics
+    - [X] Create Service and Ingress manifests with TLS support
+    - [X] Create ConfigMap and Secret templates
+    - [X] Create ServiceMonitor for Prometheus Operator
+    - [X] Create Pod Disruption Budgets
+    - [X] Validate chart with helm lint
+
+*** Key Source Files
+    - deploy/helm/agent-harbor/Chart.yaml - Chart metadata
+    - deploy/helm/agent-harbor/values.yaml - Default configuration values
+    - deploy/helm/agent-harbor/templates/_helpers.tpl - Template helpers
+    - deploy/helm/agent-harbor/templates/deployment-*.yaml - Service deployments
+    - deploy/helm/agent-harbor/templates/hpa.yaml - Horizontal Pod Autoscalers
+    - deploy/helm/agent-harbor/templates/service.yaml - Kubernetes Services
+    - deploy/helm/agent-harbor/templates/ingress.yaml - Ingress resources
+    - deploy/helm/agent-harbor/templates/pdb.yaml - Pod Disruption Budgets
+    - deploy/helm/agent-harbor/templates/servicemonitor.yaml - Prometheus integration
+
+*** Autoscaling Configuration
+
+    The Helm chart provides configurable autoscaling for each service:
+
+    #+BEGIN_SRC yaml
+    accessPoint:
+      autoscaling:
+        enabled: true
+        minReplicas: 2
+        maxReplicas: 20
+        targetCPUUtilizationPercentage: 70
+        targetMemoryUtilizationPercentage: 80
+        behavior:
+          scaleDown:
+            stabilizationWindowSeconds: 300
+          scaleUp:
+            stabilizationWindowSeconds: 0
+    #+END_SRC
+
+    Key features:
+    - Uses ~autoscaling/v2~ API for advanced scaling behaviors
+    - Configurable stabilization windows to prevent thrashing
+    - Support for custom metrics via Prometheus Adapter or KEDA
+    - Pod Disruption Budgets ensure availability during scaling
+
+*** Deployment Options
+
+    The chart supports both managed and self-hosted Kubernetes:
+
+**** Managed Kubernetes (GKE, EKS, AKS)
+     #+BEGIN_SRC bash
+     # Add the chart repository (when published)
+     helm repo add agent-harbor https://charts.blocksense.network
+
+     # Install with production values
+     helm install agent-harbor agent-harbor/agent-harbor \
+       --namespace agent-harbor \
+       --create-namespace \
+       -f production-values.yaml
+     #+END_SRC
+
+**** Self-hosted Kubernetes (k3s, kubeadm)
+     #+BEGIN_SRC bash
+     # Install directly from the chart directory
+     helm install agent-harbor ./deploy/helm/agent-harbor \
+       --namespace agent-harbor \
+       --create-namespace \
+       --set database.external.enabled=true \
+       --set database.external.host=postgres.example.com \
+       --set secrets.existingSecret=my-secrets
+     #+END_SRC
+
+*** Security Considerations
+
+    - Secrets should use external secret management (Vault, AWS Secrets Manager)
+    - Pod security contexts enforce non-root execution
+    - Network policies can be enabled for ingress/egress control
+    - Ingress TLS should be configured with cert-manager
+    - Resource limits prevent resource exhaustion attacks
+
+*** Migration from NixOS Autoscaler
+
+    The NixOS modules (~ah-access-point.nix~, ~ah-admin-api.nix~, ~ah-webui.nix~)
+    remain for single-host deployments. For production deployments requiring
+    auto-scaling:
+
+    1. Deploy PostgreSQL (managed or self-hosted)
+    2. Deploy Agent Harbor using the Helm chart
+    3. Configure Ingress and TLS certificates
+    4. Enable ServiceMonitor for Prometheus metrics
+    5. Configure Cluster Autoscaler for node-level scaling
+
 * References
 
   - [[file:Multi-OS-Testing.md][Multi-OS Testing]] - Worker/executor architecture (single-tenant)
@@ -2979,3 +3095,14 @@
   - [[https://github.com/ryantm/agenix][agenix]] - Age-encrypted secrets for NixOS
   - [[https://nixos.org/manual/nixos/stable/#sec-writing-modules][NixOS Manual: Writing Modules]] - Official documentation
   - [[https://github.com/NixOS/nixpkgs/blob/master/nixos/modules/services/databases/postgresql.nix][PostgreSQL NixOS Module]] - Reference implementation
+
+** Kubernetes Deployment References
+
+  - [[https://kubernetes.io/docs/tasks/run-application/horizontal-pod-autoscale/][Horizontal Pod Autoscaler]] - HPA documentation
+  - [[https://kubernetes.io/docs/reference/kubernetes-api/workload-resources/horizontal-pod-autoscaler-v2/][HPA v2 API]] - autoscaling/v2 specification
+  - [[https://github.com/kubernetes-sigs/prometheus-adapter][Prometheus Adapter]] - Custom metrics for HPA
+  - [[https://keda.sh/][KEDA]] - Event-driven autoscaler for Kubernetes
+  - [[https://github.com/kubernetes/autoscaler/tree/master/cluster-autoscaler][Cluster Autoscaler]] - Node-level autoscaling
+  - [[https://helm.sh/docs/chart_template_guide/][Helm Chart Template Guide]] - Chart development
+  - [[https://cert-manager.io/docs/][cert-manager]] - TLS certificate automation
+  - [[https://github.com/external-secrets/external-secrets][External Secrets Operator]] - External secret management
