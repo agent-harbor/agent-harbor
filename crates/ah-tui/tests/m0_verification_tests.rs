@@ -979,3 +979,281 @@ fn test_shell_process_correlation_orphan_process() {
         );
     }
 }
+
+/// M0 Verification: Stderr flag from sandbox output is preserved for UI gutter/highlight.
+///
+/// This test verifies that when `CommandChunk` events with `is_stderr: true` are processed,
+/// the stderr flag is correctly propagated through the ViewModel for UI rendering. The UI
+/// displays stderr output with:
+/// - A "! " prefix in the `last_line` field (for the activity card preview)
+/// - A red gutter indicator when displayed in expanded card content (via `ContentLine::is_stderr`)
+///
+/// ## Architecture Notes
+///
+/// The command trace shim intercepts stdout/stderr separately via the `stream_type` field
+/// in the protocol's `CommandChunk` message (stream_type=0 for stdout, 1 for stderr).
+/// This is translated to the `is_stderr` field in `SessionEvent::CommandChunk`.
+///
+/// For PTY-based passthrough recording, stdout/stderr are merged by the terminal, making
+/// distinction impossible at that level. However, the command-trace shim captures them
+/// separately before the PTY merge, enabling proper stderr attribution.
+///
+/// ## UI Rendering
+///
+/// When stderr content is detected:
+/// - The card preview (last_line) shows "! " prefix to indicate stderr
+/// - The expanded output modal can use `ContentLine::is_stderr` for red gutter styling
+/// - The gutter uses `theme.gutter_stderr_bg` and `theme.gutter_stderr_fg` colors
+#[test]
+fn test_stderr_flag_from_sandbox_output() {
+    let mut activity_entries: Vec<AgentActivityRow> = Vec::new();
+
+    // Start a command execution
+    let start_event = SessionEvent::CommandStart {
+        execution_id: "stderr-test-001".to_string(),
+        executable: "cargo".to_string(),
+        args: vec!["build".to_string()],
+        pid: 3000,
+        parent_pid: None,
+        cwd: Some("/workspace".to_string()),
+        ts: Utc::now(),
+    };
+    process_activity_event(&mut activity_entries, &start_event, 1000);
+
+    assert_eq!(
+        activity_entries.len(),
+        1,
+        "Should have one activity entry after start"
+    );
+
+    // Send stdout chunk (is_stderr: false)
+    let stdout_chunk = SessionEvent::CommandChunk {
+        execution_id: "stderr-test-001".to_string(),
+        data: b"   Compiling myproject v0.1.0\n".to_vec(),
+        is_stderr: false,
+        ts: Utc::now(),
+    };
+    process_activity_event(&mut activity_entries, &stdout_chunk, 1000);
+
+    // Verify stdout is captured without prefix
+    if let AgentActivityRow::ToolUse { last_line, .. } = &activity_entries[0] {
+        assert!(
+            last_line.is_some(),
+            "last_line should be set after stdout chunk"
+        );
+        let line = last_line.as_ref().unwrap();
+        assert!(
+            !line.starts_with("! "),
+            "stdout should NOT have '! ' prefix, got: {}",
+            line
+        );
+        assert!(
+            line.contains("Compiling"),
+            "stdout content should be present"
+        );
+    } else {
+        panic!("Expected ToolUse activity row");
+    }
+
+    // Send stderr chunk (is_stderr: true) - simulating a warning
+    let stderr_chunk = SessionEvent::CommandChunk {
+        execution_id: "stderr-test-001".to_string(),
+        data: b"warning: unused variable `x`\n".to_vec(),
+        is_stderr: true,
+        ts: Utc::now(),
+    };
+    process_activity_event(&mut activity_entries, &stderr_chunk, 1000);
+
+    // Verify stderr is captured WITH prefix
+    if let AgentActivityRow::ToolUse { last_line, .. } = &activity_entries[0] {
+        assert!(
+            last_line.is_some(),
+            "last_line should be set after stderr chunk"
+        );
+        let line = last_line.as_ref().unwrap();
+        assert!(
+            line.starts_with("! "),
+            "stderr chunk should have '! ' prefix for UI gutter indication, got: {}",
+            line
+        );
+        assert!(line.contains("warning"), "stderr content should be present");
+    } else {
+        panic!("Expected ToolUse activity row");
+    }
+
+    // Send another stdout chunk to verify prefix is NOT sticky
+    let stdout_chunk2 = SessionEvent::CommandChunk {
+        execution_id: "stderr-test-001".to_string(),
+        data: b"    Finished dev target(s)\n".to_vec(),
+        is_stderr: false,
+        ts: Utc::now(),
+    };
+    process_activity_event(&mut activity_entries, &stdout_chunk2, 1000);
+
+    // Verify new stdout does NOT have prefix
+    if let AgentActivityRow::ToolUse { last_line, .. } = &activity_entries[0] {
+        let line = last_line.as_ref().unwrap();
+        assert!(
+            !line.starts_with("! "),
+            "subsequent stdout should NOT have '! ' prefix, got: {}",
+            line
+        );
+        assert!(
+            line.contains("Finished"),
+            "new stdout content should be present"
+        );
+    } else {
+        panic!("Expected ToolUse activity row");
+    }
+
+    // Send error message stderr chunk
+    let stderr_error = SessionEvent::CommandChunk {
+        execution_id: "stderr-test-001".to_string(),
+        data: b"error[E0382]: use of moved value\n".to_vec(),
+        is_stderr: true,
+        ts: Utc::now(),
+    };
+    process_activity_event(&mut activity_entries, &stderr_error, 1000);
+
+    // Verify error stderr also has prefix
+    if let AgentActivityRow::ToolUse { last_line, .. } = &activity_entries[0] {
+        let line = last_line.as_ref().unwrap();
+        assert!(
+            line.starts_with("! "),
+            "stderr error should have '! ' prefix, got: {}",
+            line
+        );
+        assert!(
+            line.contains("E0382"),
+            "stderr error content should be present"
+        );
+    } else {
+        panic!("Expected ToolUse activity row");
+    }
+
+    // Complete the command
+    let end_event = SessionEvent::CommandEnd {
+        execution_id: "stderr-test-001".to_string(),
+        exit_code: Some(1), // Build failed
+        signal: None,
+        ts: Utc::now(),
+    };
+    process_activity_event(&mut activity_entries, &end_event, 1000);
+
+    // Verify final state
+    if let AgentActivityRow::ToolUse {
+        completed,
+        status,
+        last_line,
+        ..
+    } = &activity_entries[0]
+    {
+        assert!(*completed, "Should be marked as completed");
+        assert_eq!(
+            *status,
+            ToolStatus::Failed,
+            "Should be Failed due to exit code 1"
+        );
+        // last_line should preserve the last chunk content (stderr error with prefix)
+        assert!(
+            last_line.as_ref().map(|l| l.starts_with("! ")).unwrap_or(false),
+            "Final last_line should preserve stderr prefix from last chunk"
+        );
+    } else {
+        panic!("Expected ToolUse activity row");
+    }
+}
+
+/// M0 Verification: Stderr flag is independent per execution.
+///
+/// This test verifies that the stderr flag is tracked independently for each command
+/// execution. Stderr output from one command should not affect the prefix display
+/// of another command's output.
+#[test]
+fn test_stderr_flag_independent_per_execution() {
+    let mut activity_entries: Vec<AgentActivityRow> = Vec::new();
+
+    // Start first command
+    let start1 = SessionEvent::CommandStart {
+        execution_id: "cmd-1".to_string(),
+        executable: "test1".to_string(),
+        args: vec![],
+        pid: 1001,
+        parent_pid: None,
+        cwd: Some("/workspace".to_string()),
+        ts: Utc::now(),
+    };
+    process_activity_event(&mut activity_entries, &start1, 1000);
+
+    // Start second command
+    let start2 = SessionEvent::CommandStart {
+        execution_id: "cmd-2".to_string(),
+        executable: "test2".to_string(),
+        args: vec![],
+        pid: 1002,
+        parent_pid: None,
+        cwd: Some("/workspace".to_string()),
+        ts: Utc::now(),
+    };
+    process_activity_event(&mut activity_entries, &start2, 1000);
+
+    assert_eq!(
+        activity_entries.len(),
+        2,
+        "Should have two activity entries"
+    );
+
+    // Send stderr to first command
+    let stderr1 = SessionEvent::CommandChunk {
+        execution_id: "cmd-1".to_string(),
+        data: b"error from cmd1\n".to_vec(),
+        is_stderr: true,
+        ts: Utc::now(),
+    };
+    process_activity_event(&mut activity_entries, &stderr1, 1000);
+
+    // Send stdout to second command
+    let stdout2 = SessionEvent::CommandChunk {
+        execution_id: "cmd-2".to_string(),
+        data: b"success from cmd2\n".to_vec(),
+        is_stderr: false,
+        ts: Utc::now(),
+    };
+    process_activity_event(&mut activity_entries, &stdout2, 1000);
+
+    // Verify first command has stderr prefix
+    if let AgentActivityRow::ToolUse {
+        last_line,
+        tool_execution_id,
+        ..
+    } = &activity_entries[0]
+    {
+        assert_eq!(tool_execution_id, "cmd-1");
+        let line = last_line.as_ref().unwrap();
+        assert!(
+            line.starts_with("! "),
+            "cmd-1 stderr should have '! ' prefix, got: {}",
+            line
+        );
+    } else {
+        panic!("Expected ToolUse for cmd-1");
+    }
+
+    // Verify second command does NOT have stderr prefix
+    if let AgentActivityRow::ToolUse {
+        last_line,
+        tool_execution_id,
+        ..
+    } = &activity_entries[1]
+    {
+        assert_eq!(tool_execution_id, "cmd-2");
+        let line = last_line.as_ref().unwrap();
+        assert!(
+            !line.starts_with("! "),
+            "cmd-2 stdout should NOT have '! ' prefix, got: {}",
+            line
+        );
+    } else {
+        panic!("Expected ToolUse for cmd-2");
+    }
+}
