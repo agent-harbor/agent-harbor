@@ -234,7 +234,7 @@ impl CopilotAgent {
         }
 
         // Check credential files using credential_paths()
-        if let Some(home_dir) = dirs::home_dir() {
+        if let Some(home_dir) = ah_core::resolve_real_user_home() {
             for credential_path in self.credential_paths() {
                 let full_path = home_dir.join(&credential_path);
 
@@ -278,7 +278,7 @@ impl CopilotAgent {
         }
 
         // Check credential files using credential_paths()
-        if let Some(home_dir) = dirs::home_dir() {
+        if let Some(home_dir) = ah_core::resolve_real_user_home() {
             for credential_path in self.credential_paths() {
                 let full_path = home_dir.join(&credential_path);
 
@@ -554,7 +554,7 @@ impl AgentExecutor for CopilotAgent {
         }
 
         // 3) Parse gh hosts.yml for oauth_token
-        if let Some(home_dir) = dirs::home_dir() {
+        if let Some(home_dir) = ah_core::resolve_real_user_home() {
             let hosts = home_dir.join(".config/gh/hosts.yml");
             if hosts.exists() {
                 match std::fs::read_to_string(&hosts) {
@@ -570,7 +570,7 @@ impl AgentExecutor for CopilotAgent {
         }
 
         // 4) Copilot CLI config.json tokens
-        if let Some(home_dir) = dirs::home_dir() {
+        if let Some(home_dir) = ah_core::resolve_real_user_home() {
             let cfg = home_dir.join(".copilot/config.json");
             if cfg.exists() {
                 match std::fs::read_to_string(&cfg) {

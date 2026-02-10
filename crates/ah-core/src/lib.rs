@@ -41,6 +41,7 @@ pub mod task_config;
 pub mod task_manager;
 pub mod task_manager_init;
 pub mod task_manager_wire;
+pub mod user_home;
 pub mod workspace_files_enumerator;
 pub mod workspace_terms_enumerator;
 
@@ -214,3 +215,9 @@ pub use session_forker::{AgentLaunchConfig, ForkError, ForkedSession, SessionFor
 /// audit events from the sandbox supervisor. It supports both real-time streaming
 /// and database persistence.
 pub use audit_manager::{AuditManager, AuditManagerConfig, AuditQuery};
+
+/// Real user home directory resolution, bypassing `$HOME`.
+///
+/// Critical for credential copying when Agent Harbor runs inside a sandboxed
+/// environment (e.g., Claude Code sets HOME to its agent sandbox directory).
+pub use user_home::resolve_real_user_home;

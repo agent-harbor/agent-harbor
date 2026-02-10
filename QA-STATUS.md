@@ -29,9 +29,13 @@
 | O) Button Clickability | DS-110..DS-113 | PASS | 10/10 all pass (DS-110 Info click, DS-113 single-pane windows) |
 | P) Arena Mode | DS-117..DS-131 | PASS | 6/11 pass, 5 Codex-slow timeout (DS-118,119,121,123,124,125 pass) |
 | Q) Large Paste | DS-132,DS-132a | PASS | DS-132-cfg 5/5, DS-132 5/5 (fixed: escape-time + trailing newline). DS-132a: fixed \r normalization for dashboard textarea |
-| R) SSH and Git | DS-133 | GAP | needs SSH_AUTH_SOCK fix |
+| R) SSH and Git | DS-133 | GAP | SSH_AUTH_SOCK present but git push not testable in automation |
 | S) Agent Pane Input | DS-134..DS-138 | PASS | DS-134 paste bulk delivery 1/1, DS-135 BackTab ESC[Z 1/1, DS-136 Tab 1/1, DS-137 arrow keys 1/1, DS-138 large paste 3514B single chunk 1/1 |
+| U) Rendering Artifacts | DS-145..DS-146 | NOTE | No artifacts via capture-pane after 2h25m. Needs live terminal observation |
 | V) Agent Launch Resilience | DS-144 | PASS | Fixed: binary replacement on disk caused agent launch failure |
+| W) Long-Running Stability | DS-148..DS-149 | PASS | No launch failures or crashes after 2h25m. All Codex processes alive (182K-284K lines scrollback) |
+| X) Input Latency | DS-147 | NOTE | No latency in automation. User-reported 10-20s delay needs live repro |
+| Y) Credential Forwarding | DS-150..DS-153 | PARTIAL | SSH_AUTH_SOCK/HOME present. OPENAI_API_KEY missing in Codex env (uses internal cred store) |
 
 ## Known Issues Found
 - **Codex agent slow**: GPT-5.2 Codex consistently takes >5 min for simple prompts due to tool calls. Not a dashboard bug.
@@ -46,6 +50,11 @@
 - **DS-135 Shift+Tab silently dropped** (FIXED): crossterm parses `ESC[Z` as `KeyCode::BackTab`, but `key_event_to_bytes_with_features()` only handled `KeyCode::Tab` with SHIFT modifier. `BackTab` fell through to `_ => None`, so no bytes were written to the agent PTY. Fix: add `KeyCode::BackTab` arm that emits `ESC[Z`.
 - **DS-134 bracketed paste never enabled in record.rs** (FIXED): `record.rs` used `TerminalConfig::minimal()` which has `bracketed_paste: false`. Without `EnableBracketedPaste`, crossterm never aggregated paste content into `Event::Paste` — instead each character arrived as a separate `Event::Key`, bypassing the paste handler entirely and delivering paste character-by-character to the agent PTY. Fix: set `config.bracketed_paste = true` in both `setup_terminal` calls in `record.rs`. Also discovered that `tmux paste-buffer` requires the `-p` flag to wrap content in ESC[200~/201~ markers; tmux's default key bindings (`Prefix+]`, middle-click) already use `-p`.
 - **DS-144 agent launch fails after binary replacement** (FIXED): When `cargo build` replaces the debug binary while the dashboard is running, Linux's `/proc/self/exe` returns `"<path> (deleted)"`. `ah_full_path()` called `.canonicalize()` on this path, which fails with "No such file or directory" because the original inode is gone. Every subsequent agent launch fails immediately — the dashboard shows the task card as "Failed" and the agent never starts. Fix: extracted `resolve_exe_path()` that strips the `" (deleted)"` suffix and checks whether a replacement binary exists at the stripped path. If it does (the common case after rebuild), the replacement is used.
+
+## New Findings (2026-02-10 Live QA)
+- **OPENAI_API_KEY not in Codex agent env**: Verified via /proc/PID/environ — zero Codex processes have OPENAI_API_KEY. Codex still runs via internal credential store, but arena Codex panes cannot authenticate without stored creds.
+- **Arena window uses split panes**: Arena tmux window has 2 panes (vertical split) unlike regular single-pane task windows. Correct behavior.
+- **Long-running stability confirmed**: 3 Codex tasks ran 2h25m+ without crashes or false idle detection. Processes alive (Rsl+/Ssl+), scrollback 182K-284K lines.
 
 ## Regressions Found
 (none — no regressions discovered during QA)

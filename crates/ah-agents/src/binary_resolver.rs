@@ -43,7 +43,7 @@ pub(crate) fn resolve_preferred_binary(
         }
     }
 
-    if let Some(home) = dirs::home_dir() {
+    if let Some(home) = ah_core::resolve_real_user_home() {
         for candidate_dir in preferred_user_bin_dirs(&home) {
             let candidate = candidate_dir.join(binary_name);
             if is_executable_candidate(&candidate) {
@@ -97,13 +97,13 @@ fn preferred_user_bin_dirs(home: &Path) -> Vec<PathBuf> {
 
 fn expand_tilde(value: &str) -> PathBuf {
     if value == "~" {
-        if let Some(home) = dirs::home_dir() {
+        if let Some(home) = ah_core::resolve_real_user_home() {
             return home;
         }
     }
 
     if let Some(stripped) = value.strip_prefix("~/") {
-        if let Some(home) = dirs::home_dir() {
+        if let Some(home) = ah_core::resolve_real_user_home() {
             return home.join(stripped);
         }
     }

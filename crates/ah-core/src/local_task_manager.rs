@@ -996,7 +996,7 @@ fn preferred_user_bin_dirs(home: &Path) -> Vec<std::path::PathBuf> {
 }
 
 fn prefer_user_bin_dirs_in_path(original_path: &str) -> String {
-    let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) else {
+    let Some(home) = crate::user_home::resolve_real_user_home() else {
         return original_path.to_string();
     };
 
@@ -2194,10 +2194,23 @@ where
         //
         // These are intentionally explicit to avoid passing the entire environment through to tmux,
         // but still cover common agent CLIs and auth flows.
+
+        // Resolve the real user HOME from the OS passwd database, not from $HOME.
+        // When Agent Harbor is launched inside a sandboxed environment (e.g., Claude Code
+        // sets HOME to its agent sandbox), $HOME points to the sandbox directory rather
+        // than the real OS user home. Forwarding the real home ensures agent CLIs can
+        // find their stored credentials and that build_home_dir() in start.rs creates
+        // agent homes under the correct ~/.agent-harbor/.
+        if let Some(real_home) = crate::user_home::resolve_real_user_home() {
+            push_env("HOME", real_home.to_string_lossy().to_string());
+        } else if let Ok(env_home) = std::env::var("HOME") {
+            // Fall back to $HOME if passwd lookup fails entirely.
+            push_env("HOME", env_home);
+        }
+
         for key in [
             // User/session identity and config roots (required for agent CLIs that store login
             // state under HOME/XDG directories, e.g. Claude Code).
-            "HOME",
             "USER",
             "LOGNAME",
             "SHELL",
@@ -4857,33 +4870,31 @@ mod tests {
         assert!(contains(&split_env, "DISPLAY"), "split env missing DISPLAY");
     }
 
+    /// Verifies that prefer_user_bin_dirs_in_path() promotes the user's
+    /// ~/.local/bin (from the real passwd home, not $HOME) to the front of PATH.
     #[test]
     fn prefer_user_bin_dirs_in_path_promotes_local_bin() {
         let mut log = TestLog::new("prefer_user_bin_dirs_in_path_promotes_local_bin");
 
-        let mut home = std::env::temp_dir();
-        let timestamp =
-            SystemTime::now().duration_since(std::time::UNIX_EPOCH).expect("valid time");
-        home.push(format!(
-            "ah-core-test-home-{}-{}",
-            std::process::id(),
-            timestamp.as_nanos()
-        ));
-        std::fs::create_dir_all(home.join(".local").join("bin")).expect("create local bin");
+        // resolve_real_user_home() now reads from passwd, not $HOME.
+        // Use the real home to find preferred bin dirs that actually exist.
+        let home = crate::user_home::resolve_real_user_home()
+            .expect("resolve_real_user_home should succeed");
 
-        let _home_guard = EnvVarGuard::new("HOME", home.to_str());
+        // Ensure ~/.local/bin exists for the test (create it if needed).
+        let local_bin = home.join(".local").join("bin");
+        std::fs::create_dir_all(&local_bin).expect("create ~/.local/bin");
 
-        let preferred = home.join(".local").join("bin");
         let original = format!(
             "/nix/store/some/bin:/usr/bin:{}",
-            preferred.to_string_lossy()
+            local_bin.to_string_lossy()
         );
 
         let rewritten = super::prefer_user_bin_dirs_in_path(&original);
         let _ = writeln!(log.file, "original: {original}");
         let _ = writeln!(log.file, "rewritten: {rewritten}");
 
-        let preferred_str = preferred.to_string_lossy().to_string();
+        let preferred_str = local_bin.to_string_lossy().to_string();
         assert!(
             rewritten.starts_with(&format!("{preferred_str}:")),
             "expected preferred dir to be first in PATH"
