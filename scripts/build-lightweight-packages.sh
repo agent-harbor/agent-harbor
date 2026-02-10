@@ -256,7 +256,8 @@ main() {
   # Create staging directory for binaries
   local staging_dir
   staging_dir=$(mktemp -d -t agent-harbor-staging.XXXXXX)
-  trap "rm -rf ${staging_dir}" EXIT
+  # Files copied from Nix store are read-only; ensure write permissions before cleanup
+  trap "chmod -R u+w '${staging_dir}' 2>/dev/null; rm -rf '${staging_dir}'" EXIT
 
   # Collect binaries
   collect_binaries "${staging_dir}"
