@@ -10,9 +10,22 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 
+[[bin]]
+name = "ah-admin-api"
+path = "src/main.rs"
+
+[lib]
+name = "ah_admin_api"
+path = "src/lib.rs"
+
 [dependencies]
 # Axum web framework
-axum = { version = "0.7", features = ["macros", "tokio", "http2", "matched-path"] }
+axum = { version = "0.7", features = [
+  "macros",
+  "tokio",
+  "http2",
+  "matched-path",
+] }
 tower = "0.5"
 
 # Async runtime
@@ -28,6 +41,10 @@ thiserror = { workspace = true }
 
 # Logging and tracing
 tracing = { workspace = true }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# CLI argument parsing
+clap = { version = "4", features = ["derive", "env"] }
 
 # Database
 ah-local-db = { workspace = true }
@@ -61,15 +78,15 @@ http = "1.1"
 hex = "0.4"
 
 # Regex for validation
-regex = "1.10"
 lazy_static = "1.5"
+regex = "1.10"
 
 # SQL database
 sqlx = { version = "0.8", features = ["runtime-tokio", "sqlite", "postgres"] }
 
 [dev-dependencies]
+http-body-util = "0.1"
+hyper = "1.5"
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 tower = { version = "0.5", features = ["util"] }
-hyper = "1.5"
-http-body-util = "0.1"
