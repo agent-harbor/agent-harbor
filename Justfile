@@ -1366,6 +1366,80 @@ test-cgroups:
     just build-cgroup-tests
     cargo test -p sandbox-integration-tests --verbose
 
+# Install Script Generation
+# ==========================
+
+# Generate the install script for deployment
+# Copies install-agent-harbor.sh to the specified output directory (without SPDX line)
+generate-install-script OUTPUT_DIR="apps/docs.agent-harbor.com/public":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    echo "Generating install script..."
+    mkdir -p "{{OUTPUT_DIR}}"
+    sed '/SPDX-License-Identifier/d' "{{root-dir}}/install/install-agent-harbor.sh" > "{{OUTPUT_DIR}}/install.sh"
+    chmod +x "{{OUTPUT_DIR}}/install.sh"
+    echo "Install script generated at: {{OUTPUT_DIR}}/install.sh"
+
+# Update install-agent-harbor.sh with store paths for all platforms
+# Uses nix eval to get derivation outPath (input-addressed, no build needed)
+update-install-script-paths:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    INSTALL_SH="{{root-dir}}/install/install-agent-harbor.sh"
+    
+    echo "Evaluating store paths for all platforms..."
+    
+    # Get store paths for each platform by evaluating the derivation
+    # Input-addressed derivations have deterministic paths based on inputs
+    PLATFORMS=("x86_64-linux" "aarch64-linux" "aarch64-darwin")
+    
+    for platform in "${PLATFORMS[@]}"; do
+        echo "Getting store path for $platform..."
+        
+        # Evaluate the outPath from the derivation without building
+        # Use --raw to get just the path without quotes
+        STORE_PATH=$(nix eval --raw ".#packages.${platform}.ah.outPath" 2>/dev/null || echo "")
+        
+        if [[ -z "$STORE_PATH" ]]; then
+            echo "Warning: Could not get store path for $platform"
+            continue
+        fi
+        
+        echo "  $platform: $STORE_PATH"
+        
+        # Escape the store path for sed
+        ESCAPED_PATH=$(echo "$STORE_PATH" | sed 's/[\\/&]/\\&/g')
+        
+        # Update the specific platform's store path in the declare -A STORE_PATHS
+        sed -i -E "s|(\[\"${platform}\"\]=\")[^\"]*\"|\1${ESCAPED_PATH}\"|" "$INSTALL_SH"
+        
+        echo "  Updated [\"$platform\"]"
+    done
+    
+    echo ""
+    echo "All store paths updated in $INSTALL_SH"
+    
+    # Show git diff
+    git diff --no-color "$INSTALL_SH" 2>/dev/null || true
+
+# Reset all store paths to empty strings in install-agent-harbor.sh
+# Useful when preparing for a new release with fresh builds
+reset-install-script-paths:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    INSTALL_SH="{{root-dir}}/install/install-agent-harbor.sh"
+    for key in x86_64-linux aarch64-linux aarch64-darwin; do
+        sed -i -E "s|(\[\"${key}\"\]=\")[^\"]*\"|\1\"|" "$INSTALL_SH"
+    done
+    echo "Reset all store paths to empty strings in $INSTALL_SH"
+    git diff --no-color "$INSTALL_SH" 2>/dev/null || true
+
+# Show current store paths from install-agent-harbor.sh
+show-install-script-paths:
+    #!/usr/bin/env bash
+    echo "Current store paths in install/install-agent-harbor.sh:"
+    grep -E '^\s*\[".*-.*"\]=' {{root-dir}}/install/install-agent-harbor.sh || echo "No store paths found"
+
 # Agent Harbor Dev Site Development Targets
 # ==========================================
 
