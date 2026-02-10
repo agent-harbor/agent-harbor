@@ -560,21 +560,27 @@ This status document tracks the implementation of multi-repository support in Ag
   - [x] Fall back to `std::env::current_dir()` only for `StartingPoint::FilesystemSnapshot`
   - [x] Pass correct working directory to `get_agent_command_with_options()`
   - [x] Pass correct working directory to `LayoutConfig.working_dir` for multiplexer
-- [ ] Verify branch checkout behavior
-  - [ ] Determine if agent should auto-checkout the selected branch
-  - [ ] Document expected behavior for branch switching
+- [x] Verify branch checkout behavior
+  - [x] Task branch created from user-selected branch (not current HEAD)
+  - [x] Document expected behavior for branch switching
 - [x] Update domain types if needed
   - [x] Ensure `Repository.path` field is populated correctly (done in 4.3)
   - [x] Verify path is passed through the entire chain
+- [x] Pass selected branch to workspace preparation
+  - [x] Add `--base-branch` parameter to `WorkspacePrepareArgs`
+  - [x] Update `ensure_task_branch()` to accept base branch parameter
+  - [x] Pass `params.branch()` as `--base-branch` in `local_task_manager.rs`
 - [ ] Write integration tests
   - [ ] Test task launch in different repository than TUI start directory
   - [ ] Test that agent process working directory is correct
   - [ ] Test that file operations happen in the correct repository
+  - [ ] Test that task branch is created from selected branch
 
 **Verification**:
 
 - [x] Task launched from repository selector executes in the selected repository (not TUI start directory)
 - [x] Agent's working directory is the selected repository path
+- [x] Task branch is created from user-selected branch (e.g., `git checkout -b task-123 develop`)
 - [ ] File operations (git commits, file edits) happen in the correct repository
 - [x] Existing behavior preserved when no repository is explicitly selected
 
@@ -583,6 +589,7 @@ This status document tracks the implementation of multi-repository support in Ag
 - Fixed in `local_task_manager.rs` around line 447: now uses `params.repository()` instead of `std::env::current_dir()`
 - The `StartingPoint::RepositoryBranch { repository, branch }` already contains the correct path
 - Falls back to `std::env::current_dir()` when `params.repository()` returns empty string (for `FilesystemSnapshot`)
+- Added `--base-branch` parameter to workspace prepare command to ensure task branches are created from the user-selected branch
 - All ah-core tests pass (33 passed, 0 failed)
 
 ---

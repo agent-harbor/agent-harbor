@@ -541,6 +541,19 @@ where
                 );
             }
 
+            // Add base-branch parameter if a branch is specified in the starting point
+            // This ensures the task branch is created from the user-selected branch,
+            // not whatever branch happens to be checked out in the repository
+            let branch = params.branch();
+            if !branch.is_empty() {
+                cmd_args.push("--base-branch".to_string());
+                cmd_args.push(branch.to_string());
+                tracing::debug!(
+                    base_branch = %branch,
+                    "Passing base branch for task branch creation"
+                );
+            }
+
             tracing::debug!("Executing workspace prepare command: {:?}", cmd_args);
 
             // Execute the workspace prepare command and capture output

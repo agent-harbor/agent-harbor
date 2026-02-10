@@ -586,7 +586,7 @@ The left column contains grouped configuration options organized by category and
 ###### Sandbox & Environment
 
 - **Sandbox Profile**: `local` (default), `devcontainer`, `vm`, `disabled` - Controls isolation level
-- **Working Copy Mode**: `auto` (default), `cow-overlay`, `worktree`, `in-place` - Filesystem isolation strategy
+- **Working Copy Mode**: `auto` (default), `cow-overlay`, `worktree`, `in-place` - Filesystem isolation strategy. When using isolated modes (cow-overlay, worktree), the task branch is created from the branch selected in the draft card, not from the repository's current HEAD.
 - **FS Snapshots**: `auto` (default), `zfs`, `btrfs`, `agentfs`, `git`, `disable` - Snapshot provider selection
 - **Devcontainer Path/Tag**: Path to devcontainer configuration or image tag
 - **Allow Egress**: `yes`/`no` - Permit network access from sandbox (default: `no`)
