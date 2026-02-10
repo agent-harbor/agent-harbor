@@ -315,7 +315,8 @@ verify-homebrew-formula:
     ./scripts/verify-homebrew-formula.sh
 
 reinstall-pre-commit-hooks:
-    git config --unset-all core.hooksPath
+    git config --unset-all --local core.hooksPath || true
+    git config --unset-all --global core.hooksPath || true
     {{PRECOMMIT_CMD}} {{PRECOMMIT_CONFIG}} install -f --hook-type pre-commit
 
 # Configure the custom merge driver for spell-check dictionaries (.cspell.json, .dic files)
