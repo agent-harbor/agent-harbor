@@ -460,7 +460,7 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: linux-packages
-          path: dist/packages
+          # Downloads to project root, preserving dist/ structure from upload
 
       - name: Setup Nix
         uses: metacraft-labs/nixos-modules/.github/setup-nix@main
@@ -477,9 +477,9 @@ jobs:
 
       - name: Verify .deb package (${{ matrix.distro }})
         run: |
-          DEB_FILE=$(find dist/packages -name "agent-harbor_*.deb" -type f | head -1)
+          DEB_FILE=$(find dist -name "agent-harbor_*.deb" -type f | head -1)
           if [ -z "$DEB_FILE" ]; then
-            echo "Error: No .deb package found in dist/packages/"
+            echo "Error: No .deb package found in dist/"
             exit 1
           fi
           echo "Testing package: $DEB_FILE on ${{ matrix.distro }}"
@@ -506,7 +506,7 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: linux-packages
-          path: dist/packages
+          # Downloads to project root, preserving dist/ structure from upload
 
       - name: Setup Nix
         uses: metacraft-labs/nixos-modules/.github/setup-nix@main
@@ -523,9 +523,9 @@ jobs:
 
       - name: Verify .rpm package (${{ matrix.distro }})
         run: |
-          RPM_FILE=$(find dist/packages -name "agent-harbor-*.rpm" -type f | head -1)
+          RPM_FILE=$(find dist -name "agent-harbor-*.rpm" -type f | head -1)
           if [ -z "$RPM_FILE" ]; then
-            echo "Error: No .rpm package found in dist/packages/"
+            echo "Error: No .rpm package found in dist/"
             exit 1
           fi
           echo "Testing package: $RPM_FILE on ${{ matrix.distro }}"
