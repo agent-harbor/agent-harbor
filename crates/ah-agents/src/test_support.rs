@@ -43,11 +43,29 @@ impl EnvVarGuard {
         }
     }
 
-    /// Set HOME to the given path for the duration of the guard.
-    /// Convenience method for the most common use case.
-    pub fn set_home(path: impl AsRef<OsStr>) -> Self {
-        Self::set("HOME", path)
+    /// Set HOME **and** `_AH_TEST_HOME` to the given path for the duration
+    /// of the guard.
+    ///
+    /// `_AH_TEST_HOME` overrides `ah_core::resolve_real_user_home()`, which
+    /// normally reads the passwd database and ignores `$HOME`. Without this,
+    /// tests that create files under a temp HOME will never be found by code
+    /// that uses `resolve_real_user_home()` for credential / binary discovery.
+    pub fn set_home(path: impl AsRef<OsStr>) -> HomeGuard {
+        let home_guard = Self::set("HOME", &path);
+        let test_home_guard = Self::set("_AH_TEST_HOME", path);
+        HomeGuard {
+            _home: home_guard,
+            _test_home: test_home_guard,
+        }
     }
+}
+
+/// RAII guard returned by [`EnvVarGuard::set_home()`].
+///
+/// Holds guards for both `HOME` and `_AH_TEST_HOME`, restoring both on drop.
+pub struct HomeGuard {
+    _home: EnvVarGuard,
+    _test_home: EnvVarGuard,
 }
 
 impl Drop for EnvVarGuard {
