@@ -2256,25 +2256,47 @@ impl ViewModel {
             ModalType::Search { .. } => match self.modal_state {
                 ModalState::RepositorySearch => {
                     // Apply selected repository to the current draft card
+                    // Track if we need to load branches for a new repo (determined inside card borrow)
+                    let mut new_repo_for_branch_load: Option<String> = None;
+
                     if let DashboardFocusState::DraftTask(idx) = self.focus_element {
                         if let Some(card) = self.draft_cards.get_mut(idx) {
                             // Look up the repository info from our mapping
                             // The mapping stores (path, id) for each display string
                             // We use the path (not display name) because task manager requires a valid filesystem path
-                            if let Some((path, id)) =
+                            let new_repo_path = if let Some((path, id)) =
                                 self.repository_display_to_info.get(&selected_option)
                             {
                                 card.repository = path.clone();
                                 card.repository_id = Some(id.clone());
+                                Some(path.clone())
                             } else {
                                 // Fallback: use display string as-is (shouldn't happen normally)
-                                card.repository = selected_option;
+                                card.repository = selected_option.clone();
                                 card.repository_id = None;
-                            }
+                                Some(selected_option)
+                            };
                             // Clear the missing flag since user just selected a valid repo
                             card.repository_catalog_missing = false;
+
+                            // Reset branch to placeholder - branch loading will be triggered after
+                            // the card borrow is dropped to satisfy the borrow checker.
+                            card.branch = "-".to_string();
+                            card.branch_icon = crate::view_model::BranchIcon::default();
+                            card.branch_state = crate::view_model::BranchState::default();
+                            card.branch_ahead_behind = None;
+                            card.branch_missing = false;
+
                             card.focus_element = CardFocusElement::TaskDescription;
+
+                            // Store the repo path for branch loading after we drop the card borrow
+                            new_repo_for_branch_load = new_repo_path;
                         }
+                    }
+
+                    // Trigger branch loading for the new repository (outside the card borrow scope)
+                    if let Some(repo_path) = new_repo_for_branch_load {
+                        self.request_branch_loading(&repo_path);
                     }
                 }
                 ModalState::BranchSearch => {
@@ -2927,6 +2949,10 @@ pub struct ViewModel {
     pub files_loaded: bool,
     pub workflows_loaded: bool,
 
+    /// Current repository path for initial branch loading.
+    /// Set during initialization and used to load branches for the correct repository.
+    pub current_repository_path: Option<String>,
+
     // Background loading communication channels
     pub files_sender: Option<oneshot::Sender<Vec<String>>>,
     pub workflows_sender: Option<oneshot::Sender<Vec<String>>>,
@@ -3108,8 +3134,10 @@ impl ViewModel {
             Arc::clone(&workspace_workflows),
             Arc::clone(&workspace_terms),
             String::new(), // empty description
-            current_repository.unwrap_or_else(|| "blocksense/agent-harbor".to_string()),
-            "main".to_string(),
+            current_repository
+                .clone()
+                .unwrap_or_else(|| "blocksense/agent-harbor".to_string()),
+            "-".to_string(), // Placeholder until branches load asynchronously
             default_agents,
             initial_card_focus,
             Some(Arc::clone(&repositories_enumerator)),
@@ -3181,6 +3209,7 @@ impl ViewModel {
             loading_workflows,
             files_loaded,
             workflows_loaded,
+            current_repository_path: current_repository.clone(),
 
             // Background loading communication channels
             files_sender,
@@ -6765,12 +6794,14 @@ impl ViewModel {
             self.loading_branches = true;
             let branches_enumerator = Arc::clone(&self.branches_enumerator);
 
+            // Use the current repository path to load branches for the correct repo
+            let repo_path = self.current_repository_path.clone().unwrap_or_default();
+
             // Take the sender to move into the async task
             if let Some(sender) = self.branches_sender.take() {
                 tokio::spawn(async move {
-                    // For now, load branches for a default repository or empty list
-                    // TODO: This should be context-aware based on selected repository
-                    let branches = branches_enumerator.list_branches("").await;
+                    // Load branches for the current repository
+                    let branches = branches_enumerator.list_branches(&repo_path).await;
                     // Send the full branch data (with rich metadata) back via the channel
                     let _ = sender.send(branches);
                 });
@@ -6862,6 +6893,43 @@ impl ViewModel {
                 self.loading_branches = false;
                 self.branches_receiver = None;
                 self.needs_redraw = true; // Trigger redraw to update UI
+
+                // Update draft card's branch to the actual current branch if it was showing
+                // the placeholder "-". This ensures the TUI displays the actual checked-out
+                // branch rather than a hardcoded default.
+                if let Some(current_branch) = self.available_branches.iter().find(|b| b.is_current)
+                {
+                    for card in &mut self.draft_cards {
+                        // Only update if the branch is still the placeholder "-"
+                        // Don't override if user has explicitly selected a different branch
+                        if card.branch == "-" {
+                            tracing::debug!(
+                                "Updating draft card branch from '-' placeholder to current branch: {}",
+                                current_branch.name
+                            );
+                            card.branch = current_branch.name.clone();
+
+                            // Also update branch metadata
+                            card.branch_icon = crate::view_model::BranchSelectorViewModel::determine_icon_for_branch(current_branch);
+                            // SAFETY: BranchState::from_str is infallible (uses Infallible error type)
+                            card.branch_state = current_branch.state.parse().unwrap();
+                            card.branch_ahead_behind = if current_branch.ahead_count.is_some()
+                                || current_branch.behind_count.is_some()
+                            {
+                                let ahead = current_branch.ahead_count.unwrap_or(0);
+                                let behind = current_branch.behind_count.unwrap_or(0);
+                                if ahead > 0 || behind > 0 {
+                                    Some(format!("+{} -{}", ahead, behind))
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            };
+                            card.branch_missing = false;
+                        }
+                    }
+                }
 
                 // If branch search modal is open, update the branch selector directly
                 // instead of re-opening the modal (which would trigger another branch load)
