@@ -37,6 +37,33 @@ repos:
         pass_filenames: true
         files: '\.md$'
 
+      - id: prettier
+        name: prettier (write)
+        entry: >-
+          bash -lc 'if command -v yarn >/dev/null 2>&1; then
+          yarn run -T prettier --check --write --ignore-unknown --log-level warn "$@";
+          else echo "Skipping prettier: yarn not found"; fi' --
+        language: system
+        pass_filenames: true
+        exclude: '\.yarn|^third_party/detours-rs/Detours/'
+
+      - id: eslint
+        name: eslint
+        entry: >-
+          bash -lc 'if command -v yarn >/dev/null 2>&1; then
+          yarn run -T eslint "$@"; else echo "Skipping eslint: yarn not found"; fi' --
+        language: system
+        pass_filenames: true
+        files: '\.[jt]s(x?)$'
+        exclude: '^(.obsidian|.yarn|electron-app|third_party/detours-rs/Detours/)'
+
+      - id: webui-type-check
+        name: webui type-check
+        entry: just webui-type-check
+        language: system
+        pass_filenames: false
+        files: '^webui/.*\.[jt]sx?$'
+
       - id: lint-specs
         name: Lint Markdown specs
         entry: >-
@@ -97,6 +124,22 @@ repos:
         language: system
         pass_filenames: true
         files: '\.status\.org$'
+
+      - id: spdx-addlicense
+        name: SPDX headers (addlicense, fix then fail-on-change)
+        entry: >-
+          bash -lc 'if ! command -v addlicense >/dev/null 2>&1; then
+          echo "Skipping addlicense: command not found"; exit 0; fi;
+          addlicense -l AGPL-3.0-only -s=only -c "Schelling Point Labs Inc" "$@";
+          if ! git diff --exit-code -- "$@"; then
+          echo "";
+          echo "addlicense inserted SPDX headers in the files above.";
+          echo "Please review, stage the changes, and re-run your commit.";
+          exit 1; fi' --
+        language: system
+        pass_filenames: true
+        files: '\.(c|cc|h|hpp|hh|cpp|go|rs|py|sh|bash|zsh|js|jsx|ts|tsx|yml|yaml|toml)$'
+        exclude: '^(.yarn|next-env\.d\.ts|third_party/detours-rs/Detours/)'
 
       - id: commitlint
         name: commitlint
