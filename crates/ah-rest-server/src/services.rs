@@ -5,17 +5,18 @@
 
 use crate::models::SessionStore;
 use ah_core::{
-    BranchesEnumerator, WorkspaceFilesEnumerator,
-    local_branches_enumerator::LocalBranchesEnumerator,
+    BranchesEnumerator, DefaultWorkspaceTermsEnumerator, WorkspaceFilesEnumerator,
+    WorkspaceTermsEnumerator, local_branches_enumerator::LocalBranchesEnumerator,
 };
 use ah_local_db::Database;
 use ah_rest_api_contract::{
-    AutocompleteFile, AutocompleteResponse, AutocompleteWorkflow, BranchInfo, CreateTaskRequest,
-    CreateTaskResponse, FilterQuery, LogEntry, LogQuery, Session, SessionEvent,
-    SessionListResponse, SessionLogsResponse, SessionStatus, TaskLinks,
+    AutocompleteFile, AutocompleteResponse, AutocompleteWorkflow, AutocompleteWorkspaceTerm,
+    BranchInfo, CreateTaskRequest, CreateTaskResponse, FilterQuery, LogEntry, LogQuery, Session,
+    SessionEvent, SessionListResponse, SessionLogsResponse, SessionStatus, TaskLinks,
 };
 use futures::StreamExt;
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, RwLock};
 
 /// Session service for managing session lifecycle
 pub struct SessionService {
@@ -143,11 +144,18 @@ impl Default for TaskService {
 /// Repository service for repository-related operations
 pub struct RepositoryService {
     database: Arc<Database>,
+    /// Cache of workspace terms enumerators keyed by repository ID.
+    /// This ensures the background indexing task runs once per repository
+    /// and persists across autocomplete requests.
+    workspace_terms_cache: Arc<RwLock<HashMap<String, Arc<dyn WorkspaceTermsEnumerator>>>>,
 }
 
 impl RepositoryService {
     pub fn new(database: Arc<Database>) -> Self {
-        Self { database }
+        Self {
+            database,
+            workspace_terms_cache: Arc::new(RwLock::new(HashMap::new())),
+        }
     }
 
     /// Get branches for a repository
@@ -216,18 +224,32 @@ impl RepositoryService {
     /// Performs fuzzy matching on file paths and workflow names, returning results
     /// for the requested types in a single response.
     ///
+    /// Unified autocomplete supporting all completion contexts.
+    ///
     /// # Arguments
+    ///
     /// * `repository_id` - Repository to search in
     /// * `query` - Optional search query for fuzzy matching
     /// * `include_files` - Whether to include file results
     /// * `include_workflows` - Whether to include workflow results
+    /// * `include_workspace_terms` - Whether to include workspace term results
+    /// * `include_paths` - Whether to include absolute path results
+    /// * `include_commands` - Whether to include shell command results
+    /// * `include_hidden` - Optional override for hidden-file inclusion
+    /// * `current_path` - Current directory path for resolving absolute paths
     /// * `limit` - Maximum results per type (capped at 50)
+    #[allow(clippy::too_many_arguments)]
     pub async fn autocomplete(
         &self,
         repository_id: &str,
         query: Option<&str>,
         include_files: bool,
         include_workflows: bool,
+        include_workspace_terms: bool,
+        include_paths: bool,
+        include_commands: bool,
+        _include_hidden: Option<bool>,
+        _current_path: Option<&str>,
         limit: u32,
     ) -> anyhow::Result<AutocompleteResponse> {
         let query_str = query.unwrap_or("");
@@ -245,11 +267,37 @@ impl RepositoryService {
             None
         };
 
+        let workspace_terms = if include_workspace_terms {
+            Some(self.search_workspace_terms_internal(repository_id, query, limit).await?)
+        } else {
+            None
+        };
+
+        let paths = if include_paths {
+            // SECURITY: Do not read the REST server's host filesystem based on
+            // client-supplied query parameters. Absolute-path completion is only
+            // safe in local (single-user) mode.
+            Some(Vec::new())
+        } else {
+            None
+        };
+
+        let commands = if include_commands {
+            // SECURITY: Do not enumerate the REST server's `$PATH` executables.
+            // Command discovery is only safe in local (single-user) mode.
+            Some(Vec::new())
+        } else {
+            None
+        };
+
         Ok(AutocompleteResponse {
             repository_id: repository_id.to_string(),
             query: query_str.to_string(),
             files,
             workflows,
+            workspace_terms,
+            paths,
+            commands,
         })
     }
 
@@ -272,9 +320,20 @@ impl RepositoryService {
                 };
 
                 if score > 0.0 {
+                    let is_dir = file.path.ends_with('/');
+                    // NOTE: Directory entries are represented with a trailing `/` (e.g. `src/`).
+                    // `rsplit('/').next()` would yield `""` in that case, so trim first.
+                    let path_for_basename = file.path.trim_end_matches('/');
+                    let basename = path_for_basename
+                        .rsplit('/')
+                        .next()
+                        .unwrap_or(path_for_basename)
+                        .to_string();
                     Some((
                         AutocompleteFile {
                             path: file.path,
+                            entry_type: Some(if is_dir { "directory" } else { "file" }.to_string()),
+                            basename: Some(basename),
                             relevance_score: score,
                         },
                         score,
@@ -365,10 +424,95 @@ impl RepositoryService {
         Ok(workflows)
     }
 
+    /// Search workspace terms using the repository's indexed dictionary.
+    ///
+    /// Uses prefix-based, case-insensitive matching against the workspace term
+    /// index. When no index is available (e.g. the repository has not been
+    /// scanned yet), returns an empty list.
+    async fn search_workspace_terms_internal(
+        &self,
+        repository_id: &str,
+        query: Option<&str>,
+        limit: usize,
+    ) -> anyhow::Result<Vec<AutocompleteWorkspaceTerm>> {
+        let query_str = query.unwrap_or("");
+        if query_str.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        // Get or create a cached workspace terms enumerator for this repository
+        let terms_enum = self.get_or_create_workspace_terms_enumerator(repository_id).await?;
+
+        let outcome = terms_enum.lookup(query_str, limit);
+
+        let results: Vec<AutocompleteWorkspaceTerm> = outcome
+            .entries
+            .into_iter()
+            .map(|entry| AutocompleteWorkspaceTerm {
+                term: entry.term.clone(),
+                context: None,
+                relevance_score: (entry.weight as f64 / 100.0).min(1.0),
+            })
+            .collect();
+
+        Ok(results)
+    }
+
+    /// Get or create a cached workspace terms enumerator for the given repository.
+    ///
+    /// This ensures that the background indexing task is started once per repository
+    /// and the enumerator persists across multiple autocomplete requests.
+    async fn get_or_create_workspace_terms_enumerator(
+        &self,
+        repository_id: &str,
+    ) -> anyhow::Result<Arc<dyn WorkspaceTermsEnumerator>> {
+        // First check if we already have a cached enumerator
+        {
+            let cache = self.workspace_terms_cache.read().unwrap();
+            if let Some(enumerator) = cache.get(repository_id) {
+                return Ok(Arc::clone(enumerator));
+            }
+        }
+
+        // Build a workspace-terms enumerator for this repository. The local
+        // backend keeps the term dictionary in-memory; the server mirrors this
+        // by constructing one on-the-fly from the repository's file index.
+        use ah_core::DatabaseManager;
+        let db_manager = DatabaseManager::with_database((*self.database).clone());
+
+        let repo_record = db_manager
+            .get_repository_by_id(repository_id.parse::<i64>()?)
+            .await
+            .map_err(|e| anyhow::anyhow!("Database error: {}", e))?
+            .ok_or_else(|| anyhow::anyhow!("Repository not found: {}", repository_id))?;
+
+        let root_path = repo_record
+            .root_path
+            .ok_or_else(|| anyhow::anyhow!("Repository has no root path: {}", repository_id))?;
+
+        // Build a workspace-terms enumerator from the repository's file list.
+        let root = std::path::PathBuf::from(&root_path);
+        let vcs_repo = ah_repo::VcsRepo::new(&root)
+            .map_err(|e| anyhow::anyhow!("Failed to open repo: {e}"))?;
+        let files_enum: Arc<dyn WorkspaceFilesEnumerator> = Arc::new(vcs_repo);
+        let terms_enum: Arc<dyn WorkspaceTermsEnumerator> = Arc::new(
+            DefaultWorkspaceTermsEnumerator::new(Arc::clone(&files_enum)),
+        );
+
+        // Cache the enumerator for future use
+        {
+            let mut cache = self.workspace_terms_cache.write().unwrap();
+            cache.insert(repository_id.to_string(), Arc::clone(&terms_enum));
+        }
+
+        Ok(terms_enum)
+    }
+
     /// Calculate relevance score for a file path against a query.
     fn calculate_file_relevance(path: &str, query: &str) -> f64 {
         let path_lower = path.to_lowercase();
-        let filename = path.rsplit('/').next().unwrap_or(path).to_lowercase();
+        // Directory entries end with `/` which would produce an empty "filename".
+        let filename = path.trim_end_matches('/').rsplit('/').next().unwrap_or(path).to_lowercase();
 
         if path_lower == query {
             return 1.0;

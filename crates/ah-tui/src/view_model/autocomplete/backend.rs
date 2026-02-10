@@ -10,9 +10,10 @@
 //!   in-process indexing via `nucleo`, shell command discovery, and workspace term
 //!   lookup backed by a SQLite-indexed dictionary.
 //!
-//! - **Remote REST service mode** (future): calls Agent Harbor REST API endpoints
-//!   such as `GET /api/v1/repositories/{id}/autocomplete` for file and workflow
-//!   search, delegating scoring and ranking to the server.
+//! - **Remote REST service mode** (`RemoteAutocompleteBackend`): calls the Agent
+//!   Harbor REST API endpoint `GET /api/v1/repositories/{id}/autocomplete` for
+//!   all completion types (files, workflows, workspace terms, paths, commands),
+//!   delegating scoring and ranking to the server.
 
 use std::time::Duration;
 
