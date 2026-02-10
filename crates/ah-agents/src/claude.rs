@@ -504,6 +504,18 @@ impl ClaudeAgent {
         }
     }
 
+    /// Returns true when the payload matches Claude OAuth credentials shape.
+    #[cfg(target_os = "linux")]
+    fn is_valid_oauth_credentials_json(json_str: &str) -> bool {
+        serde_json::from_str::<serde_json::Value>(json_str)
+            .ok()
+            .and_then(|value| value.get("claudeAiOauth").cloned())
+            .and_then(|oauth| {
+                oauth.get("accessToken").and_then(|token| token.as_str()).map(str::to_string)
+            })
+            .map(|token| !token.trim().is_empty())
+            .unwrap_or(false)
+    }
     /// Retrieve Claude Code credentials from platform-specific sources
     ///
     /// On macOS: executes `security find-generic-password -s "Claude Code-credentials" -w`
