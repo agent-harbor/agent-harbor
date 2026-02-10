@@ -71,6 +71,7 @@ fn health_from_provider(provider: &dyn FsSnapshotProvider, path: &Path) -> FsSna
     )
     .with_capabilities(capabilities.score, capabilities.supports_cow_overlay)
     .with_notes(capabilities.notes)
+    .with_provider_data(capabilities.metadata)
     .with_mount_point(detect_mount_point(path))
     .with_filesystem_type(detect_filesystem_type(path))
 }
@@ -296,6 +297,40 @@ mod tests {
         // Should detect a mount point on Linux
         if let Some(mount_point) = &mount_point {
             assert!(!mount_point.is_empty());
+        }
+    }
+
+    /// Verifies that provider_data is populated when the Git provider is explicitly selected
+    /// for a path inside a git repository.
+    #[test]
+    fn test_collect_fs_snapshot_health_has_provider_data() {
+        let path = std::env::current_dir().unwrap();
+        // Explicitly select the Git provider so we always get Git diagnostics
+        // (auto-detection may pick a higher-scoring provider like ZFS)
+        let status = collect_fs_snapshot_health(&path, Some(&FsSnapshotsType::Git));
+
+        // Git provider should always be available (feature is enabled by default)
+        if status.provider == "Git" && status.healthy && status.score > 0 {
+            assert!(
+                !status.provider_data.is_empty(),
+                "Git provider should populate provider_data"
+            );
+            assert!(
+                status.provider_data.contains_key("git_version"),
+                "Git provider_data should include git_version"
+            );
+            assert!(
+                status.provider_data.contains_key("shadow_repo_path"),
+                "Git provider_data should include shadow_repo_path"
+            );
+            assert!(
+                status.provider_data.contains_key("repository_state"),
+                "Git provider_data should include repository_state"
+            );
+            assert!(
+                status.provider_data.contains_key("worktree_support"),
+                "Git provider_data should include worktree_support"
+            );
         }
     }
 

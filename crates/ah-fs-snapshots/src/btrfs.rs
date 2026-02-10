@@ -195,6 +195,7 @@ impl FsSnapshotProvider for BtrfsProvider {
                 score: 0,
                 supports_cow_overlay: false,
                 notes: vec!["Btrfs command not available".to_string()],
+                metadata: HashMap::new(),
             };
         }
 
@@ -205,12 +206,14 @@ impl FsSnapshotProvider for BtrfsProvider {
                     score: 80,
                     supports_cow_overlay: true,
                     notes: vec![format!("Using Btrfs subvolume: {}", subvolume)],
+                    metadata: HashMap::new(),
                 },
                 Err(_) => ProviderCapabilities {
                     kind: self.kind(),
                     score: 0,
                     supports_cow_overlay: false,
                     notes: vec!["Path is not in a Btrfs subvolume".to_string()],
+                    metadata: HashMap::new(),
                 },
             },
             Ok(fs_type) => ProviderCapabilities {
@@ -218,12 +221,14 @@ impl FsSnapshotProvider for BtrfsProvider {
                 score: 0,
                 supports_cow_overlay: false,
                 notes: vec![format!("Path is on {} filesystem, not Btrfs", fs_type)],
+                metadata: HashMap::new(),
             },
             Err(e) => ProviderCapabilities {
                 kind: self.kind(),
                 score: 0,
                 supports_cow_overlay: false,
                 notes: vec![format!("Failed to detect filesystem: {}", e)],
+                metadata: HashMap::new(),
             },
         }
     }

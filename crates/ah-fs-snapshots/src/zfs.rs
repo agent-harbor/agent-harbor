@@ -479,6 +479,7 @@ impl FsSnapshotProvider for ZfsProvider {
                 score: 0,
                 supports_cow_overlay: false,
                 notes: vec!["ZFS command not available".to_string()],
+                metadata: HashMap::new(),
             };
         }
 
@@ -489,12 +490,14 @@ impl FsSnapshotProvider for ZfsProvider {
                     score: 90,
                     supports_cow_overlay: true,
                     notes: vec![format!("Using ZFS dataset: {}", dataset)],
+                    metadata: HashMap::new(),
                 },
                 Err(_) => ProviderCapabilities {
                     kind: self.kind(),
                     score: 0,
                     supports_cow_overlay: false,
                     notes: vec!["No ZFS dataset found for path".to_string()],
+                    metadata: HashMap::new(),
                 },
             },
             Ok(fs_type) => ProviderCapabilities {
@@ -502,12 +505,14 @@ impl FsSnapshotProvider for ZfsProvider {
                 score: 0,
                 supports_cow_overlay: false,
                 notes: vec![format!("Path is on {} filesystem, not ZFS", fs_type)],
+                metadata: HashMap::new(),
             },
             Err(e) => ProviderCapabilities {
                 kind: self.kind(),
                 score: 0,
                 supports_cow_overlay: false,
                 notes: vec![format!("Failed to detect filesystem: {}", e)],
+                metadata: HashMap::new(),
             },
         }
     }

@@ -409,6 +409,7 @@ impl FsSnapshotProvider for AgentFsProvider {
                     score,
                     supports_cow_overlay: true,
                     notes,
+                    metadata: HashMap::new(),
                 }
             }
             PlatformSupport::Unsupported(reason) => ProviderCapabilities {
@@ -416,6 +417,7 @@ impl FsSnapshotProvider for AgentFsProvider {
                 score: 0,
                 supports_cow_overlay: false,
                 notes: vec![reason.to_string()],
+                metadata: HashMap::new(),
             },
         }
     }

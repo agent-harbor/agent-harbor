@@ -275,7 +275,96 @@ impl HealthFormatter for HumanReadableFormatter {
             }
         }
 
+        // Provider-specific details (e.g., git version, shadow repo status)
+        if !status.provider_data.is_empty() {
+            output.push_str("  Provider details:\n");
+            // Sort keys for deterministic output
+            let mut keys: Vec<&String> = status.provider_data.keys().collect();
+            keys.sort();
+            for key in keys {
+                if let Some(value) = status.provider_data.get(key) {
+                    // Convert snake_case keys to human-readable labels
+                    let label = key.replace('_', " ");
+                    output.push_str(&format!("    {}: {}\n", label, value));
+                }
+            }
+        }
+
         output.push('\n');
         output
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::health::types::FsSnapshotHealthStatus;
+
+    /// Verifies that the human formatter renders provider_data as "Provider details:".
+    #[test]
+    fn test_format_fs_snapshot_with_provider_data() {
+        let mut provider_data = HashMap::new();
+        provider_data.insert("git_version".to_string(), "git version 2.43.0".to_string());
+        provider_data.insert("shadow_repo_exists".to_string(), "false".to_string());
+
+        let status = FsSnapshotHealthStatus::new("/test/path".to_string(), "Git".to_string())
+            .with_capabilities(10, false)
+            .with_provider_data(provider_data);
+
+        let formatter = HumanReadableFormatter;
+        let output = formatter.format_fs_snapshot_status(&status);
+
+        assert!(
+            output.contains("Provider details:"),
+            "output should contain 'Provider details:' section"
+        );
+        assert!(
+            output.contains("git version: git version 2.43.0"),
+            "output should contain git version entry"
+        );
+        assert!(
+            output.contains("shadow repo exists: false"),
+            "output should contain shadow repo exists entry"
+        );
+    }
+
+    /// Verifies that the human formatter omits "Provider details:" when provider_data is empty.
+    #[test]
+    fn test_format_fs_snapshot_without_provider_data() {
+        let status = FsSnapshotHealthStatus::new("/test/path".to_string(), "Git".to_string())
+            .with_capabilities(10, false);
+
+        let formatter = HumanReadableFormatter;
+        let output = formatter.format_fs_snapshot_status(&status);
+
+        assert!(
+            !output.contains("Provider details:"),
+            "output should not contain 'Provider details:' when provider_data is empty"
+        );
+    }
+
+    /// Verifies that provider_data keys are sorted alphabetically in the output.
+    #[test]
+    fn test_format_fs_snapshot_provider_data_sorted() {
+        let mut provider_data = HashMap::new();
+        provider_data.insert("worktree_support".to_string(), "true".to_string());
+        provider_data.insert("git_version".to_string(), "git version 2.43.0".to_string());
+        provider_data.insert("repository_state".to_string(), "clean".to_string());
+
+        let status = FsSnapshotHealthStatus::new("/test/path".to_string(), "Git".to_string())
+            .with_capabilities(10, false)
+            .with_provider_data(provider_data);
+
+        let formatter = HumanReadableFormatter;
+        let output = formatter.format_fs_snapshot_status(&status);
+
+        // Verify ordering: git_version < repository_state < worktree_support
+        let git_pos = output.find("git version:").expect("should contain git version");
+        let repo_pos = output.find("repository state:").expect("should contain repository state");
+        let wt_pos = output.find("worktree support:").expect("should contain worktree support");
+        assert!(
+            git_pos < repo_pos && repo_pos < wt_pos,
+            "keys should be sorted alphabetically"
+        );
     }
 }

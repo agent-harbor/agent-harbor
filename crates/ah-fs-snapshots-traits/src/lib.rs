@@ -31,6 +31,11 @@ pub struct ProviderCapabilities {
     pub supports_cow_overlay: bool,
     /// Detection notes shown in diagnostics.
     pub notes: Vec<String>,
+    /// Provider-specific metadata extracted during detection.
+    ///
+    /// Keys and values are provider-defined. These are surfaced as `provider_data`
+    /// in CLI health output (both human-readable and JSON).
+    pub metadata: HashMap<String, String>,
 }
 
 /// A prepared workspace ready for agent execution.
