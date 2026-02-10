@@ -435,8 +435,8 @@ jobs:
         with:
           name: linux-packages
           path: |
-            dist/packages/*.deb
-            dist/packages/*.rpm
+            dist/*.deb
+            dist/*.rpm
           retention-days: 1
 
   # Test .deb packages across multiple Debian-based distros
