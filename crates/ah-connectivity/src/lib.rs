@@ -488,6 +488,31 @@ impl RealQuicBridge {
         };
         task::block_in_place(|| self.handle.block_on(fut))
     }
+
+    /// Get the underlying QUIC connection for a transport method.
+    ///
+    /// This allows the caller to perform advanced operations on the connection,
+    /// such as accepting incoming bidirectional streams for tunnel handling.
+    ///
+    /// # Arguments
+    ///
+    /// * `method` - The transport method to get the connection for
+    ///
+    /// # Returns
+    ///
+    /// The QUIC connection if one exists for the given method, or an error if
+    /// the connection is not established or has been closed.
+    pub fn get_connection(&self, method: TransportMethod) -> Result<quinn::Connection, SshError> {
+        self.connection_for_method(method)
+    }
+
+    /// Get the tokio runtime handle used by this bridge.
+    ///
+    /// This is useful for spawning tasks that need to run in the same runtime
+    /// as the bridge, especially when accepting incoming QUIC streams.
+    pub fn runtime_handle(&self) -> Handle {
+        self.handle.clone()
+    }
 }
 
 impl Drop for RealQuicBridge {

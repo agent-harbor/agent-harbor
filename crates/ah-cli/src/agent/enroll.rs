@@ -44,7 +44,9 @@
 //! `specs/Public/Multi-OS-Testing.md`
 
 use ah_config_types::fleetctl::{FleetCtlConfig, FleetFollowers, FollowerConfig};
-use ah_connectivity::control_messages::{AuthzContext, Goodbye, Hello};
+use ah_connectivity::control_messages::{
+    AuthzContext, ControlMessage, Goodbye, Hello, TunnelError, TunnelReady,
+};
 use ah_connectivity::{ClientIdentity, QuicClientParams, RealQuicBridge};
 use ah_domain_types::{OperatingSystem, Tag, TransportMethod};
 use ah_followerd::{FollowerRuntime, enroll, host_from_config, parse_tag};
@@ -57,9 +59,12 @@ use rustls::pki_types::CertificateDer;
 use serde::Deserialize;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
 use tokio::signal;
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 /// Identity provider types for follower authentication.
 ///
@@ -433,6 +438,11 @@ impl EnrollArgs {
             println!();
         }
 
+        // Get the underlying QUIC connection for accepting incoming streams
+        let quic_connection = bridge
+            .get_connection(TransportMethod::Connect)
+            .map_err(|e| anyhow::anyhow!("failed to get QUIC connection: {}", e.message))?;
+
         // Main connection loop - maintain connection and handle commands
         info!(
             component = "ah-cli",
@@ -457,6 +467,7 @@ impl EnrollArgs {
         };
 
         let heartbeat_interval = Duration::from_secs(self.heartbeat_interval);
+        let quic_connection = Arc::new(quic_connection);
 
         // Run the main loop until shutdown signal
         tokio::select! {
@@ -469,7 +480,7 @@ impl EnrollArgs {
                     "sending Goodbye to access point"
                 );
             }
-            _ = self.run_connection_loop(heartbeat_interval, runtime) => {
+            _ = self.run_connection_loop(heartbeat_interval, runtime, quic_connection) => {
                 warn!(component = "ah-cli", "connection loop terminated unexpectedly");
             }
         }
@@ -689,24 +700,298 @@ impl EnrollArgs {
         Ok(follower)
     }
 
-    /// Main connection loop - sends heartbeats and handles commands.
+    /// Main connection loop - sends heartbeats and handles incoming tunnel requests.
+    ///
+    /// This loop performs two concurrent tasks:
+    /// 1. Sends periodic heartbeats to maintain the connection
+    /// 2. Accepts incoming bidirectional streams for tunnel requests (SSH tunneling)
+    ///
+    /// # Tunnel Handling
+    ///
+    /// When the access point receives an HTTP CONNECT request for this executor,
+    /// it opens a new bidirectional QUIC stream and sends an `OpenTunnel` message.
+    /// This loop accepts those streams and handles the tunnel establishment:
+    ///
+    /// 1. Parse the `OpenTunnel` message from the stream
+    /// 2. Validate the target (only localhost connections allowed by default)
+    /// 3. Connect to the local target (e.g., localhost:22 for SSH)
+    /// 4. Send `TunnelReady` or `TunnelError` response
+    /// 5. Bridge the QUIC stream and local TCP socket bidirectionally
     async fn run_connection_loop(
         &self,
         heartbeat_interval: Duration,
         _runtime: FollowerRuntime,
+        quic_connection: Arc<quinn::Connection>,
     ) -> Result<()> {
-        let mut interval = tokio::time::interval(heartbeat_interval);
+        let mut heartbeat_interval = tokio::time::interval(heartbeat_interval);
 
         loop {
-            interval.tick().await;
+            tokio::select! {
+                // Heartbeat tick
+                _ = heartbeat_interval.tick() => {
+                    debug!(
+                        component = "ah-cli",
+                        "heartbeat tick"
+                    );
+                    // TODO: Send actual heartbeat message over control stream
+                }
 
-            // TODO: Send heartbeat and handle incoming commands
-            debug!(
-                component = "ah-cli",
-                "heartbeat tick (command handling not yet implemented)"
-            );
+                // Accept incoming bidirectional streams for tunnel requests
+                result = quic_connection.accept_bi() => {
+                    match result {
+                        Ok((send, recv)) => {
+                            tokio::spawn(async move {
+                                if let Err(err) = handle_tunnel_stream(send, recv).await {
+                                    warn!(
+                                        component = "ah-cli",
+                                        error = %err,
+                                        "tunnel handling failed"
+                                    );
+                                }
+                            });
+                        }
+                        Err(err) => {
+                            // Connection closed or error
+                            error!(
+                                component = "ah-cli",
+                                error = %err,
+                                "failed to accept bidirectional stream"
+                            );
+                            // Check if connection is still alive
+                            if quic_connection.close_reason().is_some() {
+                                return Err(anyhow::anyhow!("QUIC connection closed"));
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
+}
+
+// =============================================================================
+// Tunnel Handler for Executor Side
+// =============================================================================
+
+/// Handle an incoming tunnel stream from the access point.
+///
+/// This function:
+/// 1. Reads the OpenTunnel message from the stream
+/// 2. Validates the target (only localhost by default)
+/// 3. Connects to the local target
+/// 4. Sends TunnelReady or TunnelError response
+/// 5. Bridges the stream bidirectionally
+async fn handle_tunnel_stream(
+    mut send: quinn::SendStream,
+    mut recv: quinn::RecvStream,
+) -> Result<()> {
+    // Read the OpenTunnel message
+    let tunnel_msg = read_tunnel_message(&mut recv).await?;
+
+    let open_tunnel = match tunnel_msg {
+        ControlMessage::OpenTunnel(t) => t,
+        other => {
+            let err_msg = format!(
+                "expected OpenTunnel, got {:?}",
+                std::mem::discriminant(&other)
+            );
+            warn!(component = "ah-cli", error = %err_msg, "unexpected tunnel message");
+            let error = TunnelError::new(err_msg);
+            send_tunnel_response(&mut send, ControlMessage::TunnelError(error)).await?;
+            bail!("unexpected tunnel message");
+        }
+    };
+
+    info!(
+        component = "ah-cli",
+        target_host = %open_tunnel.target_host,
+        target_port = open_tunnel.target_port,
+        reason = ?open_tunnel.reason,
+        "received tunnel request"
+    );
+
+    // Security: Only allow localhost connections by default
+    if !open_tunnel.is_localhost() {
+        warn!(
+            component = "ah-cli",
+            target = %format!("{}:{}", open_tunnel.target_host, open_tunnel.target_port),
+            "rejecting non-localhost tunnel target"
+        );
+        let error = TunnelError::target_not_allowed(&format!(
+            "{}:{}",
+            open_tunnel.target_host, open_tunnel.target_port
+        ));
+        send_tunnel_response(&mut send, ControlMessage::TunnelError(error)).await?;
+        bail!("non-localhost target not allowed");
+    }
+
+    // Connect to the local target
+    let target_addr = format!("{}:{}", open_tunnel.target_host, open_tunnel.target_port);
+    let tcp_stream = match TcpStream::connect(&target_addr).await {
+        Ok(stream) => stream,
+        Err(err) => {
+            warn!(
+                component = "ah-cli",
+                target = %target_addr,
+                error = %err,
+                "failed to connect to local target"
+            );
+            let error = TunnelError::connection_refused(&target_addr);
+            send_tunnel_response(&mut send, ControlMessage::TunnelError(error)).await?;
+            bail!("failed to connect to {}: {}", target_addr, err);
+        }
+    };
+
+    info!(
+        component = "ah-cli",
+        target = %target_addr,
+        "connected to local target"
+    );
+
+    // Send TunnelReady response
+    let ready = TunnelReady::new(&target_addr);
+    send_tunnel_response(&mut send, ControlMessage::TunnelReady(ready)).await?;
+
+    // Bridge the QUIC stream and TCP socket bidirectionally
+    bridge_tunnel_streams(send, recv, tcp_stream).await?;
+
+    info!(
+        component = "ah-cli",
+        target = %target_addr,
+        "tunnel closed"
+    );
+
+    Ok(())
+}
+
+/// Read a tunnel control message from a QUIC receive stream.
+async fn read_tunnel_message(recv: &mut quinn::RecvStream) -> Result<ControlMessage> {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+
+    let timeout = Duration::from_secs(30);
+    let read_fut = async {
+        loop {
+            match recv.read(&mut chunk).await {
+                Ok(Some(0)) => break,
+                Ok(Some(n)) => {
+                    buf.extend_from_slice(&chunk[..n]);
+                    // Try to parse - JSON messages may be complete before stream ends
+                    if let Ok(msg) = serde_json::from_slice::<ControlMessage>(&buf) {
+                        return Ok(msg);
+                    }
+                    // Limit message size
+                    if buf.len() > 64 * 1024 {
+                        bail!("tunnel message too large");
+                    }
+                }
+                Ok(None) => break,
+                Err(err) => {
+                    bail!("read error: {}", err);
+                }
+            }
+        }
+
+        if buf.is_empty() {
+            bail!("empty tunnel message");
+        }
+
+        serde_json::from_slice(&buf).context("parse tunnel message")
+    };
+
+    tokio::time::timeout(timeout, read_fut)
+        .await
+        .context("tunnel message timeout")?
+}
+
+/// Send a tunnel control message response to a QUIC send stream.
+async fn send_tunnel_response(send: &mut quinn::SendStream, message: ControlMessage) -> Result<()> {
+    let json = serde_json::to_vec(&message).context("serialize tunnel response")?;
+    send.write_all(&json).await.context("write tunnel response")?;
+    send.flush().await.context("flush tunnel response")?;
+    Ok(())
+}
+
+/// Bridge a QUIC tunnel stream and a local TCP socket bidirectionally.
+///
+/// This function copies data in both directions until either side closes.
+async fn bridge_tunnel_streams(
+    mut quic_send: quinn::SendStream,
+    mut quic_recv: quinn::RecvStream,
+    tcp_stream: TcpStream,
+) -> Result<()> {
+    let (mut tcp_read, mut tcp_write) = tcp_stream.into_split();
+
+    // Copy QUIC -> TCP (from access point/client to local service)
+    let quic_to_tcp = async {
+        let mut buf = [0u8; 8192];
+        loop {
+            match quic_recv.read(&mut buf).await {
+                Ok(Some(n)) => {
+                    if n == 0 {
+                        // QUIC stream closed
+                        debug!(component = "ah-cli", "QUIC receive stream closed");
+                        let _ = tcp_write.shutdown().await;
+                        break;
+                    }
+                    if let Err(err) = tcp_write.write_all(&buf[..n]).await {
+                        debug!(component = "ah-cli", error = %err, "TCP write error");
+                        break;
+                    }
+                    if let Err(err) = tcp_write.flush().await {
+                        debug!(component = "ah-cli", error = %err, "TCP flush error");
+                        break;
+                    }
+                }
+                Ok(None) => {
+                    // QUIC stream closed
+                    debug!(component = "ah-cli", "QUIC receive stream closed");
+                    let _ = tcp_write.shutdown().await;
+                    break;
+                }
+                Err(err) => {
+                    debug!(component = "ah-cli", error = %err, "QUIC read error");
+                    let _ = tcp_write.shutdown().await;
+                    break;
+                }
+            }
+        }
+    };
+
+    // Copy TCP -> QUIC (from local service to access point/client)
+    let tcp_to_quic = async {
+        let mut buf = [0u8; 8192];
+        loop {
+            match tcp_read.read(&mut buf).await {
+                Ok(n) => {
+                    if n == 0 {
+                        // TCP closed
+                        debug!(component = "ah-cli", "TCP read stream closed");
+                        let _ = quic_send.finish();
+                        break;
+                    }
+                    if let Err(err) = quic_send.write_all(&buf[..n]).await {
+                        debug!(component = "ah-cli", error = %err, "QUIC write error");
+                        break;
+                    }
+                    if let Err(err) = quic_send.flush().await {
+                        debug!(component = "ah-cli", error = %err, "QUIC flush error");
+                        break;
+                    }
+                }
+                Err(err) => {
+                    debug!(component = "ah-cli", error = %err, "TCP read error");
+                    let _ = quic_send.finish();
+                    break;
+                }
+            }
+        }
+    };
+
+    // Run both directions concurrently
+    let _ = tokio::join!(quic_to_tcp, tcp_to_quic);
+
+    Ok(())
 }
 
 #[cfg(test)]

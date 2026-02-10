@@ -22,9 +22,7 @@ use ah_agents::session_entry::UnifiedSessionEntry;
 use ah_agents::shared_process::SharedAgentProcess;
 use ah_agents::terminal_interceptor::{AccessPointHandler, intercept_terminal_create_with_handler};
 use ah_config_types::fleetctl::FleetFollowers;
-// AuthzContext is used in tests but not in main code (yet - future command dispatch will use it)
-#[allow(unused_imports)]
-use ah_connectivity::control_messages::{AuthzContext, ControlMessage, Hello, HelloAck};
+use ah_connectivity::control_messages::{ControlMessage, Hello, HelloAck, OpenTunnel};
 use ah_connectivity::install_default_crypto_provider;
 use ah_core::task_manager::SessionEvent;
 use ah_domain_types::{AcpLaunchCommand, AgentSoftware, SessionState};
@@ -47,6 +45,8 @@ use std::{
     path::PathBuf,
     sync::Arc,
 };
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::TcpListener;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::{
     net::UnixListener,
@@ -996,6 +996,15 @@ pub struct AccessPointArgs {
     /// Contains fleet follower definitions for inventory resolution.
     #[arg(long = "fleet-config")]
     pub fleet_config: Option<PathBuf>,
+
+    // --- HTTP CONNECT tunnel flags ---
+    /// Address to listen for HTTP CONNECT requests (e.g., "0.0.0.0:8443").
+    /// Enables SSH tunneling to enrolled executors via HTTP CONNECT proxy.
+    ///
+    /// Clients can use this endpoint with standard SSH ProxyCommand:
+    ///   ssh -o ProxyCommand="nc -X connect -x <addr> %h %p" executor-hostname
+    #[arg(long = "fleet-connect-listen")]
+    pub fleet_connect_listen: Option<String>,
 }
 
 impl AccessPointArgs {
@@ -1039,6 +1048,7 @@ impl AccessPointArgs {
                 fleet_listen = %fleet_listen_addr,
                 fleet_name = ?self.fleet_name,
                 fleet_config = ?self.fleet_config,
+                fleet_connect_listen = ?self.fleet_connect_listen,
                 "Fleet services enabled"
             );
 
@@ -1057,20 +1067,61 @@ impl AccessPointArgs {
             // Share inventory for fleet service handlers
             let fleet_inventory = Arc::new(RwLock::new(inventory));
 
+            // Create executor registry for tracking enrolled executors
+            // This is shared between the fleet service (for enrollment) and
+            // the HTTP CONNECT service (for tunnel routing)
+            let executor_registry = ExecutorRegistry::new();
+
+            // Spawn a background task to periodically prune disconnected executors
+            let registry_for_cleanup = executor_registry.clone();
+            tokio::spawn(async move {
+                let cleanup_interval = Duration::from_secs(30);
+                loop {
+                    tokio::time::sleep(cleanup_interval).await;
+                    registry_for_cleanup.prune_disconnected().await;
+                }
+            });
+
             // Run ACP and fleet services concurrently
             let acp_future = self.run_acp_loop(listener, agents, idx, registry, agent_pool);
-            let fleet_future = self.run_fleet_service(fleet_listen_addr.clone(), fleet_inventory);
+            let fleet_future = self.run_fleet_service(
+                fleet_listen_addr.clone(),
+                fleet_inventory.clone(),
+                executor_registry.clone(),
+            );
 
-            // Use tokio::select! to run both services concurrently
-            // Either service failing will cause the access point to shut down
-            tokio::select! {
-                result = acp_future => {
-                    error!("ACP service terminated unexpectedly");
-                    result
+            // Optionally start HTTP CONNECT service for SSH tunneling
+            if let Some(connect_addr) = &self.fleet_connect_listen {
+                let connect_future =
+                    self.run_http_connect_service(connect_addr.clone(), executor_registry.clone());
+
+                // Run all three services concurrently
+                tokio::select! {
+                    result = acp_future => {
+                        error!("ACP service terminated unexpectedly");
+                        result
+                    }
+                    result = fleet_future => {
+                        error!("Fleet service terminated unexpectedly");
+                        result
+                    }
+                    result = connect_future => {
+                        error!("HTTP CONNECT service terminated unexpectedly");
+                        result
+                    }
                 }
-                result = fleet_future => {
-                    error!("Fleet service terminated unexpectedly");
-                    result
+            } else {
+                // Use tokio::select! to run both services concurrently
+                // Either service failing will cause the access point to shut down
+                tokio::select! {
+                    result = acp_future => {
+                        error!("ACP service terminated unexpectedly");
+                        result
+                    }
+                    result = fleet_future => {
+                        error!("Fleet service terminated unexpectedly");
+                        result
+                    }
                 }
             }
         } else {
@@ -1157,6 +1208,7 @@ impl AccessPointArgs {
         &self,
         listen_addr: String,
         fleet_inventory: Arc<RwLock<FleetInventory>>,
+        executor_registry: ExecutorRegistry,
     ) -> Result<()> {
         // Log the fleet inventory on startup
         let tenant_id = {
@@ -1187,19 +1239,6 @@ impl AccessPointArgs {
             listen_addr = %local_addr,
             "Fleet QUIC service listening"
         );
-
-        // Create executor registry for tracking enrolled executors
-        let executor_registry = ExecutorRegistry::new();
-
-        // Spawn a background task to periodically prune disconnected executors
-        let registry_for_cleanup = executor_registry.clone();
-        tokio::spawn(async move {
-            let cleanup_interval = Duration::from_secs(30);
-            loop {
-                tokio::time::sleep(cleanup_interval).await;
-                registry_for_cleanup.prune_disconnected().await;
-            }
-        });
 
         // Accept incoming QUIC connections in a loop
         while let Some(connecting) = endpoint.accept().await {
@@ -1241,6 +1280,515 @@ impl AccessPointArgs {
         // Endpoint closed (should not happen in normal operation)
         bail!("QUIC endpoint closed unexpectedly")
     }
+
+    /// Run the HTTP CONNECT service for SSH tunneling via enrolled executors.
+    ///
+    /// This method implements an HTTP CONNECT proxy that allows native SSH clients
+    /// to tunnel through the access point to reach enrolled executors. The flow is:
+    ///
+    /// 1. SSH client sends `CONNECT executor-hostname:22 HTTP/1.1`
+    /// 2. Access point parses the request and extracts the target hostname
+    /// 3. Access point looks up the executor in the registry by hostname/executor_id
+    /// 4. Access point opens a new QUIC bidirectional stream to the executor
+    /// 5. Access point sends `OpenTunnel` message requesting TCP connection to localhost:22
+    /// 6. Executor connects to its local sshd and responds with `TunnelReady`
+    /// 7. Access point sends `HTTP/1.1 200 Connection Established` to the client
+    /// 8. Access point bridges the TCP socket and QUIC stream bidirectionally
+    ///
+    /// # Client Configuration
+    ///
+    /// Clients can use this with standard SSH ProxyCommand:
+    /// ```bash
+    /// ssh -o ProxyCommand="nc -X connect -x access-point:8443 %h %p" executor-hostname
+    /// ```
+    ///
+    /// Or in ~/.ssh/config:
+    /// ```text
+    /// Host executor-*
+    ///   ProxyCommand nc -X connect -x access-point:8443 %h %p
+    ///   HostKeyAlias %h
+    /// ```
+    async fn run_http_connect_service(
+        &self,
+        listen_addr: String,
+        executor_registry: ExecutorRegistry,
+    ) -> Result<()> {
+        let parsed_addr: SocketAddr = listen_addr
+            .parse()
+            .with_context(|| format!("parse HTTP CONNECT listen address: {}", listen_addr))?;
+
+        let listener = TcpListener::bind(parsed_addr)
+            .await
+            .with_context(|| format!("bind TCP listener at {}", listen_addr))?;
+
+        let local_addr = listener.local_addr()?;
+        info!(
+            listen_addr = %local_addr,
+            "HTTP CONNECT service listening for SSH tunneling"
+        );
+
+        loop {
+            match listener.accept().await {
+                Ok((stream, peer_addr)) => {
+                    let registry = executor_registry.clone();
+                    tokio::spawn(async move {
+                        debug!(peer = %peer_addr, "accepted HTTP CONNECT client");
+                        if let Err(err) = handle_http_connect(stream, registry).await {
+                            warn!(
+                                peer = %peer_addr,
+                                error = %err,
+                                "HTTP CONNECT request failed"
+                            );
+                        }
+                    });
+                }
+                Err(err) => {
+                    warn!(error = %err, "failed to accept TCP connection");
+                }
+            }
+        }
+    }
+}
+
+// =============================================================================
+// HTTP CONNECT Proxy Handler
+// =============================================================================
+
+/// Parsed HTTP CONNECT request.
+#[derive(Debug, Clone)]
+struct ConnectRequest {
+    /// Target hostname (executor_id to look up)
+    pub host: String,
+    /// Target port (typically 22 for SSH)
+    pub port: u16,
+    /// Optional authorization token
+    pub auth_token: Option<String>,
+}
+
+impl ConnectRequest {
+    /// Parse an HTTP CONNECT request from the first line and headers.
+    ///
+    /// Expected format:
+    /// ```text
+    /// CONNECT hostname:port HTTP/1.1\r\n
+    /// Host: hostname:port\r\n
+    /// Proxy-Authorization: Bearer <token>\r\n  (optional)
+    /// \r\n
+    /// ```
+    fn parse(request_line: &str, headers: &[(String, String)]) -> Result<Self> {
+        // Parse CONNECT line: "CONNECT host:port HTTP/1.x"
+        let parts: Vec<&str> = request_line.split_whitespace().collect();
+        if parts.len() < 3 {
+            bail!("malformed CONNECT request line");
+        }
+
+        if parts[0].to_uppercase() != "CONNECT" {
+            bail!("expected CONNECT method, got {}", parts[0]);
+        }
+
+        // Parse authority (host:port)
+        let authority = parts[1];
+        let (host, port) = parse_authority(authority)?;
+
+        // Extract optional Proxy-Authorization header
+        let auth_token = headers.iter().find_map(|(name, value)| {
+            if name.eq_ignore_ascii_case("proxy-authorization") {
+                // Expected format: "Bearer <token>"
+                let value = value.trim();
+                if let Some(token) = value.strip_prefix("Bearer ") {
+                    Some(token.trim().to_string())
+                } else {
+                    Some(value.to_string())
+                }
+            } else {
+                None
+            }
+        });
+
+        Ok(ConnectRequest {
+            host,
+            port,
+            auth_token,
+        })
+    }
+}
+
+/// Parse a host:port authority string.
+fn parse_authority(authority: &str) -> Result<(String, u16)> {
+    // Handle IPv6 addresses like [::1]:22
+    if authority.starts_with('[') {
+        if let Some(bracket_end) = authority.find(']') {
+            let host = &authority[1..bracket_end];
+            let rest = &authority[bracket_end + 1..];
+            let port = if let Some(port_str) = rest.strip_prefix(':') {
+                port_str.parse().context("invalid port number")?
+            } else {
+                22 // Default SSH port
+            };
+            return Ok((host.to_string(), port));
+        } else {
+            bail!("malformed IPv6 authority: {}", authority);
+        }
+    }
+
+    // Handle host:port or just host
+    if let Some(colon_pos) = authority.rfind(':') {
+        let host = &authority[..colon_pos];
+        let port_str = &authority[colon_pos + 1..];
+        let port = port_str.parse().context("invalid port number")?;
+        Ok((host.to_string(), port))
+    } else {
+        // No port specified, default to 22
+        Ok((authority.to_string(), 22))
+    }
+}
+
+/// Handle an incoming HTTP CONNECT request.
+///
+/// This function:
+/// 1. Reads and parses the HTTP CONNECT request
+/// 2. Looks up the target executor in the registry
+/// 3. Opens a tunnel stream to the executor
+/// 4. Sends the appropriate HTTP response
+/// 5. Bridges the connection bidirectionally
+async fn handle_http_connect(
+    mut stream: tokio::net::TcpStream,
+    registry: ExecutorRegistry,
+) -> Result<()> {
+    let peer_addr = stream.peer_addr()?;
+
+    // Read the HTTP request line and headers
+    let (request, headers) = read_http_request(&mut stream).await?;
+
+    // Parse the CONNECT request
+    let connect_req = ConnectRequest::parse(&request, &headers)?;
+
+    debug!(
+        peer = %peer_addr,
+        host = %connect_req.host,
+        port = connect_req.port,
+        has_auth = connect_req.auth_token.is_some(),
+        "parsed CONNECT request"
+    );
+
+    // TODO: Validate auth_token if present (OIDC JWT validation)
+    // For now, we proceed without authentication (development mode)
+    if connect_req.auth_token.is_some() {
+        debug!(
+            peer = %peer_addr,
+            "auth token present but validation not yet implemented"
+        );
+    }
+
+    // Look up the executor by hostname/executor_id
+    let executor = registry.get(&connect_req.host).await;
+    let executor = match executor {
+        Some(exec) => exec,
+        None => {
+            // Try finding by label (e.g., hostname label)
+            let executor = find_executor_by_hostname(&registry, &connect_req.host).await;
+            match executor {
+                Some(exec) => exec,
+                None => {
+                    // Send 502 Bad Gateway response
+                    let response = format!(
+                        "HTTP/1.1 502 Bad Gateway\r\n\
+                         Content-Type: text/plain\r\n\
+                         Content-Length: {}\r\n\
+                         \r\n\
+                         Executor not found: {}",
+                        25 + connect_req.host.len(),
+                        connect_req.host
+                    );
+                    stream.write_all(response.as_bytes()).await?;
+                    bail!("executor not found: {}", connect_req.host);
+                }
+            }
+        }
+    };
+
+    // Get the executor's QUIC connection
+    let (quic_connection, executor_id) = {
+        let exec = executor.read().await;
+        if !exec.is_connected() {
+            // Send 503 Service Unavailable
+            let response = "HTTP/1.1 503 Service Unavailable\r\n\
+                           Content-Type: text/plain\r\n\
+                           Content-Length: 22\r\n\
+                           \r\n\
+                           Executor disconnected";
+            stream.write_all(response.as_bytes()).await?;
+            bail!("executor {} is disconnected", exec.executor_id);
+        }
+        (exec.connection.clone(), exec.executor_id.clone())
+    };
+
+    info!(
+        peer = %peer_addr,
+        executor_id = %executor_id,
+        target_port = connect_req.port,
+        "opening tunnel to executor"
+    );
+
+    // Open a new bidirectional stream to the executor for this tunnel
+    let (mut quic_send, mut quic_recv) =
+        quic_connection.open_bi().await.context("open QUIC stream to executor")?;
+
+    // Send OpenTunnel request to the executor
+    let open_tunnel = OpenTunnel::new("127.0.0.1", connect_req.port).with_reason("ssh");
+    let tunnel_msg = ControlMessage::OpenTunnel(open_tunnel);
+    let tunnel_json = serde_json::to_vec(&tunnel_msg).context("serialize OpenTunnel")?;
+
+    quic_send.write_all(&tunnel_json).await.context("send OpenTunnel to executor")?;
+    quic_send.flush().await.context("flush OpenTunnel")?;
+
+    // Read the response from the executor
+    let response_msg = read_tunnel_response(&mut quic_recv).await?;
+
+    match response_msg {
+        ControlMessage::TunnelReady(ready) => {
+            debug!(
+                peer = %peer_addr,
+                executor_id = %executor_id,
+                connected_to = %ready.connected_to,
+                "tunnel established"
+            );
+
+            // Send HTTP 200 Connection Established to the client
+            let response = "HTTP/1.1 200 Connection Established\r\n\r\n";
+            stream.write_all(response.as_bytes()).await.context("send 200 response")?;
+
+            // Bridge the TCP stream and QUIC stream bidirectionally
+            let (tcp_read, tcp_write) = stream.into_split();
+            let (quic_read, quic_write) = (quic_recv, quic_send);
+
+            bridge_streams(tcp_read, tcp_write, quic_read, quic_write, &executor_id).await?;
+
+            info!(
+                peer = %peer_addr,
+                executor_id = %executor_id,
+                "tunnel closed"
+            );
+        }
+        ControlMessage::TunnelError(err) => {
+            warn!(
+                peer = %peer_addr,
+                executor_id = %executor_id,
+                reason = %err.reason,
+                code = ?err.code,
+                "executor rejected tunnel"
+            );
+
+            // Send 502 Bad Gateway with error details
+            let body = format!("Tunnel failed: {}", err.reason);
+            let response = format!(
+                "HTTP/1.1 502 Bad Gateway\r\n\
+                 Content-Type: text/plain\r\n\
+                 Content-Length: {}\r\n\
+                 \r\n\
+                 {}",
+                body.len(),
+                body
+            );
+            stream.write_all(response.as_bytes()).await?;
+            bail!("tunnel rejected: {}", err.reason);
+        }
+        other => {
+            warn!(
+                peer = %peer_addr,
+                executor_id = %executor_id,
+                message_type = ?std::mem::discriminant(&other),
+                "unexpected response from executor"
+            );
+
+            let response = "HTTP/1.1 502 Bad Gateway\r\n\
+                           Content-Type: text/plain\r\n\
+                           Content-Length: 28\r\n\
+                           \r\n\
+                           Unexpected executor response";
+            stream.write_all(response.as_bytes()).await?;
+            bail!("unexpected executor response");
+        }
+    }
+
+    Ok(())
+}
+
+/// Read HTTP request line and headers from a TCP stream.
+///
+/// Returns the request line and a vector of (header-name, header-value) tuples.
+async fn read_http_request(
+    stream: &mut tokio::net::TcpStream,
+) -> Result<(String, Vec<(String, String)>)> {
+    let mut reader = BufReader::new(stream);
+    let mut request_line = String::new();
+    let mut headers = Vec::new();
+
+    // Read the request line
+    reader.read_line(&mut request_line).await.context("read request line")?;
+
+    if request_line.is_empty() {
+        bail!("empty request");
+    }
+
+    // Remove trailing CRLF
+    let request_line = request_line.trim_end().to_string();
+
+    // Read headers until empty line
+    loop {
+        let mut header_line = String::new();
+        reader.read_line(&mut header_line).await.context("read header")?;
+
+        let header_line = header_line.trim_end();
+        if header_line.is_empty() {
+            break;
+        }
+
+        // Parse header: "Name: Value"
+        if let Some(colon_pos) = header_line.find(':') {
+            let name = header_line[..colon_pos].trim().to_string();
+            let value = header_line[colon_pos + 1..].trim().to_string();
+            headers.push((name, value));
+        }
+
+        // Limit number of headers to prevent DoS
+        if headers.len() > 100 {
+            bail!("too many headers");
+        }
+    }
+
+    Ok((request_line, headers))
+}
+
+/// Find an executor by hostname label.
+///
+/// Some executors may be registered with an executor_id that differs from their
+/// hostname. This function searches for executors with a matching "hostname" label.
+async fn find_executor_by_hostname(
+    registry: &ExecutorRegistry,
+    hostname: &str,
+) -> Option<Arc<RwLock<EnrolledExecutor>>> {
+    let executors = registry.executors.read().await;
+    for executor_lock in executors.values() {
+        let executor = executor_lock.read().await;
+        // Check if executor has a hostname label matching the requested hostname
+        if let Some(executor_hostname) = executor.labels.get("hostname") {
+            if executor_hostname == hostname {
+                return Some(executor_lock.clone());
+            }
+        }
+        // Also check if the executor_id matches (case-insensitive)
+        if executor.executor_id.eq_ignore_ascii_case(hostname) {
+            return Some(executor_lock.clone());
+        }
+    }
+    None
+}
+
+/// Read a tunnel response message from a QUIC receive stream.
+async fn read_tunnel_response(recv: &mut quinn::RecvStream) -> Result<ControlMessage> {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+
+    // Read with timeout to prevent hanging
+    let timeout = Duration::from_secs(30);
+    let read_fut = async {
+        loop {
+            match recv.read(&mut chunk).await {
+                Ok(Some(0)) => break,
+                Ok(Some(n)) => {
+                    buf.extend_from_slice(&chunk[..n]);
+                    // Try to parse - JSON messages are newline-delimited or complete objects
+                    if let Ok(msg) = serde_json::from_slice::<ControlMessage>(&buf) {
+                        return Ok(msg);
+                    }
+                    // Limit message size
+                    if buf.len() > 64 * 1024 {
+                        bail!("tunnel response too large");
+                    }
+                }
+                Ok(None) => break,
+                Err(err) => {
+                    bail!("read error: {}", err);
+                }
+            }
+        }
+
+        if buf.is_empty() {
+            bail!("empty tunnel response");
+        }
+
+        serde_json::from_slice(&buf).context("parse tunnel response")
+    };
+
+    tokio::time::timeout(timeout, read_fut)
+        .await
+        .context("tunnel response timeout")?
+}
+
+/// Bridge TCP and QUIC streams bidirectionally.
+///
+/// This function copies data in both directions until either side closes.
+/// Uses proper half-close handling to propagate shutdown.
+async fn bridge_streams(
+    tcp_read: tokio::net::tcp::OwnedReadHalf,
+    mut tcp_write: tokio::net::tcp::OwnedWriteHalf,
+    mut quic_read: quinn::RecvStream,
+    mut quic_write: quinn::SendStream,
+    executor_id: &str,
+) -> Result<()> {
+    // Convert TCP read half to a stream we can use with copy
+    let mut tcp_read = tokio::io::BufReader::new(tcp_read);
+
+    // Copy TCP -> QUIC
+    let tcp_to_quic = async {
+        let mut buf = [0u8; 8192];
+        loop {
+            let n = tcp_read.read(&mut buf).await?;
+            if n == 0 {
+                // TCP client closed, signal to QUIC
+                let _ = quic_write.finish();
+                break;
+            }
+            quic_write.write_all(&buf[..n]).await?;
+            quic_write.flush().await?;
+        }
+        Result::<(), anyhow::Error>::Ok(())
+    };
+
+    // Copy QUIC -> TCP
+    let quic_to_tcp = async {
+        let mut buf = [0u8; 8192];
+        loop {
+            match quic_read.read(&mut buf).await {
+                Ok(Some(n)) => {
+                    if n == 0 {
+                        // QUIC stream closed
+                        let _ = tcp_write.shutdown().await;
+                        break;
+                    }
+                    tcp_write.write_all(&buf[..n]).await?;
+                    tcp_write.flush().await?;
+                }
+                Ok(None) => {
+                    // QUIC stream closed
+                    let _ = tcp_write.shutdown().await;
+                    break;
+                }
+                Err(err) => {
+                    debug!(executor_id = %executor_id, error = %err, "QUIC read error");
+                    let _ = tcp_write.shutdown().await;
+                    break;
+                }
+            }
+        }
+        Result::<(), anyhow::Error>::Ok(())
+    };
+
+    // Run both directions concurrently
+    let _ = tokio::join!(tcp_to_quic, quic_to_tcp);
+
+    Ok(())
 }
 
 /// Handle a single executor QUIC connection.
@@ -2264,6 +2812,7 @@ async fn send_invalid_request(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ah_connectivity::control_messages::{AuthzContext, TunnelError, TunnelReady};
     use clap::Parser;
 
     /// Test container for parsing AccessPointArgs via clap
@@ -2386,6 +2935,7 @@ mod tests {
             fleet_listen: None,
             fleet_name: None,
             fleet_config: None,
+            fleet_connect_listen: None,
         };
 
         let result = args.load_fleet_config();
@@ -2403,6 +2953,7 @@ mod tests {
             fleet_listen: None,
             fleet_name: None,
             fleet_config: Some(PathBuf::from("/nonexistent/config.yaml")),
+            fleet_connect_listen: None,
         };
 
         let result = args.load_fleet_config();
@@ -2578,5 +3129,209 @@ mod tests {
 
         assert!(json.contains("tenant-bye"));
         assert!(json.contains("shutdown requested"));
+    }
+
+    // =============================================================================
+    // HTTP CONNECT Proxy Tests
+    // =============================================================================
+
+    #[test]
+    fn test_parse_authority_host_port() {
+        let (host, port) = parse_authority("example.com:22").unwrap();
+        assert_eq!(host, "example.com");
+        assert_eq!(port, 22);
+    }
+
+    #[test]
+    fn test_parse_authority_host_only() {
+        let (host, port) = parse_authority("example.com").unwrap();
+        assert_eq!(host, "example.com");
+        assert_eq!(port, 22); // Default SSH port
+    }
+
+    #[test]
+    fn test_parse_authority_ipv4() {
+        let (host, port) = parse_authority("192.168.1.100:2222").unwrap();
+        assert_eq!(host, "192.168.1.100");
+        assert_eq!(port, 2222);
+    }
+
+    #[test]
+    fn test_parse_authority_ipv6() {
+        let (host, port) = parse_authority("[::1]:22").unwrap();
+        assert_eq!(host, "::1");
+        assert_eq!(port, 22);
+    }
+
+    #[test]
+    fn test_parse_authority_ipv6_no_port() {
+        let (host, port) = parse_authority("[2001:db8::1]").unwrap();
+        assert_eq!(host, "2001:db8::1");
+        assert_eq!(port, 22); // Default SSH port
+    }
+
+    #[test]
+    fn test_connect_request_parse_basic() {
+        let request_line = "CONNECT executor-1:22 HTTP/1.1";
+        let headers = vec![("Host".to_string(), "executor-1:22".to_string())];
+
+        let req = ConnectRequest::parse(request_line, &headers).unwrap();
+        assert_eq!(req.host, "executor-1");
+        assert_eq!(req.port, 22);
+        assert!(req.auth_token.is_none());
+    }
+
+    #[test]
+    fn test_connect_request_parse_with_auth() {
+        let request_line = "CONNECT executor-2:22 HTTP/1.1";
+        let headers = vec![
+            ("Host".to_string(), "executor-2:22".to_string()),
+            (
+                "Proxy-Authorization".to_string(),
+                "Bearer my-secret-token".to_string(),
+            ),
+        ];
+
+        let req = ConnectRequest::parse(request_line, &headers).unwrap();
+        assert_eq!(req.host, "executor-2");
+        assert_eq!(req.port, 22);
+        assert_eq!(req.auth_token, Some("my-secret-token".to_string()));
+    }
+
+    #[test]
+    fn test_connect_request_parse_case_insensitive_headers() {
+        let request_line = "CONNECT test-host:8080 HTTP/1.1";
+        let headers = vec![
+            ("host".to_string(), "test-host:8080".to_string()),
+            (
+                "proxy-authorization".to_string(),
+                "Bearer TOKEN123".to_string(),
+            ),
+        ];
+
+        let req = ConnectRequest::parse(request_line, &headers).unwrap();
+        assert_eq!(req.host, "test-host");
+        assert_eq!(req.port, 8080);
+        assert_eq!(req.auth_token, Some("TOKEN123".to_string()));
+    }
+
+    #[test]
+    fn test_connect_request_parse_non_bearer_auth() {
+        let request_line = "CONNECT host:22 HTTP/1.1";
+        let headers = vec![(
+            "Proxy-Authorization".to_string(),
+            "Basic dXNlcjpwYXNz".to_string(),
+        )];
+
+        let req = ConnectRequest::parse(request_line, &headers).unwrap();
+        // Non-Bearer auth is passed through as-is
+        assert_eq!(req.auth_token, Some("Basic dXNlcjpwYXNz".to_string()));
+    }
+
+    #[test]
+    fn test_connect_request_parse_invalid_method() {
+        let request_line = "GET /path HTTP/1.1";
+        let headers = vec![];
+
+        let result = ConnectRequest::parse(request_line, &headers);
+        assert!(result.is_err());
+        assert!(result.unwrap_err().to_string().contains("CONNECT"));
+    }
+
+    #[test]
+    fn test_connect_request_parse_malformed() {
+        let request_line = "CONNECT";
+        let headers = vec![];
+
+        let result = ConnectRequest::parse(request_line, &headers);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_parse_fleet_connect_listen_flag() {
+        let cli = TestCli::parse_from([
+            "test",
+            "--acp-agent-cmd",
+            "agent",
+            "--fleet-listen",
+            "0.0.0.0:4433",
+            "--fleet-connect-listen",
+            "0.0.0.0:8443",
+        ]);
+
+        assert_eq!(cli.args.fleet_listen, Some("0.0.0.0:4433".to_string()));
+        assert_eq!(
+            cli.args.fleet_connect_listen,
+            Some("0.0.0.0:8443".to_string())
+        );
+    }
+
+    #[test]
+    fn test_parse_fleet_without_connect() {
+        let cli = TestCli::parse_from([
+            "test",
+            "--acp-agent-cmd",
+            "agent",
+            "--fleet-listen",
+            "0.0.0.0:4433",
+        ]);
+
+        assert_eq!(cli.args.fleet_listen, Some("0.0.0.0:4433".to_string()));
+        assert!(cli.args.fleet_connect_listen.is_none());
+    }
+
+    #[test]
+    fn test_tunnel_message_roundtrip() {
+        // Test that OpenTunnel can be serialized and deserialized correctly
+        let open = OpenTunnel::new("127.0.0.1", 22).with_reason("ssh");
+        let msg = ControlMessage::OpenTunnel(open.clone());
+
+        let json = serde_json::to_string(&msg).expect("serialize should succeed");
+        let parsed: ControlMessage =
+            serde_json::from_str(&json).expect("deserialize should succeed");
+
+        match parsed {
+            ControlMessage::OpenTunnel(t) => {
+                assert_eq!(t.target_host, "127.0.0.1");
+                assert_eq!(t.target_port, 22);
+                assert_eq!(t.reason, Some("ssh".to_string()));
+            }
+            _ => panic!("expected OpenTunnel message"),
+        }
+    }
+
+    #[test]
+    fn test_tunnel_ready_roundtrip() {
+        let ready = TunnelReady::new("127.0.0.1:22");
+        let msg = ControlMessage::TunnelReady(ready);
+
+        let json = serde_json::to_string(&msg).expect("serialize should succeed");
+        let parsed: ControlMessage =
+            serde_json::from_str(&json).expect("deserialize should succeed");
+
+        match parsed {
+            ControlMessage::TunnelReady(r) => {
+                assert_eq!(r.connected_to, "127.0.0.1:22");
+            }
+            _ => panic!("expected TunnelReady message"),
+        }
+    }
+
+    #[test]
+    fn test_tunnel_error_roundtrip() {
+        let error = TunnelError::connection_refused("localhost:22");
+        let msg = ControlMessage::TunnelError(error);
+
+        let json = serde_json::to_string(&msg).expect("serialize should succeed");
+        let parsed: ControlMessage =
+            serde_json::from_str(&json).expect("deserialize should succeed");
+
+        match parsed {
+            ControlMessage::TunnelError(e) => {
+                assert!(e.reason.contains("connection refused"));
+                assert_eq!(e.code, Some("ECONNREFUSED".to_string()));
+            }
+            _ => panic!("expected TunnelError message"),
+        }
     }
 }
