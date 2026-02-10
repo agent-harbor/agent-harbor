@@ -2538,6 +2538,8 @@ pub enum MouseAction {
     ModalApplyChanges,
     ModalCancelChanges,
     LaunchOptionsSelectAction(usize),
+    /// Open the branch creation dialog from the branch selector modal
+    CreateNewBranch,
     // Settings Dialog actions
     SettingsSelectTab(usize),
     SettingsSelectField(usize),
@@ -2855,6 +2857,10 @@ pub struct ViewModel {
     /// Branch selector view model - used for the specialized branch selector UI.
     /// This is populated when the BranchSearch modal is opened.
     pub branch_selector: Option<crate::view_model::BranchSelectorViewModel>,
+
+    /// Branch creation view model - used for the branch creation dialog.
+    /// This is populated when the BranchCreation modal is opened from the branch selector.
+    pub branch_creation: Option<crate::view_model::BranchCreationViewModel>,
 
     // Settings Dialog State
     pub settings_dialog: Option<crate::view_model::settings_dialog::SettingsDialogState>,
@@ -3232,6 +3238,7 @@ impl ViewModel {
             active_modal: active_modal.clone(),
             repository_selector: None,
             branch_selector: None,
+            branch_creation: None,
             settings_dialog: None,
             footer: footer.clone(),
             status_bar: status_bar.clone(),
@@ -4802,6 +4809,200 @@ impl ViewModel {
                 }
             }
 
+            // Branch creation dialog has its own input handling
+            if self.modal_state == ModalState::BranchCreation {
+                if let Some(branch_creation) = self.branch_creation.as_mut() {
+                    // Handle Escape - close the dialog
+                    if key.code == KeyCode::Esc && key.modifiers.is_empty() {
+                        trace!("handle_key_event: Esc in BranchCreation → closing modal");
+                        self.close_modal(false);
+                        // Return to branch search modal
+                        self.open_modal(ModalState::BranchSearch);
+                        self.needs_redraw = true;
+                        return true;
+                    }
+
+                    // Handle Enter - create the branch if valid
+                    if key.code == KeyCode::Enter && key.modifiers.is_empty() {
+                        if let Some(params) = branch_creation.get_creation_params() {
+                            trace!(
+                                "handle_key_event: Enter in BranchCreation → creating branch '{}'",
+                                params.branch_name
+                            );
+                            // Call the branch creation logic
+                            if self.create_branch_from_dialog(&params) {
+                                self.close_modal(false);
+                                self.needs_redraw = true;
+                                return true;
+                            }
+                        }
+                        // If creation failed or not valid, stay in the dialog
+                        self.needs_redraw = true;
+                        return true;
+                    }
+
+                    // Handle Tab / Shift+Tab - change focus
+                    if key.code == KeyCode::Tab {
+                        if key.modifiers.contains(KeyModifiers::SHIFT) {
+                            branch_creation.focus_prev();
+                        } else {
+                            branch_creation.focus_next();
+                        }
+                        self.needs_redraw = true;
+                        return true;
+                    }
+
+                    // Handle Up/Down for base branch selector navigation
+                    if branch_creation.focus == crate::view_model::BranchCreationFocus::BaseBranch {
+                        match key.code {
+                            KeyCode::Up => {
+                                branch_creation.select_prev_base_branch();
+                                self.needs_redraw = true;
+                                return true;
+                            }
+                            KeyCode::Down => {
+                                branch_creation.select_next_base_branch();
+                                self.needs_redraw = true;
+                                return true;
+                            }
+                            _ => {}
+                        }
+                    }
+
+                    // Handle Up/Down for CheckoutToggle
+                    if branch_creation.focus
+                        == crate::view_model::BranchCreationFocus::CheckoutToggle
+                        && matches!(key.code, KeyCode::Up | KeyCode::Down)
+                    {
+                        branch_creation.toggle_checkout();
+                        self.needs_redraw = true;
+                        return true;
+                    }
+
+                    // Handle Space for CheckoutToggle
+                    if branch_creation.focus
+                        == crate::view_model::BranchCreationFocus::CheckoutToggle
+                        && key.code == KeyCode::Char(' ')
+                        && key.modifiers.is_empty()
+                    {
+                        branch_creation.toggle_checkout();
+                        self.needs_redraw = true;
+                        return true;
+                    }
+
+                    // Handle Space for CreateButton - trigger branch creation
+                    if branch_creation.focus == crate::view_model::BranchCreationFocus::CreateButton
+                        && key.code == KeyCode::Char(' ')
+                        && key.modifiers.is_empty()
+                    {
+                        if let Some(params) = branch_creation.get_creation_params() {
+                            trace!(
+                                "handle_key_event: Space on CreateButton → creating branch '{}'",
+                                params.branch_name
+                            );
+                            if self.create_branch_from_dialog(&params) {
+                                self.close_modal(false);
+                                self.needs_redraw = true;
+                                return true;
+                            }
+                        }
+                        self.needs_redraw = true;
+                        return true;
+                    }
+
+                    // Handle Space for CancelButton - close dialog
+                    if branch_creation.focus == crate::view_model::BranchCreationFocus::CancelButton
+                        && key.code == KeyCode::Char(' ')
+                        && key.modifiers.is_empty()
+                    {
+                        trace!("handle_key_event: Space on CancelButton → closing modal");
+                        self.close_modal(false);
+                        self.open_modal(ModalState::BranchSearch);
+                        self.needs_redraw = true;
+                        return true;
+                    }
+
+                    // Handle character input for branch name when focused on name input
+                    if branch_creation.focus == crate::view_model::BranchCreationFocus::BranchName {
+                        // Handle text editing keys
+                        match key.code {
+                            KeyCode::Char(c) if key.modifiers.is_empty() => {
+                                branch_creation.insert_char(c);
+                                self.needs_redraw = true;
+                                return true;
+                            }
+                            KeyCode::Backspace if key.modifiers.is_empty() => {
+                                branch_creation.delete_char_backward();
+                                self.needs_redraw = true;
+                                return true;
+                            }
+                            KeyCode::Delete if key.modifiers.is_empty() => {
+                                branch_creation.delete_char_forward();
+                                self.needs_redraw = true;
+                                return true;
+                            }
+                            KeyCode::Left if key.modifiers.is_empty() => {
+                                branch_creation.move_cursor_backward();
+                                self.needs_redraw = true;
+                                return true;
+                            }
+                            KeyCode::Right if key.modifiers.is_empty() => {
+                                branch_creation.move_cursor_forward();
+                                self.needs_redraw = true;
+                                return true;
+                            }
+                            KeyCode::Home if key.modifiers.is_empty() => {
+                                branch_creation.move_cursor_to_start();
+                                self.needs_redraw = true;
+                                return true;
+                            }
+                            KeyCode::End if key.modifiers.is_empty() => {
+                                branch_creation.move_cursor_to_end();
+                                self.needs_redraw = true;
+                                return true;
+                            }
+                            // Ctrl+A - select all / move to start
+                            KeyCode::Char('a') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                                branch_creation.move_cursor_to_start();
+                                self.needs_redraw = true;
+                                return true;
+                            }
+                            // Ctrl+E - move to end
+                            KeyCode::Char('e') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                                branch_creation.move_cursor_to_end();
+                                self.needs_redraw = true;
+                                return true;
+                            }
+                            // Ctrl+U - clear line
+                            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                                branch_creation.clear_branch_name();
+                                self.needs_redraw = true;
+                                return true;
+                            }
+                            // Ctrl+W - delete word backward
+                            KeyCode::Char('w') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                                branch_creation.delete_word_backward();
+                                self.needs_redraw = true;
+                                return true;
+                            }
+                            // Alt+B / Ctrl+Left - move backward one word
+                            KeyCode::Left if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                                branch_creation.move_cursor_backward_word();
+                                self.needs_redraw = true;
+                                return true;
+                            }
+                            // Alt+F / Ctrl+Right - move forward one word
+                            KeyCode::Right if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                                branch_creation.move_cursor_forward_word();
+                                self.needs_redraw = true;
+                                return true;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+
             // Choose the appropriate input mode based on modal type
             let mode = if let Some(modal) = self.active_modal.as_ref() {
                 match modal.modal_type {
@@ -4850,6 +5051,18 @@ impl ViewModel {
             // This must be checked BEFORE the generic modal character input handling
             // because branch_selector uses its own search_query and filtered_branches
             if self.modal_state == ModalState::BranchSearch {
+                // Ctrl+N: Open branch creation dialog from the branch search modal
+                if matches!(key.code, KeyCode::Char('n'))
+                    && key.modifiers.contains(KeyModifiers::CONTROL)
+                {
+                    trace!(
+                        "handle_key_event: Ctrl+N in BranchSearch → opening BranchCreation modal"
+                    );
+                    self.open_modal(ModalState::BranchCreation);
+                    self.needs_redraw = true;
+                    return true;
+                }
+
                 if let KeyCode::Char(c) = key.code {
                     if let Some(branch_selector) = self.branch_selector.as_mut() {
                         // Build new query with the typed character
@@ -7689,6 +7902,11 @@ impl ViewModel {
                 // Just close the settings dialog without saving
                 let _ = self.handle_dismiss_overlay();
             }
+            MouseAction::CreateNewBranch => {
+                // Open the branch creation modal from the branch selector
+                tracing::debug!("🌿 Opening branch creation dialog via mouse click");
+                self.open_modal(ModalState::BranchCreation);
+            }
             _ => {
                 // TODO: Handle other mouse actions like ActivateGoButton, StopTask, EditFilter, Footer
             }
@@ -7889,6 +8107,44 @@ impl ViewModel {
         } else {
             // Clear branch selector for other modals
             self.branch_selector = None;
+        }
+
+        // Initialize branch creation dialog if opening BranchCreation modal
+        if matches!(modal_state, ModalState::BranchCreation) {
+            // Get repository info from the focused draft card (if any)
+            let repo_path = self
+                .get_focused_draft_card()
+                .map(|card| card.repository.clone())
+                .unwrap_or_default();
+
+            let repo_id = self.get_focused_draft_card().and_then(|card| card.repository_id.clone());
+
+            // Get the currently selected branch from the draft card
+            let current_branch = self
+                .get_focused_draft_card()
+                .map(|card| card.branch.clone())
+                .filter(|b| !b.is_empty() && b != "-");
+
+            // Convert available branches to display items for the creation dialog
+            let branch_display_items: Vec<crate::view_model::BranchDisplayItem> = self
+                .available_branches
+                .iter()
+                .map(|b| {
+                    crate::view_model::BranchSelectorViewModel::domain_branch_to_display_item_public(
+                        b,
+                    )
+                })
+                .collect();
+
+            self.branch_creation = Some(crate::view_model::BranchCreationViewModel::new(
+                branch_display_items,
+                repo_path,
+                repo_id,
+                current_branch,
+            ));
+        } else {
+            // Clear branch creation for other modals
+            self.branch_creation = None;
         }
 
         // Get branch names for the legacy modal interface
@@ -8223,6 +8479,94 @@ impl ViewModel {
         if update_footer_needed {
             self.update_footer();
         }
+    }
+
+    /// Create a new branch from the branch creation dialog
+    ///
+    /// This method is called when the user confirms branch creation in the
+    /// BranchCreation modal. It:
+    /// 1. Opens the VcsRepo for the current repository
+    /// 2. Creates the branch from the specified base ref
+    /// 3. Optionally checks out the new branch
+    /// 4. Refreshes the branch list
+    /// 5. Selects the new branch in the current draft card
+    ///
+    /// Returns true if the branch was created successfully, false otherwise.
+    fn create_branch_from_dialog(
+        &mut self,
+        params: &crate::view_model::BranchCreationParams,
+    ) -> bool {
+        let Some(repo_path) = self.current_repository_path.clone() else {
+            tracing::warn!("Cannot create branch: no repository path set");
+            if let Some(branch_creation) = self.branch_creation.as_mut() {
+                branch_creation.set_error("No repository selected".to_string());
+            }
+            return false;
+        };
+
+        // Open the VCS repository
+        let repo = match ah_repo::VcsRepo::new(&repo_path) {
+            Ok(repo) => repo,
+            Err(e) => {
+                tracing::error!("Failed to open repository at {}: {}", &repo_path, e);
+                if let Some(branch_creation) = self.branch_creation.as_mut() {
+                    branch_creation.set_error(format!("Failed to open repository: {}", e));
+                }
+                return false;
+            }
+        };
+
+        // Determine the base ref to create from (default to HEAD if not specified)
+        let from_ref = params.base_branch.as_deref().unwrap_or("HEAD");
+
+        // Create the branch
+        if let Err(e) = repo.create_branch_from(&params.branch_name, from_ref) {
+            tracing::error!(
+                "Failed to create branch '{}' from '{}': {}",
+                params.branch_name,
+                from_ref,
+                e
+            );
+            if let Some(branch_creation) = self.branch_creation.as_mut() {
+                branch_creation.set_error(format!("Failed to create branch: {}", e));
+            }
+            return false;
+        }
+
+        tracing::info!(
+            "Successfully created branch '{}' from '{}'",
+            params.branch_name,
+            from_ref
+        );
+
+        // Optionally checkout the new branch
+        if params.checkout {
+            if let Err(e) = repo.checkout_branch(&params.branch_name) {
+                tracing::warn!(
+                    "Failed to checkout new branch '{}': {}",
+                    params.branch_name,
+                    e
+                );
+                // Don't fail the whole operation - branch was created successfully
+            } else {
+                tracing::info!("Checked out new branch '{}'", params.branch_name);
+            }
+        }
+
+        // Refresh the branch list
+        self.request_branch_loading(&repo_path);
+
+        // Select the new branch in the current draft card
+        let new_branch_name = params.branch_name.clone();
+        if let DashboardFocusState::DraftTask(idx) = self.focus_element {
+            if let Some(draft_card) = self.draft_cards.get_mut(idx) {
+                draft_card.branch = new_branch_name;
+                draft_card.on_content_changed();
+            }
+        }
+
+        self.update_footer();
+        true
     }
 
     /// Select model names from modal
@@ -9509,6 +9853,9 @@ fn create_modal_view_model(
             })
         }
         ModalState::TaskInfo => None,
+        // BranchCreation uses its own dedicated BranchCreationViewModel, not the generic
+        // ModalViewModel pattern, so we return None here.
+        ModalState::BranchCreation => None,
     }
 }
 
