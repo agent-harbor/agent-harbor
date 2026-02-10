@@ -343,16 +343,45 @@ impl From<FleetHost> for FollowerInfo {
     }
 }
 
+/// Result of slurping files from a single host.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct HostSlurpResult {
+    /// The host name from which files were fetched.
+    pub host: String,
+    /// The operating system of the host.
+    pub os: OperatingSystem,
+    /// Whether the slurp operation succeeded for this host.
+    pub success: bool,
+    /// Local destination path where files were saved.
+    pub local_dest: PathBuf,
+    /// Number of bytes fetched, if successful.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bytes_fetched: Option<u64>,
+    /// Duration of the fetch operation in milliseconds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    /// Error message if the operation failed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
 /// JSON output wrapper for slurp command results.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub struct SlurpOutput {
+    /// Overall success status (true only if all hosts succeeded).
     pub success: bool,
+    /// The source path that was fetched from remote hosts.
     pub source_path: PathBuf,
+    /// The destination path where files are stored locally.
     pub dest_path: PathBuf,
-    pub hosts_fetched: Vec<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
+    /// Per-host results of the slurp operation.
+    pub results: Vec<HostSlurpResult>,
+    /// Number of hosts that succeeded.
+    pub hosts_succeeded: usize,
+    /// Number of hosts that failed.
+    pub hosts_failed: usize,
 }
 
 /// Load effective configuration from CLI args and config files.
@@ -578,16 +607,14 @@ impl FollowersListArgs {
 
         // Filter hosts based on selectors if provided
         let selector = self.selectors.to_target_selector();
-        let hosts: Vec<FleetHost> = if selector.hosts.is_empty()
-            && selector.tags.is_empty()
-            && !selector.all
-        {
-            // No selector specified, show all hosts
-            inventory.hosts.clone()
-        } else {
-            // Apply selector filtering - clone the references to owned values
-            selector.select(&inventory.hosts).into_iter().cloned().collect()
-        };
+        let hosts: Vec<FleetHost> =
+            if selector.hosts.is_empty() && selector.tags.is_empty() && !selector.all {
+                // No selector specified, show all hosts
+                inventory.hosts.clone()
+            } else {
+                // Apply selector filtering - clone the references to owned values
+                selector.select(&inventory.hosts).into_iter().cloned().collect()
+            };
 
         info!(
             component = "ah-cli",
@@ -669,18 +696,14 @@ impl FollowersSlurpArgs {
         // Get fleet inventory and apply selectors
         let inventory = fleet_inventory(&cfg);
         let selector = self.selectors.to_target_selector();
-        let hosts: Vec<FleetHost> = if selector.hosts.is_empty()
-            && selector.tags.is_empty()
-            && !selector.all
-        {
-            // No selector: require explicit selection for slurp
-            anyhow::bail!(
-                "slurp requires explicit host selection via --host, --tag, or --all"
-            );
-        } else {
-            // Clone the references to owned values
-            selector.select(&inventory.hosts).into_iter().cloned().collect()
-        };
+        let hosts: Vec<FleetHost> =
+            if selector.hosts.is_empty() && selector.tags.is_empty() && !selector.all {
+                // No selector: require explicit selection for slurp
+                anyhow::bail!("slurp requires explicit host selection via --host, --tag, or --all");
+            } else {
+                // Clone the references to owned values
+                selector.select(&inventory.hosts).into_iter().cloned().collect()
+            };
 
         if hosts.is_empty() {
             anyhow::bail!("no hosts matched selector");
@@ -695,15 +718,30 @@ impl FollowersSlurpArgs {
             "slurp not yet fully implemented - showing what would be fetched"
         );
 
-        let host_names: Vec<String> = hosts.iter().map(|h| h.name.clone()).collect();
+        // Build per-host results (stub: all fail with not-implemented error)
+        let results: Vec<HostSlurpResult> = hosts
+            .iter()
+            .map(|h| HostSlurpResult {
+                host: h.name.clone(),
+                os: h.os.clone(),
+                success: false,
+                local_dest: dest.join(&h.name),
+                bytes_fetched: None,
+                duration_ms: None,
+                error: Some("slurp not yet fully implemented".to_string()),
+            })
+            .collect();
+
+        let hosts_failed = results.len();
 
         if self.json {
             let output = SlurpOutput {
                 success: false,
                 source_path: self.path.clone(),
                 dest_path: dest.clone(),
-                hosts_fetched: host_names.clone(),
-                error: Some("slurp not yet fully implemented".to_string()),
+                results,
+                hosts_succeeded: 0,
+                hosts_failed,
             };
             write_json_line(&output)?;
         } else {
@@ -714,8 +752,8 @@ impl FollowersSlurpArgs {
                 println!("  Source: {}", self.path.display());
                 println!("  Destination: {}", dest.display());
                 println!("  Target hosts:");
-                for name in &host_names {
-                    println!("    - {}", name);
+                for host in &hosts {
+                    println!("    - {}", host.name);
                 }
                 println!();
                 println!("NOTE: Full slurp functionality not yet implemented.");
@@ -776,18 +814,8 @@ mod tests {
     #[test]
     fn test_parse_run_with_selectors() {
         let cli = TestRunCli::parse_from([
-            "test",
-            "--host",
-            "linux-vm",
-            "--host",
-            "macos-vm",
-            "--tag",
-            "os=linux",
-            "--tag",
-            "env=test",
-            "--",
-            "make",
-            "build",
+            "test", "--host", "linux-vm", "--host", "macos-vm", "--tag", "os=linux", "--tag",
+            "env=test", "--", "make", "build",
         ]);
 
         assert_eq!(cli.args.selectors.hosts, vec!["linux-vm", "macos-vm"]);
@@ -937,13 +965,8 @@ mod tests {
 
     #[test]
     fn test_parse_slurp_with_dest() {
-        let cli = TestSlurpCli::parse_from([
-            "test",
-            "--path",
-            "/remote/file",
-            "--dest",
-            "/local/dest",
-        ]);
+        let cli =
+            TestSlurpCli::parse_from(["test", "--path", "/remote/file", "--dest", "/local/dest"]);
 
         assert_eq!(cli.args.path, PathBuf::from("/remote/file"));
         assert_eq!(cli.args.dest, Some(PathBuf::from("/local/dest")));
@@ -951,13 +974,8 @@ mod tests {
 
     #[test]
     fn test_parse_slurp_with_selectors() {
-        let cli = TestSlurpCli::parse_from([
-            "test",
-            "--host",
-            "linux-vm",
-            "--path",
-            "/var/log/syslog",
-        ]);
+        let cli =
+            TestSlurpCli::parse_from(["test", "--host", "linux-vm", "--path", "/var/log/syslog"]);
 
         assert_eq!(cli.args.selectors.hosts, vec!["linux-vm"]);
     }

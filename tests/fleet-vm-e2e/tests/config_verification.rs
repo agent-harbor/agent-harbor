@@ -50,17 +50,21 @@ fn test_parse_fleet_cross_platform_config() {
         .unwrap_or_else(|e| panic!("Failed to parse {}: {}", config_path.display(), e));
 
     // Verify expected structure
+    // Note: Windows VM is deferred due to Mutagen agent installation issues over
+    // Windows OpenSSH. See examples/fleet-cross-platform.toml for details.
     assert_eq!(config.fleet.name, "cross-platform-fleet");
-    assert_eq!(config.vms.len(), 3, "Expected 3 VMs (Linux, macOS, Windows)");
+    assert_eq!(
+        config.vms.len(),
+        2,
+        "Expected 2 VMs (Linux, macOS) - Windows is deferred"
+    );
 
     // Verify each VM has the expected OS
     let linux_vms: Vec<_> = config.vms.iter().filter(|v| v.os == OperatingSystem::Linux).collect();
     let macos_vms: Vec<_> = config.vms.iter().filter(|v| v.os == OperatingSystem::Macos).collect();
-    let windows_vms: Vec<_> = config.vms.iter().filter(|v| v.os == OperatingSystem::Windows).collect();
 
     assert_eq!(linux_vms.len(), 1, "Expected 1 Linux VM");
     assert_eq!(macos_vms.len(), 1, "Expected 1 macOS VM");
-    assert_eq!(windows_vms.len(), 1, "Expected 1 Windows VM");
 
     // Verify all VMs have required fields
     for vm in &config.vms {
@@ -133,12 +137,10 @@ fn test_parse_fleet_two_linux_vms_config() {
 #[test]
 fn test_config_roundtrip() {
     let config_path = workspace_root().join("examples/fleet-cross-platform.toml");
-    let original = FleetConfig::from_file(&config_path)
-        .expect("Failed to parse original config");
+    let original = FleetConfig::from_file(&config_path).expect("Failed to parse original config");
 
     // Serialize to TOML string
-    let serialized = toml::to_string_pretty(&original)
-        .expect("Failed to serialize config");
+    let serialized = toml::to_string_pretty(&original).expect("Failed to serialize config");
 
     // Parse the serialized string (using a dummy path for error messages)
     let reparsed = FleetConfig::from_str(&serialized, &config_path)
@@ -220,7 +222,10 @@ fn test_all_example_configs_parse() {
     let examples_dir = workspace_root().join("examples");
 
     if !examples_dir.exists() {
-        panic!("Examples directory not found at: {}", examples_dir.display());
+        panic!(
+            "Examples directory not found at: {}",
+            examples_dir.display()
+        );
     }
 
     let mut found_configs = 0;
@@ -239,7 +244,10 @@ fn test_all_example_configs_parse() {
                     .unwrap_or_else(|e| panic!("Failed to parse {}: {}", path.display(), e));
 
                 // Basic validation
-                assert!(!config.fleet.name.is_empty(), "Fleet name should not be empty");
+                assert!(
+                    !config.fleet.name.is_empty(),
+                    "Fleet name should not be empty"
+                );
                 assert!(!config.vms.is_empty(), "Fleet should have at least one VM");
 
                 println!("  Parsed: {} ({} VMs)", file_name, config.vms.len());
@@ -247,6 +255,13 @@ fn test_all_example_configs_parse() {
         }
     }
 
-    assert!(found_configs >= 2, "Expected at least 2 example configs, found {}", found_configs);
-    println!("all_example_configs_parse: PASSED ({} configs)", found_configs);
+    assert!(
+        found_configs >= 2,
+        "Expected at least 2 example configs, found {}",
+        found_configs
+    );
+    println!(
+        "all_example_configs_parse: PASSED ({} configs)",
+        found_configs
+    );
 }
