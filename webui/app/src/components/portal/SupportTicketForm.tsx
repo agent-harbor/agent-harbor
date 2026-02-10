@@ -1,0 +1,367 @@
+/**
+ * Copyright 2025 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ */
+
+/**
+ * SupportTicketForm Component
+ *
+ * Allows tenant users to submit support tickets.
+ * Includes priority selection, category, and description fields.
+ */
+
+import { createSignal, Show, For } from 'solid-js';
+import type {
+  CreateSupportTicketRequest,
+  CreateSupportTicketResponse,
+  SupportTicketPriority,
+  SupportTicketCategory,
+} from '~/services/portal/types';
+import { portalApiClient, PortalApiError } from '~/services/portal/api';
+
+export interface SupportTicketFormProps {
+  /** Callback when ticket is successfully submitted */
+  onSuccess?: (response: CreateSupportTicketResponse) => void;
+}
+
+/**
+ * Priority options with descriptions.
+ */
+const PRIORITY_OPTIONS: { value: SupportTicketPriority; label: string; description: string }[] = [
+  { value: 'low', label: 'Low', description: 'General questions, minor issues' },
+  { value: 'medium', label: 'Medium', description: 'Issues affecting functionality' },
+  { value: 'high', label: 'High', description: 'Critical issues affecting work' },
+  { value: 'urgent', label: 'Urgent', description: 'Service outage or security issue' },
+];
+
+/**
+ * Category options.
+ */
+const CATEGORY_OPTIONS: { value: SupportTicketCategory; label: string }[] = [
+  { value: 'general', label: 'General Inquiry' },
+  { value: 'technical', label: 'Technical Support' },
+  { value: 'billing', label: 'Billing Question' },
+  { value: 'security', label: 'Security Concern' },
+  { value: 'feature_request', label: 'Feature Request' },
+  { value: 'other', label: 'Other' },
+];
+
+export function SupportTicketForm(props: SupportTicketFormProps) {
+  const [subject, setSubject] = createSignal('');
+  const [description, setDescription] = createSignal('');
+  const [priority, setPriority] = createSignal<SupportTicketPriority>('medium');
+  const [category, setCategory] = createSignal<SupportTicketCategory>('general');
+  const [contactEmail, setContactEmail] = createSignal('');
+
+  const [submitting, setSubmitting] = createSignal(false);
+  const [error, setError] = createSignal<string | null>(null);
+  const [success, setSuccess] = createSignal<CreateSupportTicketResponse | null>(null);
+
+  /**
+   * Handle form submission.
+   */
+  async function handleSubmit(e: Event) {
+    e.preventDefault();
+
+    // Validate required fields
+    if (!subject().trim()) {
+      setError('Subject is required');
+      return;
+    }
+    if (!description().trim()) {
+      setError('Description is required');
+      return;
+    }
+
+    setSubmitting(true);
+    setError(null);
+
+    try {
+      // Build request object
+      const request: CreateSupportTicketRequest = {
+        subject: subject().trim(),
+        description: description().trim(),
+        priority: priority(),
+        category: category(),
+      };
+
+      // Only add email if provided
+      const email = contactEmail().trim();
+      if (email) {
+        request.contact_email = email;
+      }
+
+      const response = await portalApiClient.submitSupportTicket(request);
+
+      setSuccess(response);
+      props.onSuccess?.(response);
+
+      // Reset form
+      setSubject('');
+      setDescription('');
+      setPriority('medium');
+      setCategory('general');
+      setContactEmail('');
+    } catch (err) {
+      console.error('Failed to submit support ticket:', err);
+      if (err instanceof PortalApiError) {
+        setError(err.message);
+      } else {
+        setError(err instanceof Error ? err.message : 'Failed to submit ticket');
+      }
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  /**
+   * Reset the success state to submit another ticket.
+   */
+  function handleNewTicket() {
+    setSuccess(null);
+  }
+
+  return (
+    <div class="space-y-6">
+      {/* Header */}
+      <div>
+        <h1 class="text-2xl font-bold text-gray-900">Contact Support</h1>
+        <p class="mt-1 text-sm text-gray-500">
+          Submit a support ticket and we'll get back to you as soon as possible.
+        </p>
+      </div>
+
+      {/* Success Message */}
+      <Show when={success()}>
+        {ticket => (
+          <div class="rounded-lg border border-green-200 bg-green-50 p-6">
+            <div class="flex items-start">
+              <div class="flex h-10 w-10 flex-shrink-0 items-center justify-center rounded-full bg-green-100">
+                <svg
+                  class="h-6 w-6 text-green-600"
+                  fill="none"
+                  stroke="currentColor"
+                  viewBox="0 0 24 24"
+                >
+                  <path
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                    stroke-width="2"
+                    d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z"
+                  />
+                </svg>
+              </div>
+              <div class="ml-4 flex-1">
+                <h3 class="text-lg font-medium text-green-900">Ticket Submitted Successfully</h3>
+                <div class="mt-2 text-sm text-green-700">
+                  <p>{ticket().message}</p>
+                  <p class="mt-2">
+                    <strong>Ticket Number:</strong>{' '}
+                    <code class="rounded bg-green-100 px-1 py-0.5">{ticket().ticket_number}</code>
+                  </p>
+                  <p class="mt-1">
+                    <strong>Estimated Response:</strong> {ticket().estimated_response_time}
+                  </p>
+                </div>
+                <div class="mt-4">
+                  <button
+                    onClick={handleNewTicket}
+                    class="text-sm font-medium text-green-700 hover:text-green-800"
+                  >
+                    Submit another ticket
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+      </Show>
+
+      {/* Error Message */}
+      <Show when={error()}>
+        <div
+          class="rounded-lg border border-red-200 bg-red-50 p-4 text-sm text-red-700"
+          role="alert"
+        >
+          {error()}
+          <button
+            onClick={() => setError(null)}
+            class="ml-2 text-red-600 underline hover:text-red-700"
+          >
+            Dismiss
+          </button>
+        </div>
+      </Show>
+
+      {/* Support Form */}
+      <Show when={!success()}>
+        <form onSubmit={handleSubmit} class="space-y-6">
+          <div class="rounded-lg border border-gray-200 bg-white p-6 shadow-sm">
+            {/* Subject */}
+            <div>
+              <label for="subject" class="block text-sm font-medium text-gray-700">
+                Subject <span class="text-red-500">*</span>
+              </label>
+              <input
+                type="text"
+                id="subject"
+                value={subject()}
+                onInput={e => setSubject(e.currentTarget.value)}
+                placeholder="Brief summary of your issue"
+                maxLength={200}
+                required
+                class="mt-1 block w-full rounded-md border border-gray-300 px-3 py-2 shadow-sm focus:border-teal-500 focus:outline-none focus:ring-1 focus:ring-teal-500"
+              />
+            </div>
+
+            {/* Category and Priority Row */}
+            <div class="mt-6 grid grid-cols-1 gap-6 sm:grid-cols-2">
+              {/* Category */}
+              <div>
+                <label for="category" class="block text-sm font-medium text-gray-700">
+                  Category
+                </label>
+                <select
+                  id="category"
+                  value={category()}
+                  onChange={e => setCategory(e.currentTarget.value as SupportTicketCategory)}
+                  class="mt-1 block w-full rounded-md border border-gray-300 px-3 py-2 shadow-sm focus:border-teal-500 focus:outline-none focus:ring-1 focus:ring-teal-500"
+                >
+                  <For each={CATEGORY_OPTIONS}>
+                    {option => <option value={option.value}>{option.label}</option>}
+                  </For>
+                </select>
+              </div>
+
+              {/* Priority */}
+              <div>
+                <label for="priority" class="block text-sm font-medium text-gray-700">
+                  Priority
+                </label>
+                <select
+                  id="priority"
+                  value={priority()}
+                  onChange={e => setPriority(e.currentTarget.value as SupportTicketPriority)}
+                  class="mt-1 block w-full rounded-md border border-gray-300 px-3 py-2 shadow-sm focus:border-teal-500 focus:outline-none focus:ring-1 focus:ring-teal-500"
+                >
+                  <For each={PRIORITY_OPTIONS}>
+                    {option => (
+                      <option value={option.value}>
+                        {option.label} - {option.description}
+                      </option>
+                    )}
+                  </For>
+                </select>
+              </div>
+            </div>
+
+            {/* Description */}
+            <div class="mt-6">
+              <label for="description" class="block text-sm font-medium text-gray-700">
+                Description <span class="text-red-500">*</span>
+              </label>
+              <textarea
+                id="description"
+                value={description()}
+                onInput={e => setDescription(e.currentTarget.value)}
+                placeholder="Please provide as much detail as possible about your issue..."
+                rows={6}
+                required
+                class="mt-1 block w-full rounded-md border border-gray-300 px-3 py-2 shadow-sm focus:border-teal-500 focus:outline-none focus:ring-1 focus:ring-teal-500"
+              />
+              <p class="mt-1 text-xs text-gray-500">
+                Include error messages, steps to reproduce, and any other relevant information.
+              </p>
+            </div>
+
+            {/* Contact Email (Optional) */}
+            <div class="mt-6">
+              <label for="contactEmail" class="block text-sm font-medium text-gray-700">
+                Contact Email (optional)
+              </label>
+              <input
+                type="email"
+                id="contactEmail"
+                value={contactEmail()}
+                onInput={e => setContactEmail(e.currentTarget.value)}
+                placeholder="your@email.com"
+                class="mt-1 block w-full rounded-md border border-gray-300 px-3 py-2 shadow-sm focus:border-teal-500 focus:outline-none focus:ring-1 focus:ring-teal-500"
+              />
+              <p class="mt-1 text-xs text-gray-500">
+                Leave empty to use your account email address.
+              </p>
+            </div>
+          </div>
+
+          {/* Submit Button */}
+          <div class="flex justify-end">
+            <button
+              type="submit"
+              disabled={submitting()}
+              class="inline-flex items-center rounded-md bg-teal-600 px-6 py-3 text-sm font-medium text-white hover:bg-teal-700 focus:outline-none focus:ring-2 focus:ring-teal-500 focus:ring-offset-2 disabled:opacity-50"
+            >
+              <Show when={submitting()}>
+                <div class="mr-2 h-4 w-4 animate-spin rounded-full border-2 border-white border-t-transparent" />
+              </Show>
+              {submitting() ? 'Submitting...' : 'Submit Ticket'}
+            </button>
+          </div>
+        </form>
+      </Show>
+
+      {/* Help Section */}
+      <div class="rounded-lg border border-gray-200 bg-white p-6 shadow-sm">
+        <h2 class="text-lg font-medium text-gray-900">Need Immediate Help?</h2>
+        <div class="mt-4 space-y-4">
+          <div class="flex items-start space-x-3">
+            <svg
+              class="mt-0.5 h-5 w-5 text-teal-500"
+              fill="none"
+              stroke="currentColor"
+              viewBox="0 0 24 24"
+            >
+              <path
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                stroke-width="2"
+                d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z"
+              />
+            </svg>
+            <div>
+              <h3 class="text-sm font-medium text-gray-900">Documentation</h3>
+              <p class="text-sm text-gray-500">
+                Check our{' '}
+                <a href="/portal/docs" class="text-teal-600 hover:underline">
+                  API documentation
+                </a>{' '}
+                for guides and reference materials.
+              </p>
+            </div>
+          </div>
+          <div class="flex items-start space-x-3">
+            <svg
+              class="mt-0.5 h-5 w-5 text-teal-500"
+              fill="none"
+              stroke="currentColor"
+              viewBox="0 0 24 24"
+            >
+              <path
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                stroke-width="2"
+                d="M8 12h.01M12 12h.01M16 12h.01M21 12c0 4.418-4.03 8-9 8a9.863 9.863 0 01-4.255-.949L3 20l1.395-3.72C3.512 15.042 3 13.574 3 12c0-4.418 4.03-8 9-8s9 3.582 9 8z"
+              />
+            </svg>
+            <div>
+              <h3 class="text-sm font-medium text-gray-900">Response Time</h3>
+              <p class="text-sm text-gray-500">
+                We typically respond within 24 hours for standard tickets, and within 4 hours for
+                urgent issues.
+              </p>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
