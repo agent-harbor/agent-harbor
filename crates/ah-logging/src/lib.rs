@@ -454,7 +454,7 @@ pub fn init_to_file(
     default_level: Level,
     format: LogFormat,
     log_path: &std::path::Path,
-    mode: Option<u32>,
+    _mode: Option<u32>,
 ) -> anyhow::Result<()> {
     use std::fs;
 
@@ -480,7 +480,7 @@ pub fn init_to_file(
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        if let Some(m) = mode {
+        if let Some(m) = _mode {
             opts.mode(m);
         }
     }
