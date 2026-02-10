@@ -1,0 +1,132 @@
+{{/*
+Copyright 2025 Schelling Point Labs Inc
+SPDX-License-Identifier: AGPL-3.0-only
+*/}}
+{{- if .Values.accessPoint.ingress.enabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: {{ include "agent-harbor.fullname" . }}-access-point
+  labels:
+    {{- include "agent-harbor.accessPoint.labels" . | nindent 4 }}
+  {{- with .Values.accessPoint.ingress.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  {{- if .Values.accessPoint.ingress.className }}
+  ingressClassName: {{ .Values.accessPoint.ingress.className }}
+  {{- end }}
+  {{- if .Values.accessPoint.ingress.tls }}
+  tls:
+    {{- range .Values.accessPoint.ingress.tls }}
+    - hosts:
+        {{- range .hosts }}
+        - {{ . | quote }}
+        {{- end }}
+      secretName: {{ .secretName }}
+    {{- end }}
+  {{- end }}
+  rules:
+    {{- range .Values.accessPoint.ingress.hosts }}
+    - host: {{ .host | quote }}
+      http:
+        paths:
+          {{- range .paths }}
+          - path: {{ .path }}
+            pathType: {{ .pathType }}
+            backend:
+              service:
+                name: {{ include "agent-harbor.fullname" $ }}-access-point
+                port:
+                  number: {{ $.Values.accessPoint.service.port }}
+          {{- end }}
+    {{- end }}
+{{- end }}
+
+{{- if .Values.adminApi.ingress.enabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: {{ include "agent-harbor.fullname" . }}-admin-api
+  labels:
+    {{- include "agent-harbor.adminApi.labels" . | nindent 4 }}
+  {{- with .Values.adminApi.ingress.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  {{- if .Values.adminApi.ingress.className }}
+  ingressClassName: {{ .Values.adminApi.ingress.className }}
+  {{- end }}
+  {{- if .Values.adminApi.ingress.tls }}
+  tls:
+    {{- range .Values.adminApi.ingress.tls }}
+    - hosts:
+        {{- range .hosts }}
+        - {{ . | quote }}
+        {{- end }}
+      secretName: {{ .secretName }}
+    {{- end }}
+  {{- end }}
+  rules:
+    {{- range .Values.adminApi.ingress.hosts }}
+    - host: {{ .host | quote }}
+      http:
+        paths:
+          {{- range .paths }}
+          - path: {{ .path }}
+            pathType: {{ .pathType }}
+            backend:
+              service:
+                name: {{ include "agent-harbor.fullname" $ }}-admin-api
+                port:
+                  number: {{ $.Values.adminApi.service.port }}
+          {{- end }}
+    {{- end }}
+{{- end }}
+
+{{- if .Values.webui.ingress.enabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: {{ include "agent-harbor.fullname" . }}-webui
+  labels:
+    {{- include "agent-harbor.webui.labels" . | nindent 4 }}
+  {{- with .Values.webui.ingress.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  {{- if .Values.webui.ingress.className }}
+  ingressClassName: {{ .Values.webui.ingress.className }}
+  {{- end }}
+  {{- if .Values.webui.ingress.tls }}
+  tls:
+    {{- range .Values.webui.ingress.tls }}
+    - hosts:
+        {{- range .hosts }}
+        - {{ . | quote }}
+        {{- end }}
+      secretName: {{ .secretName }}
+    {{- end }}
+  {{- end }}
+  rules:
+    {{- range .Values.webui.ingress.hosts }}
+    - host: {{ .host | quote }}
+      http:
+        paths:
+          {{- range .paths }}
+          - path: {{ .path }}
+            pathType: {{ .pathType }}
+            backend:
+              service:
+                name: {{ include "agent-harbor.fullname" $ }}-webui
+                port:
+                  number: {{ $.Values.webui.service.port }}
+          {{- end }}
+    {{- end }}
+{{- end }}

@@ -1,0 +1,124 @@
+{{/*
+Copyright 2025 Schelling Point Labs Inc
+SPDX-License-Identifier: AGPL-3.0-only
+*/}}
+================================================================================
+  Agent Harbor has been deployed!
+================================================================================
+
+{{- if .Values.accessPoint.enabled }}
+
+Access Point:
+{{- if .Values.accessPoint.ingress.enabled }}
+{{- range $host := .Values.accessPoint.ingress.hosts }}
+  {{- range .paths }}
+  https://{{ $host.host }}{{ .path }}
+  {{- end }}
+{{- end }}
+{{- else }}
+  kubectl port-forward svc/{{ include "agent-harbor.fullname" . }}-access-point {{ .Values.accessPoint.service.port }}:{{ .Values.accessPoint.service.port }}
+  Then access: http://localhost:{{ .Values.accessPoint.service.port }}
+{{- end }}
+{{- end }}
+
+{{- if .Values.adminApi.enabled }}
+
+Admin API:
+{{- if .Values.adminApi.ingress.enabled }}
+{{- range $host := .Values.adminApi.ingress.hosts }}
+  {{- range .paths }}
+  https://{{ $host.host }}{{ .path }}
+  {{- end }}
+{{- end }}
+{{- else }}
+  kubectl port-forward svc/{{ include "agent-harbor.fullname" . }}-admin-api {{ .Values.adminApi.service.port }}:{{ .Values.adminApi.service.port }}
+  Then access: http://localhost:{{ .Values.adminApi.service.port }}
+{{- end }}
+{{- end }}
+
+{{- if .Values.webui.enabled }}
+
+Web UI:
+{{- if .Values.webui.ingress.enabled }}
+{{- range $host := .Values.webui.ingress.hosts }}
+  {{- range .paths }}
+  https://{{ $host.host }}{{ .path }}
+  {{- end }}
+{{- end }}
+{{- else }}
+  kubectl port-forward svc/{{ include "agent-harbor.fullname" . }}-webui {{ .Values.webui.service.port }}:{{ .Values.webui.service.port }}
+  Then access: http://localhost:{{ .Values.webui.service.port }}
+{{- end }}
+{{- end }}
+
+================================================================================
+  Autoscaling
+================================================================================
+
+{{- if .Values.accessPoint.autoscaling.enabled }}
+Access Point HPA is enabled:
+  Min replicas: {{ .Values.accessPoint.autoscaling.minReplicas }}
+  Max replicas: {{ .Values.accessPoint.autoscaling.maxReplicas }}
+  Target CPU: {{ .Values.accessPoint.autoscaling.targetCPUUtilizationPercentage }}%
+{{- end }}
+
+{{- if .Values.adminApi.autoscaling.enabled }}
+Admin API HPA is enabled:
+  Min replicas: {{ .Values.adminApi.autoscaling.minReplicas }}
+  Max replicas: {{ .Values.adminApi.autoscaling.maxReplicas }}
+  Target CPU: {{ .Values.adminApi.autoscaling.targetCPUUtilizationPercentage }}%
+{{- end }}
+
+View HPA status:
+  kubectl get hpa -l app.kubernetes.io/instance={{ .Release.Name }}
+
+================================================================================
+  Monitoring
+================================================================================
+
+{{- if .Values.metrics.serviceMonitor.enabled }}
+ServiceMonitor resources have been created for Prometheus Operator.
+Metrics will be automatically scraped from /metrics endpoints.
+{{- else }}
+To enable Prometheus metrics scraping, set metrics.serviceMonitor.enabled=true
+and ensure Prometheus Operator is installed.
+{{- end }}
+
+================================================================================
+  Security Notes
+================================================================================
+
+{{- if not .Values.secrets.existingSecret }}
+WARNING: Using auto-generated secrets. For production:
+1. Generate strong secrets externally
+2. Store them in a Secret or external secret manager
+3. Set secrets.existingSecret to reference your secret
+
+Example:
+  helm upgrade {{ .Release.Name }} agent-harbor/agent-harbor \
+    --set secrets.existingSecret=my-external-secret
+{{- end }}
+
+{{- if .Values.database.external.enabled }}
+Using external database at {{ .Values.database.external.host }}:{{ .Values.database.external.port }}
+{{- else }}
+Using bundled PostgreSQL. For production, consider using a managed database service.
+{{- end }}
+
+================================================================================
+  Useful Commands
+================================================================================
+
+# Check pod status
+kubectl get pods -l app.kubernetes.io/instance={{ .Release.Name }}
+
+# View logs
+kubectl logs -l app.kubernetes.io/instance={{ .Release.Name }},app.kubernetes.io/component=access-point -f
+
+# Check HPA status
+kubectl describe hpa {{ include "agent-harbor.fullname" . }}-access-point
+
+# View events
+kubectl get events --field-selector involvedObject.name={{ include "agent-harbor.fullname" . }}-access-point
+
+For more information, visit: https://github.com/blocksense/agent-harbor
