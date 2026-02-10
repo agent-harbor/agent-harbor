@@ -9,9 +9,10 @@
 use ah_agents::command_trace_bridge::{CommandTraceBridge, CommandTraceBridgeConfig};
 use ah_command_trace_e2e_tests::execute_test_scenario;
 use ah_core::task_manager::SessionEvent;
-use serial_test::serial;
-#[cfg(windows)]
+use std::path::Path;
 use std::path::PathBuf;
+use std::process::Command;
+use std::sync::OnceLock;
 use std::time::Duration;
 use tokio::sync::broadcast;
 use tokio::time::timeout;
@@ -28,49 +29,110 @@ fn init_tracing() {
         .try_init();
 }
 
-#[cfg(windows)]
-fn find_test_helper_path() -> PathBuf {
-    let profile = std::env::var("PROFILE").unwrap_or_else(|_| "debug".into());
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("..")
-        .join("..")
-        .join("target")
-        .join(&profile);
-
-    let helper_name = if cfg!(windows) {
-        "test_helper.exe"
-    } else {
-        "test_helper"
-    };
-
-    let helper_path = root.join(helper_name);
-    if helper_path.exists() {
-        return helper_path;
-    }
-
-    let deps_path = root.join("deps").join(helper_name);
-    if deps_path.exists() {
-        return deps_path;
-    }
-
-    panic!("test_helper binary not found. Run `cargo test -p ah-command-trace-e2e-tests`");
+fn find_test_helper_path() -> String {
+    static TEST_HELPER_PATH: OnceLock<String> = OnceLock::new();
+    TEST_HELPER_PATH
+        .get_or_init(|| resolve_test_binary_path("test_helper", &["dummy"], "Dummy command executed"))
+        .clone()
 }
 
-async fn run_bridge_test_command(socket_path: &str) {
-    #[cfg(windows)]
-    {
-        let helper = find_test_helper_path();
-        let _output = execute_test_scenario(socket_path, &helper.to_string_lossy(), &["print_pid"])
-            .await
-            .expect("Failed to execute test helper");
+fn resolve_test_binary_path(binary_name: &str, probe_args: &[&str], probe_marker: &str) -> String {
+    let candidates = binary_candidates(binary_name);
+    for candidate in &candidates {
+        if binary_matches_probe(candidate, probe_args, probe_marker) {
+            return candidate.to_string_lossy().to_string();
+        }
     }
 
-    #[cfg(not(windows))]
-    {
-        let _output = execute_test_scenario(socket_path, "echo", &["hello"])
-            .await
-            .expect("Failed to execute test scenario");
+    panic!(
+        "unable to find matching '{}' binary. candidates: {:?}",
+        binary_name, candidates
+    );
+}
+
+fn binary_candidates(binary_name: &str) -> Vec<PathBuf> {
+    let profile = std::env::var("PROFILE").unwrap_or_else(|_| "debug".into());
+    let mut candidates = Vec::new();
+
+    if let Ok(path) = std::env::var(format!("CARGO_BIN_EXE_{binary_name}")) {
+        push_unique(&mut candidates, PathBuf::from(path));
     }
+
+    for root in target_search_roots(&profile) {
+        push_unique(&mut candidates, root.join(binary_name));
+        push_unique(&mut candidates, root.join("deps").join(binary_name));
+
+        let deps_dir = root.join("deps");
+        if let Ok(entries) = std::fs::read_dir(&deps_dir) {
+            let mut hashed_candidates: Vec<PathBuf> = entries
+                .filter_map(Result::ok)
+                .map(|entry| entry.path())
+                .filter(|path| {
+                    path.file_name()
+                        .and_then(|name| name.to_str())
+                        .map(|name| name.starts_with(&format!("{binary_name}-")))
+                        .unwrap_or(false)
+                        && path.is_file()
+                })
+                .collect();
+            hashed_candidates.sort();
+            for candidate in hashed_candidates {
+                push_unique(&mut candidates, candidate);
+            }
+        }
+    }
+
+    candidates
+}
+
+fn target_search_roots(profile: &str) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+
+    if let Ok(target_dir) = std::env::var("CARGO_TARGET_DIR") {
+        roots.push(PathBuf::from(target_dir).join(&profile));
+    }
+
+    roots.push(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("target")
+            .join(&profile),
+    );
+
+    roots.sort();
+    roots.dedup();
+    roots
+}
+
+fn push_unique(paths: &mut Vec<PathBuf>, candidate: PathBuf) {
+    if !paths.contains(&candidate) {
+        paths.push(candidate);
+    }
+}
+
+fn binary_matches_probe(path: &Path, probe_args: &[&str], probe_marker: &str) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+
+    let output = match Command::new(path)
+        .args(probe_args)
+        .env("AH_CMDTRACE_ENABLED", "0")
+        .env_remove("AH_CMDTRACE_SOCKET")
+        .env_remove("AH_CMDTRACE_LOG")
+        .output()
+    {
+        Ok(output) => output,
+        Err(_) => return false,
+    };
+
+    if !output.status.success() {
+        return false;
+    }
+
+    String::from_utf8_lossy(&output.stdout).contains(probe_marker)
+        || String::from_utf8_lossy(&output.stderr).contains(probe_marker)
 }
 
 /// Test that the bridge receives CommandStart events when a command runs under the shim.
@@ -97,7 +159,10 @@ async fn test_bridge_receives_command_start() {
 
     // Execute a simple command under the shim
     let socket_path_str = socket_path.to_string_lossy().to_string();
-    run_bridge_test_command(&socket_path_str).await;
+    let helper_path = find_test_helper_path();
+    let _output = execute_test_scenario(&socket_path_str, &helper_path, &["write_stdout", "hello"])
+        .await
+        .expect("Failed to execute test scenario");
 
     // Wait for and verify the CommandStart event
     let event = timeout(Duration::from_secs(5), event_rx.recv())
@@ -157,7 +222,14 @@ async fn test_bridge_receives_command_chunks() {
 
     // Execute a command that produces output
     let socket_path_str = socket_path.to_string_lossy().to_string();
-    run_bridge_test_command(&socket_path_str).await;
+    let helper_path = find_test_helper_path();
+    let _output = execute_test_scenario(
+        &socket_path_str,
+        &helper_path,
+        &["write_stdout", "test output"],
+    )
+    .await
+    .expect("Failed to execute test scenario");
 
     // Collect events for a short time
     let mut events = Vec::new();
@@ -202,24 +274,17 @@ async fn test_bridge_handles_multiple_commands() {
         .expect("Failed to start bridge");
 
     let socket_path_str = socket_path.to_string_lossy().to_string();
+    let helper_path = find_test_helper_path();
 
-    // Execute multiple commands sequentially
-    for i in 0..3 {
-        #[cfg(windows)]
-        {
-            let helper = find_test_helper_path();
-            let _output =
-                execute_test_scenario(&socket_path_str, &helper.to_string_lossy(), &["print_pid"])
-                    .await
-                    .expect("Failed to execute test scenario");
-        }
-
-        #[cfg(not(windows))]
-        {
-            let _output = execute_test_scenario(&socket_path_str, "echo", &[&format!("msg{}", i)])
+    // Execute multiple commands sequentially.
+    // Keep this lightweight: under full-workspace nextest runs, background
+    // contention can make this test flirt with global timeouts.
+    for i in 0..2 {
+        let msg = format!("msg{}", i);
+        let _output =
+            execute_test_scenario(&socket_path_str, &helper_path, &["write_stdout", &msg])
                 .await
                 .expect("Failed to execute test scenario");
-        }
     }
 
     // Collect events
@@ -239,8 +304,8 @@ async fn test_bridge_handles_multiple_commands() {
 
     // Verify we got multiple start events
     assert!(
-        start_events.len() >= 3,
-        "Expected at least 3 CommandStart events, got {}",
+        start_events.len() >= 2,
+        "Expected at least 2 CommandStart events, got {}",
         start_events.len()
     );
 

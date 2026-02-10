@@ -19,7 +19,7 @@ pub mod platform;
 pub use platform::*;
 
 use std::ffi::OsStr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Once;
 
@@ -38,15 +38,25 @@ fn ensure_shim_built() {
     });
 }
 
-fn locate_shim_artifact(profile: &str) -> PathBuf {
-    ensure_shim_built();
+fn target_search_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
 
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("..")
-        .join("..")
-        .join("target")
-        .join(profile)
-        .join("deps");
+    if let Ok(target_dir) = std::env::var("CARGO_TARGET_DIR") {
+        roots.push(PathBuf::from(target_dir));
+    }
+
+    roots.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join("..").join("target"));
+
+    roots.sort();
+    roots.dedup();
+    roots
+}
+
+fn find_shim_in_root(root: &Path, profile: &str) -> Option<PathBuf> {
+    let deps_dir = root.join(profile).join("deps");
+    if !deps_dir.exists() {
+        return None;
+    }
 
     #[cfg(target_os = "macos")]
     const DYLIB_EXT: &str = "dylib";
@@ -62,8 +72,7 @@ fn locate_shim_artifact(profile: &str) -> PathBuf {
     #[cfg(target_os = "windows")]
     const SHIM_PREFIX: &str = "ah_command_trace_shim";
 
-    let read_dir = std::fs::read_dir(&root)
-        .unwrap_or_else(|e| panic!("failed to read shim directory {:?}: {e}", root));
+    let read_dir = std::fs::read_dir(&deps_dir).ok()?;
 
     let mut candidates: Vec<PathBuf> = read_dir
         .filter_map(Result::ok)
@@ -77,14 +86,30 @@ fn locate_shim_artifact(profile: &str) -> PathBuf {
         .collect();
 
     candidates.sort();
+    candidates.into_iter().find(|p| p.is_file())
+}
 
-    if let Some(path) = candidates.into_iter().find(|p| p.is_file()) {
-        return path;
+fn locate_shim_artifact(profile: &str) -> PathBuf {
+    let roots = target_search_roots();
+
+    for root in &roots {
+        if let Some(path) = find_shim_in_root(root, profile) {
+            return path;
+        }
+    }
+
+    // Only build if we couldn't find an existing artifact in any target dir.
+    ensure_shim_built();
+
+    for root in &roots {
+        if let Some(path) = find_shim_in_root(root, profile) {
+            return path;
+        }
     }
 
     panic!(
-        "unable to locate ah-command-trace shim artifact in {:?}",
-        root
+        "unable to locate ah-command-trace shim artifact for profile '{}' in target roots {:?}",
+        profile, roots
     );
 }
 

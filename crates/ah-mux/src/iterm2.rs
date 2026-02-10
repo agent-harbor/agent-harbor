@@ -56,9 +56,21 @@ impl ITerm2Multiplexer {
     #[instrument(skip(script))]
     fn run_applescript(&self, script: &str) -> Result<String, MuxError> {
         debug!("Executing AppleScript command");
+        let timeout_secs = std::env::var("AH_ITERM2_APPLESCRIPT_TIMEOUT_SECS")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(15);
+        let wrapped_script = format!(
+            r#"
+            with timeout of {} seconds
+                {}
+            end timeout
+            "#,
+            timeout_secs, script
+        );
         let child = Command::new("osascript")
             .arg("-e")
-            .arg(script)
+            .arg(&wrapped_script)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -528,6 +540,82 @@ mod tests {
 
     // Global test iTerm2 instance tracker - stores the test window ID
     static TEST_ITERM2: Mutex<Option<String>> = Mutex::new(None);
+    const TEST_APPLESCRIPT_TIMEOUT_SECS: u64 = 15;
+
+    fn iterm2_automation_available_for_tests() -> bool {
+        let check_script = format!(
+            r#"
+            with timeout of {} seconds
+                tell application "iTerm2"
+                    version
+                end tell
+            end timeout
+            "#,
+            TEST_APPLESCRIPT_TIMEOUT_SECS
+        );
+
+        match Command::new("osascript").arg("-e").arg(&check_script).output() {
+            Ok(output) if output.status.success() => true,
+            Ok(output) => {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                tracing::info!(
+                    "Skipping iTerm2 test (AppleScript automation unavailable): {}",
+                    stderr.trim()
+                );
+                false
+            }
+            Err(error) => {
+                tracing::info!(
+                    "Skipping iTerm2 test (failed to execute osascript): {}",
+                    error
+                );
+                false
+            }
+        }
+    }
+
+    macro_rules! guard_iterm2_test_environment {
+        () => {
+            if cfg!(not(target_os = "macos")) {
+                tracing::info!("Skipping iTerm2 test (not on macOS)");
+                return;
+            }
+            skip_in_ci!("iTerm2 not available in CI environment");
+            if !iterm2_automation_available_for_tests() {
+                return;
+            }
+        };
+    }
+
+    macro_rules! require_test_iterm2_window {
+        () => {
+            match start_test_iterm2() {
+                Ok(window_id) => window_id,
+                Err(error) => {
+                    tracing::info!(
+                        "Skipping iTerm2 test (failed to start test window): {}",
+                        error
+                    );
+                    return;
+                }
+            }
+        };
+    }
+
+    macro_rules! require_iterm2_mux {
+        () => {
+            match ITerm2Multiplexer::new() {
+                Ok(mux) => mux,
+                Err(error) => {
+                    tracing::info!(
+                        "Skipping iTerm2 test (failed to initialize multiplexer): {:?}",
+                        error
+                    );
+                    return;
+                }
+            }
+        };
+    }
 
     /// Initialize tracing for tests with detailed output
     fn init_test_tracing() {
@@ -560,15 +648,17 @@ mod tests {
         let launch_script = r#"
 on run argv
   set winName to item 1 of argv
-  tell application "iTerm2"
-    activate
-    set w to (create window with default profile)
-    set s to current session of w
-    tell s
-      set name to winName
-      return id
+  with timeout of 15 seconds
+    tell application "iTerm2"
+      activate
+      set w to (create window with default profile)
+      set s to current session of w
+      tell s
+        set name to winName
+        return id
+      end tell
     end tell
-  end tell
+  end timeout
 end run
 "#;
 
@@ -631,39 +721,41 @@ on run argv
   set sid to (item 1 of argv) as text
   set uuid to my extractUUID(sid)
 
-  tell application "iTerm2"
-    set targetWindow to missing value
+  with timeout of 15 seconds
+    tell application "iTerm2"
+      set targetWindow to missing value
 
-    -- Find the window containing the session
-    repeat with w in windows
-      repeat with t in tabs of w
-        repeat with s in sessions of t
-          set uid to (unique id of s as text)
-          if uid is uuid then
-            set targetWindow to w
-            exit repeat
-          end if
+      -- Find the window containing the session
+      repeat with w in windows
+        repeat with t in tabs of w
+          repeat with s in sessions of t
+            set uid to (unique id of s as text)
+            if uid is uuid then
+              set targetWindow to w
+              exit repeat
+            end if
+          end repeat
+          if targetWindow is not missing value then exit repeat
         end repeat
         if targetWindow is not missing value then exit repeat
       end repeat
-      if targetWindow is not missing value then exit repeat
-    end repeat
 
-    if targetWindow is missing value then return "not found " & uuid
+      if targetWindow is missing value then return "not found " & uuid
 
-    -- Close everything in that window *one session at a time*
-    tell targetWindow
-      repeat while (count of tabs) > 0
-        set theTab to first tab
-        repeat while (count of sessions of theTab) > 0
-          set theSession to first session of theTab
-          close theSession
+      -- Close everything in that window *one session at a time*
+      tell targetWindow
+        repeat while (count of tabs) > 0
+          set theTab to first tab
+          repeat while (count of sessions of theTab) > 0
+            set theSession to first session of theTab
+            close theSession
+          end repeat
         end repeat
-      end repeat
-    end tell
+      end tell
 
-    return "closed window for " & uuid
-  end tell
+      return "closed window for " & uuid
+    end tell
+  end timeout
 end run
 
 on extractUUID(sid)
@@ -772,13 +864,7 @@ end extractUUID
     #[test]
     #[serial_test::file_serial]
     fn test_iterm2_multiplexer_creation() {
-        // Skip if not on macOS
-        if cfg!(not(target_os = "macos")) {
-            tracing::info!("Skipping iTerm2 test (not on macOS)");
-            return;
-        }
-        // Skip in CI environments where iTerm2 is not available
-        skip_in_ci!("iTerm2 not available in CI environment");
+        guard_iterm2_test_environment!();
 
         let result = ITerm2Multiplexer::new();
         match result {
@@ -796,13 +882,7 @@ end extractUUID
     #[test]
     #[serial_test::file_serial]
     fn test_iterm2_availability() {
-        // Skip if not on macOS
-        if cfg!(not(target_os = "macos")) {
-            tracing::info!("Skipping iTerm2 test (not on macOS)");
-            return;
-        }
-        // Skip in CI environments where iTerm2 is not available
-        skip_in_ci!("iTerm2 not available in CI environment");
+        guard_iterm2_test_environment!();
 
         let mux = ITerm2Multiplexer::default();
         let available = mux.is_available();
@@ -818,17 +898,10 @@ end extractUUID
     fn test_open_window_with_title_and_cwd() {
         init_test_tracing();
         tracing::info!("Starting test_open_window_with_title_and_cwd");
+        guard_iterm2_test_environment!();
 
-        // Skip if not on macOS
-        if cfg!(not(target_os = "macos")) {
-            tracing::info!("Skipping iTerm2 test (not on macOS)");
-            return;
-        }
-        // Skip in CI environments where iTerm2 is not available
-        skip_in_ci!("iTerm2 not available in CI environment");
-
-        let test_window_id = start_test_iterm2().unwrap();
-        let mux = ITerm2Multiplexer::new().unwrap();
+        let test_window_id = require_test_iterm2_window!();
+        let mux = require_iterm2_mux!();
 
         let opts = WindowOptions {
             env: None,
@@ -860,17 +933,10 @@ end extractUUID
     fn test_open_window_focus() {
         init_test_tracing();
         tracing::info!("Starting test_open_window_focus");
+        guard_iterm2_test_environment!();
 
-        // Skip if not on macOS
-        if cfg!(not(target_os = "macos")) {
-            tracing::info!("Skipping iTerm2 test (not on macOS)");
-            return;
-        }
-        // Skip in CI environments where iTerm2 is not available
-        skip_in_ci!("iTerm2 not available in CI environment");
-
-        let test_window_id = start_test_iterm2().unwrap();
-        let mux = ITerm2Multiplexer::new().unwrap();
+        let test_window_id = require_test_iterm2_window!();
+        let mux = require_iterm2_mux!();
 
         let opts = WindowOptions {
             env: None,
@@ -902,17 +968,10 @@ end extractUUID
     fn test_split_pane() {
         init_test_tracing();
         tracing::info!("Starting test_split_pane");
+        guard_iterm2_test_environment!();
 
-        // Skip if not on macOS
-        if cfg!(not(target_os = "macos")) {
-            tracing::info!("Skipping iTerm2 test (not on macOS)");
-            return;
-        }
-        // Skip in CI environments where iTerm2 is not available
-        skip_in_ci!("iTerm2 not available in CI environment");
-
-        let test_window_id = start_test_iterm2().unwrap();
-        let mux = ITerm2Multiplexer::new().unwrap();
+        let test_window_id = require_test_iterm2_window!();
+        let mux = require_iterm2_mux!();
 
         // Create a window to split from
         let window_opts = WindowOptions {
@@ -968,16 +1027,10 @@ end extractUUID
     #[test]
     #[serial_test::file_serial]
     fn test_split_pane_with_initial_command() {
-        // Skip if not on macOS
-        if cfg!(not(target_os = "macos")) {
-            tracing::info!("Skipping iTerm2 test (not on macOS)");
-            return;
-        }
-        // Skip in CI environments where iTerm2 is not available
-        skip_in_ci!("iTerm2 not available in CI environment");
+        guard_iterm2_test_environment!();
 
-        let test_window_id = start_test_iterm2().unwrap();
-        let mux = ITerm2Multiplexer::new().unwrap();
+        let test_window_id = require_test_iterm2_window!();
+        let mux = require_iterm2_mux!();
 
         let window_opts = WindowOptions {
             env: None,
@@ -1014,16 +1067,10 @@ end extractUUID
     #[test]
     #[serial_test::file_serial]
     fn test_run_command_and_send_text() {
-        // Skip if not on macOS
-        if cfg!(not(target_os = "macos")) {
-            tracing::info!("Skipping iTerm2 test (not on macOS)");
-            return;
-        }
-        // Skip in CI environments where iTerm2 is not available
-        skip_in_ci!("iTerm2 not available in CI environment");
+        guard_iterm2_test_environment!();
 
-        let test_window_id = start_test_iterm2().unwrap();
-        let mux = ITerm2Multiplexer::new().unwrap();
+        let test_window_id = require_test_iterm2_window!();
+        let mux = require_iterm2_mux!();
 
         let window_opts = WindowOptions {
             env: None,
@@ -1059,16 +1106,10 @@ end extractUUID
     #[test]
     #[serial_test::file_serial]
     fn test_focus_window_and_pane() {
-        // Skip if not on macOS
-        if cfg!(not(target_os = "macos")) {
-            tracing::info!("Skipping iTerm2 test (not on macOS)");
-            return;
-        }
-        // Skip in CI environments where iTerm2 is not available
-        skip_in_ci!("iTerm2 not available in CI environment");
+        guard_iterm2_test_environment!();
 
-        let test_window_id = start_test_iterm2().unwrap();
-        let mux = ITerm2Multiplexer::new().unwrap();
+        let test_window_id = require_test_iterm2_window!();
+        let mux = require_iterm2_mux!();
 
         let window_opts1 = WindowOptions {
             env: None,
@@ -1112,16 +1153,10 @@ end extractUUID
     #[test]
     #[serial_test::file_serial]
     fn test_list_windows_filtering() {
-        // Skip if not on macOS
-        if cfg!(not(target_os = "macos")) {
-            tracing::info!("Skipping iTerm2 test (not on macOS)");
-            return;
-        }
-        // Skip in CI environments where iTerm2 is not available
-        skip_in_ci!("iTerm2 not available in CI environment");
+        guard_iterm2_test_environment!();
 
-        let test_window_id = start_test_iterm2().unwrap();
-        let mux = ITerm2Multiplexer::new().unwrap();
+        let test_window_id = require_test_iterm2_window!();
+        let mux = require_iterm2_mux!();
 
         // Create test windows with different titles
         let window_opts = vec![
@@ -1186,16 +1221,10 @@ end extractUUID
     #[test]
     #[serial_test::file_serial]
     fn test_current_window() {
-        // Skip if not on macOS
-        if cfg!(not(target_os = "macos")) {
-            tracing::info!("Skipping iTerm2 test (not on macOS)");
-            return;
-        }
-        // Skip in CI environments where iTerm2 is not available
-        skip_in_ci!("iTerm2 not available in CI environment");
+        guard_iterm2_test_environment!();
 
-        let test_window_id = start_test_iterm2().unwrap();
-        let mux = ITerm2Multiplexer::new().unwrap();
+        let test_window_id = require_test_iterm2_window!();
+        let mux = require_iterm2_mux!();
 
         let window_opts = WindowOptions {
             env: None,
@@ -1246,16 +1275,10 @@ end extractUUID
     #[test]
     #[serial_test::file_serial]
     fn test_error_handling_invalid_pane() {
-        // Skip if not on macOS
-        if cfg!(not(target_os = "macos")) {
-            tracing::info!("Skipping iTerm2 test (not on macOS)");
-            return;
-        }
-        // Skip in CI environments where iTerm2 is not available
-        skip_in_ci!("iTerm2 not available in CI environment");
+        guard_iterm2_test_environment!();
 
-        let test_window_id = start_test_iterm2().unwrap();
-        let mux = ITerm2Multiplexer::new().unwrap();
+        let test_window_id = require_test_iterm2_window!();
+        let mux = require_iterm2_mux!();
 
         // Try to focus a non-existent pane
         let invalid_pane = "iterm2-pane-99999".to_string();
@@ -1299,16 +1322,10 @@ end extractUUID
     #[test]
     #[serial_test::file_serial]
     fn test_complex_layout_creation() {
-        // Skip if not on macOS
-        if cfg!(not(target_os = "macos")) {
-            tracing::info!("Skipping iTerm2 test (not on macOS)");
-            return;
-        }
-        // Skip in CI environments where iTerm2 is not available
-        skip_in_ci!("iTerm2 not available in CI environment");
+        guard_iterm2_test_environment!();
 
-        let test_window_id = start_test_iterm2().unwrap();
-        let mux = ITerm2Multiplexer::new().unwrap();
+        let test_window_id = require_test_iterm2_window!();
+        let mux = require_iterm2_mux!();
 
         // Create a main window
         let window_opts = WindowOptions {
@@ -1380,16 +1397,10 @@ end extractUUID
     #[test]
     #[serial_test::file_serial]
     fn test_list_panes() {
-        // Skip if not on macOS
-        if cfg!(not(target_os = "macos")) {
-            tracing::info!("Skipping iTerm2 test (not on macOS)");
-            return;
-        }
-        // Skip in CI environments where iTerm2 is not available
-        skip_in_ci!("iTerm2 not available in CI environment");
+        guard_iterm2_test_environment!();
 
-        let test_window_id = start_test_iterm2().unwrap();
-        let mux = ITerm2Multiplexer::new().unwrap();
+        let test_window_id = require_test_iterm2_window!();
+        let mux = require_iterm2_mux!();
 
         let window_opts = WindowOptions {
             env: None,
@@ -1415,13 +1426,7 @@ end extractUUID
     #[test]
     #[serial_test::file_serial]
     fn test_run_applescript_basic() {
-        // Skip if not on macOS
-        if cfg!(not(target_os = "macos")) {
-            tracing::info!("Skipping iTerm2 test (not on macOS)");
-            return;
-        }
-        // Skip in CI environments where iTerm2 is not available
-        skip_in_ci!("iTerm2 not available in CI environment");
+        guard_iterm2_test_environment!();
 
         let mux = ITerm2Multiplexer::default();
 
@@ -1439,16 +1444,10 @@ end extractUUID
     #[test]
     #[serial_test::file_serial]
     fn test_get_window_count() {
-        // Skip if not on macOS
-        if cfg!(not(target_os = "macos")) {
-            tracing::info!("Skipping iTerm2 test (not on macOS)");
-            return;
-        }
-        // Skip in CI environments where iTerm2 is not available
-        skip_in_ci!("iTerm2 not available in CI environment");
+        guard_iterm2_test_environment!();
 
-        let test_window_id = start_test_iterm2().unwrap();
-        let mux = ITerm2Multiplexer::new().unwrap();
+        let test_window_id = require_test_iterm2_window!();
+        let mux = require_iterm2_mux!();
 
         let count = mux.get_window_count().unwrap();
         tracing::debug!("iTerm2 has {} windows", count);

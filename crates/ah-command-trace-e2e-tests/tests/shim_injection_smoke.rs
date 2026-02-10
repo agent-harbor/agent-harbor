@@ -1,12 +1,90 @@
 // Copyright 2025 Schelling Point Labs Inc
 //! Smoke tests for shim injection and basic functionality
 
-use ah_command_trace_server::test_utils::TestServer;
 use ci_skip_tracker::skip_in_ci_async;
-use serial_test::serial;
+use std::future::Future;
 use std::io::{self, Write};
+use std::path::Path;
 use std::path::PathBuf;
+use std::process::Command;
+use std::sync::Arc;
+use std::sync::OnceLock;
+use std::time::Duration;
 use tempfile::TempDir;
+
+const SERVER_READY_TIMEOUT: Duration = Duration::from_secs(5);
+const TEST_TIMEOUT: Duration = Duration::from_secs(60);
+
+async fn wait_for_socket(socket_path: &Path) {
+    let started = std::time::Instant::now();
+    while started.elapsed() < SERVER_READY_TIMEOUT {
+        if socket_path.exists() {
+            // The path can appear before the server is truly ready to accept.
+            // Verify we can establish a short connection before proceeding.
+            if tokio::net::UnixStream::connect(socket_path).await.is_ok() {
+                // Give the server accept loop a brief moment to settle before
+                // launching the shimmed process tree.
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                return;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    panic!(
+        "Socket did not become ready within {:?}: {}",
+        SERVER_READY_TIMEOUT,
+        socket_path.display()
+    );
+}
+
+async fn run_with_managed_server<T, F, Fut>(socket_path: &Path, scenario: F) -> (Vec<ah_command_trace_proto::Request>, T)
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = T>,
+{
+    use ah_command_trace_proto::{HandshakeResponse, Request, Response};
+
+    let requests: Arc<tokio::sync::Mutex<Vec<Request>>> = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+    let mut server = ah_command_trace_server::CommandTraceServer::new(socket_path);
+    let requests_for_handler = Arc::clone(&requests);
+
+    let server_task = tokio::spawn(async move {
+        let handler = move |request: Request| {
+            let requests = Arc::clone(&requests_for_handler);
+            async move {
+                requests.lock().await.push(request.clone());
+                match request {
+                    Request::Handshake(_) => Some(Response::Handshake(HandshakeResponse {
+                        success: true,
+                        error_message: None,
+                    })),
+                    Request::CommandStart(_) => None,
+                    Request::CommandChunk(_) => None,
+                }
+            }
+        };
+
+        server.run(handler, shutdown_rx).await
+    });
+
+    wait_for_socket(socket_path).await;
+    let scenario_output = scenario().await;
+
+    // Allow in-flight events to be drained before shutdown.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let _ = shutdown_tx.send(());
+
+    let server_result = tokio::time::timeout(Duration::from_secs(5), server_task)
+        .await
+        .expect("Server shutdown timed out")
+        .expect("Server task panicked");
+    server_result.expect("Server failed");
+
+    let messages = requests.lock().await.clone();
+    (messages, scenario_output)
+}
 
 /// Test that the shim can be injected and the program runs
 #[cfg_attr(
@@ -51,70 +129,29 @@ async fn shim_injection_smoke_with_socket() {
         socket_path.display()
     );
 
-    // Start the test server
-    let server = TestServer::new(&socket_path);
-    let _ = writeln!(
-        io::stderr(),
-        "[shim_injection_smoke_with_socket] server created"
-    );
+    let result = tokio::time::timeout(TEST_TIMEOUT, async {
+        run_with_managed_server(&socket_path, || async {
+            // Run the test helper with shim injection
+            let test_helper_path = find_test_helper_path();
+            let output = ah_command_trace_e2e_tests::execute_test_scenario(
+                &socket_path.to_string_lossy(),
+                &test_helper_path.to_string_lossy(),
+                &["print_pid"],
+            )
+            .await
+            .expect("Failed to execute test scenario");
 
-    // Run server and test concurrently
-    let server_future = server.run();
-    let test_future = async {
-        // Give the server a moment to start
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        let _ = writeln!(
-            io::stderr(),
-            "[shim_injection_smoke_with_socket] test future started"
-        );
+            // Verify the helper ran successfully
+            assert!(output.status.success(), "Test helper failed: {:?}", output);
 
-        // Run the test helper with shim injection
-        let test_helper_path = find_test_helper_path();
-        let _ = writeln!(
-            io::stderr(),
-            "[shim_injection_smoke_with_socket] helper={}",
-            test_helper_path.display()
-        );
-        let output = ah_command_trace_e2e_tests::execute_test_scenario(
-            &socket_path.to_string_lossy(),
-            &test_helper_path.to_string_lossy(),
-            &["print_pid"],
-        )
+            output
+        })
         .await
-        .expect("Failed to execute test scenario");
-        let _ = writeln!(
-            io::stderr(),
-            "[shim_injection_smoke_with_socket] output status={:?} stdout={}B stderr={}B",
-            output.status,
-            output.stdout.len(),
-            output.stderr.len()
-        );
-
-        // Verify the helper ran successfully
-        assert!(output.status.success(), "Test helper failed: {:?}", output);
-
-        output
-    };
-
-    // Run both concurrently with a timeout
-    let result = tokio::time::timeout(std::time::Duration::from_secs(35), async {
-        tokio::join!(server_future, test_future)
     })
     .await;
 
     match result {
-        Ok((server_result, _output)) => {
-            let _ = writeln!(
-                io::stderr(),
-                "[shim_injection_smoke_with_socket] join complete, checking server result"
-            );
-            server_result.expect("Server failed");
-            let messages = server.get_requests().await;
-            let _ = writeln!(
-                io::stderr(),
-                "[shim_injection_smoke_with_socket] received_requests={}",
-                messages.len()
-            );
+        Ok((messages, _output)) => {
 
             // Verify we received at least one message from the shim
             assert!(!messages.is_empty(), "No messages received from shim");
@@ -143,44 +180,32 @@ async fn shim_disabled_dormant() {
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
     let socket_path = temp_dir.path().join("test_socket");
 
-    // Start the test server
-    let server = TestServer::new(&socket_path);
+    let result = tokio::time::timeout(TEST_TIMEOUT, async {
+        run_with_managed_server(&socket_path, || async {
+            // Run the test helper with shim disabled
+            let test_helper_path = find_test_helper_path();
+            let output = ah_command_trace_e2e_tests::execute_test_scenario_disabled(
+                &test_helper_path.to_string_lossy(),
+                &["print_pid"],
+            )
+            .await
+            .expect("Failed to execute disabled test scenario");
 
-    // Run server and test concurrently
-    let server_future = server.run();
-    let test_future = async {
-        // Give the server a moment to start
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            // Verify the helper still ran successfully
+            assert!(
+                output.status.success(),
+                "Test helper failed when disabled: {:?}",
+                output
+            );
 
-        // Run the test helper with shim disabled
-        let test_helper_path = find_test_helper_path();
-        let output = ah_command_trace_e2e_tests::execute_test_scenario_disabled(
-            &test_helper_path.to_string_lossy(),
-            &["print_pid"],
-        )
-        .await
-        .expect("Failed to execute disabled test scenario");
-
-        // Verify the helper still ran successfully
-        assert!(
-            output.status.success(),
-            "Test helper failed when disabled: {:?}",
             output
-        );
-
-        output
-    };
-
-    // Run both concurrently with a timeout
-    let result = tokio::time::timeout(std::time::Duration::from_secs(35), async {
-        tokio::join!(server_future, test_future)
+        })
+        .await
     })
     .await;
 
     match result {
-        Ok((server_result, _output)) => {
-            server_result.expect("Server failed");
-            let messages = server.get_requests().await;
+        Ok((messages, _output)) => {
 
             // Verify no messages were received
             assert!(
@@ -207,45 +232,33 @@ async fn shim_teardown_clean_exit() {
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
     let socket_path = temp_dir.path().join("test_socket");
 
-    // Start the test server
-    let server = TestServer::new(&socket_path);
+    let result = tokio::time::timeout(TEST_TIMEOUT, async {
+        run_with_managed_server(&socket_path, || async {
+            // Run the dummy command that exits immediately
+            let test_helper_path = find_test_helper_path();
+            let output = ah_command_trace_e2e_tests::execute_test_scenario(
+                &socket_path.to_string_lossy(),
+                &test_helper_path.to_string_lossy(),
+                &["dummy"],
+            )
+            .await
+            .expect("Failed to execute dummy test scenario");
 
-    // Run server and test concurrently
-    let server_future = server.run();
-    let test_future = async {
-        // Give the server a moment to start
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            // Verify the helper ran successfully
+            assert!(
+                output.status.success(),
+                "Dummy test helper failed: {:?}",
+                output
+            );
 
-        // Run the dummy command that exits immediately
-        let test_helper_path = find_test_helper_path();
-        let output = ah_command_trace_e2e_tests::execute_test_scenario(
-            &socket_path.to_string_lossy(),
-            &test_helper_path.to_string_lossy(),
-            &["dummy"],
-        )
-        .await
-        .expect("Failed to execute dummy test scenario");
-
-        // Verify the helper ran successfully
-        assert!(
-            output.status.success(),
-            "Dummy test helper failed: {:?}",
             output
-        );
-
-        output
-    };
-
-    // Run both concurrently with a timeout
-    let result = tokio::time::timeout(std::time::Duration::from_secs(35), async {
-        tokio::join!(server_future, test_future)
+        })
+        .await
     })
     .await;
 
     match result {
-        Ok((server_result, _output)) => {
-            server_result.expect("Server failed");
-            let messages = server.get_requests().await;
+        Ok((messages, _output)) => {
 
             // Verify we received the handshake message
             assert!(!messages.is_empty(), "No messages received from shim");
@@ -275,41 +288,29 @@ async fn shim_teardown_underscore_exit() {
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
     let socket_path = temp_dir.path().join("test_socket");
 
-    // Start the test server
-    let server = TestServer::new(&socket_path);
+    let result = tokio::time::timeout(TEST_TIMEOUT, async {
+        run_with_managed_server(&socket_path, || async {
+            // Run a normal command
+            let test_helper_path = find_test_helper_path();
+            let output = ah_command_trace_e2e_tests::execute_test_scenario(
+                &socket_path.to_string_lossy(),
+                &test_helper_path.to_string_lossy(),
+                &["dummy"],
+            )
+            .await
+            .expect("Failed to execute test scenario");
 
-    // Run server and test concurrently
-    let server_future = server.run();
-    let test_future = async {
-        // Give the server a moment to start
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            // Verify the helper ran successfully
+            assert!(output.status.success(), "Test helper failed: {:?}", output);
 
-        // Run a normal command
-        let test_helper_path = find_test_helper_path();
-        let output = ah_command_trace_e2e_tests::execute_test_scenario(
-            &socket_path.to_string_lossy(),
-            &test_helper_path.to_string_lossy(),
-            &["dummy"],
-        )
+            output
+        })
         .await
-        .expect("Failed to execute test scenario");
-
-        // Verify the helper ran successfully
-        assert!(output.status.success(), "Test helper failed: {:?}", output);
-
-        output
-    };
-
-    // Run both concurrently with a timeout
-    let result = tokio::time::timeout(std::time::Duration::from_secs(35), async {
-        tokio::join!(server_future, test_future)
     })
     .await;
 
     match result {
-        Ok((server_result, _output)) => {
-            server_result.expect("Server failed");
-            let messages = server.get_requests().await;
+        Ok((messages, _output)) => {
 
             // Verify we received the handshake message
             assert!(!messages.is_empty(), "No messages received from shim");
@@ -319,83 +320,123 @@ async fn shim_teardown_underscore_exit() {
 }
 
 fn find_test_helper_path() -> PathBuf {
-    // The binary should be built in the target directory when tests run
-    // For tests, it's usually in target/debug/deps/ but binaries go to target/debug/
-    let profile = std::env::var("PROFILE").unwrap_or_else(|_| "debug".into());
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("..")
-        .join("..")
-        .join("target")
-        .join(&profile);
-
-    let helper_name = if cfg!(windows) {
-        "test_helper.exe"
-    } else {
-        "test_helper"
-    };
-    let helper_path = root.join(helper_name);
-
-    // Print debug info
-    let _ = writeln!(
-        io::stderr(),
-        "Looking for test_helper at: {}",
-        helper_path.display()
-    );
-    let _ = writeln!(io::stderr(), "Current dir: {:?}", std::env::current_dir());
-
-    if !helper_path.exists() {
-        // Try target/debug/deps/test_helper
-        let deps_path = root.join("deps").join(helper_name);
-        let _ = writeln!(io::stderr(), "Also tried: {}", deps_path.display());
-        if deps_path.exists() {
-            return deps_path;
-        }
-
-        panic!(
-            "Test helper binary not found. Make sure to run tests with `cargo test -p ah-command-trace-e2e-tests` which should build the binary."
-        );
-    }
-
-    helper_path
+    static TEST_HELPER_PATH: OnceLock<PathBuf> = OnceLock::new();
+    TEST_HELPER_PATH
+        .get_or_init(|| find_binary_path("test_helper", &["dummy"], "Dummy command executed"))
+        .clone()
 }
 
 fn find_spawn_tree_path() -> PathBuf {
-    // The binary should be built in the target directory when tests run
-    let profile = std::env::var("PROFILE").unwrap_or_else(|_| "debug".into());
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("..")
-        .join("..")
-        .join("target")
-        .join(&profile);
+    static SPAWN_TREE_PATH: OnceLock<PathBuf> = OnceLock::new();
+    SPAWN_TREE_PATH
+        .get_or_init(|| {
+            find_binary_path(
+                "spawn_tree",
+                &["spawn_tree"],
+                "[spawn_tree] Process tree creation complete",
+            )
+        })
+        .clone()
+}
 
-    let helper_name = if cfg!(windows) {
-        "spawn_tree.exe"
-    } else {
-        "spawn_tree"
-    };
-    let helper_path = root.join(helper_name);
-
-    // Print debug info
-    let _ = writeln!(
-        io::stderr(),
-        "Looking for spawn_tree at: {}",
-        helper_path.display()
-    );
-
-    if !helper_path.exists() {
-        // Try target/debug/deps/spawn_tree
-        let deps_path = root.join("deps").join(helper_name);
-        let _ = writeln!(io::stderr(), "Also tried: {}", deps_path.display());
-        if deps_path.exists() {
-            return deps_path;
+fn find_binary_path(binary_name: &str, probe_args: &[&str], probe_marker: &str) -> PathBuf {
+    let candidates = binary_candidates(binary_name);
+    for candidate in &candidates {
+        if binary_matches_probe(candidate, probe_args, probe_marker) {
+            return candidate.clone();
         }
-
-        panic!(
-            "Spawn tree binary not found. Make sure to run tests with `cargo test -p ah-command-trace-e2e-tests` which should build the binary."
-        );
     }
 
-    helper_path
+    panic!(
+        "Binary '{}' not found or did not pass probe '{}'. candidates: {:?}",
+        binary_name, probe_marker, candidates
+    );
+}
+
+fn binary_candidates(binary_name: &str) -> Vec<PathBuf> {
+    let profile = std::env::var("PROFILE").unwrap_or_else(|_| "debug".into());
+    let roots = target_search_roots(&profile);
+    let mut candidates = Vec::new();
+
+    if let Ok(path) = std::env::var(format!("CARGO_BIN_EXE_{binary_name}")) {
+        push_unique(&mut candidates, PathBuf::from(path));
+    }
+
+    for root in roots {
+        push_unique(&mut candidates, root.join(binary_name));
+        push_unique(&mut candidates, root.join("deps").join(binary_name));
+
+        let deps_dir = root.join("deps");
+        if let Ok(entries) = std::fs::read_dir(&deps_dir) {
+            let mut hashed_candidates: Vec<PathBuf> = entries
+                .filter_map(Result::ok)
+                .map(|entry| entry.path())
+                .filter(|path| {
+                    path.file_name()
+                        .and_then(|name| name.to_str())
+                        .map(|name| name.starts_with(&format!("{binary_name}-")))
+                        .unwrap_or(false)
+                        && path.is_file()
+                })
+                .collect();
+            hashed_candidates.sort();
+            for candidate in hashed_candidates {
+                push_unique(&mut candidates, candidate);
+            }
+        }
+    }
+
+    candidates
+}
+
+fn push_unique(paths: &mut Vec<PathBuf>, candidate: PathBuf) {
+    if !paths.contains(&candidate) {
+        paths.push(candidate);
+    }
+}
+
+fn binary_matches_probe(path: &Path, probe_args: &[&str], probe_marker: &str) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+
+    let output = match Command::new(path)
+        .args(probe_args)
+        .env("AH_CMDTRACE_ENABLED", "0")
+        .env_remove("AH_CMDTRACE_SOCKET")
+        .env_remove("AH_CMDTRACE_LOG")
+        .output()
+    {
+        Ok(output) => output,
+        Err(_) => return false,
+    };
+
+    if !output.status.success() {
+        return false;
+    }
+
+    String::from_utf8_lossy(&output.stdout).contains(probe_marker)
+        || String::from_utf8_lossy(&output.stderr).contains(probe_marker)
+}
+
+fn target_search_roots(profile: &str) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+
+    if let Ok(target_dir) = std::env::var("CARGO_TARGET_DIR") {
+        roots.push(PathBuf::from(target_dir).join(profile));
+    }
+
+    roots.push(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("target")
+            .join(profile),
+    );
+
+    roots.sort();
+    roots.dedup();
+    roots
 }
 
 /// Test that the shim records spawn tree process creation
@@ -413,45 +454,33 @@ async fn shim_records_spawn_tree() {
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
     let socket_path = temp_dir.path().join("test_socket");
 
-    // Start the test server
-    let server = TestServer::new(&socket_path);
+    let result = tokio::time::timeout(TEST_TIMEOUT, async {
+        run_with_managed_server(&socket_path, || async {
+            // Run the spawn_tree helper with shim injection
+            let spawn_tree_path = find_spawn_tree_path();
+            let output = ah_command_trace_e2e_tests::execute_test_scenario(
+                &socket_path.to_string_lossy(),
+                &spawn_tree_path.to_string_lossy(),
+                &["spawn_tree"],
+            )
+            .await
+            .expect("Failed to execute spawn tree scenario");
 
-    // Run server and test concurrently
-    let server_future = server.run();
-    let test_future = async {
-        // Give the server a moment to start
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            // Verify the helper ran successfully
+            assert!(
+                output.status.success(),
+                "Spawn tree helper failed: {:?}",
+                output
+            );
 
-        // Run the spawn_tree helper with shim injection
-        let spawn_tree_path = find_spawn_tree_path();
-        let output = ah_command_trace_e2e_tests::execute_test_scenario(
-            &socket_path.to_string_lossy(),
-            &spawn_tree_path.to_string_lossy(),
-            &["spawn_tree"],
-        )
-        .await
-        .expect("Failed to execute spawn tree scenario");
-
-        // Verify the helper ran successfully
-        assert!(
-            output.status.success(),
-            "Spawn tree helper failed: {:?}",
             output
-        );
-
-        output
-    };
-
-    // Run both concurrently with a timeout
-    let result = tokio::time::timeout(std::time::Duration::from_secs(35), async {
-        tokio::join!(server_future, test_future)
+        })
+        .await
     })
     .await;
 
     match result {
-        Ok((server_result, _output)) => {
-            server_result.expect("Server failed");
-            let messages = server.get_requests().await;
+        Ok((messages, _output)) => {
 
             // Verify we received messages from the shim
             assert!(!messages.is_empty(), "No messages received from shim");
@@ -516,45 +545,33 @@ async fn shim_stress_test_burst_subprocesses() {
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
     let socket_path = temp_dir.path().join("test_socket");
 
-    // Start the test server
-    let server = TestServer::new(&socket_path);
+    let result = tokio::time::timeout(TEST_TIMEOUT, async {
+        run_with_managed_server(&socket_path, || async {
+            // Run the stress test helper with shim injection
+            let spawn_tree_path = find_spawn_tree_path();
+            let output = ah_command_trace_e2e_tests::execute_test_scenario(
+                &socket_path.to_string_lossy(),
+                &spawn_tree_path.to_string_lossy(),
+                &["stress_test", "20"],
+            )
+            .await
+            .expect("Failed to execute stress test scenario");
 
-    // Run server and test concurrently
-    let server_future = server.run();
-    let test_future = async {
-        // Give the server a moment to start
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            // Verify the helper ran successfully
+            assert!(
+                output.status.success(),
+                "Stress test helper failed: {:?}",
+                output
+            );
 
-        // Run the stress test helper with shim injection
-        let spawn_tree_path = find_spawn_tree_path();
-        let output = ah_command_trace_e2e_tests::execute_test_scenario(
-            &socket_path.to_string_lossy(),
-            &spawn_tree_path.to_string_lossy(),
-            &["stress_test", "20"],
-        )
-        .await
-        .expect("Failed to execute stress test scenario");
-
-        // Verify the helper ran successfully
-        assert!(
-            output.status.success(),
-            "Stress test helper failed: {:?}",
             output
-        );
-
-        output
-    };
-
-    // Run both concurrently with a timeout
-    let result = tokio::time::timeout(std::time::Duration::from_secs(35), async {
-        tokio::join!(server_future, test_future)
+        })
+        .await
     })
     .await;
 
     match result {
-        Ok((server_result, _output)) => {
-            server_result.expect("Server failed");
-            let messages = server.get_requests().await;
+        Ok((messages, _output)) => {
 
             // Verify we received messages from the shim
             assert!(!messages.is_empty(), "No messages received from shim");
@@ -606,45 +623,33 @@ async fn shim_shell_and_interpreter_coverage() {
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
     let socket_path = temp_dir.path().join("test_socket");
 
-    // Start the test server
-    let server = TestServer::new(&socket_path);
+    let result = tokio::time::timeout(TEST_TIMEOUT, async {
+        run_with_managed_server(&socket_path, || async {
+            // Run the test helper with shell and interpreter coverage
+            let test_helper_path = find_test_helper_path();
+            let output = ah_command_trace_e2e_tests::execute_test_scenario(
+                &socket_path.to_string_lossy(),
+                &test_helper_path.to_string_lossy(),
+                &["shell_and_interpreter"],
+            )
+            .await
+            .expect("Failed to execute shell and interpreter test scenario");
 
-    // Run server and test concurrently
-    let server_future = server.run();
-    let test_future = async {
-        // Give the server a moment to start
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            // Verify the helper ran successfully
+            assert!(
+                output.status.success(),
+                "Shell and interpreter test helper failed: {:?}",
+                output
+            );
 
-        // Run the test helper with shell and interpreter coverage
-        let test_helper_path = find_test_helper_path();
-        let output = ah_command_trace_e2e_tests::execute_test_scenario(
-            &socket_path.to_string_lossy(),
-            &test_helper_path.to_string_lossy(),
-            &["shell_and_interpreter"],
-        )
-        .await
-        .expect("Failed to execute shell and interpreter test scenario");
-
-        // Verify the helper ran successfully
-        assert!(
-            output.status.success(),
-            "Shell and interpreter test helper failed: {:?}",
             output
-        );
-
-        output
-    };
-
-    // Run both concurrently with a timeout
-    let result = tokio::time::timeout(std::time::Duration::from_secs(35), async {
-        tokio::join!(server_future, test_future)
+        })
+        .await
     })
     .await;
 
     match result {
-        Ok((server_result, _output)) => {
-            server_result.expect("Server failed");
-            let messages = server.get_requests().await;
+        Ok((messages, _output)) => {
 
             // Verify we received messages from the shim
             assert!(!messages.is_empty(), "No messages received from shim");

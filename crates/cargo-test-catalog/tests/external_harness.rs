@@ -67,7 +67,8 @@
 //! - [libtest-mimic documentation](https://docs.rs/libtest-mimic)
 //! - [nextest custom test harness guide](https://nexte.st/book/custom-test-harnesses.html)
 
-use std::path::PathBuf;
+use std::env;
+use std::path::{Path, PathBuf};
 
 use libtest_mimic::{Arguments, Failed, Trial};
 
@@ -81,6 +82,121 @@ use cargo_test_catalog::yaml::discovery::{DiscoveryConfig, discover_yaml_tests};
 /// External tests are named `ext::<id>` to distinguish them from Rust tests and to enable
 /// easy filtering with nextest expressions like `test(ext::)`.
 const EXTERNAL_TEST_PREFIX: &str = "ext::";
+
+fn current_platform_tag() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "macos"
+    } else if cfg!(target_os = "linux") {
+        "linux"
+    } else if cfg!(target_os = "windows") {
+        "windows"
+    } else {
+        "unknown"
+    }
+}
+
+fn platform_matches_requirement(required_platform: &str) -> bool {
+    required_platform.trim().eq_ignore_ascii_case(current_platform_tag())
+}
+
+fn command_exists(command: &str) -> bool {
+    if command.contains(std::path::MAIN_SEPARATOR) {
+        return Path::new(command).is_file();
+    }
+
+    let Some(path_var) = env::var_os("PATH") else {
+        return false;
+    };
+
+    env::split_paths(&path_var).any(|dir| {
+        #[cfg(windows)]
+        {
+            let mut candidates = vec![dir.join(command)];
+            for ext in [".exe", ".cmd", ".bat"] {
+                candidates.push(dir.join(format!("{command}{ext}")));
+            }
+            candidates.into_iter().any(|candidate| candidate.is_file())
+        }
+
+        #[cfg(not(windows))]
+        {
+            dir.join(command).is_file()
+        }
+    })
+}
+
+#[cfg(unix)]
+fn derive_agentfs_socket_path() -> PathBuf {
+    if let Ok(path) = env::var("AGENTFS_SOCKET") {
+        return PathBuf::from(path);
+    }
+    if let Ok(path) = env::var("AGENTFS_FUSE_SOCKET_PATH") {
+        return PathBuf::from(path);
+    }
+    if let Ok(path) = env::var("AGENTFS_INTERPOSE_SOCKET") {
+        return PathBuf::from(path);
+    }
+
+    if cfg!(target_os = "macos") {
+        let runtime_base = env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| {
+            let home = env::var("HOME").unwrap_or_else(|_| ".".to_string());
+            format!("{home}/Library/Caches/agent-harbor/run")
+        });
+        PathBuf::from(runtime_base).join("agentfs-interpose").join("agentfs.sock")
+    } else {
+        let runtime_base = env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| {
+            let uid = env::var("UID").unwrap_or_else(|_| "0".to_string());
+            format!("/run/user/{uid}")
+        });
+        PathBuf::from(runtime_base).join("agentfsd").join("ah-fs-snapshots-daemon")
+    }
+}
+
+fn check_requirement(requirement: &str) -> Result<(), String> {
+    match requirement {
+        "agentfs-daemon" => {
+            let enabled = env::var("AH_ENABLE_AGENTFS_PROVIDER").ok().as_deref() == Some("1");
+            if !enabled {
+                return Err("AH_ENABLE_AGENTFS_PROVIDER=1 is not set".to_string());
+            }
+
+            #[cfg(unix)]
+            {
+                let socket_path = derive_agentfs_socket_path();
+                if !socket_path.exists() {
+                    return Err(format!(
+                        "AgentFS socket missing at {}",
+                        socket_path.display()
+                    ));
+                }
+
+                match std::os::unix::net::UnixStream::connect(&socket_path) {
+                    Ok(stream) => {
+                        drop(stream);
+                        Ok(())
+                    }
+                    Err(err) => Err(format!(
+                        "AgentFS socket not connectable at {} ({})",
+                        socket_path.display(),
+                        err
+                    )),
+                }
+            }
+
+            #[cfg(not(unix))]
+            {
+                Err("agentfs-daemon requirement is unsupported on non-Unix platforms".to_string())
+            }
+        }
+        other => {
+            if command_exists(other) {
+                Ok(())
+            } else {
+                Err(format!("required command '{}' not found in PATH", other))
+            }
+        }
+    }
+}
 
 /// Create a libtest-mimic Trial from an external test definition.
 ///
@@ -259,6 +375,28 @@ fn create_trial(test: ExternalTestDefinition, cwd_override: Option<PathBuf>) -> 
         if let Some(ref reason) = test_clone.skip_in_ci {
             if ci_skip_tracker::is_ci() {
                 ci_skip_tracker::record_skipped_test(&test_name_for_closure, reason);
+                return Ok(());
+            }
+        }
+
+        if let Some(ref required_platform) = test_clone.platform {
+            if !platform_matches_requirement(required_platform) {
+                eprintln!(
+                    "Skipping {}: platform '{}' required, current platform is '{}'",
+                    test_name_for_closure,
+                    required_platform,
+                    current_platform_tag()
+                );
+                return Ok(());
+            }
+        }
+
+        for requirement in &test_clone.requires {
+            if let Err(reason) = check_requirement(requirement) {
+                eprintln!(
+                    "Skipping {}: requirement '{}' not satisfied ({})",
+                    test_name_for_closure, requirement, reason
+                );
                 return Ok(());
             }
         }

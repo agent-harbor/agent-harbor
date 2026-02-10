@@ -36,6 +36,9 @@ nested-cargo = { max-threads = 1 }
 # servers; cap local concurrency to reduce socket/connect flakiness under full
 # workspace load while still allowing limited parallelism.
 command-trace-e2e = { max-threads = 2 }
+# shim_injection_smoke exercises high-churn process trees and an in-test socket
+# server; run this binary fully serialized to avoid transient connect races.
+command-trace-e2e-serial = { max-threads = 1 }
 # Serialize VM tests to prevent excessive memory consumption. Each VM uses 2GB RAM,
 # and running 3 VMs in parallel would consume 6GB+ memory, potentially causing OOM
 # on CI runners or slower systems. VM tests also contend for KVM resources.
@@ -127,8 +130,13 @@ slow-timeout = { period = "60s", terminate-after = 6, grace-period = "10s" }
 [[profile.default.overrides]]
 # Command trace shim E2E tests are process-heavy and can exceed the default
 # 60-second timeout under workspace-wide contention.
-filter = 'package(ah-command-trace-e2e-tests)'
+filter = 'package(ah-command-trace-e2e-tests) & not binary(shim_injection_smoke)'
 test-group = 'command-trace-e2e'
+slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
+
+[[profile.default.overrides]]
+filter = 'package(ah-command-trace-e2e-tests) & binary(shim_injection_smoke)'
+test-group = 'command-trace-e2e-serial'
 slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
 
 [[profile.default.overrides]]
@@ -190,8 +198,12 @@ test(access_point_merges_models_with_prefixes)
 test-group = 'access-point-daemons'
 
 [[profile.single.overrides]]
-filter = 'package(ah-command-trace-e2e-tests)'
+filter = 'package(ah-command-trace-e2e-tests) & not binary(shim_injection_smoke)'
 test-group = 'command-trace-e2e'
+
+[[profile.single.overrides]]
+filter = 'package(ah-command-trace-e2e-tests) & binary(shim_injection_smoke)'
+test-group = 'command-trace-e2e-serial'
 
 [[profile.single.overrides]]
 filter = '''

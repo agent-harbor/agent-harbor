@@ -266,10 +266,9 @@ pub fn send_command_chunk(fd: i32, data: &[u8]) {
             drop(_guard);
 
             if initialize_client().is_err() {
-                let msg = b"[ah-command-trace-shim] Unable to establish client connection\n";
-                unsafe {
-                    libc::write(2, msg.as_ptr() as *const libc::c_void, msg.len());
-                }
+                // Fail open: avoid writing diagnostics from within the hook path.
+                // Writing here can recurse back into this hook after the trace guard
+                // was intentionally dropped for reconnect.
                 return;
             }
 
@@ -281,10 +280,7 @@ pub fn send_command_chunk(fd: i32, data: &[u8]) {
 
             client_guard = CLIENT.lock().unwrap();
             if client_guard.is_none() {
-                let msg = b"[ah-command-trace-shim] Client connection unavailable\n";
-                unsafe {
-                    libc::write(2, msg.as_ptr() as *const libc::c_void, msg.len());
-                }
+                // Fail open: avoid recursive diagnostics from the hook path.
                 return;
             }
         }

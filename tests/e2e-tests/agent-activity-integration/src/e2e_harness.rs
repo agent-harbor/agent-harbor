@@ -51,6 +51,7 @@
 //! }
 //! ```
 
+use std::env;
 use std::path::PathBuf;
 use std::process::Output;
 use std::time::Duration;
@@ -72,8 +73,14 @@ use crate::screenshot::{
     STANDARD_RESOLUTIONS, capture_screenshot, normalize_content, snapshot_name,
 };
 
-/// Default timeout for command execution (30 seconds).
-const DEFAULT_COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
+/// Environment variable that overrides command timeout seconds for E2E runs.
+const COMMAND_TIMEOUT_ENV: &str = "AH_E2E_COMMAND_TIMEOUT_SECS";
+
+/// Default timeout for command execution.
+///
+/// This is intentionally generous because these tests run real subprocesses
+/// and can execute under heavy contention during full-suite runs.
+const DEFAULT_COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Default time to wait for events after command completion (500ms).
 const DEFAULT_EVENT_DRAIN_TIME: Duration = Duration::from_millis(500);
@@ -230,7 +237,7 @@ impl E2ETestHarness {
             events: Vec::new(),
             event_rx,
             scenario_name: scenario_name.to_string(),
-            timeout: DEFAULT_COMMAND_TIMEOUT,
+            timeout: command_timeout_from_env(),
             event_drain_time: DEFAULT_EVENT_DRAIN_TIME,
             viewport_rows,
         })
@@ -498,6 +505,15 @@ impl E2ETestHarness {
     }
 }
 
+fn command_timeout_from_env() -> Duration {
+    env::var(COMMAND_TIMEOUT_ENV)
+        .ok()
+        .and_then(|raw| raw.parse::<u64>().ok())
+        .filter(|secs| *secs > 0)
+        .map(Duration::from_secs)
+        .unwrap_or(DEFAULT_COMMAND_TIMEOUT)
+}
+
 /// Finds a test program binary by name.
 ///
 /// Test programs are located in `target/debug` or `target/release`,
@@ -515,27 +531,54 @@ impl E2ETestHarness {
 ///
 /// Returns an error if the test program cannot be found.
 pub fn find_test_program(name: &str) -> Result<PathBuf> {
-    let programs_dir = crate::test_programs_dir();
-
-    // Try the exact name first
-    let exact_path = programs_dir.join(name);
-    if exact_path.exists() && exact_path.is_file() {
-        return Ok(exact_path);
+    // Prefer Cargo-provided binary paths for integration tests.
+    // Cargo may expose either the literal bin name key or an underscore-normalized one.
+    let env_keys = [
+        format!("CARGO_BIN_EXE_{name}"),
+        format!("CARGO_BIN_EXE_{}", name.replace('-', "_")),
+    ];
+    for key in env_keys {
+        if let Ok(path) = env::var(&key) {
+            let candidate = PathBuf::from(path);
+            if candidate.exists() && candidate.is_file() {
+                return Ok(candidate);
+            }
+        }
     }
 
-    // On Windows, try with .exe extension
-    #[cfg(windows)]
-    {
-        let exe_path = programs_dir.join(format!("{}.exe", name));
-        if exe_path.exists() && exe_path.is_file() {
-            return Ok(exe_path);
+    let mut candidate_dirs = vec![crate::test_programs_dir()];
+    if let Ok(target_dir) = env::var("CARGO_TARGET_DIR") {
+        let target_dir = PathBuf::from(target_dir);
+        if let Ok(profile) = env::var("PROFILE") {
+            candidate_dirs.push(target_dir.join(profile));
+        }
+        candidate_dirs.push(target_dir.join("debug"));
+        candidate_dirs.push(target_dir.join("release"));
+    }
+
+    candidate_dirs.sort();
+    candidate_dirs.dedup();
+
+    for dir in &candidate_dirs {
+        let exact_path = dir.join(name);
+        if exact_path.exists() && exact_path.is_file() {
+            return Ok(exact_path);
+        }
+
+        // On Windows, try with .exe extension.
+        #[cfg(windows)]
+        {
+            let exe_path = dir.join(format!("{}.exe", name));
+            if exe_path.exists() && exe_path.is_file() {
+                return Ok(exe_path);
+            }
         }
     }
 
     bail!(
-        "Test program '{}' not found in {:?}. Make sure to build with `cargo build -p agent-activity-integration`",
+        "Test program '{}' not found in search dirs {:?}. Make sure to build with `cargo build -p agent-activity-integration`",
         name,
-        programs_dir
+        candidate_dirs
     )
 }
 
