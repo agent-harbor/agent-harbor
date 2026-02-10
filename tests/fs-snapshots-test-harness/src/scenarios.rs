@@ -413,6 +413,14 @@ fn agentfs_provider_matrix_winfsp() -> Result<()> {
     let snapshot = provider
         .snapshot_now(&workspace, Some("agentfs-matrix"))
         .context("failed to snapshot AgentFS WinFSP workspace")?;
+    let readonly = provider
+        .mount_readonly(&snapshot)
+        .context("failed to mount AgentFS WinFSP snapshot readonly")?;
+    ensure!(
+        readonly.exists(),
+        "readonly export path does not exist: {}",
+        readonly.display()
+    );
     let branch = provider
         .branch_from_snapshot(&snapshot, WorkingCopyMode::CowOverlay)
         .context("failed to branch from AgentFS snapshot")?;
@@ -421,12 +429,16 @@ fn agentfs_provider_matrix_winfsp() -> Result<()> {
         "branch workspace path does not exist: {}",
         branch.exec_path.display()
     );
-    // WinFSP control-path milestone does not yet implement readonly exports.
-    // Keep matrix assertions focused on writable snapshot/branch behavior.
-    let _ = snapshot;
 
     provider.cleanup(&branch.cleanup_token)?;
     provider.cleanup(&workspace.cleanup_token)?;
+    if readonly.exists() {
+        ensure!(
+            is_directory_empty(&readonly)?,
+            "readonly export should be empty after cleanup: {}",
+            readonly.display()
+        );
+    }
 
     tracing::info!("AgentFS provider matrix completed successfully");
 
