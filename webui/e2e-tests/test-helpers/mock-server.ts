@@ -603,7 +603,9 @@ export class TestContext {
     const targetUrl = base + separator + params.toString();
 
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
-      await page.goto(targetUrl);
+      // "load" can hang with dev SSR servers on Windows while background
+      // connections stay open; DOMContentLoaded is sufficient for our selectors.
+      await page.goto(targetUrl, { waitUntil: 'domcontentloaded' });
       try {
         await page.locator(expectedSelector).first().waitFor({
           state: 'visible',

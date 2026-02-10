@@ -14,10 +14,11 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# Create timestamp for this test run
+# Create timestamp for this test run.
+# Keep server logs outside Playwright's test-results tree because Playwright
+# may delete that directory at startup.
 export TEST_RUN_TIMESTAMP=$(date +"%Y-%m-%dT%H-%M-%S")
-export TEST_RUN_DIR="$(pwd)/test-results/logs/test-run-${TEST_RUN_TIMESTAMP}"
-echo "DEBUG: Creating TEST_RUN_DIR=$TEST_RUN_DIR"
+export TEST_RUN_DIR="$(pwd)/.tmp/e2e-server-logs/test-run-${TEST_RUN_TIMESTAMP}"
 mkdir -p "$TEST_RUN_DIR"
 echo "DEBUG: Directory created, exists=$(test -d "$TEST_RUN_DIR" && echo yes || echo no)"
 
@@ -67,11 +68,25 @@ done
 SSR_PID=$!
 echo "Started SSR server (PID: $SSR_PID)"
 
-# Wait for SSR server to be ready with HTTP check
-# Dev server build + startup takes ~15-30s, so allow 60s total
-echo "Waiting for SSR server to be ready..."
+# Detect the actual SSR URL from vinxi output. On Windows, a pre-existing
+# process may occupy 3002 and vinxi can auto-select a different port.
+SSR_BASE_URL=""
 for i in {1..60}; do
-  if curl -s -o /dev/null -w "%{http_code}" http://localhost:3002/ | grep -q "200\|301\|302"; then
+  SSR_BASE_URL="$(sed -nE 's@.*(http://localhost:[0-9]+/).*@\1@p' "$TEST_RUN_DIR/ssr-server.log" | tail -1 || true)"
+  if [ -n "$SSR_BASE_URL" ]; then
+    break
+  fi
+  sleep 1
+done
+if [ -z "$SSR_BASE_URL" ]; then
+  SSR_BASE_URL="http://localhost:3002/"
+fi
+
+# Wait for SSR server to be ready with HTTP check.
+# Dev server build + startup takes ~15-30s, so allow 60s total.
+echo "Waiting for SSR server to be ready at $SSR_BASE_URL..."
+for i in {1..60}; do
+  if curl -s -o /dev/null -w "%{http_code}" "$SSR_BASE_URL" | grep -q "200\|301\|302"; then
     echo "SSR server ready!"
     break
   fi
@@ -79,12 +94,15 @@ for i in {1..60}; do
 done
 
 # Verify server is actually responding to HTTP requests
-if ! curl -s -o /dev/null -w "%{http_code}" http://localhost:3002/ | grep -q "200\|301\|302"; then
+if ! curl -s -o /dev/null -w "%{http_code}" "$SSR_BASE_URL" | grep -q "200\|301\|302"; then
   echo "Timeout: SSR server not ready"
   echo "SSR server logs:"
   tail -100 "$TEST_RUN_DIR/ssr-server.log" || echo "No SSR server logs available"
   exit 1
 fi
+
+export BASE_URL="${SSR_BASE_URL%/}"
+echo "Using BASE_URL=$BASE_URL"
 
 # Run tests (we're already in webui/e2e-tests after line 40)
 
