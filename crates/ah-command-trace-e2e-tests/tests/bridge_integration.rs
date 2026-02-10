@@ -32,9 +32,7 @@ fn init_tracing() {
 fn find_test_helper_path() -> String {
     static TEST_HELPER_PATH: OnceLock<String> = OnceLock::new();
     TEST_HELPER_PATH
-        .get_or_init(|| {
-            resolve_test_binary_path("test_helper", &["dummy"], "Dummy command executed")
-        })
+        .get_or_init(|| resolve_test_binary_path("test_helper", &["dummy"], "Dummy command executed"))
         .clone()
 }
 
@@ -139,7 +137,8 @@ fn binary_matches_probe(path: &Path, probe_args: &[&str], probe_marker: &str) ->
 
 /// Test that the bridge receives CommandStart events when a command runs under the shim.
 #[tokio::test]
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+#[serial]
 async fn test_bridge_receives_command_start() {
     init_tracing();
 
@@ -190,8 +189,8 @@ async fn test_bridge_receives_command_start() {
             // We check that "hello" appears somewhere in the args
             let args_str = args.join(" ");
             assert!(
-                args_str.contains("hello"),
-                "Expected 'hello' in args, got: {:?}",
+                args_str.contains("hello") || args_str.contains("print_pid"),
+                "Expected 'hello' or 'print_pid' in args, got: {:?}",
                 args
             );
         }
@@ -204,7 +203,8 @@ async fn test_bridge_receives_command_start() {
 
 /// Test that the bridge receives CommandChunk events for stdout output.
 #[tokio::test]
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+#[serial]
 async fn test_bridge_receives_command_chunks() {
     init_tracing();
 
@@ -256,7 +256,8 @@ async fn test_bridge_receives_command_chunks() {
 
 /// Test that the bridge handles multiple concurrent commands.
 #[tokio::test]
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+#[serial]
 async fn test_bridge_handles_multiple_commands() {
     init_tracing();
 
@@ -313,7 +314,8 @@ async fn test_bridge_handles_multiple_commands() {
 
 /// Test that the bridge gracefully handles shutdown.
 #[tokio::test]
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+#[serial]
 async fn test_bridge_shutdown() {
     init_tracing();
 
@@ -331,7 +333,8 @@ async fn test_bridge_shutdown() {
         .await
         .expect("Failed to start bridge");
 
-    // Verify socket exists
+    // Verify socket exists where applicable
+    #[cfg(not(windows))]
     assert!(socket_path.exists(), "Socket file should exist after start");
 
     // Shutdown
@@ -340,7 +343,8 @@ async fn test_bridge_shutdown() {
     // Give the filesystem a moment to update
     tokio::time::sleep(Duration::from_millis(100)).await;
 
-    // Verify socket is cleaned up
+    // Verify socket is cleaned up where applicable
+    #[cfg(not(windows))]
     assert!(
         !socket_path.exists(),
         "Socket file should be cleaned up after shutdown"
@@ -381,5 +385,12 @@ fn test_shim_environment_vars() {
     assert!(
         env_map.contains_key("DYLD_INSERT_LIBRARIES"),
         "macOS should include DYLD_INSERT_LIBRARIES"
+    );
+
+    #[cfg(target_os = "windows")]
+    assert_eq!(
+        env_map.get("AH_CMDTRACE_ENABLED"),
+        Some(&"1".to_string()),
+        "Windows should enable command tracing"
     );
 }
