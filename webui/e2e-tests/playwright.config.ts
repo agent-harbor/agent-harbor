@@ -126,6 +126,35 @@ export default defineConfig({
       ],
     },
     {
+      name: 'admin-tests',
+      // Admin tests run serially to avoid state conflicts
+      fullyParallel: false,
+      use: {
+        browserName: 'chromium',
+        ...devices['Desktop Chrome'],
+        baseURL: process.env.BASE_URL || 'http://localhost:3002',
+        // Use Nix-provided chromium executable for consistent behavior across environments
+        ...(process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE
+          ? {
+              launchOptions: {
+                executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE,
+                args: [
+                  // Disable sandbox for CI environments (required for Nix chromium in containerized runners)
+                  ...(process.env.CI ? ['--no-sandbox', '--disable-setuid-sandbox'] : []),
+                  // Wayland support
+                  ...(process.env.WAYLAND_DISPLAY ? ['--ozone-platform=wayland'] : []),
+                ],
+              },
+            }
+          : {}),
+      },
+      testMatch: [
+        '**/admin/e2e_admin_creates_tenant.spec.ts',
+        '**/admin/e2e_quota_update_reflects_immediately.spec.ts',
+        '**/admin/e2e_api_key_rotation.spec.ts',
+      ],
+    },
+    {
       name: 'visual-regression-tests',
       use: {
         browserName: 'chromium',
