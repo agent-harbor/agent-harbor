@@ -273,6 +273,25 @@
       description: Executed via `cargo test -p ah-tui --test <binary> <filter>` because `just test-rust-*` (`nextest`) was stalling in child `--list --format terse` processes on this machine.
       status: passing
 
+    - test_name: just test-rust-package ah-tui repository_modal_accepts_arrow_selected_directory_suggestion (ds-157 loop)
+      file: crates/ah-tui/tests/repository_path_entry_tests.rs
+      description: On 2026-02-10, reproduced keyboard-selection failure first (`0 passed, 1 failed`) and then reran after repository modal Enter-handling fix with isolated target-dir settings (`STACKABLE_PROPAGATION_HOOKS=0 CARGO_TARGET_DIR=/tmp/ah-target-ds157 ...`) to confirm pass (`1 passed`).
+      status: passing
+
+    - test_name: just test-rust-package ah-tui repository_modal_accepts_mouse_selected_directory_suggestion (ds-158 loop)
+      file: crates/ah-tui/tests/repository_path_entry_tests.rs
+      description: On 2026-02-10, added explicit mouse-selection regression and verified pass with isolated target-dir settings (`STACKABLE_PROPAGATION_HOOKS=0 CARGO_TARGET_DIR=/tmp/ah-target-ds157 ...`).
+      status: passing
+
+    - test_name: just test-rust-package ah-tui --test repository_path_entry_tests and --test dashboard_selectors_tests
+      file: Justfile
+      description: Post-fix selector regression sweep on 2026-02-10 with isolated target-dir settings passed (`repository_path_entry_tests: 8/8`, `dashboard_selectors_tests: 5/5`), confirming DS-157 fix did not regress DS-031/DS-032 behavior.
+      status: passing
+
+    - test_name: trace bundle ds-157 ds-158
+      description: Trace-loop summaries captured at `artifacts/tui-dashboard-trace-loops/DS-157/2026-02-10T17-52-47Z/SUMMARY.md` and `artifacts/tui-dashboard-trace-loops/DS-158/2026-02-10T17-52-47Z/SUMMARY.md`.
+      status: passing
+
     - test_name: trace bundle ds-041 ds-050
       description: Trace bundles captured at artifacts/tui-dashboard-trace-loops/DS-041/2026-02-08T21-16-04Z through artifacts/tui-dashboard-trace-loops/DS-050/2026-02-08T21-16-04Z, covering completion/failure transitions, ACP status mapping, paused login classifiers, and stop-button routing semantics.
       status: passing
