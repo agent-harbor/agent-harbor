@@ -7,6 +7,7 @@ This document describes the security model for the Agent Harbor multi-tenant acc
 **Status**: Implementation complete as of M7 (Security Audit and Hardening)
 
 **Related Specifications**:
+
 - `specs/Public/Multi-Tenant-Access-Point.status.org` (M1-M7)
 - `specs/Public/Proposed-Database-Schema.md` (Multi-tenancy design)
 
@@ -47,43 +48,43 @@ This document describes the security model for the Agent Harbor multi-tenant acc
 #### Critical (Mitigated)
 
 - **SQL Injection**: Attacker manipulates queries to access/modify unauthorized data
-  - *Mitigation*: All queries use parameterized statements (sqlx with compile-time checks)
-  - *Verification*: Integration test `test_sql_injection_resistance`
+  - _Mitigation_: All queries use parameterized statements (sqlx with compile-time checks)
+  - _Verification_: Integration test `test_sql_injection_resistance`
 
 - **Cross-Tenant Data Access**: Tenant A accesses Tenant B's resources
-  - *Mitigation*: Tenant context enforced at database layer, validated at API layer
-  - *Verification*: Integration test `test_cross_tenant_api_fuzzing`
+  - _Mitigation_: Tenant context enforced at database layer, validated at API layer
+  - _Verification_: Integration test `test_cross_tenant_api_fuzzing`
 
 - **JWT Attacks** (Algorithm confusion, signature stripping, expiry bypass):
-  - *Mitigation*: Strict JWT validation (alg, exp, iss, aud)
-  - *Verification*: Unit tests `test_jwt_alg_none_rejected`, `test_jwt_expired_rejected`, `test_jwt_wrong_issuer_rejected`
+  - _Mitigation_: Strict JWT validation (alg, exp, iss, aud)
+  - _Verification_: Unit tests `test_jwt_alg_none_rejected`, `test_jwt_expired_rejected`, `test_jwt_wrong_issuer_rejected`
 
 - **Executor Cross-Tenant Code Execution**: Task from Tenant A executed by Tenant B's executor
-  - *Mitigation*: Executor-tenant binding validation at task assignment
-  - *Verification*: Integration test `test_executor_rejects_wrong_tenant_task`
+  - _Mitigation_: Executor-tenant binding validation at task assignment
+  - _Verification_: Integration test `test_executor_rejects_wrong_tenant_task`
 
 #### High (Mitigated)
 
 - **Rate Limit Bypass**: Attacker exhausts resources or performs DoS
-  - *Mitigation*: Per-tenant rate limiting with isolated buckets
-  - *Verification*: Unit test `test_rate_limit_bucket_isolation`
+  - _Mitigation_: Per-tenant rate limiting with isolated buckets
+  - _Verification_: Unit test `test_rate_limit_bucket_isolation`
 
 - **Information Disclosure**: Error messages leak sensitive implementation details
-  - *Mitigation*: Sanitized error responses, no stack traces in production
-  - *Verification*: Helper function `assert_no_information_disclosure`
+  - _Mitigation_: Sanitized error responses, no stack traces in production
+  - _Verification_: Helper function `assert_no_information_disclosure`
 
 - **Audit Log Tampering**: Attacker manipulates or deletes audit trails
-  - *Mitigation*: Append-only audit events with tenant scoping
-  - *Verification*: Unit test `test_audit_log_completeness`
+  - _Mitigation_: Append-only audit events with tenant scoping
+  - _Verification_: Unit test `test_audit_log_completeness`
 
 #### Medium (Monitored)
 
 - **Timing Attacks**: Attacker uses response timing to infer secrets
-  - *Mitigation*: Constant-time comparison for API key validation
-  - *Note*: JWT validation uses standard libraries (jsonwebtoken crate)
+  - _Mitigation_: Constant-time comparison for API key validation
+  - _Note_: JWT validation uses standard libraries (jsonwebtoken crate)
 
 - **Session Fixation**: Attacker forces victim to use known session ID
-  - *Mitigation*: JWT-based stateless authentication (no server-side sessions)
+  - _Mitigation_: JWT-based stateless authentication (no server-side sessions)
 
 ---
 
@@ -213,6 +214,7 @@ JWT tokens are validated with strict security settings defined in `crates/ah-res
 API keys provide backward-compatible authentication for legacy clients.
 
 **Security Controls**:
+
 - Constant-time comparison to prevent timing attacks
 - Single-use per request (no session state)
 - Automatically mapped to default tenant in multi-tenant mode
@@ -262,6 +264,7 @@ DELETE FROM drafts WHERE id = ? AND tenant_id = ?
 Executors (workers running agent code) are bound to a specific tenant at enrollment.
 
 **Security Controls**:
+
 - Executors can only process tasks from their bound tenant
 - Task-executor tenant mismatch rejected at assignment time
 - Fleet membership requires tenant homogeneity
@@ -269,6 +272,7 @@ Executors (workers running agent code) are bound to a specific tenant at enrollm
 **Rationale**: Prevents malicious cross-tenant code execution where Tenant A's task runs on Tenant B's infrastructure.
 
 **Validation**:
+
 ```rust
 pub fn validate_task_executor_tenant(
     task_tenant: &str,
@@ -288,6 +292,7 @@ pub fn validate_task_executor_tenant(
 ### Per-Tenant Rate Limiting
 
 Rate limits are applied independently per tenant to prevent:
+
 - Denial-of-service attacks affecting other tenants
 - Resource exhaustion by a single tenant
 - "Noisy neighbor" problems in multi-tenant deployments
@@ -297,6 +302,7 @@ Rate limits are applied independently per tenant to prevent:
 #### Bucket Key Strategy
 
 Rate limit buckets are keyed by:
+
 - `tenant:<tenant_id>` for authenticated multi-tenant requests
 - `ip:<client_ip>` for unauthenticated requests (fallback)
 
@@ -318,6 +324,7 @@ pub struct RateLimitConfig {
 - Allows burst up to `burst_size`
 
 **Example**:
+
 ```
 Tenant A makes 100 requests → rate limited
 Tenant B makes 10 requests → succeeds (independent bucket)
@@ -333,20 +340,21 @@ All security-relevant operations are logged to the `audit_events` table for fore
 
 ### Logged Events
 
-| Event Type          | Description                                    | Trigger Conditions                     |
-|---------------------|------------------------------------------------|----------------------------------------|
-| `AuthSuccess`       | Successful authentication                      | Valid JWT/API key                      |
-| `AuthFailure`       | Failed authentication attempt                  | Invalid/expired JWT, wrong API key     |
-| `AuthzFailure`      | Authorization denied (access control)          | Authenticated but lacking permissions  |
-| `RateLimitExceeded` | Rate limit exceeded                            | Too many requests in time window       |
-| `TenantSwitch`      | Tenant context change                          | JWT with different tenant than previous|
-| `ResourceCreated`   | Security-relevant resource created             | Task, session created                  |
-| `ResourceDeleted`   | Security-relevant resource deleted             | Task, session deleted                  |
-| `ApiAccess`         | Sensitive API endpoint accessed                | Admin operations                       |
+| Event Type          | Description                           | Trigger Conditions                      |
+| ------------------- | ------------------------------------- | --------------------------------------- |
+| `AuthSuccess`       | Successful authentication             | Valid JWT/API key                       |
+| `AuthFailure`       | Failed authentication attempt         | Invalid/expired JWT, wrong API key      |
+| `AuthzFailure`      | Authorization denied (access control) | Authenticated but lacking permissions   |
+| `RateLimitExceeded` | Rate limit exceeded                   | Too many requests in time window        |
+| `TenantSwitch`      | Tenant context change                 | JWT with different tenant than previous |
+| `ResourceCreated`   | Security-relevant resource created    | Task, session created                   |
+| `ResourceDeleted`   | Security-relevant resource deleted    | Task, session deleted                   |
+| `ApiAccess`         | Sensitive API endpoint accessed       | Admin operations                        |
 
 ### Audit Log Structure
 
 Each audit event includes:
+
 - **Timestamp**: Precise time of event (UTC)
 - **Event Type**: One of the types above
 - **Tenant ID**: Tenant context (for isolation)
@@ -377,6 +385,7 @@ logger.log_rate_limit_exceeded(
 ### Querying Audit Logs
 
 Audit logs are tenant-scoped:
+
 ```rust
 let store = AuditEventStore::new(db.pool(), &tenant_ctx);
 let filter = AuditEventFilter {
@@ -405,6 +414,7 @@ sqlx::query("SELECT * FROM tasks WHERE id = ? AND tenant_id = ?")
 ```
 
 **Never** construct queries with string interpolation:
+
 ```rust
 // ❌ WRONG - vulnerable to SQL injection
 let query = format!("SELECT * FROM tasks WHERE id = '{}'", user_input);
@@ -431,6 +441,7 @@ if let Some(limit) = filter.limit {
 ### Path Traversal Prevention
 
 User-supplied paths are validated before filesystem access:
+
 - No `..` (parent directory) components allowed
 - Paths must be within workspace root
 - Symlinks are not followed outside workspace
@@ -453,18 +464,18 @@ pub fn new(id: &str) -> Result<Self, TenantIdError> {
 
 ## Security Controls Summary
 
-| Control                     | Implementation                          | Testing                                  |
-|-----------------------------|-----------------------------------------|------------------------------------------|
-| SQL Injection Prevention    | Parameterized queries (sqlx)            | `test_sql_injection_resistance`          |
-| JWT Algorithm Confusion     | Algorithm restriction (HS256 only)      | `test_jwt_alg_none_rejected`             |
-| JWT Expiry Bypass           | Strict exp validation                   | `test_jwt_expired_rejected`              |
-| JWT Issuer Validation       | iss claim validation                    | `test_jwt_wrong_issuer_rejected`         |
-| Tenant Isolation            | Database-layer WHERE clauses            | `test_cross_tenant_api_fuzzing`          |
-| Cross-Tenant Code Execution | Executor-tenant binding                 | `test_executor_rejects_wrong_tenant_task`|
-| Rate Limit Bypass           | Per-tenant sliding window               | `test_rate_limit_bucket_isolation`       |
-| Information Disclosure      | Sanitized error messages                | `assert_no_information_disclosure`       |
-| Audit Log Completeness      | Security events logged                  | `test_audit_log_completeness`            |
-| Constant-Time Comparison    | API key validation                      | `test_constant_time_compare_*`           |
+| Control                     | Implementation                     | Testing                                   |
+| --------------------------- | ---------------------------------- | ----------------------------------------- |
+| SQL Injection Prevention    | Parameterized queries (sqlx)       | `test_sql_injection_resistance`           |
+| JWT Algorithm Confusion     | Algorithm restriction (HS256 only) | `test_jwt_alg_none_rejected`              |
+| JWT Expiry Bypass           | Strict exp validation              | `test_jwt_expired_rejected`               |
+| JWT Issuer Validation       | iss claim validation               | `test_jwt_wrong_issuer_rejected`          |
+| Tenant Isolation            | Database-layer WHERE clauses       | `test_cross_tenant_api_fuzzing`           |
+| Cross-Tenant Code Execution | Executor-tenant binding            | `test_executor_rejects_wrong_tenant_task` |
+| Rate Limit Bypass           | Per-tenant sliding window          | `test_rate_limit_bucket_isolation`        |
+| Information Disclosure      | Sanitized error messages           | `assert_no_information_disclosure`        |
+| Audit Log Completeness      | Security events logged             | `test_audit_log_completeness`             |
+| Constant-Time Comparison    | API key validation                 | `test_constant_time_compare_*`            |
 
 ---
 
@@ -475,6 +486,7 @@ pub fn new(id: &str) -> Result<Self, TenantIdError> {
 **Use Case**: Local development, personal deployments, single-tenant production
 
 **Security Model**:
+
 - No authentication required
 - All requests use default tenant (nil UUID)
 - Suitable for trusted local environments
@@ -482,6 +494,7 @@ pub fn new(id: &str) -> Result<Self, TenantIdError> {
 **Risk Profile**: Low (assumes trusted network)
 
 **Configuration**:
+
 ```rust
 ServerConfig {
     deployment_mode: DeploymentMode::SingleUser,
@@ -494,6 +507,7 @@ ServerConfig {
 **Use Case**: Production SaaS, shared hosting, multi-org deployments
 
 **Security Model**:
+
 - JWT authentication required for all requests
 - Tenant ID extracted from JWT claims
 - Per-tenant rate limiting
@@ -502,6 +516,7 @@ ServerConfig {
 **Risk Profile**: High (assumes untrusted network, adversarial tenants)
 
 **Configuration**:
+
 ```rust
 ServerConfig {
     deployment_mode: DeploymentMode::MultiTenant,
@@ -565,6 +580,7 @@ cargo test --package ah-rest-server -- --nocapture test_sql_injection
 ### Continuous Security Validation
 
 CI/CD pipeline (`prek run`) executes:
+
 1. Rust test suite (unit + integration)
 2. Linter checks (clippy with security lints)
 3. Dependency audit (`cargo audit`)
@@ -611,7 +627,7 @@ ORDER BY rate_limit_events DESC;
 
 ### Contact
 
-For security issues, contact: **security@agent-harbor.dev**
+For security issues, contact: **<security@agent-harbor.dev>**
 
 **PGP Key**: (TODO: Add public key fingerprint)
 

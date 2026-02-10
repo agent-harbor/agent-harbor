@@ -675,9 +675,9 @@ impl SessionStore for DatabaseSessionStore {
 
     async fn get_session(&self, session_id: &str) -> anyhow::Result<Option<InternalSession>> {
         let tenant = ah_local_db::TenantContext::default();
-                    let session_store = DbSessionStore::new(self.db.pool(), &tenant);
+        let session_store = DbSessionStore::new(self.db.pool(), &tenant);
         let tenant = ah_local_db::TenantContext::default();
-                    let task_store = DbTaskStore::new(self.db.pool(), &tenant);
+        let task_store = DbTaskStore::new(self.db.pool(), &tenant);
 
         if let Some(session_record) = session_store.get(session_id).await? {
             let task_record = task_store.get_by_session(session_id).await?;
@@ -696,7 +696,7 @@ impl SessionStore for DatabaseSessionStore {
         let record = Self::internal_session_to_record(session);
         {
             let tenant = ah_local_db::TenantContext::default();
-                    let session_store = DbSessionStore::new(self.db.pool(), &tenant);
+            let session_store = DbSessionStore::new(self.db.pool(), &tenant);
             session_store.update(&record).await?;
         }
 
@@ -722,16 +722,16 @@ impl SessionStore for DatabaseSessionStore {
 
     async fn delete_session(&self, session_id: &str) -> anyhow::Result<()> {
         let tenant = ah_local_db::TenantContext::default();
-                    let session_store = DbSessionStore::new(self.db.pool(), &tenant);
+        let session_store = DbSessionStore::new(self.db.pool(), &tenant);
         session_store.delete(session_id).await?;
         Ok(())
     }
 
     async fn list_sessions(&self, filters: &FilterQuery) -> anyhow::Result<Vec<Session>> {
         let tenant = ah_local_db::TenantContext::default();
-                    let session_store = DbSessionStore::new(self.db.pool(), &tenant);
+        let session_store = DbSessionStore::new(self.db.pool(), &tenant);
         let tenant = ah_local_db::TenantContext::default();
-                    let task_store = DbTaskStore::new(self.db.pool(), &tenant);
+        let task_store = DbTaskStore::new(self.db.pool(), &tenant);
 
         let session_records = session_store.list().await?;
         let mut sessions = Vec::new();

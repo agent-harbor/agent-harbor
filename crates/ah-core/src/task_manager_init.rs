@@ -47,9 +47,9 @@ macro_rules! build_task_manager_for {
             async {
                 let mux = $mux_ty::new()
                     .map_err(|e| format!("{} multiplexer is not available: {}", $name, e))?;
-                let tm = GenericLocalTaskManager::new($agent_config, mux)
-                    .await
-                    .map_err(|e| format!("Failed to create local task manager with {}: {}", $name, e))?;
+                let tm = GenericLocalTaskManager::new($agent_config, mux).await.map_err(|e| {
+                    format!("Failed to create local task manager with {}: {}", $name, e)
+                })?;
                 Ok(Arc::new(tm) as Arc<dyn TaskManager>)
             }
         }
@@ -355,9 +355,10 @@ pub async fn create_local_task_manager_with_multiplexer(
     #[allow(unreachable_patterns)] // Feature-gated match arms may create unreachable patterns
     match multiplexer_preference {
         MultiplexerType::Tmux => {
-            let tm = GenericLocalTaskManager::new(agent_config, TmuxMultiplexer::default())
-                .await
-                .map_err(|e| format!("Failed to create local task manager with Tmux: {}", e))?;
+            let tm =
+                GenericLocalTaskManager::new(agent_config, TmuxMultiplexer::default())
+                    .await
+                    .map_err(|e| format!("Failed to create local task manager with Tmux: {}", e))?;
             Ok(Arc::new(tm) as Arc<dyn TaskManager>)
         }
         #[cfg(all(feature = "iterm2", target_os = "macos"))]
@@ -371,64 +372,87 @@ pub async fn create_local_task_manager_with_multiplexer(
         }
         #[cfg(feature = "kitty")]
         MultiplexerType::Kitty => {
-            build_task_manager_for!(agent_config, KittyMultiplexer, feature = "kitty", "Kitty").await
+            build_task_manager_for!(agent_config, KittyMultiplexer, feature = "kitty", "Kitty")
+                .await
         }
         #[cfg(feature = "wezterm")]
-        MultiplexerType::WezTerm => build_task_manager_for!(
-            agent_config,
-            WezTermMultiplexer,
-            feature = "wezterm",
-            "WezTerm"
-        ).await,
+        MultiplexerType::WezTerm => {
+            build_task_manager_for!(
+                agent_config,
+                WezTermMultiplexer,
+                feature = "wezterm",
+                "WezTerm"
+            )
+            .await
+        }
         #[cfg(feature = "zellij")]
-        MultiplexerType::Zellij => build_task_manager_for!(
-            agent_config,
-            ZellijMultiplexer,
-            feature = "zellij",
-            "Zellij"
-        ).await,
+        MultiplexerType::Zellij => {
+            build_task_manager_for!(
+                agent_config,
+                ZellijMultiplexer,
+                feature = "zellij",
+                "Zellij"
+            )
+            .await
+        }
         #[cfg(feature = "screen")]
-        MultiplexerType::Screen => build_task_manager_for!(
-            agent_config,
-            ScreenMultiplexer,
-            feature = "screen",
-            "Screen"
-        ).await,
+        MultiplexerType::Screen => {
+            build_task_manager_for!(
+                agent_config,
+                ScreenMultiplexer,
+                feature = "screen",
+                "Screen"
+            )
+            .await
+        }
         #[cfg(all(feature = "tilix", target_os = "linux"))]
-        MultiplexerType::Tilix => build_task_manager_for!(
-            agent_config,
-            TilixMultiplexer,
-            all(feature = "tilix", target_os = "linux"),
-            "Tilix"
-        ).await,
+        MultiplexerType::Tilix => {
+            build_task_manager_for!(
+                agent_config,
+                TilixMultiplexer,
+                all(feature = "tilix", target_os = "linux"),
+                "Tilix"
+            )
+            .await
+        }
         #[cfg(feature = "windows-terminal")]
-        MultiplexerType::WindowsTerminal => build_task_manager_for!(
-            agent_config,
-            WindowsTerminalMultiplexer,
-            feature = "windows-terminal",
-            "Windows Terminal"
-        ).await,
+        MultiplexerType::WindowsTerminal => {
+            build_task_manager_for!(
+                agent_config,
+                WindowsTerminalMultiplexer,
+                feature = "windows-terminal",
+                "Windows Terminal"
+            )
+            .await
+        }
         #[cfg(feature = "ghostty")]
-        MultiplexerType::Ghostty => build_task_manager_for!(
-            agent_config,
-            GhosttyMultiplexer,
-            feature = "ghostty",
-            "Ghostty"
-        ).await,
+        MultiplexerType::Ghostty => {
+            build_task_manager_for!(
+                agent_config,
+                GhosttyMultiplexer,
+                feature = "ghostty",
+                "Ghostty"
+            )
+            .await
+        }
         #[cfg(feature = "vim")]
         MultiplexerType::Vim => {
             build_task_manager_for!(agent_config, VimMultiplexer, feature = "vim", "Vim").await
         }
         #[cfg(feature = "neovim")]
-        MultiplexerType::Neovim => build_task_manager_for!(
-            agent_config,
-            NeovimMultiplexer,
-            feature = "neovim",
-            "Neovim"
-        ).await,
+        MultiplexerType::Neovim => {
+            build_task_manager_for!(
+                agent_config,
+                NeovimMultiplexer,
+                feature = "neovim",
+                "Neovim"
+            )
+            .await
+        }
         #[cfg(feature = "emacs")]
         MultiplexerType::Emacs => {
-            build_task_manager_for!(agent_config, EmacsMultiplexer, feature = "emacs", "Emacs").await
+            build_task_manager_for!(agent_config, EmacsMultiplexer, feature = "emacs", "Emacs")
+                .await
         }
         // Fallback cases for when features are disabled
         #[cfg(not(target_os = "macos"))]
@@ -464,9 +488,10 @@ pub async fn create_local_task_manager_with_multiplexer(
             {
                 let iterm2_mux = ITerm2Multiplexer::new()
                     .map_err(|e| format!("iTerm2 multiplexer is not available: {}", e))?;
-                let tm = GenericLocalTaskManager::new(agent_config, iterm2_mux)
-                    .await
-                    .map_err(|e| format!("Failed to create local task manager with iTerm2: {}", e))?;
+                let tm =
+                    GenericLocalTaskManager::new(agent_config, iterm2_mux).await.map_err(|e| {
+                        format!("Failed to create local task manager with iTerm2: {}", e)
+                    })?;
                 Ok(Arc::new(tm) as Arc<dyn TaskManager>)
             }
             #[cfg(not(all(feature = "iterm2", target_os = "macos")))]
@@ -478,7 +503,8 @@ pub async fn create_local_task_manager_with_multiplexer(
             }
         }
         MultiplexerType::Kitty => {
-            build_task_manager_for!(agent_config, KittyMultiplexer, feature = "kitty", "Kitty").await
+            build_task_manager_for!(agent_config, KittyMultiplexer, feature = "kitty", "Kitty")
+                .await
         }
         MultiplexerType::WezTerm => {
             build_task_manager_for!(
@@ -547,7 +573,8 @@ pub async fn create_local_task_manager_with_multiplexer(
             .await
         }
         MultiplexerType::Emacs => {
-            build_task_manager_for!(agent_config, EmacsMultiplexer, feature = "emacs", "Emacs").await
+            build_task_manager_for!(agent_config, EmacsMultiplexer, feature = "emacs", "Emacs")
+                .await
         }
     }
 }
@@ -608,7 +635,8 @@ mod tests {
         #[cfg(not(feature = "zellij"))]
         {
             let result =
-                create_local_task_manager_with_multiplexer(config.clone(), MultiplexerType::Zellij).await;
+                create_local_task_manager_with_multiplexer(config.clone(), MultiplexerType::Zellij)
+                    .await;
 
             assert!(
                 result.is_err(),
@@ -627,7 +655,8 @@ mod tests {
         #[cfg(not(target_os = "macos"))]
         {
             let result =
-                create_local_task_manager_with_multiplexer(config.clone(), MultiplexerType::ITerm2).await;
+                create_local_task_manager_with_multiplexer(config.clone(), MultiplexerType::ITerm2)
+                    .await;
 
             assert!(result.is_err(), "Should reject iTerm2 on non-macOS");
             if let Err(err) = result {
@@ -643,7 +672,8 @@ mod tests {
         #[cfg(not(target_os = "linux"))]
         {
             let result =
-                create_local_task_manager_with_multiplexer(config.clone(), MultiplexerType::Tilix).await;
+                create_local_task_manager_with_multiplexer(config.clone(), MultiplexerType::Tilix)
+                    .await;
 
             assert!(result.is_err(), "Should reject Tilix on non-Linux");
             if let Err(err) = result {
@@ -666,7 +696,8 @@ mod tests {
         };
 
         // Auto should always succeed by falling back to tmux
-        let result = create_local_task_manager_with_multiplexer(config, MultiplexerType::Tmux).await;
+        let result =
+            create_local_task_manager_with_multiplexer(config, MultiplexerType::Tmux).await;
 
         // This should succeed if any supported multiplexer is available
         // (which should at least be tmux in most environments)

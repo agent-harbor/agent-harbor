@@ -693,8 +693,9 @@ impl TuiArgs {
         let current_repository = Some(vcs_repo.root().to_string_lossy().to_string());
 
         // Create database manager for enumerators
-        let db_manager =
-            ah_core::DatabaseManager::new().await.expect("Failed to create database manager");
+        let db_manager = ah_core::DatabaseManager::new()
+            .await
+            .expect("Failed to create database manager");
 
         // Register the detected repository in the database
         // Ignore errors - repository might already be registered
@@ -927,8 +928,9 @@ impl TuiArgs {
         let current_repository = Some(vcs_repo.root().to_string_lossy().to_string());
 
         // Create database manager for enumerators and register repo
-        let db_manager =
-            ah_core::DatabaseManager::new().await.expect("Failed to create database manager");
+        let db_manager = ah_core::DatabaseManager::new()
+            .await
+            .expect("Failed to create database manager");
         let _ = db_manager.get_or_create_repo(&vcs_repo).await;
 
         // Local agent catalog (matches behaviour of normal local mode, but without mux)

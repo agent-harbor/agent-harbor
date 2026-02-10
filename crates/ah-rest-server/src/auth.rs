@@ -179,8 +179,8 @@ impl AuthConfig {
             validation.set_required_spec_claims(&required_claims);
 
             // Decode and validate the token
-            let token_data = decode::<Claims>(token, &decoding_key, &validation)
-                .map_err(map_jwt_error)?;
+            let token_data =
+                decode::<Claims>(token, &decoding_key, &validation).map_err(map_jwt_error)?;
 
             Ok(token_data.claims)
         } else {
@@ -301,16 +301,12 @@ fn map_jwt_error(error: jsonwebtoken::errors::Error) -> ServerError {
     use jsonwebtoken::errors::ErrorKind;
 
     match error.kind() {
-        ErrorKind::ExpiredSignature => {
-            ServerError::Auth("JWT token has expired".to_string())
-        }
+        ErrorKind::ExpiredSignature => ServerError::Auth("JWT token has expired".to_string()),
         ErrorKind::InvalidAlgorithm => {
             // This handles alg=none and other algorithm mismatches
             ServerError::Auth("JWT token uses invalid algorithm (only HS256 accepted)".to_string())
         }
-        ErrorKind::InvalidSignature => {
-            ServerError::Auth("Invalid JWT signature".to_string())
-        }
+        ErrorKind::InvalidSignature => ServerError::Auth("Invalid JWT signature".to_string()),
         ErrorKind::InvalidIssuer => {
             ServerError::Auth("JWT token issuer is not trusted".to_string())
         }
@@ -320,9 +316,7 @@ fn map_jwt_error(error: jsonwebtoken::errors::Error) -> ServerError {
         ErrorKind::MissingRequiredClaim(claim) => {
             ServerError::Auth(format!("JWT token is missing required claim: {}", claim))
         }
-        ErrorKind::InvalidToken => {
-            ServerError::Auth("JWT token is malformed".to_string())
-        }
+        ErrorKind::InvalidToken => ServerError::Auth("JWT token is malformed".to_string()),
         // Don't expose internal error details for other error types
         _ => ServerError::Auth("Invalid JWT token".to_string()),
     }
@@ -472,7 +466,10 @@ mod tests {
         let token = create_test_token(&claims, TEST_SECRET);
 
         let result = config.validate_jwt(&token);
-        assert!(result.is_err(), "Token from wrong issuer should be rejected");
+        assert!(
+            result.is_err(),
+            "Token from wrong issuer should be rejected"
+        );
 
         let err = result.unwrap_err();
         let err_msg = format!("{}", err);
@@ -511,7 +508,10 @@ mod tests {
         let token = create_test_token(&claims, "wrong-secret");
 
         let result = config.validate_jwt(&token);
-        assert!(result.is_err(), "Token with wrong signature should be rejected");
+        assert!(
+            result.is_err(),
+            "Token with wrong signature should be rejected"
+        );
 
         let err = result.unwrap_err();
         let err_msg = format!("{}", err);
@@ -533,7 +533,10 @@ mod tests {
         let token = create_test_token(&claims, TEST_SECRET);
 
         let result = config.validate_jwt(&token);
-        assert!(result.is_ok(), "Token from trusted issuer should be accepted");
+        assert!(
+            result.is_ok(),
+            "Token from trusted issuer should be accepted"
+        );
     }
 
     #[test]
@@ -546,7 +549,10 @@ mod tests {
         let token = create_test_token(&claims, TEST_SECRET);
 
         let result = config.validate_jwt(&token);
-        assert!(result.is_err(), "Token without required issuer should be rejected");
+        assert!(
+            result.is_err(),
+            "Token without required issuer should be rejected"
+        );
     }
 
     #[test]
@@ -560,14 +566,20 @@ mod tests {
         let token = create_test_token(&claims, TEST_SECRET);
 
         let result = config.validate_jwt(&token);
-        assert!(result.is_ok(), "Token with correct audience should be accepted");
+        assert!(
+            result.is_ok(),
+            "Token with correct audience should be accepted"
+        );
 
         // Token with wrong audience
         claims.aud = Some("other-service".to_string());
         let token = create_test_token(&claims, TEST_SECRET);
 
         let result = config.validate_jwt(&token);
-        assert!(result.is_err(), "Token with wrong audience should be rejected");
+        assert!(
+            result.is_err(),
+            "Token with wrong audience should be rejected"
+        );
     }
 
     #[test]

@@ -68,7 +68,11 @@ reqwest = { workspace = true }
 sandbox-proto = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres"] }
+sqlx = { version = "0.8", default-features = false, features = [
+  "runtime-tokio",
+  "tls-rustls",
+  "postgres",
+] }
 tempfile = "3.0"
 thiserror = { workspace = true }
 tokio = { workspace = true }

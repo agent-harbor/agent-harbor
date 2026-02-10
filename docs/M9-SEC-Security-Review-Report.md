@@ -19,7 +19,7 @@ This security review evaluates the NixOS module for Agent Harbor PostgreSQL data
 
 **Findings:**
 
-#### pg_hba.conf Configuration (lines 644-661):
+#### pg_hba.conf Configuration (lines 644-661)
 
 ```nix
 authentication = lib.mkOverride 10 ''
@@ -41,9 +41,10 @@ authentication = lib.mkOverride 10 ''
 '';
 ```
 
-#### Critical Security Issues:
+#### Critical Security Issues
 
 **CRITICAL #1: Trust Authentication on Unix Socket** 🔴
+
 - **Line 649:** `local all all trust`
 - **Severity:** HIGH
 - **Risk:** Any local user can connect as ANY database user including postgres superuser
@@ -52,6 +53,7 @@ authentication = lib.mkOverride 10 ''
 - **Impact:** Complete database compromise from local privilege escalation
 
 **Recommendation:**
+
 ```nix
 # Local connections via Unix socket (peer auth for postgres, scram for others)
 local   all             postgres                                peer
@@ -59,6 +61,7 @@ local   all             all                                     scram-sha-256
 ```
 
 **CRITICAL #2: No Password Policies Enforced** 🔴
+
 - **Missing:** Password complexity requirements
 - **Missing:** Password expiration policies
 - **Missing:** Account lockout after failed attempts
@@ -67,6 +70,7 @@ local   all             all                                     scram-sha-256
 
 **Recommendation:**
 Add password policy configuration:
+
 ```nix
 settings = {
   ...
@@ -77,6 +81,7 @@ settings = {
 ```
 
 Add to initial script:
+
 ```sql
 -- Enforce password policies
 ALTER SYSTEM SET password_encryption = 'scram-sha-256';
@@ -86,12 +91,14 @@ ALTER SYSTEM SET password_encryption = 'scram-sha-256';
 ```
 
 **CRITICAL #3: SSL Not Enforced by Default** 🔴
+
 - **Line 319-330:** `enableSSL = false` (default)
 - **Severity:** MEDIUM
 - **Risk:** Credentials transmitted in plaintext over network
 - **Impact:** Man-in-the-middle attacks can capture passwords
 
 **Recommendation:**
+
 ```nix
 enableSSL = lib.mkOption {
   type = lib.types.bool;
@@ -108,6 +115,7 @@ enableSSL = lib.mkOption {
 ```
 
 Add assertion:
+
 ```nix
 {
   assertion = !cfg.database.enableSSL || cfg.settings.deploymentMode != "multi-tenant";
@@ -140,7 +148,8 @@ Add assertion:
 
 **Findings:**
 
-#### PostgreSQL listen_addresses:
+#### PostgreSQL listen_addresses
+
 - **Missing:** No explicit `listen_addresses` configuration in settings
 - **Default Behavior:** PostgreSQL defaults to `localhost` in NixOS
 - **Verification:** Checked lines 582-642, no `listen_addresses` setting
@@ -148,6 +157,7 @@ Add assertion:
 
 **Recommendation:**
 Add explicit configuration:
+
 ```nix
 settings = {
   ...
@@ -156,9 +166,10 @@ settings = {
 };
 ```
 
-#### PgBouncer Binding (lines 74-103):
+#### PgBouncer Binding (lines 74-103)
 
 **ISSUE #4: PgBouncer Accepts External Connections** ⚠️
+
 - **Line 80:** `listen_addr = ${cfg.pgbouncer.listenAddress}`
 - **Line 374-382:** `listenAddress` default is `127.0.0.1` ✅
 - **Line 381:** Documentation says "Use '0.0.0.0' to accept connections from all interfaces"
@@ -166,6 +177,7 @@ settings = {
 - **Risk:** If user sets listenAddress to 0.0.0.0, PgBouncer accepts external connections
 
 **Current Code:**
+
 ```nix
 listenAddress = lib.mkOption {
   type = lib.types.str;
@@ -181,6 +193,7 @@ listenAddress = lib.mkOption {
 
 **Recommendation:**
 Add security warning and assertion:
+
 ```nix
 listenAddress = lib.mkOption {
   type = lib.types.str;
@@ -200,6 +213,7 @@ listenAddress = lib.mkOption {
 ```
 
 Add assertion:
+
 ```nix
 {
   assertion = cfg.pgbouncer.listenAddress == "127.0.0.1" ||
@@ -214,7 +228,8 @@ Add assertion:
 }
 ```
 
-#### Firewall Configuration:
+#### Firewall Configuration
+
 - **Status:** Not configured in module ✅ CORRECT
 - **Verification:** No `networking.firewall.allowedTCPPorts` settings
 - **Design:** Firewall configuration left to user
@@ -232,7 +247,7 @@ Add assertion:
 
 **Findings:**
 
-#### SSL Configuration (lines 633-637):
+#### SSL Configuration (lines 633-637)
 
 ```nix
 } // lib.optionalAttrs cfg.database.enableSSL {
@@ -243,6 +258,7 @@ Add assertion:
 ```
 
 **ISSUE #5: Missing SSL Cipher Configuration** ⚠️
+
 - **Missing:** `ssl_ciphers` setting
 - **Missing:** `ssl_min_protocol_version` setting
 - **Severity:** MEDIUM
@@ -250,6 +266,7 @@ Add assertion:
 - **Current:** Uses PostgreSQL defaults (generally good, but not explicit)
 
 **Recommendation:**
+
 ```nix
 } // lib.optionalAttrs cfg.database.enableSSL {
   ssl = true;
@@ -264,6 +281,7 @@ Add assertion:
 ```
 
 **ISSUE #6: Certificate File Permissions Not Validated** ⚠️
+
 - **Missing:** No validation that sslCert and sslKey have correct permissions
 - **Expected:** Key file should be mode 0600, owned by postgres
 - **Severity:** LOW (NixOS ACME module handles this for Let's Encrypt certs)
@@ -271,6 +289,7 @@ Add assertion:
 
 **Recommendation:**
 Add preStart validation:
+
 ```nix
 serviceConfig = {
   ...
@@ -300,12 +319,14 @@ serviceConfig = {
 ```
 
 **ISSUE #7: SSL Mode Not Enforced in Client Connections** ⚠️
+
 - **Missing:** Documentation doesn't specify `sslmode=require` for connection strings
 - **Risk:** Clients may connect without SSL even when available
 - **Severity:** MEDIUM
 
 **Recommendation:**
 Add to documentation and assertion:
+
 ```nix
 assertions = [
   ...
@@ -321,6 +342,7 @@ assertions = [
 ```
 
 Add documentation:
+
 ```nix
 database.enableSSL = lib.mkOption {
   ...
@@ -345,9 +367,10 @@ database.enableSSL = lib.mkOption {
 
 **Findings:**
 
-#### Auth Configuration (lines 83-84):
+#### Auth Configuration (lines 83-84)
 
 **CRITICAL #8: PgBouncer Uses Trust Authentication** 🔴
+
 ```nix
 auth_type = trust
 auth_file = ${pgbouncerUserlist}
@@ -362,12 +385,14 @@ auth_file = ${pgbouncerUserlist}
 - **Impact:** Complete database access bypass
 
 **Recommendation:**
+
 ```nix
 auth_type = scram-sha-256  # Change from trust
 auth_file = ${pgbouncerUserlist}
 ```
 
 Update userlist file (lines 108-111):
+
 ```nix
 pgbouncerUserlist = pkgs.writeText "userlist.txt" ''
   "agent-harbor" "scram-sha-256:SCRAM-SHA-256$..."
@@ -384,6 +409,7 @@ auth_query = SELECT username, password FROM pgbouncer.get_auth($1)
 ```
 
 Or use HBA-style authentication:
+
 ```nix
 auth_type = hba
 auth_hba_file = ${pkgs.writeText "pgbouncer_hba.conf" ''
@@ -395,6 +421,7 @@ auth_hba_file = ${pkgs.writeText "pgbouncer_hba.conf" ''
 ```
 
 **CRITICAL #9: Admin Console Unrestricted** 🔴
+
 - **Line 102:** `admin_users = postgres`
 - **Missing:** No `stats_users` configuration
 - **Missing:** No admin console binding restriction
@@ -403,6 +430,7 @@ auth_hba_file = ${pkgs.writeText "pgbouncer_hba.conf" ''
 - **Attack Scenario:** Connect to pgbouncer database, run SHUTDOWN, RELOAD commands
 
 **Recommendation:**
+
 ```nix
 admin_users = postgres
 stats_users = agent-harbor  # Add read-only stats access
@@ -410,6 +438,7 @@ stats_users = agent-harbor  # Add read-only stats access
 ```
 
 Add to serviceConfig:
+
 ```nix
 # Restrict admin console access
 ExecStartPre = ''+${pkgs.writeShellScript "pgbouncer-security-check" ''
@@ -421,7 +450,7 @@ ExecStartPre = ''+${pkgs.writeShellScript "pgbouncer-security-check" ''
 ''}''
 ```
 
-#### Pool Mode Security (line 85):
+#### Pool Mode Security (line 85)
 
 ```nix
 pool_mode = ${cfg.pgbouncer.poolMode}
@@ -438,6 +467,7 @@ pool_mode = ${cfg.pgbouncer.poolMode}
 
 **Recommendation:**
 Add security note to documentation:
+
 ```nix
 poolMode = lib.mkOption {
   type = lib.types.enum [ "session" "transaction" "statement" ];
@@ -471,7 +501,7 @@ poolMode = lib.mkOption {
 
 **Findings:**
 
-#### pgBackRest Configuration (lines 114-128):
+#### pgBackRest Configuration (lines 114-128)
 
 ```nix
 pgbackrestConfig = pkgs.writeText "pgbackrest.conf" ''
@@ -491,6 +521,7 @@ pgbackrestConfig = pkgs.writeText "pgbackrest.conf" ''
 ```
 
 **CRITICAL #10: Backup Encryption NOT Enabled** 🔴
+
 - **Missing:** `repo1-cipher-type` setting
 - **Missing:** `repo1-cipher-pass` configuration
 - **Severity:** CRITICAL
@@ -499,6 +530,7 @@ pgbackrestConfig = pkgs.writeText "pgbackrest.conf" ''
 - **Compliance:** GDPR/HIPAA require encrypted backups
 
 **Recommendation:**
+
 ```nix
 # Add encryption options to module
 backup = {
@@ -525,6 +557,7 @@ backup = {
 ```
 
 Update config generation:
+
 ```nix
 pgbackrestConfig = pkgs.writeText "pgbackrest.conf" ''
   [global]
@@ -542,6 +575,7 @@ pgbackrestConfig = pkgs.writeText "pgbackrest.conf" ''
 ```
 
 Environment file for encryption passphrase:
+
 ```nix
 systemd.services.pgbackrest-full = lib.mkIf cfg.backup.enable {
   ...
@@ -556,11 +590,13 @@ systemd.services.pgbackrest-full = lib.mkIf cfg.backup.enable {
 ```
 
 **ISSUE #11: Backup Directory Permissions** ⚠️
+
 - **Line 821:** `d ${cfg.backup.repositoryPath} 0750 postgres postgres -`
 - **Status:** ✅ GOOD (owner rwx, group rx, world none)
 - **Verification:** Correct permissions for backup storage
 
 **ISSUE #12: No S3 Support for Offsite Backups** ⚠️
+
 - **Current:** Local filesystem only
 - **Missing:** S3/cloud backup configuration
 - **Severity:** LOW (offsite backups can be handled at infrastructure level)
@@ -568,6 +604,7 @@ systemd.services.pgbackrest-full = lib.mkIf cfg.backup.enable {
 
 **Recommendation:**
 Add S3 repository support:
+
 ```nix
 backup = {
   ...
@@ -598,6 +635,7 @@ backup = {
 ```
 
 **ISSUE #13: Backup Verification Not Automated** ⚠️
+
 - **Current:** Manual verification only (line 54: `pgbackrest --stanza=agent-harbor info`)
 - **Missing:** Automated backup integrity checks
 - **Severity:** MEDIUM
@@ -605,6 +643,7 @@ backup = {
 
 **Recommendation:**
 Add backup verification service:
+
 ```nix
 systemd.services.pgbackrest-verify = lib.mkIf cfg.backup.enable {
   description = "Verify pgBackRest backup integrity";
@@ -638,7 +677,7 @@ systemd.timers.pgbackrest-verify = lib.mkIf cfg.backup.enable {
 
 **Findings:**
 
-#### Exporter Configuration (lines 790-817):
+#### Exporter Configuration (lines 790-817)
 
 ```nix
 systemd.services.postgres-exporter = lib.mkIf cfg.monitoring.enable {
@@ -664,16 +703,18 @@ systemd.services.postgres-exporter = lib.mkIf cfg.monitoring.enable {
 };
 ```
 
-#### Metrics Endpoint Access Control:
+#### Metrics Endpoint Access Control
 
 **✅ SECURE: Localhost Only by Default**
+
 - **Line 540:** `listenAddress = "127.0.0.1"` (default)
 - **Status:** ✅ GOOD - Metrics not exposed to network
 - **Rationale:** Prometheus should scrape locally or via VPN/tunnel
 
-#### Credentials Management:
+#### Credentials Management
 
 **⚠️ ISSUE #14: Hardcoded Connection String**
+
 - **Line 797:** `DATA_SOURCE_NAME = "user=postgres host=${cfg.database.socketDir} sslmode=disable";`
 - **Severity:** LOW
 - **Issue:** Connection string hardcoded in environment
@@ -682,6 +723,7 @@ systemd.services.postgres-exporter = lib.mkIf cfg.monitoring.enable {
 
 **Recommendation:**
 Add option for custom connection string:
+
 ```nix
 monitoring = {
   ...
@@ -701,6 +743,7 @@ monitoring = {
 ```
 
 Then use:
+
 ```nix
 environment = {
   DATA_SOURCE_NAME = if cfg.monitoring.dataSourceName != null
@@ -709,9 +752,10 @@ environment = {
 };
 ```
 
-#### Sensitive Data Exposure Check:
+#### Sensitive Data Exposure Check
 
 **✅ SECURE: No Sensitive Data in Metrics**
+
 - **Verification:** postgres_exporter exposes:
   - Connection counts
   - Query statistics
@@ -733,7 +777,7 @@ settings = {
 };
 ```
 
-#### SystemD Hardening:
+#### SystemD Hardening
 
 ```nix
 # Security hardening
@@ -755,30 +799,34 @@ ProtectHome = true;
 
 **Findings:**
 
-#### Data Directory Permissions:
+#### Data Directory Permissions
 
 **✅ SECURE: PostgreSQL Manages Data Directory**
+
 - **Line 571:** `dataDir = cfg.database.dataDir`
 - **Default:** `/var/lib/postgresql/16` (line 248)
 - **Ownership:** Managed by NixOS PostgreSQL module (user: postgres, group: postgres)
 - **Permissions:** 0700 (enforced by PostgreSQL)
 - **Status:** ✅ SECURE
 
-#### Log File Permissions:
+#### Log File Permissions
 
 **✅ SECURE: SystemD Journal**
+
 - **Logging:** PostgreSQL logs to systemd journal
 - **Permissions:** Managed by systemd (not world-readable)
 - **Status:** ✅ SECURE
 
 **Note:** PostgreSQL also logs to data directory:
+
 - **Location:** `${dataDir}/log/`
 - **Permissions:** Inherit from data directory (0700)
 - **Status:** ✅ SECURE
 
-#### Socket Permissions:
+#### Socket Permissions
 
 **✅ SECURE: Unix Socket Protection**
+
 - **Line 237:** `socketDir = "/run/postgresql"` (default)
 - **Ownership:** postgres:postgres
 - **Permissions:** 0755 on directory, 0777 on socket files (standard)
@@ -787,17 +835,19 @@ ProtectHome = true;
 
 **Note:** Socket file permissions are 0777 but protected by filesystem permissions on /run/postgresql and peer auth.
 
-#### PgBouncer Socket Permissions:
+#### PgBouncer Socket Permissions
 
 **✅ SECURE: PgBouncer Socket**
+
 - **Line 387:** `socketDir = "/run/pgbouncer"` (default)
 - **Creation:** Line 681 `RuntimeDirectory = "pgbouncer"`
 - **Mode:** Line 682 `RuntimeDirectoryMode = "0755"`
 - **Status:** ✅ SECURE
 
-#### Backup Repository Permissions:
+#### Backup Repository Permissions
 
 **✅ SECURE: Backup Directory**
+
 - **Line 821:** `d ${cfg.backup.repositoryPath} 0750 postgres postgres -`
 - **Mode:** 0750 (owner rwx, group rx, world none)
 - **Status:** ✅ EXCELLENT
@@ -812,9 +862,10 @@ ProtectHome = true;
 
 **Findings:**
 
-#### Database Password Management:
+#### Database Password Management
 
 **ISSUE #15: No Secrets Management Integration** ⚠️
+
 - **Missing:** No sops-nix or agenix integration
 - **Missing:** No secretsFile option for database passwords
 - **Current:** Passwords expected in connection strings only
@@ -822,6 +873,7 @@ ProtectHome = true;
 - **Risk:** Database passwords may be stored in Nix store
 
 **Analysis:**
+
 - Line 132-187: `initScript` creates database and user
 - Line 141: `CREATE ROLE "agent-harbor" WITH LOGIN;`
 - **Missing:** No password set for agent-harbor user
@@ -830,6 +882,7 @@ ProtectHome = true;
 
 **Recommendation:**
 Add secrets management integration:
+
 ```nix
 secretsFile = lib.mkOption {
   type = lib.types.nullOr lib.types.path;
@@ -858,6 +911,7 @@ secretsFile = lib.mkOption {
 ```
 
 Update init script to use secrets:
+
 ```sql
 -- Create role with password from environment
 DO $$
@@ -878,6 +932,7 @@ $$;
 ```
 
 Add EnvironmentFile to systemd:
+
 ```nix
 systemd.services.postgresql = {
   ...
@@ -887,14 +942,16 @@ systemd.services.postgresql = {
 };
 ```
 
-#### PgBouncer Password Management:
+#### PgBouncer Password Management
 
 **ISSUE #16: PgBouncer Userlist Hardcoded** ⚠️
+
 - **Lines 108-111:** Userlist hardcoded with empty passwords
 - **Severity:** MEDIUM (mitigated by trust auth, but still wrong)
 - **Issue:** No password hashes in userlist
 
 **Current:**
+
 ```nix
 pgbouncerUserlist = pkgs.writeText "userlist.txt" ''
   "agent-harbor" ""
@@ -904,6 +961,7 @@ pgbouncerUserlist = pkgs.writeText "userlist.txt" ''
 
 **Recommendation:**
 Generate userlist from secrets:
+
 ```nix
 # Use auth_query instead of userlist
 auth_type = scram-sha-256
@@ -912,17 +970,19 @@ auth_query = SELECT usename, passwd FROM pg_shadow WHERE usename=$1
 
 Or use HBA-style authentication (recommended).
 
-#### Hardcoded Credentials Check:
+#### Hardcoded Credentials Check
 
 **✅ VERIFIED: No Hardcoded Credentials**
+
 - Searched entire module for passwords
 - No hardcoded passwords found
 - Trust auth used instead (insecure, but not hardcoded secrets)
 - Status: ✅ NO HARDCODED SECRETS
 
-#### Configuration File Security:
+#### Configuration File Security
 
 **✅ SECURE: Config Files in Nix Store**
+
 - **Line 75:** `pgbouncerConfig = pkgs.writeText "pgbouncer.ini" ''`
 - **Line 115:** `pgbackrestConfig = pkgs.writeText "pgbackrest.conf" ''`
 - **Location:** Nix store (/nix/store/)
@@ -937,7 +997,8 @@ Or use HBA-style authentication (recommended).
 
 ### 9. Production-Ready PostgreSQL Configuration ⭐
 
-#### Memory Settings (lines 587-591):
+#### Memory Settings (lines 587-591)
+
 ```nix
 # Memory settings
 shared_buffers = cfg.database.sharedBuffers;
@@ -948,7 +1009,8 @@ maintenance_work_mem = cfg.database.maintenanceWorkMem;
 
 **✅ EXCELLENT:** Tunable memory settings with sensible defaults
 
-#### WAL Configuration (lines 593-597):
+#### WAL Configuration (lines 593-597)
+
 ```nix
 # WAL settings (Write-Ahead Logging)
 # Enable for replication and PITR
@@ -959,7 +1021,8 @@ wal_keep_size = "1GB";
 
 **✅ EXCELLENT:** Enables point-in-time recovery and streaming replication
 
-#### Logging Configuration (lines 611-619):
+#### Logging Configuration (lines 611-619)
+
 ```nix
 # Logging
 log_statement = "ddl";
@@ -977,7 +1040,8 @@ log_autovacuum_min_duration = 0;
 
 ### 10. Automated Backup Strategy 🛡️
 
-#### Backup Schedule (lines 483-511):
+#### Backup Schedule (lines 483-511)
+
 ```nix
 schedule = {
   full = "Sun 02:00";           # Weekly full backups
@@ -988,7 +1052,8 @@ schedule = {
 
 **✅ EXCELLENT:** Multi-tier backup strategy
 
-#### Retention Policy (lines 462-479):
+#### Retention Policy (lines 462-479)
+
 ```nix
 retentionFull = 2;  # Keep 2 full backups
 retentionDiff = 7;  # Keep 7 differential backups
@@ -996,7 +1061,8 @@ retentionDiff = 7;  # Keep 7 differential backups
 
 **✅ GOOD:** Sensible defaults, configurable
 
-#### Point-in-Time Recovery Support:
+#### Point-in-Time Recovery Support
+
 - **Line 640:** `archive_mode = "on"`
 - **Line 641:** `archive_command = "pgbackrest --stanza=agent-harbor archive-push %p"`
 - **Documentation:** Lines 44-57 provide recovery procedures
@@ -1007,7 +1073,8 @@ retentionDiff = 7;  # Keep 7 differential backups
 
 ### 11. Connection Pooling Optimization 📊
 
-#### PgBouncer Configuration (lines 85-94):
+#### PgBouncer Configuration (lines 85-94)
+
 ```nix
 pool_mode = transaction
 max_client_conn = 1000
@@ -1025,7 +1092,8 @@ query_wait_timeout = 120
 
 ### 12. Extension Management 🔧
 
-#### Enabled Extensions (lines 161-163):
+#### Enabled Extensions (lines 161-163)
+
 ```sql
 CREATE EXTENSION IF NOT EXISTS "uuid-ossp";
 CREATE EXTENSION IF NOT EXISTS "pg_stat_statements";
@@ -1034,6 +1102,7 @@ CREATE EXTENSION IF NOT EXISTS "pg_stat_statements";
 **✅ GOOD:** Essential extensions for UUID generation and query monitoring
 
 **Recommendation:** Add pgcrypto for encryption functions:
+
 ```sql
 CREATE EXTENSION IF NOT EXISTS "pgcrypto";
 ```
@@ -1042,7 +1111,8 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
 
 ### 13. Tenant Partitioning Support 🗂️
 
-#### Partitioning Function (lines 168-180):
+#### Partitioning Function (lines 168-180)
+
 ```sql
 CREATE OR REPLACE FUNCTION create_tenant_partition(tenant_id UUID)
 RETURNS void AS $$
@@ -1058,34 +1128,34 @@ $$;
 
 ### Critical Issues (MUST FIX): 4
 
-| ID | Issue | Severity | Line | Impact |
-|----|-------|----------|------|--------|
-| #1 | Trust auth on Unix socket | HIGH | 649 | Local privilege escalation to database superuser |
-| #8 | PgBouncer trust authentication | CRITICAL | 83 | Unauthenticated database access |
-| #9 | PgBouncer admin console unrestricted | HIGH | 102 | Admin command injection |
-| #10 | Backup encryption disabled | CRITICAL | 114-128 | Plaintext backup storage |
+| ID  | Issue                                | Severity | Line    | Impact                                           |
+| --- | ------------------------------------ | -------- | ------- | ------------------------------------------------ |
+| #1  | Trust auth on Unix socket            | HIGH     | 649     | Local privilege escalation to database superuser |
+| #8  | PgBouncer trust authentication       | CRITICAL | 83      | Unauthenticated database access                  |
+| #9  | PgBouncer admin console unrestricted | HIGH     | 102     | Admin command injection                          |
+| #10 | Backup encryption disabled           | CRITICAL | 114-128 | Plaintext backup storage                         |
 
 ### High Priority Issues (SHOULD FIX): 3
 
-| ID | Issue | Severity | Impact |
-|----|-------|----------|--------|
-| #2 | No password policies | HIGH | Weak password attacks |
-| #3 | SSL not enforced by default | MEDIUM | Cleartext credential transmission |
-| #7 | SSL mode not enforced in clients | MEDIUM | Opportunistic downgrade attacks |
+| ID  | Issue                            | Severity | Impact                            |
+| --- | -------------------------------- | -------- | --------------------------------- |
+| #2  | No password policies             | HIGH     | Weak password attacks             |
+| #3  | SSL not enforced by default      | MEDIUM   | Cleartext credential transmission |
+| #7  | SSL mode not enforced in clients | MEDIUM   | Opportunistic downgrade attacks   |
 
 ### Medium Priority Issues (RECOMMENDED): 7
 
-| ID | Issue | Severity | Impact |
-|----|-------|----------|--------|
-| #4 | PgBouncer external binding documented | MEDIUM | Accidental exposure |
-| #5 | Missing SSL cipher configuration | MEDIUM | Weak cipher negotiation |
-| #6 | Certificate permissions not validated | LOW | Permission errors |
-| #11 | Backup directory permissions | LOW | Already secure (0750) |
-| #12 | No S3 offsite backup support | LOW | Single point of failure |
-| #13 | Backup verification not automated | MEDIUM | Corrupted backups undetected |
-| #14 | Hardcoded exporter connection | LOW | Limited flexibility |
-| #15 | No secrets management integration | MEDIUM | Password management unclear |
-| #16 | PgBouncer userlist hardcoded | MEDIUM | Password distribution unclear |
+| ID  | Issue                                 | Severity | Impact                        |
+| --- | ------------------------------------- | -------- | ----------------------------- |
+| #4  | PgBouncer external binding documented | MEDIUM   | Accidental exposure           |
+| #5  | Missing SSL cipher configuration      | MEDIUM   | Weak cipher negotiation       |
+| #6  | Certificate permissions not validated | LOW      | Permission errors             |
+| #11 | Backup directory permissions          | LOW      | Already secure (0750)         |
+| #12 | No S3 offsite backup support          | LOW      | Single point of failure       |
+| #13 | Backup verification not automated     | MEDIUM   | Corrupted backups undetected  |
+| #14 | Hardcoded exporter connection         | LOW      | Limited flexibility           |
+| #15 | No secrets management integration     | MEDIUM   | Password management unclear   |
+| #16 | PgBouncer userlist hardcoded          | MEDIUM   | Password distribution unclear |
 
 ---
 
@@ -1098,6 +1168,7 @@ $$;
 **File:** `nix/nixos-modules/ah-postgresql.nix`
 
 **Lines 644-661:** Replace trust auth:
+
 ```nix
 authentication = lib.mkOverride 10 ''
   # TYPE  DATABASE        USER            ADDRESS                 METHOD
@@ -1162,6 +1233,7 @@ Enable offsite backups to S3-compatible storage.
 #### 10. Document Security Best Practices
 
 Create comprehensive security documentation with:
+
 - Password rotation procedures
 - Incident response for backup restoration
 - Certificate renewal automation
@@ -1206,17 +1278,17 @@ Create comprehensive security documentation with:
 
 #### CIS PostgreSQL Benchmark Alignment
 
-| Control | Status | Notes |
-|---------|--------|-------|
-| 1.1 Ensure systemd is used | ✅ PASS | NixOS systemd integration |
-| 1.2 Ensure postgres user has limited privileges | ✅ PASS | Dedicated postgres user |
-| 2.1 Ensure pg_hba.conf is configured securely | 🔴 FAIL | Trust auth enabled |
-| 2.2 Ensure authentication is configured | 🔴 FAIL | No password required locally |
-| 2.3 Ensure SSL/TLS is enabled | ⚠️ PARTIAL | SSL supported but not default |
-| 3.1 Ensure password encryption is enabled | ✅ PASS | scram-sha-256 configured |
-| 4.1 Ensure audit logging is enabled | ✅ PASS | Comprehensive logging |
-| 5.1 Ensure backups are encrypted | 🔴 FAIL | Encryption not enabled |
-| 5.2 Ensure backup recovery is tested | ⚠️ PARTIAL | Procedures documented, not automated |
+| Control                                         | Status     | Notes                                |
+| ----------------------------------------------- | ---------- | ------------------------------------ |
+| 1.1 Ensure systemd is used                      | ✅ PASS    | NixOS systemd integration            |
+| 1.2 Ensure postgres user has limited privileges | ✅ PASS    | Dedicated postgres user              |
+| 2.1 Ensure pg_hba.conf is configured securely   | 🔴 FAIL    | Trust auth enabled                   |
+| 2.2 Ensure authentication is configured         | 🔴 FAIL    | No password required locally         |
+| 2.3 Ensure SSL/TLS is enabled                   | ⚠️ PARTIAL | SSL supported but not default        |
+| 3.1 Ensure password encryption is enabled       | ✅ PASS    | scram-sha-256 configured             |
+| 4.1 Ensure audit logging is enabled             | ✅ PASS    | Comprehensive logging                |
+| 5.1 Ensure backups are encrypted                | 🔴 FAIL    | Encryption not enabled               |
+| 5.2 Ensure backup recovery is tested            | ⚠️ PARTIAL | Procedures documented, not automated |
 
 **Overall CIS Compliance:** 4/9 PASS (44%) - **FAILING**
 
@@ -1224,18 +1296,18 @@ Create comprehensive security documentation with:
 
 ### OWASP Database Security Top 10
 
-| Risk | Status | Notes |
-|------|--------|-------|
-| A1: Injection | ✅ MITIGATED | Application uses sqlx (parameterized queries) |
-| A2: Broken Authentication | 🔴 VULNERABLE | Trust auth bypass |
-| A3: Sensitive Data Exposure | 🔴 VULNERABLE | Unencrypted backups |
-| A4: XML External Entities | N/A | No XML processing |
-| A5: Broken Access Control | ⚠️ PARTIAL | Database roles configured, but trust auth bypasses |
-| A6: Security Misconfiguration | 🔴 VULNERABLE | Trust auth, no SSL enforcement |
-| A7: Cross-Site Scripting | N/A | Database layer |
-| A8: Insecure Deserialization | N/A | No deserialization |
-| A9: Using Components with Known Vulnerabilities | ✅ GOOD | PostgreSQL 16 (current) |
-| A10: Insufficient Logging & Monitoring | ✅ GOOD | Comprehensive logging |
+| Risk                                            | Status        | Notes                                              |
+| ----------------------------------------------- | ------------- | -------------------------------------------------- |
+| A1: Injection                                   | ✅ MITIGATED  | Application uses sqlx (parameterized queries)      |
+| A2: Broken Authentication                       | 🔴 VULNERABLE | Trust auth bypass                                  |
+| A3: Sensitive Data Exposure                     | 🔴 VULNERABLE | Unencrypted backups                                |
+| A4: XML External Entities                       | N/A           | No XML processing                                  |
+| A5: Broken Access Control                       | ⚠️ PARTIAL    | Database roles configured, but trust auth bypasses |
+| A6: Security Misconfiguration                   | 🔴 VULNERABLE | Trust auth, no SSL enforcement                     |
+| A7: Cross-Site Scripting                        | N/A           | Database layer                                     |
+| A8: Insecure Deserialization                    | N/A           | No deserialization                                 |
+| A9: Using Components with Known Vulnerabilities | ✅ GOOD       | PostgreSQL 16 (current)                            |
+| A10: Insufficient Logging & Monitoring          | ✅ GOOD       | Comprehensive logging                              |
 
 **Overall OWASP Assessment:** 2/8 applicable controls passed (25%) - **FAILING**
 
@@ -1244,7 +1316,9 @@ Create comprehensive security documentation with:
 ## Comparison to Previous Milestones
 
 ### M0-SEC through M6-SEC: Application Layer Security
+
 Previous reviews focused on:
+
 - Database schema tenant isolation (M0-M3)
 - SQL injection prevention (M1)
 - REST API tenant enforcement (M4)
@@ -1254,12 +1328,14 @@ Previous reviews focused on:
 All previous milestones PASSED with no critical issues.
 
 ### M8-SEC: NixOS Access Point Service
+
 - SystemD hardening: EXCELLENT
 - Secrets management: GOOD
 - Network security: EXCELLENT
 - **Status:** PASSED ✅
 
 ### M9-SEC: NixOS PostgreSQL Module (THIS REVIEW)
+
 - Database authentication: **POOR** 🔴
 - Network security: GOOD
 - Backup security: **POOR** 🔴
@@ -1269,6 +1345,7 @@ All previous milestones PASSED with no critical issues.
 **Critical Difference:** M8-SEC focused on application service hardening (excellent). M9-SEC exposes infrastructure-level authentication weaknesses that undermine the entire security model.
 
 **Risk Assessment:** The trust authentication issues in PostgreSQL and PgBouncer create a **complete bypass** of all application-level security implemented in M0-M6. An attacker who gains access to the host can:
+
 1. Connect to PostgreSQL as any user (trust auth)
 2. Access all tenant data
 3. Bypass JWT authentication
@@ -1281,19 +1358,19 @@ All previous milestones PASSED with no critical issues.
 
 ## Gate Criteria Assessment
 
-### Required Security Criteria from M9-SEC Checklist:
+### Required Security Criteria from M9-SEC Checklist
 
-| Criterion | Status | Notes |
-|-----------|--------|-------|
-| PostgreSQL runs as dedicated user | ✅ PASS | postgres user (system) |
-| SSL/TLS enforced for all connections | 🔴 FAIL | SSL optional, defaults to disabled |
-| pg_hba.conf uses scram-sha-256 | 🔴 FAIL | Uses trust auth for local |
-| Database credentials stored securely | ⚠️ PARTIAL | No hardcoded secrets, but no sops integration |
-| Backup encryption at rest | 🔴 FAIL | Plaintext backups |
-| Backup storage access controls | ✅ PASS | Directory permissions 0750 |
-| PgBouncer auth file permissions | N/A | No auth file (uses trust) |
-| WAL archiving encryption | 🔴 FAIL | WAL archived plaintext |
-| Monitoring endpoints don't expose sensitive data | ✅ PASS | Metrics safe |
+| Criterion                                        | Status     | Notes                                         |
+| ------------------------------------------------ | ---------- | --------------------------------------------- |
+| PostgreSQL runs as dedicated user                | ✅ PASS    | postgres user (system)                        |
+| SSL/TLS enforced for all connections             | 🔴 FAIL    | SSL optional, defaults to disabled            |
+| pg_hba.conf uses scram-sha-256                   | 🔴 FAIL    | Uses trust auth for local                     |
+| Database credentials stored securely             | ⚠️ PARTIAL | No hardcoded secrets, but no sops integration |
+| Backup encryption at rest                        | 🔴 FAIL    | Plaintext backups                             |
+| Backup storage access controls                   | ✅ PASS    | Directory permissions 0750                    |
+| PgBouncer auth file permissions                  | N/A        | No auth file (uses trust)                     |
+| WAL archiving encryption                         | 🔴 FAIL    | WAL archived plaintext                        |
+| Monitoring endpoints don't expose sensitive data | ✅ PASS    | Metrics safe                                  |
 
 **Gate Status: 3/8 PASS (37.5%) - FAILING** 🔴
 
@@ -1306,6 +1383,7 @@ All previous milestones PASSED with no critical issues.
 The NixOS PostgreSQL Module demonstrates **good production operational practices** but has **critical security vulnerabilities** in authentication and backup encryption:
 
 **Strengths:**
+
 1. ✅ Production-optimized PostgreSQL configuration
 2. ✅ Comprehensive backup strategy with PITR
 3. ✅ Proper file permissions and ownership
@@ -1314,6 +1392,7 @@ The NixOS PostgreSQL Module demonstrates **good production operational practices
 6. ✅ SystemD service isolation
 
 **Critical Weaknesses:**
+
 1. 🔴 Trust authentication on Unix socket (local privilege escalation)
 2. 🔴 PgBouncer uses trust authentication (complete auth bypass)
 3. 🔴 Backup encryption not enabled (plaintext backups)
@@ -1325,6 +1404,7 @@ The NixOS PostgreSQL Module demonstrates **good production operational practices
 **Recommendation:** BLOCK M10 implementation until critical issues are resolved.
 
 **Required Actions Before Production:**
+
 1. **MANDATORY:** Enable scram-sha-256 authentication (remove all trust auth)
 2. **MANDATORY:** Enable backup encryption with key management
 3. **MANDATORY:** Enable SSL by default for multi-tenant mode
@@ -1433,6 +1513,7 @@ index xxxxx..xxxxx 100644
 ```
 
 This patch addresses the 4 critical issues:
+
 1. Removes trust auth from PostgreSQL
 2. Fixes PgBouncer authentication
 3. Enables backup encryption

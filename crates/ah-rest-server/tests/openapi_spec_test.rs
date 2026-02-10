@@ -147,16 +147,7 @@ fn test_openapi_spec_has_tags() {
 
     let tag_names: Vec<&str> = tags.iter().map(|t| t.name.as_str()).collect();
 
-    assert!(
-        tag_names.contains(&"health"),
-        "Should have health tag"
-    );
-    assert!(
-        tag_names.contains(&"tasks"),
-        "Should have tasks tag"
-    );
-    assert!(
-        tag_names.contains(&"sessions"),
-        "Should have sessions tag"
-    );
+    assert!(tag_names.contains(&"health"), "Should have health tag");
+    assert!(tag_names.contains(&"tasks"), "Should have tasks tag");
+    assert!(tag_names.contains(&"sessions"), "Should have sessions tag");
 }

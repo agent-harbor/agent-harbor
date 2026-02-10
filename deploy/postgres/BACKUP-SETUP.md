@@ -33,6 +33,7 @@ apk add postgresql-client
 Choose one:
 
 **AWS S3:**
+
 ```bash
 # Install AWS CLI
 pip install awscli
@@ -42,6 +43,7 @@ aws configure
 ```
 
 **MinIO (S3-compatible):**
+
 ```bash
 # Install MinIO client
 brew install minio/stable/mc
@@ -55,6 +57,7 @@ mc alias set myminio https://minio.example.com ACCESS_KEY SECRET_KEY
 ```
 
 **Rclone:**
+
 ```bash
 # Install rclone
 curl https://rclone.org/install.sh | sudo bash
@@ -359,16 +362,16 @@ services:
       - AWS_SECRET_ACCESS_KEY=${AWS_SECRET_ACCESS_KEY}
 
     command:
-      - "postgres"
+      - 'postgres'
       # ... existing command args ...
-      - "-c"
-      - "wal_level=replica"
-      - "-c"
-      - "archive_mode=on"
-      - "-c"
-      - "archive_command=/usr/local/bin/archive-wal.sh %p %f"
-      - "-c"
-      - "archive_timeout=300"
+      - '-c'
+      - 'wal_level=replica'
+      - '-c'
+      - 'archive_mode=on'
+      - '-c'
+      - 'archive_command=/usr/local/bin/archive-wal.sh %p %f'
+      - '-c'
+      - 'archive_timeout=300'
 
 volumes:
   postgres-wal-archive:
@@ -607,6 +610,7 @@ EOF
 ### Set Up Alerts
 
 **Alert: WAL Archiving Failure**
+
 ```yaml
 - alert: PostgreSQLWALArchivingFailing
   expr: rate(pg_stat_archiver_failed_count[5m]) > 0
@@ -614,11 +618,12 @@ EOF
   labels:
     severity: critical
   annotations:
-    summary: "PostgreSQL WAL archiving is failing"
-    description: "WAL archiving has failed {{ $value }} times in the last 5 minutes"
+    summary: 'PostgreSQL WAL archiving is failing'
+    description: 'WAL archiving has failed {{ $value }} times in the last 5 minutes'
 ```
 
 **Alert: Backup Job Failed**
+
 ```yaml
 - alert: PostgreSQLBackupFailed
   expr: kube_job_status_failed{job_name=~"postgres-backup-.*"} > 0
@@ -626,19 +631,20 @@ EOF
   labels:
     severity: critical
   annotations:
-    summary: "PostgreSQL backup job failed"
-    description: "Backup job {{ $labels.job_name }} has failed"
+    summary: 'PostgreSQL backup job failed'
+    description: 'Backup job {{ $labels.job_name }} has failed'
 ```
 
 **Alert: No Recent Backup**
+
 ```yaml
 - alert: PostgreSQLNoRecentBackup
   expr: time() - pg_last_backup_timestamp > 86400 * 2
   labels:
     severity: warning
   annotations:
-    summary: "No PostgreSQL backup in 48 hours"
-    description: "Last backup was {{ $value | humanizeDuration }} ago"
+    summary: 'No PostgreSQL backup in 48 hours'
+    description: 'Last backup was {{ $value | humanizeDuration }} ago'
 ```
 
 ---

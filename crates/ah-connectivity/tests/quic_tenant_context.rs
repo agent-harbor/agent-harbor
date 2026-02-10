@@ -47,7 +47,10 @@ fn test_hello_message_tenant_validation() {
     assert!(result.is_err());
     let err = result.unwrap_err();
     assert!(matches!(err, TenantValidationError::Mismatch { .. }));
-    assert_eq!(err.to_string(), "tenant mismatch: expected tenant-456, got tenant-123");
+    assert_eq!(
+        err.to_string(),
+        "tenant mismatch: expected tenant-456, got tenant-123"
+    );
 }
 
 /// Test that HelloAck messages carry tenant_id.
@@ -81,7 +84,10 @@ fn test_heartbeat_tenant_validation() {
     // Validation should fail for wrong tenant
     let result = heartbeat.validate_tenant("tenant-xyz");
     assert!(result.is_err());
-    assert!(matches!(result.unwrap_err(), TenantValidationError::Mismatch { .. }));
+    assert!(matches!(
+        result.unwrap_err(),
+        TenantValidationError::Mismatch { .. }
+    ));
 }
 
 /// Test that Goodbye messages include tenant context.
@@ -138,9 +144,7 @@ fn test_control_message_tenant_validation() {
 /// Test that control messages can be serialized and deserialized with tenant context.
 #[test]
 fn test_control_message_serialization() -> Result<()> {
-    let authz = AuthzContext::new("tenant-serial")
-        .with_project("project-1")
-        .with_role("worker");
+    let authz = AuthzContext::new("tenant-serial").with_project("project-1").with_role("worker");
 
     let hello = ControlMessage::Hello(
         Hello::new("executor-serial", authz.clone())
@@ -171,9 +175,7 @@ fn test_control_message_serialization() -> Result<()> {
 #[test]
 fn test_heartbeat_serialization_with_load() -> Result<()> {
     let authz = AuthzContext::new("tenant-load");
-    let heartbeat = ControlMessage::Heartbeat(
-        Heartbeat::new(authz, 5, 10).with_load(0.73),
-    );
+    let heartbeat = ControlMessage::Heartbeat(Heartbeat::new(authz, 5, 10).with_load(0.73));
 
     let json = serde_json::to_string(&heartbeat)?;
     assert!(json.contains("tenant-load"));
@@ -207,7 +209,10 @@ fn test_tenant_validation_errors() {
 
     // Test Missing error
     let missing = TenantValidationError::Missing;
-    assert_eq!(missing.to_string(), "tenant_id missing from control message");
+    assert_eq!(
+        missing.to_string(),
+        "tenant_id missing from control message"
+    );
 }
 
 /// Test that Hello messages with different tenants are not equal.
@@ -220,7 +225,10 @@ fn test_hello_inequality_by_tenant() {
     let hello2 = Hello::new("executor-1", authz2);
 
     assert_ne!(hello1, hello2);
-    assert_ne!(hello1.authz_context.tenant_id, hello2.authz_context.tenant_id);
+    assert_ne!(
+        hello1.authz_context.tenant_id,
+        hello2.authz_context.tenant_id
+    );
 }
 
 /// Test complex Hello message with full metadata.
@@ -240,7 +248,10 @@ fn test_hello_with_full_metadata() {
 
     assert_eq!(hello.executor_id, "gpu-node-7");
     assert_eq!(hello.authz_context.tenant_id, "tenant-complex");
-    assert_eq!(hello.authz_context.project_id, Some("ml-training".to_string()));
+    assert_eq!(
+        hello.authz_context.project_id,
+        Some("ml-training".to_string())
+    );
     assert_eq!(hello.authz_context.role, Some("gpu-executor".to_string()));
     assert_eq!(hello.resources.len(), 3);
     assert_eq!(hello.labels.len(), 3);

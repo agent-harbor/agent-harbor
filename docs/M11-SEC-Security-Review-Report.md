@@ -19,7 +19,7 @@ This security review evaluates the NixOS module for Agent Harbor Auto-Scaler, wh
 
 **Findings:**
 
-#### User and Group Configuration (lines 808-830):
+#### User and Group Configuration (lines 808-830)
 
 ```nix
 user = lib.mkOption {
@@ -48,6 +48,7 @@ group = lib.mkOption {
 ```
 
 **❌ CRITICAL SECURITY ISSUE:**
+
 - Autoscaler runs as **root** by default (line 810)
 - No polkit rules provided for non-root operation
 - Documentation mentions polkit but doesn't implement it
@@ -56,11 +57,12 @@ group = lib.mkOption {
 **Impact:** CRITICAL - Running as root provides unnecessary privileges that could be exploited if the autoscaler is compromised. Since the autoscaler queries external Prometheus endpoints and executes bash scripts with user-controlled metric values, this creates significant attack surface.
 
 **Attack Scenarios:**
+
 1. **Prometheus MITM Attack:** If Prometheus endpoint is compromised or MITM'd, malicious metric values could be injected into bash script execution (though currently mitigated by proper quoting)
 2. **Webhook Endpoint Exploitation:** If webhook URL is compromised, attacker could monitor scaling events
 3. **State File Manipulation:** Root privileges allow modification of any system file if script has vulnerabilities
 
-#### SystemD Service Configuration (lines 901-929):
+#### SystemD Service Configuration (lines 901-929)
 
 ```nix
 serviceConfig = {
@@ -95,6 +97,7 @@ serviceConfig = {
 ```
 
 **⚠️ PARTIAL HARDENING:**
+
 - ✅ `NoNewPrivileges = true` prevents privilege escalation
 - ✅ `PrivateTmp = true` isolates /tmp
 - ✅ `ProtectSystem = "strict"` protects system files
@@ -108,6 +111,7 @@ serviceConfig = {
 
 **Code Analysis:**
 The controller script uses `systemctl` to manage services:
+
 - Line 131: `systemctl list-units`
 - Line 155: `systemctl is-active`
 - Line 161: `systemctl start`
@@ -126,7 +130,7 @@ These operations require `CAP_SYS_ADMIN` or root when managing system services, 
 
 **Findings:**
 
-#### Service Template Configuration (lines 752-771):
+#### Service Template Configuration (lines 752-771)
 
 ```nix
 serviceTemplate = lib.mkOption {
@@ -151,6 +155,7 @@ serviceTemplate = lib.mkOption {
 ```
 
 **⚠️ INCOMPLETE VERIFICATION:**
+
 - Template service name configurable (line 755)
 - No validation that template service exists
 - No verification that template service has proper security configuration
@@ -174,6 +179,7 @@ systemd.services."mock-access-point@" = {
 ```
 
 **⚠️ TEST SERVICE NOT HARDENED:**
+
 - Test service has no systemd hardening directives
 - Test doesn't verify security configuration inheritance
 - Production instances could have different security posture than expected
@@ -203,7 +209,7 @@ assertions = [
 
 **Findings:**
 
-#### Logging Implementation (lines 86-98):
+#### Logging Implementation (lines 86-98)
 
 ```nix
 # Ensure state directory exists
@@ -219,15 +225,17 @@ log() {
 ```
 
 **✅ EXCELLENT:**
+
 - Dedicated log file: `/var/log/agent-harbor/autoscaler.log` (line 86)
 - Structured log format with ISO 8601 timestamps
 - Log levels (INFO, WARN, ERROR, DEBUG)
 - Logs written to both file and stdout (via `tee`)
 - SystemD journal integration (lines 913-914)
 
-#### Audit Trail Coverage:
+#### Audit Trail Coverage
 
 **Scale-Up Events (lines 159-174):**
+
 ```nix
 log "INFO" "Scaling up: starting instance $next_num"
 
@@ -248,6 +256,7 @@ fi
 ```
 
 **✅ COMPREHENSIVE:**
+
 - Logs intent before action
 - Logs success/failure with instance number
 - Records scaling action to state file
@@ -255,6 +264,7 @@ fi
 - Sends webhook notification for external monitoring
 
 **Scale-Down Events (lines 188-240):**
+
 ```nix
 log "INFO" "Scaling down: stopping instance $instance_num"
 
@@ -278,6 +288,7 @@ fi
 ```
 
 **✅ COMPREHENSIVE:**
+
 - Logs scale-down intent with instance number
 - Logs connection draining process with active connection counts
 - Logs timeout warnings
@@ -285,6 +296,7 @@ fi
 - Records action and timestamp
 
 **Metric Evaluation Logging (lines 303-373):**
+
 ```nix
 log "INFO" "Starting autoscaler evaluation"
 log "INFO" "Current instance count: $current_count"
@@ -298,12 +310,13 @@ log "DEBUG" "No scaling action needed"
 ```
 
 **✅ EXCELLENT:**
+
 - Decision rationale logged with actual metric values
 - Cooldown period enforcement logged
 - Missing metrics logged as warnings
 - Debug-level logging for no-op evaluations
 
-#### Log Rotation (lines 963-975):
+#### Log Rotation (lines 963-975)
 
 ```nix
 services.logrotate = lib.mkIf (lib.hasAttr "logrotate" config.services) {
@@ -322,6 +335,7 @@ services.logrotate = lib.mkIf (lib.hasAttr "logrotate" config.services) {
 ```
 
 **✅ EXCELLENT:**
+
 - 7-day retention (line 966)
 - Daily rotation (line 967)
 - Compression enabled (line 968)
@@ -329,6 +343,7 @@ services.logrotate = lib.mkIf (lib.hasAttr "logrotate" config.services) {
 - Conditional on logrotate service availability
 
 **Test Verification (lines 819-826):**
+
 ```python
 if autoscaler.succeed("test -f /var/log/agent-harbor/autoscaler.log && echo 'exists' || echo 'missing'").strip() == "exists":
     log_sample = autoscaler.succeed("head -n 20 /var/log/agent-harbor/autoscaler.log")
@@ -346,7 +361,7 @@ if autoscaler.succeed("test -f /var/log/agent-harbor/autoscaler.log && echo 'exi
 
 **Findings:**
 
-#### Manual Trigger Mechanism (line 506):
+#### Manual Trigger Mechanism (line 506)
 
 ```python
 # Helper function to trigger autoscaler evaluation
@@ -356,17 +371,20 @@ def trigger_autoscaler(machine):
 ```
 
 **❌ CRITICAL SECURITY ISSUE:**
+
 - **ANY** user who can execute `systemctl start` can trigger scaling
 - No authentication or authorization required beyond systemd permissions
 - Timer-based execution is public (anyone can see when it runs)
 - No API protection - direct systemd service manipulation
 
 **Attack Scenarios:**
+
 1. **Unauthorized Scale-Up:** Malicious user with systemd access triggers scale-up to exhaust resources
 2. **Denial of Service:** Rapid triggering of autoscaler bypasses cooldown periods (cooldown is in-script, not systemd-enforced)
 3. **Resource Exhaustion:** Continuous scale-up to max instances causes cost/resource issues
 
 **Current Access Control:**
+
 - SystemD service can be started by root
 - SystemD service can be started by users with polkit permissions
 - **NO** authentication token, API key, or authorization check
@@ -400,12 +418,14 @@ webhookUrl = lib.mkOption {
 ```
 
 **⚠️ WEBHOOK SECURITY ISSUES:**
+
 - Webhook URL stored in plaintext in Nix configuration
 - No authentication token/secret for webhook requests
 - Webhook receiver can't verify requests are from legitimate autoscaler
 - Webhook URL could contain secrets (e.g., Slack webhook tokens) exposed in Nix store
 
 **Webhook Implementation (lines 245-274):**
+
 ```bash
 send_webhook() {
   if [ -z "$WEBHOOK_URL" ]; then
@@ -440,6 +460,7 @@ send_webhook() {
 ```
 
 **⚠️ ADDITIONAL WEBHOOK ISSUES:**
+
 - No TLS certificate validation (curl default trusts system CAs, which is OK)
 - No timeout on webhook request (could hang if endpoint is slow)
 - Webhook failures logged as warnings but don't block scaling operations (GOOD)
@@ -465,6 +486,7 @@ metricsEndpoint = lib.mkOption {
 ```
 
 **❌ SECURITY ISSUES:**
+
 - Default endpoint is HTTP (unencrypted) - line 459
 - No authentication configuration for Prometheus API
 - Example shows remote Prometheus without HTTPS
@@ -499,12 +521,14 @@ query_metric() {
 ```
 
 **✅ GOOD PRACTICES:**
+
 - Uses `--data-urlencode` to safely encode query parameters (prevents injection)
 - Error handling returns empty string on failure
 - Silent curl (`-s`) prevents verbose output
 - JSON parsing with jq using safe selectors
 
 **⚠️ SECURITY CONCERNS:**
+
 - No timeout on curl (could hang indefinitely if Prometheus is slow)
 - No retry logic (single failed query aborts evaluation)
 - No validation of metric values (negative values, extremely large values accepted)
@@ -557,7 +581,7 @@ metricsAuth = {
 
 **Findings:**
 
-#### Connection Draining Configuration (lines 643-680):
+#### Connection Draining Configuration (lines 643-680)
 
 ```nix
 draining = {
@@ -601,12 +625,13 @@ draining = {
 ```
 
 **✅ GOOD CONFIGURATION:**
+
 - Draining enabled by default (line 650)
 - Configurable timeout (default 30s)
 - Health check endpoint configurable
 - Clear documentation of expected endpoint response format
 
-#### Draining Implementation (lines 190-221):
+#### Draining Implementation (lines 190-221)
 
 ```bash
 # Implement connection draining if enabled
@@ -674,7 +699,7 @@ fi
    - **Race condition:** If multiple autoscaler instances running, file could be deleted before another instance reads it
    - No file locking on state files
 
-#### Test Verification (lines 657-703):
+#### Test Verification (lines 657-703)
 
 ```python
 # Test 5: Connection draining
@@ -711,11 +736,13 @@ assert count_after_drain == 1
 ```
 
 **✅ TEST COVERS:**
+
 - Draining process execution
 - Log verification
 - Instance count after draining
 
 **❌ TEST GAPS:**
+
 - No verification that new connections are blocked during draining
 - No verification that in-flight requests complete successfully
 - No verification that tenant data is not leaked
@@ -748,7 +775,7 @@ fi
 
 **Findings:**
 
-#### Backend Type Configuration (lines 734-751):
+#### Backend Type Configuration (lines 734-751)
 
 ```nix
 backend = {
@@ -774,12 +801,14 @@ backend = {
 ```
 
 **✅ SYSTEMD BACKEND:**
+
 - SystemD template services defined in NixOS configuration
 - NixOS ensures services are from signed derivations in Nix store
 - Nix store paths are content-addressed and cryptographically verified
 - No container images or VMs involved (current implementation)
 
 **✅ NIX SECURITY PROPERTIES:**
+
 - All packages built from signed Nix expressions
 - Nix store is read-only (mounted with ro or protected by Nix)
 - Service templates must be defined in system configuration
@@ -801,6 +830,7 @@ backend = {
 
 **Future Considerations:**
 If docker/libvirt/cloud backends are implemented:
+
 - [ ] Verify container images are pulled from trusted registries
 - [ ] Implement image signature verification (Docker Content Trust, etc.)
 - [ ] Pin image versions (avoid :latest tags)
@@ -817,7 +847,7 @@ If docker/libvirt/cloud backends are implemented:
 
 **Findings:**
 
-#### Cloud Configuration (lines 773-789):
+#### Cloud Configuration (lines 773-789)
 
 ```nix
 cloudConfig = lib.mkOption {
@@ -840,6 +870,7 @@ cloudConfig = lib.mkOption {
 ```
 
 **✅ NOT IMPLEMENTED:**
+
 - Cloud backends not yet implemented (lines 742-744)
 - No cloud credentials in current implementation
 - Placeholder for future extensibility
@@ -847,6 +878,7 @@ cloudConfig = lib.mkOption {
 
 **Future Considerations:**
 If cloud backends are implemented:
+
 - [ ] Use IAM roles instead of static credentials
 - [ ] Implement credential rotation
 - [ ] Store credentials in secure secret management (not Nix config)
@@ -870,37 +902,44 @@ If cloud backends are implemented:
 
 The autoscaler controller is implemented as a Bash script. Let's analyze security-critical aspects:
 
-#### Command Injection Prevention:
+#### Command Injection Prevention
 
 **✅ GOOD: Proper Quoting (lines 116-118):**
+
 ```bash
 result=$(${pkgs.curl}/bin/curl -s -G \
   --data-urlencode "query=$promql" \
   "$METRICS_ENDPOINT/api/v1/query" 2>/dev/null || echo "")
 ```
+
 - Uses `--data-urlencode` to safely encode user-controlled promql variable
 - Prevents query parameter injection
 
 **✅ GOOD: Variable Quoting (lines 155-157):**
+
 ```bash
 while ${pkgs.systemd}/bin/systemctl is-active "$SERVICE_TEMPLATE$next_num.service" &>/dev/null; do
   next_num=$((next_num + 1))
 done
 ```
+
 - Variables properly quoted
 - Arithmetic expansion safe
 
 **✅ EXCELLENT: Nix Package Paths (line 116):**
+
 ```bash
 result=$(${pkgs.curl}/bin/curl -s -G \
 ```
+
 - All commands use full Nix store paths
 - Prevents PATH manipulation attacks
 - Cannot be hijacked by malicious binaries in user's PATH
 
-#### Integer Overflow/Underflow:
+#### Integer Overflow/Underflow
 
 **⚠️ POTENTIAL ISSUE: Port Calculation (line 205):**
+
 ```bash
 active_conns=$(${pkgs.curl}/bin/curl -s "http://localhost:$((8080 + instance_num))$HEALTH_CHECK_PATH" 2>/dev/null | \
 ```
@@ -911,6 +950,7 @@ active_conns=$(${pkgs.curl}/bin/curl -s "http://localhost:$((8080 + instance_num
 
 **Recommendation:**
 Add port validation:
+
 ```bash
 local port=$((8080 + instance_num))
 if [ $port -gt 65535 ]; then
@@ -919,28 +959,33 @@ if [ $port -gt 65535 ]; then
 fi
 ```
 
-#### File System Security:
+#### File System Security
 
 **✅ GOOD: State Directory (lines 89-91):**
+
 ```bash
 mkdir -p "$STATE_DIR"
 mkdir -p "$(dirname "$LOG_FILE")"
 ```
+
 - Creates directories with default umask
 - Directories owned by service user (root or configured user)
 - SystemD tmpfiles.rules sets proper permissions (line 882)
 
 **⚠️ RACE CONDITION: State Files (lines 163-164, 229-230):**
+
 ```bash
 echo "$SCALE_UP" > "$STATE_DIR/last_scale_action"
 date +%s > "$STATE_DIR/last_scale_up_time"
 ```
+
 - No file locking
 - **Multiple autoscaler instances** could corrupt state files
 - Cooldown logic could fail if state files are corrupted
 
 **Recommendation:**
 Use file locking for state file access:
+
 ```bash
 exec 200>"$STATE_DIR/last_scale_action.lock"
 flock -x 200 || { log "ERROR" "Failed to acquire lock"; return 1; }
@@ -949,18 +994,21 @@ date +%s > "$STATE_DIR/last_scale_up_time"
 flock -u 200
 ```
 
-#### Error Handling:
+#### Error Handling
 
 **✅ EXCELLENT: Set Options (line 66):**
+
 ```bash
 set -euo pipefail
 ```
+
 - `-e`: Exit on error
 - `-u`: Treat unset variables as errors
 - `-o pipefail`: Fail if any command in pipeline fails
 - Prevents silent failures
 
 **✅ GOOD: Error Checking (lines 161-174):**
+
 ```bash
 if ${pkgs.systemd}/bin/systemctl start "$SERVICE_TEMPLATE$next_num.service"; then
   log "INFO" "Successfully started instance $next_num"
@@ -970,6 +1018,7 @@ else
   return 1
 fi
 ```
+
 - Checks return codes
 - Logs errors
 - Returns failure status
@@ -1007,6 +1056,7 @@ check_cooldown() {
 ```
 
 **✅ GOOD LOGIC:**
+
 - Separate cooldown periods for scale-up and scale-down (lines 595-623)
 - Cooldown files: `$STATE_DIR/last_scale_up_time`, `$STATE_DIR/last_scale_down_time`
 - Prevents scaling thrashing
@@ -1067,6 +1117,7 @@ print(f"Instance count after cooldown expired: {after_cooldown_count}")
 **✅ TEST COVERS:** Basic cooldown functionality
 
 **❌ TEST GAPS:**
+
 - No test for concurrent invocations
 - No test for cooldown file manipulation
 - No test for clock skew scenarios
@@ -1099,12 +1150,14 @@ prometheusRules = pkgs.writeText "ah-autoscaler-rules.yml" ''
 ```
 
 **✅ EXCELLENT:**
+
 - Prometheus alerting rules generated from configuration
 - Rules file created in `/etc/prometheus/rules/` (line 957)
 - Proper alert labels (severity, component)
 - Descriptive annotations with metric values
 
 **Alerts Defined:**
+
 1. `AgentHarborHighCPU` - CPU above scale-up threshold (lines 398-406)
 2. `AgentHarborHighMemory` - Memory above scale-up threshold (lines 409-417)
 3. `AgentHarborHighRequestRate` - RPS above scale-up threshold (lines 420-428)
@@ -1112,6 +1165,7 @@ prometheusRules = pkgs.writeText "ah-autoscaler-rules.yml" ''
 5. `AgentHarborMinInstancesHighLoad` - At minimum instances but high load (lines 442-450)
 
 **✅ SECURITY MONITORING:**
+
 - Alert when at max instances (potential resource exhaustion attack)
 - Alert when at min instances with high load (potential scaling constraint)
 - Alerts provide early warning of scaling issues
@@ -1138,6 +1192,7 @@ environment.etc."prometheus/rules/ah-autoscaler-rules.yml" = lib.mkIf cfg.alerti
 ```
 
 **✅ GOOD:**
+
 - File mode 0644 (world-readable, only root writable)
 - Conditionally created only if alerting enabled
 - Standard Prometheus rules directory
@@ -1150,35 +1205,35 @@ environment.etc."prometheus/rules/ah-autoscaler-rules.yml" = lib.mkIf cfg.alerti
 
 ### Critical Issues (MUST FIX): 2
 
-| ID | Issue | Severity | Location | Impact |
-|----|-------|----------|----------|--------|
-| #1 | Autoscaler runs as root by default | CRITICAL | Lines 808-830 | Unnecessary privilege escalation, violates least privilege |
-| #2 | No access control for scaling operations | CRITICAL | N/A | Unauthorized users can trigger scaling via systemctl |
+| ID  | Issue                                    | Severity | Location      | Impact                                                     |
+| --- | ---------------------------------------- | -------- | ------------- | ---------------------------------------------------------- |
+| #1  | Autoscaler runs as root by default       | CRITICAL | Lines 808-830 | Unnecessary privilege escalation, violates least privilege |
+| #2  | No access control for scaling operations | CRITICAL | N/A           | Unauthorized users can trigger scaling via systemctl       |
 
 ### High Priority Issues (SHOULD FIX): 3
 
-| ID | Issue | Severity | Location | Impact |
-|----|-------|----------|----------|--------|
-| #3 | Load balancer not notified during connection draining | HIGH | Lines 194-195 | New connections arrive during draining, potential data corruption |
-| #4 | Webhook URL stored in plaintext | HIGH | Lines 690-711 | Webhook secrets exposed in Nix store |
-| #5 | Prometheus endpoint defaults to HTTP | HIGH | Lines 457-470 | Metrics queries unencrypted, MITM possible |
+| ID  | Issue                                                 | Severity | Location      | Impact                                                            |
+| --- | ----------------------------------------------------- | -------- | ------------- | ----------------------------------------------------------------- |
+| #3  | Load balancer not notified during connection draining | HIGH     | Lines 194-195 | New connections arrive during draining, potential data corruption |
+| #4  | Webhook URL stored in plaintext                       | HIGH     | Lines 690-711 | Webhook secrets exposed in Nix store                              |
+| #5  | Prometheus endpoint defaults to HTTP                  | HIGH     | Lines 457-470 | Metrics queries unencrypted, MITM possible                        |
 
 ### Medium Priority Issues (RECOMMENDED): 4
 
-| ID | Issue | Severity | Location | Impact |
-|----|-------|----------|----------|--------|
-| #6 | No validation of service template security | MEDIUM | Lines 752-771 | Instances may not inherit security hardening |
-| #7 | State file race conditions | MEDIUM | Lines 163-164, 229-230 | Concurrent autoscaler instances corrupt state |
-| #8 | Hardcoded port calculation for health checks | MEDIUM | Line 205 | Breaks with non-standard instance ports |
-| #9 | No timeout on Prometheus/webhook requests | MEDIUM | Lines 116-118, 270-273 | Autoscaler can hang waiting for slow endpoints |
+| ID  | Issue                                        | Severity | Location               | Impact                                         |
+| --- | -------------------------------------------- | -------- | ---------------------- | ---------------------------------------------- |
+| #6  | No validation of service template security   | MEDIUM   | Lines 752-771          | Instances may not inherit security hardening   |
+| #7  | State file race conditions                   | MEDIUM   | Lines 163-164, 229-230 | Concurrent autoscaler instances corrupt state  |
+| #8  | Hardcoded port calculation for health checks | MEDIUM   | Line 205               | Breaks with non-standard instance ports        |
+| #9  | No timeout on Prometheus/webhook requests    | MEDIUM   | Lines 116-118, 270-273 | Autoscaler can hang waiting for slow endpoints |
 
 ### Low Priority Recommendations (OPTIONAL): 3
 
-| ID | Issue | Severity | Location | Impact |
-|----|-------|----------|----------|--------|
-| #10 | Missing SystemD hardening directives | LOW | Lines 901-929 | Additional attack surface |
-| #11 | No metric value validation | LOW | Lines 313-327 | Extreme metric values could cause incorrect scaling |
-| #12 | Cooldown bypass via manual trigger | LOW | Lines 276-299 | Rapid manual triggers bypass cooldown |
+| ID  | Issue                                | Severity | Location      | Impact                                              |
+| --- | ------------------------------------ | -------- | ------------- | --------------------------------------------------- |
+| #10 | Missing SystemD hardening directives | LOW      | Lines 901-929 | Additional attack surface                           |
+| #11 | No metric value validation           | LOW      | Lines 313-327 | Extreme metric values could cause incorrect scaling |
+| #12 | Cooldown bypass via manual trigger   | LOW      | Lines 276-299 | Rapid manual triggers bypass cooldown               |
 
 ---
 
@@ -1309,6 +1364,7 @@ draining = {
 ```
 
 Update controller script:
+
 ```bash
 # Before draining, remove from load balancer
 if [ "$LB_INTEGRATION_ENABLED" = "true" ]; then
@@ -1372,6 +1428,7 @@ alerting = {
 ```
 
 Update controller script:
+
 ```bash
 # Read webhook URL from secret file
 if [ -f "$WEBHOOK_URL_FILE" ]; then
@@ -1708,44 +1765,53 @@ check_cooldown() {
 The module includes extensive testing in `nix/nixos-modules/tests/ah-autoscaler-test.nix`:
 
 **Test 1: Initial Instance Count (lines 515-548)**
+
 - ✅ Verifies initial instances start correctly
 - ✅ Tests instance health endpoints
 - ✅ Validates instance count matches configuration
 
 **Test 2: Scale-Up Behavior (lines 550-578)**
+
 - ✅ Verifies scale-up triggers on high metrics
 - ✅ Tests new instance starts successfully
 - ✅ Checks autoscaler logs for scale-up events
 
 **Test 3: Scale-Down Behavior (lines 580-603)**
+
 - ✅ Verifies scale-down triggers on low metrics
 - ✅ Tests instance stops successfully
 - ✅ Checks autoscaler logs for scale-down events
 
 **Test 4: Min/Max Instance Limits (lines 605-655)**
+
 - ✅ Verifies min instances enforced
 - ✅ Verifies max instances enforced
 - ✅ Tests scaling blocked at limits
 
 **Test 5: Connection Draining (lines 657-703)**
+
 - ✅ Verifies draining process executes
 - ✅ Tests timeout handling
 - ✅ Checks draining logs
 
 **Test 6: Webhook Notifications (lines 705-729)**
+
 - ✅ Verifies webhook events sent
 - ✅ Tests webhook payload format
 - ✅ Checks event types (scale_up, scale_down)
 
 **Test 7: Prometheus Alerting Rules (lines 731-753)**
+
 - ✅ Verifies rules file created
 - ✅ Tests rule content includes expected alerts
 
 **Test 8: Cooldown Period (lines 755-799)**
+
 - ✅ Verifies cooldown prevents rapid scaling
 - ✅ Tests cooldown expiration
 
 **Test 9: Configuration Validation (lines 801-827)**
+
 - ✅ Verifies service/timer configuration
 - ✅ Tests state directories created
 - ✅ Checks log file creation
@@ -1755,6 +1821,7 @@ The module includes extensive testing in `nix/nixos-modules/tests/ah-autoscaler-
 #### 1. Privilege Escalation Test
 
 **Recommendation:**
+
 ```python
 # Test: Verify autoscaler doesn't run as root (after fix)
 def test_autoscaler_user():
@@ -1771,6 +1838,7 @@ def test_autoscaler_user():
 #### 2. Unauthorized Trigger Test
 
 **Recommendation:**
+
 ```python
 # Test: Verify non-privileged user cannot trigger autoscaler
 def test_unauthorized_trigger():
@@ -1787,6 +1855,7 @@ def test_unauthorized_trigger():
 #### 3. Load Balancer Integration Test
 
 **Recommendation:**
+
 ```python
 # Test: Verify load balancer notified during draining
 def test_load_balancer_draining():
@@ -1808,6 +1877,7 @@ def test_load_balancer_draining():
 #### 4. Concurrent Autoscaler Test
 
 **Recommendation:**
+
 ```python
 # Test: Verify state file locking prevents corruption
 def test_concurrent_autoscaler():
@@ -1833,6 +1903,7 @@ def test_concurrent_autoscaler():
 #### 5. Metric Injection Test
 
 **Recommendation:**
+
 ```python
 # Test: Verify malicious metrics don't cause command injection
 def test_metric_injection():
@@ -1859,6 +1930,7 @@ def test_metric_injection():
 #### 6. HTTPS Prometheus Test
 
 **Recommendation:**
+
 ```python
 # Test: Verify HTTPS enforcement for remote Prometheus
 def test_prometheus_https():
@@ -1877,16 +1949,16 @@ def test_prometheus_https():
 
 ### NIST Cybersecurity Framework
 
-| Control | Status | Notes |
-|---------|--------|-------|
-| PR.AC-4: Least privilege | ❌ FAIL | Runs as root by default |
-| PR.AC-6: Identity binding | ⚠️ PARTIAL | No authentication for triggers |
-| PR.DS-2: Data in transit protection | ❌ FAIL | HTTP Prometheus endpoint |
-| PR.DS-5: Protections against data leaks | ⚠️ PARTIAL | Draining doesn't remove from LB |
-| PR.PT-3: Least functionality | ⚠️ PARTIAL | Missing SystemD hardening |
-| DE.CM-1: Network monitoring | ✅ PASS | Prometheus alerting |
-| DE.CM-7: Monitoring for unauthorized activity | ⚠️ PARTIAL | Limited audit logging |
-| RS.AN-1: Notifications from detection systems | ✅ PASS | Webhook notifications |
+| Control                                       | Status     | Notes                           |
+| --------------------------------------------- | ---------- | ------------------------------- |
+| PR.AC-4: Least privilege                      | ❌ FAIL    | Runs as root by default         |
+| PR.AC-6: Identity binding                     | ⚠️ PARTIAL | No authentication for triggers  |
+| PR.DS-2: Data in transit protection           | ❌ FAIL    | HTTP Prometheus endpoint        |
+| PR.DS-5: Protections against data leaks       | ⚠️ PARTIAL | Draining doesn't remove from LB |
+| PR.PT-3: Least functionality                  | ⚠️ PARTIAL | Missing SystemD hardening       |
+| DE.CM-1: Network monitoring                   | ✅ PASS    | Prometheus alerting             |
+| DE.CM-7: Monitoring for unauthorized activity | ⚠️ PARTIAL | Limited audit logging           |
+| RS.AN-1: Notifications from detection systems | ✅ PASS    | Webhook notifications           |
 
 **Overall NIST CSF Compliance:** 2/8 PASS (25%) - **NEEDS IMPROVEMENT**
 
@@ -1894,14 +1966,14 @@ def test_prometheus_https():
 
 ### CIS Benchmark Alignment (Custom Services)
 
-| Control | Status | Notes |
-|---------|--------|-------|
-| 1.5.1: Ensure permissions on systemd services | ✅ PASS | Service files in Nix store (ro) |
-| 1.5.2: Ensure systemd service files owned by root | ✅ PASS | Nix store owned by root |
-| 5.1.1: Ensure cron daemon is enabled | ✅ PASS | SystemD timer used |
-| 5.2.1: Ensure sudo is installed | N/A | Not using sudo |
-| 6.1.1: Ensure permissions on /var/log | ⚠️ PARTIAL | Log dir 0750, file creation mode varies |
-| 6.2.1: Ensure accounts in /etc/passwd use shadowed passwords | ✅ PASS | NixOS default |
+| Control                                                      | Status     | Notes                                   |
+| ------------------------------------------------------------ | ---------- | --------------------------------------- |
+| 1.5.1: Ensure permissions on systemd services                | ✅ PASS    | Service files in Nix store (ro)         |
+| 1.5.2: Ensure systemd service files owned by root            | ✅ PASS    | Nix store owned by root                 |
+| 5.1.1: Ensure cron daemon is enabled                         | ✅ PASS    | SystemD timer used                      |
+| 5.2.1: Ensure sudo is installed                              | N/A        | Not using sudo                          |
+| 6.1.1: Ensure permissions on /var/log                        | ⚠️ PARTIAL | Log dir 0750, file creation mode varies |
+| 6.2.1: Ensure accounts in /etc/passwd use shadowed passwords | ✅ PASS    | NixOS default                           |
 
 **Overall CIS Compliance:** 4/5 PASS (80%) - **GOOD**
 
@@ -1909,15 +1981,15 @@ def test_prometheus_https():
 
 ### OWASP Application Security Verification Standard (ASVS)
 
-| Requirement | Status | Notes |
-|-------------|--------|-------|
-| V1.4.2: Access control enforced | ❌ FAIL | No authentication for triggers |
-| V2.1.1: Passwords not hardcoded | ✅ PASS | No hardcoded credentials |
-| V9.1.1: TLS for data in transit | ❌ FAIL | HTTP Prometheus default |
-| V9.2.1: Latest TLS protocol | N/A | No TLS currently |
-| V10.3.2: Output encoding | ✅ PASS | Proper quoting in bash |
-| V14.1.3: Build and deployment secure | ⚠️ PARTIAL | Runs as root |
-| V14.2.1: Dependency checking | ✅ PASS | Nix manages dependencies |
+| Requirement                          | Status     | Notes                          |
+| ------------------------------------ | ---------- | ------------------------------ |
+| V1.4.2: Access control enforced      | ❌ FAIL    | No authentication for triggers |
+| V2.1.1: Passwords not hardcoded      | ✅ PASS    | No hardcoded credentials       |
+| V9.1.1: TLS for data in transit      | ❌ FAIL    | HTTP Prometheus default        |
+| V9.2.1: Latest TLS protocol          | N/A        | No TLS currently               |
+| V10.3.2: Output encoding             | ✅ PASS    | Proper quoting in bash         |
+| V14.1.3: Build and deployment secure | ⚠️ PARTIAL | Runs as root                   |
+| V14.2.1: Dependency checking         | ✅ PASS    | Nix manages dependencies       |
 
 **Overall OWASP ASVS Compliance:** 3/6 PASS (50%) - **NEEDS IMPROVEMENT**
 
@@ -1926,24 +1998,28 @@ def test_prometheus_https():
 ## Comparison to Previous Milestones
 
 ### M8-SEC: NixOS Access Point Service
+
 - SystemD hardening: EXCELLENT
 - Secrets management: GOOD
 - User privileges: GOOD (dedicated user)
 - **Status:** PASSED ✅
 
 ### M9-SEC: NixOS PostgreSQL Module
+
 - Database authentication: POOR (trust auth)
 - Backup encryption: POOR (not enabled)
 - Network security: GOOD
 - **Status:** CONDITIONAL PASS ⚠️
 
 ### M10-SEC: NixOS Load Balancer Module
+
 - TLS configuration: EXCELLENT
 - Security headers: EXCELLENT
 - Rate limiting: EXCELLENT
 - **Status:** PASS ✅
 
 ### M11-SEC: NixOS Autoscaler Module (THIS REVIEW)
+
 - Privilege separation: POOR (runs as root)
 - Access controls: POOR (no auth)
 - Connection draining: PARTIAL (LB integration missing)
@@ -1951,6 +2027,7 @@ def test_prometheus_https():
 - **Status:** CONDITIONAL PASS ⚠️
 
 **Security Progression:**
+
 - M11-SEC has **better audit logging** than M8/M9/M10 (comprehensive structured logs)
 - M11-SEC has **worse privilege separation** than M8 (root vs dedicated user)
 - M11-SEC has **similar issues to M9** (poor authentication/authorization)
@@ -1962,21 +2039,21 @@ def test_prometheus_https():
 
 ## Gate Criteria Assessment
 
-### Required Security Criteria from M11-SEC Checklist:
+### Required Security Criteria from M11-SEC Checklist
 
-| Criterion | Status | Notes |
-|-----------|--------|-------|
-| Autoscaler runs with minimal privileges | ❌ FAIL | Runs as root by default |
-| SystemD sandboxing configured | ⚠️ PARTIAL | Basic hardening, missing advanced directives |
-| New instances inherit security configuration | ⚠️ UNKNOWN | Depends on template service |
-| Template service security verified | ❌ FAIL | No validation in module |
-| Scaling operations logged for audit | ✅ PASS | Comprehensive structured logging |
-| No unauthorized scale-up/down possible | ❌ FAIL | No access controls |
-| Access controls checked | ❌ FAIL | systemctl access = autoscaler access |
-| Graceful shutdown doesn't leak tenant data | ⚠️ RISK | LB integration missing, timeout concerns |
-| Connection draining security verified | ⚠️ PARTIAL | Draining works but LB not notified |
-| Instance images signed/verified | ✅ PASS | NixOS provides verification |
-| Cloud credentials have minimal scope | N/A | Not implemented |
+| Criterion                                    | Status     | Notes                                        |
+| -------------------------------------------- | ---------- | -------------------------------------------- |
+| Autoscaler runs with minimal privileges      | ❌ FAIL    | Runs as root by default                      |
+| SystemD sandboxing configured                | ⚠️ PARTIAL | Basic hardening, missing advanced directives |
+| New instances inherit security configuration | ⚠️ UNKNOWN | Depends on template service                  |
+| Template service security verified           | ❌ FAIL    | No validation in module                      |
+| Scaling operations logged for audit          | ✅ PASS    | Comprehensive structured logging             |
+| No unauthorized scale-up/down possible       | ❌ FAIL    | No access controls                           |
+| Access controls checked                      | ❌ FAIL    | systemctl access = autoscaler access         |
+| Graceful shutdown doesn't leak tenant data   | ⚠️ RISK    | LB integration missing, timeout concerns     |
+| Connection draining security verified        | ⚠️ PARTIAL | Draining works but LB not notified           |
+| Instance images signed/verified              | ✅ PASS    | NixOS provides verification                  |
+| Cloud credentials have minimal scope         | N/A        | Not implemented                              |
 
 **Gate Status: 2/9 PASS (22%) - FAILING** ❌
 
@@ -1989,6 +2066,7 @@ def test_prometheus_https():
 The NixOS Autoscaler Module demonstrates **good functional design** with comprehensive logging and testing, but has **critical security vulnerabilities** that must be addressed before production deployment:
 
 **Critical Issues:**
+
 1. ❌ Runs as root by default (violates least privilege)
 2. ❌ No access control for scaling operations (anyone with systemctl access can trigger)
 3. ❌ HTTP Prometheus endpoint default (unencrypted metrics queries)
@@ -1996,6 +2074,7 @@ The NixOS Autoscaler Module demonstrates **good functional design** with compreh
 5. ❌ Load balancer not notified during draining (new connections arrive)
 
 **Strengths:**
+
 1. ✅ Excellent audit logging (comprehensive structured logs with rotation)
 2. ✅ Good cooldown mechanism (prevents scaling thrashing)
 3. ✅ Connection draining implemented (graceful shutdown)
@@ -2006,6 +2085,7 @@ The NixOS Autoscaler Module demonstrates **good functional design** with compreh
 8. ✅ Configuration validation (compile-time assertions)
 
 **Moderate Issues:**
+
 1. ⚠️ No service template validation (security inheritance not verified)
 2. ⚠️ State file race conditions (no file locking)
 3. ⚠️ Hardcoded port calculations (breaks with non-standard configs)
@@ -2016,6 +2096,7 @@ The NixOS Autoscaler Module demonstrates **good functional design** with compreh
 **Recommendation:** **BLOCK production deployment** until critical issues #1 and #2 are resolved. The module is functional but has significant security gaps.
 
 **Required Actions Before Production:**
+
 1. **MUST FIX:** Implement non-root operation with polkit (#1)
 2. **MUST FIX:** Add access control for autoscaler triggers (#2)
 3. **SHOULD FIX:** Implement load balancer integration for draining (#3)
@@ -2048,6 +2129,7 @@ Once critical issues are resolved, request re-review for production approval.
 Before deploying the autoscaler to production, verify:
 
 Security Configuration:
+
 - [ ] Autoscaler runs as dedicated non-root user
 - [ ] Polkit rules configured for systemd service management
 - [ ] Access controls implemented for manual triggers
@@ -2062,6 +2144,7 @@ Security Configuration:
 - [ ] Log rotation configured
 
 Functional Configuration:
+
 - [ ] Min/max instance limits appropriate for infrastructure
 - [ ] Scaling thresholds tuned for workload
 - [ ] Cooldown periods prevent thrashing but allow timely scaling
@@ -2073,6 +2156,7 @@ Functional Configuration:
 - [ ] Webhook endpoint tested and responding
 
 Testing:
+
 - [ ] Scale-up scenario tested
 - [ ] Scale-down scenario tested
 - [ ] Min/max limits enforced
@@ -2221,6 +2305,7 @@ Testing:
 ### Phase 1: Critical Fixes (REQUIRED - 1-2 weeks)
 
 **Week 1: Privilege Separation**
+
 - [ ] Implement dedicated autoscaler user
 - [ ] Create polkit rules for systemd service management
 - [ ] Update service configuration to use non-root user
@@ -2228,6 +2313,7 @@ Testing:
 - [ ] Verify polkit permissions work correctly
 
 **Week 2: Access Controls**
+
 - [ ] Implement authentication for manual triggers
 - [ ] Add wrapper script with group membership check
 - [ ] Document access control procedures
@@ -2237,6 +2323,7 @@ Testing:
 ### Phase 2: High Priority Fixes (SHOULD COMPLETE - 2-3 weeks)
 
 **Week 3: Load Balancer Integration**
+
 - [ ] Design load balancer API interface
 - [ ] Implement nginx upstream management
 - [ ] Implement HAProxy socket communication
@@ -2244,6 +2331,7 @@ Testing:
 - [ ] Test draining with LB notification
 
 **Week 4: Secrets Management**
+
 - [ ] Move webhook URL to secret file
 - [ ] Add webhook authentication token support
 - [ ] Implement Prometheus authentication
@@ -2251,6 +2339,7 @@ Testing:
 - [ ] Update documentation for secrets
 
 **Week 5: Testing & Validation**
+
 - [ ] Add security-focused tests
 - [ ] Test concurrent autoscaler instances
 - [ ] Verify no privilege escalation possible
@@ -2260,18 +2349,21 @@ Testing:
 ### Phase 3: Medium Priority Fixes (RECOMMENDED - 3-4 weeks)
 
 **Week 6: Service Template Validation**
+
 - [ ] Add assertions for template service existence
 - [ ] Verify template service security hardening
 - [ ] Document template service requirements
 - [ ] Create example hardened template service
 
 **Week 7: State Management**
+
 - [ ] Implement file locking for state files
 - [ ] Add timeout handling for lock acquisition
 - [ ] Test concurrent state file access
 - [ ] Add state file corruption recovery
 
 **Week 8: Configuration Flexibility**
+
 - [ ] Make health check port configurable
 - [ ] Add health check URL template option
 - [ ] Add request timeout configurations

@@ -37,8 +37,8 @@
 //! - The database is not reachable
 
 use ah_local_db::{
-    connection::{DatabaseBackend, PoolConfig, PostgresConfig, SslMode},
     Database,
+    connection::{DatabaseBackend, PoolConfig, PostgresConfig, SslMode},
 };
 use std::env;
 
@@ -129,10 +129,7 @@ async fn test_postgres_connection_pool() {
         let handle = tokio::spawn(async move {
             // Execute a simple query
             let result: Result<(i32,), sqlx::Error> =
-                sqlx::query_as("SELECT $1::int4")
-                    .bind(i as i32)
-                    .fetch_one(&pool)
-                    .await;
+                sqlx::query_as("SELECT $1::int4").bind(i as i32).fetch_one(&pool).await;
 
             match result {
                 Ok((value,)) => {
@@ -211,9 +208,7 @@ async fn test_postgres_ssl_required() {
 
             // Additional verification: query the SSL status
             let ssl_check: Result<(bool,), sqlx::Error> =
-                sqlx::query_as("SELECT ssl_is_used()")
-                    .fetch_one(db.pool())
-                    .await;
+                sqlx::query_as("SELECT ssl_is_used()").fetch_one(db.pool()).await;
 
             match ssl_check {
                 Ok((is_ssl,)) => {
@@ -241,7 +236,10 @@ async fn test_postgres_ssl_required() {
                 || err_msg.contains("ssl")
                 || err_msg.contains("not using SSL")
             {
-                eprintln!("SSL requirement correctly rejected non-SSL connection: {}", e);
+                eprintln!(
+                    "SSL requirement correctly rejected non-SSL connection: {}",
+                    e
+                );
             } else {
                 // Unexpected error - might be a configuration issue
                 eprintln!(
@@ -340,10 +338,7 @@ fn test_postgres_config_builder_pattern() {
     );
     assert_eq!(custom_config.statement_timeout, 60);
     assert!(custom_config.require_ssl);
-    assert_eq!(
-        custom_config.application_name,
-        Some("test-app".to_string())
-    );
+    assert_eq!(custom_config.application_name, Some("test-app".to_string()));
 }
 
 /// Test SSL mode parsing from strings.

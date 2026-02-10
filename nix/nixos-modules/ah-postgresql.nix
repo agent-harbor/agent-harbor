@@ -58,7 +58,12 @@
 #
 # See specs/Public/Multi-Tenant-Access-Point.status.org M9 for design details.
 
-{ config, lib, pkgs, ... }:
+{
+  config,
+  lib,
+  pkgs,
+  ...
+}:
 
 let
   cfg = config.services.agent-harbor.postgresql;
@@ -127,9 +132,13 @@ let
     repo1-path=${cfg.backup.repositoryPath}
     repo1-retention-full=${toString cfg.backup.retentionFull}
     repo1-retention-diff=${toString cfg.backup.retentionDiff}
-    ${lib.optionalString (cfg.backup.enable && cfg.backup.encryption.enable && cfg.backup.encryption.cipherType != "none") ''
-    repo1-cipher-type=${cfg.backup.encryption.cipherType}
-    ''}log-level-console=info
+    ${
+      lib.optionalString
+        (cfg.backup.enable && cfg.backup.encryption.enable && cfg.backup.encryption.cipherType != "none")
+        ''
+          repo1-cipher-type=${cfg.backup.encryption.cipherType}
+        ''
+    }log-level-console=info
     log-level-file=debug
     start-fast=y
 
@@ -198,7 +207,8 @@ let
     ON CONFLICT (id) DO NOTHING;
   '';
 
-in {
+in
+{
   options.services.agent-harbor.postgresql = {
     enable = lib.mkEnableOption "Agent Harbor PostgreSQL database service";
 
@@ -409,7 +419,11 @@ in {
       };
 
       poolMode = lib.mkOption {
-        type = lib.types.enum [ "session" "transaction" "statement" ];
+        type = lib.types.enum [
+          "session"
+          "transaction"
+          "statement"
+        ];
         default = "transaction";
         description = ''
           PgBouncer pooling mode.
@@ -510,7 +524,10 @@ in {
         };
 
         cipherType = lib.mkOption {
-          type = lib.types.enum [ "aes-256-cbc" "none" ];
+          type = lib.types.enum [
+            "aes-256-cbc"
+            "none"
+          ];
           default = "aes-256-cbc";
           description = ''
             Encryption cipher for backups.
@@ -625,62 +642,64 @@ in {
       '';
 
       replicas = lib.mkOption {
-        type = lib.types.listOf (lib.types.submodule {
-          options = {
-            name = lib.mkOption {
-              type = lib.types.str;
-              example = "replica-01";
-              description = ''
-                Name of the replica (used for replication slot name).
+        type = lib.types.listOf (
+          lib.types.submodule {
+            options = {
+              name = lib.mkOption {
+                type = lib.types.str;
+                example = "replica-01";
+                description = ''
+                  Name of the replica (used for replication slot name).
 
-                Must be a valid PostgreSQL identifier (alphanumeric + underscore).
-              '';
+                  Must be a valid PostgreSQL identifier (alphanumeric + underscore).
+                '';
+              };
+
+              host = lib.mkOption {
+                type = lib.types.str;
+                example = "replica-01.internal.example.com";
+                description = ''
+                  Hostname or IP address of the replica server.
+
+                  Used for monitoring and alerting (not for replication itself,
+                  which uses streaming replication protocol).
+                '';
+              };
+
+              connectionString = lib.mkOption {
+                type = lib.types.str;
+                example = "postgres://replica-01:5432/agent_harbor?sslmode=require";
+                description = ''
+                  Connection string to the replica (for monitoring purposes).
+
+                  Used by monitoring systems to check replica lag and health.
+                '';
+              };
+
+              maxLagBytes = lib.mkOption {
+                type = lib.types.int;
+                default = 10485760; # 10MB
+                description = ''
+                  Maximum acceptable replication lag in bytes (default: 10MB).
+
+                  Alerts will be triggered if replication lag exceeds this threshold.
+                '';
+              };
+
+              maxLagSeconds = lib.mkOption {
+                type = lib.types.int;
+                default = 60;
+                description = ''
+                  Maximum acceptable replication lag in seconds (default: 60s).
+
+                  Alerts will be triggered if replica is more than this many
+                  seconds behind the primary.
+                '';
+              };
             };
-
-            host = lib.mkOption {
-              type = lib.types.str;
-              example = "replica-01.internal.example.com";
-              description = ''
-                Hostname or IP address of the replica server.
-
-                Used for monitoring and alerting (not for replication itself,
-                which uses streaming replication protocol).
-              '';
-            };
-
-            connectionString = lib.mkOption {
-              type = lib.types.str;
-              example = "postgres://replica-01:5432/agent_harbor?sslmode=require";
-              description = ''
-                Connection string to the replica (for monitoring purposes).
-
-                Used by monitoring systems to check replica lag and health.
-              '';
-            };
-
-            maxLagBytes = lib.mkOption {
-              type = lib.types.int;
-              default = 10485760; # 10MB
-              description = ''
-                Maximum acceptable replication lag in bytes (default: 10MB).
-
-                Alerts will be triggered if replication lag exceeds this threshold.
-              '';
-            };
-
-            maxLagSeconds = lib.mkOption {
-              type = lib.types.int;
-              default = 60;
-              description = ''
-                Maximum acceptable replication lag in seconds (default: 60s).
-
-                Alerts will be triggered if replica is more than this many
-                seconds behind the primary.
-              '';
-            };
-          };
-        });
-        default = [];
+          }
+        );
+        default = [ ];
         description = ''
           List of read replicas to configure.
 
@@ -731,7 +750,8 @@ in {
     # Assertions for configuration validation
     assertions = [
       {
-        assertion = !cfg.database.enableSSL || (cfg.database.sslCert != null && cfg.database.sslKey != null);
+        assertion =
+          !cfg.database.enableSSL || (cfg.database.sslCert != null && cfg.database.sslKey != null);
         message = ''
           PostgreSQL SSL is enabled but sslCert or sslKey is not set.
           Provide valid SSL certificate and key paths.
@@ -746,9 +766,11 @@ in {
         '';
       }
       {
-        assertion = !cfg.backup.enable || !cfg.backup.encryption.enable ||
-                    cfg.backup.encryption.cipherType == "none" ||
-                    cfg.backup.encryption.passphraseFile != null;
+        assertion =
+          !cfg.backup.enable
+          || !cfg.backup.encryption.enable
+          || cfg.backup.encryption.cipherType == "none"
+          || cfg.backup.encryption.passphraseFile != null;
         message = ''
           Backup encryption is enabled but encryption.passphraseFile is not set.
           Provide a path to a file containing the encryption passphrase, or
@@ -766,10 +788,12 @@ in {
 
       # Ensure database and user exist
       ensureDatabases = [ cfg.database.name ];
-      ensureUsers = [{
-        name = cfg.database.user;
-        ensureDBOwnership = true;
-      }];
+      ensureUsers = [
+        {
+          name = cfg.database.user;
+          ensureDBOwnership = true;
+        }
+      ];
 
       # Production-optimized PostgreSQL settings
       # See: https://www.postgresql.org/docs/current/runtime-config.html
@@ -824,46 +848,52 @@ in {
 
         # Security
         password_encryption = "scram-sha-256";
-      } // lib.optionalAttrs cfg.database.enableSSL {
+      }
+      // lib.optionalAttrs cfg.database.enableSSL {
         ssl = true;
         ssl_cert_file = cfg.database.sslCert;
         ssl_key_file = cfg.database.sslKey;
         ssl_prefer_server_ciphers = true;
         ssl_min_protocol_version = "TLSv1.2";
         ssl_ciphers = "HIGH:!aNULL:!MD5";
-      } // lib.optionalAttrs cfg.backup.enable {
+      }
+      // lib.optionalAttrs cfg.backup.enable {
         # Enable WAL archiving for pgBackRest
         archive_mode = "on";
         archive_command = "pgbackrest --stanza=agent-harbor archive-push %p";
       };
 
       # PostgreSQL authentication configuration
-      authentication = lib.mkOverride 10 ''
-        # TYPE  DATABASE        USER            ADDRESS                 METHOD
+      authentication =
+        lib.mkOverride 10 ''
+          # TYPE  DATABASE        USER            ADDRESS                 METHOD
 
-        # Local connections via Unix socket
-        # Use peer auth for postgres superuser, scram-sha-256 for other users
-        local   all             postgres                                peer
-        local   all             all                                     scram-sha-256
+          # Local connections via Unix socket
+          # Use peer auth for postgres superuser, scram-sha-256 for other users
+          local   all             postgres                                peer
+          local   all             all                                     scram-sha-256
 
-        # IPv4 local connections
-        host    all             all             127.0.0.1/32            scram-sha-256
+          # IPv4 local connections
+          host    all             all             127.0.0.1/32            scram-sha-256
 
-        # IPv6 local connections
-        host    all             all             ::1/128                 scram-sha-256
-      '' + lib.optionalString cfg.database.enableSSL ''
+          # IPv6 local connections
+          host    all             all             ::1/128                 scram-sha-256
+        ''
+        + lib.optionalString cfg.database.enableSSL ''
 
-        # Remote connections (require SSL)
-        hostssl all             all             0.0.0.0/0               scram-sha-256
-        hostssl all             all             ::/0                    scram-sha-256
-      '' + lib.optionalString cfg.replication.enable ''
+          # Remote connections (require SSL)
+          hostssl all             all             0.0.0.0/0               scram-sha-256
+          hostssl all             all             ::/0                    scram-sha-256
+        ''
+        + lib.optionalString cfg.replication.enable ''
 
-        # Replication connections (M13)
-        # Allow replication user to connect from replica hosts
-        ${lib.concatMapStringsSep "\n" (replica:
-          "host    replication     ${cfg.replication.replicationUser}             ${replica.host}/32            scram-sha-256"
-        ) cfg.replication.replicas}
-      '';
+          # Replication connections (M13)
+          # Allow replication user to connect from replica hosts
+          ${lib.concatMapStringsSep "\n" (
+            replica:
+            "host    replication     ${cfg.replication.replicationUser}             ${replica.host}/32            scram-sha-256"
+          ) cfg.replication.replicas}
+        '';
 
       # Initial database setup
       initialScript = initScript;
@@ -902,9 +932,11 @@ in {
       wants = [ "postgresql.service" ];
       wantedBy = [ "multi-user.target" ];
 
-      environment = lib.mkIf (cfg.backup.encryption.enable && cfg.backup.encryption.passphraseFile != null) {
-        PGBACKREST_REPO1_CIPHER_PASS_FILE = cfg.backup.encryption.passphraseFile;
-      };
+      environment =
+        lib.mkIf (cfg.backup.encryption.enable && cfg.backup.encryption.passphraseFile != null)
+          {
+            PGBACKREST_REPO1_CIPHER_PASS_FILE = cfg.backup.encryption.passphraseFile;
+          };
 
       serviceConfig = {
         Type = "oneshot";
@@ -931,12 +963,17 @@ in {
     # Backup timers and services
     systemd.services.pgbackrest-full = lib.mkIf cfg.backup.enable {
       description = "pgBackRest full backup for Agent Harbor";
-      after = [ "postgresql.service" "pgbackrest-stanza-create.service" ];
+      after = [
+        "postgresql.service"
+        "pgbackrest-stanza-create.service"
+      ];
       wants = [ "postgresql.service" ];
 
-      environment = lib.mkIf (cfg.backup.encryption.enable && cfg.backup.encryption.passphraseFile != null) {
-        PGBACKREST_REPO1_CIPHER_PASS_FILE = cfg.backup.encryption.passphraseFile;
-      };
+      environment =
+        lib.mkIf (cfg.backup.encryption.enable && cfg.backup.encryption.passphraseFile != null)
+          {
+            PGBACKREST_REPO1_CIPHER_PASS_FILE = cfg.backup.encryption.passphraseFile;
+          };
 
       serviceConfig = {
         Type = "oneshot";
@@ -957,12 +994,17 @@ in {
 
     systemd.services.pgbackrest-diff = lib.mkIf cfg.backup.enable {
       description = "pgBackRest differential backup for Agent Harbor";
-      after = [ "postgresql.service" "pgbackrest-stanza-create.service" ];
+      after = [
+        "postgresql.service"
+        "pgbackrest-stanza-create.service"
+      ];
       wants = [ "postgresql.service" ];
 
-      environment = lib.mkIf (cfg.backup.encryption.enable && cfg.backup.encryption.passphraseFile != null) {
-        PGBACKREST_REPO1_CIPHER_PASS_FILE = cfg.backup.encryption.passphraseFile;
-      };
+      environment =
+        lib.mkIf (cfg.backup.encryption.enable && cfg.backup.encryption.passphraseFile != null)
+          {
+            PGBACKREST_REPO1_CIPHER_PASS_FILE = cfg.backup.encryption.passphraseFile;
+          };
 
       serviceConfig = {
         Type = "oneshot";
@@ -983,12 +1025,17 @@ in {
 
     systemd.services.pgbackrest-incr = lib.mkIf cfg.backup.enable {
       description = "pgBackRest incremental backup for Agent Harbor";
-      after = [ "postgresql.service" "pgbackrest-stanza-create.service" ];
+      after = [
+        "postgresql.service"
+        "pgbackrest-stanza-create.service"
+      ];
       wants = [ "postgresql.service" ];
 
-      environment = lib.mkIf (cfg.backup.encryption.enable && cfg.backup.encryption.passphraseFile != null) {
-        PGBACKREST_REPO1_CIPHER_PASS_FILE = cfg.backup.encryption.passphraseFile;
-      };
+      environment =
+        lib.mkIf (cfg.backup.encryption.enable && cfg.backup.encryption.passphraseFile != null)
+          {
+            PGBACKREST_REPO1_CIPHER_PASS_FILE = cfg.backup.encryption.passphraseFile;
+          };
 
       serviceConfig = {
         Type = "oneshot";
@@ -1091,9 +1138,12 @@ in {
     ];
 
     # Ensure required packages are available
-    environment.systemPackages = with pkgs; [
-      cfg.package
-    ] ++ lib.optional cfg.pgbouncer.enable pkgs.pgbouncer
+    environment.systemPackages =
+      with pkgs;
+      [
+        cfg.package
+      ]
+      ++ lib.optional cfg.pgbouncer.enable pkgs.pgbouncer
       ++ lib.optional cfg.backup.enable pkgs.pgbackrest
       ++ lib.optional cfg.monitoring.enable pkgs.prometheus-postgres-exporter;
   };

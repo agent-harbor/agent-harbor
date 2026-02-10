@@ -170,7 +170,8 @@ impl Default for ServerConfig {
     fn default() -> Self {
         let database_path = ":memory:".to_string();
         // Auto-detect deployment mode from the default database path
-        let deployment_mode = DeploymentMode::from_database_url(&format!("sqlite:{}", database_path));
+        let deployment_mode =
+            DeploymentMode::from_database_url(&format!("sqlite:{}", database_path));
         Self {
             bind_addr: "127.0.0.1:3001".parse().unwrap(),
             database_path,

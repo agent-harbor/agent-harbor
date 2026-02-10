@@ -17,7 +17,10 @@
 # Or run interactively:
 #   nix run .#checks.x86_64-linux.ah-observability-test.driverInteractive
 
-{ pkgs ? import <nixpkgs> { }, system ? builtins.currentSystem }:
+{
+  pkgs ? import <nixpkgs> { },
+  system ? builtins.currentSystem,
+}:
 
 let
   # Import the nixosTest function from nixpkgs
@@ -26,112 +29,113 @@ let
   # Mock metrics exporter that simulates Agent Harbor metrics
   # This allows us to test Prometheus scraping without running actual services
   mockMetricsExporter = pkgs.writeShellScript "mock-metrics-exporter" ''
-    PORT=''${1:-9999}
+        PORT=''${1:-9999}
 
-    # Simple HTTP server that exposes Prometheus metrics
-    ${pkgs.python3}/bin/python3 -c '
-import http.server
-import socketserver
+        # Simple HTTP server that exposes Prometheus metrics
+        ${pkgs.python3}/bin/python3 -c '
+    import http.server
+    import socketserver
 
-class MetricsHandler(http.server.BaseHTTPRequestHandler):
-    def do_GET(self):
-        if self.path == "/metrics":
-            metrics = """# HELP ah_http_requests_total Total HTTP requests
-# TYPE ah_http_requests_total counter
-ah_http_requests_total{job="access-point",method="GET",status="200"} 1000
-ah_http_requests_total{job="access-point",method="POST",status="201"} 500
-ah_http_requests_total{job="access-point",method="GET",status="500"} 10
+    class MetricsHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path == "/metrics":
+                metrics = """# HELP ah_http_requests_total Total HTTP requests
+    # TYPE ah_http_requests_total counter
+    ah_http_requests_total{job="access-point",method="GET",status="200"} 1000
+    ah_http_requests_total{job="access-point",method="POST",status="201"} 500
+    ah_http_requests_total{job="access-point",method="GET",status="500"} 10
 
-# HELP ah_http_request_duration_seconds HTTP request duration
-# TYPE ah_http_request_duration_seconds histogram
-ah_http_request_duration_seconds_bucket{job="access-point",le="0.005"} 100
-ah_http_request_duration_seconds_bucket{job="access-point",le="0.01"} 200
-ah_http_request_duration_seconds_bucket{job="access-point",le="0.025"} 500
-ah_http_request_duration_seconds_bucket{job="access-point",le="0.05"} 800
-ah_http_request_duration_seconds_bucket{job="access-point",le="0.1"} 900
-ah_http_request_duration_seconds_bucket{job="access-point",le="0.25"} 950
-ah_http_request_duration_seconds_bucket{job="access-point",le="0.5"} 980
-ah_http_request_duration_seconds_bucket{job="access-point",le="1"} 990
-ah_http_request_duration_seconds_bucket{job="access-point",le="2.5"} 995
-ah_http_request_duration_seconds_bucket{job="access-point",le="5"} 998
-ah_http_request_duration_seconds_bucket{job="access-point",le="10"} 1000
-ah_http_request_duration_seconds_bucket{job="access-point",le="+Inf"} 1000
-ah_http_request_duration_seconds_sum{job="access-point"} 250.5
-ah_http_request_duration_seconds_count{job="access-point"} 1000
+    # HELP ah_http_request_duration_seconds HTTP request duration
+    # TYPE ah_http_request_duration_seconds histogram
+    ah_http_request_duration_seconds_bucket{job="access-point",le="0.005"} 100
+    ah_http_request_duration_seconds_bucket{job="access-point",le="0.01"} 200
+    ah_http_request_duration_seconds_bucket{job="access-point",le="0.025"} 500
+    ah_http_request_duration_seconds_bucket{job="access-point",le="0.05"} 800
+    ah_http_request_duration_seconds_bucket{job="access-point",le="0.1"} 900
+    ah_http_request_duration_seconds_bucket{job="access-point",le="0.25"} 950
+    ah_http_request_duration_seconds_bucket{job="access-point",le="0.5"} 980
+    ah_http_request_duration_seconds_bucket{job="access-point",le="1"} 990
+    ah_http_request_duration_seconds_bucket{job="access-point",le="2.5"} 995
+    ah_http_request_duration_seconds_bucket{job="access-point",le="5"} 998
+    ah_http_request_duration_seconds_bucket{job="access-point",le="10"} 1000
+    ah_http_request_duration_seconds_bucket{job="access-point",le="+Inf"} 1000
+    ah_http_request_duration_seconds_sum{job="access-point"} 250.5
+    ah_http_request_duration_seconds_count{job="access-point"} 1000
 
-# HELP ah_active_connections Current active connections
-# TYPE ah_active_connections gauge
-ah_active_connections{job="access-point",instance="localhost:3000"} 42
+    # HELP ah_active_connections Current active connections
+    # TYPE ah_active_connections gauge
+    ah_active_connections{job="access-point",instance="localhost:3000"} 42
 
-# HELP ah_cpu_percent CPU usage percentage
-# TYPE ah_cpu_percent gauge
-ah_cpu_percent{job="access-point"} 45.5
+    # HELP ah_cpu_percent CPU usage percentage
+    # TYPE ah_cpu_percent gauge
+    ah_cpu_percent{job="access-point"} 45.5
 
-# HELP ah_memory_percent Memory usage percentage
-# TYPE ah_memory_percent gauge
-ah_memory_percent{job="access-point"} 60.2
+    # HELP ah_memory_percent Memory usage percentage
+    # TYPE ah_memory_percent gauge
+    ah_memory_percent{job="access-point"} 60.2
 
-# HELP ah_active_tasks Active tasks
-# TYPE ah_active_tasks gauge
-ah_active_tasks{job="access-point",tenant_id="00000000-0000-0000-0000-000000000000"} 5
-ah_active_tasks{job="access-point",tenant_id="11111111-1111-1111-1111-111111111111"} 3
-"""
-            self.send_response(200)
-            self.send_header("Content-Type", "text/plain; version=0.0.4")
-            self.end_headers()
-            self.wfile.write(metrics.encode())
-        else:
-            self.send_response(404)
-            self.end_headers()
+    # HELP ah_active_tasks Active tasks
+    # TYPE ah_active_tasks gauge
+    ah_active_tasks{job="access-point",tenant_id="00000000-0000-0000-0000-000000000000"} 5
+    ah_active_tasks{job="access-point",tenant_id="11111111-1111-1111-1111-111111111111"} 3
+    """
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain; version=0.0.4")
+                self.end_headers()
+                self.wfile.write(metrics.encode())
+            else:
+                self.send_response(404)
+                self.end_headers()
 
-    def log_message(self, format, *args):
-        pass  # Suppress request logging
+        def log_message(self, format, *args):
+            pass  # Suppress request logging
 
-PORT = int("'" + PORT + "'")
-with socketserver.TCPServer(("", PORT), MetricsHandler) as httpd:
-    print(f"Mock metrics exporter serving on port {PORT}", flush=True)
-    httpd.serve_forever()
-'
+    PORT = int("'" + PORT + "'")
+    with socketserver.TCPServer(("", PORT), MetricsHandler) as httpd:
+        print(f"Mock metrics exporter serving on port {PORT}", flush=True)
+        httpd.serve_forever()
+    '
   '';
 
   # Mock webhook receiver for testing AlertManager notifications
   mockWebhookReceiver = pkgs.writeShellScript "mock-webhook-receiver" ''
-    ${pkgs.python3}/bin/python3 -c '
-import http.server
-import socketserver
-import json
+        ${pkgs.python3}/bin/python3 -c '
+    import http.server
+    import socketserver
+    import json
 
-LOG_FILE = "/tmp/webhook-alerts.log"
+    LOG_FILE = "/tmp/webhook-alerts.log"
 
-class WebhookHandler(http.server.BaseHTTPRequestHandler):
-    def do_POST(self):
-        content_length = int(self.headers.get("Content-Length", 0))
-        body = self.rfile.read(content_length).decode()
+    class WebhookHandler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            content_length = int(self.headers.get("Content-Length", 0))
+            body = self.rfile.read(content_length).decode()
 
-        # Log webhook payload
-        with open(LOG_FILE, "a") as f:
-            f.write(body + "\n")
+            # Log webhook payload
+            with open(LOG_FILE, "a") as f:
+                f.write(body + "\n")
 
-        print(f"Webhook received: {body[:100]}...", flush=True)
+            print(f"Webhook received: {body[:100]}...", flush=True)
 
-        self.send_response(200)
-        self.send_header("Content-Type", "application/json")
-        self.end_headers()
-        self.wfile.write(json.dumps({"status": "ok"}).encode())
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps({"status": "ok"}).encode())
 
-    def log_message(self, format, *args):
-        pass
+        def log_message(self, format, *args):
+            pass
 
-# Clear previous alerts
-open(LOG_FILE, "w").close()
+    # Clear previous alerts
+    open(LOG_FILE, "w").close()
 
-with socketserver.TCPServer(("127.0.0.1", 9999), WebhookHandler) as httpd:
-    print("Mock webhook receiver listening on port 9999", flush=True)
-    httpd.serve_forever()
-'
+    with socketserver.TCPServer(("127.0.0.1", 9999), WebhookHandler) as httpd:
+        print("Mock webhook receiver listening on port 9999", flush=True)
+        httpd.serve_forever()
+    '
   '';
 
-in makeTest {
+in
+makeTest {
   name = "agent-harbor-observability";
 
   meta = with pkgs.lib; {
@@ -141,101 +145,111 @@ in makeTest {
 
   nodes = {
     # Test basic observability stack (Prometheus + Grafana + Loki)
-    basic = { config, pkgs, ... }: {
-      imports = [ ../ah-observability.nix ];
+    basic =
+      { config, pkgs, ... }:
+      {
+        imports = [ ../ah-observability.nix ];
 
-      services.agent-harbor.observability = {
-        enable = true;
-
-        prometheus = {
+        services.agent-harbor.observability = {
           enable = true;
-          port = 9090;
-          retentionDays = 15;
-        };
 
-        grafana = {
-          enable = true;
-          port = 3001;
-          adminUser = "admin";
-          dashboards = {
-            accessPoint = true;
-            postgresql = true;
-            tenantActivity = true;
-            autoscaler = true;
+          prometheus = {
+            enable = true;
+            port = 9090;
+            retentionDays = 15;
+          };
+
+          grafana = {
+            enable = true;
+            port = 3001;
+            adminUser = "admin";
+            dashboards = {
+              accessPoint = true;
+              postgresql = true;
+              tenantActivity = true;
+              autoscaler = true;
+            };
+          };
+
+          loki = {
+            enable = true;
+            port = 3100;
+            retentionDays = 7;
+          };
+
+          promtail = {
+            enable = true;
+          };
+
+          alertmanager = {
+            enable = true;
+            port = 9093;
           };
         };
-
-        loki = {
-          enable = true;
-          port = 3100;
-          retentionDays = 7;
-        };
-
-        promtail = {
-          enable = true;
-        };
-
-        alertmanager = {
-          enable = true;
-          port = 9093;
-        };
       };
-    };
 
     # Test observability with notification channels
-    withNotifications = { config, pkgs, ... }: {
-      imports = [ ../ah-observability.nix ];
+    withNotifications =
+      { config, pkgs, ... }:
+      {
+        imports = [ ../ah-observability.nix ];
 
-      services.agent-harbor.observability = {
-        enable = true;
-
-        prometheus = {
+        services.agent-harbor.observability = {
           enable = true;
-          # Add custom scrape config for mock metrics exporter
-          scrapeConfigs = [{
-            job_name = "mock-exporter";
-            static_configs = [{
-              targets = [ "localhost:9998" ];
-            }];
-          }];
-        };
 
-        grafana.enable = true;
-
-        loki.enable = true;
-        promtail.enable = true;
-
-        alertmanager = {
-          enable = true;
-          slack = {
+          prometheus = {
             enable = true;
-            webhookUrl = "http://localhost:9999/slack";
-            channel = "#test-alerts";
+            # Add custom scrape config for mock metrics exporter
+            scrapeConfigs = [
+              {
+                job_name = "mock-exporter";
+                static_configs = [
+                  {
+                    targets = [ "localhost:9998" ];
+                  }
+                ];
+              }
+            ];
+          };
+
+          grafana.enable = true;
+
+          loki.enable = true;
+          promtail.enable = true;
+
+          alertmanager = {
+            enable = true;
+            slack = {
+              enable = true;
+              webhookUrl = "http://localhost:9999/slack";
+              channel = "#test-alerts";
+            };
           };
         };
       };
-    };
 
     # Test observability with Tempo tracing
-    withTempo = { config, pkgs, ... }: {
-      imports = [ ../ah-observability.nix ];
+    withTempo =
+      { config, pkgs, ... }:
+      {
+        imports = [ ../ah-observability.nix ];
 
-      services.agent-harbor.observability = {
-        enable = true;
-
-        prometheus.enable = true;
-        grafana.enable = true;
-        loki.enable = true;
-        promtail.enable = true;
-        alertmanager.enable = true;
-
-        tempo = {
+        services.agent-harbor.observability = {
           enable = true;
-          port = 3200;
-          retentionDays = 7;
+
+          prometheus.enable = true;
+          grafana.enable = true;
+          loki.enable = true;
+          promtail.enable = true;
+          alertmanager.enable = true;
+
+          tempo = {
+            enable = true;
+            port = 3200;
+            retentionDays = 7;
+          };
         };
       };
-    };
   };
 
   testScript = ''

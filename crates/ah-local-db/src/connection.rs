@@ -24,10 +24,10 @@
 //! - Connection strings should never be logged with credentials included
 
 use sqlx::{
-    any::{install_default_drivers, AnyConnectOptions, AnyPoolOptions},
+    AnyPool, ConnectOptions,
+    any::{AnyConnectOptions, AnyPoolOptions, install_default_drivers},
     postgres::{PgConnectOptions, PgPoolOptions, PgSslMode},
     sqlite::{SqliteConnectOptions, SqlitePool, SqlitePoolOptions},
-    AnyPool, ConnectOptions,
 };
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -194,8 +194,8 @@ impl PostgresConfig {
                 min_connections: 5,
                 max_connections: 50,
                 connect_timeout: 10,
-                max_lifetime: Some(1800),  // 30 minutes
-                idle_timeout: Some(600),   // 10 minutes
+                max_lifetime: Some(1800), // 30 minutes
+                idle_timeout: Some(600),  // 10 minutes
             },
             ssl_mode: SslMode::Require,
             ssl_root_cert: None,
@@ -218,8 +218,8 @@ impl PostgresConfig {
                 min_connections: 1,
                 max_connections: 10,
                 connect_timeout: 5,
-                max_lifetime: Some(300),   // 5 minutes
-                idle_timeout: Some(60),    // 1 minute
+                max_lifetime: Some(300), // 5 minutes
+                idle_timeout: Some(60),  // 1 minute
             },
             ssl_mode: SslMode::Prefer,
             ssl_root_cert: None,
@@ -309,7 +309,7 @@ impl Default for PoolConfig {
             max_connections: 10,
             connect_timeout: 30,
             max_lifetime: Some(1800), // 30 minutes
-            idle_timeout: Some(600),   // 10 minutes
+            idle_timeout: Some(600),  // 10 minutes
         }
     }
 }
@@ -323,7 +323,9 @@ impl PoolConfig {
     /// - connect_timeout is 0
     pub fn validate(&self) -> crate::Result<()> {
         if self.max_connections == 0 {
-            return Err(crate::Error::generic("max_connections must be greater than 0"));
+            return Err(crate::Error::generic(
+                "max_connections must be greater than 0",
+            ));
         }
         if self.min_connections > self.max_connections {
             return Err(crate::Error::generic(
@@ -331,7 +333,9 @@ impl PoolConfig {
             ));
         }
         if self.connect_timeout == 0 {
-            return Err(crate::Error::generic("connect_timeout must be greater than 0"));
+            return Err(crate::Error::generic(
+                "connect_timeout must be greater than 0",
+            ));
         }
         Ok(())
     }
@@ -535,7 +539,12 @@ impl Database {
                 .max_connections(1)
                 .connect_with(sqlite_options)
                 .await
-                .map_err(|e| crate::Error::generic(format!("Failed to connect SQLite pool for migrations: {}", e)))?;
+                .map_err(|e| {
+                    crate::Error::generic(format!(
+                        "Failed to connect SQLite pool for migrations: {}",
+                        e
+                    ))
+                })?;
 
             // Run migrations on the SQLite pool
             sqlx::migrate!("./migrations")
@@ -647,9 +656,8 @@ impl Database {
         config.validate()?;
 
         // Verify this is a PostgreSQL URL
-        let backend = DatabaseBackend::from_url(url).ok_or_else(|| {
-            crate::Error::generic(format!("Unsupported database URL: {}", url))
-        })?;
+        let backend = DatabaseBackend::from_url(url)
+            .ok_or_else(|| crate::Error::generic(format!("Unsupported database URL: {}", url)))?;
 
         if backend != DatabaseBackend::Postgres {
             return Err(crate::Error::generic(
@@ -695,19 +703,16 @@ impl Database {
         }
 
         // Create PgPool first for migrations, then convert to AnyPool
-        let pg_pool = pool_options
-            .connect_with(pg_options)
-            .await
-            .map_err(|e| crate::Error::generic(format!("Failed to connect to PostgreSQL: {}", e)))?;
+        let pg_pool = pool_options.connect_with(pg_options).await.map_err(|e| {
+            crate::Error::generic(format!("Failed to connect to PostgreSQL: {}", e))
+        })?;
 
         // If require_ssl is set, verify SSL is actually being used
         if config.require_ssl {
             let ssl_in_use: bool = sqlx::query_scalar("SELECT ssl_is_used()")
                 .fetch_one(&pg_pool)
                 .await
-                .map_err(|e| {
-                    crate::Error::generic(format!("Failed to check SSL status: {}", e))
-                })?;
+                .map_err(|e| crate::Error::generic(format!("Failed to check SSL status: {}", e)))?;
 
             if !ssl_in_use {
                 pg_pool.close().await;
@@ -804,16 +809,8 @@ impl Database {
 
         // Execute a simple query to verify the connection is working
         let query_result = match self.backend {
-            DatabaseBackend::Sqlite => {
-                sqlx::query("SELECT 1")
-                    .execute(self.pool())
-                    .await
-            }
-            DatabaseBackend::Postgres => {
-                sqlx::query("SELECT 1")
-                    .execute(self.pool())
-                    .await
-            }
+            DatabaseBackend::Sqlite => sqlx::query("SELECT 1").execute(self.pool()).await,
+            DatabaseBackend::Postgres => sqlx::query("SELECT 1").execute(self.pool()).await,
         };
 
         let latency = start.elapsed();
@@ -993,7 +990,7 @@ mod tests {
 
         // Verify migrations ran by checking if tables exist
         let result: Result<(i64,), sqlx::Error> = sqlx::query_as(
-            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='tasks'"
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='tasks'",
         )
         .fetch_one(db.pool())
         .await;

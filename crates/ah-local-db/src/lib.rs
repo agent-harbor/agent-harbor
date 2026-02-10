@@ -65,13 +65,13 @@ pub use models::{
     AuditEventStore,
     AuditEventType,
     CreateAuditEventParams,
-    // Draft types
-    DraftRecord,
-    DraftStore,
     // Feedback types (task-centric)
     CreateFeedbackRequestParams,
     // Task types (first-class user entity)
     CreateTaskParams,
+    // Draft types
+    DraftRecord,
+    DraftStore,
     FeedbackRequestFilter,
     FeedbackRequestId,
     FeedbackRequestRecord,
@@ -104,7 +104,7 @@ pub use models::{
 pub use schema::*;
 
 /// Tenant isolation types for multi-tenant database access.
-pub use tenant::{SystemContext, SystemPrivilege, TenantContext, TenantId, DEFAULT_TENANT_ID};
+pub use tenant::{DEFAULT_TENANT_ID, SystemContext, SystemPrivilege, TenantContext, TenantId};
 
 #[cfg(test)]
 mod integration_tests {
@@ -162,14 +162,8 @@ mod integration_tests {
         assert_eq!(tasks[0].id.0, "test-task-1");
 
         // Delete the task
-        task_store
-            .delete(&TaskId("test-task-1".to_string()))
-            .await
-            .unwrap();
-        let deleted_task = task_store
-            .get(&TaskId("test-task-1".to_string()))
-            .await
-            .unwrap();
+        task_store.delete(&TaskId("test-task-1".to_string())).await.unwrap();
+        let deleted_task = task_store.get(&TaskId("test-task-1".to_string())).await.unwrap();
         assert!(deleted_task.is_none());
     }
 
@@ -308,11 +302,7 @@ mod integration_tests {
         assert!(repo_id > 0);
 
         // Read by ID
-        let retrieved = repo_store
-            .get_by_id(repo_id)
-            .await
-            .unwrap()
-            .expect("Repo should exist");
+        let retrieved = repo_store.get_by_id(repo_id).await.unwrap().expect("Repo should exist");
         assert_eq!(retrieved.vcs, "git");
 
         // Read by root path
@@ -348,11 +338,7 @@ mod integration_tests {
         assert!(event_id.0 > 0);
 
         // Read the event
-        let retrieved = audit_store
-            .get(event_id)
-            .await
-            .unwrap()
-            .expect("Event should exist");
+        let retrieved = audit_store.get(event_id).await.unwrap().expect("Event should exist");
         assert_eq!(retrieved.path, "/etc/passwd");
         assert_eq!(retrieved.allowed, false);
 

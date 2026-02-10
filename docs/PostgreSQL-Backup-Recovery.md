@@ -45,6 +45,7 @@ Agent Harbor uses PostgreSQL for persistent storage with a multi-tenant architec
 Agent Harbor maintains the following tables with tenant isolation:
 
 **Tenant-Scoped Tables** (have `tenant_id` column):
+
 - `tenants` - Root tenant table
 - `repos`, `workspaces`, `agents`, `runtimes`
 - `tasks`, `sessions`, `task_launch_params`
@@ -52,6 +53,7 @@ Agent Harbor maintains the following tables with tenant isolation:
 - `feedback_requests`, `audit_events`
 
 **Global Tables** (no tenant isolation):
+
 - `kv` - Key-value store for system-wide state
 
 ---
@@ -60,21 +62,23 @@ Agent Harbor maintains the following tables with tenant isolation:
 
 ### Recommended Backup Schedule
 
-| Backup Type | Frequency | Retention | Purpose |
-|-------------|-----------|-----------|---------|
-| Full Backup | Daily at 2 AM | 30 days | Complete database snapshot |
-| WAL Archives | Continuous | 7 days | Point-in-Time Recovery |
-| Tenant Backup | On-demand | 90 days | Tenant-specific exports |
+| Backup Type   | Frequency     | Retention | Purpose                    |
+| ------------- | ------------- | --------- | -------------------------- |
+| Full Backup   | Daily at 2 AM | 30 days   | Complete database snapshot |
+| WAL Archives  | Continuous    | 7 days    | Point-in-Time Recovery     |
+| Tenant Backup | On-demand     | 90 days   | Tenant-specific exports    |
 
 ### Retention Policy
 
 **Production Environment:**
+
 - Daily full backups: Keep for 30 days
 - Weekly full backups: Keep for 90 days (first Sunday of each week)
 - Monthly full backups: Keep for 1 year (first Sunday of each month)
 - WAL archives: Keep for 7 days (covers typical recovery scenarios)
 
 **Development/Staging:**
+
 - Daily full backups: Keep for 7 days
 - WAL archives: Keep for 3 days
 
@@ -94,6 +98,7 @@ Example:
 ```
 
 Add 20% overhead for WAL archives:
+
 ```
 Total Storage = 900 GB × 1.2 = 1080 GB
 ```
@@ -105,6 +110,7 @@ Total Storage = 900 GB × 1.2 = 1080 GB
 ### Required Tools
 
 **On the backup/restore host:**
+
 - PostgreSQL client tools (`pg_dump`, `pg_restore`, `psql`)
 - Compression tools: `zstd` (recommended) or `gzip`
 - Encryption: `gpg` (optional)
@@ -112,12 +118,14 @@ Total Storage = 900 GB × 1.2 = 1080 GB
 - Utilities: `jq`, `curl`
 
 **Install on Ubuntu/Debian:**
+
 ```bash
 sudo apt-get update
 sudo apt-get install -y postgresql-client-16 zstd gzip gnupg2 jq curl awscli
 ```
 
 **Install on Alpine (Docker):**
+
 ```bash
 apk add --no-cache postgresql-client zstd gzip gnupg jq curl aws-cli
 ```
@@ -144,6 +152,7 @@ ALTER DEFAULT PRIVILEGES IN SCHEMA public
 ### Cloud Storage Setup
 
 **AWS S3:**
+
 ```bash
 # Configure AWS CLI
 aws configure
@@ -178,6 +187,7 @@ aws s3api put-bucket-lifecycle-configuration \
 ```
 
 **Alternative: MinIO (S3-compatible):**
+
 ```bash
 # Configure MinIO client
 mc alias set myminio https://minio.example.com ACCESS_KEY SECRET_KEY
@@ -237,6 +247,7 @@ export GPG_RECIPIENT="backup@example.com"
 ```
 
 **Environment Variables:**
+
 ```bash
 # Required
 export PGHOST="postgres.example.com"
@@ -277,6 +288,7 @@ Export data for a specific tenant:
 ```
 
 **Use Cases:**
+
 - **Tenant Migration**: Moving tenant to different database
 - **Tenant Isolation**: Providing tenant with their data for export
 - **Compliance**: GDPR data portability requests
@@ -346,6 +358,7 @@ exit 0
 ```
 
 Make executable:
+
 ```bash
 chmod +x /usr/local/bin/archive-wal.sh
 ```
@@ -396,6 +409,7 @@ CREATE DATABASE agent_harbor OWNER agent_harbor;
 #### 3. Restore from Backup
 
 **From local file:**
+
 ```bash
 ./scripts/pg-restore.sh \
     --type=full \
@@ -406,6 +420,7 @@ CREATE DATABASE agent_harbor OWNER agent_harbor;
 ```
 
 **From S3:**
+
 ```bash
 ./scripts/pg-restore.sh \
     --type=full \
@@ -418,6 +433,7 @@ CREATE DATABASE agent_harbor OWNER agent_harbor;
 ```
 
 **With encryption:**
+
 ```bash
 export GPG_PASSPHRASE="your_passphrase"
 ./scripts/pg-restore.sh \
@@ -467,6 +483,7 @@ psql -U agent_harbor -d agent_harbor \
 If the tenant already exists, you have several options:
 
 **Option A: Delete existing tenant first (DANGEROUS):**
+
 ```sql
 -- Delete all tenant data (cascades to all related tables)
 BEGIN;
@@ -475,6 +492,7 @@ COMMIT;
 ```
 
 **Option B: Restore to different tenant ID:**
+
 ```bash
 # Restore backup and then update tenant_id
 ./scripts/pg-restore.sh \
@@ -538,6 +556,7 @@ rm -rf "$PGDATA"/*
 Create `$PGDATA/recovery.conf` (PostgreSQL 11 and earlier) or `$PGDATA/postgresql.auto.conf` (PostgreSQL 12+):
 
 **PostgreSQL 12+:**
+
 ```bash
 cat >> $PGDATA/postgresql.auto.conf <<EOF
 # Point-in-Time Recovery Configuration
@@ -551,6 +570,7 @@ touch $PGDATA/standby.signal
 ```
 
 **PostgreSQL 11:**
+
 ```bash
 cat > $PGDATA/recovery.conf <<EOF
 # Point-in-Time Recovery Configuration
@@ -600,6 +620,7 @@ exit 1
 ```
 
 Make executable:
+
 ```bash
 chmod +x /usr/local/bin/restore-wal.sh
 ```
@@ -654,6 +675,7 @@ kubectl scale deployment agent-harbor --replicas=3 -n agent-harbor
 Create `/home/zahary/blocksense/agent-harbor/fleets/deploy/kubernetes/postgres-backup-cronjob.yaml` with automated backup scheduling.
 
 **Features:**
+
 - Scheduled daily backups at 2 AM
 - Automatic upload to S3
 - Configurable retention
@@ -714,6 +736,7 @@ kubectl get jobs -n agent-harbor --field-selector status.successful=0
 ### Local Storage
 
 **Directory Structure:**
+
 ```
 /var/backups/postgres/
 ├── 2026-02-08/
@@ -734,6 +757,7 @@ kubectl get jobs -n agent-harbor --field-selector status.successful=0
 ### S3 Storage
 
 **Bucket Structure:**
+
 ```
 s3://agent-harbor-backups/
 ├── 2026-02-08/
@@ -783,6 +807,7 @@ aws s3 ls s3://agent-harbor-backups/ --recursive | \
 ### Tenant Isolation
 
 **Critical Requirements:**
+
 1. All tenant data must be properly scoped with `tenant_id`
 2. Restore operations must not violate tenant boundaries
 3. Tenant backups should include only data for that specific tenant
@@ -808,11 +833,13 @@ scp /tmp/tenant-exports/agent_harbor_tenant_*.sql.gz \
 ### Tenant Deletion (GDPR Right to Erasure)
 
 **Before Deletion:**
+
 1. Create final backup (required for audit trail)
 2. Notify stakeholders
 3. Verify no active sessions
 
 **Deletion Process:**
+
 ```bash
 # 1. Create final backup
 ./scripts/pg-backup.sh \
@@ -880,13 +907,16 @@ psql -U agent_harbor -d agent_harbor \
 **Symptoms:** Database won't start, data corruption errors, checksum failures
 
 **Recovery Steps:**
+
 1. **Assess the damage:**
+
    ```bash
    # Try to start PostgreSQL in recovery mode
    pg_resetwal -n /var/lib/postgresql/data/pgdata
    ```
 
 2. **Restore from latest backup:**
+
    ```bash
    # Use most recent full backup
    ./scripts/pg-restore.sh \
@@ -911,7 +941,9 @@ psql -U agent_harbor -d agent_harbor \
 **Symptoms:** User reports missing data, tasks/sessions deleted accidentally
 
 **Recovery Steps:**
+
 1. **Identify the incident time:**
+
    ```sql
    SELECT * FROM audit_events
    WHERE event_type = 'data_deletion'
@@ -919,6 +951,7 @@ psql -U agent_harbor -d agent_harbor \
    ```
 
 2. **Perform PITR to just before deletion:**
+
    ```bash
    # Set target time to 5 minutes before incident
    TARGET_TIME="2026-02-09 14:25:00+00"
@@ -936,13 +969,16 @@ psql -U agent_harbor -d agent_harbor \
 **Symptoms:** All on-premise infrastructure is down
 
 **Recovery Steps:**
+
 1. **Deploy new PostgreSQL instance:**
+
    ```bash
    # Use Kubernetes in different region/zone
    kubectl apply -f deploy/kubernetes/postgres.yaml -n agent-harbor-dr
    ```
 
 2. **Restore from cloud backup:**
+
    ```bash
    export PGHOST="postgres-dr.example.com"
    ./scripts/pg-restore.sh \
@@ -953,6 +989,7 @@ psql -U agent_harbor -d agent_harbor \
    ```
 
 3. **Update application configuration:**
+
    ```bash
    # Point applications to new database
    kubectl set env deployment/agent-harbor \
@@ -971,9 +1008,11 @@ psql -U agent_harbor -d agent_harbor \
 **Symptoms:** Database encrypted or deleted, ransom note
 
 **Response Steps:**
+
 1. **Isolate affected systems immediately**
 2. **DO NOT pay ransom**
 3. **Restore from offsite backup:**
+
    ```bash
    # Use backup from before infection
    ./scripts/pg-restore.sh \
@@ -994,12 +1033,15 @@ psql -U agent_harbor -d agent_harbor \
 **Symptoms:** Unauthorized access to tenant data, tenant isolation violated
 
 **Response Steps:**
+
 1. **Isolate affected tenant:**
+
    ```sql
    UPDATE tenants SET status = 'suspended' WHERE id = 'affected-tenant'::UUID;
    ```
 
 2. **Audit access:**
+
    ```sql
    SELECT * FROM audit_events
    WHERE tenant_id = 'affected-tenant'::UUID
@@ -1008,6 +1050,7 @@ psql -U agent_harbor -d agent_harbor \
    ```
 
 3. **Restore tenant to known good state:**
+
    ```bash
    # Delete compromised data
    psql -c "DELETE FROM tenants WHERE id = 'affected-tenant'::UUID;"
@@ -1132,6 +1175,7 @@ psql -d agent_harbor_test -c "
 #### Issue: Backup fails with "pg_dump: error: connection to server failed"
 
 **Solution:**
+
 ```bash
 # Check PostgreSQL is running
 kubectl get pods -n agent-harbor | grep postgres
@@ -1149,6 +1193,7 @@ kubectl get secret postgres-backup-credentials -n agent-harbor -o yaml
 #### Issue: Restore fails with "must be owner of table"
 
 **Solution:**
+
 ```bash
 # Use --no-owner flag (already in script)
 # Or restore as superuser
@@ -1159,6 +1204,7 @@ export PGUSER=postgres
 #### Issue: WAL archiving not working
 
 **Solution:**
+
 ```bash
 # Check archive_command
 psql -c "SHOW archive_command;"
@@ -1179,6 +1225,7 @@ psql -c "SELECT * FROM pg_stat_archiver;"
 #### Issue: Backup is too large/slow
 
 **Solution:**
+
 ```bash
 # Use zstd compression (better ratio than gzip)
 ./scripts/pg-backup.sh --compression=zstd
@@ -1195,6 +1242,7 @@ pg_dump --format=directory --jobs=4 ...
 #### Issue: S3 upload fails with "Access Denied"
 
 **Solution:**
+
 ```bash
 # Verify AWS credentials
 aws sts get-caller-identity
@@ -1212,6 +1260,7 @@ aws s3 ls s3://agent-harbor-backups/
 #### Issue: Tenant restore violates isolation
 
 **Solution:**
+
 ```bash
 # The script checks for existing tenant by default
 # If you need to force restore, use:
@@ -1296,11 +1345,11 @@ The `.metadata.json` file contains:
 
 ### Compression Comparison
 
-| Method | Compression Ratio | Speed | CPU Usage |
-|--------|-------------------|-------|-----------|
-| None   | 1.0 (baseline)    | Fast  | Low       |
-| gzip   | 0.35              | Medium| Medium    |
-| zstd   | 0.30              | Fast  | Medium    |
+| Method | Compression Ratio | Speed  | CPU Usage |
+| ------ | ----------------- | ------ | --------- |
+| None   | 1.0 (baseline)    | Fast   | Low       |
+| gzip   | 0.35              | Medium | Medium    |
+| zstd   | 0.30              | Fast   | Medium    |
 
 **Recommendation**: Use zstd for best balance of compression and speed.
 

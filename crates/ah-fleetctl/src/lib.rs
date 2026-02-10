@@ -12,9 +12,7 @@ use ah_domain_types::{
     FenceMetadata, OperatingSystem, PathMetadata, RunEverywhereOutcome, RunEverywhereRequest,
     TargetSelector, TransportMethod,
 };
-use ah_followerd::{
-    EnrollmentRecord, execute_mock, host_from_config, parse_tag, stub_fence,
-};
+use ah_followerd::{EnrollmentRecord, execute_mock, host_from_config, parse_tag, stub_fence};
 use ah_logging::CliLoggingArgs;
 use ah_ssh_bridge::SshTarget;
 use anyhow::Result;

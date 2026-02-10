@@ -30,31 +30,39 @@
 #
 # See specs/Public/Multi-Tenant-Access-Point.status.org M10 for design details.
 
-{ config, lib, pkgs, ... }:
+{
+  config,
+  lib,
+  pkgs,
+  ...
+}:
 
 let
   cfg = config.services.agent-harbor.load-balancer;
 
   # Generate upstream backend configuration
   # See: https://nginx.org/en/docs/http/ngx_http_upstream_module.html
-  upstreamConfig = let
-    # Format backend entries with health check parameters
-    backendEntries = lib.concatMapStringsSep "\n    " (backend:
-      "server ${backend.address}:${toString backend.port} max_fails=${toString cfg.healthCheck.unhealthyThreshold} fail_timeout=${cfg.healthCheck.timeout};"
-    ) cfg.backends;
-  in ''
-    upstream agent_harbor_backend {
-      ${if cfg.stickySession.enable then "ip_hash;" else ""}
+  upstreamConfig =
+    let
+      # Format backend entries with health check parameters
+      backendEntries = lib.concatMapStringsSep "\n    " (
+        backend:
+        "server ${backend.address}:${toString backend.port} max_fails=${toString cfg.healthCheck.unhealthyThreshold} fail_timeout=${cfg.healthCheck.timeout};"
+      ) cfg.backends;
+    in
+    ''
+      upstream agent_harbor_backend {
+        ${if cfg.stickySession.enable then "ip_hash;" else ""}
 
-      # Backend servers with health check parameters
-      ${backendEntries}
+        # Backend servers with health check parameters
+        ${backendEntries}
 
-      # Connection keepalive for better performance
-      keepalive 32;
-      keepalive_requests 100;
-      keepalive_timeout 60s;
-    }
-  '';
+        # Connection keepalive for better performance
+        keepalive 32;
+        keepalive_requests 100;
+        keepalive_timeout 60s;
+      }
+    '';
 
   # Generate rate limiting zone configuration
   # See: https://nginx.org/en/docs/http/ngx_http_limit_req_module.html
@@ -133,34 +141,39 @@ let
     ${upstreamConfig}
 
     server {
-      ${if cfg.tls.enable then ''
-        listen 443 ssl http2;
-        listen [::]:443 ssl http2;
+      ${
+        if cfg.tls.enable then
+          ''
+            listen 443 ssl http2;
+            listen [::]:443 ssl http2;
 
-        # TLS certificate configuration
-        ssl_certificate ${config.security.acme.certs.${cfg.domain}.directory}/fullchain.pem;
-        ssl_certificate_key ${config.security.acme.certs.${cfg.domain}.directory}/key.pem;
-        ssl_trusted_certificate ${config.security.acme.certs.${cfg.domain}.directory}/chain.pem;
+            # TLS certificate configuration
+            ssl_certificate ${config.security.acme.certs.${cfg.domain}.directory}/fullchain.pem;
+            ssl_certificate_key ${config.security.acme.certs.${cfg.domain}.directory}/key.pem;
+            ssl_trusted_certificate ${config.security.acme.certs.${cfg.domain}.directory}/chain.pem;
 
-        # TLS protocol and cipher configuration
-        ssl_protocols ${cfg.tls.minVersion} TLSv1.3;
-        ssl_ciphers ${cfg.tls.ciphers};
-        ssl_prefer_server_ciphers on;
+            # TLS protocol and cipher configuration
+            ssl_protocols ${cfg.tls.minVersion} TLSv1.3;
+            ssl_ciphers ${cfg.tls.ciphers};
+            ssl_prefer_server_ciphers on;
 
-        # TLS session optimization
-        ssl_session_cache shared:SSL:10m;
-        ssl_session_timeout 10m;
-        ssl_session_tickets off;
+            # TLS session optimization
+            ssl_session_cache shared:SSL:10m;
+            ssl_session_timeout 10m;
+            ssl_session_tickets off;
 
-        # OCSP stapling for improved TLS performance
-        ssl_stapling on;
-        ssl_stapling_verify on;
-        resolver 8.8.8.8 8.8.4.4 valid=300s;
-        resolver_timeout 5s;
-      '' else ''
-        listen 80;
-        listen [::]:80;
-      ''}
+            # OCSP stapling for improved TLS performance
+            ssl_stapling on;
+            ssl_stapling_verify on;
+            resolver 8.8.8.8 8.8.4.4 valid=300s;
+            resolver_timeout 5s;
+          ''
+        else
+          ''
+            listen 80;
+            listen [::]:80;
+          ''
+      }
 
       server_name ${cfg.domain};
 
@@ -234,7 +247,8 @@ let
     ''}
   '';
 
-in {
+in
+{
   options.services.agent-harbor.load-balancer = {
     enable = lib.mkEnableOption "Agent Harbor Load Balancer (nginx reverse proxy)";
 
@@ -252,25 +266,33 @@ in {
     };
 
     backends = lib.mkOption {
-      type = lib.types.listOf (lib.types.submodule {
-        options = {
-          address = lib.mkOption {
-            type = lib.types.str;
-            example = "127.0.0.1";
-            description = "Backend server IP address or hostname";
-          };
+      type = lib.types.listOf (
+        lib.types.submodule {
+          options = {
+            address = lib.mkOption {
+              type = lib.types.str;
+              example = "127.0.0.1";
+              description = "Backend server IP address or hostname";
+            };
 
-          port = lib.mkOption {
-            type = lib.types.port;
-            example = 8080;
-            description = "Backend server port";
+            port = lib.mkOption {
+              type = lib.types.port;
+              example = 8080;
+              description = "Backend server port";
+            };
           };
-        };
-      });
-      default = [];
+        }
+      );
+      default = [ ];
       example = [
-        { address = "127.0.0.1"; port = 8080; }
-        { address = "127.0.0.1"; port = 8081; }
+        {
+          address = "127.0.0.1";
+          port = 8080;
+        }
+        {
+          address = "127.0.0.1";
+          port = 8081;
+        }
       ];
       description = ''
         List of backend Agent Harbor access point servers.
@@ -510,7 +532,10 @@ in {
       };
 
       minVersion = lib.mkOption {
-        type = lib.types.enum [ "TLSv1.2" "TLSv1.3" ];
+        type = lib.types.enum [
+          "TLSv1.2"
+          "TLSv1.3"
+        ];
         default = "TLSv1.2";
         description = ''
           Minimum TLS protocol version.
@@ -689,7 +714,7 @@ in {
     # Assertions for configuration validation
     assertions = [
       {
-        assertion = cfg.backends != [];
+        assertion = cfg.backends != [ ];
         message = ''
           Load balancer requires at least one backend server.
 
@@ -782,29 +807,31 @@ in {
         sslCiphers = lib.mkIf cfg.tls.enable cfg.tls.ciphers;
 
         # Additional SSL settings
-        extraConfig = lib.mkIf cfg.tls.enable ''
-          ssl_prefer_server_ciphers on;
-          ssl_session_cache shared:SSL:10m;
-          ssl_session_timeout 10m;
-          ssl_session_tickets off;
-          ssl_stapling on;
-          ssl_stapling_verify on;
-          resolver 8.8.8.8 8.8.4.4 valid=300s;
-          resolver_timeout 5s;
-        '' + ''
-          # Security headers
-          ${securityHeadersConfig}
+        extraConfig =
+          lib.mkIf cfg.tls.enable ''
+            ssl_prefer_server_ciphers on;
+            ssl_session_cache shared:SSL:10m;
+            ssl_session_timeout 10m;
+            ssl_session_tickets off;
+            ssl_stapling on;
+            ssl_stapling_verify on;
+            resolver 8.8.8.8 8.8.4.4 valid=300s;
+            resolver_timeout 5s;
+          ''
+          + ''
+            # Security headers
+            ${securityHeadersConfig}
 
-          # Request size limits
-          client_max_body_size ${cfg.clientMaxBodySize};
-          client_body_buffer_size 128k;
+            # Request size limits
+            client_max_body_size ${cfg.clientMaxBodySize};
+            client_body_buffer_size 128k;
 
-          ${lib.optionalString cfg.rateLimit.enable ''
-            # Apply rate limiting
-            limit_req zone=${cfg.rateLimit.zoneName} burst=${toString cfg.rateLimit.burst} nodelay;
-            limit_conn addr 10;
-          ''}
-        '';
+            ${lib.optionalString cfg.rateLimit.enable ''
+              # Apply rate limiting
+              limit_req zone=${cfg.rateLimit.zoneName} burst=${toString cfg.rateLimit.burst} nodelay;
+              limit_conn addr 10;
+            ''}
+          '';
 
         locations = {
           # Health check endpoint (bypasses rate limiting)
@@ -890,12 +917,22 @@ in {
     };
 
     # Open firewall ports
-    networking.firewall.allowedTCPPorts =
-      (if cfg.tls.enable then [ 80 443 ] else [ 80 ]);
+    networking.firewall.allowedTCPPorts = (
+      if cfg.tls.enable then
+        [
+          80
+          443
+        ]
+      else
+        [ 80 ]
+    );
 
     # Ensure required packages are available
-    environment.systemPackages = with pkgs; [
-      nginx
-    ] ++ lib.optional cfg.monitoring.enable pkgs.prometheus-nginx-exporter;
+    environment.systemPackages =
+      with pkgs;
+      [
+        nginx
+      ]
+      ++ lib.optional cfg.monitoring.enable pkgs.prometheus-nginx-exporter;
   };
 }

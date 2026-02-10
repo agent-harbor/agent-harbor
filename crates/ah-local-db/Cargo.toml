@@ -25,4 +25,15 @@ tracing = { workspace = true }
 uuid = { workspace = true }
 
 # Database abstraction layer with support for both SQLite and PostgreSQL
-sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls", "sqlite", "postgres", "macros", "chrono", "uuid", "json", "any", "migrate"] }
+sqlx = { version = "0.8", default-features = false, features = [
+  "runtime-tokio",
+  "tls-rustls",
+  "sqlite",
+  "postgres",
+  "macros",
+  "chrono",
+  "uuid",
+  "json",
+  "any",
+  "migrate",
+] }

@@ -7,6 +7,7 @@ access point. It replaces the existing 9-migration schema with a clean, unified 
 that reflects actual software requirements.
 
 **Key Changes:**
+
 - Add `tenant_id` to all tables from the start
 - Properly track AHR recordings with metadata
 - Support full-text and semantic search via extracted content (not raw event duplication)
@@ -54,12 +55,12 @@ INSERT INTO tenants (id, name, slug, status) VALUES
 
 The system supports two deployment modes configured via `deployment_mode` setting:
 
-| Mode | Default For | Authentication | Tenant Resolution |
-|------|-------------|----------------|-------------------|
-| `single_user` | SQLite | None required | Always tenant zero |
-| `multi_tenant` | PostgreSQL | JWT required | From JWT claims |
+| Mode           | Default For | Authentication | Tenant Resolution  |
+| -------------- | ----------- | -------------- | ------------------ |
+| `single_user`  | SQLite      | None required  | Always tenant zero |
+| `multi_tenant` | PostgreSQL  | JWT required   | From JWT claims    |
 
-**Safety Guardrail:** In single-user mode, unauthenticated requests are *always*
+**Safety Guardrail:** In single-user mode, unauthenticated requests are _always_
 assigned to tenant zero (`00000000-0000-0000-0000-000000000000`). There is no way
 to access other tenants without JWT authentication. This ensures that even if
 other tenants exist in the database, they remain protected.
@@ -306,12 +307,12 @@ reindex_on_startup = false     # Rebuild indexes on server start
 
 **Strategy options:**
 
-| Strategy | FTS | Embeddings | Storage | Use case |
-|----------|-----|------------|---------|----------|
-| `disabled` | No | No | None | Minimal deployments, privacy |
-| `minimal` | Task prompts only | No | Tiny | Basic findability |
-| `lightweight` | Summary + keywords | Optional | Small | Balanced |
-| `full` | All content types | Optional | Larger | Maximum searchability |
+| Strategy      | FTS                | Embeddings | Storage | Use case                     |
+| ------------- | ------------------ | ---------- | ------- | ---------------------------- |
+| `disabled`    | No                 | No         | None    | Minimal deployments, privacy |
+| `minimal`     | Task prompts only  | No         | Tiny    | Basic findability            |
+| `lightweight` | Summary + keywords | Optional   | Small   | Balanced                     |
+| `full`        | All content types  | Optional   | Larger  | Maximum searchability        |
 
 When `strategy = disabled`, the search columns and tables are not populated
 (but may still exist in schema for future enablement).
@@ -349,11 +350,11 @@ CREATE INDEX idx_sessions_keywords ON sessions USING GIN(search_keywords);
 
 **Lightweight search fields:**
 
-| Field | Source | Example |
-|-------|--------|---------|
-| `search_summary` | AI-generated or heuristic | "Fixed auth bug by adding null check to middleware" |
-| `search_keywords` | Extracted from content | `["auth", "typescript", "npm", "test-failure", "src/auth.ts"]` |
-| `search_vector` | Auto-generated | tsvector for FTS |
+| Field             | Source                    | Example                                                        |
+| ----------------- | ------------------------- | -------------------------------------------------------------- |
+| `search_summary`  | AI-generated or heuristic | "Fixed auth bug by adding null check to middleware"            |
+| `search_keywords` | Extracted from content    | `["auth", "typescript", "npm", "test-failure", "src/auth.ts"]` |
+| `search_vector`   | Auto-generated            | tsvector for FTS                                               |
 
 #### 8b. Full Search (Option A) - Detailed content extraction
 
@@ -396,14 +397,14 @@ CREATE INDEX idx_session_search_type ON session_search_content(tenant_id, conten
 
 **Content types extracted:**
 
-| content_type | Source | Example content |
-|--------------|--------|-----------------|
-| `prompt` | Task prompt | "Fix the authentication bug in login.ts" |
-| `command` | Shell commands from PTY | "npm test", "git commit -m '...'" |
-| `tool_call` | Agent tool invocations | "Read file: src/auth.ts" |
-| `error` | Error messages | "TypeError: Cannot read property..." |
-| `file_change` | Files modified | "Modified: src/auth.ts (+15, -3)" |
-| `summary` | Periodic AI summary | "Completed test fixes, moving to build" |
+| content_type  | Source                  | Example content                          |
+| ------------- | ----------------------- | ---------------------------------------- |
+| `prompt`      | Task prompt             | "Fix the authentication bug in login.ts" |
+| `command`     | Shell commands from PTY | "npm test", "git commit -m '...'"        |
+| `tool_call`   | Agent tool invocations  | "Read file: src/auth.ts"                 |
+| `error`       | Error messages          | "TypeError: Cannot read property..."     |
+| `file_change` | Files modified          | "Modified: src/auth.ts (+15, -3)"        |
+| `summary`     | Periodic AI summary     | "Completed test fixes, moving to build"  |
 
 #### 8c. Session Embeddings (shared by both strategies)
 
@@ -448,12 +449,12 @@ CREATE INDEX idx_session_embeddings_type ON session_embeddings(tenant_id, chunk_
 
 **Chunking strategy:**
 
-| chunk_type | Description | Typical size |
-|------------|-------------|--------------|
-| `prompt` | Task prompt and context | 1 chunk |
+| chunk_type        | Description                | Typical size     |
+| ----------------- | -------------------------- | ---------------- |
+| `prompt`          | Task prompt and context    | 1 chunk          |
 | `activity_window` | Rolling window of activity | ~500 tokens each |
-| `summary` | Periodic or final summary | 1-3 chunks |
-| `tool_sequence` | Sequence of tool calls | Variable |
+| `summary`         | Periodic or final summary  | 1-3 chunks       |
+| `tool_sequence`   | Sequence of tool calls     | Variable         |
 
 **Semantic search query example:**
 
@@ -470,14 +471,14 @@ LIMIT 10;
 
 ### Search Strategy Comparison
 
-| Aspect | Lightweight (D) | Full (A) |
-|--------|-----------------|----------|
-| Storage overhead | Minimal | Higher |
-| Query precision | Session-level | Content-level |
-| Seek to position | No | Yes (via ts_ns) |
-| Filter by content type | No | Yes |
-| Setup complexity | Simple | More complex |
-| Best for | Quick deployment, smaller scale | Large deployments, precise search |
+| Aspect                 | Lightweight (D)                 | Full (A)                          |
+| ---------------------- | ------------------------------- | --------------------------------- |
+| Storage overhead       | Minimal                         | Higher                            |
+| Query precision        | Session-level                   | Content-level                     |
+| Seek to position       | No                              | Yes (via ts_ns)                   |
+| Filter by content type | No                              | Yes                               |
+| Setup complexity       | Simple                          | More complex                      |
+| Best for               | Quick deployment, smaller scale | Large deployments, precise search |
 
 Both strategies use `session_embeddings` for semantic search.
 
@@ -592,22 +593,22 @@ CREATE INDEX idx_executors_os ON executors(tenant_id, os);
 
 The following tables from the current schema are **dropped**:
 
-| Table | Reason |
-|-------|--------|
-| `agents` | Agent config now embedded in `tasks.agent_config` JSON |
-| `runtimes` | Runtime config now embedded in `tasks.runtime_config` JSON |
-| `events` | Raw events stay in AHR files; search content extracted to `session_search_content` |
-| `kv` | Completely unused, no references found in codebase |
-| `task_launch_params` | Merged into `tasks` table |
-| `schema_migrations` | Use sqlx migrations instead |
+| Table                | Reason                                                                             |
+| -------------------- | ---------------------------------------------------------------------------------- |
+| `agents`             | Agent config now embedded in `tasks.agent_config` JSON                             |
+| `runtimes`           | Runtime config now embedded in `tasks.runtime_config` JSON                         |
+| `events`             | Raw events stay in AHR files; search content extracted to `session_search_content` |
+| `kv`                 | Completely unused, no references found in codebase                                 |
+| `task_launch_params` | Merged into `tasks` table                                                          |
+| `schema_migrations`  | Use sqlx migrations instead                                                        |
 
 ### Preserved Tables (with modifications)
 
-| Table | Status |
-|-------|--------|
-| `repos` | Kept - organizational structure, tenant-scoped |
-| `workspaces` | Kept - organizational structure, tenant-scoped |
-| `drafts` | Kept separate - ORM mapping simplicity |
+| Table          | Status                                               |
+| -------------- | ---------------------------------------------------- |
+| `repos`        | Kept - organizational structure, tenant-scoped       |
+| `workspaces`   | Kept - organizational structure, tenant-scoped       |
+| `drafts`       | Kept separate - ORM mapping simplicity               |
 | `fs_snapshots` | Kept - essential for Agent Time-Travel, restructured |
 
 ## Migration Strategy
@@ -648,6 +649,7 @@ impl ShardedDatabase {
 ```
 
 Shard assignment strategies:
+
 1. **Hash-based**: `shard_id = hash(tenant_id) % num_shards`
 2. **Directory-based**: Lookup table in a coordination database
 3. **Range-based**: Tenant ID ranges per shard
@@ -666,18 +668,19 @@ All tables have `(tenant_id, ...)` composite indexes to ensure:
 
 Estimated row counts per tenant per month:
 
-| Table | Rows/Tenant/Month | Retention |
-|-------|-------------------|-----------|
-| tasks | ~100-1000 | Indefinite |
-| sessions | ~100-1000 | Indefinite |
-| session_events | ~10K-100K | 90 days |
-| recordings | ~100-1000 | Indefinite (files may archive) |
-| recording_snapshots | ~1K-10K | Matches recording |
-| feedback_requests | ~10-100 | Indefinite |
-| audit_events | ~100K-1M | 30 days |
-| executors | ~1-100 | Indefinite |
+| Table               | Rows/Tenant/Month | Retention                      |
+| ------------------- | ----------------- | ------------------------------ |
+| tasks               | ~100-1000         | Indefinite                     |
+| sessions            | ~100-1000         | Indefinite                     |
+| session_events      | ~10K-100K         | 90 days                        |
+| recordings          | ~100-1000         | Indefinite (files may archive) |
+| recording_snapshots | ~1K-10K           | Matches recording              |
+| feedback_requests   | ~10-100           | Indefinite                     |
+| audit_events        | ~100K-1M          | 30 days                        |
+| executors           | ~1-100            | Indefinite                     |
 
 Retention policies:
+
 - `session_events`: Archive or delete after 90 days
 - `audit_events`: Delete after 30 days (or archive to cold storage)
 - `recordings`: Archive files to S3/GCS, keep metadata

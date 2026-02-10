@@ -19,7 +19,10 @@
 # Or run interactively:
 #   nix run .#checks.x86_64-linux.ah-postgresql-test.driverInteractive
 
-{ pkgs ? import <nixpkgs> { }, system ? builtins.currentSystem }:
+{
+  pkgs ? import <nixpkgs> { },
+  system ? builtins.currentSystem,
+}:
 
 let
   # Import the nixosTest function from nixpkgs
@@ -72,7 +75,8 @@ let
     echo "Schema verification passed!"
   '';
 
-in makeTest {
+in
+makeTest {
   name = "agent-harbor-postgresql";
 
   meta = with pkgs.lib; {
@@ -82,116 +86,124 @@ in makeTest {
 
   nodes = {
     # Test basic PostgreSQL setup
-    basic = { config, pkgs, ... }: {
-      imports = [ ../ah-postgresql.nix ];
+    basic =
+      { config, pkgs, ... }:
+      {
+        imports = [ ../ah-postgresql.nix ];
 
-      services.agent-harbor.postgresql = {
-        enable = true;
-        database = {
-          name = "agent_harbor";
-          user = "agent-harbor";
-          maxConnections = 100;
-          # Disable SSL for basic test (no certificates configured)
-          enableSSL = false;
+        services.agent-harbor.postgresql = {
+          enable = true;
+          database = {
+            name = "agent_harbor";
+            user = "agent-harbor";
+            maxConnections = 100;
+            # Disable SSL for basic test (no certificates configured)
+            enableSSL = false;
+          };
         };
       };
-    };
 
     # Test PostgreSQL with PgBouncer connection pooling
-    withPgbouncer = { config, pkgs, ... }: {
-      imports = [ ../ah-postgresql.nix ];
+    withPgbouncer =
+      { config, pkgs, ... }:
+      {
+        imports = [ ../ah-postgresql.nix ];
 
-      services.agent-harbor.postgresql = {
-        enable = true;
-        database = {
-          maxConnections = 200;
-          sharedBuffers = "2GB";
-          effectiveCacheSize = "6GB";
-          # Disable SSL for test (no certificates configured)
-          enableSSL = false;
-        };
-        pgbouncer = {
+        services.agent-harbor.postgresql = {
           enable = true;
-          poolMode = "transaction";
-          maxClientConn = 1000;
-          defaultPoolSize = 20;
+          database = {
+            maxConnections = 200;
+            sharedBuffers = "2GB";
+            effectiveCacheSize = "6GB";
+            # Disable SSL for test (no certificates configured)
+            enableSSL = false;
+          };
+          pgbouncer = {
+            enable = true;
+            poolMode = "transaction";
+            maxClientConn = 1000;
+            defaultPoolSize = 20;
+          };
         };
       };
-    };
 
     # Test PostgreSQL with backups and monitoring
-    production = { config, pkgs, ... }: {
-      imports = [ ../ah-postgresql.nix ];
+    production =
+      { config, pkgs, ... }:
+      {
+        imports = [ ../ah-postgresql.nix ];
 
-      services.agent-harbor.postgresql = {
-        enable = true;
-        database = {
-          maxConnections = 200;
-          sharedBuffers = "4GB";
-          effectiveCacheSize = "12GB";
-          workMem = "64MB";
-          maintenanceWorkMem = "512MB";
-          # Disable SSL for test (no certificates configured)
-          enableSSL = false;
-        };
-        pgbouncer = {
+        services.agent-harbor.postgresql = {
           enable = true;
-          poolMode = "transaction";
-          maxClientConn = 1000;
-          defaultPoolSize = 20;
-        };
-        backup = {
-          enable = true;
-          retentionFull = 2;
-          retentionDiff = 7;
-          # Disable encryption for test (no passphrase configured)
-          encryption.enable = false;
-        };
-        monitoring = {
-          enable = true;
-          port = 9187;
+          database = {
+            maxConnections = 200;
+            sharedBuffers = "4GB";
+            effectiveCacheSize = "12GB";
+            workMem = "64MB";
+            maintenanceWorkMem = "512MB";
+            # Disable SSL for test (no certificates configured)
+            enableSSL = false;
+          };
+          pgbouncer = {
+            enable = true;
+            poolMode = "transaction";
+            maxClientConn = 1000;
+            defaultPoolSize = 20;
+          };
+          backup = {
+            enable = true;
+            retentionFull = 2;
+            retentionDiff = 7;
+            # Disable encryption for test (no passphrase configured)
+            encryption.enable = false;
+          };
+          monitoring = {
+            enable = true;
+            port = 9187;
+          };
         };
       };
-    };
 
     # Test PostgreSQL with SSL/TLS
-    withSSL = { config, pkgs, ... }: {
-      imports = [ ../ah-postgresql.nix ];
+    withSSL =
+      { config, pkgs, ... }:
+      {
+        imports = [ ../ah-postgresql.nix ];
 
-      # Generate self-signed certificate for testing
-      # In production, use real certificates from Let's Encrypt
-      systemd.services.generate-ssl-cert = {
-        description = "Generate self-signed SSL certificate for testing";
-        before = [ "postgresql.service" ];
-        wantedBy = [ "postgresql.service" ];
-        serviceConfig = {
-          Type = "oneshot";
-          RemainAfterExit = true;
+        # Generate self-signed certificate for testing
+        # In production, use real certificates from Let's Encrypt
+        systemd.services.generate-ssl-cert = {
+          description = "Generate self-signed SSL certificate for testing";
+          before = [ "postgresql.service" ];
+          wantedBy = [ "postgresql.service" ];
+          serviceConfig = {
+            Type = "oneshot";
+            RemainAfterExit = true;
+          };
+          script = ''
+            mkdir -p /var/lib/postgresql/ssl
+            cd /var/lib/postgresql/ssl
+
+            if [ ! -f server.key ]; then
+              ${pkgs.openssl}/bin/openssl req -new -x509 -days 365 -nodes -text \
+                -out server.crt \
+                -keyout server.key \
+                -subj "/CN=localhost"
+              chmod 600 server.key
+              chown postgres:postgres server.key server.crt
+            fi
+          '';
         };
-        script = ''
-          mkdir -p /var/lib/postgresql/ssl
-          cd /var/lib/postgresql/ssl
 
-          if [ ! -f server.key ]; then
-            ${pkgs.openssl}/bin/openssl req -new -x509 -days 365 -nodes -text \
-              -out server.crt \
-              -keyout server.key \
-              -subj "/CN=localhost"
-            chmod 600 server.key
-            chown postgres:postgres server.key server.crt
-          fi
-        '';
-      };
-
-      services.agent-harbor.postgresql = {
-        enable = true;
-        database = {
-          enableSSL = true;
-          sslCert = "/var/lib/postgresql/ssl/server.crt";
-          sslKey = "/var/lib/postgresql/ssl/server.key";
+        services.agent-harbor.postgresql = {
+          enable = true;
+          database = {
+            enableSSL = true;
+            sslCert = "/var/lib/postgresql/ssl/server.crt";
+            sslKey = "/var/lib/postgresql/ssl/server.key";
+          };
         };
       };
-    };
   };
 
   testScript = ''

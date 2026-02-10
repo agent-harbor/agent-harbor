@@ -19,7 +19,7 @@ This security review evaluates the NixOS module for Agent Harbor Observability S
 
 **Findings:**
 
-#### Prometheus Configuration (lines 1111-1265):
+#### Prometheus Configuration (lines 1111-1265)
 
 ```nix
 services.prometheus = lib.mkIf cfg.prometheus.enable {
@@ -31,6 +31,7 @@ services.prometheus = lib.mkIf cfg.prometheus.enable {
 ```
 
 **✅ GOOD DEFAULTS:**
+
 - Prometheus port defaults to 9090 (standard port)
 - NixOS prometheus module binds to localhost by default
 - No explicit public binding configured
@@ -66,7 +67,7 @@ assertions = [
 ];
 ```
 
-#### Loki Configuration (lines 1340-1363):
+#### Loki Configuration (lines 1340-1363)
 
 ```nix
 systemd.services.loki = lib.mkIf cfg.loki.enable {
@@ -85,7 +86,7 @@ systemd.services.loki = lib.mkIf cfg.loki.enable {
 
 ```yaml
 server:
-  http_listen_port: ${toString cfg.loki.port}  # Default: 3100
+  http_listen_port: ${toString cfg.loki.port} # Default: 3100
   grpc_listen_port: 9096
 ```
 
@@ -102,7 +103,7 @@ server:
   grpc_listen_port: 9096
 ```
 
-#### Tempo Configuration (lines 1415-1438):
+#### Tempo Configuration (lines 1415-1438)
 
 ```nix
 systemd.services.tempo = lib.mkIf cfg.tempo.enable {
@@ -119,7 +120,7 @@ systemd.services.tempo = lib.mkIf cfg.tempo.enable {
 
 ```yaml
 server:
-  http_listen_port: ${toString cfg.tempo.port}  # Default: 3200
+  http_listen_port: ${toString cfg.tempo.port} # Default: 3200
 ```
 
 **⚠️ CONCERN:** Same as Loki - no explicit localhost binding.
@@ -151,7 +152,7 @@ prometheus_status = basic.succeed("curl -s http://localhost:9090/-/healthy")
 
 **Findings:**
 
-#### Grafana Configuration (lines 1269-1323):
+#### Grafana Configuration (lines 1269-1323)
 
 ```nix
 services.grafana = lib.mkIf cfg.grafana.enable {
@@ -180,6 +181,7 @@ services.grafana = lib.mkIf cfg.grafana.enable {
 ```
 
 **✅ EXCELLENT:**
+
 - Admin user configurable (line 1282)
 - Admin password loaded from file (line 1283-1284)
 - Analytics and telemetry disabled (lines 1287-1290)
@@ -187,6 +189,7 @@ services.grafana = lib.mkIf cfg.grafana.enable {
 **❌ CRITICAL ISSUE:** No explicit `auth.anonymous.enabled = false` setting
 
 **Grafana Default Behavior:**
+
 - By default, Grafana DOES require authentication
 - BUT: NixOS Grafana module may override this
 - No explicit configuration means relying on defaults
@@ -210,6 +213,7 @@ adminPasswordFile = lib.mkOption {
 ```
 
 **⚠️ SECURITY ISSUE:**
+
 - If `adminPasswordFile` is null (default), Grafana generates random password
 - Password logged to systemd journal (world-readable by default)
 - No warning about insecure default
@@ -226,6 +230,7 @@ dashboards.settings.providers = [{
 ```
 
 **❌ MISSING:** No configuration for dashboard permissions:
+
 - No `options.foldersFromFilesStructure = true`
 - No `editable = false` setting
 - No folder permissions configuration
@@ -250,6 +255,7 @@ systemd.tmpfiles.rules = lib.mkIf cfg.grafana.enable (
 **✅ GOOD:** Dashboard directory owned by grafana user (line 1328)
 
 **⚠️ CONCERN:** Directory mode 0755 is world-readable (line 1328)
+
 - Dashboards readable by all users on system
 - Could expose dashboard configuration details
 - Not a critical issue since dashboards contain queries, not secrets
@@ -268,6 +274,7 @@ basic.succeed("test -f /etc/grafana/provisioning/datasources/datasources.yaml")
 ```
 
 **❌ TEST GAPS:**
+
 - No test for authentication enforcement (should fail without credentials)
 - No test for anonymous access disabled
 - No test for dashboard edit permissions
@@ -341,7 +348,7 @@ assertions = [
 
 **Findings:**
 
-#### Promtail Configuration (lines 591-645):
+#### Promtail Configuration (lines 591-645)
 
 ```yaml
 scrape_configs:
@@ -363,6 +370,7 @@ scrape_configs:
 ```
 
 **✅ EXCELLENT:**
+
 - Only extracts metadata labels (unit, host, priority)
 - Does NOT extract log message content as labels
 - Log messages stored in Loki, not exposed as metrics
@@ -381,6 +389,7 @@ scrape_configs:
 ```
 
 **✅ GOOD:**
+
 - Static labels only (job name)
 - No dynamic extraction from log content
 - Log file path specified, not log content
@@ -389,12 +398,14 @@ scrape_configs:
 
 **What logs contain:**
 From access point implementation (assumed based on dashboard queries):
+
 - HTTP requests: method, status, path
 - Request duration
 - Active connections
 - Tenant IDs (from metrics dashboard, line 235)
 
 **Potential sensitive data in logs:**
+
 1. **Tenant IDs:** Visible in logs, but necessary for multi-tenant operations
 2. **Request paths:** Could contain task IDs, which may be sensitive
 3. **Error messages:** Could contain stack traces with data
@@ -404,8 +415,8 @@ From access point implementation (assumed based on dashboard queries):
 
 ```yaml
 limits_config:
-  retention_period: ${toString cfg.loki.retentionDays}d  # Default: 7 days
-  max_query_length: 0h  # No limit
+  retention_period: ${toString cfg.loki.retentionDays}d # Default: 7 days
+  max_query_length: 0h # No limit
   max_query_lookback: ${toString cfg.loki.retentionDays}d
 
 chunk_store_config:
@@ -417,6 +428,7 @@ table_manager:
 ```
 
 **✅ EXCELLENT:**
+
 - Retention enabled and enforced (line 577)
 - Default 7 days (line 569) - reasonable for observability
 - Configurable per deployment needs
@@ -429,12 +441,14 @@ auth_enabled: false
 ```
 
 **❌ CRITICAL ISSUE:**
+
 - Loki has no authentication enabled
 - ANY service on localhost can query ALL logs
 - Logs from all tenants accessible without authorization
 - **Violates tenant isolation principle**
 
 **Impact:**
+
 - If Loki is accessible to access point services, one tenant's logs could be queried by another tenant's context
 - If Loki is exposed externally (firewall misconfiguration), all logs are public
 - No multi-tenancy support in Loki configuration
@@ -451,6 +465,7 @@ common:
 ```
 
 **✅ GOOD:**
+
 - Logs stored on local filesystem
 - State directory protected by systemd (line 1354-1355):
 
@@ -473,6 +488,7 @@ ReadWritePaths = [ "/var/lib/loki" ];
 ```
 
 **✅ EXCELLENT:**
+
 - Service runs as dedicated `loki` user (line 1347)
 - Systemd hardening applied
 - Read-write access limited to data directory
@@ -516,7 +532,7 @@ server:
 
 limits_config:
   # Per-tenant limits
-  ingestion_rate_mb: 10  # MB/s per tenant
+  ingestion_rate_mb: 10 # MB/s per tenant
   ingestion_burst_size_mb: 20
 
   # Retention
@@ -557,7 +573,7 @@ assertions = [
 
 **Findings:**
 
-#### Tenant Activity Dashboard (lines 218-273):
+#### Tenant Activity Dashboard (lines 218-273)
 
 ```nix
 tenantActivityDashboard = pkgs.writeText "tenant-activity-dashboard.json" (builtins.toJSON {
@@ -601,6 +617,7 @@ tenantActivityDashboard = pkgs.writeText "tenant-activity-dashboard.json" (built
 ```
 
 **❌ CRITICAL SECURITY ISSUE:**
+
 - Tenant IDs exposed in dashboard legends
 - All authenticated Grafana users can see ALL tenant IDs
 - Request rates per tenant visible to everyone
@@ -608,12 +625,14 @@ tenantActivityDashboard = pkgs.writeText "tenant-activity-dashboard.json" (built
 - Rate limiting data per tenant visible to everyone
 
 **Privacy Violations:**
+
 1. **Tenant Enumeration:** Attacker can discover all tenant IDs
 2. **Activity Profiling:** Attacker can see which tenants are active
 3. **Competitive Intelligence:** One tenant can see competitors' usage patterns
 4. **Capacity Planning Leak:** Tenants can infer infrastructure capacity from others' usage
 
 **Example Attack Scenario:**
+
 1. Malicious user gains Grafana viewer access
 2. Opens "Tenant Activity" dashboard
 3. Sees tenant IDs: `tenant_a`, `tenant_b`, `tenant_c`
@@ -635,6 +654,7 @@ accessPointDashboard = pkgs.writeText "access-point-dashboard.json" (builtins.to
 ```
 
 **✅ GOOD:** Access Point dashboard aggregates across all tenants
+
 - No tenant-specific breakdown
 - Only shows overall system metrics
 - Appropriate for operations team
@@ -693,6 +713,7 @@ scrapeConfigs = [
 **✅ GOOD:** Scrape configs don't add tenant labels at collection time
 
 **⚠️ CONCERN:** Tenant labels must be in metrics themselves (from access point)
+
 - If access point exports `ah_http_requests_total{tenant_id="..."}`, Prometheus stores it
 - No filtering or sanitization at collection time
 - Tenant data persisted for retention period (default 15 days, line 1116)
@@ -711,6 +732,7 @@ datasources.settings.datasources = [
 ```
 
 **⚠️ MISSING:** No datasource-level access controls:
+
 - No `jsonData.httpHeaderName1` for tenant filtering
 - No `secureJsonData` for per-user tenant scoping
 - All users query same Prometheus without tenant filter
@@ -806,11 +828,11 @@ def test_tenant_metrics_isolation():
 
 **Findings:**
 
-#### AlertManager Configuration (lines 691-776):
+#### AlertManager Configuration (lines 691-776)
 
 ```yaml
 route:
-  group_by: ['alertname', 'cluster', 'service']  # ← No tenant_id in grouping
+  group_by: ['alertname', 'cluster', 'service'] # ← No tenant_id in grouping
   group_wait: 10s
   group_interval: 10s
   repeat_interval: 12h
@@ -839,6 +861,7 @@ route:
 ```
 
 **✅ EXCELLENT:**
+
 - No tenant_id in notification template
 - Only includes: summary, description, severity, component
 - No sensitive data fields
@@ -873,14 +896,15 @@ Let's check if alert rule annotations contain sensitive data:
     severity: warning
     component: access-point
   annotations:
-    summary: "Agent Harbor request latency is high"
-    description: "P95 latency is {{ $value }}s (threshold: 1s)"
+    summary: 'Agent Harbor request latency is high'
+    description: 'P95 latency is {{ $value }}s (threshold: 1s)'
     runbook: |
       1. Check access point logs for errors: journalctl -u agent-harbor-access-point
       ...
 ```
 
 **✅ GOOD:**
+
 - Query aggregates across all tenants (no tenant_id filter)
 - Description shows latency value (not sensitive)
 - Runbook has generic troubleshooting steps
@@ -893,7 +917,7 @@ Let's check if alert rule annotations contain sensitive data:
     rate(ah_http_requests_total{job="access-point",status=~"5.."}[5m])
     / rate(ah_http_requests_total{job="access-point"}[5m]) > 0.01
   annotations:
-    description: "Error rate is {{ $value | humanizePercentage }} (threshold: 1%)"
+    description: 'Error rate is {{ $value | humanizePercentage }} (threshold: 1%)'
 ```
 
 **✅ GOOD:** Aggregate error rate, no tenant-specific data
@@ -909,9 +933,9 @@ Let's check if alert rule annotations contain sensitive data:
     rate(ah_http_requests_total{job="access-point",status=~"5.."}[5m])
     / rate(ah_http_requests_total{job="access-point"}[5m]) > 0.01
   labels:
-    tenant_id: "{{ $labels.tenant_id }}"  # ← Would expose tenant ID
+    tenant_id: '{{ $labels.tenant_id }}' # ← Would expose tenant ID
   annotations:
-    description: "Tenant {{ $labels.tenant_id }} error rate is {{ $value }}"
+    description: 'Tenant {{ $labels.tenant_id }} error rate is {{ $value }}'
 ```
 
 This would send tenant IDs to Slack/PagerDuty channels where other tenants could see them.
@@ -934,6 +958,7 @@ webhookUrl = lib.mkOption {
 ```
 
 **⚠️ SECURITY ISSUE:**
+
 - Webhook URL stored in plain configuration
 - URLs contain secrets (Slack webhook tokens)
 - Stored in world-readable Nix store
@@ -953,6 +978,7 @@ alertmanager = lib.mkIf cfg.alertmanager.enable {
 ```
 
 **❌ CRITICAL ISSUE:** Webhook URLs embedded in generated config file
+
 - File stored in `/nix/store/...` (world-readable)
 - AlertManager config file may also be in `/etc/alertmanager/` (check permissions)
 
@@ -1048,7 +1074,7 @@ alertmanagerConfigTemplate = pkgs.writeText "alertmanager.yml.template" ''
 
 **Findings:**
 
-#### Tempo Configuration (lines 649-687):
+#### Tempo Configuration (lines 649-687)
 
 ```yaml
 distributor:
@@ -1068,11 +1094,13 @@ distributor:
 ```
 
 **⚠️ OBSERVATION:**
+
 - Tempo configured to receive traces from multiple protocols
 - No explicit configuration for header sanitization
 - Default Tempo behavior: stores ALL trace headers
 
 **Potential Sensitive Headers:**
+
 1. `Authorization: Bearer <token>`
 2. `Cookie: session=...`
 3. `X-API-Key: ...`
@@ -1080,15 +1108,18 @@ distributor:
 5. Custom auth headers
 
 **Tempo Default Behavior:**
+
 - By default, Tempo stores ALL span attributes and tags
 - If application instruments HTTP headers as span attributes, they are stored
 - No automatic sanitization
 
 **⚠️ SECURITY CONCERN:**
+
 - If access point adds HTTP headers as trace attributes, sensitive data could be stored
 - Example: `span.SetAttribute("http.headers.authorization", authHeader)` → stored in Tempo
 
 **However:** This is an **application-level concern**, not module configuration issue
+
 - Module provides Tempo service
 - Application (access point) is responsible for what it sends to Tempo
 
@@ -1097,7 +1128,7 @@ distributor:
 ```yaml
 compactor:
   compaction:
-    block_retention: ${toString cfg.tempo.retentionDays}d  # Default: 7 days
+    block_retention: ${toString cfg.tempo.retentionDays}d # Default: 7 days
 ```
 
 **✅ GOOD:** Traces retained for limited time (default 7 days)
@@ -1139,6 +1170,7 @@ serviceConfig = {
 ```
 
 **✅ EXCELLENT:**
+
 - Dedicated `tempo` user (line 1422)
 - State directory protected (mode 0750)
 - SystemD hardening applied
@@ -1162,6 +1194,7 @@ tempo = {
 ```
 
 **✅ EXCELLENT:** Tempo disabled by default (line 1044)
+
 - Opt-in feature
 - Not exposed unless explicitly enabled
 - Reduces attack surface
@@ -1229,7 +1262,7 @@ distributor:
 
 **Findings:**
 
-#### Grafana Admin Password (lines 873-885):
+#### Grafana Admin Password (lines 873-885)
 
 ```nix
 adminPasswordFile = lib.mkOption {
@@ -1248,6 +1281,7 @@ adminPasswordFile = lib.mkOption {
 ```
 
 **❌ CRITICAL ISSUE:**
+
 - Default is `null` (no password file)
 - Grafana generates random password
 - Password logged to systemd journal
@@ -1265,10 +1299,12 @@ security = {
 ```
 
 **✅ GOOD:** Uses Grafana's `$__file{}` syntax to read password from file
+
 - Password not embedded in config
 - Only file path stored
 
 **⚠️ ISSUE:** What if `adminPasswordFile` is null?
+
 - `admin_password` not set in config
 - Grafana uses default password or generates random one
 - No warning to user about insecure configuration
@@ -1276,6 +1312,7 @@ security = {
 #### Prometheus/AlertManager Credentials
 
 **Prometheus Configuration:**
+
 - No authentication configuration in module
 - Prometheus has no built-in authentication
 - Relies on network isolation (localhost only)
@@ -1283,6 +1320,7 @@ security = {
 **✅ ACCEPTABLE:** Prometheus designed to run behind reverse proxy for auth
 
 **AlertManager Configuration:**
+
 - No authentication configuration
 - Same as Prometheus - localhost only
 
@@ -1306,6 +1344,7 @@ webhookUrl = lib.mkOption {
 ```
 
 **⚠️ ISSUE:**
+
 - Warning in description, but nothing enforces it
 - Users can (and likely will) put webhook URL directly in config
 - URL stored in Nix store (world-readable)
@@ -1507,7 +1546,7 @@ systemd.services.alertmanager.serviceConfig = {
 
 ### 8. Service Isolation and SystemD Hardening 🔒
 
-#### Loki Service (lines 1345-1363):
+#### Loki Service (lines 1345-1363)
 
 ```nix
 serviceConfig = {
@@ -1529,6 +1568,7 @@ serviceConfig = {
 ```
 
 **✅ EXCELLENT:**
+
 - Dedicated user (line 1347)
 - State directory with restricted permissions (line 1355)
 - NoNewPrivileges prevents privilege escalation
@@ -1538,6 +1578,7 @@ serviceConfig = {
 - ReadWritePaths limits writable locations
 
 **⚠️ MISSING HARDENING:**
+
 - No `ProtectKernelTunables`
 - No `ProtectKernelModules`
 - No `ProtectKernelLogs`
@@ -1547,7 +1588,7 @@ serviceConfig = {
 - No `SystemCallFilter`
 - No `CapabilityBoundingSet`
 
-#### Promtail Service (lines 1376-1402):
+#### Promtail Service (lines 1376-1402)
 
 ```nix
 serviceConfig = {
@@ -1572,23 +1613,26 @@ serviceConfig = {
 ```
 
 **✅ EXCELLENT:**
+
 - Same good hardening as Loki
 - Additional access to `/var/log` (needed for log collection)
 - Supplementary group for journal access (line 1401)
 
 **⚠️ SECURITY CONSIDERATION:**
+
 - Promtail can read ALL logs in `/var/log`
 - Promtail can read ALL journal entries
 - Necessary for functionality, but broad access
 - **Compromise of Promtail = access to all logs**
 
-#### Tempo Service (lines 1420-1438):
+#### Tempo Service (lines 1420-1438)
 
 **✅ EXCELLENT:** Same hardening as Loki/Promtail
 
 #### Grafana Service
 
 **⚠️ NOT EXPLICITLY CONFIGURED:**
+
 - Uses NixOS Grafana module defaults
 - Module likely applies some hardening, but not visible in our config
 - Should verify NixOS Grafana module has appropriate hardening
@@ -1596,6 +1640,7 @@ serviceConfig = {
 #### Prometheus Service
 
 **⚠️ NOT EXPLICITLY CONFIGURED:**
+
 - Uses NixOS Prometheus module defaults
 - Same concern as Grafana
 
@@ -1635,6 +1680,7 @@ systemd.services.prometheus.serviceConfig = {
 #### Dashboard JSON Files (lines 59-342)
 
 All dashboards generated as JSON in Nix store:
+
 - `/nix/store/.../access-point-dashboard.json`
 - `/nix/store/.../postgresql-dashboard.json`
 - `/nix/store/.../tenant-activity-dashboard.json`
@@ -1645,6 +1691,7 @@ All dashboards generated as JSON in Nix store:
 **Dashboard Queries Analysis:**
 
 **Access Point Dashboard:**
+
 - Line 74: `rate(ah_http_requests_total{job="access-point"}[5m])`
 - Line 89: `histogram_quantile(0.50, rate(ah_http_request_duration_seconds_bucket{job="access-point"}[5m]))`
 - Line 112: `rate(ah_http_requests_total{job="access-point",status=~"5.."}[5m]) / rate(ah_http_requests_total{job="access-point"}[5m])`
@@ -1653,6 +1700,7 @@ All dashboards generated as JSON in Nix store:
 **✅ GOOD:** All queries aggregate across tenants, no tenant_id filter
 
 **PostgreSQL Dashboard:**
+
 - Line 153: `pg_stat_activity_count{job="postgresql"}`
 - Line 179: `pg_stat_statements_mean_exec_time_seconds{job="postgresql"}`
 - Line 207: `pg_database_size_bytes{job="postgresql"}`
@@ -1660,16 +1708,18 @@ All dashboards generated as JSON in Nix store:
 **✅ GOOD:** Database-level metrics, no tenant isolation needed
 
 **Tenant Activity Dashboard (ALREADY COVERED in Section 4):**
+
 - ❌ Exposes tenant_id in all queries
 
 **Autoscaler Dashboard:**
+
 - Line 291: `count(up{job="access-point"} == 1)`
 - Line 318: `avg(ah_cpu_percent{job="access-point"})`
 - Line 337: `sum(rate(ah_http_requests_total{job="access-point"}[5m]))`
 
 **✅ GOOD:** Aggregate metrics only
 
-#### Dashboard Provisioning (lines 1318-1323):
+#### Dashboard Provisioning (lines 1318-1323)
 
 ```nix
 dashboards.settings.providers = [{
@@ -1680,6 +1730,7 @@ dashboards.settings.providers = [{
 ```
 
 **⚠️ MISSING:**
+
 - No `disableDeletion = true` (users can delete dashboards)
 - No `allowUiUpdates = false` (users can edit dashboards)
 - No folder structure for permissions
@@ -1707,6 +1758,7 @@ dashboards.settings.providers = [{
 #### Alert Rules File (lines 346-535)
 
 **Rule Groups:**
+
 1. `agent-harbor-access-point` (lines 348-402)
 2. `agent-harbor-postgresql` (lines 404-458)
 3. `agent-harbor-system` (lines 460-513)
@@ -1715,15 +1767,18 @@ dashboards.settings.providers = [{
 **Security Analysis of Each Alert:**
 
 **AgentHarborHighLatency (lines 352-366):**
+
 - Query: `histogram_quantile(0.95, rate(ah_http_request_duration_seconds_bucket{job="access-point"}[5m])) > 1`
 - ✅ Aggregates across tenants
 - ✅ No sensitive data in annotations
 
 **AgentHarborHighErrorRate (lines 369-385):**
+
 - Query includes runbook with troubleshooting commands (lines 380-385)
 - ⚠️ Runbook shows system commands, but that's intended for operators
 
 **PostgreSQLConnectionPoolNearExhaustion (lines 408-424):**
+
 - Runbook includes SQL queries (lines 420-421):
   ```sql
   SELECT count(*) FROM pg_stat_activity
@@ -1734,11 +1789,13 @@ dashboards.settings.providers = [{
 - ✅ But queries are in runbook (for humans), not executed by alerting system
 
 **AutoscalerAtMaxCapacity (lines 519-534):**
+
 - Uses `${toString cfg.autoscalerMaxInstances}` (line 520)
 - ✅ Value substituted at module build time
 - ✅ No runtime injection possible
 
 **All Alerts:**
+
 - ✅ No tenant_id in alert labels
 - ✅ No tenant-specific thresholds
 - ✅ Annotations contain generic troubleshooting info
@@ -1750,6 +1807,7 @@ ruleFiles = [ prometheusAlertRules ];
 ```
 
 Prometheus rule files are:
+
 - Stored in `/nix/store/...` (immutable)
 - Included in Prometheus config
 - Reloaded when Prometheus restarts
@@ -1760,29 +1818,31 @@ Prometheus rule files are:
 
 ### 11. Data Retention and Cleanup 🗄️
 
-#### Prometheus Retention (line 1116):
+#### Prometheus Retention (line 1116)
 
 ```nix
 retentionTime = "${toString cfg.prometheus.retentionDays}d";  # Default: 15 days
 ```
 
 **✅ GOOD:**
+
 - Retention enforced
 - Default 15 days (reasonable)
 - Configurable per deployment
 
 **⚠️ CONSIDERATION:**
+
 - Longer retention = more historical tenant data stored
 - If metrics contain tenant_id labels, 15 days of tenant activity persisted
 - Deleted tenants' metrics remain until retention expires
 
 **Recommendation:** Document retention implications for tenant offboarding
 
-#### Loki Retention (lines 568-578):
+#### Loki Retention (lines 568-578)
 
 ```yaml
 limits_config:
-  retention_period: ${toString cfg.loki.retentionDays}d  # Default: 7 days
+  retention_period: ${toString cfg.loki.retentionDays}d # Default: 7 days
 
 table_manager:
   retention_deletes_enabled: true
@@ -1798,15 +1858,16 @@ compactor:
 ```
 
 **✅ EXCELLENT:**
+
 - Retention enabled in multiple places
 - Compactor runs every 10m (line 583)
 - Delete delay of 2h prevents premature deletion (line 585)
 - 150 workers for deletion (scales well) - line 586
 
-#### Tempo Retention (lines 674-675):
+#### Tempo Retention (lines 674-675)
 
 ```yaml
-block_retention: ${toString cfg.tempo.retentionDays}d  # Default: 7 days
+block_retention: ${toString cfg.tempo.retentionDays}d # Default: 7 days
 ```
 
 **✅ GOOD:** Traces expire after 7 days
@@ -1816,6 +1877,7 @@ block_retention: ${toString cfg.tempo.retentionDays}d  # Default: 7 days
 **No explicit retention configured**
 
 **Grafana stores:**
+
 1. User accounts
 2. Dashboard customizations (if editing allowed)
 3. Annotations
@@ -1823,6 +1885,7 @@ block_retention: ${toString cfg.tempo.retentionDays}d  # Default: 7 days
 5. Query history
 
 **⚠️ CONSIDERATION:** Grafana database grows indefinitely
+
 - No automatic cleanup
 - Old user accounts never expire
 - Query history accumulates
@@ -1870,36 +1933,36 @@ systemd.timers.grafana-cleanup = {
 
 ### Critical Issues (MUST FIX): 3
 
-| ID | Issue | Severity | Location | Impact |
-|----|-------|----------|----------|--------|
-| #1 | Loki has no authentication enabled | CRITICAL | Line 540 | All tenant logs accessible without authorization |
-| #2 | Tenant Activity dashboard exposes tenant IDs and metrics | CRITICAL | Lines 218-273 | Privacy violation, tenant enumeration possible |
-| #3 | Grafana admin password may be logged to journal | CRITICAL | Lines 873-885 | Password exposure in logs |
+| ID  | Issue                                                    | Severity | Location      | Impact                                           |
+| --- | -------------------------------------------------------- | -------- | ------------- | ------------------------------------------------ |
+| #1  | Loki has no authentication enabled                       | CRITICAL | Line 540      | All tenant logs accessible without authorization |
+| #2  | Tenant Activity dashboard exposes tenant IDs and metrics | CRITICAL | Lines 218-273 | Privacy violation, tenant enumeration possible   |
+| #3  | Grafana admin password may be logged to journal          | CRITICAL | Lines 873-885 | Password exposure in logs                        |
 
 ### High Priority Issues (SHOULD FIX): 4
 
-| ID | Issue | Severity | Location | Impact |
-|----|-------|----------|----------|--------|
-| #4 | Webhook URLs stored in plain configuration | HIGH | Lines 998-1009, 1026-1037 | Secrets exposed in Nix store |
-| #5 | Grafana anonymous access not explicitly disabled | HIGH | Lines 1269-1291 | Potential unauthorized access |
-| #6 | Dashboard editing not explicitly disabled | HIGH | Lines 1318-1323 | Users can modify provisioned dashboards |
-| #7 | No assertions warn about exposing services publicly | HIGH | N/A | Users may accidentally expose Prometheus/Loki |
+| ID  | Issue                                               | Severity | Location                  | Impact                                        |
+| --- | --------------------------------------------------- | -------- | ------------------------- | --------------------------------------------- |
+| #4  | Webhook URLs stored in plain configuration          | HIGH     | Lines 998-1009, 1026-1037 | Secrets exposed in Nix store                  |
+| #5  | Grafana anonymous access not explicitly disabled    | HIGH     | Lines 1269-1291           | Potential unauthorized access                 |
+| #6  | Dashboard editing not explicitly disabled           | HIGH     | Lines 1318-1323           | Users can modify provisioned dashboards       |
+| #7  | No assertions warn about exposing services publicly | HIGH     | N/A                       | Users may accidentally expose Prometheus/Loki |
 
 ### Medium Priority Issues (RECOMMENDED): 4
 
-| ID | Issue | Severity | Location | Impact |
-|----|-------|----------|----------|--------|
-| #8 | Loki/Tempo not bound to localhost explicitly | MEDIUM | Lines 542-544, 650-651 | May bind to 0.0.0.0 on some systems |
-| #9 | Missing advanced SystemD hardening directives | MEDIUM | Lines 1345-1438 | Reduced defense in depth |
-| #10 | Dashboard directory world-readable (0755) | MEDIUM | Line 1328 | Dashboard configs visible to all local users |
-| #11 | No Grafana data retention/cleanup | MEDIUM | N/A | Database grows indefinitely |
+| ID  | Issue                                         | Severity | Location               | Impact                                       |
+| --- | --------------------------------------------- | -------- | ---------------------- | -------------------------------------------- |
+| #8  | Loki/Tempo not bound to localhost explicitly  | MEDIUM   | Lines 542-544, 650-651 | May bind to 0.0.0.0 on some systems          |
+| #9  | Missing advanced SystemD hardening directives | MEDIUM   | Lines 1345-1438        | Reduced defense in depth                     |
+| #10 | Dashboard directory world-readable (0755)     | MEDIUM   | Line 1328              | Dashboard configs visible to all local users |
+| #11 | No Grafana data retention/cleanup             | MEDIUM   | N/A                    | Database grows indefinitely                  |
 
 ### Low Priority Recommendations (OPTIONAL): 2
 
-| ID | Issue | Severity | Location | Impact |
-|----|-------|----------|----------|--------|
-| #12 | No tests verify external access blocked | LOW | Test suite | Testing gap |
-| #13 | Prometheus/Grafana hardening not explicit | LOW | Lines 1111, 1269 | Depends on NixOS module defaults |
+| ID  | Issue                                     | Severity | Location         | Impact                           |
+| --- | ----------------------------------------- | -------- | ---------------- | -------------------------------- |
+| #12 | No tests verify external access blocked   | LOW      | Test suite       | Testing gap                      |
+| #13 | Prometheus/Grafana hardening not explicit | LOW      | Lines 1111, 1269 | Depends on NixOS module defaults |
 
 ---
 
@@ -2203,17 +2266,17 @@ def test_dashboards_readonly():
 
 ### NIST Cybersecurity Framework
 
-| Control | Status | Notes |
-|---------|--------|-------|
-| PR.AC-1: Identities and credentials | ⚠️ PARTIAL | Grafana password may be logged to journal |
-| PR.AC-4: Access permissions managed | ⚠️ PARTIAL | Loki has no access controls |
-| PR.AC-7: Users authenticated | ⚠️ PARTIAL | Grafana auth not explicitly enforced |
-| PR.DS-1: Data-at-rest protected | ✅ PASS | SystemD state directories protected (0750) |
-| PR.DS-2: Data-in-transit protected | ⚠️ PARTIAL | Services use HTTP (localhost only) |
-| PR.DS-5: Protections against data leaks | ❌ FAIL | Tenant metrics exposed in dashboards |
-| PR.PT-3: Least functionality | ✅ PASS | Services run with limited privileges |
-| DE.CM-1: Network monitoring | ✅ PASS | Comprehensive monitoring stack |
-| DE.CM-7: Monitoring unauthorized activity | ⚠️ PARTIAL | Logs collected but no auth |
+| Control                                   | Status     | Notes                                      |
+| ----------------------------------------- | ---------- | ------------------------------------------ |
+| PR.AC-1: Identities and credentials       | ⚠️ PARTIAL | Grafana password may be logged to journal  |
+| PR.AC-4: Access permissions managed       | ⚠️ PARTIAL | Loki has no access controls                |
+| PR.AC-7: Users authenticated              | ⚠️ PARTIAL | Grafana auth not explicitly enforced       |
+| PR.DS-1: Data-at-rest protected           | ✅ PASS    | SystemD state directories protected (0750) |
+| PR.DS-2: Data-in-transit protected        | ⚠️ PARTIAL | Services use HTTP (localhost only)         |
+| PR.DS-5: Protections against data leaks   | ❌ FAIL    | Tenant metrics exposed in dashboards       |
+| PR.PT-3: Least functionality              | ✅ PASS    | Services run with limited privileges       |
+| DE.CM-1: Network monitoring               | ✅ PASS    | Comprehensive monitoring stack             |
+| DE.CM-7: Monitoring unauthorized activity | ⚠️ PARTIAL | Logs collected but no auth                 |
 
 **Overall NIST CSF Compliance:** 3/9 PASS (33%) - **NEEDS IMPROVEMENT**
 
@@ -2221,13 +2284,13 @@ def test_dashboards_readonly():
 
 ### CIS Benchmark Alignment (Logging & Monitoring)
 
-| Control | Status | Notes |
-|---------|--------|-------|
-| 4.1.1: Ensure auditing is enabled | ✅ PASS | Comprehensive log collection |
-| 4.1.2: Ensure audit log storage | ✅ PASS | Loki with retention policies |
-| 4.2.1: Ensure rsyslog/syslog-ng installed | ✅ PASS | Promtail for log shipping |
-| 4.2.3: Ensure log files permissions configured | ✅ PASS | State dirs mode 0750 |
-| 5.2.4: Ensure SSH access limited | N/A | Not SSH-related |
+| Control                                        | Status  | Notes                        |
+| ---------------------------------------------- | ------- | ---------------------------- |
+| 4.1.1: Ensure auditing is enabled              | ✅ PASS | Comprehensive log collection |
+| 4.1.2: Ensure audit log storage                | ✅ PASS | Loki with retention policies |
+| 4.2.1: Ensure rsyslog/syslog-ng installed      | ✅ PASS | Promtail for log shipping    |
+| 4.2.3: Ensure log files permissions configured | ✅ PASS | State dirs mode 0750         |
+| 5.2.4: Ensure SSH access limited               | N/A     | Not SSH-related              |
 
 **Overall CIS Compliance:** 4/4 PASS (100%) - **GOOD**
 
@@ -2235,14 +2298,14 @@ def test_dashboards_readonly():
 
 ### OWASP Application Security Verification Standard (ASVS)
 
-| Requirement | Status | Notes |
-|-------------|--------|-------|
-| V2.1.1: Passwords not hardcoded | ✅ PASS | Password from file |
-| V2.2.1: Authentication resistant to attacks | ⚠️ PARTIAL | Grafana auth not explicit |
-| V2.7.1: Password quality rules | N/A | No password generation |
-| V3.7.1: Sensitive data not logged | ⚠️ PARTIAL | Log sanitization not enforced |
-| V8.3.4: Sensitive data protected | ❌ FAIL | Webhook URLs in plain config |
-| V9.1.1: TLS for data in transit | ⚠️ PARTIAL | HTTP on localhost acceptable |
+| Requirement                                 | Status     | Notes                         |
+| ------------------------------------------- | ---------- | ----------------------------- |
+| V2.1.1: Passwords not hardcoded             | ✅ PASS    | Password from file            |
+| V2.2.1: Authentication resistant to attacks | ⚠️ PARTIAL | Grafana auth not explicit     |
+| V2.7.1: Password quality rules              | N/A        | No password generation        |
+| V3.7.1: Sensitive data not logged           | ⚠️ PARTIAL | Log sanitization not enforced |
+| V8.3.4: Sensitive data protected            | ❌ FAIL    | Webhook URLs in plain config  |
+| V9.1.1: TLS for data in transit             | ⚠️ PARTIAL | HTTP on localhost acceptable  |
 
 **Overall OWASP ASVS Compliance:** 2/5 PASS (40%) - **NEEDS IMPROVEMENT**
 
@@ -2251,24 +2314,28 @@ def test_dashboards_readonly():
 ## Comparison to Previous Milestones
 
 ### M8-SEC: NixOS Access Point Service
+
 - SystemD hardening: EXCELLENT
 - Secrets management: GOOD
 - User privileges: GOOD
 - **Status:** PASSED ✅
 
 ### M9-SEC: NixOS PostgreSQL Module
+
 - Database authentication: POOR
 - Backup encryption: POOR
 - Network security: GOOD
 - **Status:** CONDITIONAL PASS ⚠️
 
 ### M10-SEC: NixOS Load Balancer Module
+
 - TLS configuration: EXCELLENT
 - Security headers: EXCELLENT
 - Rate limiting: EXCELLENT
 - **Status:** PASS ✅
 
 ### M11-SEC: NixOS Autoscaler Module
+
 - Privilege separation: POOR
 - Access controls: POOR
 - Connection draining: PARTIAL
@@ -2276,6 +2343,7 @@ def test_dashboards_readonly():
 - **Status:** CONDITIONAL PASS ⚠️
 
 ### M12-SEC: NixOS Observability Module (THIS REVIEW)
+
 - Service isolation: GOOD (SystemD hardening)
 - Authentication: PARTIAL (Grafana yes, Loki/Prometheus no)
 - Tenant data privacy: POOR (exposed in dashboards)
@@ -2283,6 +2351,7 @@ def test_dashboards_readonly():
 - **Status:** PASS WITH RECOMMENDATIONS ✅
 
 **Security Progression:**
+
 - M12-SEC has **better service isolation** than M11 (good SystemD hardening for all custom services)
 - M12-SEC has **similar authentication gaps** to M9 (Loki/Prometheus no auth like PostgreSQL trust mode)
 - M12-SEC has **worse tenant privacy** than M8/M10 (tenant data exposed in dashboards)
@@ -2294,26 +2363,27 @@ def test_dashboards_readonly():
 
 ## Gate Criteria Assessment
 
-### Required Security Criteria from M12-SEC Checklist:
+### Required Security Criteria from M12-SEC Checklist
 
-| Criterion | Status | Notes |
-|-----------|--------|-------|
-| Metrics endpoints not publicly accessible | ✅ PASS | Localhost-only, firewall closed by default |
-| Check listen addresses are localhost only | ⚠️ PARTIAL | Prometheus/AlertManager yes, Loki/Tempo not explicit |
-| Grafana has authentication enabled | ⚠️ PARTIAL | Likely enabled, but not explicit in config |
-| No anonymous access allowed | ⚠️ PARTIAL | Not explicitly disabled in config |
-| Dashboards read-only for non-admins | ❌ FAIL | Dashboard editing not restricted |
-| Log aggregation doesn't store sensitive tenant data | ✅ PASS | Logs stored, but appropriate for observability |
-| Promtail relabeling doesn't expose sensitive data | ✅ PASS | Only metadata labels extracted |
-| Metrics don't leak tenant info to other tenants | ❌ FAIL | Tenant Activity dashboard exposes all tenant metrics |
-| Alert notifications don't contain sensitive data | ✅ PASS | Alerts aggregated, no tenant IDs |
-| Distributed tracing sanitizes sensitive headers | ⚠️ PARTIAL | Application responsibility, not enforced |
-| Prometheus/Grafana credentials stored securely | ⚠️ PARTIAL | Grafana password file option exists, but defaults to journal logging |
-| Webhook URLs protected | ❌ FAIL | Stored in plain configuration |
+| Criterion                                           | Status     | Notes                                                                |
+| --------------------------------------------------- | ---------- | -------------------------------------------------------------------- |
+| Metrics endpoints not publicly accessible           | ✅ PASS    | Localhost-only, firewall closed by default                           |
+| Check listen addresses are localhost only           | ⚠️ PARTIAL | Prometheus/AlertManager yes, Loki/Tempo not explicit                 |
+| Grafana has authentication enabled                  | ⚠️ PARTIAL | Likely enabled, but not explicit in config                           |
+| No anonymous access allowed                         | ⚠️ PARTIAL | Not explicitly disabled in config                                    |
+| Dashboards read-only for non-admins                 | ❌ FAIL    | Dashboard editing not restricted                                     |
+| Log aggregation doesn't store sensitive tenant data | ✅ PASS    | Logs stored, but appropriate for observability                       |
+| Promtail relabeling doesn't expose sensitive data   | ✅ PASS    | Only metadata labels extracted                                       |
+| Metrics don't leak tenant info to other tenants     | ❌ FAIL    | Tenant Activity dashboard exposes all tenant metrics                 |
+| Alert notifications don't contain sensitive data    | ✅ PASS    | Alerts aggregated, no tenant IDs                                     |
+| Distributed tracing sanitizes sensitive headers     | ⚠️ PARTIAL | Application responsibility, not enforced                             |
+| Prometheus/Grafana credentials stored securely      | ⚠️ PARTIAL | Grafana password file option exists, but defaults to journal logging |
+| Webhook URLs protected                              | ❌ FAIL    | Stored in plain configuration                                        |
 
 **Gate Status: 4/12 PASS (33%) - CONDITIONAL PASS** ⚠️
 
 **With Default Configuration:** 7/12 PASS (58%) - ACCEPTABLE
+
 - Tenant dashboard disabled
 - Services localhost-only
 - No external exposure
@@ -2327,12 +2397,14 @@ def test_dashboards_readonly():
 The NixOS Observability Module provides a **comprehensive and well-architected monitoring stack** with **good security defaults** for localhost-only deployments. The module demonstrates **good SystemD hardening**, **appropriate service isolation**, and **reasonable default configurations**. However, there are **important security considerations** for production multi-tenant deployments.
 
 **Critical Issues:**
+
 1. ❌ Tenant Activity dashboard exposes tenant IDs and metrics (HIGH PRIVACY RISK)
 2. ❌ Grafana admin password may be logged to journal (CREDENTIAL EXPOSURE)
 3. ❌ Loki has no authentication (TENANT ISOLATION RISK if exposed)
 4. ❌ Webhook URLs stored in plain configuration (SECRET EXPOSURE)
 
 **Strengths:**
+
 1. ✅ Excellent SystemD hardening (NoNewPrivileges, ProtectSystem, ProtectHome)
 2. ✅ Localhost-only by default (firewall closed)
 3. ✅ Dedicated service users with restricted permissions
@@ -2343,6 +2415,7 @@ The NixOS Observability Module provides a **comprehensive and well-architected m
 8. ✅ Analytics and telemetry disabled in Grafana
 
 **Moderate Issues:**
+
 1. ⚠️ Grafana authentication not explicit (relies on defaults)
 2. ⚠️ Dashboard editing not restricted (users can modify)
 3. ⚠️ Loki/Tempo listen addresses not explicit (may bind to 0.0.0.0)
@@ -2353,6 +2426,7 @@ The NixOS Observability Module provides a **comprehensive and well-architected m
 **Recommendation:** **APPROVE** for production deployment with **default configuration** (localhost-only, tenant dashboard disabled). Module is secure for internal observability.
 
 **Required Actions Before External Exposure:**
+
 1. **MUST DISABLE:** Tenant Activity dashboard (default should be false) - **Priority: CRITICAL**
 2. **MUST CONFIGURE:** Grafana admin password file (add assertion) - **Priority: CRITICAL**
 3. **MUST DOCUMENT:** Loki multi-tenant limitations (add warnings) - **Priority: HIGH**
@@ -2387,6 +2461,7 @@ The observability stack is secure for its intended use case (internal platform m
 Before deploying observability to production, verify:
 
 **Security Configuration:**
+
 - [ ] Grafana adminPasswordFile configured (not null)
 - [ ] Grafana authentication explicitly enabled
 - [ ] Grafana anonymous access explicitly disabled
@@ -2401,6 +2476,7 @@ Before deploying observability to production, verify:
 - [ ] AlertManager port NOT in firewall (unless behind auth proxy)
 
 **Functional Configuration:**
+
 - [ ] Prometheus retention appropriate for compliance needs
 - [ ] Loki retention appropriate for audit requirements
 - [ ] Prometheus scraping all Agent Harbor services
@@ -2412,6 +2488,7 @@ Before deploying observability to production, verify:
 - [ ] Log rotation configured
 
 **Testing:**
+
 - [ ] Grafana login works with password file
 - [ ] Dashboards load correctly
 - [ ] Prometheus queries return data
@@ -2423,6 +2500,7 @@ Before deploying observability to production, verify:
 - [ ] Unauthorized access blocked (if exposed externally)
 
 **External Access (if applicable):**
+
 - [ ] Grafana behind HTTPS reverse proxy
 - [ ] TLS certificates configured and valid
 - [ ] Security headers configured (HSTS, CSP, etc.)
@@ -2674,6 +2752,7 @@ in
 ### Option 3: Grafana Cloud or Managed Service
 
 For full multi-tenancy support, consider:
+
 - **Grafana Cloud:** Native multi-tenant support with role-based access
 - **Prometheus Federation:** Separate Prometheus per tenant
 - **Thanos:** Multi-tenant Prometheus with global view
