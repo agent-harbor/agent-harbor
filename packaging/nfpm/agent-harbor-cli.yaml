@@ -95,18 +95,8 @@ contents:
 
 # Set library path for binaries that need bundled libs
 scripts:
-  postinstall: |
-    #!/bin/sh
-    # Add agent-harbor lib path to ld.so.conf if not already present
-    if [ -d /etc/ld.so.conf.d ]; then
-      echo '/usr/lib/agent-harbor' > /etc/ld.so.conf.d/agent-harbor.conf
-      ldconfig 2>/dev/null || true
-    fi
-  preremove: |
-    #!/bin/sh
-    # Remove library path configuration
-    rm -f /etc/ld.so.conf.d/agent-harbor.conf
-    ldconfig 2>/dev/null || true
+  postinstall: ${SCRIPTS_DIR}/postinstall.sh
+  preremove: ${SCRIPTS_DIR}/preremove.sh
 
 # RPM-specific settings
 rpm:
