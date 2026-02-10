@@ -11,11 +11,11 @@
 //! proper terminal window management and session isolation.
 
 use crate::db::DatabaseManager;
-use crate::task_manager_ipc::{BoxedIpcStream, IpcListener as TaskManagerListener};
 use crate::task_manager::{
     PlanEntry, PlanEntryStatus, SaveDraftResult, SessionEvent, TaskLaunchParams, TaskLaunchResult,
     TaskManager,
 };
+use crate::task_manager_ipc::{BoxedIpcStream, IpcListener as TaskManagerListener};
 use crate::task_manager_wire::{TaskManagerMessage, task_manager_socket_path};
 use ah_domain_types::{
     AgentChoice, LogLevel, TaskExecution, TaskInfo, TaskState, ToolStatus, WorkspacePrepareOutput,

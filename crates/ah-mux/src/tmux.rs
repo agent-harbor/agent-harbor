@@ -1998,7 +1998,10 @@ set-environment -g ZDOTDIR ""
             // Attach to the freshly created session using the same config
             let tmux_cmd = format!("tmux -f {} attach-session -t {}", config_path, session_name);
             let mut p = spawn(&tmux_cmd)?;
+            #[cfg(unix)]
             p.set_echo(false, None)?;
+            #[cfg(windows)]
+            p.set_echo(false)?;
 
             // Create vt100 parser for 80x24 terminal
             let parser = Parser::new(24, 80, 0);
