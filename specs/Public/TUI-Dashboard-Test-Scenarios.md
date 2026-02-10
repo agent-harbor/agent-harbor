@@ -155,6 +155,30 @@ Legend:
 - `DS-040` Branch loader uses current draft repository. `LIVE-QA-PASS`
   Test: `start_background_loading_loads_branches_for_current_repository` (`crates/ah-tui/tests/branch_loading_tests.rs`)
   Live QA: Branch "main" corresponds to agent-harbor-2 repo, confirming correct repo-branch association.
+- `DS-157` Repository modal allows selecting a suggestion via arrow keys and Enter. `BUG`
+  Scenario: Open the repository selector modal. The modal shows a list of suggested
+  directory paths. The user should be able to navigate the suggestion list using Up/Down
+  arrow keys and press Enter to accept the highlighted suggestion — without having to
+  fully type out the path manually.
+  Current behavior: Users must type the full path character by character. The suggestion
+  list is displayed but cannot be navigated or selected via keyboard. Clicking a suggestion
+  also does not appear to work reliably.
+  Expected behavior: Arrow keys navigate the suggestion list, Enter accepts the currently
+  highlighted suggestion, populating the text input with the selected path.
+  Focus: repository_path_entry.rs, modal keyboard handling, suggestion list selection.
+- `DS-158` Repository modal allows clicking a suggestion to accept it (no full typing needed). `BUG`
+  Scenario: Open the repository selector modal. The modal shows a list of suggested
+  directory paths. The user should be able to click (or otherwise select) a suggestion
+  from the list to populate the text input — without having to fully type the path
+  character by character.
+  Current behavior: Users must type the entire path manually. Even though suggestions
+  are displayed, clicking on a suggestion does not populate the input field. The only
+  way to accept a path is to type it out in full.
+  Expected behavior: Clicking a suggestion (mouse) or selecting it via keyboard
+  (arrow keys + Enter, per DS-157) populates the text input with the selected path
+  and accepts it. Both mouse and keyboard selection should work.
+  Related: DS-157 (arrow key navigation), DS-035 (suggestions appear for typed prefix).
+  Focus: repository_path_entry.rs, modal mouse handling, suggestion list click acceptance.
 
 ## E) Lifecycle, Event Processing, and Completion
 
@@ -724,6 +748,65 @@ Legend:
   `resolve_exe_path_errors_on_nonexistent_without_deleted_suffix`,
   `resolve_exe_path_returns_canonical_for_valid_file` in `agent_executor.rs`.
   Focus: agent_executor.rs, /proc/self/exe, binary replacement, development workflow.
+
+## AA) Agent Crash Observability and Death Logging
+
+- `DS-155` Agent death events are logged to structured tracing log. `AUTO-PASS`
+  Scenario: When a recorder process sends ExitStatus with a non-zero code (agent crash),
+  the task manager must log the death event to the structured tracing log file — not
+  just propagate it via the mpsc channel to the TUI. On 2026-02-10, three agents died
+  simultaneously on a release dashboard and their deaths were completely invisible in
+  the 585 MB structured log file: zero "Process exited" events, zero "Failed" status
+  transitions, zero error messages. The TUI showed "Failed" correctly (mpsc channel
+  worked), but post-mortem diagnosis from logs alone was impossible.
+  Root cause: All three death handlers in `local_task_manager.rs` (PtyExit handler,
+  ExitStatus handler, socket-disconnect fallback) only emitted events via
+  `sender.send(SessionEvent::...)` without any `tracing::error!()` / `tracing::info!()`
+  calls. The safety-net socket-disconnect fallback that fires when the recorder dies
+  before sending ExitStatus had the same gap.
+  Fix: Added `tracing::error!` / `tracing::info!` calls to all three death paths.
+  Upgraded socket read error from `debug!` to `warn!` so socket drops are visible.
+  Test: `nonzero_exit_status_marks_session_failed`,
+  `recorder_disconnect_without_exit_marks_failed` in `local_task_manager.rs`.
+  Focus: local_task_manager.rs death logging, structured tracing observability.
+
+- `DS-156` TestMultiplexer never touches default tmux server. `AUTO-PASS`
+  Scenario: The `TestMultiplexer` trait implementation for tmux had unsafe code that
+  could interact with the user's default tmux server:
+  (1) `start_session()` ran `tmux kill-session -t <name>` on the DEFAULT socket before
+  creating the isolated test socket — if a session name collided with a user session,
+  it would kill it.
+  (2) `stop_session()` fell back to the default socket when `TMUX_TEST_SOCKET` was not
+  set, potentially killing user sessions.
+  When an agent running inside the dashboard executes `just test-rust`, the test suite's
+  tmux tests could interact with the dashboard's tmux server via these unprotected paths.
+  Fix: Moved socket name computation before `kill-session` in `start_session()` and
+  always use `-L <test_socket>`. Changed `stop_session()` to derive socket name from
+  session ID (`test-<session_id>`) instead of falling back to the default socket.
+  Test: `test_split_pane_horizontal`, `test_session_ensure_creates_session`,
+  `test_session_ensure_idempotent` in `tmux.rs`.
+  Focus: tmux.rs TestMultiplexer, test isolation, socket safety.
+
+- `DS-159` Agent child processes do not inherit AH-internal env vars. `AUTO-PASS`
+  Scenario: When the dashboard launches an agent via `ah agent record → ah agent start`,
+  the recorder sets `AH_TASK_MANAGER_SOCKET` and `AH_SESSION_ID` as env vars on the
+  agent's PTY so the agent binary can find the task manager socket. However, these env
+  vars previously leaked to ALL child processes spawned by the agent. When an agent ran
+  `just test-rust`, the test suite's `ah agent start` / `ah agent record` processes
+  inherited `AH_TASK_MANAGER_SOCKET` from the parent environment, connected to the REAL
+  dashboard's task manager socket (instead of a test-only socket), and when test watchdog
+  timers (`AH_ACP_CLIENT_TEST_WATCHDOG_MS`) fired, the forced exits disrupted the real
+  agent's recorder socket connection — producing "Recorder socket read error: early eof"
+  followed by "Agent socket fallback: Recorder disconnected unexpectedly; marking task
+  as failed".
+  Root cause: `record.rs` set `AH_TASK_MANAGER_SOCKET` and `AH_SESSION_ID` in
+  `pty_config.env_vars`, and `start.rs` never scrubbed them. All grandchild processes
+  inherited the values.
+  Fix: `start.rs` now calls `std::env::remove_var()` for `AH_TASK_MANAGER_SOCKET` and
+  `AH_SESSION_ID` immediately after parsing CLI args (which reads them from the env
+  fallback). This prevents propagation to agent-spawned child processes while preserving
+  the values in the parsed args struct.
+  Focus: start.rs, record.rs, env var leakage, test isolation, task manager socket.
 
 ---
 

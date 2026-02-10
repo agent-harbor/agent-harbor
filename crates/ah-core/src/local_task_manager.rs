@@ -1497,7 +1497,7 @@ where
         loop {
             let mut len_buf = [0u8; 4];
             if let Err(e) = reader.read_exact(&mut len_buf).await {
-                tracing::debug!("Socket read error for session {}: {}", session_id, e);
+                tracing::warn!(session_id = %session_id, error = %e, "Recorder socket read error, ending session handler");
                 break;
             }
             let len = u32::from_le_bytes(len_buf) as usize;
@@ -1734,6 +1734,28 @@ where
                                 format!("Process exited with status {}", code),
                             )
                         };
+                        // Log to tracing so death events appear in the structured log
+                        // file, not just the TUI mpsc channel.
+                        match status {
+                            TaskState::Completed => tracing::info!(
+                                session_id = %session_id,
+                                exit_code = code,
+                                "Agent PtyExit: {}",
+                                message
+                            ),
+                            TaskState::Cancelled => tracing::info!(
+                                session_id = %session_id,
+                                exit_code = code,
+                                "Agent PtyExit: {}",
+                                message
+                            ),
+                            _ => tracing::error!(
+                                session_id = %session_id,
+                                exit_code = code,
+                                "Agent PtyExit: {}",
+                                message
+                            ),
+                        }
                         let _ = sender.send(SessionEvent::Log {
                             level,
                             message,
@@ -1791,6 +1813,28 @@ where
                                 format!("Process exited with status {}", code),
                             )
                         };
+                        // Log to tracing so death events appear in the structured log
+                        // file, not just the TUI mpsc channel.
+                        match status {
+                            TaskState::Completed => tracing::info!(
+                                session_id = %session_id,
+                                exit_code = code,
+                                "Agent ExitStatus: {}",
+                                message
+                            ),
+                            TaskState::Cancelled => tracing::info!(
+                                session_id = %session_id,
+                                exit_code = code,
+                                "Agent ExitStatus: {}",
+                                message
+                            ),
+                            _ => tracing::error!(
+                                session_id = %session_id,
+                                exit_code = code,
+                                "Agent ExitStatus: {}",
+                                message
+                            ),
+                        }
                         let _ = sender.send(SessionEvent::Log {
                             level,
                             message,
@@ -1862,6 +1906,21 @@ where
                     "Recorder disconnected unexpectedly; marking task as failed".to_string(),
                 )
             };
+            // Log to tracing so death events appear in the structured log file.
+            // This is the safety-net fallback — the recorder socket closed before
+            // sending a PtyExit or ExitStatus message.
+            match status {
+                TaskState::Cancelled => tracing::warn!(
+                    session_id = %session_id,
+                    "Agent socket fallback: {}",
+                    message
+                ),
+                _ => tracing::error!(
+                    session_id = %session_id,
+                    "Agent socket fallback: {}",
+                    message
+                ),
+            }
             let _ = sender.send(SessionEvent::Log {
                 level,
                 message,
@@ -5353,6 +5412,162 @@ mod tests {
         let still_tracked =
             stop_requested.lock().map(|guard| guard.contains(&session_id)).unwrap_or(true);
         assert!(!still_tracked, "stop_requested_sessions should be cleared");
+    }
+
+    /// Regression test: when a recorder sends ExitStatus with a non-zero code,
+    /// the task manager must emit TaskState::Failed AND log via tracing so the
+    /// death event appears in the structured log file (not just the TUI channel).
+    /// See: 3 agents died silently on 2026-02-10 with zero tracing evidence.
+    #[tokio::test]
+    async fn nonzero_exit_status_marks_session_failed() {
+        let mut log = TestLog::new("nonzero_exit_status_marks_session_failed");
+
+        let (server, mut client) = tokio::net::UnixStream::pair().expect("unix pair");
+
+        let session_id = "test-nonzero-exit".to_string();
+        let (tx, mut rx) = tokio::sync::broadcast::channel::<crate::task_manager::SessionEvent>(16);
+        let event_senders = std::sync::Arc::new(std::sync::Mutex::new(
+            std::collections::HashMap::from([(session_id.clone(), tx)]),
+        ));
+        let recorder_senders =
+            std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+        let stop_requested = std::sync::Arc::new(std::sync::Mutex::new(
+            std::collections::HashSet::<String>::new(),
+        ));
+
+        let handler = tokio::spawn(
+            super::GenericLocalTaskManager::<NoopMux>::handle_recorder_connection(
+                server,
+                std::sync::Arc::clone(&event_senders),
+                std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+                std::sync::Arc::clone(&recorder_senders),
+                std::sync::Arc::clone(&stop_requested),
+            ),
+        );
+
+        // Send session ID followed by a non-zero ExitStatus (simulating a crash).
+        client
+            .write_all(&(session_id.len() as u32).to_le_bytes())
+            .await
+            .expect("write len");
+        client.write_all(session_id.as_bytes()).await.expect("write id");
+        client
+            .write_all(&TaskManagerMessage::ExitStatus(101).to_length_prefixed_bytes())
+            .await
+            .expect("write exit status");
+        drop(client);
+
+        let mut final_state = None;
+        let mut log_message = None;
+        for _ in 0..4 {
+            let event = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+                .await
+                .expect("timeout waiting for event")
+                .expect("recv event");
+            let _ = writeln!(log.file, "event: {event:?}");
+            match event {
+                crate::task_manager::SessionEvent::Status { status, .. } => {
+                    final_state = Some(status);
+                    break;
+                }
+                crate::task_manager::SessionEvent::Log { message, .. } => {
+                    log_message = Some(message);
+                }
+                _ => {}
+            }
+        }
+
+        assert_eq!(
+            final_state,
+            Some(ah_domain_types::TaskState::Failed),
+            "non-zero exit must produce Failed state"
+        );
+        assert!(
+            log_message.as_deref().unwrap_or("").contains("101"),
+            "log message should contain exit code: got {:?}",
+            log_message
+        );
+
+        handler.await.expect("handler join");
+    }
+
+    /// Regression test: when a recorder disconnects WITHOUT sending ExitStatus
+    /// or PtyExit, the task manager's safety-net fallback must emit
+    /// TaskState::Failed AND log via tracing.
+    /// See: 3 agents died silently on 2026-02-10 — the socket closed but no
+    /// death event was written to the structured log.
+    #[tokio::test]
+    async fn recorder_disconnect_without_exit_marks_failed() {
+        let mut log = TestLog::new("recorder_disconnect_without_exit_marks_failed");
+
+        let (server, mut client) = tokio::net::UnixStream::pair().expect("unix pair");
+
+        let session_id = "test-disconnect-no-exit".to_string();
+        let (tx, mut rx) = tokio::sync::broadcast::channel::<crate::task_manager::SessionEvent>(16);
+        let event_senders = std::sync::Arc::new(std::sync::Mutex::new(
+            std::collections::HashMap::from([(session_id.clone(), tx)]),
+        ));
+        let recorder_senders =
+            std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+        let stop_requested = std::sync::Arc::new(std::sync::Mutex::new(
+            std::collections::HashSet::<String>::new(),
+        ));
+
+        let handler = tokio::spawn(
+            super::GenericLocalTaskManager::<NoopMux>::handle_recorder_connection(
+                server,
+                std::sync::Arc::clone(&event_senders),
+                std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+                std::sync::Arc::clone(&recorder_senders),
+                std::sync::Arc::clone(&stop_requested),
+            ),
+        );
+
+        // Send session ID only, then immediately close the socket.
+        // This simulates a recorder process being killed before it can send
+        // PtyExit or ExitStatus.
+        client
+            .write_all(&(session_id.len() as u32).to_le_bytes())
+            .await
+            .expect("write len");
+        client.write_all(session_id.as_bytes()).await.expect("write id");
+        drop(client);
+
+        let mut final_state = None;
+        let mut log_message = None;
+        for _ in 0..4 {
+            let event = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+                .await
+                .expect("timeout waiting for event")
+                .expect("recv event");
+            let _ = writeln!(log.file, "event: {event:?}");
+            match event {
+                crate::task_manager::SessionEvent::Status { status, .. } => {
+                    final_state = Some(status);
+                    break;
+                }
+                crate::task_manager::SessionEvent::Log { message, .. } => {
+                    log_message = Some(message);
+                }
+                _ => {}
+            }
+        }
+
+        assert_eq!(
+            final_state,
+            Some(ah_domain_types::TaskState::Failed),
+            "disconnect without exit must produce Failed state"
+        );
+        assert!(
+            log_message
+                .as_deref()
+                .unwrap_or("")
+                .contains("Recorder disconnected unexpectedly"),
+            "log message should indicate unexpected disconnect: got {:?}",
+            log_message
+        );
+
+        handler.await.expect("handler join");
     }
 
     #[tokio::test]
