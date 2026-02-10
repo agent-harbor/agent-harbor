@@ -107,7 +107,7 @@ pub async fn prepare_session_opencode_home(
     // refreshed in the user's home). This is safe because we're copying FROM the user's
     // credentials TO the session directory, not the other way around.
     if copy_credentials {
-        if let Some(system_home) = dirs::home_dir() {
+        if let Some(system_home) = ah_core::resolve_real_user_home() {
             if system_home != session_home {
                 // Copy credentials
                 let paths = credential_paths();

@@ -2065,7 +2065,19 @@ mod snapshot_testing {
         static CONTINUOUS_SESSION: std::cell::RefCell<Option<(expectrl::session::Session, Parser, String)>> = const { std::cell::RefCell::new(None) };
     }
 
-    /// Start a continuous attached tmux session for testing
+    /// Derive a unique tmux socket name for test isolation.
+    /// Using a dedicated socket (`-L`) prevents test sessions from sharing
+    /// a tmux server with production dashboard sessions on the default socket.
+    /// This avoids accidental interference — a test killing its session cannot
+    /// affect agent windows belonging to a live dashboard.
+    fn test_socket_name(session_name: &str) -> String {
+        format!("ah_snap_test_{session_name}")
+    }
+
+    /// Start a continuous attached tmux session for testing.
+    ///
+    /// Uses an isolated tmux socket (`-L ah_snap_test_<name>`) so that test
+    /// sessions never share a server with the production dashboard.
     pub fn start_continuous_session(session_name: &str) -> anyhow::Result<()> {
         CONTINUOUS_SESSION.with(|session_cell| {
             let mut session = session_cell.borrow_mut();
@@ -2073,9 +2085,11 @@ mod snapshot_testing {
                 return Ok(());
             }
 
-            // Kill any existing session first
+            let socket = test_socket_name(session_name);
+
+            // Kill any existing session first (on the isolated test socket)
             let _ = std::process::Command::new("tmux")
-                .args(["kill-session", "-t", session_name])
+                .args(["-L", &socket, "kill-session", "-t", session_name])
                 .output();
 
             // Give it a moment to clean up
@@ -2130,6 +2144,8 @@ set-environment -g ZDOTDIR ""
             // capture deterministic snapshots from the pseudo-terminal.
             let create_cmd = std::process::Command::new("tmux")
                 .args([
+                    "-L",
+                    &socket,
                     "-f",
                     &config_path,
                     "new-session",
@@ -2143,8 +2159,11 @@ set-environment -g ZDOTDIR ""
                 anyhow::bail!("failed to create tmux session {}", session_name);
             }
 
-            // Attach to the freshly created session using the same config
-            let tmux_cmd = format!("tmux -f {} attach-session -t {}", config_path, session_name);
+            // Attach to the freshly created session using the same config and socket
+            let tmux_cmd = format!(
+                "tmux -L {} -f {} attach-session -t {}",
+                socket, config_path, session_name
+            );
             let mut p = spawn(&tmux_cmd)?;
             #[cfg(unix)]
             p.set_echo(false, None)?;
@@ -2156,6 +2175,10 @@ set-environment -g ZDOTDIR ""
 
             // Give tmux a moment to start up
             std::thread::sleep(Duration::from_millis(200));
+
+            // Expose the socket name so that `TmuxMultiplexer::with_existing_session`
+            // (which reads `TMUX_TEST_SOCKET`) connects to the same isolated server.
+            std::env::set_var("TMUX_TEST_SOCKET", &socket);
 
             *session = Some((p, parser, config_path));
             Ok(())
@@ -2173,19 +2196,26 @@ set-environment -g ZDOTDIR ""
 
                 // Clean up temporary config file
                 let _ = std::fs::remove_file(&config_path);
+
+                // Remove the test socket env var so subsequent operations
+                // don't accidentally target a dead server.
+                std::env::remove_var("TMUX_TEST_SOCKET");
             }
             Ok(())
         })
     }
 
-    /// Stop the continuous tmux session and kill it by name if provided
+    /// Stop the continuous tmux session and kill it by name if provided.
+    /// Uses the same isolated socket as `start_continuous_session`.
     pub fn stop_continuous_session_by_name(session_name: &str) -> anyhow::Result<()> {
         // First try the normal cleanup
         stop_continuous_session()?;
 
-        // Then kill any remaining session by name
+        let socket = test_socket_name(session_name);
+
+        // Then kill any remaining session by name (on the isolated test socket)
         let _ = std::process::Command::new("tmux")
-            .args(["kill-session", "-t", session_name])
+            .args(["-L", &socket, "kill-session", "-t", session_name])
             .output();
 
         // Give it a moment to die

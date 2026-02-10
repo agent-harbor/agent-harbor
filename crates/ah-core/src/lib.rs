@@ -46,6 +46,7 @@ pub mod task_manager;
 pub mod task_manager_init;
 pub mod task_manager_ipc;
 pub mod task_manager_wire;
+pub mod user_home;
 pub mod workspace_files_enumerator;
 pub mod workspace_terms_enumerator;
 
@@ -232,45 +233,8 @@ pub use session_forker::{AgentLaunchConfig, ForkError, ForkedSession, SessionFor
 /// and database persistence.
 pub use audit_manager::{AuditManager, AuditManagerConfig, AuditQuery};
 
-/// REST API server lifecycle management.
+/// Real user home directory resolution, bypassing `$HOME`.
 ///
-/// This module provides functionality for on-demand server launch, PID file management,
-/// health checks, and graceful shutdown. Use [`ensure_server_running`] to ensure
-/// a REST server is available before making API calls.
-///
-/// [`ensure_server_running`]: server_lifecycle::ensure_server_running
-pub use server_lifecycle::{
-    DEFAULT_REST_SERVER_PORT, PidFileContents, ServerLifecycle, check_server_health,
-    detect_running_server, ensure_server_running, is_process_running, pid_file_path, read_pid_file,
-    remove_pid_file, stop_server, write_pid_file,
-};
-
-/// Node.js interpreter selection and resolution for the TypeScript loop driver.
-///
-/// This module provides the logic for locating and validating Node.js interpreters
-/// when using the `agent-harbor` task executor. It supports auto-detection,
-/// Electron binary location, and explicit path configuration.
-///
-/// Use [`find_nodejs_interpreter`] to resolve a [`NodejsInterpreter`] configuration
-/// to an executable [`NodejsCommand`].
-///
-/// [`find_nodejs_interpreter`]: nodejs_interpreter::find_nodejs_interpreter
-/// [`NodejsInterpreter`]: ah_domain_types::NodejsInterpreter
-/// [`NodejsCommand`]: nodejs_interpreter::NodejsCommand
-pub use nodejs_interpreter::{
-    NodejsCommand, NodejsInterpreterError, find_electron_binary, find_nodejs_interpreter,
-    find_system_node, validate_interpreter_path,
-};
-
-/// Task executor abstraction for native and agent-harbor execution modes.
-///
-/// This module provides the core executor trait and implementations that enable
-/// different execution strategies for agent tasks. Use [`create_executor`] to
-/// create an executor based on the configured [`TaskExecutorEngine`].
-///
-/// [`create_executor`]: task_executor::create_executor
-/// [`TaskExecutorEngine`]: ah_domain_types::TaskExecutorEngine
-pub use task_executor::{
-    AgentHarborExecutor, ExecutorConfig, ExecutorConfigBuilder, ExecutorOutput, ExecutorResult,
-    NativeExecutor, TaskExecutor, TaskExecutorError, create_executor, create_executor_with_options,
-};
+/// Critical for credential copying when Agent Harbor runs inside a sandboxed
+/// environment (e.g., Claude Code sets HOME to its agent sandbox directory).
+pub use user_home::resolve_real_user_home;

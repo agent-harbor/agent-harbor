@@ -88,7 +88,7 @@ pub async fn prepare_session_codex_home(
     // refreshed in the user's home). This is safe because we're copying FROM the user's
     // credentials TO the session directory, not the other way around.
     if copy_credentials {
-        if let Some(system_home) = dirs::home_dir() {
+        if let Some(system_home) = ah_core::resolve_real_user_home() {
             if system_home != session_home {
                 let paths = credential_paths();
                 if let Err(e) =
@@ -425,7 +425,7 @@ impl CodexAgent {
         }
 
         // Check for OAuth token exchange capability
-        if let Some(home_dir) = dirs::home_dir() {
+        if let Some(home_dir) = ah_core::resolve_real_user_home() {
             let auth_path = home_dir.join(".codex").join("auth.json");
             if auth_path.exists() {
                 if let Ok(content) = std::fs::read_to_string(&auth_path) {
@@ -455,7 +455,7 @@ impl CodexAgent {
         }
 
         // Check for OAuth credentials in Codex auth file
-        if let Some(home_dir) = dirs::home_dir() {
+        if let Some(home_dir) = ah_core::resolve_real_user_home() {
             let auth_path = home_dir.join(".codex").join("auth.json");
             if auth_path.exists() {
                 return format!("OAuth credentials: {}", auth_path.display());
@@ -727,7 +727,7 @@ impl AgentExecutor for CodexAgent {
         }
 
         // 3. Try OAuth token exchange from Codex auth file
-        if let Some(home_dir) = dirs::home_dir() {
+        if let Some(home_dir) = ah_core::resolve_real_user_home() {
             let auth_path = home_dir.join(".codex").join("auth.json");
 
             match std::fs::read_to_string(&auth_path) {
