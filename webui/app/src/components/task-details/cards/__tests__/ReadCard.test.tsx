@@ -321,4 +321,63 @@ describe('M0.6: ReadCard Component Tests', () => {
       expect(card.getAttribute('aria-label')).toContain('read');
     });
   });
+
+  // ---------------------------------------------------------------------------
+  // M3 Verification Tests - Card Types (Read)
+  // ---------------------------------------------------------------------------
+
+  describe('M3 Verification Tests', () => {
+    /**
+     * M3 Verification: test_read_card_line_range_format
+     *
+     * Verifies that read cards show the filename with line range in the format:
+     * "file.rs (lines 40-50)" for partial file reads.
+     *
+     * This is a key UX requirement for understanding what portion of a file
+     * the agent read, especially for large files.
+     */
+    it('test_read_card_line_range_format: shows file with line range format', () => {
+      const files: ReadFileEntry[] = [{ path: '/src/main.rs', startLine: 40, endLine: 50 }];
+
+      render(() => <ReadCard files={files} timestamp="10:30:00" />);
+
+      // Should display the file path
+      const pathElement = screen.getByTestId('read-file-path-0');
+      expect(pathElement.textContent).toContain('main.rs');
+
+      // Should display the line range in the correct format
+      const linesElement = screen.getByTestId('read-file-lines-0');
+      expect(linesElement.textContent).toBe('lines 40-50');
+    });
+
+    /**
+     * Additional test: Single line format
+     *
+     * Verifies that when startLine equals endLine, the display shows
+     * "line X" (singular) instead of "lines X-X".
+     */
+    it('test_read_card_single_line_format: shows single line format when start equals end', () => {
+      const files: ReadFileEntry[] = [{ path: '/src/utils.ts', startLine: 42, endLine: 42 }];
+
+      render(() => <ReadCard files={files} timestamp="10:30:00" />);
+
+      const linesElement = screen.getByTestId('read-file-lines-0');
+      expect(linesElement.textContent).toBe('line 42');
+    });
+
+    /**
+     * Additional test: Full file read format
+     *
+     * Verifies that when no line range is specified, the display shows
+     * "all lines" to indicate the entire file was read.
+     */
+    it('test_read_card_all_lines_format: shows all lines when no range specified', () => {
+      const files: ReadFileEntry[] = [{ path: '/src/config.json' }];
+
+      render(() => <ReadCard files={files} timestamp="10:30:00" />);
+
+      const linesElement = screen.getByTestId('read-file-lines-0');
+      expect(linesElement.textContent).toBe('all lines');
+    });
+  });
 });

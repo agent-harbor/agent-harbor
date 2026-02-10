@@ -425,4 +425,113 @@ describe('M0.6: EditedCard Component Tests', () => {
       expect(card.getAttribute('aria-label')).toContain('edited');
     });
   });
+
+  // ---------------------------------------------------------------------------
+  // M3 Verification Tests - Card Types (Edited)
+  // ---------------------------------------------------------------------------
+
+  describe('M3 Verification Tests', () => {
+    /**
+     * M3 Verification: test_edited_card_diff_summary
+     *
+     * Verifies that edited cards show the diff summary in the format
+     * "+N -M" with proper coloring:
+     * - Green for additions (+N)
+     * - Red for removals (-M)
+     *
+     * This is a key UX requirement for quickly understanding the scope
+     * of file changes without expanding the full diff.
+     */
+    it('test_edited_card_diff_summary: shows diff summary with green/red coloring', () => {
+      const files: EditedFileEntry[] = [
+        { path: '/src/component.tsx', linesAdded: 5, linesRemoved: 3 },
+      ];
+
+      render(() => <EditedCard files={files} timestamp="10:30:00" />);
+
+      // Should have the diff stats element
+      const diffStats = screen.getByTestId('diff-stats');
+      expect(diffStats).toBeTruthy();
+
+      // Should show additions in green
+      const addedElement = screen.getByTestId('lines-added');
+      expect(addedElement.textContent).toBe('+5');
+      expect(addedElement.classList.contains('text-green-400')).toBe(true);
+
+      // Should show removals in red
+      const removedElement = screen.getByTestId('lines-removed');
+      expect(removedElement.textContent).toBe('-3');
+      expect(removedElement.classList.contains('text-red-400')).toBe(true);
+    });
+
+    /**
+     * Additional test: Multiple files total summary
+     *
+     * Verifies that when multiple files are edited, the total changes
+     * are displayed in a summary section.
+     */
+    it('test_edited_card_total_summary: shows total changes for multiple files', () => {
+      const files: EditedFileEntry[] = [
+        { path: '/src/a.ts', linesAdded: 10, linesRemoved: 2 },
+        { path: '/src/b.ts', linesAdded: 5, linesRemoved: 3 },
+      ];
+
+      render(() => <EditedCard files={files} timestamp="10:30:00" />);
+
+      // Should have total summary section
+      const totalSummary = screen.getByTestId('edited-total-summary');
+      expect(totalSummary).toBeTruthy();
+      expect(totalSummary.textContent).toContain('Total changes');
+      // Total: +15 -5
+      expect(totalSummary.textContent).toContain('+15');
+      expect(totalSummary.textContent).toContain('-5');
+    });
+
+    /**
+     * Additional test: Diff preview with line coloring
+     *
+     * Verifies that when diff preview is expanded, the diff lines
+     * have proper background colors for added/removed lines.
+     */
+    it('test_edited_card_diff_preview_colors: shows diff preview with colored backgrounds', async () => {
+      const diffContent = `@@ -1,3 +1,4 @@
+ context line
++added line
+-removed line
+ another context`;
+
+      const files: EditedFileEntry[] = [
+        {
+          path: '/src/test.ts',
+          linesAdded: 1,
+          linesRemoved: 1,
+          diffPreview: diffContent,
+        },
+      ];
+
+      render(() => <EditedCard files={files} timestamp="10:30:00" />);
+
+      // Click to expand the diff preview
+      const fileEntry = screen.getByTestId('edited-file-entry-0');
+      const header = fileEntry.firstElementChild;
+      await fireEvent.click(header!);
+
+      // Diff preview should be visible
+      const diffPreview = screen.getByTestId('diff-preview');
+      expect(diffPreview).toBeTruthy();
+
+      // Check diff line coloring
+      // Line 0: @@ header - should have cyan text
+      const hunkLine = screen.getByTestId('diff-line-0');
+      expect(hunkLine.querySelector('.text-cyan-400')).toBeTruthy();
+
+      // Line 2: +added line - should have green background
+      const addedLine = screen.getByTestId('diff-line-2');
+      expect(addedLine.classList.contains('bg-green-950/30')).toBe(true);
+
+      // Line 3: -removed line - should have red background
+      const removedLine = screen.getByTestId('diff-line-3');
+      expect(removedLine.classList.contains('bg-red-950/30')).toBe(true);
+    });
+  });
 });
