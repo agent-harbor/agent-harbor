@@ -815,7 +815,7 @@ mod tests {
         let agent = CopilotAgent::new();
 
         let temp_home = tempfile::TempDir::new().unwrap();
-        let _home_guard = EnvVarGuard::set("HOME", temp_home.path());
+        let _home_guard = EnvVarGuard::set_home(temp_home.path());
 
         // 0) No tokens anywhere (clean env by default)
         let token = agent.get_user_api_key().await.unwrap();
@@ -1096,7 +1096,7 @@ mod tests {
 
         let agent = CopilotAgent::new();
         let temp_home = tempfile::TempDir::new().unwrap();
-        let _home_guard = EnvVarGuard::set("HOME", temp_home.path());
+        let _home_guard = EnvVarGuard::set_home(temp_home.path());
 
         // Clean other env vars first
         let _github_token_guard = EnvVarGuard::remove("GITHUB_TOKEN");
@@ -1117,7 +1117,7 @@ mod tests {
 
         let agent = CopilotAgent::new();
         let temp_home = tempfile::TempDir::new().unwrap();
-        let _home_guard = EnvVarGuard::set("HOME", temp_home.path());
+        let _home_guard = EnvVarGuard::set_home(temp_home.path());
 
         // Clean other env vars
         let _gh_token_guard = EnvVarGuard::remove("GH_TOKEN");
@@ -1138,7 +1138,7 @@ mod tests {
 
         let agent = CopilotAgent::new();
         let temp_home = tempfile::TempDir::new().unwrap();
-        let _home_guard = EnvVarGuard::set("HOME", temp_home.path());
+        let _home_guard = EnvVarGuard::set_home(temp_home.path());
 
         // Clean other env vars
         let _gh_token_guard = EnvVarGuard::remove("GH_TOKEN");
@@ -1161,7 +1161,7 @@ mod tests {
 
         let agent = CopilotAgent::new();
         let temp_home = tempfile::TempDir::new().unwrap();
-        let _home_guard = EnvVarGuard::set("HOME", temp_home.path());
+        let _home_guard = EnvVarGuard::set_home(temp_home.path());
 
         // Clean other env vars
         let _gh_token_guard = EnvVarGuard::remove("GH_TOKEN");
@@ -1184,7 +1184,7 @@ mod tests {
 
         let agent = CopilotAgent::new();
         let temp_home = tempfile::TempDir::new().unwrap();
-        let _home_guard = EnvVarGuard::set("HOME", temp_home.path());
+        let _home_guard = EnvVarGuard::set_home(temp_home.path());
 
         // Clean all env vars
         let _gh_token_guard = EnvVarGuard::remove("GH_TOKEN");
@@ -1211,7 +1211,7 @@ mod tests {
 
         let agent = CopilotAgent::new();
         let temp_home = tempfile::TempDir::new().unwrap();
-        let _home_guard = EnvVarGuard::set("HOME", temp_home.path());
+        let _home_guard = EnvVarGuard::set_home(temp_home.path());
 
         // Clean all env vars
         let _gh_token_guard = EnvVarGuard::remove("GH_TOKEN");
@@ -1243,7 +1243,7 @@ mod tests {
 
         let agent = CopilotAgent::new();
         let temp_home = tempfile::TempDir::new().unwrap();
-        let _home_guard = EnvVarGuard::set("HOME", temp_home.path());
+        let _home_guard = EnvVarGuard::set_home(temp_home.path());
 
         // Clean all env vars
         let _gh_token_guard = EnvVarGuard::remove("GH_TOKEN");
@@ -1263,7 +1263,7 @@ mod tests {
 
         let agent = CopilotAgent::new();
         let temp_home = tempfile::TempDir::new().unwrap();
-        let _home_guard = EnvVarGuard::set("HOME", temp_home.path());
+        let _home_guard = EnvVarGuard::set_home(temp_home.path());
 
         // Clean other env vars
         let _github_token_guard = EnvVarGuard::remove("GITHUB_TOKEN");
@@ -1284,7 +1284,7 @@ mod tests {
 
         let agent = CopilotAgent::new();
         let temp_home = tempfile::TempDir::new().unwrap();
-        let _home_guard = EnvVarGuard::set("HOME", temp_home.path());
+        let _home_guard = EnvVarGuard::set_home(temp_home.path());
 
         // Clean other env vars
         let _gh_token_guard = EnvVarGuard::remove("GH_TOKEN");
@@ -1305,7 +1305,7 @@ mod tests {
 
         let agent = CopilotAgent::new();
         let temp_home = tempfile::TempDir::new().unwrap();
-        let _home_guard = EnvVarGuard::set("HOME", temp_home.path());
+        let _home_guard = EnvVarGuard::set_home(temp_home.path());
 
         // Clean other env vars
         let _gh_token_guard = EnvVarGuard::remove("GH_TOKEN");
@@ -1329,7 +1329,7 @@ mod tests {
 
         let agent = CopilotAgent::new();
         let temp_home = tempfile::TempDir::new().unwrap();
-        let _home_guard = EnvVarGuard::set("HOME", temp_home.path());
+        let _home_guard = EnvVarGuard::set_home(temp_home.path());
 
         // Clean other env vars
         let _gh_token_guard = EnvVarGuard::remove("GH_TOKEN");
@@ -1353,7 +1353,7 @@ mod tests {
 
         let agent = CopilotAgent::new();
         let temp_home = tempfile::TempDir::new().unwrap();
-        let _home_guard = EnvVarGuard::set("HOME", temp_home.path());
+        let _home_guard = EnvVarGuard::set_home(temp_home.path());
 
         // Clean all env vars
         let _gh_token_guard = EnvVarGuard::remove("GH_TOKEN");
@@ -1380,7 +1380,7 @@ mod tests {
 
         let agent = CopilotAgent::new();
         let temp_home = tempfile::TempDir::new().unwrap();
-        let _home_guard = EnvVarGuard::set("HOME", temp_home.path());
+        let _home_guard = EnvVarGuard::set_home(temp_home.path());
 
         // Clean all env vars
         let _gh_token_guard = EnvVarGuard::remove("GH_TOKEN");
@@ -1412,7 +1412,7 @@ mod tests {
 
         let agent = CopilotAgent::new();
         let temp_home = tempfile::TempDir::new().unwrap();
-        let _home_guard = EnvVarGuard::set("HOME", temp_home.path());
+        let _home_guard = EnvVarGuard::set_home(temp_home.path());
 
         // Clean all env vars
         let _gh_token_guard = EnvVarGuard::remove("GH_TOKEN");

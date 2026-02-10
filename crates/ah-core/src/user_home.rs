@@ -31,6 +31,19 @@ use std::path::PathBuf;
 /// `~/.claude/credentials.json`, etc. — all under the real home.
 #[cfg(unix)]
 pub fn resolve_real_user_home() -> Option<PathBuf> {
+    // Test-only override: when `_AH_TEST_HOME` is set, return that path
+    // instead of consulting the passwd database. This allows unit tests to
+    // redirect home-based lookups (credential files, preferred binaries)
+    // into a temporary directory without needing to mock libc calls.
+    //
+    // This variable is deliberately prefixed with `_` to signal that it is
+    // an internal, unsupported hook — production code must never set it.
+    if let Ok(test_home) = std::env::var("_AH_TEST_HOME") {
+        if !test_home.is_empty() {
+            return Some(PathBuf::from(test_home));
+        }
+    }
+
     resolve_real_user_home_unix().or_else(|| {
         tracing::warn!(
             "Failed to resolve real user home from passwd database, \
@@ -100,6 +113,12 @@ fn resolve_real_user_home_unix() -> Option<PathBuf> {
 /// Windows and other platforms.
 #[cfg(not(unix))]
 pub fn resolve_real_user_home() -> Option<PathBuf> {
+    // Test-only override (see Unix implementation for rationale).
+    if let Ok(test_home) = std::env::var("_AH_TEST_HOME") {
+        if !test_home.is_empty() {
+            return Some(PathBuf::from(test_home));
+        }
+    }
     dirs::home_dir()
 }
 
@@ -114,6 +133,11 @@ mod tests {
     /// to an agent sandbox directory.
     #[test]
     fn resolve_real_user_home_ignores_env_home_override() {
+        // Ensure the test-only override is not set so we exercise the
+        // real passwd lookup path.
+        let original_test_home = std::env::var("_AH_TEST_HOME").ok();
+        std::env::remove_var("_AH_TEST_HOME");
+
         // Save and override $HOME to a bogus path that definitely isn't the
         // real user home directory.
         let original_home = std::env::var("HOME").ok();
@@ -121,10 +145,14 @@ mod tests {
 
         let result = resolve_real_user_home();
 
-        // Restore original $HOME
+        // Restore original $HOME and _AH_TEST_HOME
         match original_home {
             Some(val) => std::env::set_var("HOME", val),
             None => std::env::remove_var("HOME"),
+        }
+        match original_test_home {
+            Some(val) => std::env::set_var("_AH_TEST_HOME", val),
+            None => {} // was already unset
         }
 
         let home = result.expect("resolve_real_user_home should return Some even with fake $HOME");
@@ -141,6 +169,30 @@ mod tests {
             home.is_dir(),
             "resolved real user home {:?} should be an existing directory",
             home
+        );
+    }
+
+    /// Verifies that _AH_TEST_HOME overrides the passwd-based lookup,
+    /// enabling unit tests to redirect home-based file lookups.
+    #[test]
+    fn test_home_override_takes_precedence() {
+        let original = std::env::var("_AH_TEST_HOME").ok();
+
+        let tmp = tempfile::TempDir::new().expect("create temp dir");
+        std::env::set_var("_AH_TEST_HOME", tmp.path());
+
+        let result = resolve_real_user_home();
+
+        // Restore
+        match original {
+            Some(val) => std::env::set_var("_AH_TEST_HOME", val),
+            None => std::env::remove_var("_AH_TEST_HOME"),
+        }
+
+        assert_eq!(
+            result,
+            Some(tmp.path().to_path_buf()),
+            "_AH_TEST_HOME should override passwd-based resolution"
         );
     }
 
