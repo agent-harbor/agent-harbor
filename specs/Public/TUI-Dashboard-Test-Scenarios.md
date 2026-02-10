@@ -603,7 +603,110 @@ Legend:
   Test: Code inspection + `bracketed_paste_setup_both_paths` in `paste_payload_tests`.
   Focus: terminal configuration, crossterm bracketed paste mode, defense-in-depth.
 
-## V) Agent Launch Resilience
+## V) Rendering Artifacts and Visual Glitches
+
+- `DS-145` Rendering artifacts (triangles, stray lines) appear on agent window edges during long agent work. `MANUAL-PENDING`
+  Scenario: Launch a Claude Code agent from the dashboard with a complex, long-running task
+  (e.g., "refactor the entire authentication module"). While the agent is working (Running
+  status, continuous PTY output), observe the agent's tmux window. Triangular rendering
+  artifacts appear along the edges of the agent window, and similar artifacts (triangles,
+  whole lines of stale text) bleed into the dashboard itself.
+  Expected: Agent window and dashboard should render cleanly with no visual artifacts
+  regardless of output volume or duration of agent work.
+  Possible causes: (1) Terminal emulator or tmux not keeping up with high-volume cursor-
+  addressed redraws, (2) Crossterm/ratatui partial-redraw race with tmux pane output,
+  (3) Alternate-screen buffer corruption when agent redraws overlap with dashboard redraws,
+  (4) tmux pane border rendering interference with agent TUI escape sequences.
+  Focus: rendering fidelity, tmux pane borders, high-throughput PTY output, visual corruption.
+- `DS-146` Rendering artifacts (triangles, stale text lines) leak into dashboard grid during long agent work. `MANUAL-PENDING`
+  Scenario: Same as DS-145, but observed from the dashboard window (ah:0) rather than the
+  agent window. While one or more agents are doing sustained work, the dashboard grid shows
+  triangular fragments or entire lines of text from agent output bleeding through.
+  Expected: Dashboard should be visually isolated from agent pane output.
+  Possible causes: (1) tmux session-level rendering issue — agent pane redraws affecting
+  dashboard pane, (2) crossterm raw-mode output buffer not flushed cleanly between dashboard
+  and agent context switches, (3) tmux `set-option -g` style inheritance leaking.
+  Focus: tmux session isolation, dashboard rendering, cross-pane visual bleed.
+
+## W) Responsiveness and Latency
+
+- `DS-147` Dashboard/agent input latency after idle period (10-20s delay then normalizes). `MANUAL-PENDING`
+  Scenario: Launch an agent from the dashboard and let it work. Leave the terminal unattended
+  for several minutes (5-10 min). Return and type a new command or interact with the
+  dashboard. The first few keystrokes take 10-20 seconds to render/respond, but after that
+  initial delay the responsiveness normalizes.
+  Expected: Input should be responsive immediately upon returning, with no warm-up delay.
+  Possible causes: (1) tmux pane idle optimization — tmux may pause rendering for inactive
+  panes and needs time to resume, (2) Tokio runtime task starvation — background event
+  processing tasks may have been descheduled and need wake-up time, (3) Broadcast channel
+  backlog — accumulated events during idle period flood the receiver on resume, (4) Terminal
+  emulator scroll buffer flush on focus, (5) crossterm event reader waking up slowly after
+  long poll timeout.
+  Focus: input latency, tmux idle behavior, tokio runtime scheduling, event backlog.
+
+## X) Long-Running Session Stability
+
+- `DS-148` New agent launches fail after ~1 hour of dashboard use with existing agents. `MANUAL-PENDING`
+  Scenario: Start the dashboard, launch a Claude agent and a Codex agent. Work with them
+  for approximately 1 hour (reprompting, reviewing output). After this period, attempt to
+  launch new agents (both Codex and Claude). Every new launch immediately fails — task card
+  shows "Failed" instantly.
+  Expected: Agent launches should succeed regardless of dashboard uptime or number of
+  prior agent sessions.
+  Possible causes: (1) Resource leak — file descriptors, PTY handles, or tmux sessions
+  accumulating and hitting OS limits, (2) Broadcast channel or watch channel leak from
+  completed-but-not-cleared sessions, (3) Token/auth expiration — cached API credentials
+  expiring after ~1 hour, (4) tmux window count limit, (5) Memory pressure from accumulated
+  PTY output buffers, (6) Agent executor PATH or binary resolution failure after long uptime.
+  Focus: resource leaks, long-running stability, agent launch failure diagnostics.
+- `DS-149` Original agent crashes after ~2 hours of continuous dashboard use. `MANUAL-PENDING`
+  Scenario: Continue from DS-148. After the new launches fail, the original Claude agent
+  (which had been working for ~2 hours) also crashes/exits unexpectedly.
+  Expected: Agents should remain stable for extended periods (hours) without spontaneous
+  crashes.
+  Possible causes: (1) Memory exhaustion — PTY output buffer or frame scrollback growing
+  unbounded, (2) Broadcast channel lag causing the agent's event processing loop to fall
+  behind and eventually error, (3) tmux session corruption after extended use, (4) Agent
+  process OOM-killed by system, (5) PTY fd leak causing EMFILE.
+  Focus: long-running agent stability, memory growth, resource limits.
+
+## Y) Git Push and Credential Forwarding
+
+- `DS-150` Git push via SSH succeeds from agent running inside tmux window. `MANUAL-PENDING`
+  Scenario: Launch a Claude Code agent from the dashboard. The agent creates a branch,
+  commits changes, and attempts `git push` via SSH (e.g., `git@github.com:...`). The push
+  should succeed because `SSH_AUTH_SOCK` is forwarded into the tmux session environment.
+  Expected: SSH-authenticated git operations (push, fetch, clone) work from agent panes
+  using the user's existing SSH agent.
+  Related: DS-133 (GAP — SSH_AUTH_SOCK not forwarded). This scenario validates the fix.
+  Focus: SSH agent forwarding, tmux environment inheritance, git push from agent panes.
+- `DS-151` Git push via HTTPS with credential helper succeeds from agent pane. `MANUAL-PENDING`
+  Scenario: Launch an agent that attempts `git push` via HTTPS. The agent should be able
+  to authenticate using the user's configured git credential helper (e.g., `gh auth`,
+  `git-credential-store`, `git-credential-cache`, or OS keychain).
+  Expected: HTTPS git push succeeds without prompting for username/password.
+  Possible issues: (1) `GIT_ASKPASS` or `SSH_ASKPASS` not forwarded, (2) credential helper
+  binary not in PATH inside tmux session, (3) `HOME` not set correctly (credential store
+  uses `~/.git-credentials`), (4) `gh` CLI not authenticated in tmux session context.
+  Focus: git credential helpers, HTTPS auth, tmux PATH/HOME inheritance.
+- `DS-152` Agent can access GitHub CLI (`gh`) authentication from tmux pane. `MANUAL-PENDING`
+  Scenario: Launch an agent that runs `gh auth status` or `gh pr create`. The `gh` CLI
+  should report authenticated status and operations should succeed.
+  Expected: `gh` CLI works from agent panes with the user's existing authentication.
+  Possible issues: (1) `GH_TOKEN` or `GITHUB_TOKEN` not forwarded, (2) `gh` auth config
+  stored in `~/.config/gh/` but HOME not correctly set in tmux, (3) `gh` binary not in
+  PATH.
+  Focus: gh CLI auth, tmux environment, config directory access.
+- `DS-153` Agent credential environment variables survive tmux session creation. `MANUAL-PENDING`
+  Scenario: Verify that all credential-related environment variables (`ANTHROPIC_API_KEY`,
+  `OPENAI_API_KEY`, `SSH_AUTH_SOCK`, `GH_TOKEN`, `GITHUB_TOKEN`, `GIT_ASKPASS`,
+  `SSH_ASKPASS`, and `HOME`) are present inside agent tmux panes. Launch an agent and have
+  it run `env | grep -E 'API_KEY|AUTH_SOCK|GH_TOKEN|GITHUB_TOKEN|ASKPASS|^HOME='`.
+  Expected: All variables from the parent shell are present in the agent's environment.
+  Related: DS-062 (env injection), DS-139 (QA script auth forwarding).
+  Focus: tmux environment propagation, credential variable completeness.
+
+## Z) Agent Launch Resilience (was V)
 
 - `DS-144` Agent launch survives binary replacement on disk (Linux live-reload). `AUTO-PASS`
   Scenario: When the dashboard is running from a debug binary and `cargo build` replaces
