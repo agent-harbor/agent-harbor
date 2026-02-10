@@ -594,12 +594,12 @@ This status document tracks the implementation of multi-repository support in Ag
 
 ---
 
-### Phase 4.5: Branch Management 🟡 In Progress
+### Phase 5: Branch Management 🟡 In Progress
 
 **Timeline**: Weeks 6-7
-**Dependencies**: Phase 4 milestones 4.1-4.4 complete
+**Dependencies**: Phase 4 complete
 
-#### Milestone 4.5.1: BranchInfo Data Model
+#### Milestone 5.1: BranchInfo Data Model
 
 **Status**: ✅ Complete
 
@@ -635,7 +635,7 @@ This status document tracks the implementation of multi-repository support in Ag
 - Branch information is cached in-memory and not persisted to database (fetched on-demand from VCS)
 - 27 new unit tests covering all BranchState/BranchInfo functionality
 
-#### Milestone 4.5.2: Database Schema Extension
+#### Milestone 5.2: Database Schema Extension
 
 **Status**: ✅ Complete
 
@@ -700,7 +700,7 @@ This status document tracks the implementation of multi-repository support in Ag
 - 10 comprehensive unit tests covering all CRUD operations, state parsing, helper methods, and cascade deletion
 - Additional helper methods: `get_default_branch()`, `branch_exists()`, `update_state()`, `count_branches()`, `delete_branch_by_name()`, `delete_all_branches()`, `get_by_id()`
 
-#### Milestone 4.5.3: VcsRepo Branch Integration
+#### Milestone 5.3: VcsRepo Branch Integration
 
 **Status**: ✅ Complete
 
@@ -742,7 +742,7 @@ This status document tracks the implementation of multi-repository support in Ag
 - Zero clippy warnings
 - Mercurial, Bazaar, and Fossil implementations deferred to future milestones
 
-#### Milestone 4.5.4: CLI `ah repo branch` Subcommands
+#### Milestone 5.4: CLI `ah repo branch` Subcommands
 
 **Status**: ✅ Complete
 
@@ -798,7 +798,7 @@ This status document tracks the implementation of multi-repository support in Ag
 - Remote branch deletion noted as TODO for future implementation
 - Zero clippy warnings, all tests pass
 
-#### Milestone 4.5.5: TUI Branch Selector Modal
+#### Milestone 5.5: TUI Branch Selector Modal
 
 **Status**: ✅ Complete
 
@@ -819,7 +819,7 @@ This status document tracks the implementation of multi-repository support in Ag
   - [x] Up/Down to navigate
   - [x] Enter to select/checkout
   - [x] Esc to cancel
-  - [ ] Ctrl+N to create new branch (deferred to 4.5.6)
+  - [ ] Ctrl+N to create new branch (deferred to 5.6)
   - [ ] Del to delete branch (deferred - requires confirmation dialog)
 - [x] Add branch actions
   - [x] Checkout selected branch (updates draft card)
@@ -846,7 +846,7 @@ This status document tracks the implementation of multi-repository support in Ag
 - Fixed infinite re-render by updating `branch_selector` directly instead of re-opening modal
 - Search/filter implemented via character input handling in `BranchSelectorViewModel`
 
-#### Milestone 4.5.6: TUI Branch Creation Dialog
+#### Milestone 5.6: TUI Branch Creation Dialog
 
 **Status**: ✅ Complete
 
@@ -895,7 +895,7 @@ This status document tracks the implementation of multi-repository support in Ag
 - [x] Error handling displays in validation area
 - [x] All 83 modal tests pass
 
-#### Milestone 4.5.7: Draft Card Branch Enhancements
+#### Milestone 5.7: Draft Card Branch Enhancements
 
 **Status**: ✅ Complete
 
@@ -905,7 +905,7 @@ This status document tracks the implementation of multi-repository support in Ag
   - [x] Add visual indicator for dirty working tree (✱)
   - [x] Add visual indicator for missing branch (⚠️)
 - [x] Implement branch field click handler
-  - [x] Open branch selector modal (reuses BranchSearch modal from Milestone 4.5.5)
+  - [x] Open branch selector modal (reuses BranchSearch modal from Milestone 5.5)
   - [x] Pre-select current branch when opening modal
 - [x] Update branch display on selection
   - [x] Copy branch metadata (icon, state, ahead/behind) from branch selector
@@ -935,7 +935,7 @@ This status document tracks the implementation of multi-repository support in Ag
 - [x] Branch search/filter works in modal
 - [x] All pre-commit checks pass
 
-#### Milestone 4.5.8: WebUI Branch Integration
+#### Milestone 5.8: WebUI Branch Integration
 
 **Status**: ⬜ Not Started
 
@@ -968,7 +968,7 @@ This status document tracks the implementation of multi-repository support in Ag
 - [ ] Branch dropdown works in WebUI
 - [ ] Selection updates draft state
 
-#### Milestone 4.5.9: Testing and Documentation
+#### Milestone 5.9: Testing and Documentation
 
 **Status**: ⬜ Not Started
 
@@ -1003,12 +1003,12 @@ This status document tracks the implementation of multi-repository support in Ag
 
 ---
 
-### Phase 5: WebUI Integration ⬜ Not Started
+### Phase 6: WebUI Integration ⬜ Not Started
 
 **Timeline**: Week 8
-**Dependencies**: Phase 4 and Phase 4.5 complete
+**Dependencies**: Phase 4 and Phase 5 complete
 
-#### Milestone 5.1: Repository API Endpoints
+#### Milestone 6.1: Repository API Endpoints
 
 **Status**: ⬜ Not Started
 
@@ -1042,7 +1042,7 @@ This status document tracks the implementation of multi-repository support in Ag
 - [ ] Error handling works correctly
 - [ ] Performance is acceptable (< 100ms p95)
 
-#### Milestone 5.2: Repository Dropdown Component
+#### Milestone 6.2: Repository Dropdown Component
 
 **Status**: ⬜ Not Started
 
@@ -1076,7 +1076,7 @@ This status document tracks the implementation of multi-repository support in Ag
 - [ ] Selection updates state
 - [ ] Accessibility requirements met
 
-#### Milestone 5.3: Repository Management Page
+#### Milestone 6.3: Repository Management Page
 
 **Status**: ⬜ Not Started
 
@@ -1111,7 +1111,7 @@ This status document tracks the implementation of multi-repository support in Ag
 - [ ] Configuration saves properly
 - [ ] Manual scan works
 
-#### Milestone 5.4: Auto-refresh and Lazy Loading
+#### Milestone 6.4: Auto-refresh and Lazy Loading
 
 **Status**: ⬜ Not Started
 
@@ -1140,12 +1140,12 @@ This status document tracks the implementation of multi-repository support in Ag
 
 ---
 
-### Phase 6: Remote Providers ⬜ Not Started
+### Phase 7: Remote Providers ⬜ Not Started
 
 **Timeline**: Weeks 8-9
-**Dependencies**: Phase 5 complete
+**Dependencies**: Phase 6 complete
 
-#### Milestone 6.1: GitHub Provider
+#### Milestone 7.1: GitHub Provider
 
 **Status**: ⬜ Not Started
 
@@ -1178,7 +1178,7 @@ This status document tracks the implementation of multi-repository support in Ag
 - [ ] Rate limiting is handled
 - [ ] Errors are user-friendly
 
-#### Milestone 6.2: GitLab Provider
+#### Milestone 7.2: GitLab Provider
 
 **Status**: ⬜ Not Started
 
@@ -1202,7 +1202,7 @@ This status document tracks the implementation of multi-repository support in Ag
 - [ ] Works with self-hosted instances
 - [ ] Error handling is robust
 
-#### Milestone 6.3: OAuth Authentication Flow
+#### Milestone 7.3: OAuth Authentication Flow
 
 **Status**: ⬜ Not Started
 
@@ -1236,7 +1236,7 @@ This status document tracks the implementation of multi-repository support in Ag
 - [ ] Refresh works automatically
 - [ ] UI provides clear feedback
 
-#### Milestone 6.4: Repository Cloning
+#### Milestone 7.4: Repository Cloning
 
 **Status**: ⬜ Not Started
 
@@ -1271,12 +1271,12 @@ This status document tracks the implementation of multi-repository support in Ag
 
 ---
 
-### Phase 7: Polish & Documentation ⬜ Not Started
+### Phase 8: Polish & Documentation ⬜ Not Started
 
 **Timeline**: Week 10
-**Dependencies**: Phase 6 complete
+**Dependencies**: Phase 7 complete
 
-#### Milestone 7.1: Performance Optimization
+#### Milestone 8.1: Performance Optimization
 
 **Status**: ⬜ Not Started
 
@@ -1303,7 +1303,7 @@ This status document tracks the implementation of multi-repository support in Ag
 - [ ] No performance regressions
 - [ ] Benchmarks are reproducible
 
-#### Milestone 7.2: Comprehensive Testing
+#### Milestone 8.2: Comprehensive Testing
 
 **Status**: ⬜ Not Started
 
@@ -1332,7 +1332,7 @@ This status document tracks the implementation of multi-repository support in Ag
 - [ ] All critical paths tested
 - [ ] Manual tests documented
 
-#### Milestone 7.3: Documentation
+#### Milestone 8.3: Documentation
 
 **Status**: ⬜ Not Started
 
@@ -1361,7 +1361,7 @@ This status document tracks the implementation of multi-repository support in Ag
 - [ ] Examples work as written
 - [ ] Help text is clear
 
-#### Milestone 7.4: Migration Guide
+#### Milestone 8.4: Migration Guide
 
 **Status**: ⬜ Not Started
 
@@ -1563,7 +1563,7 @@ This status document tracks the implementation of multi-repository support in Ag
 - **Documentation**: See [docs/ah-repo-consolidation-plan.md](../../docs/ah-repo-consolidation-plan.md) for full analysis
 - **Date**: 2026-01-26
 
-### Future Enhancements (Post-Phase 7)
+### Future Enhancements (Post-Phase 8)
 
 - Multi-repository tasks (execute across multiple repos)
 - Repository templates and quick-start
@@ -1582,6 +1582,7 @@ This status document tracks the implementation of multi-repository support in Ag
 
 | Date       | Change                                                                         | Author       |
 | ---------- | ------------------------------------------------------------------------------ | ------------ |
-| 2026-02-04 | Added Phase 4.5: Branch Management with 9 milestones                           | AI Assistant |
+| 2026-02-10 | Restructured phases: Phase 4.5 → Phase 5, shifted Phases 5-7 → 6-8             | AI Assistant |
+| 2026-02-04 | Added Phase 5: Branch Management with 9 milestones                             | AI Assistant |
 | 2026-01-26 | Added architectural decision: keep `ah-repo` separate from `ah-repo-providers` | AI Assistant |
 | 2026-01-19 | Initial status document created                                                | AI Assistant |
