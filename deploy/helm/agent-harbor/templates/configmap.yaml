@@ -1,0 +1,41 @@
+{{/*
+Copyright 2025 Schelling Point Labs Inc
+SPDX-License-Identifier: AGPL-3.0-only
+
+ConfigMap for non-sensitive application configuration.
+Sensitive values should use secrets instead.
+*/}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "agent-harbor.fullname" . }}-config
+  labels:
+    {{- include "agent-harbor.labels" . | nindent 4 }}
+data:
+  # Access Point configuration
+  ACCESS_POINT_LOG_LEVEL: {{ .Values.accessPoint.config.logLevel | quote }}
+  ACCESS_POINT_MAX_CONNECTIONS: {{ .Values.accessPoint.config.maxConnections | quote }}
+  ACCESS_POINT_REQUEST_TIMEOUT_SECS: {{ .Values.accessPoint.config.requestTimeoutSecs | quote }}
+  ACCESS_POINT_RATE_LIMIT_RPS: {{ .Values.accessPoint.config.rateLimitRps | quote }}
+
+  # Admin API configuration
+  ADMIN_API_LOG_LEVEL: {{ .Values.adminApi.config.logLevel | default "info" | quote }}
+  ADMIN_REQUIRE_ADMIN_ROLE: {{ .Values.adminApi.config.requireAdminRole | quote }}
+  ADMIN_JWT_ISSUER: {{ .Values.adminApi.config.jwtIssuer | quote }}
+  ADMIN_AUDIT_RETENTION_DAYS: {{ .Values.adminApi.config.auditRetentionDays | quote }}
+
+  # WebUI configuration
+  WEBUI_LOG_LEVEL: {{ .Values.webui.config.logLevel | default "info" | quote }}
+
+  # Database configuration (non-sensitive parts)
+  {{- if .Values.database.external.enabled }}
+  DATABASE_HOST: {{ .Values.database.external.host | quote }}
+  DATABASE_PORT: {{ .Values.database.external.port | quote }}
+  DATABASE_NAME: {{ .Values.database.external.database | quote }}
+  DATABASE_SSL_MODE: {{ .Values.database.external.sslMode | quote }}
+  {{- else }}
+  DATABASE_HOST: "{{ include "agent-harbor.fullname" . }}-postgresql"
+  DATABASE_PORT: "5432"
+  DATABASE_NAME: "agent_harbor"
+  DATABASE_SSL_MODE: "prefer"
+  {{- end }}

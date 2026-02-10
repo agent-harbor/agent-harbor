@@ -1,0 +1,122 @@
+{{/*
+Copyright 2025 Schelling Point Labs Inc
+SPDX-License-Identifier: AGPL-3.0-only
+
+Horizontal Pod Autoscaler configurations for Agent Harbor services.
+Uses autoscaling/v2 API for advanced scaling behaviors.
+
+For custom metrics (e.g., requests per second), you need:
+1. Prometheus metrics exported from the application
+2. Prometheus Adapter or KEDA installed in the cluster
+3. Custom metrics configured in values.yaml
+
+See: https://kubernetes.io/docs/tasks/run-application/horizontal-pod-autoscale/
+*/}}
+{{- if and .Values.accessPoint.enabled .Values.accessPoint.autoscaling.enabled }}
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: {{ include "agent-harbor.fullname" . }}-access-point
+  labels:
+    {{- include "agent-harbor.accessPoint.labels" . | nindent 4 }}
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: {{ include "agent-harbor.fullname" . }}-access-point
+  minReplicas: {{ .Values.accessPoint.autoscaling.minReplicas }}
+  maxReplicas: {{ .Values.accessPoint.autoscaling.maxReplicas }}
+  metrics:
+    {{- if .Values.accessPoint.autoscaling.targetCPUUtilizationPercentage }}
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: {{ .Values.accessPoint.autoscaling.targetCPUUtilizationPercentage }}
+    {{- end }}
+    {{- if .Values.accessPoint.autoscaling.targetMemoryUtilizationPercentage }}
+    - type: Resource
+      resource:
+        name: memory
+        target:
+          type: Utilization
+          averageUtilization: {{ .Values.accessPoint.autoscaling.targetMemoryUtilizationPercentage }}
+    {{- end }}
+    {{- with .Values.accessPoint.autoscaling.customMetrics }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+  {{- with .Values.accessPoint.autoscaling.behavior }}
+  behavior:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+{{- end }}
+
+{{- if and .Values.adminApi.enabled .Values.adminApi.autoscaling.enabled }}
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: {{ include "agent-harbor.fullname" . }}-admin-api
+  labels:
+    {{- include "agent-harbor.adminApi.labels" . | nindent 4 }}
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: {{ include "agent-harbor.fullname" . }}-admin-api
+  minReplicas: {{ .Values.adminApi.autoscaling.minReplicas }}
+  maxReplicas: {{ .Values.adminApi.autoscaling.maxReplicas }}
+  metrics:
+    {{- if .Values.adminApi.autoscaling.targetCPUUtilizationPercentage }}
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: {{ .Values.adminApi.autoscaling.targetCPUUtilizationPercentage }}
+    {{- end }}
+    {{- if .Values.adminApi.autoscaling.targetMemoryUtilizationPercentage }}
+    - type: Resource
+      resource:
+        name: memory
+        target:
+          type: Utilization
+          averageUtilization: {{ .Values.adminApi.autoscaling.targetMemoryUtilizationPercentage }}
+    {{- end }}
+{{- end }}
+
+{{- if and .Values.webui.enabled .Values.webui.autoscaling.enabled }}
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: {{ include "agent-harbor.fullname" . }}-webui
+  labels:
+    {{- include "agent-harbor.webui.labels" . | nindent 4 }}
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: {{ include "agent-harbor.fullname" . }}-webui
+  minReplicas: {{ .Values.webui.autoscaling.minReplicas }}
+  maxReplicas: {{ .Values.webui.autoscaling.maxReplicas }}
+  metrics:
+    {{- if .Values.webui.autoscaling.targetCPUUtilizationPercentage }}
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: {{ .Values.webui.autoscaling.targetCPUUtilizationPercentage }}
+    {{- end }}
+    {{- if .Values.webui.autoscaling.targetMemoryUtilizationPercentage }}
+    - type: Resource
+      resource:
+        name: memory
+        target:
+          type: Utilization
+          averageUtilization: {{ .Values.webui.autoscaling.targetMemoryUtilizationPercentage }}
+    {{- end }}
+{{- end }}

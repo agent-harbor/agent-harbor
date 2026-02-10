@@ -1,0 +1,72 @@
+{{/*
+Copyright 2025 Schelling Point Labs Inc
+SPDX-License-Identifier: AGPL-3.0-only
+*/}}
+{{- if .Values.accessPoint.enabled }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "agent-harbor.fullname" . }}-access-point
+  labels:
+    {{- include "agent-harbor.accessPoint.labels" . | nindent 4 }}
+  {{- with .Values.accessPoint.service.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ .Values.accessPoint.service.type }}
+  ports:
+    - port: {{ .Values.accessPoint.service.port }}
+      targetPort: http
+      protocol: TCP
+      name: http
+  selector:
+    {{- include "agent-harbor.accessPoint.selectorLabels" . | nindent 4 }}
+{{- end }}
+
+{{- if .Values.adminApi.enabled }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "agent-harbor.fullname" . }}-admin-api
+  labels:
+    {{- include "agent-harbor.adminApi.labels" . | nindent 4 }}
+  {{- with .Values.adminApi.service.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ .Values.adminApi.service.type }}
+  ports:
+    - port: {{ .Values.adminApi.service.port }}
+      targetPort: http
+      protocol: TCP
+      name: http
+  selector:
+    {{- include "agent-harbor.adminApi.selectorLabels" . | nindent 4 }}
+{{- end }}
+
+{{- if .Values.webui.enabled }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "agent-harbor.fullname" . }}-webui
+  labels:
+    {{- include "agent-harbor.webui.labels" . | nindent 4 }}
+  {{- with .Values.webui.service.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ .Values.webui.service.type }}
+  ports:
+    - port: {{ .Values.webui.service.port }}
+      targetPort: http
+      protocol: TCP
+      name: http
+  selector:
+    {{- include "agent-harbor.webui.selectorLabels" . | nindent 4 }}
+{{- end }}

@@ -1,0 +1,74 @@
+{{/*
+Copyright 2025 Schelling Point Labs Inc
+SPDX-License-Identifier: AGPL-3.0-only
+
+Pod Disruption Budgets (PDB) ensure high availability during:
+- Node maintenance and upgrades
+- Cluster autoscaler scale-down events
+- Voluntary disruptions (kubectl drain)
+
+PDBs work alongside HPA to maintain minimum availability.
+The minAvailable value should be lower than HPA minReplicas.
+*/}}
+{{- if and .Values.accessPoint.enabled .Values.accessPoint.pdb.enabled }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "agent-harbor.fullname" . }}-access-point
+  labels:
+    {{- include "agent-harbor.accessPoint.labels" . | nindent 4 }}
+spec:
+  {{- if .Values.accessPoint.pdb.minAvailable }}
+  minAvailable: {{ .Values.accessPoint.pdb.minAvailable }}
+  {{- else if .Values.accessPoint.pdb.maxUnavailable }}
+  maxUnavailable: {{ .Values.accessPoint.pdb.maxUnavailable }}
+  {{- else }}
+  minAvailable: 1
+  {{- end }}
+  selector:
+    matchLabels:
+      {{- include "agent-harbor.accessPoint.selectorLabels" . | nindent 6 }}
+{{- end }}
+
+{{- if and .Values.adminApi.enabled .Values.adminApi.pdb.enabled }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "agent-harbor.fullname" . }}-admin-api
+  labels:
+    {{- include "agent-harbor.adminApi.labels" . | nindent 4 }}
+spec:
+  {{- if .Values.adminApi.pdb.minAvailable }}
+  minAvailable: {{ .Values.adminApi.pdb.minAvailable }}
+  {{- else if .Values.adminApi.pdb.maxUnavailable }}
+  maxUnavailable: {{ .Values.adminApi.pdb.maxUnavailable }}
+  {{- else }}
+  minAvailable: 1
+  {{- end }}
+  selector:
+    matchLabels:
+      {{- include "agent-harbor.adminApi.selectorLabels" . | nindent 6 }}
+{{- end }}
+
+{{- if and .Values.webui.enabled .Values.webui.pdb.enabled }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "agent-harbor.fullname" . }}-webui
+  labels:
+    {{- include "agent-harbor.webui.labels" . | nindent 4 }}
+spec:
+  {{- if .Values.webui.pdb.minAvailable }}
+  minAvailable: {{ .Values.webui.pdb.minAvailable }}
+  {{- else if .Values.webui.pdb.maxUnavailable }}
+  maxUnavailable: {{ .Values.webui.pdb.maxUnavailable }}
+  {{- else }}
+  minAvailable: 1
+  {{- end }}
+  selector:
+    matchLabels:
+      {{- include "agent-harbor.webui.selectorLabels" . | nindent 6 }}
+{{- end }}
