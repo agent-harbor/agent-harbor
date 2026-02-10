@@ -28,7 +28,9 @@ let
   muslTarget = "x86_64-unknown-linux-musl";
 
   # Codex source from our fork - use the input's source
-  codexSrc = codexInput.packages.${pkgs.system}.codex-rs.src;
+  # Note: codexInput is inputs'.codex from flake-parts, which already has the
+  # per-system packages resolved (inputs'.codex.packages.codex-rs)
+  codexSrc = codexInput.packages.codex-rs.src;
 
   # ==========================================================================
   # Codex Musl Static Build
@@ -66,21 +68,20 @@ let
 
     nativeBuildInputs = with staticPkgs; [
       pkg-config
+      perl # Required by openssl-sys to build OpenSSL from source
     ];
 
     buildInputs = with staticPkgs; [
       openssl.dev
+      openssl.out
     ];
 
-    # Static linking for OpenSSL
+    # Static linking for OpenSSL - use Nix-provided OpenSSL, not vendor
     OPENSSL_STATIC = "1";
-    OPENSSL_NO_VENDOR = "0";
+    OPENSSL_NO_VENDOR = "1"; # Don't build OpenSSL from source, use Nix's
     PKG_CONFIG_ALL_STATIC = "1";
-
-    # Environment for pkg-config to find static OpenSSL
-    env = {
-      PKG_CONFIG_PATH = "${staticPkgs.openssl.dev}/lib/pkgconfig";
-    };
+    OPENSSL_LIB_DIR = "${staticPkgs.openssl.out}/lib";
+    OPENSSL_INCLUDE_DIR = "${staticPkgs.openssl.dev}/include";
 
     meta = with pkgs.lib; {
       description = "Codex CLI (musl static build)";
@@ -118,21 +119,20 @@ let
 
     nativeBuildInputs = with staticPkgs; [
       pkg-config
+      perl # Required by openssl-sys to build OpenSSL from source
     ];
 
     buildInputs = with staticPkgs; [
       openssl.dev
+      openssl.out
     ];
 
-    # Static linking for OpenSSL
+    # Static linking for OpenSSL - use Nix-provided OpenSSL, not vendor
     OPENSSL_STATIC = "1";
-    OPENSSL_NO_VENDOR = "0";
+    OPENSSL_NO_VENDOR = "1"; # Don't build OpenSSL from source, use Nix's
     PKG_CONFIG_ALL_STATIC = "1";
-
-    # Environment for pkg-config to find static OpenSSL
-    env = {
-      PKG_CONFIG_PATH = "${staticPkgs.openssl.dev}/lib/pkgconfig";
-    };
+    OPENSSL_LIB_DIR = "${staticPkgs.openssl.out}/lib";
+    OPENSSL_INCLUDE_DIR = "${staticPkgs.openssl.dev}/include";
 
     meta = with pkgs.lib; {
       description = "Codex-ACP - ACP-compatible coding agent (musl static build)";
