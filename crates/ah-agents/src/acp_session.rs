@@ -1034,6 +1034,13 @@ impl AcpAgentSession {
                                 .get("session_socket_path")
                                 .and_then(|s| s.as_str())
                                 .map(PathBuf::from),
+                            // Extract shell PID for correlating child process events from the
+                            // command-trace shim. When child processes report their parent_pid,
+                            // we can match them back to this shell execution.
+                            shell_pid: event_json
+                                .get("shell_pid")
+                                .and_then(|p| p.as_u64())
+                                .map(|p| p as u32),
                             ts: Utc::now(),
                         };
 
