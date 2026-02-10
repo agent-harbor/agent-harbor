@@ -46,7 +46,10 @@ use crate::{BtrfsHarnessEnvironment, btrfs_available, btrfs_is_root};
 #[cfg(feature = "btrfs")]
 use ah_fs_snapshots_btrfs::BtrfsProvider;
 
-#[cfg(all(feature = "agentfs", any(target_os = "macos", target_os = "linux")))]
+#[cfg(all(
+    feature = "agentfs",
+    any(target_os = "macos", target_os = "linux", target_os = "windows")
+))]
 use ah_fs_snapshots::AgentFsProvider;
 
 #[cfg(all(feature = "agentfs", any(target_os = "linux", target_os = "macos")))]
@@ -251,23 +254,26 @@ pub fn provider_matrix(provider: &str) -> Result<()> {
         }
         #[cfg(feature = "agentfs")]
         "agentfs" => {
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
             {
                 // Check if we're running in FUSE mode (transport=fuse)
-                let transport = std::env::var(agentfs::ENV_TRANSPORT).unwrap_or_default();
-                if transport == "fuse" {
-                    // FUSE mode: repo must be inside the FUSE mount point
-                    agentfs_provider_matrix_fuse()
-                } else {
-                    // Interpose mode: temp directories must be inside the workspace because
-                    // the interpose shim intercepts ALL filesystem operations and restricts
-                    // them to the workspace root.
-                    #[cfg(target_os = "macos")]
-                    {
-                        // Check if we have the repo root from the daemon (set by the test harness).
-                        // If so, create temp directories inside the workspace.
-                        let temp_dir =
-                            if let Ok(repo_root) = std::env::var("AGENTFS_INTERPOSE_REPO_ROOT") {
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                {
+                    let transport = std::env::var(agentfs::ENV_TRANSPORT).unwrap_or_default();
+                    if transport == "fuse" {
+                        // FUSE mode: repo must be inside the FUSE mount point
+                        agentfs_provider_matrix_fuse()
+                    } else {
+                        // Interpose mode: temp directories must be inside the workspace because
+                        // the interpose shim intercepts ALL filesystem operations and restricts
+                        // them to the workspace root.
+                        #[cfg(target_os = "macos")]
+                        {
+                            // Check if we have the repo root from the daemon (set by the test harness).
+                            // If so, create temp directories inside the workspace.
+                            let temp_dir = if let Ok(repo_root) =
+                                std::env::var("AGENTFS_INTERPOSE_REPO_ROOT")
+                            {
                                 let workspace_tmp = std::path::Path::new(&repo_root).join("tmp");
                                 // Ensure the tmp directory exists (this happens inside the workspace)
                                 std::fs::create_dir_all(&workspace_tmp)
@@ -284,59 +290,65 @@ pub fn provider_matrix(provider: &str) -> Result<()> {
                                 tempfile::tempdir()
                                     .context("failed to create AgentFS matrix repository")?
                             };
-                        populate_test_repo(temp_dir.path())?;
+                            populate_test_repo(temp_dir.path())?;
 
-                        let provider = AgentFsProvider::new();
+                            let provider = AgentFsProvider::new();
 
-                        // Run full matrix test. Scoped export is now automatic via META_EXPORT_SCOPE
-                        // metadata set in snapshot_now, which tells mount_readonly to export only
-                        // the workspace subtree instead of the entire repo.
-                        let outcome = run_matrix_common(
-                            "AgentFS",
-                            &provider,
-                            temp_dir.path(),
-                            WorkingCopyMode::CowOverlay,
-                            Some(WorkingCopyMode::CowOverlay),
-                        )?;
+                            // Run full matrix test. Scoped export is now automatic via META_EXPORT_SCOPE
+                            // metadata set in snapshot_now, which tells mount_readonly to export only
+                            // the workspace subtree instead of the entire repo.
+                            let outcome = run_matrix_common(
+                                "AgentFS",
+                                &provider,
+                                temp_dir.path(),
+                                WorkingCopyMode::CowOverlay,
+                                Some(WorkingCopyMode::CowOverlay),
+                            )?;
 
-                        verify_performance(
-                            "AgentFS",
-                            &outcome,
-                            Duration::from_secs_f32(5.0),
-                            Duration::from_secs_f32(5.0),
-                        )?;
+                            verify_performance(
+                                "AgentFS",
+                                &outcome,
+                                Duration::from_secs_f32(5.0),
+                                Duration::from_secs_f32(5.0),
+                            )?;
 
-                        // Run additional tests
-                        run_concurrency_test(
-                            "AgentFS",
-                            outcome.repo_path.as_path(),
-                            WorkingCopyMode::CowOverlay,
-                            3,
-                            AgentFsProvider::new,
-                        )?;
-                        run_error_handling_test(
-                            "AgentFS",
-                            WorkingCopyMode::CowOverlay,
-                            AgentFsProvider::new,
-                        )?;
-                        run_branch_reuse_error_test(
-                            "AgentFS",
-                            outcome.repo_path.as_path(),
-                            WorkingCopyMode::CowOverlay,
-                            AgentFsProvider::new,
-                        )?;
+                            // Run additional tests
+                            run_concurrency_test(
+                                "AgentFS",
+                                outcome.repo_path.as_path(),
+                                WorkingCopyMode::CowOverlay,
+                                3,
+                                AgentFsProvider::new,
+                            )?;
+                            run_error_handling_test(
+                                "AgentFS",
+                                WorkingCopyMode::CowOverlay,
+                                AgentFsProvider::new,
+                            )?;
+                            run_branch_reuse_error_test(
+                                "AgentFS",
+                                outcome.repo_path.as_path(),
+                                WorkingCopyMode::CowOverlay,
+                                AgentFsProvider::new,
+                            )?;
 
-                        Ok(())
+                            Ok(())
+                        }
+                        #[cfg(target_os = "linux")]
+                        {
+                            // Linux non-FUSE: use the FUSE harness anyway for consistency
+                            agentfs_provider_matrix_fuse()
+                        }
                     }
-                    #[cfg(target_os = "linux")]
-                    {
-                        // Linux non-FUSE: use the FUSE harness anyway for consistency
-                        agentfs_provider_matrix_fuse()
-                    }
+                }
+
+                #[cfg(target_os = "windows")]
+                {
+                    agentfs_provider_matrix_winfsp()
                 }
             }
 
-            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+            #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
             {
                 tracing::info!("AgentFS provider matrix is only supported on this platform");
                 Ok(())
@@ -349,6 +361,76 @@ pub fn provider_matrix(provider: &str) -> Result<()> {
         }
         other => bail!("unsupported provider '{}' for matrix run", other),
     }
+}
+
+/// AgentFS provider matrix for WinFSP mode (Windows).
+/// Requires AGENTFS control path to point at a live WinFSP mount control file.
+#[cfg(all(feature = "agentfs", target_os = "windows"))]
+fn agentfs_provider_matrix_winfsp() -> Result<()> {
+    use ah_fs_snapshots::FsSnapshotProvider;
+
+    let cwd = std::env::current_dir().context("failed to resolve current directory")?;
+    let control_path = std::env::var("AGENTFS_CONTROL_PATH")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| cwd.join(".agentfs").join("control"));
+
+    if !control_path.exists() {
+        tracing::info!(
+            control = %control_path.display(),
+            "Skipping AgentFS WinFSP provider matrix: control file is missing"
+        );
+        return Ok(());
+    }
+
+    let mount_root = match control_path.parent().and_then(|p| p.parent()) {
+        Some(path) => path.to_path_buf(),
+        None => {
+            tracing::info!(
+                control = %control_path.display(),
+                "Skipping AgentFS WinFSP provider matrix: invalid control file layout"
+            );
+            return Ok(());
+        }
+    };
+
+    // On WinFSP mounts the root may be read-only for directory creation.
+    // Keep the test repository on host FS and reach AgentFS through the explicit control path.
+    let repo = tempfile::tempdir().context("failed to create AgentFS WinFSP matrix repo")?;
+    populate_test_repo(repo.path())?;
+    let provider = AgentFsProvider::new();
+    let workspace = provider.prepare_writable_workspace_with_socket(
+        repo.path(),
+        WorkingCopyMode::CowOverlay,
+        &control_path,
+    )?;
+    ensure!(
+        workspace.exec_path.starts_with(&mount_root),
+        "expected WinFSP exec path inside mount root {}, got {}",
+        mount_root.display(),
+        workspace.exec_path.display()
+    );
+
+    let snapshot = provider
+        .snapshot_now(&workspace, Some("agentfs-matrix"))
+        .context("failed to snapshot AgentFS WinFSP workspace")?;
+    let branch = provider
+        .branch_from_snapshot(&snapshot, WorkingCopyMode::CowOverlay)
+        .context("failed to branch from AgentFS snapshot")?;
+    ensure!(
+        branch.exec_path.exists(),
+        "branch workspace path does not exist: {}",
+        branch.exec_path.display()
+    );
+    // WinFSP control-path milestone does not yet implement readonly exports.
+    // Keep matrix assertions focused on writable snapshot/branch behavior.
+    let _ = snapshot;
+
+    provider.cleanup(&branch.cleanup_token)?;
+    provider.cleanup(&workspace.cleanup_token)?;
+
+    tracing::info!("AgentFS provider matrix completed successfully");
+
+    Ok(())
 }
 
 #[cfg(feature = "git")]
