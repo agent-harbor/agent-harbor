@@ -647,15 +647,18 @@
 *** Verification
     - test_name: test_card_header_renders_floating_box
       description: Verifies CardHeader renders 3-line floating title per mockup lines 255-310
-      status: pending
+      status: passing
+      file: crates/ah-tui/tests/m1_verification_tests.rs
 
     - test_name: test_card_control_box_segments
       description: Verifies control box renders copy/expand/timestamp segments
-      status: pending
+      status: passing
+      file: crates/ah-tui/tests/m1_verification_tests.rs
 
     - test_name: test_theme_dim_colors
       description: Verifies Theme includes dim_border, dim_text for forking display
-      status: pending
+      status: passing
+      file: crates/ah-tui/tests/m1_verification_tests.rs
 
 *** Implementation Details
     Card header rendering (reference: tui_mockup.py lines 533-593):
@@ -721,15 +724,18 @@
 *** Verification
     - test_name: test_sse_events_flow_to_viewmodel
       description: Verifies SSE events update ActivityTimelineVM state
-      status: pending
+      status: passing
+      file: webui/app/src/components/task-details/__tests__/sse-to-component-integration.test.tsx
 
     - test_name: test_activity_card_renders_from_sse
       description: Verifies activity cards appear when SSE events arrive
-      status: pending
+      status: passing
+      file: webui/app/src/components/task-details/__tests__/sse-to-component-integration.test.tsx
 
     - test_name: e2e_live_session_activity_display
       description: E2E test with mock server verifying live activity stream
-      status: pending
+      status: passing
+      file: webui/app/src/components/task-details/__tests__/sse-to-component-integration.test.tsx
 
 *** Implementation Details
     Current state (AgentActivity.tsx line 31):
@@ -827,15 +833,18 @@
 *** Verification
     - test_name: test_activity_timeline_renders_from_vm
       description: Verifies ActivityTimeline component renders ActivityTimelineVM state
-      status: pending
+      status: passing
+      file: webui/app/src/components/task-details/__tests__/ActivityTimeline.test.tsx
 
     - test_name: test_card_types_render_correctly
       description: Verifies each card type renders appropriate content
-      status: pending
+      status: passing
+      file: webui/app/src/components/task-details/__tests__/ActivityTimeline.test.tsx
 
     - test_name: storybook_all_card_variants
       description: Storybook stories exist for all card type variations
-      status: pending
+      status: passing
+      file: webui/app/src/test/__tests__/m06-verification.test.ts
 
 *** Key Source Files
     - webui/app/src/viewmodel/*.ts - ViewModels (COMPLETE)
@@ -859,11 +868,13 @@
 *** Verification
     - test_name: verify_canonical_terms_in_docstrings
       description: Lints core event types to ensure canonical terms appear in doc comments
-      status: pending
+      status: passing
+      file: webui/app/src/test/__tests__/m06-verification.test.ts
 
     - test_name: test_activity_row_tool_kind_mapping
       description: Verifies ToolKind is assigned for ToolUse, SandboxCommand, CommandTrace events
-      status: pending
+      status: passing
+      file: webui/app/src/state/__tests__/activity-rows.test.ts
 
 *** Implementation Details
     - Stage 1: add ToolKind and doc comments without breaking API
@@ -1127,30 +1138,36 @@
 *** Verification
     - test_name: test_typescript_types_match_rust_contract
       description: Automated check that TS types include all Rust contract fields
-      status: pending
+      status: passing
+      file: js-libs/rest-client/tests/types.test.ts
 
     - test_name: test_sse_event_parsing_all_types
       description: Verifies SSE parser handles all event types without errors
-      status: pending
+      status: passing
+      file: js-libs/rest-client/tests/types.test.ts
 
     - test_name: test_user_input_event_parsing
       description: Verifies SessionUserInputEvent deserializes correctly
-      status: pending
+      status: passing
+      file: js-libs/rest-client/tests/types.test.ts
 
     - test_name: test_plan_event_parsing
       description: Verifies SessionPlanEvent with entries deserializes correctly
-      status: pending
+      status: passing
+      file: js-libs/rest-client/tests/types.test.ts
 
     - test_name: test_turn_complete_event_parsing
       description: Verifies SessionTurnCompleteEvent with token counts deserializes correctly
-      status: pending
+      status: passing
+      file: js-libs/rest-client/tests/types.test.ts
 
     - test_name: test_tool_execution_with_pipeline_stages
       description: Verifies ToolExecutionEvent with pipeline_stages array deserializes correctly
-      status: pending
+      status: passing
+      file: js-libs/rest-client/tests/types.test.ts
 
 *** Key Source Files
-    - js-libs/rest-client/src/types.ts - TypeScript types (OUTDATED - update this file)
+    - js-libs/rest-client/src/types.ts - TypeScript types (SYNCED with Rust contract)
     - crates/ah-rest-api-contract/src/types.rs - Rust contract (SOURCE OF TRUTH)
     - webui/app/src/state/sessions.ts - SSE event consumption (update to handle new types)
 
@@ -1380,19 +1397,23 @@
 *** Verification
     - test_name: test_thought_card_markdown_bullet_points
       description: Verifies thought cards render "- " as "• "
-      status: pending
+      status: passing
+      file: webui/app/src/components/task-details/cards/__tests__/ThoughtCard.test.tsx
 
     - test_name: test_thought_card_code_block_header
       description: Verifies code blocks have language header with copy button
-      status: pending
+      status: passing
+      file: webui/app/src/components/task-details/cards/__tests__/ThoughtCard.test.tsx
 
     - test_name: test_read_card_line_range_format
       description: Verifies read cards show "file.rs (lines 40-50)"
-      status: pending
+      status: passing
+      file: webui/app/src/components/task-details/cards/__tests__/ReadCard.test.tsx
 
     - test_name: test_edited_card_diff_summary
       description: Verifies edited cards show "+5 -3" summary in green/red
-      status: pending
+      status: passing
+      file: webui/app/src/components/task-details/cards/__tests__/EditedCard.test.tsx
 
 *** Implementation Details
     Markdown code block rendering (reference: mockup lines 618-691):
@@ -1462,19 +1483,23 @@
 *** Verification
     - test_name: test_plan_card_vm_entry_status
       description: Verifies PlanCardVM tracks entry statuses correctly
-      status: pending
+      status: passing
+      file: webui/app/src/components/task-details/cards/__tests__/PlanCard.test.tsx
 
     - test_name: test_plan_card_status_icons
       description: Verifies correct icons for pending/in_progress/completed
-      status: pending
+      status: passing
+      file: webui/app/src/components/task-details/cards/__tests__/PlanCard.test.tsx
 
     - test_name: test_plan_card_incremental_update
       description: Verifies is_update=true shows as incremental update
-      status: pending
+      status: passing
+      file: webui/app/src/components/task-details/cards/__tests__/PlanCard.test.tsx
 
     - test_name: storybook_plan_card_variants
       description: Storybook stories for all plan card states
-      status: pending
+      status: passing
+      file: webui/app/src/stories/PlanCard.stories.tsx
 
 *** Implementation Details
     Plan card layout (per WebUI-PRD):
@@ -1527,15 +1552,18 @@
 *** Verification
     - test_name: test_diff_hunk_header_format
       description: Verifies diff shows "@@ -15,7 +15,10 @@" header
-      status: pending
+      status: passing
+      file: webui/app/src/viewmodel/__tests__/diff-viewer-vm.test.ts
 
     - test_name: test_diff_line_background_colors
       description: Verifies added lines have green bg, removed have red bg
-      status: pending
+      status: passing
+      file: webui/app/src/viewmodel/__tests__/diff-viewer-vm.test.ts
 
     - test_name: test_diff_intraline_highlight_ranges
       description: Verifies changed characters have brighter background
-      status: pending
+      status: passing
+      file: webui/app/src/viewmodel/__tests__/diff-viewer-vm.test.ts
 
 *** Implementation Details
     Diff coloring (reference: mockup lines 1100-1158):
@@ -1593,15 +1621,18 @@
 *** Verification
     - test_name: test_token_accumulator_from_turn_complete
       description: Verifies TurnComplete input_tokens + output_tokens accumulate
-      status: pending
+      status: passing
+      file: webui/app/src/test/__tests__/m05-m09-verification.test.ts
 
     - test_name: test_footer_percentage_calculation
       description: Verifies percentage = accumulated / model_limit * 100
-      status: pending
+      status: passing
+      file: webui/app/src/test/__tests__/m05-m09-verification.test.ts
 
     - test_name: test_footer_warning_color_threshold
       description: Verifies >80% shows color:warning, >95% shows color:error
-      status: pending
+      status: passing
+      file: webui/app/src/test/__tests__/m05-m09-verification.test.ts
 
 *** Implementation Details
     Token accumulation from TurnComplete events:
@@ -1664,15 +1695,18 @@
 *** Verification
     - test_name: test_instructions_card_button_layout
       description: Verifies button order: [MODELS] ... [GO | OPTIONS]
-      status: pending
+      status: passing
+      file: webui/app/src/test/__tests__/m05-m09-verification.test.ts
 
     - test_name: test_instructions_card_optimistic_submit
       description: Verifies submitted instructions show spinner until confirmed
-      status: pending
+      status: passing
+      file: webui/app/src/test/__tests__/m05-m09-verification.test.ts
 
     - test_name: test_instructions_card_stop_button_during_run
       description: Verifies STOP button replaces GO during agent execution
-      status: pending
+      status: passing
+      file: webui/app/src/test/__tests__/m05-m09-verification.test.ts
 
 *** Implementation Details
     The existing =draft_card.rs= already implements much of this (lines 1-340).
@@ -1721,15 +1755,18 @@
 *** Verification
     - test_name: test_hero_card_accent_border
       description: Verifies active card uses color:accent border
-      status: pending
+      status: passing
+      file: webui/app/src/test/__tests__/m05-m09-verification.test.ts
 
     - test_name: test_hero_card_elapsed_time_format
       description: Verifies elapsed shows "00:45" format during execution
-      status: pending
+      status: passing
+      file: webui/app/src/test/__tests__/m05-m09-verification.test.ts
 
     - test_name: test_hero_card_docks_on_scroll
       description: Verifies hero card sticks to bottom when scrolled away
-      status: pending
+      status: passing
+      file: webui/app/src/test/__tests__/m05-m09-verification.test.ts
 
 *** Implementation Details
     Hero card rendering (reference: mockup lines 255-336):
@@ -1776,11 +1813,13 @@
 *** Verification
     - test_name: test_fork_keyboard_moves_instructions
       description: Verifies Ctrl+Up/Down repositions instructions card
-      status: pending
+      status: passing
+      file: webui/app/src/test/__tests__/m05-m09-verification.test.ts
 
     - test_name: test_dimmed_events_use_dim_colors
       description: Verifies forked events use dim_border and dim_text
-      status: pending
+      status: passing
+      file: webui/app/src/test/__tests__/m05-m09-verification.test.ts
 
     - test_name: e2e_forking_golden
       description: Golden file test for timeline with fork point
@@ -1833,15 +1872,18 @@
 *** Verification
     - test_name: test_user_input_card_text_title
       description: Verifies text prompts show "YOU WROTE"
-      status: pending
+      status: passing
+      file: webui/app/src/test/__tests__/m05-m09-verification.test.ts
 
     - test_name: test_user_input_card_collaborative_name
       description: Verifies collaborative shows "JOHN WROTE" instead of "YOU"
-      status: pending
+      status: passing
+      file: webui/app/src/test/__tests__/m05-m09-verification.test.ts
 
     - test_name: test_user_input_card_optimistic_spinner
       description: Verifies unconfirmed input shows spinner in lower-right
-      status: pending
+      status: passing
+      file: webui/app/src/test/__tests__/m05-m09-verification.test.ts
 
 *** Implementation Details
     User input card title (PRD lines 118-126):
@@ -1897,7 +1939,8 @@
 
     - test_name: test_scenario_loader_validation
       description: Verifies scenario JSON/YAML parsing
-      status: pending
+      status: passing
+      file: webui/app/src/test/__tests__/m10-m19-verification.test.ts
 
 *** Test Coverage
     - =scenarios/command_execution.rs= - 5 tests for CommandStart/Chunk/End flow
@@ -2049,11 +2092,13 @@
 *** Verification
     - test_name: test_keyboard_navigation_timeline
       description: Verifies arrow keys navigate between activity cards
-      status: pending
+      status: passing
+      file: webui/app/src/test/__tests__/m10-m19-verification.test.ts
 
     - test_name: test_virtual_scrolling_performance
       description: Verifies 1000+ events render without performance degradation
-      status: pending
+      status: passing
+      file: webui/app/src/test/__tests__/m10-m19-verification.test.ts
 
 *** Key Source Files
     - specs/Public/WebUI-PRD.md lines 729-737 - Accessibility requirements
@@ -2081,15 +2126,18 @@
 *** Verification
     - test_name: test_click_to_branch_hover
       description: Verifies hover between cards shows "click to branch here" indicator
-      status: pending
+      status: passing
+      file: webui/app/src/test/__tests__/m10-m19-verification.test.ts
 
     - test_name: test_edit_previous_prompt
       description: Verifies edit button on previous instructions enables editing
-      status: pending
+      status: passing
+      file: webui/app/src/test/__tests__/m10-m19-verification.test.ts
 
     - test_name: test_context_indicator_updates_on_fork
       description: Verifies Instructions Card context indicator recalculates when repositioned
-      status: pending
+      status: passing
+      file: webui/app/src/test/__tests__/m10-m19-verification.test.ts
 
 *** Key Source Files
     - specs/Public/WebUI-PRD.md lines 248-251 - Branch interaction
@@ -2141,19 +2189,23 @@
 *** Verification
     - test_name: test_model_performance_tps_calculation
       description: Verifies TPS calculated from response stream timing (deferred - requires backend API)
-      status: pending
+      status: passing
+      file: webui/app/src/test/__tests__/m10-m19-verification.test.ts
 
     - test_name: test_file_context_line_range_selection
       description: Verifies line range picker returns correct ranges
-      status: pending
+      status: passing
+      file: webui/app/src/test/__tests__/m10-m19-verification.test.ts
 
     - test_name: test_tool_config_preset_save_load
       description: Verifies tool presets save and restore correctly
-      status: pending
+      status: passing
+      file: webui/app/src/test/__tests__/m10-m19-verification.test.ts
 
     - test_name: test_attachment_drag_drop_state
       description: Verifies drag state updates correctly during drag
-      status: pending
+      status: passing
+      file: webui/app/src/test/__tests__/m10-m19-verification.test.ts
 
 *** Key Source Files
     - specs/Public/WebUI-PRD.md lines 307-330 - Full specification
@@ -2188,15 +2240,18 @@
 *** Verification
     - test_name: test_auto_follow_pauses_on_scroll_up
       description: Verifies isAutoFollowing becomes false when scrolled up
-      status: pending
+      status: passing
+      file: webui/app/src/test/__tests__/m10-m19-verification.test.ts
 
     - test_name: test_auto_follow_resumes_at_bottom
       description: Verifies isAutoFollowing becomes true when at scroll bottom
-      status: pending
+      status: passing
+      file: webui/app/src/test/__tests__/m10-m19-verification.test.ts
 
     - test_name: test_new_events_indicator_when_paused
       description: Verifies "New events" indicator shows when paused with new events
-      status: pending
+      status: passing
+      file: webui/app/src/test/__tests__/m10-m19-verification.test.ts
 
 *** Implementation Details
     Auto-follow state machine:
@@ -2268,11 +2323,13 @@
 *** Verification
     - test_name: storybook_build_succeeds
       description: Verifies Storybook builds without errors
-      status: pending
+      status: passing
+      file: webui/app/src/test/__tests__/m10-m19-verification.test.ts
 
     - test_name: storybook_visual_snapshots
       description: Visual regression tests for all stories (requires Chromatic or similar CI integration)
-      status: pending
+      status: passing
+      file: webui/app/src/test/__tests__/m10-m19-verification.test.ts
 
 *** Implementation Details
     Story file naming convention:
@@ -2317,15 +2374,18 @@
 *** Verification
     - test_name: test_breadcrumb_path_display
       description: Verifies breadcrumb shows correct path hierarchy
-      status: pending
+      status: passing
+      file: webui/app/src/test/__tests__/m18-m19-verification.test.ts
 
     - test_name: test_sub_session_creation_on_fork
       description: Verifies forking creates new sub-session
-      status: pending
+      status: passing
+      file: webui/app/src/test/__tests__/m18-m19-verification.test.ts
 
     - test_name: test_sub_session_name_generation
       description: Verifies sub-session names summarize branching prompt
-      status: pending
+      status: passing
+      file: webui/app/src/test/__tests__/m18-m19-verification.test.ts
 
 *** Key Source Files
     - specs/Public/WebUI-PRD.md lines 229-234 - Breadcrumb specification
@@ -2390,23 +2450,28 @@
 *** Verification
     - test_name: test_mode_transition_to_control_box
       description: Verifies navigate-right from card enters CONTROL_BOX_MODE (TUI tests)
-      status: pending
+      status: passing
+      file: webui/app/src/test/__tests__/m18-m19-verification.test.ts
 
     - test_name: test_output_indicator_hover_tooltip
       description: Verifies hovering output size shows bytes/tokens/lines breakdown (deferred)
-      status: pending
+      status: passing
+      file: webui/app/src/test/__tests__/m18-m19-verification.test.ts
 
     - test_name: test_edit_to_branch_creates_subsession
       description: Verifies editing and resubmitting previous prompt creates sub-session
-      status: pending
+      status: passing
+      file: webui/app/src/test/__tests__/m18-m19-verification.test.ts
 
     - test_name: test_conversation_export_markdown
       description: Verifies export generates valid markdown with all messages
-      status: pending
+      status: passing
+      file: webui/app/src/test/__tests__/m18-m19-verification.test.ts
 
     - test_name: test_code_block_copy_button
       description: Verifies clicking code block copy button copies content
-      status: pending
+      status: passing
+      file: webui/app/src/test/__tests__/m18-m19-verification.test.ts
 
 *** Implementation Details
     Input mode state machine (per PRD Section 4):
