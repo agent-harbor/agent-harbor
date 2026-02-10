@@ -140,18 +140,23 @@ All crates target stable Rust; Linux‑only crates gated behind `cfg(target_os =
   4. Child: second fork
   5. Grandchild (now PID 1): make root private, mount `/proc`, exec command
 
-- **Test Gap Analysis**: The original tests were too shallow and didn't verify actual namespace isolation:
-  - Tests only checked object creation, not functional behavior
-  - Tests silently skipped on "privilege errors" instead of failing, masking real bugs
-  - No tests verified the process was actually PID 1 in the namespace
-  - No tests verified `/proc` showed isolated PIDs
+  - **Test Gap Analysis**: The original tests were too shallow and didn't verify actual namespace isolation:
+    - Tests only checked object creation, not functional behavior
+    - Tests silently skipped on "privilege errors" instead of failing, masking real bugs
+    - No tests verified the process was actually PID 1 in the namespace
+    - No tests verified `/proc` showed isolated PIDs
 
   New tests added to `crates/sandbox-core/src/tests.rs`:
   - `test_sandbox_process_is_pid_1` - verifies the process sees itself as PID 1/2
   - `test_sandbox_proc_shows_only_sandbox_pids` - verifies `/proc` shows isolated PIDs
   - `test_sandbox_user_has_real_uid` - verifies real UID/GID mapping (devcontainer behavior)
+  - `test_sandbox_getpwuid_works` - validates `/etc/passwd` binding + real UID mapping allow username resolution
+  - `test_sandbox_user_env_vars` - verifies `USER`, `HOME`, and `LOGNAME` match the host values
+  - `test_sandbox_not_running_as_root_with_subuid` - checks privilege dropping when subordinate ID ranges are available
   - `test_sandbox_basic_command_execution` - verifies basic sandbox functionality
   - `test_sandbox_environment_variables` - verifies env var passing
+
+  - **User identity parity**: Sandbox now uses `newuidmap/newgidmap` when `/etc/subuid`/`/etc/subgid` are available to map namespace UID 0 → subordinate UID and map the real UID/GID → themselves, then drops privileges to the real UID after mount setup. It binds `/etc/passwd`, `/etc/group`, and `/etc/nsswitch.conf` read-only into the namespace and propagates `USER`/`LOGNAME`/`HOME` so `id`, `pwd.getpwuid()`, Git, and other tools see the real user. Falls back to single-UID mapping when subordinate IDs or helper binaries are missing.
 
 - Key Source Files:
   - `crates/sandbox-core/src/lib.rs` - Main `Sandbox` struct and public API
