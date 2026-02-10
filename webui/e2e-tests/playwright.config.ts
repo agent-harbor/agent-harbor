@@ -32,7 +32,7 @@ export default defineConfig({
     baseURL: process.env.BASE_URL || 'http://localhost:3002',
 
     /* Collect trace when retrying the failed test. See https://playwright.dev/docs/trace-viewer */
-    trace: 'on-first-retry',
+    trace: 'on',
 
     /* Run tests in headless mode to prevent browser windows from opening
      * Can be overridden via PLAYWRIGHT_HEADLESS=false for debugging */
@@ -123,6 +123,7 @@ export default defineConfig({
         '**/reporter-validation.spec.ts',
         '**/simple-test.spec.ts',
         '**/tom-select-upward-positioning.spec.ts',
+        '**/mock-api-example.spec.ts',
       ],
     },
     {

@@ -43,6 +43,20 @@ export const TaskFeed = (props: TaskFeedProps) => {
     setSelectedSessionId,
   } = useSession();
 
+  // Initialize sessions immediately so they're available during SSR rendering.
+  // This must be outside onMount because onMount only runs on the client.
+  if (props.initialSessions) {
+    setInitialSessions(props.initialSessions);
+  }
+
+  // Track prop changes to handle async data arrival during hydration
+  createEffect(() => {
+    const sessions = props.initialSessions;
+    if (sessions && sessions.items.length > 0) {
+      setInitialSessions(sessions);
+    }
+  });
+
   // ARIA live region announcement text for screen readers
   // Announces when user navigates between drafts and sessions using keyboard
   const announcementText = () => {
@@ -66,7 +80,8 @@ export const TaskFeed = (props: TaskFeedProps) => {
     if (props.initialDrafts || props.draftTasks) {
       setInitialDrafts(props.initialDrafts ?? props.draftTasks);
     }
-    setInitialSessions(props.initialSessions);
+    // Note: setInitialSessions is called immediately above (outside onMount)
+    // to ensure sessions are available during SSR rendering.
     requestSessionsRefresh();
     requestDraftsRefresh();
 
@@ -154,7 +169,7 @@ export const TaskFeed = (props: TaskFeedProps) => {
         <div class="p-4">
           <TaskFeedDraftsSection />
 
-          <TaskFeedSessionsSection />
+          <TaskFeedSessionsSection initialSessions={props.initialSessions} />
         </div>
       </section>
     </section>

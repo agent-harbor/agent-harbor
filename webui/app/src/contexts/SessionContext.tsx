@@ -83,33 +83,37 @@ export const SessionProvider: Component<SessionProviderProps> = props => {
     }
   });
 
-  // Pending initial sessions: saved when setInitialSessions is called before store is ready.
-  // Applied via createEffect when the store becomes available.
-  let pendingInitialSessions: SessionsResponse | undefined;
+  // SSR-provided initial sessions: used for rendering before the LiveStore is ready.
+  // This signal allows SSR to render sessions immediately without waiting for client-side
+  // store initialization. Once the store is ready, it takes over as the source of truth.
+  const [ssrSessions, setSsrSessions] = createSignal<SessionsResponse>({ items: [], total: 0 });
   // Flag to suppress the first auto-refresh when SSR-provided sessions are being used.
   // Without this, refreshSessions() would immediately overwrite the initial data with
   // an empty result (because the client-side API call doesn't include tenant/project params).
   let suppressNextRefresh = false;
 
-  // Apply pending initial sessions when store becomes available
+  // Apply SSR sessions to the store when it becomes available
   createEffect(() => {
     const s = store();
-    if (s && pendingInitialSessions) {
-      s.initialize({ sessions: pendingInitialSessions.items });
-      pendingInitialSessions = undefined;
+    const ssr = ssrSessions();
+    if (s && ssr.items.length > 0) {
+      s.initialize({ sessions: ssr.items });
+      // Clear SSR sessions now that store has taken over
+      setSsrSessions({ items: [], total: 0 });
       // Trigger reactivity update for sessionsData memo
       setRefreshTrigger(prev => prev + 1);
     }
   });
 
-  // Derive sessions from LiveStore
+  // Derive sessions from LiveStore, falling back to SSR-provided sessions
   const sessionsData = createMemo<SessionsResponse>(() => {
-    if (!store()) {
-      return { items: [], total: 0 };
-    }
-
     // Trigger recomputation when refresh is requested
     refreshTrigger();
+
+    // If store is not ready, use SSR-provided sessions for initial render
+    if (!store()) {
+      return ssrSessions();
+    }
 
     const items = store()!.listSessions();
     return {
@@ -129,12 +133,11 @@ export const SessionProvider: Component<SessionProviderProps> = props => {
 
   const setInitialSessions = (data: SessionsResponse | undefined) => {
     if (!data) return;
+    // Set SSR sessions signal - this makes the data available immediately for rendering
+    setSsrSessions(data);
     if (store()) {
       // Store is ready — initialize immediately
       store()!.initialize({ sessions: data.items });
-    } else {
-      // Store not ready yet — save for deferred initialization
-      pendingInitialSessions = data;
     }
     // Suppress the next refresh to avoid overwriting SSR data with an empty
     // result from a client-side API call that lacks tenant/project params.
