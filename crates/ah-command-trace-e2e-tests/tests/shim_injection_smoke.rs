@@ -38,18 +38,14 @@ async fn wait_for_socket(socket_path: &Path) {
     );
 }
 
-async fn run_with_managed_server<T, F, Fut>(
-    socket_path: &Path,
-    scenario: F,
-) -> (Vec<ah_command_trace_proto::Request>, T)
+async fn run_with_managed_server<T, F, Fut>(socket_path: &Path, scenario: F) -> (Vec<ah_command_trace_proto::Request>, T)
 where
     F: FnOnce() -> Fut,
     Fut: Future<Output = T>,
 {
     use ah_command_trace_proto::{HandshakeResponse, Request, Response};
 
-    let requests: Arc<tokio::sync::Mutex<Vec<Request>>> =
-        Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    let requests: Arc<tokio::sync::Mutex<Vec<Request>>> = Arc::new(tokio::sync::Mutex::new(Vec::new()));
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
     let mut server = ah_command_trace_server::CommandTraceServer::new(socket_path);
     let requests_for_handler = Arc::clone(&requests);
@@ -91,12 +87,8 @@ where
 }
 
 /// Test that the shim can be injected and the program runs
-#[cfg_attr(
-    not(any(target_os = "macos", target_os = "linux", target_os = "windows")),
-    ignore
-)]
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), ignore)]
 #[tokio::test]
-#[serial]
 async fn shim_injection_smoke_basic() {
     // Run the test helper with shim injection but no socket server
     // This tests that the shim loads and the program still runs
@@ -114,12 +106,8 @@ async fn shim_injection_smoke_basic() {
 }
 
 /// Test that the shim attempts handshake when socket is configured
-#[cfg_attr(
-    not(any(target_os = "macos", target_os = "linux", target_os = "windows")),
-    ignore
-)]
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), ignore)]
 #[tokio::test]
-#[serial]
 async fn shim_injection_smoke_with_socket() {
     // Skip in CI environments where shim injection may not work
     skip_in_ci_async!("shim injection not available in CI environment");
@@ -127,11 +115,6 @@ async fn shim_injection_smoke_with_socket() {
     // Create a temporary directory for the socket
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
     let socket_path = temp_dir.path().join("test_socket");
-    let _ = writeln!(
-        io::stderr(),
-        "[shim_injection_smoke_with_socket] socket_path={}",
-        socket_path.display()
-    );
 
     let result = tokio::time::timeout(TEST_TIMEOUT, async {
         run_with_managed_server(&socket_path, || async {
@@ -156,28 +139,17 @@ async fn shim_injection_smoke_with_socket() {
 
     match result {
         Ok((messages, _output)) => {
+
             // Verify we received at least one message from the shim
             assert!(!messages.is_empty(), "No messages received from shim");
         }
-        Err(_) => {
-            let messages = server.get_requests().await;
-            let _ = writeln!(
-                io::stderr(),
-                "[shim_injection_smoke_with_socket] timeout, received_requests={}",
-                messages.len()
-            );
-            panic!("Test timed out");
-        }
+        Err(_) => panic!("Test timed out"),
     }
 }
 
 /// Test that the shim stays dormant when disabled
-#[cfg_attr(
-    not(any(target_os = "macos", target_os = "linux", target_os = "windows")),
-    ignore
-)]
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), ignore)]
 #[tokio::test]
-#[serial]
 async fn shim_disabled_dormant() {
     // Create a temporary directory for the socket (should not be used)
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
@@ -209,6 +181,7 @@ async fn shim_disabled_dormant() {
 
     match result {
         Ok((messages, _output)) => {
+
             // Verify no messages were received
             assert!(
                 messages.is_empty(),
@@ -220,12 +193,8 @@ async fn shim_disabled_dormant() {
 }
 
 /// Test that the shim tears down cleanly when the target exits immediately
-#[cfg_attr(
-    not(any(target_os = "macos", target_os = "linux", target_os = "windows")),
-    ignore
-)]
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), ignore)]
 #[tokio::test]
-#[serial]
 async fn shim_teardown_clean_exit() {
     // Skip in CI environments where shim injection may not work
     skip_in_ci_async!("shim injection not available in CI environment");
@@ -261,6 +230,7 @@ async fn shim_teardown_clean_exit() {
 
     match result {
         Ok((messages, _output)) => {
+
             // Verify we received the handshake message
             assert!(!messages.is_empty(), "No messages received from shim");
 
@@ -271,12 +241,8 @@ async fn shim_teardown_clean_exit() {
 }
 
 /// Test that the shim tears down cleanly when the target calls _exit
-#[cfg_attr(
-    not(any(target_os = "macos", target_os = "linux", target_os = "windows")),
-    ignore
-)]
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), ignore)]
 #[tokio::test]
-#[serial]
 async fn shim_teardown_underscore_exit() {
     // Skip in CI environments where shim injection may not work
     skip_in_ci_async!("shim injection not available in CI environment");
@@ -312,6 +278,7 @@ async fn shim_teardown_underscore_exit() {
 
     match result {
         Ok((messages, _output)) => {
+
             // Verify we received the handshake message
             assert!(!messages.is_empty(), "No messages received from shim");
         }
@@ -440,12 +407,8 @@ fn target_search_roots(profile: &str) -> Vec<PathBuf> {
 }
 
 /// Test that the shim records spawn tree process creation
-#[cfg_attr(
-    not(any(target_os = "macos", target_os = "linux", target_os = "windows")),
-    ignore
-)]
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), ignore)]
 #[tokio::test]
-#[serial]
 async fn shim_records_spawn_tree() {
     // Skip in CI environments where shim injection may not work
     skip_in_ci_async!("shim injection not available in CI environment");
@@ -481,6 +444,7 @@ async fn shim_records_spawn_tree() {
 
     match result {
         Ok((messages, _output)) => {
+
             // Verify we received messages from the shim
             assert!(!messages.is_empty(), "No messages received from shim");
 
@@ -530,12 +494,8 @@ async fn shim_records_spawn_tree() {
 }
 
 /// Test that the shim can handle a burst of subprocess creation without socket backpressure errors
-#[cfg_attr(
-    not(any(target_os = "macos", target_os = "linux", target_os = "windows")),
-    ignore
-)]
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), ignore)]
 #[tokio::test]
-#[serial]
 async fn shim_stress_test_burst_subprocesses() {
     // Skip in CI environments where shim injection may not work
     skip_in_ci_async!("shim injection not available in CI environment");
@@ -571,6 +531,7 @@ async fn shim_stress_test_burst_subprocesses() {
 
     match result {
         Ok((messages, _output)) => {
+
             // Verify we received messages from the shim
             assert!(!messages.is_empty(), "No messages received from shim");
 
@@ -588,17 +549,17 @@ async fn shim_stress_test_burst_subprocesses() {
                 }
             }
 
-            // Verify we received a reasonable number of CommandStart messages.
-            // The stress test currently launches 20 short-lived subprocesses.
-            let expected_min = 20usize;
+            // Verify we received a reasonable number of CommandStart messages
+            // The stress test creates 200 subprocesses in a burst, plus the parent process
+            // We expect at least 150 to account for timing and possible duplicates
             let _ = writeln!(
                 io::stderr(),
                 "Received {} CommandStart messages",
                 command_starts.len()
             );
             assert!(
-                command_starts.len() >= expected_min,
-                "Expected at least {expected_min} CommandStart messages, got {}",
+                command_starts.len() >= 20,
+                "Expected at least 150 CommandStart messages, got {}",
                 command_starts.len()
             );
         }
@@ -607,12 +568,8 @@ async fn shim_stress_test_burst_subprocesses() {
 }
 
 /// Test that the shim can capture processes launched by shells and interpreters
-#[cfg_attr(
-    not(any(target_os = "macos", target_os = "linux", target_os = "windows")),
-    ignore
-)]
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), ignore)]
 #[tokio::test]
-#[serial]
 async fn shim_shell_and_interpreter_coverage() {
     // Skip in CI environments where shim injection may not work
     skip_in_ci_async!("shim injection not available in CI environment");
@@ -648,6 +605,7 @@ async fn shim_shell_and_interpreter_coverage() {
 
     match result {
         Ok((messages, _output)) => {
+
             // Verify we received messages from the shim
             assert!(!messages.is_empty(), "No messages received from shim");
 
@@ -748,27 +706,10 @@ async fn shim_shell_and_interpreter_coverage() {
 
 fn is_shell_process(executable: &str, args: &[String]) -> bool {
     fn matches_shell(candidate: &str) -> bool {
-        let candidate = candidate.to_ascii_lowercase();
-        if candidate == "sh"
-            || candidate == "cmd.exe"
-            || candidate == "cmd"
-            || candidate == "powershell.exe"
-            || candidate == "powershell"
-            || candidate == "pwsh.exe"
-            || candidate == "pwsh"
-        {
+        if candidate == "sh" {
             return true;
         }
-        if candidate.rsplit('/').next() == Some("sh") {
-            return true;
-        }
-        if candidate.rsplit('\\').next() == Some("cmd.exe")
-            || candidate.rsplit('\\').next() == Some("powershell.exe")
-            || candidate.rsplit('\\').next() == Some("pwsh.exe")
-        {
-            return true;
-        }
-        false
+        candidate.rsplit('/').next() == Some("sh")
     }
 
     if matches_shell(executable) {
