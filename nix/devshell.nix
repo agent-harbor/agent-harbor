@@ -103,6 +103,10 @@
           pkgs.fzf
           pkgs.sqlite # For examining the databases of Cursor and VS Code
 
+          # Google Repo tool for managing vendored dependencies
+          # Used by `just sync-vendor-deps` to clone repos from .repo-manifest.xml
+          pkgs.git-repo
+
           # PostgreSQL for multi-tenant development mode
           pkgs.postgresql_16 # PostgreSQL server and client tools
 
