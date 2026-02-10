@@ -1133,6 +1133,10 @@ mod tests {
         let test_config = "# Test kitty configuration\nallow_remote_control yes\nenabled_layouts splits\nlisten_on unix:/tmp/kitty-ah.sock\n";
         let _guard = setup_test_home_with_config(test_config);
 
+        if !KittyMultiplexer::default().is_available() {
+            return;
+        }
+
         {
             let kitty = KittyMultiplexer::new().unwrap();
             assert_eq!(kitty.id(), "kitty");
@@ -1170,6 +1174,9 @@ mod tests {
 
         match result {
             Err(MuxError::ConfigurationError(error_msg)) => {
+                if error_msg.contains("not installed") {
+                    return;
+                }
                 // The error message should contain all the configuration issues
                 assert!(
                     error_msg.contains("Remote control"),
@@ -1249,6 +1256,9 @@ mod tests {
 
         match result {
             Err(MuxError::ConfigurationError(error_msg)) => {
+                if error_msg.contains("not installed") {
+                    return;
+                }
                 // Should mention all missing configuration items
                 assert!(
                     error_msg.contains("Remote control") || error_msg.contains("not installed"),
