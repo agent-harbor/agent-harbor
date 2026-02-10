@@ -58,6 +58,7 @@ function Convert-WindowsPathsInCommandToPosix {
 
 $versions = Get-Versions -Path (Join-Path $scriptRoot "toolchain-versions.env")
 $nodeVersion = $versions["DIY_NODE_VERSION"]
+$yarnVersion = $versions["DIY_YARN_VERSION"]
 $pythonVersion = $versions["PYTHON_VERSION"]
 $uvVersion = $versions["UV_VERSION"]
 $llvmVersion = $versions["DIY_LLVM_VERSION"]
@@ -75,6 +76,10 @@ $prekDir = Join-Path $InstallRoot "prek\$prekVersion"
 $neovimRoot = Join-Path $InstallRoot "neovim\$neovimVersion"
 $windowsTerminalRoot = Join-Path $InstallRoot "windows-terminal\$windowsTerminalVersion"
 $nodeDir = Get-ChildItem -Directory $nodeRoot -Filter "node-v$nodeVersion-*" -ErrorAction SilentlyContinue | Select-Object -First 1
+$yarnCmd = $null
+if ($nodeDir) {
+  $yarnCmd = Join-Path $nodeDir.FullName "yarn.cmd"
+}
 $clangDir = Get-ChildItem -Directory $llvmRoot -Filter "clang+llvm-$llvmVersion-*" -ErrorAction SilentlyContinue | Select-Object -First 1
 $neovimExe = Get-ChildItem -Path $neovimRoot -Filter "nvim.exe" -Recurse -File -ErrorAction SilentlyContinue | Select-Object -First 1
 $wtExe = Get-ChildItem -Path $windowsTerminalRoot -Filter "wt.exe" -Recurse -File -ErrorAction SilentlyContinue | Select-Object -First 1
@@ -91,9 +96,13 @@ if (-not $pythonExe) {
   $pythonExe = Join-Path $pythonRoot "cpython-$pythonVersion-$($pySuffixes[0])\python.exe"
 }
 
-if ($Sync -or -not (Test-Path (Join-Path $cargoBin "rustc.exe")) -or -not $nodeDir -or -not (Test-Path $pythonExe) -or -not $clangDir -or -not (Test-Path (Join-Path $prekDir "prek.exe")) -or -not $neovimExe -or -not $wtExe) {
+if ($Sync -or -not (Test-Path (Join-Path $cargoBin "rustc.exe")) -or -not $nodeDir -or -not (Test-Path $yarnCmd) -or -not (Test-Path $pythonExe) -or -not $clangDir -or -not (Test-Path (Join-Path $prekDir "prek.exe")) -or -not $neovimExe -or -not $wtExe) {
   & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $scriptRoot "windows-diy-sync.ps1") -InstallRoot $InstallRoot
   $nodeDir = Get-ChildItem -Directory $nodeRoot -Filter "node-v$nodeVersion-*" -ErrorAction SilentlyContinue | Select-Object -First 1
+  $yarnCmd = $null
+  if ($nodeDir) {
+    $yarnCmd = Join-Path $nodeDir.FullName "yarn.cmd"
+  }
   $clangDir = Get-ChildItem -Directory $llvmRoot -Filter "clang+llvm-$llvmVersion-*" -ErrorAction SilentlyContinue | Select-Object -First 1
   $neovimExe = Get-ChildItem -Path $neovimRoot -Filter "nvim.exe" -Recurse -File -ErrorAction SilentlyContinue | Select-Object -First 1
   $wtExe = Get-ChildItem -Path $windowsTerminalRoot -Filter "wt.exe" -Recurse -File -ErrorAction SilentlyContinue | Select-Object -First 1
@@ -112,6 +121,9 @@ if ($Sync -or -not (Test-Path (Join-Path $cargoBin "rustc.exe")) -or -not $nodeD
 
 if (-not $nodeDir) {
   throw "Node directory not found under $nodeRoot. Run scripts/windows-diy-sync.ps1."
+}
+if (-not (Test-Path $yarnCmd)) {
+  throw "Yarn $yarnVersion not found under $nodeRoot. Run scripts/windows-diy-sync.ps1."
 }
 if (-not (Test-Path $pythonExe)) {
   throw "Python $pythonVersion not found under $pythonRoot. Run scripts/windows-diy-sync.ps1."
