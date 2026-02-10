@@ -174,6 +174,11 @@
       description: Re-run completed on 2026-02-10 with isolated target-dir settings; full package passed (`214 tests run: 214 passed`).
       status: passing
 
+    - test_name: post-rebase focused gate sweep (origin/tui-linux-dashboard b9f0b2b0)
+      file: Justfile
+      description: After rebasing this branch onto latest `origin/tui-linux-dashboard` on 2026-02-10, reran focused package gates with isolated target-dir settings (`STACKABLE_PROPAGATION_HOOKS=0 CARGO_TARGET_DIR=/tmp/ah-target-continue2 ...`): `just test-rust-package ah-command-trace-e2e-tests` (`49 passed`, `1 skipped`), `just test-rust-package cargo-test-catalog ext::agentfs_` (`27 passed`, `744 skipped`), `just test-rust-package agent-activity-integration` (`214 passed`), `just test-rust-package ah-mux test_iterm2_multiplexer_creation` (`1 passed`, `218 skipped`), and `just test-rust-package ah-cli tmux_binary::tests` (`5 passed`, `198 skipped`).
+      status: passing
+
     - test_name: cargo nextest run -p ah-command-trace-e2e-tests flaky-cluster replay x3
       file: .config/nextest.toml
       description: After command-trace retry/timeout hardening, executed three consecutive default-profile replays of the previously failing set (`test_bridge_handles_multiple_commands`, `shim_injection_smoke_with_socket`, `shim_stress_test_burst_subprocesses`, `shim_shell_and_interpreter_coverage`, `shim_captures_mixed_output`) via `cargo nextest run -p ah-command-trace-e2e-tests --hide-progress-bar --status-level fail -E ...`; all three runs passed (`5/5` each run).
