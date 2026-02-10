@@ -2885,6 +2885,35 @@ flake-sync-opencode-rev:
     ./scripts/sync-flake-rev.sh opencode vendor/opencode
 
 # =============================================================================
+# Vendor Dependencies
+# =============================================================================
+#
+# These targets manage vendored dependencies that were previously tracked as
+# git submodules. The submodules were purged in commit 717d09a2, and the
+# repository information is preserved in .repo-manifest.xml.
+#
+# Uses Google's repo tool with --standalone-manifest to sync from the local
+# manifest file without requiring a remote manifest repository.
+
+# Sync all vendored dependencies by cloning from GitHub
+# This clones all repositories to their correct paths at pinned revisions.
+# Note: This will overwrite any local changes in vendor directories.
+sync-vendor-deps:
+    [[ -d .repo ]] || repo init --standalone-manifest --manifest-url="file://$(pwd)/.repo-manifest.xml" --no-repo-verify
+    repo sync -j4 || true
+    repo forall -c 'git fetch github $REPO_RREV 2>/dev/null; git checkout $REPO_RREV 2>/dev/null' || true
+
+# Clean all vendored dependency directories
+# Removes vendor/*, resources/acp-specs, and .repo directories.
+# Run sync-vendor-deps after this to re-clone everything.
+clean-vendor-deps:
+    rm -rf .repo
+    rm -rf vendor/codex vendor/codex-acp vendor/goose vendor/opencode
+    rm -rf vendor/tui-textarea vendor/vt100 vendor/fuser
+    rm -rf vendor/evals
+    rm -rf resources/acp-specs
+
+# =============================================================================
 # Test Catalog (cargo-test-catalog)
 # =============================================================================
 #
