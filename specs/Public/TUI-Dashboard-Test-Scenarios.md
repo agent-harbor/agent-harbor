@@ -1,7 +1,7 @@
 ---
 title: TUI Dashboard Test Scenarios Master List
 status: active
-last_updated: 2026-02-09
+last_updated: 2026-02-10
 ---
 
 # TUI Dashboard Test Scenarios Master List
@@ -499,6 +499,12 @@ Legend:
   Fix: Set `escape-time 10` during tmux session setup (`install_tmux_mouse_pane_navigation_bindings`). Additionally enabled crossterm bracketed paste mode in the dashboard TUI as defense-in-depth, routing `Event::Paste` to bulk `insert_str()` in the focused textarea.
   QA test: `run_ds132` in `scripts/qa-arena-live.sh` — sends ~3 KB literal text via `tmux send-keys -l`, verifies end marker appears (no truncation), verifies pane responsiveness.
   Focus: tmux escape-time, paste buffer handling, bracketed paste mode.
+- `DS-132a` Dashboard textarea multiline paste shows only last line. `AUTO-PASS`
+  Scenario: Paste multiline text into the dashboard's "New Task" textarea. All lines should appear, not just the last one.
+  Root cause: tmux converts `\n` to `\r` when pasting into raw-mode terminals. crossterm `Event::Paste` preserves raw `\r` bytes. `tui_textarea::insert_str` splits on `\n` only, so `\r`-delimited paste = single line with embedded CRs, causing each segment to overwrite the previous on screen.
+  Fix: Normalize `\r\n` → `\n` and `\r` → `\n` before calling `insert_str` in paste handlers (`agents_selector_model.rs` and `dashboard_model.rs`). Also update `card.height` and call `on_content_changed()`.
+  Test: `test_cr_only_with_normalization_produces_multiple_lines` + 7 others (`crates/ah-tui/tests/paste_line_ending_tests.rs`)
+  Focus: tmux \r conversion, tui-textarea line splitting, dashboard textarea rendering.
 
 ## R) SSH and Git Operations from Agent Panes
 
@@ -508,6 +514,113 @@ Legend:
   Expected: Agents should be able to perform SSH-authenticated git operations (push, fetch, clone) using the user's existing SSH agent.
   Possible fixes: (1) Pass `SSH_AUTH_SOCK` explicitly via `tmux set-environment` at session creation, (2) Use `tmux update-environment` to include `SSH_AUTH_SOCK` in the list of variables that tmux refreshes on attach, (3) Forward the socket path into the agent's environment when spawning agent processes.
   Focus: SSH agent forwarding, tmux environment inheritance, git push from nested sessions.
+
+## S) Agent Pane Input Forwarding (Paste, Shortcuts)
+
+- `DS-134` Bracketed paste forwarding to agent PTY. `AUTO-PASS`
+  Scenario: Launch a Claude Code agent from the dashboard. Switch to the agent pane (tmux window). Paste multiline text via clipboard (bracketed paste). The full paste content should be forwarded to the agent's PTY wrapped in bracketed paste markers, so the agent receives it as a single paste event rather than character-by-character input.
+  Root cause: `record.rs` event loop had a catch-all `_ => {}` in the `match event` block that silently discarded `Event::Paste` events. Paste content never reached the agent process.
+  Fix: Add `Event::Paste(text)` handler in `record.rs` that re-wraps content in ESC[200~/201~ markers (if the agent has enabled bracketed paste via ESC[?2004h, tracked in `TermFeatures.bracketed_paste_2004`) and writes to the agent's PTY via `session.write_input()`.
+  Test: Regression test via live QA — paste 3+ lines into idle Claude Code agent pane, verify all lines appear in agent input.
+  Focus: record.rs event loop, TermFeatures.bracketed_paste_2004, PTY write passthrough.
+- `DS-135` Shift+Tab (BackTab) forwarded to agent PTY. `AUTO-PASS`
+  Scenario: In a Claude Code agent pane, press Shift+Tab. The key should reach the agent as CSI Z (ESC[Z), enabling Claude Code's Shift+Tab shortcut (e.g., accept suggestion, navigate backward).
+  Root cause: crossterm parses ESC[Z as `KeyCode::BackTab` (not `KeyCode::Tab` with SHIFT). The `key_event_to_bytes_with_features()` function only handled `KeyCode::Tab` — `KeyCode::BackTab` fell through to the catch-all `_ => None`, so `None` was returned and no bytes were written to the PTY.
+  Fix: Add `KeyCode::BackTab` arm in `key_event_to_bytes_with_features()` that emits ESC[Z.
+  Test: `backtab_emits_csi_z` (`crates/ah-tui/src/terminal.rs`)
+  Focus: crossterm KeyCode::BackTab vs Tab+SHIFT, key-to-bytes conversion, agent PTY forwarding.
+- `DS-136` Tab forwarded to agent PTY in LiveRecording mode. `LIVE-QA-PENDING`
+  Scenario: In a Claude Code agent pane (LiveRecording mode), press Tab. The key should reach the agent as HT (0x09), enabling tab completion in the agent's shell or input.
+  Expected: Tab maps to `MoveToNextField` in `SESSION_VIEWER_MODE`, which is in `AGENT_PTY_PASSTHROUGH_OPERATIONS`, so `resolves_key()` returns false and the key is forwarded to PTY.
+  Focus: session viewer passthrough logic, Tab in LiveRecording mode.
+- `DS-137` Arrow keys (Up/Down) forwarded to agent PTY in LiveRecording mode. `LIVE-QA-PENDING`
+  Scenario: In a Claude Code agent pane (LiveRecording mode), press Up/Down arrows. The keys should reach the agent for prompt history navigation.
+  Expected: Up/Down map to `MoveToPreviousLine`/`MoveToNextLine` in `TERMINAL_NAVIGATION_MODE`, which are in `AGENT_PTY_PASSTHROUGH_OPERATIONS`, so they are forwarded.
+  Focus: arrow key passthrough in LiveRecording mode.
+- `DS-138` Large paste into agent pane arrives intact (end-to-end). `LIVE-QA-PENDING`
+  Scenario: Launch Claude Code agent from dashboard. Wait for idle. Paste ~3 KB of text (50+ lines) via tmux `paste-buffer -p`. Verify agent receives complete content (check for end marker in agent's display or activity).
+  Focus: End-to-end paste through record.rs then PTY then agent, including \r line endings.
+
+## T) QA Harness Reliability
+
+- `DS-139` QA script forwards auth environment variables to tmux session. `AUTO-PASS`
+  Scenario: The `start_dashboard()` function in `qa-dashboard-live.sh` must forward all
+  required environment variables — `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `SSH_AUTH_SOCK`,
+  real user `HOME` (from `getent passwd`), and all `AH_*`/`CLAUDE_*`/`CODEX_*` variables —
+  into the tmux session it creates. Without these, agents launched inside the QA session
+  have no API credentials and fail with login prompts or auth errors.
+  Root cause (BUG-001): `start_dashboard()` originally forwarded only `AH_HOME`,
+  `TMUX_TEST_SESSION`, `TMUX_TEST_SOCKET`, `AH_SOCKET_DIR`. Codex agents got stuck on
+  "Sign in with ChatGPT" login prompt; Claude agents failed when cached tokens expired.
+  Impact: Progressive failure — new agent instances fail immediately (no credentials),
+  original QA agent fails after ~2 hours (context exhaustion from retrying auth timeouts).
+  Fix: Comprehensive env var forwarding added to `start_dashboard()`.
+  Test: `test_qa_script_env_propagation` (`crates/ah-tui/tests/qa_env_propagation_tests.rs`)
+  Focus: tmux session environment, auth credential inheritance, QA harness reliability.
+- `DS-140` QA agent context exhaustion under repeated agent auth failures. `MANUAL-PENDING`
+  Scenario: When agents inside the QA tmux session fail to authenticate (due to missing
+  env vars or expired tokens), the QA agent (Claude Code) enters a retry loop — waiting on
+  timeouts, capturing error pane output, and logging failures. Each failed agent launch
+  consumes significant context budget (pane captures, error analysis, timeout waits). After
+  ~50-100 failed launches, the QA agent's context window is exhausted and it stops functioning.
+  Expected: QA campaigns should detect auth failures early (within the first 2-3 agent
+  launches) and abort the run with a clear diagnostic, rather than burning context on
+  repeated identical failures.
+  Mitigation: DS-139 fix prevents the auth failures from occurring. Additionally, the QA
+  script should implement a circuit breaker: if N consecutive agent launches fail with the
+  same pattern, abort the campaign early with a diagnostic message.
+  Focus: QA agent context budget, circuit breaker pattern, early failure detection.
+
+## U) Paste Payload Construction and Forwarding
+
+- `DS-141` Paste payload conditionally wraps in bracketed paste markers. `AUTO-PASS`
+  Scenario: When the user pastes text in the agent pane (record.rs `Event::Paste` handler),
+  the paste payload must be wrapped in ESC[200~/ESC[201~ bracketed paste markers if and only
+  if the agent process has enabled bracketed paste mode (tracked via `TermFeatures.bracketed_paste_2004`).
+  Without wrapping: TUI agents like Claude Code receive character-by-character input, triggering
+  per-keystroke processing, accidental submissions on `\r`, and extreme slowness for large pastes.
+  Without conditional check: Non-TUI agents that haven't enabled bracketed paste receive
+  unexpected escape sequences that corrupt their input.
+  Fix: `build_paste_payload()` in record.rs checks `bracketed` flag and wraps accordingly.
+  Test: `paste_payload_tests` module in record.rs — `bracketed_paste_wraps_in_markers`,
+  `no_bracket_sends_raw_text`, `empty_paste_produces_empty_or_markers_only`,
+  `large_paste_pre_allocation`, `multi_byte_utf8_content`.
+  Focus: record.rs Event::Paste handler, TermFeatures.bracketed_paste_2004, PTY write.
+- `DS-142` Empty paste text handled gracefully. `AUTO-PASS`
+  Scenario: If the user triggers a paste event with empty clipboard content, the paste
+  handler should not crash or write corrupt data to the agent PTY. With bracketed paste
+  enabled, it should write the empty markers (ESC[200~ESC[201~) so the agent receives a
+  proper empty paste event. Without bracketed paste, it should write nothing.
+  Test: `empty_paste_produces_empty_or_markers_only` in `paste_payload_tests`.
+  Focus: edge case handling, zero-length paste, no-crash guarantee.
+- `DS-143` Bracketed paste mode enabled on both terminal setup paths. `AUTO-PASS`
+  Scenario: The `record.rs` module has two calls to `terminal::setup_terminal()` — one for
+  the initial recording terminal (line ~622) and one for the session viewer terminal
+  (line ~987). Both must set `config.bracketed_paste = true` so that crossterm aggregates
+  pasted text into `Event::Paste` instead of delivering individual character key events.
+  If either path omits this flag, paste content bypasses the `Event::Paste` handler and
+  arrives character-by-character, breaking bulk paste forwarding to the agent PTY.
+  Test: Code inspection + `bracketed_paste_setup_both_paths` in `paste_payload_tests`.
+  Focus: terminal configuration, crossterm bracketed paste mode, defense-in-depth.
+
+## V) Agent Launch Resilience
+
+- `DS-144` Agent launch survives binary replacement on disk (Linux live-reload). `AUTO-PASS`
+  Scenario: When the dashboard is running from a debug binary and `cargo build` replaces
+  the binary on disk, `/proc/self/exe` returns `"<path> (deleted)"` because the original
+  inode is gone. The previous `ah_full_path()` called `.canonicalize()` on this path, which
+  fails with "No such file or directory", causing every subsequent agent launch to fail
+  immediately with "Failed to canonicalize executable path". The dashboard shows the task
+  card as "Failed" and the agent never starts.
+  Fix: `resolve_exe_path()` in `agent_executor.rs` strips the `" (deleted)"` suffix and
+  checks whether a replacement binary exists at the stripped path. If it does (the common
+  case after `cargo build`), the replacement is used. If not, the raw path is returned so
+  the caller can fall back to PATH lookup.
+  Test: `resolve_exe_path_handles_deleted_suffix_with_replacement`,
+  `resolve_exe_path_returns_raw_when_deleted_and_no_replacement`,
+  `resolve_exe_path_errors_on_nonexistent_without_deleted_suffix`,
+  `resolve_exe_path_returns_canonical_for_valid_file` in `agent_executor.rs`.
+  Focus: agent_executor.rs, /proc/self/exe, binary replacement, development workflow.
 
 ---
 

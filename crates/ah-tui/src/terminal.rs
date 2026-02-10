@@ -315,7 +315,12 @@ pub fn key_event_to_bytes_with_features(
         // Enter: CR (carriage return)
         KeyCode::Enter => Some(maybe_meta(vec![b'\r'], mods)),
 
-        // Tab and BackTab
+        // Tab and BackTab (Shift+Tab).
+        // crossterm may report Shift+Tab in two ways depending on the keyboard
+        // enhancement protocol and terminal:
+        //  1. KeyCode::Tab with KeyModifiers::SHIFT — enhanced keyboard protocol
+        //  2. KeyCode::BackTab — legacy CSI Z parsing (most common with tmux)
+        // Both must emit CSI Z (ESC[Z) so the agent receives Shift+Tab correctly.
         KeyCode::Tab => {
             if mods.contains(KeyModifiers::SHIFT) {
                 // Shift-Tab is CSI Z
@@ -324,6 +329,10 @@ pub fn key_event_to_bytes_with_features(
             } else {
                 Some(maybe_meta(vec![b'\t'], mods))
             }
+        }
+        KeyCode::BackTab => {
+            // Legacy BackTab (CSI Z) — crossterm emits this for ESC[Z input.
+            Some(maybe_meta(b"\x1b[Z".to_vec(), mods))
         }
 
         // Backspace must be DEL (127) so line discipline erases
@@ -513,6 +522,33 @@ mod tests {
             key_event_to_bytes_with_features(&up, true),
             Some(b"\x1bOA".to_vec()),
             "Up arrow (app cursor mode) must be ESC O A"
+        );
+    }
+
+    /// Regression: BackTab (Shift+Tab) must emit CSI Z (ESC[Z).
+    /// crossterm reports ESC[Z as KeyCode::BackTab (not Tab with SHIFT).
+    /// Without this, Shift+Tab was silently dropped — returning None from
+    /// key_event_to_bytes_with_features — so Claude Code and other agents
+    /// never received the keystroke.
+    #[test]
+    fn backtab_emits_csi_z() {
+        let log = std::fs::File::create("/tmp/ah-test-backtab-bytes.log").unwrap();
+        let _guard = log;
+
+        // KeyCode::BackTab is what crossterm emits for ESC[Z (legacy BackTab)
+        let backtab = KeyEvent::new(KeyCode::BackTab, KeyModifiers::NONE);
+        assert_eq!(
+            key_event_to_bytes_with_features(&backtab, false),
+            Some(b"\x1b[Z".to_vec()),
+            "BackTab must emit CSI Z (ESC[Z)"
+        );
+
+        // Also verify Tab+Shift still works (enhanced keyboard protocol path)
+        let shift_tab = KeyEvent::new(KeyCode::Tab, KeyModifiers::SHIFT);
+        assert_eq!(
+            key_event_to_bytes_with_features(&shift_tab, false),
+            Some(b"\x1b[Z".to_vec()),
+            "Tab+Shift must also emit CSI Z (ESC[Z)"
         );
     }
 

@@ -4358,9 +4358,21 @@ impl ViewModel {
                 // Bracketed paste delivers the entire clipboard content as a single
                 // string, so we insert it in bulk rather than synthesizing per-char
                 // key events.
+                //
+                // Line ending normalization: tmux converts \n to \r when pasting
+                // into raw-mode terminals (the TTY line discipline normally converts
+                // \r back via ICRNL, but raw mode disables this). crossterm's
+                // Event::Paste preserves these \r bytes verbatim. Without
+                // normalization, tui-textarea's insert_str (which splits on \n only)
+                // treats the entire paste as a single line with embedded \r chars,
+                // causing each segment to overwrite the previous one on screen.
+                // Ref: tmux input.c — paste always sends \r for newlines.
                 if let Some(idx) = self.focused_textarea_index() {
                     if let Some(card) = self.draft_cards.get_mut(idx) {
-                        card.description.insert_str(&text);
+                        let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+                        card.description.insert_str(&normalized);
+                        card.height = card.full_height();
+                        card.on_content_changed();
                         self.needs_redraw = true;
                     }
                 }

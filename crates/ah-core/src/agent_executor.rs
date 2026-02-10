@@ -84,12 +84,56 @@ fn normalize_model_id_for_launch(model_id: &str) -> &str {
 /// This allows tests to run correctly since test binaries are not named `ah`
 /// and cannot handle the `agent` subcommand. By looking up `ah` in PATH,
 /// we can use the actual Agent Harbor CLI for spawning agents.
+/// Resolve an executable path, handling the Linux-specific case where
+/// `/proc/self/exe` returns `"<path> (deleted)"` after the binary has been
+/// replaced on disk (e.g., by `cargo build` while the process is running).
+///
+/// When `canonicalize()` succeeds, the canonical path is returned directly.
+/// When it fails and the raw path ends with `" (deleted)"`:
+/// - If a file exists at the stripped path (the replacement binary), use it.
+/// - Otherwise, return the raw path unchanged so callers can fall back to
+///   other lookup strategies (e.g., PATH search).
+///
+/// For non-`(deleted)` canonicalization failures, an error is returned.
+///
+/// Ref: <https://man7.org/linux/man-pages/man5/proc_pid_exe.5.html>
+fn resolve_exe_path(raw_exe: PathBuf) -> Result<PathBuf, String> {
+    match raw_exe.canonicalize() {
+        Ok(canonical) => Ok(canonical),
+        Err(_) => {
+            let raw_str = raw_exe.to_string_lossy();
+            if let Some(stripped) = raw_str.strip_suffix(" (deleted)") {
+                let stripped_path = PathBuf::from(stripped);
+                if stripped_path.exists() {
+                    tracing::info!(
+                        "Binary was replaced on disk; using replacement at: {}",
+                        stripped
+                    );
+                    Ok(stripped_path)
+                } else {
+                    tracing::warn!(
+                        "Binary was deleted and no replacement found at: {}",
+                        stripped
+                    );
+                    // Return the raw path so the caller can fall back to PATH lookup
+                    Ok(raw_exe)
+                }
+            } else {
+                Err(format!(
+                    "Failed to canonicalize executable path: {}",
+                    raw_exe.display()
+                ))
+            }
+        }
+    }
+}
+
 pub fn ah_full_path() -> Result<String, String> {
     // First, get the current executable path
-    let current_exe = std::env::current_exe()
-        .map_err(|e| format!("Failed to get current executable path: {}", e))?
-        .canonicalize()
-        .map_err(|e| format!("Failed to canonicalize executable path: {}", e))?;
+    let raw_exe = std::env::current_exe()
+        .map_err(|e| format!("Failed to get current executable path: {}", e))?;
+
+    let current_exe = resolve_exe_path(raw_exe)?;
 
     // Check if the current executable is named 'ah'
     let exe_name = current_exe.file_name().and_then(|n| n.to_str()).unwrap_or("");
@@ -714,5 +758,70 @@ mod tests {
             args.windows(2).any(|w| w == ["--model", "gpt-5.2-codex"]),
             "expected --model gpt-5.2-codex, got args={args:?}"
         );
+    }
+
+    /// Test that `resolve_exe_path` returns the canonical path for a valid file.
+    #[test]
+    fn resolve_exe_path_returns_canonical_for_valid_file() {
+        let tmp = tempfile::NamedTempFile::new().expect("create tempfile");
+        let path = tmp.path().to_path_buf();
+
+        let result = resolve_exe_path(path.clone()).expect("should resolve");
+        // Canonical path should be absolute and point to the same file
+        assert!(result.is_absolute());
+        assert!(result.exists());
+    }
+
+    /// Test that `resolve_exe_path` strips " (deleted)" suffix and returns the
+    /// replacement binary path when the file exists at the stripped location.
+    /// This simulates the Linux /proc/self/exe behavior after `cargo build`
+    /// replaces a binary while the process is running.
+    #[cfg(unix)]
+    #[test]
+    fn resolve_exe_path_handles_deleted_suffix_with_replacement() {
+        use std::fs;
+
+        let tmp_dir = tempfile::TempDir::new().expect("create tempdir");
+        let real_binary = tmp_dir.path().join("ah");
+        fs::write(&real_binary, b"#!/bin/sh\nexit 0\n").expect("write fake binary");
+
+        // Simulate the Linux " (deleted)" path — the file at the *deleted* path
+        // doesn't exist, but the stripped path does (the replacement binary).
+        let deleted_path = PathBuf::from(format!("{} (deleted)", real_binary.display()));
+        // The deleted_path itself must NOT exist on disk (that's the whole point)
+        assert!(!deleted_path.exists(), "deleted_path should not exist on disk");
+
+        let result = resolve_exe_path(deleted_path).expect("should resolve via stripping");
+        assert_eq!(result, real_binary);
+    }
+
+    /// Test that `resolve_exe_path` returns the raw path when the " (deleted)"
+    /// suffix is present but no replacement binary exists at the stripped path.
+    /// This allows the caller to fall back to PATH lookup.
+    #[cfg(unix)]
+    #[test]
+    fn resolve_exe_path_returns_raw_when_deleted_and_no_replacement() {
+        let deleted_path =
+            PathBuf::from("/tmp/nonexistent-ah-binary-for-test-12345 (deleted)");
+        // Neither the deleted path nor the stripped path should exist
+        assert!(!deleted_path.exists());
+        assert!(!PathBuf::from("/tmp/nonexistent-ah-binary-for-test-12345").exists());
+
+        let result = resolve_exe_path(deleted_path.clone()).expect("should return raw path");
+        assert_eq!(result, deleted_path);
+    }
+
+    /// Test that `resolve_exe_path` returns an error for a non-existent path
+    /// that does NOT have the " (deleted)" suffix — this is a genuine failure.
+    #[test]
+    fn resolve_exe_path_errors_on_nonexistent_without_deleted_suffix() {
+        let bad_path = PathBuf::from("/tmp/definitely-does-not-exist-73821");
+        assert!(!bad_path.exists());
+
+        let result = resolve_exe_path(bad_path);
+        assert!(result.is_err());
+        assert!(result
+            .unwrap_err()
+            .contains("Failed to canonicalize executable path"));
     }
 }
