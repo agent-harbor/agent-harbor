@@ -412,7 +412,11 @@ pub fn ensure_task_branch(
         if !base_exists.status.success() {
             // Also check for remote tracking branch (e.g., origin/main)
             let remote_base_exists = Command::new("git")
-                .args(["rev-parse", "--verify", &format!("refs/remotes/origin/{}", base)])
+                .args([
+                    "rev-parse",
+                    "--verify",
+                    &format!("refs/remotes/origin/{}", base),
+                ])
                 .current_dir(working_dir)
                 .output()
                 .context("Failed to check if remote base branch exists")?;
