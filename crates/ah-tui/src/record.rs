@@ -277,6 +277,26 @@ async fn detect_and_send_agent_events(events_sender: &mut Option<OwnedWriteHalf>
     }
 }
 
+/// Build the byte payload to forward pasted text to an agent's PTY.
+///
+/// If the agent has enabled bracketed paste mode (`ESC[?2004h`), the text is
+/// wrapped in `ESC[200~` / `ESC[201~` markers so the agent receives it as a
+/// single paste event. Otherwise, the raw text bytes are sent directly.
+///
+/// The pre-allocated capacity accounts for the two 6-byte markers (12 bytes
+/// total) when bracketed mode is active.
+fn build_paste_payload(text: &str, bracketed: bool) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(text.len() + if bracketed { 12 } else { 0 });
+    if bracketed {
+        payload.extend_from_slice(b"\x1b[200~");
+    }
+    payload.extend_from_slice(text.as_bytes());
+    if bracketed {
+        payload.extend_from_slice(b"\x1b[201~");
+    }
+    payload
+}
+
 /// Attempt to resize the terminal window using Crossterm
 /// This uses the SetSize command which may not work on all terminals
 /// Note: Not all terminals support programmatic resizing
@@ -634,6 +654,12 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
         let mut config = TerminalConfig::minimal();
         config.install_signal_handlers = true;
         config.running_flag = Some(running.clone());
+        // Enable bracketed paste so crossterm aggregates pasted text into
+        // Event::Paste instead of delivering individual character key events.
+        // Without this, tmux paste-buffer content bypasses the Event::Paste
+        // handler and arrives character-by-character, breaking bulk paste
+        // forwarding to the agent PTY.
+        config.bracketed_paste = true;
         terminal::setup_terminal(config)
             .map_err(|e| anyhow::anyhow!("Failed to setup terminal: {}", e))?;
     }
@@ -994,6 +1020,12 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
         debug!("Setting up terminal");
         config.install_signal_handlers = false; // We already set up signal handlers above
         config.mouse_capture = false;
+        // Bracketed paste must remain enabled for the viewer terminal so that
+        // crossterm continues to aggregate paste input into Event::Paste.
+        // The initial setup_terminal above already sent EnableBracketedPaste
+        // to the terminal, but we set the flag here too for clarity and in
+        // case the viewer setup path ever runs independently.
+        config.bracketed_paste = true;
         terminal::setup_terminal(config)
             .map_err(|e| anyhow::anyhow!("Failed to setup terminal: {}", e))?;
         let backend = ratatui::backend::CrosstermBackend::new(std::io::stdout());
@@ -1231,6 +1263,29 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                                 }
                                 _ => {}
                             }
+                        }
+                        Event::Paste(text) => {
+                            // Forward bracketed paste content to the agent's PTY.
+                            //
+                            // When the user pastes in the tmux pane, tmux converts \n to
+                            // \r (standard terminal input behavior), wraps in ESC[200~/201~
+                            // if the pane program has enabled bracketed paste (which we do),
+                            // and crossterm aggregates the content into Event::Paste(text).
+                            //
+                            // We re-wrap in bracketed paste markers if the agent itself
+                            // has enabled bracketed paste (tracked via TermFeatures from
+                            // the PTY output parser). This way TUI agents like Claude Code
+                            // receive a proper paste event rather than character-by-character
+                            // input (which would trigger per-keystroke processing, accidental
+                            // submissions on \r, and extreme slowness for large pastes).
+                            let feats = session.term_features();
+                            let payload = build_paste_payload(&text, feats.bracketed_paste_2004);
+                            debug!(
+                                len = text.len(),
+                                bracketed = feats.bracketed_paste_2004,
+                                "Forwarding paste to agent PTY"
+                            );
+                            let _ = session.write_input(&payload);
                         }
                         Event::Resize(_width, _height) => {
                             // Handle resize events
@@ -1941,5 +1996,123 @@ mod session_socket_tests {
         assert_eq!(forwarded, b"hi");
 
         handle.abort();
+    }
+}
+
+#[cfg(test)]
+mod paste_payload_tests {
+    use super::build_paste_payload;
+    use std::io::Write;
+
+    /// DS-141: When the agent has enabled bracketed paste (ESC[?2004h),
+    /// the payload must be wrapped in ESC[200~ / ESC[201~ markers.
+    #[test]
+    fn bracketed_paste_wraps_in_markers() {
+        let log_path = "/tmp/ah-test-paste-payload-bracketed.log";
+        let mut log = std::fs::File::create(log_path).unwrap();
+
+        let payload = build_paste_payload("hello\nworld", true);
+
+        writeln!(log, "Payload bytes: {:?}", payload).unwrap();
+        writeln!(log, "Payload len: {}", payload.len()).unwrap();
+
+        // ESC[200~ = 6 bytes, "hello\nworld" = 11 bytes, ESC[201~ = 6 bytes
+        assert_eq!(payload.len(), 6 + 11 + 6);
+        assert!(payload.starts_with(b"\x1b[200~"), "must start with ESC[200~");
+        assert!(payload.ends_with(b"\x1b[201~"), "must end with ESC[201~");
+
+        // The inner content must be the raw text bytes (no transformation)
+        let inner = &payload[6..payload.len() - 6];
+        assert_eq!(inner, b"hello\nworld");
+
+        writeln!(log, "PASS: bracketed paste wraps correctly").unwrap();
+    }
+
+    /// DS-141: When the agent has NOT enabled bracketed paste, the payload
+    /// is just the raw text bytes with no markers.
+    #[test]
+    fn no_bracket_sends_raw_text() {
+        let log_path = "/tmp/ah-test-paste-payload-raw.log";
+        let mut log = std::fs::File::create(log_path).unwrap();
+
+        let payload = build_paste_payload("hello\nworld", false);
+
+        writeln!(log, "Payload: {:?}", payload).unwrap();
+
+        assert_eq!(payload, b"hello\nworld");
+        // Must NOT contain ESC[200~ or ESC[201~
+        assert!(
+            !payload.windows(6).any(|w| w == b"\x1b[200~" || w == b"\x1b[201~"),
+            "raw payload must not contain bracketed paste markers"
+        );
+
+        writeln!(log, "PASS: no-bracket sends raw text").unwrap();
+    }
+
+    /// DS-142: Empty paste text must not crash. With bracketed mode, the
+    /// payload should contain just the two markers (12 bytes). Without
+    /// bracketed mode, the payload should be empty.
+    #[test]
+    fn empty_paste_produces_empty_or_markers_only() {
+        let log_path = "/tmp/ah-test-paste-payload-empty.log";
+        let mut log = std::fs::File::create(log_path).unwrap();
+
+        let bracketed = build_paste_payload("", true);
+        writeln!(log, "Bracketed empty: {:?} (len={})", bracketed, bracketed.len()).unwrap();
+        assert_eq!(bracketed, b"\x1b[200~\x1b[201~");
+        assert_eq!(bracketed.len(), 12);
+
+        let raw = build_paste_payload("", false);
+        writeln!(log, "Raw empty: {:?} (len={})", raw, raw.len()).unwrap();
+        assert!(raw.is_empty());
+
+        writeln!(log, "PASS: empty paste handled correctly").unwrap();
+    }
+
+    /// DS-141: Pre-allocation must be tight — no wasted capacity for the
+    /// non-bracketed path, and exactly +12 for the bracketed path.
+    #[test]
+    fn large_paste_pre_allocation() {
+        let log_path = "/tmp/ah-test-paste-payload-prealloc.log";
+        let mut log = std::fs::File::create(log_path).unwrap();
+
+        let text = "x".repeat(4096);
+
+        let bracketed = build_paste_payload(&text, true);
+        writeln!(log, "Bracketed len: {}", bracketed.len()).unwrap();
+        assert_eq!(bracketed.len(), 4096 + 12);
+
+        let raw = build_paste_payload(&text, false);
+        writeln!(log, "Raw len: {}", raw.len()).unwrap();
+        assert_eq!(raw.len(), 4096);
+
+        writeln!(log, "PASS: pre-allocation correct for large paste").unwrap();
+    }
+
+    /// DS-141: Multi-byte UTF-8 content (e.g. emoji, CJK) must be forwarded
+    /// without corruption. The payload length is in bytes, not characters.
+    #[test]
+    fn multi_byte_utf8_content() {
+        let log_path = "/tmp/ah-test-paste-payload-utf8.log";
+        let mut log = std::fs::File::create(log_path).unwrap();
+
+        // "Hello 🌍" = 6 ASCII bytes + 4 bytes (U+1F30D) = 10 bytes
+        let text = "Hello 🌍";
+        assert_eq!(text.len(), 10, "sanity check: UTF-8 byte length");
+
+        let bracketed = build_paste_payload(text, true);
+        writeln!(log, "Bracketed UTF-8 payload len: {}", bracketed.len()).unwrap();
+        assert_eq!(bracketed.len(), 10 + 12);
+
+        // Verify the inner bytes decode back to the original string
+        let inner = &bracketed[6..bracketed.len() - 6];
+        let decoded = std::str::from_utf8(inner).expect("inner must be valid UTF-8");
+        assert_eq!(decoded, text);
+
+        let raw = build_paste_payload(text, false);
+        let decoded_raw = std::str::from_utf8(&raw).expect("raw must be valid UTF-8");
+        assert_eq!(decoded_raw, text);
+
+        writeln!(log, "PASS: multi-byte UTF-8 forwarded correctly").unwrap();
     }
 }
