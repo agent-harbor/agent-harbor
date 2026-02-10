@@ -24,10 +24,75 @@
 use serde::{Deserialize, Serialize};
 
 // Re-export modules
+#[cfg(unix)]
 pub mod attr_ops;
+#[cfg(unix)]
 pub mod dir_ops;
+#[cfg(unix)]
 pub mod file_ops;
+#[cfg(unix)]
 pub mod special;
+
+#[cfg(not(unix))]
+pub mod file_ops {
+    use crate::CommandResult;
+
+    fn unsupported(name: &str) {
+        CommandResult::failure(format!("{name} is unsupported on this platform")).print_json();
+        std::process::exit(0);
+    }
+
+    pub fn test_basic_open(_args: &[String]) {
+        unsupported("basic-open");
+    }
+    pub fn test_large_file(_args: &[String]) {
+        unsupported("large-file");
+    }
+    pub fn test_multiple_files(_args: &[String]) {
+        unsupported("multiple-files");
+    }
+    pub fn test_inode64(_args: &[String]) {
+        unsupported("inode64-test");
+    }
+    pub fn test_fopen(_args: &[String]) {
+        unsupported("fopen-test");
+    }
+}
+
+#[cfg(not(unix))]
+pub mod dir_ops {
+    use crate::CommandResult;
+
+    pub fn test_directory_operations(_args: &[String]) {
+        CommandResult::failure("directory-ops is unsupported on this platform").print_json();
+        std::process::exit(0);
+    }
+}
+
+#[cfg(not(unix))]
+pub mod attr_ops {
+    use crate::CommandResult;
+
+    pub fn test_readlink(_args: &[String]) {
+        CommandResult::failure("readlink-test is unsupported on this platform").print_json();
+        std::process::exit(0);
+    }
+
+    pub fn test_metadata_operations(_args: &[String]) {
+        CommandResult::failure("metadata-ops is unsupported on this platform").print_json();
+        std::process::exit(0);
+    }
+}
+
+#[cfg(not(unix))]
+pub mod special {
+    use crate::CommandResult;
+
+    pub fn test_namespace_operations(_args: &[String]) {
+        CommandResult::failure("namespace-ops is unsupported on this platform").print_json();
+        std::process::exit(0);
+    }
+}
 
 /// Result type for test command execution.
 ///

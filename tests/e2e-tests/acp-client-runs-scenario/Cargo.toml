@@ -231,6 +231,7 @@ ah-scenario-format = { workspace = true }
 
 # Agent Harbor core (for LocalTaskManager and RestTaskManager)
 ah-core = { workspace = true }
+ah-ipc = { workspace = true }
 ah-mux-core = { workspace = true }
 
 # REST API support (for RestTaskManager)

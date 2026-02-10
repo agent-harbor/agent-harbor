@@ -54,9 +54,15 @@ use ssz::{Decode, Encode};
 use ssz_derive::{Decode as SszDecode, Encode as SszEncode};
 use std::ffi::CStr;
 use std::io::{Read, Write};
-use std::os::unix::net::UnixStream;
 use std::sync::Mutex;
 use std::time::SystemTime;
+#[cfg(unix)]
+use std::os::unix::net::UnixStream;
+
+#[cfg(unix)]
+type NotifierSocket = UnixStream;
+#[cfg(not(unix))]
+type NotifierSocket = std::io::Cursor<Vec<u8>>;
 
 /// Global connection state for the FFI layer.
 ///
@@ -67,7 +73,7 @@ static CONNECTION: Mutex<Option<NotifierConnection>> = Mutex::new(None);
 /// Connection state for the expected events notifier.
 struct NotifierConnection {
     /// Unix socket stream to the notification socket
-    stream: UnixStream,
+    stream: NotifierSocket,
     /// Session identifier for correlation
     session_id: String,
     /// Next event index to use
@@ -238,7 +244,7 @@ pub unsafe extern "C" fn ah_expected_events_connect_with_session(
     }
 
     // Attempt to connect
-    let stream = match UnixStream::connect(path_str) {
+    let stream = match connect_socket(path_str) {
         Ok(s) => s,
         Err(e) => {
             tracing::error!("Failed to connect to {}: {}", path_str, e);
@@ -251,7 +257,7 @@ pub unsafe extern "C" fn ah_expected_events_connect_with_session(
     };
 
     // Set non-blocking to avoid hangs on read/write
-    if let Err(e) = stream.set_nonblocking(false) {
+    if let Err(e) = set_blocking_mode(&stream) {
         tracing::warn!("Failed to set blocking mode: {}", e);
     }
 
@@ -620,7 +626,7 @@ fn normalize_tool_name(tool_name: &str) -> String {
 /// This provides a more ergonomic Rust API compared to the FFI functions.
 /// Use this for Rust tests and internal integration.
 pub struct ExpectedEventsNotifier {
-    stream: UnixStream,
+    stream: NotifierSocket,
     session_id: String,
     next_index: u32,
 }
@@ -666,8 +672,8 @@ impl ExpectedEventsNotifier {
         socket_path: &str,
         session_id: Option<&str>,
     ) -> Result<Self, NotifierError> {
-        let stream = UnixStream::connect(socket_path)?;
-        stream.set_nonblocking(false)?;
+        let stream = connect_socket(socket_path)?;
+        set_blocking_mode(&stream)?;
 
         let session = session_id
             .map(String::from)
@@ -788,6 +794,29 @@ impl ExpectedEventsNotifier {
     pub fn current_index(&self) -> u32 {
         self.next_index
     }
+}
+
+#[cfg(unix)]
+fn connect_socket(socket_path: &str) -> std::io::Result<NotifierSocket> {
+    UnixStream::connect(socket_path)
+}
+
+#[cfg(not(unix))]
+fn connect_socket(_socket_path: &str) -> std::io::Result<NotifierSocket> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "libah-expected-events-notifier currently supports only Unix sockets",
+    ))
+}
+
+#[cfg(unix)]
+fn set_blocking_mode(stream: &NotifierSocket) -> std::io::Result<()> {
+    stream.set_nonblocking(false)
+}
+
+#[cfg(not(unix))]
+fn set_blocking_mode(_stream: &NotifierSocket) -> std::io::Result<()> {
+    Ok(())
 }
 
 #[cfg(test)]

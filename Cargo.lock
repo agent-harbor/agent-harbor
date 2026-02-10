@@ -11,6 +11,7 @@ dependencies = [
  "ah-agents",
  "ah-core",
  "ah-domain-types",
+ "ah-ipc",
  "ah-mux-core",
  "ah-rest-api-contract",
  "ah-rest-client",

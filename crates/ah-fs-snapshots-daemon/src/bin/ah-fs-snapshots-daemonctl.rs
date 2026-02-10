@@ -1,6 +1,9 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
+#[cfg(unix)]
+mod unix_only {
+
 use std::env;
 use std::io::{self, Write};
 use std::path::PathBuf;
@@ -236,7 +239,7 @@ struct InterposeStatusPrint {
     last_error: Option<String>,
 }
 
-fn main() {
+pub fn main_impl() {
     if let Err(err) = run() {
         let _ = writeln!(io::stderr(), "{err}");
         std::process::exit(1);
@@ -554,4 +557,17 @@ fn describe_backstore(backstore: &AgentfsFuseBackstore) -> String {
         ),
         AgentfsFuseBackstore::RamDisk(opts) => format!("RamDisk({}MiB)", opts.size_mb),
     }
+}
+
+} // mod unix_only
+
+#[cfg(unix)]
+fn main() {
+    unix_only::main_impl();
+}
+
+#[cfg(not(unix))]
+fn main() {
+    eprintln!("ah-fs-snapshots-daemonctl is supported only on Unix platforms");
+    std::process::exit(1);
 }

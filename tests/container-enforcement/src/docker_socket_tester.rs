@@ -118,6 +118,7 @@ fn test_socket_hidden_in_sandbox(sbx_helper: &Path, socket_path: &str) -> bool {
     }
 }
 
+#[cfg(unix)]
 fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt::init();
 
@@ -172,4 +173,11 @@ fn main() -> anyhow::Result<()> {
         error!("Docker socket prohibition test FAILED -- sockets accessible inside sandbox!");
         std::process::exit(1);
     }
+}
+
+#[cfg(not(unix))]
+fn main() -> anyhow::Result<()> {
+    tracing_subscriber::fmt::init();
+    info!("docker_socket_tester is only supported on Unix platforms; skipping on this platform");
+    Ok(())
 }

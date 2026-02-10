@@ -85,8 +85,6 @@
 
 use crate::VMError;
 use anyhow::{Context, Result};
-use nix::sys::signal::{Signal, kill};
-use nix::unistd::Pid;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -1115,7 +1113,7 @@ impl WindowsVMInstance {
 
         // Send SIGTERM for graceful process termination.
         info!("Terminating QEMU process with PID {}", pid);
-        if let Err(e) = kill(Pid::from_raw(pid), Signal::SIGTERM) {
+        if let Err(e) = send_sigterm(pid) {
             warn!("Failed to send SIGTERM to PID {}: {}", pid, e);
         }
 
@@ -1138,7 +1136,7 @@ impl WindowsVMInstance {
             "QEMU process {} did not exit after SIGTERM, sending SIGKILL",
             pid
         );
-        if let Err(e) = kill(Pid::from_raw(pid), Signal::SIGKILL) {
+        if let Err(e) = send_sigkill(pid) {
             return Err(VMError::StopFailed(format!(
                 "Failed to send SIGKILL to PID {}: {}",
                 pid, e
@@ -1179,7 +1177,7 @@ impl WindowsVMInstance {
 
     /// Check if a process with the given PID is running.
     fn is_process_running(&self, pid: i32) -> bool {
-        kill(Pid::from_raw(pid), None).is_ok()
+        process_exists(pid)
     }
 
     /// Check if the VM is currently running.
@@ -1230,15 +1228,48 @@ impl Drop for WindowsVMInstance {
             );
 
             // We can't use async in Drop, so we use blocking kill.
-            let _ = kill(Pid::from_raw(pid), Signal::SIGTERM);
+            let _ = send_sigterm(pid);
 
             // Wait a moment for graceful shutdown.
             std::thread::sleep(Duration::from_secs(2));
 
             // Force kill if still running.
-            let _ = kill(Pid::from_raw(pid), Signal::SIGKILL);
+            let _ = send_sigkill(pid);
         }
     }
+}
+
+fn send_sigterm(pid: i32) -> std::result::Result<(), String> {
+    let status = std::process::Command::new("taskkill")
+        .args(["/PID", &pid.to_string()])
+        .status()
+        .map_err(|e| e.to_string())?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("taskkill /PID {} failed with {}", pid, status))
+    }
+}
+
+fn send_sigkill(pid: i32) -> std::result::Result<(), String> {
+    let status = std::process::Command::new("taskkill")
+        .args(["/PID", &pid.to_string(), "/F"])
+        .status()
+        .map_err(|e| e.to_string())?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("taskkill /PID {} /F failed with {}", pid, status))
+    }
+}
+
+fn process_exists(pid: i32) -> bool {
+    std::process::Command::new("tasklist")
+        .args(["/FI", &format!("PID eq {}", pid)])
+        .output()
+        .ok()
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .is_some_and(|s| s.contains(&pid.to_string()))
 }
 
 /// VirtIO driver verification result.
