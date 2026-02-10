@@ -42,7 +42,7 @@ mod tests {
     async fn test_create_tenant_partition_no_partitioned_tables() {
         // Skip if not in PostgreSQL test environment
         let Some(pool) = get_test_pool().await else {
-            eprintln!(
+            tracing::info!(
                 "Skipping PostgreSQL partition test: TEST_DATABASE_URL not set or not PostgreSQL"
             );
             return;
@@ -81,7 +81,7 @@ mod tests {
     async fn test_drop_tenant_partition_idempotent() {
         // Skip if not in PostgreSQL test environment
         let Some(pool) = get_test_pool().await else {
-            eprintln!(
+            tracing::info!(
                 "Skipping PostgreSQL partition test: TEST_DATABASE_URL not set or not PostgreSQL"
             );
             return;
@@ -110,7 +110,7 @@ mod tests {
     async fn test_create_and_drop_partition_lifecycle() {
         // Skip if not in PostgreSQL test environment
         let Some(pool) = get_test_pool().await else {
-            eprintln!(
+            tracing::info!(
                 "Skipping PostgreSQL partition test: TEST_DATABASE_URL not set or not PostgreSQL"
             );
             return;

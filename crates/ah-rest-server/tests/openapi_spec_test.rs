@@ -33,7 +33,7 @@ fn test_openapi_spec_includes_security_scheme() {
             );
 
             assert_eq!(
-                http.bearer_format.as_ref().map(|s| s.as_str()),
+                http.bearer_format.as_deref(),
                 Some("JWT"),
                 "Bearer format should be JWT"
             );

@@ -10,9 +10,9 @@
  * Shows key metrics, quick links, and usage summary for the tenant portal.
  */
 
-import { createSignal, createResource, Show, Suspense } from 'solid-js';
+import { createResource, Show, Suspense } from 'solid-js';
 import { A } from '@solidjs/router';
-import { portalApiClient, PortalApiError } from '~/services/portal/api';
+import { portalApiClient } from '~/services/portal/api';
 import type { PortalDashboardSummary } from '~/services/portal/types';
 
 export interface PortalDashboardProps {

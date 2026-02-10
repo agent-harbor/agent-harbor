@@ -38,7 +38,7 @@ test.describe('Tenant Creates API Key', () => {
   /**
    * Helper to wait for loading indicators to disappear.
    */
-  async function waitForLoading(page: Page) {
+  async function _waitForLoading(page: Page) {
     await page.waitForFunction(
       () => {
         const spinners = document.querySelectorAll('[class*="animate-spin"]');

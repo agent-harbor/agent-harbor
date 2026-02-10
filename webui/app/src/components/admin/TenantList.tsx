@@ -10,7 +10,7 @@
  * Supports status filtering and cursor-based pagination.
  */
 
-import { createSignal, createMemo, For, Show, onMount, createEffect } from 'solid-js';
+import { createSignal, createMemo, For, Show, onMount } from 'solid-js';
 import { A } from '@solidjs/router';
 import type { Tenant, TenantStatus, TenantListResponse } from '~/services/admin/types';
 import { adminApiClient } from '~/services/admin/api';

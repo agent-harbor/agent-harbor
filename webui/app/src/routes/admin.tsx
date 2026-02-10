@@ -16,7 +16,6 @@
 
 import { RouteSectionProps, A, useLocation } from '@solidjs/router';
 import { Title, Meta } from '@solidjs/meta';
-import { createMemo, Show } from 'solid-js';
 
 /**
  * Navigation items for the admin sidebar.

@@ -2,9 +2,9 @@
 Copyright 2025 Schelling Point Labs Inc
 SPDX-License-Identifier: AGPL-3.0-only
 */}}
-================================================================================
+-------------------------------------------------------------------------------
   Agent Harbor has been deployed!
-================================================================================
+-------------------------------------------------------------------------------
 
 {{- if .Values.accessPoint.enabled }}
 
@@ -51,9 +51,9 @@ Web UI:
 {{- end }}
 {{- end }}
 
-================================================================================
+-------------------------------------------------------------------------------
   Autoscaling
-================================================================================
+-------------------------------------------------------------------------------
 
 {{- if .Values.accessPoint.autoscaling.enabled }}
 Access Point HPA is enabled:
@@ -72,9 +72,9 @@ Admin API HPA is enabled:
 View HPA status:
   kubectl get hpa -l app.kubernetes.io/instance={{ .Release.Name }}
 
-================================================================================
+-------------------------------------------------------------------------------
   Monitoring
-================================================================================
+-------------------------------------------------------------------------------
 
 {{- if .Values.metrics.serviceMonitor.enabled }}
 ServiceMonitor resources have been created for Prometheus Operator.
@@ -84,9 +84,9 @@ To enable Prometheus metrics scraping, set metrics.serviceMonitor.enabled=true
 and ensure Prometheus Operator is installed.
 {{- end }}
 
-================================================================================
+-------------------------------------------------------------------------------
   Security Notes
-================================================================================
+-------------------------------------------------------------------------------
 
 {{- if not .Values.secrets.existingSecret }}
 WARNING: Using auto-generated secrets. For production:
@@ -105,9 +105,9 @@ Using external database at {{ .Values.database.external.host }}:{{ .Values.datab
 Using bundled PostgreSQL. For production, consider using a managed database service.
 {{- end }}
 
-================================================================================
+-------------------------------------------------------------------------------
   Useful Commands
-================================================================================
+-------------------------------------------------------------------------------
 
 # Check pod status
 kubectl get pods -l app.kubernetes.io/instance={{ .Release.Name }}

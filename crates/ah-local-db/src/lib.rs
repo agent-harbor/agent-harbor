@@ -340,7 +340,7 @@ mod integration_tests {
         // Read the event
         let retrieved = audit_store.get(event_id).await.unwrap().expect("Event should exist");
         assert_eq!(retrieved.path, "/etc/passwd");
-        assert_eq!(retrieved.allowed, false);
+        assert!(!retrieved.allowed);
 
         // List events with filter
         let filter = AuditEventFilter {

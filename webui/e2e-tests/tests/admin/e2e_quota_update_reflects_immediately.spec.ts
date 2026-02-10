@@ -118,7 +118,7 @@ test.describe('Quota Update Reflects Immediately', () => {
 
     // The input should not accept negative values due to min="0"
     // Browser behavior may vary, but we verify the input doesn't contain the negative
-    const value = await requestsInput.inputValue();
+    const _value = await requestsInput.inputValue();
     // HTML5 number inputs typically don't allow entering values below min
   });
 
@@ -209,7 +209,7 @@ test.describe('Quota Update Reflects Immediately', () => {
     await page.waitForLoadState('networkidle');
 
     // Verify we're on quotas tab (it should be highlighted)
-    const quotasTab = page
+    const _quotasTab = page
       .locator('a:has-text("Quotas")')
       .filter({ has: page.locator('[class*="border-blue"]') });
 

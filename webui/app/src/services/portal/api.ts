@@ -15,7 +15,6 @@
 
 import type {
   PortalTenantInfo,
-  PortalApiKey,
   PortalApiKeyListResponse,
   PortalCreateApiKeyRequest,
   PortalCreateApiKeyResponse,
@@ -189,7 +188,7 @@ export function createPortalApiClient(config: PortalApiClientConfig = {}) {
      * @param keyId - API key UUID
      */
     async revokeApiKey(keyId: string): Promise<void> {
-      return request<void>('DELETE', `/api-keys/${encodeURIComponent(keyId)}`);
+      await request<undefined>('DELETE', `/api-keys/${encodeURIComponent(keyId)}`);
     },
 
     // =========================================================================

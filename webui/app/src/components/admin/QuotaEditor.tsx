@@ -11,7 +11,7 @@
  * for byte values.
  */
 
-import { createSignal, Show, onMount, createEffect } from 'solid-js';
+import { createSignal, Show, onMount } from 'solid-js';
 import type { Quotas, QuotasRequest } from '~/services/admin/types';
 import { adminApiClient, AdminApiError } from '~/services/admin/api';
 
