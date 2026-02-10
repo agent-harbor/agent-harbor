@@ -524,14 +524,8 @@ impl TuiArgs {
                 // TODO: Implement WezTermMultiplexer
                 anyhow::bail!("WezTerm multiplexer is not yet supported");
             }
-            CliMultiplexerArg::Zellij => {
-                // TODO: Implement ZellijMultiplexer
-                anyhow::bail!("Zellij multiplexer is not yet supported");
-            }
-            CliMultiplexerArg::Screen => {
-                // TODO: Implement ScreenMultiplexer
-                anyhow::bail!("Screen multiplexer is not yet supported");
-            }
+            CliMultiplexerArg::Zellij => Ok(Box::new(ah_mux::ZellijMultiplexer::new()?)),
+            CliMultiplexerArg::Screen => Ok(Box::new(ah_mux::ScreenMultiplexer::new()?)),
             CliMultiplexerArg::Tilix => {
                 // TODO: Implement TilixMultiplexer
                 anyhow::bail!("Tilix multiplexer is not yet supported");
@@ -559,12 +553,19 @@ impl TuiArgs {
         }
     }
 
-    /// Create a new multiplexer session and enter it
+    /// Create a new multiplexer session and enter it.
+    ///
+    /// Delegates to [`Multiplexer::start_session`] which:
+    /// - For session-based multiplexers (tmux, screen, zellij): creates a
+    ///   named session, runs the dashboard command inside it, and attaches
+    ///   the current terminal. The call blocks until the user detaches.
+    /// - For terminal emulators (iTerm2, etc.): opens a new window/tab with
+    ///   the dashboard command and returns immediately.
     async fn create_and_enter_multiplexer_session(
         &self,
         multiplexer: &dyn Multiplexer,
-        fs_snapshots: FsSnapshotsType,
-        tui_config: TuiConfig,
+        _fs_snapshots: FsSnapshotsType,
+        _tui_config: TuiConfig,
     ) -> Result<()> {
         if !multiplexer.is_available() {
             anyhow::bail!(
@@ -575,47 +576,48 @@ impl TuiArgs {
 
         tracing::info!(
             multiplexer_id = %multiplexer.id(),
-            "Creating new multiplexer session for agent-harbor"
+            "Starting multiplexer session for agent-harbor"
         );
 
-        // Create a new window with the dashboard command
+        // Build the dashboard command that will run *inside* the session.
+        let dashboard_cmd = self.build_dashboard_command();
+        let cwd = std::env::current_dir()?;
+
         let window_opts = WindowOptions {
-            title: Some("agent-harbor"),
-            cwd: Some(&std::env::current_dir()?),
+            title: Some("ah-dashboard"),
+            cwd: Some(&cwd),
             profile: None,
             init_command: None,
             focus: true,
         };
 
-        let window_id = multiplexer.open_window(&window_opts)?;
+        // Start (or attach to) the multiplexer session with the dashboard
+        // command.  For session-based multiplexers this blocks until the
+        // user detaches; for terminal emulators it returns immediately.
+        multiplexer
+            .start_session("agent-harbor", Some(&dashboard_cmd), &window_opts)
+            .map_err(|e| anyhow::anyhow!("Failed to start multiplexer session: {}", e))?;
 
-        // Run the dashboard command in the new window
-        let dashboard_cmd = self.build_dashboard_command();
-        multiplexer.run_command(&window_id, &dashboard_cmd, &Default::default())?;
-
-        // For now, we'll run the dashboard locally instead of trying to exec into multiplexer
-        // TODO: Implement proper session attachment
         tracing::info!(
             multiplexer_id = %multiplexer.id(),
-            window_id = %window_id,
-            "Multiplexer session created, run attach command for full integration"
+            "Multiplexer session ended"
         );
 
-        // For development, just run the dashboard directly
-        let deps = Self::create_dashboard_dependencies(
-            self.remote_server.clone(),
-            self.api_key.clone(),
-            self.bearer_token.clone(),
-            self.multiplexer.as_ref().and_then(|m| m.to_core_type()),
-            Some(fs_snapshots),
-            Some(vec![]), // Default to no experimental features for development mode
-            tui_config.clone(),
-        )
-        .await?;
-        run_dashboard(deps).await.map_err(|e| anyhow::anyhow!("TUI error: {}", e))
+        Ok(())
     }
 
-    /// Build the command to run the dashboard
+    /// Build the command to run the dashboard inside a multiplexer session.
+    ///
+    /// The returned command uses the `tui dashboard` subcommand which
+    /// launches the TUI directly without multiplexer session management.
+    /// The multiplexer flag is intentionally **not** included because:
+    ///
+    /// 1. The `dashboard` subcommand does not accept `--multiplexer`.
+    /// 2. The dashboard running inside the session auto-detects the
+    ///    multiplexer environment (e.g. `$TMUX`, `$ZELLIJ_SESSION_NAME`).
+    /// 3. Including `--multiplexer` would trigger another
+    ///    `create_and_enter_multiplexer_session` call, creating an
+    ///    infinite nesting loop.
     fn build_dashboard_command(&self) -> String {
         let mut cmd = format!(
             "{} tui dashboard",
@@ -632,25 +634,6 @@ impl TuiArgs {
 
         if let Some(ref bearer_token) = self.bearer_token {
             cmd.push_str(&format!(" --bearer-token {}", bearer_token));
-        }
-
-        if let Some(ref multiplexer) = self.multiplexer {
-            let multiplexer_str = match multiplexer {
-                CliMultiplexerArg::Auto => "auto",
-                CliMultiplexerArg::Tmux => "tmux",
-                CliMultiplexerArg::Zellij => "zellij",
-                CliMultiplexerArg::Screen => "screen",
-                CliMultiplexerArg::ITerm2 => "iterm2",
-                CliMultiplexerArg::Kitty => "kitty",
-                CliMultiplexerArg::Wezterm => "wezterm",
-                CliMultiplexerArg::Tilix => "tilix",
-                CliMultiplexerArg::WindowsTerminal => "windows-terminal",
-                CliMultiplexerArg::Ghostty => "ghostty",
-                CliMultiplexerArg::Neovim => "neovim",
-                CliMultiplexerArg::Vim => "vim",
-                CliMultiplexerArg::Emacs => "emacs",
-            };
-            cmd.push_str(&format!(" --multiplexer {}", multiplexer_str));
         }
 
         cmd
@@ -1055,5 +1038,121 @@ impl ah_core::TaskManager for NullTaskManager {
 
     fn description(&self) -> &str {
         "null-task-manager"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // -- build_dashboard_command tests ----------------------------------------
+
+    /// Helper to create a minimal `TuiArgs` with the given overrides.
+    fn make_tui_args(
+        remote_server: Option<&str>,
+        api_key: Option<&str>,
+        bearer_token: Option<&str>,
+        multiplexer: Option<CliMultiplexerArg>,
+    ) -> TuiArgs {
+        TuiArgs {
+            remote_server: remote_server.map(|s| s.to_string()),
+            api_key: api_key.map(|s| s.to_string()),
+            bearer_token: bearer_token.map(|s| s.to_string()),
+            multiplexer,
+            subcommand: None,
+        }
+    }
+
+    /// Verifies that the dashboard command always starts with the `tui dashboard`
+    /// subcommand and never includes `--multiplexer`.
+    #[test]
+    fn test_build_dashboard_command_omits_multiplexer_flag() {
+        let args = make_tui_args(None, None, None, Some(CliMultiplexerArg::Tmux));
+        let cmd = args.build_dashboard_command();
+
+        assert!(
+            cmd.contains("tui dashboard"),
+            "command must use the `tui dashboard` subcommand"
+        );
+        assert!(
+            !cmd.contains("--multiplexer"),
+            "command must NOT include --multiplexer (would cause clap error or infinite loop)"
+        );
+    }
+
+    /// Verifies that `--multiplexer` is omitted even with the Auto variant.
+    #[test]
+    fn test_build_dashboard_command_omits_multiplexer_auto() {
+        let args = make_tui_args(None, None, None, Some(CliMultiplexerArg::Auto));
+        let cmd = args.build_dashboard_command();
+
+        assert!(!cmd.contains("--multiplexer"));
+    }
+
+    /// Verifies that `--multiplexer` is omitted when no multiplexer is set.
+    #[test]
+    fn test_build_dashboard_command_no_multiplexer_set() {
+        let args = make_tui_args(None, None, None, None);
+        let cmd = args.build_dashboard_command();
+
+        assert!(cmd.contains("tui dashboard"));
+        assert!(!cmd.contains("--multiplexer"));
+    }
+
+    /// Verifies that `--remote-server` is forwarded to the dashboard command.
+    #[test]
+    fn test_build_dashboard_command_includes_remote_server() {
+        let args = make_tui_args(Some("https://example.com"), None, None, None);
+        let cmd = args.build_dashboard_command();
+
+        assert!(
+            cmd.contains("--remote-server https://example.com"),
+            "command must forward --remote-server"
+        );
+    }
+
+    /// Verifies that `--api-key` is forwarded to the dashboard command.
+    #[test]
+    fn test_build_dashboard_command_includes_api_key() {
+        let args = make_tui_args(None, Some("secret-key-123"), None, None);
+        let cmd = args.build_dashboard_command();
+
+        assert!(
+            cmd.contains("--api-key secret-key-123"),
+            "command must forward --api-key"
+        );
+    }
+
+    /// Verifies that `--bearer-token` is forwarded to the dashboard command.
+    #[test]
+    fn test_build_dashboard_command_includes_bearer_token() {
+        let args = make_tui_args(None, None, Some("tok_abc"), None);
+        let cmd = args.build_dashboard_command();
+
+        assert!(
+            cmd.contains("--bearer-token tok_abc"),
+            "command must forward --bearer-token"
+        );
+    }
+
+    /// Verifies that all dashboard-specific flags are forwarded while
+    /// `--multiplexer` is still excluded.
+    #[test]
+    fn test_build_dashboard_command_all_flags_combined() {
+        let args = make_tui_args(
+            Some("https://srv.io"),
+            Some("key-xyz"),
+            None,
+            Some(CliMultiplexerArg::Zellij),
+        );
+        let cmd = args.build_dashboard_command();
+
+        assert!(cmd.contains("tui dashboard"));
+        assert!(cmd.contains("--remote-server https://srv.io"));
+        assert!(cmd.contains("--api-key key-xyz"));
+        assert!(
+            !cmd.contains("--multiplexer"),
+            "multiplexer must never appear in the dashboard command"
+        );
     }
 }

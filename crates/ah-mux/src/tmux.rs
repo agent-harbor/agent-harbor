@@ -290,7 +290,15 @@ impl Multiplexer for TmuxMultiplexer {
         // Ensure session exists first
         self.ensure_session()?;
 
-        let mut args = vec!["new-window".to_string(), "-P".to_string()];
+        // Use -a to insert after the target window rather than at its index.
+        // Without -a, some tmux versions resolve `-t session_name` to the
+        // session's current window and attempt to create the new window at the
+        // *same* index, which fails with "index N in use" when the session was
+        // just created by ensure_session() (since new-session already occupies
+        // index 0).  The -a flag guarantees the window is placed at the next
+        // available index after the target, which works across all tmux
+        // versions.  See: https://man.openbsd.org/tmux.1#new-window
+        let mut args = vec!["new-window".to_string(), "-a".to_string(), "-P".to_string()];
 
         // Add title if specified
         if let Some(title) = opts.title {
@@ -472,6 +480,87 @@ impl Multiplexer for TmuxMultiplexer {
             self.run_tmux_command(&["display-message", "-p", "#{session_name}:#{window_index}"])?;
         let current_window = output.trim().to_string();
         Ok(Some(current_window))
+    }
+
+    /// Start a tmux session or attach to an existing one.
+    ///
+    /// If a session named `session_name` does not exist, creates a new
+    /// detached session and optionally runs `command` in its initial window.
+    /// Then attaches the current terminal to the session – this call blocks
+    /// until the user detaches (prefix + d) or the session terminates.
+    #[instrument(skip(self, opts), fields(
+        component = "ah_mux",
+        operation = "start_session",
+        session_name = %session_name,
+        has_command = %command.is_some(),
+    ))]
+    fn start_session(
+        &self,
+        session_name: &str,
+        command: Option<&str>,
+        opts: &WindowOptions,
+    ) -> Result<(), MuxError> {
+        info!("Starting tmux session");
+
+        // Check whether the target session already exists.
+        let has_session = {
+            let mut cmd = Command::new("tmux");
+            if let Some(ref socket) = self.test_socket {
+                cmd.args(["-L", socket.as_str()]);
+            }
+            cmd.args(["has-session", "-t", session_name])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+        };
+
+        if !has_session {
+            info!("Session does not exist – creating new detached session");
+
+            // Build the `new-session` command.
+            let cwd_str;
+            let mut args: Vec<&str> = vec!["new-session", "-d", "-s", session_name];
+            if let Some(cwd) = opts.cwd {
+                cwd_str = cwd.to_string_lossy().to_string();
+                args.extend(["-c", cwd_str.as_str()]);
+            }
+
+            self.run_tmux_command(&args)?;
+
+            // If an initial command was provided, send it to the session's
+            // first window via send-keys so the session shell runs it.
+            if let Some(cmd) = command {
+                debug!(command = %cmd, "Sending initial command to session");
+                self.run_tmux_command(&["send-keys", "-t", session_name, cmd, "C-m"])?;
+            }
+        } else {
+            info!("Session already exists – will attach");
+        }
+
+        // Attach to the session.  We use `Command::status()` which inherits
+        // the current process's stdin/stdout/stderr, giving the user full
+        // interactive control of the tmux session.
+        let mut attach_cmd = Command::new("tmux");
+        if let Some(ref socket) = self.test_socket {
+            attach_cmd.args(["-L", socket.as_str()]);
+        }
+        attach_cmd.args(["attach-session", "-t", session_name]);
+
+        info!("Attaching to tmux session (blocking until detach)");
+        let status = attach_cmd.status().map_err(MuxError::Io)?;
+
+        if !status.success() {
+            error!("tmux attach-session exited with non-zero status");
+            return Err(MuxError::CommandFailed(format!(
+                "tmux attach-session -t {} failed",
+                session_name
+            )));
+        }
+
+        info!("Detached from tmux session");
+        Ok(())
     }
 
     fn list_panes(&self, window: &WindowId) -> Result<Vec<PaneId>, MuxError> {
@@ -1357,6 +1446,228 @@ mod tests {
             let result = tmux.list_windows(None);
             assert!(matches!(result, Err(MuxError::CommandFailed(_))));
         }
+    }
+
+    // -- Multiplexer::start_session tests ------------------------------------
+
+    /// Verifies that `start_session` creates a new detached tmux session when
+    /// no session with the given name exists.
+    ///
+    /// The test spawns `start_session` in a background thread (it blocks on
+    /// `attach-session`) and polls for the session to appear.  Once
+    /// confirmed, the session is killed to unblock the thread.
+    #[test]
+    fn test_start_session_creates_new_session() {
+        skip_in_ci!("tmux not available in CI environment");
+
+        let tmux_check = TmuxMultiplexer::with_session_name("dummy".into());
+        if !tmux_check.is_available() {
+            return;
+        }
+
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis();
+        let session_name = format!("test-ss-create-{}", ts);
+
+        // Ensure clean slate.
+        let _ = Command::new("tmux").args(["kill-session", "-t", &session_name]).output();
+
+        // Spawn start_session in a thread. The session creation (new-session
+        // + send-keys) uses `Command::output()` which works without a TTY.
+        // The final `attach-session` uses `Command::status()` which will
+        // fail immediately if stdin is not a terminal (typical in `cargo
+        // test`).  Either way the session will have been created before the
+        // attach step is attempted.
+        let name_for_thread = session_name.clone();
+        let handle = thread::spawn(move || {
+            let tmux = TmuxMultiplexer::with_session_name(name_for_thread.clone());
+            let opts = WindowOptions {
+                cwd: Some(Path::new("/tmp")),
+                ..Default::default()
+            };
+            tmux.start_session(
+                &name_for_thread,
+                Some("echo hello-start-session-test"),
+                &opts,
+            )
+        });
+
+        // Poll until the session appears (up to 5 seconds).
+        let mut found = false;
+        for _ in 0..25 {
+            thread::sleep(Duration::from_millis(200));
+            let ok = Command::new("tmux")
+                .args(["has-session", "-t", &session_name])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if ok {
+                found = true;
+                break;
+            }
+        }
+
+        assert!(
+            found,
+            "start_session must create a detached tmux session before attempting attach"
+        );
+
+        // Clean up: kill the session (unblocks attach if it's still running).
+        let _ = Command::new("tmux").args(["kill-session", "-t", &session_name]).output();
+
+        // Join thread — the result is an error (attach failed) which is expected.
+        let _ = handle.join().expect("start_session thread must not panic");
+    }
+
+    /// Verifies that `start_session` does NOT create a duplicate when the
+    /// session already exists.
+    #[test]
+    fn test_start_session_no_duplicate_for_existing_session() {
+        skip_in_ci!("tmux not available in CI environment");
+
+        let tmux_check = TmuxMultiplexer::with_session_name("dummy".into());
+        if !tmux_check.is_available() {
+            return;
+        }
+
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis();
+        let session_name = format!("test-ss-exist-{}", ts);
+
+        // Pre-create the session.
+        let _ = Command::new("tmux").args(["kill-session", "-t", &session_name]).output();
+        let create = Command::new("tmux")
+            .args(["new-session", "-d", "-s", &session_name])
+            .output()
+            .expect("tmux new-session should succeed");
+        assert!(
+            create.status.success(),
+            "pre-creating session failed: {}",
+            String::from_utf8_lossy(&create.stderr)
+        );
+
+        // Count how many sessions match our name.
+        let count_sessions = || -> usize {
+            let name = session_name.clone();
+            Command::new("tmux")
+                .args(["list-sessions", "-F", "#{session_name}"])
+                .output()
+                .map(|o| String::from_utf8_lossy(&o.stdout).lines().filter(|l| *l == name).count())
+                .unwrap_or(0)
+        };
+        let before = count_sessions();
+
+        // Run start_session — it should detect the existing session and skip
+        // creation.
+        let name_for_thread = session_name.clone();
+        let handle = thread::spawn(move || {
+            let tmux = TmuxMultiplexer::with_session_name(name_for_thread.clone());
+            let opts = WindowOptions::default();
+            tmux.start_session(&name_for_thread, Some("echo should-not-run"), &opts)
+        });
+
+        // Give it a moment, then verify no duplicate.
+        thread::sleep(Duration::from_millis(500));
+        let after = count_sessions();
+
+        assert_eq!(
+            before, after,
+            "start_session must not create a duplicate session"
+        );
+
+        // Clean up.
+        let _ = Command::new("tmux").args(["kill-session", "-t", &session_name]).output();
+        let _ = handle.join();
+    }
+
+    /// Verifies that the initial command is sent to the session when creating
+    /// a new one.  We check the pane content for a marker string.
+    #[test]
+    fn test_start_session_sends_initial_command() {
+        skip_in_ci!("tmux not available in CI environment");
+
+        let tmux_check = TmuxMultiplexer::with_session_name("dummy".into());
+        if !tmux_check.is_available() {
+            return;
+        }
+
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis();
+        let session_name = format!("test-ss-cmd-{}", ts);
+        let marker = format!("START_SESSION_MARKER_{}", ts);
+
+        let _ = Command::new("tmux").args(["kill-session", "-t", &session_name]).output();
+
+        let name_for_thread = session_name.clone();
+        let marker_for_thread = marker.clone();
+        let handle = thread::spawn(move || {
+            let tmux = TmuxMultiplexer::with_session_name(name_for_thread.clone());
+            let opts = WindowOptions {
+                cwd: Some(Path::new("/tmp")),
+                ..Default::default()
+            };
+            // The command echoes a unique marker that we can find in the pane.
+            tmux.start_session(
+                &name_for_thread,
+                Some(&format!("echo {}", marker_for_thread)),
+                &opts,
+            )
+        });
+
+        // Wait for the session and give the shell time to execute the echo.
+        let mut found_session = false;
+        for _ in 0..25 {
+            thread::sleep(Duration::from_millis(200));
+            if Command::new("tmux")
+                .args(["has-session", "-t", &session_name])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+            {
+                found_session = true;
+                break;
+            }
+        }
+
+        if !found_session {
+            // Clean up and skip assertion – session creation itself is tested
+            // separately.
+            let _ = handle.join();
+            panic!("Session was not created — cannot verify command sending");
+        }
+
+        // Allow the echo command time to execute.
+        thread::sleep(Duration::from_millis(500));
+
+        // Capture pane content.
+        let pane_target = format!("{}:0.0", session_name);
+        let capture =
+            Command::new("tmux").args(["capture-pane", "-t", &pane_target, "-p"]).output();
+
+        let pane_content = capture
+            .as_ref()
+            .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+            .unwrap_or_default();
+
+        assert!(
+            pane_content.contains(&marker),
+            "pane content should contain the marker from the initial command.\n\
+             Expected marker: {marker}\nPane content:\n{pane_content}"
+        );
+
+        // Clean up.
+        let _ = Command::new("tmux").args(["kill-session", "-t", &session_name]).output();
+        let _ = handle.join();
     }
 }
 
