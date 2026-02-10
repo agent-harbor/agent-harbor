@@ -28,6 +28,7 @@ members = [
   "crates/agentfs-winfsp-host",
   "crates/ah-access-pointd",
   "crates/ah-acp-bridge",
+  "crates/ah-admin-api",
   # Agent abstraction layer (monolith + facades)
   "crates/ah-agents",
   "crates/ah-cli",
