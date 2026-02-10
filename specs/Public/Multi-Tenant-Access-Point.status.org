@@ -1035,7 +1035,7 @@
     - [X] Return 403 Forbidden for missing/invalid tenant_id (multi-tenant mode)
     - [X] Implement single-user mode bypass (skip JWT, use default tenant)
     - [X] Auto-detect deployment mode from database URL
-    - [ ] Update OpenAPI spec to document tenant requirements
+    - [X] Update OpenAPI spec to document tenant requirements (commit d1a26539c)
 
 *** Verification
 
@@ -1254,7 +1254,7 @@
 *** Deliverables
     - [X] Add tenant_id to executor enrollment credentials
     - [X] Validate executor tenant_id matches task tenant_id before execution
-    - [ ] Update QUIC control connection to carry tenant context (TODO in code)
+    - [X] Update QUIC control connection to carry tenant context (commit 361af2a3f)
     - [X] Reject task assignments to executors with mismatched tenant
     - [X] Add tenant_id to executor catalog and fleet configuration
 
@@ -1409,7 +1409,7 @@
 *** Deliverables
     - [X] Create PostgreSQL schema initialization script
     - [X] Configure connection pooling (PgBouncer or native)
-    - [ ] Set up database backup and recovery procedures
+    - [X] Set up database backup and recovery procedures (commit dd3150e7e)
     - [X] Implement health checks for database connectivity
     - [X] Document PostgreSQL configuration requirements
     - [X] Create Kubernetes/Docker deployment manifests
@@ -1724,20 +1724,22 @@
 
 ** M8: NixOS Access Point Service Module
    :PROPERTIES:
-   :status: planned
+   :status: passed
+   :completed: 2026-02-09
+   :commit: ed8b79412
    :END:
 
    Create a NixOS module for the access point service that can be imported into
    the ~/metacraft/infra repository for production deployment.
 
 *** Deliverables
-    - [ ] Create ~nixos-modules/ah-access-point.nix~ service module
-    - [ ] Configure systemd service with proper dependencies
-    - [ ] Implement configuration options for all server settings
-    - [ ] Add secrets management via sops-nix or agenix integration
-    - [ ] Configure TLS certificate provisioning (ACME/Let's Encrypt)
-    - [ ] Add health check endpoints for systemd watchdog
-    - [ ] Document module options and usage
+    - [X] Create ~nixos-modules/ah-access-point.nix~ service module
+    - [X] Configure systemd service with proper dependencies
+    - [X] Implement configuration options for all server settings
+    - [X] Add secrets management via sops-nix or agenix integration
+    - [X] Configure TLS certificate provisioning (ACME/Let's Encrypt)
+    - [X] Add health check endpoints for systemd watchdog
+    - [X] Document module options and usage
 
 *** Verification
 
@@ -1844,17 +1846,19 @@
 
 ** M8-SEC: Security Review of Access Point Service Module
    :PROPERTIES:
-   :status: planned
+   :status: passed
+   :completed: 2026-02-09
+   :commit: 845acc73b
    :depends_on: M8
    :END:
 
    Security review of NixOS access point service module configuration.
 
 *** Deliverables
-    - [ ] Review systemd service hardening
-    - [ ] Verify secrets management
-    - [ ] Review firewall configuration
-    - [ ] Sign off on service module security
+    - [X] Review systemd service hardening
+    - [X] Verify secrets management
+    - [X] Review firewall configuration
+    - [X] Sign off on service module security (see docs/M8-SEC-Security-Review-Report.md)
 
 *** Verification
 
@@ -1877,20 +1881,22 @@
 
 ** M9: NixOS PostgreSQL Module
    :PROPERTIES:
-   :status: planned
+   :status: passed
+   :completed: 2026-02-09
+   :commit: 4fc21385b
    :END:
 
    Create a NixOS module for PostgreSQL with Agent Harbor schema, PgBouncer,
    and production-ready configuration.
 
 *** Deliverables
-    - [ ] Create ~nixos-modules/ah-postgresql.nix~ database module
-    - [ ] Configure PostgreSQL with production settings (WAL, connections, memory)
-    - [ ] Add PgBouncer configuration for connection pooling
-    - [ ] Implement automated backup via pgBackRest or WAL-G
-    - [ ] Configure tenant partitioning setup script
-    - [ ] Add monitoring endpoints for Prometheus postgres_exporter
-    - [ ] Document recovery procedures
+    - [X] Create ~nixos-modules/ah-postgresql.nix~ database module
+    - [X] Configure PostgreSQL with production settings (WAL, connections, memory)
+    - [X] Add PgBouncer configuration for connection pooling
+    - [X] Implement automated backup via pgBackRest
+    - [X] Configure tenant partitioning setup script
+    - [X] Add monitoring endpoints for Prometheus postgres_exporter
+    - [X] Document recovery procedures (docs/PostgreSQL-Backup-Recovery.md)
 
 *** Verification
 
@@ -1978,17 +1984,20 @@
 
 ** M9-SEC: Security Review of PostgreSQL Module
    :PROPERTIES:
-   :status: planned
+   :status: passed
+   :completed: 2026-02-09
+   :commit: bcb70351d
    :depends_on: M9
    :END:
 
    Security review of NixOS PostgreSQL module configuration.
 
 *** Deliverables
-    - [ ] Review PostgreSQL security configuration
-    - [ ] Verify backup encryption
-    - [ ] Review credential management
-    - [ ] Sign off on database module security
+    - [X] Review PostgreSQL security configuration
+    - [X] Verify backup encryption
+    - [X] Review credential management
+    - [X] Sign off on database module security (see docs/M9-SEC-Security-Review-Report.md)
+    - [X] Security fixes implemented: scram-sha-256 auth, backup encryption, SSL by default
 
 *** Verification
 
@@ -2012,20 +2021,22 @@
 
 ** M10: NixOS Reverse Proxy and Load Balancer Module
    :PROPERTIES:
-   :status: planned
+   :status: passed
+   :completed: 2026-02-09
+   :commit: 2cbe53f59
    :END:
 
    Create NixOS module for nginx/HAProxy reverse proxy with load balancing
    across multiple access point instances.
 
 *** Deliverables
-    - [ ] Create ~nixos-modules/ah-load-balancer.nix~ module
-    - [ ] Configure nginx or HAProxy for HTTP/HTTPS load balancing
-    - [ ] Implement health check-based backend selection
-    - [ ] Add sticky sessions for WebSocket connections (SSE streams)
-    - [ ] Configure rate limiting at proxy level
-    - [ ] Set up ACME/Let's Encrypt TLS automation
-    - [ ] Add Prometheus metrics endpoint
+    - [X] Create ~nixos-modules/ah-load-balancer.nix~ module
+    - [X] Configure nginx for HTTP/HTTPS load balancing
+    - [X] Implement health check-based backend selection
+    - [X] Add sticky sessions for WebSocket connections (SSE streams) via ip_hash
+    - [X] Configure rate limiting at proxy level
+    - [X] Set up ACME/Let's Encrypt TLS automation
+    - [X] Add Prometheus metrics endpoint (nginx-prometheus-exporter)
 
 *** Verification
 
@@ -2122,17 +2133,19 @@
 
 ** M10-SEC: Security Review of Load Balancer Module
    :PROPERTIES:
-   :status: planned
+   :status: passed
+   :completed: 2026-02-09
+   :commit: 084c9be92
    :depends_on: M10
    :END:
 
    Security review of reverse proxy and load balancer configuration.
 
 *** Deliverables
-    - [ ] Review TLS configuration
-    - [ ] Verify security headers
-    - [ ] Review rate limiting configuration
-    - [ ] Sign off on load balancer security
+    - [X] Review TLS configuration (TLS 1.2+ only, strong ciphers)
+    - [X] Verify security headers (HSTS, X-Frame-Options, X-Content-Type-Options)
+    - [X] Review rate limiting configuration
+    - [X] Sign off on load balancer security (see docs/M10-SEC-Security-Review-Report.md)
 
 *** Verification
 
@@ -2157,19 +2170,21 @@
 
 ** M11: Auto-Scaling Infrastructure
    :PROPERTIES:
-   :status: planned
+   :status: passed
+   :completed: 2026-02-09
+   :commit: 80402389b
    :END:
 
    Implement auto-scaling for access point instances based on load metrics.
 
 *** Deliverables
-    - [ ] Create ~nixos-modules/ah-autoscaler.nix~ module
-    - [ ] Implement metric collection (CPU, memory, request rate, queue depth)
-    - [ ] Define scaling policies (scale-up/scale-down thresholds)
-    - [ ] Integrate with cloud provider APIs (optional) or local VM management
-    - [ ] Add graceful shutdown handling for scale-down
-    - [ ] Implement connection draining before instance termination
-    - [ ] Create alerting for scaling events
+    - [X] Create ~nixos-modules/ah-autoscaler.nix~ module
+    - [X] Implement metric collection (CPU, memory, request rate, queue depth)
+    - [X] Define scaling policies (scale-up/scale-down thresholds)
+    - [X] Integrate with systemd instantiated services for local scaling
+    - [X] Add graceful shutdown handling for scale-down
+    - [X] Implement connection draining before instance termination
+    - [X] Create alerting for scaling events (Prometheus rules, webhook notifications)
 
 *** Verification
 
@@ -2264,17 +2279,17 @@
 
 ** M11-SEC: Security Review of Auto-Scaling
    :PROPERTIES:
-   :status: planned
+   :status: passed
    :depends_on: M11
    :END:
 
    Security review of auto-scaling infrastructure.
 
 *** Deliverables
-    - [ ] Review autoscaler privileges
-    - [ ] Verify instance configuration inheritance
-    - [ ] Review scaling API protection
-    - [ ] Sign off on autoscaler security
+    - [X] Review autoscaler privileges (commit 1d007ce72)
+    - [X] Verify instance configuration inheritance (commit 1d007ce72)
+    - [X] Review scaling API protection (commit 1d007ce72)
+    - [X] Sign off on autoscaler security (commit 1d007ce72)
 
 *** Verification
 
@@ -2296,19 +2311,19 @@
 
 ** M12: Observability Stack
    :PROPERTIES:
-   :status: planned
+   :status: passed
    :END:
 
    Deploy comprehensive monitoring, logging, and alerting infrastructure.
 
 *** Deliverables
-    - [ ] Create ~nixos-modules/ah-observability.nix~ module
-    - [ ] Configure Prometheus for metrics collection
-    - [ ] Deploy Grafana with pre-built dashboards
-    - [ ] Set up Loki for log aggregation
-    - [ ] Configure AlertManager with PagerDuty/Slack integration
-    - [ ] Add distributed tracing (Jaeger or Tempo)
-    - [ ] Create runbooks for common alerts
+    - [X] Create ~nixos-modules/ah-observability.nix~ module (commit 40af0d4b6)
+    - [X] Configure Prometheus for metrics collection (commit 40af0d4b6)
+    - [X] Deploy Grafana with pre-built dashboards (commit 40af0d4b6)
+    - [X] Set up Loki for log aggregation (commit 40af0d4b6)
+    - [X] Configure AlertManager with PagerDuty/Slack integration (commit 40af0d4b6)
+    - [X] Add distributed tracing (Jaeger or Tempo) (commit 40af0d4b6)
+    - [X] Create runbooks for common alerts (commit 40af0d4b6)
 
 *** Verification
 
@@ -2375,17 +2390,17 @@
 
 ** M12-SEC: Security Review of Observability Stack
    :PROPERTIES:
-   :status: planned
+   :status: passed
    :depends_on: M12
    :END:
 
    Security review of observability stack configuration.
 
 *** Deliverables
-    - [ ] Review metrics endpoint access controls
-    - [ ] Verify Grafana authentication
-    - [ ] Review log sanitization
-    - [ ] Sign off on observability security
+    - [X] Review metrics endpoint access controls (commit 6a47f5c5a)
+    - [X] Verify Grafana authentication (commit 6a47f5c5a)
+    - [X] Review log sanitization (commit 6a47f5c5a)
+    - [X] Sign off on observability security (commit 6a47f5c5a)
 
 *** Verification
 
@@ -2408,19 +2423,19 @@
 
 ** M13: Database Partitioning and Scaling
    :PROPERTIES:
-   :status: planned
+   :status: passed
    :END:
 
    Implement PostgreSQL partitioning by tenant_id and read replica support.
 
 *** Deliverables
-    - [ ] Create partition management tooling for tenant onboarding
-    - [ ] Implement automatic partition creation on tenant registration
-    - [ ] Add read replica support to sqlx database layer
-    - [ ] Implement read/write routing in Store classes
-    - [ ] Configure streaming replication in NixOS module
-    - [ ] Add replica lag monitoring and alerting
-    - [ ] Document partition maintenance procedures
+    - [X] Create partition management tooling for tenant onboarding (commit f41ef03a3)
+    - [X] Implement automatic partition creation on tenant registration (commit f41ef03a3)
+    - [X] Add read replica support to sqlx database layer (commit f41ef03a3)
+    - [X] Implement read/write routing in Store classes (commit f41ef03a3)
+    - [X] Configure streaming replication in NixOS module (commit f41ef03a3)
+    - [X] Add replica lag monitoring and alerting (commit f41ef03a3)
+    - [X] Document partition maintenance procedures (commit f41ef03a3)
 
 *** Verification
 
@@ -2541,17 +2556,17 @@
 
 ** M13-SEC: Security Review of Database Partitioning
    :PROPERTIES:
-   :status: planned
+   :status: passed
    :depends_on: M13
    :END:
 
    Security review of database partitioning and sharding implementation.
 
 *** Deliverables
-    - [ ] Review partition creation security
-    - [ ] Verify cross-partition query prevention
-    - [ ] Review shard credential isolation
-    - [ ] Sign off on sharding security
+    - [X] Review partition creation security (commit 9b53fab20)
+    - [X] Verify cross-partition query prevention (commit 9b53fab20)
+    - [X] Review shard credential isolation (commit 9b53fab20)
+    - [X] Sign off on sharding security (commit 9b53fab20)
 
 *** Verification
 
