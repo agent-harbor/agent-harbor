@@ -263,24 +263,11 @@ impl Renderable for ContentArea {
                 break;
             }
 
-            // Left border with optional stderr gutter indicator
-            // When is_stderr is true, render a red gutter indicator instead of the normal border
-            if line.is_stderr {
-                // Stderr gutter: render a red indicator character with theme colors
-                // Use "!" as the indicator character with gutter_stderr colors
-                if let Some(cell) = frame.buffer_mut().cell_mut((area.x, y)) {
-                    cell.set_char('│');
-                    cell.set_fg(theme.border);
-                }
-                if let Some(cell) = frame.buffer_mut().cell_mut((area.x + 1, y)) {
-                    cell.set_char('!');
-                    cell.set_fg(theme.gutter_stderr_fg);
-                    cell.set_bg(theme.gutter_stderr_bg);
-                }
-            } else {
-                draw_char_at(frame, area.x, y, '│', theme.border);
-                draw_char_at(frame, area.x + 1, y, ' ', theme.bg);
-            }
+            // Left border - render the same for both stderr and non-stderr lines
+            // The "! " prefix for stderr is included in the content for proper alignment
+            // Note: is_stderr can be used for future styling (e.g., different text color)
+            draw_char_at(frame, area.x, y, '│', theme.border);
+            draw_char_at(frame, area.x + 1, y, ' ', theme.bg);
 
             // Content
             let content_x = area.x + 2;
@@ -1025,10 +1012,10 @@ fn format_activity_row(row: &AgentActivityRow, theme: &Theme, _dimmed: bool) -> 
 
             if let Some(line) = last_line {
                 // Detect stderr lines (prefixed with "! " from CommandChunk processing)
-                // and render them with the stderr gutter indicator for visual distinction
-                if let Some(stripped) = line.strip_prefix("! ") {
-                    // Render with stderr gutter indicator
-                    content_lines.push(ContentLine::stderr(stripped.to_string()));
+                // The "! " prefix is kept in the content for proper alignment with other lines
+                if line.starts_with("! ") {
+                    // Mark as stderr for potential styling purposes (e.g., different text color)
+                    content_lines.push(ContentLine::stderr(line.clone()));
                 } else {
                     content_lines.push(ContentLine::plain(line.clone()));
                 }
