@@ -1639,6 +1639,7 @@ dependencies = [
  "nucleo",
  "nucleo-matcher",
  "once_cell",
+ "proptest",
  "ratatui 0.29.0",
  "ratatui-image",
  "regex",
