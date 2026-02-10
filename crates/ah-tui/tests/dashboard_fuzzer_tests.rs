@@ -8,19 +8,27 @@
 
 mod common;
 
-use std::collections::HashSet;
 use std::collections::hash_map::DefaultHasher;
+use std::collections::{BTreeMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::io::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
+use ah_core::SessionEvent;
+use ah_domain_types::task::TaskState;
+use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild, TaskExecution};
 use ah_tui::theme::Theme;
 use ah_tui::view::{self, HitTestRegistry, ViewCache, modals};
 use ah_tui::view_model::agents_selector_model::{FilteredOption, ModalType, MouseAction, Msg};
-use ah_tui::view_model::{DashboardFocusState, ModalState, ViewModel};
+use ah_tui::view_model::{
+    DashboardFocusState, ModalState, TaskCardType, TaskExecutionFocusState,
+    TaskExecutionInfoViewModel, TaskExecutionViewModel, TaskMetadataViewModel, ViewModel,
+};
+use chrono::Utc;
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use serde_json::json;
 
 const DEFAULT_WIDTH: u16 = 100;
 const DEFAULT_HEIGHT: u16 = 28;
@@ -32,6 +40,8 @@ const MIN_HEIGHT: u16 = 24;
 const MAX_WIDTH: u16 = 140;
 const MAX_HEIGHT: u16 = 40;
 const CASE_SEED_STRIDE: u64 = 0x9E37_79B9_7F4A_7C15;
+const BASELINE_CATALOG_VERSION: &str = "2026-02-06";
+const BASELINE_CATALOG_SOURCE: &str = "docs/testing/TUI-Dashboard-Fuzzing-Plan.md";
 
 #[derive(Clone, Debug)]
 struct Lcg64 {
@@ -93,10 +103,179 @@ enum HarnessAction {
     },
 }
 
+#[derive(Clone, Debug)]
+enum IntentAction {
+    DraftInsertChar(char),
+    DraftInsertNewlineShiftEnter,
+    DraftInsertNewlineCtrlJ,
+    TaskInjectStatus { task_id: String, status: TaskState },
+    GlobalScrollDown,
+    GlobalTick,
+    GlobalResize { width: u16, height: u16 },
+}
+
 #[derive(Debug)]
 struct RunOutcome {
     actions: Vec<HarnessAction>,
     fingerprint: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum BaselineLayer {
+    A,
+    B,
+    C,
+    E,
+    Manual,
+    Backlog,
+}
+
+impl BaselineLayer {
+    fn as_str(self) -> &'static str {
+        match self {
+            BaselineLayer::A => "A",
+            BaselineLayer::B => "B",
+            BaselineLayer::C => "C",
+            BaselineLayer::E => "E",
+            BaselineLayer::Manual => "manual",
+            BaselineLayer::Backlog => "backlog",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum CoverageStatus {
+    Covered,
+    Partial,
+    Missing,
+}
+
+impl CoverageStatus {
+    fn as_str(self) -> &'static str {
+        match self {
+            CoverageStatus::Covered => "covered",
+            CoverageStatus::Partial => "partial",
+            CoverageStatus::Missing => "missing",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct BaselineCase {
+    id: &'static str,
+    owner_layer: BaselineLayer,
+    status: CoverageStatus,
+}
+
+const BASELINE_CASE_IDS: &[&str] = &[
+    "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16", "17",
+    "18", "19", "20", "21", "22", "23", "24", "25", "27", "29", "30", "31", "33", "35", "36", "37",
+    "38", "39", "40", "41", "42", "43", "44", "45", "46", "47", "48", "49", "50", "51", "52", "53",
+    "54", "55", "56", "57", "58", "59", "60", "M1", "M2", "M3", "P1", "P2", "P3", "P4", "P5",
+];
+
+fn baseline_owner_layer(case_id: &str) -> BaselineLayer {
+    match case_id {
+        "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "10" | "11" | "12" | "13" | "14"
+        | "15" | "53" | "54" | "55" | "56" | "57" | "58" => BaselineLayer::C,
+        "16" | "17" | "18" | "19" | "20" | "21" | "22" | "23" | "24" | "25" | "27" | "29"
+        | "30" | "31" | "33" | "35" | "36" | "47" | "48" | "49" | "50" => BaselineLayer::A,
+        "37" | "38" | "39" | "40" | "41" | "42" | "43" | "44" | "45" | "46" | "51" | "52" => {
+            BaselineLayer::B
+        }
+        "59" | "60" => BaselineLayer::E,
+        "M1" | "M2" | "M3" => BaselineLayer::Manual,
+        "P1" | "P2" | "P3" | "P4" | "P5" => BaselineLayer::Backlog,
+        _ => BaselineLayer::Backlog,
+    }
+}
+
+fn baseline_coverage_status(case_id: &str) -> CoverageStatus {
+    // Coverage reflects explicit assertions in this module.
+    match case_id {
+        "16" | "20" | "30" | "35" => CoverageStatus::Covered,
+        "31" | "33" | "36" => CoverageStatus::Partial,
+        _ => CoverageStatus::Missing,
+    }
+}
+
+fn build_baseline_catalog() -> Vec<BaselineCase> {
+    BASELINE_CASE_IDS
+        .iter()
+        .map(|id| BaselineCase {
+            id,
+            owner_layer: baseline_owner_layer(id),
+            status: baseline_coverage_status(id),
+        })
+        .collect()
+}
+
+fn workspace_target_dir() -> PathBuf {
+    if let Ok(dir) = std::env::var("CARGO_TARGET_DIR") {
+        return PathBuf::from(dir);
+    }
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target")
+}
+
+fn baseline_coverage_report_path() -> PathBuf {
+    workspace_target_dir()
+        .join("test-artifacts")
+        .join("tui-dashboard-fuzzing")
+        .join("baseline-coverage.json")
+}
+
+fn write_baseline_coverage_report(log: &mut std::fs::File) -> Result<PathBuf, String> {
+    let catalog = build_baseline_catalog();
+    let mut status_counts = BTreeMap::<&str, usize>::new();
+    let mut layer_counts = BTreeMap::<&str, usize>::new();
+
+    for case in &catalog {
+        *status_counts.entry(case.status.as_str()).or_default() += 1;
+        *layer_counts.entry(case.owner_layer.as_str()).or_default() += 1;
+    }
+
+    // Include explicit zero for covered to keep schema stable early in rollout.
+    status_counts.entry(CoverageStatus::Covered.as_str()).or_insert(0);
+    status_counts.entry(CoverageStatus::Partial.as_str()).or_insert(0);
+    status_counts.entry(CoverageStatus::Missing.as_str()).or_insert(0);
+
+    let report = json!({
+        "suite": "tui_dashboard_fuzzing",
+        "catalog_source": BASELINE_CATALOG_SOURCE,
+        "catalog_version": BASELINE_CATALOG_VERSION,
+        "total_cases": catalog.len(),
+        "status_counts": status_counts,
+        "layer_counts": layer_counts,
+        "cases": catalog.iter().map(|case| {
+            json!({
+                "id": case.id,
+                "owner_layer": case.owner_layer.as_str(),
+                "status": case.status.as_str(),
+            })
+        }).collect::<Vec<_>>()
+    });
+
+    let report_path = baseline_coverage_report_path();
+    if let Some(parent) = report_path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|error| format!("create coverage report directory failed: {error}"))?;
+    }
+
+    let payload = serde_json::to_vec_pretty(&report)
+        .map_err(|error| format!("serialize coverage report failed: {error}"))?;
+    std::fs::write(&report_path, payload)
+        .map_err(|error| format!("write coverage report failed: {error}"))?;
+
+    let file_size = std::fs::metadata(&report_path).map(|metadata| metadata.len()).unwrap_or(0);
+    writeln!(
+        log,
+        "baseline_coverage_report={} size_bytes={}",
+        report_path.display(),
+        file_size
+    )
+    .map_err(|error| error.to_string())?;
+
+    Ok(report_path)
 }
 
 struct DashboardFuzzHarness {
@@ -257,6 +436,83 @@ impl DashboardFuzzHarness {
         let _ = self.vm.take_exit_request();
 
         self.render_and_check()
+    }
+
+    fn apply_intent_action(&mut self, intent: &IntentAction) -> Result<(), String> {
+        match intent {
+            IntentAction::DraftInsertChar(ch) => self.apply_action(&HarnessAction::Key {
+                code: KeyCode::Char(*ch),
+                modifiers: KeyModifiers::empty(),
+            }),
+            IntentAction::DraftInsertNewlineShiftEnter => self.apply_action(&HarnessAction::Key {
+                code: KeyCode::Enter,
+                modifiers: KeyModifiers::SHIFT,
+            }),
+            IntentAction::DraftInsertNewlineCtrlJ => self.apply_action(&HarnessAction::Key {
+                code: KeyCode::Char('j'),
+                modifiers: KeyModifiers::CONTROL,
+            }),
+            IntentAction::TaskInjectStatus { task_id, status } => {
+                self.vm.process_task_event(
+                    task_id,
+                    SessionEvent::Status {
+                        status: *status,
+                        ts: Utc::now(),
+                    },
+                );
+                self.render_and_check()
+            }
+            IntentAction::GlobalScrollDown => self.apply_action(&HarnessAction::MouseScrollDown),
+            IntentAction::GlobalTick => self.apply_action(&HarnessAction::Tick),
+            IntentAction::GlobalResize { width, height } => {
+                self.apply_action(&HarnessAction::Resize {
+                    width: *width,
+                    height: *height,
+                })
+            }
+        }
+    }
+
+    fn draft_text(&self) -> String {
+        self.vm
+            .draft_cards
+            .first()
+            .map(|card| card.description.lines().join("\n"))
+            .unwrap_or_default()
+    }
+
+    fn ensure_task_card(&mut self, task_id: &str, state: TaskState) -> Result<(), String> {
+        if self.vm.find_task_card_info(task_id).is_none() {
+            let agent = self.vm.available_models.first().cloned().unwrap_or_else(|| AgentChoice {
+                agent: AgentSoftwareBuild {
+                    software: AgentSoftware::Codex,
+                    version: "latest".to_string(),
+                },
+                model: "gpt-5-codex".to_string(),
+                count: 1,
+                settings: std::collections::HashMap::new(),
+                display_name: Some("GPT-5-Codex".to_string()),
+                acp_stdio_launch_command: None,
+            });
+            let task_card = build_task_card(task_id, state, agent);
+            self.vm.task_cards.push(std::sync::Arc::new(std::sync::Mutex::new(task_card)));
+            self.render_and_check()?;
+        }
+        Ok(())
+    }
+
+    fn task_card_snapshot(&self, task_id: &str) -> Result<(TaskState, TaskCardType), String> {
+        let Some(card_info) = self.vm.find_task_card_info(task_id) else {
+            return Err(format!("task card not found for task_id={task_id}"));
+        };
+        let Some(task_card) = self.vm.task_cards.get(card_info.index) else {
+            return Err(format!(
+                "task card index out of bounds: {}",
+                card_info.index
+            ));
+        };
+        let guard = task_card.lock().map_err(|_| "task card mutex poisoned".to_string())?;
+        Ok((guard.task.state, guard.card_type.clone()))
     }
 
     fn render_and_check(&mut self) -> Result<(), String> {
@@ -474,6 +730,64 @@ impl DashboardFuzzHarness {
     }
 }
 
+fn build_task_card(task_id: &str, state: TaskState, agent: AgentChoice) -> TaskExecutionViewModel {
+    let card_type = match state {
+        TaskState::Completed | TaskState::Failed | TaskState::Cancelled => {
+            TaskCardType::Completed {
+                delivery_indicators: String::new(),
+            }
+        }
+        TaskState::Merged => TaskCardType::Merged {
+            delivery_indicators: String::new(),
+        },
+        _ => TaskCardType::Active {
+            activity_entries: Vec::new(),
+            pause_delete_buttons: "Pause | Delete".to_string(),
+        },
+    };
+
+    let metadata_state = match state {
+        TaskState::Queued
+        | TaskState::Provisioning
+        | TaskState::Running
+        | TaskState::Pausing
+        | TaskState::Paused
+        | TaskState::Resuming
+        | TaskState::Stopping
+        | TaskState::Stopped => TaskState::Running,
+        _ => state,
+    };
+
+    TaskExecutionViewModel {
+        id: task_id.to_string(),
+        task: TaskExecution {
+            id: task_id.to_string(),
+            repository: "blocksense/agent-harbor".to_string(),
+            branch: "main".to_string(),
+            agents: vec![agent.clone()],
+            state: metadata_state,
+            timestamp: Utc::now().to_rfc3339(),
+            activity: vec![],
+            delivery_status: vec![],
+            working_dir: None,
+        },
+        title: format!("Task {task_id}"),
+        metadata: TaskMetadataViewModel {
+            repository: "blocksense/agent-harbor".to_string(),
+            branch: "main".to_string(),
+            models: vec![agent],
+            state: metadata_state,
+            timestamp: Utc::now().to_rfc3339(),
+            delivery_indicators: String::new(),
+        },
+        info: TaskExecutionInfoViewModel::default(),
+        height: 5,
+        card_type,
+        focus_element: TaskExecutionFocusState::None,
+        needs_redraw: false,
+    }
+}
+
 fn run_seeded_case(seed: u64, steps: usize, log: &mut std::fs::File) -> Result<RunOutcome, String> {
     let mut harness = DashboardFuzzHarness::new(DEFAULT_WIDTH, DEFAULT_HEIGHT)?;
     let mut rng = Lcg64::new(seed);
@@ -509,6 +823,21 @@ fn replay_actions(actions: &[HarnessAction], log: &mut std::fs::File) -> Result<
             .map_err(|error| format!("replay step {step} failed for action {action:?}: {error}"))?;
     }
     Ok(harness.state_fingerprint())
+}
+
+fn run_intent_script(
+    harness: &mut DashboardFuzzHarness,
+    intents: &[IntentAction],
+    log: &mut std::fs::File,
+) -> Result<(), String> {
+    for (step, intent) in intents.iter().enumerate() {
+        writeln!(log, "intent_step={step:03} intent={intent:?}")
+            .map_err(|error| error.to_string())?;
+        harness
+            .apply_intent_action(intent)
+            .map_err(|error| format!("intent step {step} failed for {intent:?}: {error}"))?;
+    }
+    Ok(())
 }
 
 fn env_usize(name: &str, default: usize) -> usize {
@@ -631,19 +960,41 @@ fn dashboard_fuzzer_smoke_multiple_seeds() {
             format_log_hint(&log_path)
         );
     }
+
+    if let Err(error) = write_baseline_coverage_report(&mut log) {
+        panic!(
+            "failed to write baseline coverage report: {error} (log: {})",
+            format_log_hint(&log_path)
+        );
+    }
 }
 
 #[test]
 fn dashboard_fuzzer_case_seed_derivation_uses_wrapping_math() {
+    let (mut log, log_path) =
+        common::create_test_log("dashboard_fuzzer_case_seed_derivation_uses_wrapping_math");
     let base_seed = u64::MAX - 7;
     let index = usize::MAX;
     let derived = derive_case_seed(base_seed, index);
     let expected = base_seed.wrapping_add((index as u64).wrapping_mul(CASE_SEED_STRIDE));
-    assert_eq!(derived, expected);
+    writeln!(
+        log,
+        "base_seed={:#x} index={} derived={:#x} expected={:#x}",
+        base_seed, index, derived, expected
+    )
+    .expect("write log");
+    assert_eq!(
+        derived,
+        expected,
+        "seed derivation must remain wrapping-safe (log: {})",
+        format_log_hint(&log_path)
+    );
 }
 
 #[test]
 fn dashboard_fuzzer_invariant_allows_empty_modal_options_with_stale_selection() {
+    let (mut log, log_path) =
+        common::create_test_log("dashboard_fuzzer_invariant_allows_empty_modal_options");
     let mut harness = DashboardFuzzHarness::new(DEFAULT_WIDTH, DEFAULT_HEIGHT)
         .expect("harness should initialize");
     harness.vm.open_modal(ModalState::ModelSearch);
@@ -651,11 +1002,18 @@ fn dashboard_fuzzer_invariant_allows_empty_modal_options_with_stale_selection() 
     if let Some(modal) = harness.vm.active_modal.as_mut() {
         modal.selected_index = 5;
         modal.filtered_options.clear();
+        writeln!(
+            log,
+            "injected empty filtered_options with selected_index={}",
+            modal.selected_index
+        )
+        .expect("write log");
     }
 
     assert!(
         harness.check_invariants().is_ok(),
-        "empty modal options with stale selection should be accepted"
+        "empty modal options with stale selection should be accepted (log: {})",
+        format_log_hint(&log_path)
     );
 }
 
@@ -694,4 +1052,255 @@ fn dashboard_fuzzer_click_zone_handles_stale_ordinals() {
             );
         }
     }
+}
+
+#[test]
+fn dashboard_fuzzer_intent_actions_execute() {
+    let (mut log, log_path) = common::create_test_log("dashboard_fuzzer_intent_actions_execute");
+    let mut harness =
+        DashboardFuzzHarness::new(DEFAULT_WIDTH, DEFAULT_HEIGHT).unwrap_or_else(|error| {
+            panic!(
+                "failed to initialize harness: {error} (log: {})",
+                format_log_hint(&log_path)
+            )
+        });
+
+    let intents = [
+        IntentAction::DraftInsertChar('A'),
+        IntentAction::DraftInsertNewlineShiftEnter,
+        IntentAction::DraftInsertChar('B'),
+        IntentAction::DraftInsertNewlineCtrlJ,
+        IntentAction::DraftInsertChar('C'),
+        IntentAction::GlobalTick,
+        IntentAction::GlobalResize {
+            width: 128,
+            height: 32,
+        },
+    ];
+
+    if let Err(error) = run_intent_script(&mut harness, &intents, &mut log) {
+        panic!(
+            "intent script failed: {error} (log: {})",
+            format_log_hint(&log_path)
+        );
+    }
+
+    let draft_text = harness.draft_text();
+    writeln!(log, "draft_text={draft_text:?}").expect("write log");
+    assert!(
+        draft_text.starts_with("A\nB"),
+        "shift+enter intent must create a new draft line (log: {})",
+        format_log_hint(&log_path)
+    );
+    assert!(
+        draft_text.ends_with('C'),
+        "intent sequence should append final character deterministically (log: {})",
+        format_log_hint(&log_path)
+    );
+}
+
+#[test]
+fn dashboard_fuzzer_intent_completion_status_is_sticky() {
+    let (mut log, log_path) =
+        common::create_test_log("dashboard_fuzzer_intent_completion_status_is_sticky");
+    let mut harness = DashboardFuzzHarness::new(120, 40).unwrap_or_else(|error| {
+        panic!(
+            "failed to initialize harness: {error} (log: {})",
+            format_log_hint(&log_path)
+        )
+    });
+    let task_id = "intent-status-task";
+
+    harness.ensure_task_card(task_id, TaskState::Running).unwrap_or_else(|error| {
+        panic!(
+            "failed to seed task card: {error} (log: {})",
+            format_log_hint(&log_path)
+        )
+    });
+
+    let intents = [
+        IntentAction::TaskInjectStatus {
+            task_id: task_id.to_string(),
+            status: TaskState::Completed,
+        },
+        IntentAction::TaskInjectStatus {
+            task_id: task_id.to_string(),
+            status: TaskState::Running,
+        },
+    ];
+
+    if let Err(error) = run_intent_script(&mut harness, &intents, &mut log) {
+        panic!(
+            "intent status script failed: {error} (log: {})",
+            format_log_hint(&log_path)
+        );
+    }
+
+    let (_, card_type_after_running) =
+        harness.task_card_snapshot(task_id).unwrap_or_else(|error| {
+            panic!(
+                "failed to read task card snapshot: {error} (log: {})",
+                format_log_hint(&log_path)
+            )
+        });
+    assert!(
+        matches!(card_type_after_running, TaskCardType::Completed { .. }),
+        "completed cards must stay completed after non-final updates (log: {})",
+        format_log_hint(&log_path)
+    );
+}
+
+#[test]
+fn dashboard_fuzzer_row_scroll_is_stable() {
+    let (mut log, log_path) = common::create_test_log("dashboard_fuzzer_row_scroll_is_stable");
+    let mut harness =
+        DashboardFuzzHarness::new(DEFAULT_WIDTH, DEFAULT_HEIGHT).unwrap_or_else(|error| {
+            panic!(
+                "failed to initialize harness: {error} (log: {})",
+                format_log_hint(&log_path)
+            )
+        });
+
+    for index in 0..18 {
+        let task_id = format!("scroll-task-{index}");
+        harness.ensure_task_card(&task_id, TaskState::Running).unwrap_or_else(|error| {
+            panic!(
+                "failed to seed task card {task_id}: {error} (log: {})",
+                format_log_hint(&log_path)
+            )
+        });
+    }
+
+    let last_task_index = harness.vm.task_cards.len().saturating_sub(1);
+    harness.vm.focus_element = DashboardFocusState::ExistingTask(last_task_index);
+    harness.render_and_check().unwrap_or_else(|error| {
+        panic!(
+            "render failed: {error} (log: {})",
+            format_log_hint(&log_path)
+        )
+    });
+    let first_offset = harness.vm.scroll_offset;
+    assert!(
+        first_offset > 0,
+        "seeded tasks should require vertical scrolling (log: {})",
+        format_log_hint(&log_path)
+    );
+
+    harness.render_and_check().unwrap_or_else(|error| {
+        panic!(
+            "second render failed: {error} (log: {})",
+            format_log_hint(&log_path)
+        )
+    });
+    let second_offset = harness.vm.scroll_offset;
+    assert_eq!(
+        first_offset,
+        second_offset,
+        "re-render without new input must keep row offset stable (log: {})",
+        format_log_hint(&log_path)
+    );
+
+    let intents = [
+        IntentAction::GlobalScrollDown,
+        IntentAction::GlobalTick,
+        IntentAction::GlobalResize {
+            width: 132,
+            height: 34,
+        },
+        IntentAction::GlobalTick,
+    ];
+    if let Err(error) = run_intent_script(&mut harness, &intents, &mut log) {
+        panic!(
+            "scroll stability intent script failed: {error} (log: {})",
+            format_log_hint(&log_path)
+        );
+    }
+
+    let stable_offset = harness.vm.scroll_offset;
+    harness.render_and_check().unwrap_or_else(|error| {
+        panic!(
+            "stability render failed: {error} (log: {})",
+            format_log_hint(&log_path)
+        )
+    });
+    assert_eq!(
+        stable_offset,
+        harness.vm.scroll_offset,
+        "row scroll offset should remain stable across equivalent redraws (log: {})",
+        format_log_hint(&log_path)
+    );
+}
+
+#[test]
+fn dashboard_fuzzer_writes_baseline_coverage_report() {
+    let (mut log, log_path) = common::create_test_log("dashboard_fuzzer_writes_baseline_coverage");
+    let report_path = match write_baseline_coverage_report(&mut log) {
+        Ok(path) => path,
+        Err(error) => {
+            panic!(
+                "write_baseline_coverage_report failed: {error} (log: {})",
+                format_log_hint(&log_path)
+            );
+        }
+    };
+
+    let report_bytes = match std::fs::read(&report_path) {
+        Ok(content) => content,
+        Err(error) => {
+            panic!(
+                "failed to read report at {}: {error} (log: {})",
+                report_path.display(),
+                format_log_hint(&log_path)
+            );
+        }
+    };
+
+    let report_json: serde_json::Value = match serde_json::from_slice(&report_bytes) {
+        Ok(value) => value,
+        Err(error) => {
+            panic!(
+                "failed to parse report JSON at {}: {error} (log: {})",
+                report_path.display(),
+                format_log_hint(&log_path)
+            );
+        }
+    };
+
+    let expected_total = BASELINE_CASE_IDS.len() as u64;
+    assert_eq!(
+        report_json["total_cases"].as_u64(),
+        Some(expected_total),
+        "coverage report total_cases mismatch (log: {})",
+        format_log_hint(&log_path)
+    );
+
+    let covered = report_json["status_counts"]["covered"].as_u64().unwrap_or(0);
+    let partial = report_json["status_counts"]["partial"].as_u64().unwrap_or(0);
+    let missing = report_json["status_counts"]["missing"].as_u64().unwrap_or(0);
+    assert!(
+        covered > 0,
+        "coverage report should record at least one covered baseline case (log: {})",
+        format_log_hint(&log_path)
+    );
+    assert_eq!(
+        covered + partial + missing,
+        expected_total,
+        "status_counts must sum to total_cases (log: {})",
+        format_log_hint(&log_path)
+    );
+
+    let has_m1 = report_json["cases"]
+        .as_array()
+        .map(|cases| {
+            cases.iter().any(|entry| {
+                entry["id"].as_str() == Some("M1")
+                    && entry["owner_layer"].as_str() == Some("manual")
+            })
+        })
+        .unwrap_or(false);
+    assert!(
+        has_m1,
+        "coverage report must include manual case M1 (log: {})",
+        format_log_hint(&log_path)
+    );
 }

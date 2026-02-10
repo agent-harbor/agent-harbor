@@ -1,0 +1,149 @@
+#+TITLE: TUI Dashboard Fuzzing Status
+
+* Document
+  :PROPERTIES:
+  :next_steps: Continue M1 by expanding intent-level assertions to remaining baseline IDs in the first tranche (17-19, 21-24, 29, 31, 47-50) and promoting partial IDs to covered as behavior support lands
+  :last_updated: 2026-02-06
+  :current_milestone: M1
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Build a deterministic, reproducible fuzz and regression harness for the TUI dashboard that catches state/render/input regressions early and maps progress against baseline behavior IDs
+  :related_specs: [[file:../../docs/testing/TUI-Dashboard-Fuzzing-Plan.md][docs/testing/TUI-Dashboard-Fuzzing-Plan.md]], [[file:Status-Files.md][Status-Files.md]], [[file:TUI-PRD.md][TUI-PRD.md]]
+  :END:
+
+  This status file tracks execution of the dashboard fuzzing plan from
+  =docs/testing/TUI-Dashboard-Fuzzing-Plan.md=. It records milestone progress,
+  verification coverage, and actionable next work for each session.
+
+* Milestones
+
+** M0: Baseline Catalog and Coverage Artifact
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+*** Deliverables
+    - [X] Add deterministic VM + render fuzz harness tests in =crates/ah-tui/tests/dashboard_fuzzer_tests.rs=
+    - [X] Add harness regression tests for determinism, wrapping-seed derivation, and stale click ordinal handling
+    - [X] Define canonical baseline catalog for IDs =1..60=, =M1..M3=, =P1..P5= in test code
+    - [X] Emit machine-readable baseline coverage report artifact during fuzzer test runs
+    - [X] Add tests validating coverage artifact shape and write location
+
+*** Verification
+    - test_name: dashboard_fuzzer_seed_and_replay_are_deterministic
+      file: crates/ah-tui/tests/dashboard_fuzzer_tests.rs
+      description: Verifies deterministic action generation and deterministic replay fingerprinting
+      status: passing
+
+    - test_name: dashboard_fuzzer_smoke_multiple_seeds
+      file: crates/ah-tui/tests/dashboard_fuzzer_tests.rs
+      description: Verifies bounded seeded runs execute without invariant violations
+      status: passing
+
+    - test_name: dashboard_fuzzer_click_zone_handles_stale_ordinals
+      file: crates/ah-tui/tests/dashboard_fuzzer_tests.rs
+      description: Verifies stale hit-zone ordinals remain safe and replayable
+      status: passing
+
+    - test_name: dashboard_fuzzer_case_seed_derivation_uses_wrapping_math
+      file: crates/ah-tui/tests/dashboard_fuzzer_tests.rs
+      description: Guards against debug-overflow regressions in seed derivation
+      status: passing
+
+    - test_name: dashboard_fuzzer_invariant_allows_empty_modal_options_with_stale_selection
+      file: crates/ah-tui/tests/dashboard_fuzzer_tests.rs
+      description: Prevents false positives for transient empty-modal filtered states
+      status: passing
+
+    - test_name: dashboard_fuzzer_writes_baseline_coverage_report
+      file: crates/ah-tui/tests/dashboard_fuzzer_tests.rs
+      description: Verifies the baseline catalog coverage report is emitted as JSON with expected schema
+      status: passing
+
+*** Implementation Details
+    Added a canonical baseline catalog into the deterministic dashboard fuzzer
+    test module with stable IDs, owner layer mapping, and current coverage
+    status labels (=covered/partial/missing=). Added report emission to
+    =target/test-artifacts/tui-dashboard-fuzzing/baseline-coverage.json= and a
+    validating test that asserts schema shape and counts.
+
+*** Key Source Files
+    - docs/testing/TUI-Dashboard-Fuzzing-Plan.md - Baseline behavior corpus and rollout phases
+    - crates/ah-tui/tests/dashboard_fuzzer_tests.rs - Deterministic harness and fuzzer-self tests
+    - crates/ah-tui/tests/common.rs - Shared test log helper used by TUI tests
+
+*** Outstanding Tasks
+    - [X] Implement baseline case catalog structs/constants with owner layer and coverage status
+    - [X] Add coverage report writer and deterministic output location
+    - [X] Add coverage artifact schema validation test
+    - [X] Keep targeted fuzzer suite green after M0 additions
+
+** M1: Intent Action Model and Baseline Mapping
+   :PROPERTIES:
+   :status: in_progress
+   :END:
+
+*** Deliverables
+    - [X] Introduce intent-level action model (launch/modal/task/global/event)
+    - [ ] Map first baseline IDs to explicit harness assertions/invariants
+    - [X] Record coverage transitions in catalog (missing -> partial/covered)
+
+*** Verification
+    - test_name: dashboard_fuzzer_intent_actions_execute
+      file: crates/ah-tui/tests/dashboard_fuzzer_tests.rs
+      description: Verifies intent actions map to valid message sequences and remain deterministic
+      status: passing
+
+    - test_name: dashboard_fuzzer_intent_completion_status_is_sticky
+      file: crates/ah-tui/tests/dashboard_fuzzer_tests.rs
+      description: Verifies completed status transition and sticky completed card behavior under later non-final updates
+      status: passing
+
+    - test_name: dashboard_fuzzer_row_scroll_is_stable
+      file: crates/ah-tui/tests/dashboard_fuzzer_tests.rs
+      description: Verifies row-based task scrolling remains stable across redraws and intent actions
+      status: passing
+
+*** Implementation Details
+    Added an =IntentAction= layer to the deterministic dashboard harness and
+    implemented a reusable intent-script executor so assertions can target user
+    intent semantics instead of only raw key/mouse primitives. Introduced intent
+    assertions for newline insertion and status-driven final-state stickiness, and
+    added a dedicated row-scroll stability regression. Updated baseline coverage
+    mapping to reflect newly covered IDs (=16, 20, 30, 35=) and partial IDs
+    (=31, 33, 36=) in the generated JSON coverage artifact.
+
+*** Key Source Files
+    - crates/ah-tui/tests/dashboard_fuzzer_tests.rs - Intent action generators and assertions
+
+*** Outstanding Tasks
+    - [ ] Add event-intent assertions for IDs 17-19 and 21-24 as behavior support is available on this branch
+    - [ ] Add layout/navigation assertions for IDs 29 and 31 with explicit viewport-oracle checks
+    - [ ] Add default-selection and arena-opponent assertions for IDs 47-50 when corresponding branch behavior is present
+
+** M2: Replay Artifacts and CI Budget Wiring
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Persist failure repro artifacts (seed + actions + config)
+    - [ ] Add replay-from-artifact test path
+    - [ ] Wire default and overridden fuzz budgets via env vars for CI/local
+
+*** Verification
+    - test_name: dashboard_fuzzer_replay_from_artifact
+      description: Verifies a saved artifact deterministically reproduces failing sequences
+      status: pending
+
+*** Implementation Details
+    (Populated when milestone work begins)
+
+*** Key Source Files
+    - crates/ah-tui/tests/dashboard_fuzzer_tests.rs - Artifact write/read and replay path
+
+*** Outstanding Tasks
+    - [ ] Define artifact schema and storage path conventions
+    - [ ] Add CI documentation for budget env vars and repro workflow
