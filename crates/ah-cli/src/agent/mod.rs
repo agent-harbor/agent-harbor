@@ -4,6 +4,7 @@
 #[cfg(unix)]
 pub mod access_point;
 pub mod audit;
+pub mod followers;
 pub mod fs;
 pub mod models;
 pub mod start;

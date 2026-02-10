@@ -40,9 +40,17 @@ struct Args {
     #[arg(long = "tag", value_parser = parse_tag)]
     tags: Vec<Tag>,
 
-    /// Toggle mock execution responses.
+    /// Toggle mock execution responses (deprecated, use --real-exec instead).
     #[arg(long, value_parser = BoolishValueParser::new())]
     mock_exec: Option<bool>,
+
+    /// Enable real command execution instead of mock responses.
+    ///
+    /// When enabled, commands are executed directly on the local host using
+    /// the appropriate shell (bash on Linux/macOS, PowerShell on Windows).
+    /// By default, mock execution is used for testing.
+    #[arg(long)]
+    real_exec: bool,
 
     /// Force non-interactive mode.
     #[arg(long, value_parser = BoolishValueParser::new())]
@@ -91,8 +99,21 @@ fn main() -> Result<()> {
     fleetctl.default_fleet = env_fleet.or(fleetctl.default_fleet);
     cfg.fleetctl = Some(fleetctl.clone());
 
+    // Determine execution mode:
+    // - --real-exec flag takes precedence (sets mock_exec = false)
+    // - Then --mock-exec flag
+    // - Then config/env
+    // - Default is mock mode (true)
+    let mock_exec = if args.real_exec {
+        false
+    } else if let Some(mock) = args.mock_exec {
+        mock
+    } else {
+        fleetctl.mock_exec.unwrap_or(true)
+    };
+
     let runtime = FollowerRuntime {
-        mock_exec: fleetctl.mock_exec.unwrap_or(true),
+        mock_exec,
         non_interactive: fleetctl.non_interactive.unwrap_or(false),
     };
 

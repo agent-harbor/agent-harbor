@@ -71,16 +71,35 @@ pub struct ExecSelector {
     pub tags: Vec<Tag>,
     /// Whether to select all.
     pub all: bool,
+    /// If true, use real command execution instead of mock.
+    pub real_exec: bool,
 }
 
 impl ExecSelector {
-    /// Convenience: select all hosts.
+    /// Convenience: select all hosts with mock execution.
     pub fn all() -> Self {
         Self {
             hosts: Vec::new(),
             tags: Vec::new(),
             all: true,
+            real_exec: false,
         }
+    }
+
+    /// Convenience: select all hosts with real execution.
+    pub fn all_real() -> Self {
+        Self {
+            hosts: Vec::new(),
+            tags: Vec::new(),
+            all: true,
+            real_exec: true,
+        }
+    }
+
+    /// Enable real execution for this selector.
+    pub fn with_real_exec(mut self) -> Self {
+        self.real_exec = true;
+        self
     }
 }
 
@@ -261,11 +280,20 @@ impl ContainerHarness {
             "/repo".to_string(),
             "--fleet".to_string(),
             self.fleet.clone(),
-            "--mock-exec=true".to_string(),
+        ];
+
+        // Choose execution mode: real or mock
+        if selector.real_exec {
+            args.push("--real-exec".to_string());
+        } else {
+            args.push("--mock-exec=true".to_string());
+        }
+
+        args.extend([
             "--log-format".to_string(),
             "json".to_string(),
             "exec".to_string(),
-        ];
+        ]);
         let mut storage: Vec<String> = Vec::new();
         for host in selector.hosts {
             storage.push(host);
@@ -504,6 +532,107 @@ mod tests {
 
         let (_req, outcome) = harness.exec_run(&ap_handle, ExecSelector::all(), &["echo", "ok"])?;
         assert_eq!(outcome.results.len(), 2);
+        Ok(())
+    }
+
+    /// Verifies that real execution mode runs commands inside the container and produces
+    /// real output (not mock output).
+    #[test]
+    fn container_scenario_real_exec() -> Result<()> {
+        if env::var("AH_CONTAINER_TESTS").unwrap_or_default() != "1" {
+            tracing::warn!("AH_CONTAINER_TESTS not set; skipping container_scenario_real_exec");
+            return Ok(());
+        }
+        if !has_binary("docker") {
+            tracing::warn!("docker not available; skipping");
+            return Ok(());
+        }
+        // Verify daemon is reachable; if not, skip to avoid noisy failures in CI.
+        if !std::process::Command::new("docker")
+            .args(["info"])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+        {
+            tracing::warn!("docker daemon not reachable; skipping container_scenario_real_exec");
+            return Ok(());
+        }
+
+        let docker_dir = workspace_root()?.join("tests/fleet-container-harness/docker");
+        if !docker_dir.exists() {
+            tracing::warn!(
+                "docker context missing at {}; skipping",
+                docker_dir.display()
+            );
+            return Ok(());
+        }
+        let follower = ImageSpec {
+            name: "ah/follower-ap-base".into(),
+            reference: "latest".into(),
+            build_context: Some(docker_dir),
+            import_path: None,
+        };
+        let ap = follower.clone();
+        let followers = vec![FollowerSpec::linux(
+            "lin-real",
+            vec![Tag {
+                key: "os".into(),
+                value: "linux".into(),
+            }],
+        )];
+
+        let net = NetworkSpec {
+            name: "harbor0".into(),
+            subnet_cidr: Some("10.66.0.0/24".into()),
+            dns: vec![],
+            allow_egress: true,
+            published_ports: vec![],
+        };
+        let harness = ContainerHarness::new(
+            "demo-real",
+            RuntimeKind::Docker,
+            follower,
+            ap,
+            net,
+            Vec::new(),
+            &followers,
+        )?;
+
+        let (ap_handle, follower_handles) = harness.launch(&followers)?;
+        let enrollments = harness.enroll(&follower_handles, &followers)?;
+        assert_eq!(enrollments.len(), 1);
+
+        // Use real execution mode with a distinctive marker string
+        let (_req, outcome) = harness.exec_run(
+            &ap_handle,
+            ExecSelector::all_real(),
+            &["echo", "container-real-test"],
+        )?;
+
+        assert_eq!(outcome.results.len(), 1, "expected exactly one result");
+        let result = &outcome.results[0];
+        let stdout = result.stdout.as_deref().unwrap_or("");
+        let stderr = result.stderr.as_deref().unwrap_or("");
+
+        // Verify the real output contains our marker string
+        assert!(
+            stdout.contains("container-real-test"),
+            "expected stdout to contain 'container-real-test', got: {}",
+            stdout
+        );
+
+        // Verify the output does NOT contain mock indicators
+        assert!(
+            !stdout.to_lowercase().contains("mock exec"),
+            "stdout should not contain 'mock exec' in real execution mode, got: {}",
+            stdout
+        );
+        assert!(
+            !stderr.to_lowercase().contains("mock exec"),
+            "stderr should not contain 'mock exec' in real execution mode, got: {}",
+            stderr
+        );
+
         Ok(())
     }
 }

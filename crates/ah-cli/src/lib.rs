@@ -160,6 +160,11 @@ CONFIGURATION:
     AskExpert(cloud_coding::AskExpertArgs),
     /// Query sandbox filesystem access audit logs
     Audit(agent::audit::AuditArgs),
+    /// Fleet follower operations
+    Followers {
+        #[command(subcommand)]
+        subcommand: agent::followers::FollowersCommands,
+    },
 }
 
 impl ToJsonOverrides for Cli {

@@ -14,6 +14,7 @@ use ah_domain_types::{
 };
 use ah_followerd::{EnrollmentRecord, execute_mock, host_from_config, parse_tag, stub_fence};
 use ah_logging::CliLoggingArgs;
+use ah_mutagen_sync::{MutagenConfig, MutagenProject};
 use ah_ssh_bridge::SshTarget;
 use anyhow::Result;
 use clap::builder::BoolishValueParser;
@@ -26,8 +27,9 @@ use std::fs;
 use std::io::BufReader;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::time::Duration;
-use tracing::{info, warn};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+use tracing::{debug, info, warn};
 
 /// CLI surface shared by the bin and integration tests.
 #[derive(Parser, Debug)]
@@ -45,9 +47,16 @@ pub struct Cli {
     #[arg(long)]
     pub fleet: Option<String>,
 
-    /// Toggle mock execution responses.
+    /// Toggle mock execution responses (deprecated, use --real-exec instead).
     #[arg(long, value_parser = BoolishValueParser::new())]
     pub mock_exec: Option<bool>,
+
+    /// Enable real command execution instead of mock responses.
+    ///
+    /// When enabled, commands are executed directly on the local host using
+    /// the appropriate shell. By default, mock execution is used for testing.
+    #[arg(long)]
+    pub real_exec: bool,
 
     /// Force non-interactive mode.
     #[arg(long, value_parser = BoolishValueParser::new())]
@@ -68,6 +77,8 @@ pub enum Commands {
     Fleet(FleetArgs),
     /// Execute a mock run-everywhere request.
     Exec(ExecArgs),
+    /// Wait for pending Mutagen sync changes to complete (sync fence).
+    SyncFence(SyncFenceArgs),
 }
 
 #[derive(Parser, Debug)]
@@ -104,9 +115,33 @@ pub struct ExecArgs {
     /// Transport preference order.
     #[arg(long = "transport", value_parser = parse_transport)]
     pub transports: Vec<TransportMethod>,
+    /// Wait for pending Mutagen sync changes before execution.
+    ///
+    /// When enabled, triggers a sync-fence operation to ensure all local
+    /// changes have been synced to remote hosts before running the command.
+    #[arg(long)]
+    pub fence: bool,
     /// Command (passed after `--`).
     #[arg(trailing_var_arg = true, required = true)]
     pub command: Vec<String>,
+}
+
+/// Default timeout for sync-fence operations (in seconds).
+pub const DEFAULT_SYNC_FENCE_TIMEOUT_SECS: u64 = 120;
+
+#[derive(Parser, Debug)]
+pub struct SyncFenceArgs {
+    /// Timeout in seconds for the sync-fence operation.
+    ///
+    /// The operation will fail if the sync does not complete within this time.
+    #[arg(long, default_value_t = DEFAULT_SYNC_FENCE_TIMEOUT_SECS)]
+    pub timeout: u64,
+
+    /// Path to the project directory containing mutagen.yml.
+    ///
+    /// Defaults to the current working directory.
+    #[arg(long)]
+    pub project_dir: Option<PathBuf>,
 }
 
 fn parse_os(raw: &str) -> Result<OperatingSystem> {
@@ -192,7 +227,16 @@ pub fn load_effective_config(cli: &Cli) -> Result<EffectiveConfig> {
     let env_fleet =
         string_env_override(&["AH_FLEETCTL__DEFAULT_FLEET", "AH_FLEETCTL_DEFAULT_FLEET"]);
 
-    let mock_exec = cli.mock_exec.or(env_mock_exec).or(fleetctl.mock_exec).unwrap_or(true);
+    // Determine execution mode:
+    // - --real-exec flag takes precedence (sets mock_exec = false)
+    // - Then --mock-exec flag
+    // - Then env/config
+    // - Default is mock mode (true)
+    let mock_exec = if cli.real_exec {
+        false
+    } else {
+        cli.mock_exec.or(env_mock_exec).or(fleetctl.mock_exec).unwrap_or(true)
+    };
     let non_interactive = cli
         .non_interactive
         .or(env_non_interactive)
@@ -252,6 +296,104 @@ fn load_roots_from_pem(path: &str) -> Result<RootCertStore> {
         );
     }
     Ok(store)
+}
+
+/// Execute a command locally on a single host.
+///
+/// This function spawns a shell process to execute the command using the
+/// appropriate shell for the host's operating system:
+/// - Linux/macOS: `bash -lc "<command>"`
+/// - Windows: `powershell -NoProfile -Command "<command>"`
+fn execute_real_on_host(
+    host: &ah_domain_types::FleetHost,
+    command: &[String],
+) -> ah_domain_types::HostExecutionResult {
+    let start = Instant::now();
+    let joined = command.join(" ");
+
+    let (shell, args): (&str, Vec<&str>) = match host.os {
+        OperatingSystem::Windows => ("powershell", vec!["-NoProfile", "-Command", &joined]),
+        OperatingSystem::Linux | OperatingSystem::Macos => ("bash", vec!["-lc", &joined]),
+    };
+
+    debug!(
+        host = %host.name,
+        shell = shell,
+        command = %joined,
+        "executing real command"
+    );
+
+    let result = Command::new(shell)
+        .args(&args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output();
+
+    let elapsed = start.elapsed();
+
+    match result {
+        Ok(output) => {
+            let exit_code = output.status.code().unwrap_or(-1);
+            let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+            let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+
+            info!(
+                host = %host.name,
+                exit_code = exit_code,
+                elapsed_ms = elapsed.as_millis(),
+                stdout_len = stdout.len(),
+                stderr_len = stderr.len(),
+                "real execution completed"
+            );
+
+            ah_domain_types::HostExecutionResult {
+                host: ah_domain_types::HostRef {
+                    name: host.name.clone(),
+                    os: Some(host.os),
+                },
+                os: host.os,
+                transport: TransportMethod::Direct,
+                path: Some(PathMetadata {
+                    method: TransportMethod::Direct,
+                    relay: None,
+                    rtt_ms: Some(elapsed.as_millis() as u64),
+                }),
+                exit_code,
+                stdout: if stdout.is_empty() {
+                    None
+                } else {
+                    Some(stdout)
+                },
+                stderr: if stderr.is_empty() {
+                    None
+                } else {
+                    Some(stderr)
+                },
+                filesets: Vec::new(),
+            }
+        }
+        Err(e) => {
+            warn!(
+                host = %host.name,
+                error = %e,
+                "failed to execute command"
+            );
+
+            ah_domain_types::HostExecutionResult {
+                host: ah_domain_types::HostRef {
+                    name: host.name.clone(),
+                    os: Some(host.os),
+                },
+                os: host.os,
+                transport: TransportMethod::Direct,
+                path: None,
+                exit_code: -1,
+                stdout: None,
+                stderr: Some(format!("failed to execute command: {}", e)),
+                filesets: Vec::new(),
+            }
+        }
+    }
 }
 
 fn maybe_fix_path_metadata(transports: &[TransportMethod]) -> Option<PathMetadata> {
@@ -318,34 +460,62 @@ pub fn perform_exec(
             });
         }
     }
-    let runtime = ah_followerd::FollowerRuntime {
-        mock_exec: cfg.mock_exec,
-        non_interactive: cfg.non_interactive,
-    };
     let leader = hosts
         .first()
         .map(|h| h.name.clone())
         .unwrap_or_else(|| format!("{}-leader", cfg.fleet));
-    let (session, results) = execute_mock(
-        "fleetctl-session",
-        &cfg.fleet,
-        &leader,
-        &request.selectors,
-        &hosts,
-        &args.command,
-        &runtime,
-    )?;
-    let path_meta = maybe_fix_path_metadata(&request.transport_preference);
-    let results: Vec<_> = results
-        .into_iter()
-        .map(|mut r| {
-            if let Some(meta) = &path_meta {
-                r.transport = meta.method;
-                r.path = Some(meta.clone());
-            }
-            r
-        })
-        .collect();
+
+    // Select which hosts match the selector
+    let matched = request.selectors.select(&hosts);
+    if matched.is_empty() {
+        anyhow::bail!("no hosts matched selector");
+    }
+
+    // Execute commands on matched hosts (real or mock based on config)
+    let results: Vec<_> = if cfg.mock_exec {
+        // Mock execution path
+        let runtime = ah_followerd::FollowerRuntime {
+            mock_exec: true,
+            non_interactive: cfg.non_interactive,
+        };
+        let (_, mock_results) = execute_mock(
+            "fleetctl-session",
+            &cfg.fleet,
+            &leader,
+            &request.selectors,
+            &hosts,
+            &args.command,
+            &runtime,
+        )?;
+        let path_meta = maybe_fix_path_metadata(&request.transport_preference);
+        mock_results
+            .into_iter()
+            .map(|mut r| {
+                if let Some(meta) = &path_meta {
+                    r.transport = meta.method;
+                    r.path = Some(meta.clone());
+                }
+                r
+            })
+            .collect()
+    } else {
+        // Real execution path - execute commands on each matched host
+        info!(
+            hosts = matched.len(),
+            command = %args.command.join(" "),
+            "executing real commands on matched hosts"
+        );
+        matched.iter().map(|host| execute_real_on_host(host, &args.command)).collect()
+    };
+
+    // Build session metadata
+    let session = ah_domain_types::SessionMetadata {
+        id: "fleetctl-session".to_string(),
+        fleet: cfg.fleet.clone(),
+        leader,
+        started_at: std::time::SystemTime::now().into(),
+        completed_at: Some(std::time::SystemTime::now().into()),
+    };
     let fence: FenceMetadata = stub_fence(&session);
 
     let outcome = RunEverywhereOutcome {
@@ -407,8 +577,79 @@ pub fn write_json_line<T: Serialize>(value: &T) -> Result<()> {
     Ok(())
 }
 
+/// Perform a sync-fence operation to ensure all pending Mutagen changes are synced.
+///
+/// This function loads an existing Mutagen project from the specified directory
+/// (or current directory if not specified) and flushes any pending changes.
+///
+/// # Arguments
+///
+/// * `args` - Sync fence arguments including timeout and optional project directory
+///
+/// # Returns
+///
+/// Returns `Ok(())` if the sync fence completed successfully, or an error if:
+/// - The mutagen.yml configuration file is not found
+/// - The Mutagen project is not running
+/// - The flush operation times out
+/// - The flush operation fails for any other reason
+pub async fn perform_sync_fence(args: &SyncFenceArgs) -> Result<()> {
+    let project_dir = args
+        .project_dir
+        .clone()
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+
+    let config_path = project_dir.join("mutagen.yml");
+
+    info!(
+        component = "ah-fleetctl",
+        config_path = %config_path.display(),
+        timeout_secs = args.timeout,
+        "performing sync fence"
+    );
+
+    // Load the existing Mutagen project configuration
+    let project =
+        MutagenProject::from_existing_config(&config_path, &project_dir, MutagenConfig::default())
+            .map_err(|e| anyhow::anyhow!("Failed to load Mutagen project: {}", e))?;
+
+    // Check if the project is running
+    if !project
+        .is_running()
+        .await
+        .map_err(|e| anyhow::anyhow!("Failed to check Mutagen status: {}", e))?
+    {
+        // Project is not running - this is not necessarily an error, just means
+        // there's nothing to sync. Log a warning and return success.
+        warn!(
+            component = "ah-fleetctl",
+            config_path = %config_path.display(),
+            "Mutagen project is not running, nothing to flush"
+        );
+        return Ok(());
+    }
+
+    // Flush pending changes with the specified timeout
+    let timeout = Duration::from_secs(args.timeout);
+    project
+        .flush(timeout)
+        .await
+        .map_err(|e| anyhow::anyhow!("Sync fence failed: {}", e))?;
+
+    info!(
+        component = "ah-fleetctl",
+        config_path = %config_path.display(),
+        "sync fence completed successfully"
+    );
+
+    Ok(())
+}
+
 /// Entrypoint used by the binary.
-pub fn run_cli(cli: Cli) -> Result<()> {
+///
+/// This is an async function that handles all CLI commands, including
+/// sync-fence operations that require async execution.
+pub async fn run_cli(cli: Cli) -> Result<()> {
     let cfg = load_effective_config(&cli)?;
     tracing::debug!(
         component = "ah-fleetctl",
@@ -440,6 +681,20 @@ pub fn run_cli(cli: Cli) -> Result<()> {
             write_json_line(&inventory)?;
         }
         Commands::Exec(args) => {
+            // If --fence flag is set, perform sync-fence before execution
+            if args.fence {
+                info!(
+                    component = "ah-fleetctl",
+                    fleet = %cfg.fleet,
+                    "performing sync fence before execution"
+                );
+                let fence_args = SyncFenceArgs {
+                    timeout: DEFAULT_SYNC_FENCE_TIMEOUT_SECS,
+                    project_dir: None,
+                };
+                perform_sync_fence(&fence_args).await?;
+            }
+
             let (request, outcome) = perform_exec(&cfg, args)?;
             info!(
                 component = "ah-fleetctl",
@@ -450,6 +705,14 @@ pub fn run_cli(cli: Cli) -> Result<()> {
             );
             write_json_line(&request)?;
             write_json_line(&outcome)?;
+        }
+        Commands::SyncFence(args) => {
+            perform_sync_fence(args).await?;
+            info!(
+                component = "ah-fleetctl",
+                fleet = %cfg.fleet,
+                "sync fence operation completed"
+            );
         }
     }
 

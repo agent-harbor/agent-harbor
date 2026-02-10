@@ -1,11 +1,34 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Mock-capable follower driver.
+//! Follower driver for multi-OS fleet testing.
 //!
-//! The library exposes a small surface used by thin binaries and by
-//! controller-side tools (`ah-fleetctl`) to produce deterministic JSON
-//! envelopes for enrollment and mock executions.
+//! This crate provides the follower daemon (`ah-followerd`) that enrolls with
+//! an access point and executes commands dispatched by the fleet controller.
+//!
+//! # Execution Backends
+//!
+//! The follower supports multiple execution backends via the [`execution`] module:
+//!
+//! - **Mock backend**: Returns deterministic mock outputs without running commands.
+//!   Used for testing harnesses and dry-run scenarios. This is the default.
+//!
+//! - **Local backend**: Executes commands directly on the local host via shell spawn.
+//!   Enable with `--real-exec` on the command line.
+//!
+//! # Example
+//!
+//! ```ignore
+//! // Enroll a follower and execute commands
+//! let host = FleetHost { name: "worker-1".to_string(), ... };
+//! let record = enroll_default_tenant(host);
+//!
+//! // Use the local backend for real execution
+//! let backend = execution::LocalBackend::new();
+//! let result = backend.execute(&host, &["echo", "hello"], timeout).await?;
+//! ```
+
+pub mod execution;
 
 use ah_config_types::fleetctl::FollowerConfig;
 use ah_domain_types::{

@@ -170,6 +170,9 @@ async fn main() -> Result<()> {
                 args.clone().run(config_result.config.research.as_ref()).await
             }
             AgentCommands::Audit(args) => ah_cli::agent::audit::execute(args.clone()).await,
+            AgentCommands::Followers { ref subcommand } => match subcommand {
+                ah_cli::agent::followers::FollowersCommands::Run(args) => args.clone().run().await,
+            },
         },
         Commands::ShowSandboxExecution(args) => args.run().await,
         Commands::Tui(args) => {
