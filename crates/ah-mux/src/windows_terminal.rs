@@ -83,18 +83,24 @@ impl Multiplexer for WindowsTerminalMultiplexer {
     }
 
     fn version(&self) -> Option<String> {
-        // Windows Terminal version detection is complex as it's a UWP app
-        // We can try to run wt.exe --version, but it may not be available in all installations
-        // For now, return None as version detection requires Windows-specific APIs
-        // that are beyond simple command-line invocation
         std::process::Command::new("wt")
             .arg("--version")
             .output()
             .ok()
             .and_then(|output| {
                 if output.status.success() {
-                    let version_str = String::from_utf8_lossy(&output.stdout);
-                    Some(version_str.trim().to_string())
+                    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                    if !stdout.is_empty() {
+                        return Some(stdout);
+                    }
+
+                    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                    if !stderr.is_empty() {
+                        return Some(stderr);
+                    }
+
+                    // Some Windows Terminal builds return success without emitting text.
+                    Some("installed".to_string())
                 } else {
                     None
                 }
