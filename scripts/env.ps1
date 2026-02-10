@@ -62,6 +62,8 @@ $pythonVersion = $versions["PYTHON_VERSION"]
 $uvVersion = $versions["UV_VERSION"]
 $llvmVersion = $versions["DIY_LLVM_VERSION"]
 $prekVersion = $versions["PREK_VERSION"]
+$neovimVersion = $versions["DIY_NEOVIM_VERSION"]
+$windowsTerminalVersion = $versions["DIY_WINDOWS_TERMINAL_VERSION"]
 
 $cargoBin = Join-Path $InstallRoot "cargo\bin"
 $rustupHome = Join-Path $InstallRoot "rustup"
@@ -70,8 +72,12 @@ $pythonRoot = Join-Path $InstallRoot "python"
 $uvBin = Join-Path $InstallRoot "uv\$uvVersion"
 $llvmRoot = Join-Path $InstallRoot "llvm\$llvmVersion"
 $prekDir = Join-Path $InstallRoot "prek\$prekVersion"
+$neovimRoot = Join-Path $InstallRoot "neovim\$neovimVersion"
+$windowsTerminalRoot = Join-Path $InstallRoot "windows-terminal\$windowsTerminalVersion"
 $nodeDir = Get-ChildItem -Directory $nodeRoot -Filter "node-v$nodeVersion-*" -ErrorAction SilentlyContinue | Select-Object -First 1
 $clangDir = Get-ChildItem -Directory $llvmRoot -Filter "clang+llvm-$llvmVersion-*" -ErrorAction SilentlyContinue | Select-Object -First 1
+$neovimExe = Get-ChildItem -Path $neovimRoot -Filter "nvim.exe" -Recurse -File -ErrorAction SilentlyContinue | Select-Object -First 1
+$wtExe = Get-ChildItem -Path $windowsTerminalRoot -Filter "wt.exe" -Recurse -File -ErrorAction SilentlyContinue | Select-Object -First 1
 $pySuffixes = Get-PythonPlatformSuffixes
 $pythonExe = $null
 foreach ($suffix in $pySuffixes) {
@@ -85,10 +91,12 @@ if (-not $pythonExe) {
   $pythonExe = Join-Path $pythonRoot "cpython-$pythonVersion-$($pySuffixes[0])\python.exe"
 }
 
-if ($Sync -or -not (Test-Path (Join-Path $cargoBin "rustc.exe")) -or -not $nodeDir -or -not (Test-Path $pythonExe) -or -not $clangDir -or -not (Test-Path (Join-Path $prekDir "prek.exe"))) {
+if ($Sync -or -not (Test-Path (Join-Path $cargoBin "rustc.exe")) -or -not $nodeDir -or -not (Test-Path $pythonExe) -or -not $clangDir -or -not (Test-Path (Join-Path $prekDir "prek.exe")) -or -not $neovimExe -or -not $wtExe) {
   & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $scriptRoot "windows-diy-sync.ps1") -InstallRoot $InstallRoot
   $nodeDir = Get-ChildItem -Directory $nodeRoot -Filter "node-v$nodeVersion-*" -ErrorAction SilentlyContinue | Select-Object -First 1
   $clangDir = Get-ChildItem -Directory $llvmRoot -Filter "clang+llvm-$llvmVersion-*" -ErrorAction SilentlyContinue | Select-Object -First 1
+  $neovimExe = Get-ChildItem -Path $neovimRoot -Filter "nvim.exe" -Recurse -File -ErrorAction SilentlyContinue | Select-Object -First 1
+  $wtExe = Get-ChildItem -Path $windowsTerminalRoot -Filter "wt.exe" -Recurse -File -ErrorAction SilentlyContinue | Select-Object -First 1
   $pythonExe = $null
   foreach ($suffix in $pySuffixes) {
     $candidate = Join-Path $pythonRoot "cpython-$pythonVersion-$suffix\python.exe"
@@ -111,12 +119,20 @@ if (-not (Test-Path $pythonExe)) {
 if (-not $clangDir) {
   throw "LLVM/clang $llvmVersion not found under $llvmRoot. Run scripts/windows-diy-sync.ps1."
 }
+if (-not $neovimExe) {
+  throw "Neovim $neovimVersion not found under $neovimRoot. Run scripts/windows-diy-sync.ps1."
+}
+if (-not $wtExe) {
+  throw "Windows Terminal $windowsTerminalVersion not found under $windowsTerminalRoot. Run scripts/windows-diy-sync.ps1."
+}
 
 $env:RUSTUP_HOME = $rustupHome
 $env:CARGO_HOME = Join-Path $InstallRoot "cargo"
 $pythonBin = Split-Path -Parent $pythonExe
 $llvmBin = Join-Path $clangDir.FullName "bin"
-$env:PATH = (($cargoBin, $nodeDir.FullName, $pythonBin, $uvBin, $llvmBin, $prekDir) -join ";") + ";" + $env:PATH
+$neovimBin = Split-Path -Parent $neovimExe.FullName
+$wtBin = Split-Path -Parent $wtExe.FullName
+$env:PATH = (($cargoBin, $nodeDir.FullName, $pythonBin, $uvBin, $llvmBin, $prekDir, $neovimBin, $wtBin) -join ";") + ";" + $env:PATH
 if (-not $env:CC) { $env:CC = "clang-cl" }
 if (-not $env:CXX) { $env:CXX = "clang-cl" }
 

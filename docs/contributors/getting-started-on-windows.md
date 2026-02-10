@@ -54,8 +54,9 @@ Commands:
 
 ## Current limitations and blockers by approach
 
-- DIY (default): works today for pinned side-by-side Rust/Node/Python, but requires manual C
-  toolchain provisioning for crates that compile C/C++ (`ring` and similar).
+- DIY (default): works today for pinned side-by-side Rust/Node/Python/LLVM, plus pinned
+  Neovim and Windows Terminal. Remaining blocker: no straightforward native pinned-release path
+  for `tmux`, `zellij`, and `kitty` on Windows ARM64.
 - Pixi: lockfile and version pinning work, but on Windows ARM64 `clang`/`lld` are missing from
   conda-forge; external MSYS2 `clangarm64` is currently required.
 - Spack: reproducible with `spack.lock`, but Windows ARM64 currently depends on a prepared
@@ -430,6 +431,11 @@ source ./scripts/env.sh
 Notes:
 - `cargo-nextest` and `just` are intentionally not installed by default in this path.
 - DIY installs pinned `prek` from GitHub releases and puts it on `PATH` for hook workflows.
+- DIY installs pinned Neovim (`nvim`) and Windows Terminal (`wt`) from official GitHub releases.
+- Native pinned-release downloads are currently wired for tools with Windows assets available:
+  Rust, Node, Python (uv-managed runtime), LLVM/Clang, prek, Neovim, Windows Terminal.
+- Tools without suitable native Windows release assets remain external blockers for full mux
+  parity (`tmux`, `zellij`, `kitty`).
 - Windows hook config lives at `scripts/windows-devenv/pre-commit-config.yaml`.
   It mirrors the Nix hook intent with local/system hooks and is used by Windows `just` targets.
 - DIY installs a pinned LLVM/Clang toolchain from upstream releases and prepends it to `PATH`

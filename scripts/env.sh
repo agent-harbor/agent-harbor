@@ -40,6 +40,8 @@ ensure_synced() {
   local node_glob="$install_root/node/$DIY_NODE_VERSION/node-v$DIY_NODE_VERSION-*/node.exe"
   local python_glob="$install_root/python/**/python.exe"
   local llvm_glob="$install_root/llvm/$DIY_LLVM_VERSION/clang+llvm-$DIY_LLVM_VERSION-*/bin/clang.exe"
+  local neovim_glob="$install_root/neovim/$DIY_NEOVIM_VERSION/**/nvim.exe"
+  local wt_glob="$install_root/windows-terminal/$DIY_WINDOWS_TERMINAL_VERSION/**/wt.exe"
   if [[ "$sync" -eq 1 || ! -f "$rustc" ]]; then
     powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$(to_windows_path "$script_dir/windows-diy-sync.ps1")" -InstallRoot "$(to_windows_path "$install_root")"
     return
@@ -49,8 +51,10 @@ ensure_synced() {
   shopt -s globstar
   local python_matches=( $python_glob )
   local llvm_matches=( $llvm_glob )
+  local neovim_matches=( $neovim_glob )
+  local wt_matches=( $wt_glob )
   shopt -u globstar nullglob
-  if [[ ${#node_matches[@]} -eq 0 || ${#python_matches[@]} -eq 0 || ${#llvm_matches[@]} -eq 0 ]]; then
+  if [[ ${#node_matches[@]} -eq 0 || ${#python_matches[@]} -eq 0 || ${#llvm_matches[@]} -eq 0 || ${#neovim_matches[@]} -eq 0 || ${#wt_matches[@]} -eq 0 ]]; then
     powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$(to_windows_path "$script_dir/windows-diy-sync.ps1")" -InstallRoot "$(to_windows_path "$install_root")"
   fi
 }
@@ -103,12 +107,28 @@ activate_env() {
   clang_bin="$(dirname "${clang_matches[0]}")"
   local uv_dir="$install_root/uv/$UV_VERSION"
   local prek_dir="$install_root/prek/$PREK_VERSION"
+  shopt -s nullglob globstar
+  local neovim_matches=( "$install_root"/neovim/"$DIY_NEOVIM_VERSION"/**/nvim.exe )
+  local wt_matches=( "$install_root"/windows-terminal/"$DIY_WINDOWS_TERMINAL_VERSION"/**/wt.exe )
+  shopt -u globstar nullglob
   if [[ ! -f "$prek_dir/prek.exe" ]]; then
     echo "prek $PREK_VERSION not found under $prek_dir" >&2
     return 1
   fi
+  if [[ ${#neovim_matches[@]} -eq 0 ]]; then
+    echo "Neovim $DIY_NEOVIM_VERSION not found under $install_root/neovim/$DIY_NEOVIM_VERSION" >&2
+    return 1
+  fi
+  if [[ ${#wt_matches[@]} -eq 0 ]]; then
+    echo "Windows Terminal $DIY_WINDOWS_TERMINAL_VERSION not found under $install_root/windows-terminal/$DIY_WINDOWS_TERMINAL_VERSION" >&2
+    return 1
+  fi
+  local neovim_bin
+  neovim_bin="$(dirname "${neovim_matches[0]}")"
+  local wt_bin
+  wt_bin="$(dirname "${wt_matches[0]}")"
 
-  export PATH="$CARGO_HOME/bin:$node_dir:$python_bin:$uv_dir:$clang_bin:$prek_dir:$PATH"
+  export PATH="$CARGO_HOME/bin:$node_dir:$python_bin:$uv_dir:$clang_bin:$prek_dir:$neovim_bin:$wt_bin:$PATH"
   export CC="${CC:-clang-cl}"
   export CXX="${CXX:-clang-cl}"
   powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$(to_windows_path "$script_dir/windows-diy-mark-used.ps1")" -InstallRoot "$(to_windows_path "$install_root")" >/dev/null
