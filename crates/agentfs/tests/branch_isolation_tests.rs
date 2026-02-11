@@ -146,6 +146,7 @@ echo "SANDBOX_TEST_SUCCESS"
         net_isolation: true,
         allow_internet: false,
         agentfs_overlay: None,
+        allow_containers: false,
     };
 
     let mut sandbox =
@@ -281,6 +282,7 @@ fi
         net_isolation: true,
         allow_internet: false,
         agentfs_overlay: None,
+        allow_containers: false,
     };
 
     let mut sandbox =

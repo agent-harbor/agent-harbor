@@ -102,6 +102,11 @@ pub struct ProcessConfig {
     /// When set, the snapshot/overlay mount will be bind-mounted to the working directory
     /// to provide filesystem isolation while maintaining path consistency.
     pub agentfs_overlay: Option<AgentFsOverlayConfig>,
+    /// Whether container workloads (e.g., nested Docker, Podman) are allowed.
+    /// When `false` (default), `/dev/fuse` is hidden in addition to the always-prohibited
+    /// devices (Docker sockets, `/dev/mem`, `/dev/kmem`, `/dev/port`).
+    /// When `true`, `/dev/fuse` remains accessible for overlay filesystem use.
+    pub allow_containers: bool,
 }
 
 /// Configuration for snapshot overlay bind-mount integration.
@@ -131,10 +136,11 @@ impl Default for ProcessConfig {
             command: vec!["/bin/sh".to_string()],
             working_dir: None,
             env: Vec::new(),
-            tmpfs_size: None,      // Uses default "256m" when None
-            net_isolation: true,   // Network is isolated by default for security
-            allow_internet: false, // No internet access by default
-            agentfs_overlay: None, // No AgentFS overlay by default
+            tmpfs_size: None,        // Uses default "256m" when None
+            net_isolation: true,     // Network is isolated by default for security
+            allow_internet: false,   // No internet access by default
+            agentfs_overlay: None,   // No AgentFS overlay by default
+            allow_containers: false, // Container workloads disabled by default
         }
     }
 }
@@ -1159,6 +1165,11 @@ impl ProcessManager {
         // sandbox from accessing secrets that might exist on the host.
         self.hide_sensitive_paths()?;
 
+        // Hide prohibited device paths (Docker sockets, /dev/mem, /dev/kmem, etc.)
+        // by mounting empty tmpfs filesystems over them. When `allow_containers` is
+        // false, /dev/fuse is also hidden.
+        self.hide_prohibited_devices()?;
+
         // Bind-mount user identity files from the host into the sandbox.
         // This implements devcontainer-like behavior similar to:
         // ```bash
@@ -1311,6 +1322,112 @@ impl ProcessManager {
 
         if protected_count > 0 {
             debug!("Protected {} sensitive directories", protected_count);
+        }
+
+        Ok(())
+    }
+
+    /// Hide prohibited device paths by mounting empty tmpfs filesystems over them.
+    ///
+    /// This prevents processes inside the sandbox from accessing security-critical
+    /// device files. The following device paths are always prohibited:
+    /// - `/var/run/docker.sock` and `/run/docker.sock` -- host Docker daemon socket
+    /// - `/dev/mem` -- physical memory access
+    /// - `/dev/kmem` -- kernel virtual memory access
+    /// - `/dev/port` -- direct I/O port access
+    ///
+    /// Additionally, when `allow_containers` is `false`:
+    /// - `/dev/fuse` -- FUSE device (needed only for overlay filesystems in containers)
+    ///
+    /// For each path, we resolve symlinks with `std::fs::canonicalize()` because on
+    /// many Linux systems `/var/run` is a symlink to `/run`. Both the declared path
+    /// and the resolved real path are hidden to prevent bypasses through either route.
+    ///
+    /// If a device path does not exist on this system, it is silently skipped.
+    fn hide_prohibited_devices(&self) -> Result<()> {
+        use std::path::PathBuf;
+
+        // Devices that are ALWAYS prohibited (security-critical, never needed in sandbox)
+        let always_prohibited = [
+            "/var/run/docker.sock",
+            "/run/docker.sock",
+            "/dev/mem",
+            "/dev/kmem",
+            "/dev/port",
+        ];
+
+        // Devices prohibited only when container workloads are NOT allowed.
+        // /dev/fuse is needed for overlay filesystems used by nested containers.
+        let container_only_devices = ["/dev/fuse"];
+
+        let allow_containers = self.config.allow_containers;
+
+        let prohibited_iter = always_prohibited.iter().chain(if !allow_containers {
+            container_only_devices.iter()
+        } else {
+            [].iter()
+        });
+
+        let mut hidden_count = 0;
+        for path_str in prohibited_iter {
+            // Resolve symlinks to find the real path (e.g., /var/run -> /run)
+            let real_path =
+                std::fs::canonicalize(path_str).unwrap_or_else(|_| PathBuf::from(path_str));
+
+            // Try to hide both the declared path and the resolved path to prevent
+            // bypasses through either the symlink or the real path.
+            for target in &[PathBuf::from(path_str), real_path.clone()] {
+                if !target.exists() {
+                    continue;
+                }
+
+                // Use different mount strategies depending on the path type:
+                // - Directories: mount an empty tmpfs (same pattern as hide_sensitive_paths)
+                // - Files/sockets/devices: bind-mount /dev/null over them
+                //
+                // tmpfs can only be mounted over directories. For individual files like
+                // socket files (/var/run/docker.sock) or character devices (/dev/mem),
+                // we bind-mount /dev/null which replaces the file content with the null
+                // device, making it inaccessible. This is the standard technique used
+                // by Docker and Podman for masking paths.
+                // See: https://github.com/opencontainers/runtime-spec/blob/main/config-linux.md#masked-paths
+                let mount_result = if target.is_dir() {
+                    mount(
+                        Some("tmpfs"),
+                        target.as_path(),
+                        Some("tmpfs"),
+                        MsFlags::MS_NOSUID | MsFlags::MS_NODEV | MsFlags::MS_NOEXEC,
+                        Some("size=0,mode=0000"),
+                    )
+                } else {
+                    // Bind-mount /dev/null over the file/socket/device
+                    mount(
+                        Some("/dev/null"),
+                        target.as_path(),
+                        None::<&str>,
+                        MsFlags::MS_BIND,
+                        None::<&str>,
+                    )
+                };
+
+                match mount_result {
+                    Ok(()) => {
+                        debug!("Hidden prohibited device: {}", target.display());
+                        hidden_count += 1;
+                    }
+                    Err(e) => {
+                        // Non-fatal: the device might have unusual permissions or mount state
+                        debug!("Could not hide {}: {} (non-fatal)", target.display(), e);
+                    }
+                }
+            }
+        }
+
+        if hidden_count > 0 {
+            debug!(
+                "Hidden {} prohibited device path(s) (allow_containers={})",
+                hidden_count, allow_containers
+            );
         }
 
         Ok(())
@@ -1819,6 +1936,7 @@ mod tests {
             net_isolation: true,                  // Test network isolation enabled
             allow_internet: false,                // Test no internet access
             agentfs_overlay: None,                // Test no AgentFS overlay
+            allow_containers: false,              // Test containers disabled
         };
         let manager = ProcessManager::with_config(config.clone());
         assert_eq!(manager.config().command, config.command);
@@ -1840,6 +1958,7 @@ mod tests {
             tmpfs_size: None,
             net_isolation: true,
             allow_internet: false,
+            allow_containers: false,
             agentfs_overlay: Some(AgentFsOverlayConfig {
                 fuse_mount_path: "/tmp/agentfs".to_string(),
                 branch_view_path: "/tmp/agentfs".to_string(),

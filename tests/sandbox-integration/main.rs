@@ -35,6 +35,7 @@ async fn test_sandbox_integration() {
         net_isolation: true,
         allow_internet: false,
         agentfs_overlay: None,
+        allow_containers: false,
     };
 
     // Create filesystem configuration
@@ -192,6 +193,7 @@ async fn test_cgroups_integration() {
         net_isolation: true,
         allow_internet: false,
         agentfs_overlay: None,
+        allow_containers: false,
     };
 
     let mut sandbox = Sandbox::with_namespace_config(namespace_config)
@@ -529,6 +531,7 @@ async fn test_filesystem_isolation_overlay() {
         net_isolation: true,
         allow_internet: false,
         agentfs_overlay: None,
+        allow_containers: false,
     };
 
     let fs_config = FilesystemConfig {
@@ -673,6 +676,7 @@ async fn test_filesystem_isolation_readonly_mount() {
         net_isolation: true,
         allow_internet: false,
         agentfs_overlay: None,
+        allow_containers: false,
     };
 
     let fs_config = FilesystemConfig {

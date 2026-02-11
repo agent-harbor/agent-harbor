@@ -702,6 +702,7 @@ impl SandboxRunArgs {
                 allow_internet: allow_network, // Internet access via slirp4netns if requested
                 // Configure snapshot overlay bind-mount for filesystem isolation with path consistency
                 agentfs_overlay: agentfs_overlay_config,
+                allow_containers,
             });
 
             let exec_result = sandbox.exec_process().await;
