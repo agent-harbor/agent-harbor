@@ -474,6 +474,7 @@ impl RestTaskHarness {
             workspace: None,
             workspace_path: None,
             working_copy_mode: None,
+            sandbox: None,
             agents: vec![agent_choice],
             delivery: None,
             output: OutputConfig::default(),

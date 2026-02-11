@@ -144,6 +144,7 @@ mod tests {
             workspace: None,
             workspace_path: None,
             working_copy_mode: None,
+            sandbox: None,
             agents: vec![AgentChoice {
                 agent: AgentSoftwareBuild {
                     software: AgentSoftware::Claude,
@@ -186,6 +187,7 @@ mod tests {
             workspace: None,
             workspace_path: None,
             working_copy_mode: None,
+            sandbox: None,
             agents: vec![AgentChoice {
                 agent: AgentSoftwareBuild {
                     software: AgentSoftware::Claude,
@@ -277,6 +279,7 @@ mod tests {
             workspace: None,
             workspace_path: None,
             working_copy_mode: None,
+            sandbox: None,
             agents: vec![AgentChoice {
                 agent: AgentSoftwareBuild {
                     software: AgentSoftware::Claude,
@@ -557,6 +560,7 @@ mod tests {
             workspace: None,
             workspace_path: None,
             working_copy_mode: None,
+            sandbox: None,
             agents: vec![AgentChoice {
                 agent: AgentSoftwareBuild {
                     software: AgentSoftware::Claude,
@@ -629,6 +633,7 @@ mod tests {
             prompt: "Fix the bug".to_string(),
             role: None,
             workspace_path: Some("/tmp/test".to_string()),
+            sandbox: None,
             agent: None,
             output: None,
             task_executor: Some(TaskExecutorRequest::native()),

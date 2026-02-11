@@ -321,6 +321,7 @@ impl RestClient {
             workspace: None,
             workspace_path: None,
             working_copy_mode: None,
+            sandbox: None,
             delivery: None,
             output: ah_rest_api_contract::OutputConfig::default(),
             task_executor: None, // Uses default (native for API)

@@ -113,6 +113,16 @@ Request (multi-modal prompt, ACP-compatible):
       "settings": { "maxTokens": 8000 }
     }
   ],
+  "sandbox": {
+    "mode": "static",
+    "allow-network": true,
+    "containers": false,
+    "blacklist-paths": ["~/.ssh", "~/.gnupg"],
+    "limits": {
+      "pids-max": 2048,
+      "memory-max": "4G"
+    }
+  },
   "output": {
     "format": "text",
     "flavor": "native",
@@ -143,6 +153,34 @@ Notes:
   - `nonInteractive`: Controls whether the agent exits after the first turn
     - `false` (default): Agent remains running for follow-up prompts
     - `true`: Agent Harbor exits when the agent turn ends (equivalent to `--print` mode in claude-code, `exec` in codex, etc.)
+
+- `sandbox` (optional): Configures the security sandbox environment for agent execution. See [Local-Sandboxing-on-Linux](../Sandboxing/Local-Sandboxing-on-Linux.md) for full details.
+  - `mode`: Sandbox operating mode
+    - `"dynamic"` (default): Interactive path approval - first access to non-allowed paths prompts for approval
+    - `"static"`: Read-only with blacklists, no interactive gating
+  - `allow-network`: Enable internet egress via slirp4netns
+    - `false` (default): Loopback-only networking
+    - `true`: Outbound internet access enabled
+  - `containers`: Allow rootless containers inside the sandbox
+    - `false` (default): Containers disabled
+    - `true`: Enables `/dev/fuse`, delegated cgroup subtree, and pre-allowed storage directories
+  - `vm`: Allow VMs inside the sandbox
+    - `false` (default): VMs disabled
+    - `true`: Allows running VMs with QEMU user-mode networking
+  - `allow-kvm`: Expose `/dev/kvm` for VM hardware acceleration (only effective when `vm` is enabled)
+  - `debug`: Enable debugging/ptrace inside the sandbox
+    - `true` (default): Debuggers can attach to sandbox processes
+    - `false`: ptrace disabled
+  - `rw-paths`: Array of paths to bind-mount read-write (e.g., `["/home/user/project"]`)
+  - `overlay-paths`: Array of paths to mount as overlayfs for apparent writes without modifying host
+  - `blacklist-paths`: Array of paths blocked/hidden from the sandbox (e.g., `["~/.ssh", "~/.gnupg"]`)
+  - `tmpfs-size`: Size limit for isolated `/tmp` tmpfs mount (e.g., `"256m"`, `"1G"`)
+  - `limits`: Resource limits via cgroups v2
+    - `pids-max`: Maximum number of processes (default: 1024)
+    - `memory-max`: Hard memory limit (default: `"2G"`)
+    - `memory-high`: Memory high watermark for reclaim (default: `"1G"`)
+    - `cpu-max`: CPU quota/period (e.g., `"80000 100000"` = 80% of one core)
+    - `io-max`: I/O throttle settings
 
 Response `201 Created`:
 
@@ -178,10 +216,10 @@ The server implements a sophisticated task execution workflow designed for perfo
    - Once the agent process starts, the mutex is released since the agent handles snapshot creation
 
 3. **Configuration Policy**:
-   - The server does not specify policy flags (e.g., sandbox, runtime) to launched processes, relying instead on the configuration system
-   - If the server is launched with `--config <path>`, it forwards this parameter to both `ah agent start` and `ah agent record`
-   - This allows server administrators to specify consistent configuration across all agent executions via config files
-   - Individual task requests cannot override server-level configuration policies
+   - The server supports sandbox configuration per-request via the `sandbox` field, allowing clients to specify security isolation requirements
+   - Server-level defaults can be configured via `--config <path>`, which is forwarded to both `ah agent start` and `ah agent record`
+   - Request-level `sandbox` settings are merged with server defaults, with request settings taking precedence
+   - Server administrators can enforce minimum security requirements through server configuration that cannot be weakened by client requests
 
 4. **Agent Command Integration**:
    - Tasks are executed using `ah agent record --session-id <id> -- <agent_command>`
