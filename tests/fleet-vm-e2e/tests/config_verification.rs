@@ -11,6 +11,9 @@
 //! `AH_FLEET_E2E_TESTS` environment variable and run as part of the
 //! regular test suite.
 
+// Test code is allowed to use println!/eprintln! per Logging Guidelines
+#![allow(clippy::disallowed_methods)]
+
 use std::path::PathBuf;
 
 use ah_domain_types::OperatingSystem;

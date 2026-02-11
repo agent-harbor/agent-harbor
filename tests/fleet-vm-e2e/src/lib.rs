@@ -170,6 +170,7 @@ impl TestLogger {
     ///
     /// This is called when a test fails to print the log path and size
     /// for easy debugging.
+    #[allow(clippy::disallowed_methods)] // Test failure output per Logging Guidelines
     pub fn report_failure(&self, error: &str) {
         let size = fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);
 
@@ -243,9 +244,8 @@ mod tests {
     fn test_is_e2e_enabled() {
         // By default, E2E tests should be disabled
         // (unless the test runner has set the env var)
-        let enabled = is_e2e_enabled();
         // Just verify it returns a boolean without panicking
-        assert!(enabled || !enabled);
+        let _ = is_e2e_enabled();
     }
 
     #[test]

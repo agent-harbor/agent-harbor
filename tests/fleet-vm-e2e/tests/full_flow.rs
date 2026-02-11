@@ -10,6 +10,9 @@
 //! # Test Scenario
 //!
 //! The tests use three pre-existing VMs (Linux, macOS, Windows) and verify:
+
+// Test code is allowed to use println!/eprintln! per Logging Guidelines
+#![allow(clippy::disallowed_methods)]
 //!
 //! 1. **Connectivity**: SSH reachability to all VMs
 //! 2. **Provisioning**: Idempotent setup (Nix, tools, workspace)

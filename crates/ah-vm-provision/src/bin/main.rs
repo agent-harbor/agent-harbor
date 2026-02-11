@@ -25,6 +25,9 @@
 //! ah-vm-provision setup --host linux-vm --step fleet-enroll
 //! ```
 
+// Allow println!/eprintln! for CLI user interface output per Logging Guidelines.
+#![allow(clippy::disallowed_methods)]
+
 use ah_remote_exec::{RemoteExecutor, RemoteHost, SshConfig, SshRemoteExecutor};
 use ah_vm_provision::{
     AuthMethod, OperatingSystem, PlanSummary, ProvisionConfig, ProvisionError, ProvisionPlan,

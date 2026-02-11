@@ -200,7 +200,7 @@ impl StageExecutor {
 
                     StageEvent::new(stage, StagePhase::Failed)
                         .with_vm(&self.vm_config.name)
-                        .with_message(&e.to_string())
+                        .with_message(e.to_string())
                         .emit();
 
                     StageResult::failed(
@@ -222,7 +222,7 @@ impl StageExecutor {
 
                 StageEvent::new(stage, StagePhase::Failed)
                     .with_vm(&self.vm_config.name)
-                    .with_message(&e.to_string())
+                    .with_message(e.to_string())
                     .emit();
 
                 StageResult::failed(
@@ -304,7 +304,7 @@ impl StageExecutor {
 
                     StageEvent::new(stage, StagePhase::Completed)
                         .with_vm(&self.vm_config.name)
-                        .with_message(&format!(
+                        .with_message(format!(
                             "{} completed, {} skipped",
                             summary.completed, summary.skipped
                         ))
@@ -328,7 +328,7 @@ impl StageExecutor {
 
                     StageEvent::new(stage, StagePhase::Failed)
                         .with_vm(&self.vm_config.name)
-                        .with_message(&format!("{} steps failed", summary.failed))
+                        .with_message(format!("{} steps failed", summary.failed))
                         .emit();
 
                     // Get the first failed step's message
@@ -355,7 +355,7 @@ impl StageExecutor {
 
                 StageEvent::new(stage, StagePhase::Failed)
                     .with_vm(&self.vm_config.name)
-                    .with_message(&e.to_string())
+                    .with_message(e.to_string())
                     .emit();
 
                 StageResult::failed(
@@ -478,7 +478,7 @@ impl StageExecutor {
 
                     StageEvent::new(stage, StagePhase::Completed)
                         .with_vm(&self.vm_config.name)
-                        .with_message(&format!("Build succeeded in {:?}", result.duration))
+                        .with_message(format!("Build succeeded in {:?}", result.duration))
                         .emit();
 
                     StageResult::success(
@@ -498,7 +498,7 @@ impl StageExecutor {
 
                     StageEvent::new(stage, StagePhase::Failed)
                         .with_vm(&self.vm_config.name)
-                        .with_message(&format!("Build failed with exit code {}", result.exit_code))
+                        .with_message(format!("Build failed with exit code {}", result.exit_code))
                         .emit();
 
                     let error_msg = if result.stderr.is_empty() {
@@ -535,7 +535,7 @@ impl StageExecutor {
 
                 StageEvent::new(stage, StagePhase::Failed)
                     .with_vm(&self.vm_config.name)
-                    .with_message(&e.to_string())
+                    .with_message(e.to_string())
                     .emit();
 
                 StageResult::failed(

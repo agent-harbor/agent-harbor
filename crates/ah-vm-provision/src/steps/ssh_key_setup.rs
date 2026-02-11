@@ -385,11 +385,11 @@ mod tests {
     async fn test_key_already_present() {
         let mut mock = MockRemoteExecutor::new("test-host", "testuser");
         mock.script_response(
-            &format!(
+            format!(
                 "grep -F '{}' ~/.ssh/authorized_keys 2>/dev/null || true",
                 TEST_KEY_ID
             ),
-            ScriptedResponse::success(&format!("{}\n", TEST_KEY)),
+            ScriptedResponse::success(format!("{}\n", TEST_KEY)),
         );
 
         let step = SshKeySetupStep::with_os(TEST_KEY, OperatingSystem::Linux);
@@ -405,7 +405,7 @@ mod tests {
 
         // Key not present initially.
         mock.script_response(
-            &format!(
+            format!(
                 "grep -F '{}' ~/.ssh/authorized_keys 2>/dev/null || true",
                 TEST_KEY_ID
             ),
@@ -420,7 +420,7 @@ mod tests {
 
         // Append succeeds.
         mock.script_response(
-            &format!(
+            format!(
                 "echo '{}' >> ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys",
                 TEST_KEY.replace("'", "'\\''")
             ),
@@ -442,11 +442,11 @@ mod tests {
     async fn test_is_satisfied_when_present() {
         let mut mock = MockRemoteExecutor::new("test-host", "testuser");
         mock.script_response(
-            &format!(
+            format!(
                 "grep -F '{}' ~/.ssh/authorized_keys 2>/dev/null || true",
                 TEST_KEY_ID
             ),
-            ScriptedResponse::success(&format!("{}\n", TEST_KEY)),
+            ScriptedResponse::success(format!("{}\n", TEST_KEY)),
         );
 
         let step = SshKeySetupStep::with_os(TEST_KEY, OperatingSystem::Linux);
@@ -457,7 +457,7 @@ mod tests {
     async fn test_is_satisfied_when_missing() {
         let mut mock = MockRemoteExecutor::new("test-host", "testuser");
         mock.script_response(
-            &format!(
+            format!(
                 "grep -F '{}' ~/.ssh/authorized_keys 2>/dev/null || true",
                 TEST_KEY_ID
             ),

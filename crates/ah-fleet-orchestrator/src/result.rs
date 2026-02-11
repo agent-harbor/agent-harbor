@@ -250,8 +250,7 @@ impl VmResult {
     pub fn last_error(&self) -> Option<&str> {
         self.stages
             .iter()
-            .filter(|s| s.status.is_failure())
-            .last()
+            .rfind(|s| s.status.is_failure())
             .and_then(|s| s.error.as_deref())
     }
 }

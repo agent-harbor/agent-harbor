@@ -673,7 +673,7 @@ mod tests {
     async fn test_already_installed_skipped() {
         let mut mock = MockRemoteExecutor::new("test-host", "testuser");
         mock.script_response(
-            &format!("{}; ah-followerd --version", NIX_SOURCE),
+            format!("{}; ah-followerd --version", NIX_SOURCE),
             ScriptedResponse::success("ah-followerd 1.0.0\n"),
         );
 
@@ -691,7 +691,7 @@ mod tests {
     async fn test_version_mismatch_not_satisfied() {
         let mut mock = MockRemoteExecutor::new("test-host", "testuser");
         mock.script_response(
-            &format!("{}; ah-followerd --version", NIX_SOURCE),
+            format!("{}; ah-followerd --version", NIX_SOURCE),
             ScriptedResponse::success("ah-followerd 0.9.0\n"),
         );
 
@@ -706,7 +706,7 @@ mod tests {
     async fn test_version_match_satisfied() {
         let mut mock = MockRemoteExecutor::new("test-host", "testuser");
         mock.script_response(
-            &format!("{}; ah-followerd --version", NIX_SOURCE),
+            format!("{}; ah-followerd --version", NIX_SOURCE),
             ScriptedResponse::success("ah-followerd 1.0.0\n"),
         );
 
@@ -736,7 +736,7 @@ mod tests {
 
         // ah-followerd not installed.
         mock.script_response(
-            &format!("{}; ah-followerd --version", NIX_SOURCE),
+            format!("{}; ah-followerd --version", NIX_SOURCE),
             ScriptedResponse::failure(127, "command not found"),
         );
 
@@ -756,13 +756,13 @@ mod tests {
 
         // ah-followerd not installed initially.
         mock.script_response(
-            &format!("{}; ah-followerd --version", NIX_SOURCE),
+            format!("{}; ah-followerd --version", NIX_SOURCE),
             ScriptedResponse::failure(127, "command not found"),
         );
 
         // Nix install succeeds.
         mock.script_response(
-            &format!("{}; nix profile install {}", NIX_SOURCE, DEFAULT_FLAKE_REF),
+            format!("{}; nix profile install {}", NIX_SOURCE, DEFAULT_FLAKE_REF),
             ScriptedResponse::success(""),
         );
 

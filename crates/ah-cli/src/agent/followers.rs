@@ -723,7 +723,7 @@ impl FollowersSlurpArgs {
             .iter()
             .map(|h| HostSlurpResult {
                 host: h.name.clone(),
-                os: h.os.clone(),
+                os: h.os,
                 success: false,
                 local_dest: dest.join(&h.name),
                 bytes_fetched: None,

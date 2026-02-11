@@ -233,11 +233,11 @@ const TEST_KEY_ID: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI...";
 async fn test_ssh_key_setup_skipped_when_present() {
     let mut mock = MockRemoteExecutor::new("test-host", "testuser");
     mock.script_response(
-        &format!(
+        format!(
             "grep -F '{}' ~/.ssh/authorized_keys 2>/dev/null || true",
             TEST_KEY_ID
         ),
-        ScriptedResponse::success(&format!("{}\n", TEST_PUBLIC_KEY)),
+        ScriptedResponse::success(format!("{}\n", TEST_PUBLIC_KEY)),
     );
 
     let step = SshKeySetupStep::with_os(TEST_PUBLIC_KEY, OperatingSystem::Linux);
@@ -256,7 +256,7 @@ async fn test_ssh_key_setup_skipped_when_present() {
 async fn test_ssh_key_setup_not_satisfied_when_absent() {
     let mut mock = MockRemoteExecutor::new("test-host", "testuser");
     mock.script_response(
-        &format!(
+        format!(
             "grep -F '{}' ~/.ssh/authorized_keys 2>/dev/null || true",
             TEST_KEY_ID
         ),
@@ -412,7 +412,7 @@ const NIX_SOURCE: &str =
 async fn test_follower_install_skipped_when_present() {
     let mut mock = MockRemoteExecutor::new("test-host", "testuser");
     mock.script_response(
-        &format!("{}; ah-followerd --version", NIX_SOURCE),
+        format!("{}; ah-followerd --version", NIX_SOURCE),
         ScriptedResponse::success("ah-followerd 1.0.0\n"),
     );
 
@@ -431,7 +431,7 @@ async fn test_follower_install_skipped_when_present() {
 async fn test_follower_install_version_match_skipped() {
     let mut mock = MockRemoteExecutor::new("test-host", "testuser");
     mock.script_response(
-        &format!("{}; ah-followerd --version", NIX_SOURCE),
+        format!("{}; ah-followerd --version", NIX_SOURCE),
         ScriptedResponse::success("ah-followerd 1.0.0\n"),
     );
 
@@ -449,7 +449,7 @@ async fn test_follower_install_version_match_skipped() {
 async fn test_follower_install_version_mismatch_not_skipped() {
     let mut mock = MockRemoteExecutor::new("test-host", "testuser");
     mock.script_response(
-        &format!("{}; ah-followerd --version", NIX_SOURCE),
+        format!("{}; ah-followerd --version", NIX_SOURCE),
         ScriptedResponse::success("ah-followerd 0.9.0\n"),
     );
 
@@ -479,7 +479,7 @@ async fn test_follower_install_nix_unsupported_on_windows() {
 async fn test_follower_install_fails_without_nix() {
     let mut mock = MockRemoteExecutor::new("test-host", "testuser");
     mock.script_response(
-        &format!("{}; ah-followerd --version", NIX_SOURCE),
+        format!("{}; ah-followerd --version", NIX_SOURCE),
         ScriptedResponse::failure(127, "command not found"),
     );
 
@@ -555,7 +555,7 @@ async fn test_fleet_enroll_skipped_when_enrolled_remotely() {
     let mut mock = MockRemoteExecutor::new("test-host", "testuser");
 
     mock.script_response(
-        &format!(
+        format!(
             "{}; ah-followerd status --fleet 'dev-fleet' --name 'test-host'",
             NIX_SOURCE
         ),
@@ -584,7 +584,7 @@ async fn test_fleet_enroll_executes_when_not_enrolled() {
 
     // Status check - not enrolled.
     mock.script_response(
-        &format!(
+        format!(
             "{}; ah-followerd status --fleet 'dev-fleet' --name 'test-host'",
             NIX_SOURCE
         ),
@@ -593,7 +593,7 @@ async fn test_fleet_enroll_executes_when_not_enrolled() {
 
     // Enrollment command succeeds.
     mock.script_response(
-        &format!(
+        format!(
             "{}; ah-followerd enroll --fleet 'dev-fleet' --name 'test-host' --os linux",
             NIX_SOURCE
         ),
@@ -626,7 +626,7 @@ async fn test_fleet_enroll_with_tags() {
 
     // Status check - not enrolled.
     mock.script_response(
-        &format!(
+        format!(
             "{}; ah-followerd status --fleet 'dev-fleet' --name 'test-host'",
             NIX_SOURCE
         ),
@@ -635,7 +635,7 @@ async fn test_fleet_enroll_with_tags() {
 
     // Enrollment with tags.
     mock.script_response(
-        &format!(
+        format!(
             "{}; ah-followerd enroll --fleet 'dev-fleet' --name 'test-host' --os linux --tag 'arch=x86_64' --tag 'env=dev'",
             NIX_SOURCE
         ),

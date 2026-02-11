@@ -386,6 +386,7 @@ pub fn format_summary(result: &FleetTestResult) -> String {
 ///
 /// * `result` - The fleet test result to print.
 /// * `style` - The table style to use.
+#[allow(clippy::disallowed_methods)] // CLI user interface output, not logging
 pub fn print_result(result: &FleetTestResult, style: TableStyle) {
     println!();
     println!("=== Test Results ===");

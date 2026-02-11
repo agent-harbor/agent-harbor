@@ -119,7 +119,7 @@ impl FleetOrchestrator {
 
         // Emit orchestration start event
         StageEvent::new(stages[0], StagePhase::Starting)
-            .with_message(&format!(
+            .with_message(format!(
                 "Starting orchestration of {} VMs",
                 self.config.vms.len()
             ))
@@ -160,7 +160,7 @@ impl FleetOrchestrator {
                             let skipped = crate::result::StageResult::skipped(
                                 &vm_config.name,
                                 stage,
-                                format!("Skipped due to previous failure"),
+                                "Skipped due to previous failure".to_string(),
                             );
                             vm_result.add_stage(skipped);
                             continue;
@@ -210,7 +210,7 @@ impl FleetOrchestrator {
             stages.last().copied().unwrap_or(OrchestrationStage::Connect),
             StagePhase::Completed,
         )
-        .with_message(&format!(
+        .with_message(format!(
             "Orchestration completed: {} succeeded, {} failed",
             result.success_count, result.failure_count
         ))

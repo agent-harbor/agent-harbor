@@ -6,6 +6,9 @@
 //! These tests require a running PostgreSQL instance and are only executed
 //! when the test suite is run with the proper database configuration.
 
+// Test code is allowed to use println!/eprintln! per Logging Guidelines
+#![allow(clippy::disallowed_methods)]
+
 #[cfg(test)]
 mod tests {
     use crate::db::partitions::{

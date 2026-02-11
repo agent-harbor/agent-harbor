@@ -51,11 +51,11 @@ fn script_linux_provisioning_sequence(mock: &mut MockRemoteExecutor) {
     // SSH key already in authorized_keys.
     let key_id = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI...";
     mock.script_response(
-        &format!(
+        format!(
             "grep -F '{}' ~/.ssh/authorized_keys 2>/dev/null || true",
             key_id
         ),
-        ScriptedResponse::success(&format!("{}\n", TEST_PUBLIC_KEY)),
+        ScriptedResponse::success(format!("{}\n", TEST_PUBLIC_KEY)),
     );
 
     // Workspace already exists.
@@ -332,11 +332,11 @@ async fn test_windows_nix_unsupported() {
     // SSH key check (Windows path).
     let key_id = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI...";
     mock.script_response(
-        &format!(
+        format!(
             "if (Test-Path ~\\.ssh\\authorized_keys) {{ Get-Content ~\\.ssh\\authorized_keys | Select-String -Pattern '{}' -SimpleMatch }}",
             key_id.replace("'", "''")
         ),
-        ScriptedResponse::success(&format!("{}\n", TEST_PUBLIC_KEY)),
+        ScriptedResponse::success(format!("{}\n", TEST_PUBLIC_KEY)),
     );
 
     // Workspace check (Windows path).
@@ -366,7 +366,7 @@ fn script_full_provisioning_sequence(mock: &mut MockRemoteExecutor) {
 
     // Nix already installed.
     mock.script_response(
-        &format!("{}; nix --version", NIX_SOURCE),
+        format!("{}; nix --version", NIX_SOURCE),
         ScriptedResponse::success("nix (Nix) 2.18.1\n"),
     );
 
@@ -384,11 +384,11 @@ fn script_full_provisioning_sequence(mock: &mut MockRemoteExecutor) {
     // SSH key already in authorized_keys.
     let key_id = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI...";
     mock.script_response(
-        &format!(
+        format!(
             "grep -F '{}' ~/.ssh/authorized_keys 2>/dev/null || true",
             key_id
         ),
-        ScriptedResponse::success(&format!("{}\n", TEST_PUBLIC_KEY)),
+        ScriptedResponse::success(format!("{}\n", TEST_PUBLIC_KEY)),
     );
 
     // Workspace already exists.
@@ -399,13 +399,13 @@ fn script_full_provisioning_sequence(mock: &mut MockRemoteExecutor) {
 
     // ah-followerd already installed.
     mock.script_response(
-        &format!("{}; ah-followerd --version", NIX_SOURCE),
+        format!("{}; ah-followerd --version", NIX_SOURCE),
         ScriptedResponse::success("ah-followerd 1.0.0\n"),
     );
 
     // Fleet enrollment - host already enrolled (status check).
     mock.script_response(
-        &format!(
+        format!(
             "{}; ah-followerd status --fleet 'dev-fleet' --name 'test-host'",
             NIX_SOURCE
         ),
@@ -502,7 +502,7 @@ async fn test_follower_install_commands() {
 
     // ah-followerd already installed.
     mock.script_response(
-        &format!("{}; ah-followerd --version", NIX_SOURCE),
+        format!("{}; ah-followerd --version", NIX_SOURCE),
         ScriptedResponse::success("ah-followerd 1.0.0\n"),
     );
 
@@ -524,7 +524,7 @@ async fn test_fleet_enrollment_saves_record() {
 
     // Not enrolled yet (status check fails).
     mock.script_response(
-        &format!(
+        format!(
             "{}; ah-followerd status --fleet 'dev-fleet' --name 'test-host'",
             NIX_SOURCE
         ),
@@ -533,7 +533,7 @@ async fn test_fleet_enrollment_saves_record() {
 
     // Enrollment succeeds.
     mock.script_response(
-        &format!(
+        format!(
             "{}; ah-followerd enroll --fleet 'dev-fleet' --name 'test-host' --os linux --tag 'arch=x86_64'",
             NIX_SOURCE
         ),
@@ -566,13 +566,13 @@ async fn test_full_plan_verify_mode() {
 
     // Nix installed.
     mock.script_response(
-        &format!("{}; nix --version", NIX_SOURCE),
+        format!("{}; nix --version", NIX_SOURCE),
         ScriptedResponse::success("nix (Nix) 2.18.1\n"),
     );
 
     // ah-followerd installed.
     mock.script_response(
-        &format!("{}; ah-followerd --version", NIX_SOURCE),
+        format!("{}; ah-followerd --version", NIX_SOURCE),
         ScriptedResponse::success("ah-followerd 1.0.0\n"),
     );
 
@@ -593,16 +593,16 @@ async fn test_full_plan_verify_mode() {
     // SSH key.
     let key_id = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI...";
     mock.script_response(
-        &format!(
+        format!(
             "grep -F '{}' ~/.ssh/authorized_keys 2>/dev/null || true",
             key_id
         ),
-        ScriptedResponse::success(&format!("{}\n", TEST_PUBLIC_KEY)),
+        ScriptedResponse::success(format!("{}\n", TEST_PUBLIC_KEY)),
     );
 
     // Fleet enrollment - status check.
     mock.script_response(
-        &format!(
+        format!(
             "{}; ah-followerd status --fleet 'dev-fleet' --name 'test-host'",
             NIX_SOURCE
         ),
