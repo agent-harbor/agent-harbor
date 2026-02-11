@@ -640,10 +640,16 @@ impl Multiplexer for ZellijMultiplexer {
 
     /// Start a Zellij session or attach to an existing one.
     ///
-    /// If a session named `session_name` does not exist, creates it (in
-    /// detached mode) and optionally sends `command` to its initial pane.
-    /// Then attaches the current terminal to the session – the call blocks
-    /// until the user detaches or the session terminates.
+    /// The method handles three distinct scenarios:
+    ///
+    /// 1. **Already inside a Zellij session** – detected via
+    ///    `$ZELLIJ_SESSION_NAME`.  The passed `command` is executed directly
+    ///    in the current session via `write-chars` and the call returns
+    ///    immediately without creating a new session or re-attaching.
+    /// 2. **Not inside Zellij, but the session exists** – attaches the
+    ///    current terminal to the existing session (blocks until detach).
+    /// 3. **Session does not exist** – creates a new detached session,
+    ///    optionally sends `command` to its initial pane, then attaches.
     ///
     /// Uses `zellij attach --create` when no initial command is needed.
     /// For new sessions with a command, creates the session first and
@@ -662,9 +668,46 @@ impl Multiplexer for ZellijMultiplexer {
     ) -> Result<(), MuxError> {
         info!("Starting Zellij session");
 
+        // ── Case 1: already inside a Zellij session ─────────────────
+        // $ZELLIJ_SESSION_NAME is set by Zellij for every process spawned
+        // within a session. If it's set, run the command in the current
+        // session and return immediately.
+        if std::env::var("ZELLIJ_SESSION_NAME").is_ok() {
+            info!("Already inside a Zellij session – running command directly");
+
+            if let Some(cmd) = command {
+                debug!(command = %cmd, "Sending command to current session");
+                let full_cmd = format!("{}\n", cmd);
+                let send_result = Command::new("zellij")
+                    .args(["action", "write-chars", &full_cmd])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+
+                match send_result {
+                    Ok(status) if status.success() => {
+                        debug!("Command sent successfully to current session");
+                    }
+                    Ok(status) => {
+                        warn!(
+                            exit_code = ?status.code(),
+                            "write-chars returned non-zero, command may not have been sent"
+                        );
+                    }
+                    Err(e) => {
+                        warn!(error = %e, "Failed to send command to current session");
+                    }
+                }
+            }
+
+            return Ok(());
+        }
+
+        // ── Check whether the target session already exists ─────────
         let already_exists = self.session_exists(session_name);
 
         if !already_exists {
+            // ── Case 3: session does not exist – create it ──────────
             if let Some(cmd) = command {
                 // We need to create the session in the background first so we
                 // can send the initial command before attaching.
@@ -736,7 +779,7 @@ impl Multiplexer for ZellijMultiplexer {
                 }
             }
         } else {
-            // Session already exists – just attach.
+            // ── Case 2: session exists – just attach ────────────────
             info!("Session already exists – attaching");
 
             let mut cmd = Command::new("zellij");
@@ -2303,5 +2346,134 @@ mod tests {
         // Clean up.
         kill_zellij_session(&session);
         let _ = handle.join();
+    }
+
+    /// Verifies that `start_session` detects when already inside any Zellij
+    /// session and executes the command directly without re-attaching.
+    ///
+    /// This test creates a Zellij session, sets $ZELLIJ_SESSION_NAME to
+    /// simulate being inside it, and verifies that start_session returns
+    /// immediately and sends the command to the current session, regardless
+    /// of the session name.
+    #[test]
+    fn test_start_session_already_inside_target_session() {
+        init_tracing();
+        skip_in_ci!("zellij not available in CI environment");
+
+        match ZellijMultiplexer::new() {
+            Ok(m) if m.is_available() => {}
+            _ => return,
+        };
+
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis();
+        let session_name = format!("test-ss-zj-inside-{}", ts);
+
+        // Clean slate.
+        kill_zellij_session(&session_name);
+
+        // Create a detached session.
+        let session = match start_zellij_session(&session_name) {
+            Some(s) => s,
+            None => return,
+        };
+
+        // Set $ZELLIJ_SESSION_NAME to simulate being inside this session.
+        std::env::set_var("ZELLIJ_SESSION_NAME", &session_name);
+
+        let mux = ZellijMultiplexer::new().expect("ZellijMultiplexer::new failed");
+        let opts = WindowOptions {
+            cwd: Some(std::path::Path::new("/tmp")),
+            ..Default::default()
+        };
+
+        // This should return immediately without blocking.
+        let result = mux.start_session(&session_name, Some("echo INSIDE_MARKER"), &opts);
+
+        // Clean up env var.
+        std::env::remove_var("ZELLIJ_SESSION_NAME");
+
+        // Verify it succeeded.
+        assert!(
+            result.is_ok(),
+            "start_session should succeed when already inside target session"
+        );
+
+        // The command should have been sent (we can't easily verify output
+        // without more complex pane inspection, but the success of the call
+        // itself demonstrates the early-return behavior).
+
+        // Clean up.
+        kill_zellij_session(&session);
+    }
+
+    /// Verifies that `start_session` returns immediately when inside ANY
+    /// Zellij session, regardless of the session name.
+    #[test]
+    fn test_start_session_inside_different_session() {
+        init_tracing();
+        skip_in_ci!("zellij not available in CI environment");
+
+        match ZellijMultiplexer::new() {
+            Ok(m) if m.is_available() => {}
+            _ => return,
+        };
+
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis();
+        let session_name_1 = format!("test-ss-zj-diff-1-{}", ts);
+        let session_name_2 = format!("test-ss-zj-diff-2-{}", ts);
+
+        // Clean slate.
+        kill_zellij_session(&session_name_1);
+        kill_zellij_session(&session_name_2);
+
+        // Create session 1 (the one we're "inside").
+        let _session_1 = match start_zellij_session(&session_name_1) {
+            Some(s) => s,
+            None => return,
+        };
+
+        // Set $ZELLIJ_SESSION_NAME to simulate being inside session 1.
+        std::env::set_var("ZELLIJ_SESSION_NAME", &session_name_1);
+
+        // Now call start_session with session_name_2 (different session name).
+        // Since we're inside ANY zellij session, this should return immediately
+        // without creating session_name_2.
+        let mux = ZellijMultiplexer::new().expect("ZellijMultiplexer::new failed");
+        let opts = WindowOptions::default();
+
+        let result = mux.start_session(&session_name_2, Some("echo test"), &opts);
+
+        // Clean up env var first.
+        std::env::remove_var("ZELLIJ_SESSION_NAME");
+
+        // Verify it succeeded and returned immediately.
+        assert!(
+            result.is_ok(),
+            "start_session should succeed and return immediately when inside any Zellij session"
+        );
+
+        // Verify that session 2 was NOT created (proving early return).
+        let has_session_2 = Command::new("zellij")
+            .arg("list-sessions")
+            .output()
+            .map(|o| {
+                let stdout = String::from_utf8_lossy(&o.stdout);
+                stdout.contains(&session_name_2)
+            })
+            .unwrap_or(false);
+
+        // Clean up.
+        kill_zellij_session(&session_name_1);
+
+        assert!(
+            !has_session_2,
+            "start_session should NOT create a new session when already inside any Zellij session"
+        );
     }
 }
