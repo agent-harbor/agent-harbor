@@ -2,8 +2,48 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! SSH bridge abstractions used by the connectivity layer.
-//! Provides a thin trait for opening SSH sessions plus a mock implementation
-//! that can simulate latency, failures, and degradations without real sockets.
+//!
+//! This crate provides a thin trait for opening SSH sessions plus implementations:
+//!
+//! - [`MockSshBridge`]: A mock implementation that can simulate latency, failures,
+//!   and degradations without real sockets (always available).
+//!
+//! - [`RealSshBridge`]: A production implementation using `ah-remote-exec`'s
+//!   ControlMaster infrastructure (requires `real-ssh` feature).
+//!
+//! # Feature Flags
+//!
+//! - `real-ssh`: Enables the [`RealSshBridge`] implementation with real SSH
+//!   connectivity via the system SSH client and ControlMaster multiplexing.
+//!
+//! # Example
+//!
+//! ```ignore
+//! use ah_ssh_bridge::{SshBridge, SshTarget, MockSshBridge, MockOutcome};
+//! use ah_domain_types::TransportMethod;
+//! use std::time::Duration;
+//!
+//! // Create a mock bridge for testing
+//! let bridge = MockSshBridge::new([(
+//!     TransportMethod::Direct,
+//!     vec![MockOutcome::success(Duration::from_millis(50))],
+//! )]);
+//!
+//! // Open a session
+//! let target = SshTarget { host: "example.com".into(), port: 22 };
+//! let mut session = bridge.open(&target, TransportMethod::Direct)?;
+//!
+//! // Probe the connection
+//! let rtt = session.probe()?;
+//! # Ok::<(), ah_ssh_bridge::SshError>(())
+//! ```
+
+// Real SSH bridge implementation (gated behind `real-ssh` feature).
+#[cfg(feature = "real-ssh")]
+pub mod real_ssh;
+
+#[cfg(feature = "real-ssh")]
+pub use real_ssh::{HostConfig, RealSshBridge, RealSshBridgeConfig};
 
 use ah_domain_types::TransportMethod;
 use anyhow::Result;
