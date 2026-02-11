@@ -7,6 +7,7 @@
 //! user-local installs (e.g. `~/.local/bin`). This module provides a consistent way
 //! to pick the intended binary without relying solely on PATH ordering.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -39,6 +40,15 @@ pub(crate) fn resolve_preferred_binary(
             return ResolvedBinary {
                 path: expanded.to_string_lossy().to_string(),
                 source: ResolvedBinarySource::EnvOverride,
+            };
+        }
+    }
+
+    if binary_name.eq_ignore_ascii_case("codex") {
+        if let Some(path) = resolve_latest_codex_on_path(binary_name) {
+            return ResolvedBinary {
+                path,
+                source: ResolvedBinarySource::Path,
             };
         }
     }
@@ -80,6 +90,70 @@ pub(crate) fn resolve_preferred_binary(
         path: binary_name.to_string(),
         source: ResolvedBinarySource::Fallback,
     }
+}
+
+fn resolve_latest_codex_on_path(binary_name: &str) -> Option<String> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+
+    for candidate in which::which_all(binary_name).ok()? {
+        if seen.insert(candidate.clone()) {
+            candidates.push(candidate);
+        }
+    }
+
+    if candidates.is_empty() {
+        return None;
+    }
+
+    if candidates.len() == 1 {
+        return Some(candidates[0].to_string_lossy().to_string());
+    }
+
+    let mut best: Option<((u64, u64, u64), usize)> = None;
+
+    for (index, candidate) in candidates.iter().enumerate() {
+        let Some(version) = read_semver_triplet(candidate) else {
+            continue;
+        };
+
+        let should_replace = match best {
+            None => true,
+            Some((best_version, best_index)) => {
+                version > best_version || (version == best_version && index < best_index)
+            }
+        };
+        if should_replace {
+            best = Some((version, index));
+        }
+    }
+
+    if let Some((_, best_index)) = best {
+        return Some(candidates[best_index].to_string_lossy().to_string());
+    }
+
+    Some(candidates[0].to_string_lossy().to_string())
+}
+
+fn read_semver_triplet(binary_path: &Path) -> Option<(u64, u64, u64)> {
+    let output = std::process::Command::new(binary_path).arg("--version").output().ok()?;
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let version_output = if !stdout.trim().is_empty() {
+        stdout.as_ref()
+    } else {
+        stderr.as_ref()
+    };
+
+    let version_regex = regex::Regex::new(r"(\d+)\.(\d+)\.(\d+)").ok()?;
+    let captures = version_regex.captures(version_output)?;
+
+    let major = captures.get(1)?.as_str().parse().ok()?;
+    let minor = captures.get(2)?.as_str().parse().ok()?;
+    let patch = captures.get(3)?.as_str().parse().ok()?;
+
+    Some((major, minor, patch))
 }
 
 fn preferred_user_bin_dirs(home: &Path) -> Vec<PathBuf> {
@@ -136,6 +210,7 @@ fn is_executable_candidate(path: &Path) -> bool {
 mod tests {
     use super::*;
     use crate::test_support::EnvVarGuard;
+    use serial_test::serial;
     use std::io::Write;
     use std::time::SystemTime;
     use tempfile::TempDir;
@@ -177,7 +252,26 @@ mod tests {
         std::fs::set_permissions(path, perms).expect("chmod");
     }
 
+    #[cfg(unix)]
+    fn write_codex_executable(path: &Path, version: &str) {
+        use std::os::unix::fs::PermissionsExt;
+
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).expect("create parent dir");
+        }
+
+        let script = format!(
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n  echo \"codex-cli {}\"\n  exit 0\nfi\nexit 0\n",
+            version
+        );
+        std::fs::write(path, script).expect("write codex stub");
+        let mut perms = std::fs::metadata(path).expect("stat").permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(path, perms).expect("chmod");
+    }
+
     #[test]
+    #[serial]
     fn uses_env_override_and_expands_tilde() {
         let (mut log, log_path) = create_test_log("uses_env_override_and_expands_tilde");
 
@@ -206,21 +300,25 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn prefers_user_home_bin_over_path_order() {
-        let (mut log, log_path) = create_test_log("prefers_user_home_bin_over_path_order");
+    #[serial]
+    fn codex_prefers_highest_version_on_path() {
+        let (mut log, log_path) = create_test_log("codex_prefers_highest_version_on_path");
 
         let home = TempDir::new().expect("temp home");
         let _home_guard = EnvVarGuard::set_home(home.path());
         let _override_guard = EnvVarGuard::remove("AH_CODEX_BINARY");
 
-        let local_codex = home.path().join(".local").join("bin").join("codex");
-        write_executable(&local_codex);
+        let old_dir = TempDir::new().expect("old path dir");
+        let old_codex = old_dir.path().join("codex");
+        write_codex_executable(&old_codex, "0.64.0");
 
-        let path_dir = TempDir::new().expect("temp path dir");
-        let path_codex = path_dir.path().join("codex");
-        write_executable(&path_codex);
+        let new_dir = TempDir::new().expect("new path dir");
+        let new_codex = new_dir.path().join("codex");
+        write_codex_executable(&new_codex, "0.98.0");
 
-        let joined = std::env::join_paths([path_dir.path()]).expect("join PATH");
+        // Intentionally put the older Codex first in PATH to verify version-based
+        // selection rather than first-hit ordering.
+        let joined = std::env::join_paths([old_dir.path(), new_dir.path()]).expect("join PATH");
         let _path_guard = EnvVarGuard::set("PATH", joined);
 
         let resolved = resolve_preferred_binary("codex", "AH_CODEX_BINARY");
@@ -228,20 +326,21 @@ mod tests {
 
         assert_eq!(
             resolved.path,
-            local_codex.to_string_lossy().to_string(),
-            "expected ~/.local/bin preference; log: {}",
+            new_codex.to_string_lossy().to_string(),
+            "expected highest Codex version on PATH; log: {}",
             format_log_hint(&log_path, &mut log)
         );
         assert_eq!(
             resolved.source,
-            ResolvedBinarySource::UserPreferred,
-            "expected UserPreferred source; log: {}",
+            ResolvedBinarySource::Path,
+            "expected Path source; log: {}",
             format_log_hint(&log_path, &mut log)
         );
     }
 
     #[cfg(unix)]
     #[test]
+    #[serial]
     fn falls_back_to_path_when_no_user_candidate() {
         let (mut log, log_path) = create_test_log("falls_back_to_path_when_no_user_candidate");
 
