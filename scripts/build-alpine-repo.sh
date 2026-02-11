@@ -102,6 +102,7 @@ OUTPUT_DIR="dist/apk-repo"
 ALPINE_VERSION="v3.19"
 RSA_KEY="${APK_RSA_KEY:-}"
 UNSIGNED=false
+REPO_PATH="" # If empty, uses ${ALPINE_VERSION}/main; can be overridden for test repos
 
 # Color output helpers (disabled in CI or when not a tty)
 if [[ -t 1 ]] && [[ "${CI:-}" != "true" ]]; then
@@ -132,6 +133,8 @@ Options:
   -v, --alpine-version VER  Alpine version (default: v3.19)
   -k, --rsa-key PATH        RSA private key for signing
   --unsigned                Skip signing (for local testing)
+  --repo-path PATH          Repository path structure (default: \${ALPINE_VERSION}/main)
+                            Use 'packages/main' for install.sh test compatibility
   -h, --help                Show this help message
 
 Environment Variables:
@@ -165,6 +168,10 @@ while [[ $# -gt 0 ]]; do
   --unsigned)
     UNSIGNED=true
     shift
+    ;;
+  --repo-path)
+    REPO_PATH="$2"
+    shift 2
     ;;
   -h | --help)
     usage
@@ -281,9 +288,15 @@ for apk_file in "${APK_FILES[@]}"; do
   log_info "  $(basename "${apk_file}"): ${ARCH}"
 done
 
+# Set default repo path if not specified
+if [[ -z "${REPO_PATH}" ]]; then
+  REPO_PATH="${ALPINE_VERSION}/main"
+fi
+
 # Create output directory structure
 log_info "Creating repository structure in ${OUTPUT_DIR}"
-mkdir -p "${OUTPUT_DIR}/${ALPINE_VERSION}/main"
+log_info "Repository path: ${REPO_PATH}"
+mkdir -p "${OUTPUT_DIR}/${REPO_PATH}"
 mkdir -p "${OUTPUT_DIR}/keys"
 
 # Process each architecture
@@ -296,7 +309,7 @@ for ARCH in "${!ARCH_PACKAGES[@]}"; do
     TARGET_ARCH="${ARCH}"
   fi
 
-  ARCH_DIR="${OUTPUT_DIR}/${ALPINE_VERSION}/main/${TARGET_ARCH}"
+  ARCH_DIR="${OUTPUT_DIR}/${REPO_PATH}/${TARGET_ARCH}"
   mkdir -p "${ARCH_DIR}"
 
   log_info "Processing ${TARGET_ARCH} packages..."
@@ -311,7 +324,7 @@ done
 
 # Also copy noarch packages to aarch64 if we have aarch64 packages
 if [[ -n "${ARCH_PACKAGES[noarch]:-}" ]] && [[ -n "${ARCH_PACKAGES[aarch64]:-}" ]]; then
-  AARCH64_DIR="${OUTPUT_DIR}/${ALPINE_VERSION}/main/aarch64"
+  AARCH64_DIR="${OUTPUT_DIR}/${REPO_PATH}/aarch64"
   mkdir -p "${AARCH64_DIR}"
   IFS=':' read -ra FILES <<<"${ARCH_PACKAGES[noarch]}"
   for apk_file in "${FILES[@]}"; do

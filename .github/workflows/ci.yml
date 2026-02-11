@@ -627,11 +627,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        distro:
-          - ubuntu:24.04
-          - fedora:41
-          - archlinux:latest
-          - alpine:latest
+        include:
+          - distro: ubuntu:24.04
+            port: 8081
+          - distro: fedora:41
+            port: 8082
+          - distro: archlinux:latest
+            port: 8083
+          - distro: alpine:latest
+            port: 8084
 
     steps:
       - uses: actions/checkout@v5
@@ -660,18 +664,19 @@ jobs:
 
       - name: Start test repository server
         run: |
-          ./scripts/serve-test-repos.sh -d dist/test-repos -p 8080 --background
+          ./scripts/serve-test-repos.sh -d dist/test-repos -p ${{ matrix.port }} --background
           sleep 2
           # Verify server is running
-          curl -sf http://localhost:8080/ > /dev/null || {
+          curl -sf http://localhost:${{ matrix.port }}/ > /dev/null || {
             echo "Error: Test repository server failed to start"
             exit 1
           }
 
       - name: Test install.sh on ${{ matrix.distro }}
         run: |
+          # Use localhost since verify-install-script-e2e.sh uses --network=host on Linux
           ./scripts/verify-install-script-e2e.sh \
-            --repo-url http://host.docker.internal:8080 \
+            --repo-url http://localhost:${{ matrix.port }} \
             --skip-webui \
             "${{ matrix.distro }}"
 
