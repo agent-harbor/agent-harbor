@@ -1,0 +1,1259 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! SSE Event Filtering Integration Tests
+//!
+//! These tests verify SSE event filtering, session isolation, and event
+//! validation for the REST SSE `/events` endpoint. The tests ensure:
+//!
+//! 1. Session isolation - events from one session don't appear in another's stream
+//! 2. Event ordering within a session stream
+//! 3. All SessionEvent variants can be streamed correctly
+//! 4. SessionStatusEvent field validation
+//! 5. SessionLogEvent field validation
+//! 6. Event timestamp extraction and validation
+//!
+//! Future features (marked with #[ignore]):
+//! - Event type filtering query parameter (e.g., ?type=Status,Log)
+//! - Time range filtering (e.g., ?since=timestamp)
+//! - Event count limiting (e.g., ?limit=100)
+//!
+//! @tag ah-rest-server sse
+
+mod common;
+
+use std::collections::HashMap;
+use std::net::TcpListener;
+use std::sync::Arc;
+use std::time::Duration;
+
+use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
+use ah_rest_api_contract::{
+    CreateTaskRequest, DiffTextFragments, RepoConfig, RepoMode, RuntimeConfig, RuntimeType,
+    SessionEvent, SessionLogEvent, SessionLogLevel, SessionPlanEntry, SessionStatus,
+    SessionStatusEvent, SessionToolStatus,
+};
+use ah_rest_server::models::{InMemorySessionStore, SessionStore};
+use ah_rest_server::state::AppState;
+use ah_rest_server::{Server, ServerConfig};
+use futures::StreamExt;
+use reqwest::Client;
+use serial_test::serial;
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+use tokio::time::timeout;
+
+/// Allocate an ephemeral port for testing.
+fn free_port() -> std::net::SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind to ephemeral port");
+    let addr = listener.local_addr().unwrap();
+    drop(listener);
+    addr
+}
+
+/// Spawn a minimal REST server suitable for SSE filtering testing.
+///
+/// Returns the base URL, session store, and a handle to abort the server when done.
+async fn spawn_test_server() -> (String, Arc<dyn SessionStore>, JoinHandle<()>) {
+    let rest_addr = free_port();
+
+    let config = ServerConfig {
+        bind_addr: rest_addr,
+        api_key: Some("secret".into()),
+        enable_cors: true,
+        ..ServerConfig::default()
+    };
+
+    let db = ah_local_db::Database::open_in_memory().await.expect("db");
+    let session_store: Arc<dyn SessionStore> = Arc::new(InMemorySessionStore::new());
+    let app_state = AppState {
+        db: Arc::new(db),
+        config: config.clone(),
+        session_store: session_store.clone(),
+        task_controller: None,
+        agent_catalog: Arc::new(ah_core::agent_catalog::RemoteAgentCatalog::default_catalog()),
+        mock_control_state: None,
+    };
+
+    let server = Server::with_state(config, app_state).await.expect("server");
+    let base_url = format!("http://{}", rest_addr);
+
+    let handle = tokio::spawn(async move {
+        server.run().await.expect("server run");
+    });
+
+    // Wait for server to be ready
+    wait_for_health(&base_url).await;
+
+    (base_url, session_store, handle)
+}
+
+/// Wait for the server's health endpoint to respond successfully.
+async fn wait_for_health(base_url: &str) {
+    let client = Client::new();
+    let healthz = format!("{}/api/v1/healthz", base_url);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Ok(response) = client.get(&healthz).send().await {
+            if response.status().is_success() {
+                return;
+            }
+        }
+        if tokio::time::Instant::now() > deadline {
+            panic!("server did not become healthy at {}", healthz);
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Create a sample task request for testing.
+fn sample_task_request(prompt: &str) -> CreateTaskRequest {
+    CreateTaskRequest {
+        tenant_id: Some("tenant-test".into()),
+        project_id: Some("project-test".into()),
+        prompt: prompt.to_string(),
+        repo: RepoConfig {
+            mode: RepoMode::Git,
+            url: None,
+            branch: Some("main".into()),
+            commit: None,
+        },
+        runtime: RuntimeConfig {
+            runtime_type: RuntimeType::Local,
+            devcontainer_path: None,
+            resources: None,
+        },
+        workspace: None,
+        workspace_path: None,
+        working_copy_mode: None,
+        agents: vec![AgentChoice {
+            agent: AgentSoftwareBuild {
+                software: AgentSoftware::Claude,
+                version: "latest".to_string(),
+            },
+            model: "sonnet".to_string(),
+            count: 1,
+            settings: HashMap::new(),
+            display_name: Some("Claude Sonnet".to_string()),
+            acp_stdio_launch_command: None,
+        }],
+        delivery: None,
+        output: ah_rest_api_contract::OutputConfig::default(),
+        task_executor: None,
+        labels: HashMap::new(),
+        webhooks: Vec::new(),
+    }
+}
+
+/// Spawn an SSE client that collects events and streams them via a channel.
+///
+/// The client signals when it's connected via `connected_tx` (sends `true` on success,
+/// `false` on failure). Events are streamed as they arrive via `event_tx`.
+/// When done (timeout or max events reached), sends a termination signal via closing the channel.
+async fn spawn_sse_client_streaming(
+    base_url: String,
+    session_id: String,
+    connected_tx: mpsc::Sender<bool>,
+    event_tx: mpsc::Sender<SessionEvent>,
+    max_events: usize,
+    timeout_secs: u64,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let client = Client::new();
+        let url = format!("{}/api/v1/sessions/{}/events", base_url, session_id);
+
+        let response = match client.get(&url).header("Authorization", "Bearer secret").send().await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::warn!("SSE client failed to connect: {}", e);
+                let _ = connected_tx.send(false).await;
+                return;
+            }
+        };
+
+        // Signal that we're connected
+        let _ = connected_tx.send(true).await;
+
+        let mut stream = response.bytes_stream();
+        let mut buffer = Vec::new();
+        let mut event_count = 0;
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
+        while tokio::time::Instant::now() < deadline && event_count < max_events {
+            match timeout(Duration::from_millis(200), stream.next()).await {
+                Ok(Some(chunk)) => {
+                    let chunk = match chunk {
+                        Ok(c) => c,
+                        Err(_) => break,
+                    };
+                    buffer.extend_from_slice(&chunk);
+
+                    // Parse SSE frames from the buffer
+                    while let Some(pos) = find_frame_boundary(&buffer) {
+                        let frame: Vec<u8> = buffer.drain(..pos + 2).collect();
+                        if let Some(event) = parse_sse_frame(&frame) {
+                            event_count += 1;
+                            if event_tx.send(event).await.is_err() {
+                                return; // Receiver dropped
+                            }
+                            if event_count >= max_events {
+                                break;
+                            }
+                        }
+                    }
+                }
+                Ok(None) => break,
+                Err(_) => continue, // Timeout, check deadline
+            }
+        }
+    })
+}
+
+/// Collect all events from an event channel until it closes or timeout.
+async fn collect_events_from_channel(
+    mut rx: mpsc::Receiver<SessionEvent>,
+    timeout_duration: Duration,
+) -> Vec<SessionEvent> {
+    let mut events = Vec::new();
+    let deadline = tokio::time::Instant::now() + timeout_duration;
+
+    while tokio::time::Instant::now() < deadline {
+        match timeout(Duration::from_millis(100), rx.recv()).await {
+            Ok(Some(event)) => events.push(event),
+            Ok(None) => break,  // Channel closed
+            Err(_) => continue, // Timeout, check deadline
+        }
+    }
+
+    events
+}
+
+/// Find the boundary between SSE frames (double newline).
+fn find_frame_boundary(buffer: &[u8]) -> Option<usize> {
+    buffer.windows(2).position(|window| window == b"\n\n")
+}
+
+/// Parse an SSE frame and extract the SessionEvent from the data field.
+fn parse_sse_frame(frame: &[u8]) -> Option<SessionEvent> {
+    let text = String::from_utf8_lossy(frame);
+    let mut data_lines = Vec::new();
+    for line in text.lines() {
+        if let Some(value) = line.strip_prefix("data:") {
+            data_lines.push(value.trim_start());
+        }
+    }
+    if data_lines.is_empty() {
+        return None;
+    }
+    let payload = data_lines.join("\n");
+    serde_json::from_str(&payload).ok()
+}
+
+/// Get the timestamp from a session event for ordering verification.
+fn event_timestamp(event: &SessionEvent) -> u64 {
+    event.timestamp()
+}
+
+/// Create a log event with a specific message for testing.
+fn make_log_event(message: &str) -> SessionEvent {
+    SessionEvent::log(
+        SessionLogLevel::Info,
+        message.to_string(),
+        None,
+        chrono::Utc::now().timestamp_millis() as u64,
+    )
+}
+
+/// Helper to extract log messages from session events.
+fn extract_log_messages(events: &[SessionEvent]) -> Vec<String> {
+    events
+        .iter()
+        .filter_map(|e| {
+            if let SessionEvent::Log(log) = e {
+                Some(String::from_utf8_lossy(&log.message).to_string())
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+/// Get the event type name for debugging/validation.
+fn event_type_name(event: &SessionEvent) -> &'static str {
+    match event {
+        SessionEvent::Status(_) => "Status",
+        SessionEvent::Log(_) => "Log",
+        SessionEvent::Error(_) => "Error",
+        SessionEvent::Thought(_) => "Thought",
+        SessionEvent::ToolUse(_) => "ToolUse",
+        SessionEvent::ToolResult(_) => "ToolResult",
+        SessionEvent::FileEdit(_) => "FileEdit",
+        SessionEvent::FileRead(_) => "FileRead",
+        SessionEvent::Diff(_) => "Diff",
+        SessionEvent::UserInput(_) => "UserInput",
+        SessionEvent::Plan(_) => "Plan",
+        SessionEvent::TurnComplete(_) => "TurnComplete",
+    }
+}
+
+// =============================================================================
+// Test Cases: Session Isolation
+// =============================================================================
+
+/// Test 1: Events from one session don't appear in another's stream
+///
+/// This test verifies that SSE events are properly isolated between sessions.
+/// Events emitted in session A should never appear in session B's event stream.
+///
+/// @tag ah-rest-server sse
+#[tokio::test]
+#[serial(sse_filtering)]
+async fn test_sse_session_isolation() {
+    let (base_url, session_store, handle) = spawn_test_server().await;
+
+    // Create two separate sessions
+    let request_a = sample_task_request("Session A isolation test");
+    let request_b = sample_task_request("Session B isolation test");
+
+    let session_ids_a = session_store.create_session(&request_a).await.expect("create session A");
+    let session_ids_b = session_store.create_session(&request_b).await.expect("create session B");
+
+    let session_id_a = session_ids_a.first().expect("session A id").clone();
+    let session_id_b = session_ids_b.first().expect("session B id").clone();
+
+    // Give the broadcasters time to be set up
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // Connect SSE clients to both sessions
+    let (connected_tx_a, mut connected_rx_a) = mpsc::channel(1);
+    let (event_tx_a, event_rx_a) = mpsc::channel(32);
+
+    let (connected_tx_b, mut connected_rx_b) = mpsc::channel(1);
+    let (event_tx_b, event_rx_b) = mpsc::channel(32);
+
+    let client_a_handle = spawn_sse_client_streaming(
+        base_url.clone(),
+        session_id_a.clone(),
+        connected_tx_a,
+        event_tx_a,
+        10,
+        5,
+    )
+    .await;
+
+    let client_b_handle = spawn_sse_client_streaming(
+        base_url.clone(),
+        session_id_b.clone(),
+        connected_tx_b,
+        event_tx_b,
+        10,
+        5,
+    )
+    .await;
+
+    // Wait for both clients to connect
+    let connected_a = timeout(Duration::from_secs(2), connected_rx_a.recv())
+        .await
+        .expect("client A connection timeout")
+        .unwrap_or(false);
+    let connected_b = timeout(Duration::from_secs(2), connected_rx_b.recv())
+        .await
+        .expect("client B connection timeout")
+        .unwrap_or(false);
+    assert!(connected_a && connected_b, "Both clients should connect");
+
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // Inject unique events into each session
+    let session_a_messages = ["SessionA-Event-1", "SessionA-Event-2", "SessionA-Event-3"];
+    let session_b_messages = ["SessionB-Event-1", "SessionB-Event-2", "SessionB-Event-3"];
+
+    for msg in &session_a_messages {
+        session_store
+            .add_session_event(&session_id_a, make_log_event(msg))
+            .await
+            .expect("add event to session A");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+
+    for msg in &session_b_messages {
+        session_store
+            .add_session_event(&session_id_b, make_log_event(msg))
+            .await
+            .expect("add event to session B");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+
+    // Give time for events to propagate
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    // Collect events from both clients
+    let events_a = collect_events_from_channel(event_rx_a, Duration::from_millis(500)).await;
+    let events_b = collect_events_from_channel(event_rx_b, Duration::from_millis(500)).await;
+
+    let logs_a = extract_log_messages(&events_a);
+    let logs_b = extract_log_messages(&events_b);
+
+    // Verify session A client received session A events
+    for msg in &session_a_messages {
+        assert!(
+            logs_a.iter().any(|log| log.contains(msg)),
+            "Session A client should receive session A event: {}. Got: {:?}",
+            msg,
+            logs_a
+        );
+    }
+
+    // Verify session A client did NOT receive session B events
+    for msg in &session_b_messages {
+        assert!(
+            !logs_a.iter().any(|log| log.contains(msg)),
+            "Session A client should NOT receive session B event: {}. Got: {:?}",
+            msg,
+            logs_a
+        );
+    }
+
+    // Verify session B client received session B events
+    for msg in &session_b_messages {
+        assert!(
+            logs_b.iter().any(|log| log.contains(msg)),
+            "Session B client should receive session B event: {}. Got: {:?}",
+            msg,
+            logs_b
+        );
+    }
+
+    // Verify session B client did NOT receive session A events
+    for msg in &session_a_messages {
+        assert!(
+            !logs_b.iter().any(|log| log.contains(msg)),
+            "Session B client should NOT receive session A event: {}. Got: {:?}",
+            msg,
+            logs_b
+        );
+    }
+
+    // Cleanup
+    client_a_handle.abort();
+    client_b_handle.abort();
+    handle.abort();
+}
+
+// =============================================================================
+// Test Cases: Event Ordering
+// =============================================================================
+
+/// Test 2: Event ordering within a session stream
+///
+/// This test verifies that events within a single session are delivered in the
+/// correct chronological order based on their emission sequence.
+///
+/// @tag ah-rest-server sse
+#[tokio::test]
+#[serial(sse_filtering)]
+async fn test_sse_event_ordering_within_session() {
+    let (base_url, session_store, handle) = spawn_test_server().await;
+
+    // Create a session
+    let request = sample_task_request("Event ordering test");
+    let session_ids = session_store.create_session(&request).await.expect("create session");
+    let session_id = session_ids.first().expect("session id").clone();
+
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // Connect SSE client
+    let (connected_tx, mut connected_rx) = mpsc::channel(1);
+    let (event_tx, event_rx) = mpsc::channel(64);
+
+    let client_handle = spawn_sse_client_streaming(
+        base_url.clone(),
+        session_id.clone(),
+        connected_tx,
+        event_tx,
+        30,
+        10,
+    )
+    .await;
+
+    let connected = timeout(Duration::from_secs(2), connected_rx.recv())
+        .await
+        .expect("connection timeout")
+        .unwrap_or(false);
+    assert!(connected, "Client should connect successfully");
+
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // Inject events in a specific order with explicit sequence numbers
+    let num_events = 15;
+    for i in 0..num_events {
+        session_store
+            .add_session_event(&session_id, make_log_event(&format!("Order-{:03}", i)))
+            .await
+            .expect("add event");
+        // Small delay to ensure distinct timestamps and ordering
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    // Give time for events to propagate
+    tokio::time::sleep(Duration::from_millis(400)).await;
+
+    let events = collect_events_from_channel(event_rx, Duration::from_millis(500)).await;
+
+    // Extract sequence numbers from log events
+    let sequences: Vec<i32> = events
+        .iter()
+        .filter_map(|e| {
+            if let SessionEvent::Log(log) = e {
+                let msg = String::from_utf8_lossy(&log.message);
+                if let Some(seq_str) = msg.strip_prefix("Order-") {
+                    seq_str.parse::<i32>().ok()
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    // Verify we received events
+    assert!(!sequences.is_empty(), "Client should have received events");
+
+    // Verify ordering: each event should have a higher sequence number than the previous
+    for window in sequences.windows(2) {
+        assert!(
+            window[0] < window[1],
+            "Events should be in strictly ascending order. \
+             Event {} came before event {}, but should be the opposite.",
+            window[1],
+            window[0]
+        );
+    }
+
+    // Cleanup
+    client_handle.abort();
+    handle.abort();
+}
+
+// =============================================================================
+// Test Cases: All SessionEvent Variants
+// =============================================================================
+
+/// Test 3: All SessionEvent variants can be streamed
+///
+/// This test verifies that all 12 SessionEvent variants (Status, Log, Error,
+/// Thought, ToolUse, ToolResult, FileEdit, FileRead, Diff, UserInput, Plan,
+/// TurnComplete) can be successfully serialized, streamed via SSE, and
+/// deserialized on the client side.
+///
+/// @tag ah-rest-server sse
+#[tokio::test]
+#[serial(sse_filtering)]
+async fn test_sse_all_event_variants_streamable() {
+    let (base_url, session_store, handle) = spawn_test_server().await;
+
+    // Create a session
+    let request = sample_task_request("All event variants test");
+    let session_ids = session_store.create_session(&request).await.expect("create session");
+    let session_id = session_ids.first().expect("session id").clone();
+
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // Connect SSE client
+    let (connected_tx, mut connected_rx) = mpsc::channel(1);
+    let (event_tx, event_rx) = mpsc::channel(64);
+
+    let client_handle = spawn_sse_client_streaming(
+        base_url.clone(),
+        session_id.clone(),
+        connected_tx,
+        event_tx,
+        20,
+        10,
+    )
+    .await;
+
+    let connected = timeout(Duration::from_secs(2), connected_rx.recv())
+        .await
+        .expect("connection timeout")
+        .unwrap_or(false);
+    assert!(connected, "Client should connect successfully");
+
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let timestamp = chrono::Utc::now().timestamp_millis() as u64;
+
+    // Create and inject all event variants
+    let all_events = vec![
+        // 1. Status event
+        SessionEvent::status(SessionStatus::Running, timestamp),
+        // 2. Log event
+        SessionEvent::log(
+            SessionLogLevel::Info,
+            "Test log message".to_string(),
+            None,
+            timestamp,
+        ),
+        // 3. Error event
+        SessionEvent::error("Test error message".to_string(), timestamp),
+        // 4. Thought event
+        SessionEvent::thought(
+            "Test thought content".to_string(),
+            Some("Test reasoning".to_string()),
+            timestamp,
+        ),
+        // 5. ToolUse event
+        SessionEvent::tool_use(
+            "test_tool".to_string(),
+            r#"{"arg": "value"}"#.to_string(),
+            "exec-001".to_string(),
+            SessionToolStatus::Started,
+            timestamp,
+        ),
+        // 6. ToolResult event
+        SessionEvent::tool_result(
+            "test_tool".to_string(),
+            "Tool output".to_string(),
+            "exec-001".to_string(),
+            SessionToolStatus::Completed,
+            timestamp,
+        ),
+        // 7. FileEdit event
+        SessionEvent::file_edit(
+            "/path/to/file.rs".to_string(),
+            10,
+            5,
+            Some("Added new function".to_string()),
+            timestamp,
+        ),
+        // 8. FileRead event
+        SessionEvent::file_read_with_range(
+            "/path/to/file.rs".to_string(),
+            Some(1),
+            Some(100),
+            timestamp,
+        ),
+        // 9. Diff event
+        SessionEvent::diff(
+            "/path/to/file.rs".to_string(),
+            Some("exec-002".to_string()),
+            DiffTextFragments {
+                full_text: Some("old content".to_string()),
+                head: None,
+                tail: None,
+            },
+            DiffTextFragments {
+                full_text: Some("new content".to_string()),
+                head: None,
+                tail: None,
+            },
+            false,
+            None,
+            timestamp,
+        ),
+        // 10. UserInput event
+        SessionEvent::user_input(
+            "User typed this".to_string(),
+            "text",
+            Some("user-123".to_string()),
+            Some("Test User".to_string()),
+            timestamp,
+        ),
+        // 11. Plan event
+        SessionEvent::plan(
+            vec![SessionPlanEntry {
+                content: b"Implement feature X".to_vec(),
+                priority: b"high".to_vec(),
+                status: b"pending".to_vec(),
+            }],
+            false,
+            timestamp,
+        ),
+        // 12. TurnComplete event
+        SessionEvent::turn_complete("end_turn", 1000, 500, timestamp),
+    ];
+
+    // Inject all events
+    for event in &all_events {
+        session_store
+            .add_session_event(&session_id, event.clone())
+            .await
+            .expect("add event");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+
+    // Give time for events to propagate
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    let received_events = collect_events_from_channel(event_rx, Duration::from_millis(1000)).await;
+
+    // Track which event types we received
+    let mut received_types: HashMap<&'static str, bool> = HashMap::new();
+    for event in &received_events {
+        received_types.insert(event_type_name(event), true);
+    }
+
+    // Verify all event types were received
+    let expected_types = [
+        "Status",
+        "Log",
+        "Error",
+        "Thought",
+        "ToolUse",
+        "ToolResult",
+        "FileEdit",
+        "FileRead",
+        "Diff",
+        "UserInput",
+        "Plan",
+        "TurnComplete",
+    ];
+
+    for event_type in expected_types {
+        assert!(
+            received_types.get(event_type).copied().unwrap_or(false),
+            "Event type '{}' should have been received. Received types: {:?}",
+            event_type,
+            received_types.keys().collect::<Vec<_>>()
+        );
+    }
+
+    // Cleanup
+    client_handle.abort();
+    handle.abort();
+}
+
+// =============================================================================
+// Test Cases: SessionStatusEvent Field Validation
+// =============================================================================
+
+/// Test 4: SessionStatusEvent field validation
+///
+/// This test verifies that SessionStatusEvent fields (status, timestamp) are
+/// correctly serialized and deserialized when streamed via SSE.
+///
+/// @tag ah-rest-server sse
+#[tokio::test]
+#[serial(sse_filtering)]
+async fn test_sse_status_event_field_validation() {
+    let (base_url, session_store, handle) = spawn_test_server().await;
+
+    // Create a session
+    let request = sample_task_request("Status event validation test");
+    let session_ids = session_store.create_session(&request).await.expect("create session");
+    let session_id = session_ids.first().expect("session id").clone();
+
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // Connect SSE client
+    let (connected_tx, mut connected_rx) = mpsc::channel(1);
+    let (event_tx, event_rx) = mpsc::channel(32);
+
+    let client_handle = spawn_sse_client_streaming(
+        base_url.clone(),
+        session_id.clone(),
+        connected_tx,
+        event_tx,
+        15,
+        10,
+    )
+    .await;
+
+    let connected = timeout(Duration::from_secs(2), connected_rx.recv())
+        .await
+        .expect("connection timeout")
+        .unwrap_or(false);
+    assert!(connected, "Client should connect successfully");
+
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // Test all possible SessionStatus values
+    let statuses = [
+        SessionStatus::Queued,
+        SessionStatus::Provisioning,
+        SessionStatus::Running,
+        SessionStatus::Pausing,
+        SessionStatus::Paused,
+        SessionStatus::Resuming,
+        SessionStatus::Stopping,
+        SessionStatus::Stopped,
+        SessionStatus::Completed,
+        SessionStatus::Failed,
+        SessionStatus::Cancelled,
+    ];
+
+    let base_timestamp = chrono::Utc::now().timestamp_millis() as u64;
+
+    for (i, status) in statuses.iter().enumerate() {
+        let timestamp = base_timestamp + (i as u64 * 100);
+        let event = SessionEvent::status(status.clone(), timestamp);
+        session_store
+            .add_session_event(&session_id, event)
+            .await
+            .expect("add status event");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+
+    tokio::time::sleep(Duration::from_millis(400)).await;
+
+    let received_events = collect_events_from_channel(event_rx, Duration::from_millis(500)).await;
+
+    // Extract status events and verify their fields
+    let status_events: Vec<&SessionStatusEvent> = received_events
+        .iter()
+        .filter_map(|e| {
+            if let SessionEvent::Status(status_event) = e {
+                Some(status_event)
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    // Verify we received status events
+    assert!(
+        !status_events.is_empty(),
+        "Should have received status events"
+    );
+
+    // Verify status values are valid and timestamps are reasonable
+    for status_event in &status_events {
+        // Verify timestamp is within a reasonable range (not 0, not too far in the future)
+        assert!(
+            status_event.timestamp >= base_timestamp - 1000,
+            "Timestamp {} should be at or after base timestamp {}",
+            status_event.timestamp,
+            base_timestamp
+        );
+        assert!(
+            status_event.timestamp < base_timestamp + 60_000, // Within 1 minute
+            "Timestamp {} should be within reasonable range of base timestamp {}",
+            status_event.timestamp,
+            base_timestamp
+        );
+
+        // Verify status is a valid value (this is compile-time enforced by the enum,
+        // but we verify the round-trip works)
+        let status_str = status_event.status.to_string();
+        assert!(
+            !status_str.is_empty(),
+            "Status should have a valid string representation"
+        );
+    }
+
+    // Cleanup
+    client_handle.abort();
+    handle.abort();
+}
+
+// =============================================================================
+// Test Cases: SessionLogEvent Field Validation
+// =============================================================================
+
+/// Test 5: SessionLogEvent field validation (level, message, tool_execution_id)
+///
+/// This test verifies that SessionLogEvent fields are correctly serialized
+/// and deserialized when streamed via SSE, including all log levels and
+/// optional tool_execution_id.
+///
+/// @tag ah-rest-server sse
+#[tokio::test]
+#[serial(sse_filtering)]
+async fn test_sse_log_event_field_validation() {
+    let (base_url, session_store, handle) = spawn_test_server().await;
+
+    // Create a session
+    let request = sample_task_request("Log event validation test");
+    let session_ids = session_store.create_session(&request).await.expect("create session");
+    let session_id = session_ids.first().expect("session id").clone();
+
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // Connect SSE client
+    let (connected_tx, mut connected_rx) = mpsc::channel(1);
+    let (event_tx, event_rx) = mpsc::channel(32);
+
+    let client_handle = spawn_sse_client_streaming(
+        base_url.clone(),
+        session_id.clone(),
+        connected_tx,
+        event_tx,
+        10,
+        10,
+    )
+    .await;
+
+    let connected = timeout(Duration::from_secs(2), connected_rx.recv())
+        .await
+        .expect("connection timeout")
+        .unwrap_or(false);
+    assert!(connected, "Client should connect successfully");
+
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let timestamp = chrono::Utc::now().timestamp_millis() as u64;
+
+    // Test all log levels
+    let log_events = vec![
+        SessionEvent::log(
+            SessionLogLevel::Debug,
+            "Debug message".to_string(),
+            None,
+            timestamp,
+        ),
+        SessionEvent::log(
+            SessionLogLevel::Info,
+            "Info message".to_string(),
+            None,
+            timestamp + 1,
+        ),
+        SessionEvent::log(
+            SessionLogLevel::Warn,
+            "Warn message".to_string(),
+            None,
+            timestamp + 2,
+        ),
+        SessionEvent::log(
+            SessionLogLevel::Error,
+            "Error message".to_string(),
+            None,
+            timestamp + 3,
+        ),
+        // Test with tool_execution_id
+        SessionEvent::log(
+            SessionLogLevel::Info,
+            "Log with tool ID".to_string(),
+            Some("tool-exec-123".to_string()),
+            timestamp + 4,
+        ),
+    ];
+
+    for event in &log_events {
+        session_store
+            .add_session_event(&session_id, event.clone())
+            .await
+            .expect("add log event");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+
+    tokio::time::sleep(Duration::from_millis(400)).await;
+
+    let received_events = collect_events_from_channel(event_rx, Duration::from_millis(500)).await;
+
+    // Extract log events
+    let log_event_data: Vec<&SessionLogEvent> = received_events
+        .iter()
+        .filter_map(|e| {
+            if let SessionEvent::Log(log) = e {
+                Some(log)
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    // Verify we received log events
+    assert!(
+        log_event_data.len() >= 4,
+        "Should have received at least 4 log events, got {}",
+        log_event_data.len()
+    );
+
+    // Track which log levels we received
+    let mut received_levels: HashMap<String, bool> = HashMap::new();
+    for log in &log_event_data {
+        let level_str = match log.level {
+            SessionLogLevel::Debug => "debug",
+            SessionLogLevel::Info => "info",
+            SessionLogLevel::Warn => "warn",
+            SessionLogLevel::Error => "error",
+        };
+        received_levels.insert(level_str.to_string(), true);
+    }
+
+    // Verify all log levels were received
+    for level in ["debug", "info", "warn", "error"] {
+        assert!(
+            received_levels.get(level).copied().unwrap_or(false),
+            "Log level '{}' should have been received",
+            level
+        );
+    }
+
+    // Verify at least one log event has a tool_execution_id
+    let logs_with_tool_id: Vec<_> =
+        log_event_data.iter().filter(|log| log.tool_execution_id.is_some()).collect();
+    assert!(
+        !logs_with_tool_id.is_empty(),
+        "At least one log event should have a tool_execution_id"
+    );
+
+    // Verify the tool_execution_id value
+    let log_with_tool_id = logs_with_tool_id.first().unwrap();
+    let tool_id = String::from_utf8_lossy(log_with_tool_id.tool_execution_id.as_ref().unwrap());
+    assert_eq!(
+        tool_id, "tool-exec-123",
+        "Tool execution ID should match the expected value"
+    );
+
+    // Cleanup
+    client_handle.abort();
+    handle.abort();
+}
+
+// =============================================================================
+// Test Cases: Event Timestamp Validation
+// =============================================================================
+
+/// Test 6: Event timestamp extraction and validation
+///
+/// This test verifies that event timestamps can be correctly extracted from
+/// all event types and that they are monotonically increasing within a session.
+///
+/// @tag ah-rest-server sse
+#[tokio::test]
+#[serial(sse_filtering)]
+async fn test_sse_event_timestamp_validation() {
+    let (base_url, session_store, handle) = spawn_test_server().await;
+
+    // Create a session
+    let request = sample_task_request("Timestamp validation test");
+    let session_ids = session_store.create_session(&request).await.expect("create session");
+    let session_id = session_ids.first().expect("session id").clone();
+
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // Connect SSE client
+    let (connected_tx, mut connected_rx) = mpsc::channel(1);
+    let (event_tx, event_rx) = mpsc::channel(32);
+
+    let client_handle = spawn_sse_client_streaming(
+        base_url.clone(),
+        session_id.clone(),
+        connected_tx,
+        event_tx,
+        15,
+        10,
+    )
+    .await;
+
+    let connected = timeout(Duration::from_secs(2), connected_rx.recv())
+        .await
+        .expect("connection timeout")
+        .unwrap_or(false);
+    assert!(connected, "Client should connect successfully");
+
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // Inject events with incrementing timestamps
+    let base_ts = chrono::Utc::now().timestamp_millis() as u64;
+    let events = vec![
+        SessionEvent::status(SessionStatus::Running, base_ts),
+        SessionEvent::log(
+            SessionLogLevel::Info,
+            "First log".to_string(),
+            None,
+            base_ts + 100,
+        ),
+        SessionEvent::thought("Thinking...".to_string(), None, base_ts + 200),
+        SessionEvent::tool_use(
+            "bash".to_string(),
+            "{}".to_string(),
+            "exec-1".to_string(),
+            SessionToolStatus::Started,
+            base_ts + 300,
+        ),
+        SessionEvent::tool_result(
+            "bash".to_string(),
+            "output".to_string(),
+            "exec-1".to_string(),
+            SessionToolStatus::Completed,
+            base_ts + 400,
+        ),
+        SessionEvent::file_edit("/file.rs".to_string(), 1, 0, None, base_ts + 500),
+        SessionEvent::turn_complete("end_turn", 100, 50, base_ts + 600),
+    ];
+
+    for event in &events {
+        session_store
+            .add_session_event(&session_id, event.clone())
+            .await
+            .expect("add event");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    tokio::time::sleep(Duration::from_millis(400)).await;
+
+    let received_events = collect_events_from_channel(event_rx, Duration::from_millis(500)).await;
+
+    // Extract timestamps from all events
+    let timestamps: Vec<u64> = received_events.iter().map(event_timestamp).collect();
+
+    // Verify we have timestamps
+    assert!(
+        !timestamps.is_empty(),
+        "Should have received events with timestamps"
+    );
+
+    // Verify all timestamps are non-zero and reasonable
+    for ts in &timestamps {
+        assert!(*ts > 0, "Timestamp should be non-zero");
+        assert!(
+            *ts >= base_ts - 1000,
+            "Timestamp {} should be at or after base timestamp {}",
+            ts,
+            base_ts
+        );
+    }
+
+    // Verify timestamps are monotonically non-decreasing
+    for window in timestamps.windows(2) {
+        assert!(
+            window[0] <= window[1],
+            "Timestamps should be monotonically non-decreasing: {} > {}",
+            window[0],
+            window[1]
+        );
+    }
+
+    // Verify we can extract timestamps from different event types
+    for event in &received_events {
+        let ts = event_timestamp(event);
+        assert!(
+            ts > 0,
+            "timestamp() should work for all event types, failed for {:?}",
+            event_type_name(event)
+        );
+    }
+
+    // Cleanup
+    client_handle.abort();
+    handle.abort();
+}
+
+// =============================================================================
+// Test Cases: Future Features (NOT YET IMPLEMENTED)
+// =============================================================================
+
+/// Test 7: Event type filtering query parameter
+///
+/// NOT YET IMPLEMENTED
+///
+/// This test will verify that clients can filter events by type using a query
+/// parameter (e.g., ?type=Status,Log). Only matching event types should be
+/// streamed to the client.
+///
+/// Expected behavior:
+/// - GET /api/v1/sessions/{id}/events?type=Status,Log only returns Status and Log events
+/// - Unknown types in the filter should be ignored
+/// - Empty filter should return all events (default behavior)
+///
+/// @tag ah-rest-server sse
+#[tokio::test]
+#[ignore = "NOT YET IMPLEMENTED: Event type filtering query parameter"]
+#[serial(sse_filtering)]
+async fn test_sse_event_type_filtering_query_param() {
+    let (_base_url, _session_store, handle) = spawn_test_server().await;
+
+    // TODO: Implement once the feature is added
+    // Expected steps:
+    // 1. Create a session and connect with ?type=Status,Log filter
+    // 2. Inject various event types (Status, Log, Error, Thought, etc.)
+    // 3. Verify only Status and Log events are received
+    // 4. Test with different combinations of filters
+    // 5. Test with empty filter (should receive all)
+    // 6. Test with invalid filter (should receive all or return error)
+
+    handle.abort();
+}
+
+/// Test 8: Time range filtering
+///
+/// NOT YET IMPLEMENTED
+///
+/// This test will verify that clients can filter events by time range using
+/// a query parameter (e.g., ?since=timestamp). Only events with timestamps
+/// at or after the specified time should be streamed.
+///
+/// Expected behavior:
+/// - GET /api/v1/sessions/{id}/events?since=1234567890 only returns events after that timestamp
+/// - Historical events before the cutoff should be skipped
+/// - Live events should still be delivered in real-time
+///
+/// @tag ah-rest-server sse
+#[tokio::test]
+#[ignore = "NOT YET IMPLEMENTED: Time range filtering"]
+#[serial(sse_filtering)]
+async fn test_sse_time_range_filtering() {
+    let (_base_url, _session_store, handle) = spawn_test_server().await;
+
+    // TODO: Implement once the feature is added
+    // Expected steps:
+    // 1. Create a session and inject events at various timestamps
+    // 2. Connect with ?since=<timestamp_in_middle> filter
+    // 3. Verify only events at or after the timestamp are received
+    // 4. Inject new live events and verify they are received
+    // 5. Test edge cases: since=0, since=future_timestamp
+
+    handle.abort();
+}
+
+/// Test 9: Event count limiting
+///
+/// NOT YET IMPLEMENTED
+///
+/// This test will verify that clients can limit the number of events received
+/// using a query parameter (e.g., ?limit=100). This is useful for pagination
+/// or limiting resource consumption.
+///
+/// Expected behavior:
+/// - GET /api/v1/sessions/{id}/events?limit=100 returns at most 100 events
+/// - After reaching the limit, the stream should continue with live events (or close)
+/// - Limit should apply to historical events primarily
+///
+/// @tag ah-rest-server sse
+#[tokio::test]
+#[ignore = "NOT YET IMPLEMENTED: Event count limiting"]
+#[serial(sse_filtering)]
+async fn test_sse_event_count_limiting() {
+    let (_base_url, _session_store, handle) = spawn_test_server().await;
+
+    // TODO: Implement once the feature is added
+    // Expected steps:
+    // 1. Create a session and inject many events (e.g., 200)
+    // 2. Connect with ?limit=50 filter
+    // 3. Verify exactly 50 events are received from history
+    // 4. Decide if live events should still be delivered or if stream closes
+    // 5. Test edge cases: limit=0, limit=1, limit very large
+
+    handle.abort();
+}
+
+/// Test 10: Combined filtering (type + time range + limit)
+///
+/// NOT YET IMPLEMENTED
+///
+/// This test will verify that multiple filter parameters can be combined.
+///
+/// Expected behavior:
+/// - GET /api/v1/sessions/{id}/events?type=Log&since=<ts>&limit=50
+/// - Should return at most 50 Log events that occurred after the timestamp
+///
+/// @tag ah-rest-server sse
+#[tokio::test]
+#[ignore = "NOT YET IMPLEMENTED: Combined filtering"]
+#[serial(sse_filtering)]
+async fn test_sse_combined_filtering() {
+    let (_base_url, _session_store, handle) = spawn_test_server().await;
+
+    // TODO: Implement once the feature is added
+    // Expected steps:
+    // 1. Create a session with diverse events at various timestamps
+    // 2. Connect with combined filters
+    // 3. Verify the intersection of all filters is correctly applied
+    // 4. Test various combinations
+
+    handle.abort();
+}
