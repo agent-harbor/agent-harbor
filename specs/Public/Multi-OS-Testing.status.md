@@ -568,15 +568,27 @@ M5A is the foundation. M5B/M5C and M5D/M5E can proceed in parallel after M5A. M5
   - `cargo test fleet_exec_host_filter`: only specified host executes command
   - `cargo test fleet_exec_failure`: aggregate exit code reflects partial failures
 
-## M6 — Mutagen Project Skeleton (mock flush)
+## M6 — Mutagen Project Skeleton (mock flush) ✅
 
 - **Deliverables**
-  - Crate `ah-mutagen-project` generating per-session `mutagen.yml` with sync entries per follower and ignores; start/flush/terminate mocked via harness hook emitting fence events.
+  - Crate `ah-mutagen-sync` generating per-session `mutagen.yml` with sync entries per follower and ignores; start/flush/terminate mocked via harness hook emitting fence events.
   - Integration with drivers to call mock flush before exec.
 - **Verification**
-  - Unit tests: generated YAML matches snapshots for sample fleets (linux-only, mixed OS); ignores list honored.
-  - Harness test: fence event emitted and observed before exec; fence timeout produces defined error path.
-  - Config override test: repo-specific ignores override defaults.
+  - [x] Unit tests: generated YAML matches snapshots for sample fleets (linux-only, mixed OS); ignores list honored.
+  - [x] Harness test: fence event emitted and observed before exec; fence timeout produces defined error path.
+  - [x] Config override test: repo-specific ignores override defaults.
+- **Implementation Details**
+  - Added comprehensive M6 verification tests in `crates/ah-mutagen-sync/tests/m6_project_skeleton_tests.rs` (14 tests covering all verification criteria).
+  - YAML snapshot tests verify exact output format for linux-only fleets (2 Linux VMs) and mixed-OS fleets (Linux + Darwin).
+  - MockFenceHarness implements harness hook pattern with atomic counters for fence event tracking; tests verify fence emission before exec and proper FlushTimeout error handling.
+  - Config override tests verify repo-specific ignores completely replace defaults, entry-specific ignores extend defaults, and custom sync options (mode, timeouts) are honored.
+  - Existing `ah-mutagen-sync` crate already provides all required functionality via `FleetSyncConfig`, `SyncEntry`, `MutagenConfig`, and `MutagenProject` types.
+- **Key Source Files**
+  - `crates/ah-mutagen-sync/tests/m6_project_skeleton_tests.rs` — M6 verification tests (14 tests)
+  - `crates/ah-mutagen-sync/src/yaml.rs` — YAML generation with per-follower entries
+  - `crates/ah-mutagen-sync/src/project.rs` — MutagenProject lifecycle (start/flush/terminate)
+  - `crates/ah-mutagen-sync/src/config.rs` — FleetSyncConfig, SyncEntry, MutagenConfig
+  - `crates/ah-mutagen-sync/src/error.rs` — MutagenSyncError including FlushTimeout
 
 ## M7 — run-everywhere Scheduler (mock exec)
 
