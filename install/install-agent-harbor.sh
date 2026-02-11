@@ -442,7 +442,7 @@ main() {
   info "Run 'ah --help' to get started"
 }
 
-# Run main if executed directly
-if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
+# Run main if executed directly (works with both file execution and pipe from curl)
+if [[ -z "${BASH_SOURCE[0]:-}" ]] || [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
   main "$@"
 fi
