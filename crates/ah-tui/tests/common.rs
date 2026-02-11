@@ -8,12 +8,14 @@ use std::io::Write;
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
-use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild, TaskExecution, TaskState};
+use ah_domain_types::{
+    AgentChoice, AgentSoftware, AgentSoftwareBuild, TaskExecution, TaskState, ToolStatus,
+};
 use ah_tui::tui_config::TuiConfig;
 use ah_tui::view_model::task_execution::{
     TaskCardType, TaskExecutionViewModel, TaskMetadataViewModel,
 };
-use ah_tui::view_model::TaskExecutionFocusState;
+use ah_tui::view_model::{AgentActivityRow, TaskExecutionFocusState};
 
 use ah_core::{
     BranchesEnumerator, DefaultWorkspaceTermsEnumerator, MockWorkspaceTermsEnumerator,
@@ -391,6 +393,107 @@ pub fn make_minimal_task_cards(
                 card_type: TaskCardType::Active {
                     activity_entries: vec![],
                     pause_delete_buttons: String::new(),
+                },
+                recent_output: vec![],
+                arena: None,
+                launch_command: None,
+                focus_element: TaskExecutionFocusState::None,
+                needs_redraw: false,
+            }))
+        })
+        .collect()
+}
+
+/// Create task cards pre-populated with realistic activity entries.
+///
+/// Each card gets a mix of `AgentThought`, `ToolUse`, and `AgentEdit` rows
+/// that contain emoji prefixes (💭, 🔧, 📝) matching what the real
+/// dashboard renders. This exercises display-width-aware truncation and
+/// the buffer diff path when activity text changes between frames.
+///
+/// `activity_per_card` controls how many activity entries each card receives.
+#[allow(dead_code)]
+pub fn make_task_cards_with_activity(
+    count: usize,
+    activity_per_card: usize,
+) -> Vec<Arc<Mutex<TaskExecutionViewModel>>> {
+    (0..count)
+        .map(|i| {
+            let agent_choice = AgentChoice {
+                agent: AgentSoftwareBuild {
+                    software: AgentSoftware::Codex,
+                    version: "latest".to_string(),
+                },
+                model: "gpt-5".to_string(),
+                count: 1,
+                settings: HashMap::new(),
+                display_name: Some("GPT-5".to_string()),
+                acp_stdio_launch_command: None,
+            };
+
+            // Build a repeating cycle of activity types.
+            let mut activity_entries = Vec::with_capacity(activity_per_card);
+            for j in 0..activity_per_card {
+                let entry = match j % 3 {
+                    0 => AgentActivityRow::AgentThought {
+                        thought: format!("Analyzing module {} for task {}", j, i),
+                    },
+                    1 => AgentActivityRow::ToolUse {
+                        tool_name: "sed".to_string(),
+                        tool_execution_id: format!("exec-{i}-{j}"),
+                        last_line: Some(format!("editing file_{j}.rs permissions")),
+                        completed: j % 2 == 0,
+                        status: if j % 2 == 0 {
+                            ToolStatus::Completed
+                        } else {
+                            ToolStatus::Started
+                        },
+                        pipeline: None,
+                    },
+                    2 => AgentActivityRow::AgentEdit {
+                        file_path: format!("src/module_{j}.rs"),
+                        lines_added: j + 1,
+                        lines_removed: j.saturating_sub(1),
+                        description: Some(format!("refactor module {j}")),
+                    },
+                    _ => unreachable!(),
+                };
+                activity_entries.push(entry);
+            }
+
+            let task = TaskExecution {
+                id: format!("task-{:04}", i),
+                repository: "test-repo".to_string(),
+                branch: "main".to_string(),
+                agents: vec![agent_choice.clone()],
+                state: TaskState::Running,
+                timestamp: "2026-01-01T00:00:00Z".to_string(),
+                activity: vec![],
+                delivery_status: vec![],
+            };
+
+            let metadata = TaskMetadataViewModel {
+                repository: task.repository.clone(),
+                branch: task.branch.clone(),
+                models: vec![agent_choice],
+                state: TaskState::Running,
+                timestamp: "00:00".to_string(),
+                delivery_indicators: String::new(),
+            };
+
+            // Height approximation: header (3) + activity lines + status (1).
+            let height = (3 + activity_entries.len() + 1).min(20) as u16;
+
+            Arc::new(Mutex::new(TaskExecutionViewModel {
+                id: task.id.clone(),
+                task,
+                title: format!("Task {} — activity test 🔧📝", i),
+                metadata,
+                info: Default::default(),
+                height,
+                card_type: TaskCardType::Active {
+                    activity_entries,
+                    pause_delete_buttons: "Pause | Delete".to_string(),
                 },
                 recent_output: vec![],
                 arena: None,

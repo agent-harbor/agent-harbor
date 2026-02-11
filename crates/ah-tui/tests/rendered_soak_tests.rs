@@ -24,6 +24,7 @@
 mod common;
 mod support;
 
+use ah_domain_types::TaskState;
 use ah_tui::settings::KeyboardOperation;
 use ah_tui::theme::Theme;
 use ah_tui::view::ViewCache;
@@ -32,9 +33,13 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use proptest::prelude::*;
 use ratatui::layout::Rect;
 
-use support::buffer_invariants::assert_buffer_invariants;
+use support::buffer_invariants::{
+    assert_buffer_invariants, assert_multiframe_buffer_invariants, check_border_integrity,
+    check_no_orphan_status_indicators,
+};
 use support::dashboard_render::{
-    render_dashboard_buffer, render_dashboard_buffer_with_cache, DASHBOARD_VIEWPORTS,
+    render_dashboard_buffer, render_dashboard_buffer_with_cache, PersistentTerminal,
+    DASHBOARD_VIEWPORTS,
 };
 use support::proptest_strategies::{
     arb_adversarial_char, arb_key_event, arb_modal_state, arb_mouse_action, arb_viewport,
@@ -717,6 +722,447 @@ proptest! {
             );
         }
 
+        assert_draft_focus_valid(&vm);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Draft visibility toggle stress: rapidly alternate between DraftTask and
+// ExistingTask focus to toggle `show_drafts` on/off.
+// ---------------------------------------------------------------------------
+
+proptest! {
+    #![proptest_config(soak_config())]
+
+    /// Soak: populate task cards, then rapidly toggle between DraftTask(0) focus
+    /// (which shows the draft section) and ExistingTask(0) focus (which may
+    /// collapse drafts), rendering after each toggle. Verifies that layout
+    /// transitions don't leave stale content in regions that change ownership.
+    #[test]
+    fn soak_rendered_draft_visibility_toggle(
+        (width, height) in arb_viewport(),
+        toggle_count in 10usize..=40usize,
+        task_count in 3usize..=12usize,
+    ) {
+        let theme = Theme::default();
+        let mut vm = common::build_view_model();
+        let mut cache = ViewCache::default();
+
+        // Populate with task cards so that draft visibility actually toggles
+        // (when focus is on ExistingTask and we're past the first grid row,
+        // drafts collapse).
+        vm.task_cards = common::make_minimal_task_cards(task_count);
+
+        // Prime render
+        render_and_check(
+            &mut vm, width, height, &theme, &mut cache,
+            "soak_rendered_draft_visibility_toggle prime",
+        );
+
+        for i in 0..toggle_count {
+            if i % 2 == 0 {
+                // Focus draft card (shows drafts)
+                vm.change_focus(DashboardFocusState::DraftTask(0));
+            } else {
+                // Focus existing task (may collapse drafts)
+                let idx = i.min(task_count.saturating_sub(1));
+                vm.change_focus(DashboardFocusState::ExistingTask(idx));
+            }
+
+            vm.needs_redraw = true;
+            let buffer = render_dashboard_buffer_with_cache(
+                &mut vm, width, height, &theme, &mut cache,
+            );
+            assert_buffer_invariants(
+                &buffer,
+                &format!("soak_rendered_draft_visibility_toggle toggle #{i}"),
+            );
+
+            // When draft is visible (even toggles), the top rows belong to the
+            // draft card — no task status indicators should be there. The draft
+            // card occupies approximately the first `card.height` rows.
+            if i % 2 == 0 {
+                if let Some(card) = vm.draft_cards.first() {
+                    let draft_region = Rect {
+                        x: 0,
+                        y: 0,
+                        width,
+                        height: card.height.min(height),
+                    };
+                    let orphans = check_no_orphan_status_indicators(
+                        &buffer, Some(draft_region),
+                    );
+                    assert!(
+                        orphans.is_empty(),
+                        "Orphan status indicators in draft region after toggle #{i}: {:?}",
+                        orphans,
+                    );
+                }
+            }
+        }
+
+        assert_focus_valid(&vm);
+        assert_draft_focus_valid(&vm);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Status animation stress: rapidly change task states and verify no status
+// indicators leak into the draft card area.
+// ---------------------------------------------------------------------------
+
+proptest! {
+    #![proptest_config(soak_config())]
+
+    /// Soak: create task cards with rapidly changing status (Running → Paused →
+    /// Running → Completed) while focus alternates between draft and task.
+    /// Renders after each state change and checks that task status indicator
+    /// characters don't appear in the draft card region.
+    #[test]
+    fn soak_rendered_status_animation_stress(
+        (width, height) in arb_viewport(),
+        state_transitions in proptest::collection::vec(
+            prop_oneof![
+                Just(TaskState::Running),
+                Just(TaskState::Paused),
+                Just(TaskState::Completed),
+                Just(TaskState::Stopping),
+            ],
+            10..40
+        ),
+    ) {
+        let theme = Theme::default();
+        let mut vm = common::build_view_model();
+        let mut cache = ViewCache::default();
+
+        // Create a small grid of task cards
+        vm.task_cards = common::make_minimal_task_cards(4);
+
+        // Prime render
+        render_and_check(
+            &mut vm, width, height, &theme, &mut cache,
+            "soak_rendered_status_animation_stress prime",
+        );
+
+        for (i, new_state) in state_transitions.iter().enumerate() {
+            // Mutate the state of the first task card
+            if let Ok(mut card) = vm.task_cards[0].lock() {
+                card.task.state = *new_state;
+                card.metadata.state = *new_state;
+            }
+
+            // Alternate focus between draft and task every 3 transitions
+            if i % 3 == 0 {
+                vm.change_focus(DashboardFocusState::DraftTask(0));
+            } else {
+                vm.change_focus(DashboardFocusState::ExistingTask(0));
+            }
+
+            vm.needs_redraw = true;
+            let buffer = render_dashboard_buffer_with_cache(
+                &mut vm, width, height, &theme, &mut cache,
+            );
+            assert_buffer_invariants(
+                &buffer,
+                &format!(
+                    "soak_rendered_status_animation_stress transition #{i} to {:?}",
+                    new_state,
+                ),
+            );
+
+            // When focus is on draft, verify no orphan indicators in draft area
+            if i % 3 == 0 {
+                if let Some(card) = vm.draft_cards.first() {
+                    let draft_region = Rect {
+                        x: 0,
+                        y: 0,
+                        width,
+                        height: card.height.min(height),
+                    };
+                    let orphans = check_no_orphan_status_indicators(
+                        &buffer, Some(draft_region),
+                    );
+                    assert!(
+                        orphans.is_empty(),
+                        "Orphan status indicators in draft region during status \
+                         animation at transition #{i} (state={:?}): {:?}",
+                        new_state, orphans,
+                    );
+                }
+            }
+        }
+
+        assert_focus_valid(&vm);
+        assert_draft_focus_valid(&vm);
+    }
+}
+
+// ===========================================================================
+// Multi-frame persistent-Terminal tests
+//
+// These tests create a **single** `PersistentTerminal` and call `draw()`
+// multiple times, exercising ratatui's double-buffering diff mechanism.
+// The existing soak tests above create a fresh `Terminal` per render, which
+// means the diff path (only sending changed cells) is never exercised —
+// bugs where stale cells survive a partial frame update are invisible.
+// ===========================================================================
+
+// ---------------------------------------------------------------------------
+// MFK: Multi-frame key sequence — persistent Terminal, random keys
+// ---------------------------------------------------------------------------
+
+proptest! {
+    #![proptest_config(soak_config())]
+
+    /// Multi-frame soak: create a single persistent Terminal, pump random key
+    /// events, and render every 5 events via the diff path. Buffer invariants
+    /// and border integrity are checked after each draw.
+    #[test]
+    fn soak_multiframe_key_sequence(
+        (width, height) in arb_viewport(),
+        keys in proptest::collection::vec(arb_key_event(), 10..80)
+    ) {
+        let theme = Theme::default();
+        let mut vm = common::build_view_model();
+        let mut term = PersistentTerminal::new(width, height);
+
+        // Prime render — establishes the baseline buffer for diff.
+        term.draw(&mut vm, &theme);
+        assert_multiframe_buffer_invariants(&term.buffer(), "soak_multiframe_key_sequence prime");
+
+        for (i, key) in keys.iter().enumerate() {
+            let _ = vm.handle_key_event(*key);
+
+            if (i + 1) % 5 == 0 {
+                term.draw(&mut vm, &theme);
+                let buffer = term.buffer();
+                assert_multiframe_buffer_invariants(
+                    &buffer,
+                    &format!("soak_multiframe_key_sequence event #{}", i + 1),
+                );
+
+                // Verify border integrity on rendered card areas.
+                let card_areas = vm.last_rendered_task_card_areas.clone();
+                let border_violations = check_border_integrity(&buffer, &card_areas);
+                assert!(
+                    border_violations.is_empty(),
+                    "Border integrity violations at event #{}: {:?}",
+                    i + 1, border_violations,
+                );
+            }
+        }
+
+        assert_focus_valid(&vm);
+        assert_draft_focus_valid(&vm);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// MFL: Multi-frame layout transitions — toggle draft visibility
+// ---------------------------------------------------------------------------
+
+proptest! {
+    #![proptest_config(soak_config())]
+
+    /// Multi-frame soak: toggle between DraftTask and ExistingTask focus on a
+    /// persistent Terminal, rendering after each toggle. The layout shift
+    /// (draft section appears/disappears) exercises the diff in regions that
+    /// change ownership between frames.
+    #[test]
+    fn soak_multiframe_layout_transitions(
+        (width, height) in arb_viewport(),
+        toggle_count in 10usize..=40usize,
+        task_count in 3usize..=12usize,
+    ) {
+        let theme = Theme::default();
+        let mut vm = common::build_view_model();
+        let mut term = PersistentTerminal::new(width, height);
+
+        vm.task_cards = common::make_minimal_task_cards(task_count);
+
+        // Prime render.
+        term.draw(&mut vm, &theme);
+        assert_multiframe_buffer_invariants(&term.buffer(), "soak_multiframe_layout_transitions prime");
+
+        for i in 0..toggle_count {
+            if i % 2 == 0 {
+                // Focus draft card (shows draft section).
+                vm.change_focus(DashboardFocusState::DraftTask(0));
+            } else {
+                // Focus existing task (may collapse drafts).
+                let idx = i.min(task_count.saturating_sub(1));
+                vm.change_focus(DashboardFocusState::ExistingTask(idx));
+            }
+
+            vm.needs_redraw = true;
+            term.draw(&mut vm, &theme);
+            let buffer = term.buffer();
+            assert_multiframe_buffer_invariants(
+                &buffer,
+                &format!("soak_multiframe_layout_transitions toggle #{i}"),
+            );
+
+            // Verify card borders after layout shift.
+            let card_areas = vm.last_rendered_task_card_areas.clone();
+            let border_violations = check_border_integrity(&buffer, &card_areas);
+            assert!(
+                border_violations.is_empty(),
+                "Border integrity violations after layout toggle #{i}: {:?}",
+                border_violations,
+            );
+        }
+
+        assert_focus_valid(&vm);
+        assert_draft_focus_valid(&vm);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// MFS: Multi-frame task state churn — mutate task states between renders
+// ---------------------------------------------------------------------------
+
+proptest! {
+    #![proptest_config(soak_config())]
+
+    /// Multi-frame soak: mutate task card states (Running → Paused →
+    /// Completed → Running) between renders on a persistent Terminal. The
+    /// status indicator region changes on each state transition; the diff
+    /// must not leave stale status characters in the gap between the old
+    /// and new indicator positions.
+    #[test]
+    fn soak_multiframe_task_state_churn(
+        (width, height) in arb_viewport(),
+        state_transitions in proptest::collection::vec(
+            prop_oneof![
+                Just(TaskState::Running),
+                Just(TaskState::Paused),
+                Just(TaskState::Completed),
+                Just(TaskState::Stopping),
+            ],
+            10..40
+        ),
+        task_count in 3usize..=8usize,
+    ) {
+        let theme = Theme::default();
+        let mut vm = common::build_view_model();
+        let mut term = PersistentTerminal::new(width, height);
+
+        vm.task_cards = common::make_minimal_task_cards(task_count);
+        vm.change_focus(DashboardFocusState::ExistingTask(0));
+
+        // Prime render.
+        term.draw(&mut vm, &theme);
+        assert_multiframe_buffer_invariants(&term.buffer(), "soak_multiframe_task_state_churn prime");
+
+        for (i, new_state) in state_transitions.iter().enumerate() {
+            // Mutate the state of the card at index (i % task_count) to
+            // spread changes across multiple cards.
+            let target = i % task_count;
+            if let Ok(mut card) = vm.task_cards[target].lock() {
+                card.task.state = *new_state;
+                card.metadata.state = *new_state;
+                card.needs_redraw = true;
+            }
+
+            vm.needs_redraw = true;
+            term.draw(&mut vm, &theme);
+            let buffer = term.buffer();
+            assert_multiframe_buffer_invariants(
+                &buffer,
+                &format!(
+                    "soak_multiframe_task_state_churn transition #{i} card[{target}]→{:?}",
+                    new_state,
+                ),
+            );
+
+            // Verify border integrity — state changes should not damage borders.
+            let card_areas = vm.last_rendered_task_card_areas.clone();
+            let border_violations = check_border_integrity(&buffer, &card_areas);
+            assert!(
+                border_violations.is_empty(),
+                "Border violations after state churn #{i}: {:?}",
+                border_violations,
+            );
+        }
+
+        assert_focus_valid(&vm);
+        assert_draft_focus_valid(&vm);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// MFA: Multi-frame activity growth — incrementally add activity entries
+// ---------------------------------------------------------------------------
+
+proptest! {
+    #![proptest_config(soak_config())]
+
+    /// Multi-frame soak: start with task cards that have populated activity
+    /// entries, then incrementally add more activity between renders on a
+    /// persistent Terminal. Growing content must not leave stale cells from
+    /// shorter prior activity text in the diff.
+    #[test]
+    fn soak_multiframe_activity_growth(
+        (width, height) in arb_viewport(),
+        growth_steps in 5usize..=20usize,
+        task_count in 2usize..=6usize,
+    ) {
+        use ah_tui::view_model::AgentActivityRow;
+
+        let theme = Theme::default();
+        let mut vm = common::build_view_model();
+        let mut term = PersistentTerminal::new(width, height);
+
+        // Start with cards that already have some activity.
+        vm.task_cards = common::make_task_cards_with_activity(task_count, 2);
+        vm.change_focus(DashboardFocusState::ExistingTask(0));
+
+        // Prime render.
+        term.draw(&mut vm, &theme);
+        assert_multiframe_buffer_invariants(&term.buffer(), "soak_multiframe_activity_growth prime");
+
+        for step in 0..growth_steps {
+            // Add a new activity entry to each card.
+            for card_arc in &vm.task_cards {
+                if let Ok(mut card) = card_arc.lock() {
+                    if let ah_tui::view_model::TaskCardType::Active {
+                        ref mut activity_entries,
+                        ..
+                    } = card.card_type
+                    {
+                        activity_entries.push(AgentActivityRow::AgentThought {
+                            thought: format!(
+                                "Step {step}: analyzing deeper patterns in the codebase"
+                            ),
+                        });
+                        // Cap at 10 entries to avoid unbounded growth.
+                        while activity_entries.len() > 10 {
+                            activity_entries.remove(0);
+                        }
+                    }
+                    card.needs_redraw = true;
+                }
+            }
+
+            vm.needs_redraw = true;
+            term.draw(&mut vm, &theme);
+            let buffer = term.buffer();
+            assert_multiframe_buffer_invariants(
+                &buffer,
+                &format!("soak_multiframe_activity_growth step #{step}"),
+            );
+
+            // Verify border integrity after activity growth.
+            let card_areas = vm.last_rendered_task_card_areas.clone();
+            let border_violations = check_border_integrity(&buffer, &card_areas);
+            assert!(
+                border_violations.is_empty(),
+                "Border violations after activity growth step #{step}: {:?}",
+                border_violations,
+            );
+        }
+
+        assert_focus_valid(&vm);
         assert_draft_focus_valid(&vm);
     }
 }
