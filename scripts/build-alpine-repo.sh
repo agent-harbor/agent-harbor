@@ -332,9 +332,11 @@ for ARCH_DIR in "${OUTPUT_DIR}/${ALPINE_VERSION}/main"/*/; do
   if [[ "${HAVE_APK_TOOLS}" == "true" ]]; then
     # Use apk-tools native index generation
     # Note: apk index requires the packages to be in the current directory or uses absolute paths
+    # --allow-untrusted is needed because nfpm-built packages may have embedded signatures
+    # that are not trusted by the apk tools in the build environment
     (
       cd "${ARCH_DIR}"
-      apk index -o APKINDEX.unsigned.tar.gz ./*.apk
+      apk index --allow-untrusted -o APKINDEX.unsigned.tar.gz ./*.apk
     )
   else
     # Manual index generation using tar
