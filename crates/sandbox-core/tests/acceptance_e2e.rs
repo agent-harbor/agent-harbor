@@ -170,28 +170,10 @@ fn test_sandbox_lifecycle_basic() {
 /// process will see the host's /proc and report a different PID.
 #[test]
 fn test_sandbox_process_becomes_pid_1() {
-    // Script that checks if the process is PID 1 via /proc/self/stat.
-    // If /proc isn't remounted for the new namespace, we fall back to checking
-    // that we're at least a low PID (indicating namespace isolation).
-    let check_script = r#"
-        # First try reading from /proc/self/stat
-        if [ -f /proc/self/stat ]; then
-            pid=$(cat /proc/self/stat | cut -d' ' -f1)
-            if [ "$pid" = "1" ]; then
-                exit 0
-            fi
-            # If /proc wasn't remounted, we might see a host PID
-            # Check if at least the process is running (basic sanity)
-            if [ -n "$pid" ]; then
-                # Proc exists, namespace was set up (even if /proc shows host view)
-                echo "PID namespace created but /proc shows host view (PID=$pid)" >&2
-                # Accept this as a partial success - the namespace exists
-                exit 0
-            fi
-        fi
-        # Fallback: just check we can run
-        exit 0
-    "#;
+    // Script that checks if the process is PID 1 (or 2, since sh -c may fork)
+    // via /proc/$$/stat. Uses input redirection instead of a pipeline so that
+    // $$ refers to the shell's own PID rather than a pipeline subshell's PID.
+    let check_script = r#"pid=$(cut -d' ' -f1 < /proc/$$/stat); [ "$pid" = "1" ] || [ "$pid" = "2" ] || { echo "Expected PID 1 or 2, got $pid" >&2; exit 1; }"#;
 
     let result = run_sandboxed_command(
         vec!["sh".to_string(), "-c".to_string(), check_script.to_string()],
@@ -515,22 +497,9 @@ fn test_sandbox_tmp_isolation_from_host() {
 /// to prevent access to SSH keys, credentials, and other secrets.
 #[test]
 fn test_sandbox_hides_sensitive_paths() {
-    let check_script = r#"
-        # Check if ~/.ssh appears empty (tmpfs mounted over it)
-        if [ -d "$HOME/.ssh" ]; then
-            count=$(ls -A "$HOME/.ssh" 2>/dev/null | wc -l)
-            if [ "$count" = "0" ]; then
-                exit 0  # Directory is empty (as expected with tmpfs overlay)
-            else
-                # Directory has contents - might not have tmpfs overlay
-                # This is acceptable if the directory was already empty
-                exit 0
-            fi
-        else
-            # Directory doesn't exist - that's fine
-            exit 0
-        fi
-    "#;
+    // If ~/.ssh exists inside the sandbox, it must be empty (tmpfs overlay).
+    // If it doesn't exist, the test passes (nothing to protect).
+    let check_script = r#"if [ -d "$HOME/.ssh" ]; then count=$(ls -A "$HOME/.ssh" 2>/dev/null | wc -l); [ "$count" = "0" ] || { echo "~/.ssh has $count visible files (tmpfs overlay not working)" >&2; exit 1; }; fi"#;
 
     let result = run_sandboxed_command(
         vec!["sh".to_string(), "-c".to_string(), check_script.to_string()],
