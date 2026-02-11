@@ -506,11 +506,18 @@ fn render_task_info_modal(
     // Hint bar at the bottom (fixed position) - make "Esc" clickable
     let hint_y = inner_area.y + inner_area.height.saturating_sub(1);
     let hint_spans = vec![
+        // Close modal
         Span::styled(
             "Esc",
             Style::default().fg(theme.primary).add_modifier(Modifier::BOLD),
         ),
-        Span::styled(" close", Style::default().fg(theme.text)),
+        Span::styled(" close  ", Style::default().fg(theme.text)),
+        // Copy working directory shortcut
+        Span::styled(
+            "c",
+            Style::default().fg(theme.primary).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(" copy working dir", Style::default().fg(theme.text)),
     ];
 
     let hint_line = Line::from(hint_spans);
