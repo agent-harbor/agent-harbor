@@ -90,9 +90,12 @@ impl AgentHandle {
         &self.config_path
     }
 
-    /// Take stdin for ACP communication
+    /// Take stdin for ACP communication (synchronous version).
     ///
     /// This method can only be called once. Subsequent calls will return None.
+    ///
+    /// **NOTE:** This method uses `block_in_place` and CANNOT be called from within
+    /// a `LocalSet`. Use `stdin_async()` if you need to call from a LocalSet context.
     ///
     /// # Returns
     /// `Some(ChildStdin)` if stdin is available, `None` if it has already been taken
@@ -117,9 +120,37 @@ impl AgentHandle {
         })
     }
 
-    /// Take stdout for ACP communication
+    /// Take stdin for ACP communication (async version).
     ///
     /// This method can only be called once. Subsequent calls will return None.
+    ///
+    /// This is the async-safe version that can be called from any async context,
+    /// including inside a `LocalSet`.
+    ///
+    /// # Returns
+    /// `Some(ChildStdin)` if stdin is available, `None` if it has already been taken
+    pub async fn stdin_async(&self) -> Option<ChildStdin> {
+        let mut inner = self.inner.lock().await;
+
+        if inner.stdin_taken {
+            debug!("Stdin already taken");
+            return None;
+        }
+
+        inner.stdin_taken = true;
+        if let Some(ref mut child) = inner.child {
+            child.stdin.take()
+        } else {
+            None
+        }
+    }
+
+    /// Take stdout for ACP communication (synchronous version).
+    ///
+    /// This method can only be called once. Subsequent calls will return None.
+    ///
+    /// **NOTE:** This method uses `block_in_place` and CANNOT be called from within
+    /// a `LocalSet`. Use `stdout_async()` if you need to call from a LocalSet context.
     ///
     /// # Returns
     /// `Some(ChildStdout)` if stdout is available, `None` if it has already been taken
@@ -142,6 +173,31 @@ impl AgentHandle {
                 }
             })
         })
+    }
+
+    /// Take stdout for ACP communication (async version).
+    ///
+    /// This method can only be called once. Subsequent calls will return None.
+    ///
+    /// This is the async-safe version that can be called from any async context,
+    /// including inside a `LocalSet`.
+    ///
+    /// # Returns
+    /// `Some(ChildStdout)` if stdout is available, `None` if it has already been taken
+    pub async fn stdout_async(&self) -> Option<ChildStdout> {
+        let mut inner = self.inner.lock().await;
+
+        if inner.stdout_taken {
+            debug!("Stdout already taken");
+            return None;
+        }
+
+        inner.stdout_taken = true;
+        if let Some(ref mut child) = inner.child {
+            child.stdout.take()
+        } else {
+            None
+        }
     }
 
     /// Check if the agent process is still running

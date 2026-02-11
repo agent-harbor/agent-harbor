@@ -32,7 +32,7 @@ fn scenarios_dir() -> PathBuf {
 /// the NetworkIsolated sandbox profile is used.
 ///
 /// Reference: T16.5 from test-agentfs-sandbox.sh
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn test_network_isolation() {
     let caps = TestFilesystemCapabilities::detect();
     caps.log_capabilities();
@@ -101,7 +101,7 @@ async fn test_network_isolation() {
 /// is correctly blocked when sandbox is enabled.
 ///
 /// Reference: T16.6 from test-agentfs-sandbox.sh
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn test_secrets_protection() {
     let caps = TestFilesystemCapabilities::detect();
 
@@ -158,7 +158,7 @@ async fn test_secrets_protection() {
 ///
 /// This test verifies that sandbox isolation works correctly regardless
 /// of the working copy mode being used.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn test_sandbox_with_working_copy_modes() {
     let caps = TestFilesystemCapabilities::detect();
 
@@ -213,7 +213,7 @@ async fn test_sandbox_with_working_copy_modes() {
 ///
 /// This test verifies that when sandbox is disabled, no restrictions
 /// are applied (baseline behavior).
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn test_disabled_sandbox_allows_all() {
     let _caps = TestFilesystemCapabilities::detect();
 

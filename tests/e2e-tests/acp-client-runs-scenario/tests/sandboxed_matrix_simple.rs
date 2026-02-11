@@ -25,7 +25,7 @@ fn scenarios_dir() -> PathBuf {
 ///
 /// This test verifies that a basic text-only scenario produces consistent
 /// results across all available working copy modes.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn test_simple_text_across_working_copy_modes() {
     let caps = TestFilesystemCapabilities::detect();
     caps.log_capabilities();
@@ -62,12 +62,14 @@ async fn test_simple_text_across_working_copy_modes() {
         }
     };
 
+    // Print detailed results for debugging
     info!("{}", results.detailed_report());
 
     // At least one mode should pass
     assert!(
         results.has_passes() || results.skipped_count() == results.cells.len(),
-        "At least one mode should pass or all should be skipped"
+        "At least one mode should pass or all should be skipped: {}",
+        results.detailed_report()
     );
 
     // No hard failures (skips are OK)
@@ -81,7 +83,7 @@ async fn test_simple_text_across_working_copy_modes() {
 /// Test simple scenario with different sandbox profiles.
 ///
 /// This test verifies that scenarios work with and without sandbox enabled.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn test_simple_with_sandbox_profiles() {
     let caps = TestFilesystemCapabilities::detect();
 
@@ -128,7 +130,7 @@ async fn test_simple_with_sandbox_profiles() {
 ///
 /// This test verifies that different working copy modes produce similar
 /// event sequences for the same scenario.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn test_event_parity_across_modes() {
     let caps = TestFilesystemCapabilities::detect();
 
