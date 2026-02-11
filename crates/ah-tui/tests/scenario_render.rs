@@ -5,6 +5,7 @@
 
 use ah_test_scenarios::Scenario;
 use ah_tui::create_test_terminal;
+use std::path::{Path, PathBuf};
 
 /// Verifies basic scenario renders test content correctly.
 #[test]
@@ -47,19 +48,7 @@ fn test_initial_render_from_minimal_scenario() -> anyhow::Result<()> {
 async fn test_tui_initial_screen_golden() -> anyhow::Result<()> {
     use tui_testing::*;
 
-    // Get the path to the built ah CLI binary
-    let binary_path = std::env::current_exe()?
-        .parent()
-        .unwrap() // target/debug/deps
-        .parent()
-        .unwrap() // target/debug
-        .parent()
-        .unwrap() // target
-        .parent()
-        .unwrap() // project root
-        .join("target")
-        .join("debug")
-        .join(if cfg!(windows) { "ah.exe" } else { "ah" });
+    let binary_path = resolve_ah_cli_binary()?;
 
     // Create a test runner for the ah CLI binary with dashboard command
     let mut runner = TestedTerminalProgram::new(binary_path.to_string_lossy().as_ref())
@@ -97,19 +86,7 @@ async fn test_tui_initial_screen_golden() -> anyhow::Result<()> {
 async fn test_tui_interaction_scenario() -> anyhow::Result<()> {
     use tui_testing::*;
 
-    // Get the path to the built ah CLI binary
-    let binary_path = std::env::current_exe()?
-        .parent()
-        .unwrap() // target/debug/deps
-        .parent()
-        .unwrap() // target/debug
-        .parent()
-        .unwrap() // target
-        .parent()
-        .unwrap() // project root
-        .join("target")
-        .join("debug")
-        .join(if cfg!(windows) { "ah.exe" } else { "ah" });
+    let binary_path = resolve_ah_cli_binary()?;
 
     // Create a test runner for the ah CLI binary with dashboard command
     let mut runner = TestedTerminalProgram::new(binary_path.to_string_lossy().as_ref())
@@ -236,6 +213,53 @@ fn normalize_screen_content(content: &str) -> String {
         .to_string();
 
     normalized
+}
+
+fn resolve_ah_cli_binary() -> anyhow::Result<PathBuf> {
+    let binary_name = if cfg!(windows) { "ah.exe" } else { "ah" };
+    let mut candidates: Vec<PathBuf> = Vec::new();
+
+    if let Some(path) = std::env::var_os("AH_CLI_BINARY") {
+        candidates.push(PathBuf::from(path));
+    }
+
+    if let Some(path) = std::env::var_os("CARGO_BIN_EXE_ah") {
+        candidates.push(PathBuf::from(path));
+    }
+
+    // Cargo sets this to `.../crates/ah-tui`; the workspace root is two levels up.
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    if let Some(workspace_root) = manifest_dir.parent().and_then(|p| p.parent()) {
+        candidates.push(workspace_root.join("target").join("debug").join(binary_name));
+    }
+
+    if let Some(target_dir) = std::env::var_os("CARGO_TARGET_DIR") {
+        candidates.push(PathBuf::from(target_dir).join("debug").join(binary_name));
+    }
+
+    if let Some(path) = find_in_path(binary_name) {
+        candidates.push(path);
+    }
+
+    for candidate in &candidates {
+        if candidate.is_file() {
+            return Ok(candidate.clone());
+        }
+    }
+
+    let checked = candidates
+        .iter()
+        .map(|p| p.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    anyhow::bail!("Unable to locate ah CLI binary. Checked: {checked}");
+}
+
+fn find_in_path(binary_name: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    std::env::split_paths(&path_var)
+        .map(|dir| dir.join(binary_name))
+        .find(|candidate| candidate.is_file())
 }
 
 /// Read terminal updates until output appears quiescent for a short idle interval.
