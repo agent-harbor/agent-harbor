@@ -757,3 +757,289 @@ impl AgentExecutor {
         Ok(handle)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ah_rest_api_contract::{SandboxConfig, SandboxLimits, SandboxMode};
+
+    /// Verifies that an empty SandboxConfig produces no CLI arguments.
+    #[test]
+    fn test_sandbox_config_to_cli_args_empty_config() {
+        let config = SandboxConfig::default();
+        let args = AgentExecutor::sandbox_config_to_cli_args(&config);
+        assert!(args.is_empty(), "Default config should produce no args");
+    }
+
+    /// Verifies that `allow_network: Some(true)` produces `--allow-network`.
+    #[test]
+    fn test_sandbox_config_to_cli_args_allow_network() {
+        let config = SandboxConfig {
+            allow_network: Some(true),
+            ..Default::default()
+        };
+        let args = AgentExecutor::sandbox_config_to_cli_args(&config);
+        assert_eq!(args, vec!["--allow-network"]);
+    }
+
+    /// Verifies that `allow_network: Some(false)` produces no args (false is the default).
+    #[test]
+    fn test_sandbox_config_to_cli_args_allow_network_false() {
+        let config = SandboxConfig {
+            allow_network: Some(false),
+            ..Default::default()
+        };
+        let args = AgentExecutor::sandbox_config_to_cli_args(&config);
+        assert!(
+            args.is_empty(),
+            "allow_network=false should produce no args"
+        );
+    }
+
+    /// Verifies that `containers: Some(true)` produces `--allow-containers`.
+    #[test]
+    fn test_sandbox_config_to_cli_args_containers() {
+        let config = SandboxConfig {
+            containers: Some(true),
+            ..Default::default()
+        };
+        let args = AgentExecutor::sandbox_config_to_cli_args(&config);
+        assert_eq!(args, vec!["--allow-containers"]);
+    }
+
+    /// Verifies that `vm: Some(true)` produces `--allow-kvm` (VM implies KVM support).
+    #[test]
+    fn test_sandbox_config_to_cli_args_vm() {
+        let config = SandboxConfig {
+            vm: Some(true),
+            ..Default::default()
+        };
+        let args = AgentExecutor::sandbox_config_to_cli_args(&config);
+        assert_eq!(args, vec!["--allow-kvm"]);
+    }
+
+    /// Verifies that `allow_kvm: Some(true)` without `vm` still produces `--allow-kvm`.
+    #[test]
+    fn test_sandbox_config_to_cli_args_allow_kvm_standalone() {
+        let config = SandboxConfig {
+            allow_kvm: Some(true),
+            ..Default::default()
+        };
+        let args = AgentExecutor::sandbox_config_to_cli_args(&config);
+        assert_eq!(args, vec!["--allow-kvm"]);
+    }
+
+    /// Verifies that `debug: Some(false)` produces `--no-debug`.
+    #[test]
+    fn test_sandbox_config_to_cli_args_no_debug() {
+        let config = SandboxConfig {
+            debug: Some(false),
+            ..Default::default()
+        };
+        let args = AgentExecutor::sandbox_config_to_cli_args(&config);
+        assert_eq!(args, vec!["--no-debug"]);
+    }
+
+    /// Verifies that `debug: Some(true)` produces no args (true is the default).
+    #[test]
+    fn test_sandbox_config_to_cli_args_debug_true() {
+        let config = SandboxConfig {
+            debug: Some(true),
+            ..Default::default()
+        };
+        let args = AgentExecutor::sandbox_config_to_cli_args(&config);
+        assert!(args.is_empty(), "debug=true should produce no args");
+    }
+
+    /// Verifies that `mode: Some(SandboxMode::Static)` produces `--sandbox-mode static`.
+    #[test]
+    fn test_sandbox_config_to_cli_args_static_mode() {
+        let config = SandboxConfig {
+            mode: Some(SandboxMode::Static),
+            ..Default::default()
+        };
+        let args = AgentExecutor::sandbox_config_to_cli_args(&config);
+        assert_eq!(args, vec!["--sandbox-mode", "static"]);
+    }
+
+    /// Verifies that `mode: Some(SandboxMode::Dynamic)` produces no args (Dynamic is default).
+    #[test]
+    fn test_sandbox_config_to_cli_args_dynamic_mode() {
+        let config = SandboxConfig {
+            mode: Some(SandboxMode::Dynamic),
+            ..Default::default()
+        };
+        let args = AgentExecutor::sandbox_config_to_cli_args(&config);
+        assert!(args.is_empty(), "dynamic mode should produce no args");
+    }
+
+    /// Verifies that blacklist_paths produces `--blacklist-path` for each path.
+    #[test]
+    fn test_sandbox_config_to_cli_args_blacklist_paths() {
+        let config = SandboxConfig {
+            blacklist_paths: vec![
+                "/home/user/.ssh".to_string(),
+                "/home/user/.gnupg".to_string(),
+            ],
+            ..Default::default()
+        };
+        let args = AgentExecutor::sandbox_config_to_cli_args(&config);
+        assert_eq!(
+            args,
+            vec![
+                "--blacklist-path",
+                "/home/user/.ssh",
+                "--blacklist-path",
+                "/home/user/.gnupg"
+            ]
+        );
+    }
+
+    /// Verifies that rw_paths produces `--rw-path` for each path.
+    #[test]
+    fn test_sandbox_config_to_cli_args_rw_paths() {
+        let config = SandboxConfig {
+            rw_paths: vec!["/home/user/project".to_string()],
+            ..Default::default()
+        };
+        let args = AgentExecutor::sandbox_config_to_cli_args(&config);
+        assert_eq!(args, vec!["--rw-path", "/home/user/project"]);
+    }
+
+    /// Verifies that overlay_paths produces `--overlay-path` for each path.
+    #[test]
+    fn test_sandbox_config_to_cli_args_overlay_paths() {
+        let config = SandboxConfig {
+            overlay_paths: vec!["/usr/local".to_string(), "/opt".to_string()],
+            ..Default::default()
+        };
+        let args = AgentExecutor::sandbox_config_to_cli_args(&config);
+        assert_eq!(
+            args,
+            vec!["--overlay-path", "/usr/local", "--overlay-path", "/opt"]
+        );
+    }
+
+    /// Verifies that tmpfs_size produces `--tmpfs-size`.
+    #[test]
+    fn test_sandbox_config_to_cli_args_tmpfs_size() {
+        let config = SandboxConfig {
+            tmpfs_size: Some("512m".to_string()),
+            ..Default::default()
+        };
+        let args = AgentExecutor::sandbox_config_to_cli_args(&config);
+        assert_eq!(args, vec!["--tmpfs-size", "512m"]);
+    }
+
+    /// Verifies that resource limits produce the correct CLI arguments.
+    #[test]
+    fn test_sandbox_config_to_cli_args_limits() {
+        let config = SandboxConfig {
+            limits: Some(SandboxLimits {
+                pids_max: Some(2048),
+                memory_max: Some("4G".to_string()),
+                memory_high: Some("2G".to_string()),
+                cpu_max: Some("160000 100000".to_string()),
+                io_max: Some("8:0 rbps=1048576".to_string()),
+            }),
+            ..Default::default()
+        };
+        let args = AgentExecutor::sandbox_config_to_cli_args(&config);
+        assert_eq!(
+            args,
+            vec![
+                "--pids-max",
+                "2048",
+                "--memory-max",
+                "4G",
+                "--memory-high",
+                "2G",
+                "--cpu-max",
+                "160000 100000",
+                "--io-max",
+                "8:0 rbps=1048576"
+            ]
+        );
+    }
+
+    /// Verifies that partial limits produce only the specified CLI arguments.
+    #[test]
+    fn test_sandbox_config_to_cli_args_partial_limits() {
+        let config = SandboxConfig {
+            limits: Some(SandboxLimits {
+                pids_max: Some(512),
+                memory_max: None,
+                memory_high: None,
+                cpu_max: None,
+                io_max: None,
+            }),
+            ..Default::default()
+        };
+        let args = AgentExecutor::sandbox_config_to_cli_args(&config);
+        assert_eq!(args, vec!["--pids-max", "512"]);
+    }
+
+    /// Verifies that a comprehensive config with all options produces correct CLI arguments.
+    #[test]
+    fn test_sandbox_config_to_cli_args_comprehensive() {
+        let config = SandboxConfig {
+            mode: Some(SandboxMode::Static),
+            debug: Some(false),
+            allow_network: Some(true),
+            containers: Some(true),
+            vm: Some(true),
+            allow_kvm: Some(true), // Redundant with vm, but should not duplicate --allow-kvm
+            rw_paths: vec!["/home/user/project".to_string()],
+            overlay_paths: vec!["/usr/local".to_string()],
+            blacklist_paths: vec!["/home/user/.ssh".to_string()],
+            tmpfs_size: Some("256m".to_string()),
+            limits: Some(SandboxLimits {
+                pids_max: Some(1024),
+                memory_max: Some("2G".to_string()),
+                memory_high: None,
+                cpu_max: None,
+                io_max: None,
+            }),
+            mmap_exec_policy: None,
+            mmap_exec_allowlist: Vec::new(),
+        };
+        let args = AgentExecutor::sandbox_config_to_cli_args(&config);
+
+        // Verify expected arguments are present
+        assert!(args.contains(&"--allow-network".to_string()));
+        assert!(args.contains(&"--allow-containers".to_string()));
+        assert!(args.contains(&"--allow-kvm".to_string()));
+        assert!(args.contains(&"--no-debug".to_string()));
+        assert!(args.contains(&"--sandbox-mode".to_string()));
+        assert!(args.contains(&"static".to_string()));
+        assert!(args.contains(&"--blacklist-path".to_string()));
+        assert!(args.contains(&"/home/user/.ssh".to_string()));
+        assert!(args.contains(&"--rw-path".to_string()));
+        assert!(args.contains(&"/home/user/project".to_string()));
+        assert!(args.contains(&"--overlay-path".to_string()));
+        assert!(args.contains(&"/usr/local".to_string()));
+        assert!(args.contains(&"--tmpfs-size".to_string()));
+        assert!(args.contains(&"256m".to_string()));
+        assert!(args.contains(&"--pids-max".to_string()));
+        assert!(args.contains(&"1024".to_string()));
+        assert!(args.contains(&"--memory-max".to_string()));
+        assert!(args.contains(&"2G".to_string()));
+
+        // When vm=true, --allow-kvm should appear exactly once (not duplicated)
+        let kvm_count = args.iter().filter(|&a| a == "--allow-kvm").count();
+        assert_eq!(kvm_count, 1, "--allow-kvm should appear exactly once");
+    }
+
+    /// Verifies that empty path lists produce no path-related arguments.
+    #[test]
+    fn test_sandbox_config_to_cli_args_empty_paths() {
+        let config = SandboxConfig {
+            rw_paths: vec![],
+            overlay_paths: vec![],
+            blacklist_paths: vec![],
+            ..Default::default()
+        };
+        let args = AgentExecutor::sandbox_config_to_cli_args(&config);
+        assert!(args.is_empty(), "Empty paths should produce no args");
+    }
+}
