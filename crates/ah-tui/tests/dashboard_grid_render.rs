@@ -7,6 +7,7 @@
 //! resulting ASCII output to guard against regressions in the dense grid layout.
 
 mod common;
+mod support;
 
 use std::io::Write;
 use std::sync::{Arc, Mutex};
@@ -14,45 +15,20 @@ use std::sync::{Arc, Mutex};
 use ah_core::SessionEvent;
 use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild, TaskExecution, TaskState};
 use ah_tui::theme::Theme;
-use ah_tui::view::{HitTestRegistry, ViewCache, render};
 use ah_tui::view_model::task_execution::{
     AgentActivityRow, TaskCardType, TaskExecutionViewModel, TaskMetadataViewModel,
 };
 use ah_tui::view_model::{DashboardFocusState, Msg, ViewModel};
 use chrono::Utc;
-use ratatui::Terminal;
-use ratatui::backend::TestBackend;
-use ratatui::buffer::Buffer;
 use serde_json::json;
+
+use support::dashboard_render::{framed_ascii, render_dashboard_buffer};
 
 fn make_settings() -> insta::Settings {
     let mut settings = insta::Settings::clone_current();
     settings.set_snapshot_suffix("");
     settings.set_snapshot_path("dashboard_grid_render");
     settings
-}
-
-fn framed_ascii(buffer: &ratatui::buffer::Buffer) -> String {
-    let w = buffer.area().width as usize;
-    let h = buffer.area().height as usize;
-    let mut ascii = String::new();
-    ascii.push('╔');
-    ascii.push_str(&"═".repeat(w));
-    ascii.push('╗');
-    ascii.push('\n');
-    for y in 0..h {
-        ascii.push('║');
-        for x in 0..w {
-            let cell = buffer.cell((x as u16, y as u16)).expect("cell in bounds");
-            ascii.push(cell.symbol().chars().next().unwrap_or(' '));
-        }
-        ascii.push('║');
-        ascii.push('\n');
-    }
-    ascii.push('╚');
-    ascii.push_str(&"═".repeat(w));
-    ascii.push('╝');
-    ascii
 }
 
 fn make_agent_choice() -> AgentChoice {
@@ -123,23 +99,6 @@ fn make_task_vm(index: usize, state: TaskState) -> TaskExecutionViewModel {
         focus_element: ah_tui::view_model::TaskExecutionFocusState::None,
         needs_redraw: false,
     }
-}
-
-fn render_dashboard_buffer(
-    view_model: &mut ViewModel,
-    width: u16,
-    height: u16,
-    theme: &Theme,
-) -> Buffer {
-    let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("terminal");
-    let mut cache = ViewCache::default();
-    let mut hits = HitTestRegistry::new();
-
-    terminal
-        .draw(|f| render(f, view_model, &mut cache, &mut hits, theme))
-        .expect("render");
-
-    terminal.backend().buffer().clone()
 }
 
 fn render_dashboard(view_model: &mut ViewModel, width: u16, height: u16, theme: &Theme) -> String {

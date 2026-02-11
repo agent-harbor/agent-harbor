@@ -4,6 +4,7 @@
 //! Regression tests for task launch defaults.
 
 mod common;
+mod support;
 
 use ah_core::{
     BranchesEnumerator, DefaultWorkspaceTermsEnumerator, RepositoriesEnumerator, SessionEvent,
@@ -15,16 +16,14 @@ use ah_rest_mock_client::MockRestClient;
 use ah_tui::settings::Settings;
 use ah_tui::theme::Theme;
 use ah_tui::tui_config::TuiConfig;
-use ah_tui::view::{HitTestRegistry, ViewCache, render};
 use ah_tui::view_model::{Msg, ViewModel};
-use ratatui::Terminal;
-use ratatui::backend::TestBackend;
-use ratatui::buffer::Buffer;
 use std::collections::HashMap;
 use std::io::Write;
 use std::sync::Arc;
 use tokio::sync::{broadcast, mpsc};
 use tokio::time::{Duration, timeout};
+
+use support::dashboard_render::{framed_ascii, render_dashboard_buffer};
 
 #[derive(Debug)]
 struct CapturingLaunchTaskManager {
@@ -575,39 +574,8 @@ fn build_view_model_with_task_manager(task_manager: Arc<dyn TaskManager>) -> Vie
     vm
 }
 
-fn framed_ascii(buffer: &Buffer) -> String {
-    let w = buffer.area().width as usize;
-    let h = buffer.area().height as usize;
-    let mut ascii = String::new();
-    ascii.push('╔');
-    ascii.push_str(&"═".repeat(w));
-    ascii.push('╗');
-    ascii.push('\n');
-    for y in 0..h {
-        ascii.push('║');
-        for x in 0..w {
-            let cell = buffer.cell((x as u16, y as u16)).expect("cell in bounds");
-            ascii.push(cell.symbol().chars().next().unwrap_or(' '));
-        }
-        ascii.push('║');
-        ascii.push('\n');
-    }
-    ascii.push('╚');
-    ascii.push_str(&"═".repeat(w));
-    ascii.push('╝');
-    ascii
-}
-
 fn render_dashboard(view_model: &mut ViewModel, width: u16, height: u16, theme: &Theme) -> String {
-    let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("terminal");
-    let mut cache = ViewCache::default();
-    let mut hits = HitTestRegistry::new();
-
-    terminal
-        .draw(|frame| render(frame, view_model, &mut cache, &mut hits, theme))
-        .expect("render");
-
-    let buffer = terminal.backend().buffer().clone();
+    let buffer = render_dashboard_buffer(view_model, width, height, theme);
     framed_ascii(&buffer)
 }
 

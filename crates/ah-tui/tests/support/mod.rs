@@ -1,6 +1,10 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
+pub mod buffer_invariants;
+pub mod dashboard_render;
+pub mod proptest_strategies;
+
 use ah_tui::settings::Settings;
 use ah_tui::theme::Theme;
 use ah_tui::view::hit_test::HitTestRegistry;
