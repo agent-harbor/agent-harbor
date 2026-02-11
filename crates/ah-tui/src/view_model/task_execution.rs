@@ -5,6 +5,7 @@
 
 // No super imports needed here; remove unused imports
 use crate::settings::Settings;
+use crate::view::text_utils::sanitize_display_text;
 use ah_core::SessionEvent;
 use ah_domain_types::task::ToolStatus;
 use ah_domain_types::{AgentChoice, TaskExecution, TaskState};
@@ -647,8 +648,11 @@ impl TaskExecutionViewModel {
         }
 
         // Track recent output for display on completed cards.
+        // Strip ANSI escape sequences from log messages before storing: raw ANSI
+        // codes rendered by Paragraph::new() appear as garbled visible text.
         if let SessionEvent::Log { message, .. } = &event {
-            self.recent_output.push(message.clone());
+            let sanitized = sanitize_display_text(message, None);
+            self.recent_output.push(sanitized);
             let max_rows = settings.activity_rows();
             if self.recent_output.len() > max_rows {
                 let excess = self.recent_output.len() - max_rows;
@@ -795,10 +799,11 @@ impl TaskExecutionViewModel {
         }
 
         // Keep the global recent_output updated too (used by completed cards and tests).
+        // Strip ANSI escape sequences: raw codes appear as garbled text in Paragraph::new().
         if let SessionEvent::Log { message, .. } = &event {
             push_trimmed(
                 &mut self.recent_output,
-                message.clone(),
+                sanitize_display_text(message, None),
                 settings.activity_rows(),
             );
         }

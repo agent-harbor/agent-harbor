@@ -403,13 +403,12 @@ fn render_terminal_content(
         GutterPosition::None => (None, content_area),
     };
 
-    // Render content starting from row 0
+    // Render content starting from row 0.
+    // Use the view model's actual focus state so the cursor is drawn on terminal
+    // lines whenever the terminal is focused, regardless of whether the inline
+    // task entry is also visible.
     let mut current_row = 0;
-    let temp_focus_element_fix = if display_structure.task_entry_height == 0 {
-        SessionViewerFocusState::Terminal
-    } else {
-        SessionViewerFocusState::TaskEntry
-    };
+    let actual_focus = view_model.focus_element;
 
     // Render before_task_entry lines
     current_row = render_terminal_lines_span_with_snapshot_suppression(
@@ -421,7 +420,7 @@ fn render_terminal_content(
         &view_model.gutter_config,
         &view_model.recording_terminal_state.borrow(),
         None, // No snapshot suppression for before_task_entry
-        temp_focus_element_fix,
+        actual_focus,
         theme,
     );
 
@@ -484,7 +483,7 @@ fn render_terminal_content(
         &view_model.gutter_config,
         &view_model.recording_terminal_state.borrow(),
         suppress_snapshot_line,
-        temp_focus_element_fix,
+        actual_focus,
         theme,
     );
 }

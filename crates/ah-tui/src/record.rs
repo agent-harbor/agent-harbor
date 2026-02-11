@@ -1161,15 +1161,23 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                                 }
 
                                 if exit_confirmation_armed {
-                                    // Second ESC - exit
+                                    // Second ESC (or third if agent was interrupted) - exit
                                     info!("ESC pressed again, exiting");
                                     if let Err(e) = session.kill_child() {
                                         error!("Failed to kill child process: {}", e);
                                     }
                                     exited = true;
                                     break;
+                                } else if !exited {
+                                    // First ESC while child is still running: send Ctrl+C
+                                    // to interrupt the agent, matching the user's expectation
+                                    // that ESC stops the running agent before offering to quit.
+                                    info!("ESC pressed, sending Ctrl+C to agent");
+                                    let _ = session.write_input(&[0x03]);
+                                    exit_confirmation_armed = true;
+                                    continue;
                                 } else {
-                                    // First ESC - arm confirmation
+                                    // First ESC after child has already exited - arm confirmation
                                     info!("ESC pressed, arming exit confirmation");
                                     exit_confirmation_armed = true;
                                     continue;
