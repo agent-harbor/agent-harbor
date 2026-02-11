@@ -333,7 +333,7 @@ if [[ -n "${ARCH_PACKAGES[noarch]:-}" ]] && [[ -n "${ARCH_PACKAGES[aarch64]:-}" 
 fi
 
 # Generate APKINDEX for each architecture directory
-for ARCH_DIR in "${OUTPUT_DIR}/${ALPINE_VERSION}/main"/*/; do
+for ARCH_DIR in "${OUTPUT_DIR}/${REPO_PATH}"/*/; do
   if [[ ! -d "${ARCH_DIR}" ]]; then
     continue
   fi
