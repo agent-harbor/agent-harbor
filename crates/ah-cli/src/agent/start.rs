@@ -26,6 +26,58 @@ use ah_domain_types::{
 };
 use ah_fs_snapshots::{PreparedWorkspace, WorkingCopyMode};
 
+/// Agent Harbor isolation directory path patterns.
+///
+/// These patterns identify paths that are already within an Agent Harbor
+/// isolated workspace. When a path contains any of these patterns, workspace
+/// preparation should be skipped to prevent double-isolation.
+///
+/// The patterns correspond to different snapshot providers:
+/// - `git-worktrees/` - Git worktree-based isolation
+/// - `agentfs/` - AgentFS FUSE-based isolation
+/// - `zfs/` - ZFS snapshot-based isolation
+/// - `btrfs/` - Btrfs snapshot-based isolation
+const ISOLATION_PATH_PATTERNS: &[&str] = &[
+    "/.cache/ah/git-worktrees/",
+    "/.cache/ah/agentfs/",
+    "/.cache/ah/zfs/",
+    "/.cache/ah/btrfs/",
+];
+
+/// Checks if a path is already within an Agent Harbor isolated workspace.
+///
+/// This function detects whether the given path is under one of the Agent Harbor
+/// isolation directories (e.g., `~/.cache/ah/git-worktrees/`, `~/.cache/ah/agentfs/`).
+/// When running inside an already-isolated workspace, additional workspace preparation
+/// should be skipped to prevent double-isolation and ensure nested agent invocations
+/// work correctly.
+///
+/// # Arguments
+///
+/// * `path` - The path to check for isolation status
+///
+/// # Returns
+///
+/// Returns `true` if the path is within an isolated workspace, `false` otherwise.
+///
+/// # Example
+///
+/// ```ignore
+/// use std::path::Path;
+///
+/// // Path inside an isolated workspace
+/// let isolated = Path::new("/home/user/.cache/ah/git-worktrees/abc123/my-repo");
+/// assert!(is_already_isolated_workspace(isolated));
+///
+/// // Regular path - not isolated
+/// let regular = Path::new("/home/user/projects/my-repo");
+/// assert!(!is_already_isolated_workspace(regular));
+/// ```
+pub fn is_already_isolated_workspace(path: &Path) -> bool {
+    let path_str = path.to_string_lossy();
+    ISOLATION_PATH_PATTERNS.iter().any(|pattern| path_str.contains(pattern))
+}
+
 /// Agent start command arguments
 #[derive(Args, Clone)]
 pub struct AgentStartArgs {
@@ -285,14 +337,7 @@ impl AgentStartArgs {
             std::env::current_dir().context("Failed to get current directory")?
         };
 
-        // Check if we're already in an isolated workspace by looking for common patterns
-        let repo_path_str = repo_path.to_string_lossy();
-        let is_already_isolated = repo_path_str.contains("/.cache/ah/git-worktrees/")
-            || repo_path_str.contains("/.cache/ah/agentfs/")
-            || repo_path_str.contains("/.cache/ah/zfs/")
-            || repo_path_str.contains("/.cache/ah/btrfs/");
-
-        if is_already_isolated {
+        if is_already_isolated_workspace(&repo_path) {
             tracing::info!(
                 "Already in isolated workspace at {}, skipping workspace preparation",
                 repo_path.display()
@@ -1980,5 +2025,283 @@ mod tests {
             Some(std::path::Path::new("/usr/bin/node"))
         );
         assert_eq!(NodejsInterpreter::Auto.as_path(), None);
+    }
+
+    // =========================================================================
+    // Already Isolated Workspace Detection Tests
+    // =========================================================================
+
+    /// Verifies that workspace preparation detects already-isolated paths.
+    ///
+    /// When the current directory is under one of the Agent Harbor isolation
+    /// directories (~/.cache/ah/git-worktrees/, ~/.cache/ah/agentfs/, etc.),
+    /// workspace preparation should be skipped to prevent double-isolation.
+    /// This is critical for nested agent invocations where an outer agent
+    /// spawns an inner agent - the inner agent should not attempt to create
+    /// another isolated workspace.
+    ///
+    /// @tag workspace
+    /// @tag unit
+    /// @spec specs/Public/FS-Snapshots/FS-Snapshots-Overview.md
+    #[test]
+    fn test_is_already_isolated_workspace_detects_git_worktrees() {
+        use std::path::Path;
+
+        // Git worktree isolation paths should be detected
+        let git_worktree_path =
+            Path::new("/home/user/.cache/ah/git-worktrees/abc123/my-repo/src/main.rs");
+        assert!(
+            super::is_already_isolated_workspace(git_worktree_path),
+            "Path within git-worktrees should be detected as isolated"
+        );
+
+        // Also test the root of a worktree
+        let git_worktree_root = Path::new("/home/user/.cache/ah/git-worktrees/abc123");
+        assert!(
+            super::is_already_isolated_workspace(git_worktree_root),
+            "Git worktree root path should be detected as isolated"
+        );
+    }
+
+    /// Verifies detection of AgentFS isolation paths.
+    ///
+    /// AgentFS is a FUSE-based filesystem that provides copy-on-write
+    /// semantics for agent workspaces. Paths under ~/.cache/ah/agentfs/
+    /// should be recognized as already isolated.
+    ///
+    /// @tag workspace
+    /// @tag unit
+    #[test]
+    fn test_is_already_isolated_workspace_detects_agentfs() {
+        use std::path::Path;
+
+        let agentfs_path = Path::new("/home/user/.cache/ah/agentfs/session-456/project");
+        assert!(
+            super::is_already_isolated_workspace(agentfs_path),
+            "Path within agentfs should be detected as isolated"
+        );
+
+        let agentfs_nested =
+            Path::new("/home/user/.cache/ah/agentfs/session-456/project/deep/nested/file.rs");
+        assert!(
+            super::is_already_isolated_workspace(agentfs_nested),
+            "Deeply nested path within agentfs should be detected as isolated"
+        );
+    }
+
+    /// Verifies detection of ZFS snapshot isolation paths.
+    ///
+    /// ZFS snapshots provide filesystem-level isolation with efficient
+    /// copy-on-write semantics. Paths under ~/.cache/ah/zfs/ should be
+    /// recognized as already isolated.
+    ///
+    /// @tag workspace
+    /// @tag unit
+    #[test]
+    fn test_is_already_isolated_workspace_detects_zfs() {
+        use std::path::Path;
+
+        let zfs_path = Path::new("/home/user/.cache/ah/zfs/snapshot-789/workspace");
+        assert!(
+            super::is_already_isolated_workspace(zfs_path),
+            "Path within zfs should be detected as isolated"
+        );
+    }
+
+    /// Verifies detection of Btrfs snapshot isolation paths.
+    ///
+    /// Btrfs subvolumes and snapshots provide efficient copy-on-write
+    /// isolation. Paths under ~/.cache/ah/btrfs/ should be recognized
+    /// as already isolated.
+    ///
+    /// @tag workspace
+    /// @tag unit
+    #[test]
+    fn test_is_already_isolated_workspace_detects_btrfs() {
+        use std::path::Path;
+
+        let btrfs_path = Path::new("/home/user/.cache/ah/btrfs/subvol-abc/repo");
+        assert!(
+            super::is_already_isolated_workspace(btrfs_path),
+            "Path within btrfs should be detected as isolated"
+        );
+    }
+
+    /// Verifies that regular paths are NOT detected as isolated.
+    ///
+    /// Non-isolated paths (user home directories, project directories, etc.)
+    /// should NOT trigger isolation detection. These paths require normal
+    /// workspace preparation.
+    ///
+    /// @tag workspace
+    /// @tag unit
+    #[test]
+    fn test_is_already_isolated_workspace_rejects_regular_paths() {
+        use std::path::Path;
+
+        // Regular user home directory
+        let home_path = Path::new("/home/user/projects/my-repo");
+        assert!(
+            !super::is_already_isolated_workspace(home_path),
+            "Regular home directory path should NOT be detected as isolated"
+        );
+
+        // System path
+        let system_path = Path::new("/usr/local/bin");
+        assert!(
+            !super::is_already_isolated_workspace(system_path),
+            "System path should NOT be detected as isolated"
+        );
+
+        // Tmp directory
+        let tmp_path = Path::new("/tmp/test-workspace");
+        assert!(
+            !super::is_already_isolated_workspace(tmp_path),
+            "Tmp directory should NOT be detected as isolated"
+        );
+
+        // Root path
+        let root_path = Path::new("/");
+        assert!(
+            !super::is_already_isolated_workspace(root_path),
+            "Root path should NOT be detected as isolated"
+        );
+
+        // Current directory marker
+        let current_dir = Path::new(".");
+        assert!(
+            !super::is_already_isolated_workspace(current_dir),
+            "Current directory marker should NOT be detected as isolated"
+        );
+    }
+
+    /// Verifies that paths with similar but different patterns are NOT detected.
+    ///
+    /// This tests edge cases where paths might look similar to isolation
+    /// patterns but are actually different directories. For example, a
+    /// user-created directory named "ah" that is not under ~/.cache.
+    ///
+    /// @tag workspace
+    /// @tag unit
+    #[test]
+    fn test_is_already_isolated_workspace_rejects_similar_patterns() {
+        use std::path::Path;
+
+        // User has a directory named "ah" but not in .cache
+        let fake_ah_path = Path::new("/home/user/ah/git-worktrees/something");
+        assert!(
+            !super::is_already_isolated_workspace(fake_ah_path),
+            "Path with 'ah' not under .cache should NOT be detected as isolated"
+        );
+
+        // Directory named git-worktrees outside of ah cache
+        let fake_worktrees = Path::new("/home/user/.cache/other/git-worktrees/repo");
+        assert!(
+            !super::is_already_isolated_workspace(fake_worktrees),
+            "git-worktrees not under .cache/ah should NOT be detected as isolated"
+        );
+
+        // Partial pattern match - missing trailing slash in directory name
+        // This path contains "agentfs" as a file/directory name, not the pattern
+        let partial_match = Path::new("/home/user/.cache/ah/agentfs-backup");
+        assert!(
+            !super::is_already_isolated_workspace(partial_match),
+            "Partial pattern without trailing slash should NOT be detected as isolated"
+        );
+
+        // Path that contains pattern as substring but in non-standard location.
+        // This WILL match because the pattern is present in the path.
+        // The detection is intentionally permissive - if you're in a path that
+        // contains the pattern, you're considered isolated regardless of where
+        // .cache is relative to the actual home directory. This is a deliberate
+        // design choice to err on the side of caution and avoid double-isolation.
+        let non_standard_location = Path::new("/home/user/docs/.cache/ah/git-worktrees/notes.txt");
+        assert!(
+            super::is_already_isolated_workspace(non_standard_location),
+            "Path with isolation pattern in non-standard location should still be detected \
+             (intentionally permissive to prevent double-isolation)"
+        );
+
+        // Similar directory names that shouldn't match
+        let similar_name = Path::new("/home/user/.cache/ah/git-worktree/repo");
+        assert!(
+            !super::is_already_isolated_workspace(similar_name),
+            "git-worktree (singular, no trailing slash) should NOT be detected"
+        );
+    }
+
+    /// Verifies isolation detection works with different home directory paths.
+    ///
+    /// Different systems and users may have different home directory structures.
+    /// The detection should work regardless of the user name or home location.
+    ///
+    /// @tag workspace
+    /// @tag unit
+    #[test]
+    fn test_is_already_isolated_workspace_different_home_paths() {
+        use std::path::Path;
+
+        // Different usernames
+        let alice_path = Path::new("/home/alice/.cache/ah/git-worktrees/repo");
+        assert!(
+            super::is_already_isolated_workspace(alice_path),
+            "Path with different username should be detected as isolated"
+        );
+
+        // macOS-style home directory
+        let macos_path = Path::new("/Users/bob/.cache/ah/agentfs/project");
+        assert!(
+            super::is_already_isolated_workspace(macos_path),
+            "macOS-style path should be detected as isolated"
+        );
+
+        // Root user
+        let root_path = Path::new("/root/.cache/ah/zfs/snapshot");
+        assert!(
+            super::is_already_isolated_workspace(root_path),
+            "Root user path should be detected as isolated"
+        );
+
+        // Non-standard home location
+        let custom_home = Path::new("/data/users/charlie/.cache/ah/btrfs/subvol");
+        assert!(
+            super::is_already_isolated_workspace(custom_home),
+            "Custom home location should be detected as isolated"
+        );
+    }
+
+    /// Verifies the constant ISOLATION_PATH_PATTERNS contains all expected patterns.
+    ///
+    /// This test serves as documentation and ensures all four snapshot providers
+    /// have corresponding detection patterns.
+    ///
+    /// @tag workspace
+    /// @tag unit
+    #[test]
+    fn test_isolation_path_patterns_completeness() {
+        // Verify all expected patterns are present
+        assert!(
+            super::ISOLATION_PATH_PATTERNS.contains(&"/.cache/ah/git-worktrees/"),
+            "git-worktrees pattern should be defined"
+        );
+        assert!(
+            super::ISOLATION_PATH_PATTERNS.contains(&"/.cache/ah/agentfs/"),
+            "agentfs pattern should be defined"
+        );
+        assert!(
+            super::ISOLATION_PATH_PATTERNS.contains(&"/.cache/ah/zfs/"),
+            "zfs pattern should be defined"
+        );
+        assert!(
+            super::ISOLATION_PATH_PATTERNS.contains(&"/.cache/ah/btrfs/"),
+            "btrfs pattern should be defined"
+        );
+
+        // Verify we have exactly 4 patterns (one per snapshot provider)
+        assert_eq!(
+            super::ISOLATION_PATH_PATTERNS.len(),
+            4,
+            "Should have exactly 4 isolation path patterns"
+        );
     }
 }
