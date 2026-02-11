@@ -38,7 +38,7 @@ use support::dashboard_render::{
 };
 use support::proptest_strategies::{
     arb_adversarial_char, arb_key_event, arb_modal_state, arb_mouse_action, arb_viewport,
-    assert_draft_focus_valid, assert_focus_valid,
+    assert_draft_focus_valid, assert_focus_valid, open_modal_fuzz_safe,
 };
 
 // ---------------------------------------------------------------------------
@@ -126,8 +126,8 @@ proptest! {
         let mut cache = ViewCache::default();
 
         for (cycle, (modal_state, keys)) in actions.iter().enumerate() {
-            // Open modal
-            vm.open_modal(*modal_state);
+            // Open modal (using fuzz-safe helper for LaunchOptions)
+            open_modal_fuzz_safe(&mut vm, *modal_state);
 
             // Send random keys while modal is open
             for key in keys {
@@ -258,7 +258,7 @@ proptest! {
                 0 => { let _ = vm.handle_key_event(*key); }
                 1 => {
                     if vm.modal_state == ModalState::None {
-                        vm.open_modal(*modal_state);
+                        open_modal_fuzz_safe(&mut vm, *modal_state);
                     }
                 }
                 2 => {

@@ -1169,7 +1169,7 @@ mod viewmodel_tests {
             );
         }
 
-        // Test AdvancedOptionsButton - launch options modal is temporarily disabled
+        // Test AdvancedOptionsButton - opens LaunchOptions modal
         // NOTE: Comprehensive keyboard & mouse interaction tests for Launch Options modal in:
         //   `crates/ah-tui/tests/launch_options_modal_interaction_tests.rs`
         {
@@ -1185,7 +1185,7 @@ mod viewmodel_tests {
                 CardFocusElement::AdvancedOptionsButton
             );
 
-            // Press ENTER while launch options modal entry is disabled
+            // Press ENTER to open the launch options modal
             let enter_result =
                 vm.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()));
             assert!(
@@ -1194,15 +1194,29 @@ mod viewmodel_tests {
             );
             assert_eq!(
                 vm.modal_state,
-                ModalState::None,
-                "Launch options modal should remain disabled"
+                ModalState::LaunchOptions,
+                "Launch options modal should open"
+            );
+            assert!(
+                vm.active_modal.is_some(),
+                "active_modal should be set"
             );
 
-            // Focus should remain on the disabled control.
+            // Press ESC to dismiss the modal
+            let esc_result =
+                vm.handle_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::empty()));
+            assert!(esc_result, "ESC should be handled to dismiss modal");
+            assert_eq!(
+                vm.modal_state,
+                ModalState::None,
+                "Modal should be dismissed"
+            );
+
+            // Focus should return to task description after closing modal.
             assert_eq!(vm.focus_element, DashboardFocusState::DraftTask(0));
             assert_eq!(
                 vm.draft_cards[0].focus_element,
-                CardFocusElement::AdvancedOptionsButton
+                CardFocusElement::TaskDescription
             );
         }
 

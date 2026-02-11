@@ -105,8 +105,31 @@ pub fn arb_modal_state() -> impl Strategy<Value = ModalState> {
         Just(ModalState::RepositorySearch),
         Just(ModalState::ModelSearch),
         Just(ModalState::Settings),
-        // BranchSearch and LaunchOptions are temporarily disabled, skip them
+        Just(ModalState::LaunchOptions),
+        // BranchSearch is still temporarily disabled, skip it
     ]
+}
+
+/// Open a modal in a fuzz-safe way.
+///
+/// `ModalState::LaunchOptions` requires special handling: calling
+/// `vm.open_modal(ModalState::LaunchOptions)` only sets `modal_state` but
+/// does not create `active_modal` (which requires a draft_id). This helper
+/// calls `open_launch_options_modal(draft_id)` instead, looking up the first
+/// draft card. If no draft cards exist, the open is silently skipped.
+///
+/// For all other modal types, this delegates to `vm.open_modal()`.
+#[allow(dead_code)]
+pub fn open_modal_fuzz_safe(vm: &mut ViewModel, modal_state: ModalState) {
+    if modal_state == ModalState::LaunchOptions {
+        if let Some(card) = vm.draft_cards.first() {
+            let draft_id = card.id.clone();
+            vm.open_launch_options_modal(draft_id);
+        }
+        // If no draft cards, silently skip — can't open LaunchOptions without one
+    } else {
+        vm.open_modal(modal_state);
+    }
 }
 
 /// Generate a random mouse action limited to safe actions (no task window opening
@@ -122,6 +145,7 @@ pub fn arb_mouse_action() -> impl Strategy<Value = MouseAction> {
         Just(MouseAction::ActivateRepositoryModal),
         Just(MouseAction::ActivateModelModal),
         Just(MouseAction::OpenSettings),
+        Just(MouseAction::ActivateAdvancedOptionsModal),
     ]
 }
 

@@ -110,7 +110,7 @@ const TMUX_TASK_WINDOW_PREFIX: &str = "ah-task-";
 // in a visually distinct value column.
 const TASK_INFO_LABEL_WIDTH: usize = 18;
 const BRANCH_MODAL_TEMPORARILY_DISABLED: bool = true;
-const ADVANCED_OPTIONS_MODAL_TEMPORARILY_DISABLED: bool = true;
+const ADVANCED_OPTIONS_MODAL_TEMPORARILY_DISABLED: bool = false;
 
 // Minor mode for modal dialogs (navigation, text editing, and model selection)
 static MODAL_NAVIGATION_MODE: InputMinorMode = InputMinorMode::new(&[

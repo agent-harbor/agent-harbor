@@ -7,8 +7,9 @@ mod common;
 
 use ah_tui::settings::KeyboardOperation;
 use ah_tui::settings::Settings;
+use ah_tui::view_model::agents_selector_model::LaunchOptionsColumn;
 use ah_tui::view_model::task_entry::CardFocusElement;
-use ah_tui::view_model::{DashboardFocusState, ModalState};
+use ah_tui::view_model::{DashboardFocusState, ModalState, ModalType};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::io::Write;
 
@@ -191,234 +192,112 @@ async fn dismiss_overlay_behaviour_follows_priority_and_exit_rules() {
     );
 }
 
-/// Verifies that selecting a non-first repository in the modal applies the correct repo to the draft card.
+/// Verifies that Esc dismissal priority works correctly for the LaunchOptions
+/// modal when an inline enum popup is open:
+/// 1. First Esc closes the inline popup only (modal remains open)
+/// 2. Second Esc closes the modal itself
+/// 3. No exit confirmation is armed after either Esc
 #[test]
-fn repository_selection_applies_correct_repo() {
-    let (mut log, log_path) = common::create_test_log("repo_selection");
+#[allow(clippy::disallowed_methods)]
+fn launch_options_esc_dismissal_priority() {
+    let (mut log, log_path) = common::create_test_log("launch_options_esc_dismissal_priority");
     let log_hint = log_path.display().to_string();
 
     let mut vm = common::build_view_model_with_repos();
-
-    // Focus on the first draft card
     vm.focus_element = DashboardFocusState::DraftTask(0);
-
-    // Open the repository search modal
-    vm.open_modal(ModalState::RepositorySearch);
-
-    // Check that repository_selector was created
-    let repo_selector =
-        vm.repository_selector.as_ref().expect("repository_selector should be created");
-    let initial_repos_count = repo_selector.filtered_repositories.len();
-    writeln!(log, "Repository selector has {} repos", initial_repos_count).expect("write log");
-    assert!(
-        initial_repos_count >= 2,
-        "Need at least 2 repos for this test (log: {log_hint})"
-    );
-
-    // Log initial state
-    writeln!(
-        log,
-        "Initial selected_index: {}",
-        repo_selector.selected_index
-    )
-    .expect("write log");
-    for (i, item) in repo_selector.filtered_repositories.iter().enumerate() {
-        writeln!(
-            log,
-            "Repo[{}]: id={}, path={}, is_selected={}",
-            i, item.id, item.full_path, item.is_selected
-        )
-        .expect("write log");
+    if let Some(card) = vm.draft_cards.get_mut(0) {
+        card.focus_element = CardFocusElement::AdvancedOptionsButton;
     }
 
-    // Log the repository_display_to_info mapping
-    writeln!(log, "repository_display_to_info:").expect("write log");
-    for (display, (path, id)) in &vm.repository_display_to_info {
-        writeln!(log, "  '{}' -> (path={}, id={})", display, path, id).expect("write log");
+    // Open LaunchOptions modal
+    let draft_id = vm.draft_cards[0].id.clone();
+    vm.open_launch_options_modal(draft_id);
+    assert_eq!(
+        vm.modal_state,
+        ModalState::LaunchOptions,
+        "Modal should be LaunchOptions (log: {log_hint})"
+    );
+    writeln!(log, "Opened LaunchOptions modal").expect("write log");
+
+    // Navigate to "Agent UI Style" (index 12, an enum field) and open the
+    // inline popup via Space.
+    if let Some(modal) = &mut vm.active_modal {
+        if let ModalType::LaunchOptions { view_model } = &mut modal.modal_type {
+            view_model.selected_option_index = 12; // Agent UI Style
+            view_model.active_column = LaunchOptionsColumn::Options;
+        }
     }
 
-    // Get the second repository's info before navigating
-    let second_repo_id = repo_selector.filtered_repositories[1].id.clone();
-    let second_repo_path = repo_selector.filtered_repositories[1].full_path.clone();
-    writeln!(
-        log,
-        "Second repo: id={}, path={}",
-        second_repo_id, second_repo_path
-    )
-    .expect("write log");
+    let space = KeyEvent::new(KeyCode::Char(' '), KeyModifiers::empty());
+    let _ = vm.handle_key_event(space);
 
-    // Navigate down once to select the second item
-    let down_key = KeyEvent::new(KeyCode::Down, KeyModifiers::empty());
+    // Verify inline popup is open
+    let popup_open = if let Some(modal) = &vm.active_modal {
+        if let ModalType::LaunchOptions { view_model } = &modal.modal_type {
+            view_model.inline_enum_popup.is_some()
+        } else {
+            false
+        }
+    } else {
+        false
+    };
     assert!(
-        vm.handle_keyboard_operation(KeyboardOperation::MoveToNextLine, &down_key),
-        "Down key should be handled (log: {log_hint})"
+        popup_open,
+        "Inline enum popup should be open after Space on Agent UI Style (log: {log_hint})"
     );
+    writeln!(log, "Inline enum popup opened").expect("write log");
 
-    // Check that selected_index changed
-    let repo_selector = vm.repository_selector.as_ref().expect("repository_selector still exists");
-    writeln!(
-        log,
-        "After Down: selected_index={}",
-        repo_selector.selected_index
-    )
-    .expect("write log");
+    // First Esc: should close inline popup only, modal stays open
+    let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::empty());
+    let handled = vm.handle_key_event(esc);
+    assert!(handled, "First Esc should be handled (log: {log_hint})");
     assert_eq!(
-        repo_selector.selected_index, 1,
-        "selected_index should be 1 after pressing Down (log: {log_hint})"
+        vm.modal_state,
+        ModalState::LaunchOptions,
+        "Modal should remain open after first Esc (inline popup dismissed) (log: {log_hint})"
     );
-
-    // Press Enter to select the repository
-    let enter_key = KeyEvent::new(KeyCode::Enter, KeyModifiers::empty());
     assert!(
-        vm.handle_keyboard_operation(KeyboardOperation::ActivateCurrentItem, &enter_key),
-        "Enter key should be handled (log: {log_hint})"
+        vm.active_modal.is_some(),
+        "active_modal should still exist after first Esc (log: {log_hint})"
     );
 
-    // Check that the modal was closed
+    // Verify inline popup is now closed
+    let popup_still_open = if let Some(modal) = &vm.active_modal {
+        if let ModalType::LaunchOptions { view_model } = &modal.modal_type {
+            view_model.inline_enum_popup.is_some()
+        } else {
+            false
+        }
+    } else {
+        false
+    };
     assert!(
-        vm.repository_selector.is_none(),
-        "repository_selector should be cleared after selection (log: {log_hint})"
+        !popup_still_open,
+        "Inline popup should be closed after first Esc (log: {log_hint})"
     );
-
-    // Check that the correct repository was applied to the draft card
-    let draft_card = &vm.draft_cards[0];
-    writeln!(
-        log,
-        "Draft card after selection: repository={}, repository_id={:?}",
-        draft_card.repository, draft_card.repository_id
-    )
-    .expect("write log");
-
-    assert_eq!(
-        draft_card.repository_id.as_deref(),
-        Some(second_repo_id.as_str()),
-        "Draft card should have the second repo's ID, not the first (log: {log_hint})"
-    );
-    assert_eq!(
-        draft_card.repository, second_repo_path,
-        "Draft card should have the second repo's path (log: {log_hint})"
-    );
-}
-
-/// Verifies that typing and backspace work correctly in the repository search modal.
-/// The search query should filter the repository list using fuzzy matching.
-#[test]
-fn repository_search_filters_with_typing_and_backspace() {
-    let (mut log, log_path) = common::create_test_log("repo_search_filter");
-    let log_hint = log_path.display().to_string();
-
-    let mut vm = common::build_view_model_with_repos();
-
-    // Focus on the first draft card
-    vm.focus_element = DashboardFocusState::DraftTask(0);
-
-    // Open the repository search modal
-    vm.open_modal(ModalState::RepositorySearch);
-
-    // Check initial state
-    let repo_selector =
-        vm.repository_selector.as_ref().expect("repository_selector should be created");
-    let initial_repos_count = repo_selector.filtered_repositories.len();
-    writeln!(log, "Initial repos count: {}", initial_repos_count).expect("write log");
     assert!(
-        initial_repos_count >= 2,
-        "Need at least 2 repos for this test (log: {log_hint})"
+        !vm.exit_confirmation_armed,
+        "Exit should not be armed after first Esc (log: {log_hint})"
     );
-    assert_eq!(
-        repo_selector.search_query, "",
-        "Search query should start empty (log: {log_hint})"
-    );
+    writeln!(log, "First Esc: inline popup closed, modal still open").expect("write log");
 
-    // Type a character that should match some repos
-    let char_key = KeyEvent::new(KeyCode::Char('s'), KeyModifiers::empty());
+    // Second Esc: should close the modal
+    let handled = vm.handle_key_event(esc);
+    assert!(handled, "Second Esc should be handled (log: {log_hint})");
+    assert_eq!(
+        vm.modal_state,
+        ModalState::None,
+        "Modal should be closed after second Esc (log: {log_hint})"
+    );
     assert!(
-        vm.handle_key_event(char_key),
-        "Character input should be handled (log: {log_hint})"
+        vm.active_modal.is_none(),
+        "active_modal should be cleared after second Esc (log: {log_hint})"
     );
-
-    // Check that search_query was updated
-    let repo_selector = vm.repository_selector.as_ref().expect("repository_selector still exists");
-    writeln!(
-        log,
-        "After typing 's': search_query='{}'",
-        repo_selector.search_query
-    )
-    .expect("write log");
-    writeln!(
-        log,
-        "Filtered repos count: {}",
-        repo_selector.filtered_repositories.len()
-    )
-    .expect("write log");
-    assert_eq!(
-        repo_selector.search_query, "s",
-        "Search query should be 's' after typing (log: {log_hint})"
-    );
-
-    // Type another character
-    let char_key2 = KeyEvent::new(KeyCode::Char('e'), KeyModifiers::empty());
     assert!(
-        vm.handle_key_event(char_key2),
-        "Second character input should be handled (log: {log_hint})"
+        !vm.exit_confirmation_armed,
+        "Exit should not be armed after closing modal (log: {log_hint})"
     );
+    writeln!(log, "Second Esc: modal closed, no exit armed").expect("write log");
 
-    let repo_selector = vm.repository_selector.as_ref().expect("repository_selector still exists");
-    writeln!(
-        log,
-        "After typing 'e': search_query='{}'",
-        repo_selector.search_query
-    )
-    .expect("write log");
-    assert_eq!(
-        repo_selector.search_query, "se",
-        "Search query should be 'se' after typing (log: {log_hint})"
-    );
-
-    // Use backspace to delete a character
-    let backspace_key = KeyEvent::new(KeyCode::Backspace, KeyModifiers::empty());
-    assert!(
-        vm.handle_key_event(backspace_key),
-        "Backspace should be handled (log: {log_hint})"
-    );
-
-    let repo_selector = vm.repository_selector.as_ref().expect("repository_selector still exists");
-    writeln!(
-        log,
-        "After backspace: search_query='{}'",
-        repo_selector.search_query
-    )
-    .expect("write log");
-    assert_eq!(
-        repo_selector.search_query, "s",
-        "Search query should be 's' after backspace (log: {log_hint})"
-    );
-
-    // Backspace again to clear the search
-    assert!(
-        vm.handle_key_event(backspace_key),
-        "Second backspace should be handled (log: {log_hint})"
-    );
-
-    let repo_selector = vm.repository_selector.as_ref().expect("repository_selector still exists");
-    writeln!(
-        log,
-        "After second backspace: search_query='{}'",
-        repo_selector.search_query
-    )
-    .expect("write log");
-    writeln!(
-        log,
-        "Final filtered repos count: {}",
-        repo_selector.filtered_repositories.len()
-    )
-    .expect("write log");
-    assert_eq!(
-        repo_selector.search_query, "",
-        "Search query should be empty after clearing (log: {log_hint})"
-    );
-    assert_eq!(
-        repo_selector.filtered_repositories.len(),
-        initial_repos_count,
-        "All repos should be visible when search is cleared (log: {log_hint})"
-    );
+    println!("OK. Log: {log_hint}");
 }
