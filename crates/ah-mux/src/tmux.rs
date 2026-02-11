@@ -12,6 +12,57 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 use tracing::{debug, error, info, instrument, warn};
 
+/// Default tmux socket name used by Agent Harbor in production.
+///
+/// Every tmux operation uses this named socket (via `-L`) instead of the default
+/// (unnamed) socket. This ensures that different dashboards (e.g. release vs debug
+/// builds) run on isolated tmux servers and cannot kill each other's agent sessions
+/// during startup/shutdown cleanup.
+pub const DEFAULT_TMUX_SOCKET: &str = "agent-harbor";
+
+/// Resolve the tmux socket name to use for all Agent Harbor tmux operations.
+///
+/// Resolution priority (first match wins):
+/// 1. `TMUX_TEST_SOCKET` — explicitly set by the test harness for per-test isolation.
+/// 2. `AH_TMUX_SOCKET` — user/launcher override (e.g. `ah-dev` for dev dashboards).
+/// 3. `NEXTEST` guard — when running inside cargo-nextest, use `ah-test-guard` to
+///    prevent test code from accidentally operating on a production tmux server.
+/// 4. [`DEFAULT_TMUX_SOCKET`] (`"agent-harbor"`) — the production default.
+pub fn resolve_tmux_socket() -> String {
+    if let Ok(socket) = std::env::var("TMUX_TEST_SOCKET") {
+        return socket;
+    }
+    if let Ok(socket) = std::env::var("AH_TMUX_SOCKET") {
+        return socket;
+    }
+    if std::env::var("NEXTEST").is_ok() {
+        warn!(
+            "resolve_tmux_socket() called inside cargo-nextest without TMUX_TEST_SOCKET; \
+             using isolated socket 'ah-test-guard' to protect production sessions"
+        );
+        return "ah-test-guard".to_string();
+    }
+    DEFAULT_TMUX_SOCKET.to_string()
+}
+
+/// Create a `Command` for tmux that targets the correct Agent Harbor socket.
+///
+/// All tmux invocations within Agent Harbor should use this helper (or the
+/// [`TmuxMultiplexer`] methods, which call it internally) instead of bare
+/// `Command::new("tmux")`. This guarantees the `-L <socket>` flag is always
+/// present, preventing cross-dashboard interference.
+///
+/// **Exception**: functions that query the *outer* tmux environment (e.g.
+/// `tmux_client_termname`, `tmux_client_version`) should use bare
+/// `Command::new("tmux")` because they need to talk to whatever tmux server
+/// the user is currently attached to, not our private Agent Harbor server.
+pub fn tmux_command() -> Command {
+    let socket = resolve_tmux_socket();
+    let mut cmd = Command::new("tmux");
+    cmd.args(["-L", &socket]);
+    cmd
+}
+
 fn redact_tmux_args(args: &[&str]) -> Vec<String> {
     let mut redacted: Vec<String> = Vec::with_capacity(args.len());
     let mut redact_next_env = false;
@@ -47,20 +98,22 @@ pub struct TmuxMultiplexer {
     session_name: String,
     /// If true, assume session already exists and don't call ensure_session()
     assume_session_exists: bool,
-    /// Optional socket name for test sessions (set via TMUX_TEST_SOCKET env var)
-    test_socket: Option<String>,
+    /// Named tmux socket (`-L`) for server isolation.
+    ///
+    /// Always populated via [`resolve_tmux_socket()`] — every tmux operation
+    /// targets a named socket to prevent cross-dashboard interference.
+    socket: String,
 }
 
 impl Default for TmuxMultiplexer {
     fn default() -> Self {
-        // Check for test session environment variables
-        let test_socket = std::env::var("TMUX_TEST_SOCKET").ok();
+        let socket = resolve_tmux_socket();
         let session_name = std::env::var("TMUX_TEST_SESSION").unwrap_or_else(|_| "ah".to_string());
 
         Self {
             session_name,
             assume_session_exists: false,
-            test_socket,
+            socket,
         }
     }
 }
@@ -71,25 +124,23 @@ impl TmuxMultiplexer {
     }
 
     pub fn with_session_name(session_name: String) -> Self {
-        let test_socket = std::env::var("TMUX_TEST_SOCKET").ok();
+        let socket = resolve_tmux_socket();
         Self {
             session_name,
             assume_session_exists: false,
-            test_socket,
+            socket,
         }
     }
 
     /// Create a tmux multiplexer that assumes the session already exists
     /// (useful for testing with continuous sessions)
     pub fn with_existing_session(session_name: String) -> Self {
-        let test_socket = std::env::var("TMUX_TEST_SOCKET").ok();
+        let socket = resolve_tmux_socket();
 
         // Wait for the session to be ready
         for _ in 0..10 {
             let mut cmd = Command::new("tmux");
-            if let Some(ref socket) = test_socket {
-                cmd.args(["-L", socket]);
-            }
+            cmd.args(["-L", &socket]);
             if cmd
                 .args(["has-session", "-t", &session_name])
                 .output()
@@ -103,7 +154,7 @@ impl TmuxMultiplexer {
         Self {
             session_name,
             assume_session_exists: true,
-            test_socket,
+            socket,
         }
     }
 
@@ -211,14 +262,10 @@ impl TmuxMultiplexer {
     #[instrument(skip(self), fields(component = "ah_mux", operation = "run_tmux_command", session = %self.session_name))]
     fn run_tmux_command(&self, args: &[&str]) -> Result<String, MuxError> {
         let args_redacted = redact_tmux_args(args);
-        debug!(args = ?args_redacted, "Executing tmux command");
+        debug!(args = ?args_redacted, socket = %self.socket, "Executing tmux command");
 
         let mut cmd = Command::new("tmux");
-
-        // If we have a test socket, use it to ensure we connect to the test session
-        if let Some(ref socket) = self.test_socket {
-            cmd.args(["-L", socket.as_str()]);
-        }
+        cmd.args(["-L", self.socket.as_str()]);
 
         let output = cmd.args(args).output().map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {

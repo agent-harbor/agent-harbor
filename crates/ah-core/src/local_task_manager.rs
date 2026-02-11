@@ -1049,19 +1049,27 @@ const TMUX_TASKS_HISTORY_LIMIT: &str = "200000";
 const TMUX_TERM_BCE_FRIENDLY: &str = "screen-256color-bce";
 const TMUX_SHARED_TASKS_MAX_PANES: usize = 12;
 
+/// Create a `Command` targeting the correct Agent Harbor tmux socket.
+///
+/// Delegates to [`ah_mux::tmux::tmux_command()`] which always includes
+/// `-L <socket>` to prevent cross-dashboard interference.
+fn tmux_command() -> std::process::Command {
+    ah_mux::tmux::tmux_command()
+}
+
 #[derive(Debug, Clone)]
 struct SharedTasksWindowState {
     window_id: WindowId,
 }
 
 fn best_effort_set_tmux_pane_title(pane_id: &str, title: &str) {
-    let _ = std::process::Command::new("tmux")
+    let _ = tmux_command()
         .args(["select-pane", "-t", pane_id, "-T", title])
         .status();
 }
 
 fn best_effort_set_tmux_pane_user_option(pane_id: &str, option: &str, value: &str) {
-    let _ = std::process::Command::new("tmux")
+    let _ = tmux_command()
         .args(["set-option", "-p", "-t", pane_id, option, value])
         .status();
 }
@@ -1075,7 +1083,7 @@ fn best_effort_tag_tmux_task_pane(pane_id: &str, task_id: &str, session_id: &str
 }
 
 fn best_effort_disable_tmux_window_auto_rename(window_id: &str) {
-    let _ = std::process::Command::new("tmux")
+    let _ = tmux_command()
         .args([
             "set-window-option",
             "-t",
@@ -1084,7 +1092,7 @@ fn best_effort_disable_tmux_window_auto_rename(window_id: &str) {
             "off",
         ])
         .status();
-    let _ = std::process::Command::new("tmux")
+    let _ = tmux_command()
         .args(["set-window-option", "-t", window_id, "allow-rename", "off"])
         .status();
 }
@@ -1094,7 +1102,7 @@ fn best_effort_set_tmux_window_background(window_id: &str) {
     // When the window background is left as the terminal default, "empty" lines can show up as
     // black, producing distracting stripes between rendered content. We set a dark-grey
     // background to match Codex's default UI background (ANSI 256 colour 238).
-    let _ = std::process::Command::new("tmux")
+    let _ = tmux_command()
         .args([
             "set-window-option",
             "-t",
@@ -1103,7 +1111,7 @@ fn best_effort_set_tmux_window_background(window_id: &str) {
             TMUX_TASKS_WINDOW_BG_STYLE,
         ])
         .status();
-    let _ = std::process::Command::new("tmux")
+    let _ = tmux_command()
         .args([
             "set-window-option",
             "-t",
@@ -1124,13 +1132,13 @@ fn best_effort_enable_tmux_window_mouse(window_id: &str) {
         .unwrap_or(window_id);
 
     // Enable wheel scrolling via tmux copy-mode in task windows.
-    let _ = std::process::Command::new("tmux")
+    let _ = tmux_command()
         .args(["set-option", "-t", session_target, "mouse", "on"])
         .status();
 
     // Ensure sufficient scrollback in task windows so copy-mode has useful history
     // even for verbose agent output.
-    let _ = std::process::Command::new("tmux")
+    let _ = tmux_command()
         .args([
             "set-window-option",
             "-t",
