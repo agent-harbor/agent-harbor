@@ -3282,6 +3282,83 @@ verify-install-script-local repo:
     ./scripts/verify-install-script.sh --local-repo "{{repo}}"
 
 # ============================================================================
+# Install Script E2E Testing (M19)
+# ============================================================================
+# End-to-end testing of install.sh using temporary test repositories.
+# This builds unsigned package repositories, serves them via HTTP, and
+# verifies install.sh works correctly in Docker containers.
+#
+# Workflow:
+#   1. Build packages: just bundle-deb && just bundle-rpm && just bundle-apk && just bundle-archlinux
+#   2. Build test repos: just build-test-repos
+#   3. Serve repos: just serve-test-repos
+#   4. Test install.sh: just verify-install-script-e2e ubuntu:24.04
+#
+# Or use the all-in-one target (requires packages in dist/):
+#   just test-install-script-e2e
+
+# Build test repositories from packages in dist/
+# Creates unsigned repos suitable for testing install.sh
+# Usage: just build-test-repos [input-dir] [output-dir]
+build-test-repos input="dist" output="dist/test-repos":
+    ./scripts/build-test-repos.sh -i "{{input}}" -o "{{output}}"
+
+# Serve test repositories via HTTP
+# Starts a Python HTTP server serving the test repos directory
+# Usage: just serve-test-repos [directory] [port]
+serve-test-repos dir="dist/test-repos" port="8080":
+    ./scripts/serve-test-repos.sh -d "{{dir}}" -p "{{port}}"
+
+# Serve test repositories in background mode
+# Usage: just serve-test-repos-background [directory] [port]
+serve-test-repos-background dir="dist/test-repos" port="8080":
+    ./scripts/serve-test-repos.sh -d "{{dir}}" -p "{{port}}" --background
+
+# Stop background test repository server
+stop-test-repos-server:
+    ./scripts/serve-test-repos.sh --stop
+
+# Check test repository server status
+test-repos-server-status:
+    ./scripts/serve-test-repos.sh --status
+
+# Verify install.sh end-to-end on a specific distro
+# Requires test repository server to be running (use serve-test-repos-background first)
+# Usage: just verify-install-script-e2e ubuntu:24.04
+# Usage: just verify-install-script-e2e fedora:41
+# Usage: just verify-install-script-e2e archlinux:latest
+# Usage: just verify-install-script-e2e alpine:latest
+verify-install-script-e2e distro repo_url="http://host.docker.internal:8080":
+    ./scripts/verify-install-script-e2e.sh --repo-url "{{repo_url}}" "{{distro}}"
+
+# Verify install.sh end-to-end on all supported distros
+# Requires test repository server to be running
+verify-install-script-e2e-all repo_url="http://host.docker.internal:8080":
+    ./scripts/verify-install-script-e2e.sh --test-all --repo-url "{{repo_url}}"
+
+# All-in-one install.sh E2E test
+# Builds test repos, starts server, tests on a single distro, stops server
+# Usage: just test-install-script-e2e ubuntu:24.04
+test-install-script-e2e distro="ubuntu:24.04":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    echo "=== Building test repositories ==="
+    ./scripts/build-test-repos.sh -i dist -o dist/test-repos
+    echo ""
+    echo "=== Starting test repository server ==="
+    ./scripts/serve-test-repos.sh -d dist/test-repos -p 8080 --background
+    sleep 2
+    echo ""
+    echo "=== Testing install.sh on {{distro}} ==="
+    ./scripts/verify-install-script-e2e.sh --repo-url http://host.docker.internal:8080 "{{distro}}" || {
+      ./scripts/serve-test-repos.sh --stop
+      exit 1
+    }
+    echo ""
+    echo "=== Stopping test repository server ==="
+    ./scripts/serve-test-repos.sh --stop
+
+# ============================================================================
 # Docker Image (requires Nix; Linux builder needed for full build)
 # ============================================================================
 # Build a Docker image containing the `ah` CLI and `ah-fs-snapshots-daemon`.

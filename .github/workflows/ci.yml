@@ -616,3 +616,67 @@ jobs:
           fi
           echo "Testing package: $APK_FILE on alpine:latest"
           ./scripts/verify-alpine-install.sh "$APK_FILE"
+
+  # Test install.sh end-to-end with temporary test repositories
+  # This verifies the install script works correctly with the package repos
+  # M19: Install Script CI Verification
+  verify-install-script:
+    name: Verify install.sh | ${{ matrix.distro }}
+    needs: build-linux-packages
+    runs-on: [self-hosted, nixos, x86-64-v3]
+    # This job is optional for now - it can be enabled once stable
+    if: false
+    strategy:
+      fail-fast: false
+      matrix:
+        distro:
+          - ubuntu:24.04
+          - fedora:41
+          - archlinux:latest
+          - alpine:latest
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Download packages
+        uses: actions/download-artifact@v4
+        with:
+          name: linux-packages
+          path: dist
+
+      - name: Setup Nix
+        uses: metacraft-labs/nixos-modules/.github/setup-nix@main
+        with:
+          cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
+          cachix-cache: ${{ vars.CACHIX_CACHE }}
+          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
+          substituters: ${{ vars.SUBSTITUTERS }}
+
+      - name: Build & activate the Nix Dev Shell
+        run: |
+          direnv allow .
+          direnv export gha > "$GITHUB_ENV"
+
+      - name: Build unsigned test repositories
+        run: ./scripts/build-test-repos.sh -i dist -o dist/test-repos
+
+      - name: Start test repository server
+        run: |
+          ./scripts/serve-test-repos.sh -d dist/test-repos -p 8080 --background
+          sleep 2
+          # Verify server is running
+          curl -sf http://localhost:8080/ > /dev/null || {
+            echo "Error: Test repository server failed to start"
+            exit 1
+          }
+
+      - name: Test install.sh on ${{ matrix.distro }}
+        run: |
+          ./scripts/verify-install-script-e2e.sh \
+            --repo-url http://host.docker.internal:8080 \
+            --skip-webui \
+            "${{ matrix.distro }}"
+
+      - name: Stop test repository server
+        if: always()
+        run: ./scripts/serve-test-repos.sh --stop || true
