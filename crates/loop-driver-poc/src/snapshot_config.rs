@@ -110,6 +110,11 @@ pub struct SnapshotRecord {
 
     /// Sequence number within the session.
     pub sequence: u32,
+
+    /// Provider-specific metadata needed for restore operations.
+    /// This preserves information like ZFS dataset names, Git shadow repos, etc.
+    #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
+    pub meta: std::collections::HashMap<String, String>,
 }
 
 /// Manages filesystem snapshots at tool boundaries.
@@ -334,6 +339,7 @@ impl SnapshotManager {
                 .as_millis() as u64,
             command: command.map(|s| s.to_string()),
             sequence: seq,
+            meta: snapshot_ref.meta.clone(),
         };
 
         // Store in history
@@ -395,12 +401,12 @@ impl SnapshotManager {
             .await
             .ok_or_else(|| anyhow::anyhow!("Snapshot not found: {}", snapshot_id))?;
 
-        // Create a SnapshotRef from the record
+        // Create a SnapshotRef from the record, preserving the provider-specific metadata
         let snapshot_ref = SnapshotRef {
             id: record.id.clone(),
             label: Some(record.label.clone()),
             provider: self.config.provider.clone(),
-            meta: std::collections::HashMap::new(),
+            meta: record.meta.clone(),
         };
 
         // Create a new branch from the snapshot
@@ -444,12 +450,12 @@ impl SnapshotManager {
             .await
             .ok_or_else(|| anyhow::anyhow!("Snapshot not found: {}", snapshot_id))?;
 
-        // Create a SnapshotRef from the record
+        // Create a SnapshotRef from the record, preserving the provider-specific metadata
         let snapshot_ref = SnapshotRef {
             id: record.id.clone(),
             label: Some(record.label.clone()),
             provider: self.config.provider.clone(),
-            meta: std::collections::HashMap::new(),
+            meta: record.meta.clone(),
         };
 
         let mount_path = provider
@@ -527,6 +533,7 @@ mod tests {
             timestamp_ms: 1234567890000,
             command: Some("echo hello".to_string()),
             sequence: 1,
+            meta: std::collections::HashMap::new(),
         };
 
         let json = serde_json::to_string(&record).unwrap();
