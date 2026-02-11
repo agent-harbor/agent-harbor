@@ -763,3 +763,239 @@ fn test_launch_options_full_keyboard_workflow() {
 
     println!("OK. Log: {log_hint}");
 }
+
+/// Full keyboard workflow for BranchSearch: open modal via Enter on
+/// BranchSelector, type to filter, navigate with Down, select with Enter,
+/// verify the chosen branch is applied to the draft card.
+#[test]
+fn test_branch_modal_full_keyboard_workflow() {
+    let (mut log, log_path) =
+        common::create_test_log("branch_modal_full_keyboard_workflow");
+
+    let mut vm = common::build_view_model_with_repos();
+    vm.change_focus(DashboardFocusState::DraftTask(0));
+
+    // Record initial branch
+    let initial_branch = vm.draft_cards[0].branch.clone();
+    writeln!(log, "initial_branch={initial_branch}").expect("write log");
+
+    // Focus the BranchSelector inside the draft card
+    vm.draft_cards[0].focus_element = CardFocusElement::BranchSelector;
+
+    // Press Enter to open BranchSearch modal
+    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::empty());
+    let _ = vm.handle_key_event(enter);
+
+    let log_hint = common::format_log_hint(&log_path, &mut log);
+    assert_eq!(
+        vm.modal_state,
+        ModalState::BranchSearch,
+        "Modal should be BranchSearch (log: {log_hint})"
+    );
+    assert!(
+        vm.active_modal.is_some(),
+        "active_modal should be set (log: {log_hint})"
+    );
+
+    // Type "dev" to filter down to "develop"
+    vm.handle_char_input('d');
+    vm.handle_char_input('e');
+    vm.handle_char_input('v');
+
+    // Check the modal now has filtered results
+    if let Some(modal) = &vm.active_modal {
+        writeln!(
+            log,
+            "filtered_options count after 'dev': {}",
+            modal.filtered_options.len()
+        )
+        .expect("write log");
+        for opt in &modal.filtered_options {
+            if let FilteredOption::Option { text, .. } = opt {
+                writeln!(log, "  option: {text}").expect("write log");
+            }
+        }
+    }
+
+    // Navigate Down to highlight first match, then select with Enter
+    let down = KeyEvent::new(KeyCode::Down, KeyModifiers::empty());
+    let _ = vm.handle_key_event(down);
+
+    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::empty());
+    let _ = vm.handle_key_event(enter);
+
+    writeln!(log, "after select: modal_state={:?}", vm.modal_state).expect("write log");
+    writeln!(log, "after select: branch={}", vm.draft_cards[0].branch).expect("write log");
+    writeln!(
+        log,
+        "after select: focus_element={:?}",
+        vm.draft_cards[0].focus_element
+    )
+    .expect("write log");
+
+    assert_eq!(
+        vm.modal_state,
+        ModalState::None,
+        "Modal should close after selection (log: {log_hint})"
+    );
+    assert_eq!(
+        vm.draft_cards[0].focus_element,
+        CardFocusElement::TaskDescription,
+        "Focus should return to TaskDescription after branch selection (log: {log_hint})"
+    );
+
+    // The branch should have changed (either "develop" or whatever the filter matched)
+    let selected_branch = &vm.draft_cards[0].branch;
+    writeln!(log, "selected_branch={selected_branch}").expect("write log");
+    assert!(
+        !selected_branch.is_empty(),
+        "Branch should not be empty after selection (log: {log_hint})"
+    );
+
+    println!("OK. Log: {log_hint}");
+}
+
+/// Verifies free-text branch entry: type a branch name that doesn't match
+/// any available branch, press Enter, and verify it's accepted.
+#[test]
+fn test_branch_modal_free_text_entry() {
+    let (mut log, log_path) =
+        common::create_test_log("branch_modal_free_text_entry");
+
+    let mut vm = common::build_view_model_with_repos();
+    vm.change_focus(DashboardFocusState::DraftTask(0));
+
+    // Open branch modal directly
+    vm.open_modal(ModalState::BranchSearch);
+
+    let log_hint = common::format_log_hint(&log_path, &mut log);
+    assert_eq!(
+        vm.modal_state,
+        ModalState::BranchSearch,
+        "Modal should be open (log: {log_hint})"
+    );
+
+    // Type a branch name that doesn't exist in available_branches
+    let custom_branch = "feature/my-new-branch";
+    for ch in custom_branch.chars() {
+        vm.handle_char_input(ch);
+    }
+
+    // Check filtered options — should be empty since no branch matches this
+    if let Some(modal) = &vm.active_modal {
+        writeln!(
+            log,
+            "filtered count for '{}': {}",
+            custom_branch,
+            modal.filtered_options.len()
+        )
+        .expect("write log");
+    }
+
+    // Press Enter to accept free-text input
+    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::empty());
+    let _ = vm.handle_key_event(enter);
+
+    writeln!(log, "after enter: modal_state={:?}", vm.modal_state).expect("write log");
+    writeln!(log, "after enter: branch={}", vm.draft_cards[0].branch).expect("write log");
+
+    assert_eq!(
+        vm.modal_state,
+        ModalState::None,
+        "Modal should close after free-text entry (log: {log_hint})"
+    );
+    assert_eq!(
+        vm.draft_cards[0].branch, custom_branch,
+        "Branch should be the custom free-text value (log: {log_hint})"
+    );
+
+    println!("OK. Log: {log_hint}");
+}
+
+/// Verifies the BranchSearch modal opens via the keyboard Enter path
+/// (`try_open_branch_modal`) and closes with Esc, returning focus to
+/// TaskDescription.
+#[test]
+fn test_branch_modal_opens_via_keyboard_enter() {
+    let (mut log, log_path) =
+        common::create_test_log("branch_modal_opens_via_keyboard_enter");
+
+    let mut vm = common::build_view_model();
+    vm.change_focus(DashboardFocusState::DraftTask(0));
+
+    // Focus the BranchSelector inside the draft card
+    vm.draft_cards[0].focus_element = CardFocusElement::BranchSelector;
+
+    // Press Enter to open the branch modal through try_open_branch_modal()
+    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::empty());
+    let handled = vm.handle_key_event(enter);
+
+    writeln!(log, "handled={handled}").expect("write log");
+    writeln!(log, "modal_state={:?}", vm.modal_state).expect("write log");
+    let log_hint = common::format_log_hint(&log_path, &mut log);
+
+    assert!(handled, "Enter should be handled for BranchSelector (log: {log_hint})");
+    assert_eq!(
+        vm.modal_state,
+        ModalState::BranchSearch,
+        "Enter on BranchSelector should open BranchSearch modal (log: {log_hint})"
+    );
+    assert!(
+        vm.active_modal.is_some(),
+        "active_modal should be set (log: {log_hint})"
+    );
+
+    // Dismiss with Esc
+    let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::empty());
+    let _ = vm.handle_key_event(esc);
+
+    writeln!(log, "after Esc: modal_state={:?}", vm.modal_state).expect("write log");
+    writeln!(log, "after Esc: focus={:?}", vm.focus_element).expect("write log");
+
+    assert_eq!(
+        vm.modal_state,
+        ModalState::None,
+        "Esc should close the branch modal (log: {log_hint})"
+    );
+    assert_eq!(
+        vm.focus_element,
+        DashboardFocusState::DraftTask(0),
+        "Focus should return to draft card after modal dismiss (log: {log_hint})"
+    );
+    assert_eq!(
+        vm.draft_cards[0].focus_element,
+        CardFocusElement::TaskDescription,
+        "Card focus should return to TaskDescription after modal dismiss (log: {log_hint})"
+    );
+
+    println!("OK. Log: {log_hint}");
+}
+
+/// Verifies the BranchSearch modal opens via mouse click
+/// (`perform_mouse_action(ActivateBranchModal)`).
+#[test]
+fn test_branch_modal_opens_via_mouse() {
+    let (mut log, log_path) =
+        common::create_test_log("branch_modal_opens_via_mouse");
+
+    let mut vm = common::build_view_model();
+    vm.change_focus(DashboardFocusState::DraftTask(0));
+
+    // Click the branch selector via mouse action
+    vm.perform_mouse_action(MouseAction::ActivateBranchModal);
+
+    writeln!(log, "modal_state={:?}", vm.modal_state).expect("write log");
+    let log_hint = common::format_log_hint(&log_path, &mut log);
+
+    assert_eq!(
+        vm.modal_state,
+        ModalState::BranchSearch,
+        "Mouse action should open BranchSearch modal (log: {log_hint})"
+    );
+    assert!(
+        vm.active_modal.is_some(),
+        "active_modal should be set after mouse activation (log: {log_hint})"
+    );
+
+    println!("OK. Log: {log_hint}");
+}

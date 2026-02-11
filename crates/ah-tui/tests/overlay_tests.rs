@@ -422,3 +422,53 @@ fn repository_search_filters_with_typing_and_backspace() {
         "All repos should be visible when search is cleared (log: {log_hint})"
     );
 }
+
+/// Verifies that the BranchSearch modal opens and closes cleanly with Esc
+/// without arming exit confirmation.
+#[test]
+fn branch_modal_esc_dismissal() {
+    let (mut log, log_path) = common::create_test_log("branch_modal_esc_dismissal");
+    let log_hint = log_path.display().to_string();
+
+    let mut vm = common::build_view_model();
+    vm.change_focus(DashboardFocusState::DraftTask(0));
+
+    // Open the BranchSearch modal
+    vm.open_modal(ModalState::BranchSearch);
+
+    writeln!(log, "After open: modal_state={:?}", vm.modal_state).expect("write log");
+
+    assert_eq!(
+        vm.modal_state,
+        ModalState::BranchSearch,
+        "Modal should be BranchSearch (log: {log_hint})"
+    );
+    assert!(
+        vm.active_modal.is_some(),
+        "active_modal should be set for BranchSearch (log: {log_hint})"
+    );
+
+    // Press Esc to dismiss
+    let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::empty());
+    let handled = vm.handle_key_event(esc);
+
+    writeln!(log, "After Esc: modal_state={:?}", vm.modal_state).expect("write log");
+    writeln!(log, "After Esc: exit_armed={}", vm.exit_confirmation_armed).expect("write log");
+
+    assert!(handled, "Esc should be handled (log: {log_hint})");
+    assert_eq!(
+        vm.modal_state,
+        ModalState::None,
+        "Modal should be closed after Esc (log: {log_hint})"
+    );
+    assert!(
+        vm.active_modal.is_none(),
+        "active_modal should be cleared after Esc (log: {log_hint})"
+    );
+    assert!(
+        !vm.exit_confirmation_armed,
+        "Exit confirmation should not be armed after closing branch modal (log: {log_hint})"
+    );
+
+    println!("OK. Log: {log_hint}");
+}

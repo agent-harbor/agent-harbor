@@ -190,8 +190,8 @@ fn draft_controls_register_expected_hit_zones() {
         "expected advanced options control to be clickable (no longer disabled); log={log_hint}",
     );
     assert!(
-        !has_branch,
-        "branch control should not be clickable while temporarily disabled; log={log_hint}",
+        has_branch,
+        "expected branch control to be clickable (no longer disabled); log={log_hint}",
     );
 }
 

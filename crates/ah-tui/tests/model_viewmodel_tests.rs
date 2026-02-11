@@ -321,7 +321,7 @@ mod viewmodel_tests {
         }
     }
 
-    /// Verifies Enter opens selector modals except temporarily disabled ones.
+    /// Verifies Enter opens selector modals for all selectors.
     #[test]
     fn viewmodel_enter_opens_modal_for_selectors() {
         // Test PRD requirement: Enter key activates modal dialogs for selectors
@@ -334,15 +334,15 @@ mod viewmodel_tests {
         assert_eq!(vm.modal_state, ModalState::RepositorySearch);
 
         // Reset modal state
-        vm.modal_state = ModalState::None;
+        vm.close_modal(false);
 
         // Test branch selector (card internal focus)
         vm.draft_cards[0].focus_element = CardFocusElement::BranchSelector;
         assert!(vm.handle_enter(false));
-        assert_eq!(vm.modal_state, ModalState::None);
+        assert_eq!(vm.modal_state, ModalState::BranchSearch);
 
         // Reset modal state
-        vm.modal_state = ModalState::None;
+        vm.close_modal(false);
 
         // Test model selector (card internal focus)
         vm.draft_cards[0].focus_element = CardFocusElement::ModelSelector;
@@ -523,16 +523,16 @@ mod viewmodel_tests {
         if let Some(card) = vm.draft_cards.get_mut(0) {
             card.focus_element = CardFocusElement::BranchSelector;
         }
-        vm.modal_state = ModalState::None;
+        vm.close_modal(false);
 
         assert!(vm.handle_enter(false));
-        assert_eq!(vm.modal_state, ModalState::None);
+        assert_eq!(vm.modal_state, ModalState::BranchSearch);
 
         // Test model selector
         if let Some(card) = vm.draft_cards.get_mut(0) {
             card.focus_element = CardFocusElement::ModelSelector;
         }
-        vm.modal_state = ModalState::None;
+        vm.close_modal(false);
 
         assert!(vm.handle_enter(false));
         assert_eq!(vm.modal_state, ModalState::ModelSearch);
@@ -1076,7 +1076,7 @@ mod viewmodel_tests {
             );
         }
 
-        // Test BranchSelector - branch modal is temporarily disabled
+        // Test BranchSelector - opens BranchSearch modal
         {
             // Set focus on branch selector
             if let Some(card) = vm.draft_cards.get_mut(0) {
@@ -1090,21 +1090,26 @@ mod viewmodel_tests {
                 CardFocusElement::BranchSelector
             );
 
-            // Press ENTER while branch modal entry is disabled
+            // Press ENTER to open branch modal
             let enter_result =
                 vm.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()));
             assert!(enter_result, "ENTER should be handled for BranchSelector");
             assert_eq!(
                 vm.modal_state,
-                ModalState::None,
-                "Branch search modal should remain disabled"
+                ModalState::BranchSearch,
+                "Branch search modal should open"
             );
 
-            // Focus should remain on the disabled control.
+            // Dismiss with Esc
+            let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::empty());
+            let _ = vm.handle_key_event(esc);
+            assert_eq!(vm.modal_state, ModalState::None, "Modal should close on Esc");
+
+            // Focus returns to TaskDescription after modal dismiss (consistent with other selectors)
             assert_eq!(vm.focus_element, DashboardFocusState::DraftTask(0));
             assert_eq!(
                 vm.draft_cards[0].focus_element,
-                CardFocusElement::BranchSelector
+                CardFocusElement::TaskDescription
             );
         }
 

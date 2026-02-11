@@ -1117,6 +1117,8 @@ proptest! {
                 Just(7u8),
                 // Open LaunchOptions modal
                 Just(8u8),
+                // Open BranchSearch modal
+                Just(9u8),
             ],
             10..50
         )
@@ -1165,6 +1167,12 @@ proptest! {
                     // Open LaunchOptions modal (requires a draft card)
                     if vm.modal_state == ModalState::None {
                         open_modal_fuzz_safe(&mut vm, ModalState::LaunchOptions);
+                    }
+                }
+                9 => {
+                    // Open BranchSearch modal
+                    if vm.modal_state == ModalState::None {
+                        vm.open_modal(ModalState::BranchSearch);
                     }
                 }
                 _ => unreachable!(),
@@ -1281,6 +1289,123 @@ proptest! {
                 9 => {
                     let key = KeyEvent::new(KeyCode::Char('t'), KeyModifiers::empty());
                     let _ = vm.handle_key_event(key);
+                }
+                _ => unreachable!(),
+            }
+
+            // Core invariant: focus must always refer to valid indices
+            assert_focus_valid(&vm);
+
+            // Guard against DraftTask focus on empty draft_cards
+            if vm.draft_cards.is_empty() {
+                assert!(
+                    !matches!(vm.focus_element, DashboardFocusState::DraftTask(_)),
+                    "Focus on DraftTask but draft_cards is empty"
+                );
+            }
+        }
+
+        assert_draft_focus_valid(&vm);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Category O: BranchSearch modal lifecycle fuzz
+// ---------------------------------------------------------------------------
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: std::env::var("PROPTEST_CASES")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(256),
+        max_shrink_iters: 2048,
+        ..ProptestConfig::default()
+    })]
+
+    /// Fuzz: exercise the BranchSearch modal lifecycle with randomized
+    /// sequences of open, type to search/filter, navigate suggestions (Up/Down),
+    /// select (Enter), dismiss (Esc), and interleaved draft operations.
+    ///
+    /// This specifically targets the re-enabled BranchSearch modal and verifies
+    /// that no panics or focus inconsistencies occur from any combination of
+    /// interactions within the search modal.
+    #[test]
+    fn fuzz_branch_search_modal_lifecycle(
+        actions in proptest::collection::vec(
+            prop_oneof![
+                // Open BranchSearch modal
+                Just(0u8),
+                // Type a character (filter search)
+                Just(1u8),
+                // Down (navigate suggestions)
+                Just(2u8),
+                // Up (navigate suggestions)
+                Just(3u8),
+                // Enter (select suggestion or free-text branch)
+                Just(4u8),
+                // Esc (dismiss modal or arm exit)
+                Just(5u8),
+                // Backspace (clear search text)
+                Just(6u8),
+                // Create new draft (Ctrl+N)
+                Just(7u8),
+                // Delete current draft
+                Just(8u8),
+                // Type another character (second filter char)
+                Just(9u8),
+            ],
+            10..60
+        )
+    ) {
+        let mut vm = common::build_view_model_with_repos();
+
+        for action in &actions {
+            match action {
+                0 => {
+                    // Open BranchSearch modal only if no modal is open
+                    if vm.modal_state == ModalState::None {
+                        vm.open_modal(ModalState::BranchSearch);
+                    }
+                }
+                1 => {
+                    // Type 'm' to filter (e.g., "main")
+                    let _ = vm.handle_char_input('m');
+                }
+                2 => {
+                    let down = KeyEvent::new(KeyCode::Down, KeyModifiers::empty());
+                    let _ = vm.handle_key_event(down);
+                }
+                3 => {
+                    let up = KeyEvent::new(KeyCode::Up, KeyModifiers::empty());
+                    let _ = vm.handle_key_event(up);
+                }
+                4 => {
+                    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::empty());
+                    let _ = vm.handle_key_event(enter);
+                }
+                5 => {
+                    let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::empty());
+                    let _ = vm.handle_key_event(esc);
+                }
+                6 => {
+                    let backspace = KeyEvent::new(KeyCode::Backspace, KeyModifiers::empty());
+                    let _ = vm.handle_key_event(backspace);
+                }
+                7 => {
+                    let key = KeyEvent::new(KeyCode::Char('n'), KeyModifiers::CONTROL);
+                    let _ = vm.handle_key_event(key);
+                }
+                8 => {
+                    let key = KeyEvent::new(KeyCode::Null, KeyModifiers::empty());
+                    let _ = vm.handle_keyboard_operation(
+                        KeyboardOperation::DeleteCurrentTask,
+                        &key,
+                    );
+                }
+                9 => {
+                    // Type 'a' to further filter (e.g., "ma" → "main")
+                    let _ = vm.handle_char_input('a');
                 }
                 _ => unreachable!(),
             }
