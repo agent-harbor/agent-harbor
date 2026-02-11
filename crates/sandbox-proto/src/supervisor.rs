@@ -53,7 +53,10 @@
 //! Both `SupervisorClient` and `SupervisorServer` are `Send + Sync` and can be
 //! safely shared across threads (when wrapped in Arc).
 
-use crate::{FilesystemRequest, FilesystemResponse, SupervisorRequest, SupervisorResponse};
+use crate::{
+    EscapeRequest, EscapeResponse, FilesystemRequest, FilesystemResponse, SupervisorEscapeRequest,
+    SupervisorEscapeResponse, SupervisorRequest, SupervisorResponse,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fmt;
@@ -108,6 +111,15 @@ struct PendingRequest {
     response_tx: tokio::sync::oneshot::Sender<SupervisorResponse>,
 }
 
+/// A pending escape request that is waiting for a response.
+///
+/// Similar to `PendingRequest` but for the escape protocol (M22).
+#[derive(Debug)]
+struct PendingEscapeRequest {
+    /// One-shot sender to deliver the escape response
+    response_tx: tokio::sync::oneshot::Sender<SupervisorEscapeResponse>,
+}
+
 /// Shared state for the response dispatcher.
 ///
 /// This state is accessed by both the dispatcher task (which adds responses)
@@ -120,6 +132,19 @@ struct DispatcherState {
     /// the channel creation to happen in an async context.
     response_rx: Option<tokio::sync::mpsc::UnboundedReceiver<SupervisorResponse>>,
     /// Whether the dispatcher task has been spawned
+    dispatcher_started: bool,
+}
+
+/// Shared state for the escape response dispatcher (M22).
+///
+/// Separate from the filesystem dispatcher to keep the escape channel
+/// independent and avoid breaking the existing protocol.
+struct EscapeDispatcherState {
+    /// Map of request_id -> pending escape request waiting for a response
+    pending: HashMap<u64, PendingEscapeRequest>,
+    /// The escape response receiver channel - taken by the dispatcher when it starts.
+    escape_response_rx: Option<tokio::sync::mpsc::UnboundedReceiver<SupervisorEscapeResponse>>,
+    /// Whether the escape dispatcher task has been spawned
     dispatcher_started: bool,
 }
 
@@ -150,30 +175,49 @@ impl SupervisorChannel {
     /// The dispatcher task is lazily spawned on the first call to `request_access`,
     /// which allows `new()` to be called outside of an async context.
     pub fn new() -> (SupervisorClient, SupervisorServer) {
-        // Create the request channel (client -> server)
+        // Create the filesystem request channel (client -> server)
         let (request_tx, request_rx) = tokio::sync::mpsc::unbounded_channel::<SupervisorRequest>();
 
-        // Create the response channel (server -> client)
+        // Create the filesystem response channel (server -> client)
         let (response_tx, response_rx) =
             tokio::sync::mpsc::unbounded_channel::<SupervisorResponse>();
 
-        // Shared state for the dispatcher - stores the response_rx until the
-        // dispatcher is started. This allows new() to be called outside of
-        // a tokio runtime context.
+        // Create the escape request channel (client -> server) [M22]
+        let (escape_request_tx, escape_request_rx) =
+            tokio::sync::mpsc::unbounded_channel::<SupervisorEscapeRequest>();
+
+        // Create the escape response channel (server -> client) [M22]
+        let (escape_response_tx, escape_response_rx) =
+            tokio::sync::mpsc::unbounded_channel::<SupervisorEscapeResponse>();
+
+        // Shared state for the filesystem response dispatcher - stores the
+        // response_rx until the dispatcher is started. This allows new() to be
+        // called outside of a tokio runtime context.
         let dispatcher_state = Arc::new(tokio::sync::Mutex::new(DispatcherState {
             pending: HashMap::new(),
             response_rx: Some(response_rx),
             dispatcher_started: false,
         }));
 
+        // Shared state for the escape response dispatcher [M22]
+        let escape_dispatcher_state = Arc::new(tokio::sync::Mutex::new(EscapeDispatcherState {
+            pending: HashMap::new(),
+            escape_response_rx: Some(escape_response_rx),
+            dispatcher_started: false,
+        }));
+
         let client = SupervisorClient {
             request_tx,
             dispatcher_state,
+            escape_request_tx,
+            escape_dispatcher_state,
         };
 
         let server = SupervisorServer {
             request_rx: Arc::new(tokio::sync::Mutex::new(request_rx)),
             response_tx,
+            escape_request_rx: Arc::new(tokio::sync::Mutex::new(escape_request_rx)),
+            escape_response_tx,
         };
 
         (client, server)
@@ -208,6 +252,31 @@ impl SupervisorChannel {
         }
         // Channel closed - supervisor disconnected, dispatcher exits
     }
+
+    /// Background dispatcher task for escape responses (M22).
+    ///
+    /// This task routes escape responses to their corresponding pending
+    /// escape requests, mirroring the filesystem response dispatcher.
+    async fn run_escape_dispatcher(
+        mut escape_response_rx: tokio::sync::mpsc::UnboundedReceiver<SupervisorEscapeResponse>,
+        escape_dispatcher_state: Arc<tokio::sync::Mutex<EscapeDispatcherState>>,
+    ) {
+        while let Some(response) = escape_response_rx.recv().await {
+            let request_id = response.request_id;
+
+            let pending = {
+                let mut state = escape_dispatcher_state.lock().await;
+                state.pending.remove(&request_id)
+            };
+
+            if let Some(pending_request) = pending {
+                // Deliver the escape response via the oneshot channel.
+                let _ = pending_request.response_tx.send(response);
+            }
+            // If no pending request found, the request may have timed out
+        }
+        // Channel closed - supervisor disconnected, escape dispatcher exits
+    }
 }
 
 impl Default for SupervisorChannel {
@@ -233,10 +302,14 @@ impl Default for SupervisorChannel {
 /// request. Each `request_access` call registers a oneshot channel and waits
 /// only on that channel, avoiding race conditions.
 pub struct SupervisorClient {
-    /// Channel to send requests to the supervisor
+    /// Channel to send filesystem requests to the supervisor
     request_tx: tokio::sync::mpsc::UnboundedSender<SupervisorRequest>,
-    /// Shared dispatcher state for registering pending requests
+    /// Shared dispatcher state for registering pending filesystem requests
     dispatcher_state: Arc<tokio::sync::Mutex<DispatcherState>>,
+    /// Channel to send escape requests to the supervisor (M22)
+    escape_request_tx: tokio::sync::mpsc::UnboundedSender<SupervisorEscapeRequest>,
+    /// Shared dispatcher state for registering pending escape requests (M22)
+    escape_dispatcher_state: Arc<tokio::sync::Mutex<EscapeDispatcherState>>,
 }
 
 impl Clone for SupervisorClient {
@@ -244,6 +317,8 @@ impl Clone for SupervisorClient {
         Self {
             request_tx: self.request_tx.clone(),
             dispatcher_state: Arc::clone(&self.dispatcher_state),
+            escape_request_tx: self.escape_request_tx.clone(),
+            escape_dispatcher_state: Arc::clone(&self.escape_dispatcher_state),
         }
     }
 }
@@ -360,6 +435,96 @@ impl SupervisorClient {
         // error - the state was corrupted. In practice, this shouldn't happen.
     }
 
+    /// Requests escape from the sandbox via the supervisor (M22).
+    ///
+    /// This method sends an escape request to the supervisor and waits for
+    /// a response, with the given timeout. If no response is received within
+    /// the timeout, returns `SupervisorError::Timeout`.
+    ///
+    /// ## Arguments
+    ///
+    /// * `request` - The escape request with session ID, PID, and command
+    /// * `timeout` - Maximum time to wait for a response
+    ///
+    /// ## Returns
+    ///
+    /// Returns `Ok(EscapeResponse)` if a response is received within the timeout,
+    /// or an error if the request times out or the channel is closed.
+    pub async fn request_escape(
+        &self,
+        request: EscapeRequest,
+        timeout: Duration,
+    ) -> Result<EscapeResponse> {
+        // Ensure the escape dispatcher task is running
+        self.ensure_escape_dispatcher_started().await;
+
+        // Wrap the request with a unique ID
+        let supervisor_request = SupervisorEscapeRequest::new(request);
+        let request_id = supervisor_request.request_id;
+
+        // Create a one-shot channel for the response
+        let (response_tx, response_rx) = tokio::sync::oneshot::channel();
+
+        // Register the pending escape request
+        {
+            let mut state = self.escape_dispatcher_state.lock().await;
+            state.pending.insert(request_id, PendingEscapeRequest { response_tx });
+        }
+
+        // Send the escape request to the supervisor
+        self.escape_request_tx
+            .send(supervisor_request)
+            .map_err(|_| SupervisorError::RequestChannelClosed)?;
+
+        // Wait for the response with timeout
+        let result = tokio::time::timeout(timeout, response_rx).await;
+
+        match result {
+            Ok(Ok(response)) => {
+                if response.request_id == request_id {
+                    Ok(response.payload)
+                } else {
+                    Err(SupervisorError::Internal(format!(
+                        "Escape response ID mismatch: expected {}, got {}",
+                        request_id, response.request_id
+                    )))
+                }
+            }
+            Ok(Err(_)) => Err(SupervisorError::ResponseChannelClosed),
+            Err(_) => {
+                // Timeout - clean up the pending request
+                let mut state = self.escape_dispatcher_state.lock().await;
+                state.pending.remove(&request_id);
+                Err(SupervisorError::Timeout)
+            }
+        }
+    }
+
+    /// Ensures the background escape dispatcher task is running (M22).
+    ///
+    /// Lazily spawned on the first escape request, mirroring the filesystem
+    /// dispatcher pattern.
+    async fn ensure_escape_dispatcher_started(&self) {
+        let mut state = self.escape_dispatcher_state.lock().await;
+
+        if state.dispatcher_started {
+            return;
+        }
+
+        if let Some(escape_response_rx) = state.escape_response_rx.take() {
+            state.dispatcher_started = true;
+
+            let escape_dispatcher_state_clone = Arc::clone(&self.escape_dispatcher_state);
+            tokio::spawn(async move {
+                SupervisorChannel::run_escape_dispatcher(
+                    escape_response_rx,
+                    escape_dispatcher_state_clone,
+                )
+                .await;
+            });
+        }
+    }
+
     /// Checks if the supervisor is still connected.
     pub fn is_connected(&self) -> bool {
         !self.request_tx.is_closed()
@@ -389,10 +554,15 @@ impl SupervisorClient {
 /// }
 /// ```
 pub struct SupervisorServer {
-    /// Channel to receive requests from the client
+    /// Channel to receive filesystem requests from the client
     request_rx: Arc<tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<SupervisorRequest>>>,
-    /// Channel to send responses back to the client
+    /// Channel to send filesystem responses back to the client
     response_tx: tokio::sync::mpsc::UnboundedSender<SupervisorResponse>,
+    /// Channel to receive escape requests from the client (M22)
+    escape_request_rx:
+        Arc<tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<SupervisorEscapeRequest>>>,
+    /// Channel to send escape responses back to the client (M22)
+    escape_response_tx: tokio::sync::mpsc::UnboundedSender<SupervisorEscapeResponse>,
 }
 
 impl Clone for SupervisorServer {
@@ -400,6 +570,8 @@ impl Clone for SupervisorServer {
         Self {
             request_rx: Arc::clone(&self.request_rx),
             response_tx: self.response_tx.clone(),
+            escape_request_rx: Arc::clone(&self.escape_request_rx),
+            escape_response_tx: self.escape_response_tx.clone(),
         }
     }
 }
@@ -481,6 +653,85 @@ impl SupervisorServer {
             FilesystemResponse {
                 allow: false,
                 reason,
+            },
+        )
+        .await
+    }
+
+    // =========================================================================
+    // Escape hatch methods (M22)
+    // =========================================================================
+
+    /// Receives the next escape request from the sandbox (M22).
+    ///
+    /// This method blocks until an escape request is available or the client
+    /// disconnects.
+    ///
+    /// ## Returns
+    ///
+    /// Returns `Ok(SupervisorEscapeRequest)` when a request is received, or
+    /// `SupervisorError::RequestChannelClosed` if the client has disconnected.
+    pub async fn recv_escape_request(&self) -> Result<SupervisorEscapeRequest> {
+        let mut rx = self.escape_request_rx.lock().await;
+        rx.recv().await.ok_or(SupervisorError::RequestChannelClosed)
+    }
+
+    /// Tries to receive an escape request without blocking (M22).
+    ///
+    /// Returns `None` if no escape request is currently available.
+    pub fn try_recv_escape_request(&self) -> Option<Result<SupervisorEscapeRequest>> {
+        match self.escape_request_rx.try_lock() {
+            Ok(mut rx) => match rx.try_recv() {
+                Ok(req) => Some(Ok(req)),
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => None,
+                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                    Some(Err(SupervisorError::RequestChannelClosed))
+                }
+            },
+            Err(_) => None,
+        }
+    }
+
+    /// Sends an escape response back to the sandbox client (M22).
+    ///
+    /// ## Arguments
+    ///
+    /// * `request_id` - The ID of the escape request this response is for
+    /// * `response` - The escape response (allowed/denied with reason)
+    pub async fn send_escape_response(
+        &self,
+        request_id: u64,
+        response: EscapeResponse,
+    ) -> Result<()> {
+        let supervisor_response = SupervisorEscapeResponse::new(request_id, response);
+        self.escape_response_tx
+            .send(supervisor_response)
+            .map_err(|_| SupervisorError::ResponseChannelClosed)
+    }
+
+    /// Sends an "escape denied" response back to the sandbox client (M22).
+    ///
+    /// Convenience method for the common denial case.
+    pub async fn send_escape_denied(&self, request_id: u64, reason: Option<String>) -> Result<()> {
+        self.send_escape_response(
+            request_id,
+            EscapeResponse {
+                allowed: false,
+                reason,
+            },
+        )
+        .await
+    }
+
+    /// Sends an "escape allowed" response back to the sandbox client (M22).
+    ///
+    /// Convenience method for the approval case.
+    pub async fn send_escape_allowed(&self, request_id: u64) -> Result<()> {
+        self.send_escape_response(
+            request_id,
+            EscapeResponse {
+                allowed: true,
+                reason: None,
             },
         )
         .await
@@ -595,6 +846,12 @@ pub enum SupervisorMessage {
     /// A response to a filesystem access request
     #[serde(rename = "response")]
     Response(SupervisorResponse),
+    /// An escape request from the sandbox (M22)
+    #[serde(rename = "escape_request")]
+    EscapeRequest(SupervisorEscapeRequest),
+    /// A response to an escape request (M22)
+    #[serde(rename = "escape_response")]
+    EscapeResponse(SupervisorEscapeResponse),
 }
 
 impl From<SupervisorRequest> for SupervisorMessage {
@@ -606,6 +863,18 @@ impl From<SupervisorRequest> for SupervisorMessage {
 impl From<SupervisorResponse> for SupervisorMessage {
     fn from(resp: SupervisorResponse) -> Self {
         SupervisorMessage::Response(resp)
+    }
+}
+
+impl From<SupervisorEscapeRequest> for SupervisorMessage {
+    fn from(req: SupervisorEscapeRequest) -> Self {
+        SupervisorMessage::EscapeRequest(req)
+    }
+}
+
+impl From<SupervisorEscapeResponse> for SupervisorMessage {
+    fn from(resp: SupervisorEscapeResponse) -> Self {
+        SupervisorMessage::EscapeResponse(resp)
     }
 }
 
@@ -1059,5 +1328,210 @@ mod tests {
     fn test_supervisor_error_is_std_error() {
         fn assert_error<E: std::error::Error>() {}
         assert_error::<SupervisorError>();
+    }
+
+    // =========================================================================
+    // Escape Channel Tests (M22)
+    // =========================================================================
+
+    /// Verifies basic escape request-response flow works correctly.
+    #[tokio::test]
+    async fn test_escape_basic_request_response() {
+        let (client, server) = SupervisorChannel::new();
+
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+
+        // Spawn a server task that handles one escape request
+        let server_handle = tokio::spawn(async move {
+            let escape_req = server.recv_escape_request().await.unwrap();
+            assert_eq!(escape_req.payload.session_id, "test-session");
+            assert_eq!(escape_req.payload.command, vec!["whoami"]);
+
+            // Deny the escape request
+            server
+                .send_escape_denied(escape_req.request_id, Some("Escape disabled".to_string()))
+                .await
+                .unwrap();
+
+            let _ = done_rx.await;
+        });
+
+        // Send an escape request from the client
+        let escape_request = EscapeRequest {
+            session_id: "test-session".to_string(),
+            requesting_pid: 42,
+            command: vec!["whoami".to_string()],
+            timestamp: 1700000000,
+        };
+
+        let response = client.request_escape(escape_request, Duration::from_secs(5)).await.unwrap();
+
+        assert!(!response.allowed, "Escape should be denied");
+        assert_eq!(response.reason, Some("Escape disabled".to_string()));
+
+        let _ = done_tx.send(());
+        server_handle.await.unwrap();
+    }
+
+    /// Verifies that escape allow responses are correctly received.
+    #[tokio::test]
+    async fn test_escape_allow_response() {
+        let (client, server) = SupervisorChannel::new();
+
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let server_handle = tokio::spawn(async move {
+            let escape_req = server.recv_escape_request().await.unwrap();
+            server.send_escape_allowed(escape_req.request_id).await.unwrap();
+            let _ = done_rx.await;
+        });
+
+        let escape_request = EscapeRequest {
+            session_id: "sess-1".to_string(),
+            requesting_pid: 1,
+            command: vec![],
+            timestamp: 0,
+        };
+
+        let response = client.request_escape(escape_request, Duration::from_secs(5)).await.unwrap();
+
+        assert!(response.allowed, "Escape should be allowed");
+        assert!(response.reason.is_none());
+
+        let _ = done_tx.send(());
+        server_handle.await.unwrap();
+    }
+
+    /// Verifies that escape requests timeout correctly when no response is received.
+    #[tokio::test]
+    async fn test_escape_request_timeout() {
+        let (client, _server) = SupervisorChannel::new();
+
+        let escape_request = EscapeRequest {
+            session_id: "timeout-test".to_string(),
+            requesting_pid: 1,
+            command: vec!["sleep".to_string(), "100".to_string()],
+            timestamp: 0,
+        };
+
+        let start = std::time::Instant::now();
+        let result = client.request_escape(escape_request, Duration::from_millis(100)).await;
+        let elapsed = start.elapsed();
+
+        assert!(
+            matches!(result, Err(SupervisorError::Timeout)),
+            "Escape request should timeout"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(100),
+            "Should wait at least the timeout duration"
+        );
+    }
+
+    /// Verifies that escape channels work independently of filesystem channels.
+    #[tokio::test]
+    async fn test_escape_and_filesystem_channels_independent() {
+        let (client, server) = SupervisorChannel::new();
+
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+
+        // Spawn server that handles both filesystem and escape requests
+        let server_handle = tokio::spawn(async move {
+            // Handle the filesystem request first
+            let fs_req = server.recv_request().await.unwrap();
+            server.send_allow(fs_req.request_id).await.unwrap();
+
+            // Then handle the escape request
+            let escape_req = server.recv_escape_request().await.unwrap();
+            server
+                .send_escape_denied(escape_req.request_id, Some("Not allowed".to_string()))
+                .await
+                .unwrap();
+
+            let _ = done_rx.await;
+        });
+
+        // Send a filesystem request
+        let fs_request = FilesystemRequest {
+            path: "/test".to_string(),
+            operation: "read".to_string(),
+            pid: 1,
+        };
+        let fs_response = client.request_access(fs_request, Duration::from_secs(5)).await.unwrap();
+        assert!(fs_response.allow, "Filesystem request should be allowed");
+
+        // Send an escape request (independent channel)
+        let escape_request = EscapeRequest {
+            session_id: "test".to_string(),
+            requesting_pid: 1,
+            command: vec!["ls".to_string()],
+            timestamp: 0,
+        };
+        let escape_response =
+            client.request_escape(escape_request, Duration::from_secs(5)).await.unwrap();
+        assert!(!escape_response.allowed, "Escape request should be denied");
+
+        let _ = done_tx.send(());
+        server_handle.await.unwrap();
+    }
+
+    /// Verifies SupervisorMessage escape variants serialize correctly (M22).
+    #[test]
+    fn test_supervisor_message_escape_request_serialization() {
+        let escape_req = SupervisorEscapeRequest::with_id(
+            42,
+            EscapeRequest {
+                session_id: "sess".to_string(),
+                requesting_pid: 1,
+                command: vec!["ls".to_string()],
+                timestamp: 100,
+            },
+        );
+
+        let message = SupervisorMessage::from(escape_req);
+        let json = serde_json::to_string(&message).unwrap();
+
+        assert!(
+            json.contains(r#""type":"escape_request""#),
+            "JSON: {}",
+            json
+        );
+        assert!(json.contains(r#""request_id":42"#), "JSON: {}", json);
+
+        // Verify round-trip
+        let deserialized: SupervisorMessage = serde_json::from_str(&json).unwrap();
+        match deserialized {
+            SupervisorMessage::EscapeRequest(req) => {
+                assert_eq!(req.request_id, 42);
+                assert_eq!(req.payload.session_id, "sess");
+            }
+            _ => panic!("Expected EscapeRequest variant"),
+        }
+    }
+
+    /// Verifies SupervisorMessage escape response variants serialize correctly (M22).
+    #[test]
+    fn test_supervisor_message_escape_response_serialization() {
+        let escape_resp = SupervisorEscapeResponse::deny(99, Some("Denied".to_string()));
+
+        let message = SupervisorMessage::from(escape_resp);
+        let json = serde_json::to_string(&message).unwrap();
+
+        assert!(
+            json.contains(r#""type":"escape_response""#),
+            "JSON: {}",
+            json
+        );
+        assert!(json.contains(r#""request_id":99"#), "JSON: {}", json);
+
+        // Verify round-trip
+        let deserialized: SupervisorMessage = serde_json::from_str(&json).unwrap();
+        match deserialized {
+            SupervisorMessage::EscapeResponse(resp) => {
+                assert_eq!(resp.request_id, 99);
+                assert!(!resp.payload.allowed);
+            }
+            _ => panic!("Expected EscapeResponse variant"),
+        }
     }
 }

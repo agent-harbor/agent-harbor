@@ -75,6 +75,14 @@ pub enum Message {
     /// Audit log entry
     #[serde(rename = "audit")]
     Audit(AuditEntry),
+
+    /// Escape request from sandbox to supervisor (M22)
+    #[serde(rename = "escape_request")]
+    EscapeRequest(EscapeRequest),
+
+    /// Escape response from supervisor to sandbox (M22)
+    #[serde(rename = "escape_response")]
+    EscapeResponse(EscapeResponse),
 }
 
 /// Filesystem access request from sandbox
@@ -98,6 +106,79 @@ pub struct AuditEntry {
     pub timestamp: u64,
     pub event: String,
     pub details: serde_json::Value,
+}
+
+// =============================================================================
+// ESCAPE HATCH PROTOCOL (M22)
+// =============================================================================
+//
+// The escape hatch allows a sandboxed process to request execution of a command
+// outside the sandbox, mediated by the supervisor. This is necessary because
+// NO_NEW_PRIVS (M18) blocks sudo and all setuid binaries inside the sandbox.
+//
+// The escape flow:
+// 1. Sandboxed process sends an EscapeRequest to the supervisor
+// 2. Supervisor authenticates the request (e.g., via PAM) -- future work
+// 3. Supervisor runs the command outside the sandbox if approved
+// 4. Supervisor returns an EscapeResponse with the outcome
+//
+// Every escape attempt is audited regardless of outcome.
+//
+// See: https://man7.org/linux/man-pages/man2/prctl.2.html (PR_SET_NO_NEW_PRIVS)
+
+/// Request to escape the sandbox and execute a command on the host.
+///
+/// This message is sent by a sandboxed process to the supervisor when
+/// it needs to perform a privileged operation that is blocked by
+/// NO_NEW_PRIVS (e.g., `sudo apt install`, running a privileged debugger).
+///
+/// ## Security Model
+///
+/// - Every escape request requires interactive authentication (no passwordless escalation)
+/// - The supervisor mediates all escape requests (runs outside the sandbox)
+/// - All escape attempts are audited with full details
+/// - The `command` field specifies what to run; an empty vec means "open a host shell"
+///
+/// ## Wire Format
+///
+/// ```json
+/// {
+///   "session_id": "abc123",
+///   "requesting_pid": 1234,
+///   "command": ["apt", "install", "vim"],
+///   "timestamp": 1700000000
+/// }
+/// ```
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EscapeRequest {
+    /// Identifier for the sandbox session originating the request.
+    pub session_id: String,
+    /// PID of the process inside the sandbox that is requesting escape.
+    pub requesting_pid: u32,
+    /// Command to execute outside the sandbox. An empty vec means "open a host shell".
+    pub command: Vec<String>,
+    /// Unix timestamp (seconds since epoch) when the request was created.
+    pub timestamp: u64,
+}
+
+/// Response to an escape request from the supervisor.
+///
+/// Indicates whether the escape was allowed and, if denied, the reason.
+///
+/// ## Wire Format
+///
+/// ```json
+/// {
+///   "allowed": false,
+///   "reason": "Escape disabled by policy"
+/// }
+/// ```
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EscapeResponse {
+    /// Whether the escape request was approved.
+    pub allowed: bool,
+    /// Human-readable reason for the decision (typically set on denial).
+    pub reason: Option<String>,
 }
 
 // =============================================================================
@@ -207,6 +288,116 @@ impl SupervisorResponse {
             request_id,
             payload: FilesystemResponse {
                 allow: false,
+                reason,
+            },
+        }
+    }
+}
+
+// =============================================================================
+// ESCAPE REQUEST-RESPONSE PROTOCOL (M22)
+// =============================================================================
+//
+// These types wrap escape requests/responses with correlation IDs,
+// mirroring the SupervisorRequest/SupervisorResponse pattern for
+// filesystem access. Escape requests use a separate channel to avoid
+// breaking the existing filesystem protocol.
+
+/// An escape request wrapped with a unique correlation ID.
+///
+/// This envelope type is used in the supervisor protocol to enable
+/// request-response correlation for escape hatch requests. The
+/// `request_id` allows the client to match responses to requests.
+///
+/// ## Wire Format
+///
+/// ```json
+/// {
+///   "request_id": 12345,
+///   "payload": {
+///     "session_id": "abc123",
+///     "requesting_pid": 1234,
+///     "command": ["apt", "install", "vim"],
+///     "timestamp": 1700000000
+///   }
+/// }
+/// ```
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SupervisorEscapeRequest {
+    /// Unique identifier for this request, used to correlate responses.
+    pub request_id: u64,
+    /// The actual escape request payload.
+    pub payload: EscapeRequest,
+}
+
+impl SupervisorEscapeRequest {
+    /// Creates a new escape request with an auto-generated unique ID.
+    pub fn new(payload: EscapeRequest) -> Self {
+        Self {
+            request_id: generate_request_id(),
+            payload,
+        }
+    }
+
+    /// Creates a new escape request with a specific ID (useful for testing).
+    pub fn with_id(request_id: u64, payload: EscapeRequest) -> Self {
+        Self {
+            request_id,
+            payload,
+        }
+    }
+}
+
+/// An escape response wrapped with the correlation ID.
+///
+/// This envelope type contains the response to a `SupervisorEscapeRequest`.
+/// The `request_id` must match the original request's ID.
+///
+/// ## Wire Format
+///
+/// ```json
+/// {
+///   "request_id": 12345,
+///   "payload": {
+///     "allowed": false,
+///     "reason": "Escape disabled by policy"
+///   }
+/// }
+/// ```
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SupervisorEscapeResponse {
+    /// The ID of the request this response is for.
+    pub request_id: u64,
+    /// The actual escape response payload.
+    pub payload: EscapeResponse,
+}
+
+impl SupervisorEscapeResponse {
+    /// Creates a new escape response for the given request ID.
+    pub fn new(request_id: u64, payload: EscapeResponse) -> Self {
+        Self {
+            request_id,
+            payload,
+        }
+    }
+
+    /// Creates an "allowed" escape response for the given request ID.
+    pub fn allow(request_id: u64) -> Self {
+        Self {
+            request_id,
+            payload: EscapeResponse {
+                allowed: true,
+                reason: None,
+            },
+        }
+    }
+
+    /// Creates a "denied" escape response for the given request ID.
+    pub fn deny(request_id: u64, reason: Option<String>) -> Self {
+        Self {
+            request_id,
+            payload: EscapeResponse {
+                allowed: false,
                 reason,
             },
         }
@@ -952,5 +1143,371 @@ mod tests {
         // Use const blocks since these are compile-time constant checks.
         const { assert!(DEFAULT_SUPERVISOR_TIMEOUT_MS >= 1000) };
         const { assert!(DEFAULT_SUPERVISOR_TIMEOUT_MS <= 300_000) };
+    }
+
+    // ==========================================================================
+    // EscapeRequest Tests (M22)
+    // ==========================================================================
+
+    /// Verifies that EscapeRequest can be serialized to JSON with correct field names.
+    #[test]
+    fn test_escape_request_serialization() {
+        let request = EscapeRequest {
+            session_id: "sess-abc123".to_string(),
+            requesting_pid: 42,
+            command: vec!["apt".to_string(), "install".to_string(), "vim".to_string()],
+            timestamp: 1700000000,
+        };
+
+        let json = serde_json::to_string(&request).unwrap();
+
+        assert!(
+            json.contains(r#""session_id":"sess-abc123""#),
+            "JSON should contain session_id field: {}",
+            json
+        );
+        assert!(
+            json.contains(r#""requesting_pid":42"#),
+            "JSON should contain requesting_pid field: {}",
+            json
+        );
+        assert!(
+            json.contains(r#""command":["apt","install","vim"]"#),
+            "JSON should contain command field: {}",
+            json
+        );
+        assert!(
+            json.contains(r#""timestamp":1700000000"#),
+            "JSON should contain timestamp field: {}",
+            json
+        );
+    }
+
+    /// Verifies that EscapeRequest can be deserialized from JSON.
+    #[test]
+    fn test_escape_request_deserialization() {
+        let json =
+            r#"{"session_id":"s1","requesting_pid":99,"command":["sudo","ls"],"timestamp":12345}"#;
+
+        let request: EscapeRequest = serde_json::from_str(json).unwrap();
+
+        assert_eq!(request.session_id, "s1");
+        assert_eq!(request.requesting_pid, 99);
+        assert_eq!(request.command, vec!["sudo", "ls"]);
+        assert_eq!(request.timestamp, 12345);
+    }
+
+    /// Verifies that EscapeRequest round-trips correctly through JSON,
+    /// including the edge case of an empty command (meaning "open host shell").
+    #[test]
+    fn test_escape_request_roundtrip() {
+        let original = EscapeRequest {
+            session_id: "session-with-spaces and special chars!".to_string(),
+            requesting_pid: 1,
+            command: vec![], // Empty = open host shell
+            timestamp: 9999999999,
+        };
+
+        let json = serde_json::to_string(&original).unwrap();
+        let deserialized: EscapeRequest = serde_json::from_str(&json).unwrap();
+
+        assert_eq!(deserialized.session_id, original.session_id);
+        assert_eq!(deserialized.requesting_pid, original.requesting_pid);
+        assert!(
+            deserialized.command.is_empty(),
+            "Empty command should be preserved"
+        );
+        assert_eq!(deserialized.timestamp, original.timestamp);
+    }
+
+    /// Verifies that EscapeRequest deserialization fails on missing fields.
+    #[test]
+    fn test_escape_request_missing_field_fails() {
+        // Missing session_id
+        let json = r#"{"requesting_pid":1,"command":[],"timestamp":0}"#;
+        assert!(
+            serde_json::from_str::<EscapeRequest>(json).is_err(),
+            "Should fail when session_id is missing"
+        );
+
+        // Missing requesting_pid
+        let json = r#"{"session_id":"s","command":[],"timestamp":0}"#;
+        assert!(
+            serde_json::from_str::<EscapeRequest>(json).is_err(),
+            "Should fail when requesting_pid is missing"
+        );
+
+        // Missing command
+        let json = r#"{"session_id":"s","requesting_pid":1,"timestamp":0}"#;
+        assert!(
+            serde_json::from_str::<EscapeRequest>(json).is_err(),
+            "Should fail when command is missing"
+        );
+
+        // Missing timestamp
+        let json = r#"{"session_id":"s","requesting_pid":1,"command":[]}"#;
+        assert!(
+            serde_json::from_str::<EscapeRequest>(json).is_err(),
+            "Should fail when timestamp is missing"
+        );
+    }
+
+    // ==========================================================================
+    // EscapeResponse Tests (M22)
+    // ==========================================================================
+
+    /// Verifies that EscapeResponse with allowed=true serializes correctly.
+    #[test]
+    fn test_escape_response_allow_serialization() {
+        let response = EscapeResponse {
+            allowed: true,
+            reason: None,
+        };
+
+        let json = serde_json::to_string(&response).unwrap();
+
+        assert!(
+            json.contains(r#""allowed":true"#),
+            "JSON should contain allowed:true: {}",
+            json
+        );
+        assert!(
+            json.contains(r#""reason":null"#),
+            "JSON should contain reason:null: {}",
+            json
+        );
+    }
+
+    /// Verifies that EscapeResponse with allowed=false and reason serializes correctly.
+    #[test]
+    fn test_escape_response_deny_serialization() {
+        let response = EscapeResponse {
+            allowed: false,
+            reason: Some("Escape disabled by policy".to_string()),
+        };
+
+        let json = serde_json::to_string(&response).unwrap();
+
+        assert!(
+            json.contains(r#""allowed":false"#),
+            "JSON should contain allowed:false: {}",
+            json
+        );
+        assert!(
+            json.contains(r#""reason":"Escape disabled by policy""#),
+            "JSON should contain reason: {}",
+            json
+        );
+    }
+
+    /// Verifies that EscapeResponse round-trips correctly through JSON.
+    #[test]
+    fn test_escape_response_roundtrip() {
+        let original = EscapeResponse {
+            allowed: false,
+            reason: Some("Authentication failed".to_string()),
+        };
+
+        let json = serde_json::to_string(&original).unwrap();
+        let deserialized: EscapeResponse = serde_json::from_str(&json).unwrap();
+
+        assert_eq!(deserialized.allowed, original.allowed);
+        assert_eq!(deserialized.reason, original.reason);
+    }
+
+    // ==========================================================================
+    // EscapeRequest/Response Message Envelope Tests (M22)
+    // ==========================================================================
+
+    /// Verifies that Message::EscapeRequest serializes with the correct tagged enum format.
+    #[test]
+    fn test_escape_request_message_envelope() {
+        let escape_req = Message::EscapeRequest(EscapeRequest {
+            session_id: "test-session".to_string(),
+            requesting_pid: 1234,
+            command: vec!["whoami".to_string()],
+            timestamp: 1700000000,
+        });
+
+        let json = serde_json::to_string(&escape_req).unwrap();
+
+        assert!(
+            json.contains(r#""type":"escape_request""#),
+            "JSON should contain type tag: {}",
+            json
+        );
+        assert!(
+            json.contains(r#""data":"#),
+            "JSON should contain data field: {}",
+            json
+        );
+
+        // Verify round-trip
+        let deserialized: Message = serde_json::from_str(&json).unwrap();
+        match deserialized {
+            Message::EscapeRequest(req) => {
+                assert_eq!(req.session_id, "test-session");
+                assert_eq!(req.requesting_pid, 1234);
+                assert_eq!(req.command, vec!["whoami"]);
+                assert_eq!(req.timestamp, 1700000000);
+            }
+            _ => panic!("Expected EscapeRequest variant"),
+        }
+    }
+
+    /// Verifies that Message::EscapeResponse serializes with the correct tagged enum format.
+    #[test]
+    fn test_escape_response_message_envelope() {
+        let escape_resp = Message::EscapeResponse(EscapeResponse {
+            allowed: false,
+            reason: Some("Denied by supervisor".to_string()),
+        });
+
+        let json = serde_json::to_string(&escape_resp).unwrap();
+
+        assert!(
+            json.contains(r#""type":"escape_response""#),
+            "JSON should contain type tag: {}",
+            json
+        );
+
+        // Verify round-trip
+        let deserialized: Message = serde_json::from_str(&json).unwrap();
+        match deserialized {
+            Message::EscapeResponse(resp) => {
+                assert!(!resp.allowed);
+                assert_eq!(resp.reason, Some("Denied by supervisor".to_string()));
+            }
+            _ => panic!("Expected EscapeResponse variant"),
+        }
+    }
+
+    // ==========================================================================
+    // SupervisorEscapeRequest/Response Tests (M22)
+    // ==========================================================================
+
+    /// Verifies that SupervisorEscapeRequest::new generates a unique ID automatically.
+    #[test]
+    fn test_supervisor_escape_request_new_generates_id() {
+        let payload = EscapeRequest {
+            session_id: "test".to_string(),
+            requesting_pid: 1,
+            command: vec![],
+            timestamp: 0,
+        };
+
+        let req1 = SupervisorEscapeRequest::new(payload.clone());
+        let req2 = SupervisorEscapeRequest::new(payload.clone());
+
+        assert!(req1.request_id > 0, "Request ID should be non-zero");
+        assert_ne!(
+            req1.request_id, req2.request_id,
+            "Each request should have a unique ID"
+        );
+    }
+
+    /// Verifies that SupervisorEscapeRequest::with_id uses the provided ID.
+    #[test]
+    fn test_supervisor_escape_request_with_id() {
+        let payload = EscapeRequest {
+            session_id: "test".to_string(),
+            requesting_pid: 1,
+            command: vec!["ls".to_string()],
+            timestamp: 42,
+        };
+
+        let request = SupervisorEscapeRequest::with_id(999, payload);
+        assert_eq!(request.request_id, 999);
+        assert_eq!(request.payload.session_id, "test");
+    }
+
+    /// Verifies SupervisorEscapeRequest serialization round-trip.
+    #[test]
+    fn test_supervisor_escape_request_roundtrip() {
+        let original = SupervisorEscapeRequest::with_id(
+            555,
+            EscapeRequest {
+                session_id: "sess-1".to_string(),
+                requesting_pid: 42,
+                command: vec!["apt".to_string(), "update".to_string()],
+                timestamp: 1700000000,
+            },
+        );
+
+        let json = serde_json::to_string(&original).unwrap();
+        let deserialized: SupervisorEscapeRequest = serde_json::from_str(&json).unwrap();
+
+        assert_eq!(deserialized.request_id, original.request_id);
+        assert_eq!(deserialized.payload.session_id, original.payload.session_id);
+        assert_eq!(
+            deserialized.payload.requesting_pid,
+            original.payload.requesting_pid
+        );
+        assert_eq!(deserialized.payload.command, original.payload.command);
+        assert_eq!(deserialized.payload.timestamp, original.payload.timestamp);
+    }
+
+    /// Verifies SupervisorEscapeResponse helper constructors.
+    #[test]
+    fn test_supervisor_escape_response_constructors() {
+        let allow = SupervisorEscapeResponse::allow(100);
+        assert_eq!(allow.request_id, 100);
+        assert!(allow.payload.allowed);
+        assert!(allow.payload.reason.is_none());
+
+        let deny = SupervisorEscapeResponse::deny(200, Some("Not authorized".to_string()));
+        assert_eq!(deny.request_id, 200);
+        assert!(!deny.payload.allowed);
+        assert_eq!(deny.payload.reason, Some("Not authorized".to_string()));
+
+        let deny_no_reason = SupervisorEscapeResponse::deny(300, None);
+        assert_eq!(deny_no_reason.request_id, 300);
+        assert!(!deny_no_reason.payload.allowed);
+        assert!(deny_no_reason.payload.reason.is_none());
+    }
+
+    /// Verifies SupervisorEscapeResponse serialization round-trip.
+    #[test]
+    fn test_supervisor_escape_response_roundtrip() {
+        let original = SupervisorEscapeResponse::deny(777, Some("Policy violation".to_string()));
+
+        let json = serde_json::to_string(&original).unwrap();
+        let deserialized: SupervisorEscapeResponse = serde_json::from_str(&json).unwrap();
+
+        assert_eq!(deserialized.request_id, original.request_id);
+        assert_eq!(deserialized.payload.allowed, original.payload.allowed);
+        assert_eq!(deserialized.payload.reason, original.payload.reason);
+    }
+
+    /// Verifies that all escape types implement Clone and Debug correctly.
+    #[test]
+    fn test_escape_types_are_cloneable_and_debuggable() {
+        let request = EscapeRequest {
+            session_id: "test".to_string(),
+            requesting_pid: 1,
+            command: vec!["echo".to_string()],
+            timestamp: 0,
+        };
+        let cloned = request.clone();
+        assert_eq!(cloned.session_id, request.session_id);
+        let debug = format!("{:?}", request);
+        assert!(debug.contains("EscapeRequest"));
+
+        let response = EscapeResponse {
+            allowed: true,
+            reason: None,
+        };
+        let cloned = response.clone();
+        assert_eq!(cloned.allowed, response.allowed);
+        let debug = format!("{:?}", response);
+        assert!(debug.contains("EscapeResponse"));
+
+        let sup_req = SupervisorEscapeRequest::with_id(1, request);
+        let cloned = sup_req.clone();
+        assert_eq!(cloned.request_id, sup_req.request_id);
+
+        let sup_resp = SupervisorEscapeResponse::allow(1);
+        let cloned = sup_resp.clone();
+        assert_eq!(cloned.request_id, sup_resp.request_id);
     }
 }

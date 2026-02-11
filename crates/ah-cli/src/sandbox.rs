@@ -186,6 +186,19 @@ pub struct SandboxRunArgs {
     #[allow(unused)]
     pub agentfs_socket: Option<PathBuf>,
 
+    /// Disable the supervisor-mediated escape hatch (M22).
+    ///
+    /// By default, sandboxed processes can request to escape the sandbox
+    /// via the supervisor protocol (subject to authentication). This flag
+    /// explicitly disables that capability for the session, ensuring no
+    /// escape is possible even through the supervisor.
+    ///
+    /// This is useful for CI environments or automated pipelines where
+    /// no interactive escalation should be allowed.
+    #[arg(long = "no-escape")]
+    #[serde(skip)]
+    pub no_escape: bool,
+
     /// Reuse an existing AgentFS branch instead of creating a new one.
     /// This allows files to persist across sandbox invocations.
     /// The branch ID can be obtained from `ah agent fs branch create`.
@@ -294,6 +307,11 @@ impl SubcommandOverrides for SandboxRunArgs {
             );
         }
 
+        // --no-escape explicitly disables the escape hatch for this session
+        if self.no_escape {
+            map.insert("allow-escape".to_string(), serde_json::Value::Bool(false));
+        }
+
         if let Some(tmpfs_size) = &self.tmpfs_size {
             map.insert(
                 "tmpfs-size".to_string(),
@@ -397,6 +415,11 @@ impl SandboxRunArgs {
             if let Ok(val) = parse_bool_flag(debug) {
                 effective.debug = Some(val);
             }
+        }
+
+        // --no-escape explicitly disables the escape hatch for this session (M22)
+        if self.no_escape {
+            effective.allow_escape = Some(false);
         }
 
         if let Some(policy) = self.mmap_exec_policy {
