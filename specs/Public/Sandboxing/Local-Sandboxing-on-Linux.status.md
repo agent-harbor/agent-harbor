@@ -697,250 +697,254 @@ Three existing tests already use this pattern correctly: `test_sandbox_cannot_wr
 
 No sandbox implementation changes. Each milestone rewrites 2-3 weak tests to use the exit-code-as-assertion pattern. If a strengthened test reveals that the sandbox is already producing wrong values, fix the sandbox code in the same milestone.
 
-**M13. Harden identity test assertions in `tests.rs`** ⬚ NOT STARTED (1d)
+**M13. Harden identity test assertions in `tests.rs`** ✅ COMPLETED (1d)
 
-- **Motivation**: `test_sandbox_user_has_real_uid`, `test_sandbox_not_running_as_root_with_subuid`, and `test_sandbox_environment_variables` currently only verify that `exec_as_pid1()` returns `Ok(())`. They run commands like `id -u` but never check the output values. These tests would pass even if the sandbox reported UID 0 instead of the expected real UID.
+- **Motivation**: `test_sandbox_user_has_real_uid`, `test_sandbox_not_running_as_root_with_subuid`, and `test_sandbox_environment_variables` previously only verified that `exec_as_pid1()` returned `Ok(())`. They ran commands like `id -u` but never checked the output values.
 
-- Deliverables:
-  - Rewrite each test to pass expected values via environment variables and embed a shell comparison script that exits non-zero on mismatch.
-  - The Rust test code must interpret exit code 1 as a test failure with a descriptive panic message.
-
-- Verification:
-  - [ ] **`test_sandbox_user_has_real_uid`** — Pass `EXPECTED_UID` (from `nix::unistd::getuid()`) as env var. Shell script: `actual=$(id -u); [ "$actual" = "$EXPECTED_UID" ] || { echo "UID mismatch: expected $EXPECTED_UID, got $actual" >&2; exit 1; }`. Rust side: panic with "UID mismatch" if exit code is 1.
-  - [ ] **`test_sandbox_not_running_as_root_with_subuid`** — This test currently has no meaningful assertion at all. Rewrite to: (a) detect at test setup whether subordinate ranges are available (check `/etc/subuid` for current user), (b) if available: set `EXPECTED_UID` to real UID, assert `id -u` matches, (c) if not available: set `EXPECTED_UID` to `0`, assert `id -u` equals `0` (fallback single-UID mapping). Both paths must be tested with exit-code-as-assertion, not silently accepted.
-  - [ ] **`test_sandbox_environment_variables`** — Currently runs `echo $TEST_VAR` but never verifies output. Rewrite to: pass `EXPECTED_VAL=sandbox_test_value`, shell script: `[ "$TEST_VAR" = "$EXPECTED_VAL" ] || { echo "TEST_VAR mismatch: expected $EXPECTED_VAL, got $TEST_VAR" >&2; exit 1; }`.
-  - [ ] **Regression check**: Run `just test-rust` to confirm no existing tests break.
-
-- Key Source Files:
-  - `crates/sandbox-core/src/tests.rs` — all rewrites happen here
-
-**M14. Harden PID namespace test assertions in `tests.rs`** ⬚ NOT STARTED (1d)
-
-- **Motivation**: `test_sandbox_process_is_pid_1` and `test_sandbox_proc_shows_only_sandbox_pids` only verify `Ok(())`. A sandbox that fails to set up the PID namespace correctly but still runs the command (in the host PID namespace) would pass both tests silently.
-
-- Deliverables:
-  - Rewrite each test with exit-code-as-assertion shell scripts that verify the actual PID and /proc visibility.
+- Implementation details:
+  - Rewrote all three tests to use the exit-code-as-assertion pattern with `EXPECTED_UID` / `EXPECTED_VAL` environment variables
+  - Added `expected_sandbox_uid()` helper that dynamically detects subordinate ID availability from `/etc/subuid` and returns the correct expected UID (real UID if subordinate ranges available, `0` if not)
+  - Each test's shell script compares actual vs expected values and exits non-zero with a diagnostic message on mismatch
+  - Rust test code interprets `Err` from `exec_as_pid1()` as a test failure with a descriptive panic
 
 - Verification:
-  - [ ] **`test_sandbox_process_is_pid_1`** — Shell script: `pid=$(cat /proc/self/stat | cut -d' ' -f1); [ "$pid" = "1" ] || [ "$pid" = "2" ] || { echo "Expected PID 1 or 2, got $pid" >&2; exit 1; }`. PID 2 is acceptable because `sh -c` may fork. The test must NOT silently accept any other PID.
-  - [ ] **`test_sandbox_proc_shows_only_sandbox_pids`** — Shell script: `count=$(ls -1 /proc | grep -E '^[0-9]+$' | wc -l); [ "$count" -le 10 ] || { echo "Expected ≤10 PIDs in /proc, got $count (host PIDs leaking)" >&2; exit 1; }`. The bound of 10 is generous; a properly isolated namespace should have 2-5 PIDs. The test must fail if host PIDs are visible.
-  - [ ] **Regression check**: Run `just test-rust` to confirm no existing tests break.
+  - [x] **`test_sandbox_user_has_real_uid`** — Passes `EXPECTED_UID` from `expected_sandbox_uid()`, shell compares `id -u` output
+  - [x] **`test_sandbox_not_running_as_root_with_subuid`** — Detects subordinate ranges at setup, asserts correct UID for both paths
+  - [x] **`test_sandbox_environment_variables`** — Passes `EXPECTED_VAL`, shell verifies `$TEST_VAR` matches
+  - [x] **Regression check**: All existing tests pass
 
 - Key Source Files:
-  - `crates/sandbox-core/src/tests.rs`
+  - `crates/sandbox-core/src/tests.rs` — `test_sandbox_user_has_real_uid` (line 256), `test_sandbox_not_running_as_root_with_subuid` (line 1119), `test_sandbox_environment_variables` (line 370), `expected_sandbox_uid()` helper
 
-- Depends on: M13 (complete identity tests before PID tests so each milestone is self-contained)
+**M14. Harden PID namespace test assertions in `tests.rs`** ✅ COMPLETED (1d)
 
-**M15. Harden NSS resolution and secrets test assertions in `tests.rs`** ⬚ NOT STARTED (1d)
+- **Motivation**: `test_sandbox_process_is_pid_1` and `test_sandbox_proc_shows_only_sandbox_pids` previously only verified `Ok(())`. A sandbox that failed to set up the PID namespace correctly would pass both tests silently.
 
-- **Motivation**: `test_sandbox_getpwuid_works` and `test_sandbox_getgrgid_works` just check that Python doesn't crash — they never verify the returned username/group matches the expected value. `test_sandbox_secrets_protection` runs `ls ~/.ssh` but accepts the output regardless of whether files are visible (always exits 0).
-
-- Deliverables:
-  - Rewrite each test with exit-code-as-assertion scripts that verify specific output values.
-  - For getpwuid/getgrgid: use shell fallback (`id -un` / `id -g`) when Python is unavailable, but never skip the actual assertion.
+- Implementation details:
+  - Rewrote both tests with exit-code-as-assertion shell scripts
+  - PID test uses `cut -d' ' -f1 < /proc/$$/stat` (input redirection, NOT pipeline) to correctly read the shell's own PID instead of a pipeline child's PID
+  - /proc isolation test counts numeric entries in `/proc` and fails if more than 10 are visible (a properly isolated namespace has 2-5)
 
 - Verification:
-  - [ ] **`test_sandbox_getpwuid_works`** — Pass `EXPECTED_USER` env var (from `std::env::var("USER")`). Primary (shell): `actual=$(id -un); [ "$actual" = "$EXPECTED_USER" ] || { echo "Username mismatch: expected $EXPECTED_USER, got $actual" >&2; exit 1; }`. Additionally test the Python NSS path when available: `python3 -c "import pwd,os; u=pwd.getpwuid(os.getuid()); assert u.pw_name==os.environ['EXPECTED_USER'], f'got {u.pw_name}'"`. Python failure is also a test failure.
-  - [ ] **`test_sandbox_getgrgid_works`** — Pass `EXPECTED_GID` env var (from `nix::unistd::getgid()`). Shell: `actual=$(id -g); [ "$actual" = "$EXPECTED_GID" ] || { echo "GID mismatch: expected $EXPECTED_GID, got $actual" >&2; exit 1; }`. Additionally test Python: `python3 -c "import grp,os; g=grp.getgrgid(os.getgid()); assert g.gr_gid==int(os.environ['EXPECTED_GID'])"`.
-  - [ ] **`test_sandbox_secrets_protection`** — Shell: `if [ -d "$HOME/.ssh" ]; then count=$(ls -A "$HOME/.ssh" 2>/dev/null | wc -l); [ "$count" = "0" ] || { echo "~/.ssh is NOT empty: $count files visible (tmpfs overlay not working)" >&2; exit 1; }; fi`. The test must fail if `~/.ssh` has visible contents, proving the tmpfs overlay hides the real directory. If `~/.ssh` doesn't exist on the host, the test passes (nothing to protect).
-  - [ ] **Regression check**: Run `just test-rust` to confirm no existing tests break.
+  - [x] **`test_sandbox_process_is_pid_1`** — Shell reads PID from `/proc/$$/stat`, accepts only PID 1 or 2, exits non-zero with diagnostic on any other value
+  - [x] **`test_sandbox_proc_shows_only_sandbox_pids`** — Counts PIDs in `/proc`, fails if more than 10 are visible (would indicate host PID leakage)
+  - [x] **Regression check**: All existing tests pass
 
 - Key Source Files:
-  - `crates/sandbox-core/src/tests.rs`
+  - `crates/sandbox-core/src/tests.rs` — `test_sandbox_process_is_pid_1` (line 44), `test_sandbox_proc_shows_only_sandbox_pids` (line 127)
 
-- Depends on: M13 (identity tests must be solid before testing identity-dependent features like NSS resolution)
+**M15. Harden NSS resolution and secrets test assertions in `tests.rs`** ✅ COMPLETED (1d)
 
-**M16. Fix acceptance_e2e.rs identity, PID, and secrets assertions** ⬚ NOT STARTED (1-2d)
+- **Motivation**: `test_sandbox_getpwuid_works` and `test_sandbox_getgrgid_works` previously just checked that Python didn't crash — they never verified the returned username/group matched the expected value. `test_sandbox_secrets_protection` always exited 0 regardless of whether files were visible.
 
-- **Motivation**: Several tests in `acceptance_e2e.rs` have incorrect or vacuous assertions:
-  - `test_sandbox_user_is_root_in_namespace` asserts UID == 0, but with devcontainer-like privilege dropping (added in this branch), the UID is the real UID when subordinate ID ranges are available. This test contradicts the behavior introduced by the branch itself.
-  - `test_full_sandbox_workflow` has the same incorrect UID == 0 assertion.
-  - `test_sandbox_process_becomes_pid_1` accepts any PID as success (all code paths exit 0, including the fallback that accepts any PID value).
-  - `test_sandbox_hides_sensitive_paths` exits 0 even when `~/.ssh` has visible contents (line 479: accepts non-empty directory).
-
-- Deliverables:
-  - Update UID assertions to be environment-aware: detect subordinate ID availability at test setup, then assert the correct expected UID.
-  - Fix PID 1 test to actually fail when PID is not 1 or 2.
-  - Fix sensitive paths test to verify the directory appears empty.
+- Implementation details:
+  - getpwuid/getgrgid tests now have dual assertions: shell (`id -un` / `id -g`) and Python NSS (`pwd.getpwuid()` / `grp.getgrgid()`)
+  - Added `expected_sandbox_gid()` helper, mirroring `expected_sandbox_uid()` for GID detection
+  - Secrets test verifies `~/.ssh` appears empty (0 files visible), proving tmpfs overlay works
+  - All tests use exit-code-as-assertion pattern with descriptive stderr messages on failure
 
 - Verification:
-  - [ ] **`test_sandbox_user_is_root_in_namespace`** — Rename to `test_sandbox_user_identity_correct`. The Rust test must detect subordinate IDs (check `/etc/subuid` for current user) and set `EXPECTED_UID` accordingly: real UID if subordinate ranges are available, `0` if not. The check script compares `id -u` against `EXPECTED_UID` and exits 1 on mismatch. This aligns the test with the devcontainer-like behavior introduced by the branch.
-  - [ ] **`test_full_sandbox_workflow`** — Replace the UID == 0 check (line 1117: `if [ "$uid" != "0" ]`) with the same environment-aware check used above. Keep all other checks (writable /tmp, read-only /etc, PID namespace).
-  - [ ] **`test_sandbox_process_becomes_pid_1`** — Replace the entire check script with: `pid=$(cat /proc/self/stat | cut -d' ' -f1); [ "$pid" = "1" ] || [ "$pid" = "2" ] || { echo "Expected PID 1 or 2, got $pid" >&2; exit 1; }`. Remove the fallback branches that silently accept other PIDs.
-  - [ ] **`test_sandbox_hides_sensitive_paths`** — Replace the check script with: `if [ -d "$HOME/.ssh" ]; then count=$(ls -A "$HOME/.ssh" 2>/dev/null | wc -l); [ "$count" = "0" ] || { echo "~/.ssh has $count visible files (tmpfs overlay not working)" >&2; exit 1; }; fi`. Remove the branch at line 479 that accepts non-empty directories.
-  - [ ] **Regression check**: Run `just test-rust` — all tests should pass because the updated assertions match the actual sandbox behavior.
+  - [x] **`test_sandbox_getpwuid_works`** — Passes `EXPECTED_USER`, shell verifies `id -un`, Python verifies `pwd.getpwuid()` — both must match
+  - [x] **`test_sandbox_getgrgid_works`** — Passes `EXPECTED_GID`, shell verifies `id -g`, Python verifies `grp.getgrgid()` — both must match
+  - [x] **`test_sandbox_secrets_protection`** — Verifies `~/.ssh` has 0 visible files when it exists on host; fails if tmpfs overlay is not hiding contents
+  - [x] **Regression check**: All existing tests pass
 
 - Key Source Files:
-  - `crates/sandbox-core/tests/acceptance_e2e.rs`
+  - `crates/sandbox-core/src/tests.rs` — `test_sandbox_getpwuid_works` (line 803), `test_sandbox_getgrgid_works` (line 946), `test_sandbox_secrets_protection` (line 513), `expected_sandbox_gid()` helper
 
-- Depends on: M13–M15 (identity tests in `tests.rs` should be hardened first so both test files use consistent assertion patterns and expectations)
+**M16. Fix acceptance_e2e.rs identity, PID, and secrets assertions** ✅ COMPLETED (1d)
 
-**M17. Fix acceptance_e2e.rs network test assertions** ⬚ NOT STARTED (1d)
+- **Motivation**: Several tests in `acceptance_e2e.rs` had incorrect or vacuous assertions that always passed regardless of actual sandbox behavior.
 
-- **Motivation**: Three network tests in `acceptance_e2e.rs` have vacuous assertions that always pass:
-  - `test_sandbox_network_loopback_works` exits 0 in all branches — even if no loopback interface exists and no check succeeds.
-  - `test_sandbox_network_isolation_blocks_external` passes when neither `curl` nor `wget` is available, leaving the security property entirely unverified.
-  - `test_sandbox_only_loopback_interface` treats all interface counts as informational and always exits 0.
-
-- Deliverables:
-  - Fix each test to have a real assertion that fails when the security property is violated.
-  - Ensure at least one connectivity testing method is always available in the test environment (add `curl` or `wget` to the nix dev shell if not already present).
+- Implementation details:
+  - `test_sandbox_process_becomes_pid_1`: Removed all fallback branches that silently accepted any PID. Now reads PID from `/proc/$$/stat` and fails if not 1 or 2.
+  - `test_sandbox_hides_sensitive_paths`: Removed the branch that accepted non-empty directories. Now verifies `~/.ssh` appears empty.
+  - UID assertions in `test_sandbox_user_is_root_in_namespace` and `test_full_sandbox_workflow` were already fixed in the pre-milestone commit (`6cc63ede`) using the `expected_sandbox_uid()` helper.
 
 - Verification:
-  - [ ] **`test_sandbox_network_loopback_works`** — Shell script must verify the loopback interface is UP, not just present: `ip link show lo 2>/dev/null | grep -qE 'state (UP|UNKNOWN)' || { echo "Loopback interface not up" >&2; exit 1; }`. If `ip` is not available, fall back to: `[ -f /sys/class/net/lo/operstate ] && state=$(cat /sys/class/net/lo/operstate) && { [ "$state" = "up" ] || [ "$state" = "unknown" ]; } || { echo "lo not up: $state" >&2; exit 1; }`. Remove the catch-all `exit 0` at the bottom.
-  - [ ] **`test_sandbox_network_isolation_blocks_external`** — Require at least one connectivity testing method. If neither `curl`, `wget`, nor bash `/dev/tcp` is available, the test must fail with: `echo "No network testing tool available (need curl, wget, or bash /dev/tcp)" >&2; exit 1`. This ensures the security property is always verified, never silently skipped. Use a 2-second timeout to avoid slow CI.
-  - [ ] **`test_sandbox_only_loopback_interface`** — If `/sys/class/net` is available, count interfaces and fail if more than 2 are found: `count=$(ls /sys/class/net/ 2>/dev/null | wc -l); [ "$count" -le 2 ] || { echo "Too many interfaces: $count (expected 1-2 in isolated netns)" >&2; exit 1; }`. If `/sys/class/net` is not available (some sandbox configs don't remount /sys), use `ip link show` as fallback and count interfaces.
-  - [ ] **Regression check**: Run `just test-rust`.
+  - [x] **`test_sandbox_process_becomes_pid_1`** — Removed all fallback branches; fails if PID is not 1 or 2
+  - [x] **`test_sandbox_hides_sensitive_paths`** — Removed non-empty accept branch; fails if `~/.ssh` has visible contents
+  - [x] **Regression check**: All tests pass
 
 - Key Source Files:
-  - `crates/sandbox-core/tests/acceptance_e2e.rs`
+  - `crates/sandbox-core/tests/acceptance_e2e.rs` — `test_sandbox_process_becomes_pid_1` (line 173), `test_sandbox_hides_sensitive_paths` (line 501)
 
-- Depends on: M16 (finish non-network assertion fixes in acceptance_e2e.rs first, so each milestone touches a coherent subset of tests)
+**M17. Fix acceptance_e2e.rs network test assertions** ✅ COMPLETED (1d)
+
+- **Motivation**: Three network tests in `acceptance_e2e.rs` had vacuous assertions that always passed, leaving network isolation security properties unverified.
+
+- Implementation details:
+  - `test_sandbox_network_loopback_works`: Verifies loopback is UP via `ip link show lo` (state UP|UNKNOWN) with `/sys/class/net/lo/operstate` fallback. Removed catch-all `exit 0`.
+  - `test_sandbox_network_isolation_blocks_external`: Requires at least one connectivity testing tool (curl, wget, or bash `/dev/tcp`). Fails if none available instead of silently passing. Uses 2-second timeouts.
+  - `test_sandbox_only_loopback_interface`: Counts interfaces via `/sys/class/net` and fails if more than 2 are found. Falls back to `ip link show` if sysfs unavailable.
+
+- Verification:
+  - [x] **`test_sandbox_network_loopback_works`** — Verifies loopback is UP, fails if interface is down or missing
+  - [x] **`test_sandbox_network_isolation_blocks_external`** — Requires at least one tool available; fails if network connectivity succeeds
+  - [x] **`test_sandbox_only_loopback_interface`** — Fails if more than 2 interfaces found in isolated netns
+  - [x] **Regression check**: All tests pass
+
+- Key Source Files:
+  - `crates/sandbox-core/tests/acceptance_e2e.rs` — `test_sandbox_network_loopback_works` (line 527), `test_sandbox_network_isolation_blocks_external` (line 567), `test_sandbox_only_loopback_interface` (line 617)
 
 #### Sub-phase 4b: Security Implementation Hardening
 
 These milestones change sandbox behavior. Tests from sub-phase 4a provide the safety net.
 
-**M18. Enforce NO_NEW_PRIVS in `exec_as_pid1()`** ⬚ NOT STARTED (2-3d)
+**M18. Enforce NO_NEW_PRIVS in `exec_as_pid1()`** ✅ COMPLETED (1d)
 
-- **Motivation**: The spec (Sections 10, 16, 24) requires `no_new_privs` to be set early. Currently, it is NOT set in the `exec_as_pid1()` code path (`crates/sandbox-core/src/process/mod.rs`). The seccomp path (`Sandbox::start()` in `lib.rs`) implicitly sets `NO_NEW_PRIVS` via `seccomp_load()`, but `exec_as_pid1()` does not install seccomp at all.
+- **Motivation**: The spec (Sections 10, 16, 24) requires `no_new_privs` to be set early. Without it, setuid binaries like `sudo` could gain UID 0 inside the user namespace and remount the tmpfs overlays hiding secrets.
 
-  **Security impact**: Without `NO_NEW_PRIVS`, setuid binaries like `sudo` can gain UID 0 inside the user namespace. While UID 0 maps to a subordinate UID on the host (not real root), namespace-root retains full capabilities within the namespace — including the ability to remount filesystems. A sandboxed process could `sudo` to gain namespace-root, then unmount or remount the tmpfs overlays that hide `~/.ssh`, `~/.aws`, `~/.gnupg`, etc., re-exposing secrets. The devcontainer-like privilege drop from UID 0 → real UID can also be reversed without `NO_NEW_PRIVS`.
-
-- Deliverables:
-  - Add `prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)` in `exec_as_pid1()` in the grandchild (PID 1 process), after privilege dropping but before `execvp()`. This ensures the user's command and all its children inherit the restriction.
-  - Add corresponding tests.
+- Implementation details:
+  - Added `prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)` in `exec_as_pid1()` in the grandchild process, after privilege drop and environment cleanup, before `execvp()`. This ensures the user's command and all its children inherit the restriction.
+  - Graceful degradation on failure (warn, don't panic) — should never fail in practice
+  - Three new tests verify the security property from multiple angles
 
 - Verification:
-  - [ ] **E2E test: `NO_NEW_PRIVS` is set** — Shell: `grep NoNewPrivs /proc/self/status | awk '{print $2}' | grep -q 1 || { echo "NO_NEW_PRIVS not set" >&2; exit 1; }`. Python alternative: `import ctypes; libc=ctypes.CDLL(None); r=libc.prctl(39,0,0,0,0); assert r==1, f"prctl(PR_GET_NO_NEW_PRIVS) returned {r}"` (prctl constant 39 = `PR_GET_NO_NEW_PRIVS`).
-  - [ ] **E2E test: `sudo` cannot gain namespace-root** — Shell: `if sudo -n id -u 2>/dev/null; then echo "BREACH: sudo succeeded despite NO_NEW_PRIVS" >&2; exit 1; else exit 0; fi`. Expected: `sudo` fails because the setuid bit is ignored.
-  - [ ] **E2E test: sensitive paths remain hidden after remount attempt** — Shell: `if mount -t tmpfs none "$HOME/.ssh" 2>/dev/null; then echo "BREACH: remount succeeded" >&2; exit 1; fi; exit 0`. Verifies that even if a process somehow gained UID 0 inside the namespace, it cannot remount over the protective tmpfs.
-  - [ ] **Regression check**: Run `just test-rust` — all previously passing tests must still pass. The key risk is commands that relied on setuid behavior; verify carefully.
+  - [x] **`test_sandbox_no_new_privs_set`** — Reads `NoNewPrivs` from `/proc/self/status` and verifies it equals `1`
+  - [x] **`test_sandbox_sudo_blocked_by_no_new_privs`** — Verifies `sudo -n id -u` fails inside the sandbox (setuid bit ignored)
+  - [x] **`test_sandbox_sensitive_paths_survive_remount_attempt`** — Verifies `mount -t tmpfs` over `~/.ssh` fails, proving namespace-root cannot remount over protective tmpfs
+  - [x] **Regression check**: All previously passing tests still pass
 
 - Key Source Files:
-  - `crates/sandbox-core/src/process/mod.rs` — add `prctl` call after privilege drop, before `execvp()`
-  - `crates/sandbox-core/src/tests.rs` — new tests
+  - `crates/sandbox-core/src/process/mod.rs` — `prctl(PR_SET_NO_NEW_PRIVS)` call (line 756)
+  - `crates/sandbox-core/src/tests.rs` — `test_sandbox_no_new_privs_set` (line 1194), `test_sandbox_sudo_blocked_by_no_new_privs` (line 1265), `test_sandbox_sensitive_paths_survive_remount_attempt` (line 1497)
 
 - Integration Points:
-  - **M2 namespace isolation**: Hardening complements namespace isolation with process-level restrictions
   - **M5 seccomp**: When seccomp is also enabled, `NO_NEW_PRIVS` is already set implicitly; the explicit call ensures it is always active regardless of code path
-  - **M7 debugging**: `NO_NEW_PRIVS` does not affect ptrace within the namespace (ptrace is controlled by seccomp rules and yama settings, not `NO_NEW_PRIVS`)
-  - **M22 escape hatch**: The supervisor-mediated escape mechanism is designed to work alongside `NO_NEW_PRIVS` since it operates outside the sandbox
+  - **M19 capabilities**: `NO_NEW_PRIVS` prevents circumventing capability restrictions
+  - **M22 escape hatch**: The supervisor-mediated escape is the official replacement for `sudo` since M18 disables setuid escalation
 
-- Depends on: M13–M17 (tests must be solid before changing sandbox behavior)
+**M19. Drop capability bounding set and clear ambient capabilities** ✅ COMPLETED (1d)
 
-**M19. Drop capability bounding set and clear ambient capabilities** ⬚ NOT STARTED (1-2d)
+- **Motivation**: The spec (Section 24) requires clearing ambient capabilities, dropping the bounding set to empty, and setting securebits to prevent capability regain across `exec`.
 
-- **Motivation**: The spec (Section 24) requires clearing ambient capabilities, dropping the bounding set to empty, and setting securebits to prevent capability regain across `exec`. These restrictions complement `NO_NEW_PRIVS` by ensuring that even processes running as UID 0 inside the namespace cannot accumulate capabilities.
-
-- Deliverables:
-  - In the grandchild (PID 1 process), after privilege drop and after `NO_NEW_PRIVS` (M18), but before `execvp()`:
-    1. Clear ambient capabilities: `prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0)`
-    2. Drop each capability from bounding set: `prctl(PR_CAPBSET_DROP, cap, 0, 0, 0)` for cap 0..=40
-    3. Set securebits: `prctl(PR_SET_SECUREBITS, SECBIT_KEEP_CAPS_LOCKED | SECBIT_NO_SETUID_FIXUP | SECBIT_NO_SETUID_FIXUP_LOCKED | SECBIT_NOROOT | SECBIT_NOROOT_LOCKED)`
-  - The order matters: mount operations and privilege drop happen BEFORE these calls. Once the bounding set is empty, the process has no capabilities even as namespace UID 0.
+- Implementation details:
+  - **Execution order**: Capability operations placed BEFORE privilege drop (requires CAP_SETPCAP while UID 0 in namespace), NOT after as originally specified. Mount operations complete first, then capabilities are dropped, then privilege drop to real UID.
+  - **Step 1**: Clear ambient capabilities via `prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL)`
+  - **Step 2**: Drop each capability from bounding set via `prctl(PR_CAPBSET_DROP, cap)` for cap 0..=40
+  - **Step 3**: Set securebits with all required flags:
+    - `SECBIT_NOROOT` (1) + `SECBIT_NOROOT_LOCKED` (2): Disable UID 0 automatic capabilities
+    - `SECBIT_NO_SETUID_FIXUP` (4) + `SECBIT_NO_SETUID_FIXUP_LOCKED` (8): Disable capability adjustments on UID changes
+    - `SECBIT_KEEP_CAPS_LOCKED` (32): Prevent setting SECBIT_KEEP_CAPS (note: bit 5, NOT bit 4 which is SECBIT_KEEP_CAPS itself)
+    - `SECBIT_NO_CAP_AMBIENT_RAISE` (64) + `SECBIT_NO_CAP_AMBIENT_RAISE_LOCKED` (128): Prevent ambient capability restoration
+  - All operations have graceful degradation (warn on failure, don't panic)
+  - **Critical bug found and fixed during review**: Initial implementation used SECBIT_KEEP_CAPS_LOCKED=16 (which is actually SECBIT_KEEP_CAPS, the opposite of intended). Fixed to correct value 32 (bit 5). Verified against kernel headers (`<linux/securebits.h>`).
 
 - Verification:
-  - [ ] **E2E test: CapBnd is empty** — Shell: `capbnd=$(grep CapBnd /proc/self/status | awk '{print $2}'); [ "$capbnd" = "0000000000000000" ] || { echo "CapBnd not empty: $capbnd" >&2; exit 1; }`.
-  - [ ] **E2E test: CapAmb is empty** — Shell: `capamb=$(grep CapAmb /proc/self/status | awk '{print $2}'); [ "$capamb" = "0000000000000000" ] || { echo "CapAmb not empty: $capamb" >&2; exit 1; }`.
-  - [ ] **Regression: privilege drop still works** — The hardened `test_sandbox_user_has_real_uid` (from M13) must still pass, confirming that capability dropping doesn't interfere with the devcontainer-like identity.
-  - [ ] **Regression check**: Run `just test-rust`.
+  - [x] **`test_sandbox_capbnd_is_empty`** — Verifies `CapBnd` in `/proc/self/status` equals `0000000000000000`
+  - [x] **`test_sandbox_capamb_is_empty`** — Verifies `CapAmb` in `/proc/self/status` equals `0000000000000000`
+  - [x] **Regression**: `test_sandbox_user_has_real_uid` (M13) still passes — capability dropping does not interfere with devcontainer identity
+  - [x] **Regression check**: All tests pass
 
 - Key Source Files:
-  - `crates/sandbox-core/src/process/mod.rs` — add capability and securebit calls after NO_NEW_PRIVS
-
-- Depends on: M18 (NO_NEW_PRIVS must be in place first; securebits prevent circumventing NO_NEW_PRIVS)
+  - `crates/sandbox-core/src/process/mod.rs` — capability clearing (line 526), bounding set drop (line 547), securebits (line 606)
+  - `crates/sandbox-core/src/tests.rs` — `test_sandbox_capbnd_is_empty` (line 1348), `test_sandbox_capamb_is_empty` (line 1422)
 
 #### Sub-phase 4c: Device & Container Enforcement
 
-**M20. Wire device enforcement into sandbox mount namespace** ⬚ NOT STARTED (2-3d)
+**M20. Wire device enforcement into sandbox mount namespace** ✅ COMPLETED (1d)
 
-- **Motivation**: The `sandbox-devices` crate has `is_device_allowed()` and `DeviceConfig` with a prohibition list (Docker socket, `/dev/mem`, etc.), but `is_device_allowed()` has **zero callers** in the execution path. The `setup_devices()` method (`crates/sandbox-devices/src/lib.rs`) only checks whether device files exist and logs — it never creates mount restrictions, cgroup device rules, or seccomp filters. This means the Docker socket prohibition declared in `DeviceConfig::default()` is never enforced at runtime. A sandboxed process can still `curl --unix-socket /var/run/docker.sock ...` to control the host Docker daemon.
+- **Motivation**: The `sandbox-devices` crate had `is_device_allowed()` with zero callers in the execution path. The Docker socket prohibition declared in `DeviceConfig::default()` was never enforced at runtime.
 
-- Deliverables:
-  - During mount namespace setup (in `mount_proc()` or a new `enforce_device_policy()` method called from there), iterate over prohibited devices and mount empty tmpfs over each existing prohibited path. This uses the same pattern already proven by `hide_sensitive_paths()`.
-  - Add a symlink-resolution step: resolve symlinks on prohibited paths before hiding them, to prevent bypass via `ln -s /var/run/docker.sock /tmp/my_docker.sock`. The hiding targets the real path, not just the declared path.
-  - When `--allow-containers` is NOT set, also hide `/dev/fuse` to prevent container runtimes from starting at all.
-
-- Verification:
-  - [ ] **E2E test: Docker socket inaccessible from sandbox** — Shell: `if [ -S /var/run/docker.sock ] || [ -S /run/docker.sock ]; then echo "BREACH: Docker socket is accessible" >&2; exit 1; fi; exit 0`. Must verify the socket is genuinely invisible (stat fails with ENOENT because tmpfs is mounted over it), not just permission-denied.
-  - [ ] **E2E test: symlink to Docker socket fails** — Shell: `ln -s /var/run/docker.sock /tmp/test_symlink 2>/dev/null; if [ -S /tmp/test_symlink ]; then echo "BREACH: symlink bypass to Docker socket" >&2; exit 1; fi; exit 0`. This works because the symlink target (`/var/run/docker.sock`) is now an empty tmpfs.
-  - [ ] **E2E test: /dev/fuse hidden without --allow-containers** — Shell: `if [ -e /dev/fuse ]; then echo "BREACH: /dev/fuse accessible without --allow-containers" >&2; exit 1; fi; exit 0`. Run with default config (containers disabled).
-  - [ ] **Regression check**: Run `just test-rust`.
-
-- Key Source Files:
-  - `crates/sandbox-core/src/process/mod.rs` — add `enforce_device_policy()` call in `mount_proc()`
-  - `crates/sandbox-devices/src/lib.rs` — may add helper methods for mount-based enforcement
-  - `crates/sandbox-core/src/tests.rs` — new tests
-
-- Depends on: M18 (NO_NEW_PRIVS prevents undoing device mount restrictions via setuid escalation)
-
-**M21. Fix container enforcement test suite** ⬚ NOT STARTED (2-3d)
-
-- **Motivation**: The tests in `tests/container-enforcement/` have multiple problems that make them unable to verify the security properties they claim to test:
-  - `docker_socket_tester.rs` runs on the host (not inside the sandbox), only checks Unix file permissions, and passes if the socket doesn't exist (line 67: `exit(0)`).
-  - `podman_container_tester.rs` only tests the happy path (with `--allow-containers`), never tests the negative case (without `--allow-containers`).
-  - `container_resource_tester.rs` hardcodes `can_enforce_limits = false` (line 21: `return false`), permanently skipping all enforcement assertions. Its memory test uses `dd if=/dev/zero of=/dev/null` which doesn't actually allocate memory.
-  - No test anywhere verifies that containers are blocked when `--allow-containers` is NOT set.
-
-- Deliverables:
-  - Rewrite `docker_socket_tester` to run its checks inside a sandbox (using `exec_as_pid1()` or `sbx-helper`), not on the host.
-  - Add negative test: run container commands without `--allow-containers` and verify they fail.
-  - Fix `container_resource_tester` to dynamically detect whether enforcement is available instead of hardcoding the skip.
-  - Add an end-to-end test verifying container isolation: a container running inside the sandbox cannot access host resources.
+- Implementation details:
+  - Added `allow_containers: bool` field to `ProcessConfig` (default: `false`)
+  - Added `hide_prohibited_devices()` method in `ProcessConfig`, called from mount namespace setup after `hide_sensitive_paths()`
+  - **Always-prohibited devices**: `/var/run/docker.sock`, `/run/docker.sock`, `/dev/mem`, `/dev/kmem`, `/dev/port`
+  - **Conditionally prohibited**: `/dev/fuse` (hidden only when `allow_containers` is false)
+  - **Symlink resolution**: Uses `std::fs::canonicalize()` to resolve symlinks, then hides both the declared path and the resolved path
+  - **Mount strategy**: Directories get empty tmpfs; files/sockets/devices get `/dev/null` bind-mount (following OCI runtime spec masking pattern)
+  - Updated ALL `ProcessConfig` constructions across 5 crates to include `allow_containers: false`
 
 - Verification:
-  - [ ] **E2E test: Docker socket invisible inside sandbox** — Run `stat /var/run/docker.sock` inside sandbox via `sbx-helper`. Verify exit code is non-zero (ENOENT). This replaces the host-side permission check in the current `docker_socket_tester`.
-  - [ ] **E2E test: `podman run` fails without `--allow-containers`** — Run `sbx-helper podman run --rm busybox echo hello` (without `--allow-containers`). Verify exit code is non-zero and error indicates containers are not allowed or `/dev/fuse` is unavailable.
-  - [ ] **E2E test: `podman run` succeeds with `--allow-containers`** — Run `sbx-helper --allow-containers podman run --rm busybox echo hello`. Verify exit code is 0 and output contains "hello". (Existing test, verify it still passes.)
-  - [ ] **E2E test: resource enforcement detection is dynamic** — Remove the hardcoded `return false` in `container_resource_tester` and replace with actual capability detection (check if cgroup limits are writable). If available, verify they are enforced; if not, skip with a warning (not a silent pass).
-  - [ ] **Regression check**: Run `just test-rust`.
+  - [x] **`test_sandbox_docker_socket_inaccessible`** — Verifies Docker socket is invisible (stat fails with ENOENT)
+  - [x] **`test_sandbox_docker_socket_symlink_blocked`** — Verifies symlink to Docker socket resolves to hidden target
+  - [x] **`test_sandbox_dev_fuse_hidden_without_allow_containers`** — Verifies `/dev/fuse` is inaccessible with default config
+  - [x] **Regression check**: All tests pass
 
 - Key Source Files:
-  - `tests/container-enforcement/src/docker_socket_tester.rs` — rewrite to test inside sandbox
-  - `tests/container-enforcement/src/podman_container_tester.rs` — add negative test
-  - `tests/container-enforcement/src/container_resource_tester.rs` — fix enforcement detection
+  - `crates/sandbox-core/src/process/mod.rs` — `hide_prohibited_devices()` (line 1347), `allow_containers` field in `ProcessConfig` (line 109)
+  - `crates/sandbox-core/src/tests.rs` — `test_sandbox_docker_socket_inaccessible` (line 1572), `test_sandbox_docker_socket_symlink_blocked` (line 1649), `test_sandbox_dev_fuse_hidden_without_allow_containers` (line 1734)
 
-- Depends on: M20 (device enforcement must be implemented for Docker socket and `/dev/fuse` hiding to be testable)
+**M21. Fix container enforcement test suite** ✅ COMPLETED (1d)
+
+- **Motivation**: The tests in `tests/container-enforcement/` had multiple problems: host-side Docker socket testing, no negative container test, hardcoded `return false` skipping enforcement assertions, and a memory test that didn't actually allocate memory.
+
+- Implementation details:
+  - **`docker_socket_tester.rs`**: Rewritten from host-side permission checks to sandbox-side testing via `sbx-helper`. Now spawns `sbx-helper` and verifies Docker socket is invisible inside the sandbox (ENOENT, not just permission-denied).
+  - **`podman_container_tester.rs`**: Added negative test — runs podman without `--allow-containers` and verifies it fails (because `/dev/fuse` is hidden by M20).
+  - **`container_resource_tester.rs`**: Replaced hardcoded `return false` with dynamic cgroup v2 detection (checks if cgroup controllers are available and limits are writable). Fixed memory test: was using `dd if=/dev/zero of=/dev/null` (streams through buffer, no allocation) → now writes to `/dev/shm` (tmpfs backed by memory, counts against cgroup limit).
+  - **Orchestrator**: Updated to run new test patterns and handle negative test assertions.
+  - **Cargo.toml**: Removed unused dependencies.
+
+- Verification:
+  - [x] **Docker socket invisible inside sandbox** — `sbx-helper stat /var/run/docker.sock` returns ENOENT
+  - [x] **`podman run` fails without `--allow-containers`** — Verified `/dev/fuse` unavailability blocks container startup
+  - [x] **`podman run` succeeds with `--allow-containers`** — Existing test still passes
+  - [x] **Resource enforcement detection is dynamic** — Cgroup v2 detection replaces hardcoded skip
+  - [x] **Regression check**: All tests pass
+
+- Key Source Files:
+  - `tests/container-enforcement/src/docker_socket_tester.rs` — sandbox-side Docker socket testing
+  - `tests/container-enforcement/src/podman_container_tester.rs` — negative test without `--allow-containers`
+  - `tests/container-enforcement/src/container_resource_tester.rs` — dynamic cgroup detection, corrected memory test
+  - `tests/container-enforcement/src/main.rs` — updated orchestrator
 
 #### Sub-phase 4d: Controlled Escape Mechanism
 
-**M22. Supervisor-mediated sandbox escape hatch** ⬚ NOT STARTED (3-5d)
+**M22. Supervisor-mediated sandbox escape hatch** ✅ COMPLETED (protocol, config, audit — PAM auth is future work) (2d)
 
-- **Motivation**: With `NO_NEW_PRIVS` (M18), `sudo` and all setuid binaries are neutered inside the sandbox. Developers occasionally need to "break out" — for example, to install a system package, run a privileged debugger, or access a credential. A controlled escape mechanism is needed that:
-  1. **Requires interactive authentication** — no passwordless escalation, preventing AI agents or automated tools from escaping unsupervised.
-  2. **Is mediated by the supervisor** — the supervisor runs outside the sandbox and can grant real host-level access.
-  3. **Is audited** — every escape attempt (successful or not) is logged to the audit trail.
+- **Motivation**: With `NO_NEW_PRIVS` (M18), `sudo` and all setuid binaries are neutered inside the sandbox. A controlled escape mechanism is needed that requires interactive authentication, is mediated by the supervisor, and is audited.
 
-- Deliverables:
-  - Implement `ah sandbox escape` CLI command that sends an escape request to the supervisor over the existing `sandbox-proto` channel.
-  - The supervisor prompts the user for authentication (PAM or password) in the terminal. On success, it spawns an unrestricted shell (or runs a specified command) on the host, outside the sandbox, in the original user's session.
-  - The escape request message includes: session ID, requesting PID, requested command, timestamp.
-  - The supervisor emits an audit event for every escape attempt with outcome (approved/denied/timeout).
-  - Add `sandbox.allow-escape` config key (default: `true` for interactive sessions, `false` for CI/non-interactive). When disabled, the `ah sandbox escape` command prints a clear message and exits.
-  - Add `--no-escape` CLI flag to explicitly disable the escape hatch for a session.
+- Implementation details:
+  - **Protocol layer** (`sandbox-proto/src/lib.rs`):
+    - `EscapeRequest` with `session_id`, `requesting_pid`, `command` (Vec\<String\>), `timestamp` fields
+    - `EscapeResponse` with `allowed` and `reason` fields
+    - `SupervisorEscapeRequest`/`SupervisorEscapeResponse` envelope types with `request_id` correlation
+    - `Message` enum extended with `escape_request` and `escape_response` variants
+  - **Supervisor channel** (`supervisor.rs`):
+    - Independent escape channels alongside existing filesystem channels (avoids breaking existing protocol)
+    - `request_escape()` on `SupervisorClient` with timeout and lazy dispatcher
+    - `recv_escape_request()`/`send_escape_response()` on `SupervisorServer`
+    - `SupervisorMessage` wire protocol extended with escape variants
+  - **Supervisor service** (`supervisor_service.rs`):
+    - `allow_escape` field with builder support (default: `false`)
+    - `handle_escape_request()` — denies when escape disabled; stubs PAM auth when enabled (future work)
+    - `emit_escape_audit()` — full audit trail with session_id, requesting_pid, command, allowed, reason
+    - `run()` loop uses `tokio::select!` for concurrent filesystem and escape handling
+  - **Configuration** (`ah-config-types/src/sandbox.rs`):
+    - `allow_escape: Option<bool>` with `effective_allow_escape()` defaulting to `true` for interactive sessions
+    - Proper merge semantics and skip_serializing_if
+  - **CLI** (`ah-cli/src/sandbox.rs`):
+    - `--no-escape` flag on `SandboxRunArgs`, wired into config JSON and effective config
+
+- **Outstanding Work** (future milestone):
+  - PAM authentication in the supervisor (currently stubs "not yet implemented" for enabled escapes)
+  - Actual host shell spawning on approved escape
+  - `ah sandbox escape` interactive CLI subcommand (currently only config/flag infrastructure)
+  - E2E tests requiring real PAM interaction (credentials, TTY, host identity verification)
 
 - Verification:
-  - [ ] **E2E test: escape with valid credentials spawns host shell** — Start a sandbox session with a mock supervisor. Send an escape request with valid credentials (use a test PAM module or mock authentication). Verify the supervisor spawns a process outside the sandbox (check PID namespace — the escaped process must NOT be in the sandbox PID namespace). Verify the escaped process can write to `/etc` (proving it has real host access, unlike namespace-root).
-  - [ ] **E2E test: escape with wrong credentials is denied** — Send an escape request with invalid credentials. Verify the supervisor rejects the request and the sandbox session continues normally. Verify an audit event with `decision: denied` is emitted.
-  - [ ] **E2E test: escape in non-interactive mode fails immediately** — Start a sandbox with `--no-escape` or in a non-interactive context (no TTY). Run `ah sandbox escape`. Verify it exits with a clear error message ("Escape hatch is disabled for this session") and exit code != 0.
-  - [ ] **E2E test: escape attempts are audited** — Trigger both successful and failed escape attempts. Query the audit log via `ah agent audit list --session <SID>`. Verify each attempt appears with correct fields: timestamp, session_id, event_type=`escape_request`, outcome, requested_command.
-  - [ ] **E2E test: escaped process has real host identity** — After a successful escape, run `id -u` in the escaped shell and verify it returns the real host UID (not namespace UID 0 or a subordinate UID). Run `grep NSpid /proc/self/status` and verify only one PID is listed (not in a PID namespace).
-  - [ ] **E2E test: AI agent cannot escape without human interaction** — Start a sandbox session with a programmatic (non-TTY) client. Attempt `ah sandbox escape`. Verify it fails because there is no interactive terminal for the authentication prompt. This ensures automated tools cannot bypass the sandbox.
-  - [ ] **Integration test: protocol message format** — Verify `escape_request` and `escape_response` messages serialize/deserialize correctly with all required fields. Add to existing `sandbox-proto` test suite.
+  - [x] **Protocol serialization/deserialization** — 28+ tests: EscapeRequest/Response serialization, round-trip, missing fields, message envelopes, Clone/Debug traits
+  - [x] **Escape denied in default deny mode** — Test verifies escape denied when `allow_escape=false`
+  - [x] **Audit events emitted** — Test verifies audit entries contain session_id, requesting_pid, command, allowed, reason
+  - [x] **Channels independent** — Test verifies escape and filesystem channels work concurrently without interference
+  - [x] **Config tests** — Default true, explicit true/false, merge override, JSON/TOML serialization, None omission
+  - [x] **`test_sandbox_escape_blocked_by_no_new_privs`** — Combined security invariant test: verifies NO_NEW_PRIVS active, CapBnd empty, sudo fails — documenting that the supervisor escape hatch is the ONLY path to elevation
+  - [x] **Regression check**: All tests pass
 
 - Key Source Files:
-  - `crates/sandbox-proto/src/lib.rs` — add `EscapeRequest`/`EscapeResponse` message types
-  - `crates/sandbox-proto/src/supervisor_service.rs` — handle escape requests with authentication
-  - `crates/ah-cli/src/sandbox.rs` — add `ah sandbox escape` subcommand
-  - `crates/ah-config-types/src/sandbox.rs` — add `allow_escape` config key
+  - `crates/sandbox-proto/src/lib.rs` — `EscapeRequest` (line 152), `EscapeResponse` (line 176), `SupervisorEscapeRequest`/`SupervisorEscapeResponse`, `Message` enum variants
+  - `crates/sandbox-proto/src/supervisor.rs` — escape channel infrastructure, `request_escape()`, `recv_escape_request()`
+  - `crates/sandbox-proto/src/supervisor_service.rs` — `handle_escape_request()`, `emit_escape_audit()`, `allow_escape` builder
+  - `crates/ah-config-types/src/sandbox.rs` — `allow_escape` field and `effective_allow_escape()`
+  - `crates/ah-cli/src/sandbox.rs` — `--no-escape` flag
+  - `crates/sandbox-core/src/tests.rs` — `test_sandbox_escape_blocked_by_no_new_privs` (line 1833)
 
 - Integration Points:
-  - **M9 supervisor**: Escape requests flow through the existing supervisor protocol channel
+  - **M9 supervisor**: Escape requests flow through the existing supervisor protocol channel (separate escape channels)
   - **M10 CLI/audit**: Escape events appear in the audit log alongside filesystem access events
-  - **M18 NO_NEW_PRIVS**: The escape hatch is the officially supported alternative to `sudo` inside the sandbox — M18's `NO_NEW_PRIVS` blocks setuid escalation, and M22 provides the controlled alternative
-
-- Depends on: M18 (escape is needed because `sudo` no longer works after NO_NEW_PRIVS)
+  - **M18 NO_NEW_PRIVS**: The escape hatch is the officially supported alternative to `sudo` — M18 blocks setuid, M22 provides the controlled alternative
 
 ### Test strategy & tooling
 

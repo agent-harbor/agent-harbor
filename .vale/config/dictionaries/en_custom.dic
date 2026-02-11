@@ -1,4 +1,4 @@
-1954
+1957
 "Fran\xE7ois"
 "fa\xE7ade"
 AAAAC
@@ -378,6 +378,7 @@ SECBIT
 SEQPACKET
 SETFL
 SETLK
+SETPCAP
 SHOWNORMAL
 SIGCHLD
 SIGCONT
@@ -1065,6 +1066,7 @@ kholia
 killall
 killpg
 kimi
+kmem
 kprobe
 kqueue
 kqueues
@@ -1701,6 +1703,7 @@ syntaxhighlight
 sysadminctl
 syscall
 syscalls
+sysfs
 systemextension
 systemextensionsctl
 systempreferences
