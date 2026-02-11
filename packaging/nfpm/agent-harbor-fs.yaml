@@ -12,6 +12,8 @@
 # Build with:
 #   nfpm package -f packaging/nfpm/agent-harbor-fs.yaml -p deb -t dist/
 #   nfpm package -f packaging/nfpm/agent-harbor-fs.yaml -p rpm -t dist/
+#   nfpm package -f packaging/nfpm/agent-harbor-fs.yaml -p archlinux -t dist/
+#   nfpm package -f packaging/nfpm/agent-harbor-fs.yaml -p apk -t dist/
 #
 # See: https://nfpm.goreleaser.com/configuration/
 
@@ -51,3 +53,10 @@ rpm:
 # DEB-specific settings
 deb:
   compression: xz
+
+# Arch Linux-specific settings
+archlinux:
+  packager: 'Schelling Point Labs <support@schellingpoint.ai>'
+
+# Alpine Linux APK-specific settings
+apk: {}

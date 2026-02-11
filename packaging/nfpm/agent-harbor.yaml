@@ -3,7 +3,7 @@
 #
 # nfpm configuration for agent-harbor (complete package)
 #
-# This produces a lightweight deb/rpm package from portable binaries.
+# This produces lightweight deb/rpm/archlinux/apk packages from portable binaries.
 # Core binaries (ah, agentfs-fuse, ah-fs-snapshots-daemon) are statically linked
 # with musl libc for maximum portability across Linux distributions.
 #
@@ -19,6 +19,8 @@
 # Build with:
 #   nfpm package -f packaging/nfpm/agent-harbor.yaml -p deb -t dist/
 #   nfpm package -f packaging/nfpm/agent-harbor.yaml -p rpm -t dist/
+#   nfpm package -f packaging/nfpm/agent-harbor.yaml -p archlinux -t dist/
+#   nfpm package -f packaging/nfpm/agent-harbor.yaml -p apk -t dist/
 #
 # See: https://nfpm.goreleaser.com/configuration/
 
@@ -107,3 +109,20 @@ rpm:
 # DEB-specific settings
 deb:
   compression: xz
+
+# Arch Linux-specific settings
+# Package naming follows Arch conventions: lowercase, hyphens
+# https://nfpm.goreleaser.com/configuration/#archlinux
+archlinux:
+  # Arch uses 'pkgrel' instead of 'release', auto-mapped by nfpm
+  packager: 'Schelling Point Labs <support@schellingpoint.ai>'
+  scripts:
+    postinstall: ${SCRIPTS_DIR}/postinstall.sh
+    preremove: ${SCRIPTS_DIR}/preremove.sh
+
+# Alpine Linux APK-specific settings
+# https://nfpm.goreleaser.com/configuration/#apk
+apk:
+  scripts:
+    postinstall: ${SCRIPTS_DIR}/postinstall.sh
+    preremove: ${SCRIPTS_DIR}/preremove.sh

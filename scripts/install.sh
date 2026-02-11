@@ -62,6 +62,8 @@ set -eu
 # Repository URLs
 APT_REPO_URL="https://apt.agent-harbor.com"
 YUM_REPO_URL="https://yum.agent-harbor.com"
+ARCH_REPO_URL="https://arch.agent-harbor.com" # Placeholder for future Arch Linux repository
+APK_REPO_URL="https://apk.agent-harbor.com"   # Placeholder for future Alpine repository
 HOMEBREW_TAP="blocksense-network/tap/agent-harbor"
 
 # Script options (can be overridden via command line)
@@ -561,25 +563,89 @@ install_alpine() {
   log_step "Installing Agent Harbor via APK"
 
   log_warn "Alpine Linux support is experimental."
-  log_warn "Agent Harbor Alpine packages are not yet available in production."
-  log_warn "Please use the AppImage or Docker image instead."
+  log_info "Repository: ${APK_REPO_URL}"
 
-  # For future implementation when Alpine packages are available:
-  # run_sudo apk add agent-harbor --repository "https://apk.agent-harbor.com"
+  # Add the Agent Harbor repository
+  log_info "Adding Agent Harbor APK repository..."
+  REPO_LINE="${APK_REPO_URL}/packages/main"
 
-  print_manual_instructions
-  return 1
+  if [ "${DRY_RUN}" = "true" ]; then
+    log_dry_run "echo '${REPO_LINE}' >> /etc/apk/repositories"
+  else
+    echo "${REPO_LINE}" | run_sudo tee -a /etc/apk/repositories >/dev/null
+  fi
+
+  # Download and install the repository public key
+  log_info "Downloading repository public key..."
+  if [ "${DRY_RUN}" = "true" ]; then
+    log_dry_run "curl -fsSL ${APK_REPO_URL}/agent-harbor.rsa.pub > /etc/apk/keys/agent-harbor.rsa.pub"
+  else
+    run_sudo mkdir -p /etc/apk/keys
+    curl -fsSL "${APK_REPO_URL}/agent-harbor.rsa.pub" | run_sudo tee /etc/apk/keys/agent-harbor.rsa.pub >/dev/null
+  fi
+
+  log_info "Updating package index..."
+  run_sudo apk update
+
+  # Get the actual package name (with -nix suffix if --nix flag is used)
+  INSTALL_PKG_NAME=$(get_package_name "${PACKAGE_VARIANT}")
+  PKG_TYPE_DESC=$(get_package_type_description)
+
+  # Determine which packages to install based on variant and GUI option
+  if [ "${WITH_GUI}" = "true" ]; then
+    log_info "Installing ${INSTALL_PKG_NAME} (${PKG_TYPE_DESC}) and agent-harbor-gui packages..."
+    log_warn "Note: GUI packages may have limited support on Alpine Linux."
+    run_sudo apk add "${INSTALL_PKG_NAME}" agent-harbor-gui
+  else
+    log_info "Installing ${INSTALL_PKG_NAME} package (${PKG_TYPE_DESC})..."
+    run_sudo apk add "${INSTALL_PKG_NAME}"
+  fi
+
+  return 0
 }
 
 # Install on Arch Linux
 install_arch() {
-  log_step "Installing Agent Harbor on Arch Linux"
+  log_step "Installing Agent Harbor via pacman"
 
-  log_warn "Arch Linux packages are not yet available."
-  log_warn "Please use the AppImage or Docker image instead."
+  log_warn "Arch Linux support is experimental."
+  log_info "Repository: ${ARCH_REPO_URL}"
 
-  print_manual_instructions
-  return 1
+  # Add the Agent Harbor repository to pacman.conf
+  log_info "Adding Agent Harbor repository to pacman.conf..."
+  REPO_CONFIG="[agent-harbor]
+SigLevel = Optional TrustAll
+Server = ${ARCH_REPO_URL}/\$arch"
+
+  if [ "${DRY_RUN}" = "true" ]; then
+    log_dry_run "Adding repository config to /etc/pacman.conf"
+  else
+    # Check if repository already exists
+    if ! grep -q "\[agent-harbor\]" /etc/pacman.conf 2>/dev/null; then
+      echo "" | run_sudo tee -a /etc/pacman.conf >/dev/null
+      echo "${REPO_CONFIG}" | run_sudo tee -a /etc/pacman.conf >/dev/null
+    else
+      log_info "Repository already configured in pacman.conf"
+    fi
+  fi
+
+  log_info "Updating package database..."
+  run_sudo pacman -Sy
+
+  # Get the actual package name (with -nix suffix if --nix flag is used)
+  INSTALL_PKG_NAME=$(get_package_name "${PACKAGE_VARIANT}")
+  PKG_TYPE_DESC=$(get_package_type_description)
+
+  # Determine which packages to install based on variant and GUI option
+  if [ "${WITH_GUI}" = "true" ]; then
+    log_info "Installing ${INSTALL_PKG_NAME} (${PKG_TYPE_DESC}) and agent-harbor-gui packages..."
+    run_sudo pacman -S --noconfirm "${INSTALL_PKG_NAME}" agent-harbor-gui
+  else
+    log_info "Installing ${INSTALL_PKG_NAME} package (${PKG_TYPE_DESC})..."
+    run_sudo pacman -S --noconfirm "${INSTALL_PKG_NAME}"
+  fi
+
+  return 0
 }
 
 # Install on openSUSE

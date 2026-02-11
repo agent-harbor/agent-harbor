@@ -430,6 +430,12 @@ jobs:
       - name: Build lightweight .rpm package
         run: just bundle-rpm
 
+      - name: Build lightweight Arch Linux package
+        run: just bundle-archlinux
+
+      - name: Build lightweight Alpine package
+        run: just bundle-apk
+
       - name: Upload packages as artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -437,6 +443,8 @@ jobs:
           path: |
             dist/*.deb
             dist/*.rpm
+            dist/*.pkg.tar.zst
+            dist/*.apk
           retention-days: 1
 
   # Test .deb packages across multiple Debian-based distros
@@ -532,3 +540,79 @@ jobs:
           fi
           echo "Testing package: $RPM_FILE on ${{ matrix.distro }}"
           ./scripts/verify-rpm-install.sh --distro "${{ matrix.distro }}" "$RPM_FILE"
+
+  # Test Arch Linux packages
+  verify-archlinux-packages:
+    name: Verify .pkg.tar.zst | archlinux:latest
+    needs: build-linux-packages
+    runs-on: [self-hosted, nixos, x86-64-v3]
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Download packages
+        uses: actions/download-artifact@v4
+        with:
+          name: linux-packages
+          path: dist
+
+      - name: Setup Nix
+        uses: metacraft-labs/nixos-modules/.github/setup-nix@main
+        with:
+          cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
+          cachix-cache: ${{ vars.CACHIX_CACHE }}
+          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
+          substituters: ${{ vars.SUBSTITUTERS }}
+
+      - name: Build & activate the Nix Dev Shell
+        run: |
+          direnv allow .
+          direnv export gha > "$GITHUB_ENV"
+
+      - name: Verify Arch Linux package
+        run: |
+          PKG_FILE=$(find dist -name "agent-harbor-*.pkg.tar.zst" -type f | head -1)
+          if [ -z "$PKG_FILE" ]; then
+            echo "Error: No .pkg.tar.zst package found in dist/"
+            exit 1
+          fi
+          echo "Testing package: $PKG_FILE on archlinux:latest"
+          ./scripts/verify-arch-install.sh "$PKG_FILE"
+
+  # Test Alpine Linux packages
+  verify-alpine-packages:
+    name: Verify .apk | alpine:latest
+    needs: build-linux-packages
+    runs-on: [self-hosted, nixos, x86-64-v3]
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Download packages
+        uses: actions/download-artifact@v4
+        with:
+          name: linux-packages
+          path: dist
+
+      - name: Setup Nix
+        uses: metacraft-labs/nixos-modules/.github/setup-nix@main
+        with:
+          cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
+          cachix-cache: ${{ vars.CACHIX_CACHE }}
+          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
+          substituters: ${{ vars.SUBSTITUTERS }}
+
+      - name: Build & activate the Nix Dev Shell
+        run: |
+          direnv allow .
+          direnv export gha > "$GITHUB_ENV"
+
+      - name: Verify Alpine Linux package
+        run: |
+          APK_FILE=$(find dist -name "agent-harbor_*.apk" -type f | head -1)
+          if [ -z "$APK_FILE" ]; then
+            echo "Error: No .apk package found in dist/"
+            exit 1
+          fi
+          echo "Testing package: $APK_FILE on alpine:latest"
+          ./scripts/verify-alpine-install.sh "$APK_FILE"

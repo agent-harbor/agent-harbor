@@ -17,6 +17,8 @@
 # Build with:
 #   nfpm package -f packaging/nfpm/agent-harbor-cli.yaml -p deb -t dist/
 #   nfpm package -f packaging/nfpm/agent-harbor-cli.yaml -p rpm -t dist/
+#   nfpm package -f packaging/nfpm/agent-harbor-cli.yaml -p archlinux -t dist/
+#   nfpm package -f packaging/nfpm/agent-harbor-cli.yaml -p apk -t dist/
 #
 # See: https://nfpm.goreleaser.com/configuration/
 
@@ -100,3 +102,16 @@ rpm:
 # DEB-specific settings
 deb:
   compression: xz
+
+# Arch Linux-specific settings
+archlinux:
+  packager: 'Schelling Point Labs <support@schellingpoint.ai>'
+  scripts:
+    postinstall: ${SCRIPTS_DIR}/postinstall.sh
+    preremove: ${SCRIPTS_DIR}/preremove.sh
+
+# Alpine Linux APK-specific settings
+apk:
+  scripts:
+    postinstall: ${SCRIPTS_DIR}/postinstall.sh
+    preremove: ${SCRIPTS_DIR}/preremove.sh

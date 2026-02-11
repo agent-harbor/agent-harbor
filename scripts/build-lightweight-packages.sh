@@ -4,12 +4,12 @@
 #
 # Build lightweight Linux packages using nfpm from portable Nix binaries.
 #
-# This script produces smaller deb/rpm packages (~15-20MB) compared to the Nix bundler
-# packages (~77MB) by using portable binaries that rely on the system dynamic linker
-# instead of bundling the entire Nix store closure.
+# This script produces smaller deb/rpm/archlinux/apk packages (~15-20MB) compared to
+# the Nix bundler packages (~77MB) by using portable binaries that rely on the system
+# dynamic linker instead of bundling the entire Nix store closure.
 #
-# M17: Lightweight deb/rpm Packaging
-# ----------------------------------
+# M17: Lightweight deb/rpm/archlinux/apk Packaging
+# ------------------------------------------------
 # The lightweight packages:
 #   - Use portable binaries (patchelf'd to use system linker)
 #   - Declare proper system package dependencies (fuse3)
@@ -20,14 +20,15 @@
 #   ./scripts/build-lightweight-packages.sh <format> [package] [output-dir]
 #
 # Arguments:
-#   format      Package format: deb or rpm
+#   format      Package format: deb, rpm, archlinux, or apk
 #   package     Package to build: agent-harbor, agent-harbor-fs, agent-harbor-cli, or all
 #   output-dir  Output directory (default: dist/)
 #
 # Examples:
 #   ./scripts/build-lightweight-packages.sh deb
 #   ./scripts/build-lightweight-packages.sh rpm agent-harbor-cli
-#   ./scripts/build-lightweight-packages.sh deb all dist/packages/
+#   ./scripts/build-lightweight-packages.sh archlinux all dist/packages/
+#   ./scripts/build-lightweight-packages.sh apk
 #
 # Prerequisites:
 #   - nfpm must be available in PATH (provided by Nix dev shell)
@@ -69,7 +70,7 @@ usage() {
 Usage: $0 <format> [package] [output-dir]
 
 Arguments:
-  format      Package format: deb or rpm
+  format      Package format: deb, rpm, archlinux, or apk
   package     Package to build: agent-harbor, agent-harbor-fs, agent-harbor-cli, or all
               (default: agent-harbor)
   output-dir  Output directory (default: dist/)
@@ -81,7 +82,8 @@ Environment Variables:
 Examples:
   $0 deb                           # Build agent-harbor .deb
   $0 rpm agent-harbor-cli          # Build agent-harbor-cli .rpm
-  $0 deb all dist/packages/        # Build all packages to custom directory
+  $0 archlinux all dist/packages/  # Build all packages to custom directory
+  $0 apk                           # Build agent-harbor .apk
 EOF
 }
 
@@ -231,6 +233,14 @@ build_package() {
   rpm)
     pkg_file=$(find "${output_dir}" -name "${package}-${version}*.${arch}.rpm" -type f | head -1)
     ;;
+  archlinux)
+    # Arch Linux packages use .pkg.tar.zst extension
+    pkg_file=$(find "${output_dir}" -name "${package}-${version}*.pkg.tar.zst" -type f | head -1)
+    ;;
+  apk)
+    # Alpine packages use .apk extension
+    pkg_file=$(find "${output_dir}" -name "${package}_${version}*.apk" -type f | head -1)
+    ;;
   esac
 
   if [[ -n "${pkg_file}" ]] && [[ -f "${pkg_file}" ]]; then
@@ -256,9 +266,9 @@ main() {
   fi
 
   case "${format}" in
-  deb | rpm) ;;
+  deb | rpm | archlinux | apk) ;;
   *)
-    error "Unsupported format: ${format}. Use 'deb' or 'rpm'."
+    error "Unsupported format: ${format}. Use 'deb', 'rpm', 'archlinux', or 'apk'."
     exit 1
     ;;
   esac
@@ -306,7 +316,16 @@ main() {
   # Show output directory contents
   echo ""
   info "Output directory contents:"
-  ls -lh "${output_dir}"/*.${format} 2>/dev/null | while read -r line; do
+  local file_pattern
+  case "${format}" in
+  archlinux)
+    file_pattern="*.pkg.tar.zst"
+    ;;
+  *)
+    file_pattern="*.${format}"
+    ;;
+  esac
+  ls -lh "${output_dir}"/${file_pattern} 2>/dev/null | while read -r line; do
     echo "      ${line}"
   done
 }

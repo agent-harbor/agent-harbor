@@ -3002,6 +3002,38 @@ bundle-rpm-cli:
 bundle-rpm-all:
     ./scripts/build-lightweight-packages.sh rpm all
 
+# Build lightweight agent-harbor Arch Linux package (default, recommended)
+bundle-archlinux:
+    ./scripts/build-lightweight-packages.sh archlinux agent-harbor
+
+# Build lightweight agent-harbor-fs Arch Linux package
+bundle-archlinux-fs:
+    ./scripts/build-lightweight-packages.sh archlinux agent-harbor-fs
+
+# Build lightweight agent-harbor-cli Arch Linux package
+bundle-archlinux-cli:
+    ./scripts/build-lightweight-packages.sh archlinux agent-harbor-cli
+
+# Build all lightweight Arch Linux packages
+bundle-archlinux-all:
+    ./scripts/build-lightweight-packages.sh archlinux all
+
+# Build lightweight agent-harbor Alpine package (default, recommended)
+bundle-apk:
+    ./scripts/build-lightweight-packages.sh apk agent-harbor
+
+# Build lightweight agent-harbor-fs Alpine package
+bundle-apk-fs:
+    ./scripts/build-lightweight-packages.sh apk agent-harbor-fs
+
+# Build lightweight agent-harbor-cli Alpine package
+bundle-apk-cli:
+    ./scripts/build-lightweight-packages.sh apk agent-harbor-cli
+
+# Build all lightweight Alpine packages
+bundle-apk-all:
+    ./scripts/build-lightweight-packages.sh apk all
+
 # ============================================================================
 # Nix Bundler Packages (self-contained, ~77MB)
 # ============================================================================
@@ -3092,6 +3124,16 @@ verify-rpm-all-distros path:
 # Usage: just verify-appimage <path-to-appimage>
 verify-appimage path:
     ./scripts/verify-appimage.sh "{{path}}"
+
+# Verify an Arch Linux package installs correctly in an Arch container
+# Usage: just verify-arch <path-to-pkg.tar.zst>
+verify-arch path:
+    ./scripts/verify-arch-install.sh "{{path}}"
+
+# Verify an Alpine package installs correctly in an Alpine container
+# Usage: just verify-alpine <path-to-apk>
+verify-alpine path:
+    ./scripts/verify-alpine-install.sh "{{path}}"
 
 # ============================================================================
 # APT/YUM Package Repositories
