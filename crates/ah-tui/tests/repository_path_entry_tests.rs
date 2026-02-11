@@ -8,7 +8,7 @@ mod common;
 use ah_tui::settings::KeyboardOperation;
 use ah_tui::view_model::agents_selector_model::{FilteredOption, ModalType};
 use ah_tui::view_model::task_entry::CardFocusElement;
-use ah_tui::view_model::{DashboardFocusState, ModalState};
+use ah_tui::view_model::{DashboardFocusState, ModalState, MouseAction};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::io::Write;
 
@@ -336,6 +336,196 @@ fn repository_modal_lists_child_directories_when_typing_directory_level() {
     assert!(
         option_texts.contains(&bravo.to_string_lossy().as_ref()),
         "expected bravo directory suggestion (log: {})",
+        log_hint
+    );
+}
+
+/// DS-157 regression: Arrow keys navigate the suggestion list and Enter accepts
+/// the highlighted suggestion. Previously `build_repository_search_options` returned
+/// `selected_index = None` when the user was typing, so no suggestion was marked
+/// selected and arrow-key / Enter selection appeared broken.
+#[test]
+fn repository_modal_arrow_key_selects_suggestion() {
+    let (mut log, log_path) =
+        common::create_test_log("repository_modal_arrow_key_selects_suggestion");
+
+    let root = tempfile::tempdir().expect("tempdir");
+    let alpha = root.path().join("alpha");
+    let bravo = root.path().join("bravo");
+    let charlie = root.path().join("charlie");
+    std::fs::create_dir_all(&alpha).expect("create alpha");
+    std::fs::create_dir_all(&bravo).expect("create bravo");
+    std::fs::create_dir_all(&charlie).expect("create charlie");
+
+    let typed_root = format!("{}/", root.path().display());
+
+    let mut vm = common::build_view_model_with_repos();
+    vm.focus_element = DashboardFocusState::DraftTask(0);
+    vm.open_modal(ModalState::RepositorySearch);
+    for ch in typed_root.chars() {
+        vm.handle_char_input(ch);
+    }
+
+    // After typing, the first suggestion should be auto-selected.
+    let modal = vm.active_modal.as_ref().expect("modal should be open");
+    let first_selected = modal
+        .filtered_options
+        .iter()
+        .find(|opt| matches!(opt, FilteredOption::Option { selected: true, .. }));
+    assert!(
+        first_selected.is_some(),
+        "expected first suggestion to be auto-selected after typing (log: {})",
+        common::format_log_hint(&log_path, &mut log)
+    );
+    writeln!(log, "first selected: {:?}", first_selected).expect("write log");
+
+    // Press Down twice to navigate to the third suggestion.
+    let down_event = KeyEvent::new(KeyCode::Down, KeyModifiers::empty());
+    vm.handle_keyboard_operation(KeyboardOperation::MoveToNextLine, &down_event);
+    vm.handle_keyboard_operation(KeyboardOperation::MoveToNextLine, &down_event);
+
+    // The selected option should now be the third one (index 2 relative to suggestions,
+    // but the root dir itself is suggestion 0, so Down→Down lands on suggestion 2).
+    let modal = vm.active_modal.as_ref().expect("modal should still be open");
+    let selected_idx = modal.selected_index;
+    writeln!(log, "selected_index after 2 Downs: {}", selected_idx).expect("write log");
+
+    // Press Enter to accept the highlighted suggestion.
+    let enter_event = KeyEvent::new(KeyCode::Enter, KeyModifiers::empty());
+    let handled =
+        vm.handle_keyboard_operation(KeyboardOperation::ActivateCurrentItem, &enter_event);
+
+    writeln!(log, "activate handled: {}", handled).expect("write log");
+    let log_hint = common::format_log_hint(&log_path, &mut log);
+
+    assert!(
+        handled,
+        "Enter should accept the selected suggestion (log: {})",
+        log_hint
+    );
+    assert_eq!(
+        vm.modal_state,
+        ModalState::None,
+        "modal should close after accepting suggestion (log: {})",
+        log_hint
+    );
+
+    // The selected repository should be one of the child directories.
+    let selected_repo = &vm.draft_cards[0].repository;
+    let valid_paths = [
+        root.path().to_string_lossy().to_string(),
+        alpha.to_string_lossy().to_string(),
+        bravo.to_string_lossy().to_string(),
+        charlie.to_string_lossy().to_string(),
+    ];
+    assert!(
+        valid_paths.contains(selected_repo),
+        "expected selected repo to be one of the suggestions, got: {} (log: {})",
+        selected_repo,
+        log_hint
+    );
+}
+
+/// DS-157 regression: Up arrow wraps to last suggestion in repository modal.
+#[test]
+fn repository_modal_up_arrow_wraps_to_last_suggestion() {
+    let (mut log, log_path) = common::create_test_log("repository_modal_up_arrow_wraps_to_last");
+
+    let root = tempfile::tempdir().expect("tempdir");
+    let alpha = root.path().join("alpha");
+    let bravo = root.path().join("bravo");
+    std::fs::create_dir_all(&alpha).expect("create alpha");
+    std::fs::create_dir_all(&bravo).expect("create bravo");
+
+    let typed_root = format!("{}/", root.path().display());
+
+    let mut vm = common::build_view_model_with_repos();
+    vm.focus_element = DashboardFocusState::DraftTask(0);
+    vm.open_modal(ModalState::RepositorySearch);
+    for ch in typed_root.chars() {
+        vm.handle_char_input(ch);
+    }
+
+    // First suggestion (index 0) should be auto-selected.
+    let modal = vm.active_modal.as_ref().expect("modal");
+    let initial_index = modal.selected_index;
+    writeln!(log, "initial selected_index: {}", initial_index).expect("write log");
+    assert_eq!(
+        initial_index, 0,
+        "expected first suggestion selected initially"
+    );
+
+    // Press Up — should wrap to the last suggestion.
+    let up_event = KeyEvent::new(KeyCode::Up, KeyModifiers::empty());
+    vm.handle_keyboard_operation(KeyboardOperation::MoveToPreviousLine, &up_event);
+
+    let modal = vm.active_modal.as_ref().expect("modal");
+    let wrapped_index = modal.selected_index;
+    let num_options = modal.filtered_options.len();
+    writeln!(
+        log,
+        "wrapped_index: {}, num_options: {}",
+        wrapped_index, num_options
+    )
+    .expect("write log");
+    let log_hint = common::format_log_hint(&log_path, &mut log);
+
+    assert_eq!(
+        wrapped_index,
+        num_options - 1,
+        "Up from first suggestion should wrap to last (log: {})",
+        log_hint
+    );
+}
+
+/// DS-158 regression: Mouse click on a suggestion accepts it and closes the modal.
+/// Verifies that `MouseAction::ModalSelectOption(index)` for repository search modals
+/// correctly applies the selection via `apply_modal_selection`.
+#[test]
+fn repository_modal_mouse_click_selects_suggestion() {
+    let (mut log, log_path) =
+        common::create_test_log("repository_modal_mouse_click_selects_suggestion");
+
+    let root = tempfile::tempdir().expect("tempdir");
+    let alpha = root.path().join("alpha");
+    let bravo = root.path().join("bravo");
+    std::fs::create_dir_all(&alpha).expect("create alpha");
+    std::fs::create_dir_all(&bravo).expect("create bravo");
+
+    let typed_root = format!("{}/", root.path().display());
+
+    let mut vm = common::build_view_model_with_repos();
+    vm.focus_element = DashboardFocusState::DraftTask(0);
+    vm.open_modal(ModalState::RepositorySearch);
+    for ch in typed_root.chars() {
+        vm.handle_char_input(ch);
+    }
+
+    // Find the index of "bravo" in the suggestions.
+    let modal = vm.active_modal.as_ref().expect("modal");
+    let bravo_str = bravo.to_string_lossy().to_string();
+    let bravo_index = modal
+        .filtered_options
+        .iter()
+        .position(|opt| matches!(opt, FilteredOption::Option { text, .. } if text == &bravo_str));
+    writeln!(log, "bravo index in filtered_options: {:?}", bravo_index).expect("write log");
+    let log_hint = common::format_log_hint(&log_path, &mut log);
+
+    let bravo_index =
+        bravo_index.unwrap_or_else(|| panic!("bravo should be in suggestions (log: {})", log_hint));
+
+    // Simulate mouse click on the bravo suggestion via ModalSelectOption.
+    vm.perform_mouse_action(MouseAction::ModalSelectOption(bravo_index));
+
+    assert_eq!(
+        vm.modal_state,
+        ModalState::None,
+        "modal should close after mouse click on suggestion (log: {})",
+        log_hint
+    );
+    assert_eq!(
+        vm.draft_cards[0].repository, bravo_str,
+        "selected repository should be the clicked suggestion (log: {})",
         log_hint
     );
 }

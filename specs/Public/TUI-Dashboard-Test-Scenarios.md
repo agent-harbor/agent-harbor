@@ -9,11 +9,13 @@ last_updated: 2026-02-10
 This is the canonical running list of dashboard-related test scenarios discovered while working on branch `tui-linux-dashboard`.
 
 Maintenance rule:
+
 - For every bug/regression/issue fix, add at least one scenario entry here.
 - If automated, include test name + file.
 - If manual/pending, include exact repro expectations and why it is still manual.
 
 Legend:
+
 - `AUTO-PASS`: automated test exists and is currently passing.
 - `MANUAL-PENDING`: scenario is defined but still needs manual environment validation.
 - `GAP`: known scenario without a dedicated reliable automated test yet.
@@ -85,7 +87,7 @@ Legend:
   Live QA: Two-line prompt "Please help me with the following task:" + "List all rust files in the src directory" → title is "List all rust files in the src directory" (generic opener skipped).
 - `DS-021` Title summary strips markdown/list prefixes before scoring. `LIVE-QA-PASS`
   Test: `test_summarize_description_strips_markdown_prefixes` (`crates/ah-tui/src/view_model/task_title.rs`)
-  Live QA: Prompt "- find all TODO comments" → title is "find all TODO comments" (markdown `- ` prefix stripped).
+  Live QA: Prompt "- find all TODO comments" → title is "find all TODO comments" (markdown `-` prefix stripped).
 - `DS-080` Title summary prefers actionable sentence over meta sentence text. `LIVE-QA-PASS`
   Test: `test_summarize_description_prefers_actionable_sentence_over_meta_sentence` (`crates/ah-tui/src/view_model/task_title.rs`)
   Live QA: Confirmed via DS-020 — actionable line selected over generic opener.
@@ -155,30 +157,39 @@ Legend:
 - `DS-040` Branch loader uses current draft repository. `LIVE-QA-PASS`
   Test: `start_background_loading_loads_branches_for_current_repository` (`crates/ah-tui/tests/branch_loading_tests.rs`)
   Live QA: Branch "main" corresponds to agent-harbor-2 repo, confirming correct repo-branch association.
-- `DS-157` Repository modal allows selecting a suggestion via arrow keys and Enter. `BUG`
+- `DS-157` Repository modal allows selecting a suggestion via arrow keys and Enter. `AUTO-PASS`
   Scenario: Open the repository selector modal. The modal shows a list of suggested
   directory paths. The user should be able to navigate the suggestion list using Up/Down
   arrow keys and press Enter to accept the highlighted suggestion — without having to
   fully type out the path manually.
-  Current behavior: Users must type the full path character by character. The suggestion
-  list is displayed but cannot be navigated or selected via keyboard. Clicking a suggestion
-  also does not appear to work reliably.
-  Expected behavior: Arrow keys navigate the suggestion list, Enter accepts the currently
-  highlighted suggestion, populating the text input with the selected path.
-  Focus: repository_path_entry.rs, modal keyboard handling, suggestion list selection.
-- `DS-158` Repository modal allows clicking a suggestion to accept it (no full typing needed). `BUG`
+  Root cause: `build_repository_search_options()` returned `selected_index = None` when
+  the user was typing (non-empty query), so no suggestion was marked `selected: true`.
+  Arrow navigation cycled through indices but the Enter handler's first code path
+  (`resolve_existing_directory_from_modal_input`) always took precedence because the
+  `find(selected: true)` fallback never matched.
+  Fix: (1) Auto-select the first suggestion (`Some(0)`) when suggestions are available,
+  regardless of whether the query is empty. (2) Reorder the Enter handler to prefer
+  the highlighted suggestion over typed-path validation.
+  Test: `repository_modal_arrow_key_selects_suggestion`,
+  `repository_modal_up_arrow_wraps_to_last_suggestion` (`crates/ah-tui/tests/repository_path_entry_tests.rs`)
+  Proptest: `fuzz_repository_modal_suggestion_navigation` (Category J, `fuzz_viewmodel_tests.rs`)
+  Focus: agents_selector_model.rs (`build_repository_search_options`, `ActivateCurrentItem` handler).
+- `DS-158` Repository modal allows clicking a suggestion to accept it (no full typing needed). `AUTO-PASS`
   Scenario: Open the repository selector modal. The modal shows a list of suggested
   directory paths. The user should be able to click (or otherwise select) a suggestion
   from the list to populate the text input — without having to fully type the path
   character by character.
-  Current behavior: Users must type the entire path manually. Even though suggestions
-  are displayed, clicking on a suggestion does not populate the input field. The only
-  way to accept a path is to type it out in full.
-  Expected behavior: Clicking a suggestion (mouse) or selecting it via keyboard
-  (arrow keys + Enter, per DS-157) populates the text input with the selected path
-  and accepts it. Both mouse and keyboard selection should work.
+  Root cause: Same as DS-157 — suggestions were never marked `selected: true` during
+  typing, so the `ModalSelectOption` mouse action handler at line 8470 found no selected
+  option to apply. The hit regions were correctly registered in `modals.rs`, but the
+  mouse click handler's `filtered_options.get(index)` path worked independently of the
+  `selected` flag issue.
+  Fix: (1) DS-157 fix auto-selects suggestions. (2) Mouse click handling for repository
+  search modals confirmed working — `ModalSelectOption(index)` correctly calls
+  `apply_modal_selection` with the clicked suggestion's text.
+  Test: `repository_modal_mouse_click_selects_suggestion` (`crates/ah-tui/tests/repository_path_entry_tests.rs`)
   Related: DS-157 (arrow key navigation), DS-035 (suggestions appear for typed prefix).
-  Focus: repository_path_entry.rs, modal mouse handling, suggestion list click acceptance.
+  Focus: agents_selector_model.rs (`MouseAction::ModalSelectOption`), modals.rs (hit registration).
 
 ## E) Lifecycle, Event Processing, and Completion
 
@@ -346,12 +357,17 @@ Legend:
   Test: `key_forwarding_in_live_recording_mode` (`crates/ah-tui/tests/session_viewer_tests.rs`)
   Related: commit `5d3eebd0`.
   Live QA: Agent windows responded to keyboard navigation. Automated test covers forwarding specifics.
-- `DS-089` Text highlight in agent pane persists after mouse button release. User can click-drag to select, release, then copy. `LIVE-QA-PASS`
-  Prior: MouseDragEnd1Pane overridden with `copy-selection` (keeps copy-mode open, preserving highlights). However, subsequent left-click (`MouseDown1Pane`) in copy-mode could exit copy-mode and clear highlights.
-  Fix: Added `MouseDown1Pane` binding in `copy-mode` and `copy-mode-vi` tables → `select-pane` only (no-op for focus). Prevents click from exiting copy-mode. Users exit with Escape/q.
-  Code: `tui.rs` (MouseDown1Pane binding in copy-mode tables).
-  Test: `install_tmux_mouse_bindings_prevent_click_forwarding` — verifies MouseDown1Pane bindings in both copy-mode tables.
-  Related: commit `2a4988e0` (disable crossterm mouse capture in session viewer for tmux text selection).
+- `DS-089` Text highlight in agent pane persists after mouse button release. User can click-drag to select, release, then copy. `AUTO-PASS`
+  Prior: MouseDragEnd1Pane overridden with `copy-selection` (intended to keep copy-mode
+  open to preserve highlights). Regression: highlights disappeared but copy-mode stayed
+  alive, trapping the user.
+  Fix (DS-161): Changed `MouseDragEnd1Pane` to `copy-selection-and-cancel` — copies
+  selected text to tmux paste buffer and immediately exits copy-mode. The visual highlight
+  disappears on mouse release but the text is available for paste. This is the standard
+  tmux UX: select → auto-copy → normal mode. Removed the `MouseDown1Pane` → `select-pane`
+  override in copy-mode tables since copy-mode now exits on drag-end.
+  Test: `install_tmux_mouse_bindings_prevent_click_forwarding` (`crates/ah-cli/src/tui.rs`)
+  Related: DS-161 (consolidated fix), commit `2a4988e0` (crossterm mouse capture disable).
 - `DS-090` Double-click in Codex agent panes does not spawn "create new task" modal. `LIVE-QA-PASS`
   Test: `double_click_in_agent_pane_does_not_spawn_modal` (`crates/ah-tui/tests/prd_input_tests.rs`)
   Related: commit `e80e1d46`, DS-009.
@@ -360,6 +376,24 @@ Legend:
   Test: `open_task_window_disables_dashboard_mouse` (`crates/ah-tui/tests/prd_input_tests.rs`)
   Related: DS-082.
   Live QA: Verified in DS-110/DS-111 — mouse handoff suspension on Open, auto-clear on return.
+- `DS-161` Text highlight in agent pane: selection persists after mouse release and copy-mode auto-exits. `AUTO-PASS`
+  Scenario: In an agent's tmux pane, click-drag to highlight text. On mouse button release,
+  the highlighted text should remain visually selected (or be copied to the tmux paste
+  buffer / system clipboard), and copy-mode should automatically exit so the user returns
+  to normal pane interaction.
+  Root cause: The DS-089 fix used `copy-selection` for `MouseDragEnd1Pane`, which copies
+  to the paste buffer but keeps copy-mode alive without the visual highlight — trapping
+  the user in an invisible copy-mode. The `MouseDown1Pane` → `select-pane` override in
+  copy-mode tables compounded the issue by preventing click-to-exit.
+  Fix: Changed `MouseDragEnd1Pane` to `copy-selection-and-cancel` in both `copy-mode` and
+  `copy-mode-vi` tables. This copies the selection to the paste buffer and immediately
+  exits copy-mode, returning the user to normal pane interaction. Removed the
+  `MouseDown1Pane` → `select-pane` override in copy-mode tables since it's no longer
+  needed (copy-mode exits on drag-end, so click behavior is moot).
+  Test: `install_tmux_mouse_bindings_prevent_click_forwarding` (`crates/ah-cli/src/tui.rs`)
+  — updated assertions to verify `copy-selection-and-cancel`.
+  Related: DS-089 (prior fix attempt), `tui.rs` (tmux binding installation).
+  Focus: tmux copy-mode bindings, MouseDragEnd1Pane, text selection UX, copy-mode lifecycle.
 
 ## L) Idle/Running Status Transitions
 
@@ -532,11 +566,18 @@ Legend:
 
 ## R) SSH and Git Operations from Agent Panes
 
-- `DS-133` Git push via SSH fails from agent running inside tmux window. `GAP`
-  Scenario: Launch an AI coding agent (e.g. Claude Code) from the dashboard. The agent attempts `git push` via SSH (e.g. `git@github.com:...`). The push fails with "Permission denied (publickey)" because the SSH agent socket (`SSH_AUTH_SOCK`) is not forwarded into the tmux session environment.
-  Repro: Observed when an agent running inside a dashboard tmux window tries to push. The parent shell has `ssh-agent` running with keys loaded, but the tmux session created by `create_and_enter_multiplexer_session` does not inherit `SSH_AUTH_SOCK` (tmux captures the environment at session creation time and does not update it for new windows).
-  Expected: Agents should be able to perform SSH-authenticated git operations (push, fetch, clone) using the user's existing SSH agent.
-  Possible fixes: (1) Pass `SSH_AUTH_SOCK` explicitly via `tmux set-environment` at session creation, (2) Use `tmux update-environment` to include `SSH_AUTH_SOCK` in the list of variables that tmux refreshes on attach, (3) Forward the socket path into the agent's environment when spawning agent processes.
+- `DS-133` Git push via SSH fails from agent running inside tmux window. `AUTO-PASS`
+  Scenario: Launch an AI coding agent (e.g. Claude Code) from the dashboard. The agent attempts `git push` via SSH (e.g. `git@github.com:...`). The push should succeed because SSH_AUTH_SOCK is forwarded.
+  Root cause: tmux captures the environment at session creation time. SSH_AUTH_SOCK was
+  not forwarded into agent panes, causing "Permission denied (publickey)".
+  Fix: SSH_AUTH_SOCK is now forwarded via three mechanisms: (1) `-e SSH_AUTH_SOCK=...` flag
+  on `tmux new-window` in `create_and_enter_multiplexer_session()` (`tui.rs` line 660),
+  (2) `-e SSH_AUTH_SOCK=...` flag on agent pane creation in `local_task_manager.rs`
+  (line 2289), (3) `tmux set-environment -t <session> SSH_AUTH_SOCK` at session setup
+  time in `install_tmux_mouse_pane_navigation_bindings()` for belt-and-suspenders coverage.
+  Also forwards SSH_AGENT_PID, SSH_ASKPASS, GIT_ASKPASS, and GIT_SSH_COMMAND.
+  Test: `tmux_launch_injects_selected_env_vars_into_panes` (`crates/ah-core/src/local_task_manager.rs`)
+  — verifies SSH_AUTH_SOCK present in both window and split pane environments.
   Focus: SSH agent forwarding, tmux environment inheritance, git push from nested sessions.
 
 ## S) Agent Pane Input Forwarding (Paste, Shortcuts)
@@ -811,6 +852,7 @@ Legend:
 ---
 
 Update protocol:
+
 - Append new scenario IDs at the end of the relevant section.
 - Do not delete prior scenarios; mark superseded entries in-place.
 - Keep this file aligned with `specs/Public/TUI-Dashboard-UX.status.org` verification items.
