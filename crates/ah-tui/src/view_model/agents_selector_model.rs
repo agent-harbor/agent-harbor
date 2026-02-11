@@ -7317,7 +7317,7 @@ impl ViewModel {
         self.modal_state = ModalState::TaskInfo;
         self.active_modal = Some(ModalViewModel {
             title: "Task Information".to_string(),
-            input_value: card.info.working_dir.clone().unwrap_or_default(),
+            input_value: working_dir_raw.to_string(),
             filtered_options,
             selected_index: 0,
             modal_type: ModalType::TaskInfo,
@@ -8671,20 +8671,29 @@ fn build_modal_options(
     (filtered_options, selected_index)
 }
 
-/// Copy a string to the system clipboard on platforms where this is
-/// supported without introducing additional dependencies.
+/// Copy a string to the system clipboard on supported platforms
+/// without introducing additional compile-time dependencies.
 ///
-/// On macOS we shell out to `pbcopy`. On other platforms this is a
-/// no-op to avoid imposing clipboard tooling requirements.
+/// Behavior by platform:
+/// - **macOS**: shell out to `pbcopy`.
+/// - **Linux**: best-effort attempts in order:
+///   - `wl-copy` (Wayland)
+///   - `xclip -selection clipboard` (X11)
+///   - `xsel --clipboard --input` (X11)
+/// - **Windows**: use the built-in `clip` command.
+/// - **Other platforms**: no-op.
+///
+/// All failures are silent and do not affect TUI behavior; the
+/// clipboard copy is strictly a convenience feature.
 fn copy_to_system_clipboard(text: &str) {
+    if text.is_empty() {
+        return;
+    }
+
     #[cfg(target_os = "macos")]
     {
         use std::io::Write;
         use std::process::{Command, Stdio};
-
-        if text.is_empty() {
-            return;
-        }
 
         if let Ok(mut child) = Command::new("pbcopy").stdin(Stdio::piped()).spawn() {
             if let Some(stdin) = child.stdin.as_mut() {
@@ -8694,7 +8703,60 @@ fn copy_to_system_clipboard(text: &str) {
         }
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
+        fn try_command(cmd: &str, args: &[&str], text: &str) -> bool {
+            let mut command = Command::new(cmd);
+            if !args.is_empty() {
+                command.args(args);
+            }
+            match command.stdin(Stdio::piped()).spawn() {
+                Ok(mut child) => {
+                    if let Some(stdin) = child.stdin.as_mut() {
+                        let _ = stdin.write_all(text.as_bytes());
+                    }
+                    let _ = child.wait();
+                    true
+                }
+                Err(_) => false,
+            }
+        }
+
+        // Prefer Wayland clipboard if available
+        if std::env::var_os("WAYLAND_DISPLAY").is_some() && try_command("wl-copy", &[], text) {
+            return;
+        }
+
+        // Fallback to common X11 utilities
+        if std::env::var_os("DISPLAY").is_some() {
+            if try_command("xclip", &["-selection", "clipboard"], text) {
+                return;
+            }
+            let _ = try_command("xsel", &["--clipboard", "--input"], text);
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
+        if let Ok(mut child) = Command::new("clip").stdin(Stdio::piped()).spawn() {
+            if let Some(stdin) = child.stdin.as_mut() {
+                let _ = stdin.write_all(text.as_bytes());
+            }
+            let _ = child.wait();
+        }
+    }
+
+    #[cfg(all(
+        not(target_os = "macos"),
+        not(target_os = "linux"),
+        not(target_os = "windows"),
+    ))]
     {
         let _ = text;
     }

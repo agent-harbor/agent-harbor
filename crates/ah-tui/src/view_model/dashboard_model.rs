@@ -5564,7 +5564,10 @@ impl ViewModel {
         self.modal_state = ModalState::TaskInfo;
         self.active_modal = Some(ModalViewModel {
             title: "Task Information".to_string(),
-            input_value: card.info.working_dir.clone().unwrap_or_default(),
+            // Use the raw working directory value for copy operations so
+            // the clipboard receives the actual path instead of the
+            // display-friendly version with home replacement.
+            input_value: working_dir_raw.to_string(),
             filtered_options,
             selected_index: 0,
             modal_type: ModalType::TaskInfo,
