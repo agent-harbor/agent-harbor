@@ -516,6 +516,98 @@ pub fn check_border_integrity(
     violations
 }
 
+/// Verify that the 1-column arena gap (between left and right arena panes)
+/// contains only whitespace with the expected background color.
+///
+/// Arena task cards use a 3-constraint layout: `[left | 1-col gap | right]`.
+/// The gap column is never rendered by either side's widget, so without an
+/// explicit `Clear` + background fill it accumulates stale content from
+/// previous frames. This check catches that bug.
+///
+/// `arena_card_rects` should be the rects of arena task cards (i.e., cards
+/// whose `arena` field is `Some`). The check inspects the interior of each
+/// card for a 1-column region at the horizontal midpoint.
+#[allow(dead_code)]
+pub fn check_arena_gap_cleanliness(
+    buffer: &Buffer,
+    arena_card_rects: &[ratatui::layout::Rect],
+) -> Vec<BufferViolation> {
+    let mut violations = Vec::new();
+
+    for card in arena_card_rects {
+        // Arena content starts 1 row after the card border top + 2 content
+        // rows (repo/branch, status). The gap is at the horizontal midpoint
+        // of the inner area.
+        if card.width < 5 || card.height < 4 {
+            continue;
+        }
+
+        // Inner area after borders (1 cell each side)
+        let inner_x = card.x.saturating_add(1);
+        let inner_w = card.width.saturating_sub(2);
+        let inner_y = card.y.saturating_add(1);
+        let inner_h = card.height.saturating_sub(2);
+
+        // Arena panes start at row offset 2 within the inner area (after
+        // repo/branch row and status row).
+        let arena_y = inner_y.saturating_add(2);
+        let arena_h = inner_h.saturating_sub(2);
+        if arena_h == 0 || inner_w < 7 {
+            continue;
+        }
+
+        // The gap column sits at approximately the midpoint of the inner
+        // area. With a 50/50 split and 1-col gap, the gap column index is:
+        //   left_width = (inner_w - 1) / 2  (rounding down)
+        //   gap_col = inner_x + left_width
+        // Because Layout::Percentage(50) distributes differently based on
+        // exact width, we check a narrow band (±1 column) around the
+        // midpoint for any non-whitespace character that is not a border.
+        let mid = inner_x.saturating_add(inner_w / 2);
+        let gap_candidates = if inner_w % 2 == 0 {
+            vec![mid.saturating_sub(1), mid]
+        } else {
+            vec![mid]
+        };
+
+        let buf_w = buffer.area().width;
+        let buf_h = buffer.area().height;
+
+        for gap_x in gap_candidates {
+            if gap_x >= buf_w {
+                continue;
+            }
+            for y in arena_y..arena_y.saturating_add(arena_h).min(buf_h) {
+                let cell = buffer.cell((gap_x, y)).expect("cell in bounds");
+                let symbol = cell.symbol();
+                if symbol.is_empty() {
+                    continue; // continuation cell
+                }
+                for ch in symbol.chars() {
+                    // Benign gap content: space, box-drawing (from sub-borders)
+                    if ch == ' '
+                        || ('\u{2500}'..='\u{257F}').contains(&ch)
+                    {
+                        continue;
+                    }
+                    violations.push(BufferViolation {
+                        invariant: "arena_gap_cleanliness",
+                        x: gap_x,
+                        y,
+                        detail: format!(
+                            "non-whitespace '{}' (U+{:04X}) in arena gap at ({gap_x},{y}) \
+                             for card {:?}",
+                            ch, ch as u32, card,
+                        ),
+                    });
+                }
+            }
+        }
+    }
+
+    violations
+}
+
 // ---------------------------------------------------------------------------
 // Convenience aggregators
 // ---------------------------------------------------------------------------

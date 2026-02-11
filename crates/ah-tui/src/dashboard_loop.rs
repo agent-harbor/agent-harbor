@@ -9,6 +9,7 @@
 
 use crossbeam_channel as chan;
 use crossterm::event::{Event, KeyCode, MouseButton, MouseEventKind};
+use crossterm::terminal::{BeginSynchronizedUpdate, EndSynchronizedUpdate};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use std::{
@@ -146,6 +147,12 @@ pub async fn run_dashboard(deps: TuiDependencies) -> Result<(), Box<dyn std::err
                         // sends a tmux `run-shell` binding that doesn't generate crossterm
                         // events). Receiving a key event here means the user has returned to
                         // the dashboard — clear immediately so buttons are clickable again.
+                        //
+                        // Absorb (drop) this first key event rather than forwarding it to
+                        // the ViewModel: when the user presses Escape to leave an agent pane,
+                        // the Escape keypress often "leaks" into the dashboard's event queue.
+                        // Processing it would trigger the double-ESC exit logic, potentially
+                        // killing tmux sessions the user didn't intend to close.
                         if view_model.is_dashboard_mouse_handoff_suspended() {
                             view_model.clear_dashboard_mouse_handoff_suspension();
                             if let Err(err) = sync_mouse_capture_setting(
@@ -154,6 +161,16 @@ pub async fn run_dashboard(deps: TuiDependencies) -> Result<(), Box<dyn std::err
                             ) {
                                 error!("Failed to re-enable mouse capture after key event: {err}");
                             }
+                            // Absorb the leaked key — don't process it as a dashboard action.
+                            view_model.needs_redraw = true;
+                            refresh_ui(
+                                &mut view_model,
+                                &mut terminal,
+                                &mut view_cache,
+                                &mut hit_registry,
+                                &theme,
+                            )?;
+                            continue;
                         }
 
                         // Preprocess key event to handle SHIFT+ENTER -> CTRL+J translation
@@ -372,6 +389,9 @@ pub async fn run_dashboard(deps: TuiDependencies) -> Result<(), Box<dyn std::err
                     }
                     Event::Resize(_width, _height) => {
                         let _ = terminal.autoresize();
+                        // Force full terminal clear on resize: layout changes can leave
+                        // stale cells in regions no longer covered by any widget.
+                        view_model.needs_full_clear = true;
                         view_model.needs_redraw = true;
                         refresh_ui(&mut view_model, &mut terminal, &mut view_cache, &mut hit_registry, &theme)?;
                     }
@@ -441,19 +461,38 @@ fn refresh_ui(
     view_model.process_pending_task_events();
     view_model.update_footer();
 
-    // Clear terminal buffer completely if needed (e.g., after closing modal)
-    // This ensures visual artifacts from previous overlays are removed
+    // Clear terminal buffer completely if needed (e.g., after closing modal).
+    // Wrap in a synchronized update so the blank frame is never visible to the
+    // terminal / tmux — without this, the clear can produce a visible flash
+    // that tmux may render as artifacts.
     if view_model.needs_full_clear {
+        crossterm::execute!(std::io::stdout(), BeginSynchronizedUpdate)?;
         terminal.clear()?;
+        crossterm::execute!(std::io::stdout(), EndSynchronizedUpdate)?;
         view_model.needs_full_clear = false;
     }
 
     if view_model.needs_redraw {
-        terminal.draw(|frame| {
+        // Wrap the frame update in DEC Synchronized Output (CSI ?2026h / ?2026l)
+        // so that tmux treats the entire draw as an atomic operation, preventing
+        // partial-frame rendering (screen tearing / visual artifacts).
+        crossterm::execute!(std::io::stdout(), BeginSynchronizedUpdate)?;
+        let draw_result = terminal.draw(|frame| {
             let size = frame.area();
             view::render(frame, view_model, view_cache, hit_registry, theme);
             modals::render_modals(frame, view_model, size, theme, hit_registry);
-        })?;
+        });
+        // Sync cursor style *after* terminal.draw() to avoid writing raw escape
+        // sequences to stdout while ratatui builds its back buffer. Doing so
+        // inside the draw closure would bypass the double-buffer diff mechanism
+        // and inject cursor-style escapes mid-frame, causing garbled output.
+        // We keep this inside the synchronized update window so the cursor style
+        // change is atomic with the frame update.
+        view_cache.sync_cursor_style(view_model.cursor_style).unwrap_or_else(|e| {
+            warn!("Failed to sync cursor style: {}", e);
+        });
+        crossterm::execute!(std::io::stdout(), EndSynchronizedUpdate)?;
+        draw_result?;
         view_model.needs_redraw = false;
     }
 

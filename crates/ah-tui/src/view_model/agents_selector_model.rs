@@ -2649,6 +2649,12 @@ impl ViewModel {
                                         Some(format!("Failed to select task pane: {}", error));
                                 } else {
                                     focused_pane = true;
+                                    // Send DECTCEM "show cursor" escape to the target pane.
+                                    // The dashboard hides the cursor; agent panes (especially
+                                    // Codex) may inherit this hidden state without a nudge.
+                                    let _ = Self::tmux_command()
+                                        .args(["send-keys", "-t", pane_id.as_str(), "\x1b[?25h", ""])
+                                        .status();
                                 }
                             }
                             Ok(None) => {}
@@ -2835,6 +2841,13 @@ impl ViewModel {
 
                 match select_output {
                     Ok(output) if output.status.success() => {
+                        // Send DECTCEM "show cursor" escape to the focused pane.
+                        // The dashboard hides the cursor; agent panes (especially
+                        // Codex) may inherit this hidden state without a nudge.
+                        let _ = Self::tmux_command()
+                            .args(["send-keys", "-t", &pane_id, "\x1b[?25h", ""])
+                            .status();
+
                         self.status_bar.error_message = None;
                         self.status_bar.status_message = Some("Focused task pane".to_string());
                         if should_zoom {
