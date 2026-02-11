@@ -1618,6 +1618,7 @@ dependencies = [
  "interprocess",
  "libc",
  "mock-agent",
+ "nix 0.30.1",
  "nucleo",
  "nucleo-matcher",
  "once_cell",
