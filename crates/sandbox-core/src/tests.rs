@@ -152,6 +152,54 @@ fn test_sandbox_proc_shows_only_sandbox_pids() {
     }
 }
 
+/// Returns the expected UID inside the sandbox based on subordinate ID availability.
+///
+/// When subordinate UID/GID ranges are configured in `/etc/subuid` and `/etc/subgid`
+/// for the current user, the sandbox uses devcontainer-like identity mapping that
+/// drops privileges from namespace UID 0 to the real user's UID. Without subordinate
+/// ranges, the sandbox falls back to single-UID mapping where UID 0 maps to the
+/// unprivileged host user.
+///
+/// This logic mirrors `expected_sandbox_uid()` in `tests/acceptance_e2e.rs` but is
+/// kept local to avoid coupling the two test modules.
+fn expected_sandbox_uid() -> u32 {
+    let real_uid = nix::unistd::getuid().as_raw();
+
+    // When running as actual root on the host, UID is always 0
+    if real_uid == 0 {
+        return 0;
+    }
+
+    let username = std::env::var("USER").unwrap_or_default();
+
+    // Check /etc/subuid for an entry matching the current user (by name or numeric UID).
+    // Format per line: <name-or-uid>:<start>:<count>
+    // See: man 5 subuid
+    let has_subuid =
+        std::fs::read_to_string("/etc/subuid").unwrap_or_default().lines().any(|line| {
+            let parts: Vec<&str> = line.split(':').collect();
+            parts.len() == 3
+                && (parts[0] == username || parts[0].parse::<u32>().ok() == Some(real_uid))
+        });
+
+    // Same check for /etc/subgid.
+    // See: man 5 subgid
+    let has_subgid =
+        std::fs::read_to_string("/etc/subgid").unwrap_or_default().lines().any(|line| {
+            let parts: Vec<&str> = line.split(':').collect();
+            parts.len() == 3
+                && (parts[0] == username || parts[0].parse::<u32>().ok() == Some(real_uid))
+        });
+
+    // Both subordinate UID and GID ranges must be present for devcontainer-like
+    // privilege dropping (the sandbox maps 2 UIDs and drops from UID 0 to real UID).
+    if has_subuid && has_subgid {
+        real_uid
+    } else {
+        0
+    }
+}
+
 /// Verify that sandboxed processes run with the real user's UID (devcontainer behavior).
 ///
 /// This test validates the "development container" user identity pattern where:
@@ -159,15 +207,32 @@ fn test_sandbox_proc_shows_only_sandbox_pids() {
 /// - After mount operations complete, privileges are dropped to the real UID
 /// - The user does NOT appear as root (UID 0) or arbitrary UID (like 1)
 ///
+/// When subordinate UID ranges are NOT available, the sandbox falls back to single-UID
+/// mapping where UID 0 is mapped to the unprivileged host user.
+///
 /// This mimics `docker run --user $(id -u):$(id -g) ...` behavior.
 /// See: specs/Private/Sandbox-User-Identity.status.md
 #[test]
 #[serial_test::file_serial]
 fn test_sandbox_user_has_real_uid() {
+    let expected_uid = expected_sandbox_uid();
+
+    // Shell script that compares the actual UID against the expected value.
+    // Exits 0 on match, 1 on mismatch with a diagnostic message on stderr.
+    let check_script = r#"
+        actual=$(id -u)
+        if [ "$actual" = "$EXPECTED_UID" ]; then
+            exit 0
+        else
+            echo "UID mismatch: expected $EXPECTED_UID, got $actual" >&2
+            exit 1
+        fi
+    "#;
+
     let config = ProcessConfig {
-        command: vec!["id".to_string(), "-u".to_string()],
+        command: vec!["sh".to_string(), "-c".to_string(), check_script.to_string()],
         working_dir: None,
-        env: vec![],
+        env: vec![("EXPECTED_UID".to_string(), expected_uid.to_string())],
         tmpfs_size: None,
         net_isolation: true,
         allow_internet: false,
@@ -191,9 +256,7 @@ fn test_sandbox_user_has_real_uid() {
 
     match result {
         Ok(()) => {
-            // Command executed successfully - UID mapping and privilege drop worked.
-            // The `id -u` output (printed to stdout) should show the real UID (e.g., 1000),
-            // not root (0) or an arbitrary fallback UID (1).
+            // Test passed - the actual UID inside the sandbox matches the expected value
         }
         Err(e) => {
             let err_str = format!("{:?}", e);
@@ -209,7 +272,10 @@ fn test_sandbox_user_has_real_uid() {
                     e
                 );
             }
-            panic!("Sandbox execution failed unexpectedly: {}", e);
+            panic!(
+                "Sandbox UID verification failed (expected UID {}): {}",
+                expected_uid, e
+            );
         }
     }
 }
@@ -253,17 +319,34 @@ fn test_sandbox_basic_command_execution() {
 }
 
 /// Verify that environment variables are passed to sandboxed processes.
+///
+/// This test validates that user-supplied environment variables are correctly
+/// propagated into the sandbox. It uses the exit-code-as-assertion pattern:
+/// the shell script compares TEST_VAR against EXPECTED_VAL and exits non-zero
+/// on mismatch, which causes `exec_as_pid1()` to return `Err`.
 #[test]
 #[serial_test::file_serial]
 fn test_sandbox_environment_variables() {
+    let expected_value = "sandbox_test_value";
+
+    // Shell script that verifies TEST_VAR matches the expected value.
+    // Exits 0 on match, 1 on mismatch with a diagnostic message on stderr.
+    let check_script = r#"
+        if [ "$TEST_VAR" = "$EXPECTED_VAL" ]; then
+            exit 0
+        else
+            echo "TEST_VAR mismatch: expected '$EXPECTED_VAL', got '$TEST_VAR'" >&2
+            exit 1
+        fi
+    "#;
+
     let config = ProcessConfig {
-        command: vec![
-            "sh".to_string(),
-            "-c".to_string(),
-            "echo $TEST_VAR".to_string(),
-        ],
+        command: vec!["sh".to_string(), "-c".to_string(), check_script.to_string()],
         working_dir: None,
-        env: vec![("TEST_VAR".to_string(), "sandbox_test_value".to_string())],
+        env: vec![
+            ("TEST_VAR".to_string(), expected_value.to_string()),
+            ("EXPECTED_VAL".to_string(), expected_value.to_string()),
+        ],
         tmpfs_size: None,
         net_isolation: true,
         allow_internet: false,
@@ -285,11 +368,18 @@ fn test_sandbox_environment_variables() {
     let manager = ProcessManager::with_config(config).with_namespace_config(namespace_config);
     let result = manager.exec_as_pid1();
 
-    assert!(
-        result.is_ok(),
-        "Sandbox environment variable passing failed: {:?}",
-        result.err()
-    );
+    match result {
+        Ok(()) => {
+            // Test passed - TEST_VAR was correctly propagated and matched EXPECTED_VAL
+        }
+        Err(e) => {
+            panic!(
+                "Sandbox environment variable verification failed \
+                 (expected TEST_VAR='{}'): {}",
+                expected_value, e
+            );
+        }
+    }
 }
 
 /// Verify that /tmp is isolated from the host filesystem.
@@ -833,30 +923,48 @@ fn test_sandbox_user_env_vars() {
     }
 }
 
-/// Verify that the sandboxed process does not run as UID 0 (root).
+/// Verify that the sandboxed process has the correct UID based on subordinate ID
+/// availability.
 ///
-/// After privilege dropping, the sandbox should show the real user's UID,
-/// not root. This is a key security property of devcontainer-like behavior.
+/// When subordinate UID ranges are available in `/etc/subuid` and `/etc/subgid`,
+/// the sandbox drops privileges from namespace UID 0 to the real user's UID.
+/// Without subordinate ranges, the sandbox falls back to single-UID mapping
+/// where the user appears as UID 0 (but is still mapped to the unprivileged
+/// host user -- not actual root).
 ///
-/// Note: If subordinate UID ranges are not available, the sandbox falls back
-/// to single-UID mapping where the user appears as UID 0 (but mapped to
-/// unprivileged host user). This test handles both cases.
+/// This test uses the exit-code-as-assertion pattern: the shell script compares
+/// `id -u` against the expected UID (passed via environment variable) and exits
+/// non-zero on mismatch.
+///
+/// See: specs/Private/Sandbox-User-Identity.status.md
 #[test]
 #[serial_test::file_serial]
 fn test_sandbox_not_running_as_root_with_subuid() {
-    // Get the real UID - this is what we expect inside the sandbox
+    // If we ARE root on the host, skip this test -- it is only meaningful for
+    // unprivileged users where the devcontainer-like identity mapping applies.
     let real_uid = nix::unistd::getuid().as_raw();
-
-    // If we ARE root on the host, skip this test
     if real_uid == 0 {
-        // Skip test - running as root on host
         return;
     }
 
+    let expected_uid = expected_sandbox_uid();
+
+    // Shell script that verifies the actual UID matches the expected value.
+    // Exits 0 on match, 1 on mismatch with diagnostic output on stderr.
+    let check_script = r#"
+        actual=$(id -u)
+        if [ "$actual" = "$EXPECTED_UID" ]; then
+            exit 0
+        else
+            echo "UID mismatch: expected $EXPECTED_UID, got $actual" >&2
+            exit 1
+        fi
+    "#;
+
     let config = ProcessConfig {
-        command: vec!["id".to_string(), "-u".to_string()],
+        command: vec!["sh".to_string(), "-c".to_string(), check_script.to_string()],
         working_dir: None,
-        env: vec![],
+        env: vec![("EXPECTED_UID".to_string(), expected_uid.to_string())],
         tmpfs_size: None,
         net_isolation: true,
         allow_internet: false,
@@ -880,12 +988,13 @@ fn test_sandbox_not_running_as_root_with_subuid() {
 
     match result {
         Ok(()) => {
-            // Command succeeded - the UID was printed to stdout
-            // If subordinate ranges are available, it should be the real UID (e.g., 1000)
-            // If not available, it will be 0 (but mapped to unprivileged user)
+            // Test passed - the actual UID inside the sandbox matches the expected value
         }
         Err(e) => {
-            panic!("UID check test failed: {:?}", e);
+            panic!(
+                "Sandbox UID verification failed (expected UID {}): {}",
+                expected_uid, e
+            );
         }
     }
 }
