@@ -147,12 +147,6 @@ pub async fn run_dashboard(deps: TuiDependencies) -> Result<(), Box<dyn std::err
                         // sends a tmux `run-shell` binding that doesn't generate crossterm
                         // events). Receiving a key event here means the user has returned to
                         // the dashboard — clear immediately so buttons are clickable again.
-                        //
-                        // Absorb (drop) this first key event rather than forwarding it to
-                        // the ViewModel: when the user presses Escape to leave an agent pane,
-                        // the Escape keypress often "leaks" into the dashboard's event queue.
-                        // Processing it would trigger the double-ESC exit logic, potentially
-                        // killing tmux sessions the user didn't intend to close.
                         if view_model.is_dashboard_mouse_handoff_suspended() {
                             view_model.clear_dashboard_mouse_handoff_suspension();
                             if let Err(err) = sync_mouse_capture_setting(
@@ -161,16 +155,6 @@ pub async fn run_dashboard(deps: TuiDependencies) -> Result<(), Box<dyn std::err
                             ) {
                                 error!("Failed to re-enable mouse capture after key event: {err}");
                             }
-                            // Absorb the leaked key — don't process it as a dashboard action.
-                            view_model.needs_redraw = true;
-                            refresh_ui(
-                                &mut view_model,
-                                &mut terminal,
-                                &mut view_cache,
-                                &mut hit_registry,
-                                &theme,
-                            )?;
-                            continue;
                         }
 
                         // Preprocess key event to handle SHIFT+ENTER -> CTRL+J translation
