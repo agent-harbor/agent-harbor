@@ -3,11 +3,17 @@
 
 //! Shared test utilities for TUI tests
 
+use std::collections::HashMap;
 use std::io::Write;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
+use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild, TaskExecution, TaskState};
 use ah_tui::tui_config::TuiConfig;
+use ah_tui::view_model::task_execution::{
+    TaskCardType, TaskExecutionViewModel, TaskMetadataViewModel,
+};
+use ah_tui::view_model::TaskExecutionFocusState;
 
 use ah_core::{
     BranchesEnumerator, DefaultWorkspaceTermsEnumerator, MockWorkspaceTermsEnumerator,
@@ -249,4 +255,69 @@ pub fn build_view_model_with_repos() -> ViewModel {
     ];
 
     vm
+}
+
+/// Create a vector of minimal task cards suitable for rendering and
+/// interaction tests.
+///
+/// Each card has a unique ID, is in [`TaskState::Running`], and contains the
+/// minimum metadata needed for the renderer to not panic. Activity entries are
+/// left empty to keep the factory fast.
+#[allow(dead_code)]
+pub fn make_minimal_task_cards(
+    count: usize,
+) -> Vec<Arc<Mutex<TaskExecutionViewModel>>> {
+    (0..count)
+        .map(|i| {
+            let agent_choice = AgentChoice {
+                agent: AgentSoftwareBuild {
+                    software: AgentSoftware::Codex,
+                    version: "latest".to_string(),
+                },
+                model: "gpt-5".to_string(),
+                count: 1,
+                settings: HashMap::new(),
+                display_name: Some("GPT-5".to_string()),
+                acp_stdio_launch_command: None,
+            };
+
+            let task = TaskExecution {
+                id: format!("task-{:04}", i),
+                repository: "test-repo".to_string(),
+                branch: "main".to_string(),
+                agents: vec![agent_choice.clone()],
+                state: TaskState::Running,
+                timestamp: "2026-01-01T00:00:00Z".to_string(),
+                activity: vec![],
+                delivery_status: vec![],
+            };
+
+            let metadata = TaskMetadataViewModel {
+                repository: task.repository.clone(),
+                branch: task.branch.clone(),
+                models: vec![agent_choice],
+                state: TaskState::Running,
+                timestamp: "00:00".to_string(),
+                delivery_indicators: String::new(),
+            };
+
+            Arc::new(Mutex::new(TaskExecutionViewModel {
+                id: task.id.clone(),
+                task,
+                title: format!("Task {}", i),
+                metadata,
+                info: Default::default(),
+                height: 5,
+                card_type: TaskCardType::Active {
+                    activity_entries: vec![],
+                    pause_delete_buttons: String::new(),
+                },
+                recent_output: vec![],
+                arena: None,
+                launch_command: None,
+                focus_element: TaskExecutionFocusState::None,
+                needs_redraw: false,
+            }))
+        })
+        .collect()
 }
