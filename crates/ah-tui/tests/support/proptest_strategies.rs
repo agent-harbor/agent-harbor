@@ -152,6 +152,42 @@ pub fn arb_viewport() -> impl Strategy<Value = (u16, u16)> {
     proptest::sample::select(DASHBOARD_VIEWPORTS)
 }
 
+/// Generate adversarial Unicode characters that stress-test rendering:
+/// wide CJK, emoji, zero-width joiners, combining marks, BiDi markers, etc.
+///
+/// These characters are chosen to exercise edge cases in terminal cell-width
+/// calculations, continuation-cell placement, and control-character filtering.
+#[allow(dead_code)]
+pub fn arb_adversarial_char() -> impl Strategy<Value = char> {
+    prop_oneof![
+        // CJK characters (display width 2)
+        (0x4E00u32..=0x9FFFu32).prop_map(|c| char::from_u32(c).unwrap()),
+        // Emoji (various widths)
+        Just('\u{1F600}'), // grinning face
+        Just('\u{1F1FA}'), // regional indicator U (half of flag)
+        Just('\u{200D}'),  // zero-width joiner
+        Just('\u{FE0F}'),  // variation selector-16
+        Just('\u{200B}'),  // zero-width space
+        Just('\u{200C}'),  // zero-width non-joiner
+        Just('\u{200E}'),  // left-to-right mark
+        Just('\u{200F}'),  // right-to-left mark
+        Just('\u{202A}'),  // left-to-right embedding
+        Just('\u{202B}'),  // right-to-left embedding
+        Just('\u{FEFF}'),  // BOM / zero-width no-break space
+        // Korean (display width 2)
+        (0xAC00u32..=0xD7AFu32).prop_map(|c| char::from_u32(c).unwrap()),
+        // Japanese katakana (display width 2)
+        (0x30A0u32..=0x30FFu32).prop_map(|c| char::from_u32(c).unwrap()),
+        // Combining diacritical marks (display width 0)
+        (0x0300u32..=0x036Fu32).prop_map(|c| char::from_u32(c).unwrap()),
+        // Normal ASCII (baseline)
+        (0x20u32..=0x7Eu32).prop_map(|c| char::from_u32(c).unwrap()),
+        // Tab and newline
+        Just('\t'),
+        Just('\n'),
+    ]
+}
+
 // ---------------------------------------------------------------------------
 // Invariant assertion helpers
 // ---------------------------------------------------------------------------
