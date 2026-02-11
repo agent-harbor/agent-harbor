@@ -1163,3 +1163,234 @@ fn test_sandbox_not_running_as_root_with_subuid() {
         }
     }
 }
+
+/// Verify that `NO_NEW_PRIVS` is active inside the sandbox.
+///
+/// The sandbox sets `prctl(PR_SET_NO_NEW_PRIVS)` before `execvp` to prevent
+/// setuid/setgid binaries from gaining elevated privileges inside the user
+/// namespace. This test reads `/proc/self/status` and asserts that the
+/// `NoNewPrivs` field is set to `1`.
+///
+/// Uses the exit-code-as-assertion pattern: the shell script reads the
+/// `NoNewPrivs` field from `/proc/self/status` and exits non-zero if it
+/// is not `1`.
+///
+/// See: https://www.kernel.org/doc/html/latest/userspace-api/no_new_privs.html
+#[test]
+#[serial_test::file_serial]
+fn test_sandbox_no_new_privs_set() {
+    // Shell script that verifies NO_NEW_PRIVS is active by reading /proc/self/status.
+    // The NoNewPrivs field must be 1 (set). If it is 0 or absent, the prctl call
+    // in exec_as_pid1() is broken or missing.
+    let check_script = r#"
+        grep NoNewPrivs /proc/self/status | awk '{print $2}' | grep -q 1 || {
+            echo "NO_NEW_PRIVS not set" >&2
+            exit 1
+        }
+    "#;
+
+    let config = ProcessConfig {
+        command: vec!["sh".to_string(), "-c".to_string(), check_script.to_string()],
+        working_dir: None,
+        env: vec![],
+        tmpfs_size: None,
+        net_isolation: true,
+        allow_internet: false,
+        agentfs_overlay: None,
+    };
+
+    let namespace_config = NamespaceConfig {
+        user_ns: true,
+        mount_ns: true,
+        pid_ns: true,
+        uts_ns: false,
+        ipc_ns: false,
+        net_ns: true,
+        time_ns: false,
+        uid_map: None,
+        gid_map: None,
+    };
+
+    let manager = ProcessManager::with_config(config).with_namespace_config(namespace_config);
+    let result = manager.exec_as_pid1();
+
+    match result {
+        Ok(()) => {
+            // Test passed - NO_NEW_PRIVS is correctly set inside the sandbox,
+            // confirming that setuid escalation is blocked.
+        }
+        Err(e) => {
+            let err_str = format!("{:?}", e);
+            if err_str.contains("EPERM") || err_str.contains("Operation not permitted") {
+                panic!(
+                    "User namespaces not available. Set kernel.unprivileged_userns_clone=1. Error: {}",
+                    e
+                );
+            }
+            panic!(
+                "NO_NEW_PRIVS verification failed — the prctl(PR_SET_NO_NEW_PRIVS) call \
+                 in exec_as_pid1() is missing or broken. Without this, setuid binaries \
+                 can escalate privileges inside the user namespace: {}",
+                e
+            );
+        }
+    }
+}
+
+/// Verify that `sudo` cannot gain namespace-root when `NO_NEW_PRIVS` is set.
+///
+/// With `PR_SET_NO_NEW_PRIVS` active, setuid binaries like `sudo` must not be
+/// able to gain UID 0 inside the user namespace. If `sudo` is not installed in
+/// the sandbox environment, the test passes trivially (there is nothing to test).
+///
+/// Uses the exit-code-as-assertion pattern: the shell script attempts `sudo -n id -u`
+/// and asserts it does NOT succeed. If `sudo` succeeds, it means `NO_NEW_PRIVS` is
+/// not working and the sandbox has a privilege escalation vulnerability.
+#[test]
+#[serial_test::file_serial]
+fn test_sandbox_sudo_blocked_by_no_new_privs() {
+    // Shell script that checks whether sudo can run inside the sandbox.
+    // - If sudo is not installed, exit 0 (nothing to test).
+    // - If sudo is installed but fails, exit 0 (expected: NO_NEW_PRIVS blocks it).
+    // - If sudo succeeds, exit 1 (BREACH: privilege escalation is possible).
+    let check_script = r#"
+        if command -v sudo >/dev/null 2>&1; then
+            if sudo -n id -u 2>/dev/null; then
+                echo "BREACH: sudo succeeded despite NO_NEW_PRIVS" >&2
+                exit 1
+            else
+                exit 0
+            fi
+        else
+            exit 0
+        fi
+    "#;
+
+    let config = ProcessConfig {
+        command: vec!["sh".to_string(), "-c".to_string(), check_script.to_string()],
+        working_dir: None,
+        env: vec![],
+        tmpfs_size: None,
+        net_isolation: true,
+        allow_internet: false,
+        agentfs_overlay: None,
+    };
+
+    let namespace_config = NamespaceConfig {
+        user_ns: true,
+        mount_ns: true,
+        pid_ns: true,
+        uts_ns: false,
+        ipc_ns: false,
+        net_ns: true,
+        time_ns: false,
+        uid_map: None,
+        gid_map: None,
+    };
+
+    let manager = ProcessManager::with_config(config).with_namespace_config(namespace_config);
+    let result = manager.exec_as_pid1();
+
+    match result {
+        Ok(()) => {
+            // Test passed - sudo is either not installed or was blocked by NO_NEW_PRIVS,
+            // confirming that privilege escalation via setuid is not possible.
+        }
+        Err(e) => {
+            let err_str = format!("{:?}", e);
+            if err_str.contains("EPERM") || err_str.contains("Operation not permitted") {
+                panic!(
+                    "User namespaces not available. Set kernel.unprivileged_userns_clone=1. Error: {}",
+                    e
+                );
+            }
+            if err_str.contains("exited with code 1") {
+                panic!(
+                    "SANDBOX SECURITY FAILURE: sudo succeeded inside the sandbox despite \
+                     NO_NEW_PRIVS being set. This indicates a privilege escalation \
+                     vulnerability: {}",
+                    e
+                );
+            }
+            panic!("Sudo NO_NEW_PRIVS test failed unexpectedly: {}", e);
+        }
+    }
+}
+
+/// Verify that mount attempts fail inside the sandbox (even as namespace-root).
+///
+/// Even if a process inside the sandbox has UID 0 (namespace-root), it should
+/// not be able to remount over protective tmpfs overlays that hide sensitive
+/// paths. The combination of `NO_NEW_PRIVS` and user namespace restrictions
+/// prevents `mount` syscalls from succeeding for processes that are not the
+/// original namespace creator.
+///
+/// This test attempts `mount -t tmpfs none /tmp` and asserts it fails.
+/// If the mount succeeds, an attacker could remount over the protective
+/// tmpfs that hides `~/.ssh` and other sensitive directories.
+///
+/// Uses the exit-code-as-assertion pattern.
+#[test]
+#[serial_test::file_serial]
+fn test_sandbox_sensitive_paths_survive_remount_attempt() {
+    // Shell script that attempts to mount a tmpfs over /tmp.
+    // - If mount succeeds, exit 1 (BREACH: protective overlays can be bypassed).
+    // - If mount fails, exit 0 (expected: namespace restrictions prevent remounting).
+    let check_script = r#"
+        if mount -t tmpfs none /tmp 2>/dev/null; then
+            echo "BREACH: mount succeeded" >&2
+            exit 1
+        fi
+        exit 0
+    "#;
+
+    let config = ProcessConfig {
+        command: vec!["sh".to_string(), "-c".to_string(), check_script.to_string()],
+        working_dir: None,
+        env: vec![],
+        tmpfs_size: None,
+        net_isolation: true,
+        allow_internet: false,
+        agentfs_overlay: None,
+    };
+
+    let namespace_config = NamespaceConfig {
+        user_ns: true,
+        mount_ns: true,
+        pid_ns: true,
+        uts_ns: false,
+        ipc_ns: false,
+        net_ns: true,
+        time_ns: false,
+        uid_map: None,
+        gid_map: None,
+    };
+
+    let manager = ProcessManager::with_config(config).with_namespace_config(namespace_config);
+    let result = manager.exec_as_pid1();
+
+    match result {
+        Ok(()) => {
+            // Test passed - mount attempt was denied, confirming that protective
+            // tmpfs overlays cannot be bypassed by namespace-root.
+        }
+        Err(e) => {
+            let err_str = format!("{:?}", e);
+            if err_str.contains("EPERM") || err_str.contains("Operation not permitted") {
+                panic!(
+                    "User namespaces not available. Set kernel.unprivileged_userns_clone=1. Error: {}",
+                    e
+                );
+            }
+            if err_str.contains("exited with code 1") {
+                panic!(
+                    "SANDBOX SECURITY FAILURE: mount succeeded inside the sandbox. \
+                     An attacker could remount over protective tmpfs overlays and \
+                     access sensitive paths like ~/.ssh: {}",
+                    e
+                );
+            }
+            panic!("Sensitive paths remount test failed unexpectedly: {}", e);
+        }
+    }
+}
