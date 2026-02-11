@@ -3139,18 +3139,20 @@ verify-alpine path:
 # APT/YUM Package Repositories
 # ============================================================================
 #
-# These targets generate static APT and YUM repositories from the .deb and .rpm
-# packages produced by the bundle-* targets. The repositories can be hosted on
-# any static file server (Cloudflare R2, S3, nginx, etc.).
+# These targets generate static APT, YUM, Alpine APK, and Arch Linux repositories
+# from the .deb, .rpm, .apk, and .pkg.tar.zst packages produced by the bundle-*
+# targets. The repositories can be hosted on any static file server
+# (Cloudflare R2, S3, nginx, etc.).
 #
 # Workflow:
-#   1. Build packages: just bundle-deb && just bundle-rpm
-#   2. Build repos:    just build-apt-repo && just build-yum-repo
-#   3. Test locally:   just verify-apt-repo && just verify-yum-repo
+#   1. Build packages: just bundle-deb && just bundle-rpm && just bundle-apk && just bundle-archlinux
+#   2. Build repos:    just build-apt-repo && just build-yum-repo && just build-alpine-repo && just build-arch-repo
+#   3. Test locally:   just verify-apt-repo && just verify-yum-repo && just verify-alpine-repo && just verify-arch-repo
 #   4. Upload:         just upload-repos
 #
 # Environment variables for production:
-#   GPG_KEY_ID                 - GPG key fingerprint for signing
+#   GPG_KEY_ID                 - GPG key fingerprint for signing (APT, YUM, Arch)
+#   APK_RSA_KEY                - RSA private key path for Alpine signing
 #   CLOUDFLARE_ACCOUNT_ID      - Cloudflare account ID for R2
 #   CLOUDFLARE_R2_ACCESS_KEY   - R2 access key ID
 #   CLOUDFLARE_R2_SECRET_KEY   - R2 secret access key
@@ -3177,6 +3179,28 @@ build-yum-repo input="dist/packages" output="dist/yum-repo" *args="":
 build-yum-repo-unsigned input="dist/packages" output="dist/yum-repo":
     ./scripts/build-yum-repo.sh -i "{{input}}" -o "{{output}}" --skip-signing
 
+# Build Alpine APK repository from .apk packages
+# Usage: just build-alpine-repo [input-dir] [output-dir]
+# Default input: dist/packages, Default output: dist/apk-repo
+# Use --unsigned for local testing without RSA signing
+build-alpine-repo input="dist/packages" output="dist/apk-repo" *args="":
+    ./scripts/build-alpine-repo.sh -i "{{input}}" -o "{{output}}" {{args}}
+
+# Build Alpine APK repository without RSA signing (for local testing)
+build-alpine-repo-unsigned input="dist/packages" output="dist/apk-repo":
+    ./scripts/build-alpine-repo.sh -i "{{input}}" -o "{{output}}" --unsigned
+
+# Build Arch Linux repository from .pkg.tar.zst packages (requires repo-add)
+# Usage: just build-arch-repo [input-dir] [output-dir]
+# Default input: dist/packages, Default output: dist/arch-repo
+# Use --unsigned for local testing without GPG signing
+build-arch-repo input="dist/packages" output="dist/arch-repo" *args="":
+    ./scripts/build-arch-repo.sh -i "{{input}}" -o "{{output}}" {{args}}
+
+# Build Arch Linux repository without GPG signing (for local testing)
+build-arch-repo-unsigned input="dist/packages" output="dist/arch-repo":
+    ./scripts/build-arch-repo.sh -i "{{input}}" -o "{{output}}" --unsigned
+
 # Verify APT repository works correctly in an Ubuntu container
 # Usage: just verify-apt-repo [repo-path-or-url]
 verify-apt-repo repo="dist/apt-repo":
@@ -3186,6 +3210,16 @@ verify-apt-repo repo="dist/apt-repo":
 # Usage: just verify-yum-repo [repo-path-or-url]
 verify-yum-repo repo="dist/yum-repo":
     ./scripts/verify-yum-repo.sh "{{repo}}"
+
+# Verify Alpine APK repository works correctly in an Alpine container
+# Usage: just verify-alpine-repo [repo-path-or-url]
+verify-alpine-repo repo="dist/apk-repo":
+    ./scripts/verify-alpine-repo.sh "{{repo}}"
+
+# Verify Arch Linux repository works correctly in an Arch container
+# Usage: just verify-arch-repo [repo-path-or-url]
+verify-arch-repo repo="dist/arch-repo":
+    ./scripts/verify-arch-repo.sh "{{repo}}"
 
 # Upload repositories to Cloudflare R2
 # Requires: CLOUDFLARE_ACCOUNT_ID, CLOUDFLARE_R2_ACCESS_KEY, CLOUDFLARE_R2_SECRET_KEY
@@ -3199,6 +3233,14 @@ upload-apt-repo:
 # Upload YUM repository only
 upload-yum-repo:
     ./scripts/upload-repo-cloudflare.sh --yum-only
+
+# Upload Alpine APK repository only
+upload-alpine-repo:
+    ./scripts/upload-repo-cloudflare.sh --apk-only
+
+# Upload Arch Linux repository only
+upload-arch-repo:
+    ./scripts/upload-repo-cloudflare.sh --arch-only
 
 # Dry run of repository upload (show what would be uploaded)
 upload-repos-dry-run:
