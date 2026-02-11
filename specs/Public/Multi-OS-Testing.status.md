@@ -632,9 +632,9 @@ ah-fleetctl (lib)       ──┬──→ ah-fleetctl (bin) [standalone]
   - Integration uses `ah_access_pointd` library crate directly — no subprocess spawning.
 - **Verification**
   - [x] Unit test: CLI parsing accepts both ACP-only and ACP+fleet modes; flags validated.
-  - [ ] Integration test: start access point with `--fleet-listen`, enroll a follower via QUIC, verify enrollment record in inventory.
+  - [x] Integration test: start access point with `--fleet-listen`, enroll a follower via QUIC, verify enrollment record in inventory (fleet_e2e_test.rs: test_executor_enrollment_and_registry).
   - [x] Backward compatibility test: access point without `--fleet-listen` works identically to current behavior (ACP Unix socket only).
-  - [ ] HTTP CONNECT test: client can SSH to enrolled executor via the access point's CONNECT bridge.
+  - [x] HTTP CONNECT test: client can SSH to enrolled executor via the access point's CONNECT bridge (fleet_e2e_test.rs: test_enrollment_and_connect_flow).
 - **Implementation Details**
   - Added CLI flags `--fleet-listen`, `--fleet-name`, `--fleet-config` to `AccessPointArgs` in access_point.rs.
   - Implemented dual-mode operation: when `--fleet-listen` is provided, runs ACP Unix socket and fleet QUIC services concurrently using `tokio::select!`.
@@ -652,7 +652,8 @@ ah-fleetctl (lib)       ──┬──→ ah-fleetctl (bin) [standalone]
 - **Key Source Files**
   - `crates/ah-cli/src/agent/access_point.rs` — Enhanced with fleet integration and QUIC listener (2000+ lines)
   - `crates/ah-access-pointd/src/lib.rs` — Library API for fleet inventory
-  - `crates/ah-connectivity/src/control_messages.rs` — Hello, HelloAck, Heartbeat, Goodbye message types
+  - `crates/ah-connectivity/src/control_messages.rs` — Hello, HelloAck, Heartbeat, Goodbye, OpenTunnel, TunnelReady, TunnelError message types
+  - `crates/ah-cli/tests/fleet_e2e_test.rs` — E2E integration tests for enrollment and HTTP CONNECT tunneling (1178 lines)
 - **Outstanding Tasks**
   - [x] Full QUIC listener for executor connections
   - [x] Executor enrollment and connection registry
@@ -679,7 +680,7 @@ ah-fleetctl (lib)       ──┬──→ ah-fleetctl (bin) [standalone]
   - Uses `ah_followerd` library crate directly — same implementation as standalone binary.
 - **Verification**
   - [x] Unit test: CLI parsing accepts all identity provider modes; required flags validated.
-  - [ ] Integration test: `ah agent enroll` connects to a running access point; enrollment appears in inventory.
+  - [x] Integration test: `ah agent enroll` connects to a running access point; enrollment appears in inventory (fleet_e2e_test.rs: test_executor_enrollment_and_registry).
   - [x] Parity test: `ah agent enroll` and `ah-followerd` produce identical behavior given same arguments (23 tests in agent_enroll_parity_test.rs).
   - [ ] Real execution test: enrolled agent receives `LaunchSession` RPC and executes command via `--real-exec`.
   - [ ] Reconnection test: agent reconnects automatically after transient network failure.
