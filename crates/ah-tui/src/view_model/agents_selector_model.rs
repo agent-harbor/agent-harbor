@@ -397,6 +397,28 @@ impl ViewModel {
             return true;
         }
 
+        // If a running task is focused, the first ESC sends an interrupt (Ctrl+C)
+        // to the agent instead of arming exit confirmation. This matches the user's
+        // expectation that ESC stops the running agent before offering to quit.
+        // Guard: request_stop_task() uses tokio::spawn, so only attempt this when
+        // a Tokio runtime is available (headless/test environments may lack one).
+        if !self.exit_confirmation_armed
+            && tokio::runtime::Handle::try_current().is_ok()
+        {
+            if let DashboardFocusState::ExistingTask(idx) = self.focus_element {
+                if let Some(task_card) = self.task_cards.get(idx) {
+                    let is_running = task_card
+                        .lock()
+                        .map(|card| card.task.state == TaskState::Running)
+                        .unwrap_or(false);
+                    if is_running {
+                        self.request_stop_task(idx);
+                        return true;
+                    }
+                }
+            }
+        }
+
         if self.exit_confirmation_armed {
             self.exit_confirmation_armed = false;
             self.exit_requested = true;
@@ -2022,7 +2044,10 @@ impl ViewModel {
             task_card.launch_command = launch_command_line;
             let task_card_arc = Arc::new(Mutex::new(task_card));
             self.task_cards.push(task_card_arc.clone());
-            // Trigger UI redraw to show the newly created task cards
+            // Trigger full clear + redraw: the grid layout changes when card count
+            // changes, and ratatui's diff mechanism won't clear cells that were
+            // covered by the old layout but not the new one (stale text artifacts).
+            self.needs_full_clear = true;
             self.needs_redraw = true;
 
             // Launch the task asynchronously (only if runtime is available)
@@ -2944,6 +2969,9 @@ impl ViewModel {
             self.focus_element = DashboardFocusState::ExistingTask(self.task_cards.len() - 1);
         }
 
+        // Full clear needed: removing a card changes the grid layout, and ratatui's
+        // diff mechanism won't clear cells from the old layout (stale text artifacts).
+        self.needs_full_clear = true;
         self.needs_redraw = true;
         true
     }
@@ -10057,12 +10085,14 @@ impl ViewModel {
         if combined_index < total_drafts {
             // Delete draft task
             self.draft_cards.remove(combined_index);
+            self.needs_full_clear = true;
             self.refresh_draft_cards();
         } else {
             // Delete regular task
             let regular_task_index = combined_index - total_drafts;
             if regular_task_index < self.task_cards.len() {
                 self.task_cards.remove(regular_task_index);
+                self.needs_full_clear = true;
                 self.refresh_task_cards();
             }
         }
