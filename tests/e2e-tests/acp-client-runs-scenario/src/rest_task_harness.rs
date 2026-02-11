@@ -45,6 +45,7 @@
 use crate::port_allocator::allocate_port;
 use crate::test_harness::{TestEvent, TestHarness, TestState};
 use agent_client_protocol::StopReason;
+use ah_config_types::sandbox::SandboxConfig;
 use ah_core::rest_task_manager::GenericRestTaskManager;
 use ah_core::task_manager::TaskManager;
 use ah_domain_types::{AcpLaunchCommand, AgentChoice, AgentSoftware, AgentSoftwareBuild};
@@ -208,6 +209,22 @@ pub struct RestTaskHarness {
     /// The prompt to send to the agent
     prompt: String,
 
+    /// Working copy mode for filesystem isolation.
+    ///
+    /// Controls how the workspace is prepared for the agent:
+    /// - `"in_place"`: Execute directly in the specified workspace_path (no isolation)
+    /// - `"git_worktree"`: Create a git worktree for isolation
+    /// - `"overlay"`: Use OverlayFS or AgentFS for copy-on-write isolation
+    /// - `"snapshot"`: Use filesystem snapshots (ZFS/Btrfs) for isolation
+    working_copy_mode: Option<String>,
+
+    /// Sandbox configuration for security isolation.
+    ///
+    /// Controls the security sandbox environment in which the agent executes,
+    /// including network access, filesystem isolation, container/VM support,
+    /// resource limits, and path restrictions.
+    sandbox_config: Option<SandboxConfig>,
+
     /// REST server instance (spawned when needed)
     server: Option<Server>,
 
@@ -237,6 +254,8 @@ impl std::fmt::Debug for RestTaskHarness {
             .field("working_dir", &self.working_dir)
             .field("timeout", &self.timeout)
             .field("prompt", &self.prompt)
+            .field("working_copy_mode", &self.working_copy_mode)
+            .field("sandbox_config", &self.sandbox_config)
             .field("session_id", &self.session_id)
             .field("server_addr", &self.server_addr)
             .field("all_events_count", &self.all_events.len())
@@ -269,6 +288,8 @@ impl RestTaskHarness {
             working_dir,
             timeout,
             prompt: "Test scenario execution".to_string(),
+            working_copy_mode: None,
+            sandbox_config: None,
             server: None,
             server_addr: None,
             rest_client: None,
@@ -298,6 +319,8 @@ impl RestTaskHarness {
             working_dir,
             timeout,
             prompt,
+            working_copy_mode: None,
+            sandbox_config: None,
             server: None,
             server_addr: None,
             rest_client: None,
@@ -473,8 +496,8 @@ impl RestTaskHarness {
             },
             workspace: None,
             workspace_path: None,
-            working_copy_mode: None,
-            sandbox: None,
+            working_copy_mode: self.working_copy_mode.clone(),
+            sandbox: self.sandbox_config.clone(),
             agents: vec![agent_choice],
             delivery: None,
             output: OutputConfig::default(),
@@ -793,6 +816,18 @@ pub struct RestTaskHarnessBuilder {
 
     /// Prompt to send to the agent
     prompt: Option<String>,
+
+    /// Working copy mode for filesystem isolation.
+    ///
+    /// Controls how the workspace is prepared for the agent:
+    /// - `"in_place"`: Execute directly in the specified workspace_path (no isolation)
+    /// - `"git_worktree"`: Create a git worktree for isolation
+    /// - `"overlay"`: Use OverlayFS or AgentFS for copy-on-write isolation
+    /// - `"snapshot"`: Use filesystem snapshots (ZFS/Btrfs) for isolation
+    working_copy_mode: Option<String>,
+
+    /// Sandbox configuration for security isolation.
+    sandbox_config: Option<SandboxConfig>,
 }
 
 impl RestTaskHarnessBuilder {
@@ -805,6 +840,8 @@ impl RestTaskHarnessBuilder {
             working_dir: None,
             timeout: None,
             prompt: None,
+            working_copy_mode: None,
+            sandbox_config: None,
         }
     }
 
@@ -833,6 +870,8 @@ impl RestTaskHarnessBuilder {
             working_dir: None,
             timeout: None,
             prompt: None,
+            working_copy_mode: None,
+            sandbox_config: None,
         }
     }
 
@@ -843,6 +882,8 @@ impl RestTaskHarnessBuilder {
             working_dir: None,
             timeout: None,
             prompt: None,
+            working_copy_mode: None,
+            sandbox_config: None,
         }
     }
 
@@ -872,6 +913,96 @@ impl RestTaskHarnessBuilder {
         self
     }
 
+    /// Set the working copy mode for filesystem isolation.
+    ///
+    /// Controls how the workspace is prepared for the agent:
+    /// - `"in_place"`: Execute directly in the specified workspace_path (no isolation)
+    /// - `"git_worktree"`: Create a git worktree for isolation
+    /// - `"overlay"`: Use OverlayFS or AgentFS for copy-on-write isolation
+    /// - `"snapshot"`: Use filesystem snapshots (ZFS/Btrfs) for isolation
+    ///
+    /// # Example
+    ///
+    /// ```rust,ignore
+    /// let harness = RestTaskHarnessBuilder::new(scenario_path)
+    ///     .working_copy_mode("overlay")
+    ///     .build()
+    ///     .await?;
+    /// ```
+    pub fn working_copy_mode(mut self, mode: impl Into<String>) -> Self {
+        self.working_copy_mode = Some(mode.into());
+        self
+    }
+
+    /// Set the sandbox configuration for security isolation.
+    ///
+    /// Controls the security sandbox environment in which the agent executes,
+    /// including network access, filesystem isolation, container/VM support,
+    /// resource limits, and path restrictions.
+    ///
+    /// # Example
+    ///
+    /// ```rust,ignore
+    /// use ah_config_types::sandbox::SandboxConfig;
+    ///
+    /// let mut sandbox = SandboxConfig::default();
+    /// sandbox.allow_network = Some(false);
+    ///
+    /// let harness = RestTaskHarnessBuilder::new(scenario_path)
+    ///     .sandbox_config(sandbox)
+    ///     .build()
+    ///     .await?;
+    /// ```
+    pub fn sandbox_config(mut self, config: SandboxConfig) -> Self {
+        self.sandbox_config = Some(config);
+        self
+    }
+
+    /// Set a network-isolated sandbox profile.
+    ///
+    /// Convenience method that creates a sandbox configuration with network
+    /// access disabled (loopback only).
+    ///
+    /// # Example
+    ///
+    /// ```rust,ignore
+    /// let harness = RestTaskHarnessBuilder::new(scenario_path)
+    ///     .sandbox_network_isolated()
+    ///     .build()
+    ///     .await?;
+    /// ```
+    pub fn sandbox_network_isolated(mut self) -> Self {
+        self.sandbox_config = Some(SandboxConfig {
+            allow_network: Some(false),
+            ..SandboxConfig::default()
+        });
+        self
+    }
+
+    /// Set a sandbox profile that allows network access.
+    ///
+    /// Convenience method that creates a sandbox configuration with network
+    /// access enabled via slirp4netns.
+    pub fn sandbox_with_network(mut self) -> Self {
+        self.sandbox_config = Some(SandboxConfig {
+            allow_network: Some(true),
+            ..SandboxConfig::default()
+        });
+        self
+    }
+
+    /// Set a sandbox profile that allows containers.
+    ///
+    /// Convenience method that creates a sandbox configuration allowing
+    /// rootless containers inside the sandbox.
+    pub fn sandbox_with_containers(mut self) -> Self {
+        self.sandbox_config = Some(SandboxConfig {
+            containers: Some(true),
+            ..SandboxConfig::default()
+        });
+        self
+    }
+
     /// Build the harness.
     ///
     /// For simulation mode, this loads the scenario file.
@@ -897,6 +1028,8 @@ impl RestTaskHarnessBuilder {
                     working_dir,
                     timeout,
                     prompt,
+                    working_copy_mode: self.working_copy_mode,
+                    sandbox_config: self.sandbox_config,
                     server: None,
                     server_addr: None,
                     rest_client: None,
@@ -922,6 +1055,8 @@ impl RestTaskHarnessBuilder {
                     working_dir,
                     timeout,
                     prompt,
+                    working_copy_mode: self.working_copy_mode,
+                    sandbox_config: self.sandbox_config,
                     server: None,
                     server_addr: None,
                     rest_client: None,

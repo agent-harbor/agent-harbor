@@ -95,14 +95,14 @@ pub struct AcpClientHarness {
     /// Loaded scenario
     scenario: Scenario,
 
-    /// Test orchestrator managing processes
-    orchestrator: TestOrchestrator,
+    /// Test orchestrator managing processes (None for MockAgent which doesn't use proxy)
+    orchestrator: Option<TestOrchestrator>,
 
     /// Temporary directory for test files
     temp_dir: TempDir,
 
-    /// Port allocated for proxy
-    port: u16,
+    /// Port allocated for proxy (None for MockAgent which doesn't use proxy)
+    port: Option<u16>,
 
     /// Last stop reason from agent
     last_stop_reason: Option<acp::StopReason>,
@@ -228,7 +228,10 @@ impl TestHarness for AcpClientHarness {
         info!("Cleaning up ACP client harness...");
 
         // Cleanup orchestrator (kills proxy and agent processes)
-        self.orchestrator.cleanup().await.context("Failed to cleanup orchestrator")?;
+        // Only present for production agents, not MockAgent
+        if let Some(ref mut orchestrator) = self.orchestrator {
+            orchestrator.cleanup().await.context("Failed to cleanup orchestrator")?;
+        }
 
         info!("Cleanup complete");
         Ok(())
@@ -487,34 +490,47 @@ impl AcpHarnessBuilder {
             Scenario::from_file(&scenario_path).context("Failed to load scenario file")?;
         info!("Loaded scenario: {}", scenario.name);
 
-        // Setup orchestrator
-        let mut orchestrator = TestOrchestrator::new()
-            .with_working_dir(temp_dir.path())
-            .with_spawn_timeout(Duration::from_secs(30))
-            .with_health_check_timeout(Duration::from_secs(10));
-
-        // Allocate port for proxy
-        let port = if let Some(port) = self.proxy_port {
-            port
+        // Spawn agent - MockAgent is handled specially (no proxy needed)
+        let (agent, orchestrator, port) = if agent_type == AgentType::MockAgent {
+            // MockAgent doesn't need the LLM API Proxy - it replays scenarios directly
+            info!("Spawning MockAgent directly with scenario (no proxy needed)...");
+            let session_id = uuid::Uuid::new_v4().to_string();
+            let agent = launcher
+                .spawn_mock_agent(&scenario_path, &session_id)
+                .await
+                .context("Failed to spawn MockAgent")?;
+            (agent, None, None)
         } else {
-            allocate_port().await.context("Failed to allocate port")?
+            // Production agents need the LLM API Proxy
+            let mut orchestrator = TestOrchestrator::new()
+                .with_working_dir(temp_dir.path())
+                .with_spawn_timeout(Duration::from_secs(30))
+                .with_health_check_timeout(Duration::from_secs(10));
+
+            // Allocate port for proxy
+            let port = if let Some(port) = self.proxy_port {
+                port
+            } else {
+                allocate_port().await.context("Failed to allocate port")?
+            };
+            info!("Allocated port: {}", port);
+
+            // Spawn proxy
+            info!("Spawning LLM API Proxy for {:?}...", agent_type);
+            let _proxy = orchestrator
+                .spawn_proxy_for_agent(&scenario_path, port, agent_type, None)
+                .await
+                .context("Failed to spawn proxy")?;
+            info!("Proxy spawned successfully");
+
+            // Spawn agent
+            info!("Spawning agent {:?}...", agent_type);
+            let agent = orchestrator
+                .spawn_agent_by_type(agent_type, port)
+                .await
+                .context("Failed to spawn agent")?;
+            (agent, Some(orchestrator), Some(port))
         };
-        info!("Allocated port: {}", port);
-
-        // Spawn proxy
-        info!("Spawning LLM API Proxy for {:?}...", agent_type);
-        let _proxy = orchestrator
-            .spawn_proxy_for_agent(&scenario_path, port, agent_type, None)
-            .await
-            .context("Failed to spawn proxy")?;
-        info!("Proxy spawned successfully");
-
-        // Spawn agent
-        info!("Spawning agent {:?}...", agent_type);
-        let agent = orchestrator
-            .spawn_agent_by_type(agent_type, port)
-            .await
-            .context("Failed to spawn agent")?;
         info!("Agent spawned with PID: {}", agent.pid());
 
         // Get stdin/stdout from agent (uses block_in_place, must not be in LocalSet)

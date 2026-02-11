@@ -1002,6 +1002,7 @@ mod tests {
             }),
             mmap_exec_policy: None,
             mmap_exec_allowlist: Vec::new(),
+            allow_escape: None,
         };
         let args = AgentExecutor::sandbox_config_to_cli_args(&config);
 
