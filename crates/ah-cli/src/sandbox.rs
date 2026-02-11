@@ -1293,11 +1293,32 @@ pub async fn prepare_workspace_with_fallback(
                             workspace_control
                         } else {
                             // For external workspaces, derive the FUSE mount from daemon socket.
-                            // Pattern: $BASE/agentfsd/ah-fs-snapshots-daemon → $BASE/agentfs
+                            // Handle both old and worktree-isolated path patterns:
+                            //
+                            // Old pattern:
+                            //   Socket: $BASE/agentfsd/ah-fs-snapshots-daemon
+                            //   Mount:  $BASE/agentfs
+                            //
+                            // Worktree-isolated pattern:
+                            //   Socket: $BASE/agentfsd/worktree-<hash>/ah-fs-snapshots-daemon
+                            //   Mount:  $BASE/agentfs-worktree-<hash>
                             let derived_control = effective_socket
-                                .parent() // $BASE/agentfsd
-                                .and_then(|agentfsd_dir| agentfsd_dir.parent()) // $BASE
-                                .map(|base| base.join("agentfs/.agentfs/control"));
+                                .parent() // $BASE/agentfsd or $BASE/agentfsd/worktree-<hash>
+                                .and_then(|socket_dir| {
+                                    let dir_name = socket_dir.file_name()?.to_str()?;
+                                    if dir_name.starts_with("worktree-") {
+                                        // Worktree-isolated: socket_dir/.. is $BASE/agentfsd, so go up twice
+                                        let base = socket_dir.parent()?.parent()?;
+                                        Some(
+                                            base.join(format!("agentfs-{}", dir_name))
+                                                .join(".agentfs/control"),
+                                        )
+                                    } else {
+                                        // Old pattern: socket_dir is $BASE/agentfsd
+                                        let base = socket_dir.parent()?;
+                                        Some(base.join("agentfs/.agentfs/control"))
+                                    }
+                                });
 
                             match derived_control {
                                 Some(ref fuse_control) if fuse_control.exists() => {
