@@ -110,50 +110,9 @@ fn resolve_latest_codex_on_path(binary_name: &str) -> Option<String> {
         return Some(candidates[0].to_string_lossy().to_string());
     }
 
-    // Inside Nix shells prefer Nix-store Codex binaries over user/homebrew installs
-    // so dashboard runs match the pinned dev-shell toolchain.
-    if running_in_nix_shell() {
-        if let Some(best_nix_idx) = select_best_version_index(&candidates, is_nix_store_path) {
-            return Some(candidates[best_nix_idx].to_string_lossy().to_string());
-        }
-        if let Some(first_nix_idx) = first_matching_index(&candidates, is_nix_store_path) {
-            return Some(candidates[first_nix_idx].to_string_lossy().to_string());
-        }
-    }
-
-    if let Some(best_index) = select_best_version_index(&candidates, |_| true) {
-        return Some(candidates[best_index].to_string_lossy().to_string());
-    }
-
-    Some(candidates[0].to_string_lossy().to_string())
-}
-
-fn running_in_nix_shell() -> bool {
-    std::env::var_os("IN_NIX_SHELL").is_some_and(|value| !value.is_empty())
-}
-
-fn is_nix_store_path(path: &Path) -> bool {
-    path.to_string_lossy().contains("/nix/store/")
-}
-
-fn first_matching_index<F>(candidates: &[PathBuf], mut predicate: F) -> Option<usize>
-where
-    F: FnMut(&Path) -> bool,
-{
-    candidates.iter().position(|candidate| predicate(candidate))
-}
-
-fn select_best_version_index<F>(candidates: &[PathBuf], mut predicate: F) -> Option<usize>
-where
-    F: FnMut(&Path) -> bool,
-{
     let mut best: Option<((u64, u64, u64), usize)> = None;
 
     for (index, candidate) in candidates.iter().enumerate() {
-        if !predicate(candidate) {
-            continue;
-        }
-
         let Some(version) = read_semver_triplet(candidate) else {
             continue;
         };
@@ -169,7 +128,11 @@ where
         }
     }
 
-    best.map(|(_, index)| index)
+    if let Some((_, best_index)) = best {
+        return Some(candidates[best_index].to_string_lossy().to_string());
+    }
+
+    Some(candidates[0].to_string_lossy().to_string())
 }
 
 fn read_semver_triplet(binary_path: &Path) -> Option<(u64, u64, u64)> {
@@ -366,47 +329,6 @@ mod tests {
             resolved.path,
             new_codex.to_string_lossy().to_string(),
             "expected highest Codex version on PATH; log: {}",
-            format_log_hint(&log_path, &mut log)
-        );
-        assert_eq!(
-            resolved.source,
-            ResolvedBinarySource::Path,
-            "expected Path source; log: {}",
-            format_log_hint(&log_path, &mut log)
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    #[serial]
-    fn codex_prefers_nix_store_when_in_nix_shell() {
-        let (mut log, log_path) = create_test_log("codex_prefers_nix_store_when_in_nix_shell");
-
-        let home = TempDir::new().expect("temp home");
-        let _home_guard = EnvVarGuard::set_home(home.path());
-        let _override_guard = EnvVarGuard::remove("AH_CODEX_BINARY");
-        let _nix_guard = EnvVarGuard::set("IN_NIX_SHELL", "1");
-
-        let homebrew_dir = TempDir::new().expect("homebrew path dir");
-        let homebrew_codex = homebrew_dir.path().join("codex");
-        write_codex_executable(&homebrew_codex, "0.98.0");
-
-        let nix_root = TempDir::new().expect("nix path root");
-        let nix_bin = nix_root.path().join("nix").join("store").join("codex-rs").join("bin");
-        let nix_codex = nix_bin.join("codex");
-        write_codex_executable(&nix_codex, "0.64.0");
-
-        // Keep the non-nix (newer) Codex first to verify nix-shell preference.
-        let joined = std::env::join_paths([homebrew_dir.path(), &nix_bin]).expect("join PATH");
-        let _path_guard = EnvVarGuard::set("PATH", joined);
-
-        let resolved = resolve_preferred_binary("codex", "AH_CODEX_BINARY");
-        writeln!(log, "Resolved: {:?}", resolved).ok();
-
-        assert_eq!(
-            resolved.path,
-            nix_codex.to_string_lossy().to_string(),
-            "expected Nix-store Codex in nix shell; log: {}",
             format_log_hint(&log_path, &mut log)
         );
         assert_eq!(
