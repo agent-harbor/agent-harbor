@@ -590,15 +590,39 @@ M5A is the foundation. M5B/M5C and M5D/M5E can proceed in parallel after M5A. M5
   - `crates/ah-mutagen-sync/src/config.rs` — FleetSyncConfig, SyncEntry, MutagenConfig
   - `crates/ah-mutagen-sync/src/error.rs` — MutagenSyncError including FlushTimeout
 
-## M7 — run-everywhere Scheduler (mock exec)
+## M7 — run-everywhere Scheduler (mock exec) ✅
 
 - **Deliverables**
   - Crate `ah-run-everywhere` that shards multiple `--command` entries across followers (per-OS once, per-host concurrency=1); aggregates stdout/stderr/log handles and exit codes; plugs into adapters.
   - Adapter selection hooks (per-OS) stubbed but invoked.
 - **Verification**
-  - Sharding test: commands distributed round-robin across OS sets; each command runs on exactly one follower per OS.
-  - Concurrency guard test: attempts to oversubscribe a follower are queued; event timeline shows serialized execution.
-  - Partial failure test: one host returns non-zero → aggregate non-zero; per-host results preserved.
+  - [x] Sharding test: commands distributed round-robin across OS sets; each command runs on exactly one follower per OS.
+  - [x] Concurrency guard test: attempts to oversubscribe a follower are queued; event timeline shows serialized execution.
+  - [x] Partial failure test: one host returns non-zero → aggregate non-zero; per-host results preserved.
+- **Implementation Details**
+  - The scheduler functionality is implemented in `ah-fleetctl` rather than a separate `ah-run-everywhere` crate, following the existing library-first architecture.
+  - `perform_exec()` in `ah-fleetctl/src/lib.rs` handles command execution across followers with selector-based dispatch (`--host`, `--tag`, `--all`).
+  - `TargetSelector` in `ah-domain-types` implements host selection with host-name precedence over tags.
+  - `RunEverywhereOutcome` provides exit code aggregation via `aggregate_exit_code()` and `failed_hosts()` methods.
+  - Per-OS shell wrapping: `wrap_command_for_os()` selects `bash -lc` for Linux/macOS and `powershell -NoProfile -Command` for Windows.
+  - Comprehensive M7 verification tests in `crates/ah-fleetctl/tests/m7_scheduler_tests.rs` (11 tests):
+    - `test_command_sharding_across_os_sets`: Verifies round-robin distribution across OS sets
+    - `test_each_command_runs_once_per_os`: Verifies per-OS once semantics
+    - `test_concurrency_guard_serializes_execution`: Verifies per-host concurrency=1 serialization
+    - `test_per_host_concurrency_independent`: Verifies per-host (not global) concurrency limits
+    - `test_partial_failure_aggregate_nonzero`: Verifies aggregate exit code and result preservation
+    - `test_multiple_failures_preserve_all_results`: Verifies all results preserved with multiple failures
+    - `test_all_success_aggregate_zero`: Verifies aggregate zero on all success
+    - `test_selector_filters_by_os_tag`: Verifies tag-based OS filtering
+    - `test_all_selector_selects_entire_fleet`: Verifies --all selector
+    - `test_empty_selector_returns_nothing`: Verifies empty selector behavior
+    - `test_host_selector_precedence`: Verifies host names take precedence over tags
+  - Additional E2E tests in `crates/ah-cli/tests/ssh_over_connect_e2e_test.rs` verify the full SSH-over-CONNECT dispatch flow including `test_partial_failure_aggregate_nonzero`.
+- **Key Source Files**
+  - `crates/ah-fleetctl/src/lib.rs` — `perform_exec()`, `wrap_command_for_os()`, `selector_from_args()`
+  - `crates/ah-fleetctl/tests/m7_scheduler_tests.rs` — M7 verification tests (11 tests)
+  - `crates/ah-cli/tests/ssh_over_connect_e2e_test.rs` — E2E dispatch and aggregation tests
+  - `crates/ah-domain-types/src/multi_os.rs` — `TargetSelector`, `RunEverywhereOutcome`, `FleetHost`
 
 ## M8 — Real SSH + Mutagen Sync + FsSnapshot Fence
 
