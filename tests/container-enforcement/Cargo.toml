@@ -27,15 +27,9 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow = { workspace = true }
-clap = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
-
-# Sandbox crates
-sandbox-core = { workspace = true, features = ["cgroups", "net", "devices"] }
-sandbox-devices = { workspace = true }
-sandbox-fs = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

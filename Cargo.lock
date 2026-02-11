@@ -3487,10 +3487,6 @@ name = "container-enforcement"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "clap",
- "sandbox-core",
- "sandbox-devices",
- "sandbox-fs",
  "tempfile",
  "tokio",
  "tracing",
