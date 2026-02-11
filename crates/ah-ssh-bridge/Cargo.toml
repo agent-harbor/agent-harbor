@@ -23,9 +23,12 @@ ah-remote-exec = { workspace = true, optional = true }
 whoami = { workspace = true, optional = true }
 
 [dev-dependencies]
+ah-remote-exec = { workspace = true }
+chrono = { workspace = true }
 serde_json = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+tracing = { workspace = true }
 
 [features]
 default = []
