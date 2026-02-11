@@ -22,6 +22,7 @@ use crossbeam_channel as chan;
 use crossterm::event::Event;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
+use std::mem::ManuallyDrop;
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
@@ -172,7 +173,10 @@ fn run_agent_activity_loop_sync(
     crate::terminal::setup_terminal(terminal_config)
         .map_err(|e| anyhow::anyhow!("failed to setup terminal: {e}"))?;
     let backend = CrosstermBackend::new(std::io::stdout());
-    let mut terminal = Terminal::new(backend)?;
+    // Wrap in ManuallyDrop to prevent ratatui's Terminal::drop() from panicking
+    // when stdout/stderr are already closed (e.g. tmux pane killed during shutdown).
+    // Terminal::drop() calls show_cursor() → eprintln!() on error → SIGABRT.
+    let mut terminal = ManuallyDrop::new(Terminal::new(backend)?);
     let mut hit_registry: HitTestRegistry<AgentSessionMouseAction> = HitTestRegistry::new();
 
     let mut view_model =

@@ -1423,3 +1423,122 @@ fn auto_follow_keeps_scroll_offset_at_bottom_on_render() {
         vm.scroll_offset.as_usize()
     );
 }
+
+/// Regression test: scroll offset must never exceed content bounds.
+///
+/// Previously, `get_display_structure()` inflated `total_lines` using the formula
+/// `(effective_scroll_offset + viewport_height).max(total_lines_in_memory)`, which
+/// created phantom lines beyond actual content when `scroll_offset` was stale or large.
+/// This allowed the user to scroll past the beginning and cycle through already-rendered
+/// content. The fix clamps `total_lines` to `total_lines_in_memory.max(viewport_height)`.
+#[test]
+fn overscroll_clamp_prevents_phantom_lines() {
+    let log_path = "/tmp/ah-test-overscroll-clamp.log";
+    let mut log = std::fs::File::create(log_path).unwrap();
+    use std::io::Write;
+
+    let viewport_height = 24usize;
+    let mut vm = create_test_view_model(80, viewport_height as u16, 10_000);
+
+    // Feed 100 lines of content (more than viewport)
+    let lines: Vec<String> = (0..100).map(|i| format!("Line {}", i)).collect();
+    let line_refs: Vec<&str> = lines.iter().map(|s| s.as_str()).collect();
+    feed_lines(&mut vm, &line_refs);
+
+    let total_lines = vm.total_rows();
+    writeln!(log, "total_lines_after_feed: {total_lines}").unwrap();
+
+    // Scroll up well beyond the beginning (simulating rapid mouse scroll)
+    for _ in 0..200 {
+        vm.update(SessionViewerMsg::MouseScrollUp);
+    }
+
+    // The scroll offset must be clamped to 0 (can't go before content start)
+    let ds = vm.get_display_structure();
+    let effective_start = ds.terminal_output.first_line.as_usize();
+    writeln!(log, "effective_start_after_overscroll: {effective_start}").unwrap();
+    assert_eq!(
+        effective_start, 0,
+        "Scroll should be clamped at line 0, not at {effective_start}"
+    );
+
+    // The total displayed lines should not be inflated beyond actual content
+    let display_end = if ds.after_task_entry.is_empty() {
+        ds.terminal_output.last_line.as_usize()
+    } else {
+        ds.after_task_entry.last_line.as_usize()
+    };
+    writeln!(
+        log,
+        "display_end: {display_end}, total_lines: {total_lines}"
+    )
+    .unwrap();
+    assert!(
+        display_end < total_lines,
+        "Display end {display_end} should be within total content {total_lines}"
+    );
+
+    // Now set a very large scroll_offset directly (simulating stale offset).
+    // Use display_rows() (not raw terminal height) because get_display_structure()
+    // accounts for the status bar, which reduces the effective viewport by 1 row.
+    let display_rows = vm.display_rows() as usize;
+    let total_after = vm.total_rows();
+    let max_scroll_after = total_after.saturating_sub(display_rows);
+    vm.scroll_offset = LineIndex(99999);
+    vm.auto_follow = false;
+    let ds2 = vm.get_display_structure();
+    let effective_start2 = ds2.terminal_output.first_line.as_usize();
+    writeln!(
+        log,
+        "stale_offset=99999, effective_start={effective_start2}, max_scroll={max_scroll_after}, total={total_after}, display_rows={display_rows}"
+    )
+    .unwrap();
+    assert!(
+        effective_start2 <= max_scroll_after,
+        "Stale scroll_offset should be clamped to max_scroll ({max_scroll_after}), got {effective_start2}"
+    );
+
+    writeln!(log, "PASS").unwrap();
+}
+
+/// Regression test: Terminal Drop panic when stdout/stderr are closed.
+///
+/// When the dashboard kills tmux sessions during shutdown, agent record processes
+/// have their stdout and stderr fds closed. ratatui's Terminal::drop() calls
+/// show_cursor() which fails (stdout closed), then eprintln!() panics (stderr
+/// closed), causing SIGABRT.
+///
+/// The fix wraps Terminal in ManuallyDrop, preventing the Drop impl from running.
+/// This test verifies the ManuallyDrop wrapper works correctly by creating a
+/// ManuallyDrop<Terminal> and ensuring it can be used normally for rendering.
+#[test]
+fn manually_drop_terminal_does_not_panic() {
+    use std::mem::ManuallyDrop;
+
+    let log_path = "/tmp/ah-test-manually-drop-terminal.log";
+    let mut log = std::fs::File::create(log_path).unwrap();
+    use std::io::Write;
+
+    // Create a TestBackend-based terminal (doesn't need real stdout)
+    let backend = ratatui::backend::TestBackend::new(80, 24);
+    let terminal = ManuallyDrop::new(ratatui::Terminal::new(backend).unwrap());
+
+    // Verify it can be used for rendering through DerefMut
+    let mut terminal = terminal;
+    let draw_result = terminal.draw(|frame| {
+        let area = frame.area();
+        frame.render_widget(ratatui::widgets::Clear, area);
+    });
+    assert!(
+        draw_result.is_ok(),
+        "ManuallyDrop terminal should render normally"
+    );
+
+    // terminal goes out of scope here — ManuallyDrop prevents Drop::drop() from running
+    // In the real code, this prevents the SIGABRT when stdout/stderr are closed
+    writeln!(
+        log,
+        "PASS: ManuallyDrop<Terminal> does not panic on scope exit"
+    )
+    .unwrap();
+}

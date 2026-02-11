@@ -13,6 +13,7 @@ use crossterm::terminal::{BeginSynchronizedUpdate, EndSynchronizedUpdate};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use std::{
+    mem::ManuallyDrop,
     sync::Arc,
     sync::atomic::{AtomicBool, Ordering},
     thread,
@@ -37,7 +38,11 @@ pub async fn run_dashboard(deps: TuiDependencies) -> Result<(), Box<dyn std::err
 
     // Setup terminal with signal handlers
     terminal::setup_terminal(TerminalConfig::default().with_running_flag(running.clone()))?;
-    let mut terminal = Terminal::new(CrosstermBackend::new(std::io::stdout()))?;
+    // Wrap in ManuallyDrop to prevent ratatui's Terminal::drop() from panicking.
+    // Terminal::drop() calls show_cursor() which fails when stdout is closed,
+    // then eprintln!() panics because stderr is also closed (SIGABRT).
+    // We handle terminal restoration ourselves via cleanup_terminal().
+    let mut terminal = ManuallyDrop::new(Terminal::new(CrosstermBackend::new(std::io::stdout()))?);
 
     // Initialize MVVM components with injected dependencies
     let (tx_ui, rx_ui) = chan::unbounded::<ViewModelMsg>();
