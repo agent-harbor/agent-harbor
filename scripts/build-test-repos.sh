@@ -171,9 +171,12 @@ APK_FILES=$(find "${INPUT_DIR}" -maxdepth 1 -name "*.apk" -type f 2>/dev/null | 
 if [[ -n "${APK_FILES}" ]]; then
   log_step "Building Alpine test repository..."
   if [[ -x "${SCRIPT_DIR}/build-alpine-repo.sh" ]]; then
+    # Use --repo-path packages/main for compatibility with install.sh
+    # (install.sh uses ${APK_REPO_URL}/packages/main as the repo line)
     "${SCRIPT_DIR}/build-alpine-repo.sh" \
       --input-dir "${INPUT_DIR}" \
       --output-dir "${OUTPUT_DIR}/apk" \
+      --repo-path packages/main \
       --unsigned
     REPOS_BUILT=$((REPOS_BUILT + 1))
   else
