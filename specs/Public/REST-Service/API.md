@@ -232,7 +232,6 @@ Notes:
   - `logLlmRequests`: Enable full request/response logging for debugging. Generates large log volumes.
 
   **Note:** Both statistics features require the LLM API Proxy to intercept traffic, so enabling either will automatically spawn the proxy even if no API style translation is needed.
-
 - `sandbox` (optional): Configures the security sandbox environment for agent execution. See [Local-Sandboxing-on-Linux](../Sandboxing/Local-Sandboxing-on-Linux.md) for full details.
   - `mode`: Sandbox operating mode
     - `"dynamic"` (default): Interactive path approval - first access to non-allowed paths prompts for approval
