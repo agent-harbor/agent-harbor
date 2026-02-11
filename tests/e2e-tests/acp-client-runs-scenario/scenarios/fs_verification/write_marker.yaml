@@ -1,0 +1,53 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Scenario: write_marker
+#
+# Purpose: Verify filesystem write isolation by having the agent create a
+# marker file. After execution, tests can verify:
+# - In "overlay" mode: marker exists in overlay, NOT in source
+# - In "git_worktree" mode: marker exists in worktree, NOT in original branch
+# - In "snapshot" mode: marker exists in working copy, original snapshot clean
+# - In "in_place" mode: marker exists directly (no isolation expected)
+#
+# The marker file has a unique name to avoid conflicts with existing files.
+#
+# NOTE: Uses agentEdits which triggers write_text_file in ACP mode,
+# enabling real file operations for isolation verification.
+
+name: write_marker
+description: 'Agent creates a .fs_test_marker file for filesystem isolation verification'
+
+initialPrompt: 'Create a marker file named .fs_test_marker to verify filesystem isolation'
+
+repo:
+  init: true
+
+timeline:
+  # LLM thinks about the task
+  - llmResponse:
+      - think:
+          - relativeTime: 200
+            content: 'I need to create a marker file named .fs_test_marker with specific content.'
+      - assistant:
+          - relativeTime: 100
+            content: "I'll create the marker file now."
+
+  # Agent writes the marker file via ACP write_text_file
+  # This is the key event that triggers actual file operations in ACP mode
+  - agentEdits:
+      path: '.fs_test_marker'
+      linesAdded: 6
+      linesRemoved: 0
+
+  # LLM confirms completion
+  - llmResponse:
+      - assistant:
+          - relativeTime: 150
+            content: "I've created the marker file .fs_test_marker with the verification content."
+
+expect:
+  exitCode: 0
+  artifacts:
+    - type: 'taskFile'
+      pattern: '.fs_test_marker'

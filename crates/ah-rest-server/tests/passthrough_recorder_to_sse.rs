@@ -153,6 +153,7 @@ impl PassthroughRecorderTestHarness {
             workspace: None,
             workspace_path: None,
             working_copy_mode: None,
+            sandbox: None,
             delivery: None,
             output: OutputConfig {
                 format: OutputFormatConfig::Text,
