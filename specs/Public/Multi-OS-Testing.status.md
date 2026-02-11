@@ -136,7 +136,7 @@ This status file tracks implementation progress for the Multi‑OS Testing and r
   - `tests/fleet-container-harness` (fixtures and context)
 - **Outstanding Tasks**
   - [ ] Incus backend: image import, profile/bridge creation, cloud-init for host keys; parity with Docker path.
-  - [ ] Failure/restart scenarios and log-per-test wiring for container harness tests.
+  - [x] Failure/restart scenarios and log-per-test wiring for container harness tests.
   - [ ] Path-mapping configuration for upcoming sync/sandbox profiles (align with `Sandbox-Profiles.md`).
   - [ ] Container cleanup/GC utilities to avoid harbor0 congestion across repeated runs.
 
