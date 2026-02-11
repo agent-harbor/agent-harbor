@@ -663,6 +663,15 @@ impl TuiArgs {
                 push_env(key, value);
             }
         }
+        // Ensure AH_TMUX_SOCKET is set so the dashboard child process (and its
+        // `ah_mux::tmux::resolve_tmux_socket()`) uses the same named socket as the
+        // launcher. The `AH_*` loop below will pick it up automatically.
+        let tmux_socket = ah_mux::tmux::resolve_tmux_socket();
+        #[allow(clippy::disallowed_methods)]
+        {
+            std::env::set_var("AH_TMUX_SOCKET", &tmux_socket);
+        }
+
         for (key, value) in std::env::vars() {
             if key.starts_with("AH_") || key.starts_with("CLAUDE_") || key.starts_with("CODEX_") {
                 push_env(&key, value);
@@ -733,13 +742,13 @@ impl TuiArgs {
                 tracing::warn!(
                     multiplexer_id = %multiplexer.id(),
                     session_name,
-                    manual_attach_cmd = %format!("tmux attach-session -t {}", tmux_target),
+                    manual_attach_cmd = %format!("tmux -L {} attach-session -t {}", tmux_socket, tmux_target),
                     "Skipping tmux attach: no usable TTY available"
                 );
                 #[allow(clippy::disallowed_methods)]
                 {
                     eprintln!("tmux auto-attach skipped: no usable TTY available");
-                    eprintln!("Run: tmux attach-session -t {}", tmux_target);
+                    eprintln!("Run: tmux -L {} attach-session -t {}", tmux_socket, tmux_target);
                 }
                 return Ok(());
             }
@@ -770,7 +779,7 @@ impl TuiArgs {
                                      set_ctty: bool|
              -> Result<std::process::Output> {
                 let mut cmd = std::process::Command::new(tmux_bin);
-                cmd.args([tmux_action, "-t", tmux_target.as_str()]);
+                cmd.args(["-L", tmux_socket.as_str(), tmux_action, "-t", tmux_target.as_str()]);
                 match target {
                     TtyTarget::Inherit => {
                         cmd.stdin(Stdio::inherit()).stdout(Stdio::inherit());
@@ -1031,7 +1040,7 @@ controlling TTY is available for tmux.",
             return Ok(());
         }
 
-        let output = std::process::Command::new("tmux")
+        let output = ah_mux::tmux::tmux_command()
             .args(["display-message", "-p", "#{session_name}:#{window_index}"])
             .output()
             .context("Failed to query current tmux window target")?;
@@ -1067,7 +1076,7 @@ controlling TTY is available for tmux.",
             format!("{session_name}:{window_id}")
         };
 
-        let status = std::process::Command::new("tmux")
+        let status = ah_mux::tmux::tmux_command()
             .args([
                 "set-option",
                 "-t",
@@ -1082,7 +1091,7 @@ controlling TTY is available for tmux.",
         }
 
         // Keep a global fallback so F1 still works after switching to another session.
-        let _ = std::process::Command::new("tmux")
+        let _ = ah_mux::tmux::tmux_command()
             .args([
                 "set-option",
                 "-g",
@@ -1093,7 +1102,7 @@ controlling TTY is available for tmux.",
 
         // Best-effort: keep the dashboard window name stable so keybindings and heuristics
         // work even when tmux automatic renaming is enabled.
-        let _ = std::process::Command::new("tmux")
+        let _ = ah_mux::tmux::tmux_command()
             .args([
                 "set-window-option",
                 "-t",
@@ -1102,7 +1111,7 @@ controlling TTY is available for tmux.",
                 "off",
             ])
             .status();
-        let _ = std::process::Command::new("tmux")
+        let _ = ah_mux::tmux::tmux_command()
             .args([
                 "set-window-option",
                 "-t",
@@ -1119,7 +1128,7 @@ controlling TTY is available for tmux.",
         // The shell wrapper reads the option via `show-option` and falls back to the dashboard
         // window name in the current session.
         let shell_cmd = r#"target="$(tmux show-options -v @ah_dashboard_window 2>/dev/null)"; if [ -z "$target" ]; then target="$(tmux show-options -gv @ah_dashboard_window 2>/dev/null)"; fi; if [ -z "$target" ]; then target="$(tmux list-windows -a -F '#S:#I:#W' 2>/dev/null | awk -F: '$3=="agent-harbor"{print $1 ":" $2; exit}')"; fi; [ -n "$target" ] && tmux select-window -t "$target" 2>/dev/null || true"#;
-        let status = std::process::Command::new("tmux")
+        let status = ah_mux::tmux::tmux_command()
             .args(["bind-key", "-n", "F1", "run-shell", shell_cmd])
             .status()
             .context("Failed to bind tmux dashboard key")?;
@@ -1170,7 +1179,7 @@ controlling TTY is available for tmux.",
 
         let desired_entry = format!("{client_termname}:RGB");
 
-        let output = std::process::Command::new("tmux")
+        let output = ah_mux::tmux::tmux_command()
             .args(["show-options", "-s", "terminal-features"])
             .output()
             .context("Failed to read tmux terminal-features")?;
@@ -1181,7 +1190,7 @@ controlling TTY is available for tmux.",
             }
         }
 
-        let status = std::process::Command::new("tmux")
+        let status = ah_mux::tmux::tmux_command()
             .args(["set-option", "-as", "terminal-features", &desired_entry])
             .status()
             .context("Failed to set tmux terminal-features RGB")?;
@@ -1226,7 +1235,7 @@ controlling TTY is available for tmux.",
     }
 
     fn tmux_server_version(target: &str) -> Option<String> {
-        let output = std::process::Command::new("tmux")
+        let output = ah_mux::tmux::tmux_command()
             .args(["display-message", "-p", "-t", target, "#{version}"])
             .output()
             .ok()?;
@@ -1242,7 +1251,7 @@ controlling TTY is available for tmux.",
     }
 
     fn tmux_server_pid(target: &str) -> Option<u32> {
-        let output = std::process::Command::new("tmux")
+        let output = ah_mux::tmux::tmux_command()
             .args(["display-message", "-p", "-t", target, "#{pid}"])
             .output()
             .ok()?;
@@ -1294,7 +1303,7 @@ controlling TTY is available for tmux.",
         //
         // Ref: https://man7.org/linux/man-pages/man1/tmux.1.html
 
-        let status = std::process::Command::new("tmux")
+        let status = ah_mux::tmux::tmux_command()
             .args(["set-option", "-t", session_name, "mouse", "on"])
             .status()
             .context("Failed to enable tmux mouse mode")?;
@@ -1303,7 +1312,7 @@ controlling TTY is available for tmux.",
         }
 
         // MouseDown1Pane: select pane only — no forwarding prevents in-pane click actions.
-        let status = std::process::Command::new("tmux")
+        let status = ah_mux::tmux::tmux_command()
             .args([
                 "bind-key",
                 "-T",
@@ -1320,7 +1329,7 @@ controlling TTY is available for tmux.",
         }
 
         // MouseDrag1Pane: enter copy-mode with mouse tracking for text selection.
-        let status = std::process::Command::new("tmux")
+        let status = ah_mux::tmux::tmux_command()
             .args([
                 "bind-key",
                 "-T",
@@ -1336,7 +1345,7 @@ controlling TTY is available for tmux.",
         }
 
         // DoubleClick1Pane: select pane only — prevents in-pane modal triggers (e.g. Codex).
-        let status = std::process::Command::new("tmux")
+        let status = ah_mux::tmux::tmux_command()
             .args([
                 "bind-key",
                 "-T",
@@ -1353,7 +1362,7 @@ controlling TTY is available for tmux.",
         }
 
         // TripleClick1Pane: select pane only.
-        let status = std::process::Command::new("tmux")
+        let status = ah_mux::tmux::tmux_command()
             .args([
                 "bind-key",
                 "-T",
@@ -1383,7 +1392,7 @@ controlling TTY is available for tmux.",
         //
         // Ref: tmux(1) — COPY MODE section, `copy-selection-and-cancel` command
         for table in &["copy-mode", "copy-mode-vi"] {
-            let status = std::process::Command::new("tmux")
+            let status = ah_mux::tmux::tmux_command()
                 .args([
                     "bind-key",
                     "-T",
@@ -1416,7 +1425,7 @@ controlling TTY is available for tmux.",
         //   3. Normal pane → enter copy-mode and replay for tmux scrollback navigation.
         //
         // Ref: tmux(1) — #{alternate_on} format variable
-        let status = std::process::Command::new("tmux")
+        let status = ah_mux::tmux::tmux_command()
             .args([
                 "bind-key",
                 "-T",
@@ -1434,7 +1443,7 @@ controlling TTY is available for tmux.",
             anyhow::bail!("tmux bind-key failed for WheelUpPane");
         }
 
-        let status = std::process::Command::new("tmux")
+        let status = ah_mux::tmux::tmux_command()
             .args([
                 "bind-key",
                 "-T",
@@ -1459,7 +1468,7 @@ controlling TTY is available for tmux.",
         // 10ms is the standard recommendation (fast enough for paste throughput, high
         // enough to catch legitimate escape sequences over slow SSH connections).
         // Ref: https://github.com/tmux/tmux/wiki/FAQ#what-is-the-escape-time-option
-        let status = std::process::Command::new("tmux")
+        let status = ah_mux::tmux::tmux_command()
             .args(["set-option", "-t", session_name, "escape-time", "10"])
             .status()
             .context("Failed to set tmux escape-time")?;
@@ -1479,7 +1488,7 @@ controlling TTY is available for tmux.",
         //
         // Ref: DS-133 (SSH_AUTH_SOCK forwarding gap)
         if let Ok(sock) = std::env::var("SSH_AUTH_SOCK") {
-            let _ = std::process::Command::new("tmux")
+            let _ = ah_mux::tmux::tmux_command()
                 .args([
                     "set-environment",
                     "-t",
