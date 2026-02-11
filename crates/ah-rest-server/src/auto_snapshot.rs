@@ -321,9 +321,8 @@ mod tests {
 
     /// Verifies diff events are emitted after a second file edit in the workspace.
     ///
-    /// NOTE: This test requires the Git provider to be selected. If the temp directory
-    /// is on a ZFS filesystem, the ZFS provider will be selected instead and this test
-    /// will be skipped.
+    /// This test works with any snapshot provider (Git, ZFS, Btrfs) that supports
+    /// mounting readonly snapshots for diffing.
     #[tokio::test]
     async fn diff_emitted_after_second_file_edit() {
         skip_in_ci_async!("test needs to be fixed for CI environment");
@@ -331,20 +330,6 @@ mod tests {
         let repo = create_git_repo(None).await.expect("git repo");
         let file_path = repo.path.join("foo.txt");
         fs::write(&file_path, "first line").unwrap();
-
-        // Check if Git provider will be selected. If ZFS or another provider would be
-        // used instead (e.g., because /tmp is on ZFS), skip this test since it's
-        // specifically testing Git provider behavior.
-        if let Ok(provider) = ah_fs_snapshots::provider_for(&repo.path) {
-            if provider.kind() != ah_fs_snapshots::SnapshotProviderKind::Git {
-                // Log and skip - this typically happens when /tmp is on a ZFS filesystem
-                info!(
-                    provider = ?provider.kind(),
-                    "Skipping test: Git provider required but different provider would be selected"
-                );
-                return;
-            }
-        }
 
         let session: Session = serde_json::from_value(json!({
             "id": "s1",

@@ -250,6 +250,52 @@ impl ZfsProvider {
         self.daemon_client.ping().is_ok()
     }
 
+    /// Get the mountpoint for a specific ZFS dataset.
+    fn get_dataset_mountpoint(&self, dataset: &str) -> Result<PathBuf> {
+        // Try `zfs mount` first to get active mounts
+        let mount_output = std::process::Command::new("zfs")
+            .args(["mount"])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .output()?;
+
+        if mount_output.status.success() {
+            for line in String::from_utf8_lossy(&mount_output.stdout).lines() {
+                let parts: Vec<&str> = line.split_whitespace().collect();
+                if parts.len() >= 2 && parts[0] == dataset {
+                    return Ok(PathBuf::from(parts[1]));
+                }
+            }
+        }
+
+        // Fallback to `zfs get` for the specific dataset
+        let output = std::process::Command::new("zfs")
+            .args(["get", "-H", "-o", "value", "mountpoint", dataset])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .output()?;
+
+        if output.status.success() {
+            let mountpoint = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            if mountpoint != "none" && mountpoint != "-" {
+                // Handle legacy mountpoints by checking actual mount table
+                if mountpoint == "legacy" {
+                    let actual_mounts = Self::get_actual_zfs_mounts()?;
+                    if let Some(actual_mount) = actual_mounts.get(dataset) {
+                        return Ok(PathBuf::from(actual_mount));
+                    }
+                } else {
+                    return Ok(PathBuf::from(mountpoint));
+                }
+            }
+        }
+
+        Err(ah_fs_snapshots_traits::Error::provider(format!(
+            "Could not determine mountpoint for ZFS dataset: {}",
+            dataset
+        )))
+    }
+
     /// Get actual ZFS mount points from the mount table.
     /// This is needed to support legacy mountpoints which are managed outside ZFS.
     fn get_actual_zfs_mounts() -> Result<HashMap<String, String>> {
@@ -674,8 +720,20 @@ impl FsSnapshotProvider for ZfsProvider {
             ah_fs_snapshots_traits::Error::provider(format!("Failed to create ZFS snapshot: {}", e))
         })?;
 
+        // Find the dataset mountpoint to calculate workspace_path relative to it.
+        // This is needed because ZFS snapshots are dataset-level, not workspace-level.
+        let mountpoint = self.get_dataset_mountpoint(&dataset)?;
+
         let mut meta = HashMap::new();
         meta.insert("dataset".to_string(), dataset.clone());
+        meta.insert(
+            "mountpoint".to_string(),
+            mountpoint.to_string_lossy().to_string(),
+        );
+        meta.insert(
+            "workspace_path".to_string(),
+            ws.exec_path.to_string_lossy().to_string(),
+        );
         meta.insert("timestamp".to_string(), chrono::Utc::now().to_rfc3339());
 
         Ok(SnapshotRef {
@@ -687,22 +745,45 @@ impl FsSnapshotProvider for ZfsProvider {
     }
 
     fn mount_readonly(&self, snap: &SnapshotRef) -> Result<PathBuf> {
-        // For ZFS, snapshots are typically accessed by mounting the snapshot directly
-        // This is a simplified implementation
-        let snapshot_path = format!(
-            "{}/.zfs/snapshot/{}",
-            snap.meta.get("dataset").unwrap_or(&"".to_string()),
-            snap.id.split('@').next_back().unwrap_or("")
-        );
-        let mount_path = PathBuf::from(snapshot_path);
+        // For ZFS, snapshots are accessed via the .zfs/snapshot hidden directory.
+        // The snapshot contains the entire dataset, so we need to navigate to the
+        // workspace path within the snapshot.
 
-        if mount_path.exists() {
-            Ok(mount_path)
-        } else {
-            Err(ah_fs_snapshots_traits::Error::provider(
+        // Get the dataset mountpoint (where the dataset is mounted in the live system)
+        let mountpoint = snap
+            .meta
+            .get("mountpoint")
+            .map(PathBuf::from)
+            .or_else(|| {
+                // Fallback: get mountpoint for dataset if not in metadata
+                snap.meta.get("dataset").and_then(|d| self.get_dataset_mountpoint(d).ok())
+            })
+            .unwrap_or_else(|| PathBuf::from("/"));
+
+        // Build path to the snapshot's root
+        let snapshot_name = snap.id.split('@').next_back().unwrap_or("");
+        let snapshot_root = mountpoint.join(".zfs/snapshot").join(snapshot_name);
+
+        if !snapshot_root.exists() {
+            return Err(ah_fs_snapshots_traits::Error::provider(
                 "ZFS snapshot not accessible via .zfs directory",
-            ))
+            ));
         }
+
+        // If workspace_path is stored in metadata, calculate the relative path and
+        // return the workspace location within the snapshot
+        if let Some(workspace_path) = snap.meta.get("workspace_path") {
+            let workspace = PathBuf::from(workspace_path);
+            if let Ok(relative) = workspace.strip_prefix(&mountpoint) {
+                let workspace_in_snapshot = snapshot_root.join(relative);
+                if workspace_in_snapshot.exists() {
+                    return Ok(workspace_in_snapshot);
+                }
+            }
+        }
+
+        // Fallback: return the snapshot root (for backward compatibility)
+        Ok(snapshot_root)
     }
 
     fn branch_from_snapshot(
