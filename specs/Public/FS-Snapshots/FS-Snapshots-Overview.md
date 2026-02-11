@@ -87,11 +87,7 @@ pub trait FsSnapshotProvider: Send + Sync {
 
 Notes:
 
-- Cow‑overlay mode allows executing the agent under the original repo path while keeping isolation (copy‑on‑write semantics). **Path consistency is now achieved universally across all snapshot providers** when `workspace_path != exec_dir` through bind mount mechanisms in private mount namespaces:
-  - **ZFS/Btrfs**: CoW clone/snapshot + bind mount (Linux)
-  - **Git**: Worktree + bind mount (when workspace differs from repo path)
-  - **AgentFS**: FUSE/interpose mount + bind mount (cross-platform)
-    When not feasible, `Worktree` runs from a separate directory. `InPlace` executes directly in the user's working copy with no isolation.
+- Cow‑overlay mode allows executing the agent under the original repo path while keeping isolation (copy‑on‑write semantics). On Linux this is implemented via mount namespaces and bind mounts to a CoW clone; on macOS/Windows via AgentFS adapters (FSKit/WinFsp). When not feasible, `Worktree` runs from a separate directory. `InPlace` executes directly in the user’s working copy with no isolation.
 - The trait abstracts both “creating an independently writable working copy” and “recording snapshots/branches,” covering AgentFS’s responsibilities as well as native CoW filesystems and Git‑based snapshots.
 
 Why `cleanup_token`?
