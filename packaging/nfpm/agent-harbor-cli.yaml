@@ -104,14 +104,10 @@ deb:
   compression: xz
 
 # Arch Linux-specific settings
+# Note: postinstall/preremove scripts are inherited from the global 'scripts:' section
 archlinux:
   packager: 'Schelling Point Labs <support@schellingpoint.ai>'
-  scripts:
-    postinstall: ${SCRIPTS_DIR}/postinstall.sh
-    preremove: ${SCRIPTS_DIR}/preremove.sh
 
 # Alpine Linux APK-specific settings
-apk:
-  scripts:
-    postinstall: ${SCRIPTS_DIR}/postinstall.sh
-    preremove: ${SCRIPTS_DIR}/preremove.sh
+# Note: postinstall/preremove scripts are inherited from the global 'scripts:' section
+apk: {}

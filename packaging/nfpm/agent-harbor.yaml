@@ -113,16 +113,12 @@ deb:
 # Arch Linux-specific settings
 # Package naming follows Arch conventions: lowercase, hyphens
 # https://nfpm.goreleaser.com/configuration/#archlinux
+# Note: postinstall/preremove scripts are inherited from the global 'scripts:' section
 archlinux:
   # Arch uses 'pkgrel' instead of 'release', auto-mapped by nfpm
   packager: 'Schelling Point Labs <support@schellingpoint.ai>'
-  scripts:
-    postinstall: ${SCRIPTS_DIR}/postinstall.sh
-    preremove: ${SCRIPTS_DIR}/preremove.sh
 
 # Alpine Linux APK-specific settings
 # https://nfpm.goreleaser.com/configuration/#apk
-apk:
-  scripts:
-    postinstall: ${SCRIPTS_DIR}/postinstall.sh
-    preremove: ${SCRIPTS_DIR}/preremove.sh
+# Note: postinstall/preremove scripts are inherited from the global 'scripts:' section
+apk: {}
