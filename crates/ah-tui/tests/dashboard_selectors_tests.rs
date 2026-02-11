@@ -11,8 +11,11 @@ use std::sync::Arc;
 use ah_core::{BranchesEnumerator, RepositoriesEnumerator};
 use ah_domain_types::{Branch, Repository};
 use ah_tui::settings::KeyboardOperation;
-use ah_tui::view_model::agents_selector_model::FilteredOption;
-use ah_tui::view_model::{DashboardFocusState, ModalState};
+use ah_tui::view_model::agents_selector_model::{
+    FilteredOption, LaunchOptionsColumn, MouseAction,
+};
+use ah_tui::view_model::task_entry::CardFocusElement;
+use ah_tui::view_model::{DashboardFocusState, ModalState, ModalType};
 use async_trait::async_trait;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
@@ -506,4 +509,257 @@ async fn test_branch_modal_populates_after_background_load() {
         "expected feature-x branch option present (log: {})",
         log_hint
     );
+}
+
+// ---------------------------------------------------------------------------
+// Launch Options modal integration tests
+// ---------------------------------------------------------------------------
+
+/// Verifies that the LaunchOptions modal opens via the `try_open_launch_options_modal`
+/// path (which was previously gated by `ADVANCED_OPTIONS_MODAL_TEMPORARILY_DISABLED`).
+/// Focus on AdvancedOptionsButton → Enter opens the modal, Esc closes it.
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn test_launch_options_modal_opens_via_keyboard_enter() {
+    let (mut log, log_path) = common::create_test_log("launch_options_opens_via_keyboard");
+    let log_hint = log_path.display().to_string();
+
+    let mut vm = common::build_view_model_with_repos();
+    vm.focus_element = DashboardFocusState::DraftTask(0);
+    if let Some(card) = vm.draft_cards.get_mut(0) {
+        card.focus_element = CardFocusElement::AdvancedOptionsButton;
+    }
+
+    writeln!(log, "Initial focus: {:?}", vm.focus_element).expect("write log");
+    writeln!(
+        log,
+        "Card focus: {:?}",
+        vm.draft_cards.first().map(|c| &c.focus_element)
+    )
+    .expect("write log");
+
+    // Press Enter on the AdvancedOptionsButton — this goes through
+    // try_open_launch_options_modal(), confirming the disabled flag is off.
+    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::empty());
+    let handled = vm.handle_key_event(enter);
+
+    writeln!(
+        log,
+        "After Enter: handled={}, modal_state={:?}, active_modal={}",
+        handled,
+        vm.modal_state,
+        vm.active_modal.is_some()
+    )
+    .expect("write log");
+
+    assert!(handled, "Enter on AdvancedOptionsButton should be handled (log: {log_hint})");
+    assert_eq!(
+        vm.modal_state,
+        ModalState::LaunchOptions,
+        "Modal should be LaunchOptions after Enter (log: {log_hint})"
+    );
+    assert!(
+        vm.active_modal.is_some(),
+        "active_modal should be set (log: {log_hint})"
+    );
+
+    // Verify it's actually a LaunchOptions modal
+    let is_launch_options = matches!(
+        vm.active_modal.as_ref().map(|m| &m.modal_type),
+        Some(ModalType::LaunchOptions { .. })
+    );
+    assert!(
+        is_launch_options,
+        "active_modal type should be LaunchOptions (log: {log_hint})"
+    );
+
+    // Press Esc to close
+    let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::empty());
+    let handled = vm.handle_key_event(esc);
+
+    writeln!(
+        log,
+        "After Esc: handled={}, modal_state={:?}",
+        handled, vm.modal_state
+    )
+    .expect("write log");
+
+    assert!(handled, "Esc should be handled (log: {log_hint})");
+    assert_eq!(
+        vm.modal_state,
+        ModalState::None,
+        "Modal should be closed after Esc (log: {log_hint})"
+    );
+    assert!(
+        vm.active_modal.is_none(),
+        "active_modal should be cleared after Esc (log: {log_hint})"
+    );
+
+    println!("OK. Log: {log_hint}");
+}
+
+/// Verifies that `MouseAction::ActivateAdvancedOptionsModal` opens the
+/// LaunchOptions modal correctly.
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn test_launch_options_modal_opens_via_mouse() {
+    let (mut log, log_path) = common::create_test_log("launch_options_opens_via_mouse");
+    let log_hint = log_path.display().to_string();
+
+    let mut vm = common::build_view_model_with_repos();
+    vm.focus_element = DashboardFocusState::DraftTask(0);
+
+    writeln!(log, "Initial modal_state: {:?}", vm.modal_state).expect("write log");
+
+    // Perform mouse action to open advanced options modal
+    vm.perform_mouse_action(MouseAction::ActivateAdvancedOptionsModal);
+
+    writeln!(
+        log,
+        "After mouse action: modal_state={:?}, active_modal={}",
+        vm.modal_state,
+        vm.active_modal.is_some()
+    )
+    .expect("write log");
+
+    assert_eq!(
+        vm.modal_state,
+        ModalState::LaunchOptions,
+        "Modal should be LaunchOptions after mouse action (log: {log_hint})"
+    );
+    assert!(
+        vm.active_modal.is_some(),
+        "active_modal should be set (log: {log_hint})"
+    );
+
+    let is_launch_options = matches!(
+        vm.active_modal.as_ref().map(|m| &m.modal_type),
+        Some(ModalType::LaunchOptions { .. })
+    );
+    assert!(
+        is_launch_options,
+        "active_modal type should be LaunchOptions (log: {log_hint})"
+    );
+
+    // Close via Esc
+    let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::empty());
+    let _ = vm.handle_key_event(esc);
+    assert_eq!(
+        vm.modal_state,
+        ModalState::None,
+        "Modal should be closed after Esc (log: {log_hint})"
+    );
+
+    println!("OK. Log: {log_hint}");
+}
+
+/// Full keyboard workflow: open LaunchOptions, navigate columns with Tab,
+/// toggle an option with Space, save with Enter. Verify config persists.
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn test_launch_options_full_keyboard_workflow() {
+    let (mut log, log_path) = common::create_test_log("launch_options_full_keyboard_workflow");
+    let log_hint = log_path.display().to_string();
+
+    let mut vm = common::build_view_model_with_repos();
+    vm.focus_element = DashboardFocusState::DraftTask(0);
+    if let Some(card) = vm.draft_cards.get_mut(0) {
+        card.focus_element = CardFocusElement::AdvancedOptionsButton;
+    }
+
+    // Open via Enter on AdvancedOptionsButton
+    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::empty());
+    let _ = vm.handle_key_event(enter);
+    assert_eq!(vm.modal_state, ModalState::LaunchOptions);
+
+    // Record the initial state of the first boolean option's value.
+    // Navigate to a boolean option (e.g., "Allow Egress" at index 5)
+    // and toggle it with Space.
+    let initial_allow_egress = if let Some(modal) = &vm.active_modal {
+        if let ModalType::LaunchOptions { view_model } = &modal.modal_type {
+            view_model.config.allow_egress
+        } else {
+            panic!("Expected LaunchOptions modal type");
+        }
+    } else {
+        panic!("Expected active modal");
+    };
+
+    writeln!(
+        log,
+        "Initial allow_egress: {}",
+        initial_allow_egress
+    )
+    .expect("write log");
+
+    // Set the option index to "Allow Egress" (index 5) and toggle
+    if let Some(modal) = &mut vm.active_modal {
+        if let ModalType::LaunchOptions { view_model } = &mut modal.modal_type {
+            view_model.selected_option_index = 5;
+            view_model.active_column = LaunchOptionsColumn::Options;
+        }
+    }
+
+    let space = KeyEvent::new(KeyCode::Char(' '), KeyModifiers::empty());
+    let _ = vm.handle_key_event(space);
+
+    // Verify the toggle happened in the modal's working config
+    let toggled_allow_egress = if let Some(modal) = &vm.active_modal {
+        if let ModalType::LaunchOptions { view_model } = &modal.modal_type {
+            view_model.config.allow_egress
+        } else {
+            panic!("Expected LaunchOptions modal type");
+        }
+    } else {
+        panic!("Expected active modal");
+    };
+
+    writeln!(
+        log,
+        "After Space: allow_egress toggled from {} to {}",
+        initial_allow_egress, toggled_allow_egress
+    )
+    .expect("write log");
+
+    assert_ne!(
+        initial_allow_egress, toggled_allow_egress,
+        "Space should toggle allow_egress (log: {log_hint})"
+    );
+
+    // Press Enter to save and close the modal
+    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::empty());
+    let _ = vm.handle_key_event(enter);
+
+    writeln!(
+        log,
+        "After Enter: modal_state={:?}",
+        vm.modal_state
+    )
+    .expect("write log");
+
+    assert_eq!(
+        vm.modal_state,
+        ModalState::None,
+        "Modal should close after Enter (log: {log_hint})"
+    );
+
+    // Verify config was persisted to the draft card
+    let saved_config = vm.draft_cards[0]
+        .advanced_options
+        .as_ref()
+        .expect("advanced_options should be set after saving");
+
+    writeln!(
+        log,
+        "Saved allow_egress: {}",
+        saved_config.allow_egress
+    )
+    .expect("write log");
+
+    assert_eq!(
+        saved_config.allow_egress, toggled_allow_egress,
+        "Saved config should reflect the toggled value (log: {log_hint})"
+    );
+
+    println!("OK. Log: {log_hint}");
 }

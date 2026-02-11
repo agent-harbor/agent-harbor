@@ -159,9 +159,9 @@ fn render_dashboard(
 }
 
 #[test]
-fn draft_controls_do_not_register_branch_or_options_hit_zones_when_disabled() {
+fn draft_controls_register_expected_hit_zones() {
     let (mut log, log_path) = common::create_test_log(
-        "draft_controls_do_not_register_branch_or_options_hit_zones_when_disabled",
+        "draft_controls_register_expected_hit_zones",
     );
     let theme = Theme::default();
     let mut vm = common::build_view_model();
@@ -180,15 +180,18 @@ fn draft_controls_do_not_register_branch_or_options_hit_zones_when_disabled() {
         .iter()
         .any(|zone| zone.action == MouseAction::ActivateAdvancedOptionsModal);
 
+    let log_hint = common::format_log_hint(&log_path, &mut log);
     assert!(
         has_repository && has_model,
-        "expected repository/model controls to remain clickable; log={}",
-        common::format_log_hint(&log_path, &mut log)
+        "expected repository/model controls to be clickable; log={log_hint}",
     );
     assert!(
-        !has_branch && !has_advanced_options,
-        "branch/options controls should not be clickable while temporarily disabled; log={}",
-        common::format_log_hint(&log_path, &mut log)
+        has_advanced_options,
+        "expected advanced options control to be clickable (no longer disabled); log={log_hint}",
+    );
+    assert!(
+        !has_branch,
+        "branch control should not be clickable while temporarily disabled; log={log_hint}",
     );
 }
 
