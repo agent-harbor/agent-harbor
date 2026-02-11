@@ -17,6 +17,10 @@
 use ah_access_pointd::FleetInventory;
 use ah_container_runtime::{
     ContainerHandle, ImageSpec, MountSpec, NetworkSpec, Runtime, RuntimeKind,
+    cleanup::{
+        cleanup_all_harbor_resources, cleanup_network, cleanup_stale_containers,
+        cleanup_stopped_containers, list_containers, list_networks,
+    },
     path_mapping::{ContainerOs, PathMappingConfig, nix_store_passthrough},
 };
 use ah_domain_types::{OperatingSystem, RunEverywhereOutcome, RunEverywhereRequest, Tag};
@@ -25,7 +29,10 @@ use anyhow::{Context, Result, anyhow};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tempfile::TempDir;
+use tracing::{debug, info, warn};
 
 /// Re-export path mapping types for convenience.
 pub use ah_container_runtime::path_mapping::{
@@ -33,6 +40,115 @@ pub use ah_container_runtime::path_mapping::{
     PathMappingConfig as HarnessPathMappingConfig, PathMappingEntry, PathMountMode,
     default_workspace_path,
 };
+
+/// Re-export cleanup types for convenience.
+pub use ah_container_runtime::cleanup::{CleanupResult, ContainerListEntry, NetworkCleanupResult};
+
+/// Configuration options for cleanup behavior.
+///
+/// This struct controls when and how cleanup is performed by the container harness.
+/// It can be used to clean up stale resources before tests start, preserve containers
+/// for debugging, or perform automatic cleanup when the harness is dropped.
+#[derive(Debug, Clone)]
+pub struct CleanupConfig {
+    /// If true, clean up stale resources before starting the harness.
+    /// This helps prevent resource accumulation from previous runs.
+    pub cleanup_before: bool,
+    /// If true, do not clean up resources when the harness is dropped.
+    /// This is useful for debugging failed tests.
+    pub no_cleanup_after: bool,
+    /// If true, force cleanup even if containers are running.
+    /// Use with caution as this will interrupt running processes.
+    pub force_cleanup: bool,
+    /// Maximum age for stale container cleanup during pre-run cleanup.
+    /// Containers older than this will be removed.
+    pub stale_max_age: Duration,
+    /// Container name prefix to use for cleanup operations.
+    /// Defaults to "ah-" which matches the harness naming convention.
+    pub container_prefix: String,
+    /// Network name prefix for cleanup operations.
+    /// Defaults to "harbor" which matches the harness naming convention.
+    pub network_prefix: String,
+}
+
+impl Default for CleanupConfig {
+    fn default() -> Self {
+        Self {
+            cleanup_before: false,
+            no_cleanup_after: false,
+            force_cleanup: false,
+            stale_max_age: Duration::from_secs(3600), // 1 hour default
+            container_prefix: "ah-".to_string(),
+            network_prefix: "harbor".to_string(),
+        }
+    }
+}
+
+impl CleanupConfig {
+    /// Create a new cleanup configuration with default settings.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Enable cleanup before starting the harness.
+    pub fn with_cleanup_before(mut self) -> Self {
+        self.cleanup_before = true;
+        self
+    }
+
+    /// Disable cleanup after the harness is dropped.
+    pub fn with_no_cleanup_after(mut self) -> Self {
+        self.no_cleanup_after = true;
+        self
+    }
+
+    /// Enable force cleanup (removes running containers).
+    pub fn with_force_cleanup(mut self) -> Self {
+        self.force_cleanup = true;
+        self
+    }
+
+    /// Set the maximum age for stale container cleanup.
+    pub fn with_stale_max_age(mut self, max_age: Duration) -> Self {
+        self.stale_max_age = max_age;
+        self
+    }
+
+    /// Set the container name prefix for cleanup operations.
+    pub fn with_container_prefix(mut self, prefix: impl Into<String>) -> Self {
+        self.container_prefix = prefix.into();
+        self
+    }
+
+    /// Set the network name prefix for cleanup operations.
+    pub fn with_network_prefix(mut self, prefix: impl Into<String>) -> Self {
+        self.network_prefix = prefix.into();
+        self
+    }
+
+    /// Create a config suitable for CI environments.
+    /// Enables cleanup before and force cleanup to ensure clean state.
+    pub fn for_ci() -> Self {
+        Self {
+            cleanup_before: true,
+            no_cleanup_after: false,
+            force_cleanup: true,
+            stale_max_age: Duration::from_secs(1800), // 30 minutes
+            ..Self::default()
+        }
+    }
+
+    /// Create a config suitable for debugging.
+    /// Disables cleanup after to allow inspection of containers.
+    pub fn for_debugging() -> Self {
+        Self {
+            cleanup_before: false,
+            no_cleanup_after: true,
+            force_cleanup: false,
+            ..Self::default()
+        }
+    }
+}
 
 /// Options for creating a multi-OS container harness.
 ///
@@ -148,6 +264,10 @@ impl MultiOsHarnessOptionsBuilder {
 }
 
 /// Basic harness descriptor for containerized runs.
+///
+/// The harness manages container lifecycle and provides cleanup utilities
+/// to prevent resource accumulation across test runs. It can optionally
+/// perform automatic cleanup when dropped.
 #[derive(Debug)]
 pub struct ContainerHarness {
     /// Fleet name under test.
@@ -159,6 +279,13 @@ pub struct ContainerHarness {
     workdir: TempDir,
     mounts: Vec<MountSpec>,
     bin_mount_path: PathBuf,
+    /// Cleanup configuration.
+    cleanup_config: CleanupConfig,
+    /// Tracking of created container handles for cleanup.
+    /// Uses Arc<Mutex> to allow the Drop impl to access it.
+    created_containers: Arc<Mutex<Vec<String>>>,
+    /// Whether the network was created by this harness instance.
+    network_created: bool,
 }
 
 /// Simple descriptor for a follower in the container harness.
@@ -232,10 +359,88 @@ impl ContainerHarness {
         follower_image: ImageSpec,
         access_point_image: ImageSpec,
         network: NetworkSpec,
-        mut mounts: Vec<MountSpec>,
+        mounts: Vec<MountSpec>,
         follower_specs: &[FollowerSpec],
     ) -> Result<Self> {
+        Self::with_cleanup_config(
+            fleet,
+            runtime,
+            follower_image,
+            access_point_image,
+            network,
+            mounts,
+            follower_specs,
+            CleanupConfig::default(),
+        )
+    }
+
+    /// Create a new container harness with custom cleanup configuration.
+    ///
+    /// This constructor allows specifying cleanup behavior such as:
+    /// - Cleaning up stale resources before starting
+    /// - Preserving containers after the harness is dropped
+    /// - Force cleaning running containers
+    ///
+    /// # Example
+    ///
+    /// ```ignore
+    /// use ah_harness_containers::{ContainerHarness, CleanupConfig};
+    ///
+    /// // For CI: clean before and force cleanup
+    /// let harness = ContainerHarness::with_cleanup_config(
+    ///     "test-fleet",
+    ///     RuntimeKind::Docker,
+    ///     image.clone(),
+    ///     image,
+    ///     network,
+    ///     vec![],
+    ///     &followers,
+    ///     CleanupConfig::for_ci(),
+    /// )?;
+    ///
+    /// // For debugging: preserve containers after test
+    /// let harness = ContainerHarness::with_cleanup_config(
+    ///     "test-fleet",
+    ///     RuntimeKind::Docker,
+    ///     image.clone(),
+    ///     image,
+    ///     network,
+    ///     vec![],
+    ///     &followers,
+    ///     CleanupConfig::for_debugging(),
+    /// )?;
+    /// ```
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_cleanup_config(
+        fleet: impl Into<String>,
+        runtime: RuntimeKind,
+        follower_image: ImageSpec,
+        access_point_image: ImageSpec,
+        network: NetworkSpec,
+        mut mounts: Vec<MountSpec>,
+        follower_specs: &[FollowerSpec],
+        cleanup_config: CleanupConfig,
+    ) -> Result<Self> {
         let fleet: String = fleet.into();
+        let runtime_instance = Runtime::new(runtime);
+
+        // Perform pre-run cleanup if configured
+        if cleanup_config.cleanup_before {
+            info!("Performing pre-run cleanup of stale resources...");
+            match perform_pre_cleanup(&runtime_instance, &cleanup_config) {
+                Ok((containers, networks)) => {
+                    info!(
+                        "Pre-run cleanup: removed {} containers, {} networks",
+                        containers.removed.len(),
+                        networks.removed.len()
+                    );
+                }
+                Err(e) => {
+                    warn!("Pre-run cleanup failed (continuing anyway): {}", e);
+                }
+            }
+        }
+
         let workdir = tempfile::tempdir().context("create container harness tempdir")?;
         write_config(workdir.path(), &fleet, follower_specs)?;
 
@@ -259,13 +464,16 @@ impl ContainerHarness {
 
         Ok(Self {
             fleet,
-            runtime: Runtime::new(runtime),
+            runtime: runtime_instance,
             follower_image,
             access_point_image,
             network,
             workdir,
             mounts,
             bin_mount_path,
+            cleanup_config,
+            created_containers: Arc::new(Mutex::new(Vec::new())),
+            network_created: false,
         })
     }
 
@@ -363,8 +571,12 @@ impl ContainerHarness {
     }
 
     /// Build/ensure images, network, and return container handles (not started yet for now).
+    ///
+    /// This method tracks all created containers for cleanup purposes. When the harness
+    /// is dropped (and `no_cleanup_after` is false), all tracked containers will be
+    /// automatically removed.
     pub fn launch(
-        &self,
+        &mut self,
         follower_specs: &[FollowerSpec],
     ) -> Result<(ContainerHandle, Vec<ContainerHandle>)> {
         // Write config including followers before starting containers.
@@ -373,6 +585,7 @@ impl ContainerHarness {
         self.runtime.ensure_image(&self.access_point_image)?;
         self.runtime.ensure_image(&self.follower_image)?;
         self.runtime.ensure_network(&self.network)?;
+        self.network_created = true;
 
         // Start access-point container.
         let ap = self.runtime.start_container(
@@ -383,6 +596,9 @@ impl ContainerHarness {
             &self.network,
             None,
         )?;
+
+        // Track the created container for cleanup
+        self.track_container(&ap);
 
         // Start two follower containers by default to mirror local harness coverage.
         let mut followers = Vec::new();
@@ -400,10 +616,21 @@ impl ContainerHarness {
                 &self.network,
                 None,
             )?;
+
+            // Track the created container for cleanup
+            self.track_container(&handle);
             followers.push(handle);
         }
 
         Ok((ap, followers))
+    }
+
+    /// Track a container for cleanup when the harness is dropped.
+    fn track_container(&self, handle: &ContainerHandle) {
+        if let Ok(mut containers) = self.created_containers.lock() {
+            containers.push(handle.id().0.clone());
+            debug!("Tracking container {} for cleanup", handle.id().0);
+        }
     }
 
     /// Run the access-point driver inside the AP container to fetch inventory.
@@ -668,6 +895,276 @@ impl ContainerHarness {
         // Do not error on non-zero exit code - return the result as-is
         handle.exec(&cmd)
     }
+
+    // ========================================================================
+    // Cleanup Methods
+    // ========================================================================
+
+    /// Clean up all resources created by this harness instance.
+    ///
+    /// This method removes all tracked containers and the network (if created by
+    /// this harness). It can be called explicitly before the harness is dropped.
+    ///
+    /// # Arguments
+    ///
+    /// * `force` - If true, force remove running containers
+    ///
+    /// # Returns
+    ///
+    /// A tuple of (container_result, network_removed) describing the cleanup.
+    pub fn cleanup(&self, force: bool) -> Result<(CleanupResult, bool)> {
+        info!(
+            "Cleaning up harness resources (force={}, network={})",
+            force, self.network.name
+        );
+
+        let mut result = CleanupResult::default();
+        let containers =
+            self.created_containers.lock().map_err(|e| anyhow!("lock error: {}", e))?;
+
+        for container_name in containers.iter() {
+            debug!("Cleaning up container: {}", container_name);
+            match ah_container_runtime::cleanup::force_remove_container(
+                &self.runtime,
+                container_name,
+            ) {
+                Ok(()) => {
+                    result.removed.push(container_name.clone());
+                }
+                Err(e) => {
+                    // Container may already be removed, that's okay
+                    if force {
+                        warn!("Failed to force remove container {}: {}", container_name, e);
+                        result.failed.push((container_name.clone(), e.to_string()));
+                    } else {
+                        debug!("Container {} may already be removed: {}", container_name, e);
+                        result.skipped.push(container_name.clone());
+                    }
+                }
+            }
+        }
+
+        // Clean up the network if we created it
+        let mut network_removed = false;
+        if self.network_created {
+            match cleanup_network(&self.runtime, &self.network.name, force) {
+                Ok(()) => {
+                    info!("Removed network: {}", self.network.name);
+                    network_removed = true;
+                }
+                Err(e) => {
+                    warn!("Failed to remove network {}: {}", self.network.name, e);
+                }
+            }
+        }
+
+        info!(
+            "Cleanup complete: {} containers removed, {} failed, {} skipped, network_removed={}",
+            result.removed.len(),
+            result.failed.len(),
+            result.skipped.len(),
+            network_removed
+        );
+
+        Ok((result, network_removed))
+    }
+
+    /// Get the current cleanup configuration.
+    pub fn cleanup_config(&self) -> &CleanupConfig {
+        &self.cleanup_config
+    }
+
+    /// List containers currently tracked for cleanup.
+    pub fn tracked_containers(&self) -> Vec<String> {
+        self.created_containers.lock().map(|guard| guard.clone()).unwrap_or_default()
+    }
+
+    /// Returns the underlying runtime for direct cleanup operations.
+    pub fn runtime(&self) -> &Runtime {
+        &self.runtime
+    }
+}
+
+/// Drop implementation for automatic cleanup.
+///
+/// When the harness is dropped, it will automatically clean up all created
+/// containers and networks (unless `no_cleanup_after` is set in the config).
+impl Drop for ContainerHarness {
+    fn drop(&mut self) {
+        if self.cleanup_config.no_cleanup_after {
+            info!(
+                "Skipping automatic cleanup (no_cleanup_after=true). Containers: {:?}",
+                self.tracked_containers()
+            );
+            return;
+        }
+
+        debug!("ContainerHarness dropped, performing automatic cleanup...");
+        match self.cleanup(self.cleanup_config.force_cleanup) {
+            Ok((result, network_removed)) => {
+                if !result.is_success() {
+                    warn!(
+                        "Automatic cleanup had failures: {} removed, {} failed",
+                        result.removed.len(),
+                        result.failed.len()
+                    );
+                } else {
+                    debug!(
+                        "Automatic cleanup complete: {} containers, network_removed={}",
+                        result.removed.len(),
+                        network_removed
+                    );
+                }
+            }
+            Err(e) => {
+                warn!("Automatic cleanup failed: {}", e);
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Standalone Cleanup Functions
+// ============================================================================
+
+/// Clean up all harbor-prefixed resources across all runtimes.
+///
+/// This is a convenience function that cleans up containers and networks
+/// created by the harbor test harness. It's useful for pre-test cleanup
+/// or manual garbage collection.
+///
+/// # Arguments
+///
+/// * `runtime` - The container runtime to use
+/// * `force` - If true, force remove running containers and networks with attached containers
+///
+/// # Returns
+///
+/// A tuple of (container_result, network_result) describing what was cleaned up.
+///
+/// # Example
+///
+/// ```ignore
+/// use ah_harness_containers::cleanup_all_harbor_resources;
+/// use ah_container_runtime::{Runtime, RuntimeKind};
+///
+/// let runtime = Runtime::new(RuntimeKind::Docker);
+/// let (containers, networks) = cleanup_all_harbor_resources(&runtime, true)?;
+/// println!("Cleaned up {} containers and {} networks", containers.removed.len(), networks.removed.len());
+/// ```
+pub fn cleanup_all_harbor_resources_harness(
+    runtime: &Runtime,
+    force: bool,
+) -> Result<(CleanupResult, NetworkCleanupResult)> {
+    cleanup_all_harbor_resources(runtime, force)
+}
+
+/// Clean up stale containers matching a prefix.
+///
+/// This function removes containers that are older than the specified maximum age
+/// and match the given name prefix.
+///
+/// # Arguments
+///
+/// * `runtime` - The container runtime to use
+/// * `prefix` - Name prefix to filter containers (e.g., "ah-")
+/// * `max_age` - Maximum age; containers older than this are removed
+///
+/// # Returns
+///
+/// A [`CleanupResult`] describing what was removed.
+pub fn cleanup_stale_containers_harness(
+    runtime: &Runtime,
+    prefix: &str,
+    max_age: Duration,
+) -> Result<CleanupResult> {
+    cleanup_stale_containers(runtime, prefix, max_age)
+}
+
+/// List all containers matching a prefix.
+///
+/// # Arguments
+///
+/// * `runtime` - The container runtime to query
+/// * `prefix` - Name prefix to filter containers (e.g., "ah-")
+/// * `include_stopped` - Whether to include stopped containers
+///
+/// # Returns
+///
+/// A vector of [`ContainerListEntry`] for matching containers.
+pub fn list_containers_harness(
+    runtime: &Runtime,
+    prefix: &str,
+    include_stopped: bool,
+) -> Result<Vec<ContainerListEntry>> {
+    list_containers(runtime, prefix, include_stopped)
+}
+
+/// List all networks with an optional prefix filter.
+///
+/// # Arguments
+///
+/// * `runtime` - The container runtime to query
+/// * `prefix` - Optional prefix to filter network names
+///
+/// # Returns
+///
+/// A vector of network names.
+pub fn list_networks_harness(runtime: &Runtime, prefix: Option<&str>) -> Result<Vec<String>> {
+    list_networks(runtime, prefix)
+}
+
+// ============================================================================
+// Internal Helper Functions
+// ============================================================================
+
+/// Perform pre-run cleanup based on configuration.
+fn perform_pre_cleanup(
+    runtime: &Runtime,
+    config: &CleanupConfig,
+) -> Result<(CleanupResult, NetworkCleanupResult)> {
+    info!(
+        "Performing pre-cleanup (prefix={}, max_age={:?})",
+        config.container_prefix, config.stale_max_age
+    );
+
+    // Clean up stale containers
+    let container_result = if config.force_cleanup {
+        // Force cleanup: remove all matching containers regardless of state
+        cleanup_stopped_containers(runtime, &config.container_prefix)?
+    } else {
+        // Normal cleanup: only remove stale containers
+        cleanup_stale_containers(runtime, &config.container_prefix, config.stale_max_age)?
+    };
+
+    // Clean up networks matching the prefix
+    let mut network_result = NetworkCleanupResult::default();
+    let networks = list_networks(runtime, Some(&config.network_prefix))?;
+
+    for network in networks {
+        // Check if the network has any containers attached
+        let attached = ah_container_runtime::cleanup::list_network_containers(runtime, &network)?;
+
+        if attached.is_empty() || config.force_cleanup {
+            match cleanup_network(runtime, &network, config.force_cleanup) {
+                Ok(()) => {
+                    network_result.removed.push(network);
+                }
+                Err(e) => {
+                    warn!("Failed to remove network {}: {}", network, e);
+                    network_result.failed.push((network, e.to_string()));
+                }
+            }
+        } else {
+            debug!(
+                "Skipping network {} with {} attached containers",
+                network,
+                attached.len()
+            );
+        }
+    }
+
+    Ok((container_result, network_result))
 }
 
 fn parse_first_json<T: serde::de::DeserializeOwned>(stdout: &str) -> Option<T> {
@@ -824,7 +1321,7 @@ mod tests {
             allow_egress: true,
             published_ports: vec![],
         };
-        let harness = ContainerHarness::new(
+        let mut harness = ContainerHarness::new(
             "demo",
             RuntimeKind::Docker,
             follower,
@@ -898,7 +1395,7 @@ mod tests {
             allow_egress: true,
             published_ports: vec![],
         };
-        let harness = ContainerHarness::new(
+        let mut harness = ContainerHarness::new(
             "demo-real",
             RuntimeKind::Docker,
             follower,
@@ -1025,7 +1522,7 @@ mod tests {
             published_ports: vec![],
         };
 
-        let harness = ContainerHarness::new(
+        let mut harness = ContainerHarness::new(
             "netfail-test",
             RuntimeKind::Docker,
             follower_image,
@@ -1184,7 +1681,7 @@ mod tests {
             published_ports: vec![],
         };
 
-        let harness = ContainerHarness::new(
+        let mut harness = ContainerHarness::new(
             "restart-test",
             RuntimeKind::Docker,
             follower_image,
