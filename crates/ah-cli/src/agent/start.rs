@@ -465,6 +465,12 @@ impl AgentStartArgs {
         // See: DS-159 — agent crash caused by env var leakage to `just test-rust`.
         std::env::remove_var("AH_TASK_MANAGER_SOCKET");
         std::env::remove_var("AH_SESSION_ID");
+        // AH_TMUX_SOCKET is set by the dashboard launcher to direct tmux operations to
+        // the correct named socket. If leaked to agent children (e.g. `just test-rust`),
+        // test code calling `best_effort_kill_all_ah_tmux_sessions()` or
+        // `take_exit_request()` would kill live agent panes on the production socket.
+        // See: DS-162 — agent SIGHUP caused by AH_TMUX_SOCKET leaking to test children.
+        std::env::remove_var("AH_TMUX_SOCKET");
 
         // Get the agent executor from the abstraction layer
         let agent: Box<dyn AgentExecutor> = match agent_software {

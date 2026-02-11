@@ -24,15 +24,16 @@ pub const DEFAULT_TMUX_SOCKET: &str = "agent-harbor";
 ///
 /// Resolution priority (first match wins):
 /// 1. `TMUX_TEST_SOCKET` — explicitly set by the test harness for per-test isolation.
-/// 2. `AH_TMUX_SOCKET` — user/launcher override (e.g. `ah-dev` for dev dashboards).
-/// 3. `NEXTEST` guard — when running inside cargo-nextest, use `ah-test-guard` to
+/// 2. `NEXTEST` guard — when running inside cargo-nextest, use `ah-test-guard` to
 ///    prevent test code from accidentally operating on a production tmux server.
+///    This MUST take priority over `AH_TMUX_SOCKET` because that variable leaks
+///    from the dashboard into agent child processes and their test suites. Without
+///    this guard, tests calling `best_effort_kill_all_ah_tmux_sessions()` would
+///    kill live agent panes on the production socket.
+/// 3. `AH_TMUX_SOCKET` — user/launcher override (e.g. `ah-dev` for dev dashboards).
 /// 4. [`DEFAULT_TMUX_SOCKET`] (`"agent-harbor"`) — the production default.
 pub fn resolve_tmux_socket() -> String {
     if let Ok(socket) = std::env::var("TMUX_TEST_SOCKET") {
-        return socket;
-    }
-    if let Ok(socket) = std::env::var("AH_TMUX_SOCKET") {
         return socket;
     }
     if std::env::var("NEXTEST").is_ok() {
@@ -41,6 +42,9 @@ pub fn resolve_tmux_socket() -> String {
              using isolated socket 'ah-test-guard' to protect production sessions"
         );
         return "ah-test-guard".to_string();
+    }
+    if let Ok(socket) = std::env::var("AH_TMUX_SOCKET") {
+        return socket;
     }
     DEFAULT_TMUX_SOCKET.to_string()
 }
