@@ -158,8 +158,14 @@ pub fn render(
         warn!("Failed to sync cursor style: {}", e);
     });
 
-    // Background fill with theme color
-    let bg = Paragraph::new("").style(Style::default().bg(theme.bg));
+    // Clear all cell content AND style first. The `Clear` widget calls
+    // `cell.reset()` on every cell, wiping both the character and the style.
+    // A plain `Paragraph::new("")` only sets the background style without
+    // clearing existing cell content, which causes stale characters from
+    // previous frames to bleed through (screen tearing).
+    frame.render_widget(Clear, size);
+    // Re-apply the background color on top of the cleared cells.
+    let bg = Block::default().style(Style::default().bg(theme.bg));
     frame.render_widget(bg, size);
 
     // Main layout (adaptive to terminal size)
@@ -414,6 +420,14 @@ fn render_tasks_grid(
     if area.height == 0 || area.width == 0 {
         return;
     }
+
+    // Clear the entire tasks area before rendering to prevent stale content
+    // in gap regions (H_GAP, V_GAP) and cells left over from layout
+    // transitions (e.g., draft card visibility toggling). Each card renders
+    // its own content on top, so this clear is purely preventive.
+    frame.render_widget(Clear, area);
+    let area_bg = Block::default().style(Style::default().bg(theme.bg));
+    frame.render_widget(area_bg, area);
 
     // Layout:
     // - Optional draft cards.
@@ -682,19 +696,41 @@ fn render_tasks_grid(
     }
 }
 
+/// Truncate `text` so its **display width** (not char count) fits within
+/// `max_width` terminal columns.  Wide characters (emoji, CJK) occupy 2
+/// columns each, so a naïve `chars().count()` check would undercount and
+/// allow content to overflow the intended cell width.
+///
+/// When truncation is needed the last visible position is replaced with `…`
+/// (1 column wide).
 fn truncate_to_width(text: &str, max_width: usize) -> String {
+    use unicode_width::UnicodeWidthChar;
+
     if max_width == 0 {
         return String::new();
     }
-    if text.chars().count() <= max_width {
+
+    // Fast path: measure the full string's display width first.
+    let total_width: usize = text.chars().map(|ch| ch.width().unwrap_or(0)).sum();
+    if total_width <= max_width {
         return text.to_string();
     }
+
     if max_width <= 1 {
         return "…".to_string();
     }
+
+    // Reserve 1 column for the ellipsis character.
+    let budget = max_width.saturating_sub(1);
     let mut out = String::new();
-    for ch in text.chars().take(max_width.saturating_sub(1)) {
+    let mut used = 0usize;
+    for ch in text.chars() {
+        let w = ch.width().unwrap_or(0);
+        if used + w > budget {
+            break;
+        }
         out.push(ch);
+        used += w;
     }
     out.push('…');
     out

@@ -16,8 +16,13 @@ use ratatui::buffer::Buffer;
 
 /// Standard viewport dimensions exercised by rendering tests.
 /// Each tuple is `(width, height)`.
+///
+/// Includes real-world sizes observed in production dashboards:
+/// - `(160, 40)` – common 1080p tmux split
+/// - `(188, 45)` – full 4K tmux pane (the live dashboard size that exposed artifacts)
 #[allow(dead_code)]
-pub const DASHBOARD_VIEWPORTS: &[(u16, u16)] = &[(80, 24), (100, 28), (120, 32)];
+pub const DASHBOARD_VIEWPORTS: &[(u16, u16)] =
+    &[(80, 24), (100, 28), (120, 32), (160, 40), (188, 45)];
 
 /// Render the dashboard into a [`Buffer`] using a fresh [`ViewCache`].
 ///
@@ -55,6 +60,60 @@ pub fn render_dashboard_buffer_with_cache(
         .expect("render");
 
     terminal.backend().buffer().clone()
+}
+
+/// A persistent terminal wrapper that keeps its internal double-buffer across
+/// multiple `draw()` calls, exercising ratatui's diff mechanism.
+///
+/// The real dashboard event loop uses a single `Terminal` for its entire
+/// lifetime — every `draw()` after the first only re-sends cells that changed
+/// between frames.  Creating a fresh `Terminal` per render (as the simpler
+/// helpers above do) bypasses this diff logic entirely, so bugs where stale
+/// cells survive a partial frame update are invisible.
+///
+/// Use [`PersistentTerminal::draw`] to render, and [`PersistentTerminal::buffer`]
+/// to obtain the current buffer for invariant checks.
+#[allow(dead_code)]
+pub struct PersistentTerminal {
+    terminal: Terminal<TestBackend>,
+    cache: ViewCache,
+}
+
+#[allow(dead_code)]
+impl PersistentTerminal {
+    /// Create a new persistent terminal with the given viewport dimensions.
+    pub fn new(width: u16, height: u16) -> Self {
+        let terminal = Terminal::new(TestBackend::new(width, height)).expect("terminal");
+        Self {
+            terminal,
+            cache: ViewCache::default(),
+        }
+    }
+
+    /// Draw the dashboard into the persistent terminal, exercising the
+    /// buffer diff path on all calls after the first.
+    pub fn draw(&mut self, view_model: &mut ViewModel, theme: &Theme) {
+        let cache = &mut self.cache;
+        let mut hits = HitTestRegistry::<MouseAction>::new();
+        self.terminal
+            .draw(|f| render(f, view_model, cache, &mut hits, theme))
+            .expect("render");
+    }
+
+    /// Return a snapshot of the current terminal buffer.
+    pub fn buffer(&self) -> Buffer {
+        self.terminal.backend().buffer().clone()
+    }
+
+    /// Return the viewport width.
+    pub fn width(&self) -> u16 {
+        self.terminal.size().expect("size").width
+    }
+
+    /// Return the viewport height.
+    pub fn height(&self) -> u16 {
+        self.terminal.size().expect("size").height
+    }
 }
 
 /// Wrap the buffer contents in a Unicode box-drawing frame for human-readable
