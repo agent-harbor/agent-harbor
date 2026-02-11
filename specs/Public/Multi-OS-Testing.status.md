@@ -118,13 +118,17 @@ This status file tracks implementation progress for the Multi‑OS Testing and r
   - Path-mapping seeds and mounts that mirror eventual sandbox profile needs (binaries + repo bind into containers; `/nix/store` RO passthrough when available).
 - **Verification**
   - [x] Container scenario (Docker): build base images, create `harbor0` bridge, enroll two followers, `fleetctl exec --all echo ok` returns two host results.
-  - [ ] Network failure test: stop one follower mid-run → per-host failure, aggregate non-zero, others succeed.
-  - [ ] Restart test: follower restart triggers re-enroll and refreshed inventory within timeout.
+  - [x] Network failure test: stop one follower mid-run → per-host failure, aggregate non-zero, others succeed.
+  - [x] Restart test: follower restart triggers re-enroll and refreshed inventory within timeout.
 - **Implementation Details**
   - Implemented `ah-container-runtime` with Docker backend (Podman-compatible CLI) plus Incus type stubs; supports image ensure, bridge ensure, container start/stop, bind/tmpfs mounts, port publishing, and `/nix/store` passthrough detection.
   - `ah-harness-containers` now copies `ah-access-pointd`, `ah-followerd`, and `ah-fleetctl` into a temp `artifacts/` dir, bind-mounts it at `/artifacts`, and bind-mounts the harness workdir at `/repo` so `.agents/config.toml` is visible to the access point.
   - Robust NDJSON parsing skips structured log lines when reading enrollment, inventory, and exec outcomes; helper tolerates extra logging noise from the drivers.
   - Docker test harness builds images from `tests/fleet-container-harness/docker/`, provisions the shared `harbor0` bridge, launches one AP + two followers, enrolls both, and asserts run-everywhere results; gated by `AH_CONTAINER_TESTS=1`.
+  - Added `stop()` method to `ContainerHandle` for stopping containers without removing them (supports restart scenarios).
+  - Implemented `container_network_failure_partial_results` test: starts 3 followers, stops one mid-run, verifies per-host failure detection, non-zero aggregate exit code, and preserved successful results.
+  - Implemented `container_follower_restart_re_enrolls` test: stops follower container, restarts it, re-enrolls, verifies inventory refresh and successful command execution post-restart.
+  - Added `exec_run_allow_failure()` helper that tolerates non-zero exit codes for partial failure scenarios.
 - **Key Source Files**
   - `crates/ah-container-runtime/src/lib.rs`
   - `crates/ah-harness-containers/src/lib.rs`
@@ -211,14 +215,16 @@ M4.1 (Real Execution Layer)
   - E2E test: build containers, enroll 2 followers, dispatch `whoami`, verify output matches container user.
 - **Verification**
   - [x] Container E2E test: `container_scenario_real_exec` — real command execution in containers (gated by `AH_CONTAINER_TESTS=1`).
-  - [ ] Network failure test: stop one container mid-run → per-host failure, aggregate non-zero.
-  - [ ] Restart test: follower container restart triggers re-enroll and refreshed inventory.
+  - [x] Network failure test: stop one container mid-run → per-host failure, aggregate non-zero.
+  - [x] Restart test: follower container restart triggers re-enroll and refreshed inventory.
 - **Implementation Details**
   - Added `real_exec` field to `ExecSelector` with `all_real()` and `with_real_exec()` methods.
   - Updated `exec_run` to pass `--real-exec` or `--mock-exec=true` based on the flag.
   - Test verifies real command output and absence of mock indicators.
+  - Implemented `container_network_failure_partial_results` test using real execution: 3 followers enrolled, one stopped mid-run, verifies partial failure detection with non-zero aggregate and preserved successful results.
+  - Implemented `container_follower_restart_re_enrolls` test using real execution: follower stop/restart cycle with re-enrollment verification and post-restart command execution validation.
 - **Key Source Files**
-  - `crates/ah-harness-containers/src/lib.rs` — `ExecSelector::all_real()`, `container_scenario_real_exec` test
+  - `crates/ah-harness-containers/src/lib.rs` — `ExecSelector::all_real()`, `container_scenario_real_exec` test, `container_network_failure_partial_results` test, `container_follower_restart_re_enrolls` test
 
 ### M4.4 — Mutagen Sync Integration ✅
 
