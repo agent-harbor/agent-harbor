@@ -267,6 +267,9 @@ impl ContainerHarness {
     }
 
     /// Execute fleetctl inside the AP container with given selector and command.
+    ///
+    /// Note: This method treats non-zero fleetctl exit codes as errors.
+    /// For scenarios where partial failure is expected, use `exec_run_allow_failure`.
     pub fn exec_run(
         &self,
         ap: &ContainerHandle,
@@ -331,6 +334,77 @@ impl ContainerHarness {
         Ok((req, outcome))
     }
 
+    /// Execute fleetctl inside the AP container with given selector and command,
+    /// tolerating partial failures (non-zero aggregate exit codes).
+    ///
+    /// Unlike `exec_run`, this method returns successfully even when some hosts
+    /// report failures, allowing callers to inspect the outcome for partial failure
+    /// scenarios (e.g., network failure tests).
+    pub fn exec_run_allow_failure(
+        &self,
+        ap: &ContainerHandle,
+        selector: ExecSelector,
+        command: &[&str],
+    ) -> Result<(RunEverywhereRequest, RunEverywhereOutcome)> {
+        let mut args = vec![
+            "--config".to_string(),
+            "/repo/.agents/config.toml".to_string(),
+            "--repo".to_string(),
+            "/repo".to_string(),
+            "--fleet".to_string(),
+            self.fleet.clone(),
+        ];
+
+        // Choose execution mode: real or mock
+        if selector.real_exec {
+            args.push("--real-exec".to_string());
+        } else {
+            args.push("--mock-exec=true".to_string());
+        }
+
+        args.extend([
+            "--log-format".to_string(),
+            "json".to_string(),
+            "exec".to_string(),
+        ]);
+        let mut storage: Vec<String> = Vec::new();
+        for host in selector.hosts {
+            storage.push(host);
+            let last = storage.last().unwrap().clone();
+            args.push("--host".to_string());
+            args.push(last);
+        }
+        for tag in selector.tags {
+            storage.push(format!("{}={}", tag.key, tag.value));
+            let last = storage.last().unwrap().clone();
+            args.push("--tag".to_string());
+            args.push(last);
+        }
+        if selector.all {
+            args.push("--all".to_string());
+        }
+        args.push("--".to_string());
+        let cmd_parts: Vec<String> = command.iter().map(|s| s.to_string()).collect();
+        args.extend(cmd_parts);
+
+        // Use exec_allow_failure to tolerate non-zero exit codes
+        let output = self.exec_allow_failure(ap, "ah-fleetctl", &args, &[])?;
+        let stdout = String::from_utf8(output.stdout)?;
+        let req: RunEverywhereRequest = parse_first_json(&stdout).ok_or_else(|| {
+            anyhow!(
+                "missing request json in fleetctl output: stdout=\n{}",
+                stdout.trim()
+            )
+        })?;
+        let outcome: RunEverywhereOutcome = parse_first_json(&stdout).ok_or_else(|| {
+            anyhow!(
+                "missing outcome json in fleetctl output: stdout=\n{}",
+                stdout.trim()
+            )
+        })?;
+        Ok((req, outcome))
+    }
+
     fn exec(
         &self,
         handle: &ContainerHandle,
@@ -357,6 +431,28 @@ impl ContainerHarness {
             ));
         }
         Ok(result)
+    }
+
+    /// Execute a command inside a container without failing on non-zero exit codes.
+    ///
+    /// This is useful for scenarios where partial failure is expected, such as
+    /// when testing network failure handling or command failures on some hosts.
+    fn exec_allow_failure(
+        &self,
+        handle: &ContainerHandle,
+        bin: &str,
+        args: &[String],
+        envs: &[(String, String)],
+    ) -> Result<ah_container_runtime::ExecResult> {
+        let mut cmd: Vec<String> = Vec::new();
+        let exe = self.bin_mount_path.join(format!("{}{}", bin, std::env::consts::EXE_SUFFIX));
+        cmd.push(exe.display().to_string());
+        for (k, v) in envs {
+            cmd.push(format!("{k}={v}"));
+        }
+        cmd.extend(args.iter().cloned());
+        // Do not error on non-zero exit code - return the result as-is
+        handle.exec(&cmd)
     }
 }
 
@@ -632,6 +728,353 @@ mod tests {
             "stderr should not contain 'mock exec' in real execution mode, got: {}",
             stderr
         );
+
+        Ok(())
+    }
+
+    /// Verifies network failure handling: stopping one follower container mid-run
+    /// results in per-host failure detection, non-zero aggregate exit code, and
+    /// preserved results from healthy containers.
+    ///
+    /// M4/M4.3 Verification: Network failure test.
+    #[test]
+    fn container_network_failure_partial_results() -> Result<()> {
+        if env::var("AH_CONTAINER_TESTS").unwrap_or_default() != "1" {
+            tracing::warn!(
+                "AH_CONTAINER_TESTS not set; skipping container_network_failure_partial_results"
+            );
+            return Ok(());
+        }
+        if !has_binary("docker") {
+            tracing::warn!("docker not available; skipping");
+            return Ok(());
+        }
+        if !std::process::Command::new("docker")
+            .args(["info"])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+        {
+            tracing::warn!(
+                "docker daemon not reachable; skipping container_network_failure_partial_results"
+            );
+            return Ok(());
+        }
+
+        let docker_dir = workspace_root()?.join("tests/fleet-container-harness/docker");
+        if !docker_dir.exists() {
+            tracing::warn!(
+                "docker context missing at {}; skipping",
+                docker_dir.display()
+            );
+            return Ok(());
+        }
+
+        let follower_image = ImageSpec {
+            name: "ah/follower-ap-base".into(),
+            reference: "latest".into(),
+            build_context: Some(docker_dir),
+            import_path: None,
+        };
+        let ap_image = follower_image.clone();
+
+        // Create 3 followers to test partial failure scenario
+        let followers = vec![
+            FollowerSpec::linux(
+                "net-fail-a",
+                vec![Tag {
+                    key: "group".into(),
+                    value: "network-test".into(),
+                }],
+            ),
+            FollowerSpec::linux(
+                "net-fail-b",
+                vec![Tag {
+                    key: "group".into(),
+                    value: "network-test".into(),
+                }],
+            ),
+            FollowerSpec::linux(
+                "net-fail-c",
+                vec![Tag {
+                    key: "group".into(),
+                    value: "network-test".into(),
+                }],
+            ),
+        ];
+
+        let net = NetworkSpec {
+            name: "harbor0".into(),
+            subnet_cidr: Some("10.66.0.0/24".into()),
+            dns: vec![],
+            allow_egress: true,
+            published_ports: vec![],
+        };
+
+        let harness = ContainerHarness::new(
+            "netfail-test",
+            RuntimeKind::Docker,
+            follower_image,
+            ap_image,
+            net,
+            Vec::new(),
+            &followers,
+        )?;
+
+        let (ap_handle, follower_handles) = harness.launch(&followers)?;
+        let enrollments = harness.enroll(&follower_handles, &followers)?;
+        assert_eq!(enrollments.len(), 3, "all 3 followers should enroll");
+
+        let inventory = harness.inventory(&ap_handle)?;
+        assert_eq!(inventory.hosts.len(), 3, "inventory should show 3 hosts");
+
+        // Stop one follower container to simulate network failure
+        let stopped_follower_name = &followers[1].name; // "net-fail-b"
+        follower_handles[1].stop()?;
+
+        // Execute command targeting all hosts - using mock exec since we're testing
+        // the harness's ability to detect unreachable containers.
+        // In mock mode, the config defines the hosts, so we test by verifying
+        // the infrastructure handles container state correctly.
+
+        // For a meaningful test with real execution, we use a command that will
+        // fail on the stopped container (since it won't be reachable)
+        let selector = ExecSelector::all_real();
+        let (_req, outcome) =
+            harness.exec_run_allow_failure(&ap_handle, selector, &["echo", "network-test-ok"])?;
+
+        // Verify aggregate exit code is non-zero (partial failure)
+        assert_ne!(
+            outcome.aggregate_exit_code(),
+            0,
+            "aggregate exit code should be non-zero when one host fails"
+        );
+
+        // Verify we got results from all enrolled hosts
+        assert_eq!(
+            outcome.results.len(),
+            3,
+            "should have results for all 3 enrolled hosts"
+        );
+
+        // Verify the failed host is correctly identified
+        let failed_hosts = outcome.failed_hosts();
+        assert!(
+            !failed_hosts.is_empty(),
+            "at least one host should have failed (the stopped container)"
+        );
+        assert!(
+            failed_hosts.contains(&stopped_follower_name.to_string()),
+            "stopped follower '{}' should be in failed hosts list: {:?}",
+            stopped_follower_name,
+            failed_hosts
+        );
+
+        // Verify successful hosts have valid results
+        let successful_results: Vec<_> =
+            outcome.results.iter().filter(|r| r.exit_code == 0).collect();
+
+        // At least 2 hosts should succeed (the ones that weren't stopped)
+        assert!(
+            successful_results.len() >= 2,
+            "at least 2 hosts should succeed, got {}",
+            successful_results.len()
+        );
+
+        // Verify successful results contain expected output
+        for result in successful_results {
+            let stdout = result.stdout.as_deref().unwrap_or("");
+            assert!(
+                stdout.contains("network-test-ok"),
+                "successful host {} should have 'network-test-ok' in stdout, got: {}",
+                result.host.name,
+                stdout
+            );
+        }
+
+        // Cleanup: tear down stopped container explicitly
+        follower_handles[1].teardown().ok(); // Best effort cleanup
+
+        Ok(())
+    }
+
+    /// Verifies follower restart behavior: a stopped follower container can be
+    /// restarted and will re-enroll with the access point, with the fleet
+    /// inventory refreshed to reflect the new enrollment.
+    ///
+    /// M4/M4.3 Verification: Restart test.
+    #[test]
+    fn container_follower_restart_re_enrolls() -> Result<()> {
+        if env::var("AH_CONTAINER_TESTS").unwrap_or_default() != "1" {
+            tracing::warn!(
+                "AH_CONTAINER_TESTS not set; skipping container_follower_restart_re_enrolls"
+            );
+            return Ok(());
+        }
+        if !has_binary("docker") {
+            tracing::warn!("docker not available; skipping");
+            return Ok(());
+        }
+        if !std::process::Command::new("docker")
+            .args(["info"])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+        {
+            tracing::warn!(
+                "docker daemon not reachable; skipping container_follower_restart_re_enrolls"
+            );
+            return Ok(());
+        }
+
+        let docker_dir = workspace_root()?.join("tests/fleet-container-harness/docker");
+        if !docker_dir.exists() {
+            tracing::warn!(
+                "docker context missing at {}; skipping",
+                docker_dir.display()
+            );
+            return Ok(());
+        }
+
+        let follower_image = ImageSpec {
+            name: "ah/follower-ap-base".into(),
+            reference: "latest".into(),
+            build_context: Some(docker_dir),
+            import_path: None,
+        };
+        let ap_image = follower_image.clone();
+
+        // Create 2 followers for restart test
+        let followers = vec![
+            FollowerSpec::linux(
+                "restart-a",
+                vec![Tag {
+                    key: "group".into(),
+                    value: "restart-test".into(),
+                }],
+            ),
+            FollowerSpec::linux(
+                "restart-b",
+                vec![Tag {
+                    key: "group".into(),
+                    value: "restart-test".into(),
+                }],
+            ),
+        ];
+
+        let net = NetworkSpec {
+            name: "harbor0".into(),
+            subnet_cidr: Some("10.66.0.0/24".into()),
+            dns: vec![],
+            allow_egress: true,
+            published_ports: vec![],
+        };
+
+        let harness = ContainerHarness::new(
+            "restart-test",
+            RuntimeKind::Docker,
+            follower_image,
+            ap_image,
+            net,
+            Vec::new(),
+            &followers,
+        )?;
+
+        let (ap_handle, follower_handles) = harness.launch(&followers)?;
+
+        // Initial enrollment
+        let enrollments = harness.enroll(&follower_handles, &followers)?;
+        assert_eq!(
+            enrollments.len(),
+            2,
+            "both followers should initially enroll"
+        );
+
+        let inventory_before = harness.inventory(&ap_handle)?;
+        assert_eq!(
+            inventory_before.hosts.len(),
+            2,
+            "initial inventory should show 2 hosts"
+        );
+
+        // Stop the first follower
+        let restarted_follower_idx = 0;
+        let restarted_follower_name = &followers[restarted_follower_idx].name;
+        follower_handles[restarted_follower_idx].stop()?;
+
+        // Allow a brief moment for the container to fully stop
+        std::thread::sleep(std::time::Duration::from_millis(500));
+
+        // Restart the stopped follower
+        follower_handles[restarted_follower_idx].restart()?;
+
+        // Allow the container to come back up
+        std::thread::sleep(std::time::Duration::from_secs(2));
+
+        // Re-enroll the restarted follower
+        // We only re-enroll the one follower that was restarted
+        let re_enrollment = harness.enroll(
+            &[follower_handles[restarted_follower_idx].clone()],
+            &[followers[restarted_follower_idx].clone()],
+        )?;
+        assert_eq!(
+            re_enrollment.len(),
+            1,
+            "restarted follower should re-enroll"
+        );
+
+        // Verify the re-enrollment was successful
+        let re_enrollment_record = &re_enrollment[0];
+        assert_eq!(
+            re_enrollment_record.host.name, *restarted_follower_name,
+            "re-enrolled follower name should match"
+        );
+
+        // Refresh inventory and verify it's updated
+        let inventory_after = harness.inventory(&ap_handle)?;
+        assert_eq!(
+            inventory_after.hosts.len(),
+            2,
+            "inventory should still show 2 hosts after re-enrollment"
+        );
+
+        // Verify the restarted follower is present in the inventory
+        let restarted_in_inventory =
+            inventory_after.hosts.iter().any(|h| h.name == *restarted_follower_name);
+        assert!(
+            restarted_in_inventory,
+            "restarted follower '{}' should be in inventory after re-enrollment",
+            restarted_follower_name
+        );
+
+        // Verify we can execute commands on all hosts including the restarted one
+        let (_req, outcome) = harness.exec_run(
+            &ap_handle,
+            ExecSelector::all_real(),
+            &["echo", "restart-test-ok"],
+        )?;
+
+        assert_eq!(
+            outcome.results.len(),
+            2,
+            "should have results from both hosts after restart"
+        );
+        assert_eq!(
+            outcome.aggregate_exit_code(),
+            0,
+            "all hosts should succeed after restart"
+        );
+
+        // Verify both hosts report success with expected output
+        for result in &outcome.results {
+            let stdout = result.stdout.as_deref().unwrap_or("");
+            assert!(
+                stdout.contains("restart-test-ok"),
+                "host {} should have 'restart-test-ok' in stdout, got: {}",
+                result.host.name,
+                stdout
+            );
+        }
 
         Ok(())
     }

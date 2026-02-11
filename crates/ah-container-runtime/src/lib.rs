@@ -218,6 +218,11 @@ impl ContainerHandle {
         restart_container(&self.runtime, &self.id)
     }
 
+    /// Stop the container without removing it (can be restarted later).
+    pub fn stop(&self) -> Result<()> {
+        stop_container(&self.runtime, &self.id)
+    }
+
     /// Stream logs; currently unimplemented.
     pub fn logs(&self) -> Result<()> {
         logs_container(&self.runtime, &self.id)
@@ -684,6 +689,16 @@ fn restart_container(kind: &RuntimeKind, id: &ContainerId) -> Result<()> {
     let status = Command::new(bin).args(["restart", &id.0]).status()?;
     if !status.success() {
         bail!("{bin} restart failed")
+    }
+    Ok(())
+}
+
+fn stop_container(kind: &RuntimeKind, id: &ContainerId) -> Result<()> {
+    let bin = ensure_available(*kind)?;
+    // Note: `docker stop`, `podman stop`, and `incus stop` all use the same syntax
+    let status = Command::new(bin).args(["stop", &id.0]).status()?;
+    if !status.success() {
+        bail!("{bin} stop failed")
     }
     Ok(())
 }
