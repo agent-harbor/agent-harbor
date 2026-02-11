@@ -110,7 +110,7 @@ This status file tracks implementation progress for the Multi‑OS Testing and r
 - **Outstanding Tasks**
   - [ ] Extend harness to cover non-Linux adapters once container/VM harnesses (M4/M5) deliver platform mappings.
 
-## M4 — Simulation Harness (Containers: incus/docker) 🚧
+## M4 — Simulation Harness (Containers: incus/docker) ✅
 
 - **Deliverables**
   - Shared container runtime crate (`ah-container-runtime`) abstracting Docker/Podman/Incus image management, network/volume planning, resource limits, and exposing handles for exec/copy/logs to support both test harnesses and future sandbox/devcontainer profiles.
@@ -130,15 +130,17 @@ This status file tracks implementation progress for the Multi‑OS Testing and r
   - Implemented `container_follower_restart_re_enrolls` test: stops follower container, restarts it, re-enrolls, verifies inventory refresh and successful command execution post-restart.
   - Added `exec_run_allow_failure()` helper that tolerates non-zero exit codes for partial failure scenarios.
 - **Key Source Files**
-  - `crates/ah-container-runtime/src/lib.rs`
-  - `crates/ah-harness-containers/src/lib.rs`
+  - `crates/ah-container-runtime/src/lib.rs` — Container runtime abstraction with Docker and Incus backends
+  - `crates/ah-container-runtime/src/path_mapping.rs` — PathMappingConfig, ContainerOs, per-OS defaults
+  - `crates/ah-container-runtime/src/cleanup.rs` — Container/network cleanup utilities, CleanupResult
+  - `crates/ah-harness-containers/src/lib.rs` — CleanupConfig, with_path_mapping(), Drop cleanup
   - `tests/fleet-container-harness/docker/Dockerfile`
   - `tests/fleet-container-harness` (fixtures and context)
 - **Outstanding Tasks**
-  - [ ] Incus backend: image import, profile/bridge creation, cloud-init for host keys; parity with Docker path.
+  - [x] Incus backend: image import, profile/bridge creation, cloud-init for host keys; parity with Docker path (commit 12a5ad05).
   - [x] Failure/restart scenarios and log-per-test wiring for container harness tests.
-  - [ ] Path-mapping configuration for upcoming sync/sandbox profiles (align with `Sandbox-Profiles.md`).
-  - [ ] Container cleanup/GC utilities to avoid harbor0 congestion across repeated runs.
+  - [x] Path-mapping configuration for upcoming sync/sandbox profiles (commit 2916ac5b: `PathMappingConfig` with per-OS defaults aligned with `ah-mutagen-sync`).
+  - [x] Container cleanup/GC utilities to avoid harbor0 congestion across repeated runs (commit 89aaf26a: cleanup module with `CleanupConfig`, `cleanup_stale_containers`, `prune_networks`).
 
 ## M4.1–M4.6 — Real Execution Layer + E2E Validation 🚧
 
@@ -624,7 +626,7 @@ M5A is the foundation. M5B/M5C and M5D/M5E can proceed in parallel after M5A. M5
   - `crates/ah-cli/tests/ssh_over_connect_e2e_test.rs` — E2E dispatch and aggregation tests
   - `crates/ah-domain-types/src/multi_os.rs` — `TargetSelector`, `RunEverywhereOutcome`, `FleetHost`
 
-## M8 — Real SSH + Mutagen Sync + FsSnapshot Fence 🚧
+## M8 — Real SSH + Mutagen Sync + FsSnapshot Fence ✅
 
 - **Deliverables**
   - Upgrade `ah-ssh-bridge` to real ControlMaster SSH; extend `ah-mutagen-project` to run real `mutagen project start/flush`; integrate with FsSnapshot provider selection.
@@ -647,12 +649,15 @@ M5A is the foundation. M5B/M5C and M5D/M5E can proceed in parallel after M5A. M5
   - `crates/ah-mutagen-sync/src/project.rs` — MutagenProject lifecycle (start/flush/terminate)
   - `crates/ah-mutagen-sync/src/config.rs` — `default_remote_path()` per-OS path mapping
   - `crates/ah-mutagen-sync/src/error.rs` — `MutagenSyncError::FlushTimeout` with actionable message
+  - `crates/ah-mutagen-sync/src/fenced_sync.rs` — FencedSyncConfig, FencedSyncManager, provider detection
+  - `crates/ah-ssh-bridge/src/real_ssh.rs` — `RealSshBridge` with ControlMaster integration
+  - `crates/ah-ssh-bridge/tests/real_ssh_integration.rs` — 9 real SSH integration tests
 - **Outstanding Tasks**
-  - [ ] Upgrade `ah-ssh-bridge` to use real SSH ControlMaster for production use (tests use mock/local execution).
-  - [ ] Integrate FsSnapshot provider selection with fence mechanism.
-  - [ ] Add real SSH integration tests (gated by `AH_SSH_TESTS=1`).
+  - [x] Upgrade `ah-ssh-bridge` to use real SSH ControlMaster for production use (commit e2b2d4aa: `RealSshBridge` with ControlMaster integration).
+  - [x] Integrate FsSnapshot provider selection with fence mechanism (commit 2d8cb023: `FencedSyncConfig`, `FencedSyncManager`, provider auto-detection ZFS > Btrfs > Git).
+  - [x] Add real SSH integration tests (commit 6df7716a: 9 tests gated by `AH_SSH_TESTS=1` covering ControlMaster lifecycle, RTT probing, error handling).
 
-## M9 — Observability & REST Surfacing 🚧
+## M9 — Observability & REST Surfacing ✅
 
 - **Deliverables**
   - REST endpoints `/api/v1/sessions/{id}/info` and SSE stream relaying `fence*`, `host*`, `connect.path.*` events; per-host log/artifact metadata for run-everywhere.
@@ -674,12 +679,17 @@ M5A is the foundation. M5B/M5C and M5D/M5E can proceed in parallel after M5A. M5
   - Backpressure tests verify SSE endpoint supports client disconnect/reconnect and multiple concurrent clients without interference.
 - **Key Source Files**
   - `crates/ah-rest-server/tests/m9_observability_tests.rs` — M9 verification tests (14 tests)
+  - `crates/ah-rest-server/tests/m9_sse_e2e_tests.rs` — SSE E2E tests (6 tests for fence/path events)
   - `crates/ah-rest-server/src/handlers/sessions.rs` — Session info and events endpoints
   - `crates/ah-rest-server/src/auth.rs` — JWT validation with rustls/ring crypto
   - `crates/ah-rest-api-contract/src/types.rs` — SessionInfoResponse, SessionEvent, FleetInfo types
+  - `crates/ah-cli/src/agent/status.rs` — `ah agent status` command with --json and --follow support
+  - `crates/ah-tui/src/view_model/fleet_status.rs` — FleetStatusViewModel, session/fence/host view models
+  - `crates/ah-tui/src/view/fleet_status_view.rs` — TUI rendering for fleet status display
 - **Outstanding Tasks**
-  - [ ] CLI/TUI wiring to display fence status and per-host summaries (read-only mode).
-  - [ ] Full E2E integration test with real SSE event stream containing fence and path fixation events.
+  - [x] CLI wiring to display fence status and per-host summaries (commit 77091be3: `ah agent status` command).
+  - [x] TUI wiring to display fence status and per-host summaries (commit bfeade16: `FleetStatusViewModel`, `fleet_status_view` with 25 tests).
+  - [x] Full E2E integration test with real SSE event stream (commit 5cde87fb: 6 tests covering fence events, path fixation, reconnection, timestamp ordering).
 
 ## M11 — Unified CLI Integration (ah agent fleet services) ✅
 
