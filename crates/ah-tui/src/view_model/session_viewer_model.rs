@@ -1118,12 +1118,15 @@ impl SessionViewerViewModel {
         // even if they are conceptually empty
         let total_lines = (effective_scroll_offset + viewport_height).max(total_lines_in_memory);
 
-        // Recalculate effective_scroll_offset now that we know total_lines
+        // Recalculate effective_scroll_offset now that we know total_lines.
+        // Clamp to prevent overscroll: the user should never be able to scroll
+        // past the first line of content (offset 0) or beyond the last line.
+        let max_scroll = total_lines_in_memory.saturating_sub(viewport_height);
         let effective_scroll_offset = if self.auto_follow && !self.task_entry_visible {
             // Auto-follow: show the last viewport_height lines
             total_lines.saturating_sub(viewport_height)
         } else {
-            self.scroll_offset.as_usize()
+            self.scroll_offset.as_usize().min(max_scroll)
         };
 
         // Get the task entry line position if we're in inline mode
