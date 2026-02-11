@@ -1102,25 +1102,17 @@ impl SessionViewerViewModel {
     pub fn get_display_structure(&mut self) -> DisplayStructure {
         let viewport_height = self.display_rows() as usize;
 
-        // Determine the effective scroll offset, applying auto-follow if enabled
-        // For initial calculation, assume we have enough lines
-        let effective_scroll_offset = if self.auto_follow && !self.task_entry_visible {
-            // Auto-follow: show the last viewport_height lines
-            // Assume we have at least viewport_height lines for auto-follow
-            viewport_height.saturating_sub(viewport_height)
-        } else {
-            self.scroll_offset.as_usize()
-        };
-
         let recording_state = self.recording_terminal_state.borrow();
         let total_lines_in_memory = recording_state.total_output_lines_in_memory();
-        // For display purposes, we need to show at least enough lines to fill the viewport
-        // even if they are conceptually empty
-        let total_lines = (effective_scroll_offset + viewport_height).max(total_lines_in_memory);
 
-        // Recalculate effective_scroll_offset now that we know total_lines.
-        // Clamp to prevent overscroll: the user should never be able to scroll
-        // past the first line of content (offset 0) or beyond the last line.
+        // Total lines for display: use the actual content size, padded to fill
+        // the viewport when content is shorter than one screen. Never inflate
+        // beyond content bounds — the old formula
+        //   (scroll_offset + viewport_height).max(total_lines_in_memory)
+        // created phantom lines that caused overscroll.
+        let total_lines = total_lines_in_memory.max(viewport_height);
+
+        // Compute effective scroll offset, clamped to valid content bounds.
         let max_scroll = total_lines_in_memory.saturating_sub(viewport_height);
         let effective_scroll_offset = if self.auto_follow && !self.task_entry_visible {
             // Auto-follow: show the last viewport_height lines

@@ -33,6 +33,7 @@ use std::collections::VecDeque;
 use std::env;
 use std::future;
 use std::io::Write;
+use std::mem::ManuallyDrop;
 use std::sync::Mutex;
 // no std::os::fd items needed currently
 use std::path::PathBuf;
@@ -1030,7 +1031,13 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
             .map_err(|e| anyhow::anyhow!("Failed to setup terminal: {}", e))?;
         let backend = ratatui::backend::CrosstermBackend::new(std::io::stdout());
         debug!("Creating terminal");
-        let terminal = ratatui::Terminal::new(backend)?;
+        // Wrap in ManuallyDrop to prevent ratatui's Terminal::drop() from running.
+        // The Drop impl calls show_cursor() which can fail when stdout is closed
+        // (tmux killed the pane), then eprintln!() panics because stderr is also
+        // closed. This causes SIGABRT in agent record processes during batch
+        // session shutdown. We handle terminal cleanup ourselves via
+        // cleanup_terminal() which uses `let _ =` to silently ignore I/O errors.
+        let terminal = ManuallyDrop::new(ratatui::Terminal::new(backend)?);
 
         Some((view_model, viewer_config, terminal))
     } else {
@@ -1627,12 +1634,16 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
     info!("Finalizing recording");
     session.finalize().await.context("Failed to finalize recording")?;
 
-    // Viewer cleanup is handled automatically when it goes out of scope
+    // Drop the viewer setup BEFORE cleanup_terminal(). The Terminal is wrapped
+    // in ManuallyDrop so its Drop (which can panic when stdout is closed) never
+    // runs. We rely on cleanup_terminal() for all terminal state restoration.
+    drop(viewer_setup);
 
     // Clean up IPC temp directory (only if it was created)
     drop(ipc_temp_dir);
 
-    // Clean up terminal state
+    // Clean up terminal state (uses `let _ =` to silently handle I/O errors
+    // when stdout/stderr are already closed, e.g. tmux pane killed).
     if !args.headless {
         terminal::cleanup_terminal();
     }
@@ -2064,7 +2075,10 @@ mod paste_payload_tests {
 
         // ESC[200~ = 6 bytes, "hello\nworld" = 11 bytes, ESC[201~ = 6 bytes
         assert_eq!(payload.len(), 6 + 11 + 6);
-        assert!(payload.starts_with(b"\x1b[200~"), "must start with ESC[200~");
+        assert!(
+            payload.starts_with(b"\x1b[200~"),
+            "must start with ESC[200~"
+        );
         assert!(payload.ends_with(b"\x1b[201~"), "must end with ESC[201~");
 
         // The inner content must be the raw text bytes (no transformation)
@@ -2104,7 +2118,13 @@ mod paste_payload_tests {
         let mut log = std::fs::File::create(log_path).unwrap();
 
         let bracketed = build_paste_payload("", true);
-        writeln!(log, "Bracketed empty: {:?} (len={})", bracketed, bracketed.len()).unwrap();
+        writeln!(
+            log,
+            "Bracketed empty: {:?} (len={})",
+            bracketed,
+            bracketed.len()
+        )
+        .unwrap();
         assert_eq!(bracketed, b"\x1b[200~\x1b[201~");
         assert_eq!(bracketed.len(), 12);
 
