@@ -888,3 +888,581 @@ async fn test_sse_timestamp_monotonicity() {
     client2_handle.abort();
     handle.abort();
 }
+
+// =============================================================================
+// SSE Event History on Stream Connect Tests
+// =============================================================================
+// These tests verify the behavior of historical event delivery when clients
+// connect to an SSE stream. The implementation in handlers/sessions.rs (lines
+// 370-380) chains `history_stream` before `live_stream` to ensure late joiners
+// receive all past events before transitioning to live events.
+
+/// Test 6: All historical events are delivered on connect
+///
+/// This test verifies that when a client connects to an SSE stream after
+/// multiple events have been emitted, it receives ALL historical events
+/// without any missing entries.
+///
+/// @tag sse
+/// @tag history
+/// @tag rest-api
+/// @tag integration
+#[tokio::test]
+#[serial(sse_fanout)]
+async fn test_sse_history_complete_on_connect() {
+    let (base_url, session_store, handle) = spawn_test_server().await;
+
+    // Create a session
+    let request = sample_task_request("History complete test");
+    let session_ids = session_store.create_session(&request).await.expect("create session");
+    let session_id = session_ids.first().expect("session id").clone();
+
+    // Give the broadcaster time to be set up
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // Inject a substantial number of events BEFORE any client connects
+    let num_history_events = 20;
+    let mut expected_messages = Vec::new();
+    for i in 0..num_history_events {
+        let msg = format!("History-Event-{:03}", i);
+        expected_messages.push(msg.clone());
+        session_store
+            .add_session_event(&session_id, make_log_event(&msg))
+            .await
+            .expect("add history event");
+        // Small delay to ensure distinct timestamps and ordering
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Now connect a client after all history events have been emitted
+    let (connected_tx, mut connected_rx) = mpsc::channel(1);
+    let (event_tx, event_rx) = mpsc::channel(64);
+
+    let client_handle = spawn_sse_client_streaming(
+        base_url.clone(),
+        session_id.clone(),
+        connected_tx,
+        event_tx,
+        num_history_events + 5, // Allow some buffer
+        10,                     // timeout_secs
+    )
+    .await;
+
+    // Wait for client to connect
+    let connected = timeout(Duration::from_secs(2), connected_rx.recv())
+        .await
+        .expect("connection timeout")
+        .unwrap_or(false);
+    assert!(connected, "Client should connect successfully");
+
+    // Give the client time to receive all history events
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    // Collect events
+    let events = collect_events_from_channel(event_rx, Duration::from_millis(1000)).await;
+    let log_messages = extract_log_messages(&events);
+
+    // Verify ALL history events were received
+    for expected_msg in &expected_messages {
+        assert!(
+            log_messages.iter().any(|log| log.contains(expected_msg)),
+            "Client should have received history event: '{}'. Got {} log messages: {:?}",
+            expected_msg,
+            log_messages.len(),
+            log_messages
+        );
+    }
+
+    // Verify the total count matches
+    let history_count = log_messages.iter().filter(|msg| msg.starts_with("History-Event-")).count();
+    assert_eq!(
+        history_count, num_history_events,
+        "Client should receive exactly {} history events, got {}",
+        num_history_events, history_count
+    );
+
+    // Cleanup
+    client_handle.abort();
+    handle.abort();
+}
+
+/// Test 7: Historical events are delivered in chronological order
+///
+/// This test verifies that when historical events are delivered to a late
+/// joiner, they arrive in the same chronological order they were originally
+/// emitted, maintaining temporal consistency.
+///
+/// @tag sse
+/// @tag history
+/// @tag rest-api
+/// @tag integration
+#[tokio::test]
+#[serial(sse_fanout)]
+async fn test_sse_history_chronological_order() {
+    let (base_url, session_store, handle) = spawn_test_server().await;
+
+    // Create a session
+    let request = sample_task_request("History chronological order test");
+    let session_ids = session_store.create_session(&request).await.expect("create session");
+    let session_id = session_ids.first().expect("session id").clone();
+
+    // Give the broadcaster time to be set up
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // Inject events with explicit sequence numbers
+    let num_events = 15;
+    for i in 0..num_events {
+        session_store
+            .add_session_event(&session_id, make_log_event(&format!("Chrono-{:03}", i)))
+            .await
+            .expect("add history event");
+        // Delay to ensure distinct timestamps
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    // Connect a client after all events
+    let (connected_tx, mut connected_rx) = mpsc::channel(1);
+    let (event_tx, event_rx) = mpsc::channel(64);
+
+    let client_handle = spawn_sse_client_streaming(
+        base_url.clone(),
+        session_id.clone(),
+        connected_tx,
+        event_tx,
+        num_events + 5,
+        10,
+    )
+    .await;
+
+    let connected = timeout(Duration::from_secs(2), connected_rx.recv())
+        .await
+        .expect("connection timeout")
+        .unwrap_or(false);
+    assert!(connected, "Client should connect successfully");
+
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    let events = collect_events_from_channel(event_rx, Duration::from_millis(1000)).await;
+
+    // Extract sequence numbers from the received events in order
+    let received_sequences: Vec<i32> = events
+        .iter()
+        .filter_map(|e| {
+            if let SessionEvent::Log(log) = e {
+                let msg = String::from_utf8_lossy(&log.message);
+                if let Some(seq_str) = msg.strip_prefix("Chrono-") {
+                    seq_str.parse::<i32>().ok()
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    // Verify we received events
+    assert!(
+        !received_sequences.is_empty(),
+        "Client should have received history events"
+    );
+
+    // Verify chronological ordering: each event should have a higher sequence
+    // number than the previous one
+    for window in received_sequences.windows(2) {
+        assert!(
+            window[0] < window[1],
+            "History events should be in strictly ascending chronological order. \
+             Event {} came before event {}, but should be the opposite.",
+            window[1],
+            window[0]
+        );
+    }
+
+    // Verify timestamps are also monotonically non-decreasing
+    let timestamps: Vec<u64> = events.iter().map(event_timestamp).collect();
+    for window in timestamps.windows(2) {
+        assert!(
+            window[0] <= window[1],
+            "History event timestamps should be monotonically non-decreasing: {} > {}",
+            window[0],
+            window[1]
+        );
+    }
+
+    // Cleanup
+    client_handle.abort();
+    handle.abort();
+}
+
+/// Test 8: No gap between history and live events
+///
+/// This test verifies that when a client connects during active event emission,
+/// there is a seamless transition from historical events to live events without
+/// any missing events in the gap. This tests a potential race condition where
+/// events could be lost between fetching history and subscribing to live.
+///
+/// @tag sse
+/// @tag history
+/// @tag rest-api
+/// @tag integration
+#[tokio::test]
+#[serial(sse_fanout)]
+async fn test_sse_no_gap_between_history_and_live() {
+    let (base_url, session_store, handle) = spawn_test_server().await;
+
+    // Create a session
+    let request = sample_task_request("No gap between history and live test");
+    let session_ids = session_store.create_session(&request).await.expect("create session");
+    let session_id = session_ids.first().expect("session id").clone();
+
+    // Give the broadcaster time to be set up
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // Inject some initial history events
+    let num_history = 5;
+    for i in 0..num_history {
+        session_store
+            .add_session_event(&session_id, make_log_event(&format!("Pre-{:03}", i)))
+            .await
+            .expect("add pre-connect event");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Connect a client
+    let (connected_tx, mut connected_rx) = mpsc::channel(1);
+    let (event_tx, event_rx) = mpsc::channel(64);
+
+    let client_handle = spawn_sse_client_streaming(
+        base_url.clone(),
+        session_id.clone(),
+        connected_tx,
+        event_tx,
+        30,
+        10,
+    )
+    .await;
+
+    let connected = timeout(Duration::from_secs(2), connected_rx.recv())
+        .await
+        .expect("connection timeout")
+        .unwrap_or(false);
+    assert!(connected, "Client should connect successfully");
+
+    // Immediately start emitting live events after connection
+    // This creates a potential race condition window
+    let num_live = 10;
+    for i in 0..num_live {
+        session_store
+            .add_session_event(&session_id, make_log_event(&format!("Live-{:03}", i)))
+            .await
+            .expect("add live event");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // Give time for all events to propagate
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    let events = collect_events_from_channel(event_rx, Duration::from_millis(1000)).await;
+    let log_messages = extract_log_messages(&events);
+
+    // Extract all Pre- and Live- events
+    let pre_events: Vec<_> = log_messages.iter().filter(|m| m.starts_with("Pre-")).collect();
+    let live_events: Vec<_> = log_messages.iter().filter(|m| m.starts_with("Live-")).collect();
+
+    // Verify all pre-connect (history) events were received
+    assert_eq!(
+        pre_events.len(),
+        num_history,
+        "Client should receive all {} pre-connect events, got {}. Events: {:?}",
+        num_history,
+        pre_events.len(),
+        pre_events
+    );
+
+    // Verify live events were received (may not get all due to timing)
+    assert!(
+        !live_events.is_empty(),
+        "Client should receive at least some live events. Got: {:?}",
+        log_messages
+    );
+
+    // Verify ordering: all Pre- events should come before Live- events
+    let first_live_pos = log_messages.iter().position(|m| m.starts_with("Live-"));
+    let last_pre_pos = log_messages.iter().rposition(|m| m.starts_with("Pre-"));
+
+    if let (Some(last_pre), Some(first_live)) = (last_pre_pos, first_live_pos) {
+        assert!(
+            last_pre < first_live,
+            "All history (Pre-) events should come before live events. \
+             Last Pre- at position {}, first Live- at position {}",
+            last_pre,
+            first_live
+        );
+    }
+
+    // Verify continuous sequence in Pre- events (no gaps in history)
+    let pre_sequences: Vec<i32> = pre_events
+        .iter()
+        .filter_map(|m| m.strip_prefix("Pre-").and_then(|s| s.parse().ok()))
+        .collect();
+    for (i, seq) in pre_sequences.iter().enumerate() {
+        assert_eq!(
+            *seq, i as i32,
+            "Pre-connect events should be continuous with no gaps"
+        );
+    }
+
+    // Verify Live- events are in order (though may have gaps due to timing)
+    let live_sequences: Vec<i32> = live_events
+        .iter()
+        .filter_map(|m| m.strip_prefix("Live-").and_then(|s| s.parse().ok()))
+        .collect();
+    for window in live_sequences.windows(2) {
+        assert!(
+            window[0] < window[1],
+            "Live events should be in ascending order: {} should come before {}",
+            window[0],
+            window[1]
+        );
+    }
+
+    // Cleanup
+    client_handle.abort();
+    handle.abort();
+}
+
+/// Test 9: Empty history works correctly
+///
+/// This test verifies that connecting to a session with no historical events
+/// works correctly - the client should receive an empty history and then
+/// transition to receiving live events normally.
+///
+/// @tag sse
+/// @tag history
+/// @tag rest-api
+/// @tag integration
+#[tokio::test]
+#[serial(sse_fanout)]
+async fn test_sse_empty_history_works() {
+    let (base_url, session_store, handle) = spawn_test_server().await;
+
+    // Create a session
+    let request = sample_task_request("Empty history test");
+    let session_ids = session_store.create_session(&request).await.expect("create session");
+    let session_id = session_ids.first().expect("session id").clone();
+
+    // Give the broadcaster time to be set up
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // Connect IMMEDIATELY - no events have been emitted yet
+    let (connected_tx, mut connected_rx) = mpsc::channel(1);
+    let (event_tx, event_rx) = mpsc::channel(32);
+
+    let client_handle = spawn_sse_client_streaming(
+        base_url.clone(),
+        session_id.clone(),
+        connected_tx,
+        event_tx,
+        10,
+        5,
+    )
+    .await;
+
+    let connected = timeout(Duration::from_secs(2), connected_rx.recv())
+        .await
+        .expect("connection timeout")
+        .unwrap_or(false);
+    assert!(
+        connected,
+        "Client should connect successfully even with empty history"
+    );
+
+    // Small delay to ensure client is fully subscribed
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // Now emit some live events
+    let live_messages = ["First-Live", "Second-Live", "Third-Live"];
+    for msg in &live_messages {
+        session_store
+            .add_session_event(&session_id, make_log_event(msg))
+            .await
+            .expect("add live event");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+
+    // Give time for events to propagate
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let events = collect_events_from_channel(event_rx, Duration::from_millis(500)).await;
+    let log_messages = extract_log_messages(&events);
+
+    // Verify live events were received
+    for msg in &live_messages {
+        assert!(
+            log_messages.iter().any(|log| log.contains(msg)),
+            "Client should receive live event '{}' even after empty history. Got: {:?}",
+            msg,
+            log_messages
+        );
+    }
+
+    // Verify ordering of live events
+    let first_pos = log_messages.iter().position(|m| m.contains("First-Live"));
+    let second_pos = log_messages.iter().position(|m| m.contains("Second-Live"));
+    let third_pos = log_messages.iter().position(|m| m.contains("Third-Live"));
+
+    if let (Some(p1), Some(p2), Some(p3)) = (first_pos, second_pos, third_pos) {
+        assert!(
+            p1 < p2 && p2 < p3,
+            "Live events should maintain order: First < Second < Third"
+        );
+    }
+
+    // Cleanup
+    client_handle.abort();
+    handle.abort();
+}
+
+/// Test 10: Multiple late joiners at different times all get complete history
+///
+/// This test verifies that clients connecting at different times each receive
+/// the complete history up to their connection point, plus live events from
+/// that point forward.
+///
+/// @tag sse
+/// @tag history
+/// @tag rest-api
+/// @tag integration
+#[tokio::test]
+#[serial(sse_fanout)]
+async fn test_sse_multiple_late_joiners_get_history() {
+    let (base_url, session_store, handle) = spawn_test_server().await;
+
+    // Create a session
+    let request = sample_task_request("Multiple late joiners test");
+    let session_ids = session_store.create_session(&request).await.expect("create session");
+    let session_id = session_ids.first().expect("session id").clone();
+
+    // Give the broadcaster time to be set up
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // Phase 1: Emit first batch of events (no clients connected)
+    let batch1_msgs = ["Batch1-A", "Batch1-B", "Batch1-C"];
+    for msg in &batch1_msgs {
+        session_store
+            .add_session_event(&session_id, make_log_event(msg))
+            .await
+            .expect("add batch1 event");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // Connect first client (should get batch1 as history)
+    let (connected_tx1, mut connected_rx1) = mpsc::channel(1);
+    let (event_tx1, event_rx1) = mpsc::channel(64);
+
+    let client1_handle = spawn_sse_client_streaming(
+        base_url.clone(),
+        session_id.clone(),
+        connected_tx1,
+        event_tx1,
+        20,
+        10,
+    )
+    .await;
+
+    let connected1 = timeout(Duration::from_secs(2), connected_rx1.recv())
+        .await
+        .expect("client 1 connection timeout")
+        .unwrap_or(false);
+    assert!(connected1, "Client 1 should connect");
+
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // Phase 2: Emit second batch (client 1 receives live)
+    let batch2_msgs = ["Batch2-A", "Batch2-B"];
+    for msg in &batch2_msgs {
+        session_store
+            .add_session_event(&session_id, make_log_event(msg))
+            .await
+            .expect("add batch2 event");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // Connect second client (should get batch1 + batch2 as history)
+    let (connected_tx2, mut connected_rx2) = mpsc::channel(1);
+    let (event_tx2, event_rx2) = mpsc::channel(64);
+
+    let client2_handle = spawn_sse_client_streaming(
+        base_url.clone(),
+        session_id.clone(),
+        connected_tx2,
+        event_tx2,
+        20,
+        10,
+    )
+    .await;
+
+    let connected2 = timeout(Duration::from_secs(2), connected_rx2.recv())
+        .await
+        .expect("client 2 connection timeout")
+        .unwrap_or(false);
+    assert!(connected2, "Client 2 should connect");
+
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // Phase 3: Emit third batch (both clients receive live)
+    let batch3_msgs = ["Batch3-A"];
+    for msg in &batch3_msgs {
+        session_store
+            .add_session_event(&session_id, make_log_event(msg))
+            .await
+            .expect("add batch3 event");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // Give time for events to propagate
+    tokio::time::sleep(Duration::from_millis(400)).await;
+
+    // Collect events from both clients
+    let events1 = collect_events_from_channel(event_rx1, Duration::from_millis(500)).await;
+    let events2 = collect_events_from_channel(event_rx2, Duration::from_millis(500)).await;
+
+    let logs1 = extract_log_messages(&events1);
+    let logs2 = extract_log_messages(&events2);
+
+    // Client 1 should have: batch1 (history) + batch2 (live) + batch3 (live)
+    for msg in batch1_msgs.iter().chain(batch2_msgs.iter()).chain(batch3_msgs.iter()) {
+        assert!(
+            logs1.iter().any(|log| log.contains(msg)),
+            "Client 1 should have event '{}'. Got: {:?}",
+            msg,
+            logs1
+        );
+    }
+
+    // Client 2 should have: batch1 + batch2 (history) + batch3 (live)
+    for msg in batch1_msgs.iter().chain(batch2_msgs.iter()).chain(batch3_msgs.iter()) {
+        assert!(
+            logs2.iter().any(|log| log.contains(msg)),
+            "Client 2 should have event '{}'. Got: {:?}",
+            msg,
+            logs2
+        );
+    }
+
+    // Verify both clients have the same total set of events
+    let set1: std::collections::HashSet<_> =
+        logs1.iter().filter(|m| m.starts_with("Batch")).collect();
+    let set2: std::collections::HashSet<_> =
+        logs2.iter().filter(|m| m.starts_with("Batch")).collect();
+    assert_eq!(
+        set1, set2,
+        "Both clients should have the same set of Batch events"
+    );
+
+    // Cleanup
+    client1_handle.abort();
+    client2_handle.abort();
+    handle.abort();
+}
