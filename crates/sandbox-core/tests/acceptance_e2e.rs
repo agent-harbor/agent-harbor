@@ -82,6 +82,7 @@ fn run_sandboxed_command(command: Vec<String>, ns_config: NamespaceConfig) -> Re
         net_isolation: true,
         allow_internet: false,
         agentfs_overlay: None,
+        allow_containers: false,
     };
 
     let manager = ProcessManager::with_config(config).with_namespace_config(ns_config);
@@ -277,6 +278,7 @@ fn test_sandbox_environment_passthrough() {
         net_isolation: true,
         allow_internet: false,
         agentfs_overlay: None,
+        allow_containers: false,
     };
 
     let manager =
@@ -1252,6 +1254,7 @@ fn test_sandbox_error_handling_no_userns() {
         net_isolation: true,
         allow_internet: false,
         agentfs_overlay: None,
+        allow_containers: false,
     };
 
     let manager =
@@ -1273,6 +1276,7 @@ fn test_sandbox_error_handling_empty_command() {
         net_isolation: true,
         allow_internet: false,
         agentfs_overlay: None,
+        allow_containers: false,
     };
 
     let manager =

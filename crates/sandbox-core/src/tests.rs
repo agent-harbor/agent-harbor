@@ -67,6 +67,7 @@ fn test_sandbox_process_is_pid_1() {
         net_isolation: true,
         allow_internet: false,
         agentfs_overlay: None,
+        allow_containers: false,
     };
 
     let namespace_config = NamespaceConfig {
@@ -143,6 +144,7 @@ fn test_sandbox_proc_shows_only_sandbox_pids() {
         net_isolation: true,
         allow_internet: false,
         agentfs_overlay: None,
+        allow_containers: false,
     };
 
     let namespace_config = NamespaceConfig {
@@ -274,6 +276,7 @@ fn test_sandbox_user_has_real_uid() {
         net_isolation: true,
         allow_internet: false,
         agentfs_overlay: None,
+        allow_containers: false,
     };
 
     let namespace_config = NamespaceConfig {
@@ -331,6 +334,7 @@ fn test_sandbox_basic_command_execution() {
         net_isolation: true,
         allow_internet: false,
         agentfs_overlay: None,
+        allow_containers: false,
     };
 
     let namespace_config = NamespaceConfig {
@@ -388,6 +392,7 @@ fn test_sandbox_environment_variables() {
         net_isolation: true,
         allow_internet: false,
         agentfs_overlay: None,
+        allow_containers: false,
     };
 
     let namespace_config = NamespaceConfig {
@@ -454,6 +459,7 @@ fn test_sandbox_tmp_isolation() {
         net_isolation: true,
         allow_internet: false,
         agentfs_overlay: None,
+        allow_containers: false,
     };
 
     let namespace_config = NamespaceConfig {
@@ -528,6 +534,7 @@ fn test_sandbox_secrets_protection() {
         net_isolation: true,
         allow_internet: false,
         agentfs_overlay: None,
+        allow_containers: false,
     };
 
     let namespace_config = NamespaceConfig {
@@ -618,6 +625,7 @@ fn test_sandbox_cannot_write_to_etc() {
         net_isolation: true,
         allow_internet: false,
         agentfs_overlay: None,
+        allow_containers: false,
     };
 
     let namespace_config = NamespaceConfig {
@@ -734,6 +742,7 @@ fn test_sandbox_can_write_to_project_directory() {
         net_isolation: true,
         allow_internet: false,
         agentfs_overlay: None,
+        allow_containers: false,
     };
 
     let namespace_config = NamespaceConfig {
@@ -834,6 +843,7 @@ fn test_sandbox_getpwuid_works() {
         net_isolation: true,
         allow_internet: false,
         agentfs_overlay: None,
+        allow_containers: false,
     };
 
     let namespace_config = NamespaceConfig {
@@ -967,6 +977,7 @@ fn test_sandbox_getgrgid_works() {
         net_isolation: true,
         allow_internet: false,
         agentfs_overlay: None,
+        allow_containers: false,
     };
 
     let namespace_config = NamespaceConfig {
@@ -1058,6 +1069,7 @@ fn test_sandbox_user_env_vars() {
         net_isolation: true,
         allow_internet: false,
         agentfs_overlay: None,
+        allow_containers: false,
     };
 
     let namespace_config = NamespaceConfig {
@@ -1134,6 +1146,7 @@ fn test_sandbox_not_running_as_root_with_subuid() {
         net_isolation: true,
         allow_internet: false,
         agentfs_overlay: None,
+        allow_containers: false,
     };
 
     let namespace_config = NamespaceConfig {
@@ -1197,6 +1210,7 @@ fn test_sandbox_no_new_privs_set() {
         net_isolation: true,
         allow_internet: false,
         agentfs_overlay: None,
+        allow_containers: false,
     };
 
     let namespace_config = NamespaceConfig {
@@ -1274,6 +1288,7 @@ fn test_sandbox_sudo_blocked_by_no_new_privs() {
         net_isolation: true,
         allow_internet: false,
         agentfs_overlay: None,
+        allow_containers: false,
     };
 
     let namespace_config = NamespaceConfig {
@@ -1349,6 +1364,7 @@ fn test_sandbox_capbnd_is_empty() {
         net_isolation: true,
         allow_internet: false,
         agentfs_overlay: None,
+        allow_containers: false,
     };
 
     let namespace_config = NamespaceConfig {
@@ -1422,6 +1438,7 @@ fn test_sandbox_capamb_is_empty() {
         net_isolation: true,
         allow_internet: false,
         agentfs_overlay: None,
+        allow_containers: false,
     };
 
     let namespace_config = NamespaceConfig {
@@ -1497,6 +1514,7 @@ fn test_sandbox_sensitive_paths_survive_remount_attempt() {
         net_isolation: true,
         allow_internet: false,
         agentfs_overlay: None,
+        allow_containers: false,
     };
 
     let namespace_config = NamespaceConfig {
@@ -1536,6 +1554,256 @@ fn test_sandbox_sensitive_paths_survive_remount_attempt() {
                 );
             }
             panic!("Sensitive paths remount test failed unexpectedly: {}", e);
+        }
+    }
+}
+
+/// Verify that the Docker socket is genuinely invisible inside the sandbox.
+///
+/// The sandbox mounts empty tmpfs filesystems over Docker socket paths to hide them.
+/// This test checks that neither `/var/run/docker.sock` nor `/run/docker.sock` appears
+/// as a socket inside the sandbox. A socket that is merely permission-denied (EACCES)
+/// would still be detected by `test -S`; the tmpfs overlay makes it truly absent.
+///
+/// Uses the exit-code-as-assertion pattern: the shell script tests for socket existence
+/// and exits 1 (with a diagnostic message) if either path is a socket.
+#[test]
+#[serial_test::file_serial]
+fn test_sandbox_docker_socket_inaccessible() {
+    // Shell script: exit 0 if neither Docker socket path is a socket; exit 1 if either is.
+    let check_script = r#"
+        if [ -S /var/run/docker.sock ] || [ -S /run/docker.sock ]; then
+            echo "BREACH: Docker socket is accessible" >&2
+            exit 1
+        fi
+        exit 0
+    "#;
+
+    let config = ProcessConfig {
+        command: vec!["sh".to_string(), "-c".to_string(), check_script.to_string()],
+        working_dir: None,
+        env: vec![],
+        tmpfs_size: None,
+        net_isolation: true,
+        allow_internet: false,
+        agentfs_overlay: None,
+        allow_containers: false,
+    };
+
+    let namespace_config = NamespaceConfig {
+        user_ns: true,
+        mount_ns: true,
+        pid_ns: true,
+        uts_ns: false,
+        ipc_ns: false,
+        net_ns: true,
+        time_ns: false,
+        uid_map: None,
+        gid_map: None,
+    };
+
+    let manager = ProcessManager::with_config(config).with_namespace_config(namespace_config);
+    let result = manager.exec_as_pid1();
+
+    match result {
+        Ok(()) => {
+            // Test passed - Docker sockets are genuinely invisible inside the sandbox,
+            // confirming the tmpfs overlay hides them (not just permission-denied).
+        }
+        Err(e) => {
+            let err_str = format!("{:?}", e);
+            if err_str.contains("EPERM") || err_str.contains("Operation not permitted") {
+                panic!(
+                    "User namespaces not available. Set kernel.unprivileged_userns_clone=1. Error: {}",
+                    e
+                );
+            }
+            if err_str.contains("exited with code 1") {
+                panic!(
+                    "SANDBOX SECURITY FAILURE: Docker socket is accessible inside the \
+                     sandbox. The hide_prohibited_devices() method should mount empty \
+                     tmpfs over Docker socket paths: {}",
+                    e
+                );
+            }
+            panic!(
+                "Docker socket inaccessibility test failed unexpectedly: {}",
+                e
+            );
+        }
+    }
+}
+
+/// Verify that symlink-based bypasses to the Docker socket are blocked.
+///
+/// Even if a process inside the sandbox creates a symlink pointing at
+/// `/var/run/docker.sock`, the target is hidden behind a tmpfs overlay so the
+/// symlink resolves to nothing (broken link). This prevents a common container
+/// escape technique where a symlink is used to reach a hidden path.
+///
+/// Uses the exit-code-as-assertion pattern: the shell script creates a symlink to
+/// `/var/run/docker.sock` and then checks if the symlink target is a socket.
+/// If the symlink target is accessible as a socket, the test fails.
+#[test]
+#[serial_test::file_serial]
+fn test_sandbox_docker_socket_symlink_blocked() {
+    // Shell script: create a symlink to /var/run/docker.sock and check if it resolves
+    // to a socket. If it does, the tmpfs overlay is not hiding the socket properly.
+    let check_script = r#"
+        ln -s /var/run/docker.sock /tmp/test_symlink 2>/dev/null
+        if [ -S /tmp/test_symlink ]; then
+            echo "BREACH: symlink bypass to Docker socket" >&2
+            exit 1
+        fi
+        exit 0
+    "#;
+
+    let config = ProcessConfig {
+        command: vec!["sh".to_string(), "-c".to_string(), check_script.to_string()],
+        working_dir: None,
+        env: vec![],
+        tmpfs_size: None,
+        net_isolation: true,
+        allow_internet: false,
+        agentfs_overlay: None,
+        allow_containers: false,
+    };
+
+    let namespace_config = NamespaceConfig {
+        user_ns: true,
+        mount_ns: true,
+        pid_ns: true,
+        uts_ns: false,
+        ipc_ns: false,
+        net_ns: true,
+        time_ns: false,
+        uid_map: None,
+        gid_map: None,
+    };
+
+    let manager = ProcessManager::with_config(config).with_namespace_config(namespace_config);
+    let result = manager.exec_as_pid1();
+
+    match result {
+        Ok(()) => {
+            // Test passed - the symlink target is hidden by tmpfs, so the symlink
+            // resolves to nothing (broken link). Symlink bypass is blocked.
+        }
+        Err(e) => {
+            let err_str = format!("{:?}", e);
+            if err_str.contains("EPERM") || err_str.contains("Operation not permitted") {
+                panic!(
+                    "User namespaces not available. Set kernel.unprivileged_userns_clone=1. Error: {}",
+                    e
+                );
+            }
+            if err_str.contains("exited with code 1") {
+                panic!(
+                    "SANDBOX SECURITY FAILURE: Docker socket is accessible via symlink \
+                     bypass. The tmpfs overlay should hide the socket target so symlinks \
+                     pointing at it resolve to nothing: {}",
+                    e
+                );
+            }
+            panic!(
+                "Docker socket symlink bypass test failed unexpectedly: {}",
+                e
+            );
+        }
+    }
+}
+
+/// Verify that `/dev/fuse` is neutralised when `allow_containers` is `false`.
+///
+/// When container workloads are not allowed (the default), the sandbox bind-mounts
+/// `/dev/null` over `/dev/fuse` using the OCI "masked paths" technique (the same
+/// approach used by Docker and Podman). This replaces the real FUSE character device
+/// (major 10, minor 229) with the null device (major 1, minor 3), preventing any
+/// FUSE filesystem operations.
+///
+/// Note: In a user namespace, truly removing `/dev/fuse` from the devtmpfs is not
+/// possible because the kernel prohibits modification of devtmpfs by unprivileged
+/// user namespaces. The bind-mount approach is the standard container security
+/// practice. See: https://github.com/opencontainers/runtime-spec/blob/main/config-linux.md#masked-paths
+///
+/// Uses the exit-code-as-assertion pattern: the shell script reads the device
+/// major:minor numbers via `stat` and asserts `/dev/fuse` is either absent or
+/// NOT the real FUSE device (10:229).
+#[test]
+#[serial_test::file_serial]
+fn test_sandbox_dev_fuse_hidden_without_allow_containers() {
+    // Shell script: verify /dev/fuse is either absent or masked (not the real FUSE device).
+    //
+    // The sandbox bind-mounts /dev/null over /dev/fuse, so the path may still exist
+    // but its major:minor will be 1:3 (null) instead of 10:229 (fuse).
+    // We check the device major number via stat's %t format (hex major device number).
+    // Real /dev/fuse has major=10 (hex 'a'), /dev/null has major=1 (hex '1').
+    let check_script = r#"
+        if [ ! -e /dev/fuse ]; then
+            # Path does not exist at all -- fully hidden (best case)
+            exit 0
+        fi
+        # Path exists; verify it is NOT the real FUSE device (major 10 = hex 'a')
+        major=$(stat -c '%t' /dev/fuse 2>/dev/null)
+        if [ "$major" = "a" ]; then
+            echo "BREACH: /dev/fuse is the real FUSE device (major=$major)" >&2
+            exit 1
+        fi
+        # The device exists but is masked (e.g., /dev/null bind-mount) -- safe
+        exit 0
+    "#;
+
+    let config = ProcessConfig {
+        command: vec!["sh".to_string(), "-c".to_string(), check_script.to_string()],
+        working_dir: None,
+        env: vec![],
+        tmpfs_size: None,
+        net_isolation: true,
+        allow_internet: false,
+        agentfs_overlay: None,
+        allow_containers: false, // Explicitly false: /dev/fuse should be hidden
+    };
+
+    let namespace_config = NamespaceConfig {
+        user_ns: true,
+        mount_ns: true,
+        pid_ns: true,
+        uts_ns: false,
+        ipc_ns: false,
+        net_ns: true,
+        time_ns: false,
+        uid_map: None,
+        gid_map: None,
+    };
+
+    let manager = ProcessManager::with_config(config).with_namespace_config(namespace_config);
+    let result = manager.exec_as_pid1();
+
+    match result {
+        Ok(()) => {
+            // Test passed - /dev/fuse is either absent or masked with /dev/null inside
+            // the sandbox when allow_containers is false, confirming device enforcement.
+        }
+        Err(e) => {
+            let err_str = format!("{:?}", e);
+            if err_str.contains("EPERM") || err_str.contains("Operation not permitted") {
+                panic!(
+                    "User namespaces not available. Set kernel.unprivileged_userns_clone=1. Error: {}",
+                    e
+                );
+            }
+            if err_str.contains("exited with code 1") {
+                panic!(
+                    "SANDBOX SECURITY FAILURE: /dev/fuse is the real FUSE device when \
+                     allow_containers=false. The hide_prohibited_devices() method should \
+                     bind-mount /dev/null over /dev/fuse to neutralise it: {}",
+                    e
+                );
+            }
+            panic!(
+                "/dev/fuse device enforcement test failed unexpectedly: {}",
+                e
+            );
         }
     }
 }
