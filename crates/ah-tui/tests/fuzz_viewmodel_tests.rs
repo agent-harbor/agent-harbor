@@ -26,7 +26,7 @@ use ratatui::layout::Rect;
 
 use support::proptest_strategies::{
     arb_key_event, arb_keyboard_operation, arb_modal_state, arb_mouse_action,
-    assert_draft_focus_valid, assert_focus_valid, assert_modal_consistent,
+    assert_draft_focus_valid, assert_focus_valid, assert_modal_consistent, open_modal_fuzz_safe,
 };
 
 // ---------------------------------------------------------------------------
@@ -107,8 +107,8 @@ proptest! {
         let mut vm = common::build_view_model_with_repos();
 
         for (modal_state, keys) in &actions {
-            // Open modal
-            vm.open_modal(*modal_state);
+            // Open modal (using fuzz-safe helper for LaunchOptions)
+            open_modal_fuzz_safe(&mut vm, *modal_state);
 
             // Send random keys while modal is open
             for key in keys {
@@ -144,7 +144,7 @@ proptest! {
 
         for (is_modal_action, modal_state, operation) in &steps {
             if *is_modal_action {
-                vm.open_modal(*modal_state);
+                open_modal_fuzz_safe(&mut vm, *modal_state);
             } else {
                 let _ = vm.handle_keyboard_operation(*operation, &dummy_key);
             }
@@ -301,7 +301,7 @@ proptest! {
                 0 => {
                     // Open modal only if none is currently open
                     if vm.modal_state == ModalState::None {
-                        vm.open_modal(*modal_state);
+                        open_modal_fuzz_safe(&mut vm, *modal_state);
                     }
                 }
                 1 => {
@@ -719,7 +719,7 @@ proptest! {
                 0 => { let _ = vm.handle_key_event(*key); }
                 1 => {
                     if vm.modal_state == ModalState::None {
-                        vm.open_modal(*modal_state);
+                        open_modal_fuzz_safe(&mut vm, *modal_state);
                     }
                 }
                 2 => {
@@ -1079,7 +1079,7 @@ proptest! {
 }
 
 // ---------------------------------------------------------------------------
-// Category M: Multi-draft with modal interleave
+// Category M: Multi-draft with modal interleave (including LaunchOptions)
 // ---------------------------------------------------------------------------
 
 proptest! {
@@ -1115,6 +1115,8 @@ proptest! {
                 Just(6u8),
                 // Enter
                 Just(7u8),
+                // Open LaunchOptions modal
+                Just(8u8),
             ],
             10..50
         )
@@ -1159,11 +1161,134 @@ proptest! {
                     let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::empty());
                     let _ = vm.handle_key_event(enter);
                 }
+                8 => {
+                    // Open LaunchOptions modal (requires a draft card)
+                    if vm.modal_state == ModalState::None {
+                        open_modal_fuzz_safe(&mut vm, ModalState::LaunchOptions);
+                    }
+                }
                 _ => unreachable!(),
             }
 
             assert_focus_valid(&vm);
 
+            if vm.draft_cards.is_empty() {
+                assert!(
+                    !matches!(vm.focus_element, DashboardFocusState::DraftTask(_)),
+                    "Focus on DraftTask but draft_cards is empty"
+                );
+            }
+        }
+
+        assert_draft_focus_valid(&vm);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Category N: LaunchOptions modal lifecycle fuzz
+// ---------------------------------------------------------------------------
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: std::env::var("PROPTEST_CASES")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(256),
+        max_shrink_iters: 2048,
+        ..ProptestConfig::default()
+    })]
+
+    /// Fuzz: exercise the LaunchOptions modal lifecycle with randomized
+    /// sequences of open, navigate columns (Tab), toggle/popup (Space),
+    /// save/select (Enter), dismiss (Esc), and interleaved draft operations.
+    ///
+    /// This specifically targets the re-enabled LaunchOptions modal and
+    /// verifies that no panics or focus inconsistencies occur from any
+    /// combination of interactions within the modal.
+    #[test]
+    fn fuzz_launch_options_modal_lifecycle(
+        actions in proptest::collection::vec(
+            prop_oneof![
+                // Open LaunchOptions modal
+                Just(0u8),
+                // Tab (cycle through columns: Options → Actions → Settings)
+                Just(1u8),
+                // Space (toggle boolean / open enum popup)
+                Just(2u8),
+                // Enter (save changes / select enum value)
+                Just(3u8),
+                // Esc (dismiss popup, modal, or arm exit)
+                Just(4u8),
+                // Down (navigate within column)
+                Just(5u8),
+                // Up (navigate within column)
+                Just(6u8),
+                // Create new draft (Ctrl+N)
+                Just(7u8),
+                // Delete current draft
+                Just(8u8),
+                // Launch split shortcut 't' (may close modal and launch)
+                Just(9u8),
+            ],
+            10..60
+        )
+    ) {
+        let mut vm = common::build_view_model_with_repos();
+
+        for action in &actions {
+            match action {
+                0 => {
+                    // Open LaunchOptions modal only if no modal is open
+                    if vm.modal_state == ModalState::None {
+                        open_modal_fuzz_safe(&mut vm, ModalState::LaunchOptions);
+                    }
+                }
+                1 => {
+                    let tab = KeyEvent::new(KeyCode::Tab, KeyModifiers::empty());
+                    let _ = vm.handle_key_event(tab);
+                }
+                2 => {
+                    let space = KeyEvent::new(KeyCode::Char(' '), KeyModifiers::empty());
+                    let _ = vm.handle_key_event(space);
+                }
+                3 => {
+                    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::empty());
+                    let _ = vm.handle_key_event(enter);
+                }
+                4 => {
+                    let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::empty());
+                    let _ = vm.handle_key_event(esc);
+                }
+                5 => {
+                    let down = KeyEvent::new(KeyCode::Down, KeyModifiers::empty());
+                    let _ = vm.handle_key_event(down);
+                }
+                6 => {
+                    let up = KeyEvent::new(KeyCode::Up, KeyModifiers::empty());
+                    let _ = vm.handle_key_event(up);
+                }
+                7 => {
+                    let key = KeyEvent::new(KeyCode::Char('n'), KeyModifiers::CONTROL);
+                    let _ = vm.handle_key_event(key);
+                }
+                8 => {
+                    let key = KeyEvent::new(KeyCode::Null, KeyModifiers::empty());
+                    let _ = vm.handle_keyboard_operation(
+                        KeyboardOperation::DeleteCurrentTask,
+                        &key,
+                    );
+                }
+                9 => {
+                    let key = KeyEvent::new(KeyCode::Char('t'), KeyModifiers::empty());
+                    let _ = vm.handle_key_event(key);
+                }
+                _ => unreachable!(),
+            }
+
+            // Core invariant: focus must always refer to valid indices
+            assert_focus_valid(&vm);
+
+            // Guard against DraftTask focus on empty draft_cards
             if vm.draft_cards.is_empty() {
                 assert!(
                     !matches!(vm.focus_element, DashboardFocusState::DraftTask(_)),

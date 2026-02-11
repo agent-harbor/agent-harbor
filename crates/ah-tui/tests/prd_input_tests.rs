@@ -1636,9 +1636,9 @@ mod mouse {
     // The tests below verify basic modal opening behavior.
     // ============================================================================
 
-    /// Verifies that Ctrl+Enter does not open advanced launch options while temporarily disabled.
+    /// Verifies that Ctrl+Enter opens the advanced launch options modal.
     #[tokio::test]
-    async fn ctrl_enter_does_not_open_advanced_launch_options_menu() {
+    async fn ctrl_enter_opens_advanced_launch_options_menu() {
         // See also: lifetime_persistence_tests.rs for tests covering:
         // - Advanced options stored in draft cards and persisting for the TUI lifetime
         // - Split mode preferences remembered for the TUI lifetime
@@ -1653,22 +1653,15 @@ mod mouse {
         // Focus on the draft task first
         vm.change_focus(DashboardFocusState::DraftTask(0));
 
-        // Send Ctrl+Enter while advanced options modal entry is disabled.
+        // Send Ctrl+Enter to open the advanced options modal.
         send_key(&mut vm, KeyCode::Enter, KeyModifiers::CONTROL);
 
-        assert_eq!(vm.modal_state, ModalState::None);
-        assert!(vm.active_modal.is_none());
-        assert!(
-            vm.status_bar
-                .status_message
-                .as_deref()
-                .unwrap_or_default()
-                .contains("temporarily disabled")
-        );
+        assert_eq!(vm.modal_state, ModalState::LaunchOptions);
+        assert!(vm.active_modal.is_some());
     }
 
     /// Verifies that Tab navigation through draft card fields reaches the advanced options button,
-    /// and pressing Enter on that button is consumed without opening the launch options modal.
+    /// and pressing Enter on that button opens the launch options modal.
     #[tokio::test]
     async fn tab_navigation_to_advanced_options_button_then_enter() {
         // See also: lifetime_persistence_tests.rs for comprehensive tests on
@@ -1725,18 +1718,11 @@ mod mouse {
             assert_eq!(card.focus_element, CardFocusElement::AdvancedOptionsButton);
         }
 
-        // Press ENTER to activate the Advanced Options button
+        // Press ENTER to activate the Advanced Options button — modal should open
         send_key(&mut vm, KeyCode::Enter, KeyModifiers::empty());
 
-        assert_eq!(vm.modal_state, ModalState::None);
-        assert!(vm.active_modal.is_none());
-        assert!(
-            vm.status_bar
-                .status_message
-                .as_deref()
-                .unwrap_or_default()
-                .contains("temporarily disabled")
-        );
+        assert_eq!(vm.modal_state, ModalState::LaunchOptions);
+        assert!(vm.active_modal.is_some());
     }
 
     /// Verifies that selecting "Launch in new tab" from the launch options modal
@@ -1968,9 +1954,9 @@ mod mouse {
 
     // See comprehensive modal interaction tests in:
     //   `crates/ah-tui/tests/launch_options_modal_interaction_tests.rs`
-    /// Verifies clicking textarea focuses it and positions caret at click location.
+    /// Verifies clicking the advanced options button opens the LaunchOptions modal.
     #[tokio::test]
-    async fn advanced_options_button_click_is_temporarily_disabled() {
+    async fn advanced_options_button_click_opens_modal() {
         // See also: lifetime_persistence_tests.rs for tests covering:
         // - Advanced options stored in draft cards after modal closes
         // - Independent options across multiple draft cards
@@ -1985,7 +1971,6 @@ mod mouse {
         vm.change_focus(DashboardFocusState::DraftTask(0));
 
         // Click the advanced options button (simulate clicking on the button)
-        // The advanced options button should be registered in the hit registry
         click(
             &mut vm,
             MouseAction::ActivateAdvancedOptionsModal,
@@ -1994,15 +1979,8 @@ mod mouse {
             1,
         );
 
-        assert_eq!(vm.modal_state, ModalState::None);
-        assert!(vm.active_modal.is_none());
-        assert!(
-            vm.status_bar
-                .status_message
-                .as_deref()
-                .unwrap_or_default()
-                .contains("temporarily disabled")
-        );
+        assert_eq!(vm.modal_state, ModalState::LaunchOptions);
+        assert!(vm.active_modal.is_some());
     }
 
     /// Verifies that clicking the textarea focuses it and stores the textarea bounds.

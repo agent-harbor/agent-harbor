@@ -7,8 +7,9 @@ mod common;
 
 use ah_tui::settings::KeyboardOperation;
 use ah_tui::settings::Settings;
+use ah_tui::view_model::agents_selector_model::LaunchOptionsColumn;
 use ah_tui::view_model::task_entry::CardFocusElement;
-use ah_tui::view_model::{DashboardFocusState, ModalState};
+use ah_tui::view_model::{DashboardFocusState, ModalState, ModalType};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::io::Write;
 
@@ -189,4 +190,114 @@ async fn dismiss_overlay_behaviour_follows_priority_and_exit_rules() {
         !vm.exit_requested,
         "exit flag cleared after take_exit_request (log: {log_hint})"
     );
+}
+
+/// Verifies that Esc dismissal priority works correctly for the LaunchOptions
+/// modal when an inline enum popup is open:
+/// 1. First Esc closes the inline popup only (modal remains open)
+/// 2. Second Esc closes the modal itself
+/// 3. No exit confirmation is armed after either Esc
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn launch_options_esc_dismissal_priority() {
+    let (mut log, log_path) = common::create_test_log("launch_options_esc_dismissal_priority");
+    let log_hint = log_path.display().to_string();
+
+    let mut vm = common::build_view_model_with_repos();
+    vm.focus_element = DashboardFocusState::DraftTask(0);
+    if let Some(card) = vm.draft_cards.get_mut(0) {
+        card.focus_element = CardFocusElement::AdvancedOptionsButton;
+    }
+
+    // Open LaunchOptions modal
+    let draft_id = vm.draft_cards[0].id.clone();
+    vm.open_launch_options_modal(draft_id);
+    assert_eq!(
+        vm.modal_state,
+        ModalState::LaunchOptions,
+        "Modal should be LaunchOptions (log: {log_hint})"
+    );
+    writeln!(log, "Opened LaunchOptions modal").expect("write log");
+
+    // Navigate to "Agent UI Style" (index 12, an enum field) and open the
+    // inline popup via Space.
+    if let Some(modal) = &mut vm.active_modal {
+        if let ModalType::LaunchOptions { view_model } = &mut modal.modal_type {
+            view_model.selected_option_index = 12; // Agent UI Style
+            view_model.active_column = LaunchOptionsColumn::Options;
+        }
+    }
+
+    let space = KeyEvent::new(KeyCode::Char(' '), KeyModifiers::empty());
+    let _ = vm.handle_key_event(space);
+
+    // Verify inline popup is open
+    let popup_open = if let Some(modal) = &vm.active_modal {
+        if let ModalType::LaunchOptions { view_model } = &modal.modal_type {
+            view_model.inline_enum_popup.is_some()
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    assert!(
+        popup_open,
+        "Inline enum popup should be open after Space on Agent UI Style (log: {log_hint})"
+    );
+    writeln!(log, "Inline enum popup opened").expect("write log");
+
+    // First Esc: should close inline popup only, modal stays open
+    let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::empty());
+    let handled = vm.handle_key_event(esc);
+    assert!(handled, "First Esc should be handled (log: {log_hint})");
+    assert_eq!(
+        vm.modal_state,
+        ModalState::LaunchOptions,
+        "Modal should remain open after first Esc (inline popup dismissed) (log: {log_hint})"
+    );
+    assert!(
+        vm.active_modal.is_some(),
+        "active_modal should still exist after first Esc (log: {log_hint})"
+    );
+
+    // Verify inline popup is now closed
+    let popup_still_open = if let Some(modal) = &vm.active_modal {
+        if let ModalType::LaunchOptions { view_model } = &modal.modal_type {
+            view_model.inline_enum_popup.is_some()
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    assert!(
+        !popup_still_open,
+        "Inline popup should be closed after first Esc (log: {log_hint})"
+    );
+    assert!(
+        !vm.exit_confirmation_armed,
+        "Exit should not be armed after first Esc (log: {log_hint})"
+    );
+    writeln!(log, "First Esc: inline popup closed, modal still open").expect("write log");
+
+    // Second Esc: should close the modal
+    let handled = vm.handle_key_event(esc);
+    assert!(handled, "Second Esc should be handled (log: {log_hint})");
+    assert_eq!(
+        vm.modal_state,
+        ModalState::None,
+        "Modal should be closed after second Esc (log: {log_hint})"
+    );
+    assert!(
+        vm.active_modal.is_none(),
+        "active_modal should be cleared after second Esc (log: {log_hint})"
+    );
+    assert!(
+        !vm.exit_confirmation_armed,
+        "Exit should not be armed after closing modal (log: {log_hint})"
+    );
+    writeln!(log, "Second Esc: modal closed, no exit armed").expect("write log");
+
+    println!("OK. Log: {log_hint}");
 }
