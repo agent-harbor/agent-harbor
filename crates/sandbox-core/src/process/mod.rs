@@ -597,6 +597,28 @@ impl ProcessManager {
                 std::env::remove_var("_AH_HOST_GID");
                 std::env::remove_var("_AH_HOST_USER");
 
+                // Set NO_NEW_PRIVS to prevent setuid/setgid binaries (e.g., sudo) from
+                // gaining elevated privileges inside the user namespace. Without this flag,
+                // a setuid binary could regain UID 0 within the namespace and re-mount
+                // over the protective tmpfs overlays that hide sensitive paths like ~/.ssh.
+                // This is applied AFTER privilege dropping and env cleanup, but BEFORE
+                // execvp, so the executed program and all its descendants inherit the bit.
+                // See: https://www.kernel.org/doc/html/latest/userspace-api/no_new_privs.html
+                let nnp_result =
+                    unsafe { nix::libc::prctl(nix::libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) };
+                if nnp_result != 0 {
+                    // This should never fail in practice (prctl with PR_SET_NO_NEW_PRIVS
+                    // is always permitted), but log a warning for defense-in-depth.
+                    warn!(
+                        "prctl(PR_SET_NO_NEW_PRIVS) returned {} (errno: {}). \
+                         Continuing without NO_NEW_PRIVS protection.",
+                        nnp_result,
+                        std::io::Error::last_os_error()
+                    );
+                } else {
+                    debug!("NO_NEW_PRIVS set successfully — setuid escalation blocked");
+                }
+
                 // Execute the command
                 // In the PID namespace case, this is the grandchild (PID 1)
                 // Without PID namespace, this is the first child
