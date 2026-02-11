@@ -1368,16 +1368,19 @@ controlling TTY is available for tmux.",
             anyhow::bail!("tmux bind-key failed for TripleClick1Pane");
         }
 
-        // MouseDragEnd1Pane: keep copy-mode open after text selection.
+        // MouseDragEnd1Pane: copy selection and exit copy-mode in one step.
         //
-        // By default, releasing the mouse after a drag in copy-mode triggers
-        // `copy-pipe-and-cancel` which copies the selection AND exits copy-mode, making
-        // the visual highlight disappear immediately. We override this in both the
-        // emacs (copy-mode) and vi (copy-mode-vi) key tables to use `copy-selection`
-        // which copies to the paste buffer but keeps copy-mode open, preserving the
-        // visible highlight.
+        // When the user finishes a drag-select, we want the selected text to be copied
+        // to the tmux paste buffer AND copy-mode to exit cleanly. This avoids the
+        // previous bug (DS-089/DS-161) where `copy-selection` kept copy-mode alive but
+        // cleared the visual highlight, trapping the user in an invisible copy-mode
+        // that required pressing Enter to escape.
         //
-        // Ref: tmux(1) — COPY MODE section
+        // `copy-selection-and-cancel` copies the selection to the paste buffer and
+        // immediately exits copy-mode, returning the user to normal pane interaction.
+        // The selected text remains available for paste via tmux's paste-buffer.
+        //
+        // Ref: tmux(1) — COPY MODE section, `copy-selection-and-cancel` command
         for table in &["copy-mode", "copy-mode-vi"] {
             let status = std::process::Command::new("tmux")
                 .args([
@@ -1387,30 +1390,12 @@ controlling TTY is available for tmux.",
                     "MouseDragEnd1Pane",
                     "send-keys",
                     "-X",
-                    "copy-selection",
+                    "copy-selection-and-cancel",
                 ])
                 .status()
                 .with_context(|| format!("Failed to bind tmux MouseDragEnd1Pane in {table}"))?;
             if !status.success() {
                 anyhow::bail!("tmux bind-key failed for MouseDragEnd1Pane in {table}");
-            }
-        }
-
-        // MouseDown1Pane in copy-mode: prevent left-click from exiting copy-mode.
-        //
-        // The default tmux behavior for MouseDown1Pane in copy-mode tables varies
-        // by version and may clear the selection or exit copy-mode entirely, which
-        // makes text highlights disappear when clicking after a drag-select.
-        // Override to just select-pane (no-op for focus) so copy-mode stays open.
-        //
-        // Users can still exit copy-mode with Escape or 'q'.
-        for table in &["copy-mode", "copy-mode-vi"] {
-            let status = std::process::Command::new("tmux")
-                .args(["bind-key", "-T", table, "MouseDown1Pane", "select-pane"])
-                .status()
-                .with_context(|| format!("Failed to bind tmux MouseDown1Pane in {table}"))?;
-            if !status.success() {
-                anyhow::bail!("tmux bind-key failed for MouseDown1Pane in {table}");
             }
         }
 
@@ -1479,6 +1464,29 @@ controlling TTY is available for tmux.",
             .context("Failed to set tmux escape-time")?;
         if !status.success() {
             anyhow::bail!("tmux set-option failed for escape-time");
+        }
+
+        // Forward SSH_AUTH_SOCK to the session environment so that agent panes created
+        // by any code path (not just those using the `-e` flag) can perform
+        // SSH-authenticated git operations. Without this, tmux inherits the environment
+        // from session creation time and never updates it, causing "Permission denied
+        // (publickey)" when the agent tries `git push` via SSH.
+        //
+        // The `-e` flag on `new-window` already forwards SSH_AUTH_SOCK for explicitly
+        // created windows, but `set-environment` covers the session-level fallback and
+        // any future code paths that create windows without explicit env injection.
+        //
+        // Ref: DS-133 (SSH_AUTH_SOCK forwarding gap)
+        if let Ok(sock) = std::env::var("SSH_AUTH_SOCK") {
+            let _ = std::process::Command::new("tmux")
+                .args([
+                    "set-environment",
+                    "-t",
+                    session_name,
+                    "SSH_AUTH_SOCK",
+                    &sock,
+                ])
+                .status();
         }
 
         Ok(())
@@ -2033,28 +2041,19 @@ printf '%s\n' "$*" >> "$FAKE_TMUX_LOG_FILE"
             "expected WheelDownPane to send C-Down for alternate-screen panes (log: {log_hint})"
         );
 
-        // MouseDown1Pane in copy-mode: prevents click from exiting copy-mode, keeping
-        // text highlights visible until Escape/q is pressed.
+        // MouseDragEnd1Pane: copy selection and exit copy-mode (copy-selection-and-cancel).
+        // Fixes DS-089/DS-161: prevents user from getting stuck in invisible copy-mode.
         assert!(
-            tmux_log.contains("bind-key -T copy-mode MouseDown1Pane select-pane"),
-            "expected MouseDown1Pane in copy-mode to just select-pane (log: {log_hint})"
+            tmux_log.contains(
+                "bind-key -T copy-mode MouseDragEnd1Pane send-keys -X copy-selection-and-cancel"
+            ),
+            "expected MouseDragEnd1Pane in copy-mode to use copy-selection-and-cancel (log: {log_hint})"
         );
         assert!(
-            tmux_log.contains("bind-key -T copy-mode-vi MouseDown1Pane select-pane"),
-            "expected MouseDown1Pane in copy-mode-vi to just select-pane (log: {log_hint})"
-        );
-
-        // MouseDragEnd1Pane: keep copy-mode open after text selection (copy-selection
-        // without cancel) so the visual highlight persists after mouse release.
-        assert!(
-            tmux_log
-                .contains("bind-key -T copy-mode MouseDragEnd1Pane send-keys -X copy-selection"),
-            "expected MouseDragEnd1Pane in copy-mode to use copy-selection (log: {log_hint})"
-        );
-        assert!(
-            tmux_log
-                .contains("bind-key -T copy-mode-vi MouseDragEnd1Pane send-keys -X copy-selection"),
-            "expected MouseDragEnd1Pane in copy-mode-vi to use copy-selection (log: {log_hint})"
+            tmux_log.contains(
+                "bind-key -T copy-mode-vi MouseDragEnd1Pane send-keys -X copy-selection-and-cancel"
+            ),
+            "expected MouseDragEnd1Pane in copy-mode-vi to use copy-selection-and-cancel (log: {log_hint})"
         );
 
         let _ = std::fs::remove_dir_all(&fake_tmux_dir);

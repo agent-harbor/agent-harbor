@@ -5617,6 +5617,31 @@ impl ViewModel {
                             }
                         }
                         _ => {
+                            // For search modals, try to use the highlighted suggestion
+                            // first (DS-157: arrow keys navigate suggestions, Enter
+                            // accepts the highlighted one). Fall back to typed path
+                            // validation for repository search, or free-text branch
+                            // entry when no suggestions exist.
+                            let selection = modal
+                                .filtered_options
+                                .iter()
+                                .find(|opt| {
+                                    matches!(opt, FilteredOption::Option { selected: true, .. })
+                                })
+                                .and_then(|opt| {
+                                    if let FilteredOption::Option { text, .. } = opt {
+                                        Some((modal.modal_type.clone(), text.clone()))
+                                    } else {
+                                        None
+                                    }
+                                });
+
+                            if let Some((modal_type, selected_option)) = selection {
+                                self.apply_modal_selection(modal_type, selected_option);
+                                return true;
+                            }
+
+                            // No suggestion selected — try typed path for repository modal.
                             if matches!(modal.modal_type, ModalType::Search { .. })
                                 && self.modal_state == ModalState::RepositorySearch
                             {
@@ -5637,6 +5662,7 @@ impl ViewModel {
                                 }
                             }
 
+                            // No suggestion selected — try free-text branch entry.
                             if matches!(modal.modal_type, ModalType::Search { .. })
                                 && self.modal_state == ModalState::BranchSearch
                                 && modal.filtered_options.is_empty()
@@ -5649,27 +5675,7 @@ impl ViewModel {
                                 }
                             }
 
-                            // For other modals, use the selected option from filtered_options
-                            let selection = modal
-                                .filtered_options
-                                .iter()
-                                .find(|opt| {
-                                    matches!(opt, FilteredOption::Option { selected: true, .. })
-                                })
-                                .and_then(|opt| {
-                                    if let FilteredOption::Option { text, .. } = opt {
-                                        Some((modal.modal_type.clone(), text.clone()))
-                                    } else {
-                                        None
-                                    }
-                                });
-
-                            if let Some((modal_type, selected_option)) = selection {
-                                self.apply_modal_selection(modal_type, selected_option);
-                                true
-                            } else {
-                                false
-                            }
+                            false
                         }
                     }
                 } else {
@@ -10562,9 +10568,7 @@ impl ViewModel {
                 }
             }
             DashboardFocusState::ExistingTask(idx) => {
-                if self.task_cards.is_empty()
-                    || idx >= self.task_cards.len().saturating_sub(1)
-                {
+                if self.task_cards.is_empty() || idx >= self.task_cards.len().saturating_sub(1) {
                     // Last existing task, wrap to first draft or stay here
                     if !self.draft_cards.is_empty() {
                         DashboardFocusState::DraftTask(0)
@@ -11511,12 +11515,25 @@ fn build_repository_search_options(
         })
         .collect::<Vec<_>>();
 
-    let selected_index = if query_lc.is_empty() {
-        selected_repository.and_then(|selected| {
-            filtered.iter().position(
-                |option| matches!(option, FilteredOption::Option { text, .. } if text == selected),
-            )
-        })
+    // When the user has typed a path prefix, auto-select the first suggestion so that
+    // arrow key navigation (DS-157) and Enter acceptance work immediately. Without this,
+    // `selected_index` stays at `None` and the modal appears to ignore keyboard selection.
+    let selected_index = if !filtered.is_empty() {
+        if query_lc.is_empty() {
+            // No user input yet — try to highlight the currently selected repository
+            // so it's visually obvious which repo is active.
+            let preferred = selected_repository.and_then(|selected| {
+                filtered.iter().position(
+                    |option| {
+                        matches!(option, FilteredOption::Option { text, .. } if text == selected)
+                    },
+                )
+            });
+            Some(preferred.unwrap_or(0))
+        } else {
+            // User is typing a path — auto-select the first matching suggestion.
+            Some(0)
+        }
     } else {
         None
     };

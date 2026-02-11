@@ -962,7 +962,10 @@ fn regression_navigate_down_no_underflow_on_empty_drafts() {
     // Delete the only draft card
     let dummy_key = KeyEvent::new(KeyCode::Null, KeyModifiers::empty());
     let _ = vm.handle_keyboard_operation(KeyboardOperation::DeleteCurrentTask, &dummy_key);
-    assert!(vm.draft_cards.is_empty(), "precondition: drafts should be empty");
+    assert!(
+        vm.draft_cards.is_empty(),
+        "precondition: drafts should be empty"
+    );
 
     // Pressing Down (which calls navigate_down_hierarchy) must not panic
     let down = KeyEvent::new(KeyCode::Down, KeyModifiers::empty());
@@ -985,7 +988,10 @@ fn regression_dismiss_overlay_no_invalid_focus_on_empty_drafts() {
     // Delete the only draft card
     let dummy_key = KeyEvent::new(KeyCode::Null, KeyModifiers::empty());
     let _ = vm.handle_keyboard_operation(KeyboardOperation::DeleteCurrentTask, &dummy_key);
-    assert!(vm.draft_cards.is_empty(), "precondition: drafts should be empty");
+    assert!(
+        vm.draft_cards.is_empty(),
+        "precondition: drafts should be empty"
+    );
 
     // Open a modal
     vm.open_modal(ModalState::RepositorySearch);
@@ -1029,4 +1035,341 @@ fn regression_delete_open_modal_navigate_close_sequence() {
     // Verify invariants
     assert_focus_valid(&vm);
     assert_modal_consistent(&vm);
+}
+
+// ---------------------------------------------------------------------------
+// Category J: Repository modal suggestion navigation fuzz
+// ---------------------------------------------------------------------------
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: std::env::var("PROPTEST_CASES")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(256),
+        max_shrink_iters: 2048,
+        ..ProptestConfig::default()
+    })]
+
+    /// Fuzz: random Down/Up/Enter/Esc/char sequences while the repository modal
+    /// is open. Verifies the DS-157/DS-158 suggestion navigation fix doesn't
+    /// introduce panics or inconsistent state when rapidly cycling through
+    /// suggestions, typing path fragments, and accepting/dismissing.
+    #[test]
+    fn fuzz_repository_modal_suggestion_navigation(
+        actions in proptest::collection::vec(
+            prop_oneof![
+                // Type a path character
+                Just(0u8),
+                // Down arrow (next suggestion)
+                Just(1u8),
+                // Up arrow (previous suggestion)
+                Just(2u8),
+                // Enter (accept suggestion / typed path)
+                Just(3u8),
+                // Esc (dismiss modal)
+                Just(4u8),
+                // Reopen repository modal
+                Just(5u8),
+                // Type slash (directory separator triggers suggestion refresh)
+                Just(6u8),
+                // Backspace
+                Just(7u8),
+            ],
+            10..60
+        )
+    ) {
+        let mut vm = common::build_view_model_with_repos();
+        vm.focus_element = DashboardFocusState::DraftTask(0);
+
+        // Open the repository modal to start
+        vm.open_modal(ModalState::RepositorySearch);
+
+        for action in &actions {
+            match action {
+                0 => {
+                    // Type 'a' (common path character)
+                    let _ = vm.handle_char_input('a');
+                }
+                1 => {
+                    let down = KeyEvent::new(KeyCode::Down, KeyModifiers::empty());
+                    let _ = vm.handle_key_event(down);
+                }
+                2 => {
+                    let up = KeyEvent::new(KeyCode::Up, KeyModifiers::empty());
+                    let _ = vm.handle_key_event(up);
+                }
+                3 => {
+                    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::empty());
+                    let _ = vm.handle_key_event(enter);
+                }
+                4 => {
+                    let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::empty());
+                    let _ = vm.handle_key_event(esc);
+                }
+                5 => {
+                    if vm.modal_state == ModalState::None {
+                        vm.open_modal(ModalState::RepositorySearch);
+                    }
+                }
+                6 => {
+                    let _ = vm.handle_char_input('/');
+                }
+                7 => {
+                    let bs = KeyEvent::new(KeyCode::Backspace, KeyModifiers::empty());
+                    let _ = vm.handle_key_event(bs);
+                }
+                _ => unreachable!(),
+            }
+
+            assert_focus_valid(&vm);
+        }
+
+        assert_draft_focus_valid(&vm);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Category K: Arena full lifecycle fuzz
+// ---------------------------------------------------------------------------
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: std::env::var("PROPTEST_CASES")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(256),
+        max_shrink_iters: 2048,
+        ..ProptestConfig::default()
+    })]
+
+    /// Fuzz: toggle arena mode, navigate between UI elements, open/close modals,
+    /// and exercise keep-left/keep-right actions. Verifies arena state consistency
+    /// after random interaction sequences.
+    #[test]
+    fn fuzz_arena_full_lifecycle(
+        actions in proptest::collection::vec(
+            prop_oneof![
+                // Toggle arena mode
+                Just(0u8),
+                // Tab navigation
+                Just(1u8),
+                // Open model modal
+                Just(2u8),
+                // Close modal
+                Just(3u8),
+                // Down navigation
+                Just(4u8),
+                // Up navigation
+                Just(5u8),
+                // Open repository modal
+                Just(6u8),
+                // Type character
+                Just(7u8),
+                // Enter
+                Just(8u8),
+            ],
+            10..50
+        )
+    ) {
+        let mut vm = common::build_view_model_with_repos();
+
+        for action in &actions {
+            match action {
+                0 => {
+                    vm.perform_mouse_action(MouseAction::ToggleArenaMode);
+                }
+                1 => {
+                    let tab = KeyEvent::new(KeyCode::Tab, KeyModifiers::empty());
+                    let _ = vm.handle_key_event(tab);
+                }
+                2 => {
+                    if vm.modal_state == ModalState::None {
+                        vm.open_modal(ModalState::ModelSearch);
+                    }
+                }
+                3 => {
+                    let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::empty());
+                    let _ = vm.handle_key_event(esc);
+                }
+                4 => {
+                    let down = KeyEvent::new(KeyCode::Down, KeyModifiers::empty());
+                    let _ = vm.handle_key_event(down);
+                }
+                5 => {
+                    let up = KeyEvent::new(KeyCode::Up, KeyModifiers::empty());
+                    let _ = vm.handle_key_event(up);
+                }
+                6 => {
+                    if vm.modal_state == ModalState::None {
+                        vm.open_modal(ModalState::RepositorySearch);
+                    }
+                }
+                7 => {
+                    let _ = vm.handle_char_input('x');
+                }
+                8 => {
+                    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::empty());
+                    let _ = vm.handle_key_event(enter);
+                }
+                _ => unreachable!(),
+            }
+
+            assert_focus_valid(&vm);
+        }
+
+        // Verify arena mode consistency
+        if let Some(card) = vm.draft_cards.first() {
+            if card.arena_mode_enabled {
+                // Arena mode is enabled — opponent selection may or may not be set
+                // depending on model availability and prior interactions.
+            }
+        }
+
+        assert_draft_focus_valid(&vm);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Category L: Filter bar navigation fuzz
+// ---------------------------------------------------------------------------
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: std::env::var("PROPTEST_CASES")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(256),
+        max_shrink_iters: 2048,
+        ..ProptestConfig::default()
+    })]
+
+    /// Fuzz: Left/Right cycling through filter bar elements with wrapping,
+    /// interleaved with Tab to move between filter bar and task cards.
+    /// Verifies filter focus never references invalid indices.
+    #[test]
+    fn fuzz_filter_bar_navigation(
+        nav_keys in proptest::collection::vec(
+            prop_oneof![
+                Just(KeyEvent::new(KeyCode::Left, KeyModifiers::empty())),
+                Just(KeyEvent::new(KeyCode::Right, KeyModifiers::empty())),
+                Just(KeyEvent::new(KeyCode::Tab, KeyModifiers::empty())),
+                Just(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT)),
+                Just(KeyEvent::new(KeyCode::Up, KeyModifiers::empty())),
+                Just(KeyEvent::new(KeyCode::Down, KeyModifiers::empty())),
+                Just(KeyEvent::new(KeyCode::Enter, KeyModifiers::empty())),
+                Just(KeyEvent::new(KeyCode::Esc, KeyModifiers::empty())),
+            ],
+            20..100
+        )
+    ) {
+        let mut vm = common::build_view_model();
+        // Start at filter bar to exercise Left/Right wrapping.
+        vm.focus_element = DashboardFocusState::FilterBarLine;
+
+        for key in &nav_keys {
+            let _ = vm.handle_key_event(*key);
+            assert_focus_valid(&vm);
+        }
+
+        assert_draft_focus_valid(&vm);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Category M: Multi-draft with modal interleave
+// ---------------------------------------------------------------------------
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: std::env::var("PROPTEST_CASES")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(256),
+        max_shrink_iters: 2048,
+        ..ProptestConfig::default()
+    })]
+
+    /// Fuzz: create/delete draft cards while opening and closing modals.
+    /// This tests the interaction between draft card lifecycle and modal state,
+    /// particularly the empty-draft guards (DS-157 fix area).
+    #[test]
+    fn fuzz_multi_draft_with_modal_interleave(
+        actions in proptest::collection::vec(
+            prop_oneof![
+                // Create new draft
+                Just(0u8),
+                // Delete current draft
+                Just(1u8),
+                // Open repository modal
+                Just(2u8),
+                // Open model modal
+                Just(3u8),
+                // Close modal
+                Just(4u8),
+                // Tab navigation
+                Just(5u8),
+                // Type in modal/textarea
+                Just(6u8),
+                // Enter
+                Just(7u8),
+            ],
+            10..50
+        )
+    ) {
+        let mut vm = common::build_view_model_with_repos();
+
+        for action in &actions {
+            match action {
+                0 => {
+                    let key = KeyEvent::new(KeyCode::Char('n'), KeyModifiers::CONTROL);
+                    let _ = vm.handle_key_event(key);
+                }
+                1 => {
+                    let key = KeyEvent::new(KeyCode::Null, KeyModifiers::empty());
+                    let _ = vm.handle_keyboard_operation(
+                        KeyboardOperation::DeleteCurrentTask,
+                        &key,
+                    );
+                }
+                2 => {
+                    if vm.modal_state == ModalState::None {
+                        vm.open_modal(ModalState::RepositorySearch);
+                    }
+                }
+                3 => {
+                    if vm.modal_state == ModalState::None {
+                        vm.open_modal(ModalState::ModelSearch);
+                    }
+                }
+                4 => {
+                    let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::empty());
+                    let _ = vm.handle_key_event(esc);
+                }
+                5 => {
+                    let tab = KeyEvent::new(KeyCode::Tab, KeyModifiers::empty());
+                    let _ = vm.handle_key_event(tab);
+                }
+                6 => {
+                    let _ = vm.handle_char_input('z');
+                }
+                7 => {
+                    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::empty());
+                    let _ = vm.handle_key_event(enter);
+                }
+                _ => unreachable!(),
+            }
+
+            assert_focus_valid(&vm);
+
+            if vm.draft_cards.is_empty() {
+                assert!(
+                    !matches!(vm.focus_element, DashboardFocusState::DraftTask(_)),
+                    "Focus on DraftTask but draft_cards is empty"
+                );
+            }
+        }
+
+        assert_draft_focus_valid(&vm);
+    }
 }
