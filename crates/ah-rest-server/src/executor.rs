@@ -573,6 +573,14 @@ impl TaskExecutor {
             path
         };
 
+        // Build sandbox CLI arguments from session's sandbox config.
+        // These will be appended to the agent command line.
+        let sandbox_args = if let Some(ref sandbox_config) = internal_session.session.sandbox {
+            ah_core::AgentExecutor::sandbox_config_to_cli_args(sandbox_config)
+        } else {
+            Vec::new()
+        };
+
         // Set up command tracing if enabled.
         // The CommandTraceBridge listens on a Unix socket for command execution events
         // from the shim (LD_PRELOAD/DYLD_INSERT_LIBRARIES) and forwards them as
@@ -604,7 +612,7 @@ impl TaskExecutor {
             }
         }
 
-        // Start the agent process
+        // Start the agent process with sandbox configuration
         let handle = self
             .agent_executor
             .spawn_agent_process_with_env(
@@ -620,6 +628,7 @@ impl TaskExecutor {
                 Some(tm_socket),
                 Some(session_socket_path),
                 env_vars,
+                sandbox_args, // Pass sandbox configuration as CLI args
             )
             .await?;
 

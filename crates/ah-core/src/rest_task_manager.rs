@@ -368,6 +368,34 @@ where
             non_interactive: output_config.non_interactive,
         };
 
+        // Build sandbox configuration from task launch parameters.
+        // Only include sandbox config if any sandbox-related options are specified.
+        let sandbox = if params.allow_egress().is_some()
+            || params.allow_containers().is_some()
+            || params.allow_vms().is_some()
+        {
+            let mut sandbox_config = ah_rest_api_contract::SandboxConfig::default();
+
+            // Map individual options to SandboxConfig fields
+            if let Some(allow_egress) = params.allow_egress() {
+                sandbox_config.allow_network = Some(allow_egress);
+            }
+            if let Some(allow_containers) = params.allow_containers() {
+                sandbox_config.containers = Some(allow_containers);
+            }
+            if let Some(allow_vms) = params.allow_vms() {
+                sandbox_config.vm = Some(allow_vms);
+                // If VMs are allowed, also allow KVM for hardware acceleration
+                if allow_vms {
+                    sandbox_config.allow_kvm = Some(true);
+                }
+            }
+
+            Some(sandbox_config)
+        } else {
+            None
+        };
+
         let request = ah_rest_api_contract::CreateTaskRequest {
             tenant_id: None,
             project_id: None,
@@ -377,7 +405,7 @@ where
             workspace: None,
             workspace_path: None,
             working_copy_mode: None,
-            sandbox: None,
+            sandbox,
             agents,
             delivery: None,
             output,

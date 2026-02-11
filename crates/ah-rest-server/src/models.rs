@@ -166,6 +166,7 @@ impl SessionStore for InMemorySessionStore {
                         branch: request.repo.branch.clone(),
                         commit: request.repo.commit.clone(),
                     },
+                    sandbox: request.sandbox.clone(),
                     status: SessionStatus::Queued,
                     started_at: None,
                     ended_at: None,
@@ -550,6 +551,7 @@ impl DatabaseSessionStore {
                         branch: None,
                         commit: None,
                     }),
+                sandbox: None, // TODO: Store and retrieve sandbox config from database
                 status: Self::string_to_session_status(&record.status),
                 started_at: Some(
                     DateTime::parse_from_rfc3339(&record.started_at)

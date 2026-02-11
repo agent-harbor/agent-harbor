@@ -902,6 +902,7 @@ impl ah_core::RestApiClient for MockRestClient {
                     branch: Some(task.branch),
                     commit: None,
                 },
+                sandbox: None,
                 status: match task.state {
                     TaskState::Queued => ah_rest_api_contract::SessionStatus::Queued,
                     TaskState::Provisioning => ah_rest_api_contract::SessionStatus::Provisioning,

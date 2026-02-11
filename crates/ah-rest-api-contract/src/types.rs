@@ -439,6 +439,12 @@ pub struct Session {
     pub runtime: RuntimeConfig,
     pub workspace: WorkspaceInfo,
     pub vcs: VcsInfo,
+    /// Sandbox configuration for this session's agent execution.
+    ///
+    /// Controls security isolation settings including network access,
+    /// container/VM support, and resource limits.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sandbox: Option<SandboxConfig>,
     pub status: SessionStatus,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub started_at: Option<DateTime<Utc>>,
