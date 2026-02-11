@@ -1,10 +1,13 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use crate::repo::resolve_repository_path;
 use crate::sandbox::{parse_bool_flag, prepare_workspace_with_fallback};
 use ah_agents::mcp_config::load_mcp_config_file;
+use ah_config_types::repositories::RepositoriesConfig;
 use ah_core::WorkingCopyMode;
 use ah_core::editor::edit_content_interactive_with_hint;
+use ah_core::repository::{RepositoryRegistry, RepositoryRegistryConfig};
 use ah_core::task_manager::StartingPoint;
 use ah_core::task_manager_init::create_task_manager_no_recording;
 use ah_core::{
@@ -14,7 +17,7 @@ use ah_core::{
 #[allow(unused_imports)]
 use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
 use ah_fs_snapshots::PreparedWorkspace;
-use ah_local_db::{SessionRecord, TaskLaunchParamsRecord};
+use ah_local_db::{SessionRecord, TaskLaunchParamsRecord, connection::Database};
 use ah_repo::VcsRepo;
 use ah_rest_mock_client::MockRestClient;
 use anyhow::{Context, Result};
@@ -458,12 +461,17 @@ impl TaskCreateArgs {
         let branch_name = self.branch.as_ref().filter(|b| !b.trim().is_empty()).cloned();
         let start_new_branch = branch_name.is_some();
 
-        // Create VCS repository instance (honor --repo override)
-        let repo_path = repo_override.as_deref().unwrap_or(".");
-        let repo = VcsRepo::new(repo_path).with_context(|| {
+        // Initialize registry for repository resolution (best effort - continue without if fails)
+        let registry = Self::try_create_registry(global_config).await.ok().flatten();
+
+        // Resolve repository path via registry with filesystem fallback
+        let repo_path =
+            resolve_repository_path(registry.as_ref(), repo_override.as_deref()).await?;
+
+        let repo = VcsRepo::new(&repo_path).with_context(|| {
             format!(
                 "Failed to initialize VCS repository at {}",
-                PathBuf::from(repo_path).display()
+                repo_path.display()
             )
         })?;
 
@@ -1439,6 +1447,35 @@ impl TaskCreateArgs {
             .args(["branch", "-D", branch_name])
             .current_dir(repo.root())
             .output();
+    }
+
+    /// Try to create a repository registry from configuration.
+    ///
+    /// Returns Ok(None) if registry creation fails - this allows commands to continue
+    /// with filesystem-only repository resolution for backward compatibility.
+    async fn try_create_registry(config_path: Option<&str>) -> Result<Option<RepositoryRegistry>> {
+        // Load repository configuration
+        let config_result = crate::config::load_config(None, config_path, None).ok();
+        let repositories_config: RepositoriesConfig = config_result
+            .as_ref()
+            .and_then(|c| c.resolved_json.get("repositories"))
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+
+        // Initialize database using the default path (async)
+        let db = Database::open_default().await?;
+
+        // Create registry configuration
+        let registry_config = RepositoryRegistryConfig {
+            cache_ttl: repositories_config.cache_ttl(),
+            max_cached_repos: repositories_config.max_cached_repos,
+            max_cached_vcs_repos: repositories_config.max_cached_vcs_repos,
+        };
+
+        // Create registry
+        let registry = RepositoryRegistry::new(db, registry_config)?;
+
+        Ok(Some(registry))
     }
 
     /// Parse agent/model/instances flags into structured selections following CLI.md precedence rules.

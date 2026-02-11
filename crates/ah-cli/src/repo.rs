@@ -722,3 +722,51 @@ async fn remove_repository(
 
     Ok(())
 }
+
+/// Resolve a repository specification to a filesystem path.
+///
+/// This function provides a unified repository resolution strategy:
+/// 1. If `repo_spec` is None, returns current directory
+/// 2. Try to resolve via registry (by ID, name, or path)
+/// 3. Fall back to filesystem resolution (treat as direct path)
+///
+/// This maintains backward compatibility while adding registry support.
+pub async fn resolve_repository_path(
+    registry: Option<&RepositoryRegistry>,
+    repo_spec: Option<&str>,
+) -> Result<PathBuf> {
+    // If no spec provided, use current directory
+    let Some(spec) = repo_spec else {
+        return std::env::current_dir().context("Failed to get current directory");
+    };
+
+    // Try registry lookup first (if registry is available)
+    if let Some(reg) = registry {
+        // Try by ID first
+        if let Ok(Some(repo)) = reg.get_by_id(spec).await {
+            return Ok(repo.path);
+        }
+
+        // Try by path
+        let spec_path = PathBuf::from(spec);
+        if let Ok(Some(repo)) = reg.get_by_path(&spec_path).await {
+            return Ok(repo.path);
+        }
+
+        // Try by search (name match)
+        if let Ok(results) = reg.search(spec).await {
+            if let Some(repo) = results.first() {
+                return Ok(repo.path.clone());
+            }
+        }
+    }
+
+    // Fall back to filesystem resolution - treat spec as a path
+    let path = PathBuf::from(spec);
+    if path.exists() {
+        Ok(path.canonicalize().context("Failed to canonicalize path")?)
+    } else {
+        // Return as-is if it doesn't exist yet (might be used for creation)
+        Ok(path)
+    }
+}
