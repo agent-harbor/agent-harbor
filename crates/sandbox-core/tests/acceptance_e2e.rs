@@ -524,20 +524,25 @@ fn test_sandbox_hides_sensitive_paths() {
 #[test]
 fn test_sandbox_network_loopback_works() {
     let check_script = r#"
-        # Try to ping localhost (may not have ping command)
-        # Alternatively, check if lo interface exists
-        if ip link show lo >/dev/null 2>&1; then
-            ip_state=$(ip link show lo | grep -o 'state [A-Z]*' | cut -d' ' -f2)
-            if [ "$ip_state" = "UNKNOWN" ] || [ "$ip_state" = "UP" ]; then
-                exit 0
-            fi
-        fi
-        # Fallback: check if /sys/class/net/lo exists
-        if [ -d /sys/class/net/lo ]; then
+        # Verify the loopback interface is UP, not just present.
+        # Primary method: use `ip link show lo` to check the interface state.
+        if ip link show lo 2>/dev/null | grep -qE 'state (UP|UNKNOWN)'; then
             exit 0
         fi
-        # If neither works, the test environment might not support this
-        exit 0
+
+        # Fallback: check the operstate via sysfs when `ip` is unavailable.
+        if [ -f /sys/class/net/lo/operstate ]; then
+            state=$(cat /sys/class/net/lo/operstate)
+            if [ "$state" = "up" ] || [ "$state" = "unknown" ]; then
+                exit 0
+            fi
+            echo "lo not up: $state" >&2
+            exit 1
+        fi
+
+        # Neither method could confirm loopback is up.
+        echo "Loopback interface not up" >&2
+        exit 1
     "#;
 
     let result = run_sandboxed_command(
@@ -559,21 +564,31 @@ fn test_sandbox_network_loopback_works() {
 #[test]
 fn test_sandbox_network_isolation_blocks_external() {
     let check_script = r#"
-        # Try to connect to an external IP (Google DNS)
-        # This should fail in a network-isolated sandbox
-        if command -v wget >/dev/null 2>&1; then
-            if wget -q --spider --timeout=2 http://8.8.8.8/ 2>/dev/null; then
-                echo "SECURITY FAILURE: External network access succeeded" >&2
-                exit 1
-            fi
-        elif command -v curl >/dev/null 2>&1; then
+        # Verify that external network access is BLOCKED in this isolated sandbox.
+        # At least one connectivity testing method must be available; otherwise the
+        # security property cannot be verified and the test must fail.
+        if command -v curl >/dev/null 2>&1; then
             if curl -s --connect-timeout 2 http://8.8.8.8/ >/dev/null 2>&1; then
-                echo "SECURITY FAILURE: External network access succeeded" >&2
+                echo "SECURITY FAILURE: External network access succeeded via curl" >&2
                 exit 1
             fi
+            exit 0
+        elif command -v wget >/dev/null 2>&1; then
+            if wget -q --spider --timeout=2 http://8.8.8.8/ 2>/dev/null; then
+                echo "SECURITY FAILURE: External network access succeeded via wget" >&2
+                exit 1
+            fi
+            exit 0
+        elif command -v bash >/dev/null 2>&1; then
+            # Use bash /dev/tcp as a last-resort connectivity probe.
+            if bash -c 'exec 3<>/dev/tcp/8.8.8.8/53' 2>/dev/null; then
+                echo "SECURITY FAILURE: External network access succeeded via /dev/tcp" >&2
+                exit 1
+            fi
+            exit 0
         fi
-        # No wget or curl, or connection failed - that's expected
-        exit 0
+        echo "No network testing tool available (need curl, wget, or bash /dev/tcp)" >&2
+        exit 1
     "#;
 
     let result = run_sandboxed_command(
@@ -598,38 +613,37 @@ fn test_sandbox_network_isolation_blocks_external() {
 /// The key security property is that external network access is blocked.
 #[test]
 fn test_sandbox_only_loopback_interface() {
-    // This test verifies network namespace isolation by checking that
-    // external network connections fail. The interface count check is
-    // informational since /sys might show host view if not remounted.
+    // This test verifies that the sandbox's network namespace contains only
+    // the expected minimal set of interfaces (lo and possibly sit0/ip6tnl0).
+    //
+    // We prefer `ip link show` because it always reflects the current network
+    // namespace, whereas /sys/class/net may show the host's interfaces when
+    // /sys has not been remounted for the new namespace.
     let check_script = r#"
-        # The primary security check is that we can't reach external networks.
-        # This is verified in test_sandbox_network_isolation_blocks_external.
-
-        # For interface count, try to read from /sys/class/net.
-        # If /sys isn't remounted for the namespace, we'll see host interfaces.
-        if [ -d /sys/class/net ]; then
-            interfaces=$(ls /sys/class/net/ 2>/dev/null | tr '\n' ' ')
-            count=$(ls /sys/class/net/ 2>/dev/null | wc -l)
-
-            # In an isolated namespace with remounted /sys, we expect 1-2 interfaces.
-            # If we see more, /sys is showing the host view - this is informational only.
-            if [ "$count" -gt 2 ]; then
-                echo "Note: /sys shows host interfaces ($count). Network namespace is still isolated." >&2
-                # This is not a failure - the network namespace still provides isolation
-                # even when /sys shows the host view.
-            fi
-        fi
-
-        # The actual isolation test: verify loopback interface exists and works
-        # (This should work even with host /sys view since we're in a new netns)
+        # Primary method: use `ip link show` which is namespace-aware.
         if command -v ip >/dev/null 2>&1; then
-            # If we can see 'lo' and it's in our namespace, isolation is working
-            ip link show lo >/dev/null 2>&1
-            exit $?
+            count=$(ip link show 2>/dev/null | grep -cE '^[0-9]+:')
+            if [ "$count" -le 2 ]; then
+                exit 0
+            fi
+            echo "Too many interfaces: $count (expected 1-2 in isolated netns)" >&2
+            exit 1
         fi
 
-        # Basic sanity: we got here without crashing
-        exit 0
+        # Fallback: count interfaces via /sys/class/net.
+        # Note: /sys may show host interfaces if not remounted for the namespace.
+        if [ -d /sys/class/net ]; then
+            count=$(ls /sys/class/net/ 2>/dev/null | wc -l)
+            if [ "$count" -le 2 ]; then
+                exit 0
+            fi
+            echo "Too many interfaces: $count (expected 1-2 in isolated netns)" >&2
+            exit 1
+        fi
+
+        # Neither ip nor /sys/class/net is available; cannot verify.
+        echo "Cannot determine interface count: ip not available and /sys/class/net missing" >&2
+        exit 1
     "#;
 
     let result = run_sandboxed_command(
