@@ -32,7 +32,7 @@ fn scenarios_dir() -> PathBuf {
 /// the source repository in all non-in_place modes.
 ///
 /// Reference: T16.2 from test-agentfs-sandbox.sh
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn test_write_isolation() {
     let caps = TestFilesystemCapabilities::detect();
     caps.log_capabilities();
@@ -105,7 +105,7 @@ async fn test_write_isolation() {
 /// through all working copy modes.
 ///
 /// Reference: T18.3 from test-agentfs-sandbox.sh
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn test_read_through() {
     let caps = TestFilesystemCapabilities::detect();
 
@@ -157,7 +157,7 @@ async fn test_read_through() {
 ///
 /// This test exercises a more complex scenario that combines read and
 /// write operations to verify full filesystem functionality.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn test_multi_file_operations() {
     let caps = TestFilesystemCapabilities::detect();
 
@@ -204,7 +204,7 @@ async fn test_multi_file_operations() {
 /// isolation artifacts remain after scenario completion.
 ///
 /// Reference: T16.10-12 from test-agentfs-sandbox.sh
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn test_cleanup_verification() {
     let caps = TestFilesystemCapabilities::detect();
 

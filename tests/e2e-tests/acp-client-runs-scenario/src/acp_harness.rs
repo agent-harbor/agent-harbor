@@ -361,6 +361,172 @@ pub struct AcpHarnessBuilder {
     working_dir: Option<PathBuf>,
 }
 
+/// Intermediate state after agent spawning but before ACP connection.
+///
+/// This struct holds all the prepared resources needed to establish an ACP connection.
+/// It is returned by `AcpHarnessBuilder::prepare()` and consumed by `connect()`.
+///
+/// # Two-Phase Construction
+///
+/// The ACP harness has conflicting threading requirements:
+/// - Getting stdin/stdout from the agent uses `block_in_place` (cannot be in LocalSet)
+/// - ACP connection uses `spawn_local` (must be in LocalSet)
+///
+/// This intermediate struct enables a two-phase approach:
+/// 1. Call `prepare()` OUTSIDE a LocalSet to spawn processes and get handles
+/// 2. Call `connect()` INSIDE a LocalSet to establish the ACP connection
+///
+/// # Example
+///
+/// ```no_run
+/// use tokio::task::LocalSet;
+/// use acp_client_runs_scenario::acp_harness::AcpHarnessBuilder;
+/// use acp_client_runs_scenario::agent_types::AgentType;
+/// use std::path::PathBuf;
+///
+/// #[tokio::test(flavor = "multi_thread")]
+/// async fn test_two_phase() -> anyhow::Result<()> {
+///     // Phase 1: Prepare OUTSIDE LocalSet
+///     let prepared = AcpHarnessBuilder::new()
+///         .agent_type(AgentType::MockAgent)
+///         .scenario_path(PathBuf::from("test.yaml"))
+///         .prepare()
+///         .await?;
+///
+///     // Phase 2: Connect INSIDE LocalSet
+///     let local = LocalSet::new();
+///     local.run_until(async {
+///         let mut harness = prepared.connect().await?;
+///         let events = harness.send_prompt("hello").await?;
+///         harness.cleanup().await?;
+///         Ok::<(), anyhow::Error>(())
+///     }).await
+/// }
+/// ```
+pub struct PreparedAcpHarness {
+    /// Agent type being tested
+    agent_type: AgentType,
+
+    /// Loaded scenario
+    scenario: Scenario,
+
+    /// Test orchestrator (None for MockAgent)
+    orchestrator: Option<TestOrchestrator>,
+
+    /// Temporary directory
+    temp_dir: TempDir,
+
+    /// Proxy port (None for MockAgent)
+    port: Option<u16>,
+
+    /// Agent stdin handle
+    stdin: tokio::process::ChildStdin,
+
+    /// Agent stdout handle
+    stdout: tokio::process::ChildStdout,
+
+    /// Timeout for operations
+    timeout: Duration,
+
+    /// Path to scenario file (for TestConfig)
+    scenario_path: PathBuf,
+}
+
+impl PreparedAcpHarness {
+    /// Establish the ACP connection and return the full harness.
+    ///
+    /// # Requirements
+    ///
+    /// This method MUST be called from within a `LocalSet` because the ACP
+    /// protocol implementation uses `!Send` futures that require `spawn_local`.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// # use tokio::task::LocalSet;
+    /// # async fn example(prepared: acp_client_runs_scenario::acp_harness::PreparedAcpHarness) -> anyhow::Result<()> {
+    /// let local = LocalSet::new();
+    /// local.run_until(async {
+    ///     let harness = prepared.connect().await?;
+    ///     // Use harness...
+    ///     Ok::<(), anyhow::Error>(())
+    /// }).await
+    /// # }
+    /// ```
+    pub async fn connect(self) -> Result<AcpClientHarness> {
+        info!("Establishing ACP connection for {:?}...", self.agent_type);
+
+        // Create test context
+        let test_config = TestConfig::new(&self.scenario_path)
+            .with_working_directory(self.temp_dir.path())
+            .with_timeout(self.timeout.as_secs());
+
+        let context = Arc::new(Mutex::new(TestContext::new(
+            self.scenario.clone(),
+            test_config,
+        )));
+
+        // Create test ACP client
+        let test_client = TestAcpClient::new(context.clone());
+
+        // Create ACP connection (must be called from within a LocalSet context)
+        info!("Creating ACP connection...");
+        let (connection, io_task) = acp::ClientSideConnection::new(
+            test_client,
+            self.stdin.compat_write(),
+            self.stdout.compat(),
+            |fut| {
+                tokio::task::spawn_local(fut);
+            },
+        );
+
+        // Spawn IO task
+        tokio::task::spawn_local(async move {
+            if let Err(e) = io_task.await {
+                tracing::error!("ACP IO task failed: {}", e);
+            }
+        });
+
+        // Initialize
+        info!("Sending initialize request...");
+        let _init_response = connection
+            .initialize(acp::InitializeRequest {
+                protocol_version: acp::VERSION,
+                client_capabilities: acp::ClientCapabilities::default(),
+                meta: None,
+            })
+            .await
+            .context("Initialize failed")?;
+        info!("Initialize successful");
+
+        // Authenticate if required
+        let caps = self.agent_type.capabilities();
+        if caps.requires_auth {
+            info!("Agent requires authentication, authenticating...");
+            authenticate_agent(self.agent_type, &connection)
+                .await
+                .context("Authentication failed")?;
+            info!("Authentication successful");
+        }
+
+        let connection = Arc::new(connection);
+
+        Ok(AcpClientHarness {
+            agent_type: self.agent_type,
+            scenario: self.scenario,
+            orchestrator: self.orchestrator,
+            temp_dir: self.temp_dir,
+            port: self.port,
+            last_stop_reason: None,
+            context,
+            session_id: None,
+            connection: Some(connection),
+            timeout: self.timeout,
+            initialized: true,
+        })
+    }
+}
+
 impl AcpHarnessBuilder {
     /// Create a new builder with default settings
     pub fn new() -> Self {
@@ -412,6 +578,143 @@ impl AcpHarnessBuilder {
             timeout: config.timeout,
             working_dir: Some(config.working_dir),
         }
+    }
+
+    /// Prepare the harness by spawning processes and obtaining stdin/stdout handles.
+    ///
+    /// This is Phase 1 of the two-phase construction. It spawns the agent (and proxy if
+    /// needed) and obtains the stdin/stdout handles needed for ACP communication.
+    ///
+    /// # Requirements
+    ///
+    /// This method MUST be called OUTSIDE of a `LocalSet` because it uses `block_in_place`
+    /// internally to obtain stdin/stdout handles from the agent process.
+    ///
+    /// # Returns
+    ///
+    /// A `PreparedAcpHarness` that can be passed to `connect()` inside a LocalSet.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// use tokio::task::LocalSet;
+    /// use acp_client_runs_scenario::acp_harness::AcpHarnessBuilder;
+    /// use acp_client_runs_scenario::agent_types::AgentType;
+    /// use std::path::PathBuf;
+    ///
+    /// #[tokio::test(flavor = "multi_thread")]
+    /// async fn test_two_phase() -> anyhow::Result<()> {
+    ///     // Phase 1: Prepare OUTSIDE LocalSet
+    ///     let prepared = AcpHarnessBuilder::new()
+    ///         .agent_type(AgentType::MockAgent)
+    ///         .scenario_path(PathBuf::from("test.yaml"))
+    ///         .prepare()
+    ///         .await?;
+    ///
+    ///     // Phase 2: Connect INSIDE LocalSet
+    ///     let local = LocalSet::new();
+    ///     local.run_until(async {
+    ///         let mut harness = prepared.connect().await?;
+    ///         // Use harness...
+    ///         harness.cleanup().await?;
+    ///         Ok::<(), anyhow::Error>(())
+    ///     }).await
+    /// }
+    /// ```
+    pub async fn prepare(self) -> Result<PreparedAcpHarness> {
+        let agent_type = self.agent_type.context("agent_type not set")?;
+        let scenario_path = self.scenario_path.context("scenario_path not set")?;
+        let timeout = self.timeout;
+
+        info!(
+            "Preparing AcpHarness for agent {:?} with scenario {}",
+            agent_type,
+            scenario_path.display()
+        );
+
+        // Create temp directory for test
+        let temp_dir = if let Some(working_dir) = self.working_dir {
+            TempDir::new_in(&working_dir).context("Failed to create temp directory")?
+        } else {
+            TempDir::new().context("Failed to create temp directory")?
+        };
+
+        info!("Using working directory: {}", temp_dir.path().display());
+
+        // Check agent availability
+        let launcher = AgentLauncher::new(temp_dir.path());
+        if !launcher.is_agent_available(agent_type) {
+            anyhow::bail!(
+                "Agent binary not available: {} (type: {:?})",
+                agent_type.binary_name(),
+                agent_type
+            );
+        }
+
+        // Load scenario
+        let scenario =
+            Scenario::from_file(&scenario_path).context("Failed to load scenario file")?;
+        info!("Loaded scenario: {}", scenario.name);
+
+        // Spawn agent - MockAgent is handled specially (no proxy needed)
+        let (agent, orchestrator, port) = if agent_type == AgentType::MockAgent {
+            info!("Spawning MockAgent directly with scenario (no proxy needed)...");
+            let session_id = uuid::Uuid::new_v4().to_string();
+            let agent = launcher
+                .spawn_mock_agent(&scenario_path, &session_id)
+                .await
+                .context("Failed to spawn MockAgent")?;
+            (agent, None, None)
+        } else {
+            // Production agents need the LLM API Proxy
+            let mut orchestrator = TestOrchestrator::new()
+                .with_working_dir(temp_dir.path())
+                .with_spawn_timeout(Duration::from_secs(30))
+                .with_health_check_timeout(Duration::from_secs(10));
+
+            // Allocate port for proxy
+            let port = if let Some(port) = self.proxy_port {
+                port
+            } else {
+                allocate_port().await.context("Failed to allocate port")?
+            };
+            info!("Allocated port: {}", port);
+
+            // Spawn proxy
+            info!("Spawning LLM API Proxy for {:?}...", agent_type);
+            let _proxy = orchestrator
+                .spawn_proxy_for_agent(&scenario_path, port, agent_type, None)
+                .await
+                .context("Failed to spawn proxy")?;
+            info!("Proxy spawned successfully");
+
+            // Spawn agent
+            info!("Spawning agent {:?}...", agent_type);
+            let agent = orchestrator
+                .spawn_agent_by_type(agent_type, port)
+                .await
+                .context("Failed to spawn agent")?;
+            (agent, Some(orchestrator), Some(port))
+        };
+        info!("Agent spawned with PID: {}", agent.pid());
+
+        // Get stdin/stdout from agent (uses block_in_place, MUST be outside LocalSet)
+        let stdin = agent.stdin().context("Failed to get agent stdin")?;
+        let stdout = agent.stdout().context("Failed to get agent stdout")?;
+
+        info!("Prepared harness successfully, ready to connect");
+
+        Ok(PreparedAcpHarness {
+            agent_type,
+            scenario,
+            orchestrator,
+            temp_dir,
+            port,
+            stdin,
+            stdout,
+            timeout,
+            scenario_path,
+        })
     }
 
     /// Build the harness, spawning all required processes and establishing connection.
