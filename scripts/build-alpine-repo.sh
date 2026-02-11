@@ -315,10 +315,26 @@ for ARCH in "${!ARCH_PACKAGES[@]}"; do
   log_info "Processing ${TARGET_ARCH} packages..."
 
   # Copy packages to architecture directory
+  # Alpine APK expects filenames in the format: {name}-{version}.apk
+  # But nfpm generates: {name}_{version}_{arch}.apk
+  # We need to rename during copy to match Alpine's expected naming
   IFS=':' read -ra FILES <<<"${ARCH_PACKAGES[$ARCH]}"
   for apk_file in "${FILES[@]}"; do
-    log_info "  Copying: $(basename "${apk_file}")"
-    cp "${apk_file}" "${ARCH_DIR}/"
+    # Extract package name and version from .PKGINFO inside the APK
+    PKGINFO=$(tar -xzf "${apk_file}" -O .PKGINFO 2>/dev/null || true)
+    PKG_NAME=$(echo "${PKGINFO}" | grep "^pkgname = " | cut -d' ' -f3)
+    PKG_VER=$(echo "${PKGINFO}" | grep "^pkgver = " | cut -d' ' -f3)
+
+    if [[ -n "${PKG_NAME}" ]] && [[ -n "${PKG_VER}" ]]; then
+      # Use Alpine's expected naming convention: {name}-{version}.apk
+      DEST_NAME="${PKG_NAME}-${PKG_VER}.apk"
+      log_info "  Copying: $(basename "${apk_file}") -> ${DEST_NAME}"
+      cp "${apk_file}" "${ARCH_DIR}/${DEST_NAME}"
+    else
+      # Fallback: copy as-is if we can't extract metadata
+      log_warn "  Could not extract metadata from $(basename "${apk_file}"), copying as-is"
+      cp "${apk_file}" "${ARCH_DIR}/"
+    fi
   done
 done
 
@@ -328,7 +344,17 @@ if [[ -n "${ARCH_PACKAGES[noarch]:-}" ]] && [[ -n "${ARCH_PACKAGES[aarch64]:-}" 
   mkdir -p "${AARCH64_DIR}"
   IFS=':' read -ra FILES <<<"${ARCH_PACKAGES[noarch]}"
   for apk_file in "${FILES[@]}"; do
-    cp "${apk_file}" "${AARCH64_DIR}/"
+    # Extract package name and version for proper naming
+    PKGINFO=$(tar -xzf "${apk_file}" -O .PKGINFO 2>/dev/null || true)
+    PKG_NAME=$(echo "${PKGINFO}" | grep "^pkgname = " | cut -d' ' -f3)
+    PKG_VER=$(echo "${PKGINFO}" | grep "^pkgver = " | cut -d' ' -f3)
+
+    if [[ -n "${PKG_NAME}" ]] && [[ -n "${PKG_VER}" ]]; then
+      DEST_NAME="${PKG_NAME}-${PKG_VER}.apk"
+      cp "${apk_file}" "${AARCH64_DIR}/${DEST_NAME}"
+    else
+      cp "${apk_file}" "${AARCH64_DIR}/"
+    fi
   done
 fi
 
