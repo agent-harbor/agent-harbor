@@ -9,7 +9,7 @@ receive automatic updates through their distribution's package manager.
 The easiest way to install Agent Harbor is using our install script:
 
 ```bash
-curl -fsSL https://install.agentharbor.io | sh
+curl -fsSL https://install.agent-harbor.com | sh
 ```
 
 This script automatically:
@@ -23,13 +23,13 @@ This script automatically:
 
 ```bash
 # Preview what would happen without making changes
-curl -fsSL https://install.agentharbor.io | sh -s -- --dry-run
+curl -fsSL https://install.agent-harbor.com | sh -s -- --dry-run
 
 # Skip verification after installation
-curl -fsSL https://install.agentharbor.io | sh -s -- --skip-verify
+curl -fsSL https://install.agent-harbor.com | sh -s -- --skip-verify
 
 # Show help
-curl -fsSL https://install.agentharbor.io | sh -s -- --help
+curl -fsSL https://install.agent-harbor.com | sh -s -- --help
 ```
 
 **Supported distributions:**

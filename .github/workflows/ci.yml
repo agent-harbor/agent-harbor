@@ -624,8 +624,6 @@ jobs:
     name: Verify install.sh | ${{ matrix.distro }}
     needs: build-linux-packages
     runs-on: [self-hosted, nixos, x86-64-v3]
-    # This job is optional for now - it can be enabled once stable
-    if: false
     strategy:
       fail-fast: false
       matrix:

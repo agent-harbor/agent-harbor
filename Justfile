@@ -3353,7 +3353,7 @@ upload-repos-dry-run:
 # Install Script (curl | sh installer)
 # ============================================================================
 # The install script provides a one-liner installation experience:
-#   curl -fsSL https://install.agentharbor.io | sh
+#   curl -fsSL https://install.agent-harbor.com | sh
 #
 # It detects the OS/distro and configures the appropriate package repository.
 

@@ -149,7 +149,7 @@ linux:
       to: cli/ah-fs-snapshots-daemon-arm64
       filter:
         - '**/*'
-  maintainer: Agent Harbor Team <support@agentharbor.io>
+  maintainer: Agent Harbor Team <support@agent-harbor.com>
   vendor: Schelling Point Labs Inc
   synopsis: AI Agent Workspace Manager
   description: |

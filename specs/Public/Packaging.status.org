@@ -480,7 +480,7 @@
     - [x] Support Ubuntu/Debian (apt), Fedora/RHEL/CentOS (yum/dnf), Alpine (apk - experimental)
     - [x] Add GPG key and repository configuration
     - [x] Install agent-harbor package
-    - [x] Host script at ~https://install.agentharbor.io~ (Cloudflare Pages)
+    - [x] Host script at ~https://install.agent-harbor.com~ (Cloudflare Pages)
     - [x] Provide manual installation fallback instructions
     - [x] Document manual installation steps in case users don't trust curl|sh
     - [x] macOS support via Homebrew detection
@@ -527,7 +527,7 @@
     The install script (~scripts/install.sh~) provides a one-liner installation experience:
 
     #+begin_src bash
-    curl -fsSL https://install.agentharbor.io | sh
+    curl -fsSL https://install.agent-harbor.com | sh
     #+end_src
 
     *Features:*
@@ -561,7 +561,7 @@
 
     *Hosting:*
 
-    The script is hosted at ~https://install.agentharbor.io~ via Cloudflare Pages.
+    The script is hosted at ~https://install.agent-harbor.com~ via Cloudflare Pages.
     See ~docs/Cloudflare-Install-Script-Setup.md~ for configuration details.
 
     *Justfile targets:*
@@ -595,7 +595,7 @@
     The following operational task is documented in [[file:../../docs/Release-Checklist.md][docs/Release-Checklist.md]] under
     "First Release Setup (One-Time)" > "Install Script Hosting (Cloudflare Pages)":
 
-    - [ ] Create Cloudflare Pages site for install.agentharbor.io
+    - [ ] Create Cloudflare Pages site for install.agent-harbor.com
 
     Future enhancements (not blocking first release):
     - [ ] Add Alpine Linux packages (currently shows fallback instructions)
