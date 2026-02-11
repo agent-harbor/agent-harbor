@@ -1475,6 +1475,17 @@ controlling TTY is available for tmux.",
             anyhow::bail!("tmux set-option failed for escape-time");
         }
 
+        // Enable extended-keys so that modifier+key combinations (e.g., Shift+Enter)
+        // are forwarded to applications inside tmux panes using the CSI u encoding.
+        // Without this, Shift+Enter is indistinguishable from plain Enter at the tmux
+        // level — the dashboard's Shift+Enter → Ctrl+J preprocessing only works within
+        // the dashboard's own event loop, not in tmux panes.
+        // Requires tmux 3.2+; gracefully ignored on older versions.
+        // Ref: https://github.com/tmux/tmux/wiki/Modifier-Keys
+        let _ = ah_mux::tmux::tmux_command()
+            .args(["set-option", "-t", session_name, "extended-keys", "on"])
+            .status();
+
         // Forward SSH_AUTH_SOCK to the session environment so that agent panes created
         // by any code path (not just those using the `-e` flag) can perform
         // SSH-authenticated git operations. Without this, tmux inherits the environment

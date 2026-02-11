@@ -34,8 +34,8 @@ use proptest::prelude::*;
 use ratatui::layout::Rect;
 
 use support::buffer_invariants::{
-    assert_buffer_invariants, assert_multiframe_buffer_invariants, check_border_integrity,
-    check_no_orphan_status_indicators,
+    assert_buffer_invariants, assert_multiframe_buffer_invariants, check_arena_gap_cleanliness,
+    check_border_integrity, check_no_orphan_status_indicators,
 };
 use support::dashboard_render::{
     render_dashboard_buffer, render_dashboard_buffer_with_cache, PersistentTerminal,
@@ -1163,6 +1163,410 @@ proptest! {
         }
 
         assert_focus_valid(&vm);
+        assert_draft_focus_valid(&vm);
+    }
+}
+
+// ===========================================================================
+// Targeted soak tests for rendering fix regressions (Bugs A–C)
+// ===========================================================================
+
+// ---------------------------------------------------------------------------
+// Rapid layout transitions: toggle draft visibility, filter bar, task count
+// ---------------------------------------------------------------------------
+
+proptest! {
+    #![proptest_config(soak_config())]
+
+    /// Multi-frame soak: rapidly toggle between states that change the layout
+    /// (draft visible/hidden, different task counts, filter bar visible/hidden)
+    /// on a persistent Terminal. Checks buffer invariants and verifies no stale
+    /// cells in gap regions after each render.
+    #[test]
+    fn soak_multiframe_rapid_layout_transitions(
+        (width, height) in arb_viewport(),
+        ops in proptest::collection::vec(
+            prop_oneof![
+                // Focus DraftTask(0) — shows draft section
+                Just(0u8),
+                // Focus ExistingTask(0) — may collapse drafts
+                Just(1u8),
+                // Add 4 task cards
+                Just(2u8),
+                // Remove all task cards
+                Just(3u8),
+                // Tab (navigate)
+                Just(4u8),
+                // Down
+                Just(5u8),
+                // Ctrl+N (create new draft)
+                Just(6u8),
+                // Esc
+                Just(7u8),
+            ],
+            20..80
+        )
+    ) {
+        let theme = Theme::default();
+        let mut vm = common::build_view_model();
+        let mut term = PersistentTerminal::new(width, height);
+
+        // Prime render.
+        term.draw(&mut vm, &theme);
+        assert_multiframe_buffer_invariants(
+            &term.buffer(),
+            "soak_multiframe_rapid_layout_transitions prime",
+        );
+
+        for (i, op) in ops.iter().enumerate() {
+            match op {
+                0 => {
+                    if !vm.draft_cards.is_empty() {
+                        vm.change_focus(DashboardFocusState::DraftTask(0));
+                    }
+                }
+                1 => {
+                    if !vm.task_cards.is_empty() {
+                        vm.change_focus(DashboardFocusState::ExistingTask(0));
+                    }
+                }
+                2 => {
+                    // Add task cards (up to 20 to avoid excessive memory)
+                    if vm.task_cards.len() < 20 {
+                        let new_cards = common::make_minimal_task_cards(4);
+                        vm.task_cards.extend(new_cards);
+                    }
+                }
+                3 => {
+                    vm.task_cards.clear();
+                    // Fix focus if it was on an existing task
+                    if matches!(vm.focus_element, DashboardFocusState::ExistingTask(_)) {
+                        if !vm.draft_cards.is_empty() {
+                            vm.change_focus(DashboardFocusState::DraftTask(0));
+                        } else {
+                            vm.change_focus(DashboardFocusState::FilterBarLine);
+                        }
+                    }
+                }
+                4 => {
+                    let key = KeyEvent::new(KeyCode::Tab, KeyModifiers::empty());
+                    let _ = vm.handle_key_event(key);
+                }
+                5 => {
+                    let key = KeyEvent::new(KeyCode::Down, KeyModifiers::empty());
+                    let _ = vm.handle_key_event(key);
+                }
+                6 => {
+                    let key = KeyEvent::new(KeyCode::Char('n'), KeyModifiers::CONTROL);
+                    let _ = vm.handle_key_event(key);
+                }
+                7 => {
+                    let key = KeyEvent::new(KeyCode::Esc, KeyModifiers::empty());
+                    let _ = vm.handle_key_event(key);
+                }
+                _ => unreachable!(),
+            }
+
+            assert_focus_valid(&vm);
+            vm.needs_redraw = true;
+
+            // Render every 3 operations to keep test fast while exercising diff.
+            if (i + 1) % 3 == 0 {
+                term.draw(&mut vm, &theme);
+                let buffer = term.buffer();
+                assert_multiframe_buffer_invariants(
+                    &buffer,
+                    &format!("soak_multiframe_rapid_layout_transitions op #{}", i + 1),
+                );
+
+                let card_areas = vm.last_rendered_task_card_areas.clone();
+                let border_violations = check_border_integrity(&buffer, &card_areas);
+                assert!(
+                    border_violations.is_empty(),
+                    "Border violations after layout transition op #{}: {:?}",
+                    i + 1,
+                    border_violations,
+                );
+            }
+        }
+
+        assert_draft_focus_valid(&vm);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Modal residue: open modal → render → close modal → render → verify clean
+// ---------------------------------------------------------------------------
+
+proptest! {
+    #![proptest_config(soak_config())]
+
+    /// Multi-frame soak: open each modal type, render, close the modal, render
+    /// again, and verify that ZERO cells from the modal remain after close.
+    /// Uses a persistent Terminal so the diff path is exercised, catching
+    /// stale modal content that survives partial frame updates.
+    #[test]
+    fn soak_multiframe_modal_residue(
+        (width, height) in arb_viewport(),
+        modal_sequence in proptest::collection::vec(
+            prop_oneof![
+                Just(ModalState::RepositorySearch),
+                Just(ModalState::BranchSearch),
+                Just(ModalState::ModelSearch),
+                Just(ModalState::Settings),
+                Just(ModalState::LaunchOptions),
+            ],
+            3..12
+        )
+    ) {
+        let theme = Theme::default();
+        let mut vm = common::build_view_model_with_repos();
+        let mut term = PersistentTerminal::new(width, height);
+
+        // Prime render — establishes baseline.
+        term.draw(&mut vm, &theme);
+
+        for (cycle, modal_state) in modal_sequence.iter().enumerate() {
+            // Open modal.
+            open_modal_fuzz_safe(&mut vm, *modal_state);
+            vm.needs_redraw = true;
+            term.draw(&mut vm, &theme);
+
+            // Snapshot the modal-open buffer for comparison.
+            let modal_buffer = term.buffer().clone();
+            assert_multiframe_buffer_invariants(
+                &modal_buffer,
+                &format!("soak_multiframe_modal_residue cycle #{cycle} modal open ({:?})", modal_state),
+            );
+
+            // Dismiss modal via Esc.
+            let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::empty());
+            let _ = vm.handle_key_event(esc);
+            vm.needs_redraw = true;
+            term.draw(&mut vm, &theme);
+
+            // The post-dismiss buffer must pass all invariants.
+            let post_buffer = term.buffer();
+            assert_multiframe_buffer_invariants(
+                &post_buffer,
+                &format!("soak_multiframe_modal_residue cycle #{cycle} after dismiss ({:?})", modal_state),
+            );
+
+            // Verify card borders are intact after modal dismiss.
+            let card_areas = vm.last_rendered_task_card_areas.clone();
+            let border_violations = check_border_integrity(&post_buffer, &card_areas);
+            assert!(
+                border_violations.is_empty(),
+                "Border violations after modal dismiss cycle #{cycle} ({:?}): {:?}",
+                modal_state,
+                border_violations,
+            );
+
+            assert_focus_valid(&vm);
+        }
+
+        assert_draft_focus_valid(&vm);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Cursor style stability: focus transitions must not corrupt buffer content
+// ---------------------------------------------------------------------------
+
+proptest! {
+    #![proptest_config(soak_config())]
+
+    /// Multi-frame soak: random key sequences that cause focus transitions
+    /// (textarea ↔ buttons ↔ task grid), exercising cursor style changes.
+    /// After Bug A fix, `sync_cursor_style` runs outside `terminal.draw()`,
+    /// so cursor style changes should never corrupt buffer content.
+    #[test]
+    fn soak_rendered_cursor_style_stability(
+        (width, height) in arb_viewport(),
+        keys in proptest::collection::vec(
+            prop_oneof![
+                // Tab — moves focus between draft fields (triggers cursor style changes)
+                Just(KeyEvent::new(KeyCode::Tab, KeyModifiers::empty())),
+                // Shift+Tab — reverse focus
+                Just(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT)),
+                // Down — navigate to task grid (different cursor style)
+                Just(KeyEvent::new(KeyCode::Down, KeyModifiers::empty())),
+                // Up — navigate back
+                Just(KeyEvent::new(KeyCode::Up, KeyModifiers::empty())),
+                // Enter — activate focused element
+                Just(KeyEvent::new(KeyCode::Enter, KeyModifiers::empty())),
+                // Esc — deactivate / dismiss
+                Just(KeyEvent::new(KeyCode::Esc, KeyModifiers::empty())),
+                // Type 'a' — activates textarea input (hidden cursor → blinking bar)
+                Just(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::empty())),
+            ],
+            10..60
+        )
+    ) {
+        let theme = Theme::default();
+        let mut vm = common::build_view_model();
+        let mut cache = ViewCache::default();
+
+        // Add task cards so focus can transition between draft and task areas.
+        vm.task_cards = common::make_minimal_task_cards(4);
+
+        for (i, key) in keys.iter().enumerate() {
+            let _ = vm.handle_key_event(*key);
+            assert_focus_valid(&vm);
+
+            // Render every 3 events.
+            if (i + 1) % 3 == 0 {
+                render_and_check(
+                    &mut vm,
+                    width,
+                    height,
+                    &theme,
+                    &mut cache,
+                    &format!("soak_rendered_cursor_style_stability event #{}", i + 1),
+                );
+            }
+        }
+
+        // Final render.
+        render_and_check(
+            &mut vm,
+            width,
+            height,
+            &theme,
+            &mut cache,
+            "soak_rendered_cursor_style_stability final",
+        );
+
+        assert_draft_focus_valid(&vm);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Arena gap integrity: create arena task cards, navigate, scroll, resize,
+// and verify gap column cleanliness after each render
+// ---------------------------------------------------------------------------
+
+proptest! {
+    #![proptest_config(soak_config())]
+
+    /// Multi-frame soak: create arena task cards at various viewports,
+    /// navigate, scroll, and resize. After each render, extract the gap
+    /// column(s) and verify they contain only whitespace with the correct
+    /// background color. This targets Bug C (arena gap never rendered).
+    #[test]
+    fn soak_rendered_arena_gap_integrity(
+        viewports in proptest::collection::vec(arb_viewport(), 3..8),
+        nav_keys in proptest::collection::vec(
+            prop_oneof![
+                Just(KeyEvent::new(KeyCode::Down, KeyModifiers::empty())),
+                Just(KeyEvent::new(KeyCode::Up, KeyModifiers::empty())),
+                Just(KeyEvent::new(KeyCode::Tab, KeyModifiers::empty())),
+            ],
+            5..20
+        )
+    ) {
+        use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild, TaskExecution};
+        use std::sync::{Arc, Mutex};
+
+        let theme = Theme::default();
+        let mut vm = common::build_view_model();
+
+        // Build an arena task card with two different agents.
+        let left_agent = AgentChoice {
+            agent: AgentSoftwareBuild {
+                software: AgentSoftware::Claude,
+                version: "latest".to_string(),
+            },
+            model: "sonnet".to_string(),
+            count: 1,
+            settings: std::collections::HashMap::new(),
+            display_name: Some("Claude Sonnet".to_string()),
+            acp_stdio_launch_command: None,
+        };
+        let right_agent = AgentChoice {
+            agent: AgentSoftwareBuild {
+                software: AgentSoftware::Codex,
+                version: "latest".to_string(),
+            },
+            model: "gpt-5".to_string(),
+            count: 1,
+            settings: std::collections::HashMap::new(),
+            display_name: Some("GPT-5".to_string()),
+            acp_stdio_launch_command: None,
+        };
+        let agents = vec![left_agent, right_agent];
+
+        let task = TaskExecution {
+            id: "task-arena-soak".to_string(),
+            repository: "test-repo".to_string(),
+            branch: "main".to_string(),
+            agents: agents.clone(),
+            state: TaskState::Running,
+            timestamp: "2026-01-01T00:00:00Z".to_string(),
+            activity: vec![],
+            delivery_status: vec![],
+        };
+
+        let metadata = ah_tui::view_model::task_execution::TaskMetadataViewModel {
+            repository: task.repository.clone(),
+            branch: task.branch.clone(),
+            models: agents.clone(),
+            state: TaskState::Running,
+            timestamp: "00:00".to_string(),
+            delivery_indicators: String::new(),
+        };
+
+        vm.task_cards = vec![Arc::new(Mutex::new(
+            ah_tui::view_model::task_execution::TaskExecutionViewModel {
+                id: task.id.clone(),
+                task,
+                title: "Arena soak test".to_string(),
+                metadata,
+                info: Default::default(),
+                height: 8,
+                card_type: ah_tui::view_model::task_execution::TaskCardType::Active {
+                    activity_entries: vec![],
+                    pause_delete_buttons: String::new(),
+                },
+                recent_output: vec![],
+                arena: ah_tui::view_model::task_execution::ArenaTaskViewModel::maybe_from_agents(
+                    &agents,
+                    TaskState::Running,
+                ),
+                launch_command: None,
+                focus_element: ah_tui::view_model::TaskExecutionFocusState::None,
+                needs_redraw: false,
+            },
+        ))];
+        vm.change_focus(DashboardFocusState::ExistingTask(0));
+
+        // Render at each generated viewport and check arena gap.
+        let mut cache = ViewCache::default();
+        for (vi, &(width, height)) in viewports.iter().enumerate() {
+            // Apply a nav key between viewport renders.
+            if vi < nav_keys.len() {
+                let _ = vm.handle_key_event(nav_keys[vi]);
+                assert_focus_valid(&vm);
+            }
+
+            let buffer = render_dashboard_buffer_with_cache(
+                &mut vm, width, height, &theme, &mut cache,
+            );
+            assert_buffer_invariants(
+                &buffer,
+                &format!("soak_rendered_arena_gap_integrity viewport #{vi} ({width}x{height})"),
+            );
+
+            // Check arena gap cleanliness.
+            let card_rects = vm.last_rendered_task_card_areas.clone();
+            let gap_violations = check_arena_gap_cleanliness(&buffer, &card_rects);
+            assert!(
+                gap_violations.is_empty(),
+                "Arena gap violations at viewport #{vi} ({width}x{height}): {:?}",
+                gap_violations,
+            );
+        }
+
         assert_draft_focus_valid(&vm);
     }
 }

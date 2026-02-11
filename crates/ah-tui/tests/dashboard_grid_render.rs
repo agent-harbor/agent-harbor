@@ -22,6 +22,7 @@ use ah_tui::view_model::{DashboardFocusState, Msg, ViewModel};
 use chrono::Utc;
 use serde_json::json;
 
+use support::buffer_invariants::check_arena_gap_cleanliness;
 use support::dashboard_render::{framed_ascii, render_dashboard_buffer};
 
 fn make_settings() -> insta::Settings {
@@ -1277,5 +1278,107 @@ fn paused_arena_card_paints_background_across_entire_card_area() {
                 common::format_log_hint(&log_path, &mut log)
             );
         }
+    }
+}
+
+/// Regression test for Bug C: the 1-column arena gap between left and right
+/// panes must contain only whitespace after rendering. Before the fix, the gap
+/// column was never rendered, causing stale content from previous frames to
+/// accumulate (visible as garbled characters in the live dashboard).
+#[test]
+fn test_arena_gap_cleared_after_render() {
+    let (mut log, log_path) = common::create_test_log("arena_gap_cleared_after_render");
+    let theme = Theme::default();
+    let mut vm = common::build_view_model();
+
+    // Build an arena task card with two different agents.
+    let left_agent = AgentChoice {
+        agent: AgentSoftwareBuild {
+            software: AgentSoftware::Claude,
+            version: "latest".to_string(),
+        },
+        model: "sonnet".to_string(),
+        count: 1,
+        settings: std::collections::HashMap::new(),
+        display_name: Some("Claude Sonnet".to_string()),
+        acp_stdio_launch_command: None,
+    };
+    let right_agent = AgentChoice {
+        agent: AgentSoftwareBuild {
+            software: AgentSoftware::Codex,
+            version: "latest".to_string(),
+        },
+        model: "gpt-5".to_string(),
+        count: 1,
+        settings: std::collections::HashMap::new(),
+        display_name: Some("GPT-5".to_string()),
+        acp_stdio_launch_command: None,
+    };
+    let agents = vec![left_agent.clone(), right_agent.clone()];
+
+    let task = TaskExecution {
+        id: "task-arena-gap".to_string(),
+        repository: "test-repo".to_string(),
+        branch: "main".to_string(),
+        agents: agents.clone(),
+        state: TaskState::Running,
+        timestamp: "2026-01-01T00:00:00Z".to_string(),
+        activity: vec![],
+        delivery_status: vec![],
+    };
+
+    let metadata = ah_tui::view_model::task_execution::TaskMetadataViewModel {
+        repository: task.repository.clone(),
+        branch: task.branch.clone(),
+        models: agents.clone(),
+        state: TaskState::Running,
+        timestamp: "00:00".to_string(),
+        delivery_indicators: String::new(),
+    };
+
+    vm.task_cards = vec![Arc::new(Mutex::new(
+        ah_tui::view_model::task_execution::TaskExecutionViewModel {
+            id: task.id.clone(),
+            task,
+            title: "Arena gap test".to_string(),
+            metadata,
+            info: Default::default(),
+            height: 8,
+            card_type: TaskCardType::Active {
+                activity_entries: vec![],
+                pause_delete_buttons: String::new(),
+            },
+            recent_output: vec![],
+            arena: ah_tui::view_model::task_execution::ArenaTaskViewModel::maybe_from_agents(
+                &agents,
+                TaskState::Running,
+            ),
+            launch_command: None,
+            focus_element: ah_tui::view_model::TaskExecutionFocusState::None,
+            needs_redraw: false,
+        },
+    ))];
+    vm.change_focus(DashboardFocusState::ExistingTask(0));
+
+    // Render at multiple viewport sizes to catch width-dependent issues.
+    for &(width, height) in &[(80u16, 24u16), (120, 32), (160, 40)] {
+        let buffer = render_dashboard_buffer(&mut vm, width, height, &theme);
+        let card_rects = vm.last_rendered_task_card_areas.clone();
+        let _ = writeln!(
+            log,
+            "viewport {}x{}, card_rects={:?}",
+            width, height, card_rects
+        );
+
+        let violations = check_arena_gap_cleanliness(&buffer, &card_rects);
+        let log_hint = common::format_log_hint(&log_path, &mut log);
+        assert!(
+            violations.is_empty(),
+            "arena gap cleanliness violations at {}x{}: {:?} (log: {})",
+            width,
+            height,
+            violations,
+            log_hint,
+        );
     }
 }
