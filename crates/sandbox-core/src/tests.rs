@@ -493,18 +493,35 @@ fn test_sandbox_tmp_isolation() {
 ///
 /// The sandbox mounts empty tmpfs filesystems over sensitive directories to
 /// prevent access to SSH keys, cloud credentials, and other secrets.
+///
+/// Uses the exit-code-as-assertion pattern: the shell script checks whether
+/// `~/.ssh` exists inside the sandbox and, if so, asserts it contains zero
+/// visible entries. If `~/.ssh` does not exist on the host, the directory
+/// will not be present in the sandbox either and the test passes trivially
+/// (nothing to protect).
+///
+/// On systems where `~/.ssh` has files (e.g., SSH keys), this test verifies
+/// that the tmpfs overlay actually hides them from the sandboxed process.
 #[test]
 #[serial_test::file_serial]
 fn test_sandbox_secrets_protection() {
-    // This test verifies that the sandbox hides ~/.ssh by mounting tmpfs over it
-    // The command attempts to list ~/.ssh contents - it should appear empty or fail
+    // Shell script that verifies the tmpfs overlay hides ~/.ssh contents.
+    //
+    // If ~/.ssh exists (bind-mounted from host, then overlaid with tmpfs), it
+    // must appear empty. If it does not exist at all, the test passes — there
+    // is nothing sensitive to protect.
+    let check_script = r#"
+        if [ -d "$HOME/.ssh" ]; then
+            count=$(ls -A "$HOME/.ssh" 2>/dev/null | wc -l)
+            [ "$count" = "0" ] || {
+                echo "~/.ssh is NOT empty: $count files visible (tmpfs overlay not working)" >&2
+                exit 1
+            }
+        fi
+    "#;
+
     let config = ProcessConfig {
-        command: vec![
-            "sh".to_string(),
-            "-c".to_string(),
-            // Try to list ~/.ssh - should be empty or fail due to tmpfs mount
-            "ls ~/.ssh 2>&1 | head -1".to_string(),
-        ],
+        command: vec!["sh".to_string(), "-c".to_string(), check_script.to_string()],
         working_dir: None,
         env: vec![],
         tmpfs_size: None,
@@ -528,12 +545,26 @@ fn test_sandbox_secrets_protection() {
     let manager = ProcessManager::with_config(config).with_namespace_config(namespace_config);
     let result = manager.exec_as_pid1();
 
-    // The command should succeed (even if ~/.ssh appears empty)
-    assert!(
-        result.is_ok(),
-        "Secrets protection test failed: {:?}",
-        result.err()
-    );
+    match result {
+        Ok(()) => {
+            // Test passed - ~/.ssh is either absent or empty inside the sandbox,
+            // confirming the tmpfs overlay correctly hides sensitive files.
+        }
+        Err(e) => {
+            let err_str = format!("{:?}", e);
+            if err_str.contains("EPERM") || err_str.contains("Operation not permitted") {
+                panic!(
+                    "User namespaces not available. Set kernel.unprivileged_userns_clone=1. Error: {}",
+                    e
+                );
+            }
+            panic!(
+                "Secrets protection test failed - ~/.ssh contents are visible inside the \
+                 sandbox, indicating the tmpfs overlay is not working correctly: {}",
+                e
+            );
+        }
+    }
 }
 
 /// Verify that the sandbox cannot write to `/etc` (read-only filesystem protection).
@@ -741,11 +772,18 @@ fn test_sandbox_can_write_to_project_directory() {
     }
 }
 
-/// Verify that `getpwuid(getuid())` works inside the sandbox.
+/// Verify that `getpwuid(getuid())` returns the correct username inside the sandbox.
 ///
 /// This test validates that the devcontainer-like user identity setup is complete:
 /// - The UID/GID mapping correctly maps the real user's UID into the namespace
 /// - `/etc/passwd` is bind-mounted so `getpwuid()` can resolve the UID to a username
+/// - The resolved username matches the expected value
+///
+/// Uses the exit-code-as-assertion pattern:
+/// 1. **Primary assertion (shell):** `id -un` must match `EXPECTED_USER`.
+/// 2. **Secondary assertion (Python NSS):** if `python3` is available, calls
+///    `pwd.getpwuid(os.getuid())` and asserts `.pw_name == EXPECTED_USER`.
+///    Python unavailability is NOT a test failure — the shell check is sufficient.
 ///
 /// This is critical for tools like Python, Git, and many build systems that look up
 /// user identity via the passwd database.
@@ -754,16 +792,44 @@ fn test_sandbox_can_write_to_project_directory() {
 #[test]
 #[serial_test::file_serial]
 fn test_sandbox_getpwuid_works() {
-    // Use Python to call getpwuid(getuid()) and print the username
-    // This will fail with KeyError if /etc/passwd doesn't contain the UID
+    // When subordinate IDs are available, the sandbox drops to the real user's UID
+    // and the username should match the host USER. When subordinate IDs are NOT
+    // available, UID is 0 and the username is "root".
+    let expected_uid = expected_sandbox_uid();
+    let expected_user = if expected_uid == 0 {
+        "root".to_string()
+    } else {
+        std::env::var("USER").expect("USER environment variable must be set")
+    };
+
+    // Shell script that verifies the username via `id -un` (primary assertion)
+    // and optionally via Python's pwd.getpwuid (secondary assertion).
+    //
+    // The Python check exercises the full NSS/passwd resolution path, which is
+    // important for tools like Git that call getpwuid() directly. If python3 is
+    // not installed, we skip the secondary check — the shell assertion alone is
+    // sufficient to verify the username mapping.
+    let check_script = r#"
+        # --- Primary assertion: shell-based username check ---
+        actual=$(id -un)
+        [ "$actual" = "$EXPECTED_USER" ] || {
+            echo "Username mismatch: expected $EXPECTED_USER, got $actual" >&2
+            exit 1
+        }
+
+        # --- Secondary assertion: Python NSS path (when available) ---
+        if command -v python3 >/dev/null 2>&1; then
+            python3 -c "import pwd,os; u=pwd.getpwuid(os.getuid()); assert u.pw_name==os.environ['EXPECTED_USER'], f'got {u.pw_name}'" || {
+                echo "Python getpwuid assertion failed" >&2
+                exit 1
+            }
+        fi
+    "#;
+
     let config = ProcessConfig {
-        command: vec![
-            "python3".to_string(),
-            "-c".to_string(),
-            "import pwd, os; u = pwd.getpwuid(os.getuid()); print(u.pw_name)".to_string(),
-        ],
+        command: vec!["sh".to_string(), "-c".to_string(), check_script.to_string()],
         working_dir: None,
-        env: vec![],
+        env: vec![("EXPECTED_USER".to_string(), expected_user.clone())],
         tmpfs_size: None,
         net_isolation: true,
         allow_internet: false,
@@ -787,48 +853,116 @@ fn test_sandbox_getpwuid_works() {
 
     match result {
         Ok(()) => {
-            // getpwuid succeeded - user identity is correctly set up
+            // Test passed - username inside the sandbox matches the expected value,
+            // and Python NSS resolution (if available) also agrees.
         }
         Err(e) => {
             let err_str = format!("{:?}", e);
-            // Python KeyError indicates getpwuid failed
-            if err_str.contains("KeyError") {
+            if err_str.contains("EPERM") || err_str.contains("Operation not permitted") {
                 panic!(
-                    "getpwuid(getuid()) failed with KeyError - /etc/passwd not correctly bound or UID not mapped. \
-                     Error: {}",
+                    "User namespaces not available. Set kernel.unprivileged_userns_clone=1. Error: {}",
                     e
                 );
             }
-            // Python not available is acceptable in minimal environments
-            if err_str.contains("No such file") || err_str.contains("not found") {
-                tracing::error!(
-                    "Warning: python3 not available, skipping getpwuid test. \
-                     Consider installing Python for complete test coverage."
-                );
-                return;
-            }
-            panic!("getpwuid test failed unexpectedly: {}", e);
+            panic!(
+                "Sandbox username verification failed (expected '{}'): {}",
+                expected_user, e
+            );
         }
     }
 }
 
-/// Verify that `getgrgid(getgid())` works inside the sandbox.
+/// Returns the expected GID inside the sandbox based on subordinate ID availability.
+///
+/// When subordinate UID/GID ranges are configured in `/etc/subuid` and `/etc/subgid`
+/// for the current user, the sandbox uses devcontainer-like identity mapping that
+/// drops privileges from namespace GID 0 to the real user's GID. Without subordinate
+/// ranges, the sandbox falls back to single-GID mapping where GID 0 maps to the
+/// unprivileged host user's GID.
+///
+/// This mirrors the logic of [`expected_sandbox_uid()`] but for GID.
+fn expected_sandbox_gid() -> u32 {
+    let real_uid = nix::unistd::getuid().as_raw();
+    let real_gid = nix::unistd::getgid().as_raw();
+
+    // When running as actual root on the host, GID is always 0
+    if real_uid == 0 {
+        return 0;
+    }
+
+    let username = std::env::var("USER").unwrap_or_default();
+
+    // Check /etc/subuid for an entry matching the current user (by name or numeric UID).
+    // Format per line: <name-or-uid>:<start>:<count>
+    // See: man 5 subuid
+    let has_subuid =
+        std::fs::read_to_string("/etc/subuid").unwrap_or_default().lines().any(|line| {
+            let parts: Vec<&str> = line.split(':').collect();
+            parts.len() == 3
+                && (parts[0] == username || parts[0].parse::<u32>().ok() == Some(real_uid))
+        });
+
+    // Same check for /etc/subgid.
+    // See: man 5 subgid
+    let has_subgid =
+        std::fs::read_to_string("/etc/subgid").unwrap_or_default().lines().any(|line| {
+            let parts: Vec<&str> = line.split(':').collect();
+            parts.len() == 3
+                && (parts[0] == username || parts[0].parse::<u32>().ok() == Some(real_uid))
+        });
+
+    // Both subordinate UID and GID ranges must be present for devcontainer-like
+    // privilege dropping (the sandbox maps 2 GIDs and drops from GID 0 to real GID).
+    if has_subuid && has_subgid {
+        real_gid
+    } else {
+        0
+    }
+}
+
+/// Verify that `getgrgid(getgid())` returns the correct GID inside the sandbox.
 ///
 /// This complements the getpwuid test by ensuring /etc/group is visible/readable
-/// and that the mapped GID resolves to a valid group entry.
+/// and that the mapped GID resolves to a valid group entry with the correct numeric
+/// GID value.
+///
+/// Uses the exit-code-as-assertion pattern:
+/// 1. **Primary assertion (shell):** `id -g` must match `EXPECTED_GID`.
+/// 2. **Secondary assertion (Python NSS):** if `python3` is available, calls
+///    `grp.getgrgid(os.getgid())` and asserts `.gr_gid == EXPECTED_GID`.
+///    Python unavailability is NOT a test failure — the shell check is sufficient.
 #[test]
 #[serial_test::file_serial]
 fn test_sandbox_getgrgid_works() {
-    // Use Python to call getgrgid(getgid()) and print the group name
-    // This will fail with KeyError if /etc/group doesn't contain the GID
+    let expected_gid = expected_sandbox_gid();
+
+    // Shell script that verifies the GID via `id -g` (primary assertion)
+    // and optionally via Python's grp.getgrgid (secondary assertion).
+    //
+    // The Python check exercises the full NSS/group resolution path. If python3 is
+    // not installed, we skip the secondary check — the shell assertion alone is
+    // sufficient to verify the GID mapping.
+    let check_script = r#"
+        # --- Primary assertion: shell-based GID check ---
+        actual=$(id -g)
+        [ "$actual" = "$EXPECTED_GID" ] || {
+            echo "GID mismatch: expected $EXPECTED_GID, got $actual" >&2
+            exit 1
+        }
+
+        # --- Secondary assertion: Python NSS path (when available) ---
+        if command -v python3 >/dev/null 2>&1; then
+            python3 -c "import grp,os; g=grp.getgrgid(os.getgid()); assert g.gr_gid==int(os.environ['EXPECTED_GID']), f'got {g.gr_gid}'" || {
+                echo "Python getgrgid assertion failed" >&2
+                exit 1
+            }
+        fi
+    "#;
+
     let config = ProcessConfig {
-        command: vec![
-            "python3".to_string(),
-            "-c".to_string(),
-            "import grp, os; g = grp.getgrgid(os.getgid()); print(g.gr_name)".to_string(),
-        ],
+        command: vec!["sh".to_string(), "-c".to_string(), check_script.to_string()],
         working_dir: None,
-        env: vec![],
+        env: vec![("EXPECTED_GID".to_string(), expected_gid.to_string())],
         tmpfs_size: None,
         net_isolation: true,
         allow_internet: false,
@@ -852,27 +986,21 @@ fn test_sandbox_getgrgid_works() {
 
     match result {
         Ok(()) => {
-            // getgrgid succeeded - group identity resolution works with bound /etc/group
+            // Test passed - GID inside the sandbox matches the expected value,
+            // and Python NSS resolution (if available) also agrees.
         }
         Err(e) => {
             let err_str = format!("{:?}", e);
-            // Python KeyError indicates getgrgid failed
-            if err_str.contains("KeyError") {
+            if err_str.contains("EPERM") || err_str.contains("Operation not permitted") {
                 panic!(
-                    "getgrgid(getgid()) failed with KeyError - /etc/group not correctly bound or GID not mapped. \
-                     Error: {}",
+                    "User namespaces not available. Set kernel.unprivileged_userns_clone=1. Error: {}",
                     e
                 );
             }
-            // Python not available is acceptable in minimal environments
-            if err_str.contains("No such file") || err_str.contains("not found") {
-                tracing::error!(
-                    "Warning: python3 not available, skipping getgrgid test. \
-                     Consider installing Python for complete test coverage."
-                );
-                return;
-            }
-            panic!("getgrgid test failed unexpectedly: {}", e);
+            panic!(
+                "Sandbox GID verification failed (expected GID {}): {}",
+                expected_gid, e
+            );
         }
     }
 }
