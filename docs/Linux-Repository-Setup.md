@@ -1,8 +1,8 @@
 # Linux Package Repository Setup
 
-This document describes the APT and YUM package repository infrastructure for
-Agent Harbor on Linux. Users can install and receive automatic updates through
-their distribution's package manager.
+This document describes the APT, YUM, Alpine APK, and Arch Linux package
+repository infrastructure for Agent Harbor on Linux. Users can install and
+receive automatic updates through their distribution's package manager.
 
 ## One-Line Installation (Recommended)
 
@@ -37,6 +37,8 @@ curl -fsSL https://install.agentharbor.io | sh -s -- --help
 - Ubuntu 22.04+, Debian 11+, Pop!\_OS, Linux Mint
 - Fedora 39+, RHEL 8+, CentOS Stream, Rocky Linux, AlmaLinux
 - Amazon Linux 2023
+- Alpine Linux 3.19+
+- Arch Linux, Manjaro, EndeavourOS
 
 For macOS, the script uses Homebrew automatically if installed.
 
@@ -76,12 +78,50 @@ sudo dnf install agent-harbor
 # Or on older systems: sudo yum install agent-harbor
 ```
 
+### Alpine Linux (APK)
+
+```bash
+# Download and install the public key
+wget -O /etc/apk/keys/agent-harbor.rsa.pub https://apk.agent-harbor.com/keys/agent-harbor.rsa.pub
+
+# Add the repository
+echo "https://apk.agent-harbor.com/v3.19/main" >> /etc/apk/repositories
+
+# Update and install
+apk update
+apk add agent-harbor
+```
+
+### Arch Linux (Pacman)
+
+```bash
+# Import the GPG key
+curl -fsSL https://arch.agent-harbor.com/gpg-key.asc | sudo pacman-key --add -
+# Get the key ID and sign it locally
+KEY_ID=$(curl -fsSL https://arch.agent-harbor.com/gpg-key.asc | gpg --show-keys 2>/dev/null | grep -E "^      [A-F0-9]" | head -1 | tr -d " " | tail -c 17)
+sudo pacman-key --lsign-key "$KEY_ID"
+
+# Add the repository to /etc/pacman.conf
+cat << 'EOF' | sudo tee -a /etc/pacman.conf
+
+[agent-harbor]
+SigLevel = Required DatabaseOptional
+Server = https://arch.agent-harbor.com/$arch
+EOF
+
+# Update and install
+sudo pacman -Sy
+sudo pacman -S agent-harbor
+```
+
 ## Repository URLs
 
-| Repository | URL                            | Purpose                     |
-| ---------- | ------------------------------ | --------------------------- |
-| APT        | `https://apt.agent-harbor.com` | Debian/Ubuntu packages      |
-| YUM        | `https://yum.agent-harbor.com` | Fedora/RHEL/CentOS packages |
+| Repository | URL                             | Purpose                     |
+| ---------- | ------------------------------- | --------------------------- |
+| APT        | `https://apt.agent-harbor.com`  | Debian/Ubuntu packages      |
+| YUM        | `https://yum.agent-harbor.com`  | Fedora/RHEL/CentOS packages |
+| Alpine     | `https://apk.agent-harbor.com`  | Alpine Linux packages       |
+| Arch       | `https://arch.agent-harbor.com` | Arch Linux packages         |
 
 ## Supported Distributions
 
@@ -98,9 +138,21 @@ sudo dnf install agent-harbor
 - RHEL 8, 9 (and derivatives: Rocky, AlmaLinux, CentOS Stream)
 - Amazon Linux 2023
 
+### Alpine Repository
+
+- Alpine Linux 3.19
+- Alpine Linux 3.20 (edge)
+
+### Arch Repository
+
+- Arch Linux (rolling release)
+- Manjaro
+- EndeavourOS
+- Other Arch-based distributions
+
 ### Architectures
 
-Both repositories provide packages for:
+All repositories provide packages for:
 
 - `amd64` / `x86_64` (Intel/AMD 64-bit)
 - `arm64` / `aarch64` (ARM 64-bit)
@@ -138,6 +190,34 @@ gpg --show-keys agent-harbor.asc
 sudo rpm --import agent-harbor.asc
 ```
 
+### Alpine
+
+```bash
+# Download the key
+wget https://apk.agent-harbor.com/keys/agent-harbor.rsa.pub
+
+# Verify the key (check against published fingerprint)
+openssl rsa -pubin -in agent-harbor.rsa.pub -text -noout
+
+# After verification, install the key
+sudo cp agent-harbor.rsa.pub /etc/apk/keys/
+```
+
+### Arch
+
+```bash
+# Download the key
+curl -fsSL https://arch.agent-harbor.com/gpg-key.asc -o agent-harbor.asc
+
+# Show the key fingerprint
+gpg --show-keys agent-harbor.asc
+
+# After verification, import to pacman keyring
+sudo pacman-key --add agent-harbor.asc
+KEY_ID=$(gpg --show-keys agent-harbor.asc 2>/dev/null | grep -E "^      [A-F0-9]" | head -1 | tr -d " " | tail -c 17)
+sudo pacman-key --lsign-key "$KEY_ID"
+```
+
 ## Updating Agent Harbor
 
 Once installed from the repository, Agent Harbor updates automatically with
@@ -149,6 +229,12 @@ sudo apt update && sudo apt upgrade
 
 # Fedora/RHEL
 sudo dnf upgrade
+
+# Alpine
+apk update && apk upgrade
+
+# Arch
+sudo pacman -Syu
 ```
 
 ## Uninstalling
@@ -162,6 +248,17 @@ sudo rm /etc/apt/keyrings/agent-harbor.gpg
 # Fedora/RHEL
 sudo dnf remove agent-harbor
 sudo rm /etc/yum.repos.d/agent-harbor.repo
+
+# Alpine
+apk del agent-harbor
+rm /etc/apk/keys/agent-harbor.rsa.pub
+# Remove the repository line from /etc/apk/repositories
+
+# Arch
+sudo pacman -R agent-harbor
+# Remove the [agent-harbor] section from /etc/pacman.conf
+# Optionally remove the signing key:
+# sudo pacman-key --delete <KEY_ID>
 ```
 
 ---
@@ -176,46 +273,48 @@ repositories.
 ### Architecture
 
 ```
-                                  ┌─────────────────┐
-                                  │  GitHub Actions │
-                                  │   (release.yml) │
-                                  └────────┬────────┘
-                                           │
-                    ┌──────────────────────┼──────────────────────┐
-                    │                      │                      │
-                    ▼                      ▼                      ▼
-         ┌──────────────────┐   ┌──────────────────┐   ┌──────────────────┐
-         │   build-linux    │   │  build-apt-repo  │   │  build-yum-repo  │
-         │  (Nix bundlers)  │   │    (reprepro)    │   │  (createrepo_c)  │
-         └────────┬─────────┘   └────────┬─────────┘   └────────┬─────────┘
-                  │                      │                      │
-                  └──────────────────────┼──────────────────────┘
-                                         │
-                                         ▼
-                              ┌──────────────────────┐
-                              │ upload-repo-cloudflare│
-                              │      (rclone)        │
-                              └──────────┬───────────┘
-                                         │
-                    ┌────────────────────┼────────────────────┐
-                    │                                         │
-                    ▼                                         ▼
-         ┌──────────────────┐                      ┌──────────────────┐
-         │  Cloudflare R2   │                      │  Cloudflare R2   │
-         │ apt-agent-harbor │                      │ yum-agent-harbor │
-         │        ↓         │                      │        ↓         │
-         │apt.agent-harbor  │                      │yum.agent-harbor  │
-         │      .com        │                      │      .com        │
-         └──────────────────┘                      └──────────────────┘
+                                        ┌─────────────────┐
+                                        │  GitHub Actions │
+                                        │   (release.yml) │
+                                        └────────┬────────┘
+                                                 │
+          ┌──────────────────┬───────────────────┼───────────────────┬──────────────────┐
+          │                  │                   │                   │                  │
+          ▼                  ▼                   ▼                   ▼                  ▼
+┌──────────────────┐ ┌──────────────────┐ ┌──────────────────┐ ┌──────────────────┐ ┌──────────────────┐
+│   build-linux    │ │  build-apt-repo  │ │  build-yum-repo  │ │ build-alpine-repo│ │  build-arch-repo │
+│  (Nix bundlers)  │ │    (reprepro)    │ │  (createrepo_c)  │ │   (apk index)    │ │    (repo-add)    │
+└────────┬─────────┘ └────────┬─────────┘ └────────┬─────────┘ └────────┬─────────┘ └────────┬─────────┘
+         │                    │                    │                    │                    │
+         └────────────────────┴────────────────────┼────────────────────┴────────────────────┘
+                                                   │
+                                                   ▼
+                                    ┌──────────────────────────┐
+                                    │  upload-repo-cloudflare  │
+                                    │        (rclone)          │
+                                    └──────────┬───────────────┘
+                                               │
+          ┌────────────────────┬───────────────┼───────────────┬────────────────────┐
+          │                    │               │               │                    │
+          ▼                    ▼               ▼               ▼                    ▼
+┌──────────────────┐ ┌──────────────────┐ ┌──────────────────┐ ┌──────────────────┐
+│  Cloudflare R2   │ │  Cloudflare R2   │ │  Cloudflare R2   │ │  Cloudflare R2   │
+│ apt-agent-harbor │ │ yum-agent-harbor │ │ apk-agent-harbor │ │arch-agent-harbor │
+│        ↓         │ │        ↓         │ │        ↓         │ │        ↓         │
+│apt.agent-harbor  │ │yum.agent-harbor  │ │apk.agent-harbor  │ │arch.agent-harbor │
+│      .com        │ │      .com        │ │      .com        │ │      .com        │
+└──────────────────┘ └──────────────────┘ └──────────────────┘ └──────────────────┘
 ```
 
 ### Components
 
-1. **Nix Bundlers** - Generate `.deb` and `.rpm` packages from Nix derivations
+1. **Nix Bundlers** - Generate `.deb`, `.rpm`, `.apk`, and `.pkg.tar.zst` packages from Nix derivations
 2. **reprepro** - Build APT repository structure from `.deb` files
 3. **createrepo_c** - Build YUM repository metadata from `.rpm` files
-4. **rclone** - Upload repositories to Cloudflare R2
-5. **Cloudflare R2** - Static file hosting with global CDN
+4. **apk index** - Build Alpine APK repository index from `.apk` files
+5. **repo-add** - Build Arch Linux repository database from `.pkg.tar.zst` files
+6. **rclone** - Upload repositories to Cloudflare R2
+7. **Cloudflare R2** - Static file hosting with global CDN
 
 ## GPG Key Management
 
@@ -274,9 +373,11 @@ When rotating the GPG key:
 
 1. Log in to Cloudflare Dashboard
 2. Navigate to R2 > Create bucket
-3. Create two buckets:
+3. Create four buckets:
    - `apt-agent-harbor`
    - `yum-agent-harbor`
+   - `apk-agent-harbor`
+   - `arch-agent-harbor`
 
 ### Configuring Public Access
 
@@ -287,13 +388,15 @@ For each bucket:
 3. Under "Custom domains", add:
    - `apt.agent-harbor.com` for the APT bucket
    - `yum.agent-harbor.com` for the YUM bucket
+   - `apk.agent-harbor.com` for the Alpine bucket
+   - `arch.agent-harbor.com` for the Arch bucket
 
 ### Creating API Credentials
 
 1. Go to R2 > Manage R2 API Tokens
 2. Create a token with:
    - Object Read & Write permission
-   - Apply to both buckets
+   - Apply to all four buckets
 3. Save the credentials for GitHub Secrets:
 
 | Secret                     | Value                           |
@@ -307,8 +410,10 @@ For each bucket:
 Add CNAME records pointing to your R2 bucket endpoints:
 
 ```
-apt.agent-harbor.com  CNAME  <account-id>.r2.cloudflarestorage.com
-yum.agent-harbor.com  CNAME  <account-id>.r2.cloudflarestorage.com
+apt.agent-harbor.com   CNAME  <account-id>.r2.cloudflarestorage.com
+yum.agent-harbor.com   CNAME  <account-id>.r2.cloudflarestorage.com
+apk.agent-harbor.com   CNAME  <account-id>.r2.cloudflarestorage.com
+arch.agent-harbor.com  CNAME  <account-id>.r2.cloudflarestorage.com
 ```
 
 ## Building Repositories Locally
@@ -328,12 +433,16 @@ direnv allow  # or: nix develop
 # Build all Linux packages
 just bundle-deb
 just bundle-rpm
+just bundle-apk
+just bundle-archlinux
 
-# Packages are created in result-deb/ and result-rpm/
+# Packages are created in result-deb/, result-rpm/, result-apk/, result-archlinux/
 # Copy to dist/packages for repository building
 mkdir -p dist/packages
 cp -L result-deb/*.deb dist/packages/
 cp -L result-rpm/*.rpm dist/packages/
+cp -L result-apk/*.apk dist/packages/
+cp -L result-archlinux/*.pkg.tar.zst dist/packages/
 ```
 
 ### Build APT Repository
@@ -361,6 +470,28 @@ just build-yum-repo
 just build-yum-repo-unsigned
 ```
 
+### Build Alpine Repository
+
+```bash
+# With RSA signing
+export APK_RSA_KEY="/path/to/agent-harbor.rsa"
+just build-alpine-repo
+
+# Without signing (local testing only)
+just build-alpine-repo-unsigned
+```
+
+### Build Arch Repository
+
+```bash
+# With GPG signing (uses same key as APT/YUM)
+export GPG_KEY_ID="<your-key-fingerprint>"
+just build-arch-repo
+
+# Without signing (local testing only)
+just build-arch-repo-unsigned
+```
+
 ### Verify Repositories
 
 Test that the repositories work correctly in containers:
@@ -372,9 +503,17 @@ just verify-apt-repo dist/apt-repo
 # Test YUM repository
 just verify-yum-repo dist/yum-repo
 
+# Test Alpine repository
+just verify-alpine-repo dist/apk-repo
+
+# Test Arch repository
+just verify-arch-repo dist/arch-repo
+
 # Test remote repositories (after upload)
 just verify-apt-repo https://apt.agent-harbor.com
 just verify-yum-repo https://yum.agent-harbor.com
+just verify-alpine-repo https://apk.agent-harbor.com
+just verify-arch-repo https://arch.agent-harbor.com
 ```
 
 ### Upload to Cloudflare R2
@@ -388,12 +527,14 @@ export CLOUDFLARE_R2_SECRET_KEY="<secret-key>"
 # Dry run (see what would be uploaded)
 just upload-repos-dry-run
 
-# Upload both repositories
+# Upload all repositories
 just upload-repos
 
-# Upload only one repository
-just upload-repos-apt
-just upload-repos-yum
+# Upload individual repositories
+just upload-apt-repo
+just upload-yum-repo
+just upload-alpine-repo
+just upload-arch-repo
 ```
 
 ## CI/CD Integration
@@ -490,6 +631,43 @@ dist/yum-repo/
 └── README.md
 ```
 
+### Alpine APK Repository
+
+```
+dist/apk-repo/
+├── v3.19/                    # Alpine version directory
+│   └── main/                 # Repository component
+│       ├── x86_64/           # Architecture directory
+│       │   ├── APKINDEX.tar.gz  # Package index (signed)
+│       │   ├── agent-harbor-X.Y.Z-rN.apk
+│       │   └── agent-harbor-cli-X.Y.Z-rN.apk
+│       └── aarch64/
+│           ├── APKINDEX.tar.gz
+│           └── *.apk
+├── keys/                     # Public keys directory
+│   └── agent-harbor.rsa.pub  # RSA public key
+└── README.md
+```
+
+### Arch Linux Repository
+
+```
+dist/arch-repo/
+├── x86_64/                         # Architecture directory
+│   ├── agent-harbor.db             # Symlink to latest database
+│   ├── agent-harbor.db.tar.gz      # Repository database
+│   ├── agent-harbor.db.tar.gz.sig  # Database signature (if signed)
+│   ├── agent-harbor.files          # Symlink to latest files db
+│   ├── agent-harbor.files.tar.gz   # Files database
+│   ├── agent-harbor-X.Y.Z-1-x86_64.pkg.tar.zst
+│   └── agent-harbor-X.Y.Z-1-x86_64.pkg.tar.zst.sig
+├── aarch64/
+│   └── ...
+├── gpg-key.asc                     # Public GPG key
+├── agent-harbor.conf               # Pacman repository configuration
+└── README.md
+```
+
 ## Troubleshooting
 
 ### GPG Key Issues
@@ -542,10 +720,30 @@ Verify the R2 API token has write permissions for both buckets.
 
 ## References
 
+### Debian/Ubuntu (APT)
+
 - [Debian Repository Format](https://wiki.debian.org/DebianRepository/Format)
 - [Creating Debian repositories with reprepro](https://blog.packagecloud.io/how-to-create-debian-repository-with-reprepro/)
 - [reprepro man page](https://manpages.debian.org/reprepro)
+
+### Fedora/RHEL (YUM/DNF)
+
 - [createrepo_c documentation](https://createrepo.baseurl.org/)
 - [DNF Repository Configuration](https://dnf.readthedocs.io/en/latest/conf_ref.html)
+
+### Alpine Linux (APK)
+
+- [Alpine Package Keeper (apk) wiki](https://wiki.alpinelinux.org/wiki/Package_management)
+- [Creating an Alpine repository](https://wiki.alpinelinux.org/wiki/Creating_an_Alpine_package)
+- [APK specification](https://wiki.alpinelinux.org/wiki/Apk_spec)
+
+### Arch Linux (Pacman)
+
+- [Custom local repository](https://wiki.archlinux.org/title/Pacman/Tips_and_tricks#Custom_local_repository)
+- [repo-add man page](https://man.archlinux.org/man/repo-add.8)
+- [Package signing](https://wiki.archlinux.org/title/DeveloperWiki:Package_signing)
+
+### Infrastructure
+
 - [Cloudflare R2 Documentation](https://developers.cloudflare.com/r2/)
 - [rclone S3/R2 Configuration](https://rclone.org/s3/#cloudflare-r2)

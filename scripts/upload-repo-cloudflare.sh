@@ -2,7 +2,7 @@
 # Copyright 2025 Schelling Point Labs Inc
 # SPDX-License-Identifier: AGPL-3.0-only
 #
-# Upload APT and YUM repositories to Cloudflare R2.
+# Upload APT, YUM, Alpine APK, and Arch Linux repositories to Cloudflare R2.
 #
 # This script uploads the generated package repositories to Cloudflare R2 buckets.
 # R2 is used instead of Pages because:
@@ -16,8 +16,12 @@
 # Options:
 #   --apt-repo DIR            APT repository directory (default: dist/apt-repo)
 #   --yum-repo DIR            YUM repository directory (default: dist/yum-repo)
+#   --apk-repo DIR            Alpine APK repository directory (default: dist/apk-repo)
+#   --arch-repo DIR           Arch Linux repository directory (default: dist/arch-repo)
 #   --apt-only                Only upload APT repository
 #   --yum-only                Only upload YUM repository
+#   --apk-only                Only upload Alpine APK repository
+#   --arch-only               Only upload Arch Linux repository
 #   --dry-run                 Show what would be uploaded without uploading
 #   -h, --help                Show this help message
 #
@@ -27,8 +31,10 @@
 #   CLOUDFLARE_R2_SECRET_KEY  R2 secret access key
 #
 # R2 Bucket Configuration:
-#   APT repository: apt-agent-harbor (maps to apt.agent-harbor.com)
-#   YUM repository: yum-agent-harbor (maps to yum.agent-harbor.com)
+#   APT repository:     apt-agent-harbor  (maps to apt.agent-harbor.com)
+#   YUM repository:     yum-agent-harbor  (maps to yum.agent-harbor.com)
+#   Alpine repository:  apk-agent-harbor  (maps to apk.agent-harbor.com)
+#   Arch repository:    arch-agent-harbor (maps to arch.agent-harbor.com)
 #
 # Prerequisites:
 #   - rclone (available in Nix devshell)
@@ -36,22 +42,27 @@
 #   - Custom domains must be configured in Cloudflare dashboard
 #
 # Example:
-#   # Upload both repositories
+#   # Upload all repositories
 #   ./scripts/upload-repo-cloudflare.sh
 #
 #   # Upload only APT repository
 #   ./scripts/upload-repo-cloudflare.sh --apt-only
 #
+#   # Upload only Alpine APK repository
+#   ./scripts/upload-repo-cloudflare.sh --apk-only
+#
 #   # Dry run to see what would be uploaded
 #   ./scripts/upload-repo-cloudflare.sh --dry-run
 #
 # Cloudflare R2 Setup:
-#   1. Create R2 buckets: apt-agent-harbor, yum-agent-harbor
+#   1. Create R2 buckets: apt-agent-harbor, yum-agent-harbor, apk-agent-harbor, arch-agent-harbor
 #   2. Enable public access for each bucket
 #   3. Configure custom domains:
-#      - apt.agent-harbor.com -> apt-agent-harbor bucket
-#      - yum.agent-harbor.com -> yum-agent-harbor bucket
-#   4. Create R2 API token with read/write access to both buckets
+#      - apt.agent-harbor.com  -> apt-agent-harbor bucket
+#      - yum.agent-harbor.com  -> yum-agent-harbor bucket
+#      - apk.agent-harbor.com  -> apk-agent-harbor bucket
+#      - arch.agent-harbor.com -> arch-agent-harbor bucket
+#   4. Create R2 API token with read/write access to all buckets
 #   5. Store credentials in GitHub Secrets for CI
 #
 # References:
@@ -63,13 +74,19 @@ set -euo pipefail
 # Default values
 APT_REPO_DIR="dist/apt-repo"
 YUM_REPO_DIR="dist/yum-repo"
+APK_REPO_DIR="dist/apk-repo"
+ARCH_REPO_DIR="dist/arch-repo"
 APT_ONLY=false
 YUM_ONLY=false
+APK_ONLY=false
+ARCH_ONLY=false
 DRY_RUN=false
 
 # R2 bucket names (must match Cloudflare configuration)
 APT_BUCKET="apt-agent-harbor"
 YUM_BUCKET="yum-agent-harbor"
+APK_BUCKET="apk-agent-harbor"
+ARCH_BUCKET="arch-agent-harbor"
 
 # Color output helpers (disabled in CI or when not a tty)
 if [[ -t 1 ]] && [[ "${CI:-}" != "true" ]]; then
@@ -95,13 +112,17 @@ usage() {
   cat <<EOF
 Usage: $0 [OPTIONS]
 
-Upload APT and YUM repositories to Cloudflare R2.
+Upload APT, YUM, Alpine APK, and Arch Linux repositories to Cloudflare R2.
 
 Options:
   --apt-repo DIR            APT repository directory (default: dist/apt-repo)
   --yum-repo DIR            YUM repository directory (default: dist/yum-repo)
+  --apk-repo DIR            Alpine APK repository directory (default: dist/apk-repo)
+  --arch-repo DIR           Arch Linux repository directory (default: dist/arch-repo)
   --apt-only                Only upload APT repository
   --yum-only                Only upload YUM repository
+  --apk-only                Only upload Alpine APK repository
+  --arch-only               Only upload Arch Linux repository
   --dry-run                 Show what would be uploaded without uploading
   -h, --help                Show this help message
 
@@ -113,6 +134,7 @@ Environment Variables:
 Example:
   $0 --dry-run
   $0 --apt-only
+  $0 --apk-only
 EOF
 }
 
@@ -127,12 +149,28 @@ while [[ $# -gt 0 ]]; do
     YUM_REPO_DIR="$2"
     shift 2
     ;;
+  --apk-repo)
+    APK_REPO_DIR="$2"
+    shift 2
+    ;;
+  --arch-repo)
+    ARCH_REPO_DIR="$2"
+    shift 2
+    ;;
   --apt-only)
     APT_ONLY=true
     shift
     ;;
   --yum-only)
     YUM_ONLY=true
+    shift
+    ;;
+  --apk-only)
+    APK_ONLY=true
+    shift
+    ;;
+  --arch-only)
+    ARCH_ONLY=true
     shift
     ;;
   --dry-run)
@@ -151,9 +189,15 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-# Validate mutually exclusive options
-if [[ "${APT_ONLY}" == "true" ]] && [[ "${YUM_ONLY}" == "true" ]]; then
-  log_error "--apt-only and --yum-only are mutually exclusive"
+# Validate mutually exclusive options (only one --*-only flag allowed)
+ONLY_COUNT=0
+[[ "${APT_ONLY}" == "true" ]] && ONLY_COUNT=$((ONLY_COUNT + 1))
+[[ "${YUM_ONLY}" == "true" ]] && ONLY_COUNT=$((ONLY_COUNT + 1))
+[[ "${APK_ONLY}" == "true" ]] && ONLY_COUNT=$((ONLY_COUNT + 1))
+[[ "${ARCH_ONLY}" == "true" ]] && ONLY_COUNT=$((ONLY_COUNT + 1))
+
+if [[ "${ONLY_COUNT}" -gt 1 ]]; then
+  log_error "--apt-only, --yum-only, --apk-only, and --arch-only are mutually exclusive"
   exit 1
 fi
 
@@ -278,14 +322,53 @@ fi
 RCLONE_CONFIG=$(create_rclone_config)
 export RCLONE_CONFIG
 
+# Determine which repositories to upload based on flags
+UPLOAD_APT=true
+UPLOAD_YUM=true
+UPLOAD_APK=true
+UPLOAD_ARCH=true
+
+# If any --*-only flag is set, disable all and enable only that one
+if [[ "${APT_ONLY}" == "true" ]]; then
+  UPLOAD_APT=true
+  UPLOAD_YUM=false
+  UPLOAD_APK=false
+  UPLOAD_ARCH=false
+elif [[ "${YUM_ONLY}" == "true" ]]; then
+  UPLOAD_APT=false
+  UPLOAD_YUM=true
+  UPLOAD_APK=false
+  UPLOAD_ARCH=false
+elif [[ "${APK_ONLY}" == "true" ]]; then
+  UPLOAD_APT=false
+  UPLOAD_YUM=false
+  UPLOAD_APK=true
+  UPLOAD_ARCH=false
+elif [[ "${ARCH_ONLY}" == "true" ]]; then
+  UPLOAD_APT=false
+  UPLOAD_YUM=false
+  UPLOAD_APK=false
+  UPLOAD_ARCH=true
+fi
+
 # Upload APT repository
-if [[ "${YUM_ONLY}" == "false" ]]; then
+if [[ "${UPLOAD_APT}" == "true" ]]; then
   upload_repo "${APT_REPO_DIR}" "${APT_BUCKET}" "APT"
 fi
 
 # Upload YUM repository
-if [[ "${APT_ONLY}" == "false" ]]; then
+if [[ "${UPLOAD_YUM}" == "true" ]]; then
   upload_repo "${YUM_REPO_DIR}" "${YUM_BUCKET}" "YUM"
+fi
+
+# Upload Alpine APK repository
+if [[ "${UPLOAD_APK}" == "true" ]]; then
+  upload_repo "${APK_REPO_DIR}" "${APK_BUCKET}" "Alpine APK"
+fi
+
+# Upload Arch Linux repository
+if [[ "${UPLOAD_ARCH}" == "true" ]]; then
+  upload_repo "${ARCH_REPO_DIR}" "${ARCH_BUCKET}" "Arch Linux"
 fi
 
 echo ""
@@ -294,13 +377,21 @@ echo ""
 
 if [[ "${DRY_RUN}" == "false" ]]; then
   echo "Repository URLs:"
-  if [[ "${YUM_ONLY}" == "false" ]]; then
-    echo "  APT: https://apt.agent-harbor.com"
-    echo "       deb [signed-by=/etc/apt/keyrings/agent-harbor.gpg] https://apt.agent-harbor.com stable main"
+  if [[ "${UPLOAD_APT}" == "true" ]]; then
+    echo "  APT:    https://apt.agent-harbor.com"
+    echo "          deb [signed-by=/etc/apt/keyrings/agent-harbor.gpg] https://apt.agent-harbor.com stable main"
   fi
-  if [[ "${APT_ONLY}" == "false" ]]; then
-    echo "  YUM: https://yum.agent-harbor.com"
-    echo "       Config: https://yum.agent-harbor.com/agent-harbor.repo"
+  if [[ "${UPLOAD_YUM}" == "true" ]]; then
+    echo "  YUM:    https://yum.agent-harbor.com"
+    echo "          Config: https://yum.agent-harbor.com/agent-harbor.repo"
+  fi
+  if [[ "${UPLOAD_APK}" == "true" ]]; then
+    echo "  Alpine: https://apk.agent-harbor.com"
+    echo "          Add to /etc/apk/repositories: https://apk.agent-harbor.com/v3.19/main"
+  fi
+  if [[ "${UPLOAD_ARCH}" == "true" ]]; then
+    echo "  Arch:   https://arch.agent-harbor.com"
+    echo "          Add to /etc/pacman.conf: Server = https://arch.agent-harbor.com/\$arch"
   fi
   echo ""
   echo "Note: DNS propagation may take a few minutes for new domains."
