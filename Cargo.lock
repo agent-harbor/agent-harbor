@@ -1371,6 +1371,7 @@ dependencies = [
  "ah-rest-api-contract",
  "async-stream",
  "async-trait",
+ "axum 0.7.9",
  "base64 0.22.1",
  "chrono",
  "eventsource-client",
@@ -1380,9 +1381,11 @@ dependencies = [
  "serde_json",
  "thiserror 1.0.69",
  "tokio",
+ "tokio-stream",
  "tokio-test",
  "tracing",
  "url",
+ "uuid",
 ]
 
 [[package]]
