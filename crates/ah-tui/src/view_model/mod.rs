@@ -62,6 +62,7 @@ pub mod autocomplete;
 pub mod branch_creation_model;
 pub mod branch_selector_model;
 pub mod dashboard_model;
+pub mod fleet_status;
 pub mod input;
 pub mod repository_selector_model;
 pub mod session_viewer_model;
@@ -84,6 +85,10 @@ pub use branch_creation_model::{
 };
 pub use branch_selector_model::{
     BranchDisplayItem, BranchIcon, BranchSelectorViewModel, BranchSortOrder, BranchState,
+};
+pub use fleet_status::{
+    FenceStateVM, FenceStatusVM, FleetInfoVM, FleetStatusViewModel, HostStatusVM, HostSummaryVM,
+    OperatingSystemVM, SessionStatusVM,
 };
 pub use repository_selector_model::{
     RepositoryDisplayItem, RepositoryIcon, RepositorySelectorViewModel, RepositorySortOrder,
