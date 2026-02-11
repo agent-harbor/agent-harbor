@@ -4,7 +4,10 @@
 //! Container enforcement test orchestrator
 //!
 //! This binary runs container-related tests within the sandbox environment
-//! to verify that container workloads can run properly with appropriate device access.
+//! to verify that:
+//! - Docker sockets are hidden from sandbox processes
+//! - Podman containers work WITH `--allow-containers` and fail WITHOUT it
+//! - Resource limits (memory, PIDs, CPU) are enforced when cgroups are available
 
 use std::process::Stdio;
 use std::time::Duration;
@@ -63,33 +66,44 @@ async fn main() -> anyhow::Result<()> {
 
     let mut results = Vec::new();
 
-    // Get the directory where this executable is located
+    // Locate sibling test binaries. They live in the same directory as this
+    // executable (both are placed in target/debug/ by Cargo).
     let exe_path = std::env::current_exe()?;
     let exe_dir = exe_path.parent().unwrap_or(exe_path.as_path());
-    let project_root = exe_dir
-        .parent() // target/debug
-        .and_then(|p| p.parent()) // target
-        .unwrap_or(exe_dir); // fallback to exe dir
 
-    let podman_tester_path = project_root.join("target/debug/podman_container_tester");
-    let resource_tester_path = project_root.join("target/debug/container_resource_tester");
-    let socket_tester_path = project_root.join("target/debug/docker_socket_tester");
+    // Primary: check in exe_dir directly (same Cargo target directory).
+    // Fallback: navigate to project root and look under target/debug.
+    let find_binary = |name: &str| -> std::path::PathBuf {
+        let in_exe_dir = exe_dir.join(name);
+        if in_exe_dir.exists() {
+            return in_exe_dir;
+        }
+        let project_root = exe_dir
+            .parent() // target/debug -> target
+            .and_then(|p| p.parent()) // target -> project root
+            .unwrap_or(exe_dir);
+        project_root.join(format!("target/debug/{}", name))
+    };
 
-    // Test 1: Verify podman container runs successfully with container device access
+    let podman_tester_path = find_binary("podman_container_tester");
+    let resource_tester_path = find_binary("container_resource_tester");
+    let socket_tester_path = find_binary("docker_socket_tester");
+
+    // Test 1: Verify podman container behavior (positive + negative tests)
     let mut podman_test = Command::new(&podman_tester_path);
-    results.push(run_test("podman_busybox_container", &mut podman_test).await);
+    results.push(run_test("podman_container_tests", &mut podman_test).await);
 
     // Wait a bit between tests
     sleep(Duration::from_secs(2)).await;
 
-    // Test 2: Verify resource limits are applied to containers
+    // Test 2: Verify cgroup resource limits are enforced (or clearly skipped)
     let mut resource_test = Command::new(&resource_tester_path);
     results.push(run_test("container_resource_limits", &mut resource_test).await);
 
     // Wait a bit between tests
     sleep(Duration::from_secs(2)).await;
 
-    // Test 3: Verify Docker socket access is prohibited
+    // Test 3: Verify Docker socket access is prohibited inside sandbox
     let mut docker_socket_test = Command::new(&socket_tester_path);
     results.push(run_test("docker_socket_prohibition", &mut docker_socket_test).await);
 
