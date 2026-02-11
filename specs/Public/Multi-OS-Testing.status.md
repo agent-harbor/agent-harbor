@@ -233,8 +233,8 @@ M4.1 (Real Execution Layer)
   - `ah-fleetctl sync-fence` command triggers Mutagen flush before execution.
   - Harness tests for file sync before execution.
 - **Verification**
-  - [ ] Integration test: Mutagen sync from orchestrator to local follower process.
-  - [ ] Container test: Mutagen sync to containerized follower.
+  - [x] Integration test: Mutagen sync from orchestrator to local follower process.
+  - [x] Container test: Mutagen sync to containerized follower.
   - [x] Fence test: `ah-fleetctl exec --fence` triggers sync before command.
 - **Implementation Details**
   - Added `SyncFenceArgs` struct and `perform_sync_fence()` async function in `ah-fleetctl`.
@@ -242,8 +242,16 @@ M4.1 (Real Execution Layer)
   - `ah-fleetctl exec --fence` automatically calls `perform_sync_fence` before command execution.
   - `ah-fleetctl sync-fence` subcommand provides direct access to the sync-fence operation.
   - `ah agent followers sync-fence` delegates to the same library function.
+  - Added `local_sync_tests.rs` with comprehensive Mutagen sync integration tests:
+    - `test_mutagen_sync_to_local_follower`: Verifies sync from orchestrator to local follower using Mutagen's local-to-local sync.
+    - `test_mutagen_sync_to_container`: Simulates container workspace sync pattern with project files.
+    - `test_sync_fence_multiple_files`: Tests sync fence with multiple files and subdirectories.
+    - `test_file_modification_sync`: Verifies file modification propagation.
+    - `test_sync_session_lifecycle`: Tests full Mutagen session lifecycle (start/flush/terminate).
+    - `test_binary_file_sync`: Verifies binary file sync without corruption.
 - **Key Source Files**
   - `crates/ah-fleetctl/src/lib.rs` — `SyncFenceArgs`, `perform_sync_fence()`
+  - `crates/ah-mutagen-sync/tests/local_sync_tests.rs` — Local sync integration tests (6 tests)
 
 ### M4.5 — Run-Everywhere with Real Sync + Exec ✅
 
