@@ -35,9 +35,27 @@
 //! };
 //! runtime.ensure_image(&image)?;
 //! ```
+//!
+//! # Path Mapping
+//!
+//! The [`path_mapping`] module provides configuration for mapping paths between host
+//! and container filesystems. This supports per-OS default paths aligned with
+//! Mutagen sync conventions and sandbox profile requirements.
+//!
+//! ```
+//! use ah_container_runtime::path_mapping::{
+//!     PathMappingConfig, ContainerOs, default_workspace_path,
+//! };
+//!
+//! // Get default workspace path per OS
+//! assert_eq!(default_workspace_path(ContainerOs::Linux, "my-app"), "~/workspace/my-app");
+//! assert_eq!(default_workspace_path(ContainerOs::Windows, "my-app"), r"C:\workspace\my-app");
+//! ```
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
+
+pub mod path_mapping;
 
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};

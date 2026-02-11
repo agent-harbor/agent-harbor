@@ -17,6 +17,7 @@
 use ah_access_pointd::FleetInventory;
 use ah_container_runtime::{
     ContainerHandle, ImageSpec, MountSpec, NetworkSpec, Runtime, RuntimeKind,
+    path_mapping::{ContainerOs, PathMappingConfig, nix_store_passthrough},
 };
 use ah_domain_types::{OperatingSystem, RunEverywhereOutcome, RunEverywhereRequest, Tag};
 use ah_followerd::EnrollmentRecord;
@@ -25,6 +26,126 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use tempfile::TempDir;
+
+/// Re-export path mapping types for convenience.
+pub use ah_container_runtime::path_mapping::{
+    ContainerOs as HarnessContainerOs, MultiOsPathMapping,
+    PathMappingConfig as HarnessPathMappingConfig, PathMappingEntry, PathMountMode,
+    default_workspace_path,
+};
+
+/// Options for creating a multi-OS container harness.
+///
+/// This struct bundles all the configuration options needed to create a container
+/// harness with multi-OS path mapping support. Using an options struct avoids the
+/// issue of too many function arguments.
+#[derive(Debug)]
+pub struct MultiOsHarnessOptions {
+    /// Fleet name for the test scenario.
+    pub fleet: String,
+    /// Container runtime kind (Docker, Podman, Incus).
+    pub runtime: RuntimeKind,
+    /// Image specification for follower containers.
+    pub follower_image: ImageSpec,
+    /// Image specification for the access point container.
+    pub access_point_image: ImageSpec,
+    /// Network configuration for the container bridge.
+    pub network: NetworkSpec,
+    /// Multi-OS path mapping configuration.
+    pub multi_os_mapping: MultiOsPathMapping,
+    /// Default OS for the container environment.
+    pub default_os: ContainerOs,
+    /// Specifications for each follower to create.
+    pub follower_specs: Vec<FollowerSpec>,
+}
+
+impl MultiOsHarnessOptions {
+    /// Create a new options builder.
+    pub fn builder() -> MultiOsHarnessOptionsBuilder {
+        MultiOsHarnessOptionsBuilder::default()
+    }
+}
+
+/// Builder for [`MultiOsHarnessOptions`].
+#[derive(Debug, Default)]
+pub struct MultiOsHarnessOptionsBuilder {
+    fleet: Option<String>,
+    runtime: Option<RuntimeKind>,
+    follower_image: Option<ImageSpec>,
+    access_point_image: Option<ImageSpec>,
+    network: Option<NetworkSpec>,
+    multi_os_mapping: Option<MultiOsPathMapping>,
+    default_os: ContainerOs,
+    follower_specs: Vec<FollowerSpec>,
+}
+
+impl MultiOsHarnessOptionsBuilder {
+    /// Set the fleet name.
+    pub fn fleet(mut self, fleet: impl Into<String>) -> Self {
+        self.fleet = Some(fleet.into());
+        self
+    }
+
+    /// Set the runtime kind.
+    pub fn runtime(mut self, runtime: RuntimeKind) -> Self {
+        self.runtime = Some(runtime);
+        self
+    }
+
+    /// Set the follower image.
+    pub fn follower_image(mut self, image: ImageSpec) -> Self {
+        self.follower_image = Some(image);
+        self
+    }
+
+    /// Set the access point image.
+    pub fn access_point_image(mut self, image: ImageSpec) -> Self {
+        self.access_point_image = Some(image);
+        self
+    }
+
+    /// Set the network configuration.
+    pub fn network(mut self, network: NetworkSpec) -> Self {
+        self.network = Some(network);
+        self
+    }
+
+    /// Set the multi-OS path mapping.
+    pub fn multi_os_mapping(mut self, mapping: MultiOsPathMapping) -> Self {
+        self.multi_os_mapping = Some(mapping);
+        self
+    }
+
+    /// Set the default OS for containers.
+    pub fn default_os(mut self, os: ContainerOs) -> Self {
+        self.default_os = os;
+        self
+    }
+
+    /// Set the follower specifications.
+    pub fn follower_specs(mut self, specs: Vec<FollowerSpec>) -> Self {
+        self.follower_specs = specs;
+        self
+    }
+
+    /// Build the options.
+    ///
+    /// # Panics
+    ///
+    /// Panics if required fields are not set.
+    pub fn build(self) -> MultiOsHarnessOptions {
+        MultiOsHarnessOptions {
+            fleet: self.fleet.expect("fleet is required"),
+            runtime: self.runtime.expect("runtime is required"),
+            follower_image: self.follower_image.expect("follower_image is required"),
+            access_point_image: self.access_point_image.expect("access_point_image is required"),
+            network: self.network.expect("network is required"),
+            multi_os_mapping: self.multi_os_mapping.expect("multi_os_mapping is required"),
+            default_os: self.default_os,
+            follower_specs: self.follower_specs,
+        }
+    }
+}
 
 /// Basic harness descriptor for containerized runs.
 #[derive(Debug)]
@@ -146,6 +267,99 @@ impl ContainerHarness {
             mounts,
             bin_mount_path,
         })
+    }
+
+    /// Create a new container harness with path mapping configuration.
+    ///
+    /// This constructor uses [`PathMappingConfig`] to determine the container paths
+    /// for workspace mounts, aligning with the sync/sandbox profile conventions.
+    ///
+    /// # Arguments
+    ///
+    /// * `fleet` - Fleet name for the test scenario
+    /// * `runtime` - Container runtime kind (Docker, Podman, Incus)
+    /// * `follower_image` - Image specification for follower containers
+    /// * `access_point_image` - Image specification for the access point container
+    /// * `network` - Network configuration for the container bridge
+    /// * `path_mapping` - Path mapping configuration for workspace mounts
+    /// * `follower_specs` - Specifications for each follower to create
+    ///
+    /// # Example
+    ///
+    /// ```ignore
+    /// use ah_harness_containers::{ContainerHarness, FollowerSpec, HarnessPathMappingConfig, HarnessContainerOs};
+    /// use ah_container_runtime::{ImageSpec, NetworkSpec, RuntimeKind};
+    ///
+    /// let path_config = HarnessPathMappingConfig::simple(
+    ///     "my-project",
+    ///     "/home/user/project",
+    ///     HarnessContainerOs::Linux,
+    /// );
+    ///
+    /// let harness = ContainerHarness::with_path_mapping(
+    ///     "test-fleet",
+    ///     RuntimeKind::Docker,
+    ///     image.clone(),
+    ///     image,
+    ///     network,
+    ///     path_config,
+    ///     &followers,
+    /// )?;
+    /// ```
+    pub fn with_path_mapping(
+        fleet: impl Into<String>,
+        runtime: RuntimeKind,
+        follower_image: ImageSpec,
+        access_point_image: ImageSpec,
+        network: NetworkSpec,
+        path_mapping: PathMappingConfig,
+        follower_specs: &[FollowerSpec],
+    ) -> Result<Self> {
+        // Convert path mapping config to mount specs
+        let mut mounts = path_mapping.to_mount_specs();
+
+        // Add Nix store passthrough if available
+        if Path::new("/nix/store").exists() {
+            let nix_entry = nix_store_passthrough();
+            mounts.push(nix_entry.to_mount_spec());
+        }
+
+        // Use the standard constructor with the generated mounts
+        Self::new(
+            fleet,
+            runtime,
+            follower_image,
+            access_point_image,
+            network,
+            mounts,
+            follower_specs,
+        )
+    }
+
+    /// Create a container harness for multi-OS fleet testing.
+    ///
+    /// This constructor uses [`MultiOsPathMapping`] to configure different
+    /// workspace paths for different container operating systems. This is
+    /// useful when running fleet tests that include containers with different
+    /// OS environments.
+    ///
+    /// # Arguments
+    ///
+    /// * `opts` - Multi-OS harness options containing all configuration
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_multi_os_mapping(opts: MultiOsHarnessOptions) -> Result<Self> {
+        // Convert to single-OS config for the default OS
+        let path_config = opts.multi_os_mapping.to_config_for(opts.default_os);
+
+        Self::with_path_mapping(
+            opts.fleet,
+            opts.runtime,
+            opts.follower_image,
+            opts.access_point_image,
+            opts.network,
+            path_config,
+            &opts.follower_specs,
+        )
     }
 
     /// Build/ensure images, network, and return container handles (not started yet for now).
