@@ -191,6 +191,20 @@ test_distro() {
   local install_script_abs
   install_script_abs="$(cd "$(dirname "${INSTALL_SCRIPT}")" && pwd)/$(basename "${INSTALL_SCRIPT}")"
 
+  # Set up Docker networking and effective repo URL
+  local docker_extra_args=()
+  local effective_repo_url="${REPO_BASE_URL}"
+
+  if [[ "$(uname -s)" == "Linux" ]]; then
+    # On Linux, use --network=host for reliable host access
+    # This is more reliable than --add-host=host.docker.internal:host-gateway
+    # which can fail due to firewall rules or Docker networking issues
+    docker_extra_args+=("--network=host")
+
+    # When using --network=host, translate host.docker.internal to localhost
+    effective_repo_url="${REPO_BASE_URL//host.docker.internal/localhost}"
+  fi
+
   # Prepare environment variables for the container
   local env_vars=()
   env_vars+=("-e" "SKIP_GPG_CHECK=true")
@@ -199,16 +213,16 @@ test_distro() {
 
   case "${distro_type}" in
   apt)
-    env_vars+=("-e" "APT_REPO_URL=${REPO_BASE_URL}/apt")
+    env_vars+=("-e" "APT_REPO_URL=${effective_repo_url}/apt")
     ;;
   yum)
-    env_vars+=("-e" "YUM_REPO_URL=${REPO_BASE_URL}/yum")
+    env_vars+=("-e" "YUM_REPO_URL=${effective_repo_url}/yum")
     ;;
   arch)
-    env_vars+=("-e" "ARCH_REPO_URL=${REPO_BASE_URL}/arch")
+    env_vars+=("-e" "ARCH_REPO_URL=${effective_repo_url}/arch")
     ;;
   apk)
-    env_vars+=("-e" "APK_REPO_URL=${REPO_BASE_URL}/apk")
+    env_vars+=("-e" "APK_REPO_URL=${effective_repo_url}/apk")
     ;;
   esac
 
@@ -266,13 +280,6 @@ echo ""
   fi
 
   # Run the test in a Docker container
-  # Use --add-host to allow host.docker.internal on Linux
-  local docker_extra_args=()
-  if [[ "$(uname -s)" == "Linux" ]]; then
-    # On Linux, we need to add host.docker.internal manually
-    docker_extra_args+=("--add-host=host.docker.internal:host-gateway")
-  fi
-
   docker run --rm \
     "${docker_extra_args[@]}" \
     -v "${install_script_abs}:/install.sh:ro" \
