@@ -1026,12 +1026,31 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
         // Event reader thread
         debug!("Setting up input event handling");
         thread::spawn(move || {
-            while let Ok(ev) = crossterm::event::read() {
-                // Send event to main thread (async)
-                let _ = tx.send(ev);
+            loop {
+                match crossterm::event::read() {
+                    Ok(ev) => {
+                        if tx.send(ev).is_err() {
+                            // Main loop dropped the receiver — shut down cleanly.
+                            break;
+                        }
+                    }
+                    Err(err) => {
+                        // Log the error so silent reader-thread deaths are visible in
+                        // structured logs and post-mortem analysis. On macOS CI (no TTY)
+                        // this fires once at startup; in production it indicates a real
+                        // problem (fd closed, EINTR not retried by crossterm, etc.).
+                        //
+                        // Uses tracing (not eprintln) per project logging guidelines.
+                        // The tracing subscriber is already initialized by the time the
+                        // event reader thread starts.
+                        error!(
+                            error = %err,
+                            "crossterm event reader error — input thread exiting"
+                        );
+                        break;
+                    }
+                }
             }
-            // On macOS in CI, crossterm::event::read() returns an error when no TTY is attached.
-            // Exiting the thread should not abort the recorder; we simply stop forwarding input.
         });
         Some(rx)
     };
