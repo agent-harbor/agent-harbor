@@ -379,7 +379,7 @@ mod tests {
 
         // Installation succeeds (but verification will fail since nix still "not found").
         mock.script_response(
-            &format!("curl -L {} | sh -s -- --daemon --yes", NIX_INSTALLER_URL),
+            format!("curl -L {} | sh -s -- --daemon --yes", NIX_INSTALLER_URL),
             ScriptedResponse::success("Installation finished!\n"),
         );
 
@@ -408,7 +408,7 @@ mod tests {
 
         // Installation fails.
         mock.script_response(
-            &format!("curl -L {} | sh -s -- --daemon --yes", NIX_INSTALLER_URL),
+            format!("curl -L {} | sh -s -- --daemon --yes", NIX_INSTALLER_URL),
             ScriptedResponse::failure(1, "Permission denied"),
         );
 

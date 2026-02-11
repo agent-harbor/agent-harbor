@@ -1,6 +1,9 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
+// Per Logging Guidelines: Test code is allowed to use print macros for debugging output
+#![allow(clippy::disallowed_methods)]
+
 //! PostgreSQL integration tests for ah-local-db.
 //!
 //! These tests require a running PostgreSQL instance. They are automatically skipped

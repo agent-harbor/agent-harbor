@@ -118,6 +118,10 @@ enum Command {
     },
 }
 
+// Allow println!/eprintln! for CLI user interface output per Logging Guidelines.
+// The orchestrator binary produces structured output for both human consumption
+// and JSON harness parsing, not diagnostic logging.
+#[allow(clippy::disallowed_methods)]
 #[tokio::main]
 async fn main() -> ExitCode {
     let cli = Cli::parse();

@@ -13,6 +13,9 @@
 //! ```bash
 //! export AH_VM_PROVISION_TESTS=1
 //! export AH_PROVISION_HOST=192.168.1.100
+
+// Test code is allowed to use println!/eprintln! per Logging Guidelines
+#![allow(clippy::disallowed_methods)]
 //! export AH_PROVISION_USER=testuser
 //! export AH_PROVISION_KEY=/path/to/private/key
 //! export AH_PROVISION_PUBLIC_KEY="ssh-ed25519 AAAA... test@example.com"

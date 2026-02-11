@@ -4,6 +4,9 @@
 //! End-to-end test for fleet enrollment and HTTP CONNECT tunnel flow.
 //!
 //! This test validates the complete lifecycle of:
+
+// Test code is allowed to use println!/eprintln! per Logging Guidelines
+#![allow(clippy::disallowed_methods)]
 //! 1. Access point starts with fleet QUIC listener and HTTP CONNECT listener
 //! 2. Executor enrolls via QUIC protocol (Hello/HelloAck exchange)
 //! 3. Executor appears in the registry with correct metadata
@@ -51,15 +54,15 @@ use anyhow::{Context, Result};
 use chrono::Utc;
 use quinn::{ClientConfig, Endpoint, ServerConfig};
 use rcgen::generate_simple_self_signed;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::RootCertStore;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{oneshot, RwLock};
+use tokio::sync::{RwLock, oneshot};
 use tokio::time::timeout;
 
 // =============================================================================
@@ -200,8 +203,8 @@ impl TestAccessPoint {
 
         // Bind to localhost with ephemeral port
         let listen_addr: SocketAddr = "127.0.0.1:0".parse()?;
-        let endpoint = Endpoint::server(server_config, listen_addr)
-            .context("bind QUIC endpoint")?;
+        let endpoint =
+            Endpoint::server(server_config, listen_addr).context("bind QUIC endpoint")?;
 
         let local_addr = endpoint.local_addr()?;
 
@@ -273,8 +276,8 @@ async fn handle_test_executor_connection(
 
     // Read Hello message
     let hello_bytes = read_control_message_bytes(&mut recv).await?;
-    let hello_msg: ControlMessage = serde_json::from_slice(&hello_bytes)
-        .context("parse Hello message")?;
+    let hello_msg: ControlMessage =
+        serde_json::from_slice(&hello_bytes).context("parse Hello message")?;
 
     let hello = match hello_msg {
         ControlMessage::Hello(h) => h,
@@ -443,8 +446,8 @@ async fn handle_test_http_connect(
     };
 
     // Open tunnel stream to executor
-    let (mut quic_send, mut quic_recv) = executor.connection.open_bi().await
-        .context("open tunnel stream")?;
+    let (mut quic_send, mut quic_recv) =
+        executor.connection.open_bi().await.context("open tunnel stream")?;
 
     // Send OpenTunnel request
     let open_tunnel = OpenTunnel::new("127.0.0.1", port).with_reason("test");
@@ -582,7 +585,8 @@ impl TestExecutor {
         mock_service_port: u16,
     ) -> Result<()> {
         // Connect to access point
-        let connection = self.endpoint
+        let connection = self
+            .endpoint
             .connect(server_addr, "test.fleet")?
             .await
             .context("connect to access point")?;
@@ -607,7 +611,10 @@ impl TestExecutor {
                     anyhow::bail!("enrollment rejected: {:?}", ack.message);
                 }
             }
-            other => anyhow::bail!("expected HelloAck, got {:?}", std::mem::discriminant(&other)),
+            other => anyhow::bail!(
+                "expected HelloAck, got {:?}",
+                std::mem::discriminant(&other)
+            ),
         }
 
         // Handle incoming tunnel requests (spawned from HTTP CONNECT handler)
@@ -616,7 +623,9 @@ impl TestExecutor {
                 Ok((tunnel_send, tunnel_recv)) => {
                     let mock_port = mock_service_port;
                     tokio::spawn(async move {
-                        if let Err(err) = handle_test_tunnel(tunnel_send, tunnel_recv, mock_port).await {
+                        if let Err(err) =
+                            handle_test_tunnel(tunnel_send, tunnel_recv, mock_port).await
+                        {
                             eprintln!("Tunnel handling error: {}", err);
                         }
                     });
@@ -649,9 +658,10 @@ async fn handle_test_tunnel(
     let _open_tunnel = match msg {
         ControlMessage::OpenTunnel(t) => t,
         other => {
-            let error = ah_connectivity::control_messages::TunnelError::new(
-                format!("expected OpenTunnel, got {:?}", std::mem::discriminant(&other))
-            );
+            let error = ah_connectivity::control_messages::TunnelError::new(format!(
+                "expected OpenTunnel, got {:?}",
+                std::mem::discriminant(&other)
+            ));
             send_control_message(&mut send, &ControlMessage::TunnelError(error)).await?;
             anyhow::bail!("unexpected message");
         }
@@ -662,7 +672,8 @@ async fn handle_test_tunnel(
     let tcp_stream = match TcpStream::connect(&target_addr).await {
         Ok(stream) => stream,
         Err(err) => {
-            let error = ah_connectivity::control_messages::TunnelError::connection_refused(&target_addr);
+            let error =
+                ah_connectivity::control_messages::TunnelError::connection_refused(&target_addr);
             send_control_message(&mut send, &ControlMessage::TunnelError(error)).await?;
             anyhow::bail!("failed to connect to mock service: {}", err);
         }
@@ -841,33 +852,33 @@ async fn handle_mock_echo(mut stream: TcpStream) -> Result<()> {
 #[tokio::test]
 async fn test_executor_enrollment_and_registry() {
     // Start access point
-    let access_point = TestAccessPoint::new(TEST_TENANT_ID)
-        .await
-        .expect("create access point");
+    let access_point = TestAccessPoint::new(TEST_TENANT_ID).await.expect("create access point");
     let ap_addr = access_point.listen_addr();
     let registry = access_point.registry();
     // Get the server certificate for the client to trust
     let server_cert = access_point.server_cert();
 
     let (ap_shutdown_tx, ap_shutdown_rx) = oneshot::channel();
-    let ap_handle = tokio::spawn(async move {
-        access_point.run(ap_shutdown_rx).await
-    });
+    let ap_handle = tokio::spawn(async move { access_point.run(ap_shutdown_rx).await });
 
     // Give access point time to start
     tokio::time::sleep(Duration::from_millis(100)).await;
 
     // Create executor with unique ID
-    let executor_id = format!("test-executor-{}", uuid::Uuid::new_v4().to_string().split('-').next().unwrap());
-    let executor = TestExecutor::new(&executor_id, TEST_TENANT_ID, server_cert)
-        .expect("create executor");
+    let executor_id = format!(
+        "test-executor-{}",
+        uuid::Uuid::new_v4().to_string().split('-').next().unwrap()
+    );
+    let executor =
+        TestExecutor::new(&executor_id, TEST_TENANT_ID, server_cert).expect("create executor");
 
     // Enroll executor (run in background since it handles tunnel requests indefinitely)
     let executor_handle = tokio::spawn({
         let executor_id = executor_id.clone();
         async move {
             // We use a simple enrollment-only flow here, not the full tunnel handler
-            let connection = executor.endpoint
+            let connection = executor
+                .endpoint
                 .connect(ap_addr, "test.fleet")
                 .expect("initiate connection")
                 .await
@@ -884,18 +895,19 @@ async fn test_executor_enrollment_and_registry() {
                 .await
                 .expect("send Hello");
 
-            let ack_bytes = read_control_message_bytes(&mut recv)
-                .await
-                .expect("read HelloAck");
-            let ack_msg: ControlMessage = serde_json::from_slice(&ack_bytes)
-                .expect("parse HelloAck");
+            let ack_bytes = read_control_message_bytes(&mut recv).await.expect("read HelloAck");
+            let ack_msg: ControlMessage =
+                serde_json::from_slice(&ack_bytes).expect("parse HelloAck");
 
             match ack_msg {
                 ControlMessage::HelloAck(ack) => {
                     assert!(ack.authorized, "executor should be authorized");
                     assert_eq!(ack.tenant_id, TEST_TENANT_ID);
                 }
-                other => panic!("expected HelloAck, got {:?}", std::mem::discriminant(&other)),
+                other => panic!(
+                    "expected HelloAck, got {:?}",
+                    std::mem::discriminant(&other)
+                ),
             }
 
             // Keep connection alive briefly
@@ -913,8 +925,15 @@ async fn test_executor_enrollment_and_registry() {
     tokio::time::sleep(Duration::from_millis(100)).await;
 
     // Verify executor is in registry
-    assert!(registry.contains(&executor_id).await, "executor should be in registry");
-    assert_eq!(registry.count().await, 1, "registry should have one executor");
+    assert!(
+        registry.contains(&executor_id).await,
+        "executor should be in registry"
+    );
+    assert_eq!(
+        registry.count().await,
+        1,
+        "registry should have one executor"
+    );
 
     // Verify executor metadata
     let enrolled = registry.get(&executor_id).await.expect("get executor from registry");
@@ -953,18 +972,14 @@ async fn test_enrollment_and_connect_flow() {
     });
 
     // Start access point
-    let access_point = TestAccessPoint::new(TEST_TENANT_ID)
-        .await
-        .expect("create access point");
+    let access_point = TestAccessPoint::new(TEST_TENANT_ID).await.expect("create access point");
     let ap_addr = access_point.listen_addr();
     let registry = access_point.registry();
     // Get the server certificate for the client to trust
     let server_cert = access_point.server_cert();
 
     let (ap_shutdown_tx, ap_shutdown_rx) = oneshot::channel();
-    let ap_handle = tokio::spawn(async move {
-        access_point.run(ap_shutdown_rx).await
-    });
+    let ap_handle = tokio::spawn(async move { access_point.run(ap_shutdown_rx).await });
 
     // Start HTTP CONNECT service
     let connect_service = TestHttpConnectService::new(registry.clone())
@@ -973,22 +988,23 @@ async fn test_enrollment_and_connect_flow() {
     let connect_addr = connect_service.listen_addr();
 
     let (connect_shutdown_tx, connect_shutdown_rx) = oneshot::channel();
-    let connect_handle = tokio::spawn(async move {
-        connect_service.run(connect_shutdown_rx).await
-    });
+    let connect_handle =
+        tokio::spawn(async move { connect_service.run(connect_shutdown_rx).await });
 
     // Give services time to start
     tokio::time::sleep(Duration::from_millis(100)).await;
 
     // Create and enroll executor
-    let executor_id = format!("test-executor-{}", uuid::Uuid::new_v4().to_string().split('-').next().unwrap());
-    let executor = TestExecutor::new(&executor_id, TEST_TENANT_ID, server_cert)
-        .expect("create executor");
+    let executor_id = format!(
+        "test-executor-{}",
+        uuid::Uuid::new_v4().to_string().split('-').next().unwrap()
+    );
+    let executor =
+        TestExecutor::new(&executor_id, TEST_TENANT_ID, server_cert).expect("create executor");
 
     let executor_id_clone = executor_id.clone();
-    let executor_handle = tokio::spawn(async move {
-        executor.enroll_and_handle_tunnels(ap_addr, echo_port).await
-    });
+    let executor_handle =
+        tokio::spawn(async move { executor.enroll_and_handle_tunnels(ap_addr, echo_port).await });
 
     // Wait for enrollment to complete
     tokio::time::sleep(Duration::from_millis(500)).await;
@@ -1000,19 +1016,20 @@ async fn test_enrollment_and_connect_flow() {
     );
 
     // Open HTTP CONNECT tunnel
-    let mut connect_stream = TcpStream::connect(connect_addr)
-        .await
-        .expect("connect to HTTP CONNECT service");
+    let mut connect_stream =
+        TcpStream::connect(connect_addr).await.expect("connect to HTTP CONNECT service");
 
     // Send CONNECT request targeting our executor
     let connect_request = format!(
         "CONNECT {}:{} HTTP/1.1\r\n\
          Host: {}:{}\r\n\
          \r\n",
-        executor_id_clone, echo_port,
-        executor_id_clone, echo_port
+        executor_id_clone, echo_port, executor_id_clone, echo_port
     );
-    connect_stream.write_all(connect_request.as_bytes()).await.expect("send CONNECT");
+    connect_stream
+        .write_all(connect_request.as_bytes())
+        .await
+        .expect("send CONNECT");
     connect_stream.flush().await.expect("flush CONNECT");
 
     // Read response
@@ -1028,7 +1045,10 @@ async fn test_enrollment_and_connect_flow() {
 
     // Test bidirectional data flow through the tunnel
     let test_message = "Hello through tunnel!\n";
-    connect_stream.write_all(test_message.as_bytes()).await.expect("write test message");
+    connect_stream
+        .write_all(test_message.as_bytes())
+        .await
+        .expect("write test message");
     connect_stream.flush().await.expect("flush test message");
 
     // Read echo response
@@ -1066,28 +1086,25 @@ async fn test_enrollment_and_connect_flow() {
 #[tokio::test]
 async fn test_enrollment_rejected_for_wrong_tenant() {
     // Start access point expecting TEST_TENANT_ID
-    let access_point = TestAccessPoint::new(TEST_TENANT_ID)
-        .await
-        .expect("create access point");
+    let access_point = TestAccessPoint::new(TEST_TENANT_ID).await.expect("create access point");
     let ap_addr = access_point.listen_addr();
     // Get the server certificate for the client to trust
     let server_cert = access_point.server_cert();
 
     let (ap_shutdown_tx, ap_shutdown_rx) = oneshot::channel();
-    let ap_handle = tokio::spawn(async move {
-        access_point.run(ap_shutdown_rx).await
-    });
+    let ap_handle = tokio::spawn(async move { access_point.run(ap_shutdown_rx).await });
 
     tokio::time::sleep(Duration::from_millis(100)).await;
 
     // Try to enroll with wrong tenant
     let wrong_tenant_id = "11111111-1111-1111-1111-111111111111";
     let executor_id = "wrong-tenant-executor";
-    let executor = TestExecutor::new(executor_id, wrong_tenant_id, server_cert)
-        .expect("create executor");
+    let executor =
+        TestExecutor::new(executor_id, wrong_tenant_id, server_cert).expect("create executor");
 
     let result = timeout(Duration::from_secs(5), async {
-        let connection = executor.endpoint
+        let connection = executor
+            .endpoint
             .connect(ap_addr, "test.fleet")
             .expect("initiate connection")
             .await
@@ -1105,8 +1122,8 @@ async fn test_enrollment_rejected_for_wrong_tenant() {
         // Try to read the response, handling both success and connection close scenarios
         match read_control_message_bytes(&mut recv).await {
             Ok(ack_bytes) => {
-                let ack_msg: ControlMessage = serde_json::from_slice(&ack_bytes)
-                    .expect("parse response");
+                let ack_msg: ControlMessage =
+                    serde_json::from_slice(&ack_bytes).expect("parse response");
                 Some(ack_msg)
             }
             Err(_) => {
@@ -1115,17 +1132,24 @@ async fn test_enrollment_rejected_for_wrong_tenant() {
                 None
             }
         }
-    }).await;
+    })
+    .await;
 
     match result {
         Ok(Some(ControlMessage::HelloAck(ack))) => {
-            assert!(!ack.authorized, "executor should NOT be authorized with wrong tenant");
+            assert!(
+                !ack.authorized,
+                "executor should NOT be authorized with wrong tenant"
+            );
         }
         Ok(None) => {
             // Connection closed, which is also valid - enrollment was rejected
             // The server may close the connection after sending the nack
         }
-        Ok(other) => panic!("expected unauthorized HelloAck or connection close, got {:?}", other),
+        Ok(other) => panic!(
+            "expected unauthorized HelloAck or connection close, got {:?}",
+            other
+        ),
         Err(_) => panic!("test timed out"),
     }
 
@@ -1138,22 +1162,18 @@ async fn test_enrollment_rejected_for_wrong_tenant() {
 async fn test_http_connect_executor_not_found() {
     let registry = TestExecutorRegistry::new();
 
-    let connect_service = TestHttpConnectService::new(registry)
-        .await
-        .expect("create connect service");
+    let connect_service =
+        TestHttpConnectService::new(registry).await.expect("create connect service");
     let connect_addr = connect_service.listen_addr();
 
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
-    let handle = tokio::spawn(async move {
-        connect_service.run(shutdown_rx).await
-    });
+    let handle = tokio::spawn(async move { connect_service.run(shutdown_rx).await });
 
     tokio::time::sleep(Duration::from_millis(100)).await;
 
     // Try to connect to non-existent executor
-    let mut stream = TcpStream::connect(connect_addr)
-        .await
-        .expect("connect to HTTP CONNECT service");
+    let mut stream =
+        TcpStream::connect(connect_addr).await.expect("connect to HTTP CONNECT service");
 
     let request = "CONNECT nonexistent-executor:22 HTTP/1.1\r\n\r\n";
     stream.write_all(request.as_bytes()).await.expect("send request");

@@ -769,7 +769,7 @@ mod tests {
         let mut mock = MockRemoteExecutor::new("test-host", "testuser");
         // Status check returns not enrolled.
         mock.script_response(
-            &format!(
+            format!(
                 "{}; ah-followerd status --fleet 'dev-fleet' --name 'test-host'",
                 NIX_SOURCE
             ),

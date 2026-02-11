@@ -149,8 +149,10 @@ fn load_config(args: &Args) -> Result<RemoteBuildConfig, RemoteBuildError> {
         }
     }
 
-    let mut config = RemoteBuildConfig::default();
-    config.skip_flush = args.skip_flush;
+    let config = RemoteBuildConfig {
+        skip_flush: args.skip_flush,
+        ..Default::default()
+    };
     Ok(config)
 }
 

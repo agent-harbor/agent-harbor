@@ -262,7 +262,7 @@ fn test_host_override_env_merge() {
     profile_env.insert("PROFILE_VAR".to_string(), "profile_value".to_string());
     profile_env.insert("SHARED_VAR".to_string(), "profile_shared".to_string());
 
-    let profile = BuildProfile::new("cargo build", "cargo test").with_envs(profile_env.into_iter());
+    let profile = BuildProfile::new("cargo build", "cargo test").with_envs(profile_env);
 
     let override_config = HostOverride::new("test-host").with_build_command("custom build");
 
