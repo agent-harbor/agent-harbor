@@ -562,7 +562,7 @@
     *Hosting:*
 
     The script is hosted at ~https://install.agent-harbor.com~ via Cloudflare Pages.
-    See ~docs/Cloudflare-Install-Script-Setup.md~ for configuration details.
+    See ~docs/contributors/how-to-set-up-install-script-hosting.md~ for configuration details.
 
     *Justfile targets:*
     #+begin_src bash
