@@ -401,4 +401,4 @@ Enable R2 audit logs in Cloudflare to track:
 - [R2 API Tokens](https://developers.cloudflare.com/r2/api/s3/tokens/)
 - [rclone R2 Configuration](https://rclone.org/s3/#cloudflare-r2)
 - [Linux Package Signing](how-to-set-up-linux-package-signing.md) — Related guide for GPG signing
-- [Install Script Hosting](how-to-set-up-install-script-hosting.md) — Related guide for install.agentharbor.io
+- [Install Script Hosting](how-to-set-up-install-script-hosting.md) — Related guide for install.agent-harbor.com

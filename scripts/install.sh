@@ -10,10 +10,10 @@
 # repository and installs Agent Harbor.
 #
 # Usage:
-#   curl -fsSL https://install.agentharbor.io | sh
+#   curl -fsSL https://install.agent-harbor.com | sh
 #
 #   Or with options:
-#   curl -fsSL https://install.agentharbor.io | sh -s -- [OPTIONS]
+#   curl -fsSL https://install.agent-harbor.com | sh -s -- [OPTIONS]
 #
 # Options:
 #   --full              Install full suite (agent-harbor) - default
@@ -962,8 +962,8 @@ usage() {
 Agent Harbor Installation Script
 
 Usage:
-  curl -fsSL https://install.agentharbor.io | sh
-  curl -fsSL https://install.agentharbor.io | sh -s -- [OPTIONS]
+  curl -fsSL https://install.agent-harbor.com | sh
+  curl -fsSL https://install.agent-harbor.com | sh -s -- [OPTIONS]
 
 Package Selection (mutually exclusive):
   --full              Install full suite (agent-harbor) - default
@@ -1020,34 +1020,34 @@ Manual Installation:
 
 Examples:
   # Install full suite (default)
-  curl -fsSL https://install.agentharbor.io | sh
+  curl -fsSL https://install.agent-harbor.com | sh
 
   # Install CLI tools only (smaller footprint)
-  curl -fsSL https://install.agentharbor.io | sh -s -- --cli-only
+  curl -fsSL https://install.agent-harbor.com | sh -s -- --cli-only
 
   # Install FUSE filesystem only (minimal)
-  curl -fsSL https://install.agentharbor.io | sh -s -- --fs-only
+  curl -fsSL https://install.agent-harbor.com | sh -s -- --fs-only
 
   # Install full suite with GUI
-  curl -fsSL https://install.agentharbor.io | sh -s -- --with-gui
+  curl -fsSL https://install.agent-harbor.com | sh -s -- --with-gui
 
   # Install CLI tools with GUI
-  curl -fsSL https://install.agentharbor.io | sh -s -- --cli-only --with-gui
+  curl -fsSL https://install.agent-harbor.com | sh -s -- --cli-only --with-gui
 
   # Dry run to see what would happen
-  curl -fsSL https://install.agentharbor.io | sh -s -- --dry-run
+  curl -fsSL https://install.agent-harbor.com | sh -s -- --dry-run
 
   # Dry run with specific variant
-  curl -fsSL https://install.agentharbor.io | sh -s -- --dry-run --cli-only
+  curl -fsSL https://install.agent-harbor.com | sh -s -- --dry-run --cli-only
 
   # Install without verification
-  curl -fsSL https://install.agentharbor.io | sh -s -- --skip-verify
+  curl -fsSL https://install.agent-harbor.com | sh -s -- --skip-verify
 
   # Install Nix bundler package (self-contained, for offline environments)
-  curl -fsSL https://install.agentharbor.io | sh -s -- --nix
+  curl -fsSL https://install.agent-harbor.com | sh -s -- --nix
 
   # Install Nix bundler CLI-only package
-  curl -fsSL https://install.agentharbor.io | sh -s -- --nix --cli-only
+  curl -fsSL https://install.agent-harbor.com | sh -s -- --nix --cli-only
 EOF
 }
 

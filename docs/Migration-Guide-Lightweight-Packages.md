@@ -69,18 +69,18 @@ sudo dnf install agent-harbor-nix
 
 ### If You Used the Install Script
 
-The install script (`install.agentharbor.io`) now installs lightweight packages by default.
+The install script (`install.agent-harbor.com`) now installs lightweight packages by default.
 
 **Standard installation (lightweight):**
 
 ```bash
-curl -fsSL https://install.agentharbor.io | sh
+curl -fsSL https://install.agent-harbor.com | sh
 ```
 
 **For Nix bundler packages:**
 
 ```bash
-curl -fsSL https://install.agentharbor.io | sh -s -- --nix
+curl -fsSL https://install.agent-harbor.com | sh -s -- --nix
 ```
 
 ### If You Downloaded Packages Directly
