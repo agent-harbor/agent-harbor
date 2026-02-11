@@ -1425,3 +1425,263 @@ proptest! {
         assert_draft_focus_valid(&vm);
     }
 }
+
+// ---------------------------------------------------------------------------
+// Category P: Arena mode rendering fuzz
+// ---------------------------------------------------------------------------
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: std::env::var("PROPTEST_CASES")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(256),
+        max_shrink_iters: 2048,
+        ..ProptestConfig::default()
+    })]
+
+    /// Fuzz: toggle arena mode, navigate draft card fields including
+    /// ArenaModeButton, open/close ModelSearch modal, and exercise
+    /// arena-related focus transitions. Must never panic and must leave
+    /// focus in a valid state.
+    #[test]
+    fn fuzz_arena_mode_rendering(
+        actions in proptest::collection::vec(
+            prop_oneof![
+                // Tab through draft card fields (including ArenaModeButton)
+                Just(0u8),
+                // Shift+Tab (reverse navigation)
+                Just(1u8),
+                // Enter (toggle arena mode or activate focused element)
+                Just(2u8),
+                // Open ModelSearch modal
+                Just(3u8),
+                // Navigate down in modal
+                Just(4u8),
+                // Navigate up in modal
+                Just(5u8),
+                // Esc (dismiss modal or move focus)
+                Just(6u8),
+                // Type character (for modal search filter)
+                Just(7u8),
+                // Create new draft (Ctrl+N)
+                Just(8u8),
+                // Delete current draft
+                Just(9u8),
+            ],
+            10..60
+        )
+    ) {
+        let mut vm = common::build_view_model_with_repos();
+
+        // Enable arena mode on the initial draft card if arena is available.
+        if !vm.draft_cards.is_empty() && vm.draft_cards[0].arena_mode_available {
+            vm.draft_cards[0].arena_mode_enabled = true;
+        }
+
+        for action in &actions {
+            match action {
+                0 => {
+                    let tab = KeyEvent::new(KeyCode::Tab, KeyModifiers::empty());
+                    let _ = vm.handle_key_event(tab);
+                }
+                1 => {
+                    let backtab = KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT);
+                    let _ = vm.handle_key_event(backtab);
+                }
+                2 => {
+                    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::empty());
+                    let _ = vm.handle_key_event(enter);
+                }
+                3 => {
+                    // Open ModelSearch modal only if no modal is open
+                    if vm.modal_state == ModalState::None {
+                        vm.open_modal(ModalState::ModelSearch);
+                    }
+                }
+                4 => {
+                    let down = KeyEvent::new(KeyCode::Down, KeyModifiers::empty());
+                    let _ = vm.handle_key_event(down);
+                }
+                5 => {
+                    let up = KeyEvent::new(KeyCode::Up, KeyModifiers::empty());
+                    let _ = vm.handle_key_event(up);
+                }
+                6 => {
+                    let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::empty());
+                    let _ = vm.handle_key_event(esc);
+                }
+                7 => {
+                    let _ = vm.handle_char_input('c');
+                }
+                8 => {
+                    let key = KeyEvent::new(KeyCode::Char('n'), KeyModifiers::CONTROL);
+                    let _ = vm.handle_key_event(key);
+                }
+                9 => {
+                    let key = KeyEvent::new(KeyCode::Null, KeyModifiers::empty());
+                    let _ = vm.handle_keyboard_operation(
+                        KeyboardOperation::DeleteCurrentTask,
+                        &key,
+                    );
+                }
+                _ => unreachable!(),
+            }
+
+            // Core invariant: focus must always refer to valid indices
+            assert_focus_valid(&vm);
+
+            // Verify arena mode consistency: if arena_mode_enabled, arena_mode_available
+            // must also be true.
+            for card in &vm.draft_cards {
+                if card.arena_mode_enabled {
+                    assert!(
+                        card.arena_mode_available,
+                        "arena_mode_enabled but arena_mode_available is false"
+                    );
+                }
+            }
+
+            // Guard against DraftTask focus on empty draft_cards
+            if vm.draft_cards.is_empty() {
+                assert!(
+                    !matches!(vm.focus_element, DashboardFocusState::DraftTask(_)),
+                    "Focus on DraftTask but draft_cards is empty"
+                );
+            }
+        }
+
+        assert_draft_focus_valid(&vm);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Category Q: Modal rendering transitions fuzz
+// ---------------------------------------------------------------------------
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: std::env::var("PROPTEST_CASES")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(256),
+        max_shrink_iters: 2048,
+        ..ProptestConfig::default()
+    })]
+
+    /// Fuzz: open and close all 6 modal types in random order, interleaving
+    /// with navigation keys. Verifies that modal state transitions are always
+    /// consistent and that no panics occur from any ordering of modal
+    /// open/close sequences.
+    #[test]
+    fn fuzz_modal_rendering_transitions(
+        actions in proptest::collection::vec(
+            prop_oneof![
+                // Open RepositorySearch
+                Just(0u8),
+                // Open BranchSearch
+                Just(1u8),
+                // Open ModelSearch
+                Just(2u8),
+                // Open Settings
+                Just(3u8),
+                // Open LaunchOptions
+                Just(4u8),
+                // Open TaskInfo
+                Just(5u8),
+                // Esc (dismiss current modal)
+                Just(6u8),
+                // Type character (interact with modal)
+                Just(7u8),
+                // Down (navigate within modal)
+                Just(8u8),
+                // Enter (select in modal)
+                Just(9u8),
+                // Tab (move focus within modal)
+                Just(10u8),
+            ],
+            15..80
+        )
+    ) {
+        let mut vm = common::build_view_model_with_repos();
+
+        // Pre-populate with task cards so TaskInfo modal has content.
+        vm.task_cards = common::make_minimal_task_cards(3);
+
+        for action in &actions {
+            match action {
+                0 => {
+                    if vm.modal_state == ModalState::None {
+                        vm.open_modal(ModalState::RepositorySearch);
+                    }
+                }
+                1 => {
+                    if vm.modal_state == ModalState::None {
+                        vm.open_modal(ModalState::BranchSearch);
+                    }
+                }
+                2 => {
+                    if vm.modal_state == ModalState::None {
+                        vm.open_modal(ModalState::ModelSearch);
+                    }
+                }
+                3 => {
+                    if vm.modal_state == ModalState::None {
+                        vm.open_modal(ModalState::Settings);
+                    }
+                }
+                4 => {
+                    if vm.modal_state == ModalState::None {
+                        open_modal_fuzz_safe(&mut vm, ModalState::LaunchOptions);
+                    }
+                }
+                5 => {
+                    if vm.modal_state == ModalState::None {
+                        // TaskInfo requires focus on an ExistingTask
+                        if !vm.task_cards.is_empty() {
+                            vm.change_focus(DashboardFocusState::ExistingTask(0));
+                            vm.open_modal(ModalState::TaskInfo);
+                        }
+                    }
+                }
+                6 => {
+                    let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::empty());
+                    let _ = vm.handle_key_event(esc);
+                }
+                7 => {
+                    let _ = vm.handle_char_input('t');
+                }
+                8 => {
+                    let down = KeyEvent::new(KeyCode::Down, KeyModifiers::empty());
+                    let _ = vm.handle_key_event(down);
+                }
+                9 => {
+                    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::empty());
+                    let _ = vm.handle_key_event(enter);
+                }
+                10 => {
+                    let tab = KeyEvent::new(KeyCode::Tab, KeyModifiers::empty());
+                    let _ = vm.handle_key_event(tab);
+                }
+                _ => unreachable!(),
+            }
+
+            // Core invariant: focus must always refer to valid indices
+            assert_focus_valid(&vm);
+
+            // Modal consistency: if a modal is open, the ViewModel must be in
+            // a consistent state for that modal type.
+            assert_modal_consistent(&vm);
+
+            // Guard against DraftTask focus on empty draft_cards
+            if vm.draft_cards.is_empty() {
+                assert!(
+                    !matches!(vm.focus_element, DashboardFocusState::DraftTask(_)),
+                    "Focus on DraftTask but draft_cards is empty"
+                );
+            }
+        }
+
+        assert_draft_focus_valid(&vm);
+    }
+}

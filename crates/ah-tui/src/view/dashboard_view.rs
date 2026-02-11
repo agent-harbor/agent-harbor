@@ -54,7 +54,6 @@ use crate::view_model::{MouseAction, ViewModel};
 use ah_domain_types::TaskState;
 use ratatui::{prelude::*, widgets::*};
 use ratatui_image::StatefulImage;
-use tracing::warn;
 
 // ============================================================================
 // CONTROL CONSTANTS
@@ -153,10 +152,11 @@ pub fn render(
     view_model.last_rendered_task_card_areas.clear();
     cache.clear_focused_textarea_rect();
 
-    // Sync cursor style from ViewModel to terminal
-    cache.sync_cursor_style(view_model.cursor_style).unwrap_or_else(|e| {
-        warn!("Failed to sync cursor style: {}", e);
-    });
+    // NOTE: sync_cursor_style is intentionally NOT called here. It writes
+    // directly to stdout, which would bypass ratatui's double-buffer diff
+    // mechanism inside terminal.draw(). The cursor style is synced in
+    // refresh_ui() *after* terminal.draw() completes but still inside the
+    // synchronized update window.
 
     // Clear all cell content AND style first. The `Clear` widget calls
     // `cell.reset()` on every cell, wiping both the character and the style.
@@ -1207,6 +1207,16 @@ fn render_arena_task_contents(
     } else {
         (chunks[0], chunks[1])
     };
+
+    // Explicitly clear the 1-column gap between left and right arena panes.
+    // Without this, the gap column accumulates stale content from previous
+    // frames because ratatui's diff mechanism only updates cells that are
+    // rendered by widgets — the gap column is never rendered by either side.
+    if gap == 1 {
+        frame.render_widget(Clear, chunks[1]);
+        let gap_bg = Block::default().style(Style::default().bg(background));
+        frame.render_widget(gap_bg, chunks[1]);
+    }
 
     let keep_left = render_arena_side(frame, left_area, &arena.left, arena, theme, background);
     let keep_right = render_arena_side(frame, right_area, &arena.right, arena, theme, background);
