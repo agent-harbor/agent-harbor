@@ -26,22 +26,41 @@
 use crate::NamespaceConfig;
 use crate::process::{ProcessConfig, ProcessManager};
 
-/// Verify that a sandboxed process sees itself as PID 1.
+/// Verify that a sandboxed process sees itself as PID 1 (or 2).
 ///
 /// This test validates the double-fork pattern: after unshare(CLONE_NEWPID), the
 /// calling process is NOT in the new PID namespace - only its children are.
 /// The sandboxed command must be executed in a grandchild process to be PID 1.
+///
+/// PID 2 is also acceptable because `sh -c` may fork an additional child process
+/// to execute the script body.
+///
+/// Uses the exit-code-as-assertion pattern: the shell script reads its own PID
+/// from /proc/self/stat, checks it against the expected values, and exits non-zero
+/// with a diagnostic message if the PID is unexpected (indicating a broken PID
+/// namespace where host PIDs are visible).
 #[test]
 #[serial_test::file_serial]
 fn test_sandbox_process_is_pid_1() {
-    // Run a command that outputs its PID as seen by /proc/self
+    // Shell script that checks the shell's own PID is 1 or 2. Any other value
+    // means the PID namespace was not properly entered (e.g., the double-fork
+    // pattern is missing or broken).
+    //
+    // We read /proc/$$/stat (using the shell's $$ variable) instead of
+    // /proc/self/stat with a pipeline, because a pipeline spawns child processes
+    // whose PID would be higher (3, 4, ...) even in a correctly isolated namespace.
+    // The shell itself (via execvp) replaces the grandchild that was PID 1.
+    // PID 2 is acceptable because `sh -c` may fork an additional process.
+    let check_script = r#"
+        pid=$(cut -d' ' -f1 < /proc/$$/stat)
+        [ "$pid" = "1" ] || [ "$pid" = "2" ] || {
+            echo "Expected PID 1 or 2, got $pid" >&2
+            exit 1
+        }
+    "#;
+
     let config = ProcessConfig {
-        command: vec![
-            "sh".to_string(),
-            "-c".to_string(),
-            // Read the PID from /proc/self/stat (first field)
-            "cat /proc/self/stat | cut -d' ' -f1".to_string(),
-        ],
+        command: vec!["sh".to_string(), "-c".to_string(), check_script.to_string()],
         working_dir: None,
         env: vec![],
         tmpfs_size: None,
@@ -62,19 +81,13 @@ fn test_sandbox_process_is_pid_1() {
         gid_map: None,
     };
 
-    // Create process manager with namespace config
     let manager = ProcessManager::with_config(config).with_namespace_config(namespace_config);
-
-    // Execute and capture output
-    // Note: This is a blocking call that waits for the command to complete
     let result = manager.exec_as_pid1();
 
-    // If unprivileged user namespaces aren't available, fail loudly
-    // We want to know when tests can't run, not silently skip them
     match result {
         Ok(()) => {
-            // Test passed - the command executed successfully
-            // The double-fork pattern is working
+            // Test passed - the sandboxed process sees itself as PID 1 or 2,
+            // confirming the PID namespace is correctly isolated.
         }
         Err(e) => {
             let err_str = format!("{:?}", e);
@@ -84,7 +97,12 @@ fn test_sandbox_process_is_pid_1() {
                     e
                 );
             }
-            panic!("Sandbox execution failed unexpectedly: {}", e);
+            panic!(
+                "PID namespace isolation check failed - sandboxed process did not see \
+                 itself as PID 1 or 2. This indicates the double-fork pattern after \
+                 unshare(CLONE_NEWPID) is broken or the PID namespace was not entered: {}",
+                e
+            );
         }
     }
 }
@@ -94,18 +112,31 @@ fn test_sandbox_process_is_pid_1() {
 /// When /proc is correctly mounted in the new PID namespace, `ls /proc` should
 /// only show PID 1 (the shell) and PID 2+ for any child processes - NOT thousands
 /// of host PIDs.
+///
+/// Uses the exit-code-as-assertion pattern: the shell script counts numeric
+/// directories in /proc (each representing a PID) and asserts the count is at
+/// most 10. A properly isolated PID namespace typically has 2-5 PIDs. If host
+/// PIDs are leaking through (hundreds or thousands), the test fails with a
+/// diagnostic message.
+///
+/// The bound of 10 is generous to accommodate minor variations in process
+/// tree depth while still catching any host PID leakage.
 #[test]
 #[serial_test::file_serial]
 fn test_sandbox_proc_shows_only_sandbox_pids() {
+    // Shell script that counts numeric directories in /proc and asserts the
+    // count does not exceed 10. On a host without PID namespace isolation,
+    // this count would be in the hundreds or thousands.
+    let check_script = r#"
+        count=$(ls -1 /proc | grep -E '^[0-9]+$' | wc -l)
+        [ "$count" -le 10 ] || {
+            echo "Expected ≤10 PIDs in /proc, got $count (host PIDs leaking)" >&2
+            exit 1
+        }
+    "#;
+
     let config = ProcessConfig {
-        command: vec![
-            "sh".to_string(),
-            "-c".to_string(),
-            // Count numeric directories in /proc (these are PIDs)
-            // In an isolated PID namespace, this should be a small number (1-10)
-            // On the host, this would be hundreds or thousands
-            "ls -1 /proc | grep -E '^[0-9]+$' | wc -l".to_string(),
-        ],
+        command: vec!["sh".to_string(), "-c".to_string(), check_script.to_string()],
         working_dir: None,
         env: vec![],
         tmpfs_size: None,
@@ -131,7 +162,8 @@ fn test_sandbox_proc_shows_only_sandbox_pids() {
 
     match result {
         Ok(()) => {
-            // Command executed - /proc was successfully mounted in the PID namespace
+            // Test passed - /proc shows a small number of PIDs, confirming
+            // that the PID namespace is properly isolated from the host.
         }
         Err(e) => {
             let err_str = format!("{:?}", e);
@@ -147,7 +179,12 @@ fn test_sandbox_proc_shows_only_sandbox_pids() {
                     e
                 );
             }
-            panic!("Sandbox execution failed unexpectedly: {}", e);
+            panic!(
+                "PID namespace /proc isolation check failed - host PIDs may be leaking \
+                 into the sandbox. The sandbox must mount a fresh procfs in the new PID \
+                 namespace so only sandbox PIDs are visible: {}",
+                e
+            );
         }
     }
 }
