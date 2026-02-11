@@ -67,6 +67,7 @@ use serde::{Deserialize, Serialize};
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, Default,
 )]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "kebab-case")]
 pub enum SandboxMode {
     /// Dynamic mode: First access to a non-allowed path blocks; the supervisor
@@ -88,6 +89,7 @@ pub enum SandboxMode {
 ///
 /// See `specs/Public/Sandboxing/Local-Sandboxing-on-Linux.md` Section 11 for details.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "kebab-case")]
 pub struct SandboxLimits {
     /// Maximum number of processes (PIDs) allowed in the sandbox.
@@ -163,6 +165,7 @@ impl Default for SandboxLimits {
 ///
 /// See `specs/Public/Sandboxing/Local-Sandboxing-on-Linux.md` Sections 13 & 26.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, Default)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "kebab-case")]
 pub struct SandboxConfig {
     /// Sandbox operating mode.
@@ -515,6 +518,7 @@ impl SandboxConfig {
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, Default,
 )]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "kebab-case")]
 pub enum MmapExecPolicy {
     /// Allow executable mmaps globally (default for developer compatibility).

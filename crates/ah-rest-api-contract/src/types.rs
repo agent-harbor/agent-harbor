@@ -3,6 +3,7 @@
 
 //! API contract types for the agent-harbor REST service
 
+pub use ah_config_types::sandbox::{MmapExecPolicy, SandboxConfig, SandboxLimits, SandboxMode};
 use ah_domain_types::{AgentChoice, LogLevel};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -298,6 +299,35 @@ pub struct CreateTaskRequest {
     /// - `snapshot`: Use filesystem snapshots (ZFS/Btrfs) for isolation
     #[serde(rename = "working_copy_mode", skip_serializing_if = "Option::is_none")]
     pub working_copy_mode: Option<String>,
+    /// Sandbox configuration for the task execution.
+    ///
+    /// Controls the security sandbox environment in which the agent executes.
+    /// This includes network access, filesystem isolation, container/VM support,
+    /// resource limits (PIDs, memory, CPU), and path restrictions.
+    ///
+    /// When not provided, the system uses secure defaults:
+    /// - Network: disabled (loopback only)
+    /// - Mode: dynamic (interactive path approval)
+    /// - Containers/VMs: disabled
+    /// - Resource limits: pids=1024, memory=2G, cpu=80%
+    ///
+    /// Example:
+    /// ```json
+    /// {
+    ///   "sandbox": {
+    ///     "allow-network": true,
+    ///     "mode": "static",
+    ///     "containers": true,
+    ///     "blacklist-paths": ["~/.ssh", "~/.gnupg"],
+    ///     "limits": {
+    ///       "pids-max": 2048,
+    ///       "memory-max": "4G"
+    ///     }
+    ///   }
+    /// }
+    /// ```
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sandbox: Option<SandboxConfig>,
     #[validate(length(min = 1, message = "At least one agent must be specified"))]
     pub agents: Vec<AgentChoice>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2019,6 +2049,15 @@ pub struct CreateSessionRequest {
     /// Inherits from task if not specified and task_id is provided.
     #[serde(rename = "workspace_path", skip_serializing_if = "Option::is_none")]
     pub workspace_path: Option<String>,
+
+    /// Sandbox configuration for the session execution.
+    ///
+    /// Controls the security sandbox environment in which the agent executes.
+    /// Inherits from task if not specified and task_id is provided.
+    ///
+    /// See `CreateTaskRequest.sandbox` for full documentation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sandbox: Option<SandboxConfig>,
 
     /// Agent configuration for this session
     #[serde(skip_serializing_if = "Option::is_none")]

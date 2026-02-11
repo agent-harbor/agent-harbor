@@ -833,6 +833,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "toml 0.8.23",
+ "utoipa",
 ]
 
 [[package]]
@@ -1348,6 +1349,7 @@ dependencies = [
 name = "ah-rest-api-contract"
 version = "0.1.0"
 dependencies = [
+ "ah-config-types",
  "ah-domain-types",
  "chrono",
  "ethereum_ssz",
