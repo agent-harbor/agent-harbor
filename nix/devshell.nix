@@ -140,9 +140,11 @@
           pkgs.pkg-config # Required for libseccomp-sys to find libseccomp
           # User-mode networking for sandboxed processes
           pkgs.slirp4netns # Required for --allow-network in sandbox
-          # Linux package repository tools (for build-apt-repo.sh and build-yum-repo.sh)
+          # Linux package repository tools (for build-*-repo.sh scripts)
           pkgs.reprepro # APT repository management
           pkgs.createrepo_c # YUM/DNF repository management
+          pkgs.apk-tools # Alpine APK repository management (apk index command)
+          pkgs.pacman # Arch Linux repository management (repo-add command)
           pkgs.rclone # Cloud storage sync (for Cloudflare R2 uploads)
           # M17: nfpm for lightweight deb/rpm packaging from portable binaries
           pkgs.nfpm # Packaging tool for creating .deb/.rpm from config files
