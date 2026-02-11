@@ -258,6 +258,7 @@ impl SessionStore for ScenarioSessionStore {
                         branch: request.repo.branch.clone(),
                         commit: request.repo.commit.clone(),
                     },
+                    sandbox: request.sandbox.clone(),
                     status: SessionStatus::Queued,
                     started_at: None,
                     ended_at: None,

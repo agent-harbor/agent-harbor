@@ -662,6 +662,7 @@ mod tests {
                 branch: None,
                 commit: None,
             },
+            sandbox: None,
             status: ah_rest_api_contract::SessionStatus::Running,
             started_at: None,
             ended_at: None,

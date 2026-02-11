@@ -504,6 +504,101 @@ impl AgentExecutor {
         }
     }
 
+    /// Build CLI arguments from a SandboxConfig.
+    ///
+    /// Converts the REST API SandboxConfig into CLI arguments for `ah agent start`.
+    /// This is used by the REST server executor to pass sandbox configuration
+    /// to the agent spawning process.
+    pub fn sandbox_config_to_cli_args(config: &ah_rest_api_contract::SandboxConfig) -> Vec<String> {
+        let mut args = Vec::new();
+
+        // Network access
+        if let Some(true) = config.allow_network {
+            args.push("--allow-network".to_string());
+        }
+
+        // Container support
+        if let Some(true) = config.containers {
+            args.push("--allow-containers".to_string());
+        }
+
+        // VM support (implies --allow-kvm for hardware acceleration)
+        if let Some(true) = config.vm {
+            args.push("--allow-kvm".to_string());
+        } else if let Some(true) = config.allow_kvm {
+            // If only allow_kvm is set without vm, still add it
+            args.push("--allow-kvm".to_string());
+        }
+
+        // Debug/ptrace support
+        if let Some(false) = config.debug {
+            args.push("--no-debug".to_string());
+        }
+
+        // Sandbox mode
+        if let Some(ref mode) = config.mode {
+            match mode {
+                ah_rest_api_contract::SandboxMode::Static => {
+                    args.push("--sandbox-mode".to_string());
+                    args.push("static".to_string());
+                }
+                ah_rest_api_contract::SandboxMode::Dynamic => {
+                    // Dynamic is the default, no need to specify
+                }
+            }
+        }
+
+        // Blacklist paths
+        for path in &config.blacklist_paths {
+            args.push("--blacklist-path".to_string());
+            args.push(path.clone());
+        }
+
+        // Read-write paths
+        for path in &config.rw_paths {
+            args.push("--rw-path".to_string());
+            args.push(path.clone());
+        }
+
+        // Overlay paths
+        for path in &config.overlay_paths {
+            args.push("--overlay-path".to_string());
+            args.push(path.clone());
+        }
+
+        // tmpfs size
+        if let Some(ref size) = config.tmpfs_size {
+            args.push("--tmpfs-size".to_string());
+            args.push(size.clone());
+        }
+
+        // Resource limits
+        if let Some(ref limits) = config.limits {
+            if let Some(pids) = limits.pids_max {
+                args.push("--pids-max".to_string());
+                args.push(pids.to_string());
+            }
+            if let Some(ref mem) = limits.memory_max {
+                args.push("--memory-max".to_string());
+                args.push(mem.clone());
+            }
+            if let Some(ref mem) = limits.memory_high {
+                args.push("--memory-high".to_string());
+                args.push(mem.clone());
+            }
+            if let Some(ref cpu) = limits.cpu_max {
+                args.push("--cpu-max".to_string());
+                args.push(cpu.clone());
+            }
+            if let Some(ref io) = limits.io_max {
+                args.push("--io-max".to_string());
+                args.push(io.clone());
+            }
+        }
+
+        args
+    }
+
     /// Spawn the agent process using `ah agent record` wrapping `ah agent start`
     ///
     /// This method is kept for backward compatibility but is deprecated in favor
@@ -522,7 +617,7 @@ impl AgentExecutor {
         task_manager_socket_path: Option<std::path::PathBuf>,
         session_socket_path: Option<std::path::PathBuf>,
     ) -> Result<JoinHandle<()>> {
-        // Delegate to the new method with empty environment variables
+        // Delegate to the new method with empty environment variables and extra args
         self.spawn_agent_process_with_env(
             session_id,
             agent_type,
@@ -533,6 +628,7 @@ impl AgentExecutor {
             snapshot_id,
             task_manager_socket_path,
             session_socket_path,
+            Vec::new(),
             Vec::new(),
         )
         .await
@@ -549,6 +645,8 @@ impl AgentExecutor {
     ///
     /// * `env_vars` - Additional environment variables to set for the spawned process.
     ///   Each entry is a (key, value) tuple.
+    /// * `extra_cli_args` - Additional CLI arguments to append to the agent command.
+    ///   These are typically sandbox-related arguments like --allow-network, --allow-containers, etc.
     #[allow(clippy::too_many_arguments)]
     pub async fn spawn_agent_process_with_env(
         &self,
@@ -562,6 +660,7 @@ impl AgentExecutor {
         task_manager_socket_path: Option<std::path::PathBuf>,
         session_socket_path: Option<std::path::PathBuf>,
         env_vars: Vec<(String, String)>,
+        extra_cli_args: Vec<String>,
     ) -> Result<JoinHandle<()>> {
         let session_id = session_id.to_string();
         let agent_type = agent_type.to_string();
@@ -578,7 +677,7 @@ impl AgentExecutor {
             info!("Spawning agent process for session {}", session_id);
 
             // Get the command arguments from the shared method
-            let command_args = {
+            let mut command_args = {
                 // Create a temporary executor to get the command (since we can't call async methods in spawn)
                 let temp_config = AgentExecutionConfig {
                     config_file: config_file.clone(),
@@ -610,6 +709,11 @@ impl AgentExecutor {
                     }
                 }
             };
+
+            // Append extra CLI arguments (e.g., sandbox configuration args)
+            if !extra_cli_args.is_empty() {
+                command_args.extend(extra_cli_args);
+            }
 
             info!("Executing command: {}", command_args.join(" "));
 
