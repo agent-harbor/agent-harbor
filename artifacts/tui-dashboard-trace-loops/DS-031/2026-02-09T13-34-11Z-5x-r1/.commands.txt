@@ -1,0 +1,1 @@
+cargo test -p ah-tui --test dashboard_selectors_tests test_repository_modal_accepts_existing_directory_path -- --exact --nocapture

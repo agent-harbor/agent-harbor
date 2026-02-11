@@ -1,0 +1,2 @@
+cargo test -p ah-tui --test task_launch_defaults_tests task_transitions_to_completed_when_event_stream_reports_terminal_status -- --nocapture
+cargo test -p ah-tui --test task_launch_defaults_tests task_marks_failed_when_event_stream_closes_without_terminal_status -- --nocapture

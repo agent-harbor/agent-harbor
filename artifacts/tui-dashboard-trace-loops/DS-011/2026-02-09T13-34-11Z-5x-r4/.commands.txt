@@ -1,0 +1,2 @@
+cargo test -p ah-tui --test prd_input_tests shift_enter_inserts_newline_without_launching -- --exact --nocapture
+cargo test -p ah-tui --test prd_input_tests ctrl_j_alias_inserts_newline_without_launching -- --exact --nocapture

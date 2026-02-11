@@ -1,0 +1,2 @@
+cargo test -p ah-tui --lib test_summarize_description_strips_leading_request_phrase -- --nocapture
+cargo test -p ah-tui --lib test_summarize_description_prefers_actionable_sentence_over_meta_sentence -- --nocapture

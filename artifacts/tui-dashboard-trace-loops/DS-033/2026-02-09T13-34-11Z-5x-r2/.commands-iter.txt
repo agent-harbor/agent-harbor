@@ -1,0 +1,2 @@
+cargo test -p ah-tui --test repository_path_entry_tests repository_loader_filters_tmp_missing_and_duplicate_entries -- --exact --nocapture
+cargo test -p ah-tui --test repository_path_entry_tests repository_modal_shows_manual_path_hint_and_selected_value_when_list_is_empty -- --exact --nocapture

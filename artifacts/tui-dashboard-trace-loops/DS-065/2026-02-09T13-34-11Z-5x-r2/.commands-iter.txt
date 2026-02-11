@@ -1,0 +1,2 @@
+cargo test -p ah-tui --test prd_input_tests delete_current_task_kills_window_discovered_from_pane_metadata -- --nocapture
+cargo test -p ah-tui --test prd_input_tests take_exit_request_kills_all_ah_tmux_windows -- --nocapture

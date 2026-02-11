@@ -1,0 +1,2 @@
+cargo test -p ah-fs-snapshots-daemon --lib -- --list
+cargo test -p ah-fs-snapshots-daemon --lib mount_and_unmount_stub_host -- --nocapture

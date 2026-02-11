@@ -1,0 +1,2 @@
+cargo test -p ah-tui --test event_processing_tests running_idle_transitions_occur_exactly_once_per_turn_with_duplicates -- --nocapture
+cargo test -p ah-tui --test event_processing_tests multi_prompt_long_turns_keep_running_idle_transitions_stable -- --nocapture

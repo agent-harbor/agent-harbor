@@ -1,0 +1,2 @@
+cargo test -p ah-cli --lib install_tmux_dashboard_shortcut_sets_global_fallback_and_f1_binding -- --nocapture
+cargo test -p ah-cli --lib install_tmux_mouse_bindings_prevent_click_forwarding -- --nocapture

@@ -1,0 +1,2 @@
+cargo test -p ah-tui --test agent_loading_tests test_models_auto_refresh_without_restart -- --exact --nocapture
+cargo test -p ah-tui --test agent_loading_tests test_modal_refresh_on_agent_loading -- --exact --nocapture

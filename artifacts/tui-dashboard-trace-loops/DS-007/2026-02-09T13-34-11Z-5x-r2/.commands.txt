@@ -1,0 +1,2 @@
+cargo test -p ah-tui --test dashboard_hit_zones_tests task_cards_register_open_task_window_actions -- --exact --nocapture
+cargo test -p ah-tui --test dashboard_hit_zones_tests arena_task_cards_register_keep_actions -- --exact --nocapture

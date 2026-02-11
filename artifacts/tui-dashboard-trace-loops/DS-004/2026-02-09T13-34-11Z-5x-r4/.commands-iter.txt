@@ -1,0 +1,2 @@
+cargo test -p ah-tui --test dashboard_grid_render test_dashboard_grid_renders_as_2x2 -- --exact --nocapture
+cargo test -p ah-tui --test dashboard_grid_render dashboard_keeps_new_task_visible_until_task_grid_scrolls -- --exact --nocapture

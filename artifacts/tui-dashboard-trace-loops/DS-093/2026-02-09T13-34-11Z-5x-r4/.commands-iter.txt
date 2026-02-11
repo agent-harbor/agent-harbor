@@ -1,0 +1,2 @@
+cargo test -p ah-tui --test scenario_render test_tui_interaction_scenario -- --ignored --exact --nocapture
+cargo test -p ah-cli --lib install_tmux_mouse_bindings_prevent_click_forwarding -- --nocapture

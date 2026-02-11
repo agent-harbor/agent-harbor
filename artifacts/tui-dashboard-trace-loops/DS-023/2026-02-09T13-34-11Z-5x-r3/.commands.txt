@@ -1,0 +1,2 @@
+cargo test -p ah-tui --test dashboard_defaults_tests test_dashboard_default_draft_sanitizes_cross_provider_defaults_and_effort_suffixes -- --exact --nocapture
+cargo test -p ah-tui --test dashboard_defaults_tests test_dashboard_default_draft_is_single_codex -- --exact --nocapture

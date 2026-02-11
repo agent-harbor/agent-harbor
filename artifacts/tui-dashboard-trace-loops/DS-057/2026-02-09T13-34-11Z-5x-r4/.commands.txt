@@ -1,0 +1,2 @@
+cargo test -p ah-core --lib tmux_shared_window_splits_by_window_target_to_avoid_stale_panes -- --nocapture
+cargo test -p ah-core --lib tmux_shared_window_rotates_when_existing_window_is_at_capacity -- --nocapture

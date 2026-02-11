@@ -1,0 +1,2 @@
+cargo test -p ah-tui --test repository_path_entry_tests repository_modal_suggests_directories_for_typed_path_prefix -- --exact --nocapture
+cargo test -p ah-tui --test repository_path_entry_tests repository_modal_lists_child_directories_when_typing_directory_level -- --exact --nocapture

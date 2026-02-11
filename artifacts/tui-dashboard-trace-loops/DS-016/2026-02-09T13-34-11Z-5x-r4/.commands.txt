@@ -1,0 +1,1 @@
+cargo test -p ah-tui --test dashboard_grid_render stop_action_transitions_to_clear_on_completion -- --exact --nocapture

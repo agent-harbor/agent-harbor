@@ -1,0 +1,2 @@
+cargo test -p ah-tui --test dashboard_grid_render dashboard_grid_scrolls_down_by_one_row_on_80x24 -- --nocapture
+cargo test -p ah-core --lib tmux_mouse_enable_uses_session_for_mouse_and_window_for_history -- --nocapture
