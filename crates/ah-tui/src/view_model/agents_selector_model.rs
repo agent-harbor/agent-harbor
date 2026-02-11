@@ -12107,9 +12107,12 @@ mod tests {
             args
         );
 
-        // Case 3: AH_TMUX_SOCKET is set (e.g. by dev-dashboard launcher) →
-        // should use that socket. It takes priority over NEXTEST fallback but
-        // NOT over TMUX_TEST_SOCKET.
+        // Case 3: AH_TMUX_SOCKET is set alongside NEXTEST → NEXTEST guard
+        // MUST win because AH_TMUX_SOCKET leaks from the dashboard into agent
+        // child processes. If tests inherited the production socket name, any
+        // test calling best_effort_kill_all_ah_tmux_sessions() would kill live
+        // agent panes on the production tmux server via SIGHUP.
+        // See: DS-162 — agent SIGHUP caused by AH_TMUX_SOCKET leaking to tests.
         std::env::remove_var("TMUX_TEST_SOCKET");
         std::env::set_var("AH_TMUX_SOCKET", "ah-dev");
         let cmd = ViewModel::tmux_command();
@@ -12119,19 +12122,31 @@ mod tests {
             "tmux_command() must include -L flag when AH_TMUX_SOCKET is set, got args: {:?}",
             args
         );
-        // AH_TMUX_SOCKET is below TMUX_TEST_SOCKET but above NEXTEST in priority,
-        // however NEXTEST is still set here. AH_TMUX_SOCKET should take priority
-        // over the NEXTEST guard because the user explicitly chose a socket.
-        // Wait — the resolution order is: TMUX_TEST_SOCKET > AH_TMUX_SOCKET > NEXTEST > default.
-        // TMUX_TEST_SOCKET is unset, AH_TMUX_SOCKET is "ah-dev", NEXTEST is "1".
-        // So we expect "ah-dev".
+        // Resolution order is: TMUX_TEST_SOCKET > NEXTEST > AH_TMUX_SOCKET > default.
+        // TMUX_TEST_SOCKET is unset, NEXTEST is "1", AH_TMUX_SOCKET is "ah-dev".
+        // NEXTEST guard must take priority → expect "ah-test-guard", NOT "ah-dev".
         assert!(
-            args.contains(&std::ffi::OsStr::new("ah-dev")),
-            "tmux_command() must use AH_TMUX_SOCKET value when set, got args: {:?}",
+            args.contains(&std::ffi::OsStr::new("ah-test-guard")),
+            "NEXTEST guard must override AH_TMUX_SOCKET to prevent test-to-production kills, got args: {:?}",
             args
         );
 
-        // Case 4: No env vars set → should default to "agent-harbor".
+        // Case 4: AH_TMUX_SOCKET alone (no NEXTEST) → should use AH_TMUX_SOCKET.
+        // This is the production path for dashboard launcher override.
+        std::env::remove_var("TMUX_TEST_SOCKET");
+        std::env::remove_var("NEXTEST");
+        std::env::set_var("AH_TMUX_SOCKET", "ah-dev");
+        let cmd = ViewModel::tmux_command();
+        let args: Vec<&std::ffi::OsStr> = cmd.get_args().collect();
+        assert!(
+            args.contains(&std::ffi::OsStr::new("ah-dev")),
+            "tmux_command() must use AH_TMUX_SOCKET when NEXTEST is not set, got args: {:?}",
+            args
+        );
+        // Restore NEXTEST for the remaining test cases.
+        std::env::set_var("NEXTEST", "1");
+
+        // Case 5: No env vars set → should default to "agent-harbor".
         std::env::remove_var("TMUX_TEST_SOCKET");
         std::env::remove_var("AH_TMUX_SOCKET");
         std::env::remove_var("NEXTEST");
