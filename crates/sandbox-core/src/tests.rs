@@ -1317,6 +1317,151 @@ fn test_sandbox_sudo_blocked_by_no_new_privs() {
     }
 }
 
+/// Verify that the capability bounding set is empty inside the sandbox.
+///
+/// The sandbox drops all capabilities from the bounding set via
+/// `prctl(PR_CAPBSET_DROP, cap)` for each capability 0..=40 (CAP_LAST_CAP).
+/// This prevents the sandboxed process and its descendants from ever acquiring
+/// any capabilities, even via execve of a file with capability bits set.
+///
+/// Uses the exit-code-as-assertion pattern: the shell script reads the `CapBnd`
+/// field from `/proc/self/status` and asserts it is all zeros.
+///
+/// See: https://man7.org/linux/man-pages/man7/capabilities.7.html
+#[test]
+#[serial_test::file_serial]
+fn test_sandbox_capbnd_is_empty() {
+    // Shell script that verifies the bounding set is empty by reading
+    // /proc/self/status. CapBnd must be 0000000000000000 (all caps dropped).
+    let check_script = r#"
+        capbnd=$(grep CapBnd /proc/self/status | awk '{print $2}')
+        [ "$capbnd" = "0000000000000000" ] || {
+            echo "CapBnd not empty: $capbnd" >&2
+            exit 1
+        }
+    "#;
+
+    let config = ProcessConfig {
+        command: vec!["sh".to_string(), "-c".to_string(), check_script.to_string()],
+        working_dir: None,
+        env: vec![],
+        tmpfs_size: None,
+        net_isolation: true,
+        allow_internet: false,
+        agentfs_overlay: None,
+    };
+
+    let namespace_config = NamespaceConfig {
+        user_ns: true,
+        mount_ns: true,
+        pid_ns: true,
+        uts_ns: false,
+        ipc_ns: false,
+        net_ns: true,
+        time_ns: false,
+        uid_map: None,
+        gid_map: None,
+    };
+
+    let manager = ProcessManager::with_config(config).with_namespace_config(namespace_config);
+    let result = manager.exec_as_pid1();
+
+    match result {
+        Ok(()) => {
+            // Test passed - the capability bounding set is empty inside the sandbox,
+            // confirming that no capabilities can be acquired by exec'd processes.
+        }
+        Err(e) => {
+            let err_str = format!("{:?}", e);
+            if err_str.contains("EPERM") || err_str.contains("Operation not permitted") {
+                panic!(
+                    "User namespaces not available. Set kernel.unprivileged_userns_clone=1. Error: {}",
+                    e
+                );
+            }
+            panic!(
+                "Capability bounding set verification failed — the prctl(PR_CAPBSET_DROP) \
+                 calls in exec_as_pid1() are missing or broken. Without an empty bounding \
+                 set, capabilities could be acquired via setcap binaries: {}",
+                e
+            );
+        }
+    }
+}
+
+/// Verify that ambient capabilities are cleared inside the sandbox.
+///
+/// The sandbox clears ambient capabilities via
+/// `prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0)`.
+/// Ambient capabilities are automatically added to the permitted and effective
+/// sets on execve(), so clearing them prevents privilege leakage through the
+/// exec boundary.
+///
+/// Uses the exit-code-as-assertion pattern: the shell script reads the `CapAmb`
+/// field from `/proc/self/status` and asserts it is all zeros.
+///
+/// See: https://man7.org/linux/man-pages/man7/capabilities.7.html
+#[test]
+#[serial_test::file_serial]
+fn test_sandbox_capamb_is_empty() {
+    // Shell script that verifies ambient capabilities are cleared by reading
+    // /proc/self/status. CapAmb must be 0000000000000000 (all ambient caps cleared).
+    let check_script = r#"
+        capamb=$(grep CapAmb /proc/self/status | awk '{print $2}')
+        [ "$capamb" = "0000000000000000" ] || {
+            echo "CapAmb not empty: $capamb" >&2
+            exit 1
+        }
+    "#;
+
+    let config = ProcessConfig {
+        command: vec!["sh".to_string(), "-c".to_string(), check_script.to_string()],
+        working_dir: None,
+        env: vec![],
+        tmpfs_size: None,
+        net_isolation: true,
+        allow_internet: false,
+        agentfs_overlay: None,
+    };
+
+    let namespace_config = NamespaceConfig {
+        user_ns: true,
+        mount_ns: true,
+        pid_ns: true,
+        uts_ns: false,
+        ipc_ns: false,
+        net_ns: true,
+        time_ns: false,
+        uid_map: None,
+        gid_map: None,
+    };
+
+    let manager = ProcessManager::with_config(config).with_namespace_config(namespace_config);
+    let result = manager.exec_as_pid1();
+
+    match result {
+        Ok(()) => {
+            // Test passed - ambient capabilities are empty inside the sandbox,
+            // confirming that no ambient caps can leak through execve().
+        }
+        Err(e) => {
+            let err_str = format!("{:?}", e);
+            if err_str.contains("EPERM") || err_str.contains("Operation not permitted") {
+                panic!(
+                    "User namespaces not available. Set kernel.unprivileged_userns_clone=1. Error: {}",
+                    e
+                );
+            }
+            panic!(
+                "Ambient capability verification failed — the \
+                 prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL) call in exec_as_pid1() \
+                 is missing or broken. Ambient capabilities could leak through execve(): {}",
+                e
+            );
+        }
+    }
+}
+
 /// Verify that mount attempts fail inside the sandbox (even as namespace-root).
 ///
 /// Even if a process inside the sandbox has UID 0 (namespace-root), it should

@@ -498,6 +498,148 @@ impl ProcessManager {
                     std::env::set_var(key, value);
                 }
 
+                // === Capability hardening (while still namespace root) ===
+                //
+                // These operations require CAP_SETPCAP (available while UID 0 in the
+                // user namespace), so they MUST happen BEFORE the privilege drop below.
+                // After setresuid() to a non-root UID, the effective capability set is
+                // cleared and these prctl calls would fail with EPERM.
+                //
+                // The hardening order is:
+                // 1. Clear ambient capabilities (prevent leaking through execve)
+                // 2. Drop bounding set (prevent acquiring new capabilities)
+                // 3. Set securebits (lock down capability behavior permanently)
+                // 4. Then: privilege drop, env cleanup, NO_NEW_PRIVS, execvp
+
+                // Clear ambient capabilities to prevent any inherited ambient caps
+                // from being passed to the executed program. Ambient capabilities are
+                // automatically added to the permitted and effective sets on execve(),
+                // so clearing them is essential for a minimal-privilege sandbox.
+                // See: https://man7.org/linux/man-pages/man7/capabilities.7.html
+                let amb_result = unsafe {
+                    nix::libc::prctl(
+                        nix::libc::PR_CAP_AMBIENT,
+                        nix::libc::PR_CAP_AMBIENT_CLEAR_ALL,
+                        0,
+                        0,
+                        0,
+                    )
+                };
+                if amb_result != 0 {
+                    warn!(
+                        "prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL) returned {} (errno: {}). \
+                         Continuing without ambient capability clearing.",
+                        amb_result,
+                        std::io::Error::last_os_error()
+                    );
+                } else {
+                    debug!("Ambient capabilities cleared successfully");
+                }
+
+                // Drop every capability from the bounding set.
+                // The bounding set limits which capabilities a process can ever acquire
+                // (via execve of a file with capability bits, or via PR_CAP_AMBIENT_RAISE).
+                // By dropping all capabilities from the bounding set, we ensure the
+                // sandboxed process and its descendants can never gain any capabilities,
+                // even if they exec a setcap binary.
+                // CAP_LAST_CAP is currently 40 on Linux 6.x.
+                // See: https://man7.org/linux/man-pages/man7/capabilities.7.html
+                const CAP_LAST_CAP: i32 = 40;
+                let mut capbnd_drop_failures = 0;
+                for cap in 0..=CAP_LAST_CAP {
+                    let drop_result =
+                        unsafe { nix::libc::prctl(nix::libc::PR_CAPBSET_DROP, cap, 0, 0, 0) };
+                    if drop_result != 0 {
+                        capbnd_drop_failures += 1;
+                        // Log at debug level per-cap to avoid log spam; summarize below.
+                        debug!(
+                            "prctl(PR_CAPBSET_DROP, {}) returned {} (errno: {})",
+                            cap,
+                            drop_result,
+                            std::io::Error::last_os_error()
+                        );
+                    }
+                }
+                if capbnd_drop_failures > 0 {
+                    warn!(
+                        "Failed to drop {}/{} capabilities from bounding set. \
+                         Continuing with partially restricted bounding set.",
+                        capbnd_drop_failures,
+                        CAP_LAST_CAP + 1
+                    );
+                } else {
+                    debug!(
+                        "All {} capabilities dropped from bounding set",
+                        CAP_LAST_CAP + 1
+                    );
+                }
+
+                // Set securebits to lock down capability behavior permanently.
+                // These flags prevent the kernel from granting capabilities based on
+                // UID transitions (setuid) or the "root is special" logic:
+                //
+                // - SECBIT_NOROOT: Disable the rule that UID 0 (root) automatically
+                //   gets all capabilities on execve(). Without this, namespace-root
+                //   could regain capabilities by exec'ing any binary.
+                // - SECBIT_NOROOT_LOCKED: Prevent clearing SECBIT_NOROOT.
+                // - SECBIT_NO_SETUID_FIXUP: Disable automatic capability adjustments
+                //   when switching between UID 0 and non-zero UIDs.
+                // - SECBIT_NO_SETUID_FIXUP_LOCKED: Prevent clearing NO_SETUID_FIXUP.
+                // - SECBIT_KEEP_CAPS_LOCKED: Prevent setting SECBIT_KEEP_CAPS (which
+                //   would allow retaining capabilities across setuid transitions).
+                //
+                // Values from <linux/securebits.h>:
+                // Each SECURE_*_LOCKED bit is one above its corresponding flag bit,
+                // i.e. issecure_mask(X) = 1 << X where the enum values are:
+                //   SECURE_NOROOT=0, SECURE_NOROOT_LOCKED=1,
+                //   SECURE_NO_SETUID_FIXUP=2, SECURE_NO_SETUID_FIXUP_LOCKED=3,
+                //   SECURE_KEEP_CAPS=4, SECURE_KEEP_CAPS_LOCKED=5,
+                //   SECURE_NO_CAP_AMBIENT_RAISE=6, SECURE_NO_CAP_AMBIENT_RAISE_LOCKED=7
+                // See: https://man7.org/linux/man-pages/man7/capabilities.7.html#Securebits
+                // See: https://github.com/torvalds/linux/blob/master/include/uapi/linux/securebits.h
+                const SECBIT_NOROOT: u64 = 1; // bit 0
+                const SECBIT_NOROOT_LOCKED: u64 = 2; // bit 1
+                const SECBIT_NO_SETUID_FIXUP: u64 = 4; // bit 2
+                const SECBIT_NO_SETUID_FIXUP_LOCKED: u64 = 8; // bit 3
+                // Note: SECBIT_KEEP_CAPS (bit 4 = 16) is intentionally NOT set —
+                // it would allow retaining capabilities across UID transitions.
+                // We only set the LOCKED variant to prevent it from being enabled.
+                const SECBIT_KEEP_CAPS_LOCKED: u64 = 32; // bit 5
+                const SECBIT_NO_CAP_AMBIENT_RAISE: u64 = 64; // bit 6
+                const SECBIT_NO_CAP_AMBIENT_RAISE_LOCKED: u64 = 128; // bit 7
+
+                let securebits_value = SECBIT_KEEP_CAPS_LOCKED
+                    | SECBIT_NO_SETUID_FIXUP
+                    | SECBIT_NO_SETUID_FIXUP_LOCKED
+                    | SECBIT_NOROOT
+                    | SECBIT_NOROOT_LOCKED
+                    | SECBIT_NO_CAP_AMBIENT_RAISE
+                    | SECBIT_NO_CAP_AMBIENT_RAISE_LOCKED;
+
+                let secbits_result = unsafe {
+                    nix::libc::prctl(nix::libc::PR_SET_SECUREBITS, securebits_value, 0, 0, 0)
+                };
+                if secbits_result != 0 {
+                    // PR_SET_SECUREBITS may fail if capabilities have already been
+                    // fully dropped (CAP_SETPCAP is needed). This is expected in some
+                    // configurations — the bounding set drop above already provides
+                    // strong protection. Log and continue.
+                    warn!(
+                        "prctl(PR_SET_SECUREBITS, 0x{:x}) returned {} (errno: {}). \
+                         Continuing without securebit hardening — bounding set \
+                         restrictions are still in effect.",
+                        securebits_value,
+                        secbits_result,
+                        std::io::Error::last_os_error()
+                    );
+                } else {
+                    debug!(
+                        "Securebits set successfully (value=0x{:x}): NOROOT, \
+                         NO_SETUID_FIXUP, KEEP_CAPS_LOCKED — all locked",
+                        securebits_value
+                    );
+                }
+
                 // Drop privileges from UID 0 (root) to the real user's UID inside the namespace.
                 // This implements devcontainer-like behavior where the user sees their actual
                 // UID/GID (e.g., 1000:1000), not root or some arbitrary UID.
