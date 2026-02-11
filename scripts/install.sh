@@ -59,12 +59,19 @@
 
 set -eu
 
-# Repository URLs
-APT_REPO_URL="https://apt.agent-harbor.com"
-YUM_REPO_URL="https://yum.agent-harbor.com"
-ARCH_REPO_URL="https://arch.agent-harbor.com" # Placeholder for future Arch Linux repository
-APK_REPO_URL="https://apk.agent-harbor.com"   # Placeholder for future Alpine repository
+# Repository URLs (can be overridden via environment variables for testing)
+# These defaults point to the production repositories; CI testing can override
+# them to point to temporary/local test repositories.
+APT_REPO_URL="${APT_REPO_URL:-https://apt.agent-harbor.com}"
+YUM_REPO_URL="${YUM_REPO_URL:-https://yum.agent-harbor.com}"
+ARCH_REPO_URL="${ARCH_REPO_URL:-https://arch.agent-harbor.com}"
+APK_REPO_URL="${APK_REPO_URL:-https://apk.agent-harbor.com}"
 HOMEBREW_TAP="blocksense-network/tap/agent-harbor"
+
+# Testing options (for CI verification with unsigned test repositories)
+# When SKIP_GPG_CHECK=true, the script will skip GPG verification steps.
+# This is useful for testing with unsigned local repositories.
+SKIP_GPG_CHECK="${SKIP_GPG_CHECK:-false}"
 
 # Script options (can be overridden via command line)
 DRY_RUN="${DRY_RUN:-false}"
@@ -448,18 +455,29 @@ check_prerequisites() {
 install_apt() {
   log_step "Installing Agent Harbor via APT"
 
-  log_info "Adding GPG key..."
-  run_sudo mkdir -p /etc/apt/keyrings
-
-  if [ "${DRY_RUN}" = "true" ]; then
-    log_dry_run "curl -fsSL ${APT_REPO_URL}/gpg-key.asc | gpg --dearmor > /etc/apt/keyrings/agent-harbor.gpg"
+  # Configure GPG key and repository signature verification
+  # When SKIP_GPG_CHECK=true, we use trusted=yes to skip signature verification
+  # This is used for CI testing with unsigned test repositories
+  if [ "${SKIP_GPG_CHECK}" = "true" ]; then
+    log_warn "GPG check disabled (SKIP_GPG_CHECK=true) - for testing only"
+    APT_SIGNED_BY=""
+    APT_OPTIONS="[trusted=yes]"
   else
-    curl -fsSL "${APT_REPO_URL}/gpg-key.asc" | run_sudo sh -c 'gpg --dearmor > /etc/apt/keyrings/agent-harbor.gpg'
+    log_info "Adding GPG key..."
+    run_sudo mkdir -p /etc/apt/keyrings
+
+    if [ "${DRY_RUN}" = "true" ]; then
+      log_dry_run "curl -fsSL ${APT_REPO_URL}/gpg-key.asc | gpg --dearmor > /etc/apt/keyrings/agent-harbor.gpg"
+    else
+      curl -fsSL "${APT_REPO_URL}/gpg-key.asc" | run_sudo sh -c 'gpg --dearmor > /etc/apt/keyrings/agent-harbor.gpg'
+    fi
+    APT_SIGNED_BY="signed-by=/etc/apt/keyrings/agent-harbor.gpg"
+    APT_OPTIONS="[${APT_SIGNED_BY}]"
   fi
 
   log_info "Adding APT repository..."
   SOURCES_LIST="/etc/apt/sources.list.d/agent-harbor.list"
-  APT_LINE="deb [signed-by=/etc/apt/keyrings/agent-harbor.gpg] ${APT_REPO_URL} stable main"
+  APT_LINE="deb ${APT_OPTIONS} ${APT_REPO_URL} stable main"
 
   if [ "${DRY_RUN}" = "true" ]; then
     log_dry_run "echo '${APT_LINE}' > ${SOURCES_LIST}"
@@ -491,15 +509,40 @@ install_apt() {
 install_fedora() {
   log_step "Installing Agent Harbor via DNF"
 
-  log_info "Downloading repository configuration..."
-  if [ "${DRY_RUN}" = "true" ]; then
-    log_dry_run "curl -fsSL ${YUM_REPO_URL}/agent-harbor.repo > /etc/yum.repos.d/agent-harbor.repo"
+  # Configure GPG check settings
+  # When SKIP_GPG_CHECK=true, we disable GPG verification for testing
+  if [ "${SKIP_GPG_CHECK}" = "true" ]; then
+    log_warn "GPG check disabled (SKIP_GPG_CHECK=true) - for testing only"
+    GPG_CHECK_SETTING="0"
+    REPO_GPG_CHECK_SETTING="0"
   else
-    curl -fsSL "${YUM_REPO_URL}/agent-harbor.repo" | run_sudo tee /etc/yum.repos.d/agent-harbor.repo >/dev/null
+    GPG_CHECK_SETTING="1"
+    REPO_GPG_CHECK_SETTING="1"
   fi
 
-  log_info "Importing GPG key..."
-  run_sudo rpm --import "${YUM_REPO_URL}/gpg-key.asc"
+  log_info "Adding repository configuration..."
+  if [ "${DRY_RUN}" = "true" ]; then
+    log_dry_run "Creating /etc/yum.repos.d/agent-harbor.repo"
+  else
+    # Create repo file with appropriate GPG settings
+    run_sudo tee /etc/yum.repos.d/agent-harbor.repo >/dev/null <<EOF
+[agent-harbor]
+name=Agent Harbor Repository
+baseurl=${YUM_REPO_URL}
+enabled=1
+gpgcheck=${GPG_CHECK_SETTING}
+repo_gpgcheck=${REPO_GPG_CHECK_SETTING}
+gpgkey=${YUM_REPO_URL}/gpg-key.asc
+metadata_expire=1h
+type=rpm-md
+EOF
+  fi
+
+  # Import GPG key only if GPG checking is enabled
+  if [ "${SKIP_GPG_CHECK}" != "true" ]; then
+    log_info "Importing GPG key..."
+    run_sudo rpm --import "${YUM_REPO_URL}/gpg-key.asc"
+  fi
 
   # Get the actual package name (with -nix suffix if --nix flag is used)
   INSTALL_PKG_NAME=$(get_package_name "${PACKAGE_VARIANT}")
@@ -522,15 +565,40 @@ install_fedora() {
 install_rhel() {
   log_step "Installing Agent Harbor via YUM"
 
-  log_info "Downloading repository configuration..."
-  if [ "${DRY_RUN}" = "true" ]; then
-    log_dry_run "curl -fsSL ${YUM_REPO_URL}/agent-harbor.repo > /etc/yum.repos.d/agent-harbor.repo"
+  # Configure GPG check settings
+  # When SKIP_GPG_CHECK=true, we disable GPG verification for testing
+  if [ "${SKIP_GPG_CHECK}" = "true" ]; then
+    log_warn "GPG check disabled (SKIP_GPG_CHECK=true) - for testing only"
+    GPG_CHECK_SETTING="0"
+    REPO_GPG_CHECK_SETTING="0"
   else
-    curl -fsSL "${YUM_REPO_URL}/agent-harbor.repo" | run_sudo tee /etc/yum.repos.d/agent-harbor.repo >/dev/null
+    GPG_CHECK_SETTING="1"
+    REPO_GPG_CHECK_SETTING="1"
   fi
 
-  log_info "Importing GPG key..."
-  run_sudo rpm --import "${YUM_REPO_URL}/gpg-key.asc"
+  log_info "Adding repository configuration..."
+  if [ "${DRY_RUN}" = "true" ]; then
+    log_dry_run "Creating /etc/yum.repos.d/agent-harbor.repo"
+  else
+    # Create repo file with appropriate GPG settings
+    run_sudo tee /etc/yum.repos.d/agent-harbor.repo >/dev/null <<EOF
+[agent-harbor]
+name=Agent Harbor Repository
+baseurl=${YUM_REPO_URL}
+enabled=1
+gpgcheck=${GPG_CHECK_SETTING}
+repo_gpgcheck=${REPO_GPG_CHECK_SETTING}
+gpgkey=${YUM_REPO_URL}/gpg-key.asc
+metadata_expire=1h
+type=rpm-md
+EOF
+  fi
+
+  # Import GPG key only if GPG checking is enabled
+  if [ "${SKIP_GPG_CHECK}" != "true" ]; then
+    log_info "Importing GPG key..."
+    run_sudo rpm --import "${YUM_REPO_URL}/gpg-key.asc"
+  fi
 
   # Get the actual package name (with -nix suffix if --nix flag is used)
   INSTALL_PKG_NAME=$(get_package_name "${PACKAGE_VARIANT}")
@@ -575,13 +643,21 @@ install_alpine() {
     echo "${REPO_LINE}" | run_sudo tee -a /etc/apk/repositories >/dev/null
   fi
 
-  # Download and install the repository public key
-  log_info "Downloading repository public key..."
-  if [ "${DRY_RUN}" = "true" ]; then
-    log_dry_run "curl -fsSL ${APK_REPO_URL}/agent-harbor.rsa.pub > /etc/apk/keys/agent-harbor.rsa.pub"
+  # Configure APK install options based on GPG check setting
+  # When SKIP_GPG_CHECK=true, use --allow-untrusted to skip signature verification
+  APK_INSTALL_OPTS=""
+  if [ "${SKIP_GPG_CHECK}" = "true" ]; then
+    log_warn "GPG check disabled (SKIP_GPG_CHECK=true) - for testing only"
+    APK_INSTALL_OPTS="--allow-untrusted"
   else
-    run_sudo mkdir -p /etc/apk/keys
-    curl -fsSL "${APK_REPO_URL}/agent-harbor.rsa.pub" | run_sudo tee /etc/apk/keys/agent-harbor.rsa.pub >/dev/null
+    # Download and install the repository public key
+    log_info "Downloading repository public key..."
+    if [ "${DRY_RUN}" = "true" ]; then
+      log_dry_run "curl -fsSL ${APK_REPO_URL}/agent-harbor.rsa.pub > /etc/apk/keys/agent-harbor.rsa.pub"
+    else
+      run_sudo mkdir -p /etc/apk/keys
+      curl -fsSL "${APK_REPO_URL}/agent-harbor.rsa.pub" | run_sudo tee /etc/apk/keys/agent-harbor.rsa.pub >/dev/null
+    fi
   fi
 
   log_info "Updating package index..."
@@ -595,10 +671,10 @@ install_alpine() {
   if [ "${WITH_GUI}" = "true" ]; then
     log_info "Installing ${INSTALL_PKG_NAME} (${PKG_TYPE_DESC}) and agent-harbor-gui packages..."
     log_warn "Note: GUI packages may have limited support on Alpine Linux."
-    run_sudo apk add "${INSTALL_PKG_NAME}" agent-harbor-gui
+    run_sudo apk add ${APK_INSTALL_OPTS} "${INSTALL_PKG_NAME}" agent-harbor-gui
   else
     log_info "Installing ${INSTALL_PKG_NAME} package (${PKG_TYPE_DESC})..."
-    run_sudo apk add "${INSTALL_PKG_NAME}"
+    run_sudo apk add ${APK_INSTALL_OPTS} "${INSTALL_PKG_NAME}"
   fi
 
   return 0
@@ -611,10 +687,21 @@ install_arch() {
   log_warn "Arch Linux support is experimental."
   log_info "Repository: ${ARCH_REPO_URL}"
 
+  # Configure signature level based on GPG check setting
+  # When SKIP_GPG_CHECK=true, use Never to skip all signature verification
+  if [ "${SKIP_GPG_CHECK}" = "true" ]; then
+    log_warn "GPG check disabled (SKIP_GPG_CHECK=true) - for testing only"
+    SIG_LEVEL="Never"
+  else
+    # Optional TrustAll allows installation without strict key verification
+    # For production, this might need to be more restrictive with proper key setup
+    SIG_LEVEL="Optional TrustAll"
+  fi
+
   # Add the Agent Harbor repository to pacman.conf
   log_info "Adding Agent Harbor repository to pacman.conf..."
   REPO_CONFIG="[agent-harbor]
-SigLevel = Optional TrustAll
+SigLevel = ${SIG_LEVEL}
 Server = ${ARCH_REPO_URL}/\$arch"
 
   if [ "${DRY_RUN}" = "true" ]; then
@@ -912,6 +999,13 @@ Environment Variables:
   SKIP_VERIFY=true    Same as --skip-verify
   WITH_GUI=true       Same as --with-gui
   USE_NIX=true        Same as --nix (install Nix bundler packages)
+
+  Repository URL Overrides (for CI testing):
+  APT_REPO_URL        Override APT repository URL (default: https://apt.agent-harbor.com)
+  YUM_REPO_URL        Override YUM/DNF repository URL (default: https://yum.agent-harbor.com)
+  APK_REPO_URL        Override Alpine APK repository URL (default: https://apk.agent-harbor.com)
+  ARCH_REPO_URL       Override Arch Linux repository URL (default: https://arch.agent-harbor.com)
+  SKIP_GPG_CHECK=true Skip GPG/signature verification (for testing unsigned repos)
 
 Supported Platforms:
   Linux:
