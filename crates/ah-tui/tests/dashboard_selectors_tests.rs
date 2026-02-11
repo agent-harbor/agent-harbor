@@ -76,11 +76,14 @@ fn test_repository_modal_accepts_existing_directory_path() {
     let dir_path = dir.path().to_string_lossy().to_string();
 
     vm.open_modal(ModalState::RepositorySearch);
-    let modal = vm
-        .active_modal
-        .as_mut()
-        .unwrap_or_else(|| panic!("expected repository modal open (log: {})", log_hint));
-    modal.input_value = dir_path.clone();
+
+    // Type the path character by character so suggestions refresh correctly.
+    // Previously this test set modal.input_value directly, but the DS-157 fix
+    // changed Enter to prefer the highlighted suggestion, so the modal's
+    // filtered_options must be synced with the typed input.
+    for ch in dir_path.chars() {
+        vm.handle_char_input(ch);
+    }
 
     let handled = vm.handle_keyboard_operation(
         KeyboardOperation::ActivateCurrentItem,
@@ -291,11 +294,14 @@ fn test_repository_modal_rejects_missing_directory_path() {
     let missing_path = dir.path().join("definitely-does-not-exist").to_string_lossy().to_string();
 
     vm.open_modal(ModalState::RepositorySearch);
-    let modal = vm
-        .active_modal
-        .as_mut()
-        .unwrap_or_else(|| panic!("expected repository modal open (log: {})", log_hint));
-    modal.input_value = missing_path.clone();
+
+    // Type the path character by character so suggestions refresh correctly.
+    // Previously this test set modal.input_value directly, but the DS-157 fix
+    // changed Enter to prefer the highlighted suggestion, so the modal's
+    // filtered_options must be synced with the typed input.
+    for ch in missing_path.chars() {
+        vm.handle_char_input(ch);
+    }
 
     let handled = vm.handle_keyboard_operation(
         KeyboardOperation::ActivateCurrentItem,
