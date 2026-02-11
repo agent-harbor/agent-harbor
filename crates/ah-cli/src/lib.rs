@@ -170,6 +170,12 @@ CONFIGURATION:
         #[command(subcommand)]
         subcommand: agent::followers::FollowersCommands,
     },
+    /// Display session/fleet status
+    ///
+    /// Shows the current status of a session including fleet information
+    /// and per-host execution results. Supports JSON output and live
+    /// event streaming.
+    Status(agent::status::AgentStatusArgs),
 }
 
 impl ToJsonOverrides for Cli {

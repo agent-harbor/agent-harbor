@@ -181,6 +181,7 @@ async fn main() -> Result<()> {
                     args.clone().run().await
                 }
             },
+            AgentCommands::Status(ref args) => args.clone().run().await,
         },
         Commands::ShowSandboxExecution(args) => args.run().await,
         Commands::Tui(args) => {

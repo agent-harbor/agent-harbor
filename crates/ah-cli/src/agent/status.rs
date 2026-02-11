@@ -1,0 +1,591 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Agent status command implementation
+//!
+//! This module provides the `ah agent status` command which displays the current
+//! status of a session/fleet, including:
+//! - Session status (queued, running, completed, failed, etc.)
+//! - Fleet information (leader, followers with health status)
+//! - Per-host execution results in table format
+//!
+//! # Usage
+//!
+//! ```bash
+//! # Display session status
+//! ah agent status --session <session-id>
+//!
+//! # Display status in JSON format
+//! ah agent status --session <session-id> --json
+//!
+//! # Stream live updates via SSE (optional)
+//! ah agent status --session <session-id> --follow
+//! ```
+//!
+//! # REST API Integration
+//!
+//! The command fetches data from the REST API endpoint:
+//! - `GET /api/v1/sessions/{id}/info` - Returns `SessionInfoResponse`
+//!
+//! When `--follow` is specified, it also subscribes to:
+//! - `GET /api/v1/sessions/{id}/events` - SSE stream of session events
+
+#![allow(clippy::disallowed_methods)] // CLI command intentionally prints to stdout
+
+use ah_rest_api_contract::{FleetInfo, FollowerInfo, SessionInfoResponse, SessionStatus};
+use ah_rest_client::{AuthConfig, RestClient};
+use anyhow::{Context, Result};
+use clap::Args;
+use futures_util::StreamExt;
+use serde::{Deserialize, Serialize};
+use std::io::Write;
+
+/// Result structure for status command output
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StatusResult {
+    /// Session ID
+    pub session_id: String,
+
+    /// Current session status
+    pub status: SessionStatus,
+
+    /// Fleet information
+    pub fleet: FleetInfo,
+
+    /// Events endpoint URL
+    pub events_endpoint: String,
+
+    /// Error message if status retrieval failed partially
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl From<SessionInfoResponse> for StatusResult {
+    fn from(info: SessionInfoResponse) -> Self {
+        Self {
+            session_id: info.id,
+            status: info.status,
+            fleet: info.fleet,
+            events_endpoint: info.endpoints.events,
+            error: None,
+        }
+    }
+}
+
+/// Agent status command arguments
+///
+/// Displays the current status of a session, including fleet information
+/// and per-host execution results.
+#[derive(Args, Clone, Debug)]
+pub struct AgentStatusArgs {
+    /// Session ID to query status for
+    #[arg(long, required = true)]
+    pub session: String,
+
+    /// Base URL of the REST server (defaults to http://localhost:3001)
+    #[arg(long, default_value = "http://localhost:3001")]
+    pub server: String,
+
+    /// Output results as JSON
+    ///
+    /// Produces JSON output suitable for programmatic consumption.
+    #[arg(long)]
+    pub json: bool,
+
+    /// Stream live updates via SSE
+    ///
+    /// When enabled, the command will continuously stream status updates
+    /// until the session completes or the command is interrupted.
+    #[arg(long)]
+    pub follow: bool,
+}
+
+impl AgentStatusArgs {
+    /// Run the status command
+    pub async fn run(self) -> Result<()> {
+        // Create REST client with default (no-op) authentication
+        // In the future, this could be enhanced to support API key auth
+        let client = RestClient::from_url(&self.server, AuthConfig::default())
+            .context("Failed to create REST client")?;
+
+        // Fetch initial session info
+        let session_info = client
+            .get_session_info(&self.session)
+            .await
+            .context("Failed to fetch session info")?;
+
+        let result: StatusResult = session_info.into();
+
+        // Display initial status
+        if self.json {
+            self.print_json_output(&result)?;
+        } else {
+            self.print_text_output(&result);
+        }
+
+        // If --follow is specified, stream live updates
+        if self.follow {
+            self.stream_events(&client, &result.status).await?;
+        }
+
+        Ok(())
+    }
+
+    /// Print JSON output
+    fn print_json_output(&self, result: &StatusResult) -> Result<()> {
+        let json = serde_json::to_string_pretty(result)?;
+        println!("{}", json);
+        Ok(())
+    }
+
+    /// Print human-readable text output
+    fn print_text_output(&self, result: &StatusResult) {
+        // Header
+        println!("Session Status");
+        println!("{}", "=".repeat(60));
+        println!();
+
+        // Session info
+        println!("  Session ID: {}", result.session_id);
+        println!("  Status:     {}", format_status(&result.status));
+        println!();
+
+        // Fleet info
+        println!("Fleet Information");
+        println!("{}", "-".repeat(40));
+        println!("  Leader: {}", result.fleet.leader);
+
+        if result.fleet.followers.is_empty() {
+            println!("  Followers: (none)");
+        } else {
+            println!("  Followers:");
+            self.print_followers_table(&result.fleet.followers);
+        }
+        println!();
+
+        // Endpoints
+        println!("Endpoints");
+        println!("{}", "-".repeat(40));
+        println!("  Events: {}", result.events_endpoint);
+        println!();
+
+        // Error if any
+        if let Some(error) = &result.error {
+            println!("Warning: {}", error);
+            println!();
+        }
+    }
+
+    /// Print followers in table format
+    fn print_followers_table(&self, followers: &[FollowerInfo]) {
+        // Table header
+        println!();
+        println!("    {:<20} {:<10} {:<10}", "NAME", "OS", "HEALTH");
+        println!("    {}", "-".repeat(42));
+
+        for follower in followers {
+            let health_formatted = format_health(&follower.health);
+            println!(
+                "    {:<20} {:<10} {:<10}",
+                follower.name, follower.os, health_formatted
+            );
+        }
+    }
+
+    /// Stream live SSE events until session completes
+    async fn stream_events(
+        &self,
+        client: &RestClient,
+        initial_status: &SessionStatus,
+    ) -> Result<()> {
+        // Check if session is already in terminal state
+        if is_terminal_status(initial_status) {
+            println!(
+                "Session is in terminal state ({}), no more events expected.",
+                initial_status
+            );
+            return Ok(());
+        }
+
+        println!();
+        println!("Streaming live events (Ctrl+C to stop)...");
+        println!("{}", "=".repeat(60));
+        println!();
+
+        let mut event_stream = client
+            .stream_session_events(&self.session)
+            .await
+            .context("Failed to connect to event stream")?;
+
+        while let Some(event_result) = event_stream.next().await {
+            match event_result {
+                Ok(event) => {
+                    // Format and print the event
+                    if self.json {
+                        let json = serde_json::to_string(&event)?;
+                        println!("{}", json);
+                    } else {
+                        self.print_event(&event);
+                    }
+
+                    // Check if this is a terminal status event
+                    if let ah_rest_api_contract::SessionEvent::Status(status_event) = &event {
+                        if is_terminal_status(&status_event.status) {
+                            println!();
+                            println!("Session reached terminal state: {}", status_event.status);
+                            break;
+                        }
+                    }
+
+                    // Flush output for immediate display
+                    std::io::stdout().flush().ok();
+                }
+                Err(e) => {
+                    eprintln!("Event stream error: {}", e);
+                    break;
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Print a single event in human-readable format
+    fn print_event(&self, event: &ah_rest_api_contract::SessionEvent) {
+        use ah_rest_api_contract::SessionEvent;
+
+        match event {
+            SessionEvent::Status(e) => {
+                let timestamp = format_timestamp(e.timestamp);
+                println!("[{}] STATUS: {}", timestamp, e.status);
+            }
+            SessionEvent::Log(e) => {
+                let timestamp = format_timestamp(e.timestamp);
+                let message = String::from_utf8_lossy(&e.message);
+                println!("[{}] LOG ({:?}): {}", timestamp, e.level, message);
+            }
+            SessionEvent::Thought(e) => {
+                let timestamp = format_timestamp(e.timestamp);
+                let thought = String::from_utf8_lossy(&e.thought);
+                println!("[{}] THOUGHT: {}", timestamp, thought);
+            }
+            SessionEvent::ToolUse(e) => {
+                let timestamp = format_timestamp(e.timestamp);
+                let tool_name = String::from_utf8_lossy(&e.tool_name);
+                println!("[{}] TOOL_USE: {} ({:?})", timestamp, tool_name, e.status);
+            }
+            SessionEvent::ToolResult(e) => {
+                let timestamp = format_timestamp(e.timestamp);
+                let tool_name = String::from_utf8_lossy(&e.tool_name);
+                let exit_code = if e.exit_code == u32::MAX {
+                    "N/A".to_string()
+                } else {
+                    e.exit_code.to_string()
+                };
+                println!(
+                    "[{}] TOOL_RESULT: {} ({:?}, exit={})",
+                    timestamp, tool_name, e.status, exit_code
+                );
+            }
+            SessionEvent::FileEdit(e) => {
+                let timestamp = format_timestamp(e.timestamp);
+                let path = String::from_utf8_lossy(&e.file_path);
+                println!(
+                    "[{}] FILE_EDIT: {} (+{}, -{})",
+                    timestamp, path, e.lines_added, e.lines_removed
+                );
+            }
+            SessionEvent::FileRead(e) => {
+                let timestamp = format_timestamp(e.timestamp);
+                let path = String::from_utf8_lossy(&e.file_path);
+                println!("[{}] FILE_READ: {}", timestamp, path);
+            }
+            SessionEvent::Error(e) => {
+                let timestamp = format_timestamp(e.timestamp);
+                let message = String::from_utf8_lossy(&e.message);
+                println!("[{}] ERROR: {}", timestamp, message);
+            }
+            SessionEvent::UserInput(e) => {
+                let timestamp = format_timestamp(e.timestamp);
+                let content = String::from_utf8_lossy(&e.content);
+                let input_type = String::from_utf8_lossy(&e.input_type);
+                println!("[{}] USER_INPUT ({}): {}", timestamp, input_type, content);
+            }
+            SessionEvent::Plan(e) => {
+                let timestamp = format_timestamp(e.timestamp);
+                let update_type = if e.is_update { "update" } else { "initial" };
+                println!(
+                    "[{}] PLAN ({}): {} entries",
+                    timestamp,
+                    update_type,
+                    e.entries.len()
+                );
+            }
+            SessionEvent::TurnComplete(e) => {
+                let timestamp = format_timestamp(e.timestamp);
+                let stop_reason = String::from_utf8_lossy(&e.stop_reason);
+                println!(
+                    "[{}] TURN_COMPLETE: {} (in={}, out={})",
+                    timestamp, stop_reason, e.input_tokens, e.output_tokens
+                );
+            }
+            SessionEvent::Diff(e) => {
+                let timestamp = format_timestamp(e.timestamp);
+                let path = String::from_utf8_lossy(&e.path);
+                let truncated = if e.truncated { " (truncated)" } else { "" };
+                println!("[{}] DIFF: {}{}", timestamp, path, truncated);
+            }
+        }
+    }
+}
+
+/// Format session status for display
+fn format_status(status: &SessionStatus) -> String {
+    match status {
+        SessionStatus::Queued => "Queued".to_string(),
+        SessionStatus::Provisioning => "Provisioning".to_string(),
+        SessionStatus::Running => "Running".to_string(),
+        SessionStatus::Pausing => "Pausing".to_string(),
+        SessionStatus::Paused => "Paused".to_string(),
+        SessionStatus::Resuming => "Resuming".to_string(),
+        SessionStatus::Stopping => "Stopping".to_string(),
+        SessionStatus::Stopped => "Stopped".to_string(),
+        SessionStatus::Completed => "Completed".to_string(),
+        SessionStatus::Failed => "Failed".to_string(),
+        SessionStatus::Cancelled => "Cancelled".to_string(),
+    }
+}
+
+/// Format health status for display
+fn format_health(health: &str) -> String {
+    match health.to_lowercase().as_str() {
+        "healthy" | "ok" => "Healthy".to_string(),
+        "unhealthy" | "degraded" => "Unhealthy".to_string(),
+        "unknown" => "Unknown".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// Check if a session status is terminal (no more events expected)
+fn is_terminal_status(status: &SessionStatus) -> bool {
+    matches!(
+        status,
+        SessionStatus::Completed
+            | SessionStatus::Failed
+            | SessionStatus::Cancelled
+            | SessionStatus::Stopped
+    )
+}
+
+/// Format a Unix timestamp (milliseconds) to human-readable time
+fn format_timestamp(ts: u64) -> String {
+    use chrono::{TimeZone, Utc};
+
+    // Timestamp is in milliseconds
+    let secs = (ts / 1000) as i64;
+    let nsecs = ((ts % 1000) * 1_000_000) as u32;
+
+    match Utc.timestamp_opt(secs, nsecs) {
+        chrono::LocalResult::Single(dt) => dt.format("%H:%M:%S%.3f").to_string(),
+        _ => format!("{}", ts),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    /// Test container for parsing AgentStatusArgs via clap
+    #[derive(Parser, Debug)]
+    struct TestStatusCli {
+        #[command(flatten)]
+        args: AgentStatusArgs,
+    }
+
+    // =========================================================================
+    // Command Parsing Tests
+    // =========================================================================
+
+    /// Tests that --session flag is required
+    #[test]
+    fn test_session_flag_required() {
+        let result = TestStatusCli::try_parse_from(["test"]);
+        assert!(result.is_err(), "Expected error when --session is missing");
+    }
+
+    /// Tests basic command parsing with session ID
+    #[test]
+    fn test_parse_basic_command() {
+        let cli = TestStatusCli::parse_from(["test", "--session", "abc-123"]);
+
+        assert_eq!(cli.args.session, "abc-123");
+        assert_eq!(cli.args.server, "http://localhost:3001");
+        assert!(!cli.args.json);
+        assert!(!cli.args.follow);
+    }
+
+    /// Tests parsing with custom server URL
+    #[test]
+    fn test_parse_with_custom_server() {
+        let cli = TestStatusCli::parse_from([
+            "test",
+            "--session",
+            "session-456",
+            "--server",
+            "http://example.com:8080",
+        ]);
+
+        assert_eq!(cli.args.session, "session-456");
+        assert_eq!(cli.args.server, "http://example.com:8080");
+    }
+
+    /// Tests parsing with --json flag
+    #[test]
+    fn test_parse_with_json_flag() {
+        let cli = TestStatusCli::parse_from(["test", "--session", "my-session", "--json"]);
+
+        assert!(cli.args.json);
+    }
+
+    /// Tests parsing with --follow flag
+    #[test]
+    fn test_parse_with_follow_flag() {
+        let cli = TestStatusCli::parse_from(["test", "--session", "my-session", "--follow"]);
+
+        assert!(cli.args.follow);
+    }
+
+    /// Tests parsing with all flags
+    #[test]
+    fn test_parse_with_all_flags() {
+        let cli = TestStatusCli::parse_from([
+            "test",
+            "--session",
+            "full-session",
+            "--server",
+            "https://api.example.com",
+            "--json",
+            "--follow",
+        ]);
+
+        assert_eq!(cli.args.session, "full-session");
+        assert_eq!(cli.args.server, "https://api.example.com");
+        assert!(cli.args.json);
+        assert!(cli.args.follow);
+    }
+
+    // =========================================================================
+    // Helper Function Tests
+    // =========================================================================
+
+    /// Tests format_status returns expected strings
+    #[test]
+    fn test_format_status() {
+        assert_eq!(format_status(&SessionStatus::Queued), "Queued");
+        assert_eq!(format_status(&SessionStatus::Running), "Running");
+        assert_eq!(format_status(&SessionStatus::Completed), "Completed");
+        assert_eq!(format_status(&SessionStatus::Failed), "Failed");
+        assert_eq!(format_status(&SessionStatus::Paused), "Paused");
+    }
+
+    /// Tests format_health normalizes common health values
+    #[test]
+    fn test_format_health() {
+        assert_eq!(format_health("healthy"), "Healthy");
+        assert_eq!(format_health("HEALTHY"), "Healthy");
+        assert_eq!(format_health("ok"), "Healthy");
+        assert_eq!(format_health("unhealthy"), "Unhealthy");
+        assert_eq!(format_health("degraded"), "Unhealthy");
+        assert_eq!(format_health("unknown"), "Unknown");
+        assert_eq!(format_health("custom"), "custom");
+    }
+
+    /// Tests is_terminal_status correctly identifies terminal states
+    #[test]
+    fn test_is_terminal_status() {
+        assert!(is_terminal_status(&SessionStatus::Completed));
+        assert!(is_terminal_status(&SessionStatus::Failed));
+        assert!(is_terminal_status(&SessionStatus::Cancelled));
+        assert!(is_terminal_status(&SessionStatus::Stopped));
+
+        assert!(!is_terminal_status(&SessionStatus::Queued));
+        assert!(!is_terminal_status(&SessionStatus::Running));
+        assert!(!is_terminal_status(&SessionStatus::Paused));
+        assert!(!is_terminal_status(&SessionStatus::Provisioning));
+    }
+
+    /// Tests format_timestamp handles typical values
+    #[test]
+    fn test_format_timestamp() {
+        // Unix epoch
+        let ts_epoch = format_timestamp(0);
+        assert!(
+            ts_epoch.contains("00:00:00"),
+            "Expected epoch time, got: {}",
+            ts_epoch
+        );
+
+        // A known timestamp: 2024-01-01 12:00:00 UTC = 1704110400000 ms
+        let ts_known = format_timestamp(1704110400000);
+        assert!(
+            ts_known.contains("12:00:00"),
+            "Expected noon time, got: {}",
+            ts_known
+        );
+    }
+
+    // =========================================================================
+    // StatusResult Tests
+    // =========================================================================
+
+    /// Tests StatusResult serialization to JSON
+    #[test]
+    fn test_status_result_serialization() {
+        let result = StatusResult {
+            session_id: "test-session".to_string(),
+            status: SessionStatus::Running,
+            fleet: FleetInfo {
+                leader: "localhost".to_string(),
+                followers: vec![FollowerInfo {
+                    name: "follower-1".to_string(),
+                    os: "linux".to_string(),
+                    health: "healthy".to_string(),
+                }],
+            },
+            events_endpoint: "/api/v1/sessions/test-session/events".to_string(),
+            error: None,
+        };
+
+        let json = serde_json::to_string_pretty(&result).unwrap();
+        assert!(json.contains("test-session"));
+        assert!(json.contains("running"));
+        assert!(json.contains("localhost"));
+        assert!(json.contains("follower-1"));
+    }
+
+    /// Tests StatusResult from SessionInfoResponse conversion
+    #[test]
+    fn test_status_result_from_session_info() {
+        use ah_rest_api_contract::SessionEndpoints;
+
+        let info = SessionInfoResponse {
+            id: "info-session".to_string(),
+            status: SessionStatus::Completed,
+            fleet: FleetInfo {
+                leader: "leader-host".to_string(),
+                followers: vec![],
+            },
+            endpoints: SessionEndpoints {
+                events: "/api/v1/sessions/info-session/events".to_string(),
+            },
+        };
+
+        let result: StatusResult = info.into();
+        assert_eq!(result.session_id, "info-session");
+        assert_eq!(result.status, SessionStatus::Completed);
+        assert_eq!(result.fleet.leader, "leader-host");
+        assert!(result.error.is_none());
+    }
+}
