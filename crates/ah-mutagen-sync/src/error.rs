@@ -136,6 +136,13 @@ pub enum MutagenSyncError {
     #[error("Mutagen project is already running")]
     ProjectAlreadyRunning,
 
+    /// Fence snapshot operation failed.
+    #[error("Fence snapshot operation failed: {message}")]
+    FenceSnapshotFailed {
+        /// Error message describing the failure.
+        message: String,
+    },
+
     /// I/O error occurred during operations.
     #[error("I/O error: {0}")]
     IoError(#[from] std::io::Error),

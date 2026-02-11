@@ -289,6 +289,7 @@ fn error_type_name(e: &MutagenSyncError) -> &'static str {
         MutagenSyncError::NoSyncEntries => "no_sync_entries",
         MutagenSyncError::ProjectNotRunning => "project_not_running",
         MutagenSyncError::ProjectAlreadyRunning => "project_already_running",
+        MutagenSyncError::FenceSnapshotFailed { .. } => "fence_snapshot_failed",
         MutagenSyncError::IoError(_) => "io_error",
         MutagenSyncError::YamlError(_) => "yaml_error",
         MutagenSyncError::JsonError(_) => "json_error",

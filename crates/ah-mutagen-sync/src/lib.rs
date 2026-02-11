@@ -154,6 +154,7 @@
 
 pub mod config;
 pub mod error;
+pub mod fenced_sync;
 pub mod project;
 pub mod status;
 pub mod yaml;
@@ -170,6 +171,12 @@ pub use yaml::{
     IgnoreConfig, MutagenYaml, MutagenYamlBuilder, PermissionsConfig, SyncSessionBuilder,
     SyncSessionYaml, WatchConfig, generate_mutagen_yaml, generate_yaml_string, serialize_yaml,
     write_mutagen_yaml,
+};
+
+// Re-export fenced sync types for snapshot integration.
+pub use fenced_sync::{
+    FenceSnapshotRef, FencedSyncConfig, FencedSyncManager, ProviderDetectionResult,
+    detect_best_provider, fenced_flush_with_snapshot, select_provider,
 };
 
 // Re-export domain types that are part of our public API.
