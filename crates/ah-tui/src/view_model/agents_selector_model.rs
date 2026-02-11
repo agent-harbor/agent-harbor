@@ -109,7 +109,7 @@ const TMUX_TASK_WINDOW_PREFIX: &str = "ah-task-";
 // Column width for labels in the Task Info modal so that values line up
 // in a visually distinct value column.
 const TASK_INFO_LABEL_WIDTH: usize = 18;
-const BRANCH_MODAL_TEMPORARILY_DISABLED: bool = true;
+const BRANCH_MODAL_TEMPORARILY_DISABLED: bool = false;
 const ADVANCED_OPTIONS_MODAL_TEMPORARILY_DISABLED: bool = false;
 
 // Minor mode for modal dialogs (navigation, text editing, and model selection)
@@ -2966,17 +2966,7 @@ impl ViewModel {
     /// production tmux server — e.g. killing `ah-task-*` sessions that host
     /// live agent recorder processes.
     pub(crate) fn tmux_command() -> Command {
-        let mut cmd = Command::new("tmux");
-        if let Ok(socket) = std::env::var("TMUX_TEST_SOCKET") {
-            cmd.args(["-L", &socket]);
-        } else if std::env::var("NEXTEST").is_ok() {
-            tracing::warn!(
-                "tmux_command() called inside cargo-nextest without TMUX_TEST_SOCKET; \
-                 using isolated socket 'ah-test-guard' to protect production sessions"
-            );
-            cmd.args(["-L", "ah-test-guard"]);
-        }
-        cmd
+        ah_mux::tmux::tmux_command()
     }
 
     fn list_tmux_windows() -> Vec<(String, String)> {
@@ -12117,7 +12107,50 @@ mod tests {
             args
         );
 
-        // Cleanup
+        // Case 3: AH_TMUX_SOCKET is set (e.g. by dev-dashboard launcher) →
+        // should use that socket. It takes priority over NEXTEST fallback but
+        // NOT over TMUX_TEST_SOCKET.
         std::env::remove_var("TMUX_TEST_SOCKET");
+        std::env::set_var("AH_TMUX_SOCKET", "ah-dev");
+        let cmd = ViewModel::tmux_command();
+        let args: Vec<&std::ffi::OsStr> = cmd.get_args().collect();
+        assert!(
+            args.contains(&std::ffi::OsStr::new("-L")),
+            "tmux_command() must include -L flag when AH_TMUX_SOCKET is set, got args: {:?}",
+            args
+        );
+        // AH_TMUX_SOCKET is below TMUX_TEST_SOCKET but above NEXTEST in priority,
+        // however NEXTEST is still set here. AH_TMUX_SOCKET should take priority
+        // over the NEXTEST guard because the user explicitly chose a socket.
+        // Wait — the resolution order is: TMUX_TEST_SOCKET > AH_TMUX_SOCKET > NEXTEST > default.
+        // TMUX_TEST_SOCKET is unset, AH_TMUX_SOCKET is "ah-dev", NEXTEST is "1".
+        // So we expect "ah-dev".
+        assert!(
+            args.contains(&std::ffi::OsStr::new("ah-dev")),
+            "tmux_command() must use AH_TMUX_SOCKET value when set, got args: {:?}",
+            args
+        );
+
+        // Case 4: No env vars set → should default to "agent-harbor".
+        std::env::remove_var("TMUX_TEST_SOCKET");
+        std::env::remove_var("AH_TMUX_SOCKET");
+        std::env::remove_var("NEXTEST");
+        let cmd = ViewModel::tmux_command();
+        let args: Vec<&std::ffi::OsStr> = cmd.get_args().collect();
+        assert!(
+            args.contains(&std::ffi::OsStr::new("-L")),
+            "tmux_command() must always include -L flag, got args: {:?}",
+            args
+        );
+        assert!(
+            args.contains(&std::ffi::OsStr::new("agent-harbor")),
+            "tmux_command() must default to 'agent-harbor' socket, got args: {:?}",
+            args
+        );
+
+        // Cleanup — restore NEXTEST since we're running inside nextest.
+        std::env::remove_var("TMUX_TEST_SOCKET");
+        std::env::remove_var("AH_TMUX_SOCKET");
+        std::env::set_var("NEXTEST", "1");
     }
 }
