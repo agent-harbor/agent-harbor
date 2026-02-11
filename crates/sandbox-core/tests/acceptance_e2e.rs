@@ -101,6 +101,45 @@ fn run_sandboxed_command_expect_failure(
     }
 }
 
+/// Returns the expected UID inside the sandbox based on subordinate ID availability.
+///
+/// When subordinate UID/GID ranges are configured in /etc/subuid and /etc/subgid,
+/// the sandbox uses devcontainer-like identity mapping that drops privileges from
+/// namespace UID 0 to the real user's UID. Without subordinate ranges, the sandbox
+/// falls back to single-UID mapping where UID 0 maps to the unprivileged host user.
+fn expected_sandbox_uid() -> u32 {
+    let real_uid = nix::unistd::getuid().as_raw();
+
+    // When running as actual root on the host, UID is always 0
+    if real_uid == 0 {
+        return 0;
+    }
+
+    let username = std::env::var("USER").unwrap_or_default();
+
+    let has_subuid =
+        std::fs::read_to_string("/etc/subuid").unwrap_or_default().lines().any(|line| {
+            let parts: Vec<&str> = line.split(':').collect();
+            parts.len() == 3
+                && (parts[0] == username || parts[0].parse::<u32>().ok() == Some(real_uid))
+        });
+
+    let has_subgid =
+        std::fs::read_to_string("/etc/subgid").unwrap_or_default().lines().any(|line| {
+            let parts: Vec<&str> = line.split(':').collect();
+            parts.len() == 3
+                && (parts[0] == username || parts[0].parse::<u32>().ok() == Some(real_uid))
+        });
+
+    // Both subordinate UID and GID ranges must be present for devcontainer-like
+    // privilege dropping (the sandbox maps 2 UIDs and drops from UID 0 to real UID).
+    if has_subuid && has_subgid {
+        real_uid
+    } else {
+        0
+    }
+}
+
 // =============================================================================
 // SANDBOX LIFECYCLE TESTS
 // =============================================================================
@@ -166,30 +205,39 @@ fn test_sandbox_process_becomes_pid_1() {
     );
 }
 
-/// Verifies that sandbox processes run as root (UID 0) inside the user namespace.
+/// Verifies that a sandboxed process has the correct UID inside the user namespace.
 ///
-/// The user namespace maps the external UID to UID 0 inside, giving the process
-/// apparent root privileges while actually being unprivileged on the host.
+/// With devcontainer-like identity mapping (when subordinate UID ranges are available
+/// in /etc/subuid and /etc/subgid), the sandbox drops privileges from namespace UID 0
+/// to the real user's UID after completing mount operations. This means:
+/// - With subordinate IDs: UID = real UID (e.g., 1000)
+/// - Without subordinate IDs (fallback): UID = 0 (mapped to unprivileged host user)
 #[test]
 fn test_sandbox_user_is_root_in_namespace() {
-    let check_script = r#"
+    let expected_uid = expected_sandbox_uid();
+
+    let check_script = format!(
+        r#"
         uid=$(id -u)
-        if [ "$uid" = "0" ]; then
+        expected="{expected_uid}"
+        if [ "$uid" = "$expected" ]; then
             exit 0
         else
-            echo "Expected UID 0, got $uid" >&2
+            echo "Expected UID $expected, got $uid" >&2
             exit 1
         fi
-    "#;
+    "#
+    );
 
     let result = run_sandboxed_command(
-        vec!["sh".to_string(), "-c".to_string(), check_script.to_string()],
+        vec!["sh".to_string(), "-c".to_string(), check_script],
         minimal_namespace_config(),
     );
 
     assert!(
         result.is_ok(),
-        "Process should be root in user namespace: {:?}",
+        "Process should have UID {} in user namespace: {:?}",
+        expected_uid,
         result.err()
     );
 }
@@ -1109,13 +1157,19 @@ fn test_sandbox_handles_signals() {
 /// Full E2E test: Create sandbox, run complex workflow, verify isolation, cleanup.
 #[test]
 fn test_full_sandbox_workflow() {
-    let check_script = r#"
+    let expected_uid = expected_sandbox_uid();
+
+    let check_script = format!(
+        r#"
         # Don't use set -e to allow graceful handling of partial isolation
 
-        # Check 1: Verify we're root in namespace (most important)
+        # Check 1: Verify UID in namespace
+        # With devcontainer-like identity, UID is the real user's UID when subordinate
+        # ID ranges are available, or 0 (mapped to unprivileged host user) otherwise.
         uid=$(id -u)
-        if [ "$uid" != "0" ]; then
-            echo "FAILURE: Not root in namespace: $uid" >&2
+        expected_uid="{expected_uid}"
+        if [ "$uid" != "$expected_uid" ]; then
+            echo "FAILURE: Expected UID $expected_uid in namespace, got: $uid" >&2
             exit 1
         fi
 
@@ -1144,10 +1198,11 @@ fn test_full_sandbox_workflow() {
 
         # All critical checks passed
         exit 0
-    "#;
+    "#
+    );
 
     let result = run_sandboxed_command(
-        vec!["sh".to_string(), "-c".to_string(), check_script.to_string()],
+        vec!["sh".to_string(), "-c".to_string(), check_script],
         full_isolation_namespace_config(),
     );
 
