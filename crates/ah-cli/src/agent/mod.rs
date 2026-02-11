@@ -9,4 +9,5 @@ pub mod followers;
 pub mod fs;
 pub mod models;
 pub mod start;
+pub mod status;
 pub mod workspace;
