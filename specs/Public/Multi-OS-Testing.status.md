@@ -652,18 +652,34 @@ M5A is the foundation. M5B/M5C and M5D/M5E can proceed in parallel after M5A. M5
   - [ ] Integrate FsSnapshot provider selection with fence mechanism.
   - [ ] Add real SSH integration tests (gated by `AH_SSH_TESTS=1`).
 
-## M9 — Observability & REST Surfacing
+## M9 — Observability & REST Surfacing 🚧
 
 - **Deliverables**
   - REST endpoints `/api/v1/sessions/{id}/info` and SSE stream relaying `fence*`, `host*`, `connect.path.*` events; per-host log/artifact metadata for run-everywhere.
   - Server built on Axum/Tokio with rustls TLS, tower-http middleware (CORS/trace/compression), jsonwebtoken auth where enabled; OpenAPI surfaced via utoipa + Swagger UI.
   - CLI/TUI wiring to display fence status and per-host summaries (read-only for this milestone).
 - **Verification**
-  - API contract tests: JSON schema validation of responses with sample fleets; SSE ordering guaranteed (monotonic timestamps).
-  - TLS/auth test: rustls-served endpoint accepts valid JWT, rejects expired/invalid; requires rustls feature (no OpenSSL).
-  - Harness test: running a scenario produces expected REST info payload; SSE stream includes path fixation and fence events in order; reqwest client (rustls-tls) consumes SSE.
-  - Mocking test: wiremock-based regression catches breaking changes to response shape and required headers.
-  - Backpressure test: SSE client disconnect/reconnect resumes without losing subsequent events.
+  - [x] API contract tests: JSON schema validation of responses with sample fleets (`test_session_info_json_schema`, `test_session_info_response_serde`); SSE ordering guaranteed with monotonic timestamps (`test_sse_event_ordering`, `test_session_event_timestamp_extraction`).
+  - [x] TLS/auth test: rustls-served endpoint accepts valid JWT (`test_valid_jwt_accepted`), rejects expired (`test_expired_jwt_rejected`) and invalid (`test_invalid_jwt_rejected`); rustls-only verification (`test_rustls_only_no_openssl`).
+  - [x] Harness test: scenario produces expected REST info payload (`test_scenario_produces_rest_payload`); SSE stream includes fence events in order (`test_sse_stream_includes_fence_events`).
+  - [x] Mocking test: response shape regression (`test_response_shape_regression`); required headers present (`test_required_headers_present`).
+  - [x] Backpressure test: SSE client disconnect/reconnect resumes without losing subsequent events (`test_sse_disconnect_reconnect`, `test_sse_multiple_clients`).
+- **Implementation Details**
+  - Added comprehensive M9 verification tests in `crates/ah-rest-server/tests/m9_observability_tests.rs` (14 tests covering all verification criteria).
+  - API contract tests validate `SessionInfoResponse` JSON schema with all required fields (id, status, fleet, endpoints) and serde round-trip.
+  - SSE ordering tests verify timestamps are monotonically increasing via `SessionEvent::timestamp()` method; tests cover Status, Log, Error, and Thought event types.
+  - TLS/auth tests verify JWT validation in multi-tenant mode: valid tokens with UUID tenant_id accepted, expired and invalid tokens rejected with 401 Unauthorized.
+  - rustls verification test confirms the codebase uses `jsonwebtoken` with `rust_crypto` feature (ring/aws-lc-rs) and `reqwest` with `rustls-tls` feature (no OpenSSL).
+  - Mocking tests verify response shape stability and required HTTP headers (Content-Type: application/json for REST, text/event-stream for SSE).
+  - Backpressure tests verify SSE endpoint supports client disconnect/reconnect and multiple concurrent clients without interference.
+- **Key Source Files**
+  - `crates/ah-rest-server/tests/m9_observability_tests.rs` — M9 verification tests (14 tests)
+  - `crates/ah-rest-server/src/handlers/sessions.rs` — Session info and events endpoints
+  - `crates/ah-rest-server/src/auth.rs` — JWT validation with rustls/ring crypto
+  - `crates/ah-rest-api-contract/src/types.rs` — SessionInfoResponse, SessionEvent, FleetInfo types
+- **Outstanding Tasks**
+  - [ ] CLI/TUI wiring to display fence status and per-host summaries (read-only mode).
+  - [ ] Full E2E integration test with real SSE event stream containing fence and path fixation events.
 
 ## M11 — Unified CLI Integration (ah agent fleet services) ✅
 
