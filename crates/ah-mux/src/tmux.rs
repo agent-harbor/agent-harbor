@@ -484,10 +484,16 @@ impl Multiplexer for TmuxMultiplexer {
 
     /// Start a tmux session or attach to an existing one.
     ///
-    /// If a session named `session_name` does not exist, creates a new
-    /// detached session and optionally runs `command` in its initial window.
-    /// Then attaches the current terminal to the session – this call blocks
-    /// until the user detaches (prefix + d) or the session terminates.
+    /// The method handles three distinct scenarios:
+    ///
+    /// 1. **Already inside a tmux session** – detected via `$TMUX`.  The
+    ///    passed `command` is executed directly in the current session and
+    ///    the call returns immediately without creating a new session or
+    ///    re-attaching.
+    /// 2. **Not inside tmux, but the session exists** – attaches the current
+    ///    terminal to the existing session (blocks until detach).
+    /// 3. **Session does not exist** – creates a new detached session,
+    ///    optionally runs `command` in its initial window, then attaches.
     #[instrument(skip(self, opts), fields(
         component = "ah_mux",
         operation = "start_session",
@@ -502,7 +508,43 @@ impl Multiplexer for TmuxMultiplexer {
     ) -> Result<(), MuxError> {
         info!("Starting tmux session");
 
-        // Check whether the target session already exists.
+        // ── Case 1: already inside a tmux session ───────────────────
+        // When $TMUX is set we are running inside a tmux session.
+        // In this case, run the command directly in the current session
+        // rather than attempting to create a new session or attach.
+        if std::env::var("TMUX").is_ok() {
+            info!("Already inside a tmux session – running command directly");
+
+            if let Some(cmd) = command {
+                debug!(command = %cmd, session = %session_name, "Sending command to target session");
+                // Use an explicit `-t` target so the keys reach the intended
+                // session even when this process is not a direct tmux client
+                // (e.g. a child process that inherited $TMUX).  Without `-t`,
+                // tmux picks the most-recently-active pane which may belong to
+                // a different session.
+                //
+                // If the target session does not exist (we are inside a
+                // *different* tmux session), sending will fail.  That is not
+                // fatal – the caller's primary intent is "ensure I'm inside
+                // tmux", which is already satisfied, so we log and move on.
+                match self.run_tmux_command(&["send-keys", "-t", session_name, cmd, "C-m"]) {
+                    Ok(_) => {}
+                    Err(e) => {
+                        warn!(
+                            error = %e,
+                            session = %session_name,
+                            "Could not send command to target session \
+                             (session may not exist); ignoring because we \
+                             are already inside a tmux session"
+                        );
+                    }
+                }
+            }
+
+            return Ok(());
+        }
+
+        // ── Check whether the target session already exists ─────────
         let has_session = {
             let mut cmd = Command::new("tmux");
             if let Some(ref socket) = self.test_socket {
@@ -516,6 +558,7 @@ impl Multiplexer for TmuxMultiplexer {
                 .unwrap_or(false)
         };
 
+        // ── Case 3: session does not exist – create it ──────────────
         if !has_session {
             info!("Session does not exist – creating new detached session");
 
@@ -536,6 +579,7 @@ impl Multiplexer for TmuxMultiplexer {
                 self.run_tmux_command(&["send-keys", "-t", session_name, cmd, "C-m"])?;
             }
         } else {
+            // ── Case 2: session exists – just attach ────────────────
             info!("Session already exists – will attach");
         }
 
@@ -1668,6 +1712,189 @@ mod tests {
         // Clean up.
         let _ = Command::new("tmux").args(["kill-session", "-t", &session_name]).output();
         let _ = handle.join();
+    }
+
+    /// Verifies that `start_session` detects when already inside any tmux
+    /// session and executes the command directly without re-attaching.
+    ///
+    /// This test simulates being inside a tmux session by creating one,
+    /// setting $TMUX appropriately, and then calling start_session. It
+    /// verifies that the method returns immediately and sends the command
+    /// to the current session, regardless of the session name.
+    #[test]
+    fn test_start_session_already_inside_target_session() {
+        skip_in_ci!("tmux not available in CI environment");
+
+        let tmux_check = TmuxMultiplexer::with_session_name("dummy".into());
+        if !tmux_check.is_available() {
+            return;
+        }
+
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis();
+        let session_name = format!("test-ss-inside-{}", ts);
+        let marker = format!("INSIDE_SESSION_MARKER_{}", ts);
+
+        // Clean slate.
+        let _ = Command::new("tmux").args(["kill-session", "-t", &session_name]).output();
+
+        // Create a detached session that we'll pretend to be "inside".
+        let create = Command::new("tmux")
+            .args(["new-session", "-d", "-s", &session_name])
+            .output()
+            .expect("tmux new-session should succeed");
+        assert!(
+            create.status.success(),
+            "Failed to create test session: {}",
+            String::from_utf8_lossy(&create.stderr)
+        );
+
+        thread::sleep(Duration::from_millis(200));
+
+        // Get the tmux server socket path to set $TMUX correctly.
+        // $TMUX format: /tmp/tmux-1000/default,<server_pid>,<session_id>
+        // We need to query tmux to get the proper socket info.
+        let display_output = Command::new("tmux")
+            .args([
+                "display-message",
+                "-t",
+                &session_name,
+                "-p",
+                "#{socket_path},#{pid},0",
+            ])
+            .output()
+            .expect("tmux display-message should work");
+
+        if !display_output.status.success() {
+            let _ = Command::new("tmux").args(["kill-session", "-t", &session_name]).output();
+            panic!("Failed to get tmux socket info");
+        }
+
+        let tmux_env_value = String::from_utf8_lossy(&display_output.stdout).trim().to_string();
+
+        // Set $TMUX to simulate being inside this session.
+        std::env::set_var("TMUX", &tmux_env_value);
+
+        // Now call start_session with the same session name.
+        let tmux = TmuxMultiplexer::with_session_name(session_name.clone());
+        let opts = WindowOptions {
+            cwd: Some(Path::new("/tmp")),
+            ..Default::default()
+        };
+
+        // This should return immediately without blocking (no attach attempt).
+        let result = tmux.start_session(&session_name, Some(&format!("echo {}", marker)), &opts);
+
+        // Clean up env var.
+        std::env::remove_var("TMUX");
+
+        // Verify it succeeded.
+        assert!(
+            result.is_ok(),
+            "start_session should succeed when already inside target session"
+        );
+
+        // Give the command time to execute.
+        thread::sleep(Duration::from_millis(500));
+
+        // Verify the command was sent by capturing pane content.
+        let pane_target = format!("{}:0.0", session_name);
+        let capture =
+            Command::new("tmux").args(["capture-pane", "-t", &pane_target, "-p"]).output();
+
+        let pane_content = capture
+            .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+            .unwrap_or_default();
+
+        assert!(
+            pane_content.contains(&marker),
+            "Command should have been sent to the current session.\n\
+             Expected marker: {marker}\nPane content:\n{pane_content}"
+        );
+
+        // Clean up.
+        let _ = Command::new("tmux").args(["kill-session", "-t", &session_name]).output();
+    }
+
+    /// Verifies that `start_session` returns immediately when inside ANY
+    /// tmux session, regardless of the session name.
+    #[test]
+    fn test_start_session_inside_different_session() {
+        skip_in_ci!("tmux not available in CI environment");
+
+        let tmux_check = TmuxMultiplexer::with_session_name("dummy".into());
+        if !tmux_check.is_available() {
+            return;
+        }
+
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis();
+        let session_name_1 = format!("test-ss-diff-1-{}", ts);
+        let session_name_2 = format!("test-ss-diff-2-{}", ts);
+
+        // Clean slate.
+        let _ = Command::new("tmux").args(["kill-session", "-t", &session_name_1]).output();
+        let _ = Command::new("tmux").args(["kill-session", "-t", &session_name_2]).output();
+
+        // Create session 1 (the one we're "inside").
+        let create1 = Command::new("tmux")
+            .args(["new-session", "-d", "-s", &session_name_1])
+            .output()
+            .expect("tmux new-session should succeed");
+        assert!(create1.status.success());
+
+        thread::sleep(Duration::from_millis(200));
+
+        // Get socket info for session 1.
+        let display_output = Command::new("tmux")
+            .args([
+                "display-message",
+                "-t",
+                &session_name_1,
+                "-p",
+                "#{socket_path},#{pid},0",
+            ])
+            .output()
+            .expect("tmux display-message should work");
+
+        let tmux_env_value = String::from_utf8_lossy(&display_output.stdout).trim().to_string();
+        std::env::set_var("TMUX", &tmux_env_value);
+
+        // Now call start_session with session_name_2 (different session name).
+        // Since we're inside ANY tmux session, this should return immediately
+        // without creating session_name_2.
+        let tmux = TmuxMultiplexer::with_session_name(session_name_2.clone());
+        let opts = WindowOptions::default();
+
+        let result = tmux.start_session(&session_name_2, Some("echo test"), &opts);
+
+        // Clean up env var first.
+        std::env::remove_var("TMUX");
+
+        // Verify it succeeded and returned immediately.
+        assert!(
+            result.is_ok(),
+            "start_session should succeed and return immediately when inside any tmux session"
+        );
+
+        // Verify that session 2 was NOT created (proving early return).
+        let has_session_2 = Command::new("tmux")
+            .args(["has-session", "-t", &session_name_2])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+
+        // Clean up.
+        let _ = Command::new("tmux").args(["kill-session", "-t", &session_name_1]).output();
+
+        assert!(
+            !has_session_2,
+            "start_session should NOT create a new session when already inside any tmux session"
+        );
     }
 }
 
