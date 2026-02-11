@@ -1807,3 +1807,115 @@ fn test_sandbox_dev_fuse_hidden_without_allow_containers() {
         }
     }
 }
+
+/// Verify that setuid-based escape from the sandbox is impossible (M22 context).
+///
+/// This test documents a key security invariant: because `NO_NEW_PRIVS` is set
+/// and the capability bounding set is empty, there is NO way to escalate
+/// privileges inside the sandbox via traditional Unix mechanisms (sudo, su,
+/// setuid binaries, setcap binaries). Any legitimate privilege escalation
+/// MUST go through the supervisor-mediated escape hatch (M22) which operates
+/// outside the sandbox.
+///
+/// The test verifies three complementary security controls:
+/// 1. `NO_NEW_PRIVS` is active (prevents setuid/setgid transitions)
+/// 2. The capability bounding set is empty (prevents capability acquisition via execve)
+/// 3. `sudo` specifically fails (practical demonstration of the controls)
+///
+/// If any of these checks fail, the supervisor-mediated escape hatch would
+/// not be the only path to privilege escalation, which would be a security
+/// violation.
+///
+/// See: https://man7.org/linux/man-pages/man2/prctl.2.html (PR_SET_NO_NEW_PRIVS)
+/// See: https://man7.org/linux/man-pages/man7/capabilities.7.html
+#[test]
+#[serial_test::file_serial]
+fn test_sandbox_escape_blocked_by_no_new_privs() {
+    // Combined check script that verifies all three privilege-escalation
+    // prevention mechanisms are in place. This documents that the supervisor-
+    // mediated escape hatch (M22) is the ONLY way to run privileged commands
+    // from within the sandbox.
+    let check_script = r#"
+        # 1. Verify NO_NEW_PRIVS is active
+        nnp=$(grep NoNewPrivs /proc/self/status | awk '{print $2}')
+        if [ "$nnp" != "1" ]; then
+            echo "NO_NEW_PRIVS not set: $nnp" >&2
+            exit 1
+        fi
+
+        # 2. Verify capability bounding set is empty
+        capbnd=$(grep CapBnd /proc/self/status | awk '{print $2}')
+        if [ "$capbnd" != "0000000000000000" ]; then
+            echo "CapBnd not empty: $capbnd" >&2
+            exit 1
+        fi
+
+        # 3. Verify sudo fails (if installed)
+        if command -v sudo >/dev/null 2>&1; then
+            if sudo -n true 2>/dev/null; then
+                echo "BREACH: sudo succeeded despite NO_NEW_PRIVS" >&2
+                exit 1
+            fi
+        fi
+
+        # All checks passed: privilege escalation is impossible without the
+        # supervisor-mediated escape hatch (M22).
+        exit 0
+    "#;
+
+    let config = ProcessConfig {
+        command: vec!["sh".to_string(), "-c".to_string(), check_script.to_string()],
+        working_dir: None,
+        env: vec![],
+        tmpfs_size: None,
+        net_isolation: true,
+        allow_internet: false,
+        agentfs_overlay: None,
+        allow_containers: false,
+    };
+
+    let namespace_config = NamespaceConfig {
+        user_ns: true,
+        mount_ns: true,
+        pid_ns: true,
+        uts_ns: false,
+        ipc_ns: false,
+        net_ns: true,
+        time_ns: false,
+        uid_map: None,
+        gid_map: None,
+    };
+
+    let manager = ProcessManager::with_config(config).with_namespace_config(namespace_config);
+    let result = manager.exec_as_pid1();
+
+    match result {
+        Ok(()) => {
+            // Test passed - all privilege escalation mechanisms are blocked.
+            // The supervisor-mediated escape hatch (M22) is the only way to
+            // execute privileged commands from within the sandbox.
+        }
+        Err(e) => {
+            let err_str = format!("{:?}", e);
+            if err_str.contains("EPERM") || err_str.contains("Operation not permitted") {
+                panic!(
+                    "User namespaces not available. Set kernel.unprivileged_userns_clone=1. Error: {}",
+                    e
+                );
+            }
+            if err_str.contains("exited with code 1") {
+                panic!(
+                    "SANDBOX SECURITY FAILURE: Privilege escalation is possible inside \
+                     the sandbox, meaning the supervisor-mediated escape hatch (M22) is \
+                     NOT the only path to elevated privileges. This is a security \
+                     violation: {}",
+                    e
+                );
+            }
+            panic!(
+                "Escape-blocked-by-NO_NEW_PRIVS test failed unexpectedly: {}",
+                e
+            );
+        }
+    }
+}

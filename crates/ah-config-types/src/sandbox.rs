@@ -303,6 +303,28 @@ pub struct SandboxConfig {
     /// Allowlisted executables for mmap when policy is deny-with-allowlist.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mmap_exec_allowlist: Vec<String>,
+
+    /// Allow the supervisor-mediated sandbox escape hatch (M22).
+    ///
+    /// When enabled (`true`), sandboxed processes can request to execute
+    /// commands outside the sandbox via the supervisor protocol. Each escape
+    /// request requires interactive authentication (no passwordless escalation)
+    /// and is fully audited.
+    ///
+    /// When disabled (`false`), all escape requests are immediately denied.
+    ///
+    /// This is necessary because `NO_NEW_PRIVS` (M18) prevents `sudo` and all
+    /// setuid binaries from working inside the sandbox. The escape hatch provides
+    /// a controlled alternative for legitimate privilege escalation needs.
+    ///
+    /// CLI: `--no-escape` (to explicitly disable)
+    /// Env: `AH_SANDBOX_ALLOW_ESCAPE`
+    ///
+    /// Default: true (for interactive sessions)
+    ///
+    /// See: <https://man7.org/linux/man-pages/man2/prctl.2.html> (PR_SET_NO_NEW_PRIVS)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allow_escape: Option<bool>,
 }
 
 impl SandboxConfig {
@@ -349,6 +371,14 @@ impl SandboxConfig {
     /// Get the effective resource limits, using defaults where not configured.
     pub fn effective_limits(&self) -> SandboxLimits {
         self.limits.clone().unwrap_or_default()
+    }
+
+    /// Get the effective allow-escape setting, using the default (true) if not configured.
+    ///
+    /// The escape hatch is enabled by default for interactive sessions, since
+    /// `NO_NEW_PRIVS` blocks `sudo` and all setuid binaries inside the sandbox.
+    pub fn effective_allow_escape(&self) -> bool {
+        self.allow_escape.unwrap_or(true)
     }
 
     /// Effective exec mmap policy (default: allow).
@@ -420,6 +450,9 @@ impl SandboxConfig {
         }
         if !other.mmap_exec_allowlist.is_empty() {
             self.mmap_exec_allowlist = other.mmap_exec_allowlist.clone();
+        }
+        if other.allow_escape.is_some() {
+            self.allow_escape = other.allow_escape;
         }
     }
 
@@ -780,6 +813,7 @@ mod tests {
                 cpu_max: Some("160000 100000".to_string()),
                 io_max: Some("8:0 rbps=1048576".to_string()),
             }),
+            allow_escape: Some(true),
         };
 
         let json = serde_json::to_string_pretty(&config).unwrap();
@@ -798,6 +832,7 @@ mod tests {
         assert!(json.contains("\"memory-high\""));
         assert!(json.contains("\"cpu-max\""));
         assert!(json.contains("\"io-max\""));
+        assert!(json.contains("\"allow-escape\""));
     }
 
     /// Verifies that `SandboxConfig` parses correctly from TOML with kebab-case keys.
@@ -827,5 +862,118 @@ mod tests {
         let limits = config.limits.unwrap();
         assert_eq!(limits.pids_max, Some(2048));
         assert_eq!(limits.memory_max, Some("4G".to_string()));
+    }
+
+    // =========================================================================
+    // allow_escape config tests (M22)
+    // =========================================================================
+
+    /// Verifies that effective_allow_escape defaults to true (interactive sessions).
+    #[test]
+    fn test_allow_escape_default_is_true() {
+        let config = SandboxConfig::default();
+        assert!(
+            config.effective_allow_escape(),
+            "Default allow_escape should be true for interactive sessions"
+        );
+        assert!(
+            config.allow_escape.is_none(),
+            "allow_escape should be None by default (not explicitly set)"
+        );
+    }
+
+    /// Verifies that allow_escape can be explicitly set to false.
+    #[test]
+    fn test_allow_escape_explicit_false() {
+        let config = SandboxConfig {
+            allow_escape: Some(false),
+            ..Default::default()
+        };
+        assert!(
+            !config.effective_allow_escape(),
+            "Explicit false should disable escape"
+        );
+    }
+
+    /// Verifies that allow_escape can be explicitly set to true.
+    #[test]
+    fn test_allow_escape_explicit_true() {
+        let config = SandboxConfig {
+            allow_escape: Some(true),
+            ..Default::default()
+        };
+        assert!(
+            config.effective_allow_escape(),
+            "Explicit true should enable escape"
+        );
+    }
+
+    /// Verifies that merging respects allow_escape from the overlay config.
+    #[test]
+    fn test_allow_escape_merge() {
+        // Base has escape enabled, overlay disables it
+        let mut base = SandboxConfig {
+            allow_escape: Some(true),
+            ..Default::default()
+        };
+        let overlay = SandboxConfig {
+            allow_escape: Some(false),
+            ..Default::default()
+        };
+        base.merge(&overlay);
+        assert_eq!(
+            base.allow_escape,
+            Some(false),
+            "Overlay should override base"
+        );
+
+        // Base has escape disabled, overlay with None should not change it
+        let mut base = SandboxConfig {
+            allow_escape: Some(false),
+            ..Default::default()
+        };
+        let overlay = SandboxConfig::default();
+        base.merge(&overlay);
+        assert_eq!(
+            base.allow_escape,
+            Some(false),
+            "None overlay should not change base"
+        );
+    }
+
+    /// Verifies that allow_escape serializes correctly to JSON and TOML.
+    #[test]
+    fn test_allow_escape_serialization() {
+        let config = SandboxConfig {
+            allow_escape: Some(false),
+            ..Default::default()
+        };
+
+        // JSON round-trip
+        let json = serde_json::to_string(&config).unwrap();
+        assert!(
+            json.contains(r#""allow-escape":false"#),
+            "JSON should use kebab-case: {}",
+            json
+        );
+        let parsed: SandboxConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed.allow_escape, Some(false));
+
+        // TOML round-trip
+        let toml_str = r#"allow-escape = true"#;
+        let parsed: SandboxConfig = toml::from_str(toml_str).unwrap();
+        assert_eq!(parsed.allow_escape, Some(true));
+    }
+
+    /// Verifies that allow_escape=None is omitted from JSON serialization.
+    #[test]
+    fn test_allow_escape_none_omitted_from_json() {
+        let config = SandboxConfig::default();
+        let json = serde_json::to_string(&config).unwrap();
+        assert!(
+            !json.contains("allow-escape"),
+            "None allow_escape should be omitted: {}",
+            json
+        );
     }
 }
