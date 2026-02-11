@@ -164,6 +164,7 @@ async fn main() -> Result<()> {
         Commands::ShowSandboxExecution(args) => args.run().await,
         Commands::Tui(args) => {
             args.run(
+                cli.repo.clone(),
                 cli.fs_snapshots,
                 cli.experimental_features.clone(),
                 &config_result.config,

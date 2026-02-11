@@ -4,6 +4,7 @@
 //! TUI command handling for the CLI
 
 use crate::SubcommandOverrides;
+use crate::repo::resolve_repository_path;
 use ah_core::{
     DefaultWorkspaceTermsEnumerator, MultiplexerChoice, RemoteWorkspaceFilesEnumerator,
     WorkspaceFilesEnumerator, WorkspaceTermsEnumerator, determine_multiplexer_choice,
@@ -372,6 +373,7 @@ impl TuiArgs {
     /// Run the TUI command
     pub async fn run(
         self,
+        repo: Option<String>,
         fs_snapshots: Option<FsSnapshotsType>,
         experimental_features: Option<Vec<ExperimentalFeature>>,
         config: &crate::config::Config,
@@ -385,6 +387,7 @@ impl TuiArgs {
             }) => {
                 // Run dashboard directly
                 let deps = Self::create_dashboard_dependencies(
+                    repo,
                     remote_server.clone(),
                     api_key.clone(),
                     bearer_token.clone(),
@@ -420,7 +423,8 @@ impl TuiArgs {
             }
             None => {
                 // Main TUI command - handle multiplexer session management
-                self.run_with_multiplexer(fs_snapshots, experimental_features, tui_config).await
+                self.run_with_multiplexer(repo, fs_snapshots, experimental_features, tui_config)
+                    .await
             }
         }
     }
@@ -428,6 +432,7 @@ impl TuiArgs {
     /// Run the main TUI command with multiplexer session management
     async fn run_with_multiplexer(
         &self,
+        repo: Option<String>,
         fs_snapshots: Option<FsSnapshotsType>,
         experimental_features: Option<Vec<ExperimentalFeature>>,
         tui_config: TuiConfig,
@@ -455,6 +460,7 @@ impl TuiArgs {
                 // Use the detected multiplexer for task management
                 let multiplexer_type = Some(multiplexer_type.clone());
                 let deps = Self::create_dashboard_dependencies(
+                    repo.clone(),
                     self.remote_server.clone(),
                     self.api_key.clone(),
                     self.bearer_token.clone(),
@@ -471,6 +477,7 @@ impl TuiArgs {
                     "Detected supported terminal environment, launching dashboard directly"
                 );
                 let deps = Self::create_dashboard_dependencies(
+                    repo.clone(),
                     self.remote_server.clone(),
                     self.api_key.clone(),
                     self.bearer_token.clone(),
@@ -486,6 +493,7 @@ impl TuiArgs {
                 // Not in a supported environment, create a multiplexer session
                 let multiplexer = self.create_multiplexer(&tui_config)?;
                 self.create_and_enter_multiplexer_session(
+                    repo,
                     &*multiplexer,
                     fs_snapshots,
                     tui_config.clone(),
@@ -496,6 +504,7 @@ impl TuiArgs {
             (false, _) => {
                 let multiplexer = self.create_multiplexer(&tui_config)?;
                 self.create_and_enter_multiplexer_session(
+                    repo,
                     &*multiplexer,
                     fs_snapshots,
                     tui_config.clone(),
@@ -546,6 +555,7 @@ impl TuiArgs {
     ///   the current terminal. The call blocks until the user detaches.
     async fn create_and_enter_multiplexer_session(
         &self,
+        _repo: Option<String>,
         multiplexer: &dyn Multiplexer,
         _fs_snapshots: FsSnapshotsType,
         _tui_config: TuiConfig,
@@ -645,12 +655,17 @@ impl TuiArgs {
             anyhow::bail!("--remote-server is required when using authentication");
         }
 
-        // Get workspace directory for repository detection
-        let workspace_dir = if let Some(repo_path) = repo {
-            std::path::PathBuf::from(repo_path)
-        } else {
-            std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."))
-        };
+        // Resolve repository path via registry with filesystem fallback
+        // Note: Registry-based resolution is now handled through DatabaseManager,
+        // so we pass None here and fall back to filesystem resolution
+        let workspace_dir = resolve_repository_path(None, repo.as_deref())
+            .await
+            .unwrap_or_else(|_| {
+                // Fallback to filesystem path if resolution fails
+                repo.as_ref().map(std::path::PathBuf::from).unwrap_or_else(|| {
+                    std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."))
+                })
+            });
 
         // Create VcsRepo instance for repository detection
         let vcs_repo = VcsRepo::new(&workspace_dir).unwrap();
@@ -947,7 +962,9 @@ impl TuiArgs {
     }
 
     /// Create TUI dependencies for the dashboard
+    #[allow(clippy::too_many_arguments)]
     async fn create_dashboard_dependencies(
+        repo: Option<String>,
         remote_server: Option<String>,
         api_key: Option<String>,
         bearer_token: Option<String>,
@@ -957,7 +974,7 @@ impl TuiArgs {
         tui_config: ah_tui::tui_config::TuiConfig,
     ) -> Result<TuiDependencies> {
         Self::get_tui_dependencies(
-            None,
+            repo,
             remote_server,
             api_key,
             bearer_token,
