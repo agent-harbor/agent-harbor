@@ -7,9 +7,12 @@
 //! ViewModel fuzz tests and the rendered soak tests can reuse the same
 //! generation and validation logic.
 
+use ah_core::{LogLevel, SessionEvent};
+use ah_domain_types::TaskState;
 use ah_tui::settings::KeyboardOperation;
 use ah_tui::view_model::task_entry::CardFocusElement;
 use ah_tui::view_model::{DashboardFocusState, ModalState, MouseAction, ViewModel};
+use chrono::Utc;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers};
 use proptest::prelude::*;
 
@@ -210,6 +213,84 @@ pub fn arb_adversarial_char() -> impl Strategy<Value = char> {
         // Tab and newline
         Just('\t'),
         Just('\n'),
+    ]
+}
+
+/// Generate a random [`TaskState`] from the subset of states that are
+/// meaningful in `SessionEvent::Status` transitions.
+///
+/// Includes running-family states (Running, Pausing, Paused, Resuming),
+/// stop-family states (Stopping, Stopped), and terminal states (Completed,
+/// Failed, Cancelled). Draft/Queued/Provisioning are omitted because the
+/// dashboard never receives those as session events.
+#[allow(dead_code)]
+pub fn arb_task_state() -> impl Strategy<Value = TaskState> {
+    prop_oneof![
+        Just(TaskState::Running),
+        Just(TaskState::Pausing),
+        Just(TaskState::Paused),
+        Just(TaskState::Resuming),
+        Just(TaskState::Stopping),
+        Just(TaskState::Stopped),
+        Just(TaskState::Completed),
+        Just(TaskState::Failed),
+        Just(TaskState::Cancelled),
+    ]
+}
+
+/// Generate a random short string suitable for log/thought messages in fuzz tests.
+///
+/// Keeps strings small to avoid dominating test runtime with string allocation,
+/// while still exercising multi-byte Unicode, empty strings, and newlines.
+#[allow(dead_code)]
+pub fn arb_short_string() -> impl Strategy<Value = String> {
+    prop_oneof![
+        "[a-zA-Z0-9 ]{0,30}",
+        Just(String::new()),
+        Just("multi\nline\nmessage".to_string()),
+        Just("\u{1F600} emoji log".to_string()),
+    ]
+}
+
+/// Generate a random [`SessionEvent`] suitable for interleaved fuzz tests.
+///
+/// Produces the event types that the dashboard processes during normal
+/// operation: `Status`, `Log` (without tool_execution_id), `Thought`,
+/// and `FileEdit`. Tool-related events (`ToolUse`, `ToolResult`) require
+/// correlated execution IDs and are not included here — they are tested
+/// separately in `event_processing_tests.rs`.
+///
+/// All events use `Utc::now()` for their timestamp since the ViewModel
+/// only uses timestamps for display, not ordering.
+#[allow(dead_code)]
+pub fn arb_session_event() -> impl Strategy<Value = SessionEvent> {
+    prop_oneof![
+        // Status transitions (most impactful — changes card_type)
+        arb_task_state().prop_map(|status| SessionEvent::Status {
+            status,
+            ts: Utc::now(),
+        }),
+        // Log without tool_execution_id (creates AgentThought activity entry)
+        arb_short_string().prop_map(|message| SessionEvent::Log {
+            level: LogLevel::Info,
+            message,
+            tool_execution_id: None,
+            ts: Utc::now(),
+        }),
+        // Thought event (creates AgentThought activity entry)
+        arb_short_string().prop_map(|thought| SessionEvent::Thought {
+            thought,
+            reasoning: None,
+            ts: Utc::now(),
+        }),
+        // FileEdit event (creates AgentEdit activity entry)
+        arb_short_string().prop_map(|desc| SessionEvent::FileEdit {
+            file_path: "src/fuzz_target.rs".to_string(),
+            lines_added: 5,
+            lines_removed: 2,
+            description: if desc.is_empty() { None } else { Some(desc) },
+            ts: Utc::now(),
+        }),
     ]
 }
 
