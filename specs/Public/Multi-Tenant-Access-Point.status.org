@@ -2041,7 +2041,7 @@
         '';
       };
 
-      virtualHosts."api.agent-harbor.io" = {
+      virtualHosts."api.agent-harbor.com" = {
         enableACME = true;
         forceSSL = true;
 

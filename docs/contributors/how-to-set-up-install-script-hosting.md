@@ -1,7 +1,7 @@
 # How to Set Up Install Script Hosting
 
 This guide explains how to host the Agent Harbor install script at
-`install.agentharbor.io` using Cloudflare Pages. The install script provides
+`install.agent-harbor.com` using Cloudflare Pages. The install script provides
 a one-liner for users to install Agent Harbor on Linux and macOS.
 
 **Audience:** Team admins and release engineers setting up the CI/CD pipeline.
@@ -18,10 +18,10 @@ The install script (`scripts/install.sh`) is a shell script that:
 4. Installs Agent Harbor via the native package manager
 
 ```
- User Installation Flow
+  User Installation Flow
 ┌─────────────────────────────────────────────────────────────────────────────┐
 │                                                                             │
-│   curl -fsSL https://install.agentharbor.io | sh                            │
+│   curl -fsSL https://install.agent-harbor.com | sh                            │
 │                         │                                                   │
 │                         ▼                                                   │
 │   ┌─────────────────────────────────────────────────────────────────────┐   │
@@ -43,19 +43,19 @@ The install script (`scripts/install.sh`) is a shell script that:
 └─────────────────────────────────────────────────────────────────────────────┘
 ```
 
-**URL:** `https://install.agentharbor.io`
+**URL:** `https://install.agent-harbor.com`
 
 **Usage:**
 
 ```bash
 # Standard installation
-curl -fsSL https://install.agentharbor.io | sh
+curl -fsSL https://install.agent-harbor.com | sh
 
 # Dry-run mode (preview without making changes)
-curl -fsSL https://install.agentharbor.io | sh -s -- --dry-run
+curl -fsSL https://install.agent-harbor.com | sh -s -- --dry-run
 
 # Show help
-curl -fsSL https://install.agentharbor.io | sh -s -- --help
+curl -fsSL https://install.agent-harbor.com | sh -s -- --help
 ```
 
 ## Prerequisites
@@ -63,7 +63,7 @@ curl -fsSL https://install.agentharbor.io | sh -s -- --help
 | Requirement                    | Notes                                      |
 | ------------------------------ | ------------------------------------------ |
 | Cloudflare account             | Free tier is sufficient                    |
-| Domain managed by Cloudflare   | For custom domain `install.agentharbor.io` |
+| Domain managed by Cloudflare   | For custom domain `install.agent-harbor.com` |
 | GitHub repository admin access | For managing secrets (if using CI deploy)  |
 
 ## Step 1 — Create Cloudflare Pages Project
@@ -111,12 +111,12 @@ EOF
 
 1. In your Pages project, go to **Custom domains** tab
 2. Click **Set up a custom domain**
-3. Enter: `install.agentharbor.io`
+3. Enter: `install.agent-harbor.com`
 4. Click **Continue**
 
 ### DNS Configuration
 
-If your domain (`agentharbor.io`) is managed by Cloudflare:
+If your domain (`agent-harbor.com`) is managed by Cloudflare:
 
 - Cloudflare automatically creates the required CNAME record
 - Click **Activate domain**
@@ -124,7 +124,7 @@ If your domain (`agentharbor.io`) is managed by Cloudflare:
 If using external DNS, add this CNAME record:
 
 ```
-install.agentharbor.io  CNAME  install-agentharbor-io.pages.dev
+install.agent-harbor.com  CNAME  install-agentharbor-io.pages.dev
 ```
 
 Then click **Check DNS** in Cloudflare and **Activate domain** once verified.
@@ -140,7 +140,7 @@ Cloudflare automatically provisions a TLS certificate. This typically takes
 
 ```bash
 # Download the script and check the first few lines
-curl -fsSL https://install.agentharbor.io | head -20
+curl -fsSL https://install.agent-harbor.com | head -20
 ```
 
 Expected output should show the script shebang and header comments:
@@ -155,7 +155,7 @@ Expected output should show the script shebang and header comments:
 ### Test Content-Type Header
 
 ```bash
-curl -I https://install.agentharbor.io 2>&1 | grep -i content-type
+curl -I https://install.agent-harbor.com 2>&1 | grep -i content-type
 ```
 
 Expected: `content-type: text/plain; charset=utf-8`
@@ -163,7 +163,7 @@ Expected: `content-type: text/plain; charset=utf-8`
 ### Test Dry-Run Mode
 
 ```bash
-curl -fsSL https://install.agentharbor.io | sh -s -- --dry-run
+curl -fsSL https://install.agent-harbor.com | sh -s -- --dry-run
 ```
 
 This should show what the script would do without making changes.
@@ -171,7 +171,7 @@ This should show what the script would do without making changes.
 ### Test Help Output
 
 ```bash
-curl -fsSL https://install.agentharbor.io | sh -s -- --help
+curl -fsSL https://install.agent-harbor.com | sh -s -- --help
 ```
 
 ## Step 4 — Set Up Automated Deployment (Optional)
@@ -239,7 +239,7 @@ the install script there instead of Pages.
 1. Go to **R2** > **Create bucket**
 2. Name: `install-agentharbor-io`
 3. Enable public access in Settings
-4. Add custom domain: `install.agentharbor.io`
+4. Add custom domain: `install.agent-harbor.com`
 
 ### Upload Script
 
@@ -287,7 +287,7 @@ rclone copyto scripts/install.sh r2:install-agentharbor-io/index.html \
 
 ```bash
 # Check actual content-type
-curl -I https://install.agentharbor.io
+curl -I https://install.agent-harbor.com
 ```
 
 If showing `text/html`, redeploy with the `_headers` file.
@@ -300,21 +300,21 @@ If showing `text/html`, redeploy with the `_headers` file.
 
 **Solution:**
 
-1. Verify raw script is served: `curl https://install.agentharbor.io | head -1`
+1. Verify raw script is served: `curl https://install.agent-harbor.com | head -1`
    - Should show `#!/bin/sh`, not `<!DOCTYPE html>`
 2. Ensure `index.html` contains only the script, no HTML wrapper
 3. Verify UTF-8 encoding without BOM
 
 ### Custom Domain Not Resolving
 
-**Problem:** DNS lookup fails for `install.agentharbor.io`
+**Problem:** DNS lookup fails for `install.agent-harbor.com`
 
 **Solutions:**
 
 1. Wait for DNS propagation (up to 48 hours, usually minutes)
 2. Verify CNAME record exists:
    ```bash
-   dig install.agentharbor.io CNAME
+   dig install.agent-harbor.com CNAME
    ```
 3. Check for conflicting A/AAAA records
 
@@ -345,7 +345,7 @@ If showing `text/html`, redeploy with the `_headers` file.
 Users piping to shell should verify:
 
 1. The URL uses HTTPS (enforced by Cloudflare)
-2. The domain is correct (`install.agentharbor.io`)
+2. The domain is correct (`install.agent-harbor.com`)
 3. They can use `--dry-run` to preview actions
 
 ### Alternative Installation
@@ -354,7 +354,7 @@ For security-conscious users who prefer not to pipe to shell:
 
 ```bash
 # Download and inspect first
-curl -fsSL https://install.agentharbor.io -o install.sh
+curl -fsSL https://install.agent-harbor.com -o install.sh
 less install.sh  # Review the script
 sh install.sh
 ```

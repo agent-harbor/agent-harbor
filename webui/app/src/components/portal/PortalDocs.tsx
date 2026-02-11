@@ -196,7 +196,7 @@ export function PortalDocs(props: PortalDocsProps) {
                 <CodeExample
                   title="Create Session"
                   language="curl"
-                  code={`curl -X POST https://api.agentharbor.io/v1/sessions \\
+                  code={`curl -X POST https://api.agent-harbor.com/v1/sessions \
   -H "Authorization: Bearer YOUR_API_KEY" \\
   -H "Content-Type: application/json" \\
   -d '{"executor": "claude-code"}'`}
@@ -219,7 +219,7 @@ export function PortalDocs(props: PortalDocsProps) {
                 <CodeExample
                   title="Send Command"
                   language="curl"
-                  code={`curl -X POST https://api.agentharbor.io/v1/sessions/{session_id}/commands \\
+                  code={`curl -X POST https://api.agent-harbor.com/v1/sessions/{session_id}/commands \
   -H "Authorization: Bearer YOUR_API_KEY" \\
   -H "Content-Type: application/json" \\
   -d '{"command": "create a hello world python script"}'`}
