@@ -158,7 +158,8 @@ impl WorkspacePrepareArgs {
                 {
                     tracing::error!("Git provider not available - feature not enabled");
                     anyhow::bail!(
-                        "Git provider not available. Please enable the git feature or use auto"
+                        "Provider 'git' is not available (feature not compiled in). \
+                         Try --fs-snapshots=auto"
                     );
                 }
             }
@@ -172,7 +173,8 @@ impl WorkspacePrepareArgs {
                 {
                     tracing::error!("ZFS provider not available - feature not enabled");
                     anyhow::bail!(
-                        "ZFS provider not available. Please enable the zfs feature or use auto"
+                        "Provider 'zfs' is not available (feature not compiled in). \
+                         Try --fs-snapshots=git or --fs-snapshots=auto"
                     );
                 }
             }
@@ -186,7 +188,8 @@ impl WorkspacePrepareArgs {
                 {
                     tracing::error!("Btrfs provider not available - feature not enabled");
                     anyhow::bail!(
-                        "Btrfs provider not available. Please enable the btrfs feature or use auto"
+                        "Provider 'btrfs' is not available (feature not compiled in). \
+                         Try --fs-snapshots=git or --fs-snapshots=auto"
                     );
                 }
             }
@@ -202,7 +205,8 @@ impl WorkspacePrepareArgs {
                         "AgentFS provider not available - requires Linux with agentfs feature"
                     );
                     anyhow::bail!(
-                        "AgentFS is only available on Linux with the agentfs feature enabled"
+                        "Provider 'agentfs' is only available on Linux with the agentfs feature. \
+                         Try --fs-snapshots=git or --fs-snapshots=auto"
                     );
                 }
             }
@@ -218,7 +222,8 @@ impl WorkspacePrepareArgs {
                         "AgentFS FUSE provider not available - requires Linux with agentfs feature"
                     );
                     anyhow::bail!(
-                        "AgentFS FUSE is only available on Linux with the agentfs feature enabled"
+                        "Provider 'agentfs-fuse' is only available on Linux with the agentfs feature. \
+                         Try --fs-snapshots=git or --fs-snapshots=auto"
                     );
                 }
             }
@@ -227,13 +232,17 @@ impl WorkspacePrepareArgs {
                 {
                     tracing::error!("AgentFS Interpose provider not yet implemented for macOS");
                     anyhow::bail!(
-                        "AgentFS Interpose is not yet implemented. Use 'agentfs' or 'auto' instead."
+                        "Provider 'agentfs-interpose' is not yet implemented. \
+                         Try --fs-snapshots=git or --fs-snapshots=auto"
                     );
                 }
                 #[cfg(not(target_os = "macos"))]
                 {
                     tracing::error!("AgentFS Interpose is only available on macOS");
-                    anyhow::bail!("AgentFS Interpose is only available on macOS");
+                    anyhow::bail!(
+                        "Provider 'agentfs-interpose' is only available on macOS. \
+                         Try --fs-snapshots=git or --fs-snapshots=auto"
+                    );
                 }
             }
             FsSnapshotsType::AgentfsFskit => {
@@ -241,13 +250,17 @@ impl WorkspacePrepareArgs {
                 {
                     tracing::error!("AgentFS FSKit provider not yet implemented for macOS");
                     anyhow::bail!(
-                        "AgentFS FSKit is not yet implemented. Use 'agentfs' or 'auto' instead."
+                        "Provider 'agentfs-fskit' is not yet implemented. \
+                         Try --fs-snapshots=git or --fs-snapshots=auto"
                     );
                 }
                 #[cfg(not(target_os = "macos"))]
                 {
                     tracing::error!("AgentFS FSKit is only available on macOS");
-                    anyhow::bail!("AgentFS FSKit is only available on macOS");
+                    anyhow::bail!(
+                        "Provider 'agentfs-fskit' is only available on macOS. \
+                         Try --fs-snapshots=git or --fs-snapshots=auto"
+                    );
                 }
             }
             FsSnapshotsType::Auto => {
