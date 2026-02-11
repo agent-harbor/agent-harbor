@@ -502,10 +502,11 @@ proptest! {
 // artifacts from cache accumulation over extended use.
 // ---------------------------------------------------------------------------
 
-/// Deterministic long-running soak test that simulates 1000 event-loop
+/// Deterministic long-running soak test that simulates 1200 event-loop
 /// iterations through a single [`ViewCache`], targeting the "artifacts after
 /// extended use" bug report. The cycling pattern exercises draft creation,
-/// text editing, navigation, scrolling, modal open/close, and task deletion.
+/// text editing, navigation, scrolling, modal open/close (Repository, Branch,
+/// LaunchOptions), and task deletion.
 #[test]
 fn soak_rendered_long_session() {
     let theme = Theme::default();
@@ -515,8 +516,8 @@ fn soak_rendered_long_session() {
     // Prime render
     render_and_check(&mut vm, 80, 24, &theme, &mut cache, "long_session prime");
 
-    for i in 0..1000 {
-        let step = i % 20;
+    for i in 0..1200 {
+        let step = i % 24;
         match step {
             // Ctrl+N (create draft)
             0 => {
@@ -584,6 +585,23 @@ fn soak_rendered_long_session() {
             19 => {
                 let key = KeyEvent::new(KeyCode::Up, KeyModifiers::empty());
                 let _ = vm.handle_key_event(key);
+            }
+            // Open BranchSearch modal, type to filter, dismiss
+            20 => {
+                if vm.modal_state == ModalState::None {
+                    vm.open_modal(ModalState::BranchSearch);
+                }
+            }
+            21 => { let _ = vm.handle_char_input('m'); }
+            22 => {
+                let key = KeyEvent::new(KeyCode::Esc, KeyModifiers::empty());
+                let _ = vm.handle_key_event(key);
+            }
+            // Open LaunchOptions modal (via fuzz-safe helper) and dismiss
+            23 => {
+                if vm.modal_state == ModalState::None {
+                    open_modal_fuzz_safe(&mut vm, ModalState::LaunchOptions);
+                }
             }
             _ => unreachable!(),
         }

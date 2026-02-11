@@ -98,43 +98,34 @@ fn draft_modal_mouse_actions_are_ignored_when_existing_task_is_focused() {
 }
 
 #[test]
-fn branch_mouse_action_is_temporarily_disabled_when_draft_is_focused() {
+fn branch_mouse_action_opens_modal_when_draft_is_focused() {
     let (mut log, log_path) = common::create_test_log(
-        "branch_mouse_action_is_temporarily_disabled_when_draft_is_focused",
+        "branch_mouse_action_opens_modal_when_draft_is_focused",
     );
 
     let mut vm = common::build_view_model();
     vm.change_focus(DashboardFocusState::DraftTask(0));
 
-    // Branch modal is still temporarily disabled
+    // Branch modal should open via mouse action
     vm.perform_mouse_action(MouseAction::ActivateBranchModal);
 
     writeln!(log, "focus={:?}", vm.focus_element).expect("write log");
     writeln!(log, "modal_state={:?}", vm.modal_state).expect("write log");
-    writeln!(log, "status={:?}", vm.status_bar.status_message).expect("write log");
     let log_hint = common::format_log_hint(&log_path, &mut log);
 
     assert_eq!(
         vm.modal_state,
-        ModalState::None,
-        "branch mouse action should not open modal while temporarily disabled (log: {})",
-        log_hint
-    );
-    assert_eq!(
-        vm.focus_element,
-        DashboardFocusState::DraftTask(0),
-        "focus should remain on draft while branch modal is disabled (log: {})",
+        ModalState::BranchSearch,
+        "branch mouse action should open BranchSearch modal (log: {})",
         log_hint
     );
     assert!(
-        vm.status_bar
-            .status_message
-            .as_deref()
-            .unwrap_or_default()
-            .contains("temporarily disabled"),
-        "expected disabled status message when clicking disabled branch action (log: {})",
+        vm.active_modal.is_some(),
+        "active_modal should be set after opening branch modal (log: {})",
         log_hint
     );
+
+    println!("OK. Log: {log_hint}");
 }
 
 #[test]
