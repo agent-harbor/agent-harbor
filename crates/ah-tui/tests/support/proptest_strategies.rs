@@ -106,7 +106,7 @@ pub fn arb_modal_state() -> impl Strategy<Value = ModalState> {
         Just(ModalState::ModelSearch),
         Just(ModalState::Settings),
         Just(ModalState::LaunchOptions),
-        // BranchSearch is still temporarily disabled, skip it
+        Just(ModalState::BranchSearch),
     ]
 }
 
@@ -146,6 +146,7 @@ pub fn arb_mouse_action() -> impl Strategy<Value = MouseAction> {
         Just(MouseAction::ActivateModelModal),
         Just(MouseAction::OpenSettings),
         Just(MouseAction::ActivateAdvancedOptionsModal),
+        Just(MouseAction::ActivateBranchModal),
     ]
 }
 
