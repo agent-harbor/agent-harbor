@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: OPERATIONAL: Complete first release setup per docs/Release-Checklist.md (GPG key, R2 buckets, install script hosting); M8/M9: Configure GitHub Secrets and request Apple entitlements; M12: Windows installer; M14: Complete ah webui integration
-  :last_updated: 2026-02-07
-  :current_milestone: M14
+  :next_steps: M17: Add Arch Linux and Alpine package builds via nfpm; M18: Create Alpine/Arch repository infrastructure; M19: Implement install.sh CI verification with PR-specific repos; OPERATIONAL: Complete first release setup per docs/Release-Checklist.md
+  :last_updated: 2026-02-11
+  :current_milestone: M17
   :operational_checklist: [[file:../../docs/Release-Checklist.md][docs/Release-Checklist.md]] - First Release Setup (One-Time)
   :END:
 
@@ -36,6 +36,8 @@
    | REQ-IM7  | Homebrew formula       | macOS         | CLI-only users, developers               |
    | REQ-IM8  | Windows installer      | Windows       | Windows users (future)                   |
    | REQ-IM9  | Nix flake (existing)   | Linux/macOS   | Nix users, development                   |
+   | REQ-IM10 | Arch Linux package     | Linux         | Arch/Manjaro users, rolling release      |
+   | REQ-IM11 | Alpine APK package     | Linux         | Alpine users, container base images      |
 
 ** Package Contents
 
@@ -77,8 +79,10 @@
    | REQ-LNX2  | Repository metadata           | InRelease, Packages.gz (apt); repomd.xml (yum)           |
    | REQ-LNX3  | HTTPS hosting                 | Required for secure package downloads                    |
    | REQ-LNX4  | Install script                | curl -fsSL https://get.agent-harbor.com | sh             |
-   | REQ-LNX5  | Distribution detection        | Ubuntu/Debian vs RHEL/Fedora vs others                   |
+   | REQ-LNX5  | Distribution detection        | Ubuntu/Debian vs RHEL/Fedora vs Arch vs Alpine           |
    | REQ-LNX6  | Automatic updates             | Users should get updates via standard package manager    |
+   | REQ-LNX7  | Alpine APK repository         | APKINDEX.tar.gz metadata for apk package manager         |
+   | REQ-LNX8  | Arch Linux repository         | *.db.tar.gz metadata for pacman package manager          |
 
 ** Testing Requirements
 
@@ -92,6 +96,9 @@
    | REQ-TST6  | Uninstall is clean                   | No orphaned files after removal                     |
    | REQ-TST7  | macOS app launches                   | GUI starts, CLI symlink works                       |
    | REQ-TST8  | Docker container runs                | ~docker run agent-harbor ah --version~              |
+   | REQ-TST9  | Install script CI verification       | Test install.sh with PR-specific temporary repos    |
+   | REQ-TST10 | Arch package installs                | Verify .pkg.tar.zst installs on Arch container      |
+   | REQ-TST11 | Alpine package installs              | Verify .apk installs on Alpine container            |
 
 ** CI/CD Requirements
 
@@ -102,6 +109,8 @@
    | REQ-CI3   | Automated releases            | Tag triggers build + publish                        |
    | REQ-CI4   | Artifact signing              | GPG for Linux, Apple for macOS                      |
    | REQ-CI5   | Release notes generation      | From git history/conventional commits               |
+   | REQ-CI6   | PR package verification       | Build and test packages on every PR, not just tags  |
+   | REQ-CI7   | Install script E2E testing    | Full end-to-end install.sh test with temp repos     |
 
 * Milestones
 
@@ -1962,6 +1971,10 @@
   - [[https://github.com/NixOS/patchelf][patchelf]] - Tool for modifying ELF executables
   - [[https://github.com/rustls/rustls][rustls]] - Pure Rust TLS implementation (OpenSSL alternative)
   - [[https://musl.libc.org/][musl libc]] - Lightweight libc for static linking
+  - [[https://nfpm.goreleaser.com/][nfpm]] - Simple deb, rpm, apk, ipk, and Arch Linux packager
+  - [[https://wiki.archlinux.org/title/Pacman/Package_signing][Arch Linux Package Signing]] - GPG signing for pacman packages
+  - [[https://wiki.alpinelinux.org/wiki/Creating_an_Alpine_package][Creating Alpine Packages]] - APK package format documentation
+  - [[https://wiki.alpinelinux.org/wiki/Abuild_and_Helpers][abuild and Helpers]] - Alpine package building tools
 
 ** M16: Musl Static Build Support
    :PROPERTIES:
@@ -2071,3 +2084,362 @@
     - crates/agentfs-control-cli/src/main.rs - AGENTFS ioctl fix
     - Justfile - Musl build and verification targets
     - scripts/compare-portable-builds.sh - Updated with musl support
+
+** M17: Arch Linux and Alpine Package Builds
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Add support for Arch Linux (.pkg.tar.zst) and Alpine Linux (.apk) package
+   formats using nfpm, which already supports these formats. This expands our
+   distro coverage to include rolling-release distributions and container-optimized
+   distributions.
+
+   *Addresses:* REQ-IM10, REQ-IM11, REQ-TST10, REQ-TST11
+
+*** Deliverables
+    - [ ] Add ~archlinux~ packager to nfpm build script (~scripts/build-lightweight-packages.sh~)
+    - [ ] Add ~apk~ packager to nfpm build script
+    - [ ] Create ~scripts/verify-arch-install.sh~ for Arch container verification
+    - [ ] Create ~scripts/verify-alpine-install.sh~ for Alpine container verification
+    - [ ] Add Arch Linux verification job to CI (~archlinux:latest~)
+    - [ ] Add Alpine verification job to CI (~alpine:latest~, ~alpine:3.19~)
+    - [ ] Update Justfile with ~verify-arch~, ~verify-alpine~ targets
+    - [ ] Update install.sh to support Arch Linux (pacman)
+    - [ ] Update install.sh to fully support Alpine Linux (apk)
+
+*** Verification
+    - test_name: verify_arch_package_builds
+      description: nfpm successfully produces .pkg.tar.zst package
+      status: pending
+
+    - test_name: verify_alpine_package_builds
+      description: nfpm successfully produces .apk package
+      status: pending
+
+    - test_name: e2e_arch_install_container
+      file: scripts/verify-arch-install.sh
+      description: Install .pkg.tar.zst in Arch container, verify ah --version works
+      status: pending
+
+    - test_name: e2e_alpine_install_container
+      file: scripts/verify-alpine-install.sh
+      description: Install .apk in Alpine container, verify ah --version works
+      status: pending
+
+    - test_name: e2e_arch_webui_smoke
+      file: scripts/verify-arch-install.sh
+      description: Verify ah webui serves index.html in Arch container
+      status: pending
+
+    - test_name: e2e_alpine_webui_smoke
+      file: scripts/verify-alpine-install.sh
+      description: Verify ah webui serves index.html in Alpine container
+      status: pending
+
+*** Implementation Details
+    nfpm already supports both formats:
+
+    #+begin_src bash
+    # Build Arch Linux package
+    nfpm package -f packaging/nfpm/agent-harbor.yaml -p archlinux -t dist/
+
+    # Build Alpine APK package
+    nfpm package -f packaging/nfpm/agent-harbor.yaml -p apk -t dist/
+    #+end_src
+
+    *Package format details:*
+
+    | Format    | Extension      | Compression | Package Manager |
+    |-----------+----------------+-------------+-----------------|
+    | Arch      | .pkg.tar.zst   | zstd        | pacman          |
+    | Alpine    | .apk           | gzip        | apk             |
+
+    *Arch Linux specifics:*
+    - Uses PKGBUILD-style metadata
+    - Dependencies specified as package names (e.g., ~fuse3~)
+    - Installed via ~pacman -U package.pkg.tar.zst~
+
+    *Alpine Linux specifics:*
+    - Minimal base image (~5MB), popular for containers
+    - Uses musl libc natively (our musl builds are ideal)
+    - Dependencies specified as package names (e.g., ~fuse3~)
+    - Installed via ~apk add --allow-untrusted package.apk~
+
+*** Key Source Files
+    - scripts/build-lightweight-packages.sh - Add archlinux and apk packagers
+    - scripts/verify-arch-install.sh - Arch container verification (to be created)
+    - scripts/verify-alpine-install.sh - Alpine container verification (to be created)
+    - packaging/nfpm/agent-harbor.yaml - nfpm config (may need format-specific tweaks)
+    - .github/workflows/ci.yml - Add Arch and Alpine verification jobs
+    - scripts/install.sh - Add Arch and Alpine installation paths
+
+** M18: Package Repository Infrastructure for All Formats
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Extend the package repository infrastructure (currently APT and YUM) to include
+   Alpine APK and Arch Linux repositories. This enables users on these distros to
+   install via their native package managers with automatic updates.
+
+   *Addresses:* REQ-LNX7, REQ-LNX8, REQ-LNX6
+
+*** Deliverables
+    - [ ] Create ~scripts/build-alpine-repo.sh~ using ~apk index~ to generate APKINDEX.tar.gz
+    - [ ] Create ~scripts/build-arch-repo.sh~ using ~repo-add~ to generate *.db.tar.gz
+    - [ ] Extend ~scripts/upload-repo-cloudflare.sh~ for Alpine and Arch repos
+    - [ ] Create ~scripts/verify-alpine-repo.sh~ for container-based repo verification
+    - [ ] Create ~scripts/verify-arch-repo.sh~ for container-based repo verification
+    - [ ] Add Justfile targets: ~build-alpine-repo~, ~build-arch-repo~
+    - [ ] Add Justfile targets: ~verify-alpine-repo~, ~verify-arch-repo~
+    - [ ] Configure Cloudflare R2 buckets for apk.agent-harbor.com, arch.agent-harbor.com
+    - [ ] Update install.sh to configure Alpine and Arch repositories
+    - [ ] Document repository URLs and manual installation instructions
+    - [ ] GPG signing for Arch repository packages
+    - [ ] RSA key generation for Alpine APK signing
+
+*** Verification
+    - test_name: e2e_alpine_repo_install
+      file: scripts/verify-alpine-repo.sh
+      description: Add repo, apk update, apk add agent-harbor in Alpine container
+      status: pending
+
+    - test_name: e2e_arch_repo_install
+      file: scripts/verify-arch-repo.sh
+      description: Add repo, pacman -Sy, pacman -S agent-harbor in Arch container
+      status: pending
+
+    - test_name: verify_alpine_repo_signature
+      file: scripts/verify-alpine-repo.sh
+      description: Verify APKINDEX.tar.gz is properly signed with RSA key
+      status: pending
+
+    - test_name: verify_arch_repo_signature
+      file: scripts/verify-arch-repo.sh
+      description: Verify package database and packages are GPG-signed
+      status: pending
+
+*** Implementation Details
+
+    *Repository Tools:*
+
+    | Format  | Metadata Tool     | Metadata Files              | Signing       |
+    |---------+-------------------+-----------------------------+---------------|
+    | APT     | reprepro          | Packages.gz, Release, InRelease | GPG       |
+    | YUM     | createrepo_c      | repodata/repomd.xml         | GPG           |
+    | Alpine  | apk index         | APKINDEX.tar.gz             | RSA key       |
+    | Arch    | repo-add          | *.db.tar.gz, *.files.tar.gz | GPG           |
+
+    *Alpine APK Repository:*
+
+    Alpine uses RSA keys (not GPG) for package signing. The repository structure:
+
+    #+begin_example
+    apk.agent-harbor.com/
+      v3.19/
+        main/
+          x86_64/
+            APKINDEX.tar.gz
+            agent-harbor-*.apk
+      keys/
+        agent-harbor.rsa.pub
+    #+end_example
+
+    Configuration in ~/etc/apk/repositories~:
+    #+begin_src
+    https://apk.agent-harbor.com/v3.19/main
+    #+end_src
+
+    *Arch Linux Repository:*
+
+    Arch uses GPG signing and a simple database format:
+
+    #+begin_example
+    arch.agent-harbor.com/
+      x86_64/
+        agent-harbor.db.tar.gz      # Package database
+        agent-harbor.files.tar.gz   # Files database
+        agent-harbor-*.pkg.tar.zst  # Package files
+        agent-harbor-*.pkg.tar.zst.sig  # GPG signatures
+    #+end_example
+
+    Configuration in ~/etc/pacman.conf~:
+    #+begin_src
+    [agent-harbor]
+    SigLevel = Required DatabaseOptional
+    Server = https://arch.agent-harbor.com/$arch
+    #+end_src
+
+    *Nix tooling:*
+
+    Need to add ~repo-add~ (from Arch's pacman) to the Nix dev shell. Alpine's
+    ~abuild-tools~ provides ~abuild-sign~ for APK signing.
+
+*** Key Source Files
+    - scripts/build-alpine-repo.sh - Alpine repository builder (to be created)
+    - scripts/build-arch-repo.sh - Arch repository builder (to be created)
+    - scripts/upload-repo-cloudflare.sh - Extend for Alpine and Arch
+    - scripts/verify-alpine-repo.sh - Alpine repo verification (to be created)
+    - scripts/verify-arch-repo.sh - Arch repo verification (to be created)
+    - docs/Linux-Repository-Setup.md - Update with Alpine and Arch instructions
+    - .github/workflows/release.yml - Extend build-and-upload-repos job
+
+*** Outstanding Tasks (Operational)
+    - [ ] Generate RSA key pair for Alpine APK signing
+    - [ ] Add Alpine signing key to GitHub Secrets
+    - [ ] Create Cloudflare R2 bucket: apk-agent-harbor
+    - [ ] Create Cloudflare R2 bucket: arch-agent-harbor
+    - [ ] Configure custom domains: apk.agent-harbor.com, arch.agent-harbor.com
+
+** M19: Install Script CI Verification
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Implement end-to-end testing of install.sh in CI using PR-specific temporary
+   package repositories. This ensures the install script works correctly before
+   merging changes, catching issues that would otherwise only surface in production.
+
+   *Addresses:* REQ-TST9, REQ-CI6, REQ-CI7
+
+*** Deliverables
+    - [ ] Add environment variable overrides to install.sh for repository URLs
+          - ~APT_REPO_URL~, ~YUM_REPO_URL~, ~APK_REPO_URL~, ~ARCH_REPO_URL~
+    - [ ] Create ~scripts/build-test-repos.sh~ to generate all repository formats from packages
+    - [ ] Create ~scripts/serve-test-repos.sh~ to start local HTTP server for testing
+    - [ ] Create ~scripts/verify-install-script-e2e.sh~ for full end-to-end verification
+    - [ ] Add CI workflow job: ~verify-install-script~ that runs after package builds
+    - [ ] Test install.sh on Ubuntu, Debian, Fedora, Rocky, Arch, Alpine containers
+    - [ ] Verify ~ah --version~ and ~ah webui~ smoke test after install.sh completes
+    - [ ] Document the testing approach in ~docs/Install-Script-Testing.md~
+
+*** Verification
+    - test_name: e2e_install_script_ubuntu_with_temp_repo
+      file: scripts/verify-install-script-e2e.sh
+      description: Full install.sh test on Ubuntu with PR-specific APT repo
+      status: pending
+
+    - test_name: e2e_install_script_fedora_with_temp_repo
+      file: scripts/verify-install-script-e2e.sh
+      description: Full install.sh test on Fedora with PR-specific YUM repo
+      status: pending
+
+    - test_name: e2e_install_script_arch_with_temp_repo
+      file: scripts/verify-install-script-e2e.sh
+      description: Full install.sh test on Arch with PR-specific pacman repo
+      status: pending
+
+    - test_name: e2e_install_script_alpine_with_temp_repo
+      file: scripts/verify-install-script-e2e.sh
+      description: Full install.sh test on Alpine with PR-specific APK repo
+      status: pending
+
+    - test_name: verify_install_script_url_overrides
+      file: scripts/install.sh
+      description: Verify environment variable URL overrides work correctly
+      status: pending
+
+*** Implementation Details
+
+    *Architecture Overview:*
+
+    #+begin_example
+    ┌─────────────────────────────────────────────────────────────────────┐
+    │                        CI Workflow                                   │
+    ├─────────────────────────────────────────────────────────────────────┤
+    │  1. Build packages (.deb, .rpm, .apk, .pkg.tar.zst)                 │
+    │  2. Generate repository metadata for each format                     │
+    │  3. Upload artifacts (packages + repo metadata)                      │
+    │  4. Start HTTP server serving artifacts                              │
+    │  5. Run install.sh in containers with overridden URLs               │
+    │  6. Verify installation success                                      │
+    └─────────────────────────────────────────────────────────────────────┘
+    #+end_example
+
+    *URL Override Mechanism:*
+
+    install.sh currently has hardcoded URLs:
+    #+begin_src bash
+    APT_REPO_URL="https://apt.agent-harbor.com"
+    YUM_REPO_URL="https://yum.agent-harbor.com"
+    #+end_src
+
+    Change to support overrides:
+    #+begin_src bash
+    APT_REPO_URL="${APT_REPO_URL:-https://apt.agent-harbor.com}"
+    YUM_REPO_URL="${YUM_REPO_URL:-https://yum.agent-harbor.com}"
+    APK_REPO_URL="${APK_REPO_URL:-https://apk.agent-harbor.com}"
+    ARCH_REPO_URL="${ARCH_REPO_URL:-https://arch.agent-harbor.com}"
+    #+end_src
+
+    *CI HTTP Server Approach:*
+
+    Option A (simpler): Use GitHub Actions artifacts + Python HTTP server
+    #+begin_src bash
+    # In CI, after building packages and repos
+    python3 -m http.server 8080 --directory dist/ &
+    HTTP_PID=$!
+
+    # Run container with host network access
+    docker run --network host ubuntu:24.04 bash -c \
+      'APT_REPO_URL=http://localhost:8080/apt curl -fsSL http://localhost:8080/install.sh | sh'
+
+    kill $HTTP_PID
+    #+end_src
+
+    Option B (more isolated): Mount artifacts into container
+    #+begin_src bash
+    # Build repos into dist/
+    docker run -v "$(pwd)/dist:/repos:ro" -v "$(pwd)/scripts:/scripts:ro" \
+      ubuntu:24.04 bash -c '
+        python3 -m http.server 8080 --directory /repos &
+        sleep 1
+        APT_REPO_URL=http://localhost:8080/apt /scripts/install.sh
+      '
+    #+end_src
+
+    *Repository Structure in Artifacts:*
+
+    #+begin_example
+    dist/
+    ├── apt/
+    │   ├── pool/main/a/agent-harbor/*.deb
+    │   ├── dists/stable/Release
+    │   ├── dists/stable/InRelease
+    │   └── dists/stable/main/binary-amd64/Packages.gz
+    ├── yum/
+    │   ├── *.rpm
+    │   └── repodata/
+    ├── apk/
+    │   └── v3.19/main/x86_64/
+    │       ├── APKINDEX.tar.gz
+    │       └── *.apk
+    ├── arch/
+    │   └── x86_64/
+    │       ├── agent-harbor.db.tar.gz
+    │       └── *.pkg.tar.zst
+    └── install.sh  # Copy of scripts/install.sh
+    #+end_example
+
+    *GPG Key Handling:*
+
+    For CI testing, we can either:
+    1. Use unsigned repos with ~--allow-insecure~ flags (simpler for testing)
+    2. Generate ephemeral GPG keys in CI and sign packages (more realistic)
+
+    Recommend option 1 for CI verification (faster), with production repos
+    properly signed.
+
+*** Key Source Files
+    - scripts/install.sh - Add URL override environment variables
+    - scripts/build-test-repos.sh - Generate all repo formats from packages (to be created)
+    - scripts/serve-test-repos.sh - Start HTTP server for testing (to be created)
+    - scripts/verify-install-script-e2e.sh - End-to-end verification (to be created)
+    - .github/workflows/ci.yml - Add verify-install-script job
+    - docs/Install-Script-Testing.md - Document testing approach (to be created)
+
+*** Outstanding Tasks
+    - [ ] Decide on GPG signing approach for CI testing (unsigned vs ephemeral keys)
+    - [ ] Consider caching package builds across CI runs for faster iteration
+    - [ ] Add install.sh to dist/ artifacts for self-contained testing

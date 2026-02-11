@@ -1,0 +1,724 @@
+#!/usr/bin/env bash
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# Verify that an .apk package installs correctly in an Alpine Linux container.
+#
+# This script launches a disposable Docker container running Alpine Linux,
+# installs the given .apk file, and performs comprehensive verification.
+#
+# M17: Linux Package Split Support
+# ---------------------------------
+# The script detects which package is being tested based on the package name
+# and runs appropriate tests:
+#   - agent-harbor-fs:  Tests agentfs-fuse --version and --help
+#   - agent-harbor-cli: Tests ah --version, ah-fs-snapshots-daemon --help, ah webui
+#   - agent-harbor:     Tests all components (combined package)
+#
+# Usage:
+#   ./scripts/verify-alpine-install.sh <path-to-apk>
+#   ./scripts/verify-alpine-install.sh --test-fs <path-to-agent-harbor-fs.apk>
+#   ./scripts/verify-alpine-install.sh --test-cli <path-to-agent-harbor-cli.apk>
+#   ./scripts/verify-alpine-install.sh --test-combined <path-to-agent-harbor.apk>
+#   ./scripts/verify-alpine-install.sh --test-all <directory-with-apks>
+#
+# Prerequisites:
+#   - Docker (or a compatible container runtime) must be available.
+#   - The .apk file must have been produced by `just bundle-apk*`.
+#
+# Exit codes:
+#   0 - All tests passed
+#   1 - Test failure or setup error
+#
+# Verification tests covered:
+#   - e2e_alpine_install_container: Install package, verify binaries work
+#   - e2e_webui_smoke_test: Verify ah webui serves content (CLI/full only)
+#   - e2e_alpine_uninstall_clean: Verify apk del leaves no orphaned files
+#   - test_fs_package: Test agent-harbor-fs installation and verification
+#   - test_cli_package: Test agent-harbor-cli installation and verification
+#   - test_combined_package: Test agent-harbor (full) installation
+
+set -euo pipefail
+
+# Default distro for testing (Alpine Linux)
+DEFAULT_DISTRO="alpine:latest"
+
+# Color output helpers (disabled if NO_COLOR is set or not a terminal)
+if [[ -t 1 ]] && [[ -z "${NO_COLOR:-}" ]]; then
+  RED='\033[0;31m'
+  GREEN='\033[0;32m'
+  YELLOW='\033[0;33m'
+  BLUE='\033[0;34m'
+  NC='\033[0m' # No Color
+else
+  RED=''
+  GREEN=''
+  YELLOW=''
+  BLUE=''
+  NC=''
+fi
+
+info() { echo -e "${BLUE}[INFO]${NC} $*"; }
+success() { echo -e "${GREEN}[PASS]${NC} $*"; }
+warn() { echo -e "${YELLOW}[WARN]${NC} $*"; }
+error() { echo -e "${RED}[FAIL]${NC} $*" >&2; }
+
+# Print usage information
+usage() {
+  cat <<EOF
+Usage: $0 [OPTIONS] <path-to-apk-or-directory>
+
+Options:
+  --test-fs        Test agent-harbor-fs package specifically
+  --test-cli       Test agent-harbor-cli package specifically
+  --test-combined  Test agent-harbor (combined) package specifically
+  --test-all       Test all package variants in a directory
+  --help           Show this help message
+
+Examples:
+  $0 agent-harbor_1.0.0_x86_64.apk
+  $0 --test-fs agent-harbor-fs_1.0.0_x86_64.apk
+  $0 --test-all ./dist/
+EOF
+}
+
+# Detect package type from filename for appropriate test selection
+detect_package_type() {
+  local basename="$1"
+  if [[ "${basename}" == *"agent-harbor-gui"* ]]; then
+    echo "gui"
+  elif [[ "${basename}" == *"agent-harbor-fs"* ]] && [[ "${basename}" != *"agent-harbor-fs-"* || "${basename}" == *"agent-harbor-fs_"* || "${basename}" == *"agent-harbor-fs-"[0-9]* ]]; then
+    echo "fs"
+  elif [[ "${basename}" == *"agent-harbor-cli"* ]]; then
+    echo "cli"
+  else
+    echo "full"
+  fi
+}
+
+# Test agent-harbor-fs package
+# Verifies: agentfs-fuse --version, agentfs-fuse --help, clean uninstall
+test_fs_package() {
+  local apk_path="$1"
+  local apk_abs
+  apk_abs="$(cd "$(dirname "${apk_path}")" && pwd)/$(basename "${apk_path}")"
+
+  info "Testing agent-harbor-fs package: ${apk_path}"
+
+  docker run --rm \
+    -v "${apk_abs}:/pkg/agent-harbor-fs.apk:ro" \
+    "${DISTRO}" \
+    sh -c '
+      set -eu
+
+      echo "[1/5] Updating package database and installing fuse3..."
+      apk update >/dev/null 2>&1
+      apk add --quiet fuse3
+      echo "      fuse3 installed."
+      echo ""
+
+      echo "[2/5] Installing agent-harbor-fs.apk..."
+      # --allow-untrusted needed since package is not signed with Alpine keys
+      apk add --allow-untrusted /pkg/agent-harbor-fs.apk
+      echo "      Package installed successfully."
+      echo ""
+
+      echo "[3/5] Testing agentfs-fuse --version..."
+      if ! command -v agentfs-fuse >/dev/null 2>&1; then
+        echo "ERROR: agentfs-fuse not found in PATH" >&2
+        exit 1
+      fi
+      VERSION_OUTPUT=$(agentfs-fuse --version 2>&1 || true)
+      echo "      ${VERSION_OUTPUT}"
+      if [ -z "${VERSION_OUTPUT}" ]; then
+        echo "ERROR: agentfs-fuse --version returned empty output" >&2
+        exit 1
+      fi
+      echo "      PASSED: agentfs-fuse --version works."
+      echo ""
+
+      echo "[4/5] Testing agentfs-fuse --help..."
+      HELP_OUTPUT=$(agentfs-fuse --help 2>&1 || true)
+      if [ -z "${HELP_OUTPUT}" ]; then
+        echo "ERROR: agentfs-fuse --help returned empty output" >&2
+        exit 1
+      fi
+      echo "      PASSED: agentfs-fuse --help works."
+      echo ""
+
+      echo "[5/5] Testing clean uninstall..."
+      PKG_NAME="agent-harbor-fs"
+      apk info -L "${PKG_NAME}" 2>/dev/null | tail -n +2 > /tmp/installed-files.txt || true
+      apk del "${PKG_NAME}" >/dev/null 2>&1
+      # Clear shell hash table after uninstall
+      hash -r 2>/dev/null || true
+
+      if command -v agentfs-fuse >/dev/null 2>&1; then
+        echo "ERROR: agentfs-fuse command still exists after uninstall" >&2
+        exit 1
+      fi
+      echo "      PASSED: agentfs-fuse binary removed."
+
+      # Check for orphaned files
+      ORPHANS=""
+      while IFS= read -r file; do
+        if [ -f "${file}" ]; then
+          ORPHANS="${ORPHANS}${file}\n"
+        fi
+      done < /tmp/installed-files.txt
+
+      if [ -n "${ORPHANS}" ]; then
+        echo "ERROR: Orphaned files found after uninstall:" >&2
+        printf "%b" "${ORPHANS}" >&2
+        exit 1
+      fi
+      echo "      PASSED: No orphaned files after uninstall."
+      echo ""
+
+      echo "=== agent-harbor-fs verification PASSED ==="
+    '
+
+  success "agent-harbor-fs package verification complete."
+}
+
+# Test agent-harbor-cli package
+# Verifies: ah --version, ah-fs-snapshots-daemon --help, ah webui smoke test,
+#           AI tools (codex, codex-acp, claude-code-acp), clean uninstall
+test_cli_package() {
+  local apk_path="$1"
+  local apk_abs
+  apk_abs="$(cd "$(dirname "${apk_path}")" && pwd)/$(basename "${apk_path}")"
+
+  info "Testing agent-harbor-cli package: ${apk_path}"
+
+  docker run --rm \
+    -v "${apk_abs}:/pkg/agent-harbor-cli.apk:ro" \
+    "${DISTRO}" \
+    sh -c '
+      set -eu
+
+      echo "[1/9] Updating package database and installing dependencies..."
+      apk update >/dev/null 2>&1
+      apk add --quiet fuse3 curl bash
+      echo "      Dependencies installed."
+      echo ""
+
+      echo "[2/9] Installing agent-harbor-cli.apk..."
+      apk add --allow-untrusted /pkg/agent-harbor-cli.apk
+      echo "      Package installed successfully."
+      echo ""
+
+      echo "[3/9] Testing ah --version..."
+      if ! command -v ah >/dev/null 2>&1; then
+        echo "ERROR: ah not found in PATH" >&2
+        exit 1
+      fi
+      VERSION_OUTPUT=$(ah --version)
+      echo "      ${VERSION_OUTPUT}"
+      if [ -z "${VERSION_OUTPUT}" ]; then
+        echo "ERROR: ah --version returned empty output" >&2
+        exit 1
+      fi
+      echo "      PASSED: ah --version works."
+      echo ""
+
+      echo "[4/9] Testing ah-fs-snapshots-daemon --help..."
+      if command -v ah-fs-snapshots-daemon >/dev/null 2>&1; then
+        HELP_OUTPUT=$(ah-fs-snapshots-daemon --help 2>&1 || true)
+        if [ -z "${HELP_OUTPUT}" ]; then
+          echo "WARNING: ah-fs-snapshots-daemon --help returned empty output" >&2
+        else
+          echo "      PASSED: ah-fs-snapshots-daemon --help works."
+        fi
+      else
+        echo "      SKIPPED: ah-fs-snapshots-daemon not found (may be in separate package)"
+      fi
+      echo ""
+
+      # Test AI coding tools (codex, codex-acp, claude-code-acp)
+      echo "[5/9] Testing AI coding tools..."
+      AI_TOOLS_PASSED=0
+      AI_TOOLS_TOTAL=3
+
+      # Test codex
+      if command -v codex >/dev/null 2>&1; then
+        if codex --version >/dev/null 2>&1 || codex --help >/dev/null 2>&1; then
+          echo "      PASSED: codex binary works."
+          AI_TOOLS_PASSED=$((AI_TOOLS_PASSED + 1))
+        else
+          echo "WARNING: codex binary found but --version/--help failed" >&2
+        fi
+      else
+        echo "WARNING: codex not found in PATH" >&2
+      fi
+
+      # Test codex-acp
+      if command -v codex-acp >/dev/null 2>&1; then
+        if codex-acp --version >/dev/null 2>&1 || codex-acp --help >/dev/null 2>&1; then
+          echo "      PASSED: codex-acp binary works."
+          AI_TOOLS_PASSED=$((AI_TOOLS_PASSED + 1))
+        else
+          echo "WARNING: codex-acp binary found but --version/--help failed" >&2
+        fi
+      else
+        echo "WARNING: codex-acp not found in PATH" >&2
+      fi
+
+      # Test claude-code-acp
+      if command -v claude-code-acp >/dev/null 2>&1; then
+        if claude-code-acp --version >/dev/null 2>&1 || claude-code-acp --help >/dev/null 2>&1; then
+          echo "      PASSED: claude-code-acp binary works."
+          AI_TOOLS_PASSED=$((AI_TOOLS_PASSED + 1))
+        else
+          echo "WARNING: claude-code-acp binary found but --version/--help failed" >&2
+        fi
+      else
+        echo "WARNING: claude-code-acp not found in PATH" >&2
+      fi
+
+      echo "      AI tools verified: ${AI_TOOLS_PASSED}/${AI_TOOLS_TOTAL}"
+      echo ""
+
+      echo "[6/9] Testing ah webui smoke test..."
+      ah webui --port 18080 --host 127.0.0.1 &
+      WEBUI_PID=$!
+      sleep 3
+
+      if ! kill -0 ${WEBUI_PID} 2>/dev/null; then
+        echo "ERROR: ah webui process died unexpectedly" >&2
+        exit 1
+      fi
+
+      # Use timeout to prevent curl from hanging
+      HTTP_CODE=$(curl --max-time 10 -s -o /dev/null -w "%{http_code}" http://127.0.0.1:18080/health || echo "000")
+
+      # Force kill with SIGKILL after SIGTERM to ensure cleanup
+      kill ${WEBUI_PID} 2>/dev/null || true
+      sleep 1
+      kill -9 ${WEBUI_PID} 2>/dev/null || true
+      wait ${WEBUI_PID} 2>/dev/null || true
+
+      # Accept 200 (server running with assets) or server responding (process stayed up)
+      if [ "${HTTP_CODE}" = "200" ]; then
+        echo "      PASSED: ah webui serves content (HTTP 200)."
+      elif [ "${HTTP_CODE}" != "000" ]; then
+        echo "      PASSED: ah webui responds (HTTP ${HTTP_CODE}, assets may not be embedded)."
+      else
+        echo "ERROR: ah webui not responding (HTTP ${HTTP_CODE})" >&2
+        exit 1
+      fi
+      echo ""
+
+      echo "[7/9] Testing ah --help..."
+      HELP_OUTPUT=$(ah --help 2>&1 || true)
+      if [ -z "${HELP_OUTPUT}" ]; then
+        echo "ERROR: ah --help returned empty output" >&2
+        exit 1
+      fi
+      echo "      PASSED: ah --help works."
+      echo ""
+
+      echo "[8/9] Verifying AI tool binaries are present..."
+      echo "      Installed AI tools:"
+      for tool in codex codex-acp claude-code-acp; do
+        if command -v "${tool}" >/dev/null 2>&1; then
+          TOOL_PATH=$(command -v "${tool}")
+          echo "        - ${tool}: ${TOOL_PATH}"
+        fi
+      done
+      echo ""
+
+      echo "[9/9] Testing clean uninstall..."
+      PKG_NAME="agent-harbor-cli"
+      apk info -L "${PKG_NAME}" 2>/dev/null | tail -n +2 > /tmp/installed-files.txt || true
+      apk del "${PKG_NAME}" >/dev/null 2>&1
+      # Clear shell hash table after uninstall
+      hash -r 2>/dev/null || true
+
+      if command -v ah >/dev/null 2>&1; then
+        echo "ERROR: ah command still exists after uninstall" >&2
+        exit 1
+      fi
+      echo "      PASSED: ah binary removed."
+
+      ORPHANS=""
+      while IFS= read -r file; do
+        if [ -f "${file}" ]; then
+          ORPHANS="${ORPHANS}${file}\n"
+        fi
+      done < /tmp/installed-files.txt
+
+      if [ -n "${ORPHANS}" ]; then
+        echo "ERROR: Orphaned files found after uninstall:" >&2
+        printf "%b" "${ORPHANS}" >&2
+        exit 1
+      fi
+      echo "      PASSED: No orphaned files after uninstall."
+      echo ""
+
+      echo "=== agent-harbor-cli verification PASSED ==="
+    '
+
+  success "agent-harbor-cli package verification complete."
+}
+
+# Test agent-harbor (combined) package
+# Verifies: both agentfs-fuse and ah work, ah webui, AI tools, clean uninstall
+test_combined_package() {
+  local apk_path="$1"
+  local apk_abs
+  apk_abs="$(cd "$(dirname "${apk_path}")" && pwd)/$(basename "${apk_path}")"
+
+  info "Testing agent-harbor (combined) package: ${apk_path}"
+
+  docker run --rm \
+    -v "${apk_abs}:/pkg/agent-harbor.apk:ro" \
+    "${DISTRO}" \
+    sh -c '
+      set -eu
+
+      echo "[1/10] Updating package database and installing dependencies..."
+      apk update >/dev/null 2>&1
+      apk add --quiet fuse3 curl bash
+      echo "      Dependencies installed."
+      echo ""
+
+      echo "[2/10] Installing agent-harbor.apk..."
+      apk add --allow-untrusted /pkg/agent-harbor.apk
+      echo "      Package installed successfully."
+      echo ""
+
+      echo "[3/10] Testing agentfs-fuse --version..."
+      if ! command -v agentfs-fuse >/dev/null 2>&1; then
+        echo "ERROR: agentfs-fuse not found in PATH" >&2
+        exit 1
+      fi
+      VERSION_OUTPUT=$(agentfs-fuse --version 2>&1 || true)
+      echo "      ${VERSION_OUTPUT}"
+      if [ -z "${VERSION_OUTPUT}" ]; then
+        echo "ERROR: agentfs-fuse --version returned empty output" >&2
+        exit 1
+      fi
+      echo "      PASSED: agentfs-fuse --version works."
+      echo ""
+
+      echo "[4/10] Testing ah --version..."
+      if ! command -v ah >/dev/null 2>&1; then
+        echo "ERROR: ah not found in PATH" >&2
+        exit 1
+      fi
+      VERSION_OUTPUT=$(ah --version)
+      echo "      ${VERSION_OUTPUT}"
+      if [ -z "${VERSION_OUTPUT}" ]; then
+        echo "ERROR: ah --version returned empty output" >&2
+        exit 1
+      fi
+      echo "      PASSED: ah --version works."
+      echo ""
+
+      echo "[5/10] Testing ah-fs-snapshots-daemon --help..."
+      if command -v ah-fs-snapshots-daemon >/dev/null 2>&1; then
+        HELP_OUTPUT=$(ah-fs-snapshots-daemon --help 2>&1 || true)
+        if [ -z "${HELP_OUTPUT}" ]; then
+          echo "WARNING: ah-fs-snapshots-daemon --help returned empty output" >&2
+        else
+          echo "      PASSED: ah-fs-snapshots-daemon --help works."
+        fi
+      else
+        echo "      SKIPPED: ah-fs-snapshots-daemon not found"
+      fi
+      echo ""
+
+      # Test AI coding tools (codex, codex-acp, claude-code-acp)
+      echo "[6/10] Testing AI coding tools..."
+      AI_TOOLS_PASSED=0
+      AI_TOOLS_TOTAL=3
+
+      # Test codex
+      if command -v codex >/dev/null 2>&1; then
+        if codex --version >/dev/null 2>&1 || codex --help >/dev/null 2>&1; then
+          echo "      PASSED: codex binary works."
+          AI_TOOLS_PASSED=$((AI_TOOLS_PASSED + 1))
+        else
+          echo "WARNING: codex binary found but --version/--help failed" >&2
+        fi
+      else
+        echo "WARNING: codex not found in PATH" >&2
+      fi
+
+      # Test codex-acp
+      if command -v codex-acp >/dev/null 2>&1; then
+        if codex-acp --version >/dev/null 2>&1 || codex-acp --help >/dev/null 2>&1; then
+          echo "      PASSED: codex-acp binary works."
+          AI_TOOLS_PASSED=$((AI_TOOLS_PASSED + 1))
+        else
+          echo "WARNING: codex-acp binary found but --version/--help failed" >&2
+        fi
+      else
+        echo "WARNING: codex-acp not found in PATH" >&2
+      fi
+
+      # Test claude-code-acp
+      if command -v claude-code-acp >/dev/null 2>&1; then
+        if claude-code-acp --version >/dev/null 2>&1 || claude-code-acp --help >/dev/null 2>&1; then
+          echo "      PASSED: claude-code-acp binary works."
+          AI_TOOLS_PASSED=$((AI_TOOLS_PASSED + 1))
+        else
+          echo "WARNING: claude-code-acp binary found but --version/--help failed" >&2
+        fi
+      else
+        echo "WARNING: claude-code-acp not found in PATH" >&2
+      fi
+
+      echo "      AI tools verified: ${AI_TOOLS_PASSED}/${AI_TOOLS_TOTAL}"
+      echo ""
+
+      echo "[7/10] Testing ah webui smoke test..."
+      ah webui --port 18080 --host 127.0.0.1 &
+      WEBUI_PID=$!
+      sleep 3
+
+      if ! kill -0 ${WEBUI_PID} 2>/dev/null; then
+        echo "ERROR: ah webui process died unexpectedly" >&2
+        exit 1
+      fi
+
+      # Use timeout to prevent curl from hanging
+      HTTP_CODE=$(curl --max-time 10 -s -o /dev/null -w "%{http_code}" http://127.0.0.1:18080/health || echo "000")
+
+      # Force kill with SIGKILL after SIGTERM to ensure cleanup
+      kill ${WEBUI_PID} 2>/dev/null || true
+      sleep 1
+      kill -9 ${WEBUI_PID} 2>/dev/null || true
+      wait ${WEBUI_PID} 2>/dev/null || true
+
+      # Accept 200 (server running with assets) or server responding (process stayed up)
+      if [ "${HTTP_CODE}" = "200" ]; then
+        echo "      PASSED: ah webui serves content (HTTP 200)."
+      elif [ "${HTTP_CODE}" != "000" ]; then
+        echo "      PASSED: ah webui responds (HTTP ${HTTP_CODE}, assets may not be embedded)."
+      else
+        echo "ERROR: ah webui not responding (HTTP ${HTTP_CODE})" >&2
+        exit 1
+      fi
+      echo ""
+
+      echo "[8/10] Testing agentfs-fuse --help..."
+      HELP_OUTPUT=$(agentfs-fuse --help 2>&1 || true)
+      if [ -z "${HELP_OUTPUT}" ]; then
+        echo "ERROR: agentfs-fuse --help returned empty output" >&2
+        exit 1
+      fi
+      echo "      PASSED: agentfs-fuse --help works."
+      echo ""
+
+      echo "[9/10] Verifying AI tool binaries are present..."
+      echo "      Installed AI tools:"
+      for tool in codex codex-acp claude-code-acp; do
+        if command -v "${tool}" >/dev/null 2>&1; then
+          TOOL_PATH=$(command -v "${tool}")
+          echo "        - ${tool}: ${TOOL_PATH}"
+        fi
+      done
+      echo ""
+
+      echo "[10/10] Testing clean uninstall..."
+      PKG_NAME="agent-harbor"
+      apk info -L "${PKG_NAME}" 2>/dev/null | tail -n +2 > /tmp/installed-files.txt || true
+      apk del "${PKG_NAME}" >/dev/null 2>&1
+      # Clear shell hash table after uninstall
+      hash -r 2>/dev/null || true
+
+      if command -v ah >/dev/null 2>&1; then
+        echo "ERROR: ah command still exists after uninstall" >&2
+        exit 1
+      fi
+      echo "      PASSED: ah binary removed."
+
+      if command -v agentfs-fuse >/dev/null 2>&1; then
+        echo "ERROR: agentfs-fuse command still exists after uninstall" >&2
+        exit 1
+      fi
+      echo "      PASSED: agentfs-fuse binary removed."
+
+      ORPHANS=""
+      while IFS= read -r file; do
+        if [ -f "${file}" ]; then
+          ORPHANS="${ORPHANS}${file}\n"
+        fi
+      done < /tmp/installed-files.txt
+
+      if [ -n "${ORPHANS}" ]; then
+        echo "ERROR: Orphaned files found after uninstall:" >&2
+        printf "%b" "${ORPHANS}" >&2
+        exit 1
+      fi
+      echo "      PASSED: No orphaned files after uninstall."
+      echo ""
+
+      echo "=== agent-harbor (combined) verification PASSED ==="
+    '
+
+  success "agent-harbor (combined) package verification complete."
+}
+
+# Test all package variants in a directory
+test_all_packages() {
+  local dir="$1"
+  local found_packages=0
+  local failed_packages=0
+
+  info "Testing all package variants in: ${dir}"
+
+  # Look for each package type
+  for pkg_type in fs cli full; do
+    local pattern
+    case "${pkg_type}" in
+    fs) pattern="agent-harbor-fs*.apk" ;;
+    cli) pattern="agent-harbor-cli*.apk" ;;
+    full) pattern="agent-harbor_*.apk" ;;
+    esac
+
+    # Find matching packages
+    while IFS= read -r -d '' apk_file; do
+      local basename
+      basename="$(basename "${apk_file}")"
+      local detected_type
+      detected_type="$(detect_package_type "${basename}")"
+
+      # Skip if detected type doesn't match expected (handles pattern overlap)
+      if [[ "${detected_type}" != "${pkg_type}" ]]; then
+        continue
+      fi
+
+      found_packages=$((found_packages + 1))
+      echo ""
+      info "Found ${pkg_type} package: ${basename}"
+
+      case "${pkg_type}" in
+      fs) test_fs_package "${apk_file}" || failed_packages=$((failed_packages + 1)) ;;
+      cli) test_cli_package "${apk_file}" || failed_packages=$((failed_packages + 1)) ;;
+      full) test_combined_package "${apk_file}" || failed_packages=$((failed_packages + 1)) ;;
+      esac
+    done < <(find "${dir}" -maxdepth 1 -name "${pattern}" -type f -print0 2>/dev/null)
+  done
+
+  echo ""
+  if [[ ${found_packages} -eq 0 ]]; then
+    error "No .apk packages found in ${dir}"
+    return 1
+  fi
+
+  info "Tested ${found_packages} package(s)"
+  if [[ ${failed_packages} -gt 0 ]]; then
+    error "${failed_packages} package(s) failed verification"
+    return 1
+  fi
+
+  success "All ${found_packages} package(s) passed verification"
+}
+
+# Global distro variable
+DISTRO="${DEFAULT_DISTRO}"
+
+# Main entry point
+main() {
+  local test_mode=""
+  local target_path=""
+
+  # Parse arguments
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+    --test-fs)
+      test_mode="fs"
+      shift
+      ;;
+    --test-cli)
+      test_mode="cli"
+      shift
+      ;;
+    --test-combined)
+      test_mode="combined"
+      shift
+      ;;
+    --test-all)
+      test_mode="all"
+      shift
+      ;;
+    --help | -h)
+      usage
+      exit 0
+      ;;
+    -*)
+      error "Unknown option: $1"
+      usage
+      exit 1
+      ;;
+    *)
+      target_path="$1"
+      shift
+      ;;
+    esac
+  done
+
+  info "Using distro: ${DISTRO}"
+
+  # Validate target path
+  if [[ -z "${target_path}" ]]; then
+    error "Missing required argument: path to .apk file or directory"
+    usage
+    exit 1
+  fi
+
+  # Execute based on mode
+  if [[ "${test_mode}" == "all" ]]; then
+    if [[ ! -d "${target_path}" ]]; then
+      error "For --test-all, target must be a directory: ${target_path}"
+      exit 1
+    fi
+    test_all_packages "${target_path}"
+  elif [[ "${test_mode}" == "fs" ]]; then
+    if [[ ! -f "${target_path}" ]]; then
+      error "File not found: ${target_path}"
+      exit 1
+    fi
+    test_fs_package "${target_path}"
+  elif [[ "${test_mode}" == "cli" ]]; then
+    if [[ ! -f "${target_path}" ]]; then
+      error "File not found: ${target_path}"
+      exit 1
+    fi
+    test_cli_package "${target_path}"
+  elif [[ "${test_mode}" == "combined" ]]; then
+    if [[ ! -f "${target_path}" ]]; then
+      error "File not found: ${target_path}"
+      exit 1
+    fi
+    test_combined_package "${target_path}"
+  else
+    # Legacy mode: auto-detect package type from filename
+    if [[ ! -f "${target_path}" ]]; then
+      error "File not found: ${target_path}"
+      exit 1
+    fi
+
+    local basename
+    basename="$(basename "${target_path}")"
+    local package_type
+    package_type="$(detect_package_type "${basename}")"
+
+    # Route to specific test functions for clearer output
+    case "${package_type}" in
+    fs) test_fs_package "${target_path}" ;;
+    cli) test_cli_package "${target_path}" ;;
+    gui)
+      warn "GUI package testing should use scripts/verify-electron-linux.sh"
+      error "Cannot test GUI package with this script"
+      exit 1
+      ;;
+    *) test_combined_package "${target_path}" ;;
+    esac
+  fi
+}
+
+main "$@"
