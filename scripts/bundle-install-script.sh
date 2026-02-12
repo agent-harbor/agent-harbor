@@ -127,6 +127,10 @@ PACKAGE_VARIANT="${PACKAGE_VARIANT:-agent-harbor}"
 INSTALL_MODE="${INSTALL_MODE:-auto}"
 VERBOSE="${VERBOSE:-false}"
 
+# Export NO_CONFIRM so it's picked up by confirm_danger()
+NO_CONFIRM="${NO_CONFIRM:-false}"
+export NO_CONFIRM
+
 # Debug logging
 debug() {
   if [[ "$VERBOSE" == "true" ]]; then
@@ -163,8 +167,14 @@ Options:
   --auto              Auto-detect best method (default: prefer native)
   --variant NAME      Package variant (agent-harbor, agent-harbor-cli, agent-harbor-fs)
   --version VERSION   Specific version to install (default: latest)
+  --yes, -y           Skip confirmation prompts (same as --no-confirm)
+  --no-confirm        Skip confirmation prompts (for automation)
   --verbose           Enable verbose debug output
   -h, --help          Show this help message
+
+Environment Variables:
+  NO_CONFIRM=true     Same as --yes / --no-confirm
+  NO_COLOR=true       Disable colored output
 EOF
 }
 
@@ -176,6 +186,8 @@ parse_args() {
     --auto) INSTALL_MODE="auto"; shift ;;
     --variant) PACKAGE_VARIANT="$2"; shift 2 ;;
     --version) VERSION="$2"; shift 2 ;;
+    --yes|-y) NO_CONFIRM="true"; shift ;;
+    --no-confirm) NO_CONFIRM="true"; shift ;;
     --verbose) VERBOSE="true"; shift ;;
     -h|--help) usage; exit 0 ;;
     *) die "Unknown option: $1" ;;
@@ -238,7 +250,9 @@ main() {
   check_existing_installation || return 0
 
   print_banner
-  info "Mode: $INSTALL_MODE | Version: $VERSION | Variant: $PACKAGE_VARIANT"
+  local confirm_status="yes"
+  [[ "$NO_CONFIRM" == "true" ]] && confirm_status="no"
+  info "Mode: $INSTALL_MODE | Version: $VERSION | Variant: $PACKAGE_VARIANT | Confirm: $confirm_status"
 
   case "$INSTALL_MODE" in
     nix) try_nix_install || die "Nix install failed" ;;

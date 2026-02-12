@@ -81,6 +81,96 @@ step() {
 }
 
 # ============================================================================
+# Confirmation for dangerous commands
+# ============================================================================
+
+# Check if running in non-interactive mode (piped or non-TTY)
+# Returns 0 if non-interactive, 1 if interactive
+is_non_interactive() {
+  # Not a TTY, or we can't read from stdin
+  if [[ ! -t 0 ]] || [[ ! -t 1 ]]; then
+    return 0
+  fi
+  return 1
+}
+
+# Confirm a dangerous action with the user
+# Usage: confirm_danger <intent_description> <command_description> [default_answer]
+#   intent_description: What we're trying to accomplish (e.g., "Install Nix package manager")
+#   command_description: The actual command that will run (e.g., "curl ... | sh -s -- install")
+#   default_answer: "y" or "n" (default: "y" if interactive, "n" if non-interactive)
+# Returns: 0 if confirmed, 1 if declined
+confirm_danger() {
+  local intent="$1"
+  local command="$2"
+  local default_answer="${3:-}"
+
+  # Auto-confirm if explicitly requested
+  if [[ "${NO_CONFIRM:-false}" == "true" ]]; then
+    return 0
+  fi
+
+  # Set default based on interactivity if not provided
+  if [[ -z "$default_answer" ]]; then
+    if is_non_interactive; then
+      default_answer="n"
+    else
+      default_answer="y"
+    fi
+  fi
+
+  printf "\n" >&2
+  step "%s" "$intent"
+
+  # Print the command in a visually distinct block
+  printf "%b┃%b %s\n" "${BLUE}" "${NC}" "This will run the following command:" >&2
+  printf "%b┃%b\n" "${BLUE}" "${NC}" >&2
+  # Indent multi-line commands for readability
+  echo "$command" | while IFS= read -r line; do
+    printf "%b┃%b   %s\n" "${BLUE}" "${NC}" "$line" >&2
+  done
+  printf "%b┃%b\n" "${BLUE}" "${NC}" >&2
+
+  # In non-interactive mode, use default answer
+  if is_non_interactive; then
+    if [[ "$default_answer" == "y" ]]; then
+      info "Non-interactive mode: proceeding (default: yes)"
+      return 0
+    else
+      warn "Non-interactive mode: skipping (default: no)"
+      return 1
+    fi
+  fi
+
+  # Interactive prompt
+  local prompt_text
+  if [[ "$default_answer" == "y" ]]; then
+    prompt_text="[Y/n]"
+  else
+    prompt_text="[y/N]"
+  fi
+
+  printf "%b[CONFIRM]%b Do you want to proceed? %s " "${YELLOW}" "${NC}" "$prompt_text" >&2
+
+  local response
+  read -r response </dev/tty
+
+  # Normalize response
+  response=$(echo "$response" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')
+
+  if [[ -z "$response" ]]; then
+    response="$default_answer"
+  fi
+
+  if [[ "$response" == "y" || "$response" == "yes" ]]; then
+    return 0
+  fi
+
+  warn "User declined: $intent"
+  return 1
+}
+
+# ============================================================================
 # Command checking
 # ============================================================================
 
@@ -320,6 +410,36 @@ fetch_store_paths_from_github() {
 }
 
 # ============================================================================
+# Package manager confirmation helpers
+# ============================================================================
+
+# Confirm native package manager installation
+# This provides a consistent confirmation experience across all package managers
+# Usage: confirm_package_manager_install <pm_name> <pm_description> [commands...]
+confirm_package_manager_install() {
+  local pm_name="$1"
+  local pm_description="$2"
+  shift 2
+
+  local intent="Install Agent Harbor via $pm_name
+This will use $pm_description to install Agent Harbor and set up
+our official repository for future updates."
+
+  # Build command list from remaining arguments
+  local commands=""
+  for cmd in "$@"; do
+    if [[ -n "$commands" ]]; then
+      commands="$commands
+$cmd"
+    else
+      commands="$cmd"
+    fi
+  done
+
+  confirm_danger "$intent" "$commands" "y"
+}
+
+# ============================================================================
 # Nix installation helpers
 # ============================================================================
 
@@ -417,6 +537,41 @@ install_nix() {
   local os
   os=$(uname -s | tr '[:upper:]' '[:lower:]')
 
+  # Build the command description based on platform
+  local nix_installer_cmd
+  local intent="Install Nix package manager"
+
+  case "$os" in
+  linux)
+    nix_installer_cmd="curl -fsSL https://artifacts.nixos.org/nix-installer | sh -s -- install linux --no-confirm --init none"
+    ;;
+  darwin)
+    nix_installer_cmd="curl -fsSL https://artifacts.nixos.org/nix-installer | sh -s -- install macos --no-confirm"
+    ;;
+  *)
+    error "Unsupported platform for Nix installation: $os"
+    return 1
+    ;;
+  esac
+
+  # Add context about what Nix is
+  local full_intent
+  full_intent="$intent
+This will install the Nix package manager from the official NixOS installer.
+Nix is a powerful package manager that enables reproducible builds and
+will allow Agent Harbor to be installed from our binary cache.
+After installation, Nix will:
+- Create /nix directory for storing packages
+- Configure the Nix daemon (Linux) or nixbld users (macOS)
+- Add Cachix binary cache for faster Agent Harbor installs"
+
+  # Confirm before installing Nix
+  if ! confirm_danger "$full_intent" "$nix_installer_cmd" "y"; then
+    warn "Nix installation declined by user"
+    info "You can install Nix manually: https://nixos.org/download"
+    return 1
+  fi
+
   info "Installing Nix package manager..."
 
   case "$os" in
@@ -431,10 +586,6 @@ install_nix() {
       error "Nix installer failed on macOS"
       return 1
     fi
-    ;;
-  *)
-    error "Unsupported platform for Nix installation: $os"
-    return 1
     ;;
   esac
 

@@ -62,6 +62,22 @@ install_apt() {
   local SUDO
   SUDO=$(maybe_sudo)
 
+  # Build command preview for confirmation
+  local commands=""
+  if [[ "$SKIP_GPG_CHECK" != "true" ]]; then
+    commands="mkdir -p /etc/apt/keyrings
+fetch ${APT_REPO_URL}/gpg-key.asc | gpg --dearmor > /etc/apt/keyrings/agent-harbor.gpg"
+  fi
+  commands="${commands}
+echo \"deb ${APT_REPO_URL} stable main\" > /etc/apt/sources.list.d/agent-harbor.list
+apt-get update -qq
+apt-get install -y ${PACKAGE_VARIANT}"
+
+  if ! confirm_package_manager_install "APT" "Debian/Ubuntu package manager" "$commands"; then
+    warn "APT installation declined by user"
+    return 1
+  fi
+
   # GPG and repository configuration
   if [[ "$SKIP_GPG_CHECK" == "true" ]]; then
     warn "GPG check disabled - for testing only"
@@ -90,6 +106,30 @@ install_dnf() {
 
   local SUDO
   SUDO=$(maybe_sudo)
+
+  # Build command preview for confirmation
+  local gpg_cmd=""
+  if [[ "$SKIP_GPG_CHECK" != "true" ]]; then
+    gpg_cmd="rpm --import ${YUM_REPO_URL}/gpg-key.asc
+"
+  fi
+
+  local commands="tee /etc/yum.repos.d/agent-harbor.repo <<EOF
+[agent-harbor]
+name=Agent Harbor Repository
+baseurl=${YUM_REPO_URL}
+enabled=1
+gpgcheck=$([[ "$SKIP_GPG_CHECK" == "true" ]] && echo "0" || echo "1")
+gpgkey=${YUM_REPO_URL}/gpg-key.asc
+metadata_expire=1h
+type=rpm-md
+EOF
+${gpg_cmd}dnf install -y ${PACKAGE_VARIANT}"
+
+  if ! confirm_package_manager_install "DNF" "Fedora package manager" "$commands"; then
+    warn "DNF installation declined by user"
+    return 1
+  fi
 
   if [[ "$SKIP_GPG_CHECK" == "true" ]]; then
     warn "GPG check disabled - for testing only"
@@ -129,6 +169,29 @@ install_yum() {
   local SUDO
   SUDO=$(maybe_sudo)
 
+  # Build command preview for confirmation
+  local gpg_cmd=""
+  if [[ "$SKIP_GPG_CHECK" != "true" ]]; then
+    gpg_cmd="rpm --import ${YUM_REPO_URL}/gpg-key.asc
+"
+  fi
+
+  local commands="tee /etc/yum.repos.d/agent-harbor.repo <<EOF
+[agent-harbor]
+name=Agent Harbor Repository
+baseurl=${YUM_REPO_URL}
+enabled=1
+gpgcheck=$([[ "$SKIP_GPG_CHECK" == "true" ]] && echo "0" || echo "1")
+gpgkey=${YUM_REPO_URL}/gpg-key.asc
+metadata_expire=1h
+EOF
+${gpg_cmd}yum install -y ${PACKAGE_VARIANT}"
+
+  if ! confirm_package_manager_install "YUM" "RHEL/CentOS package manager" "$commands"; then
+    warn "YUM installation declined by user"
+    return 1
+  fi
+
   if [[ "$SKIP_GPG_CHECK" == "true" ]]; then
     warn "GPG check disabled - for testing only"
     local gpg_check="0"
@@ -163,6 +226,21 @@ install_apk() {
   local SUDO
   SUDO=$(maybe_sudo)
 
+  # Build command preview for confirmation
+  local commands="echo \"${APK_REPO_URL}/@agent-harbor\" >> /etc/apk/repositories"
+  if [[ "$SKIP_GPG_CHECK" != "true" ]]; then
+    commands="${commands}
+fetch ${APK_REPO_URL}/gpg-key.asc > /etc/apk/keys/agent-harbor@gpg-key.asc"
+  fi
+  commands="${commands}
+apk update
+apk add ${PACKAGE_VARIANT}"
+
+  if ! confirm_package_manager_install "APK" "Alpine Linux package manager" "$commands"; then
+    warn "APK installation declined by user"
+    return 1
+  fi
+
   info "Adding APK repository..."
   echo "${APK_REPO_URL}/@agent-harbor" | ${SUDO} tee -a /etc/apk/repositories >/dev/null
 
@@ -185,6 +263,16 @@ install_pacman() {
   local SUDO
   SUDO=$(maybe_sudo)
 
+  # Build command preview for confirmation
+  local commands="echo \"[agent-harbor]\\nSigLevel = Optional TrustAll\\nServer = ${ARCH_REPO_URL}/\$arch/\$repo\" >> /etc/pacman.conf
+pacman -Sy
+pacman -S --noconfirm ${PACKAGE_VARIANT}"
+
+  if ! confirm_package_manager_install "Pacman" "Arch Linux package manager" "$commands"; then
+    warn "Pacman installation declined by user"
+    return 1
+  fi
+
   info "Adding repository configuration..."
   # Add to pacman.conf if not already present
   if ! grep -q "^\[agent-harbor\]" /etc/pacman.conf; then
@@ -205,6 +293,16 @@ install_zypper() {
   local SUDO
   SUDO=$(maybe_sudo)
 
+  # Build command preview for confirmation
+  local commands="zypper addrepo -f ${YUM_REPO_URL} agent-harbor
+zypper refresh
+zypper install -y ${PACKAGE_VARIANT}"
+
+  if ! confirm_package_manager_install "Zypper" "openSUSE package manager" "$commands"; then
+    warn "Zypper installation declined by user"
+    return 1
+  fi
+
   info "Adding repository..."
   ${SUDO} zypper addrepo -f "${YUM_REPO_URL}" agent-harbor
 
@@ -222,6 +320,15 @@ install_brew() {
   # Check if brew is installed
   if ! has_cmd brew; then
     die "Homebrew is not installed. Please install it first:\n  /bin/bash -c \"\$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)\""
+  fi
+
+  # Build command preview for confirmation
+  local commands="brew tap ${HOMEBREW_TAP}
+brew install ${PACKAGE_VARIANT}"
+
+  if ! confirm_package_manager_install "Homebrew" "macOS package manager" "$commands"; then
+    warn "Homebrew installation declined by user"
+    return 1
   fi
 
   info "Tapping ${HOMEBREW_TAP}..."
