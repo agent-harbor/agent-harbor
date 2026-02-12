@@ -816,7 +816,7 @@ This status document tracks the implementation of multi-repository support in Ag
 
 - [x] Design branch selector UI layout
   - [x] Create mockups (implemented in code)
-  - [x] Define keyboard shortcuts (opens via branch button click or Ctrl+B)
+  - [x] Define keyboard shortcuts (opens via branch button click or Ctrl+Shift+B)
   - [x] Plan accessibility features (keyboard-only navigation supported)
 - [x] Implement branch list rendering
   - [x] Display name, state, timestamp

@@ -6614,7 +6614,7 @@ impl ViewModel {
                 true
             }
             KeyboardOperation::OpenBranchSwitcher => {
-                // Open the branch selector modal from any context (Ctrl+B)
+                // Open the branch selector modal from any context (Ctrl+Shift+B
                 // This is a global shortcut that works regardless of current focus
                 self.open_modal(ModalState::BranchSearch);
                 true

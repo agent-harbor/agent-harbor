@@ -1072,7 +1072,7 @@ impl KeymapConfig {
             ),
             KeyboardOperationDefinition::new(
                 KeyboardOperation::OpenBranchSwitcher,
-                vec!["Ctrl+B".to_string(), "Cmd+B".to_string()],
+                vec!["Ctrl+Shift+B".to_string(), "Cmd+Shift+B".to_string()],
             ),
         ]
     }
@@ -1768,7 +1768,7 @@ pub struct KeymapConfig {
     // Global Navigation
     /// Open the global repository switcher modal (Ctrl+R)
     pub open_repository_switcher: Option<Vec<KeyMatcher>>,
-    /// Open the global branch switcher modal (Ctrl+B)
+    /// Open the global branch switcher modal (Ctrl+Shift+B)
     pub open_branch_switcher: Option<Vec<KeyMatcher>>,
 }
 
