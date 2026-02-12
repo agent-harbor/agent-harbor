@@ -725,9 +725,12 @@ impl AgentStartArgs {
             config = config.model(model);
         }
 
-        // Set snapshot command to use full path to ah agent fs snapshot
+        // Set snapshot command to use full path to ah agent fs snapshot.
+        // Suppress stderr so that provider-unavailable errors (e.g. no AgentFS daemon,
+        // no btrfs/zfs backing) don't pollute the agent's terminal output when the hook
+        // fires but no snapshot provider is configured.
         if let Ok(ah_path) = ah_full_path() {
-            config = config.snapshot_cmd(format!("{} agent fs snapshot", ah_path));
+            config = config.snapshot_cmd(format!("{} agent fs snapshot 2>/dev/null", ah_path));
         }
 
         // Configure MCP servers

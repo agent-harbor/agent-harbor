@@ -317,6 +317,11 @@ pub fn make_minimal_task_cards(count: usize) -> Vec<Arc<Mutex<TaskExecutionViewM
                 launch_command: None,
                 focus_element: TaskExecutionFocusState::None,
                 needs_redraw: false,
+                show_logs: false,
+                started_at: None,
+                stopped_at: None,
+                estimated_input_tokens: 0,
+                estimated_output_tokens: 0,
             }))
         })
         .collect()
@@ -418,6 +423,11 @@ pub fn make_task_cards_with_activity(
                 launch_command: None,
                 focus_element: TaskExecutionFocusState::None,
                 needs_redraw: false,
+                show_logs: false,
+                started_at: None,
+                stopped_at: None,
+                estimated_input_tokens: 0,
+                estimated_output_tokens: 0,
             }))
         })
         .collect()

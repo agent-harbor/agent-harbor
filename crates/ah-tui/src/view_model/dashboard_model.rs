@@ -6755,6 +6755,11 @@ fn create_task_card_from_execution(
         launch_command: None,
         focus_element: TaskExecutionFocusState::None, // Default focus for task cards (not used)
         needs_redraw: false,
+        show_logs: false,
+        started_at: None,
+        stopped_at: None,
+        estimated_input_tokens: 0,
+        estimated_output_tokens: 0,
     }
 }
 
@@ -6939,6 +6944,11 @@ fn create_task_card_view_models(
                         launch_command: None,
                         focus_element: TaskExecutionFocusState::None,
                         needs_redraw: false,
+                        show_logs: false,
+                        started_at: None,
+                        stopped_at: None,
+                        estimated_input_tokens: 0,
+                        estimated_output_tokens: 0,
                     }
                 }
                 TaskItem::Draft(_) => {

@@ -204,6 +204,11 @@ fn make_task_card(task_id: &str, state: TaskState) -> TaskExecutionViewModel {
         launch_command: None,
         focus_element: TaskExecutionFocusState::None,
         needs_redraw: false,
+        show_logs: false,
+        started_at: None,
+        stopped_at: None,
+        estimated_input_tokens: 0,
+        estimated_output_tokens: 0,
     }
 }
 
@@ -265,6 +270,11 @@ fn make_arena_task_card(task_id: &str, state: TaskState) -> TaskExecutionViewMod
         launch_command: None,
         focus_element: TaskExecutionFocusState::None,
         needs_redraw: false,
+        show_logs: false,
+        started_at: None,
+        stopped_at: None,
+        estimated_input_tokens: 0,
+        estimated_output_tokens: 0,
     }
 }
 

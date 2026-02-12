@@ -128,6 +128,9 @@ pub struct TaskLaunchParams {
     mcp_servers: Option<Vec<McpServerConfig>>,
     /// Run in headless mode (no TTY required, useful for tests)
     headless: bool,
+    /// Human-readable title for the task, used for tmux window names.
+    /// Derived from the dashboard card title (e.g. first line of description).
+    title: Option<String>,
 }
 
 /// Builder for TaskLaunchParams
@@ -169,6 +172,8 @@ pub struct TaskLaunchParamsBuilder {
     mcp_servers: Option<Vec<McpServerConfig>>,
     /// Run in headless mode (no TTY required, useful for tests)
     headless: Option<bool>,
+    /// Human-readable title for tmux window naming
+    title: Option<String>,
 }
 
 impl TaskLaunchParams {
@@ -332,6 +337,11 @@ impl TaskLaunchParams {
         self.headless
     }
 
+    /// Get the human-readable title for tmux window naming
+    pub fn title(&self) -> Option<&str> {
+        self.title.as_deref()
+    }
+
     /// Create TaskLaunchParams from a DraftRecord
     ///
     /// This is useful for resuming draft tasks.
@@ -396,6 +406,7 @@ impl TaskLaunchParamsBuilder {
             fleet: None,
             mcp_servers: None,
             headless: None,
+            title: None,
         }
     }
 
@@ -628,6 +639,16 @@ impl TaskLaunchParamsBuilder {
         self
     }
 
+    /// Set a human-readable title for the task (used for tmux window naming).
+    ///
+    /// When set, the tmux window hosting this task's agent session will be
+    /// renamed to this title, making it easy to identify in `tmux list-windows`
+    /// or `Ctrl+B w`.
+    pub fn title(mut self, title: String) -> Self {
+        self.title = Some(title);
+        self
+    }
+
     /// Build the TaskLaunchParams with validation
     ///
     /// # Errors
@@ -761,6 +782,7 @@ impl TaskLaunchParamsBuilder {
             fleet: self.fleet,
             mcp_servers: self.mcp_servers,
             headless: self.headless.unwrap_or(false),
+            title: self.title,
         })
     }
 }

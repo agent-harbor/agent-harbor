@@ -1,6 +1,5 @@
 ---
 source: crates/ah-tui/tests/task_launch_defaults_tests.rs
-assertion_line: 1174
 expression: after
 ---
 ╔════════════════════════════════════════════════════════════════════════════════╗
@@ -18,7 +17,7 @@ expression: after
 ║──┤ Existing Tasks ├────────────────┤ Repo: All │ Status: All │ Creator: All ├──║
 ║┌⏸ [IDLE] Trigger prompt-answer vis…──┐                                         ║
 ║│ah-tui • main                        │                                         ║
-║│⏸ Idle • 12:00         Info Open Kill│                                         ║
+║│⏸ Idle • 12:00    Info Logs Open Kill│                                         ║
 ║└─────────────────────────────────────┘                                         ║
 ║                                                                                ║
 ║                                                                                ║

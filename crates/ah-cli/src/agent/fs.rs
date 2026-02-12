@@ -402,7 +402,16 @@ impl AgentFsCommands {
     }
 
     async fn snapshot(opts: SnapshotOptions) -> Result<()> {
-        let repo_path = std::env::current_dir().unwrap();
+        let repo_path = match std::env::current_dir() {
+            Ok(p) => p,
+            Err(e) => {
+                // When invoked as a PostToolUse hook the cwd may not be resolvable
+                // (e.g. the agent removed the directory). Exit cleanly so we don't
+                // pollute the agent's output.
+                debug!("Snapshot skipped: unable to determine current directory: {}", e);
+                return Ok(());
+            }
+        };
         let label = uuid::Uuid::new_v4().to_string();
 
         let mut request = ah_snapshot_service::SnapshotRequest::from_workspace(&repo_path);
@@ -412,7 +421,19 @@ impl AgentFsCommands {
             request.recorder_socket = Some(socket.into());
         }
 
-        let result = ah_snapshot_service::take_snapshot(request).await?;
+        // Exit cleanly when no snapshot provider is available (e.g. AgentFS daemon
+        // not running, no btrfs/zfs backing store). This is common when the TUI
+        // launches Claude without fs_snapshots enabled — the user's global
+        // settings.json still contains the PostToolUse hook but the provider is
+        // absent. Returning Ok(()) with exit code 0 prevents visible error text
+        // in the agent's tmux pane.
+        let result = match ah_snapshot_service::take_snapshot(request).await {
+            Ok(r) => r,
+            Err(e) => {
+                debug!("Snapshot skipped: {:#}", e);
+                return Ok(());
+            }
+        };
 
         debug!("Snapshot created: {}", result.snapshot.id);
         debug!("Provider: {:?}", result.snapshot.provider);
