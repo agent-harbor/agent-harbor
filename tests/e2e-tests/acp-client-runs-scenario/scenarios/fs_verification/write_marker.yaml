@@ -14,6 +14,8 @@
 #
 # NOTE: Uses agentEdits which triggers write_text_file in ACP mode,
 # enabling real file operations for isolation verification.
+# The agentEdits event goes into 'historical' (before sessionStart if any),
+# which is processed by replay_side_effects_for_session during session/new.
 
 name: write_marker
 description: 'Agent creates a .fs_test_marker file for filesystem isolation verification'

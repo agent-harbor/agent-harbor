@@ -35,17 +35,29 @@
 //!
 //! See `run_scenario_harness()` for implementation details.
 //!
+//! # Execution Modes
+//!
+//! The runner supports two execution modes:
+//!
+//! - **DirectAcp** (default): Spawns mock-agent directly and communicates via ACP over
+//!   stdin/stdout. Faster but doesn't test the REST server integration.
+//!
+//! - **RestApi**: Uses the REST server with `--acp-agent-cmd` to spawn the agent.
+//!   Tests the full REST API → TaskExecutor → ACP bridge → agent flow.
+//!
 //! # Usage
 //!
 //! ```rust,ignore
 //! use acp_client_runs_scenario::sandboxed_matrix_runner::{
-//!     SandboxedMatrixConfig, run_sandboxed_matrix_test,
+//!     ExecutionMode, SandboxedMatrixConfig, run_sandboxed_matrix_test,
 //! };
 //!
 //! let config = SandboxedMatrixConfig {
 //!     agents: vec![AgentType::OpenCode, AgentType::MockAgent],
 //!     working_copy_modes: vec!["in_place", "git_worktree"],
 //!     sandbox_profiles: vec![SandboxProfile::Disabled, SandboxProfile::NetworkIsolated],
+//!     execution_mode: ExecutionMode::RestApi, // Use REST API path
+//!     ..Default::default()
 //! };
 //!
 //! let results = run_sandboxed_matrix_test(&scenario_path, &config).await?;
@@ -62,9 +74,33 @@ use tracing::{debug, info, warn};
 
 use crate::agent_types::AgentType;
 use crate::fs_verification::{FsVerificationResult, FsVerifier};
-use crate::sandbox_verification::{SandboxVerificationResult, SandboxVerifier};
+use crate::rest_task_harness::RestTaskHarnessBuilder;
+use crate::sandbox_verification::{ProfileBasedVerifier, SandboxVerificationResult};
 use crate::test_filesystem_detection::{SandboxProfile, TestFilesystemCapabilities};
-use crate::test_harness::TestEvent;
+use crate::test_harness::{TestEvent, TestHarness};
+
+/// Execution mode for running scenarios.
+///
+/// Controls how scenarios are executed in the matrix tests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ExecutionMode {
+    /// Direct ACP mode - spawn mock-agent directly and communicate via ACP.
+    ///
+    /// This is faster but doesn't test REST server integration.
+    #[default]
+    DirectAcp,
+
+    /// REST API mode - use the REST server with `--acp-agent-cmd`.
+    ///
+    /// This tests the full flow:
+    /// REST API → TaskExecutor → ACP bridge → agent
+    ///
+    /// Enables testing of:
+    /// - Sandbox configuration via REST API
+    /// - Working copy mode configuration via REST API
+    /// - Full event streaming via SSE
+    RestApi,
+}
 
 /// Configuration for sandboxed matrix testing.
 #[derive(Debug, Clone)]
@@ -82,6 +118,12 @@ pub struct SandboxedMatrixConfig {
 
     /// Timeout for each cell execution.
     pub timeout: Duration,
+
+    /// Execution mode for running scenarios.
+    ///
+    /// - `DirectAcp`: Spawn mock-agent directly (faster, but no REST integration test)
+    /// - `RestApi`: Use REST server with --acp-agent-cmd (full integration test)
+    pub execution_mode: ExecutionMode,
 }
 
 impl Default for SandboxedMatrixConfig {
@@ -91,6 +133,7 @@ impl Default for SandboxedMatrixConfig {
             working_copy_modes: vec!["in_place".to_string(), "git_worktree".to_string()],
             sandbox_profiles: vec![SandboxProfile::Disabled],
             timeout: Duration::from_secs(60),
+            execution_mode: ExecutionMode::default(),
         }
     }
 }
@@ -124,6 +167,24 @@ impl SandboxedMatrixConfig {
     /// Set the timeout for each cell.
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
+        self
+    }
+
+    /// Set the execution mode.
+    ///
+    /// - `DirectAcp`: Spawn mock-agent directly (faster, but no REST integration test)
+    /// - `RestApi`: Use REST server with --acp-agent-cmd (full integration test)
+    pub fn with_execution_mode(mut self, mode: ExecutionMode) -> Self {
+        self.execution_mode = mode;
+        self
+    }
+
+    /// Use REST API execution mode.
+    ///
+    /// This tests the full flow:
+    /// REST API → TaskExecutor → ACP bridge → agent
+    pub fn with_rest_api(mut self) -> Self {
+        self.execution_mode = ExecutionMode::RestApi;
         self
     }
 
@@ -387,9 +448,16 @@ pub async fn run_sandboxed_matrix_test(
     for agent in &config.agents {
         for mode in &config.working_copy_modes {
             for profile in &config.sandbox_profiles {
-                let cell =
-                    run_matrix_cell(scenario_path, *agent, mode, *profile, config.timeout, &caps)
-                        .await;
+                let cell = run_matrix_cell(
+                    scenario_path,
+                    *agent,
+                    mode,
+                    *profile,
+                    config.timeout,
+                    config.execution_mode,
+                    &caps,
+                )
+                .await;
 
                 results.add_cell(cell);
             }
@@ -409,11 +477,12 @@ async fn run_matrix_cell(
     working_copy_mode: &str,
     sandbox_profile: SandboxProfile,
     timeout: Duration,
+    execution_mode: ExecutionMode,
     caps: &TestFilesystemCapabilities,
 ) -> SandboxedCellResult {
     info!(
-        "Running cell: agent={:?}, mode={}, profile={}",
-        agent, working_copy_mode, sandbox_profile
+        "Running cell: agent={:?}, mode={}, profile={}, exec={:?}",
+        agent, working_copy_mode, sandbox_profile, execution_mode
     );
 
     // Check if mode is available
@@ -542,18 +611,35 @@ async fn run_matrix_cell(
     // Create verifiers
     let fs_verifier = FsVerifier::new(source_dir.path(), &actual_workspace_path, working_copy_mode);
 
-    let sandbox_verifier = SandboxVerifier::from_profile(sandbox_profile);
+    let sandbox_verifier = ProfileBasedVerifier::from_profile(sandbox_profile);
 
-    // Build and run the harness using ACP mode (real file operations)
-    let harness_result = run_scenario_harness(
-        scenario_path,
-        &actual_workspace_path,
-        working_copy_mode,
-        sandbox_profile,
-        timeout,
-        agent,
-    )
-    .await;
+    // Build and run the harness based on execution mode
+    let harness_result = match execution_mode {
+        ExecutionMode::DirectAcp => {
+            // Direct ACP mode: spawn mock-agent directly
+            run_scenario_harness(
+                scenario_path,
+                &actual_workspace_path,
+                working_copy_mode,
+                sandbox_profile,
+                timeout,
+                agent,
+            )
+            .await
+        }
+        ExecutionMode::RestApi => {
+            // REST API mode: use REST server with --acp-agent-cmd
+            run_scenario_via_rest_api(
+                scenario_path,
+                &actual_workspace_path,
+                working_copy_mode,
+                sandbox_profile,
+                timeout,
+                agent,
+            )
+            .await
+        }
+    };
 
     let (events, actual_workspace, harness_error) = match harness_result {
         Ok((events, workspace)) => (events, Some(workspace), None),
@@ -571,21 +657,9 @@ async fn run_matrix_cell(
         fs_verifier
     };
 
-    // Clean up the working copy (e.g., git worktree) before verification
-    if working_copy_mode == "git_worktree" {
-        if let Err(e) = std::process::Command::new("git")
-            .args([
-                "worktree",
-                "remove",
-                "--force",
-                actual_workspace_path.to_str().unwrap_or(""),
-            ])
-            .current_dir(source_dir.path())
-            .output()
-        {
-            warn!("Failed to remove git worktree: {}", e);
-        }
-    }
+    // NOTE: We do NOT clean up the working copy here before verification.
+    // The marker file needs to exist for verification to work.
+    // Cleanup happens AFTER verification, at the end of this function.
 
     // Verify filesystem properties with real verification
     let fs_verification = if working_copy_mode != "in_place" && harness_error.is_none() {
@@ -595,8 +669,8 @@ async fn run_matrix_cell(
         if let Some(ref marker) = marker_path {
             if marker.exists() {
                 debug!("Marker file found at: {}", marker.display());
-                // Perform full filesystem verification
-                match fs_verifier.verify_all(".fs_test_marker", &[".seed_file"]) {
+                // Perform filesystem verification (without cleanup check, since cleanup happens after)
+                match fs_verifier.verify_without_cleanup(".fs_test_marker", &[".seed_file"]) {
                     Ok(result) => Some(result),
                     Err(e) => {
                         warn!("Filesystem verification error: {}", e);
@@ -610,23 +684,36 @@ async fn run_matrix_cell(
                     }
                 }
             } else {
-                debug!("Marker file not found at: {}", marker.display());
-                // Marker not written - this is OK for in_place mode but may indicate
-                // an issue for isolation modes. For now, pass with a message.
+                // Marker file not found - this is a FAILURE for isolation modes
+                // The scenario should have triggered a file write via the ACP protocol
+                warn!(
+                    "Marker file NOT found at: {} - this indicates the scenario did not \
+                     trigger file writes through the ACP protocol",
+                    marker.display()
+                );
                 Some(FsVerificationResult {
-                    write_isolation_ok: true,
-                    read_through_ok: true,
+                    write_isolation_ok: false, // FAIL: marker should exist
+                    read_through_ok: false,    // Can't verify read-through without marker
                     cleanup_ok: true,
-                    messages: vec![format!(
-                        "Marker file not written (path: {})",
+                    messages: vec![],
+                    errors: vec![format!(
+                        "Marker file '.fs_test_marker' not found in workspace at {}. \
+                         The scenario should trigger a file write via ACP fs/write_text_file. \
+                         Check that the scenario contains agentEdits with file_writes.",
                         marker.display()
                     )],
-                    errors: vec![],
                 })
             }
         } else {
-            // No workspace path - skip verification
-            None
+            // No workspace path - this is also a failure
+            warn!("No workspace path available for verification");
+            Some(FsVerificationResult {
+                write_isolation_ok: false,
+                read_through_ok: false,
+                cleanup_ok: true,
+                messages: vec![],
+                errors: vec!["No workspace path available for verification".to_string()],
+            })
         }
     } else {
         None
@@ -655,6 +742,22 @@ async fn run_matrix_cell(
     } else {
         CellOutcome::Passed
     };
+
+    // NOW clean up the working copy AFTER verification
+    if working_copy_mode == "git_worktree" {
+        if let Err(e) = std::process::Command::new("git")
+            .args([
+                "worktree",
+                "remove",
+                "--force",
+                actual_workspace_path.to_str().unwrap_or(""),
+            ])
+            .current_dir(source_dir.path())
+            .output()
+        {
+            warn!("Failed to remove git worktree: {}", e);
+        }
+    }
 
     SandboxedCellResult {
         agent,
@@ -914,6 +1017,91 @@ async fn run_scenario_harness(
     Ok((final_events, workspace_path.to_path_buf()))
 }
 
+/// Run a scenario through the REST API with the specified configuration.
+///
+/// This function uses `RestTaskHarnessBuilder` to:
+/// 1. Start the REST server with ACP support
+/// 2. Create a task with mock-agent using the scenario file
+/// 3. Wait for the task to complete via SSE event streaming
+/// 4. Return collected events and workspace path
+///
+/// This tests the full integration:
+/// REST API → TaskExecutor → ACP bridge → mock-agent
+///
+/// # Important: Working Copy Mode Handling
+///
+/// The `workspace_path` passed to this function is ALREADY the isolated workspace
+/// (e.g., a git worktree created by `run_matrix_cell`). We pass `working_copy_mode: "in_place"`
+/// to RestTaskHarnessBuilder to prevent it from creating another isolation layer.
+/// The actual isolation mode is already set up by the caller.
+async fn run_scenario_via_rest_api(
+    scenario_path: &Path,
+    workspace_path: &Path,
+    _working_copy_mode: &str, // Not used - isolation already set up by caller
+    sandbox_profile: SandboxProfile,
+    timeout: Duration,
+    agent: AgentType,
+) -> Result<(Vec<TestEvent>, PathBuf)> {
+    // Load the scenario to get the initial prompt
+    let scenario = ah_scenario_format::Scenario::from_file(scenario_path)
+        .context("Failed to load scenario")?;
+
+    let initial_prompt = scenario
+        .initial_prompt
+        .clone()
+        .unwrap_or_else(|| "Execute the task".to_string());
+
+    info!(
+        "Running scenario '{}' via REST API (timeout: {:?})",
+        scenario.name, timeout
+    );
+
+    // Only MockAgent is supported for now
+    if agent != AgentType::MockAgent {
+        anyhow::bail!("Only MockAgent is currently supported for REST API matrix tests");
+    }
+
+    // Build the REST task harness using simulation mode.
+    // IMPORTANT: Pass "in_place" as working_copy_mode because the caller (run_matrix_cell)
+    // has already set up the isolated workspace (git worktree, overlay, etc.).
+    // We don't want RestTaskHarness to create another isolation layer.
+    let mut builder = RestTaskHarnessBuilder::new(scenario_path.to_path_buf())
+        .working_dir(workspace_path.to_path_buf())
+        .timeout(timeout)
+        .prompt(&initial_prompt)
+        .working_copy_mode("in_place"); // Use in_place since isolation is already set up
+
+    // Configure sandbox if not disabled
+    if let Some(sandbox_config) = sandbox_profile.to_config() {
+        builder = builder.sandbox_config(sandbox_config);
+    }
+
+    // Build the harness
+    let mut harness = builder.build().await.context("Failed to build REST task harness")?;
+
+    // Use send_prompt which internally:
+    // 1. Calls ensure_task_launched() to start server, create task manager, and create task
+    // 2. Calls collect_events() to gather events from SSE stream
+    // The events returned are already TestEvents, so no conversion needed.
+    let events = harness
+        .send_prompt(&initial_prompt)
+        .await
+        .context("Failed to run scenario via REST API")?;
+
+    debug!("REST API execution collected {} events", events.len());
+
+    // Get the effective working directory where the agent actually wrote files
+    let effective_workspace = harness.effective_working_dir().to_path_buf();
+
+    // NOTE: Do NOT call harness.cleanup() here!
+    // The caller (run_matrix_cell) needs to verify the marker file exists before cleanup.
+    // The harness will be dropped when it goes out of scope, but that's OK because we've
+    // already captured the workspace path. The worktree cleanup in run_matrix_cell will
+    // handle the actual cleanup AFTER verification.
+
+    Ok((events, effective_workspace))
+}
+
 /// Test client for sandbox matrix tests that collects events and handles file operations.
 #[derive(Clone)]
 struct SandboxTestClient {
@@ -1143,6 +1331,7 @@ mod tests {
             working_copy_modes: vec!["in_place".to_string(), "git_worktree".to_string()],
             sandbox_profiles: vec![SandboxProfile::Disabled, SandboxProfile::NetworkIsolated],
             timeout: Duration::from_secs(30),
+            ..Default::default()
         };
 
         assert_eq!(config.total_cells(), 8); // 2 × 2 × 2

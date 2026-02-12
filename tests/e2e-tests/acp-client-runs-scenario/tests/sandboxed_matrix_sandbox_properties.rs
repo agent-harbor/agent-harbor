@@ -57,6 +57,7 @@ async fn test_network_isolation() {
         working_copy_modes: vec!["in_place".to_string()],
         sandbox_profiles: vec![SandboxProfile::NetworkIsolated, SandboxProfile::WithNetwork],
         timeout: Duration::from_secs(45),
+        ..Default::default()
     };
 
     let results = match run_sandboxed_matrix_test(&scenario_path, &config).await {
@@ -125,6 +126,7 @@ async fn test_secrets_protection() {
         working_copy_modes: vec!["in_place".to_string()],
         sandbox_profiles: vec![SandboxProfile::NetworkIsolated, SandboxProfile::Disabled],
         timeout: Duration::from_secs(30),
+        ..Default::default()
     };
 
     let results = match run_sandboxed_matrix_test(&scenario_path, &config).await {
@@ -189,6 +191,7 @@ async fn test_sandbox_with_working_copy_modes() {
         working_copy_modes: modes,
         sandbox_profiles: vec![SandboxProfile::NetworkIsolated],
         timeout: Duration::from_secs(30),
+        ..Default::default()
     };
 
     let results = match run_sandboxed_matrix_test(&scenario_path, &config).await {
@@ -231,6 +234,7 @@ async fn test_disabled_sandbox_allows_all() {
         working_copy_modes: vec!["in_place".to_string()],
         sandbox_profiles: vec![SandboxProfile::Disabled],
         timeout: Duration::from_secs(30),
+        ..Default::default()
     };
 
     let results = match run_sandboxed_matrix_test(&scenario_path, &config).await {
@@ -257,7 +261,7 @@ async fn test_disabled_sandbox_allows_all() {
 
 #[cfg(test)]
 mod sandbox_unit_tests {
-    use acp_client_runs_scenario::sandbox_verification::SandboxVerifier;
+    use acp_client_runs_scenario::sandbox_verification::ProfileBasedVerifier;
     use acp_client_runs_scenario::test_filesystem_detection::SandboxProfile;
     use acp_client_runs_scenario::test_harness::TestEvent;
     use chrono::Utc;
@@ -265,7 +269,7 @@ mod sandbox_unit_tests {
     /// Test that verifier correctly identifies blocked network.
     #[test]
     fn test_verifier_network_blocked() {
-        let verifier = SandboxVerifier::from_profile(SandboxProfile::NetworkIsolated);
+        let verifier = ProfileBasedVerifier::from_profile(SandboxProfile::NetworkIsolated);
 
         let events = vec![TestEvent::ToolResult {
             name: "bash".to_string(),
@@ -281,7 +285,7 @@ mod sandbox_unit_tests {
     /// Test that verifier correctly identifies allowed network.
     #[test]
     fn test_verifier_network_allowed() {
-        let verifier = SandboxVerifier::from_profile(SandboxProfile::WithNetwork);
+        let verifier = ProfileBasedVerifier::from_profile(SandboxProfile::WithNetwork);
 
         let events = vec![TestEvent::ToolResult {
             name: "bash".to_string(),
@@ -297,7 +301,7 @@ mod sandbox_unit_tests {
     /// Test that verifier correctly identifies protected secrets.
     #[test]
     fn test_verifier_secrets_protected() {
-        let verifier = SandboxVerifier::from_profile(SandboxProfile::NetworkIsolated);
+        let verifier = ProfileBasedVerifier::from_profile(SandboxProfile::NetworkIsolated);
 
         let events = vec![TestEvent::ToolResult {
             name: "bash".to_string(),
@@ -313,7 +317,7 @@ mod sandbox_unit_tests {
     /// Test disabled verifier passes everything.
     #[test]
     fn test_verifier_disabled() {
-        let verifier = SandboxVerifier::from_profile(SandboxProfile::Disabled);
+        let verifier = ProfileBasedVerifier::from_profile(SandboxProfile::Disabled);
 
         let events = vec![TestEvent::ToolResult {
             name: "bash".to_string(),

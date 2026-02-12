@@ -51,6 +51,7 @@ async fn test_simple_text_across_working_copy_modes() {
             .collect(),
         sandbox_profiles: vec![SandboxProfile::Disabled],
         timeout: Duration::from_secs(30),
+        ..Default::default()
     };
 
     let results = match run_sandboxed_matrix_test(&scenario_path, &config).await {
@@ -107,6 +108,7 @@ async fn test_simple_with_sandbox_profiles() {
         working_copy_modes: vec!["in_place".to_string()],
         sandbox_profiles: profiles,
         timeout: Duration::from_secs(30),
+        ..Default::default()
     };
 
     let results = match run_sandboxed_matrix_test(&scenario_path, &config).await {
@@ -155,6 +157,7 @@ async fn test_event_parity_across_modes() {
         working_copy_modes: modes.into_iter().map(String::from).collect(),
         sandbox_profiles: vec![SandboxProfile::Disabled],
         timeout: Duration::from_secs(30),
+        ..Default::default()
     };
 
     let results = match run_sandboxed_matrix_test(&scenario_path, &config).await {
