@@ -399,6 +399,12 @@
           pkgs.playwright-driver.browsers
         ];
 
+        # Data processing and query tools
+        # JSON, YAML, and other structured data manipulation utilities
+        dataProcessingTools = [
+          pkgs.jq
+        ];
+
         # Native build tooling for Rust crates needing system libs
         nativeBuildTools = [
           pkgs.pkg-config
