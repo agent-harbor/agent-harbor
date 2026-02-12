@@ -66,12 +66,15 @@ Options:
   --auto              Auto-detect best method (default: try Nix first, fallback to native)
   --variant NAME      Package variant to install (agent-harbor, agent-harbor-cli, agent-harbor-fs)
   --version VERSION   Specific version to install (default: latest)
+  --yes, -y           Skip confirmation prompts (same as --no-confirm)
+  --no-confirm        Skip confirmation prompts (for automation)
   -h, --help          Show this help message
 
 Environment Variables:
   INSTALL_MODE        Installation mode: auto, nix, or native
   VERSION             Version to install (default: latest)
   PACKAGE_VARIANT     Package variant (default: agent-harbor)
+  NO_CONFIRM          Skip confirmation prompts: true or false (default: false)
   NO_COLOR            Disable colored output
 
 Examples:
@@ -86,6 +89,9 @@ Examples:
 
   # Install specific version
   curl -fsSL https://install.agent-harbor.com/install.sh | bash -s -- --version v1.2.3
+
+  # Skip confirmations (for CI/automation)
+  curl -fsSL https://install.agent-harbor.com/install.sh | bash -s -- --no-confirm
 
 EOF
 }
@@ -120,6 +126,14 @@ parse_args() {
       else
         die "--version requires an argument"
       fi
+      ;;
+    --yes | -y)
+      NO_CONFIRM="true"
+      shift
+      ;;
+    --no-confirm)
+      NO_CONFIRM="true"
+      shift
       ;;
     -h | --help)
       usage
@@ -240,6 +254,7 @@ main() {
   info "Install mode: $INSTALL_MODE"
   info "Version: $VERSION"
   info "Package variant: $PACKAGE_VARIANT"
+  info "Confirm: $([[ "${NO_CONFIRM:-false}" == "true" ]] && echo "no" || echo "yes")"
 
   # Dispatch to appropriate backend
   case "$INSTALL_MODE" in
