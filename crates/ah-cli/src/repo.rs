@@ -311,12 +311,12 @@ fn print_repositories_table(repos: &[RepositoryInfo], compact: bool) -> Result<(
     for repo in repos {
         let icon = get_repo_icon(repo);
         let branch = repo.current_branch.as_deref().unwrap_or("-");
-        let path_str = repo.path.to_str().unwrap_or("?");
+        let path_str = abbreviate_home_dir(&repo.path);
 
         if compact {
             table = table.row(vec![
                 StyledCell::new(&repo.name),
-                StyledCell::new(path_str),
+                StyledCell::new(&path_str),
                 StyledCell::new(branch),
             ]);
         } else {
@@ -327,7 +327,7 @@ fn print_repositories_table(repos: &[RepositoryInfo], compact: bool) -> Result<(
 
             table = table.row(vec![
                 StyledCell::new(&repo.name),
-                StyledCell::new(path_str),
+                StyledCell::new(&path_str),
                 StyledCell::new(branch),
                 StyledCell::styled(state_with_icon, state_style),
                 StyledCell::new(format!("{:?}", repo.vcs_type)),
@@ -379,6 +379,19 @@ fn format_state(state: &RepositoryState) -> String {
         RepositoryState::Dirty => "dirty".yellow().to_string(),
         RepositoryState::Unknown => "unknown".dim().to_string(),
     }
+}
+
+/// Abbreviate the home directory in a path with `~`.
+///
+/// This makes paths more readable in terminal output by replacing
+/// the user's home directory prefix with the conventional `~` shorthand.
+fn abbreviate_home_dir(path: &std::path::Path) -> String {
+    if let Some(home) = dirs::home_dir() {
+        if let Ok(suffix) = path.strip_prefix(&home) {
+            return format!("~/{}", suffix.display());
+        }
+    }
+    path.to_string_lossy().into_owned()
 }
 
 /// Scan filesystem for repositories and add them to the catalog.
