@@ -408,7 +408,10 @@ impl AgentFsCommands {
                 // When invoked as a PostToolUse hook the cwd may not be resolvable
                 // (e.g. the agent removed the directory). Exit cleanly so we don't
                 // pollute the agent's output.
-                debug!("Snapshot skipped: unable to determine current directory: {}", e);
+                debug!(
+                    "Snapshot skipped: unable to determine current directory: {}",
+                    e
+                );
                 return Ok(());
             }
         };
