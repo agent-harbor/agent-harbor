@@ -5407,13 +5407,20 @@ impl ViewModel {
         row: u16,
         textarea_area: &ratatui::layout::Rect,
     ) {
+        // Guard against empty draft_cards — no textarea to click on when no
+        // drafts exist. This can happen if a FocusDraftTextarea mouse action
+        // is dispatched after all drafts have been deleted (DS-157 fix pattern).
+        if self.draft_cards.is_empty() {
+            return;
+        }
+
         debug!(
             "Textarea click at screen ({}, {}) in textarea area {:?}",
             column, row, textarea_area
         );
         self.last_textarea_area = Some(*textarea_area);
 
-        // Focus on the draft task description if not already focused
+        // Focus on the draft task description if not already focused.
         if !matches!(self.focus_element, DashboardFocusState::DraftTask(0)) {
             self.change_focus(DashboardFocusState::DraftTask(0));
         }
@@ -5567,11 +5574,14 @@ impl ViewModel {
             MouseAction::SelectCard(idx) => {
                 self.selected_card = idx;
                 self.task_list_follow_focus = true;
-                let new_focus = if idx == 0 {
-                    // Draft card - focus on description
+                let new_focus = if idx == 0 && !self.draft_cards.is_empty() {
+                    // Draft card — focus on description (guard against empty drafts)
                     DashboardFocusState::DraftTask(0)
+                } else if idx == 0 {
+                    // Draft card requested but no drafts exist — stay on filter bar
+                    DashboardFocusState::FilterBarLine
                 } else {
-                    // Regular task card - idx is offset by 1, so array index is idx - 1
+                    // Regular task card — idx is offset by 1, so array index is idx - 1
                     DashboardFocusState::ExistingTask(idx - 1)
                 };
                 self.close_autocomplete_if_leaving_textarea(new_focus);
@@ -5624,8 +5634,13 @@ impl ViewModel {
                 // Legacy dashboard model does not handle task controls.
             }
             MouseAction::FocusDraftTextarea(_idx) => {
-                self.close_autocomplete_if_leaving_textarea(DashboardFocusState::DraftTask(0));
-                self.change_focus(DashboardFocusState::DraftTask(0));
+                // Guard against empty draft_cards (DS-157 pattern)
+                if !self.draft_cards.is_empty() {
+                    self.close_autocomplete_if_leaving_textarea(
+                        DashboardFocusState::DraftTask(0),
+                    );
+                    self.change_focus(DashboardFocusState::DraftTask(0));
+                }
             }
             MouseAction::AutocompleteSelect(index) => {
                 if self.autocomplete.is_open() {
