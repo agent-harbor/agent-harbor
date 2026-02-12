@@ -334,8 +334,40 @@ jobs:
           matrix="${matrix%,}]}"
           echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
 
-  nix-test:
+  # Build the nextest archive once and push to Cachix.
+  # Shard jobs depend on this so they pull the archive from cache
+  # instead of each rebuilding it independently.
+  nix-test-archive:
     needs: [nix-test-matrix]
+    strategy:
+      matrix:
+        include:
+          - name: x86_64-linux
+            runner: [self-hosted, nixos, x86-64-v3]
+          # - name: aarch64-darwin
+          #   runner: [self-hosted, nix-darwin]
+
+    name: Build nextest archive | ${{ matrix.name }}
+    runs-on: ${{ matrix.runner }}
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Setup Nix
+        uses: metacraft-labs/nixos-modules/.github/setup-nix@main
+        with:
+          cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
+          cachix-cache: ${{ vars.CACHIX_CACHE }}
+          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
+          substituters: ${{ vars.SUBSTITUTERS }}
+          push-to-cache: true
+
+      - name: Build and cache nextest archive
+        run: |
+          nix build .#nextest-archive -L --no-link --print-out-paths | cachix push ${{ vars.CACHIX_CACHE }}
+
+  nix-test:
+    needs: [nix-test-matrix, nix-test-archive]
     strategy:
       fail-fast: false
       matrix: ${{ fromJson(needs.nix-test-matrix.outputs.matrix) }}
@@ -353,11 +385,6 @@ jobs:
           cachix-cache: ${{ vars.CACHIX_CACHE }}
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
           substituters: ${{ vars.SUBSTITUTERS }}
-          push-to-cache: true
-
-      - name: Build nextest archive (cached)
-        run: |
-          nix build .#nextest-archive -L --no-link --print-out-paths | cachix push ${{ vars.CACHIX_CACHE }}
 
       - name: Run test shard ${{ matrix.shard }}
         run: |
