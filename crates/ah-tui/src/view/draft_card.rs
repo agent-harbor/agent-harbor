@@ -165,15 +165,15 @@ fn build_models_label(card: &TaskEntryViewModel) -> String {
 /// Phase 4.5.7: Draft Card Branch Enhancements
 ///
 /// The label includes:
-/// - State icon (🌿 default, 🌱 active, 🪴 merged, 🍂 stale, 🔒 protected)
+/// - State icon (* current, ○ active, ✓ merged, ! stale, ◈ protected)
 /// - Branch name
 /// - Ahead/behind counts (e.g., "+3 -2")
-/// - Warning icon (⚠️) if branch is missing
-/// - Dirty indicator (✱) if working tree has uncommitted changes
+/// - Warning icon (!) if branch is missing
+/// - Dirty indicator (*) if working tree has uncommitted changes
 fn build_branch_label(card: &TaskEntryViewModel) -> String {
     if card.branch.is_empty() {
         // No branch selected - show placeholder with default icon
-        "🌿 Branch".to_string()
+        "* Branch".to_string()
     } else {
         let mut parts = Vec::new();
 
@@ -183,7 +183,7 @@ fn build_branch_label(card: &TaskEntryViewModel) -> String {
 
         // Branch missing warning prefix
         if card.branch_missing {
-            parts.push("⚠️".to_string());
+            parts.push("[!]".to_string());
         }
 
         // Branch name
@@ -191,7 +191,7 @@ fn build_branch_label(card: &TaskEntryViewModel) -> String {
 
         // Dirty working tree indicator
         if card.working_tree_dirty {
-            parts.push("✱".to_string());
+            parts.push("*".to_string());
         }
 
         // Ahead/behind counts
@@ -217,9 +217,9 @@ fn build_left_segments(
 
     if has_enumerators {
         // Build repository label
-        // Show warning icon (⚠️) if repository_catalog_missing is true
+        // Show warning icon ([!]) if repository_catalog_missing is true
         let warning_prefix = if card.repository_catalog_missing {
-            "⚠️ "
+            "[!] "
         } else {
             ""
         };

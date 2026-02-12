@@ -23,12 +23,14 @@ use ah_core::RepositoryRegistry;
 use ah_repo::{VcsBranchInfo, VcsBranchState, VcsRepo};
 use anyhow::{Context, Result};
 use clap::{Args, Subcommand};
-use comfy_table::{Cell, ContentArrangement, Table};
 use crossterm::style::Stylize;
+use ratatui::style::{Color, Modifier, Style};
 use serde_json::json;
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use crate::table_utils::{GridTable, StyledCell};
 
 /// Branch management commands.
 ///
@@ -362,68 +364,81 @@ fn print_branches_json(branches: &[VcsBranchInfo]) -> Result<()> {
     Ok(())
 }
 
-/// Print branches in a formatted table.
+/// Print branches in a formatted table with full grid borders.
+///
+/// This function uses GridTable to render a properly formatted table with row
+/// and column separators that adapts to the current terminal width, ensuring
+/// columns are never truncated in the middle of content.
 fn print_branches_table(branches: &[VcsBranchInfo]) -> Result<()> {
     if branches.is_empty() {
         println!("No branches found.");
         return Ok(());
     }
 
-    let mut table = Table::new();
-    table.set_content_arrangement(ContentArrangement::Dynamic);
+    // Build the grid table with headers
+    let mut table = GridTable::new().title("Branches").headers(vec![
+        "Branch",
+        "State",
+        "Ahead/Behind",
+        "Last Commit",
+    ]);
 
-    // Add header
-    table.set_header(vec!["", "Branch", "State", "Ahead/Behind", "Last Commit"]);
-
-    // Add rows
+    // Build data rows
     for branch in branches {
         let icon = get_branch_icon(branch);
-        let name = format_branch_name(branch);
-        let state = format_branch_state(&branch.state);
+        let name = format_branch_name_plain(branch);
+        let state_str = format_branch_state_plain(&branch.state);
+        let state_style = get_branch_state_style(&branch.state);
         let ahead_behind = branch.ahead_behind_display().unwrap_or_else(|| "-".to_string());
         let last_commit = format_relative_time(branch.tip_commit_time);
 
-        table.add_row(vec![
-            Cell::new(icon),
-            Cell::new(name),
-            Cell::new(state),
-            Cell::new(ahead_behind),
-            Cell::new(last_commit),
+        // Combine icon with state
+        let state_with_icon = format!("{} {}", icon, state_str);
+
+        // Apply current branch styling
+        let name_style = if branch.is_current {
+            Style::default().fg(Color::Green)
+        } else {
+            Style::default()
+        };
+
+        table = table.row(vec![
+            StyledCell::styled(name, name_style),
+            StyledCell::styled(state_with_icon, state_style),
+            StyledCell::new(ahead_behind),
+            StyledCell::new(last_commit),
         ]);
     }
 
-    println!("{table}");
-    println!("\nTotal: {} branches", branches.len());
+    print!("{}", table.render());
+    println!("Total: {} branches", branches.len());
 
     Ok(())
 }
 
 /// Get an icon representing the branch type/state.
+/// Returns a simple symbol that will be colored based on state.
 fn get_branch_icon(branch: &VcsBranchInfo) -> &'static str {
     if branch.is_current {
-        "🌿" // Current branch
+        "*" // Current branch
     } else if branch.is_default {
-        "🌱" // Default/main branch
+        "○" // Default/main branch
     } else {
         match branch.state {
-            VcsBranchState::Merged => "🪴", // Merged branch
-            VcsBranchState::Stale => "🍂",  // Stale branch
-            VcsBranchState::Active => "🌱", // Active branch
-            VcsBranchState::Unknown => "❓",
+            VcsBranchState::Merged => "✓", // Merged branch
+            VcsBranchState::Stale => "!",  // Stale branch
+            VcsBranchState::Active => "○", // Active branch
+            VcsBranchState::Unknown => "?",
         }
     }
 }
 
-/// Format branch name with indicators.
-fn format_branch_name(branch: &VcsBranchInfo) -> String {
+/// Format branch name as plain text (without ANSI codes) for ratatui rendering.
+fn format_branch_name_plain(branch: &VcsBranchInfo) -> String {
     let mut name = branch.name.clone();
 
-    if branch.is_current {
-        name = format!("{}", name.bold().green());
-    }
-
     if branch.is_protected {
-        name = format!("{} 🔒", name);
+        name = format!("{} [protected]", name);
     }
 
     if branch.is_remote {
@@ -435,7 +450,27 @@ fn format_branch_name(branch: &VcsBranchInfo) -> String {
     name
 }
 
-/// Format branch state with color.
+/// Get ratatui Style for a branch state.
+fn get_branch_state_style(state: &VcsBranchState) -> Style {
+    match state {
+        VcsBranchState::Active => Style::default().fg(Color::Green),
+        VcsBranchState::Merged => Style::default().fg(Color::Cyan),
+        VcsBranchState::Stale => Style::default().fg(Color::Yellow),
+        VcsBranchState::Unknown => Style::default().add_modifier(Modifier::DIM),
+    }
+}
+
+/// Format branch state as plain text (without ANSI codes) for ratatui rendering.
+fn format_branch_state_plain(state: &VcsBranchState) -> &'static str {
+    match state {
+        VcsBranchState::Active => "active",
+        VcsBranchState::Merged => "merged",
+        VcsBranchState::Stale => "stale",
+        VcsBranchState::Unknown => "unknown",
+    }
+}
+
+/// Format branch state with color (for non-table output).
 fn format_branch_state(state: &VcsBranchState) -> String {
     match state {
         VcsBranchState::Active => "active".green().to_string(),
@@ -961,18 +996,18 @@ mod tests {
     #[test]
     fn test_get_branch_icon_current() {
         let branch = VcsBranchInfo::new_current("main".to_string());
-        assert_eq!(get_branch_icon(&branch), "🌿");
+        assert_eq!(get_branch_icon(&branch), "*");
     }
 
     #[test]
     fn test_get_branch_icon_merged() {
         let branch = VcsBranchInfo::new("feature".to_string()).with_state(VcsBranchState::Merged);
-        assert_eq!(get_branch_icon(&branch), "🪴");
+        assert_eq!(get_branch_icon(&branch), "✓");
     }
 
     #[test]
     fn test_get_branch_icon_stale() {
         let branch = VcsBranchInfo::new("old".to_string()).with_state(VcsBranchState::Stale);
-        assert_eq!(get_branch_icon(&branch), "🍂");
+        assert_eq!(get_branch_icon(&branch), "!");
     }
 }

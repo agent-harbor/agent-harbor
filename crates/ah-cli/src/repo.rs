@@ -17,14 +17,15 @@ use ah_repo::VcsRepo;
 use ah_repo_providers::LocalProvider;
 use anyhow::{Context, Result};
 use clap::{Args, Subcommand};
-use comfy_table::{Cell, ContentArrangement, Table};
 use crossterm::style::Stylize;
+use ratatui::style::{Color, Modifier, Style};
 use serde_json::json;
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::branch::BranchArgs;
+use crate::table_utils::{GridTable, StyledCell};
 
 /// Repository management commands.
 #[derive(Debug, Clone, Args)]
@@ -285,45 +286,57 @@ fn print_repositories_json(repos: &[RepositoryInfo]) -> Result<()> {
     Ok(())
 }
 
-/// Print repositories in a formatted table.
+/// Print repositories in a formatted table using ratatui.
+///
+/// This function uses ratatui's Table widget to render a properly formatted table
+/// that adapts to the current terminal width, ensuring columns are never truncated
+/// in the middle of content. The table uses percentage-based column widths to
+/// distribute space appropriately.
 fn print_repositories_table(repos: &[RepositoryInfo], compact: bool) -> Result<()> {
     if repos.is_empty() {
         println!("No repositories found.");
         return Ok(());
     }
 
-    let mut table = Table::new();
-    table.set_content_arrangement(ContentArrangement::Dynamic);
-
-    // Add header
-    if compact {
-        table.set_header(vec!["Name", "Path", "Branch"]);
+    // Build the grid table with headers
+    let mut table = if compact {
+        GridTable::new().title("Repositories").headers(vec!["Name", "Path", "Branch"])
     } else {
-        table.set_header(vec!["Icon", "Name", "Path", "Branch", "State", "VCS"]);
-    }
+        GridTable::new()
+            .title("Repositories")
+            .headers(vec!["Name", "Path", "Branch", "State", "VCS"])
+    };
 
-    // Add rows
+    // Build data rows
     for repo in repos {
         let icon = get_repo_icon(repo);
-        let state_str = format_state(&repo.state);
         let branch = repo.current_branch.as_deref().unwrap_or("-");
+        let path_str = repo.path.to_str().unwrap_or("?");
 
         if compact {
-            table.add_row(vec![&repo.name, repo.path.to_str().unwrap_or("?"), branch]);
+            table = table.row(vec![
+                StyledCell::new(&repo.name),
+                StyledCell::new(path_str),
+                StyledCell::new(branch),
+            ]);
         } else {
-            table.add_row(vec![
-                Cell::new(icon),
-                Cell::new(&repo.name),
-                Cell::new(repo.path.to_str().unwrap_or("?")),
-                Cell::new(branch),
-                Cell::new(state_str),
-                Cell::new(format!("{:?}", repo.vcs_type)),
+            let state_style = get_state_style(&repo.state);
+            let state_str = format_state_plain(&repo.state);
+            // Combine icon with state
+            let state_with_icon = format!("{} {}", icon, state_str);
+
+            table = table.row(vec![
+                StyledCell::new(&repo.name),
+                StyledCell::new(path_str),
+                StyledCell::new(branch),
+                StyledCell::styled(state_with_icon, state_style),
+                StyledCell::new(format!("{:?}", repo.vcs_type)),
             ]);
         }
     }
 
-    println!("{table}");
-    println!("\nTotal: {} repositories", repos.len());
+    print!("{}", table.render());
+    println!("Total: {} repositories", repos.len());
 
     Ok(())
 }
@@ -331,18 +344,37 @@ fn print_repositories_table(repos: &[RepositoryInfo], compact: bool) -> Result<(
 /// Get an icon representing the repository type/state.
 fn get_repo_icon(repo: &RepositoryInfo) -> &'static str {
     match repo.state {
-        RepositoryState::Healthy if repo.remote_url.is_some() => "🌐",
-        RepositoryState::Healthy => "📁",
+        RepositoryState::Healthy => "✔",
         RepositoryState::Inaccessible => "⚠️",
-        RepositoryState::Dirty => "🔄",
+        RepositoryState::Dirty => "\u{F448}", // Nerd Font sync icon `nf-oct-pencil`
         RepositoryState::Unknown => "❓",
     }
 }
 
-/// Format repository state with color.
+/// Get ratatui Style for a repository state.
+fn get_state_style(state: &RepositoryState) -> Style {
+    match state {
+        RepositoryState::Healthy => Style::default().fg(Color::Green),
+        RepositoryState::Inaccessible => Style::default().fg(Color::Red),
+        RepositoryState::Dirty => Style::default().fg(Color::Yellow),
+        RepositoryState::Unknown => Style::default().add_modifier(Modifier::DIM),
+    }
+}
+
+/// Format repository state as plain text (without ANSI codes).
+fn format_state_plain(state: &RepositoryState) -> &'static str {
+    match state {
+        RepositoryState::Healthy => "clean",
+        RepositoryState::Inaccessible => "inaccessible",
+        RepositoryState::Dirty => "dirty",
+        RepositoryState::Unknown => "unknown",
+    }
+}
+
+/// Format repository state with color (for non-table output).
 fn format_state(state: &RepositoryState) -> String {
     match state {
-        RepositoryState::Healthy => "healthy".green().to_string(),
+        RepositoryState::Healthy => "clean".green().to_string(),
         RepositoryState::Inaccessible => "inaccessible".red().to_string(),
         RepositoryState::Dirty => "dirty".yellow().to_string(),
         RepositoryState::Unknown => "unknown".dim().to_string(),

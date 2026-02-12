@@ -18,6 +18,7 @@ pub mod health;
 pub mod repo;
 pub mod sandbox;
 pub mod show_execution;
+pub mod table_utils;
 pub mod task;
 pub mod test_config;
 pub mod transport;

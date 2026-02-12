@@ -9,7 +9,7 @@
 //! ## Features
 //!
 //! - Virtual scrolling for large branch lists
-//! - State icons (🌿 default, 🌱 active, 🪴 merged, 🍂 stale)
+//! - State icons (* current, ○ active, ✓ merged, ! stale)
 //! - Fuzzy search match highlighting
 //! - Ahead/behind count display
 //! - Responsive layout for various terminal sizes
@@ -604,10 +604,10 @@ mod tests {
     #[test]
     fn test_icon_colors_assignment() {
         // Verify icon display characters are as expected per spec
-        assert_eq!(BranchIcon::Default.as_char(), '🌿');
-        assert_eq!(BranchIcon::Active.as_char(), '🌱');
-        assert_eq!(BranchIcon::Merged.as_char(), '🪴');
-        assert_eq!(BranchIcon::Stale.as_char(), '🍂');
+        assert_eq!(BranchIcon::Default.as_char(), '*');
+        assert_eq!(BranchIcon::Active.as_char(), '○');
+        assert_eq!(BranchIcon::Merged.as_char(), '✓');
+        assert_eq!(BranchIcon::Stale.as_char(), '!');
     }
 
     #[test]

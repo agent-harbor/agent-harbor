@@ -727,13 +727,13 @@ The Task Information modal displays read-only execution metadata for active and 
 **Display Layout**:
 
 - **Title**: "Task Information" (centered)
-- **Field Groups** (structured with icons and two-line format: label on top, value below with indentation):
-  - Sandbox Configuration (two-column): ⚙️ Working Copy Mode, 💾 FS Snapshot Mode
-  - Execution Configuration (two-column, conditional): 🤖 Agent, 🧠 Model
-  - 📁 Working Directory (single-column, with line wrapping for long paths and ~ replacement for home directory)
-  - 📦 Repo (single-column)
-  - 🛠️ Working Branch (single-column, displays task ID)
-  - 🌿 Base Branch (single-column, displays source branch)
+- **Field Groups** (structured with labels and two-line format: label on top, value below with indentation):
+  - Sandbox Configuration (two-column): Working Copy Mode, FS Snapshot Mode
+  - Execution Configuration (two-column, conditional): Agent, Model
+  - Working Directory (single-column, with line wrapping for long paths and ~ replacement for home directory)
+  - Repo (single-column)
+  - Working Branch (single-column, displays task ID)
+  - `*` Base Branch (single-column, displays source branch)
 
 **Navigation**:
 

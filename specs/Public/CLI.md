@@ -736,7 +736,7 @@ EXAMPLES
 
 The list shows repositories with visual indicators:
 
-- 🔄 (dirty) - Repository has uncommitted changes
+- "\u{F448}" (dirty) - Repository has uncommitted changes // Nerd Font sync icon `nf-oct-pencil`
 - 🌐 (healthy) - Repository is clean
 
 #### ah repo scan
@@ -865,11 +865,11 @@ EXAMPLES
 
 Branch state icons in the output:
 
-- 🌿 Current branch
-- 🌱 Active/default branch
-- 🪴 Merged branch
-- 🍂 Stale branch
-- 🔒 Protected branch indicator
+- `*` Current branch (green)
+- `○` Active/default branch (green)
+- `✓` Merged branch (cyan)
+- `!` Stale branch (yellow)
+- `[protected]` Protected branch indicator
 
 ##### ah repo branch show
 
