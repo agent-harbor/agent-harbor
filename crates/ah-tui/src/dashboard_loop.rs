@@ -123,6 +123,20 @@ pub async fn run_dashboard(deps: TuiDependencies) -> Result<(), Box<dyn std::err
                 if let Err(error) = view_model.update(msg) {
                     error!("Error handling UI message: {}", error);
                 }
+
+                // Drain any remaining pending UI messages before rendering.
+                // When multiple ViewModel messages arrive in a burst (e.g.
+                // save-complete + activity update), this coalesces them into
+                // a single render pass instead of one render per message.
+                while let Ok(queued_msg) = rx_ui.try_recv() {
+                    if let Err(error) = view_model.update(queued_msg) {
+                        error!("Error handling UI message: {}", error);
+                    }
+                    if view_model.take_exit_request() {
+                        break;
+                    }
+                }
+
                 if let Err(error) = sync_mouse_capture_setting(
                     &mut applied_mouse_capture,
                     view_model.settings.mouse_enabled(),
@@ -228,6 +242,63 @@ pub async fn run_dashboard(deps: TuiDependencies) -> Result<(), Box<dyn std::err
                         if let Err(error) = view_model.update(ViewModelMsg::Key(processed_key)) {
                             error!("Error handling key event: {}", error);
                         }
+
+                        if view_model.take_exit_request() {
+                            break;
+                        }
+
+                        // Drain additional pending key events so rapid typing
+                        // (or key repeat) coalesces into a single render pass.
+                        // Non-key events stop the drain — they need different
+                        // handling (mouse state, resize, paste) and will be
+                        // processed on the next select iteration.
+                        loop {
+                            match rx_ev.try_recv() {
+                                Ok(Event::Key(next_key)) => {
+                                    input_state.update(&next_key);
+                                    let next_processed = input_state.preprocess_key_event(next_key);
+                                    // Skip F2 in drain — it needs special
+                                    // mouse-toggle handling that only runs
+                                    // in the main path above.
+                                    if matches!(next_processed.code, KeyCode::F(2)) {
+                                        continue;
+                                    }
+                                    if let Err(error) = view_model.update(ViewModelMsg::Key(next_processed)) {
+                                        error!("Error handling key event: {}", error);
+                                    }
+                                    if view_model.take_exit_request() {
+                                        break;
+                                    }
+                                }
+                                // Channel empty — stop draining
+                                Err(_) => break,
+                                // Non-key event (mouse, resize, paste) — we
+                                // can't put it back, so process it inline.
+                                // This is safe: these events set needs_redraw
+                                // or needs_full_clear which refresh_ui() will
+                                // pick up after the drain loop.
+                                Ok(Event::Resize(w, h)) => {
+                                    let _ = terminal.autoresize();
+                                    view_model.needs_full_clear = true;
+                                    view_model.needs_redraw = true;
+                                    debug!("Batched resize event: {}x{}", w, h);
+                                }
+                                Ok(Event::Paste(text)) => {
+                                    debug!(len = text.len(), "Batched paste event");
+                                    if let Err(error) = view_model.update(ViewModelMsg::Paste(text)) {
+                                        error!("Error handling paste event: {}", error);
+                                    }
+                                    if view_model.take_exit_request() {
+                                        break;
+                                    }
+                                }
+                                Ok(_other) => {
+                                    // Mouse events, focus events, etc. — process via
+                                    // view_model if applicable, otherwise skip.
+                                }
+                            }
+                        }
+
                         if let Err(error) = sync_mouse_capture_setting(
                             &mut applied_mouse_capture,
                             view_model.settings.mouse_enabled(),

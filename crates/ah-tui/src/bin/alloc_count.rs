@@ -251,6 +251,9 @@ fn make_alloc_task_cards(count: usize, activity_per_card: usize) -> Vec<Arc<Mute
                 card_type: TaskCardType::Active { activity_entries, pause_delete_buttons: "Pause | Delete".into() },
                 recent_output: vec![], arena: None, launch_command: None,
                 focus_element: TaskExecutionFocusState::None, needs_redraw: false,
+                show_logs: false, started_at: None, stopped_at: None,
+                estimated_input_tokens: 0, estimated_output_tokens: 0,
+                collapsed_winner_session_id: None,
             }))
         })
         .collect()

@@ -170,6 +170,61 @@ at 160x40 (total: 48,315 blocks, 12.6 MB):
 9. **Viewport size cost** — Dominated by ratatui's buffer management, not
    optimizable from the TUI layer.
 
+## 7. Optimization Results
+
+Optimizations applied in `tui-linux-dashboard-optimization` branch, measured
+with `just profile-tui-alloc` (steady-state diff frames).
+
+### Implemented Optimizations
+
+| # | Optimization | Scope |
+|---|-------------|-------|
+| 1 | **Event batching** — drain pending `rx_ui` / `rx_ev` events before rendering | `dashboard_loop.rs` |
+| 2 | **Single-pass `process_pending_task_events()`** — lock each mutex once, not twice | `dashboard_model.rs` |
+| 3 | **`Cow<str>` for `truncate_to_width()`** — borrow when text fits, allocate only on truncation | `dashboard_view.rs` |
+| 4 | **`Cow<str>` for text_utils** — fast-path `strip_problematic_sequences()` and `strip_common_prefixes()` | `text_utils.rs` |
+| 5 | **Footer cache** — skip rebuild when `(focus_element, modal_state)` unchanged | `dashboard_model.rs` |
+| 6 | **Format hero card once** — pre-compute `format_activity_row()`, reuse for height + render | `agent_session_view.rs` |
+| 7 | **Border/space string cache in ViewCache** — `ensure_strings()` + `get_border()`/`get_spaces()` | `mod.rs`, `dashboard_view.rs` |
+| 9 | **Remove no-op `update_active_task_activities()`** — skip per-tick mutex lock storm | `dashboard_model.rs` |
+| 10 | **Move `check_background_loading()` to tick-only** — skip 5 `try_recv()` per keystroke | `dashboard_model.rs` |
+
+Opt 8 (single geometry pass) was skipped — `compute_task_grid_geometry()` is
+pure arithmetic with zero allocations; cost/benefit didn't justify the complexity.
+
+### Per-Frame Allocation Counts: Before vs After
+
+| Config | Before Allocs | After Allocs | Delta |
+|--------|------:|------:|-------|
+| Empty (0 cards), 160x40 | 213 | 203 | **-10 (-4.7%)** |
+| 1 card, 160x40 | 272 | 251 | **-21 (-7.7%)** |
+| 4 cards, 160x40 | 450 | 396 | **-54 (-12.0%)** |
+| 8 cards, 160x40 | 687 | 589 | **-98 (-14.3%)** |
+| 4 cards, 188x45 (4K) | 496 | 396 | **-100 (-20.2%)** |
+| 4 cards, 80x24 (minimal) | 361 | 347 | **-14 (-3.9%)** |
+
+### Cold Start Allocation Counts
+
+| Config | Before | After | Delta |
+|--------|------:|------:|-------|
+| Empty, 160x40 | 686 | 692 | +6 (+0.9%) — within noise |
+| 4 cards, 160x40 | N/A | 418 | — |
+| 8 cards, 160x40 | N/A | 612 | — |
+
+### Event Loop Improvements (Not Captured by Allocation Counter)
+
+The allocation counter measures only the `render()` path. These optimizations
+reduce CPU work per event-loop iteration:
+
+- **Opt 1 (Event batching)**: During rapid typing (10 keys in a burst), renders
+  drop from 10 to 1 per burst — 10x reduction in render calls.
+- **Opt 5 (Footer cache)**: Footer rebuilds drop from ~62/sec (every tick) to
+  ~2-5/sec (only on focus/modal transitions).
+- **Opt 9 (No-op removal)**: Eliminates N mutex lock() calls per tick (where N
+  = number of task cards), previously running at 62 Hz.
+- **Opt 10 (Tick-only background check)**: Saves 5 `try_recv()` calls per
+  keystroke/mouse event.
+
 ## Reproduction
 
 ```bash

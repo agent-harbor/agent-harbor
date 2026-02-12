@@ -231,6 +231,12 @@ fn make_bench_task_cards(
                 launch_command: None,
                 focus_element: TaskExecutionFocusState::None,
                 needs_redraw: false,
+                show_logs: false,
+                started_at: None,
+                stopped_at: None,
+                estimated_input_tokens: 0,
+                estimated_output_tokens: 0,
+                collapsed_winner_session_id: None,
             }))
         })
         .collect()
