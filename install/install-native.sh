@@ -413,9 +413,12 @@ main() {
   # Check if already installed (skips install if true)
   check_existing_installation || return 0
 
-  if run_native_install_internal; then
-    verify_installation
+  if ! run_native_install_internal; then
+    return 1
   fi
+
+  verify_installation || true # Don't fail if ah not immediately in PATH
+  return 0
 }
 
 # Run if executed directly (not sourced)
