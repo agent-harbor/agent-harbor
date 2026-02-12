@@ -245,6 +245,15 @@ pub struct TaskGetArgs {
     /// Print environment variables in KEY=VALUE format instead of task content
     #[arg(long = "get-setup-env")]
     pub get_setup_env: bool,
+
+    /// Force single-repo mode; error if not inside a repository
+    #[arg(long = "single-repo")]
+    pub single_repo: bool,
+
+    /// Enumerate repositories defined by workspace configuration
+    /// Supports .ah-workspace.toml, Cargo.toml workspaces, and package.json workspaces
+    #[arg(long = "workspace")]
+    pub workspace: bool,
 }
 
 /// Arguments for creating a new task
@@ -1560,35 +1569,279 @@ fn get_ah_binary_path() -> std::path::PathBuf {
     get_workspace_root().join("target/debug/ah")
 }
 
+/// Discover repositories in the current working directory.
+/// Returns a list of (optional_name, repository) tuples.
+/// - If CWD is inside a repo, returns [(None, repo)] (single-repo mode)
+/// - If CWD is not inside a repo, scans subdirs and returns [(name, repo), ...]
+fn discover_repos(cwd: &Path) -> Result<Vec<(Option<String>, VcsRepo)>> {
+    // First try current directory
+    if let Ok(repo) = VcsRepo::new(cwd) {
+        return Ok(vec![(None, repo)]);
+    }
+
+    // Scan subdirectories for VCS roots
+    let mut repos = Vec::new();
+    let entries = std::fs::read_dir(cwd).context("Failed to read current directory")?;
+
+    for entry in entries {
+        let entry = entry.context("Failed to read directory entry")?;
+        let path = entry.path();
+
+        if !path.is_dir() {
+            continue;
+        }
+
+        // Check for VCS markers (order matters: .jj/ before .git/)
+        let has_vcs = path.join(".jj").exists()
+            || path.join(".git").exists()
+            || path.join(".hg").exists()
+            || path.join(".bzr").exists()
+            || path.join("_FOSSIL_").exists()
+            || path.join(".fslckout").exists();
+
+        if has_vcs {
+            if let Ok(repo) = VcsRepo::new(&path) {
+                let name = path.file_name().map(|n| n.to_string_lossy().to_string());
+                repos.push((name, repo));
+            }
+        }
+    }
+
+    // Sort by name for deterministic output
+    repos.sort_by(|a, b| a.0.cmp(&b.0));
+
+    Ok(repos)
+}
+
+/// Discover workspace members from configuration files.
+/// Supports:
+/// - .ah-workspace.toml with [workspace] members = [...]
+/// - Cargo.toml with [workspace] members = [...]
+/// - package.json with workspaces = [...]
+fn discover_workspace_repos(cwd: &Path) -> Result<Vec<(Option<String>, VcsRepo)>> {
+    // Try .ah-workspace.toml first
+    let ah_workspace_path = cwd.join(".ah-workspace.toml");
+    if ah_workspace_path.exists() {
+        return discover_ah_workspace(&ah_workspace_path, cwd);
+    }
+
+    // Try Cargo.toml with [workspace]
+    let cargo_toml_path = cwd.join("Cargo.toml");
+    if cargo_toml_path.exists() {
+        if let Ok(repos) = discover_cargo_workspace(&cargo_toml_path, cwd) {
+            if !repos.is_empty() {
+                return Ok(repos);
+            }
+        }
+    }
+
+    // Try package.json with workspaces
+    let package_json_path = cwd.join("package.json");
+    if package_json_path.exists() {
+        if let Ok(repos) = discover_npm_workspace(&package_json_path, cwd) {
+            if !repos.is_empty() {
+                return Ok(repos);
+            }
+        }
+    }
+
+    // No workspace found, fall back to regular discovery
+    anyhow::bail!(
+        "No workspace configuration found.\n  Searched: {}\n  Hint: Create .ah-workspace.toml or use a supported workspace format (Cargo.toml, package.json).",
+        cwd.display()
+    );
+}
+
+/// Parse .ah-workspace.toml for member paths
+fn discover_ah_workspace(path: &Path, cwd: &Path) -> Result<Vec<(Option<String>, VcsRepo)>> {
+    let content = std::fs::read_to_string(path).context("Failed to read .ah-workspace.toml")?;
+    let toml: toml::Value = content.parse().context("Failed to parse .ah-workspace.toml")?;
+
+    let members = toml
+        .get("workspace")
+        .and_then(|w| w.get("members"))
+        .and_then(|m| m.as_array())
+        .context("Missing [workspace] members in .ah-workspace.toml")?;
+
+    let mut repos = Vec::new();
+    for member in members {
+        if let Some(member_path) = member.as_str() {
+            let full_path = cwd.join(member_path);
+            if let Ok(repo) = VcsRepo::new(&full_path) {
+                let name = full_path.file_name().map(|n| n.to_string_lossy().to_string());
+                repos.push((name, repo));
+            }
+        }
+    }
+
+    repos.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(repos)
+}
+
+/// Parse Cargo.toml for workspace member paths
+fn discover_cargo_workspace(path: &Path, cwd: &Path) -> Result<Vec<(Option<String>, VcsRepo)>> {
+    let content = std::fs::read_to_string(path).context("Failed to read Cargo.toml")?;
+    let toml: toml::Value = content.parse().context("Failed to parse Cargo.toml")?;
+
+    let members = match toml.get("workspace").and_then(|w| w.get("members")) {
+        Some(m) => m.as_array().context("workspace.members must be an array")?,
+        None => return Ok(vec![]), // No [workspace] section
+    };
+
+    let mut repos = Vec::new();
+    for member in members {
+        if let Some(member_pattern) = member.as_str() {
+            // Handle glob patterns (e.g., "crates/*")
+            if member_pattern.contains('*') {
+                if let Ok(paths) = glob::glob(&cwd.join(member_pattern).to_string_lossy()) {
+                    for path_result in paths.flatten() {
+                        if let Ok(repo) = VcsRepo::new(&path_result) {
+                            let name =
+                                path_result.file_name().map(|n| n.to_string_lossy().to_string());
+                            repos.push((name, repo));
+                        }
+                    }
+                }
+            } else {
+                let full_path = cwd.join(member_pattern);
+                if let Ok(repo) = VcsRepo::new(&full_path) {
+                    let name = full_path.file_name().map(|n| n.to_string_lossy().to_string());
+                    repos.push((name, repo));
+                }
+            }
+        }
+    }
+
+    repos.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(repos)
+}
+
+/// Parse package.json for workspace paths
+fn discover_npm_workspace(path: &Path, cwd: &Path) -> Result<Vec<(Option<String>, VcsRepo)>> {
+    let content = std::fs::read_to_string(path).context("Failed to read package.json")?;
+    let json: serde_json::Value =
+        serde_json::from_str(&content).context("Failed to parse package.json")?;
+
+    let workspaces = match json.get("workspaces") {
+        Some(w) => w.as_array().context("workspaces must be an array")?,
+        None => return Ok(vec![]), // No workspaces field
+    };
+
+    let mut repos = Vec::new();
+    for workspace in workspaces {
+        if let Some(workspace_pattern) = workspace.as_str() {
+            // Handle glob patterns (e.g., "packages/*")
+            if workspace_pattern.contains('*') {
+                if let Ok(paths) = glob::glob(&cwd.join(workspace_pattern).to_string_lossy()) {
+                    for path_result in paths.flatten() {
+                        if let Ok(repo) = VcsRepo::new(&path_result) {
+                            let name =
+                                path_result.file_name().map(|n| n.to_string_lossy().to_string());
+                            repos.push((name, repo));
+                        }
+                    }
+                }
+            } else {
+                let full_path = cwd.join(workspace_pattern);
+                if let Ok(repo) = VcsRepo::new(&full_path) {
+                    let name = full_path.file_name().map(|n| n.to_string_lossy().to_string());
+                    repos.push((name, repo));
+                }
+            }
+        }
+    }
+
+    repos.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(repos)
+}
+
 impl TaskGetArgs {
     /// Execute the task retrieval and display
     pub async fn run(self, _global_config: Option<&str>) -> Result<()> {
-        // Create VCS repository instance
-        let repo = VcsRepo::new(".").context("Failed to initialize VCS repository")?;
+        let cwd = std::env::current_dir().context("Failed to get current directory")?;
 
-        // Create agent tasks instance
-        let tasks = AgentTasks::new(repo.root()).context("Failed to initialize agent tasks")?;
-
-        // Get processed task content with workflows expanded
-        let (processed_text, env_vars, diagnostics) = tasks
-            .agent_prompt_with_env()
-            .await
-            .context("Failed to process task with workflows")?;
-
-        // Log diagnostics
-        for diagnostic in diagnostics {
-            tracing::warn!(diagnostic = %diagnostic, "Task processing diagnostic");
+        // Check for conflicting flags
+        if self.single_repo && self.workspace {
+            anyhow::bail!("Cannot use --single-repo and --workspace together");
         }
 
-        #[allow(clippy::disallowed_methods)]
-        if self.get_setup_env {
-            // Print environment variables in KEY=VALUE format
-            for (key, value) in env_vars {
-                println!("{}={}", key, value);
-            }
+        // Discover repositories
+        let repos = if self.single_repo {
+            // Force single-repo mode
+            let repo = VcsRepo::new(&cwd).context(
+                "Repository required. Run inside a supported VCS repository or pass --repo <PATH>.",
+            )?;
+            vec![(None, repo)]
+        } else if self.workspace {
+            // Use workspace configuration
+            discover_workspace_repos(&cwd)?
         } else {
-            // Print the processed task content
-            println!("{}", processed_text);
+            discover_repos(&cwd)?
+        };
+
+        if repos.is_empty() {
+            anyhow::bail!(
+                "No repositories found.\n  Searched: {}\n  Hint: Run inside a repository or in a directory containing repository subdirectories.",
+                cwd.display()
+            );
+        }
+
+        let is_multi_repo =
+            repos.len() > 1 || repos.first().map(|(n, _)| n.is_some()).unwrap_or(false);
+
+        for (repo_name, repo) in repos {
+            // Create agent tasks instance
+            let tasks = match AgentTasks::new(repo.root()) {
+                Ok(t) => t,
+                Err(e) => {
+                    if let Some(name) = &repo_name {
+                        tracing::warn!(repo = %name, error = %e, "Skipping repository");
+                    }
+                    continue;
+                }
+            };
+
+            // Get processed task content with workflows expanded
+            let (processed_text, env_vars, diagnostics) = match tasks.agent_prompt_with_env().await
+            {
+                Ok(result) => result,
+                Err(e) => {
+                    if let Some(name) = &repo_name {
+                        tracing::warn!(repo = %name, error = %e, "Failed to process task");
+                    }
+                    continue;
+                }
+            };
+
+            // Log diagnostics
+            for diagnostic in diagnostics {
+                tracing::warn!(diagnostic = %diagnostic, "Task processing diagnostic");
+            }
+
+            #[allow(clippy::disallowed_methods)]
+            if self.get_setup_env {
+                // Print environment variables in KEY=VALUE format
+                // Prefix with repo name if multi-repo mode
+                for (key, value) in env_vars {
+                    if let Some(name) = &repo_name {
+                        println!("{}: {}={}", name, key, value);
+                    } else {
+                        println!("{}={}", key, value);
+                    }
+                }
+            } else {
+                // Print the processed task content
+                // Add section header if multi-repo mode
+                if is_multi_repo {
+                    if let Some(name) = &repo_name {
+                        println!("=== {} ===", name);
+                    }
+                }
+                println!("{}", processed_text);
+                if is_multi_repo {
+                    println!(); // Add blank line between repos
+                }
+            }
         }
 
         Ok(())

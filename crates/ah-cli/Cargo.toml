@@ -105,6 +105,10 @@ tui-testing = { workspace = true }
 ah-rest-mock-client = { workspace = true }
 scopeguard = "1.2.0"
 
+# Glob pattern matching for workspace discovery
+glob = "0.3"
+toml = { workspace = true }
+
 [dev-dependencies]
 ah-credentials-tests = { path = "../ah-credentials-tests" }
 ah-scenario-format = { workspace = true }

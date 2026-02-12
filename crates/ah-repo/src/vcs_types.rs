@@ -8,6 +8,9 @@ pub enum VcsType {
     Hg,
     Bzr,
     Fossil,
+    /// Jujutsu VCS - a Git-compatible DVCS with first-class conflicts
+    /// <https://github.com/jj-vcs/jj>
+    Jj,
 }
 
 impl VcsType {
@@ -18,6 +21,8 @@ impl VcsType {
             VcsType::Hg => "default",
             VcsType::Bzr => "master",
             VcsType::Fossil => "trunk",
+            // Jujutsu inherits default branch from the underlying Git repo, typically "main"
+            VcsType::Jj => "main",
         }
     }
 
@@ -28,6 +33,8 @@ impl VcsType {
             VcsType::Hg => vec!["default"],
             VcsType::Bzr => vec!["master", "trunk"],
             VcsType::Fossil => vec!["trunk"],
+            // Jujutsu uses bookmarks; protect common base branch names
+            VcsType::Jj => vec!["main", "master", "trunk", "default"],
         }
     }
 }
@@ -39,6 +46,7 @@ impl std::fmt::Display for VcsType {
             VcsType::Hg => write!(f, "hg"),
             VcsType::Bzr => write!(f, "bzr"),
             VcsType::Fossil => write!(f, "fossil"),
+            VcsType::Jj => write!(f, "jj"),
         }
     }
 }

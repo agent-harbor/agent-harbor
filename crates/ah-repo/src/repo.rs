@@ -366,7 +366,10 @@ impl VcsRepo {
 
         loop {
             // Check for VCS directories
-            if current_dir.join(".git").exists()
+            // Note: .jj/ is checked before .git/ because Jujutsu repos also contain .git/
+            // but should be treated as Jujutsu repos when .jj/ is present
+            if current_dir.join(".jj").exists()
+                || current_dir.join(".git").exists()
                 || current_dir.join(".hg").exists()
                 || current_dir.join(".bzr").exists()
                 || current_dir.join(".fslckout").exists()
@@ -393,7 +396,11 @@ impl VcsRepo {
     }
 
     fn determine_vcs_type(root_path: &Path) -> VcsResult<VcsType> {
-        if root_path.join(".git").exists() {
+        // Check for .jj/ first because Jujutsu repos also contain .git/
+        // but should be treated as Jujutsu repos when .jj/ is present
+        if root_path.join(".jj").exists() {
+            Ok(VcsType::Jj)
+        } else if root_path.join(".git").exists() {
             Ok(VcsType::Git)
         } else if root_path.join(".hg").exists() {
             Ok(VcsType::Hg)
@@ -468,6 +475,13 @@ impl VcsRepo {
                 "-c".to_string(),
                 "fossil branch list | grep '*' | sed 's/* //'".to_string(),
             ],
+            // Get the current bookmark that tracks @ (working copy)
+            // Use --template to output only the bookmark name
+            VcsType::Jj => vec![
+                "sh".to_string(),
+                "-c".to_string(),
+                "jj bookmark list --tracked 2>/dev/null | head -n1 | awk '{print $1}' || echo 'main'".to_string(),
+            ],
         }
     }
 
@@ -504,6 +518,13 @@ impl VcsRepo {
                     branch_name.to_string(),
                 ],
             ],
+            // Jujutsu: create a new bookmark at the current working copy
+            VcsType::Jj => vec![vec![
+                "jj".to_string(),
+                "bookmark".to_string(),
+                "create".to_string(),
+                branch_name.to_string(),
+            ]],
         }
     }
 
@@ -559,6 +580,24 @@ impl VcsRepo {
                     file_path.to_string(),
                 ],
             ],
+            // Jujutsu: track the file, then describe the working copy with the message
+            // In jj, changes are automatically tracked; we use `jj describe` to set commit message
+            VcsType::Jj => vec![
+                vec![
+                    "jj".to_string(),
+                    "file".to_string(),
+                    "track".to_string(),
+                    file_path.to_string(),
+                ],
+                vec![
+                    "jj".to_string(),
+                    "describe".to_string(),
+                    "-m".to_string(),
+                    message.to_string(),
+                ],
+                // Create a new empty change on top of the described one
+                vec!["jj".to_string(), "new".to_string()],
+            ],
         }
     }
 
@@ -580,6 +619,16 @@ impl VcsRepo {
             ],
             VcsType::Bzr => vec!["bzr".to_string(), "push".to_string()],
             VcsType::Fossil => vec!["fossil".to_string(), "push".to_string()],
+            // Jujutsu: push bookmark to Git remote
+            VcsType::Jj => vec![
+                "jj".to_string(),
+                "git".to_string(),
+                "push".to_string(),
+                "--remote".to_string(),
+                remote.to_string(),
+                "--bookmark".to_string(),
+                branch_name.to_string(),
+            ],
         }
     }
 
@@ -607,6 +656,17 @@ impl VcsRepo {
                 "--overwrite".to_string(),
             ],
             VcsType::Fossil => vec!["fossil".to_string(), "push".to_string(), remote.to_string()],
+            // Jujutsu: force push allows bookmark movement
+            VcsType::Jj => vec![
+                "jj".to_string(),
+                "git".to_string(),
+                "push".to_string(),
+                "--remote".to_string(),
+                remote.to_string(),
+                "--bookmark".to_string(),
+                branch.to_string(),
+                "--allow-new".to_string(),
+            ],
         }
     }
 
@@ -630,6 +690,12 @@ impl VcsRepo {
             VcsType::Fossil => vec![
                 "fossil".to_string(),
                 "update".to_string(),
+                branch_name.to_string(),
+            ],
+            // Jujutsu: edit the commit pointed to by the bookmark
+            VcsType::Jj => vec![
+                "jj".to_string(),
+                "edit".to_string(),
                 branch_name.to_string(),
             ],
         }
@@ -678,6 +744,13 @@ impl VcsRepo {
                 "-b".to_string(),
                 branch_name.to_string(),
             ]]), // Bzr doesn't have local-only branches
+            // Jujutsu: create a bookmark at current working copy
+            VcsType::Jj => Ok(vec![vec![
+                "jj".to_string(),
+                "bookmark".to_string(),
+                "create".to_string(),
+                branch_name.to_string(),
+            ]]),
         }
     }
 
@@ -691,6 +764,13 @@ impl VcsRepo {
                 file_path.to_string(),
             ],
             VcsType::Bzr => vec!["bzr".to_string(), "add".to_string(), file_path.to_string()],
+            // Jujutsu: track the file (jj auto-tracks by default, but explicit track ensures it)
+            VcsType::Jj => vec![
+                "jj".to_string(),
+                "file".to_string(),
+                "track".to_string(),
+                file_path.to_string(),
+            ],
         }
     }
 
@@ -704,6 +784,7 @@ impl VcsRepo {
             VcsType::Hg => vec!["hg".to_string(), "status".to_string()],
             VcsType::Fossil => vec!["fossil".to_string(), "changes".to_string()],
             VcsType::Bzr => vec!["bzr".to_string(), "status".to_string()],
+            VcsType::Jj => vec!["jj".to_string(), "status".to_string()],
         }
     }
 
@@ -735,6 +816,16 @@ impl VcsRepo {
                 "revno".to_string(),
                 "--revision".to_string(),
                 format!("branch:{}", branch),
+            ],
+            // Jujutsu: show the change ID for a bookmark
+            VcsType::Jj => vec![
+                "jj".to_string(),
+                "log".to_string(),
+                "-r".to_string(),
+                branch.to_string(),
+                "--no-graph".to_string(),
+                "-T".to_string(),
+                "change_id".to_string(),
             ],
         }
     }
@@ -770,6 +861,15 @@ impl VcsRepo {
                 format!("..branch:{}", branch),
                 "--count-only".to_string(),
             ],
+            // Jujutsu: count commits between base and branch
+            VcsType::Jj => vec![
+                "sh".to_string(),
+                "-c".to_string(),
+                format!(
+                    "jj log -r '{}::{}' --no-graph -T 'change_id ++ \"\\n\"' | wc -l",
+                    base_branch, branch
+                ),
+            ],
         }
     }
 
@@ -787,6 +887,8 @@ impl VcsRepo {
                 "branch".to_string(),
                 "list".to_string(),
             ],
+            // Jujutsu: list all bookmarks
+            VcsType::Jj => vec!["jj".to_string(), "bookmark".to_string(), "list".to_string()],
         }
     }
 
@@ -822,6 +924,16 @@ impl VcsRepo {
                     commit_hash
                 ),
             ],
+            // Jujutsu: show description for a change
+            VcsType::Jj => vec![
+                "jj".to_string(),
+                "log".to_string(),
+                "-r".to_string(),
+                commit_hash.to_string(),
+                "--no-graph".to_string(),
+                "-T".to_string(),
+                "description".to_string(),
+            ],
         }
     }
 
@@ -843,6 +955,13 @@ impl VcsRepo {
                 "sh".to_string(),
                 "-c".to_string(),
                 "fossil remote | head -n 1".to_string(),
+            ],
+            // Jujutsu: get the origin Git remote URL
+            VcsType::Jj => vec![
+                "jj".to_string(),
+                "git".to_string(),
+                "remote".to_string(),
+                "list".to_string(),
             ],
         }
     }
@@ -898,6 +1017,15 @@ impl VcsRepo {
                     current_branch
                 ),
             ]],
+            // Jujutsu: find the first commit in the current bookmark's ancestry
+            VcsType::Jj => vec![vec![
+                "sh".to_string(),
+                "-c".to_string(),
+                format!(
+                    "jj log -r 'roots({}::@)' --no-graph -T 'change_id' | head -n1",
+                    current_branch
+                ),
+            ]],
         }
     }
 
@@ -933,6 +1061,14 @@ impl VcsRepo {
                     commit_hash
                 ),
             ],
+            // Jujutsu: show files modified in a change
+            VcsType::Jj => vec![
+                "jj".to_string(),
+                "diff".to_string(),
+                "-r".to_string(),
+                commit_hash.to_string(),
+                "--summary".to_string(),
+            ],
         }
     }
 
@@ -942,6 +1078,8 @@ impl VcsRepo {
             VcsType::Hg => vec!["hg".to_string(), "files".to_string()],
             VcsType::Fossil => vec!["fossil".to_string(), "ls".to_string()],
             VcsType::Bzr => vec!["bzr".to_string(), "ls".to_string()],
+            // Jujutsu: list all files in the working copy
+            VcsType::Jj => vec!["jj".to_string(), "file".to_string(), "list".to_string()],
         }
     }
 
@@ -954,6 +1092,12 @@ impl VcsRepo {
                 "fossil sql \"SELECT blob.uuid FROM event JOIN blob ON event.objid=blob.rid WHERE event.type='ci' AND event.comment LIKE 'Start-Agent-Branch:%' ORDER BY event.mtime DESC LIMIT 1\"".to_string()
             ],
             VcsType::Bzr => vec!["bzr".to_string(), "log".to_string(), "--grep=^Start-Agent-Branch:".to_string(), "--limit=1".to_string(), "--format=commit".to_string()],
+            // Jujutsu: search for agent branch commit in history
+            VcsType::Jj => vec![
+                "sh".to_string(),
+                "-c".to_string(),
+                "jj log -r '::@' --no-graph -T 'if(description.starts_with(\"Start-Agent-Branch:\"), change_id)' | head -n1".to_string(),
+            ],
         }
     }
 
@@ -983,6 +1127,15 @@ impl VcsRepo {
                 vec!["fossil".to_string(), "user".to_string(), "default".to_string(), "Agent".to_string()],
                 vec!["sh".to_string(), "-c".to_string(), format!("fossil remote add target_remote {} 2>/dev/null || true", target_remote_url)],
                 vec!["fossil".to_string(), "set".to_string(), "autosync".to_string(), "on".to_string()],
+            ],
+            // Jujutsu: configure user and set up remote for autopush
+            VcsType::Jj => vec![
+                vec!["jj".to_string(), "config".to_string(), "set".to_string(), "--repo".to_string(), "user.name".to_string(), "Agent".to_string()],
+                vec!["jj".to_string(), "config".to_string(), "set".to_string(), "--repo".to_string(), "user.email".to_string(), "agent@example.com".to_string()],
+                vec!["sh".to_string(), "-c".to_string(), format!("jj git remote add target_remote {} 2>/dev/null || true", target_remote_url)],
+                // Jujutsu doesn't have post-commit hooks like git; autopush would need external tooling
+                // For now, we document manual push requirement
+                vec!["sh".to_string(), "-c".to_string(), format!("echo 'Note: Run jj git push --remote target_remote --bookmark {} after commits' >&2", target_branch)],
             ],
         }
     }
