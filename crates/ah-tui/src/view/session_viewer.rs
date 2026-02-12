@@ -272,9 +272,19 @@ fn render_terminal_lines_span_with_snapshot_suppression(
     let mut current_row = start_row;
     let mut current_line_idx = span.first_line.as_usize();
     let parser = recording_state.parser();
-    let (cursor_row, cursor_col) = parser.screen().cursor_position();
-    let cursor_line_index =
-        recording_state.get_visible_line_absolute_index(ScreenLineIndex(cursor_row as usize));
+    let screen = parser.screen();
+    let (cursor_row, cursor_col) = screen.cursor_position();
+    // Only compute cursor position if the agent hasn't hidden the cursor.
+    // TUI agents (Codex, Claude Code) hide the cursor during full-screen redraws
+    // via CSI ?25l (DECTCEM reset) and show it again at their prompt.
+    let cursor_line_index = if screen.hide_cursor() {
+        None
+    } else {
+        Some(
+            recording_state
+                .get_visible_line_absolute_index(ScreenLineIndex(cursor_row as usize)),
+        )
+    };
 
     for _ in 0..span.len() {
         // Calculate terminal chunk for this line
@@ -310,9 +320,10 @@ fn render_terminal_lines_span_with_snapshot_suppression(
             );
         }
 
-        // Check if we should position the cursor on this line (only when terminal is focused)
+        // Check if we should position the cursor on this line (only when terminal is focused
+        // and the agent hasn't hidden the cursor via DECTCEM)
         if matches!(focus_element, SessionViewerFocusState::Terminal)
-            && cursor_line_index == LineIndex(current_line_idx)
+            && cursor_line_index == Some(LineIndex(current_line_idx))
         {
             // Cursor is on this line - position it
             let cursor_x = terminal_chunk.x + cursor_col;
