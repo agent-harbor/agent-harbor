@@ -107,8 +107,8 @@ Request (multi-modal prompt, ACP-compatible):
   },
   "agents": [
     {
-      "type": "claude-code",
-      "version": "latest",
+      "agent": { "software": "claude", "version": "latest" },
+      "model": "sonnet",
       "count": 1,
       "settings": { "maxTokens": 8000 }
     }
@@ -153,6 +153,36 @@ Notes:
   - `nonInteractive`: Controls whether the agent exits after the first turn
     - `false` (default): Agent remains running for follow-up prompts
     - `true`: Agent Harbor exits when the agent turn ends (equivalent to `--print` mode in claude-code, `exec` in codex, etc.)
+
+- `agents` (required): Array of agent configurations for task execution. Each agent entry includes:
+  - `agent`: Agent software specification
+    - `software`: Agent software type - `"claude"`, `"codex"`, `"copilot"`, `"gemini"`, `"opencode"`, `"qwen"`, `"cursor-cli"`, `"goose"`, `"acp"`, or cloud variants (`"cloud-codex"`, `"cloud-copilot"`, `"cloud-cursor"`, `"cloud-jules"`)
+    - `version`: Version string (e.g., `"latest"`, `"1.0.0"`)
+  - `model`: Model identifier string (e.g., `"sonnet"`, `"gpt-5"`, `"claude-3.5-sonnet"`)
+  - `count`: Number of instances to spawn (default: 1)
+  - `settings`: Agent-specific key-value settings
+  - `displayName` (optional): Display name for UI purposes
+  - `acpStdioLaunchCommand` (optional): Custom ACP agent command for `acp` agent type. This allows spawning custom ACP-compatible agents via stdio.
+    - `binary`: Path to the executable (e.g., `"mock-agent"`)
+    - `args`: Array of arguments (e.g., `["--scenario", "/path/to/scenario.yaml"]`)
+    - Alternative: String form accepted (e.g., `"mock-agent --scenario /path/to/scenario.yaml"`)
+
+  **Example with custom ACP agent:**
+  ```json
+  "agents": [
+    {
+      "agent": { "software": "acp", "version": "latest" },
+      "model": "mock-agent",
+      "count": 1,
+      "acpStdioLaunchCommand": {
+        "binary": "mock-agent",
+        "args": ["--scenario", "/path/to/scenario.yaml"]
+      }
+    }
+  ]
+  ```
+
+  This is equivalent to the CLI flag `--acp-agent-cmd "mock-agent --scenario /path/to/scenario.yaml"`.
 
 - `sandbox` (optional): Configures the security sandbox environment for agent execution. See [Local-Sandboxing-on-Linux](../Sandboxing/Local-Sandboxing-on-Linux.md) for full details.
   - `mode`: Sandbox operating mode
