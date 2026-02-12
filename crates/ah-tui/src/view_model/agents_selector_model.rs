@@ -61,13 +61,13 @@ use crate::view_model::input::{InputMinorMode, minor_modes};
 use crate::view_model::task_entry::{
     CardFocusElement, DRAFT_TEXT_EDITING_MODE, KeyboardOperationResult, SubmissionState,
 };
+use crate::view_model::task_execution::ArenaOutcome;
 use crate::view_model::{
     AgentActivityRow, ButtonStyle, ButtonViewModel, DraftSaveState, FilterControl, ModalState,
     SearchMode, TaskCardType, TaskEntryControlsViewModel, TaskEntryViewModel,
     TaskExecutionFocusState, TaskExecutionInfoViewModel, TaskExecutionViewModel,
     TaskMetadataViewModel,
 };
-use crate::view_model::task_execution::ArenaOutcome;
 use ah_core::branches_enumerator::BranchesEnumerator;
 use ah_core::repositories_enumerator::RepositoriesEnumerator;
 use ah_core::task_manager::SaveDraftResult;
@@ -1863,8 +1863,7 @@ impl ViewModel {
             // Pass a human-readable title for tmux window naming.
             // Use summarize_description() to extract a concise title from the task prompt,
             // matching what the dashboard card will display.
-            if let Some(title) =
-                crate::view_model::task_title::summarize_description(&description)
+            if let Some(title) = crate::view_model::task_title::summarize_description(&description)
             {
                 builder = builder.title(title);
             }
@@ -4708,6 +4707,19 @@ impl ViewModel {
                                         "Arena collapsed after forcing loser to Stopped"
                                     );
                                     self.needs_redraw = true;
+                                } else {
+                                    // Last resort: the loser was forced to Stopped but
+                                    // try_collapse still failed (e.g. due to state
+                                    // inconsistency). Force-collapse unconditionally.
+                                    let force_result = card.force_collapse_arena();
+                                    if force_result.is_some() {
+                                        tracing::warn!(
+                                            task_id = %task_id,
+                                            loser_session_id = %loser_session_id,
+                                            "Arena force-collapsed after regular collapse failed"
+                                        );
+                                        self.needs_redraw = true;
+                                    }
                                 }
                             }
                         }
@@ -9245,9 +9257,7 @@ impl ViewModel {
             MouseAction::FocusDraftTextarea(_idx) => {
                 // Guard against empty draft_cards (DS-157 pattern)
                 if !self.draft_cards.is_empty() {
-                    self.close_autocomplete_if_leaving_textarea(
-                        DashboardFocusState::DraftTask(0),
-                    );
+                    self.close_autocomplete_if_leaving_textarea(DashboardFocusState::DraftTask(0));
                     self.change_focus(DashboardFocusState::DraftTask(0));
                 }
             }

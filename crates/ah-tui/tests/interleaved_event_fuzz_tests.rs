@@ -578,9 +578,14 @@ proptest! {
 #[derive(Debug, Clone)]
 enum ArenaCollapseOp {
     /// Send a session event to a specific arena side.
-    ArenaEvent { side: u8, event: SessionEvent },
+    ArenaEvent {
+        side: u8,
+        event: SessionEvent,
+    },
     /// Mark a winner and attempt collapse (simulates the "keep" action).
-    MarkWinnerAndCollapse { winner_side: u8 },
+    MarkWinnerAndCollapse {
+        winner_side: u8,
+    },
     /// Send a terminal status to the loser side (triggers collapse).
     StopLoser,
     KeyEvent(KeyEvent),
@@ -1079,7 +1084,12 @@ proptest! {
                     let _ = vm.handle_key_event(*key);
                 }
                 MixedCardOp::CardEvent { card_idx, side, event } => {
-                    let idx = card_idx % card_ids.len();
+                    // Use live task_cards.len() (not the pre-computed card_ids.len())
+                    // because key events like Ctrl+K can remove cards mid-sequence.
+                    if vm.task_cards.is_empty() {
+                        continue;
+                    }
+                    let idx = card_idx % vm.task_cards.len();
                     let card_arc = &vm.task_cards[idx];
                     let mut card = card_arc.lock().unwrap();
 
