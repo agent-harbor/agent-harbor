@@ -67,6 +67,7 @@ use crate::view_model::{
     TaskExecutionFocusState, TaskExecutionInfoViewModel, TaskExecutionViewModel,
     TaskMetadataViewModel,
 };
+use crate::view_model::task_execution::ArenaOutcome;
 use ah_core::branches_enumerator::BranchesEnumerator;
 use ah_core::repositories_enumerator::RepositoriesEnumerator;
 use ah_core::task_manager::SaveDraftResult;
@@ -4437,6 +4438,33 @@ impl ViewModel {
                                 "Arena collapsed to single-agent view after loser cleared"
                             );
                             self.needs_redraw = true;
+                        } else if let Some(arena) = card.arena.as_mut() {
+                            // The loser's terminal status event hasn't arrived yet,
+                            // but the clear request already succeeded — the loser IS
+                            // being stopped. Force the loser side to Stopped so that
+                            // the collapse can proceed immediately.
+                            let forced = match (arena.left.outcome, arena.right.outcome) {
+                                (ArenaOutcome::Loser, _) => {
+                                    arena.left.state = TaskState::Stopped;
+                                    true
+                                }
+                                (_, ArenaOutcome::Loser) => {
+                                    arena.right.state = TaskState::Stopped;
+                                    true
+                                }
+                                _ => false,
+                            };
+                            if forced {
+                                let collapsed_session = card.try_collapse_arena_to_winner();
+                                if collapsed_session.is_some() {
+                                    tracing::info!(
+                                        task_id = %task_id,
+                                        loser_session_id = %loser_session_id,
+                                        "Arena collapsed after forcing loser to Stopped"
+                                    );
+                                    self.needs_redraw = true;
+                                }
+                            }
                         }
                         // Future: call task_manager.cleanup_arena_workspace(&loser_session_id)
                         // here once COW workspace isolation is wired up.

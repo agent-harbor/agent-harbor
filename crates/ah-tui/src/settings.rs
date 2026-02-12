@@ -175,6 +175,7 @@ pub enum KeyboardOperation {
     LaunchInVerticalSplit,
     ActivateCurrentItem,
     DeleteCurrentTask,
+    FocusDashboard,
 }
 
 impl KeyboardOperation {
@@ -268,6 +269,7 @@ impl KeyboardOperation {
             KeyboardOperation::LaunchInVerticalSplit => "shortcut-launch-in-vertical-split",
             KeyboardOperation::ActivateCurrentItem => "shortcut-activate-current-item",
             KeyboardOperation::DeleteCurrentTask => "shortcut-delete-current-task",
+            KeyboardOperation::FocusDashboard => "shortcut-focus-dashboard",
         }
     }
 
@@ -355,6 +357,7 @@ impl KeyboardOperation {
             KeyboardOperation::LaunchInVerticalSplit => "Launch task in vertical split",
             KeyboardOperation::ActivateCurrentItem => "Activate current item",
             KeyboardOperation::DeleteCurrentTask => "Delete current task",
+            KeyboardOperation::FocusDashboard => "Dashboard",
         }
     }
 }
@@ -1069,6 +1072,10 @@ impl KeymapConfig {
                     "Ctrl+X+K".to_string(),
                 ],
             ),
+            KeyboardOperationDefinition::new(
+                KeyboardOperation::FocusDashboard,
+                vec!["F1".to_string()],
+            ),
             // Session Viewer Task Entry
             KeyboardOperationDefinition::new(
                 KeyboardOperation::MoveToNextSnapshot,
@@ -1106,6 +1113,7 @@ impl KeymapConfig {
             KeyboardOperation::LaunchInVerticalSplit => &self.launch_in_vertical_split,
             KeyboardOperation::ActivateCurrentItem => &self.activate_current_item,
             KeyboardOperation::DeleteCurrentTask => &self.delete_current_task,
+            KeyboardOperation::FocusDashboard => &self.focus_dashboard,
             KeyboardOperation::MoveToPreviousLine => &self.move_to_previous_line,
             KeyboardOperation::MoveForwardOneWord => &self.move_forward_one_word,
             KeyboardOperation::MoveBackwardOneWord => &self.move_backward_one_word,
@@ -1230,6 +1238,9 @@ impl KeymapConfig {
             }
             KeyboardOperation::DeleteCurrentTask => {
                 self.delete_current_task.clone().unwrap_or_default()
+            }
+            KeyboardOperation::FocusDashboard => {
+                self.focus_dashboard.clone().unwrap_or_default()
             }
             KeyboardOperation::MoveToPreviousLine => {
                 self.move_to_previous_line.clone().unwrap_or_default()
@@ -1457,6 +1468,7 @@ impl Default for KeymapConfig {
             launch_in_vertical_split: None,
             activate_current_item: None,
             delete_current_task: None,
+            focus_dashboard: None,
         };
 
         // Populate the config with parsed default bindings
@@ -1519,6 +1531,9 @@ impl Default for KeymapConfig {
                     }
                     KeyboardOperation::DeleteCurrentTask => {
                         config.delete_current_task = Some(matchers)
+                    }
+                    KeyboardOperation::FocusDashboard => {
+                        config.focus_dashboard = Some(matchers)
                     }
                     KeyboardOperation::MoveToPreviousLine => {
                         config.move_to_previous_line = Some(matchers)
@@ -1752,6 +1767,7 @@ pub struct KeymapConfig {
     pub launch_in_vertical_split: Option<Vec<KeyMatcher>>,
     pub activate_current_item: Option<Vec<KeyMatcher>>,
     pub delete_current_task: Option<Vec<KeyMatcher>>,
+    pub focus_dashboard: Option<Vec<KeyMatcher>>,
 }
 
 /// Main settings configuration structure
@@ -2096,6 +2112,7 @@ impl std::fmt::Display for KeyMatcher {
             KeyCode::End => "End".to_string(),
             KeyCode::PageUp => "PageUp".to_string(),
             KeyCode::PageDown => "PageDown".to_string(),
+            KeyCode::F(n) => format!("F{}", n),
             _ => "Unknown".to_string(),
         };
 
