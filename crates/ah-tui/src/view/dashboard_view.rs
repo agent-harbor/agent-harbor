@@ -44,7 +44,7 @@ use crate::view::draft_card;
 use crate::view::header::render_agent_harbor_ascii_logo;
 use crate::view::{HitTestRegistry, Theme, ViewCache};
 use crate::view_model::AgentActivityRow;
-use crate::view_model::task_execution::ArenaOutcome;
+use crate::view_model::task_execution::{ArenaOutcome, format_elapsed, format_tokens};
 use crate::view_model::{DashboardFocusState, TaskCardType};
 use crate::view_model::{
     DraftSaveState, TaskEntryViewModel, TaskExecutionFocusState, TaskExecutionViewModel,
@@ -1330,8 +1330,36 @@ fn render_arena_side(
         );
     }
 
-    // Output rows.
-    let available_lines = inner.height.saturating_sub(1) as usize;
+    // Metrics row: elapsed time + token counts.
+    let mut content_start_y = inner.y.saturating_add(1);
+    if inner.height >= 3 {
+        let now = chrono::Utc::now();
+        let elapsed_str = side
+            .elapsed(now)
+            .map(format_elapsed)
+            .unwrap_or_else(|| "—".to_string());
+        let in_tokens = format_tokens(side.estimated_input_tokens);
+        let out_tokens = format_tokens(side.estimated_output_tokens);
+        let metrics_text = format!("{} | {}in {}out", elapsed_str, in_tokens, out_tokens);
+
+        let metrics_row = Rect {
+            x: inner.x,
+            y: content_start_y,
+            width: inner.width,
+            height: 1,
+        };
+        frame.render_widget(
+            Paragraph::new(truncate_to_width(&metrics_text, metrics_row.width as usize))
+                .style(Style::default().fg(theme.muted).add_modifier(Modifier::DIM)),
+            metrics_row,
+        );
+        content_start_y = content_start_y.saturating_add(1);
+    }
+
+    // Output rows (after metrics).
+    let available_lines = inner.height.saturating_sub(
+        content_start_y.saturating_sub(inner.y),
+    ) as usize;
     if available_lines == 0 {
         return keep_rect;
     }
@@ -1351,7 +1379,7 @@ fn render_arena_side(
     for (i, line) in lines.into_iter().take(available_lines).enumerate() {
         let row = Rect {
             x: inner.x,
-            y: inner.y.saturating_add(1).saturating_add(i as u16),
+            y: content_start_y.saturating_add(i as u16),
             width: inner.width,
             height: 1,
         };

@@ -105,7 +105,7 @@ macro_rules! build_multiplexer_for {
 }
 
 /// Configuration for task manager initialization
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct TaskManagerConfig {
     /// Whether recording is disabled
     pub recording_disabled: bool,
@@ -115,6 +115,24 @@ pub struct TaskManagerConfig {
     pub mcp_config_path: Option<String>,
     /// Optional command template for the left multiplexer pane (e.g., shell/editor).
     pub tui_user_shell: Option<String>,
+    /// Optional snapshot provider for COW workspace isolation in arena mode.
+    /// When present, each arena agent gets its own copy-on-write filesystem branch.
+    pub snapshot_provider: Option<std::sync::Arc<dyn ah_fs_snapshots_traits::FsSnapshotProvider>>,
+}
+
+impl std::fmt::Debug for TaskManagerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TaskManagerConfig")
+            .field("recording_disabled", &self.recording_disabled)
+            .field("config_file", &self.config_file)
+            .field("mcp_config_path", &self.mcp_config_path)
+            .field("tui_user_shell", &self.tui_user_shell)
+            .field(
+                "snapshot_provider",
+                &self.snapshot_provider.as_ref().map(|p| p.kind()),
+            )
+            .finish()
+    }
 }
 
 /// Result of terminal environment analysis for multiplexer choice
@@ -238,6 +256,7 @@ pub async fn create_dashboard_task_manager() -> Result<Arc<dyn TaskManager>, Str
         config_file: None,
         mcp_config_path: None,
         tui_user_shell: None,
+        snapshot_provider: None,
     })
     .await
 }
@@ -249,6 +268,7 @@ pub async fn create_session_viewer_task_manager() -> Result<Arc<dyn TaskManager>
         config_file: None,
         mcp_config_path: None,
         tui_user_shell: None,
+        snapshot_provider: None,
     })
     .await
 }
@@ -359,6 +379,7 @@ pub async fn create_local_task_manager_with_multiplexer(
         config_file,
         mcp_config_path,
         tui_user_shell,
+        snapshot_provider,
     } = config;
     let agent_config = AgentExecutionConfig {
         config_file,
@@ -366,12 +387,17 @@ pub async fn create_local_task_manager_with_multiplexer(
         recording_disabled,
     };
 
+    if snapshot_provider.is_some() {
+        tracing::info!("Arena COW workspace isolation enabled via snapshot provider");
+    }
+
     #[allow(unreachable_patterns)] // Feature-gated match arms may create unreachable patterns
     match multiplexer_preference {
-        MultiplexerType::Tmux => GenericLocalTaskManager::new(
+        MultiplexerType::Tmux => GenericLocalTaskManager::new_with_snapshot_provider(
             agent_config,
             TmuxMultiplexer::default(),
             tui_user_shell.clone(),
+            snapshot_provider,
         )
         .map(|tm| Arc::new(tm) as Arc<dyn TaskManager>)
         .map_err(|e| format!("Failed to create local task manager with Tmux: {}", e)),
@@ -616,6 +642,7 @@ pub async fn create_task_manager_no_recording() -> Result<Arc<dyn TaskManager>, 
         config_file: None,
         mcp_config_path: None,
         tui_user_shell: None,
+        snapshot_provider: None,
     })
     .await
 }
@@ -632,6 +659,7 @@ mod tests {
             config_file: None,
             mcp_config_path: None,
             tui_user_shell: None,
+            snapshot_provider: None,
         };
 
         // Tmux should always work (it's the default fallback)
@@ -662,6 +690,7 @@ mod tests {
             config_file: None,
             mcp_config_path: None,
             tui_user_shell: None,
+            snapshot_provider: None,
         };
 
         // Test with a multiplexer that's likely not available
@@ -727,6 +756,7 @@ mod tests {
             config_file: None,
             mcp_config_path: None,
             tui_user_shell: None,
+            snapshot_provider: None,
         };
 
         // Auto should always succeed by falling back to tmux
@@ -752,6 +782,7 @@ mod tests {
             config_file: None,
             mcp_config_path: None,
             tui_user_shell: None,
+            snapshot_provider: None,
         };
 
         // Test each variant to ensure they don't panic
