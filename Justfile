@@ -703,6 +703,29 @@ dev-dashboard:
 run-mock-tui-dashboard: build-mock-tui-dashboard
     cd tests/tools/mock-tui-dashboard && cargo run --bin mock-tui-dashboard
 
+# TUI Profiling & Benchmarking
+# ============================
+# See docs/TUI-Profiling-Guide.md for detailed usage instructions.
+
+# Run Criterion benchmarks for TUI rendering hot path
+# Results in target/criterion/ with HTML reports
+bench-tui *args:
+    cargo bench -p ah-tui --bench render_benchmarks {{args}}
+
+# Run DHAT heap profiling — renders 100 frames, writes dhat-heap.json
+# View at https://nnethercote.github.io/dh_view/dh_view.html
+profile-tui-heap:
+    cargo run -p ah-tui --bin dhat_profile --features dhat-heap --release
+
+# Run allocation counter — prints per-frame alloc counts and bytes
+profile-tui-alloc:
+    cargo run -p ah-tui --bin alloc_count --release
+
+# Generate flamegraph SVG from benchmark suite (requires perf access)
+# If perf fails, try: sudo sysctl kernel.perf_event_paranoid=1
+flamegraph-tui:
+    cargo flamegraph --profile profiling -p ah-tui --bench render_benchmarks -o target/flamegraph-tui.svg -- --bench
+
 # Snapshot Testing with Insta
 # ===========================
 
