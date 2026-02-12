@@ -167,6 +167,16 @@
             for f in target/debug/*; do
               [ -f "$f" ] && [ -x "$f" ] && cp "$f" $out/target-artifacts/debug/
             done
+
+            # Strip debug symbols from helper binaries and cdylibs to reduce size.
+            # Test binaries in the nextest archive keep their symbols for backtraces,
+            # but helpers only need to execute - they don't need debug info.
+            for f in $out/target-artifacts/debug/*; do
+              [ -f "$f" ] && [ -x "$f" ] && ${pkgs.stdenv.cc.bintools.targetPrefix}strip --strip-debug "$f" 2>/dev/null || true
+            done
+            for f in $out/target-artifacts/debug/deps/*.{so,dylib}; do
+              [ -f "$f" ] && ${pkgs.stdenv.cc.bintools.targetPrefix}strip --strip-debug "$f" 2>/dev/null || true
+            done
           '';
           doInstallCargoArtifacts = false;
 
