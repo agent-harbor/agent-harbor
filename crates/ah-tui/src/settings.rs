@@ -900,6 +900,7 @@ impl KeymapConfig {
                 vec![
                     "Ctrl+O".to_string(),
                     "Shift+Enter".to_string(),
+                    "Alt+Enter".to_string(),
                     "Shift+Ctrl+J".to_string(),
                 ],
             ),
