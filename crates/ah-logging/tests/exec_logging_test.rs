@@ -15,8 +15,14 @@ use std::path::PathBuf;
 use std::process::Command;
 use tempfile::TempDir;
 
-/// Build the test binaries if they don't exist
+/// Build the test binaries if they don't exist.
+///
+/// In CI the binaries are pre-built by `build-rust-test-binaries`.
+/// Attempting `cargo build` inside the Nix sandbox fails (no network).
 fn ensure_test_binaries_built() {
+    if std::env::var("CI").is_ok() {
+        return;
+    }
     let status = Command::new("cargo")
         .args([
             "build",

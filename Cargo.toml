@@ -361,6 +361,13 @@ vt100 = { git = "https://github.com/blocksense-network/vt100-rust", branch = "ag
 # [patch."https://github.com/blocksense-network/fuser"]
 # fuser = { path = "./vendor/fuser" }
 
+# Reduce nextest archive size by using minimal debug info in test binaries.
+# Full debug info (the default) makes each statically-linked test binary very
+# large. "line-tables-only" keeps file:line in panic backtraces while dropping
+# type/variable info, yielding ~3-4x size reduction.
+[profile.test]
+debug = "line-tables-only"
+
 [profile.release]
 # Use "thin" LTO instead of "fat" LTO to avoid duplicate symbol errors in
 # cdylib shim crates that use stackable-hooks. These crates define multiple

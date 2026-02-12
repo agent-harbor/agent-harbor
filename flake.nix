@@ -69,6 +69,7 @@
         ./nix/vm-recipes
         ./nix/devshell.nix
         ./nix/nixos-modules.nix
+        ./nix/nextest-shards.nix
         # Enable the `bundlers` perSystem option so nix/packages.nix can
         # re-export bundler functions from NixOS/bundlers and nix-appimage.
         # This allows `nix bundle --bundler .#toDEB .#agent-harbor` etc.
@@ -89,6 +90,7 @@
       url = "github:oxalica/rust-overlay";
       inputs.nixpkgs.follows = "nixpkgs";
     };
+    crane.follows = "nixos-modules/crane";
     git-hooks.follows = "nixos-modules/git-hooks-nix";
     flake-parts.follows = "nixos-modules/flake-parts";
 

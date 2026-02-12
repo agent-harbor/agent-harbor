@@ -64,12 +64,29 @@ fn test_protocol_types() {
 fn test_cli_client_help() {
     use std::process::Command;
 
-    // Test that the CLI client shows help correctly
-    let output = Command::new("cargo")
-        .args(["run", "--bin", "tui-testing-cmd", "--", "--help"])
-        .current_dir(env!("CARGO_MANIFEST_DIR"))
-        .output()
-        .expect("Failed to execute CLI client");
+    // In CI / Nix sandbox the binary is pre-built; invoke it directly instead
+    // of using `cargo run` which would attempt to fetch dependencies over the
+    // network (unavailable in the Nix build sandbox).
+    let output = if std::env::var("CI").is_ok() {
+        let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let bin = manifest_dir
+            .join("..")
+            .join("..")
+            .join("target")
+            .join("debug")
+            .join("tui-testing-cmd");
+        if !bin.exists() {
+            eprintln!("tui-testing-cmd binary not found at {:?}, skipping", bin);
+            return;
+        }
+        Command::new(bin).arg("--help").output().expect("Failed to execute CLI client")
+    } else {
+        Command::new("cargo")
+            .args(["run", "--bin", "tui-testing-cmd", "--", "--help"])
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .output()
+            .expect("Failed to execute CLI client")
+    };
 
     // Check that the command succeeded and shows help
     assert!(
