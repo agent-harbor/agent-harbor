@@ -5,7 +5,7 @@
 //! with the Agent Activity TUI.
 
 use ratatui::{prelude::*, widgets::*};
-use unicode_width::UnicodeWidthStr;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::Theme;
 use super::colors::brighten_color;
@@ -34,13 +34,19 @@ const MIN_SEGMENT_WIDTH: usize = 3;
 // HELPER FUNCTIONS
 // ============================================================================
 
-/// Helper to draw a string at a specific position with color
+/// Helper to draw a string at a specific position with color.
+///
+/// Advances the column cursor by the **display width** of each character
+/// (via `UnicodeWidthChar`), not by 1 per `char`. This correctly positions
+/// cells after wide characters (CJK, emoji, box-drawing with ambiguous width).
 fn draw_string_at(frame: &mut Frame, x: u16, y: u16, s: &str, color: ratatui::style::Color) {
-    for (i, ch) in s.chars().enumerate() {
-        if let Some(cell) = frame.buffer_mut().cell_mut((x + i as u16, y)) {
+    let mut col = x;
+    for ch in s.chars() {
+        if let Some(cell) = frame.buffer_mut().cell_mut((col, y)) {
             cell.set_char(ch);
             cell.set_fg(color);
         }
+        col += UnicodeWidthChar::width(ch).unwrap_or(0) as u16;
     }
 }
 
@@ -132,7 +138,7 @@ fn build_control_box(segments: &[ControlSegment], border_style: Style) -> Contro
     }
     mid.push(Span::styled("├", border_style));
 
-    let total_width = top.chars().count();
+    let total_width = width_of(&top);
     ControlBoxLines {
         top,
         mid,

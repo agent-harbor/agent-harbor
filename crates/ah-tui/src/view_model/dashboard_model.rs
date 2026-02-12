@@ -2661,7 +2661,10 @@ impl ViewModel {
             },
 
             needs_redraw: true,
-            needs_full_clear: false,
+            // Force a full redraw on the very first frame. swap_buffers() invalidates
+            // ratatui's diff state so every cell is rewritten, flushing any content
+            // left over from the alternate screen switch or tmux reattach.
+            needs_full_clear: true,
             pending_bubbled_operation: None,
             bubbled_operation_consumed: false,
         };

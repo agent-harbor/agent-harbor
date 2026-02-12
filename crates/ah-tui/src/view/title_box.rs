@@ -6,6 +6,7 @@
 use crate::view::Theme;
 use ratatui::prelude::*;
 use std::borrow::Cow;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 /// Floating title box that spans three lines and connects into surrounding borders.
 #[derive(Debug, Clone)]
@@ -17,7 +18,7 @@ impl<'a> TitleBox<'a> {
     pub fn render(&self, frame: &mut Frame, area: Rect, theme: &Theme) {
         let border_color = theme.border;
         let label = self.label.as_ref();
-        let label_width = label.chars().count();
+        let label_width = UnicodeWidthStr::width(label);
 
         // Top cap (indented by 2 spaces)
         draw_string_at(frame, area.x + 2, area.y, "╭", border_color);
@@ -68,11 +69,13 @@ impl<'a> TitleBox<'a> {
 }
 
 fn draw_string_at(frame: &mut Frame, x: u16, y: u16, s: &str, color: ratatui::style::Color) {
-    for (i, ch) in s.chars().enumerate() {
-        if let Some(cell) = frame.buffer_mut().cell_mut((x + i as u16, y)) {
+    let mut col = x;
+    for ch in s.chars() {
+        if let Some(cell) = frame.buffer_mut().cell_mut((col, y)) {
             cell.set_char(ch);
             cell.set_fg(color);
         }
+        col += UnicodeWidthChar::width(ch).unwrap_or(0) as u16;
     }
 }
 
