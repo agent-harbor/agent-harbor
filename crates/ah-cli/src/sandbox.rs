@@ -3253,27 +3253,30 @@ pub fn parse_bool_flag(s: &str) -> Result<bool> {
 fn normalize_agentfs_control_endpoint(workspace_path: &Path, endpoint: &Path) -> PathBuf {
     #[cfg(target_os = "linux")]
     {
+        // First check if the workspace itself has a control file (workspace inside FUSE mount)
         let workspace_control = workspace_path.join(".agentfs/control");
         if workspace_control.exists() {
             return workspace_control;
         }
 
-        let derived_control = endpoint.parent().and_then(|socket_dir| {
-            let dir_name = socket_dir.file_name()?.to_str()?;
-            if dir_name.starts_with("worktree-") {
-                let base = socket_dir.parent()?.parent()?;
-                Some(base.join(format!("agentfs-{}", dir_name)).join(".agentfs/control"))
-            } else {
-                let base = socket_dir.parent()?;
-                Some(base.join("agentfs/.agentfs/control"))
-            }
-        });
+        // Use DaemonPaths to get the correct FUSE mount point (respects AH_DEV_MODE for
+        // worktree isolation). This is more robust than parsing the socket path structure.
+        let mount_point = ah_domain_types::get_default_mount_point();
+        let fuse_control = mount_point.join(".agentfs/control");
 
-        if let Some(fuse_control) = derived_control {
-            if fuse_control.exists() {
-                return fuse_control;
-            }
+        tracing::debug!(
+            target: "ah::sandbox::agentfs",
+            endpoint = %endpoint.display(),
+            mount_point = %mount_point.display(),
+            fuse_control = %fuse_control.display(),
+            "Normalizing AgentFS control endpoint"
+        );
+
+        if fuse_control.exists() {
+            return fuse_control;
         }
+
+        // Fallback: return endpoint as-is (may be a direct control file path)
         endpoint.to_path_buf()
     }
 

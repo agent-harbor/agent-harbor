@@ -1974,24 +1974,48 @@ mod fuse {
             }
         }
 
-        /// Create a FuseWorkspace from an explicit socket path and external workspace path.
+        /// Create a FuseWorkspace from an AgentFS control endpoint and external workspace path.
         /// This is used when the workspace is outside the FUSE mount (for bind-mount scenarios).
-        /// The socket_path should point to the control file (e.g., `$XDG_RUNTIME_DIR/agentfs/.agentfs/control`).
+        ///
+        /// The `control_endpoint` can be either:
+        /// - A control file path (e.g., `{mount}/.agentfs/control`) - mount_root is derived by
+        ///   stripping the `.agentfs/control` suffix
+        /// - A daemon socket path - mount_root is derived from `DaemonPaths::default().mount_point()`
         #[allow(dead_code)] // Reserved for bind-mount scenarios and testing
-        pub fn from_socket(socket_path: &Path, workspace_path: &Path) -> Result<Self> {
-            let control = ControlClient::new(socket_path.to_path_buf())?;
+        pub fn from_socket(control_endpoint: &Path, workspace_path: &Path) -> Result<Self> {
+            // Determine if this is a control file path or daemon socket path
+            let endpoint_str = control_endpoint.to_string_lossy();
+            let (control_path, mount_root) = if endpoint_str.ends_with(".agentfs/control")
+                || endpoint_str.ends_with(".agentfs\\control")
+            {
+                // It's a control file path - derive mount_root by stripping suffix
+                let mount_root = control_endpoint
+                    .parent() // .agentfs
+                    .and_then(|p| p.parent()) // mount root
+                    .ok_or_else(|| {
+                        Error::provider(format!(
+                            "Invalid control file path structure: {}",
+                            control_endpoint.display()
+                        ))
+                    })?
+                    .to_path_buf();
+                (control_endpoint.to_path_buf(), mount_root)
+            } else {
+                // It's a daemon socket path - use DaemonPaths to get mount point
+                let mount_root =
+                    PathBuf::from(ah_fs_snapshots_daemon::client::get_default_mount_point());
+                let control_path = mount_root.join(".agentfs").join("control");
+                (control_path, mount_root)
+            };
 
-            // Derive mount_root from socket_path: /path/to/mount/.agentfs/control -> /path/to/mount
-            let mount_root = socket_path
-                .parent() // .agentfs
-                .and_then(|p| p.parent()) // mount root
-                .ok_or_else(|| {
-                    Error::provider(format!(
-                        "Invalid socket path structure: {}",
-                        socket_path.display()
-                    ))
-                })?
-                .to_path_buf();
+            tracing::debug!(
+                control_endpoint = %control_endpoint.display(),
+                mount_root = %mount_root.display(),
+                control_path = %control_path.display(),
+                "FuseWorkspace::from_socket deriving paths"
+            );
+
+            let control = ControlClient::new(control_path)?;
 
             let absolute_workspace = if workspace_path.is_absolute() {
                 workspace_path.to_path_buf()
