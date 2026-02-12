@@ -1440,7 +1440,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_registry_new() {
-        let db = Database::open_in_memory().expect("Failed to create database");
+        let db = Database::open_in_memory().await.expect("Failed to create database");
         let registry =
             RepositoryRegistry::with_default_config(db).expect("Failed to create registry");
 
@@ -1450,7 +1450,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_registry_add_and_get_by_id() {
-        let db = Database::open_in_memory().expect("Failed to create database");
+        let db = Database::open_in_memory().await.expect("Failed to create database");
         let registry =
             RepositoryRegistry::with_default_config(db).expect("Failed to create registry");
 
@@ -1480,7 +1480,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_registry_add_and_get_by_path() {
-        let db = Database::open_in_memory().expect("Failed to create database");
+        let db = Database::open_in_memory().await.expect("Failed to create database");
         let registry =
             RepositoryRegistry::with_default_config(db).expect("Failed to create registry");
 
@@ -1504,7 +1504,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_registry_add_and_get_by_name() {
-        let db = Database::open_in_memory().expect("Failed to create database");
+        let db = Database::open_in_memory().await.expect("Failed to create database");
         let registry =
             RepositoryRegistry::with_default_config(db).expect("Failed to create registry");
 
@@ -1540,7 +1540,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_registry_list_all() {
-        let db = Database::open_in_memory().expect("Failed to create database");
+        let db = Database::open_in_memory().await.expect("Failed to create database");
         let registry =
             RepositoryRegistry::with_default_config(db).expect("Failed to create registry");
 
@@ -1565,7 +1565,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_registry_update() {
-        let db = Database::open_in_memory().expect("Failed to create database");
+        let db = Database::open_in_memory().await.expect("Failed to create database");
         let registry =
             RepositoryRegistry::with_default_config(db).expect("Failed to create registry");
 
@@ -1598,7 +1598,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_registry_remove() {
-        let db = Database::open_in_memory().expect("Failed to create database");
+        let db = Database::open_in_memory().await.expect("Failed to create database");
         let registry =
             RepositoryRegistry::with_default_config(db).expect("Failed to create registry");
 
@@ -1628,7 +1628,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_registry_touch() {
-        let db = Database::open_in_memory().expect("Failed to create database");
+        let db = Database::open_in_memory().await.expect("Failed to create database");
         let registry =
             RepositoryRegistry::with_default_config(db).expect("Failed to create registry");
 
@@ -1663,7 +1663,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_registry_search() {
-        let db = Database::open_in_memory().expect("Failed to create database");
+        let db = Database::open_in_memory().await.expect("Failed to create database");
         let registry =
             RepositoryRegistry::with_default_config(db).expect("Failed to create registry");
 
@@ -1705,7 +1705,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_registry_cache_ttl_expiration() {
-        let db = Database::open_in_memory().expect("Failed to create database");
+        let db = Database::open_in_memory().await.expect("Failed to create database");
         let config = RepositoryRegistryConfig {
             cache_ttl: Duration::from_millis(50),
             ..Default::default()
@@ -1738,7 +1738,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_registry_lru_eviction() {
-        let db = Database::open_in_memory().expect("Failed to create database");
+        let db = Database::open_in_memory().await.expect("Failed to create database");
         let config = RepositoryRegistryConfig {
             max_cached_repos: 3,
             ..Default::default()
@@ -1763,7 +1763,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_registry_invalidate_cache() {
-        let db = Database::open_in_memory().expect("Failed to create database");
+        let db = Database::open_in_memory().await.expect("Failed to create database");
         let registry =
             RepositoryRegistry::with_default_config(db).expect("Failed to create registry");
 
@@ -1794,7 +1794,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_registry_metadata_persistence() {
-        let db = Database::open_in_memory().expect("Failed to create database");
+        let db = Database::open_in_memory().await.expect("Failed to create database");
         let registry =
             RepositoryRegistry::with_default_config(db).expect("Failed to create registry");
 
@@ -1821,7 +1821,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_registry_concurrent_access() {
-        let db = Database::open_in_memory().expect("Failed to create database");
+        let db = Database::open_in_memory().await.expect("Failed to create database");
         let registry = Arc::new(
             RepositoryRegistry::with_default_config(db).expect("Failed to create registry"),
         );
@@ -1855,7 +1855,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_registry_remote_url_and_branch() {
-        let db = Database::open_in_memory().expect("Failed to create database");
+        let db = Database::open_in_memory().await.expect("Failed to create database");
         let registry =
             RepositoryRegistry::with_default_config(db).expect("Failed to create registry");
 

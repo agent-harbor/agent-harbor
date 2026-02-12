@@ -175,7 +175,7 @@ mod tests {
     /// Test that LocalRepositoriesEnumerator can be created and list empty catalog
     #[tokio::test]
     async fn test_local_enumerator_empty_catalog() {
-        let db = Database::open_in_memory().expect("in-memory db");
+        let db = Database::open_in_memory().await.expect("in-memory db");
         let registry = Arc::new(
             RepositoryRegistry::new(db, RepositoryRegistryConfig::default())
                 .expect("registry creation"),
@@ -189,7 +189,7 @@ mod tests {
     /// Test that LocalRepositoriesEnumerator returns correct Repository domain objects
     #[tokio::test]
     async fn test_local_enumerator_with_repositories() {
-        let db = Database::open_in_memory().expect("in-memory db");
+        let db = Database::open_in_memory().await.expect("in-memory db");
         let registry = Arc::new(
             RepositoryRegistry::new(db, RepositoryRegistryConfig::default())
                 .expect("registry creation"),
@@ -225,9 +225,9 @@ mod tests {
     }
 
     /// Test description method
-    #[test]
-    fn test_description() {
-        let db = Database::open_in_memory().expect("in-memory db");
+    #[tokio::test]
+    async fn test_description() {
+        let db = Database::open_in_memory().await.expect("in-memory db");
         let registry = Arc::new(
             RepositoryRegistry::new(db, RepositoryRegistryConfig::default())
                 .expect("registry creation"),
@@ -241,9 +241,9 @@ mod tests {
     }
 
     /// Test registry accessor
-    #[test]
-    fn test_registry_accessor() {
-        let db = Database::open_in_memory().expect("in-memory db");
+    #[tokio::test]
+    async fn test_registry_accessor() {
+        let db = Database::open_in_memory().await.expect("in-memory db");
         let registry = Arc::new(
             RepositoryRegistry::new(db, RepositoryRegistryConfig::default())
                 .expect("registry creation"),

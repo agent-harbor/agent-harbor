@@ -48,7 +48,7 @@ async fn test_full_discovery_workflow() {
     create_test_repo(temp_dir.path(), "repo3", VcsType::Bzr);
 
     // Create in-memory database
-    let db = Database::open_in_memory().unwrap();
+    let db = Database::open_in_memory().await.unwrap();
 
     // Initialize registry
     let registry = RepositoryRegistry::with_default_config(db).unwrap();
@@ -78,7 +78,7 @@ async fn test_discovery_no_duplicates() {
     create_test_repo(temp_dir.path(), "repo1", VcsType::Git);
 
     // Create in-memory database
-    let db = Database::open_in_memory().unwrap();
+    let db = Database::open_in_memory().await.unwrap();
     let registry = RepositoryRegistry::with_default_config(db).unwrap();
 
     // Register provider
@@ -105,7 +105,7 @@ async fn test_discovery_from_specific_provider() {
     create_test_repo(temp_dir.path(), "repo1", VcsType::Git);
 
     // Create registry
-    let db = Database::open_in_memory().unwrap();
+    let db = Database::open_in_memory().await.unwrap();
     let registry = RepositoryRegistry::with_default_config(db).unwrap();
 
     // Register provider
@@ -133,7 +133,7 @@ async fn test_discovery_with_exclusion_patterns() {
     create_test_repo(&excluded_dir, "bad-repo", VcsType::Git);
 
     // Create registry
-    let db = Database::open_in_memory().unwrap();
+    let db = Database::open_in_memory().await.unwrap();
     let registry = RepositoryRegistry::with_default_config(db).unwrap();
 
     // Register provider with exclusion pattern
@@ -158,7 +158,7 @@ async fn test_refresh_after_discovery() {
     create_test_repo(temp_dir.path(), "repo1", VcsType::Git);
 
     // Create registry and discover
-    let db = Database::open_in_memory().unwrap();
+    let db = Database::open_in_memory().await.unwrap();
     let registry = RepositoryRegistry::with_default_config(db).unwrap();
 
     let provider = LocalProvider::new(vec![temp_dir.path().to_path_buf()]);
@@ -185,7 +185,7 @@ async fn test_get_by_path_after_discovery() {
     let repo_path = create_test_repo(temp_dir.path(), "repo1", VcsType::Git);
 
     // Create registry and discover
-    let db = Database::open_in_memory().unwrap();
+    let db = Database::open_in_memory().await.unwrap();
     let registry = RepositoryRegistry::with_default_config(db).unwrap();
 
     let provider = LocalProvider::new(vec![temp_dir.path().to_path_buf()]);
@@ -207,7 +207,7 @@ async fn test_search_discovered_repositories() {
     create_test_repo(temp_dir.path(), "other-project", VcsType::Git);
 
     // Create registry and discover
-    let db = Database::open_in_memory().unwrap();
+    let db = Database::open_in_memory().await.unwrap();
     let registry = RepositoryRegistry::with_default_config(db).unwrap();
 
     let provider = LocalProvider::new(vec![temp_dir.path().to_path_buf()]);
@@ -231,7 +231,7 @@ async fn test_multiple_providers() {
     create_test_repo(temp_dir2.path(), "repo-from-dir2", VcsType::Hg);
 
     // Create registry
-    let db = Database::open_in_memory().unwrap();
+    let db = Database::open_in_memory().await.unwrap();
     let registry = RepositoryRegistry::with_default_config(db).unwrap();
 
     // Register two providers
@@ -260,7 +260,7 @@ async fn test_empty_discovery() {
     let temp_dir = TempDir::new().unwrap();
 
     // Create registry
-    let db = Database::open_in_memory().unwrap();
+    let db = Database::open_in_memory().await.unwrap();
     let registry = RepositoryRegistry::with_default_config(db).unwrap();
 
     // Register provider
