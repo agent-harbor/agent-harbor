@@ -169,6 +169,15 @@ die() {
 # Helper functions
 # ============================================================================
 
+# Copy install scripts to a temp directory for mounting in containers
+# Usage: copy_install_scripts <tmpdir>
+copy_install_scripts() {
+  local tmpdir="$1"
+  mkdir -p "$tmpdir/install/lib"
+  cp "$PROJECT_ROOT/install/install-nix.sh" "$tmpdir/install/"
+  cp "$PROJECT_ROOT/install/lib/common.sh" "$tmpdir/install/lib/"
+}
+
 # ============================================================================
 # CI mode helpers
 # ============================================================================
@@ -230,6 +239,10 @@ run_ci_test() {
       info "No cached image found, using original: $distro"
     fi
   fi
+
+  # Copy install scripts to tmpdir so they're mounted in container
+  info "Copying install scripts..."
+  copy_install_scripts "$tmpdir"
 
   # Generate test script
   generate_test_script "/test/test.log" >"$tmpdir/test.sh"
@@ -298,7 +311,7 @@ echo "Date: \$(date -Iseconds)"
 echo ""
 
 # Detect package manager and install dependencies
-echo "[0/3] Installing native dependencies..."
+echo "[0/2] Installing native dependencies..."
 if command -v apt-get >/dev/null 2>&1; then
   echo "  -> Using apt-get (Debian/Ubuntu)"
   export DEBIAN_FRONTEND=noninteractive
@@ -359,69 +372,19 @@ fi
 echo "  -> Native dependencies installed"
 
 echo ""
-echo "[1/3] Installing Nix package manager..."
-echo "  -> Downloading Nix installer..."
-curl -sSfL https://artifacts.nixos.org/nix-installer | sh -s -- install linux --no-confirm --init none
-echo "  -> Nix installation complete"
+echo "[1/2] Installing Agent Harbor via Nix (using install-nix.sh)..."
+echo "  -> Running install-nix.sh with NO_CONFIRM=true..."
 
-if [ -f /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh ]; then
-  echo "  -> Sourcing Nix environment..."
-  . /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh
-fi
+# Use our new modular install script
+NO_CONFIRM=true GITHUB_TOKEN="\${GITHUB_TOKEN:-}" /test/install/install-nix.sh 2>&1 || {
+  echo "ERROR: install-nix.sh failed"
+  exit 1
+}
 
-echo "  -> Configuring Nix..."
-mkdir -p ~/.config/nix
-if [ -n "\${GITHUB_TOKEN:-}" ]; then
-echo "access-tokens = github.com=\$GITHUB_TOKEN" >> ~/.config/nix/nix.conf
-  echo "  -> Added GitHub token to Nix config"
-fi
-cat >> ~/.config/nix/nix.conf << 'CONF'
-experimental-features = nix-command flakes
-extra-substituters = https://agent-harbor.cachix.org
-extra-trusted-public-keys = cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY= agent-harbor.cachix.org-1:2x123W9OUoHUzXoSvPv2CRXPo7rjLKAOd6/MkaHFNRA=
-CONF
-echo "  -> Nix config written to ~/.config/nix/nix.conf"
-cat ~/.config/nix/nix.conf | sed 's/^/     /'
-
-echo ""
-echo "[2/3] Installing Agent Harbor CLI..."
-
-flake_url="github:blocksense-network/agent-harbor"
-if [ -n "\${GITHUB_TOKEN:-}" ]; then
-  flake_url="git+https://oauth2:\$GITHUB_TOKEN@github.com/blocksense-network/agent-harbor"
-  echo "  -> Using authenticated flake URL"
-fi
-
-STORE_PATH="/nix/store/zvg8if66s3w9kybf7zds0iyvspccffws-agent-harbor-cli-0.1.0"
-CACHIX_URL="https://agent-harbor.cachix.org"
-CACHIX_KEY="agent-harbor.cachix.org-1:2x123W9OUoHUzXoSvPv2CRXPo7rjLKAOd6/MkaHFNRA="
-NIXPKGS_KEY="cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY="
-
-echo "  -> Attempting to fetch from binary cache..."
-echo "     Store path: \$STORE_PATH"
-echo "     Cache: \$CACHIX_URL"
-if nix-store -r "\$STORE_PATH" \
-    --option extra-substituters "\$CACHIX_URL" \
-    --option trusted-public-keys "\$NIXPKGS_KEY \$CACHIX_KEY" 2>&1; then
-  echo "  -> Store path fetched successfully, adding to profile..."
-  nix profile add "\$STORE_PATH" 2>&1 || nix-env -i "\$STORE_PATH" 2>&1 || {
-    echo "  -> Profile add failed, trying nix-env..."
-    nix-env -i "\$STORE_PATH" 2>&1
-  }
-else
-  echo "  -> Binary cache fetch failed, falling back to flake installation..."
-  echo "     Flake URL: \$flake_url"
-  nix profile install "\${flake_url}#ah" \
-    --accept-flake-config \
-    --max-jobs 0 2>&1 || {
-    echo "ERROR: Failed to install Agent Harbor (binary cache miss - store path not in cache)"
-    exit 1
-  }
-fi
 echo "  -> Agent Harbor installation complete"
 
 echo ""
-echo "[3/3] Running health check..."
+echo "[2/2] Running health check..."
 echo "  -> Checking 'ah' command availability..."
 
 if ! command -v ah >/dev/null 2>&1; then
@@ -752,6 +715,8 @@ watch_mode_with_cache() {
     tmpdirs[$distro]=$tmpdir
     log_paths[$distro]="$tmpdir/test.log"
     touch "$tmpdir/test.log"
+    # Copy install scripts for this distro's tmpdir
+    copy_install_scripts "$tmpdir"
     echo "  $distro: $tmpdir/test.log"
   done
   echo ""
@@ -1071,6 +1036,9 @@ watch_mode() {
     tmpdirs[$distro]=$tmpdir
     log_paths[$distro]="$tmpdir/test.log"
 
+    # Copy install scripts for this distro's tmpdir
+    copy_install_scripts "$tmpdir"
+
     # Generate test script with mounted log path (/test is mounted to tmpdir)
     generate_test_script "/test/test.log" >"$tmpdir/test.sh"
     chmod +x "$tmpdir/test.sh"
@@ -1305,6 +1273,9 @@ batch_mode() {
 
     local tmpdir
     tmpdir=$(mktemp -d)
+
+    # Copy install scripts for this distro's tmpdir
+    copy_install_scripts "$tmpdir"
 
     # Generate test script with mounted log path (/test is mounted to tmpdir)
     generate_test_script "/test/test.log" >"$tmpdir/test.sh"
