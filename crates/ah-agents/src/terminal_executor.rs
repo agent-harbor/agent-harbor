@@ -538,25 +538,47 @@ impl TerminalCommandExecutor {
                         // Run the recorder until the command exits
                         match recorder.run().await {
                             Ok(result) => {
-                                info!(
-                                    execution_id = %exec_id_clone,
-                                    exit_code = ?result.exit_status.code,
-                                    total_output_bytes = result.stats.total_output_bytes,
-                                    total_lines = result.stats.total_lines,
-                                    "Terminal execution completed"
-                                );
-                                // Capture the exit status
-                                *exit_status_thread.lock().await = Some(result.exit_status);
+                                #[cfg(unix)]
+                                {
+                                    info!(
+                                        execution_id = %exec_id_clone,
+                                        exit_code = ?result.exit_status.code,
+                                        total_output_bytes = result.stats.total_output_bytes,
+                                        total_lines = result.stats.total_lines,
+                                        "Terminal execution completed"
+                                    );
+                                    // Capture the exit status
+                                    *exit_status_thread.lock().await = Some(result.exit_status);
 
-                                // Convert recording stats to OutputStats
-                                // Note: PTY output combines stdout/stderr, so we report all bytes
-                                // as stdout_bytes (cannot distinguish in PTY mode)
-                                *output_stats_thread.lock().await = Some(OutputStats {
-                                    stdout_bytes: result.stats.total_output_bytes,
-                                    stderr_bytes: 0, // PTY merges stdout/stderr
-                                    total_lines: result.stats.total_lines,
-                                    estimated_tokens: None, // Token estimation not implemented yet
-                                });
+                                    // Convert recording stats to OutputStats
+                                    // Note: PTY output combines stdout/stderr, so we report all bytes
+                                    // as stdout_bytes (cannot distinguish in PTY mode)
+                                    *output_stats_thread.lock().await = Some(OutputStats {
+                                        stdout_bytes: result.stats.total_output_bytes,
+                                        stderr_bytes: 0, // PTY merges stdout/stderr
+                                        total_lines: result.stats.total_lines,
+                                        estimated_tokens: None, // Token estimation not implemented yet
+                                    });
+                                }
+
+                                #[cfg(windows)]
+                                {
+                                    info!(
+                                        execution_id = %exec_id_clone,
+                                        exit_code = ?result.code,
+                                        "Terminal execution completed"
+                                    );
+                                    *exit_status_thread.lock().await = Some(result);
+
+                                    // Windows passthrough recorder currently does not expose
+                                    // output stats; provide a zeroed placeholder.
+                                    *output_stats_thread.lock().await = Some(OutputStats {
+                                        stdout_bytes: 0,
+                                        stderr_bytes: 0,
+                                        total_lines: 0,
+                                        estimated_tokens: None,
+                                    });
+                                }
                             }
                             Err(e) => {
                                 warn!(
