@@ -362,9 +362,12 @@ jobs:
           substituters: ${{ vars.SUBSTITUTERS }}
           push-to-cache: true
 
-      - name: Build and cache nextest archive
+      - name: Build and cache cargo dependencies + nextest archive
         run: |
-          nix build .#nextest-archive -L --no-link --print-out-paths | cachix push ${{ vars.CACHIX_CACHE }}
+          # Build deps and archive together, push all output paths to Cachix.
+          # nextest-deps (cargoArtifacts) changes infrequently (only on Cargo.lock
+          # changes), so most PRs get a cache hit and skip dep recompilation.
+          nix build .#nextest-deps .#nextest-archive -L --no-link --print-out-paths | cachix push ${{ vars.CACHIX_CACHE }}
 
   nix-test:
     needs: [nix-test-matrix, nix-test-archive]

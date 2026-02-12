@@ -241,9 +241,10 @@
 
     in
     {
-      # Expose the archive via packages (flat derivations only)
+      # Expose the archive and deps via packages (flat derivations only)
       packages = {
         nextest-archive = nextestArchive;
+        nextest-deps = cargoArtifacts;
         rust-tests-all = allTestShards;
       };
 
