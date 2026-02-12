@@ -348,11 +348,27 @@ verify_installation() {
   # Ensure PATH is up to date before checking
   ensure_nix_profile_in_path
 
+  # Detect if we can persist PATH changes:
+  # - Sourced script: yes (runs in parent shell)
+  # - Terminal stdin: no (script cannot modify parent environment)
+  # - Pipe stdin: no (curl|bash, script cannot modify parent environment)
+  local can_persist_path=false
+  if [[ -t 0 ]] && [[ "${BASH_SOURCE[0]}" != "${0}" ]]; then
+    # Interactive terminal AND sourced (source script.sh)
+    can_persist_path=true
+  fi
+
   if command -v ah >/dev/null 2>&1; then
     info ""
     info "✅ Agent Harbor CLI installed!"
     ah --version
-    info "Run 'ah --help' to get started"
+
+    # If PATH changes won't persist, advise user
+    if [[ "$can_persist_path" != true ]]; then
+      info ""
+      info "Note: Run 'exec \$SHELL' to use 'ah' in this terminal"
+      info "      (Scripts cannot modify parent shell environment)"
+    fi
     return 0
   else
     warn "'ah' not immediately available in current shell"
