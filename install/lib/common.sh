@@ -1,0 +1,449 @@
+#!/usr/bin/env bash
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# Common utilities for Agent Harbor installation scripts
+# This library provides shared functions for platform detection,
+# command checking, HTTP fetching, logging, and error handling.
+#
+# Usage:
+#   source "$(dirname "$0")/lib/common.sh"
+
+# Enable strict mode if not already enabled
+set -euo pipefail
+
+# ============================================================================
+# Configuration
+# ============================================================================
+
+# Base URL for install script and store paths JSON
+INSTALL_BASE_URL="${INSTALL_BASE_URL:-https://install.agent-harbor.com}"
+
+# Cachix configuration
+CACHIX_URL="${CACHIX_URL:-https://agent-harbor.cachix.org}"
+CACHIX_KEY="${CACHIX_KEY:-agent-harbor.cachix.org-1:2x123W9OUoHUzXoSvPv2CRXPo7rjLKAOd6/MkaHFNRA=}"
+NIXPKGS_KEY="${NIXPKGS_KEY:-cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=}"
+
+# GitHub repository for flake fallback
+GITHUB_REPO="${GITHUB_REPO:-blocksense-network/agent-harbor}"
+
+# Allow disabling colors
+NO_COLOR="${NO_COLOR:-false}"
+
+# ============================================================================
+# Terminal colors
+# ============================================================================
+
+setup_colors() {
+  if [[ "${NO_COLOR}" == "true" ]] || ! [[ -t 1 ]]; then
+    RED=''
+    GREEN=''
+    YELLOW=''
+    BLUE=''
+    BOLD=''
+    NC=''
+  else
+    RED='\033[0;31m'
+    GREEN='\033[0;32m'
+    YELLOW='\033[1;33m'
+    BLUE='\033[0;34m'
+    BOLD='\033[1m'
+    NC='\033[0m'
+  fi
+}
+
+# Initialize colors
+setup_colors
+
+# ============================================================================
+# Logging functions
+# ============================================================================
+
+info() {
+  printf "%b[INFO]%b %s\n" "${GREEN}" "${NC}" "$*" >&2
+}
+
+warn() {
+  printf "%b[WARN]%b %s\n" "${YELLOW}" "${NC}" "$*" >&2
+}
+
+error() {
+  printf "%b[ERROR]%b %s\n" "${RED}" "${NC}" "$*" >&2
+}
+
+die() {
+  error "$*"
+  exit 1
+}
+
+step() {
+  printf "\n%b==>%b %b%s%b\n" "${BLUE}" "${NC}" "${BOLD}" "$*" "${NC}" >&2
+}
+
+# ============================================================================
+# Command checking
+# ============================================================================
+
+# Check if a command exists
+need_cmd() {
+  if ! command -v "$1" >/dev/null 2>&1; then
+    die "Required command not found: $1"
+  fi
+}
+
+# Check if a command exists, return 0/1
+has_cmd() {
+  command -v "$1" >/dev/null 2>&1
+}
+
+# ============================================================================
+# HTTP fetching
+# ============================================================================
+
+# Fetch a URL to stdout using curl or wget
+# Usage: fetch <url> [extra_curl_args...]
+fetch() {
+  local url="$1"
+  shift
+
+  if has_cmd curl; then
+    curl -fsSL "$@" "$url"
+  elif has_cmd wget; then
+    wget -q "$@" -O - "$url"
+  else
+    die "Neither curl nor wget is available. Please install one of them."
+  fi
+}
+
+# Fetch a URL and save to file
+# Usage: fetch_to <url> <output_file> [extra_curl_args...]
+fetch_to() {
+  local url="$1"
+  local output="$2"
+  shift 2
+
+  if has_cmd curl; then
+    curl -fsSL "$@" -o "$output" "$url"
+  elif has_cmd wget; then
+    wget -q "$@" -O "$output" "$url"
+  else
+    die "Neither curl nor wget is available. Please install one of them."
+  fi
+}
+
+# ============================================================================
+# Platform detection
+# ============================================================================
+
+# Detect platform in nix format: x86_64-linux, aarch64-linux, etc.
+detect_platform() {
+  local arch os
+  arch=$(uname -m)
+  os=$(uname -s | tr '[:upper:]' '[:lower:]')
+
+  case "$os" in
+  linux)
+    case "$arch" in
+    x86_64 | amd64) echo "x86_64-linux" ;;
+    aarch64 | arm64) echo "aarch64-linux" ;;
+    *) die "Unsupported Linux architecture: $arch" ;;
+    esac
+    ;;
+  darwin)
+    case "$arch" in
+    x86_64 | amd64) echo "x86_64-darwin" ;;
+    aarch64 | arm64) echo "aarch64-darwin" ;;
+    *) die "Unsupported macOS architecture: $arch" ;;
+    esac
+    ;;
+  *) die "Unsupported operating system: $os" ;;
+  esac
+}
+
+# Detect OS/distribution ID
+detect_os() {
+  if [[ -f /etc/os-release ]]; then
+    # shellcheck source=/dev/null
+    source /etc/os-release
+    echo "$ID"
+  elif command -v uname >/dev/null 2>&1; then
+    uname -s | tr '[:upper:]' '[:lower:]'
+  else
+    echo "unknown"
+  fi
+}
+
+# Detect OS version
+detect_os_version() {
+  if [[ -f /etc/os-release ]]; then
+    # shellcheck source=/dev/null
+    source /etc/os-release
+    echo "$VERSION_ID"
+  else
+    echo "unknown"
+  fi
+}
+
+# ============================================================================
+# Privilege escalation
+# ============================================================================
+
+# Check if we have root privileges, set up sudo if needed
+ensure_privileges() {
+  if [[ "$(id -u)" -eq 0 ]]; then
+    # Already root
+    return 0
+  fi
+
+  if ! has_cmd sudo; then
+    die "This script requires root privileges, but sudo is not available."
+  fi
+
+  info "This script requires root privileges. You may be prompted for your password."
+
+  # Validate sudo credentials
+  if ! sudo -v >/dev/null 2>&1; then
+    die "sudo authentication failed. Please ensure you have sudo access."
+  fi
+}
+
+# ============================================================================
+# JSON parsing (minimal, using sed for simple cases)
+# ============================================================================
+
+# Extract a string value from JSON using sed
+# Usage: json_extract <json> <key>
+json_extract() {
+  local json="$1"
+  local key="$2"
+  echo "$json" | sed -n 's/.*"'$key'": *"\([^"]*\)".*/\1/p'
+}
+
+# ============================================================================
+# Store path fetching (for Nix install)
+# ============================================================================
+
+# Fetch store paths from the hosted store-paths.json file
+# Returns the store path for the current platform
+fetch_store_paths() {
+  local version="$1"
+  local platform
+  platform=$(detect_platform)
+
+  info "Fetching store path for $platform from $INSTALL_BASE_URL..."
+
+  local store_paths_url="$INSTALL_BASE_URL/store-paths.json"
+  if [[ "$version" != "latest" ]]; then
+    store_paths_url="$INSTALL_BASE_URL/store-paths-$version.json"
+  fi
+
+  local store_paths_json
+  if ! store_paths_json=$(fetch "$store_paths_url" 2>/dev/null); then
+    warn "Failed to download store-paths.json from $store_paths_url"
+    return 1
+  fi
+
+  local store_path
+  store_path=$(echo "$store_paths_json" | tr ',' '\n' | grep "\"$platform\"" | head -1 | sed 's/.*"'$platform'": *"\([^"]*\)".*/\1/')
+
+  if [[ -z "$store_path" ]]; then
+    warn "No store path found for platform: $platform in $store_paths_url"
+    return 1
+  fi
+
+  info "Found store path: $store_path"
+  echo "$store_path"
+}
+
+# Fetch store paths from GitHub release API (fallback)
+fetch_store_paths_from_github() {
+  local version="$1"
+  local platform
+  platform=$(detect_platform)
+
+  local api_url
+  if [[ "$version" == "latest" ]]; then
+    api_url="https://api.github.com/repos/${GITHUB_REPO}/releases/latest"
+  else
+    api_url="https://api.github.com/repos/${GITHUB_REPO}/releases/tags/${version}"
+  fi
+
+  local curl_auth=()
+  if [[ -n "${GITHUB_TOKEN:-}" ]]; then
+    curl_auth=(-H "Authorization: Bearer ${GITHUB_TOKEN}")
+  fi
+
+  local release_json
+  if ! release_json=$(fetch "$api_url" "${curl_auth[@]}" 2>/dev/null); then
+    warn "Failed to fetch release info from GitHub API"
+    return 1
+  fi
+
+  local asset_url
+  asset_url=$(echo "$release_json" | tr ',' '\n' | grep '"browser_download_url"' | grep 'store-paths\.json' | head -1 | sed 's/.*"browser_download_url": *"\([^"]*\)".*/\1/')
+
+  if [[ -z "$asset_url" ]]; then
+    warn "store-paths.json not found in release assets"
+    return 1
+  fi
+
+  local store_paths_json
+  if ! store_paths_json=$(fetch "$asset_url" "${curl_auth[@]}" 2>/dev/null); then
+    warn "Failed to download store-paths.json from GitHub"
+    return 1
+  fi
+
+  local store_path
+  store_path=$(echo "$store_paths_json" | tr ',' '\n' | grep "\"$platform\"" | head -1 | sed 's/.*"'$platform'": *"\([^"]*\)".*/\1/')
+
+  if [[ -z "$store_path" ]]; then
+    warn "No store path found for platform: $platform"
+    return 1
+  fi
+
+  echo "$store_path"
+}
+
+# ============================================================================
+# Nix installation helpers
+# ============================================================================
+
+# Check if Nix is already installed
+check_nix_installed() {
+  has_cmd nix
+}
+
+# Ensure Nix profile directories are in PATH
+# This is needed when running via "curl | bash" where the current shell
+# doesn't inherit the user's normal shell environment with .nix-profile/bin
+ensure_nix_profile_in_path() {
+  # User profile (nix profile add installs here)
+  if [[ -d "$HOME/.nix-profile/bin" ]] && [[ ":$PATH:" != *":$HOME/.nix-profile/bin:"* ]]; then
+    export PATH="$HOME/.nix-profile/bin:$PATH"
+  fi
+  # System profile (daemon installs here)
+  if [[ -d "/nix/var/nix/profiles/default/bin" ]] && [[ ":$PATH:" != *":/nix/var/nix/profiles/default/bin:"* ]]; then
+    export PATH="/nix/var/nix/profiles/default/bin:$PATH"
+  fi
+}
+
+# Install Nix package manager
+install_nix() {
+  if check_nix_installed; then
+    info "Nix already installed: $(nix --version)"
+    return 0
+  fi
+
+  local os
+  os=$(uname -s | tr '[:upper:]' '[:lower:]')
+
+  info "Installing Nix package manager..."
+
+  case "$os" in
+  linux)
+    fetch "https://artifacts.nixos.org/nix-installer" | sh -s -- install linux --no-confirm --init none
+    ;;
+  darwin)
+    fetch "https://artifacts.nixos.org/nix-installer" | sh -s -- install macos --no-confirm
+    ;;
+  *)
+    die "Unsupported platform for Nix installation: $os"
+    ;;
+  esac
+
+  # Source the Nix environment (Linux only)
+  if [[ "$os" == "linux" ]]; then
+    # shellcheck source=/dev/null
+    if [[ -f /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh ]]; then
+      . /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh
+    fi
+  fi
+
+  # Configure Nix
+  mkdir -p ~/.config/nix
+
+  if [[ -n "${GITHUB_TOKEN:-}" ]]; then
+    echo "access-tokens = github.com=$GITHUB_TOKEN" >>~/.config/nix/nix.conf
+  fi
+
+  cat >>~/.config/nix/nix.conf <<EOF
+experimental-features = nix-command flakes
+extra-substituters = $CACHIX_URL
+extra-trusted-public-keys = $NIXPKGS_KEY $CACHIX_KEY
+narinfo-cache-negative-ttl = 0
+EOF
+
+  info "Nix installed and configured"
+}
+
+# Install a package using nix profile (handles different nix versions)
+nix_profile_install() {
+  local target="$1"
+  local extra_args=("${@:2}")
+
+  # Try nix profile add first (preferred, non-deprecated)
+  if nix profile add --help >/dev/null 2>&1; then
+    info "Using 'nix profile add'"
+    nix profile add "$target" "${extra_args[@]}"
+    return 0
+  fi
+
+  # Fall back to nix profile install (deprecated alias)
+  if nix profile install --help >/dev/null 2>&1; then
+    warn "Using 'nix profile install' (deprecated alias)"
+    nix profile install "$target" "${extra_args[@]}"
+    return 0
+  fi
+
+  # Fall back to nix-env (legacy)
+  warn "Using 'nix-env -i' (legacy nix-env)"
+  nix-env -i "$target"
+  return 0
+}
+
+# Install from a store path using nix-store -r + nix profile add
+install_from_store_path() {
+  local store_path="$1"
+
+  info "Installing from store path: $store_path"
+
+  # Fetch from binary cache
+  if ! nix-store -r "$store_path" \
+    --option extra-substituters "$CACHIX_URL" \
+    --option trusted-public-keys "$NIXPKGS_KEY $CACHIX_KEY" \
+    --option narinfo-cache-negative-ttl 0; then
+    warn "Failed to fetch from binary cache"
+    return 1
+  fi
+
+  # Add to user profile
+  nix_profile_install "$store_path" \
+    --option extra-substituters "$CACHIX_URL" \
+    --option trusted-public-keys "$NIXPKGS_KEY $CACHIX_KEY" || {
+    warn "Profile install failed, binary available at: $store_path/bin"
+  }
+}
+
+# Install from flake (fallback method)
+install_from_flake() {
+  local version="$1"
+
+  warn "Installing from flake (this may take longer)..."
+
+  local flake_ref="github:${GITHUB_REPO}"
+  if [[ "$version" != "latest" ]]; then
+    flake_ref="github:${GITHUB_REPO}/${version}"
+  fi
+
+  if [[ -n "${GITHUB_TOKEN:-}" ]]; then
+    flake_ref="git+https://oauth2:$GITHUB_TOKEN@github.com/${GITHUB_REPO}"
+    if [[ "$version" != "latest" ]]; then
+      flake_ref="git+https://oauth2:$GITHUB_TOKEN@github.com/${GITHUB_REPO}?ref=${version}"
+    fi
+  fi
+
+  nix profile install "${flake_ref}#ah" \
+    --option extra-substituters "$CACHIX_URL" \
+    --option trusted-public-keys "$NIXPKGS_KEY $CACHIX_KEY" ||
+    die "Failed to install from flake"
+}
