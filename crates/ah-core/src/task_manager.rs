@@ -1205,6 +1205,16 @@ pub trait TaskManager: Send + Sync {
         self.stop_task(task_id).await
     }
 
+    /// Clean up an arena workspace for a given session ID.
+    ///
+    /// Called after the loser of an arena match has been stopped and its split-screen
+    /// view collapsed. Implementations that provide COW workspace isolation should
+    /// tear down the loser's branch/overlay. The default is a no-op for implementations
+    /// that don't support workspace isolation.
+    async fn cleanup_arena_workspace(&self, _session_id: &str) -> Result<(), String> {
+        Ok(())
+    }
+
     /// Get a human-readable description of this task manager
     fn description(&self) -> &str;
 
