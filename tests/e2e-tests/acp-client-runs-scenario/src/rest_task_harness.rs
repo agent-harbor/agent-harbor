@@ -200,8 +200,16 @@ pub struct RestTaskHarness {
     /// Spawn mode controlling how agents are launched
     spawn_mode: SpawnMode,
 
-    /// Working directory for the test
+    /// Working directory for the test (may be original source or isolated path)
     working_dir: PathBuf,
+
+    /// Original source repository path (for git_worktree mode, tracks the source).
+    /// This is where the test verifies that writes do NOT appear.
+    source_path: Option<PathBuf>,
+
+    /// Git worktree path (when using git_worktree isolation).
+    /// This is where the agent actually writes files.
+    worktree_path: Option<PathBuf>,
 
     /// Timeout for operations (from spawn_mode or explicit override)
     timeout: Duration,
@@ -252,6 +260,8 @@ impl std::fmt::Debug for RestTaskHarness {
         f.debug_struct("RestTaskHarness")
             .field("spawn_mode", &self.spawn_mode)
             .field("working_dir", &self.working_dir)
+            .field("source_path", &self.source_path)
+            .field("worktree_path", &self.worktree_path)
             .field("timeout", &self.timeout)
             .field("prompt", &self.prompt)
             .field("working_copy_mode", &self.working_copy_mode)
@@ -286,6 +296,8 @@ impl RestTaskHarness {
             scenario: Some(scenario),
             spawn_mode: SpawnMode::Simulation { scenario_path },
             working_dir,
+            source_path: None,
+            worktree_path: None,
             timeout,
             prompt: "Test scenario execution".to_string(),
             working_copy_mode: None,
@@ -317,6 +329,8 @@ impl RestTaskHarness {
             scenario: None,
             spawn_mode,
             working_dir,
+            source_path: None,
+            worktree_path: None,
             timeout,
             prompt,
             working_copy_mode: None,
@@ -369,6 +383,9 @@ impl RestTaskHarness {
 
         info!("Starting REST server for testing");
 
+        // Handle working copy mode isolation before setting up the server
+        let agent_working_dir = self.setup_working_copy_isolation().await?;
+
         // Allocate a real port so we know the address before the server starts
         // (Server::addr() only returns the config address, not the actual bound address)
         let port = allocate_port().await.context("Failed to allocate port for REST server")?;
@@ -386,7 +403,7 @@ impl RestTaskHarness {
         // will spawn the actual mock-agent process and handle ACP communication.
         // This enables the full M3 event flow:
         //   mock-agent → AcpBridge → SessionStore → SSE → RestTaskManager
-        let deps = RealAgentDependencies::new(config.clone(), self.working_dir.clone())
+        let deps = RealAgentDependencies::new(config.clone(), agent_working_dir)
             .await
             .context("Failed to create real agent dependencies")?;
 
@@ -411,6 +428,77 @@ impl RestTaskHarness {
         tokio::time::sleep(Duration::from_millis(200)).await;
 
         Ok(())
+    }
+
+    /// Set up working copy isolation based on the configured mode.
+    ///
+    /// For `git_worktree` mode, this creates a git worktree in a temporary location
+    /// and returns the worktree path. For other modes, returns the original working_dir.
+    ///
+    /// This method also populates `source_path` and `worktree_path` for test verification.
+    async fn setup_working_copy_isolation(&mut self) -> Result<PathBuf> {
+        let mode = self.working_copy_mode.as_deref().unwrap_or("in_place");
+
+        match mode {
+            "git_worktree" => {
+                // Create a git worktree for isolation
+                let source_path = self.working_dir.clone();
+                info!(
+                    "Creating git worktree for isolation from source: {:?}",
+                    source_path
+                );
+
+                // Create a unique worktree path based on source directory name
+                let source_name = source_path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "worktree".to_string());
+                let worktree_name = format!("{}_worktree_{}", source_name, uuid::Uuid::new_v4());
+
+                // Create worktree in the system temp directory
+                let worktree_path = std::env::temp_dir().join(&worktree_name);
+
+                // Create a new branch for the worktree based on HEAD
+                let branch_name = format!("test-worktree-{}", uuid::Uuid::new_v4());
+
+                // Create the worktree using git command
+                let output = std::process::Command::new("git")
+                    .args(["worktree", "add", "-b", &branch_name])
+                    .arg(&worktree_path)
+                    .arg("HEAD")
+                    .current_dir(&source_path)
+                    .output()
+                    .context("Failed to execute git worktree add")?;
+
+                if !output.status.success() {
+                    let stderr = String::from_utf8_lossy(&output.stderr);
+                    anyhow::bail!(
+                        "Failed to create git worktree at {:?}: {}",
+                        worktree_path,
+                        stderr
+                    );
+                }
+
+                info!(
+                    "Created git worktree at {:?} from source {:?}",
+                    worktree_path, source_path
+                );
+
+                // Store paths for verification
+                self.source_path = Some(source_path);
+                self.worktree_path = Some(worktree_path.clone());
+
+                Ok(worktree_path)
+            }
+            _ => {
+                // No isolation (in_place or any other mode) - use working_dir directly
+                info!(
+                    "Using mode '{}' at {:?} (no isolation)",
+                    mode, self.working_dir
+                );
+                Ok(self.working_dir.clone())
+            }
+        }
     }
 
     /// Create REST client and task manager if not already created
@@ -773,10 +861,78 @@ impl TestHarness for RestTaskHarness {
         self.rest_client = None;
         self.session_id = None;
 
+        // Clean up git worktree if one was created
+        if let Some(ref worktree_path) = self.worktree_path {
+            if let Some(ref source_path) = self.source_path {
+                info!("Cleaning up git worktree at {:?}", worktree_path);
+
+                // Remove the worktree using git command
+                let output = std::process::Command::new("git")
+                    .args(["worktree", "remove", "--force"])
+                    .arg(worktree_path)
+                    .current_dir(source_path)
+                    .output();
+
+                match output {
+                    Ok(output) if output.status.success() => {
+                        info!("Successfully removed git worktree");
+                    }
+                    Ok(output) => {
+                        let stderr = String::from_utf8_lossy(&output.stderr);
+                        warn!("Failed to remove git worktree: {}", stderr);
+                        // Try to remove the directory manually as fallback
+                        if worktree_path.exists() {
+                            let _ = std::fs::remove_dir_all(worktree_path);
+                        }
+                    }
+                    Err(e) => {
+                        warn!("Failed to execute git worktree remove: {}", e);
+                        // Try to remove the directory manually as fallback
+                        if worktree_path.exists() {
+                            let _ = std::fs::remove_dir_all(worktree_path);
+                        }
+                    }
+                }
+
+                // Also prune any dangling worktree references
+                let _ = std::process::Command::new("git")
+                    .args(["worktree", "prune"])
+                    .current_dir(source_path)
+                    .output();
+            }
+        }
+
         // Note: The server will be cleaned up when the handle is dropped
         // In a production implementation, we would explicitly stop the server
 
         Ok(())
+    }
+}
+
+// Additional methods for RestTaskHarness (not part of TestHarness trait)
+impl RestTaskHarness {
+    /// Get the source path (original repository) for git_worktree mode verification.
+    ///
+    /// In git_worktree mode, this returns the original repository path where
+    /// writes should NOT appear. Returns None for non-isolated modes.
+    pub fn source_path(&self) -> Option<&PathBuf> {
+        self.source_path.as_ref()
+    }
+
+    /// Get the worktree path (isolated working directory) for git_worktree mode.
+    ///
+    /// In git_worktree mode, this returns the worktree path where the agent
+    /// actually operates. Returns None for non-isolated modes.
+    pub fn worktree_path(&self) -> Option<&PathBuf> {
+        self.worktree_path.as_ref()
+    }
+
+    /// Get the effective working directory where the agent operates.
+    ///
+    /// For isolated modes (git_worktree), this returns the isolated path.
+    /// For in_place mode, this returns the original working_dir.
+    pub fn effective_working_dir(&self) -> &PathBuf {
+        self.worktree_path.as_ref().unwrap_or(&self.working_dir)
     }
 }
 
@@ -1026,6 +1182,8 @@ impl RestTaskHarnessBuilder {
                     scenario: Some(scenario),
                     spawn_mode: self.spawn_mode,
                     working_dir,
+                    source_path: None,
+                    worktree_path: None,
                     timeout,
                     prompt,
                     working_copy_mode: self.working_copy_mode,
@@ -1053,6 +1211,8 @@ impl RestTaskHarnessBuilder {
                     scenario: None,
                     spawn_mode: self.spawn_mode,
                     working_dir,
+                    source_path: None,
+                    worktree_path: None,
                     timeout,
                     prompt,
                     working_copy_mode: self.working_copy_mode,

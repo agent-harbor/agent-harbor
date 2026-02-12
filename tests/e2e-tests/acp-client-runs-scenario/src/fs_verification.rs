@@ -16,26 +16,47 @@
 //! | Cleanup | No stale mounts/worktrees after scenario | T16.10-12 |
 //! | Persistence | Working copy changes persist across operations | N/A |
 //!
-//! # Usage
+//! # Working Copy Modes
+//!
+//! The verification logic depends on the working copy mode:
+//! - `in_place`: No isolation expected; marker appears directly in source
+//! - `git_worktree`: Marker in worktree but NOT in original branch
+//! - `overlay`: Marker in overlay but NOT in underlying source
+//! - `snapshot`: Marker in snapshot but NOT in original source
+//!
+//! # Simple API (Recommended)
+//!
+//! For most test cases, use the simple `Result<()>` methods that fail fast
+//! with descriptive error messages:
 //!
 //! ```rust,ignore
 //! use acp_client_runs_scenario::fs_verification::FsVerifier;
 //!
-//! let verifier = FsVerifier::new(
-//!     source_path,
-//!     workspace_path,
-//!     "overlay",
-//! );
+//! let verifier = FsVerifier::new(source_path, workspace_path, "overlay");
 //!
-//! // Seed files before running scenario
+//! // Setup: seed files before scenario
 //! verifier.seed_files(&[(".seed_file", "test_content")])?;
 //!
-//! // Run scenario...
+//! // ... run scenario ...
 //!
-//! // Verify after scenario
-//! verifier.verify_write_isolation(".fs_test_marker")?;
-//! verifier.verify_read_through(&[".seed_file"])?;
-//! verifier.verify_cleanup()?;
+//! // Verify: check isolation properties
+//! verifier.verify_marker_exists(".fs_test_marker")?;
+//! verifier.verify_marker_isolation(".fs_test_marker")?;
+//! verifier.verify_read_through_content(".seed_file", "test_content")?;
+//! verifier.verify_source_unchanged(".seed_file", "test_content")?;
+//! ```
+//!
+//! # Detailed API
+//!
+//! For more granular control, use methods returning `FsVerificationResult`:
+//!
+//! ```rust,ignore
+//! let result = verifier.verify_write_isolation(".fs_test_marker")?;
+//! if !result.write_isolation_ok {
+//!     for err in &result.errors {
+//!         eprintln!("Verification error: {}", err);
+//!     }
+//! }
 //! ```
 
 use anyhow::{Context, Result};
@@ -403,6 +424,267 @@ impl FsVerifier {
         }
     }
 
+    // =========================================================================
+    // Simple verification methods that return Result<()>
+    //
+    // These methods provide a simpler API for test assertions. They fail fast
+    // with descriptive error messages when verification fails.
+    //
+    // These complement the detailed verification methods above that return
+    // FsVerificationResult for more granular control over verification logic.
+    // =========================================================================
+
+    /// Verify that a marker file exists in the workspace.
+    ///
+    /// This checks that a file created by the agent exists in the workspace
+    /// where the agent operates. Used to verify the agent successfully created
+    /// a file during scenario execution.
+    ///
+    /// # Arguments
+    ///
+    /// * `marker_name` - Name of the marker file to check
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the marker file does not exist in the workspace.
+    ///
+    /// # Example
+    ///
+    /// ```rust,ignore
+    /// verifier.verify_marker_exists(".fs_test_marker")?;
+    /// ```
+    pub fn verify_marker_exists(&self, marker_name: &str) -> Result<()> {
+        let workspace_marker = self.workspace_path.join(marker_name);
+
+        if workspace_marker.exists() {
+            debug!(
+                "Marker '{}' exists in workspace: {}",
+                marker_name,
+                workspace_marker.display()
+            );
+            Ok(())
+        } else {
+            anyhow::bail!(
+                "Marker file '{}' not found in workspace.\n\
+                 Expected at: {}\n\
+                 Working copy mode: {}\n\
+                 This indicates the agent did not create the expected file during scenario execution.",
+                marker_name,
+                workspace_marker.display(),
+                self.working_copy_mode
+            )
+        }
+    }
+
+    /// Verify write isolation: marker should NOT exist in source.
+    ///
+    /// This verifies that writes made by the agent in the workspace are
+    /// isolated from the original source directory. The marker file should
+    /// exist in workspace (as verified by `verify_marker_exists`) but NOT
+    /// in the source.
+    ///
+    /// The verification logic depends on the working copy mode:
+    /// - `in_place`: No isolation expected; marker appears directly in source
+    /// - `git_worktree`: Marker in worktree but NOT in original branch
+    /// - `overlay`: Marker in overlay but NOT in underlying source
+    /// - `snapshot`: Marker in snapshot but NOT in original source
+    ///
+    /// # Arguments
+    ///
+    /// * `marker_name` - Name of the marker file to check
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if isolation is violated (marker appears in source
+    /// when it shouldn't).
+    ///
+    /// # Example
+    ///
+    /// ```rust,ignore
+    /// // First verify marker was created
+    /// verifier.verify_marker_exists(".fs_test_marker")?;
+    /// // Then verify it didn't leak to source
+    /// verifier.verify_marker_isolation(".fs_test_marker")?;
+    /// ```
+    pub fn verify_marker_isolation(&self, marker_name: &str) -> Result<()> {
+        let source_marker = self.source_path.join(marker_name);
+
+        // For in_place mode, the marker IS expected in source (no isolation)
+        if self.working_copy_mode == "in_place" {
+            debug!(
+                "in_place mode: marker '{}' expected in source (no isolation)",
+                marker_name
+            );
+            return Ok(());
+        }
+
+        // For isolated modes, marker should NOT exist in source
+        if source_marker.exists() {
+            anyhow::bail!(
+                "ISOLATION VIOLATION: Marker '{}' leaked to source directory.\n\
+                 Source path: {}\n\
+                 Working copy mode: {}\n\
+                 Expected behavior for '{}' mode: marker should exist only in workspace, not in source.\n\
+                 This indicates the filesystem isolation is not working correctly.",
+                marker_name,
+                source_marker.display(),
+                self.working_copy_mode,
+                self.working_copy_mode
+            )
+        }
+
+        debug!(
+            "Marker '{}' correctly absent from source: {}",
+            marker_name,
+            source_marker.display()
+        );
+        Ok(())
+    }
+
+    /// Verify read-through: source file is readable from workspace with expected content.
+    ///
+    /// This checks that a file seeded in the source directory is visible and
+    /// readable from the workspace with the expected content. This verifies
+    /// that the working copy mode provides read access to source files.
+    ///
+    /// # Arguments
+    ///
+    /// * `filename` - Name of the file to check
+    /// * `expected_content` - Expected content of the file
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    /// - The file does not exist in the workspace
+    /// - The file content does not match expected content
+    ///
+    /// # Example
+    ///
+    /// ```rust,ignore
+    /// verifier.seed_files(&[(".seed_file", "test_content")])?;
+    /// // ... run scenario ...
+    /// verifier.verify_read_through_content(".seed_file", "test_content")?;
+    /// ```
+    pub fn verify_read_through_content(
+        &self,
+        filename: &str,
+        expected_content: &str,
+    ) -> Result<()> {
+        let workspace_file = self.workspace_path.join(filename);
+
+        if !workspace_file.exists() {
+            anyhow::bail!(
+                "Read-through failed: file '{}' not accessible in workspace.\n\
+                 Expected at: {}\n\
+                 Source path: {}\n\
+                 Working copy mode: {}\n\
+                 This indicates read-through from source to workspace is not working.",
+                filename,
+                workspace_file.display(),
+                self.source_path.join(filename).display(),
+                self.working_copy_mode
+            )
+        }
+
+        let actual_content = fs::read_to_string(&workspace_file).with_context(|| {
+            format!(
+                "Failed to read file '{}' from workspace at {}",
+                filename,
+                workspace_file.display()
+            )
+        })?;
+
+        if actual_content != expected_content {
+            anyhow::bail!(
+                "Read-through content mismatch for '{}'.\n\
+                 Expected: {:?}\n\
+                 Actual: {:?}\n\
+                 Workspace path: {}\n\
+                 Working copy mode: {}\n\
+                 The file exists but contains unexpected content.",
+                filename,
+                expected_content,
+                actual_content,
+                workspace_file.display(),
+                self.working_copy_mode
+            )
+        }
+
+        debug!(
+            "File '{}' accessible in workspace with correct content",
+            filename
+        );
+        Ok(())
+    }
+
+    /// Verify source file content was not modified.
+    ///
+    /// This checks that the original source file still contains the expected
+    /// content after scenario execution. This is important for verifying that
+    /// agent writes to the workspace did not leak back to the source.
+    ///
+    /// # Arguments
+    ///
+    /// * `filename` - Name of the file to check in source
+    /// * `expected_content` - Expected content of the source file
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    /// - The file does not exist in source
+    /// - The file content was modified from expected
+    ///
+    /// # Example
+    ///
+    /// ```rust,ignore
+    /// verifier.seed_files(&[("config.txt", "original")])?;
+    /// // ... run scenario that modifies config.txt in workspace ...
+    /// verifier.verify_source_unchanged("config.txt", "original")?;
+    /// ```
+    pub fn verify_source_unchanged(&self, filename: &str, expected_content: &str) -> Result<()> {
+        let source_file = self.source_path.join(filename);
+
+        if !source_file.exists() {
+            anyhow::bail!(
+                "Source verification failed: file '{}' not found in source.\n\
+                 Expected at: {}\n\
+                 Working copy mode: {}\n\
+                 The file should exist in source but is missing.",
+                filename,
+                source_file.display(),
+                self.working_copy_mode
+            )
+        }
+
+        let actual_content = fs::read_to_string(&source_file).with_context(|| {
+            format!(
+                "Failed to read file '{}' from source at {}",
+                filename,
+                source_file.display()
+            )
+        })?;
+
+        if actual_content != expected_content {
+            anyhow::bail!(
+                "SOURCE MODIFIED: file '{}' content changed unexpectedly.\n\
+                 Expected: {:?}\n\
+                 Actual: {:?}\n\
+                 Source path: {}\n\
+                 Working copy mode: {}\n\
+                 This indicates agent writes leaked from workspace to source, \
+                 violating filesystem isolation.",
+                filename,
+                expected_content,
+                actual_content,
+                source_file.display(),
+                self.working_copy_mode
+            )
+        }
+
+        debug!("Source file '{}' unchanged with expected content", filename);
+        Ok(())
+    }
+
     /// Run all verification checks and return combined result.
     ///
     /// This is a convenience method that runs all verification checks
@@ -438,6 +720,41 @@ impl FsVerifier {
         combined.errors.extend(cleanup_result.errors);
 
         info!("Combined verification: {}", combined.summary());
+        Ok(combined)
+    }
+
+    /// Verify write isolation and read-through, but skip cleanup verification.
+    ///
+    /// This is useful when the caller handles cleanup after verification (e.g., in
+    /// sandboxed matrix tests where the worktree must exist during verification).
+    ///
+    /// # Arguments
+    ///
+    /// * `marker_name` - Name of the marker file to check for isolation
+    /// * `seeded_files` - Names of files that should be readable
+    pub fn verify_without_cleanup(
+        &self,
+        marker_name: &str,
+        seeded_files: &[&str],
+    ) -> Result<FsVerificationResult> {
+        let mut combined = FsVerificationResult::new();
+
+        // Verify write isolation
+        let isolation_result = self.verify_write_isolation(marker_name)?;
+        combined.write_isolation_ok = isolation_result.write_isolation_ok;
+        combined.messages.extend(isolation_result.messages);
+        combined.errors.extend(isolation_result.errors);
+
+        // Verify read-through
+        let read_result = self.verify_read_through(seeded_files)?;
+        combined.read_through_ok = read_result.read_through_ok;
+        combined.messages.extend(read_result.messages);
+        combined.errors.extend(read_result.errors);
+
+        // Skip cleanup verification - caller handles cleanup after this
+        combined.cleanup_ok = true;
+
+        info!("Verification (without cleanup): {}", combined.summary());
         Ok(combined)
     }
 }
@@ -562,6 +879,249 @@ mod tests {
         assert!(result.read_through_ok);
         assert!(result.cleanup_ok);
         assert!(result.all_passed());
+
+        Ok(())
+    }
+
+    // =========================================================================
+    // Tests for simple Result<()> verification methods
+    // =========================================================================
+
+    /// Test verify_marker_exists succeeds when marker exists.
+    #[test]
+    fn test_verify_marker_exists_success() -> Result<()> {
+        let source_dir = TempDir::new()?;
+        let workspace_dir = TempDir::new()?;
+
+        // Create marker in workspace
+        fs::write(workspace_dir.path().join(".marker"), "test")?;
+
+        let verifier = FsVerifier::new(source_dir.path(), workspace_dir.path(), "overlay");
+
+        // Should succeed
+        verifier.verify_marker_exists(".marker")?;
+
+        Ok(())
+    }
+
+    /// Test verify_marker_exists fails when marker is missing.
+    #[test]
+    fn test_verify_marker_exists_failure() -> Result<()> {
+        let source_dir = TempDir::new()?;
+        let workspace_dir = TempDir::new()?;
+
+        let verifier = FsVerifier::new(source_dir.path(), workspace_dir.path(), "overlay");
+
+        // Should fail because marker doesn't exist
+        let result = verifier.verify_marker_exists(".missing_marker");
+        assert!(result.is_err());
+
+        let err_msg = result.unwrap_err().to_string();
+        assert!(err_msg.contains("not found in workspace"));
+        assert!(err_msg.contains(".missing_marker"));
+
+        Ok(())
+    }
+
+    /// Test verify_marker_isolation succeeds for isolated modes.
+    #[test]
+    fn test_verify_marker_isolation_success() -> Result<()> {
+        let source_dir = TempDir::new()?;
+        let workspace_dir = TempDir::new()?;
+
+        // Marker only in workspace, not in source
+        fs::write(workspace_dir.path().join(".marker"), "test")?;
+
+        for mode in &["overlay", "git_worktree", "snapshot"] {
+            let verifier = FsVerifier::new(source_dir.path(), workspace_dir.path(), *mode);
+            verifier.verify_marker_isolation(".marker")?;
+        }
+
+        Ok(())
+    }
+
+    /// Test verify_marker_isolation detects leak in isolated modes.
+    #[test]
+    fn test_verify_marker_isolation_detects_leak() -> Result<()> {
+        let source_dir = TempDir::new()?;
+        let workspace_dir = TempDir::new()?;
+
+        // Create marker in both workspace AND source (simulates leak)
+        fs::write(workspace_dir.path().join(".marker"), "test")?;
+        fs::write(source_dir.path().join(".marker"), "leaked")?;
+
+        let verifier = FsVerifier::new(source_dir.path(), workspace_dir.path(), "overlay");
+
+        let result = verifier.verify_marker_isolation(".marker");
+        assert!(result.is_err());
+
+        let err_msg = result.unwrap_err().to_string();
+        assert!(err_msg.contains("ISOLATION VIOLATION"));
+        assert!(err_msg.contains("leaked to source"));
+
+        Ok(())
+    }
+
+    /// Test verify_marker_isolation skips check for in_place mode.
+    #[test]
+    fn test_verify_marker_isolation_in_place_mode() -> Result<()> {
+        let source_dir = TempDir::new()?;
+        let workspace_dir = TempDir::new()?;
+
+        // In in_place mode, marker in source is expected
+        fs::write(source_dir.path().join(".marker"), "test")?;
+
+        let verifier = FsVerifier::new(source_dir.path(), workspace_dir.path(), "in_place");
+
+        // Should succeed even with marker in source
+        verifier.verify_marker_isolation(".marker")?;
+
+        Ok(())
+    }
+
+    /// Test verify_read_through_content succeeds with correct content.
+    #[test]
+    fn test_verify_read_through_content_success() -> Result<()> {
+        let source_dir = TempDir::new()?;
+        let workspace_dir = TempDir::new()?;
+
+        // Create file in workspace with expected content
+        fs::write(workspace_dir.path().join(".seed"), "expected_content")?;
+
+        let verifier = FsVerifier::new(source_dir.path(), workspace_dir.path(), "overlay");
+
+        verifier.verify_read_through_content(".seed", "expected_content")?;
+
+        Ok(())
+    }
+
+    /// Test verify_read_through_content fails when file is missing.
+    #[test]
+    fn test_verify_read_through_content_missing_file() -> Result<()> {
+        let source_dir = TempDir::new()?;
+        let workspace_dir = TempDir::new()?;
+
+        let verifier = FsVerifier::new(source_dir.path(), workspace_dir.path(), "overlay");
+
+        let result = verifier.verify_read_through_content(".missing", "content");
+        assert!(result.is_err());
+
+        let err_msg = result.unwrap_err().to_string();
+        assert!(err_msg.contains("Read-through failed"));
+        assert!(err_msg.contains("not accessible"));
+
+        Ok(())
+    }
+
+    /// Test verify_read_through_content fails on content mismatch.
+    #[test]
+    fn test_verify_read_through_content_mismatch() -> Result<()> {
+        let source_dir = TempDir::new()?;
+        let workspace_dir = TempDir::new()?;
+
+        // Create file with different content than expected
+        fs::write(workspace_dir.path().join(".seed"), "actual_content")?;
+
+        let verifier = FsVerifier::new(source_dir.path(), workspace_dir.path(), "overlay");
+
+        let result = verifier.verify_read_through_content(".seed", "expected_content");
+        assert!(result.is_err());
+
+        let err_msg = result.unwrap_err().to_string();
+        assert!(err_msg.contains("content mismatch"));
+        assert!(err_msg.contains("expected_content"));
+        assert!(err_msg.contains("actual_content"));
+
+        Ok(())
+    }
+
+    /// Test verify_source_unchanged succeeds when source matches.
+    #[test]
+    fn test_verify_source_unchanged_success() -> Result<()> {
+        let source_dir = TempDir::new()?;
+        let workspace_dir = TempDir::new()?;
+
+        // Create file in source with expected content
+        fs::write(source_dir.path().join("config.txt"), "original")?;
+
+        let verifier = FsVerifier::new(source_dir.path(), workspace_dir.path(), "overlay");
+
+        verifier.verify_source_unchanged("config.txt", "original")?;
+
+        Ok(())
+    }
+
+    /// Test verify_source_unchanged fails when source is missing.
+    #[test]
+    fn test_verify_source_unchanged_missing_file() -> Result<()> {
+        let source_dir = TempDir::new()?;
+        let workspace_dir = TempDir::new()?;
+
+        let verifier = FsVerifier::new(source_dir.path(), workspace_dir.path(), "overlay");
+
+        let result = verifier.verify_source_unchanged("missing.txt", "content");
+        assert!(result.is_err());
+
+        let err_msg = result.unwrap_err().to_string();
+        assert!(err_msg.contains("Source verification failed"));
+        assert!(err_msg.contains("not found in source"));
+
+        Ok(())
+    }
+
+    /// Test verify_source_unchanged detects modifications.
+    #[test]
+    fn test_verify_source_unchanged_detects_modification() -> Result<()> {
+        let source_dir = TempDir::new()?;
+        let workspace_dir = TempDir::new()?;
+
+        // Create file in source with modified content
+        fs::write(source_dir.path().join("config.txt"), "modified")?;
+
+        let verifier = FsVerifier::new(source_dir.path(), workspace_dir.path(), "overlay");
+
+        let result = verifier.verify_source_unchanged("config.txt", "original");
+        assert!(result.is_err());
+
+        let err_msg = result.unwrap_err().to_string();
+        assert!(err_msg.contains("SOURCE MODIFIED"));
+        assert!(err_msg.contains("original"));
+        assert!(err_msg.contains("modified"));
+
+        Ok(())
+    }
+
+    /// Test end-to-end isolation workflow using simple methods.
+    #[test]
+    fn test_isolation_workflow_simple_methods() -> Result<()> {
+        let source_dir = TempDir::new()?;
+        let workspace_dir = TempDir::new()?;
+
+        let verifier = FsVerifier::new(source_dir.path(), workspace_dir.path(), "overlay");
+
+        // 1. Seed a file in source
+        verifier.seed_files(&[(".seed_file", "seed_content")])?;
+
+        // 2. Simulate read-through by copying to workspace
+        fs::copy(
+            source_dir.path().join(".seed_file"),
+            workspace_dir.path().join(".seed_file"),
+        )?;
+
+        // 3. Simulate agent creating a marker in workspace only
+        fs::write(workspace_dir.path().join(".marker"), "created_by_agent")?;
+
+        // 4. Verify marker exists in workspace
+        verifier.verify_marker_exists(".marker")?;
+
+        // 5. Verify marker is isolated (not in source)
+        verifier.verify_marker_isolation(".marker")?;
+
+        // 6. Verify read-through works
+        verifier.verify_read_through_content(".seed_file", "seed_content")?;
+
+        // 7. Verify source was not modified
+        verifier.verify_source_unchanged(".seed_file", "seed_content")?;
 
         Ok(())
     }
