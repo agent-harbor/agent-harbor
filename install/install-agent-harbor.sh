@@ -86,6 +86,10 @@ detect_os() {
 # Store path fetching
 # ============================================================================
 
+# Base URL for install script and store paths JSON.
+# This is where the install.sh script and store-paths.json are hosted.
+INSTALL_BASE_URL="${INSTALL_BASE_URL:-https://install.agent-harbor.com}"
+
 # Extract a value from simple JSON string using sed.
 # Usage: json_extract '{"key": "value"}' "key"
 json_extract() {
@@ -96,15 +100,49 @@ json_extract() {
   echo "$json" | sed -n 's/.*"'$key'": *"\([^"]*\)".*/\1/p'
 }
 
-# Fetch store paths from the GitHub release API.
-# This allows the install script to get the correct store paths at runtime
-# instead of having them hardcoded.
+# Fetch store paths from the hosted store-paths.json file.
+# This is the primary method - no GitHub API or authentication needed.
+# The install script and store-paths.json are hosted on the same domain.
 fetch_store_paths() {
   local version="$1"
   local platform
   platform=$(detect_platform)
 
-  info "Fetching store paths for version: $version"
+  info "Fetching store path for $platform from $INSTALL_BASE_URL..."
+
+  # Try version-specific store-paths.json first
+  local store_paths_url="$INSTALL_BASE_URL/store-paths.json"
+  if [[ "$version" != "latest" ]]; then
+    store_paths_url="$INSTALL_BASE_URL/store-paths-$version.json"
+  fi
+
+  # Download the store-paths.json
+  local store_paths_json
+  if ! store_paths_json=$(curl -fsSL "$store_paths_url" 2>/dev/null); then
+    warn "Failed to download store-paths.json from $store_paths_url"
+    return 1
+  fi
+
+  # Extract the store path for this platform from the JSON
+  local store_path
+  store_path=$(echo "$store_paths_json" | tr ',' '\n' | grep "\"$platform\"" | head -1 | sed 's/.*"'$platform'": *"\([^"]*\)".*/\1/')
+
+  if [[ -z "$store_path" ]]; then
+    warn "No store path found for platform: $platform in $store_paths_url"
+    return 1
+  fi
+
+  info "Found store path: $store_path"
+  echo "$store_path"
+}
+
+# Fetch store paths from the GitHub release API (fallback).
+# This requires a GitHub token for private repositories.
+# Only used when the hosted store-paths.json is unavailable.
+fetch_store_paths_from_github() {
+  local version="$1"
+  local platform
+  platform=$(detect_platform)
 
   # Determine the release API URL
   local api_url
@@ -123,7 +161,7 @@ fetch_store_paths() {
   # Fetch the release information
   local release_json
   if ! release_json=$(curl -fsSL "${curl_auth[@]}" "$api_url" 2>/dev/null); then
-    warn "Failed to fetch release info from GitHub API"
+    warn "Failed to fetch release info from GitHub API (set GITHUB_TOKEN for private repos)"
     return 1
   fi
 
@@ -284,24 +322,24 @@ EOF
 # ============================================================================
 
 # Try different nix profile commands in order of preference:
-# 1. nix profile install (newer nix versions)
-# 2. nix profile add (older nix versions)
+# 1. nix profile add (preferred, non-deprecated)
+# 2. nix profile install (deprecated alias for add)
 # 3. nix-env -i (legacy, always works)
 nix_profile_install() {
   local target="$1"
   local extra_args=("${@:2}")
 
-  # Try nix profile install first (modern versions)
-  if nix profile install --help >/dev/null 2>&1; then
-    info "Using 'nix profile install' (modern nix)"
-    nix profile install "$target" "${extra_args[@]}"
+  # Try nix profile add first (preferred, non-deprecated)
+  if nix profile add --help >/dev/null 2>&1; then
+    info "Using 'nix profile add' (modern nix)"
+    nix profile add "$target" "${extra_args[@]}"
     return 0
   fi
 
-  # Fall back to nix profile add (older nix 2.4+)
-  if nix profile --help 2>/dev/null | grep -q "add"; then
-    info "Using 'nix profile add' (older nix)"
-    nix profile add "$target" "${extra_args[@]}"
+  # Fall back to nix profile install (deprecated alias)
+  if nix profile install --help >/dev/null 2>&1; then
+    info "Using 'nix profile install' (deprecated alias)"
+    nix profile install "$target" "${extra_args[@]}"
     return 0
   fi
 
@@ -321,11 +359,14 @@ install_agent_harbor() {
 
   platform=$(detect_platform)
 
-  # Try to fetch the store path from the GitHub release
-  info "Fetching store path for $platform..."
+  # Try to fetch the store path from the hosted store-paths.json
+  info "Resolving store path for $platform..."
   if ! store_path=$(fetch_store_paths "$VERSION"); then
-    warn "Could not fetch store path dynamically, will use fallback installation"
-    store_path=""
+    warn "Could not fetch store path from $INSTALL_BASE_URL, trying GitHub API fallback..."
+    if ! store_path=$(fetch_store_paths_from_github "$VERSION"); then
+      warn "Could not fetch store path dynamically, will use fallback installation"
+      store_path=""
+    fi
   fi
 
   if [[ -n "$store_path" ]]; then
