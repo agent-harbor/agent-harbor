@@ -59,6 +59,7 @@
         autotoolsBuildDeps
         playwrightTools
         nativeBuildTools
+        dataProcessingTools
         ;
 
       # Yarn plugins
@@ -79,6 +80,7 @@
         ++ autotoolsBuildDeps
         ++ playwrightTools
         ++ nativeBuildTools
+        ++ dataProcessingTools
         ++ pythonCompressionLibs
         ++ [
           rustToolchain
