@@ -734,11 +734,46 @@ impl TaskExecutionViewModel {
 
         let loser_session = loser.session_id.clone();
 
-        // Preserve the winner's recent output as the card's output.
+        // Preserve the winner's state, timing, tokens, and output on the card.
+        // Without this, the loser's failure state (propagated via combined_arena_state)
+        // would persist after collapse, making the winner appear as "Failed".
+        let winner_state = winner.state;
+        let winner_started_at = winner.started_at;
+        let winner_stopped_at = winner.stopped_at;
+        let winner_input_tokens = winner.estimated_input_tokens;
+        let winner_output_tokens = winner.estimated_output_tokens;
         self.recent_output = winner.recent_output.clone();
 
         // Remove arena — card will now render as a normal single-agent card.
         self.arena = None;
+
+        // Restore the card's state to the winner's actual state. The card-level
+        // state may have been set to Failed/Cancelled by combined_arena_state
+        // when the loser was killed, but the winner is still Running/Completed.
+        self.task.state = winner_state;
+        self.metadata.state = winner_state;
+        self.started_at = winner_started_at;
+        self.stopped_at = winner_stopped_at;
+        self.estimated_input_tokens = winner_input_tokens;
+        self.estimated_output_tokens = winner_output_tokens;
+
+        // Ensure the card type reflects the winner's state. If the loser's
+        // terminal status briefly set card_type to Completed/Merged before
+        // collapse, we must restore it to Active for a still-running winner.
+        let is_final = matches!(
+            winner_state,
+            TaskState::Completed
+                | TaskState::Failed
+                | TaskState::Cancelled
+                | TaskState::Merged
+        );
+        if !is_final && !matches!(self.card_type, TaskCardType::Active { .. }) {
+            self.card_type = TaskCardType::Active {
+                activity_entries: Vec::new(),
+                pause_delete_buttons: "Pause | Delete".to_string(),
+            };
+        }
+
         self.needs_redraw = true;
 
         loser_session
@@ -886,15 +921,43 @@ impl TaskExecutionViewModel {
         // Accumulate token estimates for non-arena cards (same heuristic as arena).
         match &event {
             SessionEvent::SandboxCommandCompleted { stats, .. } => {
-                if let Some(est) = stats.estimated_tokens {
-                    self.estimated_output_tokens =
-                        self.estimated_output_tokens.saturating_add(est as u64);
-                }
+                // Use stdout+stderr bytes / 4 as a reliable output-token heuristic.
+                // The estimated_tokens field is rarely populated by the execution
+                // pipeline, so we fall back to raw byte counts which are always present.
+                let est = stats
+                    .estimated_tokens
+                    .map(|t| t as u64)
+                    .unwrap_or_else(|| {
+                        (stats.stdout_bytes as u64 + stats.stderr_bytes as u64) / 4
+                    });
+                self.estimated_output_tokens =
+                    self.estimated_output_tokens.saturating_add(est);
             }
             SessionEvent::ToolResult { tool_output, .. } => {
                 // Heuristic: tool output bytes / 4 as approximate input tokens
                 // (the agent reads tool output as part of its context).
                 let approx_tokens = (tool_output.len() as u64) / 4;
+                self.estimated_input_tokens =
+                    self.estimated_input_tokens.saturating_add(approx_tokens);
+            }
+            SessionEvent::Thought { thought, .. } => {
+                // Thought text represents model output — count as output tokens.
+                let approx_tokens = (thought.len() as u64) / 4;
+                self.estimated_output_tokens =
+                    self.estimated_output_tokens.saturating_add(approx_tokens);
+            }
+            SessionEvent::Log { message, .. } => {
+                // Agent log messages represent model reasoning/output — count as
+                // output tokens. This is the most commonly emitted event type
+                // across all agent adapters and provides a fallback when Thought
+                // and SandboxCommandCompleted events are not available.
+                let approx_tokens = (message.len() as u64) / 4;
+                self.estimated_output_tokens =
+                    self.estimated_output_tokens.saturating_add(approx_tokens);
+            }
+            SessionEvent::UserInput { content, .. } => {
+                // User prompts are model input context — count as input tokens.
+                let approx_tokens = (content.len() as u64) / 4;
                 self.estimated_input_tokens =
                     self.estimated_input_tokens.saturating_add(approx_tokens);
             }
@@ -945,8 +1008,16 @@ impl TaskExecutionViewModel {
                     }
                 }
 
-                let combined = combined_arena_state(arena.left.state, arena.right.state);
-                self.apply_status_update(combined);
+                let derived = if arena.is_finalized() {
+                    match (arena.left.outcome, arena.right.outcome) {
+                        (ArenaOutcome::Winner, _) => arena.left.state,
+                        (_, ArenaOutcome::Winner) => arena.right.state,
+                        _ => combined_arena_state(arena.left.state, arena.right.state),
+                    }
+                } else {
+                    combined_arena_state(arena.left.state, arena.right.state)
+                };
+                self.apply_status_update(derived);
             }
         }
 
@@ -1011,8 +1082,21 @@ impl TaskExecutionViewModel {
                     }
                 }
 
-                let combined = combined_arena_state(arena.left.state, arena.right.state);
-                self.apply_status_update(combined);
+                // After finalization, the card state should reflect the winner's
+                // state, not a combination of both sides. Without this, the
+                // loser's Cancelled/Failed transition propagates via
+                // combined_arena_state and the card incorrectly shows
+                // "Cancelled" while the winner is still running.
+                let derived = if arena.is_finalized() {
+                    match (arena.left.outcome, arena.right.outcome) {
+                        (ArenaOutcome::Winner, _) => arena.left.state,
+                        (_, ArenaOutcome::Winner) => arena.right.state,
+                        _ => combined_arena_state(arena.left.state, arena.right.state),
+                    }
+                } else {
+                    combined_arena_state(arena.left.state, arena.right.state)
+                };
+                self.apply_status_update(derived);
             }
 
             // Attempt arena collapse when a side reaches a terminal state after
@@ -1023,7 +1107,8 @@ impl TaskExecutionViewModel {
             return;
         }
 
-        // Accumulate token estimates from sandbox command completions and tool results.
+        // Accumulate token estimates from sandbox command completions, tool results,
+        // and agent thoughts. Uses the same heuristics as non-arena cards.
         if let Some(arena) = self.arena.as_mut() {
             let side = arena
                 .side_for_session_id(session_id)
@@ -1035,16 +1120,39 @@ impl TaskExecutionViewModel {
                 };
                 match &event {
                     SessionEvent::SandboxCommandCompleted { stats, .. } => {
-                        // Use the estimated_tokens field from OutputStats as output tokens.
-                        if let Some(est) = stats.estimated_tokens {
-                            side_vm.estimated_output_tokens =
-                                side_vm.estimated_output_tokens.saturating_add(est as u64);
-                        }
+                        // Use stdout+stderr bytes / 4 as a reliable output-token heuristic.
+                        let est = stats
+                            .estimated_tokens
+                            .map(|t| t as u64)
+                            .unwrap_or_else(|| {
+                                (stats.stdout_bytes as u64 + stats.stderr_bytes as u64) / 4
+                            });
+                        side_vm.estimated_output_tokens =
+                            side_vm.estimated_output_tokens.saturating_add(est);
                     }
                     SessionEvent::ToolResult { tool_output, .. } => {
                         // Heuristic: tool output bytes / 4 as approximate input tokens
                         // (the agent reads tool output as part of its context).
                         let approx_tokens = (tool_output.len() as u64) / 4;
+                        side_vm.estimated_input_tokens =
+                            side_vm.estimated_input_tokens.saturating_add(approx_tokens);
+                    }
+                    SessionEvent::Thought { thought, .. } => {
+                        // Thought text represents model output — count as output tokens.
+                        let approx_tokens = (thought.len() as u64) / 4;
+                        side_vm.estimated_output_tokens =
+                            side_vm.estimated_output_tokens.saturating_add(approx_tokens);
+                    }
+                    SessionEvent::Log { message, .. } => {
+                        // Agent log messages — count as output tokens (fallback
+                        // for adapters that don't emit Thought events).
+                        let approx_tokens = (message.len() as u64) / 4;
+                        side_vm.estimated_output_tokens =
+                            side_vm.estimated_output_tokens.saturating_add(approx_tokens);
+                    }
+                    SessionEvent::UserInput { content, .. } => {
+                        // User prompts — count as input tokens.
+                        let approx_tokens = (content.len() as u64) / 4;
                         side_vm.estimated_input_tokens =
                             side_vm.estimated_input_tokens.saturating_add(approx_tokens);
                     }
@@ -2402,10 +2510,12 @@ mod tests {
     }
 
     #[test]
-    fn arena_output_tokens_none_estimated_does_not_accumulate() {
+    fn arena_output_tokens_none_estimated_falls_back_to_stdout_bytes() {
         let mut card = make_test_arena_card();
         let settings = Settings::default();
 
+        // When estimated_tokens is None, fallback to (stdout_bytes + stderr_bytes) / 4.
+        // The test helper uses stdout_bytes=100, stderr_bytes=0 → 100/4 = 25.
         card.process_task_event_for_session(
             "session-left",
             sandbox_completed_event(None),
@@ -2413,7 +2523,7 @@ mod tests {
         );
 
         let arena = card.arena.as_ref().unwrap();
-        assert_eq!(arena.left.estimated_output_tokens, 0);
+        assert_eq!(arena.left.estimated_output_tokens, 25);
     }
 
     #[test]
@@ -2721,8 +2831,8 @@ mod tests {
         card.process_task_event(sandbox_completed_event(Some(300)), &settings);
         assert_eq!(card.estimated_output_tokens, 800);
 
-        // None estimated_tokens should not affect count
+        // None estimated_tokens falls back to stdout_bytes/4 (100/4 = 25).
         card.process_task_event(sandbox_completed_event(None), &settings);
-        assert_eq!(card.estimated_output_tokens, 800);
+        assert_eq!(card.estimated_output_tokens, 825);
     }
 }

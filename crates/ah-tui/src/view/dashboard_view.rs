@@ -1408,8 +1408,8 @@ fn render_arena_side(
     }
 
     // Metrics row: elapsed time + token counts.
-    let mut content_start_y = inner.y.saturating_add(1);
     if inner.height >= 3 {
+        let metrics_y = inner.y.saturating_add(1);
         let now = chrono::Utc::now();
         let elapsed_str = side
             .elapsed(now)
@@ -1421,7 +1421,7 @@ fn render_arena_side(
 
         let metrics_row = Rect {
             x: inner.x,
-            y: content_start_y,
+            y: metrics_y,
             width: inner.width,
             height: 1,
         };
@@ -1430,42 +1430,11 @@ fn render_arena_side(
                 .style(Style::default().fg(theme.muted).add_modifier(Modifier::DIM)),
             metrics_row,
         );
-        content_start_y = content_start_y.saturating_add(1);
     }
 
-    // Output rows (after metrics).
-    let available_lines = inner.height.saturating_sub(
-        content_start_y.saturating_sub(inner.y),
-    ) as usize;
-    if available_lines == 0 {
-        return keep_rect;
-    }
-
-    let mut lines = side
-        .recent_output
-        .iter()
-        .rev()
-        .take(available_lines)
-        .cloned()
-        .collect::<Vec<_>>();
-    lines.reverse();
-    if lines.is_empty() {
-        lines.push("…".to_string());
-    }
-
-    for (i, line) in lines.into_iter().take(available_lines).enumerate() {
-        let row = Rect {
-            x: inner.x,
-            y: content_start_y.saturating_add(i as u16),
-            width: inner.width,
-            height: 1,
-        };
-        frame.render_widget(
-            Paragraph::new(truncate_to_width(&line, row.width as usize))
-                .style(Style::default().fg(theme.muted)),
-            row,
-        );
-    }
+    // Arena sides only show the metrics row (above). Activity logs are available
+    // via the session viewer when the user focuses the task. This keeps the arena
+    // card compact and consistent with the default metrics-first view of normal cards.
 
     keep_rect
 }
