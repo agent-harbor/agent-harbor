@@ -360,7 +360,8 @@ impl TerminalState {
         let lines_in_memory = self.total_output_lines_in_memory();
         let lines_fallen_out = screen.dropped_off_scrollback_lines();
 
-        // Same calculation as get_visible_line_absolute_index
+        // Equivalent to get_visible_line_absolute_index(ScreenLineIndex(cursor_row)):
+        // starting_position_in_memory = frame_scrollback.len() + used_scrollback_lines
         let starting_position_in_memory = lines_in_memory.saturating_sub(screen_rows);
         let position_in_memory = starting_position_in_memory + cursor_row;
         let absolute_line = LineIndex(lines_fallen_out + position_in_memory);
@@ -672,15 +673,28 @@ impl TerminalState {
         self.parser.screen().scrollback()
     }
 
-    /// Get the absolute line index for a given visible screen row
-    /// This accounts for lines that have fallen out of scrollback by using total_lines_processed
+    /// Get the absolute line index for a given visible screen row.
+    ///
+    /// This accounts for:
+    /// - Frame scrollback lines captured from cursor-addressed TUI agents (e.g. Codex, Claude Code)
+    /// - Lines that have scrolled into the vt100 scrollback buffer
+    /// - Lines that have fallen out of the scrollback buffer entirely
+    ///
+    /// The result is consistent with `total_output_lines_in_memory()` and `record_snapshot()`:
+    /// all three include `frame_scrollback_plain.len()` in the absolute line calculation.
     pub fn get_visible_line_absolute_index(&self, visible_row_idx: ScreenLineIndex) -> LineIndex {
         let screen = self.parser.screen();
 
+        let frame_scrollback_lines = self.frame_scrollback_plain.len();
         let lines_fallen_out = screen.dropped_off_scrollback_lines();
         let used_scrollback_lines = screen.used_scrollback_lines();
 
-        LineIndex(used_scrollback_lines + lines_fallen_out + visible_row_idx.as_usize())
+        LineIndex(
+            frame_scrollback_lines
+                + used_scrollback_lines
+                + lines_fallen_out
+                + visible_row_idx.as_usize(),
+        )
     }
 
     /// Get the absolute line indices for all currently visible screen lines
@@ -1422,6 +1436,152 @@ mod tests {
         let (_start_idx, end_idx) = state.get_visible_lines_absolute_indices();
         let visible_range = end_idx.as_usize() - _start_idx.as_usize() + 1;
         assert_eq!(visible_range, 3, "Should still show exactly 3 visible rows");
+    }
+
+    // ── Frame scrollback + cursor absolute index regression ─────────────
+
+    /// Regression test: get_visible_line_absolute_index must include frame_scrollback_plain.len()
+    /// so that the cursor's LineIndex matches the displayed line indices in the session viewer.
+    ///
+    /// Without this fix, TUI agents (Codex, Claude Code) that produce frame scrollback had
+    /// their cursor_line_index always smaller than any displayed LineIndex, so the cursor
+    /// was never positioned and thus invisible.
+    #[test]
+    fn test_visible_line_absolute_index_includes_frame_scrollback() {
+        use std::io::Write;
+
+        let log_path = "/tmp/test_visible_line_absolute_index_includes_frame_scrollback.log";
+        let mut log = std::fs::File::create(log_path).unwrap();
+
+        // Create a small terminal (5 rows, 40 cols, no scrollback)
+        let mut state = TerminalState::new_with_scrollback(5, 40, 0);
+
+        // --- Phase 1: no frame scrollback yet ---
+        // Write some content to the first 3 rows using cursor-addressed positioning
+        state.process_data(b"\x1b[1;1HFirst frame line 1");
+        state.process_data(b"\x1b[2;1HFirst frame line 2");
+        state.process_data(b"\x1b[3;1HFirst frame line 3");
+
+        assert_eq!(
+            state.frame_scrollback_plain.len(),
+            0,
+            "No frame scrollback yet (first frame hasn't been superseded)"
+        );
+
+        // Without frame scrollback, indices start at 0
+        let idx0 = state.get_visible_line_absolute_index(ScreenLineIndex(0));
+        assert_eq!(idx0, LineIndex(0));
+        writeln!(log, "Phase 1 row 0 index: {:?}", idx0).unwrap();
+
+        // --- Phase 2: trigger frame scrollback capture ---
+        // Send a TUI frame boundary (ESC[H = cursor home) + new content.
+        // This causes the existing screen to be captured into frame_scrollback
+        // before the new frame overwrites it.
+        state.process_data(b"\x1b[HSecond frame line 1");
+        state.process_data(b"\x1b[2;1HSecond frame line 2");
+        state.process_data(b"\x1b[3;1HSecond frame line 3");
+
+        let fs_len = state.frame_scrollback_plain.len();
+        writeln!(log, "Frame scrollback lines: {}", fs_len).unwrap();
+        assert!(
+            fs_len > 0,
+            "Frame scrollback should have captured the first frame"
+        );
+
+        // Now the absolute index for screen row 0 must include the frame scrollback offset.
+        // total_output_lines_in_memory = fs_len + used_scrollback(0) + screen_rows(5)
+        // The screen rows start at InMemoryLineIndex(fs_len), so absolute indices
+        // (which are InMemoryLineIndex + lines_fallen_out) must be fs_len + row.
+        let idx0_after = state.get_visible_line_absolute_index(ScreenLineIndex(0));
+        let expected = LineIndex(fs_len);
+        writeln!(
+            log,
+            "Phase 2 row 0 index: {:?}, expected: {:?}",
+            idx0_after, expected
+        )
+        .unwrap();
+        assert_eq!(
+            idx0_after, expected,
+            "Visible line absolute index must include frame_scrollback_plain.len()"
+        );
+
+        // Also verify consistency with total_output_lines_in_memory:
+        // last visible row should be total_output_lines_in_memory - 1
+        let total_in_memory = state.total_output_lines_in_memory();
+        let last_row_idx = state.get_visible_line_absolute_index(ScreenLineIndex(4));
+        assert_eq!(
+            last_row_idx,
+            LineIndex(total_in_memory - 1),
+            "Last visible row index should be total_output_lines_in_memory - 1"
+        );
+
+        // Verify get_visible_lines_absolute_indices is consistent
+        let (start, end) = state.get_visible_lines_absolute_indices();
+        assert_eq!(start, idx0_after);
+        assert_eq!(end, last_row_idx);
+
+        // Verify the cursor position matches a displayed line.
+        // Cursor should be at the end of the last process_data call (row 2, some column).
+        let (cursor_row, _cursor_col) = state.parser.screen().cursor_position();
+        let cursor_abs = state.get_visible_line_absolute_index(ScreenLineIndex(cursor_row as usize));
+        writeln!(
+            log,
+            "Cursor row: {}, absolute index: {:?}, first displayed: {:?}, last displayed: {:?}",
+            cursor_row, cursor_abs, start, end
+        )
+        .unwrap();
+        assert!(
+            cursor_abs.as_usize() >= start.as_usize()
+                && cursor_abs.as_usize() <= end.as_usize(),
+            "Cursor absolute index must be within displayed line range"
+        );
+
+        writeln!(log, "PASS").unwrap();
+    }
+
+    /// Verifies that record_snapshot and get_visible_line_absolute_index produce
+    /// consistent line indices when frame scrollback is present.
+    #[test]
+    fn test_record_snapshot_consistent_with_visible_line_index() {
+        use std::io::Write;
+
+        let log_path = "/tmp/test_record_snapshot_consistent_with_visible_line_index.log";
+        let mut log = std::fs::File::create(log_path).unwrap();
+
+        let mut state = TerminalState::new_with_scrollback(5, 40, 0);
+
+        // Draw initial frame
+        state.process_data(b"\x1b[1;1HFrame 1 content");
+
+        // Trigger frame boundary + new frame
+        state.process_data(b"\x1b[HFrame 2 content");
+
+        let fs_len = state.frame_scrollback_plain.len();
+        writeln!(log, "Frame scrollback: {} lines", fs_len).unwrap();
+
+        // Position cursor at row 0
+        state.process_data(b"\x1b[1;1H");
+
+        // Record a snapshot at the current cursor position
+        let snapshot = state.record_snapshot(crate::AhrSnapshot::new(1000).with_label("test".to_string()));
+
+        // Get the visible line absolute index for the cursor's screen row
+        let (cursor_row, _) = state.parser.screen().cursor_position();
+        let visible_idx = state.get_visible_line_absolute_index(ScreenLineIndex(cursor_row as usize));
+
+        writeln!(
+            log,
+            "Snapshot line: {:?}, visible_line_index: {:?}, cursor_row: {}",
+            snapshot.line, visible_idx, cursor_row
+        )
+        .unwrap();
+
+        assert_eq!(
+            snapshot.line, visible_idx,
+            "record_snapshot line must equal get_visible_line_absolute_index for same cursor row"
+        );
+
+        writeln!(log, "PASS").unwrap();
     }
 
     // ── strip_alternate_screen_sequences tests ───────────────────────────
