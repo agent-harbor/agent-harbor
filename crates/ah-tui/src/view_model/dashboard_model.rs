@@ -7460,7 +7460,16 @@ fn create_footer_view_model(
             ));
         }
         (DashboardFocusState::DraftTask(_), ModalState::None) if focused_draft.is_some() => {
-            // Draft textarea focused: "Enter Launch Agent(s) • Alt+Enter New Line • Tab Next Field"
+            // Draft textarea focused: "F1 Dashboard • Enter Launch Agent(s) • Alt+Enter New Line • Tab Next Field"
+            shortcuts.push(KeyboardShortcut::new(
+                KeyboardOperation::FocusDashboard,
+                vec![KeyMatcher::new(
+                    KeyCode::F(1),
+                    KeyModifiers::empty(),
+                    KeyModifiers::empty(),
+                    None,
+                )],
+            ));
             shortcuts.push(KeyboardShortcut::new(
                 KeyboardOperation::IndentOrComplete,
                 vec![KeyMatcher::new(
@@ -7490,7 +7499,16 @@ fn create_footer_view_model(
             ));
         }
         (DashboardFocusState::ExistingTask(_), ModalState::None) => {
-            // Existing task focused: "↑↓ Navigate • Enter Show Task Details • i Task Info"
+            // Existing task focused: "F1 Dashboard • ↑↓ Navigate • Enter Show Task Details • i Task Info"
+            shortcuts.push(KeyboardShortcut::new(
+                KeyboardOperation::FocusDashboard,
+                vec![KeyMatcher::new(
+                    KeyCode::F(1),
+                    KeyModifiers::empty(),
+                    KeyModifiers::empty(),
+                    None,
+                )],
+            ));
             shortcuts.push(KeyboardShortcut::new(
                 KeyboardOperation::MoveToNextLine,
                 vec![KeyMatcher::new(
@@ -7521,7 +7539,16 @@ fn create_footer_view_model(
             ));
         }
         _ => {
-            // Default navigation: "↑↓ Navigate • Enter Select Task • Ctrl+C x2 Quit"
+            // Default navigation: "F1 Dashboard • ↑↓ Navigate • Enter Select Task • Ctrl+C x2 Quit"
+            shortcuts.push(KeyboardShortcut::new(
+                KeyboardOperation::FocusDashboard,
+                vec![KeyMatcher::new(
+                    KeyCode::F(1),
+                    KeyModifiers::empty(),
+                    KeyModifiers::empty(),
+                    None,
+                )],
+            ));
             shortcuts.push(KeyboardShortcut::new(
                 KeyboardOperation::MoveToNextLine,
                 vec![KeyMatcher::new(
