@@ -44,7 +44,9 @@ use crate::acp_client::{RestAcpClient, RestAcpClientConfig, SessionNotificationH
 use crate::models::SessionStore;
 use agent_client_protocol as acp;
 use ah_domain_types::AcpLaunchCommand;
-use ah_rest_api_contract::{SessionEvent, SessionLogLevel, SessionStatus, SessionToolStatus};
+use ah_rest_api_contract::{
+    SessionEvent, SessionFileEditEvent, SessionLogLevel, SessionStatus, SessionToolStatus,
+};
 use anyhow::{Context, Result};
 use futures::SinkExt;
 use serde_json::Value;
@@ -434,6 +436,7 @@ impl AcpBridge {
                             if let (Some(method), Some(id)) =
                                 (val.get("method").and_then(|m| m.as_str()), val.get("id"))
                             {
+                                debug!(session_id = %session_id, method = %method, "Received agent request during session/new");
                                 let params = val.get("params").cloned().unwrap_or(Value::Null);
 
                                 // Handle the request
@@ -746,6 +749,7 @@ impl AcpBridge {
         if let (Some(method), Some(id)) =
             (msg.get("method").and_then(|m| m.as_str()), msg.get("id"))
         {
+            debug!(session_id = %session_id, method = %method, "Received agent request");
             let params = msg.get("params").cloned().unwrap_or(Value::Null);
 
             // Handle the request based on method
@@ -803,7 +807,9 @@ impl AcpBridge {
         debug!(session_id = %session_id, method = %method, "Handling agent request");
 
         match method {
-            "readTextFile" => {
+            // Handle both camelCase (legacy) and snake_case (ACP spec) method names
+            // ACP spec: https://agentclientprotocol.com/protocol/file-system
+            "readTextFile" | "fs/read_text_file" => {
                 let path_str = params
                     .get("path")
                     .and_then(|p| p.as_str())
@@ -856,7 +862,9 @@ impl AcpBridge {
                 }))
             }
 
-            "writeTextFile" => {
+            // Handle both camelCase (legacy) and snake_case (ACP spec) method names
+            // ACP spec: https://agentclientprotocol.com/protocol/file-system
+            "writeTextFile" | "fs/write_text_file" => {
                 let path_str = params
                     .get("path")
                     .and_then(|p| p.as_str())
@@ -1071,16 +1079,42 @@ impl AcpBridge {
         if let Some(session_update) = update.get("sessionUpdate").and_then(|u| u.as_str()) {
             match session_update {
                 "agent_message_chunk" => {
-                    // Extract text content
-                    if let Some(text) =
-                        update.get("content").and_then(|c| c.get("text")).and_then(|t| t.as_str())
-                    {
-                        return Some(SessionEvent::log(
-                            SessionLogLevel::Info,
-                            format!("assistant: {}", text),
-                            None,
-                            ts,
-                        ));
+                    // Check if this is a file edit (mock-agent marks edits with _meta.is_file_edit)
+                    if let Some(content) = update.get("content") {
+                        if let Some(meta) = content.get("_meta") {
+                            if meta.get("is_file_edit").and_then(|v| v.as_bool()).unwrap_or(false) {
+                                let file_path = meta
+                                    .get("file_path")
+                                    .and_then(|p| p.as_str())
+                                    .unwrap_or("")
+                                    .as_bytes()
+                                    .to_vec();
+                                let lines_added =
+                                    meta.get("lines_added").and_then(|v| v.as_u64()).unwrap_or(0)
+                                        as usize;
+                                let lines_removed =
+                                    meta.get("lines_removed").and_then(|v| v.as_u64()).unwrap_or(0)
+                                        as usize;
+
+                                return Some(SessionEvent::FileEdit(SessionFileEditEvent {
+                                    file_path,
+                                    lines_added,
+                                    lines_removed,
+                                    description: None,
+                                    timestamp: ts,
+                                }));
+                            }
+                        }
+
+                        // Not a file edit - extract text content as log event
+                        if let Some(text) = content.get("text").and_then(|t| t.as_str()) {
+                            return Some(SessionEvent::log(
+                                SessionLogLevel::Info,
+                                format!("assistant: {}", text),
+                                None,
+                                ts,
+                            ));
+                        }
                     }
                 }
 
@@ -1579,5 +1613,86 @@ mod tests {
         assert!(result.is_err());
         let error = result.unwrap_err();
         assert!(error.to_string().contains("Method not found"));
+    }
+
+    /// Test that the ACP spec method name `fs/read_text_file` (snake_case) works
+    /// in addition to the legacy `readTextFile` (camelCase) method name.
+    #[tokio::test]
+    async fn test_handle_agent_request_fs_read_text_file_acp_spec_method_name() {
+        let temp_dir = TempDir::new().unwrap();
+        let test_file = temp_dir.path().join("test.txt");
+        std::fs::write(&test_file, "ACP spec method test").unwrap();
+
+        let params = serde_json::json!({
+            "path": test_file.to_str().unwrap()
+        });
+
+        // Use the ACP spec method name (snake_case with fs/ prefix)
+        let result = AcpBridge::handle_agent_request(
+            "test-session",
+            "fs/read_text_file",
+            params,
+            &temp_dir.path().to_path_buf(),
+        )
+        .await;
+
+        assert!(result.is_ok());
+        let response = result.unwrap();
+        assert_eq!(response["content"], "ACP spec method test");
+    }
+
+    /// Test that the ACP spec method name `fs/write_text_file` (snake_case) works
+    /// in addition to the legacy `writeTextFile` (camelCase) method name.
+    #[tokio::test]
+    async fn test_handle_agent_request_fs_write_text_file_acp_spec_method_name() {
+        let temp_dir = TempDir::new().unwrap();
+        let test_file = temp_dir.path().join("output.txt");
+
+        let params = serde_json::json!({
+            "path": test_file.to_str().unwrap(),
+            "content": "Written via ACP spec method"
+        });
+
+        // Use the ACP spec method name (snake_case with fs/ prefix)
+        let result = AcpBridge::handle_agent_request(
+            "test-session",
+            "fs/write_text_file",
+            params,
+            &temp_dir.path().to_path_buf(),
+        )
+        .await;
+
+        assert!(result.is_ok());
+
+        // Verify file was created
+        let content = std::fs::read_to_string(&test_file).unwrap();
+        assert_eq!(content, "Written via ACP spec method");
+    }
+
+    /// Test that `fs/write_text_file` creates parent directories when needed.
+    #[tokio::test]
+    async fn test_handle_agent_request_fs_write_text_file_creates_parent_dirs() {
+        let temp_dir = TempDir::new().unwrap();
+
+        let params = serde_json::json!({
+            "path": "acp_spec_dir/nested/output.txt",
+            "content": "Nested content via ACP spec method"
+        });
+
+        // Use the ACP spec method name (snake_case with fs/ prefix)
+        let result = AcpBridge::handle_agent_request(
+            "test-session",
+            "fs/write_text_file",
+            params,
+            &temp_dir.path().to_path_buf(),
+        )
+        .await;
+
+        assert!(result.is_ok());
+
+        // Verify file was created with parent directories
+        let full_path = temp_dir.path().join("acp_spec_dir/nested/output.txt");
+        let content = std::fs::read_to_string(&full_path).unwrap();
+        assert_eq!(content, "Nested content via ACP spec method");
     }
 }
