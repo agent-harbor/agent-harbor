@@ -62,6 +62,7 @@ $yarnVersion = $versions["DIY_YARN_VERSION"]
 $pythonVersion = $versions["PYTHON_VERSION"]
 $uvVersion = $versions["UV_VERSION"]
 $llvmVersion = $versions["DIY_LLVM_VERSION"]
+$jqVersion = $versions["DIY_JQ_VERSION"]
 $prekVersion = $versions["PREK_VERSION"]
 $neovimVersion = $versions["DIY_NEOVIM_VERSION"]
 $windowsTerminalVersion = $versions["DIY_WINDOWS_TERMINAL_VERSION"]
@@ -72,6 +73,7 @@ $nodeRoot = Join-Path $InstallRoot "node\$nodeVersion"
 $pythonRoot = Join-Path $InstallRoot "python"
 $uvBin = Join-Path $InstallRoot "uv\$uvVersion"
 $llvmRoot = Join-Path $InstallRoot "llvm\$llvmVersion"
+$jqDir = Join-Path $InstallRoot "jq\$jqVersion"
 $prekDir = Join-Path $InstallRoot "prek\$prekVersion"
 $neovimRoot = Join-Path $InstallRoot "neovim\$neovimVersion"
 $windowsTerminalRoot = Join-Path $InstallRoot "windows-terminal\$windowsTerminalVersion"
@@ -96,7 +98,7 @@ if (-not $pythonExe) {
   $pythonExe = Join-Path $pythonRoot "cpython-$pythonVersion-$($pySuffixes[0])\python.exe"
 }
 
-if ($Sync -or -not (Test-Path (Join-Path $cargoBin "rustc.exe")) -or -not $nodeDir -or -not (Test-Path $yarnCmd) -or -not (Test-Path $pythonExe) -or -not $clangDir -or -not (Test-Path (Join-Path $prekDir "prek.exe")) -or -not $neovimExe -or -not $wtExe) {
+if ($Sync -or -not (Test-Path (Join-Path $cargoBin "rustc.exe")) -or -not $nodeDir -or -not (Test-Path $yarnCmd) -or -not (Test-Path $pythonExe) -or -not $clangDir -or -not (Test-Path (Join-Path $jqDir "jq.exe")) -or -not (Test-Path (Join-Path $prekDir "prek.exe")) -or -not $neovimExe -or -not $wtExe) {
   & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $scriptRoot "windows-diy-sync.ps1") -InstallRoot $InstallRoot
   $nodeDir = Get-ChildItem -Directory $nodeRoot -Filter "node-v$nodeVersion-*" -ErrorAction SilentlyContinue | Select-Object -First 1
   $yarnCmd = $null
@@ -131,6 +133,9 @@ if (-not (Test-Path $pythonExe)) {
 if (-not $clangDir) {
   throw "LLVM/clang $llvmVersion not found under $llvmRoot. Run scripts/windows-diy-sync.ps1."
 }
+if (-not (Test-Path (Join-Path $jqDir "jq.exe"))) {
+  throw "jq $jqVersion not found under $jqDir. Run scripts/windows-diy-sync.ps1."
+}
 if (-not $neovimExe) {
   throw "Neovim $neovimVersion not found under $neovimRoot. Run scripts/windows-diy-sync.ps1."
 }
@@ -144,7 +149,7 @@ $pythonBin = Split-Path -Parent $pythonExe
 $llvmBin = Join-Path $clangDir.FullName "bin"
 $neovimBin = Split-Path -Parent $neovimExe.FullName
 $wtBin = Split-Path -Parent $wtExe.FullName
-$env:PATH = (($cargoBin, $nodeDir.FullName, $pythonBin, $uvBin, $llvmBin, $prekDir, $neovimBin, $wtBin) -join ";") + ";" + $env:PATH
+$env:PATH = (($cargoBin, $nodeDir.FullName, $pythonBin, $uvBin, $llvmBin, $jqDir, $prekDir, $neovimBin, $wtBin) -join ";") + ";" + $env:PATH
 if (-not $env:CC) { $env:CC = "clang-cl" }
 if (-not $env:CXX) { $env:CXX = "clang-cl" }
 

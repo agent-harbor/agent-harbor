@@ -50,6 +50,7 @@ $yarnVersion = $versions["DIY_YARN_VERSION"]
 $pythonVersion = $versions["PYTHON_VERSION"]
 $uvVersion = $versions["UV_VERSION"]
 $llvmVersion = $versions["DIY_LLVM_VERSION"]
+$jqVersion = $versions["DIY_JQ_VERSION"]
 $prekVersion = $versions["PREK_VERSION"]
 $neovimVersion = $versions["DIY_NEOVIM_VERSION"]
 $windowsTerminalVersion = $versions["DIY_WINDOWS_TERMINAL_VERSION"]
@@ -61,6 +62,7 @@ $cargoHome = Join-Path $InstallRoot "cargo"
 $pythonRoot = Join-Path $InstallRoot "python"
 $uvDir = Join-Path $InstallRoot "uv\$uvVersion"
 $llvmDir = Join-Path $InstallRoot "llvm\$llvmVersion"
+$jqDir = Join-Path $InstallRoot "jq\$jqVersion"
 $prekDir = Join-Path $InstallRoot "prek\$prekVersion"
 $neovimDir = Join-Path $InstallRoot "neovim\$neovimVersion"
 $windowsTerminalDir = Join-Path $InstallRoot "windows-terminal\$windowsTerminalVersion"
@@ -73,6 +75,7 @@ Ensure-Dir $cargoHome
 Ensure-Dir $pythonRoot
 Ensure-Dir $uvDir
 Ensure-Dir $llvmDir
+Ensure-Dir $jqDir
 Ensure-Dir $prekDir
 Ensure-Dir $neovimDir
 Ensure-Dir $windowsTerminalDir
@@ -129,6 +132,20 @@ if ($needsRust) {
   & $rustupInit -y --default-toolchain $rustVersion --profile minimal --no-modify-path
 }
 
+$rustupExe = Join-Path $cargoHome "bin\rustup.exe"
+if (-not (Test-Path $rustupExe)) {
+  throw "rustup.exe not found at $rustupExe after Rust sync."
+}
+
+$packagingTarget = "x86_64-pc-windows-msvc"
+$installedTargets = & $rustupExe target list --installed --toolchain $rustVersion 2>$null
+if ($LASTEXITCODE -ne 0 -or -not ($installedTargets -contains $packagingTarget)) {
+  & $rustupExe target add $packagingTarget --toolchain $rustVersion
+  if ($LASTEXITCODE -ne 0) {
+    throw "Failed to add Rust target $packagingTarget for toolchain $rustVersion"
+  }
+}
+
 $uvExe = Join-Path $uvDir "uv.exe"
 if ($Force -or -not (Test-Path $uvExe)) {
   $uvZipName = "uv-$($targets.Uv).zip"
@@ -171,6 +188,19 @@ if ($Force -or -not (Test-Path $llvmExe)) {
 
 if (-not (Test-Path $llvmExe)) {
   throw "clang.exe not found at $llvmExe after LLVM sync."
+}
+
+$jqExe = Join-Path $jqDir "jq.exe"
+if ($Force -or -not (Test-Path $jqExe)) {
+  $jqTag = if ($jqVersion.StartsWith("jq-")) { $jqVersion } else { "jq-$jqVersion" }
+  $jqAsset = "jq-win64.exe"
+  $jqUrl = "https://github.com/jqlang/jq/releases/download/$jqTag/$jqAsset"
+  $jqDownload = Join-Path $tempDir ("jq-" + [Guid]::NewGuid().ToString("N") + ".exe")
+  Download-File -Url $jqUrl -OutFile $jqDownload
+  Copy-Item $jqDownload $jqExe -Force
+}
+if (-not (Test-Path $jqExe)) {
+  throw "jq.exe not found at $jqExe after jq sync."
 }
 
 $prekExe = Join-Path $prekDir "prek.exe"
@@ -226,6 +256,7 @@ Write-Host "Node: $nodeVersion"
 Write-Host "Yarn: $yarnVersion"
 Write-Host "Python: $pythonVersion"
 Write-Host "LLVM/Clang: $llvmVersion"
+Write-Host "jq: $jqVersion"
 Write-Host "Prek: $prekVersion"
 Write-Host "Neovim: $neovimVersion"
 Write-Host "Windows Terminal: $windowsTerminalVersion"
