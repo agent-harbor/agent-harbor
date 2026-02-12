@@ -1118,9 +1118,7 @@ fn sanitize_tmux_window_name(name: &str) -> String {
 /// Rename a tmux window to a human-readable task title.
 fn best_effort_rename_tmux_window(window_id: &str, name: &str) {
     let safe_name = sanitize_tmux_window_name(name);
-    let _ = tmux_command()
-        .args(["rename-window", "-t", window_id, &safe_name])
-        .status();
+    let _ = tmux_command().args(["rename-window", "-t", window_id, &safe_name]).status();
 }
 
 fn best_effort_set_tmux_window_background(window_id: &str) {
@@ -2095,24 +2093,22 @@ where
                     &current_dir,
                     ah_fs_snapshots_traits::WorkingCopyMode::CowOverlay,
                 ) {
-                    Ok(base_ws) => {
-                        match provider.snapshot_now(&base_ws, Some("arena-base")) {
-                            Ok(snap) => {
-                                tracing::info!(
-                                    snapshot_id = %snap.id,
-                                    "Created base snapshot for arena COW isolation"
-                                );
-                                Some((snap, provider.clone()))
-                            }
-                            Err(e) => {
-                                tracing::warn!(
-                                    error = %e,
-                                    "Failed to create arena base snapshot; falling back to shared directory"
-                                );
-                                None
-                            }
+                    Ok(base_ws) => match provider.snapshot_now(&base_ws, Some("arena-base")) {
+                        Ok(snap) => {
+                            tracing::info!(
+                                snapshot_id = %snap.id,
+                                "Created base snapshot for arena COW isolation"
+                            );
+                            Some((snap, provider.clone()))
                         }
-                    }
+                        Err(e) => {
+                            tracing::warn!(
+                                error = %e,
+                                "Failed to create arena base snapshot; falling back to shared directory"
+                            );
+                            None
+                        }
+                    },
                     Err(e) => {
                         tracing::warn!(
                             error = %e,
@@ -2725,13 +2721,8 @@ where
                                     let suffix = &session_id[session_id.len().saturating_sub(4)..];
                                     format!("{} [{}]", t, suffix)
                                 })
-                                .unwrap_or_else(|| {
-                                    format!("ah-task-{}", session_id)
-                                });
-                            best_effort_rename_tmux_window(
-                                &layout_handle.window_id,
-                                &window_title,
-                            );
+                                .unwrap_or_else(|| format!("ah-task-{}", session_id));
+                            best_effort_rename_tmux_window(&layout_handle.window_id, &window_title);
                             // Keep blank rows visually consistent with rendered rows in agent TUIs.
                             best_effort_set_tmux_window_background(&layout_handle.window_id);
                             best_effort_enable_tmux_window_mouse(&layout_handle.window_id);
@@ -3130,9 +3121,12 @@ where
         };
         if let Some(workspace) = workspace {
             if let Some(provider) = &self.snapshot_provider {
-                provider
-                    .cleanup(&workspace.cleanup_token)
-                    .map_err(|e| format!("Failed to cleanup arena workspace for {}: {}", session_id, e))?;
+                provider.cleanup(&workspace.cleanup_token).map_err(|e| {
+                    format!(
+                        "Failed to cleanup arena workspace for {}: {}",
+                        session_id, e
+                    )
+                })?;
                 tracing::info!(
                     session_id = %session_id,
                     cleanup_token = %workspace.cleanup_token,

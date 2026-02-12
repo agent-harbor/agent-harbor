@@ -1523,7 +1523,8 @@ mod tests {
         // Verify the cursor position matches a displayed line.
         // Cursor should be at the end of the last process_data call (row 2, some column).
         let (cursor_row, _cursor_col) = state.parser.screen().cursor_position();
-        let cursor_abs = state.get_visible_line_absolute_index(ScreenLineIndex(cursor_row as usize));
+        let cursor_abs =
+            state.get_visible_line_absolute_index(ScreenLineIndex(cursor_row as usize));
         writeln!(
             log,
             "Cursor row: {}, absolute index: {:?}, first displayed: {:?}, last displayed: {:?}",
@@ -1531,8 +1532,7 @@ mod tests {
         )
         .unwrap();
         assert!(
-            cursor_abs.as_usize() >= start.as_usize()
-                && cursor_abs.as_usize() <= end.as_usize(),
+            cursor_abs.as_usize() >= start.as_usize() && cursor_abs.as_usize() <= end.as_usize(),
             "Cursor absolute index must be within displayed line range"
         );
 
@@ -1563,11 +1563,13 @@ mod tests {
         state.process_data(b"\x1b[1;1H");
 
         // Record a snapshot at the current cursor position
-        let snapshot = state.record_snapshot(crate::AhrSnapshot::new(1000).with_label("test".to_string()));
+        let snapshot =
+            state.record_snapshot(crate::AhrSnapshot::new(1000).with_label("test".to_string()));
 
         // Get the visible line absolute index for the cursor's screen row
         let (cursor_row, _) = state.parser.screen().cursor_position();
-        let visible_idx = state.get_visible_line_absolute_index(ScreenLineIndex(cursor_row as usize));
+        let visible_idx =
+            state.get_visible_line_absolute_index(ScreenLineIndex(cursor_row as usize));
 
         writeln!(
             log,

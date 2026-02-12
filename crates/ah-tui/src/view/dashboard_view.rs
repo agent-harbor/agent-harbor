@@ -962,10 +962,30 @@ fn render_compact_task_card(
                     height: 1,
                 };
                 let buttons_x = status_row.x + status_row.width - full_buttons_width;
-                let info_area = Rect { x: buttons_x, y: status_row.y, width: info_width, height: 1 };
-                let logs_area = Rect { x: buttons_x + info_width + 1, y: status_row.y, width: logs_width, height: 1 };
-                let open_area = Rect { x: logs_area.x + logs_width + 1, y: status_row.y, width: open_width, height: 1 };
-                let action_area = Rect { x: open_area.x + open_width + 1, y: status_row.y, width: action_width, height: 1 };
+                let info_area = Rect {
+                    x: buttons_x,
+                    y: status_row.y,
+                    width: info_width,
+                    height: 1,
+                };
+                let logs_area = Rect {
+                    x: buttons_x + info_width + 1,
+                    y: status_row.y,
+                    width: logs_width,
+                    height: 1,
+                };
+                let open_area = Rect {
+                    x: logs_area.x + logs_width + 1,
+                    y: status_row.y,
+                    width: open_width,
+                    height: 1,
+                };
+                let action_area = Rect {
+                    x: open_area.x + open_width + 1,
+                    y: status_row.y,
+                    width: action_width,
+                    height: 1,
+                };
 
                 frame.render_widget(
                     Paragraph::new(truncate_to_width(&status_left, left_width as usize))
@@ -994,9 +1014,24 @@ fn render_compact_task_card(
                     height: 1,
                 };
                 let buttons_x = status_row.x + status_row.width - logs_open_action_width;
-                let logs_area = Rect { x: buttons_x, y: status_row.y, width: logs_width, height: 1 };
-                let open_area = Rect { x: buttons_x + logs_width + 1, y: status_row.y, width: open_width, height: 1 };
-                let action_area = Rect { x: open_area.x + open_width + 1, y: status_row.y, width: action_width, height: 1 };
+                let logs_area = Rect {
+                    x: buttons_x,
+                    y: status_row.y,
+                    width: logs_width,
+                    height: 1,
+                };
+                let open_area = Rect {
+                    x: buttons_x + logs_width + 1,
+                    y: status_row.y,
+                    width: open_width,
+                    height: 1,
+                };
+                let action_area = Rect {
+                    x: open_area.x + open_width + 1,
+                    y: status_row.y,
+                    width: action_width,
+                    height: 1,
+                };
 
                 frame.render_widget(
                     Paragraph::new(truncate_to_width(&status_left, left_width as usize))
@@ -1023,8 +1058,18 @@ fn render_compact_task_card(
                     height: 1,
                 };
                 let buttons_x = status_row.x + status_row.width - open_action_width;
-                let open_area = Rect { x: buttons_x, y: status_row.y, width: open_width, height: 1 };
-                let action_area = Rect { x: open_area.x + open_width + 1, y: status_row.y, width: action_width, height: 1 };
+                let open_area = Rect {
+                    x: buttons_x,
+                    y: status_row.y,
+                    width: open_width,
+                    height: 1,
+                };
+                let action_area = Rect {
+                    x: open_area.x + open_width + 1,
+                    y: status_row.y,
+                    width: action_width,
+                    height: 1,
+                };
 
                 frame.render_widget(
                     Paragraph::new(truncate_to_width(&status_left, left_width as usize))
@@ -1208,21 +1253,15 @@ fn render_compact_task_card(
                     delivery_indicators,
                 } => {
                     if !delivery_indicators.is_empty() {
-                        lines.push((
-                            delivery_indicators.clone(),
-                            Style::default().fg(theme.text),
-                        ));
+                        lines.push((delivery_indicators.clone(), Style::default().fg(theme.text)));
                     }
                     // Also show final metrics for completed/merged cards
                     let now = chrono::Utc::now();
-                    let elapsed_str = card
-                        .elapsed(now)
-                        .map(format_elapsed)
-                        .unwrap_or_else(|| "—".to_string());
+                    let elapsed_str =
+                        card.elapsed(now).map(format_elapsed).unwrap_or_else(|| "—".to_string());
                     let in_tokens = format_tokens(card.estimated_input_tokens);
                     let out_tokens = format_tokens(card.estimated_output_tokens);
-                    let metrics_line =
-                        format!("⏱ {}  ↑{} ↓{}", elapsed_str, in_tokens, out_tokens);
+                    let metrics_line = format!("⏱ {}  ↑{} ↓{}", elapsed_str, in_tokens, out_tokens);
                     lines.push((
                         metrics_line,
                         Style::default().fg(theme.muted).add_modifier(Modifier::DIM),
@@ -1408,13 +1447,14 @@ fn render_arena_side(
     }
 
     // Metrics row: elapsed time + token counts.
-    if inner.height >= 3 {
+    // Row 0 is the header, row 1 is metrics — only 2 rows needed total.
+    // Using >= 3 would hide metrics on compact terminals (≤35 rows) where
+    // the 2x4 grid gives each card only ~7 rows, leaving inner height ≤ 2
+    // after borders, title, and status rows.
+    if inner.height >= 2 {
         let metrics_y = inner.y.saturating_add(1);
         let now = chrono::Utc::now();
-        let elapsed_str = side
-            .elapsed(now)
-            .map(format_elapsed)
-            .unwrap_or_else(|| "—".to_string());
+        let elapsed_str = side.elapsed(now).map(format_elapsed).unwrap_or_else(|| "—".to_string());
         let in_tokens = format_tokens(side.estimated_input_tokens);
         let out_tokens = format_tokens(side.estimated_output_tokens);
         let metrics_text = format!("{} | {}in {}out", elapsed_str, in_tokens, out_tokens);

@@ -439,10 +439,18 @@ impl TaskExecutionViewModel {
         let winner_input_tokens = winner.estimated_input_tokens;
         let winner_output_tokens = winner.estimated_output_tokens;
         let winner_session_id = winner.session_id.clone();
+        let winner_agent = winner.agent.clone();
         self.recent_output = winner.recent_output.clone();
 
         // Remove arena — card will now render as a normal single-agent card.
         self.arena = None;
+
+        // Update the card title and agent list to reflect the winner only.
+        // Without this, the title would still show "Arena: Left vs Right" or
+        // default to the left agent's name regardless of which side won.
+        self.title = winner_agent.display_name();
+        self.task.agents = vec![winner_agent.clone()];
+        self.metadata.models = vec![winner_agent];
 
         // Record the winner's session_id so that process_task_event_for_session
         // can filter out late events from the loser's broadcast channel.
@@ -463,10 +471,85 @@ impl TaskExecutionViewModel {
         // collapse, we must restore it to Active for a still-running winner.
         let is_final = matches!(
             winner_state,
-            TaskState::Completed
-                | TaskState::Failed
-                | TaskState::Cancelled
-                | TaskState::Merged
+            TaskState::Completed | TaskState::Failed | TaskState::Cancelled | TaskState::Merged
+        );
+        if !is_final && !matches!(self.card_type, TaskCardType::Active { .. }) {
+            self.card_type = TaskCardType::Active {
+                activity_entries: Vec::new(),
+                pause_delete_buttons: "Pause | Delete".to_string(),
+            };
+        }
+
+        self.needs_redraw = true;
+
+        loser_session
+    }
+
+    /// Force-collapse the arena to the winner, bypassing the loser terminal state check.
+    ///
+    /// This is a last-resort fallback used when the loser session has already been
+    /// cleared (killed) but its terminal status event never arrived. The normal
+    /// `try_collapse_arena_to_winner()` requires the loser to be in a terminal state,
+    /// which may not happen if the process was killed externally.
+    ///
+    /// Returns the loser's session_id for workspace cleanup, or `None` if no arena
+    /// is present or the arena is not finalized.
+    pub fn force_collapse_arena(&mut self) -> Option<String> {
+        let arena = self.arena.as_ref()?;
+        if !arena.is_finalized() {
+            return None;
+        }
+
+        // Find winner and loser sides.
+        let (winner, loser) = match (arena.left.outcome, arena.right.outcome) {
+            (ArenaOutcome::Winner, ArenaOutcome::Loser) => (&arena.left, &arena.right),
+            (ArenaOutcome::Loser, ArenaOutcome::Winner) => (&arena.right, &arena.left),
+            _ => return None,
+        };
+
+        let loser_session = loser.session_id.clone();
+
+        // Preserve the winner's state, timing, tokens, and output.
+        let winner_state = winner.state;
+        let winner_started_at = winner.started_at;
+        let winner_stopped_at = winner.stopped_at;
+        let winner_input_tokens = winner.estimated_input_tokens;
+        let winner_output_tokens = winner.estimated_output_tokens;
+        let winner_session_id = winner.session_id.clone();
+        let winner_agent = winner.agent.clone();
+        self.recent_output = winner.recent_output.clone();
+
+        tracing::warn!(
+            task_id = %self.id,
+            loser_session = ?loser_session,
+            loser_state = ?loser.state,
+            "Force-collapsing arena: loser was in state {:?} (not terminal)",
+            loser.state,
+        );
+
+        // Remove arena.
+        self.arena = None;
+
+        // Update title and agents to reflect the winner.
+        self.title = winner_agent.display_name();
+        self.task.agents = vec![winner_agent.clone()];
+        self.metadata.models = vec![winner_agent];
+
+        // Record the winner's session_id for post-collapse event filtering.
+        self.collapsed_winner_session_id = winner_session_id;
+
+        // Restore winner state on the card.
+        self.task.state = winner_state;
+        self.metadata.state = winner_state;
+        self.started_at = winner_started_at;
+        self.stopped_at = winner_stopped_at;
+        self.estimated_input_tokens = winner_input_tokens;
+        self.estimated_output_tokens = winner_output_tokens;
+
+        // Ensure correct card type.
+        let is_final = matches!(
+            winner_state,
+            TaskState::Completed | TaskState::Failed | TaskState::Cancelled | TaskState::Merged
         );
         if !is_final && !matches!(self.card_type, TaskCardType::Active { .. }) {
             self.card_type = TaskCardType::Active {
@@ -641,11 +724,8 @@ impl TaskExecutionViewModel {
                 let est = stats
                     .estimated_tokens
                     .map(|t| t as u64)
-                    .unwrap_or_else(|| {
-                        (stats.stdout_bytes as u64 + stats.stderr_bytes as u64) / 4
-                    });
-                self.estimated_output_tokens =
-                    self.estimated_output_tokens.saturating_add(est);
+                    .unwrap_or_else(|| (stats.stdout_bytes as u64 + stats.stderr_bytes as u64) / 4);
+                self.estimated_output_tokens = self.estimated_output_tokens.saturating_add(est);
             }
             SessionEvent::ToolResult { tool_output, .. } => {
                 // Heuristic: tool output bytes / 4 as approximate input tokens
@@ -674,6 +754,22 @@ impl TaskExecutionViewModel {
                 let approx_tokens = (content.len() as u64) / 4;
                 self.estimated_input_tokens =
                     self.estimated_input_tokens.saturating_add(approx_tokens);
+            }
+            SessionEvent::ToolUse { tool_args, .. } => {
+                // Tool arguments are serialized JSON sent as input context to the
+                // agent. Count as input tokens since they represent data flowing
+                // into the model's context window. This event is more reliably
+                // emitted than Thought for ACP-based agents.
+                let approx_tokens = (tool_args.to_string().len() as u64) / 4;
+                self.estimated_input_tokens =
+                    self.estimated_input_tokens.saturating_add(approx_tokens);
+            }
+            SessionEvent::CommandChunk { data, .. } => {
+                // Raw command output bytes from the trace shim. These represent
+                // agent-generated terminal output — count as output tokens.
+                let approx_tokens = (data.len() as u64) / 4;
+                self.estimated_output_tokens =
+                    self.estimated_output_tokens.saturating_add(approx_tokens);
             }
             _ => {}
         }
@@ -835,12 +931,9 @@ impl TaskExecutionViewModel {
                 match &event {
                     SessionEvent::SandboxCommandCompleted { stats, .. } => {
                         // Use stdout+stderr bytes / 4 as a reliable output-token heuristic.
-                        let est = stats
-                            .estimated_tokens
-                            .map(|t| t as u64)
-                            .unwrap_or_else(|| {
-                                (stats.stdout_bytes as u64 + stats.stderr_bytes as u64) / 4
-                            });
+                        let est = stats.estimated_tokens.map(|t| t as u64).unwrap_or_else(|| {
+                            (stats.stdout_bytes as u64 + stats.stderr_bytes as u64) / 4
+                        });
                         side_vm.estimated_output_tokens =
                             side_vm.estimated_output_tokens.saturating_add(est);
                     }
@@ -869,6 +962,18 @@ impl TaskExecutionViewModel {
                         let approx_tokens = (content.len() as u64) / 4;
                         side_vm.estimated_input_tokens =
                             side_vm.estimated_input_tokens.saturating_add(approx_tokens);
+                    }
+                    SessionEvent::ToolUse { tool_args, .. } => {
+                        // Tool arguments (JSON) — count as input tokens.
+                        let approx_tokens = (tool_args.to_string().len() as u64) / 4;
+                        side_vm.estimated_input_tokens =
+                            side_vm.estimated_input_tokens.saturating_add(approx_tokens);
+                    }
+                    SessionEvent::CommandChunk { data, .. } => {
+                        // Raw command output bytes — count as output tokens.
+                        let approx_tokens = (data.len() as u64) / 4;
+                        side_vm.estimated_output_tokens =
+                            side_vm.estimated_output_tokens.saturating_add(approx_tokens);
                     }
                     _ => {}
                 }
@@ -1360,6 +1465,8 @@ fn clamp_status_update(current: TaskState, incoming: TaskState) -> TaskState {
         )
     };
 
+    // Final state lock: once completed/failed/cancelled/merged, only allow
+    // transitions to Merged (which subsumes other final states).
     if is_final_state(current) {
         match (current, incoming) {
             (TaskState::Merged, _) => TaskState::Merged,
@@ -1370,6 +1477,23 @@ fn clamp_status_update(current: TaskState, incoming: TaskState) -> TaskState {
             _ => current,
         }
     } else {
+        // Prevent regression to early states (Queued/Provisioning) once the task
+        // has progressed past them. Late-arriving out-of-order status events from
+        // the broadcast channel can cause flaky Running→Provisioning transitions.
+        // We intentionally allow Paused↔Running (reprompt cycle).
+        let past_early = matches!(
+            current,
+            TaskState::Running
+                | TaskState::Pausing
+                | TaskState::Paused
+                | TaskState::Resuming
+                | TaskState::Stopping
+                | TaskState::Stopped
+        );
+        let incoming_early = matches!(incoming, TaskState::Queued | TaskState::Provisioning);
+        if past_early && incoming_early {
+            return current;
+        }
         incoming
     }
 }
@@ -1462,8 +1586,8 @@ fn summarize_event_for_dashboard(event: &SessionEvent) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ah_core::task_manager::OutputStats;
     use ah_core::SessionEvent;
+    use ah_core::task_manager::OutputStats;
     use ah_domain_types::task::{LogLevel, ToolStatus};
     use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild, TaskExecution};
     use chrono::Utc;
@@ -1511,10 +1635,7 @@ mod tests {
 
         let mut arena =
             ArenaTaskViewModel::maybe_from_agents(&task.agents, task.state).expect("arena");
-        arena.set_session_ids(&[
-            "session-left".to_string(),
-            "session-right".to_string(),
-        ]);
+        arena.set_session_ids(&["session-left".to_string(), "session-right".to_string()]);
 
         let metadata = TaskMetadataViewModel {
             repository: task.repository.clone(),
@@ -1815,9 +1936,7 @@ mod tests {
         assert!(card.arena.is_none());
         // Winner's recent output should be preserved on the main card.
         assert!(
-            card.recent_output
-                .iter()
-                .any(|line| line.contains("winner output")),
+            card.recent_output.iter().any(|line| line.contains("winner output")),
             "winner's arena-side output should be preserved in card.recent_output after collapse, got: {:?}",
             card.recent_output,
         );
@@ -1867,11 +1986,7 @@ mod tests {
             card.mark_arena_winner(ArenaSide::Right);
 
             // Move left (loser) to terminal state.
-            card.process_task_event_for_session(
-                "session-left",
-                status_event(terminal),
-                &settings,
-            );
+            card.process_task_event_for_session("session-left", status_event(terminal), &settings);
 
             assert!(
                 card.arena.is_none(),
@@ -2152,11 +2267,7 @@ mod tests {
 
         // 100 bytes → ~25 tokens heuristic.
         let output = "x".repeat(100);
-        card.process_task_event_for_session(
-            "session-right",
-            tool_result_event(&output),
-            &settings,
-        );
+        card.process_task_event_for_session("session-right", tool_result_event(&output), &settings);
 
         let arena = card.arena.as_ref().unwrap();
         assert_eq!(arena.right.estimated_input_tokens, 25);
@@ -2234,10 +2345,8 @@ mod tests {
             display_name: None,
             acp_stdio_launch_command: None,
         };
-        let result = ArenaTaskViewModel::maybe_from_agents(
-            &[agent.clone(), agent],
-            TaskState::Running,
-        );
+        let result =
+            ArenaTaskViewModel::maybe_from_agents(&[agent.clone(), agent], TaskState::Running);
         assert!(result.is_none(), "same software should not create arena");
     }
 
@@ -2369,7 +2478,11 @@ mod tests {
         // Subsequent Running events should NOT overwrite started_at
         let t1 = t0 + chrono::Duration::seconds(5);
         card.process_task_event(status_event_at(TaskState::Running, t1), &settings);
-        assert_eq!(card.started_at, Some(t0), "started_at must not be overwritten");
+        assert_eq!(
+            card.started_at,
+            Some(t0),
+            "started_at must not be overwritten"
+        );
     }
 
     #[test]
@@ -2399,7 +2512,10 @@ mod tests {
 
         // Reprompt: Running after Stopped clears stopped_at
         card.process_task_event(status_event_at(TaskState::Running, t2), &settings);
-        assert!(card.stopped_at.is_none(), "stopped_at should be cleared on reprompt");
+        assert!(
+            card.stopped_at.is_none(),
+            "stopped_at should be cleared on reprompt"
+        );
     }
 
     #[test]
@@ -2421,7 +2537,11 @@ mod tests {
         // Completed → elapsed = stopped_at - started_at
         card.process_task_event(status_event_at(TaskState::Completed, t1), &settings);
         let elapsed = card.elapsed(t0 + chrono::Duration::seconds(100)).unwrap();
-        assert_eq!(elapsed.num_seconds(), 42, "elapsed should freeze at stopped_at");
+        assert_eq!(
+            elapsed.num_seconds(),
+            42,
+            "elapsed should freeze at stopped_at"
+        );
     }
 
     #[test]
@@ -2773,11 +2893,7 @@ mod tests {
         let mut card = make_test_arena_card();
         let settings = Settings::default();
 
-        card.process_task_event_for_session(
-            "session-left",
-            log_event(&"a".repeat(200)),
-            &settings,
-        );
+        card.process_task_event_for_session("session-left", log_event(&"a".repeat(200)), &settings);
 
         let arena = card.arena.as_ref().unwrap();
         assert_eq!(arena.left.estimated_output_tokens, 50);
@@ -2969,9 +3085,7 @@ mod tests {
 
         assert!(card.arena.is_none());
         assert!(
-            card.recent_output
-                .iter()
-                .any(|l| l.contains("winner output")),
+            card.recent_output.iter().any(|l| l.contains("winner output")),
             "winner's recent_output should be preserved on the card"
         );
     }
@@ -3610,11 +3724,7 @@ mod tests {
             &settings,
         );
         // Left side generates different tokens (should be discarded on collapse).
-        card.process_task_event_for_session(
-            "session-left",
-            log_event(&"l".repeat(800)),
-            &settings,
-        );
+        card.process_task_event_for_session("session-left", log_event(&"l".repeat(800)), &settings);
 
         // Keep right.
         card.mark_arena_winner(ArenaSide::Right);
@@ -3688,11 +3798,7 @@ mod tests {
         );
 
         assert!(card.arena.is_none(), "Failed is terminal, should collapse");
-        assert_eq!(
-            card.task.state,
-            TaskState::Running,
-            "winner still running"
-        );
+        assert_eq!(card.task.state, TaskState::Running, "winner still running");
     }
 
     /// Arena with loser reaching Completed (unusual but possible) should collapse.
@@ -3721,7 +3827,10 @@ mod tests {
             &settings,
         );
 
-        assert!(card.arena.is_none(), "Completed is terminal, should collapse");
+        assert!(
+            card.arena.is_none(),
+            "Completed is terminal, should collapse"
+        );
         assert_eq!(card.task.state, TaskState::Running, "winner still running");
     }
 
@@ -3742,15 +3851,9 @@ mod tests {
             ("session-right", thought_event("right reasoning")),
             ("session-left", log_event("left editing file")),
             ("session-right", log_event("right editing file")),
-            (
-                "session-left",
-                status_event(TaskState::Pausing),
-            ),
+            ("session-left", status_event(TaskState::Pausing)),
             ("session-right", log_event("right still going")),
-            (
-                "session-left",
-                status_event(TaskState::Paused),
-            ),
+            ("session-left", status_event(TaskState::Paused)),
         ];
 
         for (sid, event) in events {
@@ -3790,11 +3893,7 @@ mod tests {
         );
 
         // Left gets 100 bytes of log → 25 output tokens.
-        card.process_task_event_for_session(
-            "session-left",
-            log_event(&"a".repeat(100)),
-            &settings,
-        );
+        card.process_task_event_for_session("session-left", log_event(&"a".repeat(100)), &settings);
         // Right gets 400 bytes of log → 100 output tokens.
         card.process_task_event_for_session(
             "session-right",
@@ -3814,5 +3913,378 @@ mod tests {
         assert_eq!(arena.right.estimated_output_tokens, 100);
         assert_eq!(arena.left.estimated_input_tokens, 50);
         assert_eq!(arena.right.estimated_input_tokens, 0);
+    }
+
+    // -----------------------------------------------------------------------
+    // Bug 5 regression: collapse must set winner title and agents
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn collapse_sets_winner_title_and_agents() {
+        let mut card = make_test_arena_card();
+        let settings = Settings::default();
+
+        // Confirm initial title includes both agents.
+        assert_eq!(card.title, "Arena Test");
+        assert_eq!(card.task.agents.len(), 2);
+
+        // Both sides running.
+        card.process_task_event_for_session(
+            "session-left",
+            status_event(TaskState::Running),
+            &settings,
+        );
+        card.process_task_event_for_session(
+            "session-right",
+            status_event(TaskState::Running),
+            &settings,
+        );
+
+        // Keep RIGHT (the Codex side) as winner.
+        card.mark_arena_winner(ArenaSide::Right);
+
+        // Loser (left) stops → collapse.
+        card.process_task_event_for_session(
+            "session-left",
+            status_event(TaskState::Stopped),
+            &settings,
+        );
+
+        assert!(card.arena.is_none(), "arena should be collapsed");
+
+        // Title should now be the winner's display name, not "Arena Test".
+        let expected_name = "GPT-5"; // display_name of the right side
+        assert_eq!(
+            card.title, expected_name,
+            "title should be the winner's display name after collapse"
+        );
+
+        // Agents list should contain only the winner.
+        assert_eq!(card.task.agents.len(), 1);
+        assert_eq!(card.task.agents[0].display_name(), expected_name);
+
+        // Metadata models should also reflect the winner.
+        assert_eq!(card.metadata.models.len(), 1);
+        assert_eq!(card.metadata.models[0].display_name(), expected_name);
+    }
+
+    /// Same test but with the left side as winner, to verify symmetry.
+    #[test]
+    fn collapse_sets_winner_title_left_winner() {
+        let mut card = make_test_arena_card();
+        let settings = Settings::default();
+
+        card.process_task_event_for_session(
+            "session-left",
+            status_event(TaskState::Running),
+            &settings,
+        );
+        card.process_task_event_for_session(
+            "session-right",
+            status_event(TaskState::Running),
+            &settings,
+        );
+
+        // Keep LEFT (Claude Opus) as winner.
+        card.mark_arena_winner(ArenaSide::Left);
+
+        // Loser (right) stops → collapse.
+        card.process_task_event_for_session(
+            "session-right",
+            status_event(TaskState::Stopped),
+            &settings,
+        );
+
+        assert!(card.arena.is_none());
+        assert_eq!(card.title, "Claude Opus");
+        assert_eq!(card.task.agents.len(), 1);
+        assert_eq!(card.task.agents[0].display_name(), "Claude Opus");
+    }
+
+    // -----------------------------------------------------------------------
+    // Bug 3 regression: ToolUse and CommandChunk accumulate tokens
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn token_accumulation_from_tool_use_non_arena() {
+        let mut card = make_test_non_arena_card();
+        let settings = Settings::default();
+        card.process_task_event(status_event(TaskState::Running), &settings);
+
+        // ToolUse with JSON args → input tokens (bytes / 4).
+        let tool_args = serde_json::json!({
+            "command": "ls -la /home/user/project",
+            "description": "List files in project directory"
+        });
+        card.process_task_event(
+            SessionEvent::ToolUse {
+                tool_name: "bash".to_string(),
+                tool_args: tool_args.clone(),
+                tool_execution_id: "exec-tu-1".to_string(),
+                status: ToolStatus::Started,
+                ts: Utc::now(),
+            },
+            &settings,
+        );
+
+        let expected_tokens = (tool_args.to_string().len() as u64) / 4;
+        assert!(expected_tokens > 0, "tool_args should produce some tokens");
+        assert_eq!(card.estimated_input_tokens, expected_tokens);
+    }
+
+    #[test]
+    fn token_accumulation_from_command_chunk_non_arena() {
+        let mut card = make_test_non_arena_card();
+        let settings = Settings::default();
+        card.process_task_event(status_event(TaskState::Running), &settings);
+
+        // CommandChunk with raw bytes → output tokens (bytes / 4).
+        let data = b"total 42\ndrwxr-xr-x 2 user user 4096 Jan 1 00:00 src\n".to_vec();
+        card.process_task_event(
+            SessionEvent::CommandChunk {
+                execution_id: "exec-cc-1".to_string(),
+                data: data.clone(),
+                is_stderr: false,
+                ts: Utc::now(),
+            },
+            &settings,
+        );
+
+        let expected_tokens = (data.len() as u64) / 4;
+        assert_eq!(card.estimated_output_tokens, expected_tokens);
+    }
+
+    #[test]
+    fn token_accumulation_from_tool_use_arena() {
+        let mut card = make_test_arena_card();
+        let settings = Settings::default();
+
+        let tool_args = serde_json::json!({"file": "main.rs", "content": "fn main() {}"});
+        card.process_task_event_for_session(
+            "session-left",
+            SessionEvent::ToolUse {
+                tool_name: "write".to_string(),
+                tool_args: tool_args.clone(),
+                tool_execution_id: "exec-tu-a".to_string(),
+                status: ToolStatus::Started,
+                ts: Utc::now(),
+            },
+            &settings,
+        );
+
+        let arena = card.arena.as_ref().unwrap();
+        let expected = (tool_args.to_string().len() as u64) / 4;
+        assert_eq!(arena.left.estimated_input_tokens, expected);
+        assert_eq!(arena.right.estimated_input_tokens, 0);
+    }
+
+    #[test]
+    fn token_accumulation_from_command_chunk_arena() {
+        let mut card = make_test_arena_card();
+        let settings = Settings::default();
+
+        let data = b"Compiling agent-harbor v0.1.0\n".to_vec();
+        card.process_task_event_for_session(
+            "session-right",
+            SessionEvent::CommandChunk {
+                execution_id: "exec-cc-a".to_string(),
+                data: data.clone(),
+                is_stderr: false,
+                ts: Utc::now(),
+            },
+            &settings,
+        );
+
+        let arena = card.arena.as_ref().unwrap();
+        let expected = (data.len() as u64) / 4;
+        assert_eq!(arena.right.estimated_output_tokens, expected);
+        assert_eq!(arena.left.estimated_output_tokens, 0);
+    }
+
+    // -----------------------------------------------------------------------
+    // Bug 4 regression: status must not regress to Queued/Provisioning
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn status_no_regression_to_provisioning_from_running() {
+        // clamp_status_update should prevent Running → Provisioning.
+        let result = clamp_status_update(TaskState::Running, TaskState::Provisioning);
+        assert_eq!(
+            result,
+            TaskState::Running,
+            "Running must not regress to Provisioning"
+        );
+    }
+
+    #[test]
+    fn status_no_regression_to_queued_from_paused() {
+        let result = clamp_status_update(TaskState::Paused, TaskState::Queued);
+        assert_eq!(
+            result,
+            TaskState::Paused,
+            "Paused must not regress to Queued"
+        );
+    }
+
+    #[test]
+    fn status_no_regression_to_provisioning_from_stopped() {
+        let result = clamp_status_update(TaskState::Stopped, TaskState::Provisioning);
+        assert_eq!(
+            result,
+            TaskState::Stopped,
+            "Stopped must not regress to Provisioning"
+        );
+    }
+
+    #[test]
+    fn status_allows_paused_to_running_reprompt() {
+        // Paused → Running must be allowed (reprompt cycle).
+        let result = clamp_status_update(TaskState::Paused, TaskState::Running);
+        assert_eq!(
+            result,
+            TaskState::Running,
+            "Paused → Running should be allowed for reprompt"
+        );
+    }
+
+    #[test]
+    fn status_allows_running_to_paused() {
+        let result = clamp_status_update(TaskState::Running, TaskState::Paused);
+        assert_eq!(
+            result,
+            TaskState::Paused,
+            "Running → Paused should be allowed"
+        );
+    }
+
+    #[test]
+    fn status_allows_provisioning_to_running() {
+        let result = clamp_status_update(TaskState::Provisioning, TaskState::Running);
+        assert_eq!(
+            result,
+            TaskState::Running,
+            "Provisioning → Running should be allowed"
+        );
+    }
+
+    #[test]
+    fn status_no_regression_in_arena_side() {
+        // Verify that clamp_status_update is used in arena side updates.
+        let mut card = make_test_arena_card();
+        let settings = Settings::default();
+
+        // Set left side to Running.
+        card.process_task_event_for_session(
+            "session-left",
+            status_event(TaskState::Running),
+            &settings,
+        );
+        assert_eq!(card.arena.as_ref().unwrap().left.state, TaskState::Running);
+
+        // Send a stale Provisioning event — should be clamped.
+        card.process_task_event_for_session(
+            "session-left",
+            status_event(TaskState::Provisioning),
+            &settings,
+        );
+        assert_eq!(
+            card.arena.as_ref().unwrap().left.state,
+            TaskState::Running,
+            "arena side should not regress from Running to Provisioning"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Bug 2 regression: force_collapse_arena bypasses loser terminal check
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn force_collapse_bypasses_loser_terminal_check() {
+        let mut card = make_test_arena_card();
+        let settings = Settings::default();
+
+        // Both sides running.
+        card.process_task_event_for_session(
+            "session-left",
+            status_event(TaskState::Running),
+            &settings,
+        );
+        card.process_task_event_for_session(
+            "session-right",
+            status_event(TaskState::Running),
+            &settings,
+        );
+
+        // Mark right as winner. Left (loser) is still Running.
+        card.mark_arena_winner(ArenaSide::Right);
+
+        // Normal collapse should fail — loser not terminal.
+        assert!(card.try_collapse_arena_to_winner().is_none());
+        assert!(card.arena.is_some());
+
+        // Force collapse should succeed despite loser still Running.
+        let result = card.force_collapse_arena();
+        assert_eq!(result, Some("session-left".to_string()));
+        assert!(card.arena.is_none(), "arena should be force-collapsed");
+
+        // Card should reflect winner's state.
+        assert_eq!(card.task.state, TaskState::Running);
+        assert_eq!(card.title, "GPT-5");
+        assert_eq!(card.task.agents.len(), 1);
+    }
+
+    #[test]
+    fn force_collapse_returns_none_when_not_finalized() {
+        let mut card = make_test_arena_card();
+        // No winner marked.
+        assert!(card.force_collapse_arena().is_none());
+        assert!(card.arena.is_some());
+    }
+
+    #[test]
+    fn force_collapse_returns_none_when_no_arena() {
+        let mut card = make_test_arena_card();
+        card.arena = None;
+        assert!(card.force_collapse_arena().is_none());
+    }
+
+    /// Regression: when right agent is winner, collapse should correctly
+    /// identify winner and loser, updating title to the right agent's name.
+    #[test]
+    fn force_collapse_right_winner_sets_correct_title() {
+        let mut card = make_test_arena_card();
+        let settings = Settings::default();
+
+        card.process_task_event_for_session(
+            "session-left",
+            status_event(TaskState::Running),
+            &settings,
+        );
+        card.process_task_event_for_session(
+            "session-right",
+            status_event(TaskState::Running),
+            &settings,
+        );
+
+        // Add tokens to the right (winner) side.
+        card.process_task_event_for_session(
+            "session-right",
+            sandbox_completed_event(Some(999)),
+            &settings,
+        );
+
+        card.mark_arena_winner(ArenaSide::Right);
+
+        let result = card.force_collapse_arena();
+        assert!(result.is_some());
+        assert!(card.arena.is_none());
+
+        // Winner is right → title should be "GPT-5", not "Claude Opus".
+        assert_eq!(card.title, "GPT-5");
+        assert_eq!(card.estimated_output_tokens, 999);
+        assert_eq!(
+            card.collapsed_winner_session_id,
+            Some("session-right".to_string())
+        );
     }
 }
