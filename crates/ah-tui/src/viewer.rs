@@ -465,14 +465,14 @@ impl ViewerEventLoop {
                 self.view_model.start_search();
             }
             KeyCode::Up => {
-                self.view_model.scroll_up(1, self.view_model.display_rows() as usize);
+                self.view_model.scroll_up(1);
             }
             KeyCode::Down => {
                 self.view_model.scroll_down(1, self.view_model.display_rows() as usize);
             }
             KeyCode::PageUp => {
                 let viewport = self.view_model.display_rows() as usize;
-                self.view_model.scroll_up(viewport, viewport);
+                self.view_model.scroll_up(viewport);
             }
             KeyCode::PageDown => {
                 let viewport = self.view_model.display_rows() as usize;

@@ -683,6 +683,9 @@ impl SessionViewerViewModel {
                 };
                 self.scroll_offset = LineIndex(current_scroll.saturating_sub(viewport_height));
                 self.auto_follow = false;
+                // Clamp to valid content bounds to prevent overscroll when content
+                // has shrunk (e.g. Codex full-screen redraws).
+                self.clamp_scroll_offset();
                 return vec![];
             }
             KeyboardOperation::ScrollDownOneScreen => {
@@ -761,6 +764,9 @@ impl SessionViewerViewModel {
 
         self.scroll_offset = LineIndex(new_scroll);
         self.auto_follow = false;
+        // Clamp to valid content bounds to prevent stale offsets when content
+        // has shrunk (e.g. Codex full-screen redraws).
+        self.clamp_scroll_offset();
         vec![]
     }
 
@@ -1048,6 +1054,22 @@ impl SessionViewerViewModel {
         lines_in_memory.max(self.terminal_rows as usize)
     }
 
+    /// Clamp `scroll_offset` to the valid range `[0, max_scroll]`.
+    ///
+    /// The maximum scroll position is `total_content_lines - viewport_height`,
+    /// clamped to zero when content fits within a single screen. This helper
+    /// is called after every scroll-up operation and from `get_display_structure`
+    /// to repair stale offsets caused by content shrinking (e.g. Codex full-screen
+    /// redraws that reduce frame scrollback).
+    fn clamp_scroll_offset(&mut self) {
+        let viewport = self.display_rows() as usize;
+        let content = self.recording_terminal_state.borrow().total_output_lines_in_memory();
+        let max_scroll = content.saturating_sub(viewport);
+        if self.scroll_offset.as_usize() > max_scroll {
+            self.scroll_offset = LineIndex(max_scroll);
+        }
+    }
+
     /// Find nearest snapshot for provided row index
     pub fn find_nearest_snapshot(&self, row_index: usize) -> Option<Snapshot> {
         let recording_state = self.recording_terminal_state.borrow();
@@ -1113,12 +1135,20 @@ impl SessionViewerViewModel {
         let total_lines = total_lines_in_memory.max(viewport_height);
 
         // Compute effective scroll offset, clamped to valid content bounds.
+        // Also repair the stored scroll_offset when it has become stale due to
+        // content shrinking (e.g. Codex full-screen redraws that reduce frame
+        // scrollback). Without this, subsequent scroll operations would start
+        // from the stale position and the viewport would appear frozen.
         let max_scroll = total_lines_in_memory.saturating_sub(viewport_height);
         let effective_scroll_offset = if self.auto_follow && !self.task_entry_visible {
             // Auto-follow: show the last viewport_height lines
             total_lines.saturating_sub(viewport_height)
         } else {
-            self.scroll_offset.as_usize().min(max_scroll)
+            let clamped = self.scroll_offset.as_usize().min(max_scroll);
+            if clamped != self.scroll_offset.as_usize() {
+                self.scroll_offset = LineIndex(clamped);
+            }
+            clamped
         };
 
         // Get the task entry line position if we're in inline mode
@@ -1306,9 +1336,12 @@ impl SessionViewerViewModel {
     }
 
     /// Scroll upwards by specified lines (show older content)
-    pub fn scroll_up(&mut self, lines: usize, _viewport_height: usize) {
+    pub fn scroll_up(&mut self, lines: usize) {
         self.scroll_offset = LineIndex(self.scroll_offset.as_usize().saturating_sub(lines));
         self.auto_follow = false;
+        // Clamp to valid content bounds to prevent stale offsets when content
+        // has shrunk (e.g. Codex full-screen redraws).
+        self.clamp_scroll_offset();
     }
 
     /// Scroll downwards by specified lines (show newer content)

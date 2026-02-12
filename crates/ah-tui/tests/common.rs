@@ -149,10 +149,12 @@ pub fn build_view_model() -> ViewModel {
         Arc::new(ah_core::agent_catalog::MockAgentsEnumerator::new(
             ah_core::agent_catalog::RemoteAgentCatalog::default_catalog(),
         ));
-    let mut settings = Settings::default();
     // Most ViewModel tests exercise interactive behaviors (autocomplete, command palette, etc.)
     // which require workspace suggestions to be enabled.
-    settings.workspace_suggestions = Some(true);
+    let settings = Settings {
+        workspace_suggestions: Some(true),
+        ..Default::default()
+    };
     let (ui_tx, _ui_rx) = crossbeam_channel::unbounded();
 
     let mut vm = ViewModel::new_with_background_loading_and_current_repo(
@@ -179,8 +181,10 @@ pub fn build_view_model() -> ViewModel {
 
 #[allow(dead_code)] // Alternate builder for future term-focused tests.
 pub fn build_view_model_with_terms(terms: Vec<String>) -> ViewModel {
-    let mut settings = Settings::default();
-    settings.workspace_suggestions = Some(true);
+    let settings = Settings {
+        workspace_suggestions: Some(true),
+        ..Default::default()
+    };
     build_view_model_with_terms_and_settings(terms, settings)
 }
 
@@ -393,6 +397,7 @@ pub fn make_minimal_task_cards(count: usize) -> Vec<Arc<Mutex<TaskExecutionViewM
                     pause_delete_buttons: String::new(),
                 },
                 recent_output: vec![],
+                arena_originated: false,
                 arena: None,
                 launch_command: None,
                 focus_element: TaskExecutionFocusState::None,
@@ -500,6 +505,7 @@ pub fn make_task_cards_with_activity(
                     pause_delete_buttons: "Pause | Delete".to_string(),
                 },
                 recent_output: vec![],
+                arena_originated: false,
                 arena: None,
                 launch_command: None,
                 focus_element: TaskExecutionFocusState::None,

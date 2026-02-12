@@ -50,7 +50,7 @@ fn concurrent_render_no_corruption() {
     vm.change_focus(DashboardFocusState::ExistingTask(0));
 
     // Clone Arc handles for mutator threads (clones the Arc, not the data)
-    let card_handles: Vec<_> = vm.task_cards.iter().cloned().collect();
+    let card_handles: Vec<_> = vm.task_cards.to_vec();
 
     // Spawn 5 mutator threads — one per task card
     let mutator_handles: Vec<_> = card_handles
