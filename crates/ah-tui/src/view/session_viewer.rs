@@ -280,10 +280,7 @@ fn render_terminal_lines_span_with_snapshot_suppression(
     let cursor_line_index = if screen.hide_cursor() {
         None
     } else {
-        Some(
-            recording_state
-                .get_visible_line_absolute_index(ScreenLineIndex(cursor_row as usize)),
-        )
+        Some(recording_state.get_visible_line_absolute_index(ScreenLineIndex(cursor_row as usize)))
     };
 
     for _ in 0..span.len() {

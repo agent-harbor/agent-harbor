@@ -404,20 +404,19 @@ pub mod minor_modes {
     /// All standard navigation and selection operations combined.
     /// FocusDashboard (F1) is included as a prominent operation so it always
     /// appears in the footer bar regardless of the active UI context.
-    pub static STANDARD_NAVIGATION_MODE: InputMinorMode =
-        InputMinorMode::with_prominent_operations(
-            &[
-                KeyboardOperation::MoveToNextLine,
-                KeyboardOperation::MoveToPreviousLine,
-                KeyboardOperation::MoveToNextField,
-                KeyboardOperation::MoveToPreviousField,
-                KeyboardOperation::DismissOverlay,
-                KeyboardOperation::SelectAll,
-                KeyboardOperation::DraftNewTask,
-                KeyboardOperation::FocusDashboard,
-            ],
-            &[KeyboardOperation::FocusDashboard],
-        );
+    pub static STANDARD_NAVIGATION_MODE: InputMinorMode = InputMinorMode::with_prominent_operations(
+        &[
+            KeyboardOperation::MoveToNextLine,
+            KeyboardOperation::MoveToPreviousLine,
+            KeyboardOperation::MoveToNextField,
+            KeyboardOperation::MoveToPreviousField,
+            KeyboardOperation::DismissOverlay,
+            KeyboardOperation::SelectAll,
+            KeyboardOperation::DraftNewTask,
+            KeyboardOperation::FocusDashboard,
+        ],
+        &[KeyboardOperation::FocusDashboard],
+    );
 
     /// Text editing with prominent operations for status bar
     /// Shows actionable hints: Enter to launch, Tab/Shift-Tab to navigate fields, Esc to dismiss

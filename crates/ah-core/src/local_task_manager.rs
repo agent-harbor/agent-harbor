@@ -2233,14 +2233,20 @@ where
             && params.models().iter().all(|m| m.count == 1)
             && params.models()[0].agent.software != params.models()[1].agent.software;
 
+        // Resolve the arena workspace isolation mode from launch parameters.
+        // Default to CowOverlay when not explicitly set (preserves previous behaviour).
+        // InPlace means "no isolation" — skip the snapshot/workspace creation entirely.
+        let arena_ws_mode = params
+            .arena_workspace_mode()
+            .unwrap_or(ah_fs_snapshots_traits::WorkingCopyMode::CowOverlay);
+
         // For arena launches with a snapshot provider, create a base snapshot from the
         // working directory so we can branch per-session below.
-        let arena_base_snapshot = if is_arena_like {
+        let arena_base_snapshot = if is_arena_like
+            && arena_ws_mode != ah_fs_snapshots_traits::WorkingCopyMode::InPlace
+        {
             if let Some(provider) = &self.snapshot_provider {
-                match provider.prepare_writable_workspace(
-                    &current_dir,
-                    ah_fs_snapshots_traits::WorkingCopyMode::CowOverlay,
-                ) {
+                match provider.prepare_writable_workspace(&current_dir, arena_ws_mode) {
                     Ok(base_ws) => match provider.snapshot_now(&base_ws, Some("arena-base")) {
                         Ok(snap) => {
                             tracing::info!(
@@ -2396,13 +2402,10 @@ where
                     agent_cmd_inner
                 );
 
-                // For arena launches with COW isolation, branch from the base
+                // For arena launches with workspace isolation, branch from the base
                 // snapshot to give this session its own writable workspace.
                 let session_cwd = if let Some((ref snap, ref provider)) = arena_base_snapshot {
-                    match provider.branch_from_snapshot(
-                        snap,
-                        ah_fs_snapshots_traits::WorkingCopyMode::CowOverlay,
-                    ) {
+                    match provider.branch_from_snapshot(snap, arena_ws_mode) {
                         Ok(workspace) => {
                             let exec_path = workspace.exec_path.clone();
                             tracing::info!(
@@ -5694,7 +5697,7 @@ mod tests {
                 mcp_config_path: None,
                 recording_disabled: false,
             },
-            NoopMux::default(),
+            NoopMux,
             None,
         )
         .expect("create local task manager");
@@ -5742,7 +5745,7 @@ mod tests {
                 mcp_config_path: None,
                 recording_disabled: false,
             },
-            NoopMux::default(),
+            NoopMux,
             None,
         )
         .expect("create local task manager");

@@ -95,8 +95,10 @@ async fn start_background_loading_loads_branches_for_current_repository() {
             ah_core::agent_catalog::RemoteAgentCatalog::default_catalog(),
         ));
 
-    let mut settings = Settings::default();
-    settings.workspace_suggestions = Some(true);
+    let settings = Settings {
+        workspace_suggestions: Some(true),
+        ..Default::default()
+    };
     let (ui_tx, _ui_rx) = crossbeam_channel::unbounded();
 
     let mut vm = ViewModel::new_with_background_loading_and_current_repo(
@@ -134,7 +136,7 @@ async fn start_background_loading_loads_branches_for_current_repository() {
 
     assert_eq!(
         observed_calls.as_slice(),
-        &[expected_repository.clone()],
+        std::slice::from_ref(&expected_repository),
         "expected branches enumerator to be called with current draft repository; log: {}",
         common::format_log_hint(&log_path, &mut log)
     );

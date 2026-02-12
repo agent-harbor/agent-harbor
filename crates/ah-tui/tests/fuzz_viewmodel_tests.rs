@@ -869,7 +869,12 @@ fn regression_mouse_click_no_invalid_focus_on_empty_drafts() {
     );
 
     // Step 2: Mouse click that would try to focus draft textarea
-    let bounds = Rect { x: 0, y: 0, width: 120, height: 40 };
+    let bounds = Rect {
+        x: 0,
+        y: 0,
+        width: 120,
+        height: 40,
+    };
     vm.handle_mouse_click(MouseAction::FocusDraftTextarea(0), 10, 5, &bounds);
 
     // Step 3: Focus must not point to DraftTask(0) with empty draft_cards
@@ -1983,7 +1988,7 @@ proptest! {
                 }
                 9 => {
                     // Alternate between Left and Right
-                    let code = if *ch as u32 % 2 == 0 { KeyCode::Left } else { KeyCode::Right };
+                    let code = if (*ch as u32).is_multiple_of(2) { KeyCode::Left } else { KeyCode::Right };
                     let key = KeyEvent::new(code, KeyModifiers::empty());
                     let _ = vm.handle_key_event(key);
                 }

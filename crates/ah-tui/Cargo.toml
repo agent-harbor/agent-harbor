@@ -18,6 +18,7 @@ ah-agents = { workspace = true }
 ah-client-api = { workspace = true }
 ah-core = { workspace = true }
 ah-domain-types = { workspace = true }
+ah-fs-snapshots-traits = { workspace = true }
 ah-logging = { workspace = true }
 ah-mux = { workspace = true }
 ah-mux-core = { workspace = true }

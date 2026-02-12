@@ -5636,9 +5636,7 @@ impl ViewModel {
             MouseAction::FocusDraftTextarea(_idx) => {
                 // Guard against empty draft_cards (DS-157 pattern)
                 if !self.draft_cards.is_empty() {
-                    self.close_autocomplete_if_leaving_textarea(
-                        DashboardFocusState::DraftTask(0),
-                    );
+                    self.close_autocomplete_if_leaving_textarea(DashboardFocusState::DraftTask(0));
                     self.change_focus(DashboardFocusState::DraftTask(0));
                 }
             }
@@ -6881,6 +6879,7 @@ fn create_task_card_from_execution(
         height: 1, // Will be calculated in the view layer
         card_type,
         recent_output,
+        arena_originated: arena.is_some(),
         arena,
         launch_command: None,
         focus_element: TaskExecutionFocusState::None, // Default focus for task cards (not used)
@@ -7083,6 +7082,7 @@ fn create_task_card_view_models(
                         height: calculate_card_height(&task_execution, settings),
                         card_type,
                         recent_output,
+                        arena_originated: arena.is_some(),
                         arena,
                         launch_command: None,
                         focus_element: TaskExecutionFocusState::None,

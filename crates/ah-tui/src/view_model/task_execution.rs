@@ -649,6 +649,10 @@ pub struct TaskExecutionViewModel {
     /// Whether to show activity logs instead of the default metrics summary.
     /// Default: false (show metrics). Toggle via "Logs" button or `L` key.
     pub show_logs: bool,
+    /// True when this card was created as part of an arena launch.
+    /// Preserved after arena collapse so the card always shows metrics
+    /// (never activity logs) and the `L` key toggle is disabled.
+    pub arena_originated: bool,
     /// When this task first transitioned to Running.
     pub started_at: Option<DateTime<Utc>>,
     /// When this task reached a terminal state (cleared on reprompt resume).
@@ -669,7 +673,12 @@ impl TaskExecutionViewModel {
     }
 
     /// Toggle between metrics summary (default) and activity logs view.
+    ///
+    /// Arena-originated cards always show metrics, so the toggle is a no-op.
     pub fn toggle_show_logs(&mut self) {
+        if self.arena_originated {
+            return;
+        }
         self.show_logs = !self.show_logs;
         self.needs_redraw = true;
     }
@@ -2062,6 +2071,7 @@ mod tests {
                 pause_delete_buttons: "Pause | Delete".to_string(),
             },
             recent_output: vec![],
+            arena_originated: true,
             arena: Some(arena),
             launch_command: None,
             focus_element: TaskExecutionFocusState::None,
@@ -2270,7 +2280,7 @@ mod tests {
     fn collapse_returns_none_when_not_finalized() {
         let mut card = make_test_arena_card();
         // Arena is not finalized (no winner marked).
-        assert!(card.arena.as_ref().unwrap().is_finalized() == false);
+        assert!(!card.arena.as_ref().unwrap().is_finalized());
         assert!(card.try_collapse_arena_to_winner().is_none());
         // Arena should still be present.
         assert!(card.arena.is_some());
@@ -2842,6 +2852,7 @@ mod tests {
                 pause_delete_buttons: "Pause | Delete".to_string(),
             },
             recent_output: vec![],
+            arena_originated: false,
             arena: None,
             launch_command: None,
             focus_element: TaskExecutionFocusState::None,
@@ -4689,6 +4700,107 @@ mod tests {
         assert_eq!(
             card.collapsed_winner_session_id,
             Some("session-right".to_string())
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // arena_originated: metrics-only rendering and toggle guard
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn arena_originated_set_on_arena_card() {
+        let card = make_test_arena_card();
+        assert!(
+            card.arena_originated,
+            "arena card must have arena_originated=true"
+        );
+    }
+
+    #[test]
+    fn arena_originated_false_on_non_arena_card() {
+        let card = make_test_non_arena_card();
+        assert!(
+            !card.arena_originated,
+            "non-arena card must have arena_originated=false"
+        );
+    }
+
+    /// toggle_show_logs is a no-op when arena_originated is true.
+    #[test]
+    fn arena_originated_blocks_show_logs_toggle() {
+        let mut card = make_test_arena_card();
+        assert!(!card.show_logs);
+        card.toggle_show_logs();
+        assert!(
+            !card.show_logs,
+            "toggle_show_logs must be a no-op on arena-originated cards"
+        );
+        assert!(
+            !card.needs_redraw,
+            "no redraw needed when toggle is blocked"
+        );
+    }
+
+    /// After collapse, arena_originated must remain true so the card
+    /// still always shows metrics.
+    #[test]
+    fn arena_originated_preserved_after_collapse() {
+        let mut card = make_test_arena_card();
+        let settings = Settings::default();
+
+        card.process_task_event_for_session(
+            "session-left",
+            status_event(TaskState::Running),
+            &settings,
+        );
+        card.process_task_event_for_session(
+            "session-right",
+            status_event(TaskState::Running),
+            &settings,
+        );
+
+        card.mark_arena_winner(ArenaSide::Left);
+
+        card.process_task_event_for_session(
+            "session-right",
+            status_event(TaskState::Stopped),
+            &settings,
+        );
+
+        assert!(card.arena.is_none(), "arena should be collapsed");
+        assert!(
+            card.arena_originated,
+            "arena_originated must be preserved after collapse"
+        );
+        // Toggle should still be blocked.
+        card.toggle_show_logs();
+        assert!(!card.show_logs);
+    }
+
+    /// After force collapse, arena_originated must remain true.
+    #[test]
+    fn arena_originated_preserved_after_force_collapse() {
+        let mut card = make_test_arena_card();
+        let settings = Settings::default();
+
+        card.process_task_event_for_session(
+            "session-left",
+            status_event(TaskState::Running),
+            &settings,
+        );
+        card.process_task_event_for_session(
+            "session-right",
+            status_event(TaskState::Running),
+            &settings,
+        );
+
+        card.mark_arena_winner(ArenaSide::Left);
+        let _ = card.force_collapse_arena();
+
+        assert!(card.arena.is_none());
+        assert!(
+            card.arena_originated,
+            "arena_originated must be preserved after force collapse"
         );
     }
 }

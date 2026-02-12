@@ -150,9 +150,8 @@ mod tests {
             Some(val) => std::env::set_var("HOME", val),
             None => std::env::remove_var("HOME"),
         }
-        match original_test_home {
-            Some(val) => std::env::set_var("_AH_TEST_HOME", val),
-            None => {} // was already unset
+        if let Some(val) = original_test_home {
+            std::env::set_var("_AH_TEST_HOME", val);
         }
 
         let home = result.expect("resolve_real_user_home should return Some even with fake $HOME");
