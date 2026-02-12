@@ -135,6 +135,9 @@
             pkgs.cargo-nextest
             # Needed for running the test binaries
             self'.legacyPackages.rustToolchain
+            # Needed to create a dummy git repo so tests that call VcsRepo::new(".")
+            # (e.g. ah-tui, agent-activity-integration) don't panic.
+            pkgs.git
           ]
           ++ lib.optionals isLinux [ pkgs.libseccomp ];
 
@@ -157,6 +160,16 @@
           checkPhase = ''
             runHook preCheck
 
+            # Signal to tests that we're in a CI environment.
+            # Many tests use the `skip_in_ci!` macro (from crate ci-skip-tracker) which
+            # checks for the CI env var to early-return when infrastructure like FUSE
+            # daemons, tmux, zellij, network, Docker, etc. is unavailable.
+            # The Nix build sandbox is even more restrictive than a regular CI runner,
+            # so all CI-skipped tests should be skipped here too.
+            export CI=true
+            # Tell ci-skip-tracker where to write skip records.
+            export CI_SKIP_TRACKER_WORKSPACE_ROOT="$(pwd)"
+
             # Copy archive to writable location (nextest needs to extract it)
             cp ${nextestArchive}/nextest-archive.tar.zst archive.tar.zst
 
@@ -167,6 +180,16 @@
             [store]
             dir = "$(pwd)/target/nextest"
             EOF
+
+            # WORKAROUND: Some tests (e.g. ah-tui, agent-activity-integration) call
+            # VcsRepo::new(".") to create autocomplete dependencies. In the Nix sandbox,
+            # the CWD is not a git repo, and the fallback VcsRepo::new("/tmp") also fails
+            # because /tmp has no git repo either. Initialize a dummy git repo so these
+            # tests don't panic with "Failed to create fallback VcsRepo".
+            export HOME="$(mktemp -d)"
+            export GIT_CONFIG_NOSYSTEM=1
+            git init -q .
+            git -c user.name=nix -c user.email=nix@localhost commit -q --allow-empty -m init
 
             # WORKAROUND: Some tests use env!("CARGO_MANIFEST_DIR") which bakes the
             # build-time path (/build/source/...) into the binary at compile time.
