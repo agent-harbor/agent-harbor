@@ -219,18 +219,20 @@ The `ah-fs-snapshots-daemon` is a privileged helper process that manages filesys
 
 #### Platform-Specific Socket and Mount Paths
 
+The paths below show **production** locations (no `AH_DEV_MODE`). In dev mode, a workspace identifier is inserted into paths for isolation (see Development Mode below).
+
 **Linux:**
 
-- Daemon socket: `$XDG_RUNTIME_DIR/agentfsd/{workspace-id}/ah-fs-snapshots-daemon`
-  - Default: `/run/user/{uid}/agentfsd/{workspace-id}/ah-fs-snapshots-daemon`
-- FUSE mount: `$XDG_RUNTIME_DIR/agentfs-{workspace-id}`
-  - Default: `/run/user/{uid}/agentfs-{workspace-id}`
+- Daemon socket: `/run/user/{uid}/agentfsd/ah-fs-snapshots-daemon`
+  - Or: `$XDG_RUNTIME_DIR/agentfsd/ah-fs-snapshots-daemon`
+- FUSE mount: `/run/user/{uid}/agentfs`
+  - Or: `$XDG_RUNTIME_DIR/agentfs`
 
 **macOS:**
 
-- Daemon socket: `~/Library/Caches/agent-harbor/run/agentfsd/{workspace-id}/ah-fs-snapshots-daemon`
+- Daemon socket: `~/Library/Caches/agent-harbor/run/agentfsd/ah-fs-snapshots-daemon`
 - Interpose socket: `$XDG_RUNTIME_DIR/agentfs-interpose/agentfs.sock` (or temp dir)
-- FUSE mount: `/tmp/agentfs-fuse-{workspace-id}`
+- FUSE mount: `/tmp/agentfs-fuse`
 
 **Windows:**
 
@@ -242,15 +244,15 @@ The `ah-fs-snapshots-daemon` is a privileged helper process that manages filesys
 
 In production, a single daemon instance handles all workspaces on the machine.
 
-During development, different git worktrees may contain incompatible modifications to the daemon. To avoid cross-contamination between test runs, dev mode isolates each worktree's daemon instance by including a workspace identifier in socket and mount paths.
-
-When `AH_DEV_MODE=1` is set (automatically enabled in the nix dev shell):
+During development, different git worktrees may contain incompatible modifications to the daemon. To avoid cross-contamination between test runs, dev mode (`AH_DEV_MODE=1`, automatically enabled in the nix dev shell) isolates each worktree's daemon instance by inserting a workspace identifier into socket and mount paths:
 
 - Workspace ID format: `{dirname}-{hash}` (e.g., `release-management-583df8bb`)
-- Each worktree runs its own daemon instance at an isolated socket path
-- Tests and CLI commands only interact with their worktree's daemon
+- Linux socket: `/run/user/{uid}/agentfsd/{workspace-id}/ah-fs-snapshots-daemon`
+- Linux mount: `/run/user/{uid}/agentfs-{workspace-id}`
+- macOS socket: `~/Library/Caches/agent-harbor/run/agentfsd/{workspace-id}/ah-fs-snapshots-daemon`
+- macOS mount: `/tmp/agentfs-fuse-{workspace-id}`
 
-In production (no `AH_DEV_MODE`), paths use well-known locations without workspace identifiers.
+This ensures tests and CLI commands only interact with their worktree's daemon.
 
 #### Environment Variable Overrides
 
