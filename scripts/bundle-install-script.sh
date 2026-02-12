@@ -3,25 +3,75 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 #
 # Bundle install scripts into a single self-contained file for deployment
-# Usage: ./scripts/bundle-install-script.sh <output-dir>
+#
+# Usage:
+#   ./scripts/bundle-install-script.sh [options] [output-dir]
+#
+# Options:
+#   --base-url URL      Override the default install base URL
+#                       (default: https://install.agent-harbor.com)
+#   -h, --help          Show this help message
+#
+# Examples:
+#   ./scripts/bundle-install-script.sh
+#   ./scripts/bundle-install-script.sh --base-url https://preview.agent-harbor.com apps/docs/public
 
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-OUTPUT_DIR="${1:-apps/docs.agent-harbor.com/public}"
+
+# Default configuration
+DEFAULT_BASE_URL="https://install.agent-harbor.com"
+INSTALL_BASE_URL="$DEFAULT_BASE_URL"
+OUTPUT_DIR="apps/docs.agent-harbor.com/public"
+
+# Parse arguments
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+  --base-url)
+    INSTALL_BASE_URL="$2"
+    shift 2
+    ;;
+  -h | --help)
+    echo "Bundle install scripts into a single self-contained file for deployment"
+    echo ""
+    echo "Usage: $0 [options] [output-dir]"
+    echo ""
+    echo "Options:"
+    echo "  --base-url URL    Override the default install base URL"
+    echo "                    (default: $DEFAULT_BASE_URL)"
+    echo "  -h, --help        Show this help message"
+    echo ""
+    echo "Examples:"
+    echo "  $0"
+    echo "  $0 --base-url https://preview.agent-harbor.com apps/docs/public"
+    exit 0
+    ;;
+  -*)
+    echo "Unknown option: $1" >&2
+    exit 1
+    ;;
+  *)
+    OUTPUT_DIR="$1"
+    shift
+    ;;
+  esac
+done
 
 mkdir -p "$OUTPUT_DIR"
 
 echo "Generating bundled install script..."
+echo "  Base URL: $INSTALL_BASE_URL"
+echo "  Output: $OUTPUT_DIR/install.sh"
 
 # Create the bundled script
-cat >"$OUTPUT_DIR/install.sh" <<'HEADER_EOF'
+cat >"$OUTPUT_DIR/install.sh" <<HEADER_EOF
 #!/usr/bin/env bash
 # Copyright 2026 Schelling Point Labs Inc
 # --- BUNDLED INSTALL SCRIPT ---
 # This is an auto-generated bundled version. For development, see install/ directory.
 #
-# Usage: curl -fsSL https://install.agent-harbor.com/install.sh | bash
+# Usage: curl -fsSL ${INSTALL_BASE_URL}/install.sh | bash
 
 set -euo pipefail
 
@@ -30,8 +80,12 @@ set -euo pipefail
 # ============================================================================
 HEADER_EOF
 
-# Embed common.sh (remove shebang and SPDX)
-sed '/^#!/d; /SPDX-License-Identifier/d' "$ROOT_DIR/install/lib/common.sh" >>"$OUTPUT_DIR/install.sh"
+# Embed common.sh (remove shebang and SPDX, inject base URL if different from default)
+if [[ "$INSTALL_BASE_URL" == "$DEFAULT_BASE_URL" ]]; then
+  sed '/^#!/d; /SPDX-License-Identifier/d' "$ROOT_DIR/install/lib/common.sh" >>"$OUTPUT_DIR/install.sh"
+else
+  sed '/^#!/d; /SPDX-License-Identifier/d; s|INSTALL_BASE_URL="${INSTALL_BASE_URL:-https://install.agent-harbor.com}"|INSTALL_BASE_URL="${INSTALL_BASE_URL:-'$INSTALL_BASE_URL'}"|' "$ROOT_DIR/install/lib/common.sh" >>"$OUTPUT_DIR/install.sh"
+fi
 
 # Add embedded backend marker
 cat >>"$OUTPUT_DIR/install.sh" <<'BACKEND_MARKER'
@@ -144,6 +198,9 @@ try_native_install() {
 # Auto-detect: prefer native, fallback to Nix
 auto_install() {
   info "Auto-detecting best installation method..."
+
+  # Ensure Nix is in PATH first (in case it was installed previously but PATH not set)
+  ensure_nix_profile_in_path
 
   # 1. Existing Nix? Use it (developer fast path)
   debug "Checking if Nix is installed..."

@@ -468,9 +468,13 @@ install_from_flake() {
     fi
   fi
 
-  if ! nix profile install "${flake_ref}#ah" \
-    --option extra-substituters "$CACHIX_URL" \
-    --option trusted-public-keys "$NIXPKGS_KEY $CACHIX_KEY"; then
+  # Build nix options array
+  local nix_options=(
+    --option extra-substituters "$CACHIX_URL"
+    --option trusted-public-keys "$NIXPKGS_KEY $CACHIX_KEY"
+  )
+
+  if ! nix_profile_install "${flake_ref}#ah" "${nix_options[@]}"; then
     error "Failed to install from flake"
     return 1
   fi
