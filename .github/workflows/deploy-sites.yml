@@ -96,20 +96,65 @@ jobs:
 
   deploy-install-script:
     name: Deploy Install with Nix Script
-    uses: ./.github/workflows/reusable-deploy-site.yml
-    with:
-      label: Install Script
-      cf_project: agent-harbor-install
-      build_command: just generate-install-script apps/docs.agent-harbor.com/public
-      dist_path: apps/docs.agent-harbor.com/public
+    runs-on: [self-hosted, nixos, x86-64-v3]
+    timeout-minutes: 10
+    outputs:
+      deployment-url: ${{ steps.deploy-site.outputs.deployment-url }}
     permissions:
       contents: read
-    secrets:
-      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-      CACHIX_AUTH_TOKEN: ${{ secrets.CACHIX_AUTH_TOKEN }}
-      NEXT_PUBLIC_WORKER_URL: ${{ secrets.NEXT_PUBLIC_WORKER_URL }}
-      NEXT_PUBLIC_API_KEY: ${{ secrets.NEXT_PUBLIC_API_KEY }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Setup Nix
+        uses: metacraft-labs/nixos-modules/.github/setup-nix@main
+        with:
+          cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
+          cachix-cache: ${{ vars.CACHIX_CACHE }}
+          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
+          substituters: ${{ vars.SUBSTITUTERS }}
+
+      - name: Build & activate the Nix Dev Shell
+        run: |
+          direnv allow .
+          direnv export gha > "$GITHUB_ENV"
+
+      - name: Compute branch alias for Cloudflare Pages
+        id: branch-alias
+        run: |
+          # Cloudflare Pages transforms branch names for preview URLs:
+          # 1. Lowercase
+          # 2. Replace non-alphanumeric chars with '-'
+          # 3. Trim leading/trailing '-'
+          # 4. Truncate to 28 chars max
+          # See: https://developers.cloudflare.com/pages/platform/preview-exports/
+          BRANCH="${{ github.head_ref || github.ref_name }}"
+          ALIAS=$(echo "$BRANCH" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9-]/-/g; s/^-+//; s/-+$//')
+          ALIAS="${ALIAS:0:28}"
+          ALIAS=$(echo "$ALIAS" | sed -E 's/-+$//')
+          echo "alias=$ALIAS" >> "$GITHUB_OUTPUT"
+          echo "Branch: $BRANCH → Alias: $ALIAS"
+
+      - name: Generate install script
+        env:
+          BRANCH_ALIAS: ${{ steps.branch-alias.outputs.alias }}
+          IS_PR: ${{ github.head_ref != '' }}
+        run: |
+          mkdir -p apps/docs.agent-harbor.com/public
+          if [[ "$IS_PR" == "true" ]]; then
+            just generate-install-script apps/docs.agent-harbor.com/public \
+              --base-url "https://${BRANCH_ALIAS}.agent-harbor-install.pages.dev"
+          else
+            just generate-install-script apps/docs.agent-harbor.com/public
+          fi
+          just generate-store-paths latest apps/docs.agent-harbor.com/public
+
+      - name: Deploy Install Script to Cloudflare Pages
+        id: deploy-site
+        uses: cloudflare/wrangler-action@v3
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          command: pages deploy apps/docs.agent-harbor.com/public --project-name=agent-harbor-install --branch=${{ github.head_ref || github.ref_name }} --commit-hash=${{ github.sha }}
 
   comment-deployments:
     name: Comment all deployment links

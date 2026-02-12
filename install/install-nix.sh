@@ -40,13 +40,16 @@ run_nix_install_internal() {
   info "Platform: $platform"
   info "Version: $VERSION"
 
+  # Ensure Nix is in PATH first (in case it was installed previously but PATH not set)
+  ensure_nix_profile_in_path
+
   # Check/install Nix
   if ! check_nix_installed; then
     if ! install_nix; then
       error "Failed to install Nix package manager"
       return 1
     fi
-    # Ensure Nix is in PATH immediately after installation
+    # Ensure PATH is updated immediately after installation
     ensure_nix_profile_in_path
   fi
 
