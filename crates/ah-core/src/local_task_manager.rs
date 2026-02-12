@@ -112,11 +112,13 @@ impl PtyLineExtractor {
         let mut line = String::from_utf8_lossy(&self.current).into_owned();
         const MAX_BYTES: usize = 4096;
         if line.len() > MAX_BYTES {
-            let mut end = MAX_BYTES;
-            while end > 0 && !line.is_char_boundary(end) {
-                end -= 1;
+            // Keep the tail of large partial buffers: prompt/status markers
+            // usually appear at the end of the screen snapshot.
+            let mut start = line.len().saturating_sub(MAX_BYTES);
+            while start < line.len() && !line.is_char_boundary(start) {
+                start += 1;
             }
-            line.truncate(end);
+            line = line[start..].to_string();
         }
         let line = line.trim_end().to_string();
         if line.is_empty() {
@@ -236,6 +238,13 @@ struct PtyStatusClassifier {
     ///
     /// Reset to `None` when the partial content changes or a full line arrives.
     repeat_stable_since: Option<std::time::Instant>,
+    /// Timestamp for stale-prompt partial stability.
+    ///
+    /// Some Codex renders keep the same prompt signature while the leading
+    /// answer/status text changes per frame, so exact-repeat detection does not
+    /// fire. If we observe the same stale prompt signature repeatedly *without*
+    /// activity markers for long enough, treat it as genuine idle.
+    stale_prompt_stable_since: Option<std::time::Instant>,
 }
 
 /// Minimum duration a partial must remain stable (identical content in
@@ -253,6 +262,7 @@ impl PtyStatusClassifier {
             previous_line: None,
             last_idle_prompt_signature: None,
             repeat_stable_since: None,
+            stale_prompt_stable_since: None,
         }
     }
 
@@ -326,6 +336,16 @@ impl PtyStatusClassifier {
         );
     }
 
+    /// Simulate stale-prompt stability in tests.
+    #[cfg(test)]
+    fn simulate_stale_prompt_stable_for_test(&mut self) {
+        self.stale_prompt_stable_since = Some(
+            std::time::Instant::now()
+                - REPEAT_STABLE_THRESHOLD
+                - std::time::Duration::from_millis(100),
+        );
+    }
+
     /// Returns `true` if the prompt signature in `line` matches the last
     /// confirmed idle prompt, indicating the prompt is a stale screen artifact
     /// rather than a fresh suggestion from the agent.
@@ -377,7 +397,8 @@ impl PtyStatusClassifier {
         if is_repeat_partial {
             let has_prompt_marker = line.contains('\u{203A}') || line.contains('\u{276F}');
             let has_activity = log_indicates_agent_turn_active(line);
-            if has_prompt_marker && !has_activity {
+            let has_stale_activity_artifact = partial_running_is_stale_artifact(line);
+            if has_prompt_marker && (!has_activity || has_stale_activity_artifact) {
                 // Start or continue tracking stability.
                 let stable_since =
                     *self.repeat_stable_since.get_or_insert_with(std::time::Instant::now);
@@ -413,6 +434,22 @@ impl PtyStatusClassifier {
         } else {
             // Content changed → reset repeat stability tracking.
             self.repeat_stable_since = None;
+        }
+
+        let partial_has_stale_activity_artifact =
+            is_partial && partial_running_is_stale_artifact(line);
+
+        // Stale-prompt stability is tracked independently from exact-repeat
+        // stability. Reset it when not in a stale-prompt partial context.
+        //
+        // We keep stability tracking alive for mixed partials where Running
+        // markers are present but classified as stale screen artifacts.
+        let in_stale_prompt_partial_context = is_partial
+            && log_contains_codex_prompt_hint(line)
+            && (self.partial_has_stale_prompt(line) || partial_has_stale_activity_artifact)
+            && (!log_indicates_agent_turn_active(line) || partial_has_stale_activity_artifact);
+        if !in_stale_prompt_partial_context {
+            self.stale_prompt_stable_since = None;
         }
 
         let turn_active = log_indicates_agent_turn_active(line);
@@ -479,16 +516,31 @@ impl PtyStatusClassifier {
             if log_is_user_prompt_line(line) {
                 // (1) Pure prompt line — always a genuine idle signal.
                 result
-            } else if log_indicates_agent_turn_active(line) {
+            } else if log_indicates_agent_turn_active(line) && !partial_has_stale_activity_artifact
+            {
                 // (2) Real activity markers alongside idle hint → stale idle.
                 None
-            } else if self.partial_has_stale_prompt(line) && !is_repeat_partial {
+            } else if (self.partial_has_stale_prompt(line) || partial_has_stale_activity_artifact)
+                && !is_repeat_partial
+            {
                 // (3) Same prompt as last idle → agent working on same task.
                 //     EXCEPTION: repeat partials (identical content seen twice in
                 //     a row) indicate a stable screen — the agent is genuinely
                 //     idle.  During active work the screen changes every ~30 ms
                 //     so consecutive partials are never identical.
-                None
+                //
+                // Newer Codex renders can vary the answer/status prefix while
+                // keeping the same prompt signature, so exact-repeat detection
+                // may never trigger. If stale-prompt partials persist (including
+                // stale merged Running markers) for a full stability window,
+                // treat as idle.
+                let stable_since =
+                    *self.stale_prompt_stable_since.get_or_insert_with(std::time::Instant::now);
+                if stable_since.elapsed() >= REPEAT_STABLE_THRESHOLD {
+                    result
+                } else {
+                    None
+                }
             } else {
                 result
             }
@@ -573,6 +625,8 @@ fn log_indicates_waiting_for_user_input(message: &str) -> bool {
         "oauth token has expired",
         "run codex login",
         "run `codex login`",
+        "bypass permissions",
+        "shift+tab to cycle",
     ];
     hints.iter().any(|hint| normalized.contains(hint))
 }
@@ -608,8 +662,12 @@ fn log_is_claude_code_status_bar(message: &str) -> bool {
 /// (e.g. "? for shortcuts ... context left").
 fn log_contains_codex_prompt_hint(message: &str) -> bool {
     let lower = message.to_ascii_lowercase();
-    lower.contains("for shortcuts")
-        && (lower.contains("context left") || lower.contains("? for shortcuts"))
+    let has_shortcuts = lower.contains("for shortcuts") || lower.contains("? for shortcuts");
+    let has_context =
+        lower.contains("context left") || lower.contains("% context") || lower.contains("% contex");
+    let has_codex_prompt_marker = message.contains('›');
+
+    (has_shortcuts && has_context) || (has_codex_prompt_marker && has_context)
 }
 
 /// Returns `true` if the line starts with a user prompt marker.
@@ -620,6 +678,11 @@ fn log_contains_codex_prompt_hint(message: &str) -> bool {
 fn log_is_user_prompt_line(message: &str) -> bool {
     let trimmed = message.trim_start();
     trimmed.starts_with('›') || trimmed.starts_with('❯')
+}
+
+/// Returns `true` if the line starts with the Codex prompt marker (`›`).
+fn log_is_codex_prompt_line(message: &str) -> bool {
+    message.trim_start().starts_with('›')
 }
 
 /// Returns `true` if the line is a user reprompt line (user prompt without
@@ -679,6 +742,73 @@ fn log_is_claude_code_completion_summary(message: &str) -> bool {
         return true;
     }
     false
+}
+
+/// Returns `true` when a bullet-prefixed line looks like in-flight progress
+/// output (e.g. "Reading file ..."), not a final assistant answer sentence.
+fn log_is_progress_activity_bullet_line(message: &str) -> bool {
+    let trimmed = message.trim_start();
+    let Some(first) = trimmed.chars().next() else {
+        return false;
+    };
+    if !matches!(
+        first,
+        '•' | '·' | '*' | '✻' | '✢' | '✽' | '✶' | '✳' | '✴' | '✸' | '●'
+    ) {
+        return false;
+    }
+
+    let body = trimmed[first.len_utf8()..].trim_start();
+    if body.is_empty() {
+        return false;
+    }
+
+    let lower = body.to_ascii_lowercase();
+    const PROGRESS_PREFIXES: &[&str] = &[
+        "reading ",
+        "searching ",
+        "analyzing ",
+        "analysing ",
+        "updating ",
+        "editing ",
+        "applying ",
+        "running ",
+        "executing ",
+        "planning ",
+        "inspecting ",
+        "checking ",
+        "scanning ",
+        "fetching ",
+        "building ",
+        "compiling ",
+        "testing ",
+        "investigating ",
+        "summarizing ",
+        "summarising ",
+        "reviewing ",
+        "refactoring ",
+        "writing ",
+        "opening ",
+    ];
+
+    PROGRESS_PREFIXES.iter().any(|prefix| lower.starts_with(prefix))
+}
+
+/// Returns `true` if the line looks like an assistant answer line.
+///
+/// We treat bullet-prefixed lines as answers unless they also carry explicit
+/// running markers ("esc to interrupt"/"Working(") or Codex tip banners.
+fn log_is_assistant_answer_line(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    trimmed.starts_with('•')
+        && !log_indicates_agent_turn_active(line)
+        && !line.to_ascii_lowercase().contains("tip:")
+}
+
+/// Returns `true` for horizontal separator lines (all dashes/box dashes).
+fn log_is_horizontal_separator_line(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    trimmed.len() > 3 && trimmed.chars().all(|c| c == '─' || c == '—' || c == '-')
 }
 
 /// Returns `true` if the line contains a Claude Code idle prompt hint.
@@ -833,14 +963,18 @@ fn should_apply_running_marker_from_log(
         return true;
     }
 
-    // Agent activity status lines (•, ●, etc.) with meaningful content (not just
-    // bare spinner tokens) indicate the agent started working on a new turn.
-    // These bypass the codex_idle_context gate below, which was designed for stale
-    // "Working()" redraws and doesn't account for bullet-prefixed activity lines
-    // that appear after a reprompt without an intermediate "esc to interrupt" marker.
+    // Bullet-prefixed progress lines can indicate a fresh turn even before
+    // spinner markers render. Restrict this to progress-like lines to avoid
+    // false resumes from stale assistant answer bullets after idle detection.
     if log_is_agent_activity_status_line(message)
         && !log_contains_codex_prompt_hint(message)
         && !log_is_bare_running_marker(message)
+        && log_is_progress_activity_bullet_line(message)
+        && previous_message.is_some_and(|line| {
+            log_is_user_reprompt_line(line)
+                || log_indicates_agent_turn_active(line)
+                || log_contains_codex_prompt_hint(line)
+        })
     {
         return true;
     }
@@ -906,13 +1040,32 @@ fn should_apply_running_marker_from_log(
 /// containing both the answer and the prompt hint.
 fn log_indicates_codex_turn_complete(previous_message: Option<&str>, message: &str) -> bool {
     let normalized = message.to_ascii_lowercase();
+    let is_prompt_line = log_is_codex_prompt_line(message);
 
-    let assistant_answer_line = |line: &str| {
-        let trimmed = line.trim_start();
-        trimmed.starts_with('•')
-            && !log_indicates_agent_turn_active(line)
-            && !line.to_ascii_lowercase().contains("tip:")
-    };
+    // Newer Codex builds can emit a prompt-only line ("› ...") and move
+    // "100% context left · ? for shortcuts" to a separate line. Treat this
+    // as turn-complete when it follows an assistant answer or separator.
+    if is_prompt_line {
+        if previous_message.is_some_and(|line| {
+            log_is_assistant_answer_line(line) || log_is_horizontal_separator_line(line)
+        }) {
+            return true;
+        }
+
+        // Wrapped Codex answers can continue on non-bullet lines, so the
+        // previous full line may be plain continuation text. A prompt-only
+        // line that follows non-active, non-prompt output is still a reliable
+        // completion signal.
+        if previous_message.is_some_and(|line| {
+            let trimmed = line.trim();
+            !trimmed.is_empty()
+                && !log_is_user_prompt_line(line)
+                && !log_indicates_agent_turn_active(line)
+                && !log_contains_codex_prompt_hint(line)
+        }) {
+            return true;
+        }
+    }
 
     let has_prompt_hint = log_contains_codex_prompt_hint(&normalized);
     let line_is_active = log_indicates_agent_turn_active(message);
@@ -925,7 +1078,7 @@ fn log_indicates_codex_turn_complete(previous_message: Option<&str>, message: &s
 
         // Some snapshots merge stale running markers with the prompt hint immediately after
         // an assistant answer. Keep this as a completion signal.
-        if previous_message.is_some_and(assistant_answer_line) {
+        if previous_message.is_some_and(log_is_assistant_answer_line) {
             return true;
         }
 
@@ -958,8 +1111,15 @@ fn log_indicates_codex_turn_complete(previous_message: Option<&str>, message: &s
         return false;
     }
 
+    // Wrapped answer continuations can absorb the idle prompt/footer into a
+    // non-bullet line (prompt marker appears mid-line). As long as no active
+    // marker is present, this still indicates turn completion.
+    if has_prompt_hint && message.contains('›') {
+        return true;
+    }
+
     // Single noisy PTY line may contain both the answer and the idle prompt hint.
-    if has_prompt_hint && assistant_answer_line(message) {
+    if has_prompt_hint && log_is_assistant_answer_line(message) {
         return true;
     }
 
@@ -971,7 +1131,7 @@ fn log_indicates_codex_turn_complete(previous_message: Option<&str>, message: &s
     }
 
     previous_message
-        .is_some_and(|line| assistant_answer_line(line) || log_is_user_prompt_line(line))
+        .is_some_and(|line| log_is_assistant_answer_line(line) || log_is_user_prompt_line(line))
 }
 
 /// Detects whether a partial-line Running trigger from `log_indicates_agent_turn_active`
@@ -3840,6 +4000,41 @@ mod tests {
     }
 
     #[test]
+    fn pty_line_extractor_keeps_tail_when_partial_buffer_exceeds_limit() {
+        let mut log =
+            TestLog::new("pty_line_extractor_keeps_tail_when_partial_buffer_exceeds_limit");
+        let mut extractor = PtyLineExtractor::default();
+
+        let mut oversized = "x".repeat(5000);
+        oversized.push_str("› Implement {feature}100% contex");
+
+        let lines = extractor.push(oversized.as_bytes());
+        let partial = extractor.maybe_partial_status_line();
+
+        let _ = writeln!(
+            log.file,
+            "partial_len: {:?}",
+            partial.as_ref().map(|(l, _)| l.len())
+        );
+        let _ = writeln!(log.file, "partial: {partial:?}");
+
+        assert!(
+            lines.is_empty(),
+            "oversized partial should not emit full lines"
+        );
+        let (line, _is_repeat) =
+            partial.expect("expected partial status line from oversized input");
+        assert!(
+            line.contains("› Implement {feature}"),
+            "tail-preserving truncation should keep prompt marker region"
+        );
+        assert!(
+            line.contains("100% contex"),
+            "tail-preserving truncation should keep truncated context hint"
+        );
+    }
+
+    #[test]
     fn expand_user_shell_template_replaces_workspace() {
         let mut log = TestLog::new("expand_user_shell_template_replaces_workspace");
         let workspace = PathBuf::from("workspace with space");
@@ -6430,6 +6625,21 @@ mod tests {
         assert_eq!(r2, None, "duplicate Paused transition should be suppressed");
     }
 
+    #[test]
+    fn pty_classifier_claude_permissions_prompt_marks_paused() {
+        let mut log = TestLog::new("pty_classifier_claude_permissions_prompt_marks_paused");
+        let mut classifier = PtyStatusClassifier::new(TaskState::Running);
+
+        let line = "  ⏵⏵ bypass permissions on (shift+tab to cycle)";
+        let result = classifier.classify_line(line);
+        let _ = writeln!(log.file, "permissions_prompt: {result:?}");
+        assert_eq!(
+            result,
+            Some(TaskState::Paused),
+            "Claude permission prompt should transition to Paused"
+        );
+    }
+
     // ── Claude Code PtyStatusClassifier tests ─────────────────────────────
     //
     // Claude Code uses different terminal markers than Codex:
@@ -6567,6 +6777,31 @@ mod tests {
             Some(TaskState::Running),
             "content-bearing bullet line after idle should resume to Running"
         );
+    }
+
+    #[test]
+    fn pty_classifier_answer_bullet_after_idle_stays_paused() {
+        let mut log = TestLog::new("pty_classifier_answer_bullet_after_idle_stays_paused");
+        let mut classifier = PtyStatusClassifier::new(TaskState::Running);
+
+        // Transition to idle
+        let _ = classifier.classify_line("• Hi. How can I help?");
+        let r_idle = classifier.classify_line(
+            "› Use /skills to list available skills? for shortcuts 100% context left",
+        );
+        let _ = writeln!(log.file, "idle: {r_idle:?}");
+        assert_eq!(r_idle, Some(TaskState::Paused));
+
+        // Wrapped-answer stale redraw after idle should NOT resume Running.
+        let r_answer = classifier.classify_line(
+            "• Rust is a systems programming language focused on safety and performance.",
+        );
+        let _ = writeln!(log.file, "answer_bullet_after_idle: {r_answer:?}");
+        assert_eq!(
+            r_answer, None,
+            "assistant-answer bullet after idle should stay Paused"
+        );
+        assert_eq!(classifier.current_state, TaskState::Paused);
     }
 
     #[test]
@@ -7050,6 +7285,95 @@ mod tests {
     }
 
     #[test]
+    fn codex_prompt_line_without_shortcuts_after_answer_triggers_paused() {
+        let mut log =
+            TestLog::new("codex_prompt_line_without_shortcuts_after_answer_triggers_paused");
+        let mut classifier = PtyStatusClassifier::new(TaskState::Running);
+
+        // Newer Codex renders can split idle markers into two lines:
+        // 1) prompt-only line (`› ...`)
+        // 2) footer line (`100% context left · ? for shortcuts`)
+        let _ = classifier
+            .classify_line("• Lifetimes in Rust ensure references never outlive their data.");
+        let r_prompt = classifier.classify_line("› Improve documentation in @filename");
+        let _ = writeln!(log.file, "prompt_only_line: {r_prompt:?}");
+
+        assert_eq!(
+            r_prompt,
+            Some(TaskState::Paused),
+            "prompt-only line after answer should transition to Paused"
+        );
+
+        // Footer line should not perturb the Paused state.
+        let r_footer = classifier.classify_line("100% context left · ? for shortcuts");
+        let _ = writeln!(log.file, "footer_line: {r_footer:?}");
+        assert_eq!(r_footer, None);
+        assert_eq!(classifier.current_state, TaskState::Paused);
+    }
+
+    #[test]
+    fn codex_prompt_line_after_wrapped_answer_continuation_triggers_paused() {
+        let mut log =
+            TestLog::new("codex_prompt_line_after_wrapped_answer_continuation_triggers_paused");
+        let mut classifier = PtyStatusClassifier::new(TaskState::Running);
+
+        // Real Codex output wraps long bullet answers. The final line before
+        // the prompt can be continuation text without a leading bullet.
+        let _ = classifier
+            .classify_line("• Rust lifetimes are compile-time annotations for references.");
+        let _ = classifier
+            .classify_line("  outlives the reference to it and is checked by the borrow checker.");
+
+        let r_prompt = classifier.classify_line("› Find and fix a bug in @filename");
+        let _ = writeln!(log.file, "wrapped_answer_prompt: {r_prompt:?}");
+
+        assert_eq!(
+            r_prompt,
+            Some(TaskState::Paused),
+            "prompt-only line after wrapped answer continuation should transition to Paused"
+        );
+    }
+
+    #[test]
+    fn codex_merged_prompt_hint_on_wrapped_continuation_triggers_paused() {
+        let mut log =
+            TestLog::new("codex_merged_prompt_hint_on_wrapped_continuation_triggers_paused");
+        let mut classifier = PtyStatusClassifier::new(TaskState::Running);
+
+        let _ = classifier
+            .classify_line("• Rust lifetimes are compile-time annotations for references.");
+        let r_merged = classifier.classify_line(
+            "  outlives the reference to it.›Find and fix a bug in @filename100% context left · ? for shortcuts",
+        );
+        let _ = writeln!(log.file, "wrapped_merged_prompt_hint: {r_merged:?}");
+
+        assert_eq!(
+            r_merged,
+            Some(TaskState::Paused),
+            "wrapped continuation merged with prompt hint should transition to Paused"
+        );
+    }
+
+    #[test]
+    fn codex_truncated_context_hint_on_wrapped_continuation_triggers_paused() {
+        let mut log =
+            TestLog::new("codex_truncated_context_hint_on_wrapped_continuation_triggers_paused");
+        let mut classifier = PtyStatusClassifier::new(TaskState::Running);
+
+        let _ =
+            classifier.classify_line("• Rust is a systems language focused on safety and speed.");
+        let r_merged = classifier
+            .classify_line("  memory safety guarantees.›Write tests for @filename100% contex");
+        let _ = writeln!(log.file, "wrapped_truncated_context_hint: {r_merged:?}");
+
+        assert_eq!(
+            r_merged,
+            Some(TaskState::Paused),
+            "wrapped continuation merged with truncated context hint should transition to Paused"
+        );
+    }
+
+    #[test]
     fn partial_line_claude_code_pure_prompt_triggers_paused() {
         let mut log = TestLog::new("partial_line_claude_code_pure_prompt_triggers_paused");
         let mut classifier = PtyStatusClassifier::new(TaskState::Running);
@@ -7368,6 +7692,49 @@ mod tests {
         let _ = writeln!(log.file, "PASS");
     }
 
+    /// Regression: Codex can keep the same prompt signature while changing the
+    /// answer/status prefix across partial redraws. Exact-repeat detection does
+    /// not fire in that case, so stale-prompt stability must still transition to
+    /// Paused after the threshold when activity markers are absent.
+    #[test]
+    fn mixed_partial_same_prompt_stable_without_exact_repeat_emits_paused() {
+        let mut log =
+            TestLog::new("mixed_partial_same_prompt_stable_without_exact_repeat_emits_paused");
+        let mut classifier = PtyStatusClassifier::new(TaskState::Running);
+
+        // Initial idle prompt with signature "write tests for @filename".
+        let _ = classifier.classify_line("• Codex started.");
+        let r_idle =
+            classifier.classify_line("›Write tests for @filename? for shortcuts100% context left");
+        let _ = writeln!(log.file, "initial_idle: {r_idle:?}");
+        assert_eq!(r_idle, Some(TaskState::Paused));
+
+        // Resume to Running with spinner/activity.
+        let r_run = classifier.classify_partial_line("•Working(0s • esc to interrupt)");
+        let _ = writeln!(log.file, "resume_running: {r_run:?}");
+        assert_eq!(r_run, Some(TaskState::Running));
+
+        // First stale-same-signature partial (no activity markers) is suppressed.
+        let p1 = "• Hello world›Write tests for @filename? for shortcuts100% context left";
+        let r1 = classifier.classify_partial_line(p1);
+        let _ = writeln!(log.file, "partial1: {r1:?}");
+        assert_eq!(r1, None);
+
+        // Simulate stable stale-prompt window and send a *different* partial with
+        // the same prompt signature (non-exact-repeat).
+        classifier.simulate_stale_prompt_stable_for_test();
+        let p2 = "• I can expand those tests next›Write tests for @filename? for shortcuts100% context left";
+        let r2 = classifier.classify_partial_line(p2);
+        let _ = writeln!(log.file, "partial2: {r2:?}");
+        assert_eq!(
+            r2,
+            Some(TaskState::Paused),
+            "stable stale-prompt partials without activity should transition to Paused even when not exact repeats"
+        );
+
+        let _ = writeln!(log.file, "PASS");
+    }
+
     /// Verifies that when no previous idle exists (first task launch), mixed
     /// content partials are treated as fresh idle signals.
     #[test]
@@ -7502,6 +7869,31 @@ mod tests {
             "repeat partial with activity markers should NOT transition to Paused"
         );
         assert_eq!(classifier.current_state, TaskState::Running);
+
+        let _ = writeln!(log.file, "PASS");
+    }
+
+    /// Regression: repeated Codex partials can include stale merged Running markers
+    /// (`Working(... esc to interrupt)`) even after turn completion. Treat repeated
+    /// stale-marker partials as idle once stability threshold is met.
+    #[test]
+    fn repeat_partial_with_stale_running_marker_emits_paused() {
+        let mut log = TestLog::new("repeat_partial_with_stale_running_marker_emits_paused");
+        let mut classifier = PtyStatusClassifier::new(TaskState::Running);
+
+        let merged = "💭 ›Summarize recent commits? for shortcuts100% context left•Working(0s • esc to interrupt)›Summa";
+        let r1 = classifier.classify_partial_line(merged);
+        let _ = writeln!(log.file, "first_partial: {r1:?}");
+        assert_eq!(r1, None);
+
+        classifier.simulate_stable_repeat_for_test();
+        let r2 = classifier.classify_repeat_partial_line(merged);
+        let _ = writeln!(log.file, "repeat_partial: {r2:?}");
+        assert_eq!(
+            r2,
+            Some(TaskState::Paused),
+            "stable repeat partial with stale running marker should transition to Paused"
+        );
 
         let _ = writeln!(log.file, "PASS");
     }

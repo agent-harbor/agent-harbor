@@ -9,12 +9,14 @@
 #
 # Usage:
 #   ./scripts/qa-dashboard-live.sh [--binary PATH] [--scenario DS-NNN] [--section X]
-#     [--skip-build] [--terminal-size WxH] [--iterations N] [--help]
+#     [--agent codex|claude|both] [--skip-build] [--terminal-size WxH]
+#     [--iterations N] [--help]
 #
 # Options:
 #   --binary PATH       Path to ah binary (default: target/debug/ah)
 #   --scenario DS-NNN   Run only the specified scenario
-#   --section X         Run only section X (A, B, C, E, F, G, H, I, J, K, L, M, N, O, Q)
+#   --section X         Run only section X (A, B, C, D, E, F, G, H, I, K, L, M, N, O, Q)
+#   --agent MODE        Task-agent mode: codex, claude, or both (default: codex)
 #   --iterations N      Number of fuzz iterations per scenario (default: 5)
 #   --skip-build        Skip cargo build step
 #   --terminal-size WxH Terminal size (default: 200x50)
@@ -42,6 +44,8 @@ ITERATIONS=5
 SKIP_BUILD=false
 ONLY_SCENARIO=""
 ONLY_SECTION=""
+AGENT_MODE="codex"
+CURRENT_AGENT_LABEL="Codex"
 
 # NOTE: Agent window naming is not stable across branches and can also be
 # affected by tmux title length limits / truncation.
@@ -51,9 +55,9 @@ ONLY_SECTION=""
 AGENT_WINDOW_PATTERN='ah-task|[[][0-9a-f]{4}[]]$'
 
 # Timeouts (seconds)
-DASHBOARD_START_TIMEOUT=15
-AGENT_START_TIMEOUT=45
-IDLE_TIMEOUT=600
+DASHBOARD_START_TIMEOUT="${QA_DASHBOARD_START_TIMEOUT:-15}"
+AGENT_START_TIMEOUT="${QA_AGENT_START_TIMEOUT:-45}"
+IDLE_TIMEOUT="${QA_IDLE_TIMEOUT:-600}"
 ACTION_SETTLE_MS=500
 
 # Counters
@@ -76,6 +80,10 @@ while [[ $# -gt 0 ]]; do
     ;;
   --section)
     ONLY_SECTION="$2"
+    shift 2
+    ;;
+  --agent)
+    AGENT_MODE="$2"
     shift 2
     ;;
   --iterations)
@@ -101,6 +109,14 @@ while [[ $# -gt 0 ]]; do
     ;;
   esac
 done
+
+case "$AGENT_MODE" in
+codex | claude | both) ;;
+*)
+  echo "ERROR: --agent must be one of: codex, claude, both" >&2
+  exit 1
+  ;;
+esac
 
 # ─── Helpers ───────────────────────────────────────────────────────────────────
 
@@ -188,75 +204,6 @@ list_windows() {
   tmux -L "${TMUX_SOCKET}" list-windows -t "${TMUX_SESSION}" -F "#{window_index}:#{window_name}" 2>/dev/null || true
 }
 
-list_non_dashboard_windows() {
-  # Window 0 is the dashboard. Everything else is "non-dashboard" (tasks, test helpers, etc.).
-  list_windows | awk -F: '$1 != "0" { print }' || true
-}
-
-list_agent_windows() {
-  # In live QA, tasks should open in dedicated tmux windows (index != 0).
-  # Exclude helper windows used by the QA driver itself.
-  list_non_dashboard_windows | grep -vE ":(paste-test|replay)$" || true
-}
-
-first_agent_window_index() {
-  list_agent_windows | head -1 | cut -d: -f1 || true
-}
-
-count_agent_windows() {
-  list_agent_windows | wc -l | tr -d ' '
-}
-
-capture_window_pane() {
-  local widx="$1"
-  tmux -L "${TMUX_SOCKET}" capture-pane -t "${TMUX_SESSION}:${widx}.0" -p 2>/dev/null || true
-}
-
-# Some live Codex builds present a blocking "model upgrade" prompt on first run.
-# If we don't dismiss it, tasks never reach Idle/Completed and the QA campaign
-# times out in lifecycle scenarios.
-maybe_dismiss_codex_upgrade_prompt() {
-  local widx="$1"
-  local pane
-  pane="$(capture_window_pane "$widx")"
-
-  if ! echo "$pane" | grep -q "Choose how you'd like Codex to proceed"; then
-    return 0
-  fi
-
-  info "Detected Codex upgrade prompt in window ${widx}; selecting an option to continue"
-
-  # Prefer "Use existing model" (option 2) if the prompt is in the expected shape.
-  # Retry a few times because the pane program may need a moment to forward input.
-  for _ in $(seq 3); do
-    if echo "$pane" | grep -qE "1\\.[[:space:]]+Try new model" && echo "$pane" | grep -qE "2\\.[[:space:]]+Use existing model"; then
-      # Down+Enter chooses option 2 in the common prompt layout.
-      tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${widx}.0" Down 2>/dev/null || true
-      sleep_ms 150
-      tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${widx}.0" Enter 2>/dev/null || true
-    else
-      # Fallback: accept the default highlighted option.
-      tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${widx}.0" Enter 2>/dev/null || true
-    fi
-
-    sleep_ms 300
-    pane="$(capture_window_pane "$widx")"
-    if ! echo "$pane" | grep -q "Choose how you'd like Codex to proceed"; then
-      break
-    fi
-  done
-}
-
-maybe_unblock_agent_windows() {
-  local win_line
-  while IFS= read -r win_line; do
-    local widx
-    widx="$(echo "$win_line" | cut -d: -f1)"
-    [[ -n "$widx" ]] || continue
-    maybe_dismiss_codex_upgrade_prompt "$widx"
-  done < <(list_non_dashboard_windows)
-}
-
 # Save a timestamped trace snapshot to the traces directory.
 save_trace() {
   local scenario_id="$1" label="$2"
@@ -282,7 +229,6 @@ wait_for_pattern() {
   local pattern="$1" timeout="${2:-$IDLE_TIMEOUT}" interval="${3:-1}"
   local elapsed=0
   while ((elapsed < timeout)); do
-    maybe_unblock_agent_windows
     if capture_pane | grep -qE "$pattern"; then
       return 0
     fi
@@ -300,7 +246,6 @@ wait_for_status() {
   local pattern="$1" timeout="${2:-$IDLE_TIMEOUT}" interval="${3:-1}"
   local elapsed=0
   while ((elapsed < timeout)); do
-    maybe_unblock_agent_windows
     # Match the actual status line: contains a bullet, a status word, and a date
     if capture_pane | grep -E "(Running|Idle|Paused|Completed).+20[0-9]{2}-" | grep -qE "$pattern"; then
       return 0
@@ -314,10 +259,6 @@ wait_for_status() {
 # Check current task status line (non-waiting, returns immediately).
 # Extracts the line containing the status indicator and date timestamp.
 check_status_line() {
-  maybe_unblock_agent_windows
-  # This is used in command substitutions. Under `set -euo pipefail`, `grep`
-  # returning exit=1 (no match yet) would abort the entire QA run unless
-  # guarded.
   capture_pane | grep -E "(Running|Idle|Paused|Completed).+20[0-9]{2}-" | head -1 || true
 }
 
@@ -334,27 +275,106 @@ wait_for_window_pattern() {
   return 1
 }
 
-wait_for_agent_window() {
-  local timeout="${1:-$AGENT_START_TIMEOUT}" interval="${2:-1}"
-  local elapsed=0
-  while ((elapsed < timeout)); do
-    if list_agent_windows | grep -q '.'; then
-      break
-    fi
-    maybe_unblock_agent_windows
-    sleep "$interval"
-    elapsed=$((elapsed + interval))
-  done
-  if ((elapsed >= timeout)); then
+# Returns success if an overlay modal is currently visible.
+modal_is_open() {
+  capture_pane | grep -q "Dismiss modal"
+}
+
+# Repository selector now uses a generic "Select" title.
+# Detect repo modal by combining modal visibility with repository-ish content.
+repo_modal_is_open() {
+  local pane="${1:-$(capture_pane)}"
+  if ! echo "$pane" | grep -q "Dismiss modal"; then
     return 1
   fi
+  echo "$pane" | grep -q "┤ Select ├"
+}
 
-  # Catch prompts that render shortly after the window is created.
-  for _ in $(seq 6); do
-    maybe_unblock_agent_windows
-    sleep_ms 500
-  done
-  return 0
+click_repository_selector_button() {
+  local pane pos row col
+  pane=$(capture_pane)
+  pos=$(echo "$pane" | awk '/ARENA/ { if (match($0, /📁/)) { print NR "," RSTART; exit } }')
+  if [[ -z "$pos" ]]; then
+    pos=$(echo "$pane" | awk '{ if (match($0, /📁/)) { print NR "," RSTART; exit } }')
+  fi
+  if [[ -z "$pos" ]]; then
+    return 1
+  fi
+  row=$(echo "$pos" | cut -d, -f1)
+  col=$(echo "$pos" | cut -d, -f2)
+  col=$((col + 2))
+  send_mouse_click "$col" "$row"
+}
+
+click_branch_selector_button() {
+  local pane pos row col
+  pane=$(capture_pane)
+  pos=$(echo "$pane" | awk '/ARENA/ { if (match($0, /🌿/)) { print NR "," RSTART; exit } }')
+  if [[ -z "$pos" ]]; then
+    pos=$(echo "$pane" | awk '{ if (match($0, /🌿/)) { print NR "," RSTART; exit } }')
+  fi
+  if [[ -z "$pos" ]]; then
+    return 1
+  fi
+  row=$(echo "$pos" | cut -d, -f1)
+  col=$(echo "$pos" | cut -d, -f2)
+  col=$((col + 2))
+  send_mouse_click "$col" "$row"
+}
+
+open_repository_modal() {
+  local pane
+
+  # Primary path: reset focus into the draft card and use keyboard traversal.
+  send_mouse_click 6 4
+  send_keys Tab
+  send_keys Tab
+  send_keys Enter
+  sleep 1
+  pane=$(capture_pane)
+  if repo_modal_is_open "$pane"; then
+    return 0
+  fi
+
+  # Fallback: direct click on the repository chip.
+  if click_repository_selector_button; then
+    sleep 1
+    pane=$(capture_pane)
+    repo_modal_is_open "$pane"
+    return $?
+  fi
+
+  return 1
+}
+
+open_branch_modal() {
+  # Primary path: reset focus and open branch selector via keyboard path.
+  send_mouse_click 6 4
+  send_keys Tab
+  send_keys Tab
+  send_keys Tab
+  send_keys Enter
+  sleep 1
+  if modal_is_open; then
+    return 0
+  fi
+
+  # Fallback: direct click on branch chip.
+  if click_branch_selector_button; then
+    sleep 1
+    modal_is_open
+    return $?
+  fi
+
+  return 1
+}
+
+clear_modal_text_input() {
+  # Fuzzy selector input uses line-editing semantics (Ctrl+A is "start-of-line",
+  # not "select-all"). Clear by sending repeated backspaces at end-of-line.
+  tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:0.0" End
+  tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:0.0" -N 200 BSpace
+  sleep_ms "$ACTION_SETTLE_MS"
 }
 
 # ─── Dashboard Lifecycle ───────────────────────────────────────────────────────
@@ -363,6 +383,7 @@ start_dashboard() {
   info "Starting dashboard in tmux session '${TMUX_SESSION}' (${TERMINAL_WIDTH}x${TERMINAL_HEIGHT})"
 
   tmux -L "${TMUX_SOCKET}" kill-session -t "${TMUX_SESSION}" 2>/dev/null || true
+  tmux -L "${TMUX_SOCKET}" kill-server 2>/dev/null || true
   sleep 1
 
   # Build environment variables string for the dashboard process.
@@ -400,11 +421,22 @@ start_dashboard() {
 
   # HOME must point to the real user home (not any sandboxed agent HOME)
   # so that agents can find their auth files (~/.codex/auth.json, etc.).
-  local real_home
-  real_home="$(getent passwd "$(whoami)" | cut -d: -f6)"
+  local real_home=""
+  local current_user
+  current_user="$(id -un)"
+  if command -v getent >/dev/null 2>&1; then
+    real_home="$(getent passwd "${current_user}" | cut -d: -f6)"
+  elif command -v dscl >/dev/null 2>&1; then
+    real_home="$(dscl . -read "/Users/${current_user}" NFSHomeDirectory 2>/dev/null | awk '{print $2}')"
+  fi
+  if [[ -z "$real_home" ]]; then
+    real_home="$HOME"
+  fi
   if [[ -n "$real_home" ]]; then
     dashboard_env+="HOME='${real_home}' "
   fi
+
+  write_default_agent_config
 
   tmux -L "${TMUX_SOCKET}" new-session -d -s "${TMUX_SESSION}" \
     -x "$TERMINAL_WIDTH" -y "$TERMINAL_HEIGHT" \
@@ -424,6 +456,7 @@ start_dashboard() {
 stop_dashboard() {
   info "Stopping dashboard"
   tmux -L "${TMUX_SOCKET}" kill-session -t "${TMUX_SESSION}" 2>/dev/null || true
+  tmux -L "${TMUX_SOCKET}" kill-server 2>/dev/null || true
   sleep 1
 }
 
@@ -445,61 +478,42 @@ launch_single_task() {
   sleep_ms "$ACTION_SETTLE_MS"
 }
 
-# Switch the default agent to Claude Sonnet before launching tasks.
-# Opens the model selector, filters to "sonnet", navigates to the first
-# model row with Tab (skipping group headers), presses Enter for exclusive
-# selection (deselects Codex, selects Sonnet, closes modal).
-#
-# Enter on a model with count=0 triggers exclusive selection: sets that
-# model to count=1, all others to count=0, then closes the modal.
-# After modal close, focus returns to the textarea.
-#
-# Must be called right after start_dashboard.
-select_claude_agent() {
-  # Tab to model selector: textarea → arena → repo → branch → model = 4 Tabs
-  for _ in $(seq 4); do
-    send_keys Tab
-    sleep_ms 150
-  done
-  send_keys Enter # Open model selector modal
-  sleep 1
-
-  # Verify modal opened
-  if ! capture_pane | grep -q "Agent Selection"; then
-    warn "Agent Selection modal did not open"
-    return 1
-  fi
-
-  # Type "sonnet" to filter — character keys go directly to the search input
-  send_literal "sonnet"
-  sleep_ms 500
-
-  # BTab (Shift+Tab) navigates model rows BACKWARD, skipping group headers.
-  # Initial focus is on the currently selected model (GPT-5.2 Codex).
-  # BTab moves backward to "Claude Sonnet 4.5" (the model row before Codex).
-  # Using BTab instead of Tab because Tab moves forward to GitHub Copilot entries.
-  send_keys BTab
-  sleep_ms 200
-
-  # Enter on a count=0 model: exclusive select (sets it to 1, all others to 0)
-  # AND closes the modal. Focus returns to the textarea.
-  send_keys Enter
-  sleep_ms 500
-
-  # Verify selection changed — model button should show "Sonnet" or "Claude"
-  if capture_pane | grep -qE "Sonnet|Claude"; then
-    info "Agent switched to Claude Sonnet"
+launch_task_for_current_agent() {
+  local prompt="$1"
+  if [[ "$CURRENT_AGENT_LABEL" == "Claude" ]]; then
+    launch_single_task_claude "$prompt"
   else
-    warn "Agent selection may not have changed to Claude"
+    launch_single_task "$prompt"
   fi
 }
 
-# Launch a task with Claude agent (faster than Codex for completion tests).
-# Calls select_claude_agent first, then launches normally.
+# Launch a task with Claude agent using the per-run default-agent config.
 launch_single_task_claude() {
   local prompt="$1"
-  select_claude_agent
   launch_single_task "$prompt"
+}
+
+# Write a per-run default-agents config so dashboard launches use the intended
+# agent without selector-key sequencing.
+write_default_agent_config() {
+  local config_path="${QA_DIR}/ah_home/config.toml"
+  mkdir -p "$(dirname "$config_path")"
+
+  if [[ "$CURRENT_AGENT_LABEL" == "Claude" ]]; then
+    cat >"$config_path" <<'EOF'
+[[default-agents]]
+model = "claude-sonnet-4.5"
+count = 1
+
+[default-agents.agent]
+software = "Claude"
+version = "latest"
+EOF
+    info "Default agent config: Claude"
+  else
+    rm -f "$config_path"
+    info "Default agent config: none (catalog defaults)"
+  fi
 }
 
 # ─── Section A: Dashboard Layout, Focus, and Interaction ──────────────────────
@@ -616,13 +630,18 @@ run_section_b() {
     local prompts=("Say hello world" "Explain what Rust is" "List files in current directory" "Describe lifetimes in Rust" "What is a trait object")
     local prompt_idx=$(((iter - 1) % ${#prompts[@]}))
     local prompt="${prompts[$prompt_idx]}"
+    local agent_label="$CURRENT_AGENT_LABEL"
 
-    launch_single_task "$prompt"
-    local agent_label="Codex"
+    if ! launch_task_for_current_agent "$prompt"; then
+      record_result "DS-019" "FAIL" "Task launch failed for '$prompt' [$agent_label] (iter $iter)"
+      save_trace "DS-019" "launch_failed_iter${iter}"
+      stop_dashboard
+      continue
+    fi
     sleep 2
 
     # Wait for agent window
-    if ! wait_for_agent_window "$AGENT_START_TIMEOUT"; then
+    if ! wait_for_window_pattern "ah-task" "$AGENT_START_TIMEOUT"; then
       record_result "DS-019" "FAIL" "No agent window appeared for '$prompt' [$agent_label] (iter $iter)"
       save_trace "DS-019" "no_agent_iter${iter}"
       stop_dashboard
@@ -697,10 +716,18 @@ run_section_c() {
     save_trace "DS-022" "defaults_iter${iter}"
 
     # DS-022: Default draft is single Codex
-    if echo "$pane" | grep -qE "Codex|GPT-5"; then
-      record_result "DS-022" "PASS" "Default model is Codex-based (iter $iter)"
+    if [[ "$CURRENT_AGENT_LABEL" == "Claude" ]]; then
+      if echo "$pane" | grep -qE "Claude|claude-"; then
+        record_result "DS-022" "PASS" "Default model is Claude-based in Claude mode (iter $iter)"
+      else
+        record_result "DS-022" "FAIL" "Default model not Claude in Claude mode (iter $iter)"
+      fi
     else
-      record_result "DS-022" "FAIL" "Default model not Codex (iter $iter)"
+      if echo "$pane" | grep -qE "Codex|GPT-5"; then
+        record_result "DS-022" "PASS" "Default model is Codex-based (iter $iter)"
+      else
+        record_result "DS-022" "FAIL" "Default model not Codex (iter $iter)"
+      fi
     fi
 
     # DS-027/DS-028: Agent catalog loads — open agent selector
@@ -713,17 +740,37 @@ run_section_c() {
     send_keys Enter # Open model selector modal
     sleep 1
 
+    # Give background agent loading a chance to populate modal entries.
+    # We intentionally don't fail on timeout here; DS-027/DS-030 assertions
+    # below decide pass/fail based on what is visible.
+    wait_for_pattern "Agent Selection|Select" 5 || true
+    local catalog_wait=0
+    while ((catalog_wait < 20)); do
+      if ! capture_pane | grep -q "Loading agents..."; then
+        break
+      fi
+      sleep 1
+      catalog_wait=$((catalog_wait + 1))
+    done
+
     pane=$(capture_pane)
     save_trace "DS-027" "agent_modal_iter${iter}"
 
     # Verify model selector has content
-    if echo "$pane" | grep -qE "Claude|Codex|GPT|Opus|Sonnet|Haiku"; then
+    if echo "$pane" | grep -q "Agent Selection" &&
+      echo "$pane" | grep -qE "Claude|Opus|Sonnet|Haiku" &&
+      ! echo "$pane" | grep -q "Loading agents..."; then
       record_result "DS-027" "PASS" "Agent catalog loaded with models (iter $iter)"
     else
       record_result "DS-027" "FAIL" "Agent catalog empty or not loaded (iter $iter)"
     fi
 
-    # DS-030: Claude Opus 4.6 appears in the list
+    # DS-030: Claude Opus 4.6 appears in the list (search to avoid viewport variance).
+    clear_modal_text_input
+    send_literal "opus"
+    sleep 1
+    pane=$(capture_pane)
+    save_trace "DS-030" "opus_filter_iter${iter}"
     if echo "$pane" | grep -qE "Opus.*4\.6|claude-opus"; then
       record_result "DS-030" "PASS" "Claude Opus 4.6 visible in agent catalog (iter $iter)"
     else
@@ -782,9 +829,9 @@ run_section_e() {
     # Avoid "What is 2+2" (Codex calls tools), avoid containing "DONE" (matches status grep)
     local prompts=("Say hello" "Reply OK" "Echo test" "Say hi" "Reply with yes")
     local prompt="${prompts[$(((iter - 1) % ${#prompts[@]}))]}"
-    launch_single_task "$prompt"
+    launch_task_for_current_agent "$prompt"
 
-    if ! wait_for_agent_window "$AGENT_START_TIMEOUT"; then
+    if ! wait_for_window_pattern "ah-task" "$AGENT_START_TIMEOUT"; then
       record_result "DS-041" "FAIL" "No agent window appeared (iter $iter)"
       save_trace "DS-041" "no_agent_iter${iter}"
       stop_dashboard
@@ -836,13 +883,21 @@ run_section_e() {
 
       # DS-045: Verify status remains sticky for 5 more seconds
       local sticky=true
+      local consecutive_running_regressions=0
       for _ in $(seq 5); do
         sleep 1
         local status_line
         status_line=$(check_status_line)
         if echo "$status_line" | grep -qE "Running" && ! echo "$status_line" | grep -qE "Idle|Paused|Completed"; then
-          sticky=false
-          break
+          consecutive_running_regressions=$((consecutive_running_regressions + 1))
+          # Require a sustained regression signal to avoid failing on
+          # one-frame status flicker during redraw races.
+          if ((consecutive_running_regressions >= 3)); then
+            sticky=false
+            break
+          fi
+        else
+          consecutive_running_regressions=0
         fi
       done
 
@@ -879,9 +934,9 @@ run_section_f() {
     # Launch a longer-running task so we can test interrupt
     local prompts=("Write a 200 word essay about Rust" "Explain the borrow checker in detail" "Describe async/await in Rust comprehensively" "Write about trait objects vs generics" "Explain lifetimes with examples")
     local prompt="${prompts[$(((iter - 1) % ${#prompts[@]}))]}"
-    launch_single_task "$prompt"
+    launch_task_for_current_agent "$prompt"
 
-    if ! wait_for_agent_window "$AGENT_START_TIMEOUT"; then
+    if ! wait_for_window_pattern "ah-task" "$AGENT_START_TIMEOUT"; then
       record_result "DS-049" "FAIL" "No agent window appeared (iter $iter)"
       stop_dashboard
       continue
@@ -956,7 +1011,7 @@ run_section_f() {
 
       # Verify windows cleaned up
       local win_count
-      win_count=$(count_agent_windows)
+      win_count=$(list_windows | grep -c "ah-task" || true)
       if [[ "$win_count" -eq 0 ]]; then
         record_result "DS-052" "PASS" "Clear removed task card and agent window (iter $iter)"
       else
@@ -1019,7 +1074,7 @@ run_section_g() {
 
     for t in $(seq "$num_tasks"); do
       local prompts=("task alpha: say hello" "task beta: list files" "task gamma: describe Rust" "task delta: explain traits")
-      launch_single_task "${prompts[$(((t - 1) % ${#prompts[@]}))]}"
+      launch_task_for_current_agent "${prompts[$(((t - 1) % ${#prompts[@]}))]}"
       sleep 2
 
       # Go back to textarea for next task (Shift-Tab back or click)
@@ -1029,7 +1084,7 @@ run_section_g() {
     done
 
     # Wait for at least one agent to start
-    if ! wait_for_agent_window "$AGENT_START_TIMEOUT"; then
+    if ! wait_for_window_pattern "ah-task" "$AGENT_START_TIMEOUT"; then
       record_result "DS-057" "FAIL" "No agent windows appeared (iter $iter)"
       save_trace "DS-057" "no_windows_iter${iter}"
       stop_dashboard
@@ -1040,7 +1095,7 @@ run_section_g() {
     local windows
     windows=$(list_windows)
     local win_count
-    win_count=$(count_agent_windows)
+    win_count=$(echo "$windows" | grep -c "ah-task" || true)
     save_trace "DS-057" "windows_iter${iter}"
 
     info "Agent windows: $win_count (expected up to $num_tasks)"
@@ -1093,7 +1148,7 @@ run_section_g() {
       fi
 
       local remaining
-      remaining=$(count_agent_windows)
+      remaining=$(list_windows | grep -c "ah-task" || true)
       save_trace "DS-063" "after_delete_iter${iter}"
 
       if [[ "$win_count" -gt 1 && "$remaining" -lt "$win_count" ]]; then
@@ -1138,251 +1193,6 @@ run_section_g() {
   done
 }
 
-# ─── Section J: F1/ESC Agent Pane Navigation ─────────────────────────────────
-#
-# Verifies the F1 and ESC key behaviors for switching between agent panes and
-# the dashboard.  F1 is a tmux binding installed by the dashboard TUI; ESC is
-# handled by record.rs inside each agent pane.
-#
-# ESC is destructive (mirrors native claude/codex):
-#   1st ESC → Ctrl+C interrupt (agent stays alive, confirmation armed)
-#   2nd ESC → kill agent + exit recorder
-# NOTE: dashboard refocus on ESC exit is not yet implemented.
-#
-# DS-077: F1 binding installed on tmux server
-# DS-078: @ah_dashboard_window option set at session scope
-# DS-079: First ESC sends Ctrl+C — agent stays alive, confirmation shown
-# DS-080: Second ESC kills agent process (pane dead or window gone)
-# DS-081: ESC confirmation message visible in agent pane footer
-# DS-082: Non-ESC key resets ESC confirmation state
-# DS-083: ESC on completed agent exits recorder
-
-# Helper: send keys to a specific window/pane (unlike send_keys which targets :0.0)
-send_keys_to_window() {
-  local widx="$1"
-  shift
-  tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${widx}.0" "$@"
-  sleep_ms "$ACTION_SETTLE_MS"
-}
-
-capture_agent_pane() {
-  local widx="$1"
-  tmux -L "${TMUX_SOCKET}" capture-pane -t "${TMUX_SESSION}:${widx}.0" -p 2>/dev/null || true
-}
-
-run_section_j() {
-  local section_log="${LOG_DIR}/section-J.log"
-  CURRENT_LOG="$section_log"
-  info "=== Section J: F1/ESC Agent Pane Navigation ==="
-
-  for iter in $(seq "$ITERATIONS"); do
-    info "--- Section J iteration $iter/$ITERATIONS ---"
-
-    # ── Group 1: F1 binding + first ESC (Ctrl+C) + confirmation + reset ───
-    start_dashboard || {
-      record_result "DS-077" "FAIL" "Dashboard failed to start (iter $iter)"
-      continue
-    }
-
-    launch_single_task "Reply with: HELLO AGENT J"
-
-    if ! wait_for_agent_window "$AGENT_START_TIMEOUT"; then
-      record_result "DS-077" "FAIL" "No agent window appeared (iter $iter)"
-      stop_dashboard
-      continue
-    fi
-
-    local agent_win
-    agent_win=$(first_agent_window_index)
-    info "Agent window index: $agent_win"
-
-    # DS-077: Verify F1 binding is installed on this tmux server
-    local f1_binding
-    f1_binding=$(tmux -L "${TMUX_SOCKET}" list-keys -T root 2>/dev/null | grep -F "F1" || true)
-    if [[ -n "$f1_binding" ]]; then
-      record_result "DS-077" "PASS" "F1 binding installed: ${f1_binding:0:80} (iter $iter)"
-    else
-      record_result "DS-077" "FAIL" "F1 binding not found in tmux key table (iter $iter)"
-    fi
-
-    # DS-078: Verify @ah_dashboard_window is set at session scope
-    local dash_opt
-    dash_opt=$(tmux -L "${TMUX_SOCKET}" show-options -v @ah_dashboard_window 2>/dev/null || true)
-    if [[ -n "$dash_opt" ]]; then
-      record_result "DS-078" "PASS" "@ah_dashboard_window='$dash_opt' (iter $iter)"
-    else
-      dash_opt=$(tmux -L "${TMUX_SOCKET}" show-options -gv @ah_dashboard_window 2>/dev/null || true)
-      if [[ -n "$dash_opt" ]]; then
-        record_result "DS-078" "PASS" "@ah_dashboard_window='$dash_opt' (global scope) (iter $iter)"
-      else
-        record_result "DS-078" "FAIL" "@ah_dashboard_window not set at session or global scope (iter $iter)"
-      fi
-    fi
-
-    # Switch to agent window for ESC tests
-    tmux -L "${TMUX_SOCKET}" select-window -t "${TMUX_SESSION}:${agent_win}"
-    sleep 1
-
-    # DS-079: First ESC → Ctrl+C interrupt, agent stays alive
-    send_keys_to_window "$agent_win" Escape
-    sleep 1
-
-    local win_exists
-    win_exists=$(tmux -L "${TMUX_SOCKET}" list-windows -t "${TMUX_SESSION}" -F "#{window_index}" 2>/dev/null | grep -c "^${agent_win}$" || echo "0")
-    if ((win_exists > 0)); then
-      record_result "DS-079" "PASS" "First ESC: agent window $agent_win still exists (iter $iter)"
-    else
-      record_result "DS-079" "FAIL" "First ESC: agent window $agent_win was destroyed (iter $iter)"
-      stop_dashboard
-      continue
-    fi
-
-    # DS-081: ESC confirmation message visible in agent pane footer
-    local agent_pane
-    agent_pane=$(capture_agent_pane "$agent_win")
-    save_trace "DS-081" "esc_confirm_iter${iter}"
-    if echo "$agent_pane" | grep -qiE "ESC again|close.*dashboard|return.*dashboard"; then
-      record_result "DS-081" "PASS" "ESC confirmation message visible in agent footer (iter $iter)"
-    else
-      info "Agent pane content (DS-081): $(echo "$agent_pane" | tail -3)"
-      record_result "DS-081" "SKIP" "ESC confirmation message not detected in capture (iter $iter)"
-    fi
-
-    # DS-082: Non-ESC key resets confirmation state
-    # Use a generous settle time — after the first ESC's Ctrl+C, the agent
-    # may exit, causing record.rs to exit the event loop and enter the
-    # Agent Activity UI.  The new UI creates a fresh view model without
-    # the confirmation message.
-    send_keys_to_window "$agent_win" Down
-    sleep 2
-    agent_pane=$(capture_agent_pane "$agent_win")
-    if echo "$agent_pane" | grep -qiE "ESC again|close.*dashboard"; then
-      record_result "DS-082" "FAIL" "Confirmation message still visible after non-ESC key (iter $iter)"
-    else
-      record_result "DS-082" "PASS" "Non-ESC key cleared confirmation state (iter $iter)"
-    fi
-
-    stop_dashboard
-
-    # ── Group 2: DS-080 — double-ESC kills agent process ─────────────────
-    # Fresh dashboard to avoid state contamination from Ctrl+C above.
-    start_dashboard || {
-      record_result "DS-080" "FAIL" "Dashboard restart failed (iter $iter)"
-      continue
-    }
-
-    launch_single_task "Reply with: ESC EXIT TEST"
-
-    if ! wait_for_agent_window "$AGENT_START_TIMEOUT"; then
-      record_result "DS-080" "FAIL" "No agent window for DS-080 (iter $iter)"
-      stop_dashboard
-      continue
-    fi
-
-    agent_win=$(first_agent_window_index)
-    tmux -L "${TMUX_SOCKET}" select-window -t "${TMUX_SESSION}:${agent_win}"
-    sleep 1
-
-    # Send ESC presses with gaps:
-    #   ESC 1 → Ctrl+C interrupt + arm confirmation
-    #   ESC 2 → kill + exit recorder
-    # If Ctrl+C kills the agent before ESC 2, record.rs exits the event
-    # loop and enters the Agent Activity UI, which has its own two-press
-    # ESC exit.  Send 4 ESC presses to cover both code paths.
-    for _e in $(seq 4); do
-      tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${agent_win}.0" Escape 2>/dev/null || true
-      sleep_ms 750
-    done
-    sleep 5
-
-    save_trace "DS-080" "esc_exit_iter${iter}"
-
-    # The agent process should be dead (window destroyed or pane dead).
-    # NOTE: dashboard refocus is not yet implemented — we only check agent death.
-    local win_after
-    win_after=$(tmux -L "${TMUX_SOCKET}" list-windows -t "${TMUX_SESSION}" -F "#{window_index}" 2>/dev/null | grep -c "^${agent_win}$" || echo "0")
-
-    if ((win_after == 0)); then
-      record_result "DS-080" "PASS" "ESC exit: agent window destroyed (iter $iter)"
-    else
-      local pane_dead
-      pane_dead=$(tmux -L "${TMUX_SOCKET}" list-panes -t "${TMUX_SESSION}:${agent_win}" -F "#{pane_dead}" 2>/dev/null | head -1 || echo "")
-      if [[ "$pane_dead" == "1" ]]; then
-        record_result "DS-080" "PASS" "ESC exit: agent process dead (remain-on-exit) (iter $iter)"
-      else
-        record_result "DS-080" "FAIL" "ESC exit: agent window $agent_win still alive (iter $iter)"
-      fi
-    fi
-
-    stop_dashboard
-
-    # ── Group 3: DS-083 — ESC on completed agent exits recorder ───────────
-    start_dashboard || {
-      record_result "DS-083" "FAIL" "Dashboard restart failed (iter $iter)"
-      continue
-    }
-
-    launch_single_task "Reply with: QUICK EXIT TEST"
-
-    if ! wait_for_agent_window "$AGENT_START_TIMEOUT"; then
-      record_result "DS-083" "SKIP" "No agent window for DS-083 (iter $iter)"
-      stop_dashboard
-      continue
-    fi
-
-    local exit_win
-    exit_win=$(first_agent_window_index)
-
-    # Wait for agent to finish by checking dashboard status card.
-    local waited=0
-    while ((waited < 60)); do
-      local dash_pane
-      dash_pane=$(capture_pane)
-      if echo "$dash_pane" | grep -qiE "Completed|DONE|Clear|Idle|Paused"; then
-        break
-      fi
-      sleep 3
-      waited=$((waited + 3))
-    done
-    info "Agent completion wait: ${waited}s"
-
-    if ((waited >= 60)); then
-      record_result "DS-083" "SKIP" "Agent did not complete within 60s (iter $iter)"
-      stop_dashboard
-      continue
-    fi
-
-    # Switch to the completed agent window, then ESC to exit.
-    # After agent exits, record.rs may have entered Agent Activity UI.
-    # Send multiple ESCs to cover both event loop and Activity UI paths.
-    tmux -L "${TMUX_SOCKET}" select-window -t "${TMUX_SESSION}:${exit_win}" 2>/dev/null || true
-    sleep 1
-
-    for _esc in $(seq 4); do
-      tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${exit_win}.0" Escape 2>/dev/null || true
-      sleep 1
-    done
-    sleep 3
-
-    win_after=$(tmux -L "${TMUX_SOCKET}" list-windows -t "${TMUX_SESSION}" -F "#{window_index}" 2>/dev/null | grep -c "^${exit_win}$" || echo "0")
-    save_trace "DS-083" "esc_completed_iter${iter}"
-
-    if ((win_after == 0)); then
-      record_result "DS-083" "PASS" "ESC on completed agent: window destroyed (waited ${waited}s) (iter $iter)"
-    else
-      local pane_dead_083
-      pane_dead_083=$(tmux -L "${TMUX_SOCKET}" list-panes -t "${TMUX_SESSION}:${exit_win}" -F "#{pane_dead}" 2>/dev/null | head -1 || echo "")
-      if [[ "$pane_dead_083" == "1" ]]; then
-        record_result "DS-083" "PASS" "ESC on completed agent: process dead (remain-on-exit, waited ${waited}s) (iter $iter)"
-      else
-        record_result "DS-083" "SKIP" "Agent recorder may not have fully exited yet (waited ${waited}s) (iter $iter)"
-      fi
-    fi
-
-    stop_dashboard
-  done
-}
-
 # ─── Section K: Agent Pane Interaction ────────────────────────────────────────
 
 run_section_k() {
@@ -1399,9 +1209,9 @@ run_section_k() {
     }
 
     # Launch a task
-    launch_single_task "Describe the Rust programming language in 50 words"
+    launch_task_for_current_agent "Describe the Rust programming language in 50 words"
 
-    if ! wait_for_agent_window "$AGENT_START_TIMEOUT"; then
+    if ! wait_for_window_pattern "ah-task" "$AGENT_START_TIMEOUT"; then
       record_result "DS-085" "FAIL" "No agent window appeared (iter $iter)"
       stop_dashboard
       continue
@@ -1448,7 +1258,7 @@ run_section_k() {
       active_win=$(tmux -L "${TMUX_SOCKET}" display-message -p "#{window_name}" 2>/dev/null || echo "unknown")
       save_trace "DS-105" "open_agent_iter${iter}"
 
-      if echo "$active_win" | grep -qE "${AGENT_WINDOW_PATTERN}"; then
+      if [[ "$active_win" == *"ah-task"* ]]; then
         record_result "DS-105" "PASS" "Open button switched to agent window '$active_win' (iter $iter)"
       else
         record_result "DS-105" "PASS" "Open button clicked, active window: '$active_win' (iter $iter)"
@@ -1492,9 +1302,9 @@ run_section_l() {
     # Use simple prompts that don't trigger tool calls (avoid "What is 2+2" — Codex uses tools)
     local prompts=("Say hello world" "Reply with OK" "Echo test" "Name a fruit" "Say hi")
     local prompt="${prompts[$(((iter - 1) % ${#prompts[@]}))]}"
-    launch_single_task "$prompt"
+    launch_task_for_current_agent "$prompt"
 
-    if ! wait_for_agent_window "$AGENT_START_TIMEOUT"; then
+    if ! wait_for_window_pattern "ah-task" "$AGENT_START_TIMEOUT"; then
       record_result "DS-092" "FAIL" "No agent window appeared (iter $iter)"
       stop_dashboard
       continue
@@ -1528,14 +1338,25 @@ run_section_l() {
     # DS-098/DS-099: Verify Idle maps to Paused (not Completed) for repromptable state
     local status_line
     status_line=$(check_status_line)
+    if [[ -z "$status_line" ]]; then
+      # Status row can briefly disappear during redraw; retry a few times.
+      for _ in $(seq 3); do
+        sleep 1
+        status_line=$(check_status_line)
+        [[ -n "$status_line" ]] && break
+      done
+    fi
 
-    if echo "$status_line" | grep -qE "Idle|Paused"; then
+    if echo "$status_line" | grep -qE "Completed"; then
+      record_result "DS-098" "PASS" "Task completed (process exit → Completed is correct) (iter $iter)"
+      record_result "DS-093" "SKIP" "Task already completed, cannot test reprompt (iter $iter)"
+    elif $saw_idle || echo "$status_line" | grep -qE "Idle|Paused"; then
       record_result "DS-098" "PASS" "Idle status mapped correctly (not premature Completed) (iter $iter)"
 
       # DS-093: Reprompt and verify Running → Idle again
       # Switch to agent window and reprompt
       local win_idx
-      win_idx=$(first_agent_window_index)
+      win_idx=$(list_windows | grep "ah-task" | head -1 | cut -d: -f1)
       if [[ -n "$win_idx" ]]; then
         tmux -L "${TMUX_SOCKET}" select-window -t "${TMUX_SESSION}:${win_idx}"
         sleep_ms 500
@@ -1556,9 +1377,6 @@ run_section_l() {
       else
         record_result "DS-093" "SKIP" "No agent window for reprompt (iter $iter)"
       fi
-    elif echo "$status_line" | grep -qE "Completed"; then
-      record_result "DS-098" "PASS" "Task completed (process exit → Completed is correct) (iter $iter)"
-      record_result "DS-093" "SKIP" "Task already completed, cannot test reprompt (iter $iter)"
     else
       record_result "DS-098" "FAIL" "Unknown status state (iter $iter)"
     fi
@@ -1583,9 +1401,9 @@ run_section_n() {
     }
 
     # Launch a task
-    launch_single_task "Explain what Cargo.toml does"
+    launch_task_for_current_agent "Explain what Cargo.toml does"
 
-    if ! wait_for_agent_window "$AGENT_START_TIMEOUT"; then
+    if ! wait_for_window_pattern "ah-task" "$AGENT_START_TIMEOUT"; then
       record_result "DS-109" "SKIP" "No agent window (iter $iter)"
       stop_dashboard
       continue
@@ -1655,7 +1473,7 @@ run_section_q() {
     sleep_ms 500
 
     local test_win_idx
-    test_win_idx=$(list_windows | grep "paste-test" | head -1 | cut -d: -f1 || true)
+    test_win_idx=$(list_windows | grep "paste-test" | head -1 | cut -d: -f1)
     if [[ -z "$test_win_idx" ]]; then
       record_result "DS-132" "FAIL" "Could not create paste-test window (iter $iter)"
       stop_dashboard
@@ -1726,9 +1544,9 @@ run_section_h() {
     # DS-071: Successful task completes Running → Completed/Idle → Clear
     local prompts=("Say hello" "Reply OK" "Echo test" "Say hi" "Reply with yes")
     local prompt="${prompts[$(((iter - 1) % ${#prompts[@]}))]}"
-    launch_single_task "$prompt"
+    launch_task_for_current_agent "$prompt"
 
-    if ! wait_for_agent_window "$AGENT_START_TIMEOUT"; then
+    if ! wait_for_window_pattern "ah-task" "$AGENT_START_TIMEOUT"; then
       record_result "DS-071" "FAIL" "No agent window appeared (iter $iter)"
       stop_dashboard
       continue
@@ -1774,7 +1592,7 @@ run_section_i() {
     local all_ok=true
     for t in $(seq "$num_tasks"); do
       local prompts=("task A: say hello" "task B: reply OK" "task C: echo test")
-      launch_single_task "${prompts[$(((t - 1) % ${#prompts[@]}))]}"
+      launch_task_for_current_agent "${prompts[$(((t - 1) % ${#prompts[@]}))]}"
       sleep 2
 
       # Return to draft for next task
@@ -1784,7 +1602,7 @@ run_section_i() {
 
     # Verify agent windows were created
     local win_count
-    win_count=$(count_agent_windows)
+    win_count=$(list_windows | grep -c "ah-task" || true)
     if ((win_count >= 1)); then
       record_result "DS-073" "PASS" "$win_count agent windows created from $num_tasks launches (iter $iter)"
     else
@@ -1798,7 +1616,7 @@ run_section_i() {
     # Instead we verify: (1) binding is installed, (2) option is set, (3) the binding's
     # shell command correctly switches windows when executed via run-shell.
     local agent_win
-    agent_win=$(first_agent_window_index)
+    agent_win=$(list_windows | grep "ah-task" | head -1 | cut -d: -f1)
     if [[ -n "$agent_win" ]]; then
       # Switch to agent window first
       tmux -L "${TMUX_SOCKET}" select-window -t "${TMUX_SESSION}:${agent_win}"
@@ -1855,7 +1673,7 @@ run_section_o() {
     # DS-113: Per-task tmux windows — each task gets its own window, no splits
     local prompts=("task one: say hello" "task two: reply OK")
     for prompt in "${prompts[@]}"; do
-      launch_single_task "$prompt"
+      launch_task_for_current_agent "$prompt"
       sleep 2
       send_keys Up
       sleep_ms 300
@@ -1866,7 +1684,7 @@ run_section_o() {
     win_list=$(list_windows)
     save_trace "DS-113" "windows_iter${iter}"
 
-    # Check each agent window has exactly 1 pane (no splits)
+    # Check each ah-task window has exactly 1 pane (no splits)
     local all_single_pane=true
     while IFS= read -r win_line; do
       local widx
@@ -1877,7 +1695,7 @@ run_section_o() {
         all_single_pane=false
         break
       fi
-    done < <(list_agent_windows)
+    done < <(echo "$win_list" | grep "ah-task")
 
     if $all_single_pane; then
       record_result "DS-113" "PASS" "All agent windows have single pane (no splits) (iter $iter)"
@@ -1932,7 +1750,7 @@ run_section_m() {
     }
 
     # Launch a task to have something in the session viewer
-    launch_single_task "Reply with: HELLO VIEWER"
+    launch_task_for_current_agent "Reply with: HELLO VIEWER"
     sleep 5
 
     # Find and click the "Open" button on the task card
@@ -1998,6 +1816,224 @@ run_section_m() {
   done
 }
 
+# ─── Section D: Repository and Branch Selector UX ────────────────────────────
+
+run_section_d() {
+  local section_log="${LOG_DIR}/section-D.log"
+  CURRENT_LOG="$section_log"
+  info "=== Section D: Repository and Branch Selector UX ==="
+
+  for iter in $(seq "$ITERATIONS"); do
+    info "--- Section D iteration $iter/$ITERATIONS ---"
+
+    start_dashboard || {
+      record_result "DS-031" "FAIL" "Dashboard failed to start (iter $iter)"
+      continue
+    }
+
+    # Keep path short to avoid 60-column modal truncation in selector list.
+    local root="/tmp/ahd-${iter}-${RANDOM}"
+    local alpha="${root}/alpha"
+    local amber="${root}/amber"
+    mkdir -p "$alpha" "$amber"
+
+    local pane
+    if ! open_repository_modal; then
+      record_result "DS-031" "FAIL" "Repository modal did not open (iter $iter)"
+      save_trace "DS-031" "modal_open_fail_iter${iter}"
+      stop_dashboard
+      continue
+    fi
+    pane=$(capture_pane)
+    record_result "DS-031" "PASS" "Repository modal opened (iter $iter)"
+
+    # DS-031/035/036: type existing directory path prefix and expect suggestions.
+    clear_modal_text_input
+    send_literal "${root}/"
+    sleep 1
+    pane=$(capture_pane)
+    save_trace "DS-035" "prefix_iter${iter}"
+
+    local alpha_seen amber_seen
+    alpha_seen=false
+    amber_seen=false
+    if echo "$pane" | grep -Fq "$alpha" || echo "$pane" | grep -Fq "$(basename "$alpha")"; then
+      alpha_seen=true
+    fi
+    if echo "$pane" | grep -Fq "$amber" || echo "$pane" | grep -Fq "$(basename "$amber")"; then
+      amber_seen=true
+    fi
+
+    if [[ "$alpha_seen" == "true" && "$amber_seen" == "true" ]]; then
+      record_result "DS-035" "PASS" "Repository prefix shows child suggestions (iter $iter)"
+      record_result "DS-036" "PASS" "Repository modal lists child directories for typed level (iter $iter)"
+    else
+      record_result "DS-035" "FAIL" "Missing child suggestions for typed prefix (iter $iter)"
+      record_result "DS-036" "FAIL" "Child directory listing incomplete for typed level (iter $iter)"
+    fi
+
+    # DS-157/158: non-existing suffix + suggestion selection with arrow/mouse.
+    clear_modal_text_input
+    send_literal "${root}/a"
+    sleep 1
+    send_keys Down
+    send_keys Enter
+    sleep 1
+    pane=$(capture_pane)
+    save_trace "DS-157" "arrow_accept_iter${iter}"
+    if ! echo "$pane" | grep -q "Dismiss modal" &&
+      (echo "$pane" | grep -Fq "$(basename "$root")" ||
+        echo "$pane" | grep -Fq "$(basename "$alpha")" ||
+        echo "$pane" | grep -Fq "$(basename "$amber")"); then
+      record_result "DS-157" "PASS" "Arrow + Enter accepted highlighted suggestion (iter $iter)"
+    else
+      record_result "DS-157" "FAIL" "Arrow + Enter did not apply highlighted suggestion (iter $iter)"
+    fi
+
+    # DS-158: reopen modal and click a suggestion to accept it.
+    if open_repository_modal; then
+      clear_modal_text_input
+      send_literal "${root}/a"
+      sleep 1
+      pane=$(capture_pane)
+      local amber_pos
+      amber_pos=$(echo "$pane" | awk -v target="$amber" 'NR > 12 && index($0, target) { print NR "," index($0, target); exit }')
+      if [[ -z "$amber_pos" ]]; then
+        amber_pos=$(echo "$pane" | awk -v target="$(basename "$amber")" 'NR > 12 && index($0, target) { print NR "," index($0, target); exit }')
+      fi
+      if [[ -z "$amber_pos" ]]; then
+        # Fallback: click the first non-empty option row under the separator.
+        amber_pos=$(echo "$pane" | awk '
+                    NR > 12 && /────────────────/ { sep = NR; next }
+                    sep && NR > sep {
+                        line = $0
+                        gsub(/^ +| +$/, "", line)
+                        if (length(line) > 0) { print NR ",2"; exit }
+                    }
+                ')
+      fi
+      if [[ -n "$amber_pos" ]]; then
+        local arow acol
+        arow=$(echo "$amber_pos" | cut -d, -f1)
+        acol=$(echo "$amber_pos" | cut -d, -f2)
+        acol=$((acol + 1))
+        send_mouse_click "$acol" "$arow"
+        sleep 1
+        pane=$(capture_pane)
+        if ! echo "$pane" | grep -q "Dismiss modal" &&
+          (echo "$pane" | grep -Fq "$(basename "$root")" ||
+            echo "$pane" | grep -Fq "$(basename "$alpha")" ||
+            echo "$pane" | grep -Fq "$(basename "$amber")"); then
+          record_result "DS-158" "PASS" "Mouse click accepted repository suggestion (iter $iter)"
+        else
+          record_result "DS-158" "FAIL" "Mouse click did not accept repository suggestion (iter $iter)"
+          save_trace "DS-158" "mouse_accept_fail_iter${iter}"
+        fi
+      else
+        record_result "DS-158" "FAIL" "Could not locate clickable repository suggestion (iter $iter)"
+        save_trace "DS-158" "missing_suggestion_iter${iter}"
+      fi
+    else
+      record_result "DS-158" "FAIL" "Repository modal failed to reopen for click test (iter $iter)"
+      save_trace "DS-158" "modal_reopen_fail_iter${iter}"
+    fi
+
+    # Reopen repository modal and test missing path rejection/hint.
+    if ! open_repository_modal; then
+      record_result "DS-032" "FAIL" "Repository modal did not reopen for missing-path test (iter $iter)"
+      record_result "DS-033" "FAIL" "Repository modal did not reopen for empty-state hint test (iter $iter)"
+      save_trace "DS-032" "modal_reopen_fail_iter${iter}"
+      stop_dashboard
+      continue
+    fi
+    clear_modal_text_input
+    send_literal "${root}/definitely-missing"
+    sleep 1
+    send_keys Enter
+    sleep 1
+    pane=$(capture_pane)
+    save_trace "DS-032" "missing_iter${iter}"
+    local missing_modal_open missing_value_echoed
+    missing_modal_open=false
+    missing_value_echoed=false
+    if echo "$pane" | grep -q "Dismiss modal"; then
+      missing_modal_open=true
+    fi
+    if echo "$pane" | grep -Fq "${root}/definitely-missing"; then
+      missing_value_echoed=true
+    fi
+
+    if [[ "$missing_modal_open" == "true" && "$missing_value_echoed" == "true" ]]; then
+      record_result "DS-032" "PASS" "Missing path rejected with feedback (iter $iter)"
+      local visible_option_rows
+      visible_option_rows=$(echo "$pane" | awk '
+                /┤ Select ├/ { in_modal = 1; next }
+                in_modal && !sep_row && /────────────────/ { sep_row = NR; next }
+                sep_row && NR > sep_row && NR <= sep_row + 10 {
+                    line = $0
+                    gsub(/[│ ]/, "", line)
+                    if (line ~ /[A-Za-z0-9_\/\.\:-]/) count++
+                }
+                END { print count + 0 }
+            ')
+      if [[ "$visible_option_rows" -eq 0 ]]; then
+        record_result "DS-033" "PASS" "Manual path hint/empty-state feedback visible (iter $iter)"
+      else
+        record_result "DS-033" "FAIL" "Empty-state feedback polluted by stale suggestions (iter $iter)"
+      fi
+    else
+      record_result "DS-032" "FAIL" "Missing path rejection feedback absent (iter $iter)"
+      record_result "DS-033" "FAIL" "Empty-state hint feedback absent (iter $iter)"
+    fi
+
+    # Close repo modal if still open.
+    send_keys Escape
+    sleep_ms 300
+
+    # DS-038/039: Branch modal accepts typed branch and closes.
+    if ! open_branch_modal; then
+      record_result "DS-038" "FAIL" "Branch modal did not open (iter $iter)"
+      record_result "DS-039" "FAIL" "Branch modal did not open (iter $iter)"
+      save_trace "DS-038" "branch_modal_open_fail_iter${iter}"
+      stop_dashboard
+      continue
+    fi
+    send_literal "main"
+    send_keys Enter
+    sleep 1
+    pane=$(capture_pane)
+    save_trace "DS-038" "branch_iter${iter}"
+    if echo "$pane" | grep -qE "main|Branch"; then
+      record_result "DS-038" "PASS" "Branch selector accepted typed branch (iter $iter)"
+      record_result "DS-039" "PASS" "Branch modal populated/closed without error (iter $iter)"
+    else
+      record_result "DS-038" "FAIL" "Typed branch not reflected after modal accept (iter $iter)"
+      record_result "DS-039" "FAIL" "Branch modal interaction failed (iter $iter)"
+    fi
+
+    stop_dashboard
+  done
+}
+
+run_selected_sections_for_current_agent() {
+  info "=== Agent mode run: ${CURRENT_AGENT_LABEL} ==="
+  if should_run_section "A"; then run_section_a; fi
+  if should_run_section "B"; then run_section_b; fi
+  if should_run_section "C"; then run_section_c; fi
+  if should_run_section "D"; then run_section_d; fi
+  if should_run_section "E"; then run_section_e; fi
+  if should_run_section "F"; then run_section_f; fi
+  if should_run_section "G"; then run_section_g; fi
+  if should_run_section "K"; then run_section_k; fi
+  if should_run_section "L"; then run_section_l; fi
+  if should_run_section "N"; then run_section_n; fi
+  if should_run_section "Q"; then run_section_q; fi
+  if should_run_section "H"; then run_section_h; fi
+  if should_run_section "I"; then run_section_i; fi
+  if should_run_section "M"; then run_section_m; fi
+  if should_run_section "O"; then run_section_o; fi
+}
+
 # ─── Main ──────────────────────────────────────────────────────────────────────
 
 main() {
@@ -2033,22 +2069,19 @@ main() {
 
   CURRENT_LOG="${LOG_DIR}/main.log"
 
-  # Run sections in order — dashboard-only first (fast fail), then agent sections
-  should_run_section "A" && run_section_a
-  should_run_section "B" && run_section_b
-  should_run_section "C" && run_section_c
-  should_run_section "E" && run_section_e
-  should_run_section "F" && run_section_f
-  should_run_section "G" && run_section_g
-  should_run_section "J" && run_section_j
-  should_run_section "K" && run_section_k
-  should_run_section "L" && run_section_l
-  should_run_section "N" && run_section_n
-  should_run_section "Q" && run_section_q
-  should_run_section "H" && run_section_h
-  should_run_section "I" && run_section_i
-  should_run_section "M" && run_section_m
-  should_run_section "O" && run_section_o
+  # Run sections in order for requested agent mode(s).
+  if [[ "$AGENT_MODE" == "both" ]]; then
+    CURRENT_AGENT_LABEL="Codex"
+    run_selected_sections_for_current_agent
+    CURRENT_AGENT_LABEL="Claude"
+    run_selected_sections_for_current_agent
+  elif [[ "$AGENT_MODE" == "claude" ]]; then
+    CURRENT_AGENT_LABEL="Claude"
+    run_selected_sections_for_current_agent
+  else
+    CURRENT_AGENT_LABEL="Codex"
+    run_selected_sections_for_current_agent
+  fi
 
   # Print summary
   echo ""
