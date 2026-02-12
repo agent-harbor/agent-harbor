@@ -105,6 +105,11 @@ pub async fn run_dashboard(deps: TuiDependencies) -> Result<(), Box<dyn std::err
         }
     });
 
+    // Tick counter for periodic forced full redraws. Every ~5 seconds (312 ticks
+    // at 16ms) we force a full clear+redraw cycle to flush any accumulated terminal
+    // drift (e.g. from tmux reattach, startup race, or external writes to stdout).
+    let mut tick_count: u32 = 0;
+
     // Main event loop
     loop {
         // Check if we should exit due to interrupt signal
@@ -398,6 +403,13 @@ pub async fn run_dashboard(deps: TuiDependencies) -> Result<(), Box<dyn std::err
                     error!("Failed to sync mouse capture setting: {}", error);
                 }
 
+                // Periodic forced full redraw every ~5 seconds to flush stale cells
+                tick_count = tick_count.wrapping_add(1);
+                if tick_count.is_multiple_of(312) {
+                    view_model.needs_full_clear = true;
+                    view_model.needs_redraw = true;
+                }
+
                 if view_model.take_exit_request() {
                     break;
                 }
@@ -450,36 +462,53 @@ fn refresh_ui(
     view_model.process_pending_task_events();
     view_model.update_footer();
 
-    // Clear terminal buffer completely if needed (e.g., after closing modal).
-    // Wrap in a synchronized update so the blank frame is never visible to the
-    // terminal / tmux — without this, the clear can produce a visible flash
-    // that tmux may render as artifacts.
-    if view_model.needs_full_clear {
-        crossterm::execute!(std::io::stdout(), BeginSynchronizedUpdate)?;
-        terminal.clear()?;
-        crossterm::execute!(std::io::stdout(), EndSynchronizedUpdate)?;
-        view_model.needs_full_clear = false;
+    // Macro to draw a frame and sync cursor style, avoiding closure lifetime
+    // issues caused by `terminal.draw(|frame| ...)` capturing references.
+    macro_rules! draw_and_sync_cursor {
+        ($terminal:expr, $vm:expr, $vc:expr, $hr:expr, $theme:expr) => {{
+            let draw_result = $terminal.draw(|frame| {
+                let size = frame.area();
+                view::render(frame, $vm, $vc, $hr, $theme);
+                modals::render_modals(frame, $vm, size, $theme, $hr);
+            });
+            // Sync cursor style *after* terminal.draw() to avoid writing raw
+            // escape sequences to stdout while ratatui builds its back buffer.
+            // Doing so inside the draw closure would bypass the double-buffer
+            // diff mechanism and inject cursor-style escapes mid-frame.
+            // We keep this inside the synchronized update window so the cursor
+            // style change is atomic with the frame update.
+            $vc.sync_cursor_style($vm.cursor_style).unwrap_or_else(|e| {
+                warn!("Failed to sync cursor style: {}", e);
+            });
+            draw_result
+        }};
     }
 
-    if view_model.needs_redraw {
-        // Wrap the frame update in DEC Synchronized Output (CSI ?2026h / ?2026l)
-        // so that tmux treats the entire draw as an atomic operation, preventing
-        // partial-frame rendering (screen tearing / visual artifacts).
+    if view_model.needs_full_clear {
+        // Invalidate ratatui's diff state by swapping buffers, which resets the
+        // comparison buffer to all-default cells. The next draw() will diff the
+        // freshly-rendered frame against these defaults, forcing every non-default
+        // cell to be rewritten — effectively a full redraw.
+        //
+        // Unlike terminal.clear() which sends CSI 2J (visible screen flash),
+        // swap_buffers() only touches ratatui's internal double buffers without
+        // writing anything to the terminal. This eliminates the flicker that
+        // terminal.clear() caused, especially in tmux.
+        terminal.swap_buffers();
         crossterm::execute!(std::io::stdout(), BeginSynchronizedUpdate)?;
-        let draw_result = terminal.draw(|frame| {
-            let size = frame.area();
-            view::render(frame, view_model, view_cache, hit_registry, theme);
-            modals::render_modals(frame, view_model, size, theme, hit_registry);
-        });
-        // Sync cursor style *after* terminal.draw() to avoid writing raw escape
-        // sequences to stdout while ratatui builds its back buffer. Doing so
-        // inside the draw closure would bypass the double-buffer diff mechanism
-        // and inject cursor-style escapes mid-frame, causing garbled output.
-        // We keep this inside the synchronized update window so the cursor style
-        // change is atomic with the frame update.
-        view_cache.sync_cursor_style(view_model.cursor_style).unwrap_or_else(|e| {
-            warn!("Failed to sync cursor style: {}", e);
-        });
+        let draw_result =
+            draw_and_sync_cursor!(terminal, view_model, view_cache, hit_registry, theme);
+        crossterm::execute!(std::io::stdout(), EndSynchronizedUpdate)?;
+        draw_result?;
+        view_model.needs_full_clear = false;
+        view_model.needs_redraw = false;
+    } else if view_model.needs_redraw {
+        // Wrap the frame update in DEC Synchronized Output so that tmux treats
+        // the entire draw as an atomic operation, preventing partial-frame
+        // rendering (screen tearing / visual artifacts).
+        crossterm::execute!(std::io::stdout(), BeginSynchronizedUpdate)?;
+        let draw_result =
+            draw_and_sync_cursor!(terminal, view_model, view_cache, hit_registry, theme);
         crossterm::execute!(std::io::stdout(), EndSynchronizedUpdate)?;
         draw_result?;
         view_model.needs_redraw = false;

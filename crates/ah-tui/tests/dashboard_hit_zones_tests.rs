@@ -4,6 +4,7 @@
 //! Hit-test regression tests for dashboard task cards.
 
 mod common;
+mod support;
 
 use std::io::Write;
 use std::sync::{Arc, Mutex};
@@ -18,6 +19,7 @@ use ah_tui::view_model::task_execution::{
 use ah_tui::view_model::{DashboardFocusState, MouseAction, ViewModel};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
+use support::dashboard_render::{DASHBOARD_VIEWPORTS, render_dashboard_buffer};
 
 fn make_agent_choice() -> AgentChoice {
     AgentChoice {
@@ -436,4 +438,109 @@ fn completed_task_cards_register_clear_actions() {
         "expected hit-test to return DeleteTask; log={}",
         common::format_log_hint(&log_path, &mut log)
     );
+}
+
+/// Regression test: the filter bar separator line must fill **exactly**
+/// `area.width` cells.  A previous off-by-one in the trailing separator
+/// ("───" instead of "──") caused the line to be 1 cell wider than the
+/// viewport, which ratatui silently truncated — leaving the last column
+/// as a stale/empty cell that manifested as visual artifacts on wide
+/// terminals.
+///
+/// We render at every standard dashboard viewport width and check the row
+/// containing the "Existing Tasks" label.  Every cell in that row must be
+/// non-empty (i.e. not the default space-with-no-style that ratatui uses
+/// for cells that were never written to).
+#[test]
+fn filter_bar_fills_full_width_at_all_viewports() {
+    let (mut log, log_path) =
+        common::create_test_log("filter_bar_fills_full_width_at_all_viewports");
+
+    let theme = Theme::default();
+
+    for &(width, height) in DASHBOARD_VIEWPORTS {
+        let mut vm = common::build_view_model();
+        // Focus on existing tasks so the filter bar is rendered and drafts
+        // are collapsed, giving the filter bar its full-width layout.
+        vm.change_focus(DashboardFocusState::ExistingTask(0));
+
+        let buffer = render_dashboard_buffer(&mut vm, width, height, &theme);
+
+        // Find the row containing "Existing Tasks" by scanning for the text.
+        let mut filter_row: Option<u16> = None;
+        'outer: for y in 0..buffer.area().height {
+            for x in 0..buffer.area().width.saturating_sub(8) {
+                // Collect a short window of symbols starting at (x, y).
+                let snippet: String = (x..x + 8)
+                    .filter_map(|cx| buffer.cell((cx, y)).map(|c| c.symbol().to_string()))
+                    .collect();
+                if snippet.contains("Existing") {
+                    filter_row = Some(y);
+                    break 'outer;
+                }
+            }
+            // Also check for the separator characters used in the filter bar
+            // in case "Existing Tasks" is truncated at very narrow widths.
+            let first_cell = buffer.cell((0, y)).map(|c| c.symbol().to_string());
+            let second_cell = buffer.cell((1, y)).map(|c| c.symbol().to_string());
+            if first_cell.as_deref() == Some("─") && second_cell.as_deref() == Some("─") {
+                // Heuristic: row starts with "──" (the leading separator).
+                // Verify it also contains "┤" to distinguish from other borders.
+                let has_bracket: bool = (0..buffer.area().width)
+                    .any(|cx| buffer.cell((cx, y)).map(|c| c.symbol()) == Some("┤"));
+                if has_bracket {
+                    filter_row = Some(y);
+                    break;
+                }
+            }
+        }
+
+        let Some(row) = filter_row else {
+            writeln!(
+                log,
+                "viewport {}x{}: filter bar row not found (skipped)",
+                width, height
+            )
+            .ok();
+            continue;
+        };
+
+        writeln!(
+            log,
+            "viewport {}x{}: filter bar at row {}",
+            width, height, row
+        )
+        .ok();
+
+        // Check that every cell in this row has been written to.  ratatui's
+        // default cell has symbol " " with Style::default() (no fg/bg set).
+        // The filter bar writes styled content to every cell, so any cell
+        // that still has the default style AND is a plain space indicates an
+        // unwritten cell — i.e. the line was too short.
+        let mut unwritten_cells = Vec::new();
+        for x in 0..width {
+            let cell = buffer.cell((x, row)).expect("cell in bounds");
+            let is_default_style = cell.fg == ratatui::style::Color::Reset
+                && cell.bg == ratatui::style::Color::Reset
+                && cell.underline_color == ratatui::style::Color::Reset
+                && cell.modifier == ratatui::style::Modifier::empty();
+            if cell.symbol() == " " && is_default_style {
+                unwritten_cells.push(x);
+            }
+        }
+
+        writeln!(log, "  unwritten cells: {:?}", unwritten_cells).ok();
+
+        let log_hint = common::format_log_hint(&log_path, &mut log);
+        assert!(
+            unwritten_cells.is_empty(),
+            "filter bar row at viewport {}x{} has {} unwritten cell(s) at columns {:?} — \
+             the line is shorter than area.width; log={}",
+            width,
+            height,
+            unwritten_cells.len(),
+            unwritten_cells,
+            log_hint,
+        );
+    }
 }
