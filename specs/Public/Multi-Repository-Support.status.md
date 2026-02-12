@@ -299,7 +299,7 @@ This status document tracks the implementation of multi-repository support in Ag
 
 - [x] Implement `ah repo list` command
   - [x] Add flags: `--local`, `--provider`, `--json`, `--compact`
-  - [x] Implement table formatting using comfy-table
+  - [x] Implement table formatting using custom GridTable with ratatui styling
   - [x] Add filtering (by provider, local-only, search query)
   - [x] Add sorting (by name, path, last-accessed)
   - [x] Support pagination for large lists (via sorting and display)
@@ -338,7 +338,8 @@ This status document tracks the implementation of multi-repository support in Ag
 - Integrated with RepositoryRegistry from ah-core for all operations
 - Uses LocalProvider from ah-repo-providers for scanning
 - All commands support `--json` flag for machine-readable output
-- Table formatting uses comfy-table with icons and colored state indicators
+- Table formatting uses custom GridTable with Unicode box-drawing characters and ratatui styling
+- Icons: `✔` clean, ``dirty (Nerd Font),`!`inaccessible,`?` unknown
 - Zero clippy warnings
 
 #### Milestone 3.2: Shell Completions

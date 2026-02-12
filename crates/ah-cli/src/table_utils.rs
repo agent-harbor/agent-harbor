@@ -102,6 +102,8 @@ pub struct GridTable {
     rows: Vec<Vec<StyledCell>>,
     /// Style for the header row.
     header_style: Style,
+    /// Whether to render in compact mode (no borders/grid).
+    compact: bool,
 }
 
 impl GridTable {
@@ -112,7 +114,14 @@ impl GridTable {
             headers: Vec::new(),
             rows: Vec::new(),
             header_style: Style::default().add_modifier(Modifier::BOLD),
+            compact: false,
         }
+    }
+
+    /// Enable compact mode (no borders, no grid lines, minimal spacing).
+    pub fn compact(mut self, compact: bool) -> Self {
+        self.compact = compact;
+        self
     }
 
     /// Set the table title (displayed in the top border).
@@ -167,10 +176,14 @@ impl GridTable {
         }
 
         // Get terminal width and calculate available space
-        // Account for: left border (1) + column separators (num_cols - 1) + right border (1) + padding (2 per col)
         let terminal_width = get_terminal_width() as usize;
-        let border_overhead = 1 + (num_cols - 1) + 1; // │col│col│col│
-        let padding_overhead = num_cols * 2; // 1 space padding on each side of content
+        let (border_overhead, padding_overhead) = if self.compact {
+            // Compact mode: no borders, just 2 spaces between columns
+            (0, (num_cols - 1) * 2) // 2 spaces between each column
+        } else {
+            // Grid mode: left border (1) + column separators (num_cols - 1) + right border (1) + padding (2 per col)
+            (1 + (num_cols - 1) + 1, num_cols * 2) // │col│col│col│
+        };
         let available = terminal_width.saturating_sub(border_overhead + padding_overhead);
 
         // Calculate total minimum width needed
@@ -198,33 +211,51 @@ impl GridTable {
         let col_widths = self.calculate_column_widths();
         let mut output = String::new();
 
-        // Top border with optional title
-        output.push_str(&self.render_top_border(&col_widths));
-        output.push('\n');
-
-        // Header row
-        output.push_str(&self.render_row(&self.headers, &col_widths, Some(self.header_style)));
-        output.push('\n');
-
-        // Header separator (thicker line under header)
-        output.push_str(&self.render_separator(&col_widths, true));
-        output.push('\n');
-
-        // Data rows with separators
-        for (i, row) in self.rows.iter().enumerate() {
-            output.push_str(&self.render_row(row, &col_widths, None));
+        if self.compact {
+            // Compact mode: no borders, just content with spacing
+            // Header row (bold)
+            output.push_str(&self.render_compact_row(
+                &self.headers,
+                &col_widths,
+                Some(self.header_style),
+            ));
             output.push('\n');
 
-            // Add separator between rows (but not after the last row)
-            if i < self.rows.len() - 1 {
-                output.push_str(&self.render_separator(&col_widths, false));
+            // Data rows
+            for row in &self.rows {
+                output.push_str(&self.render_compact_row(row, &col_widths, None));
                 output.push('\n');
             }
-        }
+        } else {
+            // Grid mode: full borders
+            // Top border with optional title
+            output.push_str(&self.render_top_border(&col_widths));
+            output.push('\n');
 
-        // Bottom border
-        output.push_str(&self.render_bottom_border(&col_widths));
-        output.push('\n');
+            // Header row
+            output.push_str(&self.render_row(&self.headers, &col_widths, Some(self.header_style)));
+            output.push('\n');
+
+            // Header separator (thicker line under header)
+            output.push_str(&self.render_separator(&col_widths, true));
+            output.push('\n');
+
+            // Data rows with separators
+            for (i, row) in self.rows.iter().enumerate() {
+                output.push_str(&self.render_row(row, &col_widths, None));
+                output.push('\n');
+
+                // Add separator between rows (but not after the last row)
+                if i < self.rows.len() - 1 {
+                    output.push_str(&self.render_separator(&col_widths, false));
+                    output.push('\n');
+                }
+            }
+
+            // Bottom border
+            output.push_str(&self.render_bottom_border(&col_widths));
+            output.push('\n');
+        }
 
         output
     }
@@ -239,10 +270,16 @@ impl GridTable {
             col_widths.iter().map(|w| w + 2).sum::<usize>() + col_widths.len() - 1;
 
         if let Some(title) = &self.title {
-            // Title format: ─Title─────────
-            let title_display_width = title.width();
-            if title_display_width + 2 <= inner_width {
-                line.push_str(title);
+            // Title format: ┌─ Title ─────────  (bold, with ─ space before and space ─ after)
+            let title_with_padding = format!(" {} ", title);
+            // Account for the leading ─ in the width calculation
+            let title_display_width = 1 + title_with_padding.width(); // 1 for leading ─
+            if title_display_width <= inner_width {
+                // Leading horizontal line before title
+                line.push_str(box_chars::HORIZONTAL);
+                // Apply bold styling to the title
+                let styled_title = format!("\x1b[1m{}\x1b[0m", title_with_padding);
+                line.push_str(&styled_title);
                 let _remaining = inner_width - title_display_width;
                 // Fill rest with horizontal lines and column markers
                 let mut pos = title_display_width;
@@ -343,6 +380,45 @@ impl GridTable {
             line.push(' ');
 
             line.push_str(box_chars::VERTICAL);
+        }
+
+        line
+    }
+
+    /// Render a single row of cells in compact mode (no borders).
+    fn render_compact_row(
+        &self,
+        cells: &[StyledCell],
+        col_widths: &[usize],
+        override_style: Option<Style>,
+    ) -> String {
+        let mut line = String::new();
+
+        for (i, width) in col_widths.iter().enumerate() {
+            let cell = cells.get(i);
+            let content = cell.map(|c| c.content.as_str()).unwrap_or("");
+            let style = override_style.or_else(|| cell.map(|c| c.style)).unwrap_or_default();
+
+            // Truncate content if needed (accounting for display width)
+            let display_width = content.width();
+            let truncated = if display_width > *width {
+                truncate_to_width(content, width.saturating_sub(1)) + "…"
+            } else {
+                content.to_string()
+            };
+
+            // Pad content to column width
+            let padding_needed = width.saturating_sub(truncated.width());
+            let padded = format!("{}{}", truncated, " ".repeat(padding_needed));
+
+            // Apply style
+            let styled = apply_style(&padded, &style);
+            line.push_str(&styled);
+
+            // Add spacing between columns (but not after the last one)
+            if i < col_widths.len() - 1 {
+                line.push_str("  ");
+            }
         }
 
         line

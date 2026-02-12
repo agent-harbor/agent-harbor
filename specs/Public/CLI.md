@@ -718,14 +718,14 @@ ah repo list [OPTIONS]
 
 DESCRIPTION
   List repositories from the local catalog. Shows repository name, path, current branch,
-  state (dirty/healthy), and VCS type in a formatted table.
+  state (dirty/clean), and VCS type in a formatted table.
 
 OPTIONS
   --local               Only show repositories discovered via local filesystem scanning
   --provider <NAME>     Filter by provider name (e.g., 'local')
   --search <QUERY>      Filter by repository name or path (case-insensitive substring match)
   --sort <FIELD>        Sort by: name, path, or last-accessed (default: name)
-  --compact             Compact output format (less visual spacing)
+  --compact             Compact output format (no borders, minimal columns)
   --json                Output as JSON for automation
 
 EXAMPLES
@@ -736,8 +736,10 @@ EXAMPLES
 
 The list shows repositories with visual indicators:
 
-- "\u{F448}" (dirty) - Repository has uncommitted changes // Nerd Font sync icon `nf-oct-pencil`
-- 🌐 (healthy) - Repository is clean
+- `✔` (clean) - Repository has no uncommitted changes (green)
+- `` (dirty) - Repository has uncommitted changes (yellow, Nerd Font sync icon)
+- `!` (inaccessible) - Repository cannot be accessed (red)
+- `?` (unknown) - Repository state cannot be determined (dim)
 
 #### ah repo scan
 
@@ -853,6 +855,7 @@ OPTIONS
   --merged                        Show only branches merged into the default branch
   --stale [DAYS]                  Show only stale branches (default: 30 days)
   --sort <FIELD>                  Sort by: name, date, or state (default: name)
+  --compact                       Compact output format (no borders, minimal columns)
   --json                          Output as JSON for automation
 
 EXAMPLES

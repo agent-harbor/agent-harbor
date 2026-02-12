@@ -300,7 +300,7 @@ fn print_repositories_table(repos: &[RepositoryInfo], compact: bool) -> Result<(
 
     // Build the grid table with headers
     let mut table = if compact {
-        GridTable::new().title("Repositories").headers(vec!["Name", "Path", "Branch"])
+        GridTable::new().compact(true).headers(vec!["Name", "Path", "Branch"])
     } else {
         GridTable::new()
             .title("Repositories")
@@ -345,9 +345,9 @@ fn print_repositories_table(repos: &[RepositoryInfo], compact: bool) -> Result<(
 fn get_repo_icon(repo: &RepositoryInfo) -> &'static str {
     match repo.state {
         RepositoryState::Healthy => "✔",
-        RepositoryState::Inaccessible => "⚠️",
+        RepositoryState::Inaccessible => "!",
         RepositoryState::Dirty => "\u{F448}", // Nerd Font sync icon `nf-oct-pencil`
-        RepositoryState::Unknown => "❓",
+        RepositoryState::Unknown => "?",
     }
 }
 
