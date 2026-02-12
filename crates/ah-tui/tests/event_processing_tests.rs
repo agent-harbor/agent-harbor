@@ -136,6 +136,7 @@ mod event_processing_tests {
             stopped_at: None,
             estimated_input_tokens: 0,
             estimated_output_tokens: 0,
+            collapsed_winner_session_id: None,
         };
 
         vm.task_cards.push(std::sync::Arc::new(std::sync::Mutex::new(test_card)));
