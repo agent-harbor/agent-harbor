@@ -32,7 +32,10 @@ use ah_mux::WezTermMultiplexer;
 use ah_mux::WindowsTerminalMultiplexer;
 #[cfg(feature = "zellij")]
 use ah_mux::ZellijMultiplexer;
-use ah_mux::{TmuxMultiplexer, detection::TerminalEnvironment};
+use ah_mux::{
+    TmuxMultiplexer,
+    detection::{TerminalEmulator, TerminalEnvironment, TerminalMultiplexer},
+};
 use ah_mux_core::Multiplexer;
 use std::sync::Arc;
 
@@ -135,82 +138,82 @@ pub fn determine_multiplexer_choice(terminal_envs: &[TerminalEnvironment]) -> Mu
     for env in terminal_envs.iter().rev() {
         match env {
             // True multiplexers - these manage multiple panes/windows
-            TerminalEnvironment::Tmux => {
+            TerminalEnvironment::Multiplexer(TerminalMultiplexer::Tmux) => {
                 return MultiplexerChoice::InSupportedMultiplexer(MultiplexerType::Tmux);
             }
             #[cfg(feature = "zellij")]
-            TerminalEnvironment::Zellij => {
+            TerminalEnvironment::Multiplexer(TerminalMultiplexer::Zellij) => {
                 return MultiplexerChoice::InSupportedMultiplexer(MultiplexerType::Zellij);
             }
             #[cfg(feature = "screen")]
-            TerminalEnvironment::Screen => {
+            TerminalEnvironment::Multiplexer(TerminalMultiplexer::Screen) => {
                 return MultiplexerChoice::InSupportedMultiplexer(MultiplexerType::Screen);
             }
 
             // Terminal emulators that can act as multiplexers
             #[cfg(feature = "kitty")]
-            TerminalEnvironment::Kitty => {
+            TerminalEnvironment::Emulator(TerminalEmulator::Kitty) => {
                 return MultiplexerChoice::InSupportedMultiplexer(MultiplexerType::Kitty);
             }
             #[cfg(feature = "wezterm")]
-            TerminalEnvironment::WezTerm => {
+            TerminalEnvironment::Emulator(TerminalEmulator::WezTerm) => {
                 return MultiplexerChoice::InSupportedMultiplexer(MultiplexerType::WezTerm);
             }
             // iTerm2 requires both its feature flag and macOS; combined cfg for consistency.
             #[cfg(all(feature = "iterm2", target_os = "macos"))]
-            TerminalEnvironment::ITerm2 => {
+            TerminalEnvironment::Emulator(TerminalEmulator::ITerm2) => {
                 return MultiplexerChoice::InSupportedMultiplexer(MultiplexerType::ITerm2);
             }
             #[cfg(all(feature = "tilix", target_os = "linux"))]
-            TerminalEnvironment::Tilix => {
+            TerminalEnvironment::Emulator(TerminalEmulator::Tilix) => {
                 return MultiplexerChoice::InSupportedMultiplexer(MultiplexerType::Tilix);
             }
             #[cfg(feature = "windows-terminal")]
-            TerminalEnvironment::WindowsTerminal => {
+            TerminalEnvironment::Emulator(TerminalEmulator::WindowsTerminal) => {
                 return MultiplexerChoice::InSupportedMultiplexer(MultiplexerType::WindowsTerminal);
             }
             #[cfg(feature = "ghostty")]
-            TerminalEnvironment::Ghostty => {
+            TerminalEnvironment::Emulator(TerminalEmulator::Ghostty) => {
                 return MultiplexerChoice::InSupportedMultiplexer(MultiplexerType::Ghostty);
             }
 
             // Editors with terminal support
             #[cfg(feature = "vim")]
-            TerminalEnvironment::Vim => {
+            TerminalEnvironment::Emulator(TerminalEmulator::Vim) => {
                 return MultiplexerChoice::InSupportedMultiplexer(MultiplexerType::Vim);
             }
             #[cfg(feature = "neovim")]
-            TerminalEnvironment::Neovim => {
+            TerminalEnvironment::Emulator(TerminalEmulator::Neovim) => {
                 return MultiplexerChoice::InSupportedMultiplexer(MultiplexerType::Neovim);
             }
             #[cfg(feature = "emacs")]
-            TerminalEnvironment::Emacs => {
+            TerminalEnvironment::Emulator(TerminalEmulator::Emacs) => {
                 return MultiplexerChoice::InSupportedMultiplexer(MultiplexerType::Emacs);
             }
 
             // Unsupported environments - continue checking for nested supported ones
             #[cfg(not(feature = "zellij"))]
-            TerminalEnvironment::Zellij => {} // Continue checking
+            TerminalEnvironment::Multiplexer(TerminalMultiplexer::Zellij) => {} // Continue checking
             #[cfg(not(feature = "screen"))]
-            TerminalEnvironment::Screen => {} // Continue checking
+            TerminalEnvironment::Multiplexer(TerminalMultiplexer::Screen) => {} // Continue checking
             #[cfg(not(feature = "kitty"))]
-            TerminalEnvironment::Kitty => {} // Continue checking
+            TerminalEnvironment::Emulator(TerminalEmulator::Kitty) => {} // Continue checking
             #[cfg(not(feature = "wezterm"))]
-            TerminalEnvironment::WezTerm => {} // Continue checking
+            TerminalEnvironment::Emulator(TerminalEmulator::WezTerm) => {} // Continue checking
             #[cfg(not(all(feature = "iterm2", target_os = "macos")))]
-            TerminalEnvironment::ITerm2 => {} // Continue checking (feature or OS not enabled)
+            TerminalEnvironment::Emulator(TerminalEmulator::ITerm2) => {} // Continue checking (feature or OS not enabled)
             #[cfg(not(all(feature = "tilix", target_os = "linux")))]
-            TerminalEnvironment::Tilix => {} // Continue checking
+            TerminalEnvironment::Emulator(TerminalEmulator::Tilix) => {} // Continue checking
             #[cfg(not(feature = "windows-terminal"))]
-            TerminalEnvironment::WindowsTerminal => {} // Continue checking
+            TerminalEnvironment::Emulator(TerminalEmulator::WindowsTerminal) => {} // Continue checking
             #[cfg(not(feature = "ghostty"))]
-            TerminalEnvironment::Ghostty => {} // Continue checking
+            TerminalEnvironment::Emulator(TerminalEmulator::Ghostty) => {} // Continue checking
             #[cfg(not(feature = "vim"))]
-            TerminalEnvironment::Vim => {} // Continue checking
+            TerminalEnvironment::Emulator(TerminalEmulator::Vim) => {} // Continue checking
             #[cfg(not(feature = "neovim"))]
-            TerminalEnvironment::Neovim => {} // Continue checking
+            TerminalEnvironment::Emulator(TerminalEmulator::Neovim) => {} // Continue checking
             #[cfg(not(feature = "emacs"))]
-            TerminalEnvironment::Emacs => {} // Continue checking
+            TerminalEnvironment::Emulator(TerminalEmulator::Emacs) => {} // Continue checking
         }
     }
 
@@ -758,19 +761,19 @@ mod tests {
     /// Test that environment detection correctly maps to multiplexer types
     #[test]
     fn test_environment_detection_mapping() {
-        use ah_mux::detection::TerminalEnvironment;
+        use ah_mux::detection::{TerminalEmulator, TerminalMultiplexer};
 
         // Test that each terminal environment maps to the correct multiplexer type
         let test_cases = vec![
-            (vec![TerminalEnvironment::Tmux], "Tmux"),
+            (vec![TerminalMultiplexer::Tmux.into()], "Tmux"),
             #[cfg(feature = "kitty")]
-            (vec![TerminalEnvironment::Kitty], "Kitty"),
+            (vec![TerminalEmulator::Kitty.into()], "Kitty"),
             #[cfg(feature = "wezterm")]
-            (vec![TerminalEnvironment::WezTerm], "WezTerm"),
+            (vec![TerminalEmulator::WezTerm.into()], "WezTerm"),
             #[cfg(feature = "zellij")]
-            (vec![TerminalEnvironment::Zellij], "Zellij"),
+            (vec![TerminalMultiplexer::Zellij.into()], "Zellij"),
             #[cfg(feature = "screen")]
-            (vec![TerminalEnvironment::Screen], "Screen"),
+            (vec![TerminalMultiplexer::Screen.into()], "Screen"),
         ];
 
         for (envs, _expected_name) in test_cases {
@@ -798,15 +801,15 @@ mod tests {
     /// Test that nested environments preserve innermost multiplexer
     #[test]
     fn test_nested_environment_detection() {
-        use ah_mux::detection::TerminalEnvironment;
+        use ah_mux::detection::{TerminalEmulator, TerminalMultiplexer};
 
         // Test nested environments: outermost to innermost
         // Should select the innermost supported multiplexer
         #[cfg(feature = "kitty")]
         {
             let envs = vec![
-                TerminalEnvironment::Kitty, // outer
-                TerminalEnvironment::Tmux,  // inner (should be selected)
+                TerminalEmulator::Kitty.into(),   // outer
+                TerminalMultiplexer::Tmux.into(), // inner (should be selected)
             ];
             let choice = determine_multiplexer_choice(&envs);
             match choice {
@@ -821,7 +824,7 @@ mod tests {
 
         // Test that unsupported outer layers are skipped
         let envs = vec![
-            TerminalEnvironment::Tmux, // inner (should be selected)
+            TerminalMultiplexer::Tmux.into(), // inner (should be selected)
         ];
         let choice = determine_multiplexer_choice(&envs);
         match choice {
