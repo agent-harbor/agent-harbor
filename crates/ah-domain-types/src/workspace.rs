@@ -10,13 +10,14 @@
 //!
 //! # Dev Mode vs Production
 //!
-//! In **production**, the daemon uses well-known system paths that are shared
-//! across all workspaces (e.g., `/run/user/{uid}/agentfsd/ah-fs-snapshots-daemon`).
+//! In **production**, a single daemon instance handles all workspaces on the machine,
+//! using well-known system paths (e.g., `/run/user/{uid}/agentfsd/ah-fs-snapshots-daemon`).
 //!
 //! In **dev mode** (enabled via `AH_DEV_MODE=1` environment variable), paths are
-//! isolated per git worktree to allow concurrent development across multiple
-//! worktrees without conflicts. The worktree identifier uses the format:
-//! `{innermost_directory}_{hash}` (e.g., `release-management_583df8bb`).
+//! isolated per git worktree. This is necessary because different worktrees may
+//! contain incompatible modifications to the daemon, and we want to avoid
+//! cross-contamination between test runs. The worktree identifier uses the format:
+//! `{dirname}-{hash}` (e.g., `release-management-583df8bb`).
 //!
 //! # Environment Variables
 //!

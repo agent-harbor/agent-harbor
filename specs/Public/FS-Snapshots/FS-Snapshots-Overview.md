@@ -207,6 +207,57 @@ Rationale: Using `~/.cache/ah/` rather than `/tmp` ensures:
 
 On systems where `~/.cache` is unavailable, providers fall back to platform-appropriate alternatives (e.g., `~/Library/Caches/ah/` on macOS).
 
+### Daemon Architecture and Runtime Paths
+
+The `ah-fs-snapshots-daemon` is a privileged helper process that manages filesystem operations requiring elevated permissions (ZFS/Btrfs snapshots, FUSE mounts). The daemon is **required on Linux and macOS** but **not needed on Windows**.
+
+| Platform | Daemon Required | Communication | Purpose                                         |
+| -------- | --------------- | ------------- | ----------------------------------------------- |
+| Linux    | Yes             | Unix socket   | ZFS/Btrfs operations (sudo), AgentFS FUSE mount |
+| macOS    | Yes             | Unix socket   | AgentFS interpose mode, sandbox launch helper   |
+| Windows  | No              | Direct ioctl  | WinFSP handles filesystem directly via ioctl    |
+
+#### Platform-Specific Socket and Mount Paths
+
+**Linux:**
+
+- Daemon socket: `$XDG_RUNTIME_DIR/agentfsd/{workspace-id}/ah-fs-snapshots-daemon`
+  - Default: `/run/user/{uid}/agentfsd/{workspace-id}/ah-fs-snapshots-daemon`
+- FUSE mount: `$XDG_RUNTIME_DIR/agentfs-{workspace-id}`
+  - Default: `/run/user/{uid}/agentfs-{workspace-id}`
+
+**macOS:**
+
+- Daemon socket: `~/Library/Caches/agent-harbor/run/agentfsd/{workspace-id}/ah-fs-snapshots-daemon`
+- Interpose socket: `$XDG_RUNTIME_DIR/agentfs-interpose/agentfs.sock` (or temp dir)
+- FUSE mount: `/tmp/agentfs-fuse-{workspace-id}`
+
+**Windows:**
+
+- No daemon socket (uses WinFSP ioctl directly)
+- WinFSP mount: `\\.\AgentFS\branches\{branch-id}`
+- Control path: `\\.\AgentFS\.agentfs\control`
+
+#### Development Mode (Worktree Isolation)
+
+In production, a single daemon instance handles all workspaces on the machine.
+
+During development, different git worktrees may contain incompatible modifications to the daemon. To avoid cross-contamination between test runs, dev mode isolates each worktree's daemon instance by including a workspace identifier in socket and mount paths.
+
+When `AH_DEV_MODE=1` is set (automatically enabled in the nix dev shell):
+
+- Workspace ID format: `{dirname}-{hash}` (e.g., `release-management-583df8bb`)
+- Each worktree runs its own daemon instance at an isolated socket path
+- Tests and CLI commands only interact with their worktree's daemon
+
+In production (no `AH_DEV_MODE`), paths use well-known locations without workspace identifiers.
+
+#### Environment Variable Overrides
+
+- `AH_FS_SNAPSHOTS_DAEMON_SOCKET`: Override daemon socket path
+- `AGENTFS_FUSE_MOUNT_POINT`: Override FUSE mount point
+- `AGENTFS_INTERPOSE_SOCKET`: Override interpose socket path (macOS)
+
 ### ZFS Legacy Mountpoint Support
 
 ZFS datasets may be configured with `mountpoint=legacy`, meaning the mountpoint is managed externally (e.g., by systemd or NixOS). The ZFS provider handles this by:
