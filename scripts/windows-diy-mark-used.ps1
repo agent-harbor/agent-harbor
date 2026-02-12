@@ -49,6 +49,7 @@ $versions = Get-Versions -Path (Join-Path $PSScriptRoot "toolchain-versions.env"
 $nodeVersion = $versions["DIY_NODE_VERSION"]
 $rustVersion = $versions["RUST_VERSION"]
 $pythonVersion = $versions["PYTHON_VERSION"]
+$jqVersion = $versions["DIY_JQ_VERSION"]
 $prekVersion = $versions["PREK_VERSION"]
 $stateDir = Join-Path $InstallRoot "state"
 $stateFile = Join-Path $stateDir "last-used.json"
@@ -59,6 +60,7 @@ $state = @{
   node = @{}
   rust = @{}
   python = @{}
+  jq = @{}
   prek = @{}
 }
 if (Test-Path $stateFile) {
@@ -68,6 +70,7 @@ if (Test-Path $stateFile) {
     if ($parsed.ContainsKey("node")) { $state.node = $parsed.node }
     if ($parsed.ContainsKey("rust")) { $state.rust = $parsed.rust }
     if ($parsed.ContainsKey("python")) { $state.python = $parsed.python }
+    if ($parsed.ContainsKey("jq")) { $state.jq = $parsed.jq }
     if ($parsed.ContainsKey("prek")) { $state.prek = $parsed.prek }
   }
 }
@@ -76,6 +79,7 @@ $now = (Get-Date).ToString("o")
 $state.node[$nodeVersion] = $now
 $state.rust[$rustVersion] = $now
 $state.python[$pythonVersion] = $now
+$state.jq[$jqVersion] = $now
 $state.prek[$prekVersion] = $now
 
 $json = $state | ConvertTo-Json -Depth 4

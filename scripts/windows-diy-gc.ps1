@@ -62,6 +62,7 @@ $versions = Get-Versions -Path (Join-Path $PSScriptRoot "toolchain-versions.env"
 $desiredNode = $versions["DIY_NODE_VERSION"]
 $desiredRust = $versions["RUST_VERSION"]
 $desiredPython = $versions["PYTHON_VERSION"]
+$desiredJq = $versions["DIY_JQ_VERSION"]
 $desiredPrek = $versions["PREK_VERSION"]
 $stateFile = Join-Path $InstallRoot "state\last-used.json"
 $cutoff = (Get-Date).AddDays(-$MaxAgeDays)
@@ -70,6 +71,7 @@ $state = @{
   node = @{}
   rust = @{}
   python = @{}
+  jq = @{}
   prek = @{}
 }
 if (Test-Path $stateFile) {
@@ -79,6 +81,7 @@ if (Test-Path $stateFile) {
     if ($parsed.ContainsKey("node")) { $state.node = $parsed.node }
     if ($parsed.ContainsKey("rust")) { $state.rust = $parsed.rust }
     if ($parsed.ContainsKey("python")) { $state.python = $parsed.python }
+    if ($parsed.ContainsKey("jq")) { $state.jq = $parsed.jq }
     if ($parsed.ContainsKey("prek")) { $state.prek = $parsed.prek }
   }
 }
@@ -161,6 +164,31 @@ if (Test-Path $prekRoot) {
         $state.prek.Remove($version)
       }
       Write-Host "Removed Prek version $version"
+    }
+  }
+}
+
+# jq GC
+$jqRoot = Join-Path $InstallRoot "jq"
+if (Test-Path $jqRoot) {
+  $jqDirs = Get-ChildItem -Directory $jqRoot -ErrorAction SilentlyContinue
+  $recentJq = @($state.jq.GetEnumerator() | Sort-Object Value -Descending | Select-Object -First $KeepCount | ForEach-Object { $_.Key })
+  $protectedJq = @($desiredJq) + $recentJq
+  foreach ($dir in $jqDirs) {
+    $version = $dir.Name
+    if ($protectedJq -contains $version) {
+      continue
+    }
+    $lastUsed = $null
+    if ($state.jq.ContainsKey($version)) {
+      $lastUsed = Parse-DateOrNull $state.jq[$version]
+    }
+    if ($Force -or -not $lastUsed -or $lastUsed -lt $cutoff) {
+      Remove-Item -Recurse -Force $dir.FullName
+      if ($state.jq.ContainsKey($version)) {
+        $state.jq.Remove($version)
+      }
+      Write-Host "Removed jq version $version"
     }
   }
 }

@@ -41,6 +41,7 @@ ensure_synced() {
   local yarn_glob="$install_root/node/$DIY_NODE_VERSION/node-v$DIY_NODE_VERSION-*/yarn.cmd"
   local python_glob="$install_root/python/**/python.exe"
   local llvm_glob="$install_root/llvm/$DIY_LLVM_VERSION/clang+llvm-$DIY_LLVM_VERSION-*/bin/clang.exe"
+  local jq_exe="$install_root/jq/$DIY_JQ_VERSION/jq.exe"
   local neovim_glob="$install_root/neovim/$DIY_NEOVIM_VERSION/**/nvim.exe"
   local wt_glob="$install_root/windows-terminal/$DIY_WINDOWS_TERMINAL_VERSION/**/wt.exe"
   if [[ "$sync" -eq 1 || ! -f "$rustc" ]]; then
@@ -56,7 +57,7 @@ ensure_synced() {
   local neovim_matches=( $neovim_glob )
   local wt_matches=( $wt_glob )
   shopt -u globstar nullglob
-  if [[ ${#node_matches[@]} -eq 0 || ${#yarn_matches[@]} -eq 0 || ${#python_matches[@]} -eq 0 || ${#llvm_matches[@]} -eq 0 || ${#neovim_matches[@]} -eq 0 || ${#wt_matches[@]} -eq 0 ]]; then
+  if [[ ${#node_matches[@]} -eq 0 || ${#yarn_matches[@]} -eq 0 || ${#python_matches[@]} -eq 0 || ${#llvm_matches[@]} -eq 0 || ! -f "$jq_exe" || ${#neovim_matches[@]} -eq 0 || ${#wt_matches[@]} -eq 0 ]]; then
     powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$(to_windows_path "$script_dir/windows-diy-sync.ps1")" -InstallRoot "$(to_windows_path "$install_root")"
   fi
 }
@@ -112,6 +113,11 @@ activate_env() {
   fi
   local clang_bin
   clang_bin="$(dirname "${clang_matches[0]}")"
+  local jq_dir="$install_root/jq/$DIY_JQ_VERSION"
+  if [[ ! -f "$jq_dir/jq.exe" ]]; then
+    echo "jq $DIY_JQ_VERSION not found under $jq_dir" >&2
+    return 1
+  fi
   local uv_dir="$install_root/uv/$UV_VERSION"
   local prek_dir="$install_root/prek/$PREK_VERSION"
   shopt -s nullglob globstar
@@ -135,7 +141,7 @@ activate_env() {
   local wt_bin
   wt_bin="$(dirname "${wt_matches[0]}")"
 
-  export PATH="$CARGO_HOME/bin:$node_dir:$python_bin:$uv_dir:$clang_bin:$prek_dir:$neovim_bin:$wt_bin:$PATH"
+  export PATH="$CARGO_HOME/bin:$node_dir:$python_bin:$uv_dir:$clang_bin:$jq_dir:$prek_dir:$neovim_bin:$wt_bin:$PATH"
   export CC="${CC:-clang-cl}"
   export CXX="${CXX:-clang-cl}"
   powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$(to_windows_path "$script_dir/windows-diy-mark-used.ps1")" -InstallRoot "$(to_windows_path "$install_root")" >/dev/null
