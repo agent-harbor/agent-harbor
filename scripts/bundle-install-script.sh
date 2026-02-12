@@ -158,7 +158,12 @@ auto_install() {
 
   # 2. Prefer native packages (no Nix needed for users)
   debug "Trying native installation..."
-  if try_native_install 2>/dev/null; then return 0; fi
+  # Suppress stderr in non-verbose mode to avoid cluttering output
+  if [[ "$VERBOSE" == "true" ]]; then
+    if try_native_install; then return 0; fi
+  else
+    if try_native_install 2>/dev/null; then return 0; fi
+  fi
   debug "Native installation not available"
 
   # 3. Fallback to installing Nix
