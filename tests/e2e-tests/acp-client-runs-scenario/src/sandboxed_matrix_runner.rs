@@ -505,8 +505,23 @@ async fn run_matrix_cell(
         );
     }
 
-    // Create temporary directories for source and workspace
-    let source_dir = match TempDir::new() {
+    // Create temporary directories for source and workspace.
+    //
+    // For snapshot mode (ZFS/Btrfs), we MUST create directories within the test
+    // filesystem created by `just create-test-filesystems`. This is because
+    // ZFS snapshots can only be created for datasets within the ZFS pool, and
+    // Btrfs snapshots require the source to be on a Btrfs filesystem.
+    //
+    // For other modes (in_place, git_worktree, overlay), we use the system's
+    // default temp directory which is faster and doesn't require special setup.
+    let use_test_filesystem = working_copy_mode == "snapshot";
+    let temp_base = if use_test_filesystem {
+        caps.test_root.clone()
+    } else {
+        None
+    };
+
+    let source_dir = match create_temp_dir_in(temp_base.as_deref(), "source") {
         Ok(dir) => dir,
         Err(e) => {
             return SandboxedCellResult::failed(
@@ -518,7 +533,7 @@ async fn run_matrix_cell(
         }
     };
 
-    let workspace_dir = match TempDir::new() {
+    let workspace_dir = match create_temp_dir_in(temp_base.as_deref(), "workspace") {
         Ok(dir) => dir,
         Err(e) => {
             return SandboxedCellResult::failed(
@@ -767,6 +782,61 @@ async fn run_matrix_cell(
         fs_verification,
         sandbox_verification,
         outcome,
+    }
+}
+
+/// Create a temporary directory, optionally within a specific base path.
+///
+/// When `base_path` is Some, the directory is created within that path using
+/// a unique name. This is essential for snapshot mode testing where directories
+/// must be within the ZFS pool or Btrfs filesystem created by `just create-test-filesystems`.
+///
+/// When `base_path` is None, uses the system's default temp directory via
+/// `tempfile::TempDir::new()`.
+fn create_temp_dir_in(base_path: Option<&Path>, prefix: &str) -> Result<TempDir> {
+    match base_path {
+        Some(base) => {
+            // Create a unique subdirectory within the test filesystem
+            let unique_name = format!(
+                "{}_{}_{}",
+                prefix,
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0)
+            );
+            let dir_path = base.join(unique_name);
+
+            // Ensure parent exists
+            if !base.exists() {
+                anyhow::bail!(
+                    "Test filesystem root does not exist: {}. \
+                    Run 'just create-test-filesystems' to set it up.",
+                    base.display()
+                );
+            }
+
+            // Create the directory
+            std::fs::create_dir_all(&dir_path).with_context(|| {
+                format!(
+                    "Failed to create temp directory in test filesystem: {}",
+                    dir_path.display()
+                )
+            })?;
+
+            // Use TempDir::new_in to get automatic cleanup
+            tempfile::TempDir::new_in(base).with_context(|| {
+                format!(
+                    "Failed to create TempDir in test filesystem: {}",
+                    base.display()
+                )
+            })
+        }
+        None => {
+            // Use system default temp directory
+            tempfile::TempDir::new().context("Failed to create temp directory")
+        }
     }
 }
 
