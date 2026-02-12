@@ -342,6 +342,22 @@ ensure_nix_profile_in_path() {
   fi
 }
 
+# Check if Agent Harbor CLI is already installed
+# Returns 0 if installed, 1 otherwise
+is_ah_installed() {
+  ensure_nix_profile_in_path
+  command -v ah >/dev/null 2>&1
+}
+
+# Handle already-installed scenario
+# Prints appropriate message and returns 0 (caller decides what to do)
+handle_already_installed() {
+  info "Agent Harbor CLI is already installed"
+  ah --version
+  info "Run 'ah --help' to get started, or reinstall to update"
+  return 0
+}
+
 # Verify installation and print appropriate message
 # Returns 0 if ah is found, 1 otherwise (but doesn't exit)
 verify_installation() {
@@ -358,7 +374,7 @@ verify_installation() {
     can_persist_path=true
   fi
 
-  if command -v ah >/dev/null 2>&1; then
+  if is_ah_installed; then
     info ""
     info "✅ Agent Harbor CLI installed!"
     ah --version
@@ -377,6 +393,17 @@ verify_installation() {
     info "To use 'ah', start a new shell session or run: exec \$SHELL"
     return 1
   fi
+}
+
+# Unified entry point handler - checks if installed, returns 1 to signal "proceed with install"
+# Usage: check_existing_installation || return 0
+check_existing_installation() {
+  ensure_nix_profile_in_path
+  if is_ah_installed; then
+    handle_already_installed
+    return 1 # Signal to caller: don't proceed with installation
+  fi
+  return 0 # Proceed with installation
 }
 
 # Install Nix package manager

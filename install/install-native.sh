@@ -303,6 +303,9 @@ run_native_install_internal() {
 
 # Standalone entry point (when script is executed directly)
 main() {
+  # Check if already installed (skips install if true)
+  check_existing_installation || return 0
+
   if run_native_install_internal; then
     verify_installation
   fi
