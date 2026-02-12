@@ -59,6 +59,9 @@ detect_package_manager() {
 install_apt() {
   step "Installing via APT"
 
+  local SUDO
+  SUDO=$(maybe_sudo)
+
   # GPG and repository configuration
   if [[ "$SKIP_GPG_CHECK" == "true" ]]; then
     warn "GPG check disabled - for testing only"
@@ -66,23 +69,27 @@ install_apt() {
   else
     info "Adding GPG key..."
     ensure_privileges
-    fetch "${APT_REPO_URL}/gpg-key.asc" | sudo gpg --dearmor >/etc/apt/keyrings/agent-harbor.gpg
+    mkdir -p /etc/apt/keyrings
+    fetch "${APT_REPO_URL}/gpg-key.asc" | ${SUDO} gpg --dearmor >/etc/apt/keyrings/agent-harbor.gpg
     local apt_options="[signed-by=/etc/apt/keyrings/agent-harbor.gpg]"
   fi
 
   info "Adding APT repository..."
-  echo "deb ${apt_options} ${APT_REPO_URL} stable main" | sudo tee /etc/apt/sources.list.d/agent-harbor.list
+  echo "deb ${apt_options} ${APT_REPO_URL} stable main" | ${SUDO} tee /etc/apt/sources.list.d/agent-harbor.list >/dev/null
 
   info "Updating package lists..."
-  sudo apt-get update -qq
+  ${SUDO} apt-get update -qq
 
   info "Installing ${PACKAGE_VARIANT}..."
-  sudo apt-get install -y "$PACKAGE_VARIANT"
+  ${SUDO} apt-get install -y "$PACKAGE_VARIANT"
 }
 
 # Install using DNF (Fedora)
 install_dnf() {
   step "Installing via DNF"
+
+  local SUDO
+  SUDO=$(maybe_sudo)
 
   if [[ "$SKIP_GPG_CHECK" == "true" ]]; then
     warn "GPG check disabled - for testing only"
@@ -94,7 +101,7 @@ install_dnf() {
   fi
 
   info "Adding repository configuration..."
-  sudo tee /etc/yum.repos.d/agent-harbor.repo >/dev/null <<EOF
+  ${SUDO} tee /etc/yum.repos.d/agent-harbor.repo >/dev/null <<EOF
 [agent-harbor]
 name=Agent Harbor Repository
 baseurl=${YUM_REPO_URL}
@@ -108,16 +115,19 @@ EOF
 
   if [[ "$SKIP_GPG_CHECK" != "true" ]]; then
     info "Importing GPG key..."
-    sudo rpm --import "${YUM_REPO_URL}/gpg-key.asc"
+    ${SUDO} rpm --import "${YUM_REPO_URL}/gpg-key.asc"
   fi
 
   info "Installing ${PACKAGE_VARIANT}..."
-  sudo dnf install -y "$PACKAGE_VARIANT"
+  ${SUDO} dnf install -y "$PACKAGE_VARIANT"
 }
 
 # Install using YUM (RHEL, CentOS, Amazon Linux)
 install_yum() {
   step "Installing via YUM"
+
+  local SUDO
+  SUDO=$(maybe_sudo)
 
   if [[ "$SKIP_GPG_CHECK" == "true" ]]; then
     warn "GPG check disabled - for testing only"
@@ -127,7 +137,7 @@ install_yum() {
   fi
 
   info "Adding repository configuration..."
-  sudo tee /etc/yum.repos.d/agent-harbor.repo >/dev/null <<EOF
+  ${SUDO} tee /etc/yum.repos.d/agent-harbor.repo >/dev/null <<EOF
 [agent-harbor]
 name=Agent Harbor Repository
 baseurl=${YUM_REPO_URL}
@@ -139,61 +149,70 @@ EOF
 
   if [[ "$SKIP_GPG_CHECK" != "true" ]]; then
     info "Importing GPG key..."
-    sudo rpm --import "${YUM_REPO_URL}/gpg-key.asc"
+    ${SUDO} rpm --import "${YUM_REPO_URL}/gpg-key.asc"
   fi
 
   info "Installing ${PACKAGE_VARIANT}..."
-  sudo yum install -y "$PACKAGE_VARIANT"
+  ${SUDO} yum install -y "$PACKAGE_VARIANT"
 }
 
 # Install using APK (Alpine Linux)
 install_apk() {
   step "Installing via APK"
 
+  local SUDO
+  SUDO=$(maybe_sudo)
+
   info "Adding APK repository..."
-  echo "${APK_REPO_URL}/@agent-harbor" | sudo tee -a /etc/apk/repositories
+  echo "${APK_REPO_URL}/@agent-harbor" | ${SUDO} tee -a /etc/apk/repositories >/dev/null
 
   if [[ "$SKIP_GPG_CHECK" != "true" ]]; then
     info "Adding GPG key..."
-    fetch "${APK_REPO_URL}/gpg-key.asc" | sudo tee /etc/apk/keys/agent-harbor@gpg-key.asc
+    fetch "${APK_REPO_URL}/gpg-key.asc" | ${SUDO} tee /etc/apk/keys/agent-harbor@gpg-key.asc >/dev/null
   fi
 
   info "Updating package index..."
-  sudo apk update
+  ${SUDO} apk update
 
   info "Installing ${PACKAGE_VARIANT}..."
-  sudo apk add "$PACKAGE_VARIANT"
+  ${SUDO} apk add "$PACKAGE_VARIANT"
 }
 
 # Install using Pacman (Arch Linux)
 install_pacman() {
   step "Installing via Pacman"
 
+  local SUDO
+  SUDO=$(maybe_sudo)
+
   info "Adding repository configuration..."
   # Add to pacman.conf if not already present
   if ! grep -q "^\[agent-harbor\]" /etc/pacman.conf; then
-    echo -e "\n[agent-harbor]\nSigLevel = Optional TrustAll\nServer = ${ARCH_REPO_URL}/\$arch/\$repo" | sudo tee -a /etc/pacman.conf
+    echo -e "\n[agent-harbor]\nSigLevel = Optional TrustAll\nServer = ${ARCH_REPO_URL}/\$arch/\$repo" | ${SUDO} tee -a /etc/pacman.conf >/dev/null
   fi
 
   info "Updating package database..."
-  sudo pacman -Sy
+  ${SUDO} pacman -Sy
 
   info "Installing ${PACKAGE_VARIANT}..."
-  sudo pacman -S --noconfirm "$PACKAGE_VARIANT"
+  ${SUDO} pacman -S --noconfirm "$PACKAGE_VARIANT"
 }
 
 # Install using Zypper (openSUSE)
 install_zypper() {
   step "Installing via Zypper"
 
+  local SUDO
+  SUDO=$(maybe_sudo)
+
   info "Adding repository..."
-  sudo zypper addrepo -f "${YUM_REPO_URL}" agent-harbor
+  ${SUDO} zypper addrepo -f "${YUM_REPO_URL}" agent-harbor
 
   info "Refreshing repositories..."
-  sudo zypper refresh
+  ${SUDO} zypper refresh
 
   info "Installing ${PACKAGE_VARIANT}..."
-  sudo zypper install -y "$PACKAGE_VARIANT"
+  ${SUDO} zypper install -y "$PACKAGE_VARIANT"
 }
 
 # Install using Homebrew (macOS)
@@ -254,6 +273,7 @@ install_native() {
 
 # Run the native installation process. Can be called directly when sourced,
 # or via main() when run standalone.
+# Returns 0 on success, 1 on failure.
 run_native_install_internal() {
   info "Agent Harbor Native Installer"
   info "============================="
@@ -272,7 +292,10 @@ run_native_install_internal() {
   fi
 
   # Install
-  install_native
+  if ! install_native; then
+    error "Native installation failed"
+    return 1
+  fi
 
   # Verify
   if command -v ah >/dev/null 2>&1; then
@@ -280,6 +303,7 @@ run_native_install_internal() {
     ah --version
   else
     warn "'ah' command not found in PATH after installation"
+    return 1
   fi
 
   info ""

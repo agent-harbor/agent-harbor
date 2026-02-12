@@ -188,9 +188,24 @@ detect_os_version() {
 # Privilege escalation
 # ============================================================================
 
+# Check if running as root
+is_root() {
+  [[ "$(id -u)" -eq 0 ]]
+}
+
+# Return "sudo" if not root, empty string if root
+# Usage: $(maybe_sudo) command...
+maybe_sudo() {
+  if is_root; then
+    echo ""
+  else
+    echo "sudo"
+  fi
+}
+
 # Check if we have root privileges, set up sudo if needed
 ensure_privileges() {
-  if [[ "$(id -u)" -eq 0 ]]; then
+  if is_root; then
     # Already root
     return 0
   fi
@@ -328,6 +343,7 @@ ensure_nix_profile_in_path() {
 }
 
 # Install Nix package manager
+# Returns 0 on success, 1 on failure.
 install_nix() {
   if check_nix_installed; then
     info "Nix already installed: $(nix --version)"
@@ -341,13 +357,20 @@ install_nix() {
 
   case "$os" in
   linux)
-    fetch "https://artifacts.nixos.org/nix-installer" | sh -s -- install linux --no-confirm --init none
+    if ! fetch "https://artifacts.nixos.org/nix-installer" | sh -s -- install linux --no-confirm --init none; then
+      error "Nix installer failed on Linux"
+      return 1
+    fi
     ;;
   darwin)
-    fetch "https://artifacts.nixos.org/nix-installer" | sh -s -- install macos --no-confirm
+    if ! fetch "https://artifacts.nixos.org/nix-installer" | sh -s -- install macos --no-confirm; then
+      error "Nix installer failed on macOS"
+      return 1
+    fi
     ;;
   *)
-    die "Unsupported platform for Nix installation: $os"
+    error "Unsupported platform for Nix installation: $os"
+    return 1
     ;;
   esac
 
@@ -402,6 +425,7 @@ nix_profile_install() {
 }
 
 # Install from a store path using nix-store -r + nix profile add
+# Returns 0 on success, 1 on failure.
 install_from_store_path() {
   local store_path="$1"
 
@@ -417,14 +441,16 @@ install_from_store_path() {
   fi
 
   # Add to user profile
-  nix_profile_install "$store_path" \
+  if ! nix_profile_install "$store_path" \
     --option extra-substituters "$CACHIX_URL" \
-    --option trusted-public-keys "$NIXPKGS_KEY $CACHIX_KEY" || {
+    --option trusted-public-keys "$NIXPKGS_KEY $CACHIX_KEY"; then
     warn "Profile install failed, binary available at: $store_path/bin"
-  }
+    return 1
+  fi
 }
 
 # Install from flake (fallback method)
+# Returns 0 on success, 1 on failure.
 install_from_flake() {
   local version="$1"
 
@@ -442,8 +468,10 @@ install_from_flake() {
     fi
   fi
 
-  nix profile install "${flake_ref}#ah" \
+  if ! nix profile install "${flake_ref}#ah" \
     --option extra-substituters "$CACHIX_URL" \
-    --option trusted-public-keys "$NIXPKGS_KEY $CACHIX_KEY" ||
-    die "Failed to install from flake"
+    --option trusted-public-keys "$NIXPKGS_KEY $CACHIX_KEY"; then
+    error "Failed to install from flake"
+    return 1
+  fi
 }
