@@ -6,22 +6,22 @@ expression: ascii
 ║──┤ Existing Tasks ├────────────────┤ Repo: All │ Status: All │ Creator: All ├──║
 ║┌Task 2───────────────────────────────┐  ┌Task 3───────────────────────────────┐║
 ║│agent-harbor • branch-2              │  │agent-harbor • branch-3              │║
-║│● Running • 12:00 Info Open Interrupt│  │● Running • 12:00 Info Open Interrupt│║
+║│● Running •… Info Logs Open Interrupt│  │● Running •… Info Logs Open Interrupt│║
 ║└─────────────────────────────────────┘  └─────────────────────────────────────┘║
 ║                                                                                ║
 ║┌Task 4───────────────────────────────┐  ┌Task 5───────────────────────────────┐║
 ║│agent-harbor • branch-0              │  │agent-harbor • branch-1              │║
-║│● Running • 12:00 Info Open Interrupt│  │● Running • 12:00 Info Open Interrupt│║
+║│● Running •… Info Logs Open Interrupt│  │● Running •… Info Logs Open Interrupt│║
 ║└─────────────────────────────────────┘  └─────────────────────────────────────┘║
 ║                                                                                ║
 ║┌Task 6───────────────────────────────┐  ┌Task 7───────────────────────────────┐║
 ║│agent-harbor • branch-2              │  │agent-harbor • branch-3              │║
-║│● Running • 12:00 Info Open Interrupt│  │● Running • 12:00 Info Open Interrupt│║
+║│● Running •… Info Logs Open Interrupt│  │● Running •… Info Logs Open Interrupt│║
 ║└─────────────────────────────────────┘  └─────────────────────────────────────┘║
 ║                                                                                ║
 ║┌Task 8───────────────────────────────┐  ┌Task 9───────────────────────────────┐║
 ║│agent-harbor • branch-0              │  │agent-harbor • branch-1              │║
-║│● Running • 12:00 Info Open Interrupt│  │● Running • 12:00 Info Open Interrupt│║
+║│● Running •… Info Logs Open Interrupt│  │● Running •… Info Logs Open Interrupt│║
 ║└─────────────────────────────────────┘  └─────────────────────────────────────┘║
 ║                                                                                ║
 ║                                                                                ║

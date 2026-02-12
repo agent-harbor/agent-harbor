@@ -99,6 +99,11 @@ fn make_task_vm(index: usize, state: TaskState) -> TaskExecutionViewModel {
         launch_command: None,
         focus_element: ah_tui::view_model::TaskExecutionFocusState::None,
         needs_redraw: false,
+        show_logs: false,
+        started_at: None,
+        stopped_at: None,
+        estimated_input_tokens: 0,
+        estimated_output_tokens: 0,
     }
 }
 
@@ -1257,6 +1262,11 @@ fn paused_arena_card_paints_background_across_entire_card_area() {
         launch_command: None,
         focus_element: ah_tui::view_model::TaskExecutionFocusState::None,
         needs_redraw: false,
+        show_logs: false,
+        started_at: None,
+        stopped_at: None,
+        estimated_input_tokens: 0,
+        estimated_output_tokens: 0,
     }))];
     vm.change_focus(DashboardFocusState::ExistingTask(0));
 
@@ -1356,6 +1366,11 @@ fn test_arena_gap_cleared_after_render() {
             launch_command: None,
             focus_element: ah_tui::view_model::TaskExecutionFocusState::None,
             needs_redraw: false,
+            show_logs: false,
+            started_at: None,
+            stopped_at: None,
+            estimated_input_tokens: 0,
+            estimated_output_tokens: 0,
         },
     ))];
     vm.change_focus(DashboardFocusState::ExistingTask(0));

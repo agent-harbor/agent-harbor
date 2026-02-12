@@ -684,6 +684,9 @@ fn render_tasks_grid(
         if let Some(info_rect) = hit_zones.info_rect {
             hit_registry.register(info_rect, MouseAction::OpenTaskInfo(task_idx));
         }
+        if let Some(logs_rect) = hit_zones.logs_rect {
+            hit_registry.register(logs_rect, MouseAction::ToggleLogs(task_idx));
+        }
         if let Some(open_rect) = hit_zones.open_rect {
             hit_registry.register(open_rect, MouseAction::OpenTaskWindow(task_idx));
         }
@@ -740,6 +743,7 @@ fn truncate_to_width(text: &str, max_width: usize) -> String {
 #[derive(Debug, Default, Clone, Copy)]
 struct TaskCardHitZones {
     info_rect: Option<Rect>,
+    logs_rect: Option<Rect>,
     open_rect: Option<Rect>,
     stop_rect: Option<Rect>,
     arena_keep_left: Option<Rect>,
@@ -906,30 +910,50 @@ fn render_compact_task_card(
     };
 
     let info_label = "Info";
+    let logs_label = if card.show_logs { "Logs*" } else { "Logs" };
     let open_label = "Open";
     let info_style = Style::default().fg(theme.primary).add_modifier(Modifier::BOLD);
     let open_style = info_style;
+    // Highlight the Logs button when toggled on so the active state is visible.
+    let logs_style = if card.show_logs {
+        Style::default().fg(theme.bg).bg(theme.primary).add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)
+    };
 
     let mut info_rect = None;
+    let mut logs_rect: Option<Rect> = None;
     let mut open_rect = None;
     let mut stop_rect = None;
     if inner.height >= 2 {
         let info_width = UnicodeWidthStr::width(info_label) as u16;
+        let logs_width = UnicodeWidthStr::width(logs_label) as u16;
         let open_width = UnicodeWidthStr::width(open_label) as u16;
 
         if let Some(action) = action_label {
             let action_width = UnicodeWidthStr::width(action) as u16;
+            // Full layout: Info Logs Open Action
             let full_buttons_width = info_width
+                .saturating_add(1)
+                .saturating_add(logs_width)
                 .saturating_add(1)
                 .saturating_add(open_width)
                 .saturating_add(1)
                 .saturating_add(action_width);
+            // Fallback 1: Logs Open Action
+            let logs_open_action_width = logs_width
+                .saturating_add(1)
+                .saturating_add(open_width)
+                .saturating_add(1)
+                .saturating_add(action_width);
+            // Fallback 2: Open Action
             let open_action_width = open_width.saturating_add(1).saturating_add(action_width);
 
             if action_width > 0
                 && status_row.width > action_width.saturating_add(1)
                 && status_row.width > full_buttons_width.saturating_add(1)
             {
+                // Full layout: Info Logs Open Action
                 let left_width = status_row.width - full_buttons_width - 1;
                 let left_area = Rect {
                     x: status_row.x,
@@ -937,30 +961,11 @@ fn render_compact_task_card(
                     width: left_width,
                     height: 1,
                 };
-                let buttons_area = Rect {
-                    x: status_row.x + status_row.width - full_buttons_width,
-                    y: status_row.y,
-                    width: full_buttons_width,
-                    height: 1,
-                };
-                let info_area = Rect {
-                    x: buttons_area.x,
-                    y: buttons_area.y,
-                    width: info_width,
-                    height: 1,
-                };
-                let open_area = Rect {
-                    x: buttons_area.x + info_width + 1,
-                    y: buttons_area.y,
-                    width: open_width,
-                    height: 1,
-                };
-                let action_area = Rect {
-                    x: buttons_area.x + buttons_area.width - action_width,
-                    y: buttons_area.y,
-                    width: action_width,
-                    height: 1,
-                };
+                let buttons_x = status_row.x + status_row.width - full_buttons_width;
+                let info_area = Rect { x: buttons_x, y: status_row.y, width: info_width, height: 1 };
+                let logs_area = Rect { x: buttons_x + info_width + 1, y: status_row.y, width: logs_width, height: 1 };
+                let open_area = Rect { x: logs_area.x + logs_width + 1, y: status_row.y, width: open_width, height: 1 };
+                let action_area = Rect { x: open_area.x + open_width + 1, y: status_row.y, width: action_width, height: 1 };
 
                 frame.render_widget(
                     Paragraph::new(truncate_to_width(&status_left, left_width as usize))
@@ -968,17 +973,48 @@ fn render_compact_task_card(
                     left_area,
                 );
                 frame.render_widget(Paragraph::new(info_label).style(info_style), info_area);
+                frame.render_widget(Paragraph::new(logs_label).style(logs_style), logs_area);
                 frame.render_widget(Paragraph::new(open_label).style(open_style), open_area);
                 frame.render_widget(Paragraph::new(action).style(action_style), action_area);
 
                 info_rect = Some(info_area);
+                logs_rect = Some(logs_area);
+                open_rect = Some(open_area);
+                stop_rect = Some(action_area);
+            } else if action_width > 0
+                && status_row.width > action_width.saturating_add(1)
+                && status_row.width > logs_open_action_width.saturating_add(1)
+            {
+                // Fallback 1: Logs Open Action (no Info)
+                let left_width = status_row.width - logs_open_action_width - 1;
+                let left_area = Rect {
+                    x: status_row.x,
+                    y: status_row.y,
+                    width: left_width,
+                    height: 1,
+                };
+                let buttons_x = status_row.x + status_row.width - logs_open_action_width;
+                let logs_area = Rect { x: buttons_x, y: status_row.y, width: logs_width, height: 1 };
+                let open_area = Rect { x: buttons_x + logs_width + 1, y: status_row.y, width: open_width, height: 1 };
+                let action_area = Rect { x: open_area.x + open_width + 1, y: status_row.y, width: action_width, height: 1 };
+
+                frame.render_widget(
+                    Paragraph::new(truncate_to_width(&status_left, left_width as usize))
+                        .style(status_style),
+                    left_area,
+                );
+                frame.render_widget(Paragraph::new(logs_label).style(logs_style), logs_area);
+                frame.render_widget(Paragraph::new(open_label).style(open_style), open_area);
+                frame.render_widget(Paragraph::new(action).style(action_style), action_area);
+
+                logs_rect = Some(logs_area);
                 open_rect = Some(open_area);
                 stop_rect = Some(action_area);
             } else if action_width > 0
                 && status_row.width > action_width.saturating_add(1)
                 && status_row.width > open_action_width.saturating_add(1)
             {
-                // Not enough room for Info + Open + action; prefer Open + action.
+                // Fallback 2: Open Action (no Info or Logs)
                 let left_width = status_row.width - open_action_width - 1;
                 let left_area = Rect {
                     x: status_row.x,
@@ -986,24 +1022,9 @@ fn render_compact_task_card(
                     width: left_width,
                     height: 1,
                 };
-                let buttons_area = Rect {
-                    x: status_row.x + status_row.width - open_action_width,
-                    y: status_row.y,
-                    width: open_action_width,
-                    height: 1,
-                };
-                let open_area = Rect {
-                    x: buttons_area.x,
-                    y: buttons_area.y,
-                    width: open_width,
-                    height: 1,
-                };
-                let action_area = Rect {
-                    x: buttons_area.x + buttons_area.width - action_width,
-                    y: buttons_area.y,
-                    width: action_width,
-                    height: 1,
-                };
+                let buttons_x = status_row.x + status_row.width - open_action_width;
+                let open_area = Rect { x: buttons_x, y: status_row.y, width: open_width, height: 1 };
+                let action_area = Rect { x: open_area.x + open_width + 1, y: status_row.y, width: action_width, height: 1 };
 
                 frame.render_widget(
                     Paragraph::new(truncate_to_width(&status_left, left_width as usize))
@@ -1016,7 +1037,7 @@ fn render_compact_task_card(
                 open_rect = Some(open_area);
                 stop_rect = Some(action_area);
             } else if action_width > 0 && status_row.width > action_width.saturating_add(1) {
-                // Not enough room for action + Open; prefer action.
+                // Fallback 3: Action only
                 let left_width = status_row.width - action_width - 1;
                 let left_area = Rect {
                     x: status_row.x,
@@ -1110,35 +1131,74 @@ fn render_compact_task_card(
             hit_zones.arena_keep_right = keep_right;
         }
     } else if inner.height >= 3 {
-        // Row 2+: render recent activity entries (no task-id; use Info modal for details).
+        // Row 2+: default shows metrics summary; toggle to activity logs via show_logs.
         let max_lines = inner.height.saturating_sub(2) as usize;
         if max_lines > 0 {
-            let mut lines: Vec<String> = Vec::new();
+            let mut lines: Vec<(String, Style)> = Vec::new();
             match &card.card_type {
                 TaskCardType::Active {
                     activity_entries, ..
                 } => {
-                    let mut selected: Vec<&AgentActivityRow> =
-                        activity_entries.iter().rev().take(max_lines).collect();
-                    selected.reverse();
-                    for entry in selected {
-                        let line = match entry {
-                            AgentActivityRow::AgentThought { thought } => format!("💭 {}", thought),
-                            AgentActivityRow::AgentEdit { file_path, .. } => {
-                                format!("📝 {}", file_path)
-                            }
-                            AgentActivityRow::AgentRead { file_path, .. } => {
-                                format!("📖 {}", file_path)
-                            }
-                            AgentActivityRow::AgentDeleted { file_path, .. } => {
-                                format!("🗑 {}", file_path)
-                            }
-                            AgentActivityRow::UserInput { author, .. } => format!("👤 {}", author),
-                            AgentActivityRow::ToolUse { tool_name, .. } => {
-                                format!("🔧 {}", tool_name)
-                            }
-                        };
-                        lines.push(line);
+                    if card.show_logs {
+                        // Toggled on: show activity log entries (previous default)
+                        let mut selected: Vec<&AgentActivityRow> =
+                            activity_entries.iter().rev().take(max_lines).collect();
+                        selected.reverse();
+                        for entry in selected {
+                            let line = match entry {
+                                AgentActivityRow::AgentThought { thought } => {
+                                    format!("💭 {}", thought)
+                                }
+                                AgentActivityRow::AgentEdit { file_path, .. } => {
+                                    format!("📝 {}", file_path)
+                                }
+                                AgentActivityRow::AgentRead { file_path, .. } => {
+                                    format!("📖 {}", file_path)
+                                }
+                                AgentActivityRow::AgentDeleted { file_path, .. } => {
+                                    format!("🗑 {}", file_path)
+                                }
+                                AgentActivityRow::UserInput { author, .. } => {
+                                    format!("👤 {}", author)
+                                }
+                                AgentActivityRow::ToolUse { tool_name, .. } => {
+                                    format!("🔧 {}", tool_name)
+                                }
+                            };
+                            lines.push((line, Style::default().fg(theme.text)));
+                        }
+                    } else {
+                        // Default: show agent name + elapsed time + token counts
+                        let agent_name = card
+                            .task
+                            .agents
+                            .first()
+                            .and_then(|a| a.display_name.as_deref())
+                            .unwrap_or_else(|| {
+                                card.task
+                                    .agents
+                                    .first()
+                                    .map(|a| a.model.as_str())
+                                    .unwrap_or("Agent")
+                            });
+                        lines.push((
+                            agent_name.to_string(),
+                            Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
+                        ));
+
+                        let now = chrono::Utc::now();
+                        let elapsed_str = card
+                            .elapsed(now)
+                            .map(format_elapsed)
+                            .unwrap_or_else(|| "—".to_string());
+                        let in_tokens = format_tokens(card.estimated_input_tokens);
+                        let out_tokens = format_tokens(card.estimated_output_tokens);
+                        let metrics_line =
+                            format!("⏱ {}  ↑{} ↓{}", elapsed_str, in_tokens, out_tokens);
+                        lines.push((
+                            metrics_line,
+                            Style::default().fg(theme.muted).add_modifier(Modifier::DIM),
+                        ));
                     }
                 }
                 TaskCardType::Completed {
@@ -1148,15 +1208,31 @@ fn render_compact_task_card(
                     delivery_indicators,
                 } => {
                     if !delivery_indicators.is_empty() {
-                        lines.push(delivery_indicators.clone());
+                        lines.push((
+                            delivery_indicators.clone(),
+                            Style::default().fg(theme.text),
+                        ));
                     }
+                    // Also show final metrics for completed/merged cards
+                    let now = chrono::Utc::now();
+                    let elapsed_str = card
+                        .elapsed(now)
+                        .map(format_elapsed)
+                        .unwrap_or_else(|| "—".to_string());
+                    let in_tokens = format_tokens(card.estimated_input_tokens);
+                    let out_tokens = format_tokens(card.estimated_output_tokens);
+                    let metrics_line =
+                        format!("⏱ {}  ↑{} ↓{}", elapsed_str, in_tokens, out_tokens);
+                    lines.push((
+                        metrics_line,
+                        Style::default().fg(theme.muted).add_modifier(Modifier::DIM),
+                    ));
                 }
             }
 
-            for (idx, line) in lines.into_iter().take(max_lines).enumerate() {
+            for (idx, (line, style)) in lines.into_iter().take(max_lines).enumerate() {
                 frame.render_widget(
-                    Paragraph::new(truncate_to_width(&line, inner.width as usize))
-                        .style(Style::default().fg(theme.text)),
+                    Paragraph::new(truncate_to_width(&line, inner.width as usize)).style(style),
                     Rect {
                         x: inner.x,
                         y: inner.y.saturating_add(2 + idx as u16),
@@ -1169,6 +1245,7 @@ fn render_compact_task_card(
     }
 
     hit_zones.info_rect = info_rect;
+    hit_zones.logs_rect = logs_rect;
     hit_zones.open_rect = open_rect;
     hit_zones.stop_rect = stop_rect;
     (hit_zones, state)

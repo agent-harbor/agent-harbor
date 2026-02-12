@@ -1859,6 +1859,15 @@ impl ViewModel {
 
             builder = builder.task_id(card.id.clone()); // Use the draft card's stable ID
 
+            // Pass a human-readable title for tmux window naming.
+            // Use summarize_description() to extract a concise title from the task prompt,
+            // matching what the dashboard card will display.
+            if let Some(title) =
+                crate::view_model::task_title::summarize_description(&description)
+            {
+                builder = builder.title(title);
+            }
+
             let params = match builder.build() {
                 Ok(params) => params,
                 Err(e) => {
@@ -3600,6 +3609,8 @@ pub enum MouseAction {
     /// the draft card).
     OpenTaskInfo(usize),
     DeleteTask(usize),
+    /// Toggle between metrics summary and activity logs on a task card
+    ToggleLogs(usize),
     ArenaKeepLeft(usize),
     ArenaKeepRight(usize),
     OpenSettings,
@@ -5936,6 +5947,21 @@ impl ViewModel {
             if let DashboardFocusState::ExistingTask(task_index) = self.focus_element {
                 if self.open_task_info_for_index(task_index) {
                     return true;
+                }
+            }
+        }
+
+        // Toggle logs/metrics view on a focused task card (L key)
+        if self.modal_state == ModalState::None
+            && key.modifiers.is_empty()
+            && matches!(key.code, KeyCode::Char('l'))
+        {
+            if let DashboardFocusState::ExistingTask(task_index) = self.focus_element {
+                if let Some(card_arc) = self.task_cards.get(task_index) {
+                    if let Ok(mut card) = card_arc.lock() {
+                        card.toggle_show_logs();
+                        return true;
+                    }
                 }
             }
         }
@@ -9040,6 +9066,13 @@ impl ViewModel {
             MouseAction::DeleteTask(task_index) => {
                 let _ = self.request_clear_task(task_index);
             }
+            MouseAction::ToggleLogs(task_index) => {
+                if let Some(card_arc) = self.task_cards.get(task_index) {
+                    if let Ok(mut card) = card_arc.lock() {
+                        card.toggle_show_logs();
+                    }
+                }
+            }
             MouseAction::ArenaKeepLeft(task_index) => {
                 self.keep_arena_side(
                     task_index,
@@ -10941,7 +10974,11 @@ fn create_task_card_from_execution(
         launch_command: None,
         focus_element: TaskExecutionFocusState::None, // Default focus for task cards (not used)
         needs_redraw: false,
-        token_usage: crate::view_model::token_usage::TokenUsageVM::default(),
+        show_logs: false,
+        started_at: None,
+        stopped_at: None,
+        estimated_input_tokens: 0,
+        estimated_output_tokens: 0,
     }
 }
 
@@ -11148,7 +11185,11 @@ fn create_task_card_view_models(
                         launch_command: None,
                         focus_element: TaskExecutionFocusState::None,
                         needs_redraw: false,
-                        token_usage: crate::view_model::token_usage::TokenUsageVM::default(),
+                        show_logs: false,
+                        started_at: None,
+                        stopped_at: None,
+                        estimated_input_tokens: 0,
+                        estimated_output_tokens: 0,
                     }
                 }
                 TaskItem::Draft(_) => {

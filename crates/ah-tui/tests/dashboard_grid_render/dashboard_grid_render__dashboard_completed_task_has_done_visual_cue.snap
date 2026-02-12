@@ -1,6 +1,5 @@
 ---
 source: crates/ah-tui/tests/dashboard_grid_render.rs
-assertion_line: 257
 expression: ascii
 ---
 ╔════════════════════════════════════════════════════════════════════════════════╗
@@ -18,12 +17,12 @@ expression: ascii
 ║──┤ Existing Tasks ├────────────────┤ Repo: All │ Status: All │ Creator: All ├──║
 ║┌✓ [DONE] Task 0──────────────────────┐  ┌Task 1───────────────────────────────┐║
 ║│agent-harbor • branch-0              │  │agent-harbor • branch-1              │║
-║│✓ Completed • 12:00   Info Open Clear│  │● Running • 12:00 Info Open Interrupt│║
+║│✓ Completed • 1… Info Logs Open Clear│  │● Running •… Info Logs Open Interrupt│║
 ║└─────────────────────────────────────┘  └─────────────────────────────────────┘║
 ║                                                                                ║
 ║┌✓ [DONE] Task 2──────────────────────┐                                         ║
 ║│agent-harbor • branch-2              │                                         ║
-║│✓ Completed • 12:00   Info Open Clear│                                         ║
+║│✓ Completed • 1… Info Logs Open Clear│                                         ║
 ║└─────────────────────────────────────┘                                         ║
 ║                                                                                ║
 ║                                                                                ║

@@ -1552,6 +1552,11 @@ proptest! {
                 launch_command: None,
                 focus_element: ah_tui::view_model::TaskExecutionFocusState::None,
                 needs_redraw: false,
+                show_logs: false,
+                started_at: None,
+                stopped_at: None,
+                estimated_input_tokens: 0,
+                estimated_output_tokens: 0,
             },
         ))];
         vm.change_focus(DashboardFocusState::ExistingTask(0));

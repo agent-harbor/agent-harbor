@@ -74,7 +74,11 @@ fn make_sample_task_card() -> TaskExecutionViewModel {
         launch_command: None,
         focus_element: TaskExecutionFocusState::None,
         needs_redraw: false,
-        token_usage: ah_tui::view_model::token_usage::TokenUsageVM::default(),
+        show_logs: false,
+        started_at: None,
+        stopped_at: None,
+        estimated_input_tokens: 0,
+        estimated_output_tokens: 0,
     }
 }
 

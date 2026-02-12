@@ -1,6 +1,5 @@
 ---
 source: crates/ah-tui/tests/dashboard_grid_render.rs
-assertion_line: 606
 expression: after
 ---
 ╔════════════════════════════════════════════════════════════════════════════════╗
@@ -18,7 +17,7 @@ expression: after
 ║──┤ Existing Tasks ├────────────────┤ Repo: All │ Status: All │ Creator: All ├──║
 ║┌⏸ [IDLE] Task 0──────────────────────┐                                         ║
 ║│agent-harbor • branch-0              │                                         ║
-║│⏸ Idle • 12:00         Info Open Kill│                                         ║
+║│⏸ Idle • 12:00    Info Logs Open Kill│                                         ║
 ║└─────────────────────────────────────┘                                         ║
 ║                                                                                ║
 ║                                                                                ║

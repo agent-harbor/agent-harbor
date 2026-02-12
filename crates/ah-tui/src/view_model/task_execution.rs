@@ -645,11 +645,40 @@ pub struct TaskExecutionViewModel {
     pub launch_command: Option<String>, // Debug launch command for this task
     pub focus_element: TaskExecutionFocusState, // Current focus within this card
     pub needs_redraw: bool,             // Flag indicating if the task card needs to be redrawn
+
+    /// Whether to show activity logs instead of the default metrics summary.
+    /// Default: false (show metrics). Toggle via "Logs" button or `L` key.
+    pub show_logs: bool,
+    /// When this task first transitioned to Running.
+    pub started_at: Option<DateTime<Utc>>,
+    /// When this task reached a terminal state (cleared on reprompt resume).
+    pub stopped_at: Option<DateTime<Utc>>,
+    /// Estimated input tokens consumed (heuristic: tool output bytes / 4).
+    pub estimated_input_tokens: u64,
+    /// Estimated output tokens produced (from OutputStats.estimated_tokens).
+    pub estimated_output_tokens: u64,
 }
 
 impl TaskExecutionViewModel {
     pub fn is_arena_task(&self) -> bool {
         self.arena.is_some()
+    }
+
+    /// Toggle between metrics summary (default) and activity logs view.
+    pub fn toggle_show_logs(&mut self) {
+        self.show_logs = !self.show_logs;
+        self.needs_redraw = true;
+    }
+
+    /// Compute the elapsed duration for this task (non-arena).
+    ///
+    /// Returns the time between `started_at` and either `stopped_at` (if the
+    /// task finished) or `now` (if still running). Returns `None` if the task
+    /// hasn't started yet.
+    pub fn elapsed(&self, now: DateTime<Utc>) -> Option<chrono::Duration> {
+        let start = self.started_at?;
+        let end = self.stopped_at.unwrap_or(now);
+        Some(end.signed_duration_since(start))
     }
 
     pub fn set_arena_session_ids(&mut self, session_ids: &[String]) {
@@ -764,9 +793,28 @@ impl TaskExecutionViewModel {
         }
 
         // Handle status changes that affect the entire task
-        if let SessionEvent::Status { status, .. } = &event {
+        if let SessionEvent::Status { status, ts, .. } = &event {
             let incoming_state = *status;
             let current_state = self.task.state;
+
+            // Track timing for non-arena cards (mirrors ArenaSideViewModel logic).
+            if incoming_state == TaskState::Running && self.started_at.is_none() {
+                self.started_at = Some(*ts);
+            }
+            let is_terminal = matches!(
+                incoming_state,
+                TaskState::Completed
+                    | TaskState::Failed
+                    | TaskState::Cancelled
+                    | TaskState::Stopped
+            );
+            if is_terminal {
+                self.stopped_at = Some(*ts);
+            }
+            // On reprompt (Paused→Running transition), clear stopped_at.
+            if incoming_state == TaskState::Running && self.stopped_at.is_some() {
+                self.stopped_at = None;
+            }
 
             let is_final_state = |s: TaskState| {
                 matches!(
@@ -833,6 +881,24 @@ impl TaskExecutionViewModel {
                 };
                 self.needs_redraw = true;
             }
+        }
+
+        // Accumulate token estimates for non-arena cards (same heuristic as arena).
+        match &event {
+            SessionEvent::SandboxCommandCompleted { stats, .. } => {
+                if let Some(est) = stats.estimated_tokens {
+                    self.estimated_output_tokens =
+                        self.estimated_output_tokens.saturating_add(est as u64);
+                }
+            }
+            SessionEvent::ToolResult { tool_output, .. } => {
+                // Heuristic: tool output bytes / 4 as approximate input tokens
+                // (the agent reads tool output as part of its context).
+                let approx_tokens = (tool_output.len() as u64) / 4;
+                self.estimated_input_tokens =
+                    self.estimated_input_tokens.saturating_add(approx_tokens);
+            }
+            _ => {}
         }
 
         // Only process activity entries if the task is still active
@@ -1749,6 +1815,11 @@ mod tests {
             launch_command: None,
             focus_element: TaskExecutionFocusState::None,
             needs_redraw: false,
+            show_logs: false,
+            started_at: None,
+            stopped_at: None,
+            estimated_input_tokens: 0,
+            estimated_output_tokens: 0,
         }
     }
 
@@ -2482,5 +2553,176 @@ mod tests {
         );
         // Unknown session should not match.
         assert!(arena.side_for_session_id("unknown").is_none());
+    }
+
+    // -----------------------------------------------------------------------
+    // Non-arena timing/token tracking and show_logs toggle tests
+    // -----------------------------------------------------------------------
+
+    fn make_test_non_arena_card() -> TaskExecutionViewModel {
+        let task = TaskExecution {
+            id: "task-1".to_string(),
+            repository: "/repo".to_string(),
+            branch: "main".to_string(),
+            agents: vec![AgentChoice {
+                agent: ah_domain_types::AgentSoftwareBuild {
+                    software: ah_domain_types::AgentSoftware::Claude,
+                    version: "latest".to_string(),
+                },
+                model: "claude-opus-4".to_string(),
+                display_name: Some("Claude Opus".to_string()),
+                count: 1,
+                settings: Default::default(),
+                acp_stdio_launch_command: None,
+            }],
+            state: TaskState::Queued,
+            timestamp: "00:00".to_string(),
+            activity: vec![],
+            delivery_status: vec![],
+        };
+        let metadata = TaskMetadataViewModel {
+            repository: task.repository.clone(),
+            branch: task.branch.clone(),
+            models: task.agents.clone(),
+            state: task.state,
+            timestamp: "00:00".to_string(),
+            delivery_indicators: String::new(),
+        };
+        TaskExecutionViewModel {
+            id: task.id.clone(),
+            task,
+            title: "Test Task".to_string(),
+            metadata,
+            info: Default::default(),
+            height: 10,
+            card_type: TaskCardType::Active {
+                activity_entries: vec![],
+                pause_delete_buttons: "Pause | Delete".to_string(),
+            },
+            recent_output: vec![],
+            arena: None,
+            launch_command: None,
+            focus_element: TaskExecutionFocusState::None,
+            needs_redraw: false,
+            show_logs: false,
+            started_at: None,
+            stopped_at: None,
+            estimated_input_tokens: 0,
+            estimated_output_tokens: 0,
+        }
+    }
+
+    #[test]
+    fn show_logs_toggle_flips_and_marks_redraw() {
+        let mut card = make_test_non_arena_card();
+        assert!(!card.show_logs);
+        card.toggle_show_logs();
+        assert!(card.show_logs);
+        assert!(card.needs_redraw);
+        card.needs_redraw = false;
+        card.toggle_show_logs();
+        assert!(!card.show_logs);
+        assert!(card.needs_redraw);
+    }
+
+    #[test]
+    fn non_arena_started_at_set_on_running() {
+        let mut card = make_test_non_arena_card();
+        let settings = Settings::default();
+        let t0 = Utc::now();
+
+        // Transition to Running — should record started_at
+        card.process_task_event(status_event_at(TaskState::Running, t0), &settings);
+        assert_eq!(card.started_at, Some(t0));
+        assert!(card.stopped_at.is_none());
+
+        // Subsequent Running events should NOT overwrite started_at
+        let t1 = t0 + chrono::Duration::seconds(5);
+        card.process_task_event(status_event_at(TaskState::Running, t1), &settings);
+        assert_eq!(card.started_at, Some(t0), "started_at must not be overwritten");
+    }
+
+    #[test]
+    fn non_arena_stopped_at_set_on_terminal_state() {
+        let mut card = make_test_non_arena_card();
+        let settings = Settings::default();
+        let t0 = Utc::now();
+        let t1 = t0 + chrono::Duration::seconds(30);
+
+        card.process_task_event(status_event_at(TaskState::Running, t0), &settings);
+        card.process_task_event(status_event_at(TaskState::Completed, t1), &settings);
+        assert_eq!(card.started_at, Some(t0));
+        assert_eq!(card.stopped_at, Some(t1));
+    }
+
+    #[test]
+    fn non_arena_stopped_at_cleared_on_reprompt() {
+        let mut card = make_test_non_arena_card();
+        let settings = Settings::default();
+        let t0 = Utc::now();
+        let t1 = t0 + chrono::Duration::seconds(10);
+        let t2 = t0 + chrono::Duration::seconds(20);
+
+        card.process_task_event(status_event_at(TaskState::Running, t0), &settings);
+        card.process_task_event(status_event_at(TaskState::Stopped, t1), &settings);
+        assert_eq!(card.stopped_at, Some(t1));
+
+        // Reprompt: Running after Stopped clears stopped_at
+        card.process_task_event(status_event_at(TaskState::Running, t2), &settings);
+        assert!(card.stopped_at.is_none(), "stopped_at should be cleared on reprompt");
+    }
+
+    #[test]
+    fn non_arena_elapsed_computes_correctly() {
+        let mut card = make_test_non_arena_card();
+        let settings = Settings::default();
+        let t0 = Utc::now();
+        let t1 = t0 + chrono::Duration::seconds(42);
+
+        // No started_at → elapsed returns None
+        assert!(card.elapsed(t0).is_none());
+
+        card.process_task_event(status_event_at(TaskState::Running, t0), &settings);
+
+        // Still running → elapsed = now - started_at
+        let elapsed = card.elapsed(t1).unwrap();
+        assert_eq!(elapsed.num_seconds(), 42);
+
+        // Completed → elapsed = stopped_at - started_at
+        card.process_task_event(status_event_at(TaskState::Completed, t1), &settings);
+        let elapsed = card.elapsed(t0 + chrono::Duration::seconds(100)).unwrap();
+        assert_eq!(elapsed.num_seconds(), 42, "elapsed should freeze at stopped_at");
+    }
+
+    #[test]
+    fn non_arena_token_accumulation_from_tool_result() {
+        let mut card = make_test_non_arena_card();
+        let settings = Settings::default();
+        card.process_task_event(status_event(TaskState::Running), &settings);
+
+        // ToolResult adds input tokens (bytes/4 heuristic)
+        card.process_task_event(tool_result_event("x".repeat(400).as_str()), &settings);
+        assert_eq!(card.estimated_input_tokens, 100); // 400 bytes / 4
+
+        card.process_task_event(tool_result_event("y".repeat(200).as_str()), &settings);
+        assert_eq!(card.estimated_input_tokens, 150); // 100 + 50
+    }
+
+    #[test]
+    fn non_arena_token_accumulation_from_sandbox_completed() {
+        let mut card = make_test_non_arena_card();
+        let settings = Settings::default();
+        card.process_task_event(status_event(TaskState::Running), &settings);
+
+        // SandboxCommandCompleted adds output tokens
+        card.process_task_event(sandbox_completed_event(Some(500)), &settings);
+        assert_eq!(card.estimated_output_tokens, 500);
+
+        card.process_task_event(sandbox_completed_event(Some(300)), &settings);
+        assert_eq!(card.estimated_output_tokens, 800);
+
+        // None estimated_tokens should not affect count
+        card.process_task_event(sandbox_completed_event(None), &settings);
+        assert_eq!(card.estimated_output_tokens, 800);
     }
 }
