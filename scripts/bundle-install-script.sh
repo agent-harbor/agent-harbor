@@ -233,6 +233,10 @@ auto_install() {
 
 main() {
   parse_args "$@"
+
+  # Check if already installed (skips install if true)
+  check_existing_installation || return 0
+
   print_banner
   info "Mode: $INSTALL_MODE | Version: $VERSION | Variant: $PACKAGE_VARIANT"
 
