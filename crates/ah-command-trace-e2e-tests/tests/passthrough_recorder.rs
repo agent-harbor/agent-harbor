@@ -157,6 +157,7 @@ fn assert_helper_bin(name: &str) -> PathBuf {
 
     let profile = std::env::var("PROFILE").unwrap_or_else(|_| "debug".into());
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    #[cfg_attr(not(windows), allow(unused_mut))]
     let mut bin = manifest_dir.join("..").join("..").join("target").join(&profile).join(name);
     #[cfg(windows)]
     {

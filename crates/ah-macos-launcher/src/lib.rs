@@ -8,7 +8,9 @@
 
 #[cfg(target_os = "macos")]
 use ah_sandbox_macos::{SbplBuilder, apply_builder};
-use anyhow::{Context, Result, bail};
+#[cfg(target_os = "macos")]
+use anyhow::Context;
+use anyhow::{Result, bail};
 #[cfg(target_os = "macos")]
 use libc::{chdir, chroot, execv};
 #[cfg(target_os = "macos")]

@@ -10,6 +10,7 @@ use ah_agents::command_trace_bridge::{CommandTraceBridge, CommandTraceBridgeConf
 use ah_command_trace_e2e_tests::execute_test_scenario;
 use ah_core::task_manager::SessionEvent;
 use serial_test::serial;
+#[cfg(windows)]
 use std::path::PathBuf;
 use std::time::Duration;
 use tokio::sync::broadcast;
@@ -27,6 +28,7 @@ fn init_tracing() {
         .try_init();
 }
 
+#[cfg(windows)]
 fn find_test_helper_path() -> PathBuf {
     let profile = std::env::var("PROFILE").unwrap_or_else(|_| "debug".into());
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -202,7 +204,7 @@ async fn test_bridge_handles_multiple_commands() {
     let socket_path_str = socket_path.to_string_lossy().to_string();
 
     // Execute multiple commands sequentially
-    for _i in 0..3 {
+    for i in 0..3 {
         #[cfg(windows)]
         {
             let helper = find_test_helper_path();
