@@ -27,21 +27,19 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use ah_core::SessionEvent;
-use ah_domain_types::{
-    AgentChoice, AgentSoftware, AgentSoftwareBuild, TaskExecution, TaskState,
-};
+use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild, TaskExecution, TaskState};
 use ah_tui::settings::Settings;
 use ah_tui::theme::Theme;
+use ah_tui::view_model::DashboardFocusState;
 use ah_tui::view_model::task_execution::{
     ArenaTaskViewModel, TaskCardType, TaskExecutionFocusState, TaskExecutionViewModel,
     TaskMetadataViewModel,
 };
-use ah_tui::view_model::DashboardFocusState;
 use crossterm::event::KeyEvent;
 use proptest::prelude::*;
 
 use support::buffer_invariants::assert_buffer_invariants;
-use support::dashboard_render::{render_dashboard_buffer, PersistentTerminal};
+use support::dashboard_render::{PersistentTerminal, render_dashboard_buffer};
 use support::proptest_strategies::{
     arb_key_event, arb_session_event, assert_draft_focus_valid, assert_focus_valid,
 };
@@ -55,9 +53,7 @@ use support::proptest_strategies::{
 /// Unlike `common::make_minimal_task_cards` which creates minimal cards, this
 /// creates cards with the full activity_entries vector and settings needed for
 /// event processing via `process_task_event`.
-fn make_active_task_cards(
-    count: usize,
-) -> Vec<Arc<Mutex<TaskExecutionViewModel>>> {
+fn make_active_task_cards(count: usize) -> Vec<Arc<Mutex<TaskExecutionViewModel>>> {
     (0..count)
         .map(|i| {
             let agent_choice = AgentChoice {
@@ -153,8 +149,7 @@ fn make_arena_task_card(task_id: &str) -> Arc<Mutex<TaskExecutionViewModel>> {
         delivery_status: vec![],
     };
 
-    let mut arena =
-        ArenaTaskViewModel::maybe_from_agents(&task.agents, task.state).expect("arena");
+    let mut arena = ArenaTaskViewModel::maybe_from_agents(&task.agents, task.state).expect("arena");
     // Pre-assign session IDs so events can be routed to each side.
     arena.set_session_ids(&[
         "session-left-001".to_string(),
@@ -193,10 +188,7 @@ fn make_arena_task_card(task_id: &str) -> Arc<Mutex<TaskExecutionViewModel>> {
 ///
 /// Checks that each card's mutex is not poisoned, and that the card_type
 /// and state are coherent (e.g., Completed cards have Completed state).
-fn assert_task_cards_consistent(
-    cards: &[Arc<Mutex<TaskExecutionViewModel>>],
-    context: &str,
-) {
+fn assert_task_cards_consistent(cards: &[Arc<Mutex<TaskExecutionViewModel>>], context: &str) {
     for (i, card_arc) in cards.iter().enumerate() {
         let card = card_arc.lock().unwrap_or_else(|e| {
             panic!(
@@ -212,7 +204,10 @@ fn assert_task_cards_consistent(
                 assert!(
                     matches!(
                         card.task.state,
-                        TaskState::Completed | TaskState::Failed | TaskState::Cancelled | TaskState::Merged
+                        TaskState::Completed
+                            | TaskState::Failed
+                            | TaskState::Cancelled
+                            | TaskState::Merged
                     ),
                     "card {} has terminal card_type but state {:?} in context '{}'",
                     i,
@@ -244,7 +239,10 @@ enum InterleavedOp {
     /// Send a key event to the ViewModel's input handler.
     KeyEvent(KeyEvent),
     /// Process a session event on a specific task card (by index modulo card count).
-    TaskEvent { card_idx: usize, event: SessionEvent },
+    TaskEvent {
+        card_idx: usize,
+        event: SessionEvent,
+    },
     /// Call handle_tick() to exercise auto-save timers.
     Tick,
     /// Render the dashboard and check buffer invariants.

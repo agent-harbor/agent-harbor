@@ -99,9 +99,8 @@ fn draft_modal_mouse_actions_are_ignored_when_existing_task_is_focused() {
 
 #[test]
 fn branch_mouse_action_opens_modal_when_draft_is_focused() {
-    let (mut log, log_path) = common::create_test_log(
-        "branch_mouse_action_opens_modal_when_draft_is_focused",
-    );
+    let (mut log, log_path) =
+        common::create_test_log("branch_mouse_action_opens_modal_when_draft_is_focused");
 
     let mut vm = common::build_view_model();
     vm.change_focus(DashboardFocusState::DraftTask(0));
@@ -130,9 +129,8 @@ fn branch_mouse_action_opens_modal_when_draft_is_focused() {
 
 #[test]
 fn advanced_options_mouse_action_opens_modal_when_draft_is_focused() {
-    let (mut log, log_path) = common::create_test_log(
-        "advanced_options_mouse_action_opens_modal_when_draft_is_focused",
-    );
+    let (mut log, log_path) =
+        common::create_test_log("advanced_options_mouse_action_opens_modal_when_draft_is_focused");
 
     let mut vm = common::build_view_model();
     vm.change_focus(DashboardFocusState::DraftTask(0));

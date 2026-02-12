@@ -836,7 +836,10 @@ mod tests {
         // doesn't exist, but the stripped path does (the replacement binary).
         let deleted_path = PathBuf::from(format!("{} (deleted)", real_binary.display()));
         // The deleted_path itself must NOT exist on disk (that's the whole point)
-        assert!(!deleted_path.exists(), "deleted_path should not exist on disk");
+        assert!(
+            !deleted_path.exists(),
+            "deleted_path should not exist on disk"
+        );
 
         let result = resolve_exe_path(deleted_path).expect("should resolve via stripping");
         assert_eq!(result, real_binary);
@@ -848,8 +851,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn resolve_exe_path_returns_raw_when_deleted_and_no_replacement() {
-        let deleted_path =
-            PathBuf::from("/tmp/nonexistent-ah-binary-for-test-12345 (deleted)");
+        let deleted_path = PathBuf::from("/tmp/nonexistent-ah-binary-for-test-12345 (deleted)");
         // Neither the deleted path nor the stripped path should exist
         assert!(!deleted_path.exists());
         assert!(!PathBuf::from("/tmp/nonexistent-ah-binary-for-test-12345").exists());
@@ -867,8 +869,6 @@ mod tests {
 
         let result = resolve_exe_path(bad_path);
         assert!(result.is_err());
-        assert!(result
-            .unwrap_err()
-            .contains("Failed to canonicalize executable path"));
+        assert!(result.unwrap_err().contains("Failed to canonicalize executable path"));
     }
 }

@@ -78,12 +78,8 @@ fn concurrent_render_no_corruption() {
     // Main thread renders 50 times while mutators are running
     let mut cache = ViewCache::default();
     for render_idx in 0..50 {
-        let buffer =
-            render_dashboard_buffer_with_cache(&mut vm, 80, 24, &theme, &mut cache);
-        assert_buffer_invariants(
-            &buffer,
-            &format!("concurrent_render #{}", render_idx),
-        );
+        let buffer = render_dashboard_buffer_with_cache(&mut vm, 80, 24, &theme, &mut cache);
+        assert_buffer_invariants(&buffer, &format!("concurrent_render #{}", render_idx));
         thread::sleep(Duration::from_millis(10));
     }
 
@@ -97,15 +93,12 @@ fn concurrent_render_no_corruption() {
     }
 
     // Final render after all mutations complete
-    let buffer =
-        render_dashboard_buffer_with_cache(&mut vm, 80, 24, &theme, &mut cache);
+    let buffer = render_dashboard_buffer_with_cache(&mut vm, 80, 24, &theme, &mut cache);
     assert_buffer_invariants(&buffer, "concurrent_render final");
 
     // Verify all task cards are still accessible (no poisoned mutexes)
     for (i, card) in vm.task_cards.iter().enumerate() {
-        let locked = card
-            .lock()
-            .unwrap_or_else(|_| panic!("task card {} mutex poisoned", i));
+        let locked = card.lock().unwrap_or_else(|_| panic!("task card {} mutex poisoned", i));
         assert_eq!(
             locked.id,
             format!("task-{:04}", i),

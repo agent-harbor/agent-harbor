@@ -71,8 +71,7 @@ impl PtyEventHarness {
 
         // 2. Put slave into raw mode so crossterm sees uncooked bytes.
         // nix 0.30 tcgetattr/tcsetattr accept AsFd, which OwnedFd implements.
-        let mut attrs =
-            termios::tcgetattr(&slave).expect("tcgetattr on slave failed");
+        let mut attrs = termios::tcgetattr(&slave).expect("tcgetattr on slave failed");
         termios::cfmakeraw(&mut attrs);
         termios::tcsetattr(&slave, SetArg::TCSANOW, &attrs)
             .expect("tcsetattr raw mode on slave failed");
@@ -87,8 +86,7 @@ impl PtyEventHarness {
         );
 
         // 4. Redirect stdin → PTY slave
-        let ret =
-            unsafe { libc::dup2(slave.as_raw_fd(), libc::STDIN_FILENO) };
+        let ret = unsafe { libc::dup2(slave.as_raw_fd(), libc::STDIN_FILENO) };
         assert!(
             ret >= 0,
             "libc::dup2(slave, STDIN_FILENO) failed: {}",
@@ -223,8 +221,7 @@ impl Drop for PtyEventHarness {
 /// that record.rs depends on.
 #[test]
 fn pty_input_integration_crossterm_event_reader() {
-    let _log =
-        std::fs::File::create("/tmp/ah-test-pty-input-integration.log").unwrap();
+    let _log = std::fs::File::create("/tmp/ah-test-pty-input-integration.log").unwrap();
 
     let h = PtyEventHarness::new();
 
@@ -292,11 +289,7 @@ fn pty_input_integration_crossterm_event_reader() {
 
     // ── Sub-case 10: Ctrl+C (ETX) ──────────────────────────────────────
     h.write_bytes(&[0x03]); // ETX = Ctrl+C
-    h.expect_key_with_modifiers(
-        KeyCode::Char('c'),
-        Some(KeyModifiers::CONTROL),
-        "ctrl-c",
-    );
+    h.expect_key_with_modifiers(KeyCode::Char('c'), Some(KeyModifiers::CONTROL), "ctrl-c");
     h.drain();
 
     // ── Sub-case 11: Modified arrow keys ────────────────────────────────
@@ -316,22 +309,52 @@ fn pty_input_integration_crossterm_event_reader() {
         (KeyEvent::new(KeyCode::Up, KeyModifiers::NONE), "rt-up"),
         (KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), "rt-down"),
         (KeyEvent::new(KeyCode::Left, KeyModifiers::NONE), "rt-left"),
-        (KeyEvent::new(KeyCode::Right, KeyModifiers::NONE), "rt-right"),
+        (
+            KeyEvent::new(KeyCode::Right, KeyModifiers::NONE),
+            "rt-right",
+        ),
         (KeyEvent::new(KeyCode::Home, KeyModifiers::NONE), "rt-home"),
         (KeyEvent::new(KeyCode::End, KeyModifiers::NONE), "rt-end"),
-        (KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE), "rt-pageup"),
-        (KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE), "rt-pagedown"),
-        (KeyEvent::new(KeyCode::Insert, KeyModifiers::NONE), "rt-insert"),
-        (KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE), "rt-delete"),
+        (
+            KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE),
+            "rt-pageup",
+        ),
+        (
+            KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE),
+            "rt-pagedown",
+        ),
+        (
+            KeyEvent::new(KeyCode::Insert, KeyModifiers::NONE),
+            "rt-insert",
+        ),
+        (
+            KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE),
+            "rt-delete",
+        ),
         (KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), "rt-tab"),
-        (KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), "rt-enter"),
-        (KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE), "rt-backspace"),
-        (KeyEvent::new(KeyCode::BackTab, KeyModifiers::NONE), "rt-backtab"),
+        (
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            "rt-enter",
+        ),
+        (
+            KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE),
+            "rt-backspace",
+        ),
+        (
+            KeyEvent::new(KeyCode::BackTab, KeyModifiers::NONE),
+            "rt-backtab",
+        ),
         (KeyEvent::new(KeyCode::F(1), KeyModifiers::NONE), "rt-f1"),
         (KeyEvent::new(KeyCode::F(5), KeyModifiers::NONE), "rt-f5"),
         (KeyEvent::new(KeyCode::F(12), KeyModifiers::NONE), "rt-f12"),
-        (KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE), "rt-char-a"),
-        (KeyEvent::new(KeyCode::Char('Z'), KeyModifiers::NONE), "rt-char-Z"),
+        (
+            KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE),
+            "rt-char-a",
+        ),
+        (
+            KeyEvent::new(KeyCode::Char('Z'), KeyModifiers::NONE),
+            "rt-char-Z",
+        ),
     ];
 
     for (key_event, label) in &round_trip_cases {

@@ -4286,12 +4286,18 @@ fi
         push_completed_task_card(&mut vm, "task-2", "Task 2");
         vm.focus_element = DashboardFocusState::ExistingTask(0);
 
-        let (fake_tmux_dir, fake_tmux_log, _path_guard, _tmux_guard, _tmux_socket_guard, _fake_log_guard) =
-            setup_fake_tmux_for_delete_and_exit_tests(
-                "sess:0:ah-task-task-1\nsess:1:ah-task-task-2\nsess:2:ah-tasks\nsess:3:shell\n",
-                "",
-                "",
-            );
+        let (
+            fake_tmux_dir,
+            fake_tmux_log,
+            _path_guard,
+            _tmux_guard,
+            _tmux_socket_guard,
+            _fake_log_guard,
+        ) = setup_fake_tmux_for_delete_and_exit_tests(
+            "sess:0:ah-task-task-1\nsess:1:ah-task-task-2\nsess:2:ah-tasks\nsess:3:shell\n",
+            "",
+            "",
+        );
 
         let handled = vm.handle_keyboard_operation(
             KeyboardOperation::DeleteCurrentTask,
@@ -4333,12 +4339,18 @@ fi
         push_completed_task_card(&mut vm, "task-1", "Task 1");
         vm.focus_element = DashboardFocusState::ExistingTask(0);
 
-        let (fake_tmux_dir, fake_tmux_log, _path_guard, _tmux_guard, _tmux_socket_guard, _fake_log_guard) =
-            setup_fake_tmux_for_delete_and_exit_tests(
-                "sess:0:ah-task-task-1\nsess:1:ah-tasks\nsess:3:shell\n",
-                "",
-                "",
-            );
+        let (
+            fake_tmux_dir,
+            fake_tmux_log,
+            _path_guard,
+            _tmux_guard,
+            _tmux_socket_guard,
+            _fake_log_guard,
+        ) = setup_fake_tmux_for_delete_and_exit_tests(
+            "sess:0:ah-task-task-1\nsess:1:ah-tasks\nsess:3:shell\n",
+            "",
+            "",
+        );
 
         let handled = vm.handle_keyboard_operation(
             KeyboardOperation::DeleteCurrentTask,
@@ -4375,12 +4387,18 @@ fi
         let mut vm = new_view_model();
         vm.exit_requested = true;
 
-        let (fake_tmux_dir, fake_tmux_log, _path_guard, _tmux_guard, _tmux_socket_guard, _fake_log_guard) =
-            setup_fake_tmux_for_delete_and_exit_tests(
-                "sess:0:ah-task-task-1\nsess:1:ah-tasks\nsess:3:shell\n",
-                "",
-                "",
-            );
+        let (
+            fake_tmux_dir,
+            fake_tmux_log,
+            _path_guard,
+            _tmux_guard,
+            _tmux_socket_guard,
+            _fake_log_guard,
+        ) = setup_fake_tmux_for_delete_and_exit_tests(
+            "sess:0:ah-task-task-1\nsess:1:ah-tasks\nsess:3:shell\n",
+            "",
+            "",
+        );
 
         assert!(
             vm.take_exit_request(),
@@ -4420,12 +4438,18 @@ fi
         push_completed_task_card(&mut vm, "task-1", "Task 1");
         vm.focus_element = DashboardFocusState::ExistingTask(0);
 
-        let (fake_tmux_dir, fake_tmux_log, _path_guard, _tmux_guard, _tmux_socket_guard, _fake_log_guard) =
-            setup_fake_tmux_for_delete_and_exit_tests(
-                "sess:3:shell\n",
-                "sess:9\tunrelated\t\t\nsess:4\tpane-title\ttask-1\ttask-1\n",
-                "",
-            );
+        let (
+            fake_tmux_dir,
+            fake_tmux_log,
+            _path_guard,
+            _tmux_guard,
+            _tmux_socket_guard,
+            _fake_log_guard,
+        ) = setup_fake_tmux_for_delete_and_exit_tests(
+            "sess:3:shell\n",
+            "sess:9\tunrelated\t\t\nsess:4\tpane-title\ttask-1\ttask-1\n",
+            "",
+        );
 
         let handled = vm.handle_keyboard_operation(
             KeyboardOperation::DeleteCurrentTask,
@@ -4460,12 +4484,18 @@ fi
         push_completed_task_card(&mut vm, "task-1", "Task 1");
         vm.focus_element = DashboardFocusState::ExistingTask(0);
 
-        let (fake_tmux_dir, fake_tmux_log, _path_guard, _tmux_guard, _tmux_socket_guard, _fake_log_guard) =
-            setup_fake_tmux_for_delete_and_exit_tests(
-                "sess:0:ah-task-task-1\n",
-                "",
-                "ah-task-123\nshell\nah-task-abc\n",
-            );
+        let (
+            fake_tmux_dir,
+            fake_tmux_log,
+            _path_guard,
+            _tmux_guard,
+            _tmux_socket_guard,
+            _fake_log_guard,
+        ) = setup_fake_tmux_for_delete_and_exit_tests(
+            "sess:0:ah-task-task-1\n",
+            "",
+            "ah-task-123\nshell\nah-task-abc\n",
+        );
 
         let handled = vm.handle_keyboard_operation(
             KeyboardOperation::DeleteCurrentTask,

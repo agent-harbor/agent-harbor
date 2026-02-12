@@ -837,8 +837,8 @@ impl TestMultiplexer for TmuxMultiplexer {
         // IMPORTANT: We NEVER target the default tmux server — only isolated
         // test sockets. Falling back to the default server could accidentally
         // kill user sessions running in the dashboard.
-        let socket_name = std::env::var("TMUX_TEST_SOCKET")
-            .unwrap_or_else(|_| format!("test-{}", session_id));
+        let socket_name =
+            std::env::var("TMUX_TEST_SOCKET").unwrap_or_else(|_| format!("test-{}", session_id));
 
         let _ = Command::new("tmux")
             .args(["-L", &socket_name, "kill-session", "-t", session_id])
