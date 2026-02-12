@@ -13,7 +13,7 @@
 //!
 //! # Testing Strategy
 //!
-//! Following the "mock only the LLM" architecture from DESIGN.md:
+//! Following the "mock only the LLM" architecture from E2E-Test-Design.md:
 //! - LLM API Proxy provides deterministic responses from scenario files
 //! - Real agents (Claude Code, Codex, Goose) execute against the proxy
 //! - Scenario files define expected messages via `llmResponse.assistant` blocks

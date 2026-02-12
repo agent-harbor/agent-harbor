@@ -168,6 +168,7 @@ Notes:
     - Alternative: String form accepted (e.g., `"mock-agent --scenario /path/to/scenario.yaml"`)
 
   **Example with custom ACP agent:**
+
   ```json
   "agents": [
     {
