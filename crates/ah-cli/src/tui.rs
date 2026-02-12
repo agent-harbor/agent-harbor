@@ -25,34 +25,48 @@ use clap::{Args, Subcommand, ValueEnum};
 use std::sync::Arc;
 use tokio::sync::broadcast;
 
-/// Multiplexer types supported by the CLI (wrapper around core type with Auto variant)
+/// Terminal multiplexer types accepted by the `--multiplexer` CLI flag.
+///
+/// When the flag is omitted **or** set to `Auto`, the CLI auto-detects the
+/// best available multiplexer at runtime.
 #[derive(Clone, Debug, PartialEq, ValueEnum)]
-pub enum CliMultiplexerArg {
+pub enum TerminalMultiplexer {
     /// Auto-detect the best available multiplexer
     Auto,
     /// tmux terminal multiplexer
     Tmux,
-    /// kitty terminal emulator
-    Kitty,
-    /// iTerm2 terminal emulator (macOS)
-    ITerm2,
-    /// WezTerm terminal emulator
-    Wezterm,
     /// zellij terminal multiplexer
     Zellij,
     /// GNU screen
     Screen,
+}
+
+/// Terminal emulators and editors with embedded terminal support.
+///
+/// These are detected at runtime but are **not** valid values for
+/// `--multiplexer`; they are used internally when auto-detection determines
+/// the current environment.
+#[derive(Clone, Debug, PartialEq, ValueEnum)]
+pub enum TerminalEmulator {
+    /// kitty terminal emulator
+    Kitty,
+    /// iTerm2 terminal emulator (macOS)
+    #[value(name = "iterm2")]
+    ITerm2,
+    /// WezTerm terminal emulator
+    Wezterm,
     /// Tilix terminal emulator (Linux only)
     Tilix,
     /// Windows Terminal (Windows only)
+    #[value(name = "windows-terminal")]
     WindowsTerminal,
     /// Ghostty terminal emulator
     Ghostty,
-    /// Neovim
+    /// Neovim editor
     Neovim,
-    /// Vim
+    /// Vim editor
     Vim,
-    /// Emacs
+    /// Emacs editor
     Emacs,
 }
 
@@ -119,45 +133,65 @@ impl FsSnapshotsType {
     }
 }
 
-impl CliMultiplexerArg {
+impl TerminalMultiplexer {
     /// Get a human-readable display name for the multiplexer type
     pub fn display_name(&self) -> &'static str {
         match self {
-            CliMultiplexerArg::Auto => "auto-detected",
-            CliMultiplexerArg::Tmux => "Tmux",
-            CliMultiplexerArg::Kitty => "Kitty",
-            CliMultiplexerArg::ITerm2 => "iTerm2",
-            CliMultiplexerArg::Wezterm => "WezTerm",
-            CliMultiplexerArg::Zellij => "Zellij",
-            CliMultiplexerArg::Screen => "GNU Screen",
-            CliMultiplexerArg::Tilix => "Tilix",
-            CliMultiplexerArg::WindowsTerminal => "Windows Terminal",
-            CliMultiplexerArg::Ghostty => "Ghostty",
-            CliMultiplexerArg::Neovim => "Neovim",
-            CliMultiplexerArg::Vim => "Vim",
-            CliMultiplexerArg::Emacs => "Emacs",
+            TerminalMultiplexer::Auto => "auto-detected",
+            TerminalMultiplexer::Tmux => "Tmux",
+            TerminalMultiplexer::Zellij => "Zellij",
+            TerminalMultiplexer::Screen => "GNU Screen",
         }
     }
 
-    /// Convert CLI argument to core multiplexer type
-    /// Returns None for Auto variant as it needs runtime detection
+    /// Returns `true` when this variant represents auto-detection rather than
+    /// an explicit multiplexer choice.
+    pub fn is_auto(&self) -> bool {
+        matches!(self, TerminalMultiplexer::Auto)
+    }
+
+    /// Convert CLI multiplexer argument to the core domain `MultiplexerType`.
+    ///
+    /// Returns `None` for `Auto` because the concrete type is determined at
+    /// runtime via environment detection.
     pub fn to_core_type(&self) -> Option<ah_domain_types::MultiplexerType> {
         match self {
-            CliMultiplexerArg::Auto => None,
-            CliMultiplexerArg::Tmux => Some(ah_domain_types::MultiplexerType::Tmux),
-            CliMultiplexerArg::Kitty => Some(ah_domain_types::MultiplexerType::Kitty),
-            CliMultiplexerArg::ITerm2 => Some(ah_domain_types::MultiplexerType::ITerm2),
-            CliMultiplexerArg::Wezterm => Some(ah_domain_types::MultiplexerType::WezTerm),
-            CliMultiplexerArg::Zellij => Some(ah_domain_types::MultiplexerType::Zellij),
-            CliMultiplexerArg::Screen => Some(ah_domain_types::MultiplexerType::Screen),
-            CliMultiplexerArg::Tilix => Some(ah_domain_types::MultiplexerType::Tilix),
-            CliMultiplexerArg::WindowsTerminal => {
-                Some(ah_domain_types::MultiplexerType::WindowsTerminal)
-            }
-            CliMultiplexerArg::Ghostty => Some(ah_domain_types::MultiplexerType::Ghostty),
-            CliMultiplexerArg::Neovim => Some(ah_domain_types::MultiplexerType::Neovim),
-            CliMultiplexerArg::Vim => Some(ah_domain_types::MultiplexerType::Vim),
-            CliMultiplexerArg::Emacs => Some(ah_domain_types::MultiplexerType::Emacs),
+            TerminalMultiplexer::Auto => None,
+            TerminalMultiplexer::Tmux => Some(ah_domain_types::MultiplexerType::Tmux),
+            TerminalMultiplexer::Zellij => Some(ah_domain_types::MultiplexerType::Zellij),
+            TerminalMultiplexer::Screen => Some(ah_domain_types::MultiplexerType::Screen),
+        }
+    }
+}
+
+impl TerminalEmulator {
+    /// Get a human-readable display name for the terminal emulator
+    pub fn display_name(&self) -> &'static str {
+        match self {
+            TerminalEmulator::Kitty => "Kitty",
+            TerminalEmulator::ITerm2 => "iTerm2",
+            TerminalEmulator::Wezterm => "WezTerm",
+            TerminalEmulator::Tilix => "Tilix",
+            TerminalEmulator::WindowsTerminal => "Windows Terminal",
+            TerminalEmulator::Ghostty => "Ghostty",
+            TerminalEmulator::Neovim => "Neovim",
+            TerminalEmulator::Vim => "Vim",
+            TerminalEmulator::Emacs => "Emacs",
+        }
+    }
+
+    /// Convert CLI emulator argument to the core domain `MultiplexerType`
+    pub fn to_core_type(&self) -> ah_domain_types::MultiplexerType {
+        match self {
+            TerminalEmulator::Kitty => ah_domain_types::MultiplexerType::Kitty,
+            TerminalEmulator::ITerm2 => ah_domain_types::MultiplexerType::ITerm2,
+            TerminalEmulator::Wezterm => ah_domain_types::MultiplexerType::WezTerm,
+            TerminalEmulator::Tilix => ah_domain_types::MultiplexerType::Tilix,
+            TerminalEmulator::WindowsTerminal => ah_domain_types::MultiplexerType::WindowsTerminal,
+            TerminalEmulator::Ghostty => ah_domain_types::MultiplexerType::Ghostty,
+            TerminalEmulator::Neovim => ah_domain_types::MultiplexerType::Neovim,
+            TerminalEmulator::Vim => ah_domain_types::MultiplexerType::Vim,
+            TerminalEmulator::Emacs => ah_domain_types::MultiplexerType::Emacs,
         }
     }
 }
@@ -186,9 +220,12 @@ pub struct TuiArgs {
     )]
     pub(crate) bearer_token: Option<String>,
 
-    /// Which multiplexer to use
-    #[arg(long, help = "Multiplexer to use for session management")]
-    pub(crate) multiplexer: Option<CliMultiplexerArg>,
+    /// Which multiplexer to use (omit for auto-detection)
+    #[arg(
+        long,
+        help = "Multiplexer to use for session management (omit for auto-detection)"
+    )]
+    pub(crate) multiplexer: Option<TerminalMultiplexer>,
 
     #[command(subcommand)]
     pub subcommand: Option<TuiSubcommands>,
@@ -280,21 +317,11 @@ impl SubcommandOverrides for TuiArgs {
         }
 
         if let Some(ref multiplexer) = self.multiplexer {
-            // Convert CliMultiplexerArg to string
             let multiplexer_str = match multiplexer {
-                CliMultiplexerArg::Auto => "auto",
-                CliMultiplexerArg::Tmux => "tmux",
-                CliMultiplexerArg::Kitty => "kitty",
-                CliMultiplexerArg::ITerm2 => "iterm2",
-                CliMultiplexerArg::Wezterm => "wezterm",
-                CliMultiplexerArg::Zellij => "zellij",
-                CliMultiplexerArg::Screen => "screen",
-                CliMultiplexerArg::Tilix => "tilix",
-                CliMultiplexerArg::WindowsTerminal => "windows-terminal",
-                CliMultiplexerArg::Ghostty => "ghostty",
-                CliMultiplexerArg::Neovim => "neovim",
-                CliMultiplexerArg::Vim => "vim",
-                CliMultiplexerArg::Emacs => "emacs",
+                TerminalMultiplexer::Auto => "auto",
+                TerminalMultiplexer::Tmux => "tmux",
+                TerminalMultiplexer::Zellij => "zellij",
+                TerminalMultiplexer::Screen => "screen",
             };
             config.insert(
                 "multiplexer".to_string(),
@@ -414,13 +441,13 @@ impl TuiArgs {
         // Determine which multiplexer to use based on terminal environment detection
         let multiplexer_choice = determine_multiplexer_choice(&terminal_envs);
 
-        match (&self.multiplexer, multiplexer_choice) {
+        // Treat both `None` (flag omitted) and `Some(Auto)` (explicit --multiplexer auto)
+        // as auto-detection mode.
+        let is_auto = self.multiplexer.as_ref().is_none_or(|m| m.is_auto());
+
+        match (is_auto, multiplexer_choice) {
             // Auto mode: detect terminal environment and choose appropriate action
-            (
-                Some(CliMultiplexerArg::Auto),
-                MultiplexerChoice::InSupportedMultiplexer(multiplexer_type),
-            )
-            | (None, MultiplexerChoice::InSupportedMultiplexer(multiplexer_type)) => {
+            (true, MultiplexerChoice::InSupportedMultiplexer(multiplexer_type)) => {
                 tracing::info!(
                    multiplexer_type = ?multiplexer_type,
                    "Detected multiplexer environment, launching dashboard directly"
@@ -439,8 +466,7 @@ impl TuiArgs {
                 .await?;
                 run_dashboard(deps).await.map_err(|e| anyhow::anyhow!("TUI error: {}", e))
             }
-            (Some(CliMultiplexerArg::Auto), MultiplexerChoice::InSupportedTerminal)
-            | (None, MultiplexerChoice::InSupportedTerminal) => {
+            (true, MultiplexerChoice::InSupportedTerminal) => {
                 tracing::info!(
                     "Detected supported terminal environment, launching dashboard directly"
                 );
@@ -448,7 +474,7 @@ impl TuiArgs {
                     self.remote_server.clone(),
                     self.api_key.clone(),
                     self.bearer_token.clone(),
-                    self.multiplexer.as_ref().and_then(|m| m.to_core_type()),
+                    None,
                     Some(fs_snapshots),
                     Some(experimental_features),
                     tui_config,
@@ -456,8 +482,7 @@ impl TuiArgs {
                 .await?;
                 run_dashboard(deps).await.map_err(|e| anyhow::anyhow!("TUI error: {}", e))
             }
-            (Some(CliMultiplexerArg::Auto), MultiplexerChoice::UnsupportedEnvironment)
-            | (None, MultiplexerChoice::UnsupportedEnvironment) => {
+            (true, MultiplexerChoice::UnsupportedEnvironment) => {
                 // Not in a supported environment, create a multiplexer session
                 let multiplexer = self.create_multiplexer(&tui_config)?;
                 self.create_and_enter_multiplexer_session(
@@ -468,7 +493,7 @@ impl TuiArgs {
                 .await
             }
             // Explicit multiplexer type specified - always create/manage session
-            (Some(_multiplexer_type), _) => {
+            (false, _) => {
                 let multiplexer = self.create_multiplexer(&tui_config)?;
                 self.create_and_enter_multiplexer_session(
                     &*multiplexer,
@@ -480,76 +505,36 @@ impl TuiArgs {
         }
     }
 
-    /// Create the appropriate multiplexer instance based on configuration
+    /// Create the appropriate multiplexer instance based on configuration.
+    ///
+    /// Resolution order:
+    /// 1. Explicit `--multiplexer` CLI flag (if not `Auto`).
+    /// 2. `multiplexer` key in the TUI config file.
+    /// 3. Auto-detection fallback (defaults to tmux).
     fn create_multiplexer(&self, config: &TuiConfig) -> Result<Box<dyn Multiplexer>> {
-        let selection = match &self.multiplexer {
-            Some(arg) => arg.clone(),
-            None => {
-                if let Some(mux_name) = &config.multiplexer {
+        // Resolve the effective multiplexer: skip Auto (treat like absent) and
+        // fall back to config file, then finally to auto-detection.
+        let selection: Option<TerminalMultiplexer> =
+            self.multiplexer.clone().filter(|m| !m.is_auto()).or_else(|| {
+                config.multiplexer.as_ref().and_then(|mux_name| {
                     match mux_name.to_lowercase().as_str() {
-                        "tmux" => CliMultiplexerArg::Tmux,
-                        "zellij" => CliMultiplexerArg::Zellij,
-                        "screen" => CliMultiplexerArg::Screen,
-                        "iterm2" => CliMultiplexerArg::ITerm2,
-                        "kitty" => CliMultiplexerArg::Kitty,
-                        "wezterm" => CliMultiplexerArg::Wezterm,
-                        "tilix" => CliMultiplexerArg::Tilix,
-                        "windows-terminal" | "windowsterminal" => {
-                            CliMultiplexerArg::WindowsTerminal
-                        }
-                        "ghostty" => CliMultiplexerArg::Ghostty,
-                        "neovim" => CliMultiplexerArg::Neovim,
-                        "vim" => CliMultiplexerArg::Vim,
-                        "emacs" => CliMultiplexerArg::Emacs,
-                        _ => CliMultiplexerArg::Auto,
+                        "tmux" => Some(TerminalMultiplexer::Tmux),
+                        "zellij" => Some(TerminalMultiplexer::Zellij),
+                        "screen" => Some(TerminalMultiplexer::Screen),
+                        // "auto" and unrecognized values fall through to auto-detection
+                        _ => None,
                     }
-                } else {
-                    CliMultiplexerArg::Auto
-                }
-            }
-        };
+                })
+            });
 
         match selection {
-            CliMultiplexerArg::Auto => {
-                // For auto, use the default multiplexer (which prioritizes tmux)
+            None | Some(TerminalMultiplexer::Auto) => {
+                // Auto-detection: default to tmux (highest priority)
                 Ok(Box::new(ah_mux::TmuxMultiplexer::default()))
             }
-            CliMultiplexerArg::Tmux => Ok(Box::new(ah_mux::TmuxMultiplexer::default())),
-            CliMultiplexerArg::Kitty => {
-                // TODO: Implement KittyMultiplexer
-                anyhow::bail!("Kitty multiplexer is not yet supported");
-            }
-            CliMultiplexerArg::ITerm2 => Ok(Box::new(ah_mux::ITerm2Multiplexer::new()?)),
-            CliMultiplexerArg::Wezterm => {
-                // TODO: Implement WezTermMultiplexer
-                anyhow::bail!("WezTerm multiplexer is not yet supported");
-            }
-            CliMultiplexerArg::Zellij => Ok(Box::new(ah_mux::ZellijMultiplexer::new()?)),
-            CliMultiplexerArg::Screen => Ok(Box::new(ah_mux::ScreenMultiplexer::new()?)),
-            CliMultiplexerArg::Tilix => {
-                // TODO: Implement TilixMultiplexer
-                anyhow::bail!("Tilix multiplexer is not yet supported");
-            }
-            CliMultiplexerArg::WindowsTerminal => {
-                // TODO: Implement WindowsTerminalMultiplexer
-                anyhow::bail!("Windows Terminal multiplexer is not yet supported");
-            }
-            CliMultiplexerArg::Ghostty => {
-                // TODO: Implement GhosttyMultiplexer
-                anyhow::bail!("Ghostty multiplexer is not yet supported");
-            }
-            CliMultiplexerArg::Neovim => {
-                // TODO: Implement NeovimMultiplexer
-                anyhow::bail!("Neovim multiplexer is not yet supported");
-            }
-            CliMultiplexerArg::Vim => {
-                // TODO: Implement VimMultiplexer
-                anyhow::bail!("Vim multiplexer is not yet supported");
-            }
-            CliMultiplexerArg::Emacs => {
-                // TODO: Implement EmacsMultiplexer
-                anyhow::bail!("Emacs multiplexer is not yet supported");
-            }
+            Some(TerminalMultiplexer::Tmux) => Ok(Box::new(ah_mux::TmuxMultiplexer::default())),
+            Some(TerminalMultiplexer::Zellij) => Ok(Box::new(ah_mux::ZellijMultiplexer::new()?)),
+            Some(TerminalMultiplexer::Screen) => Ok(Box::new(ah_mux::ScreenMultiplexer::new()?)),
         }
     }
 
@@ -559,8 +544,6 @@ impl TuiArgs {
     /// - For session-based multiplexers (tmux, screen, zellij): creates a
     ///   named session, runs the dashboard command inside it, and attaches
     ///   the current terminal. The call blocks until the user detaches.
-    /// - For terminal emulators (iTerm2, etc.): opens a new window/tab with
-    ///   the dashboard command and returns immediately.
     async fn create_and_enter_multiplexer_session(
         &self,
         multiplexer: &dyn Multiplexer,
@@ -806,11 +789,13 @@ impl TuiArgs {
             let multiplexer_preference = match multiplexer {
                 Some(multiplexer_type) => multiplexer_type,
                 None => {
-                    // Check TUI config for preferred multiplexer
+                    // Check TUI config for preferred multiplexer.
+                    // `to_core_type()` returns None for Auto, so flatten with
+                    // `and_then` to fall through to auto-detection in that case.
                     let configured_mux = tui_config
                         .multiplexer
                         .as_ref()
-                        .and_then(|s| CliMultiplexerArg::from_str(s, true).ok())
+                        .and_then(|s| TerminalMultiplexer::from_str(s, true).ok())
                         .and_then(|arg| arg.to_core_type());
 
                     if let Some(mux) = configured_mux {
@@ -1052,7 +1037,7 @@ mod tests {
         remote_server: Option<&str>,
         api_key: Option<&str>,
         bearer_token: Option<&str>,
-        multiplexer: Option<CliMultiplexerArg>,
+        multiplexer: Option<TerminalMultiplexer>,
     ) -> TuiArgs {
         TuiArgs {
             remote_server: remote_server.map(|s| s.to_string()),
@@ -1067,7 +1052,7 @@ mod tests {
     /// subcommand and never includes `--multiplexer`.
     #[test]
     fn test_build_dashboard_command_omits_multiplexer_flag() {
-        let args = make_tui_args(None, None, None, Some(CliMultiplexerArg::Tmux));
+        let args = make_tui_args(None, None, None, Some(TerminalMultiplexer::Tmux));
         let cmd = args.build_dashboard_command();
 
         assert!(
@@ -1080,10 +1065,20 @@ mod tests {
         );
     }
 
-    /// Verifies that `--multiplexer` is omitted even with the Auto variant.
+    /// Verifies that `--multiplexer` is omitted when auto-detection is used (None).
+    #[test]
+    fn test_build_dashboard_command_omits_multiplexer_none() {
+        // None represents auto-detection (no --multiplexer flag)
+        let args = make_tui_args(None, None, None, None);
+        let cmd = args.build_dashboard_command();
+
+        assert!(!cmd.contains("--multiplexer"));
+    }
+
+    /// Verifies that `--multiplexer` is omitted when the explicit Auto variant is used.
     #[test]
     fn test_build_dashboard_command_omits_multiplexer_auto() {
-        let args = make_tui_args(None, None, None, Some(CliMultiplexerArg::Auto));
+        let args = make_tui_args(None, None, None, Some(TerminalMultiplexer::Auto));
         let cmd = args.build_dashboard_command();
 
         assert!(!cmd.contains("--multiplexer"));
@@ -1143,7 +1138,7 @@ mod tests {
             Some("https://srv.io"),
             Some("key-xyz"),
             None,
-            Some(CliMultiplexerArg::Zellij),
+            Some(TerminalMultiplexer::Zellij),
         );
         let cmd = args.build_dashboard_command();
 

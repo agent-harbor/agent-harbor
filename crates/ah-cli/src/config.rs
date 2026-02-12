@@ -1096,7 +1096,7 @@ editor = "vim"
     #[test]
     #[serial]
     fn test_tui_subcommand_overrides() {
-        use crate::tui::{CliMultiplexerArg, TuiArgs};
+        use crate::tui::{TerminalMultiplexer, TuiArgs};
         use crate::{Cli, Commands};
 
         // Test TUI subcommand with configuration options
@@ -1104,7 +1104,7 @@ editor = "vim"
             remote_server: Some("https://ah.example.com".to_string()),
             api_key: Some("test-key".to_string()),
             bearer_token: None,
-            multiplexer: Some(CliMultiplexerArg::Tmux),
+            multiplexer: Some(TerminalMultiplexer::Tmux),
             subcommand: None,
         };
 

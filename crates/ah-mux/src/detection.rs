@@ -9,15 +9,38 @@
 
 use tracing::{debug, info, instrument};
 
-/// Represents different types of terminal environments that can be detected
+/// Terminal multiplexers that manage multiple panes/windows within a terminal session.
+///
+/// These are "true" multiplexers: they create and manage sub-shells inside
+/// a single terminal connection (e.g. over SSH).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub enum TerminalEnvironment {
+pub enum TerminalMultiplexer {
     /// Tmux multiplexer
     Tmux,
     /// Zellij multiplexer
     Zellij,
     /// GNU Screen multiplexer
     Screen,
+}
+
+impl TerminalMultiplexer {
+    /// Get a human-readable display name for the multiplexer
+    pub fn display_name(&self) -> &'static str {
+        match self {
+            TerminalMultiplexer::Tmux => "Tmux (multiplexer)",
+            TerminalMultiplexer::Zellij => "Zellij (multiplexer)",
+            TerminalMultiplexer::Screen => "GNU Screen (multiplexer)",
+        }
+    }
+}
+
+/// Terminal emulators and editors with embedded terminal support.
+///
+/// These provide graphical terminal windows or editor-embedded terminal panes.
+/// Some (like Kitty, WezTerm, iTerm2) also support multiplexer-like features
+/// (tabs, splits) via their own APIs or remote control protocols.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum TerminalEmulator {
     /// Kitty terminal
     Kitty,
     /// iTerm2 terminal (macOS)
@@ -38,23 +61,66 @@ pub enum TerminalEnvironment {
     Emacs,
 }
 
+impl TerminalEmulator {
+    /// Get a human-readable display name for the terminal emulator / editor
+    pub fn display_name(&self) -> &'static str {
+        match self {
+            TerminalEmulator::Kitty => "Kitty (terminal)",
+            TerminalEmulator::ITerm2 => "iTerm2 (terminal)",
+            TerminalEmulator::WezTerm => "WezTerm (terminal)",
+            TerminalEmulator::Tilix => "Tilix (terminal)",
+            TerminalEmulator::WindowsTerminal => "Windows Terminal (terminal)",
+            TerminalEmulator::Ghostty => "Ghostty (terminal)",
+            TerminalEmulator::Neovim => "Neovim (editor)",
+            TerminalEmulator::Vim => "Vim (editor)",
+            TerminalEmulator::Emacs => "Emacs (editor)",
+        }
+    }
+}
+
+/// Represents different types of terminal environments that can be detected.
+///
+/// This is a composite enum that wraps either a [`TerminalMultiplexer`] or a
+/// [`TerminalEmulator`], preserving the distinction between true multiplexers
+/// (tmux, zellij, screen) and terminal emulators / editors that provide
+/// multiplexer-like capabilities.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum TerminalEnvironment {
+    /// A terminal multiplexer (tmux, zellij, screen)
+    Multiplexer(TerminalMultiplexer),
+    /// A terminal emulator or editor with embedded terminal
+    Emulator(TerminalEmulator),
+}
+
 impl TerminalEnvironment {
     /// Get a human-readable display name for the terminal environment
     pub fn display_name(&self) -> &'static str {
         match self {
-            TerminalEnvironment::Tmux => "Tmux (multiplexer)",
-            TerminalEnvironment::Zellij => "Zellij (multiplexer)",
-            TerminalEnvironment::Screen => "GNU Screen (multiplexer)",
-            TerminalEnvironment::Kitty => "Kitty (terminal)",
-            TerminalEnvironment::ITerm2 => "iTerm2 (terminal)",
-            TerminalEnvironment::WezTerm => "WezTerm (terminal)",
-            TerminalEnvironment::Tilix => "Tilix (terminal)",
-            TerminalEnvironment::WindowsTerminal => "Windows Terminal (terminal)",
-            TerminalEnvironment::Ghostty => "Ghostty (terminal)",
-            TerminalEnvironment::Neovim => "Neovim (editor)",
-            TerminalEnvironment::Vim => "Vim (editor)",
-            TerminalEnvironment::Emacs => "Emacs (editor)",
+            TerminalEnvironment::Multiplexer(m) => m.display_name(),
+            TerminalEnvironment::Emulator(e) => e.display_name(),
         }
+    }
+
+    /// Returns `true` if this is a terminal multiplexer
+    pub fn is_multiplexer(&self) -> bool {
+        matches!(self, TerminalEnvironment::Multiplexer(_))
+    }
+
+    /// Returns `true` if this is a terminal emulator or editor
+    pub fn is_emulator(&self) -> bool {
+        matches!(self, TerminalEnvironment::Emulator(_))
+    }
+}
+
+impl From<TerminalMultiplexer> for TerminalEnvironment {
+    fn from(m: TerminalMultiplexer) -> Self {
+        TerminalEnvironment::Multiplexer(m)
+    }
+}
+
+impl From<TerminalEmulator> for TerminalEnvironment {
+    fn from(e: TerminalEmulator) -> Self {
+        TerminalEnvironment::Emulator(e)
     }
 }
 
@@ -74,71 +140,69 @@ pub fn detect_terminal_environments() -> Vec<TerminalEnvironment> {
     // Check multiplexers first (these are typically the innermost layers)
     if is_in_tmux() {
         debug!("Detected tmux environment");
-        detected.push(TerminalEnvironment::Tmux);
+        detected.push(TerminalMultiplexer::Tmux.into());
     }
     if is_in_zellij() {
         debug!("Detected zellij environment");
-        detected.push(TerminalEnvironment::Zellij);
+        detected.push(TerminalMultiplexer::Zellij.into());
     }
     if is_in_screen() {
         debug!("Detected screen environment");
-        detected.push(TerminalEnvironment::Screen);
+        detected.push(TerminalMultiplexer::Screen.into());
     }
 
     // Check editors first (these can wrap terminals/multiplexers)
     if is_in_emacs() {
         debug!("Detected emacs environment");
-        detected.insert(0, TerminalEnvironment::Emacs);
+        detected.insert(0, TerminalEmulator::Emacs.into());
     }
     if is_in_neovim() {
         debug!("Detected neovim environment");
-        detected.insert(0, TerminalEnvironment::Neovim);
+        detected.insert(0, TerminalEmulator::Neovim.into());
     }
     if is_in_vim() {
         debug!("Detected vim environment");
-        detected.insert(0, TerminalEnvironment::Vim);
+        detected.insert(0, TerminalEmulator::Vim.into());
     }
 
     // Check terminals (these can wrap multiplexers but are wrapped by editors)
     if is_in_kitty() {
         debug!("Detected kitty environment");
-        detected.insert(0, TerminalEnvironment::Kitty);
+        detected.insert(0, TerminalEmulator::Kitty.into());
     }
     if is_in_iterm2() {
         debug!("Detected iTerm2 environment");
-        detected.insert(0, TerminalEnvironment::ITerm2);
+        detected.insert(0, TerminalEmulator::ITerm2.into());
     }
     if is_in_wezterm() {
         debug!("Detected WezTerm environment");
-        detected.insert(0, TerminalEnvironment::WezTerm);
+        detected.insert(0, TerminalEmulator::WezTerm.into());
     }
     if is_in_tilix() {
         debug!("Detected Tilix environment");
-        detected.insert(0, TerminalEnvironment::Tilix);
+        detected.insert(0, TerminalEmulator::Tilix.into());
     }
     if is_in_windows_terminal() {
         debug!("Detected Windows Terminal environment");
-        detected.insert(0, TerminalEnvironment::WindowsTerminal);
+        detected.insert(0, TerminalEmulator::WindowsTerminal.into());
     }
     if is_in_ghostty() {
         debug!("Detected Ghostty environment");
-        detected.insert(0, TerminalEnvironment::Ghostty);
+        detected.insert(0, TerminalEmulator::Ghostty.into());
     }
 
     // If detected contains both WezTerm and iTerm2, ensure correct order based on the TERM_PROGRAM variable.
     // This is necessary because when user open wezterm from iTerm2, TERM_PROGRAM is being overridden,
     // but the rest of the iTerm2 vars are still present
-    if detected.contains(&TerminalEnvironment::WezTerm)
-        && detected.contains(&TerminalEnvironment::ITerm2)
-    {
+    let wezterm_env: TerminalEnvironment = TerminalEmulator::WezTerm.into();
+    let iterm2_env: TerminalEnvironment = TerminalEmulator::ITerm2.into();
+    if detected.contains(&wezterm_env) && detected.contains(&iterm2_env) {
         // we prioritize value in TERM_PROGRAM
         let term_program = std::env::var("TERM_PROGRAM");
 
         if term_program == Ok("WezTerm".to_string()) {
-            let wezterm_index =
-                detected.iter().position(|e| *e == TerminalEnvironment::WezTerm).unwrap();
-            let iterm2_index =
-                detected.iter().position(|e| *e == TerminalEnvironment::ITerm2).unwrap();
+            let wezterm_index = detected.iter().position(|e| *e == wezterm_env).unwrap();
+            let iterm2_index = detected.iter().position(|e| *e == iterm2_env).unwrap();
             // swap positions of WezTerm and iTerm2
             detected.swap(wezterm_index, iterm2_index);
         }
@@ -590,9 +654,9 @@ mod tests {
 
             // Should be in wrapping order: outermost to innermost
             assert_eq!(detected.len(), 3);
-            assert_eq!(detected[0], TerminalEnvironment::Kitty);
-            assert_eq!(detected[1], TerminalEnvironment::Neovim);
-            assert_eq!(detected[2], TerminalEnvironment::Tmux);
+            assert_eq!(detected[0], TerminalEmulator::Kitty.into());
+            assert_eq!(detected[1], TerminalEmulator::Neovim.into());
+            assert_eq!(detected[2], TerminalMultiplexer::Tmux.into());
 
             std::env::remove_var("KITTY_PID");
             std::env::remove_var("TMUX");
@@ -610,8 +674,8 @@ mod tests {
 
             // Should be in wrapping order: outermost to innermost
             assert_eq!(detected.len(), 2);
-            assert_eq!(detected[0], TerminalEnvironment::ITerm2);
-            assert_eq!(detected[1], TerminalEnvironment::WezTerm);
+            assert_eq!(detected[0], TerminalEmulator::ITerm2.into());
+            assert_eq!(detected[1], TerminalEmulator::WezTerm.into());
 
             std::env::remove_var("TERM_PROGRAM");
             std::env::remove_var("ITERM_SESSION_ID");
@@ -630,8 +694,8 @@ mod tests {
 
             // Should be in wrapping order: outermost to innermost
             assert_eq!(detected.len(), 2);
-            assert_eq!(detected[0], TerminalEnvironment::WezTerm);
-            assert_eq!(detected[1], TerminalEnvironment::ITerm2);
+            assert_eq!(detected[0], TerminalEmulator::WezTerm.into());
+            assert_eq!(detected[1], TerminalEmulator::ITerm2.into());
 
             std::env::remove_var("TERM_PROGRAM");
             std::env::remove_var("ITERM_SESSION_ID");
