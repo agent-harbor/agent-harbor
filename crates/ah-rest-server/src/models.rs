@@ -502,6 +502,19 @@ impl DatabaseSessionStore {
             }
         };
 
+        // Extract sandbox config from runtime_config JSON.
+        // The create_session handler stores an ExtendedRuntimeConfig with sandbox field.
+        let sandbox_config: Option<SandboxConfig> =
+            record.runtime_config.as_ref().and_then(|config| {
+                #[derive(serde::Deserialize)]
+                struct ExtendedRuntimeConfig {
+                    sandbox: Option<SandboxConfig>,
+                }
+                serde_json::from_str::<ExtendedRuntimeConfig>(config)
+                    .ok()
+                    .and_then(|ext| ext.sandbox)
+            });
+
         let session_id = record.id.clone();
         InternalSession {
             session: Session {
@@ -551,7 +564,7 @@ impl DatabaseSessionStore {
                         branch: None,
                         commit: None,
                     }),
-                sandbox: None, // TODO: Store and retrieve sandbox config from database
+                sandbox: sandbox_config,
                 status: Self::string_to_session_status(&record.status),
                 started_at: Some(
                     DateTime::parse_from_rfc3339(&record.started_at)
