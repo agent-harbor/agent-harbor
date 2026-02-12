@@ -26,7 +26,7 @@ for real:
 This architecture ensures we test the complete agent → ACP → tool execution → result
 pipeline, with only the LLM responses being scripted via scenario files.
 
-For technical architecture details, see [DESIGN.md](DESIGN.md).
+For technical architecture details, see [E2E-Test-Design.md](E2E-Test-Design.md).
 
 ## Current Implementation Status
 
