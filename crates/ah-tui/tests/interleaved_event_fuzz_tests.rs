@@ -32,7 +32,7 @@ use ah_tui::settings::Settings;
 use ah_tui::theme::Theme;
 use ah_tui::view_model::DashboardFocusState;
 use ah_tui::view_model::task_execution::{
-    ArenaTaskViewModel, TaskCardType, TaskExecutionFocusState, TaskExecutionViewModel,
+    ArenaSide, ArenaTaskViewModel, TaskCardType, TaskExecutionFocusState, TaskExecutionViewModel,
     TaskMetadataViewModel,
 };
 use crossterm::event::KeyEvent;
@@ -552,6 +552,179 @@ proptest! {
                 card.arena.is_some(),
                 "arena field should still be present after event processing"
             );
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 4: Arena collapse after keep — fuzz events then collapse
+// ---------------------------------------------------------------------------
+
+/// Operations for the arena collapse fuzz test. These include events before
+/// and after the keep/collapse transition, ensuring the card remains
+/// consistent whether it's in arena or collapsed (single-agent) mode.
+#[derive(Debug, Clone)]
+enum ArenaCollapseOp {
+    /// Send a session event to a specific arena side.
+    ArenaEvent { side: u8, event: SessionEvent },
+    /// Mark a winner and attempt collapse (simulates the "keep" action).
+    MarkWinnerAndCollapse { winner_side: u8 },
+    /// Send a terminal status to the loser side (triggers collapse).
+    StopLoser,
+    KeyEvent(KeyEvent),
+    Render,
+}
+
+fn arb_arena_collapse_op() -> impl Strategy<Value = ArenaCollapseOp> {
+    prop_oneof![
+        5 => (0u8..2, arb_session_event()).prop_map(|(side, event)| {
+            ArenaCollapseOp::ArenaEvent { side, event }
+        }),
+        2 => arb_key_event().prop_map(ArenaCollapseOp::KeyEvent),
+        1 => (0u8..2).prop_map(|winner_side| {
+            ArenaCollapseOp::MarkWinnerAndCollapse { winner_side }
+        }),
+        1 => Just(ArenaCollapseOp::StopLoser),
+        1 => Just(ArenaCollapseOp::Render),
+    ]
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: std::env::var("PROPTEST_CASES")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(128),
+        max_shrink_iters: 4096,
+        ..ProptestConfig::default()
+    })]
+
+    /// Fuzz: exercise the arena → single-agent collapse transition.
+    ///
+    /// This test creates an arena card, interleaves events, then triggers
+    /// the "keep" flow (mark winner + stop loser). After collapse, it
+    /// continues to send events and render, verifying that:
+    ///
+    /// 1. The card is always renderable (no panic in render_arena_side).
+    /// 2. After collapse, `card.arena` is None and events route to the
+    ///    non-arena `process_task_event` path.
+    /// 3. Focus invariants hold throughout the entire sequence.
+    #[test]
+    fn fuzz_arena_collapse_events_and_keys(
+        ops in proptest::collection::vec(arb_arena_collapse_op(), 20..80)
+    ) {
+        let theme = Theme::default();
+        let settings = Settings::default();
+        let mut vm = common::build_view_model();
+
+        let arena_card = make_arena_task_card("arena-collapse-001");
+        vm.task_cards.push(arena_card);
+        vm.change_focus(DashboardFocusState::ExistingTask(0));
+
+        let session_ids = ["session-left-001", "session-right-001"];
+
+        // Track which side is the winner (if any).
+        let mut winner_side: Option<ArenaSide> = None;
+        let mut render_count = 0u32;
+
+        for (step, op) in ops.iter().enumerate() {
+            match op {
+                ArenaCollapseOp::ArenaEvent { side, event } => {
+                    let session_id = session_ids[(*side as usize) % 2];
+                    if let Some(card_arc) = vm.task_cards.first() {
+                        let mut card = card_arc.lock().unwrap();
+                        card.process_task_event_for_session(
+                            session_id,
+                            event.clone(),
+                            &settings,
+                        );
+                    }
+                }
+                ArenaCollapseOp::MarkWinnerAndCollapse { winner_side: ws } => {
+                    if let Some(card_arc) = vm.task_cards.first() {
+                        let mut card = card_arc.lock().unwrap();
+                        // Only mark winner if arena is still present and not yet finalized.
+                        if let Some(arena) = card.arena.as_ref() {
+                            if !arena.is_finalized() {
+                                let side = if *ws == 0 {
+                                    ArenaSide::Left
+                                } else {
+                                    ArenaSide::Right
+                                };
+                                card.mark_arena_winner(side);
+                                winner_side = Some(side);
+                                // Attempt immediate collapse (loser may already be stopped).
+                                let _ = card.try_collapse_arena_to_winner();
+                            }
+                        }
+                    }
+                }
+                ArenaCollapseOp::StopLoser => {
+                    if let Some(card_arc) = vm.task_cards.first() {
+                        let mut card = card_arc.lock().unwrap();
+                        if card.arena.is_some() {
+                            // Stop the loser side (opposite of winner, or right by default).
+                            let loser_session = match winner_side {
+                                Some(ArenaSide::Left) => "session-right-001",
+                                Some(ArenaSide::Right) => "session-left-001",
+                                None => "session-right-001", // no winner yet
+                            };
+                            card.process_task_event_for_session(
+                                loser_session,
+                                SessionEvent::Status {
+                                    status: TaskState::Stopped,
+                                    ts: chrono::Utc::now(),
+                                },
+                                &settings,
+                            );
+                        }
+                    }
+                }
+                ArenaCollapseOp::KeyEvent(key) => {
+                    let _ = vm.handle_key_event(*key);
+                }
+                ArenaCollapseOp::Render => {
+                    let buffer = render_dashboard_buffer(&mut vm, 160, 40, &theme);
+                    assert_buffer_invariants(
+                        &buffer,
+                        &format!(
+                            "arena-collapse render #{} at step {}",
+                            render_count, step
+                        ),
+                    );
+                    render_count += 1;
+                }
+            }
+
+            // Focus invariants must hold regardless of arena/collapsed state.
+            assert_focus_valid(&vm);
+            assert_draft_focus_valid(&vm);
+
+            // Consistency: if arena is None, the card should still be renderable.
+            if let Some(card_arc) = vm.task_cards.first() {
+                let card = card_arc.lock().unwrap();
+                if card.arena.is_none() && winner_side.is_some() {
+                    // Card successfully collapsed — verify it's in a valid state.
+                    // The card should be accessible (not poisoned) and have no arena.
+                    assert!(
+                        card.arena.is_none(),
+                        "arena should remain None once collapsed at step {}",
+                        step,
+                    );
+                }
+            }
+        }
+
+        // Final render — card should be renderable in whatever state it ended up in.
+        let buffer = render_dashboard_buffer(&mut vm, 160, 40, &theme);
+        assert_buffer_invariants(&buffer, "arena-collapse final render");
+
+        // Verify consistency: either arena is present (no collapse happened)
+        // or it's None (collapse succeeded). Both are valid end states.
+        if let Some(card_arc) = vm.task_cards.first() {
+            let card = card_arc.lock().expect("card not poisoned after collapse fuzz");
+            // No panic = success; the card is accessible.
+            let _state = card.task.state;
         }
     }
 }

@@ -1725,6 +1725,7 @@ controlling TTY is available for tmux.",
                     config_file: None, // Use default configuration
                     mcp_config_path,
                     tui_user_shell: tui_config.editor.clone(),
+                    snapshot_provider: None,
                 },
                 multiplexer_preference,
             )

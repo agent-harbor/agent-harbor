@@ -2249,6 +2249,9 @@ impl ViewModel {
 
             card.mark_arena_winner(side);
 
+            // Attempt immediate collapse (handles case where loser already stopped).
+            let _ = card.try_collapse_arena_to_winner();
+
             (task_id, loser_session_id, message)
         } else {
             tracing::warn!(task_index, "Arena keep requested for locked task card");
@@ -2270,6 +2273,12 @@ impl ViewModel {
                         session_id = %loser_session_id,
                         "Arena keep: clear requested for losing session"
                     );
+                    // Notify the UI to attempt collapse + cleanup now that the
+                    // loser is cleared.
+                    let _ = ui_tx.send(Msg::ArenaLoserClearedUp {
+                        task_id,
+                        loser_session_id,
+                    });
                 }
                 TaskStopResult::Failure { error } => {
                     tracing::warn!(
@@ -3502,6 +3511,11 @@ pub enum Msg {
     },
     /// Kill request completed for all sessions of a task.
     TaskKillSucceeded { task_id: String },
+    /// Arena loser session has been cleared and can be collapsed + cleaned up.
+    ArenaLoserClearedUp {
+        task_id: String,
+        loser_session_id: String,
+    },
     /// Bracketed paste event — bulk text pasted from clipboard.
     /// Received when bracketed paste mode is enabled and the terminal delivers
     /// a paste block (ESC[200~ ... ESC[201~) as a single `Event::Paste` instead
@@ -4390,6 +4404,34 @@ impl ViewModel {
                 self.status_bar.status_message =
                     Some("Task killed and marked completed".to_string());
                 self.needs_redraw = true;
+            }
+            Msg::ArenaLoserClearedUp {
+                task_id,
+                loser_session_id,
+            } => {
+                // Attempt to collapse the arena card to a single-agent view now
+                // that the loser session has been cleared. The collapse may have
+                // already happened event-driven (in process_task_event_arena)
+                // — try_collapse_arena_to_winner is idempotent.
+                for task_card in &self.task_cards {
+                    let Ok(mut card) = task_card.lock() else {
+                        continue;
+                    };
+                    if card.id == task_id {
+                        let collapsed_session = card.try_collapse_arena_to_winner();
+                        if collapsed_session.is_some() {
+                            tracing::info!(
+                                task_id = %task_id,
+                                loser_session_id = %loser_session_id,
+                                "Arena collapsed to single-agent view after loser cleared"
+                            );
+                            self.needs_redraw = true;
+                        }
+                        // Future: call task_manager.cleanup_arena_workspace(&loser_session_id)
+                        // here once COW workspace isolation is wired up.
+                        break;
+                    }
+                }
             }
             Msg::Paste(text) => {
                 // Route pasted text to the focused draft card's textarea, if any.

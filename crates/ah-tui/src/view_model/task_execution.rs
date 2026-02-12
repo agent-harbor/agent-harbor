@@ -9,6 +9,7 @@ use crate::view::text_utils::sanitize_display_text;
 use ah_core::SessionEvent;
 use ah_domain_types::task::ToolStatus;
 use ah_domain_types::{AgentChoice, TaskExecution, TaskState};
+use chrono::{DateTime, Utc};
 use tracing::{debug, trace};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,6 +33,53 @@ pub struct ArenaSideViewModel {
     pub outcome: ArenaOutcome,
     /// Recent, per-agent output snippets shown in the dashboard arena card.
     pub recent_output: Vec<String>,
+    /// When this agent side first transitioned to Running.
+    pub started_at: Option<DateTime<Utc>>,
+    /// When this agent side reached a terminal state (cleared on reprompt).
+    pub stopped_at: Option<DateTime<Utc>>,
+    /// Estimated input tokens consumed (heuristic: tool output bytes / 4).
+    pub estimated_input_tokens: u64,
+    /// Estimated output tokens produced (from OutputStats.estimated_tokens).
+    pub estimated_output_tokens: u64,
+}
+
+impl ArenaSideViewModel {
+    /// Compute the elapsed duration for this arena side.
+    ///
+    /// Returns the time between `started_at` and either `stopped_at` (if the agent
+    /// finished) or `now` (if still running). Returns `None` if the agent hasn't
+    /// started yet.
+    pub fn elapsed(&self, now: DateTime<Utc>) -> Option<chrono::Duration> {
+        let start = self.started_at?;
+        let end = self.stopped_at.unwrap_or(now);
+        Some(end.signed_duration_since(start))
+    }
+}
+
+/// Format a duration as a human-readable string (e.g. "2m 34s", "1h 05m").
+pub fn format_elapsed(duration: chrono::Duration) -> String {
+    let total_secs = duration.num_seconds().max(0);
+    let hours = total_secs / 3600;
+    let minutes = (total_secs % 3600) / 60;
+    let seconds = total_secs % 60;
+    if hours > 0 {
+        format!("{}h {:02}m", hours, minutes)
+    } else if minutes > 0 {
+        format!("{}m {:02}s", minutes, seconds)
+    } else {
+        format!("{}s", seconds)
+    }
+}
+
+/// Format a token count with K/M suffixes for readability.
+pub fn format_tokens(count: u64) -> String {
+    if count >= 1_000_000 {
+        format!("{:.1}M", count as f64 / 1_000_000.0)
+    } else if count >= 1_000 {
+        format!("{:.1}K", count as f64 / 1_000.0)
+    } else {
+        count.to_string()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -59,6 +107,10 @@ impl ArenaTaskViewModel {
                 state: initial_state,
                 outcome: ArenaOutcome::Running,
                 recent_output: Vec::new(),
+                started_at: None,
+                stopped_at: None,
+                estimated_input_tokens: 0,
+                estimated_output_tokens: 0,
             },
             right: ArenaSideViewModel {
                 agent: agents[1].clone(),
@@ -66,6 +118,10 @@ impl ArenaTaskViewModel {
                 state: initial_state,
                 outcome: ArenaOutcome::Running,
                 recent_output: Vec::new(),
+                started_at: None,
+                stopped_at: None,
+                estimated_input_tokens: 0,
+                estimated_output_tokens: 0,
             },
         })
     }
@@ -304,6 +360,53 @@ impl TaskExecutionViewModel {
         self.needs_redraw = true;
     }
 
+    /// Collapse an arena task to a single-agent view after the loser reaches a final state.
+    ///
+    /// Returns the loser's session_id for workspace cleanup, if the collapse happened.
+    /// The collapse only proceeds when:
+    /// 1. The arena is finalized (a winner has been marked).
+    /// 2. The loser side has reached a terminal state (Completed/Failed/Cancelled/Stopped/Merged).
+    ///
+    /// After collapse, `self.arena` is set to `None` and the card renders as a normal
+    /// single-agent card using the winner's accumulated `recent_output`.
+    pub fn try_collapse_arena_to_winner(&mut self) -> Option<String> {
+        let arena = self.arena.as_ref()?;
+        if !arena.is_finalized() {
+            return None;
+        }
+
+        // Find winner and loser sides.
+        let (winner, loser) = match (arena.left.outcome, arena.right.outcome) {
+            (ArenaOutcome::Winner, ArenaOutcome::Loser) => (&arena.left, &arena.right),
+            (ArenaOutcome::Loser, ArenaOutcome::Winner) => (&arena.right, &arena.left),
+            _ => return None,
+        };
+
+        // Only collapse once the loser is in a terminal state.
+        let loser_terminal = matches!(
+            loser.state,
+            TaskState::Completed
+                | TaskState::Failed
+                | TaskState::Cancelled
+                | TaskState::Stopped
+                | TaskState::Merged
+        );
+        if !loser_terminal {
+            return None;
+        }
+
+        let loser_session = loser.session_id.clone();
+
+        // Preserve the winner's recent output as the card's output.
+        self.recent_output = winner.recent_output.clone();
+
+        // Remove arena — card will now render as a normal single-agent card.
+        self.arena = None;
+        self.needs_redraw = true;
+
+        loser_session
+    }
+
     pub fn process_task_event_for_session(
         &mut self,
         session_id: &str,
@@ -501,7 +604,7 @@ impl TaskExecutionViewModel {
         }
 
         // Handle status events as per-session updates, then derive an overall task state.
-        if let SessionEvent::Status { status, .. } = &event {
+        if let SessionEvent::Status { status, ts, .. } = &event {
             if let Some(arena) = self.arena.as_mut() {
                 let side = arena
                     .side_for_session_id(session_id)
@@ -512,12 +615,68 @@ impl TaskExecutionViewModel {
                         ArenaSide::Right => &mut arena.right,
                     };
                     side_vm.state = clamp_status_update(side_vm.state, *status);
+
+                    // Track timing: record when the agent first starts running.
+                    if *status == TaskState::Running && side_vm.started_at.is_none() {
+                        side_vm.started_at = Some(*ts);
+                    }
+                    // Record when the agent reaches a terminal state.
+                    let is_terminal = matches!(
+                        status,
+                        TaskState::Completed
+                            | TaskState::Failed
+                            | TaskState::Cancelled
+                            | TaskState::Stopped
+                    );
+                    if is_terminal {
+                        side_vm.stopped_at = Some(*ts);
+                    }
+                    // On reprompt (Paused→Running transition), clear stopped_at.
+                    if *status == TaskState::Running && side_vm.stopped_at.is_some() {
+                        side_vm.stopped_at = None;
+                    }
                 }
 
                 let combined = combined_arena_state(arena.left.state, arena.right.state);
                 self.apply_status_update(combined);
             }
+
+            // Attempt arena collapse when a side reaches a terminal state after
+            // a winner has been marked. The loser's session_id is returned for
+            // workspace cleanup by the caller.
+            let _ = self.try_collapse_arena_to_winner();
+
             return;
+        }
+
+        // Accumulate token estimates from sandbox command completions and tool results.
+        if let Some(arena) = self.arena.as_mut() {
+            let side = arena
+                .side_for_session_id(session_id)
+                .or_else(|| arena.assign_unbound_session(session_id));
+            if let Some(side) = side {
+                let side_vm = match side {
+                    ArenaSide::Left => &mut arena.left,
+                    ArenaSide::Right => &mut arena.right,
+                };
+                match &event {
+                    SessionEvent::SandboxCommandCompleted { stats, .. } => {
+                        // Use the estimated_tokens field from OutputStats as output tokens.
+                        if let Some(est) = stats.estimated_tokens {
+                            side_vm.estimated_output_tokens =
+                                side_vm.estimated_output_tokens.saturating_add(est as u64);
+                        }
+                    }
+                    SessionEvent::ToolResult { tool_output, .. } => {
+                        // Heuristic: tool output bytes / 4 as approximate input tokens
+                        // (the agent reads tool output as part of its context).
+                        let approx_tokens = (tool_output.len() as u64) / 4;
+                        side_vm.estimated_input_tokens =
+                            side_vm.estimated_input_tokens.saturating_add(approx_tokens);
+                    }
+                    _ => {}
+                }
+            }
         }
 
         // For non-status events, update aggregated activity entries (best-effort) if still active.
@@ -1064,7 +1223,12 @@ fn combined_arena_state(left: TaskState, right: TaskState) -> TaskState {
         return TaskState::Running;
     }
 
-    if left == TaskState::Paused || right == TaskState::Paused {
+    // Paused only when BOTH sides are idle (paused or in a final state).
+    // Previously this returned Paused when EITHER side was paused, causing the
+    // overall task to appear idle even if one agent was still provisioning.
+    let left_idle = left == TaskState::Paused || is_finalish(left);
+    let right_idle = right == TaskState::Paused || is_finalish(right);
+    if left_idle && right_idle {
         return TaskState::Paused;
     }
 
@@ -1096,5 +1260,823 @@ fn summarize_event_for_dashboard(event: &SessionEvent) -> Option<String> {
         }),
         SessionEvent::Status { .. } | SessionEvent::RawAcpMessage { .. } => None,
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ah_core::task_manager::OutputStats;
+    use ah_core::SessionEvent;
+    use ah_domain_types::task::{LogLevel, ToolStatus};
+    use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild, TaskExecution};
+    use chrono::Utc;
+    use std::collections::HashMap;
+
+    // -----------------------------------------------------------------------
+    // Test helpers
+    // -----------------------------------------------------------------------
+
+    /// Build a minimal arena task card with pre-assigned session IDs.
+    fn make_test_arena_card() -> TaskExecutionViewModel {
+        let left = AgentChoice {
+            agent: AgentSoftwareBuild {
+                software: AgentSoftware::Claude,
+                version: "latest".to_string(),
+            },
+            model: "opus".to_string(),
+            count: 1,
+            settings: HashMap::new(),
+            display_name: Some("Claude Opus".to_string()),
+            acp_stdio_launch_command: None,
+        };
+        let right = AgentChoice {
+            agent: AgentSoftwareBuild {
+                software: AgentSoftware::Codex,
+                version: "latest".to_string(),
+            },
+            model: "gpt-5".to_string(),
+            count: 1,
+            settings: HashMap::new(),
+            display_name: Some("GPT-5".to_string()),
+            acp_stdio_launch_command: None,
+        };
+
+        let task = TaskExecution {
+            id: "arena-test-001".to_string(),
+            repository: "test-repo".to_string(),
+            branch: "main".to_string(),
+            agents: vec![left, right],
+            state: TaskState::Running,
+            timestamp: "2026-01-01T00:00:00Z".to_string(),
+            activity: vec![],
+            delivery_status: vec![],
+        };
+
+        let mut arena =
+            ArenaTaskViewModel::maybe_from_agents(&task.agents, task.state).expect("arena");
+        arena.set_session_ids(&[
+            "session-left".to_string(),
+            "session-right".to_string(),
+        ]);
+
+        let metadata = TaskMetadataViewModel {
+            repository: task.repository.clone(),
+            branch: task.branch.clone(),
+            models: task.agents.clone(),
+            state: task.state,
+            timestamp: "00:00".to_string(),
+            delivery_indicators: String::new(),
+        };
+
+        TaskExecutionViewModel {
+            id: task.id.clone(),
+            task,
+            title: "Arena Test".to_string(),
+            metadata,
+            info: Default::default(),
+            height: 10,
+            card_type: TaskCardType::Active {
+                activity_entries: vec![],
+                pause_delete_buttons: "Pause | Delete".to_string(),
+            },
+            recent_output: vec![],
+            arena: Some(arena),
+            launch_command: None,
+            focus_element: TaskExecutionFocusState::None,
+            needs_redraw: false,
+        }
+    }
+
+    fn status_event(state: TaskState) -> SessionEvent {
+        SessionEvent::Status {
+            status: state,
+            ts: Utc::now(),
+        }
+    }
+
+    fn status_event_at(state: TaskState, ts: DateTime<Utc>) -> SessionEvent {
+        SessionEvent::Status { status: state, ts }
+    }
+
+    fn tool_result_event(output: &str) -> SessionEvent {
+        SessionEvent::ToolResult {
+            tool_name: "bash".to_string(),
+            tool_output: output.to_string(),
+            tool_execution_id: "exec-1".to_string(),
+            status: ToolStatus::Completed,
+            ts: Utc::now(),
+        }
+    }
+
+    fn sandbox_completed_event(estimated_tokens: Option<usize>) -> SessionEvent {
+        SessionEvent::SandboxCommandCompleted {
+            execution_id: "exec-1".to_string(),
+            exit_code: Some(0),
+            signal: None,
+            stats: OutputStats {
+                stdout_bytes: 100,
+                stderr_bytes: 0,
+                total_lines: 5,
+                estimated_tokens,
+            },
+            pipeline_status: None,
+            ts: Utc::now(),
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // combined_arena_state() tests
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn combined_arena_state_both_paused_returns_paused() {
+        assert_eq!(
+            combined_arena_state(TaskState::Paused, TaskState::Paused),
+            TaskState::Paused,
+        );
+    }
+
+    #[test]
+    fn combined_arena_state_one_paused_one_provisioning_returns_provisioning() {
+        // This is the key fix: previously returned Paused, which was incorrect
+        // because the other agent is still provisioning and hasn't started yet.
+        assert_eq!(
+            combined_arena_state(TaskState::Paused, TaskState::Provisioning),
+            TaskState::Provisioning,
+        );
+        assert_eq!(
+            combined_arena_state(TaskState::Provisioning, TaskState::Paused),
+            TaskState::Provisioning,
+        );
+    }
+
+    #[test]
+    fn combined_arena_state_one_paused_one_queued_returns_queued() {
+        // Paused + Queued: the queued side hasn't started, so overall is Queued.
+        assert_eq!(
+            combined_arena_state(TaskState::Paused, TaskState::Queued),
+            TaskState::Queued,
+        );
+    }
+
+    #[test]
+    fn combined_arena_state_one_paused_one_completed_returns_paused() {
+        // One side finished, the other is paused — overall is idle (Paused).
+        assert_eq!(
+            combined_arena_state(TaskState::Paused, TaskState::Completed),
+            TaskState::Paused,
+        );
+        assert_eq!(
+            combined_arena_state(TaskState::Completed, TaskState::Paused),
+            TaskState::Paused,
+        );
+    }
+
+    #[test]
+    fn combined_arena_state_one_paused_one_running_returns_running() {
+        // One side is still running — overall should be Running.
+        assert_eq!(
+            combined_arena_state(TaskState::Paused, TaskState::Running),
+            TaskState::Running,
+        );
+        assert_eq!(
+            combined_arena_state(TaskState::Running, TaskState::Paused),
+            TaskState::Running,
+        );
+    }
+
+    #[test]
+    fn combined_arena_state_both_completed_returns_completed() {
+        assert_eq!(
+            combined_arena_state(TaskState::Completed, TaskState::Completed),
+            TaskState::Completed,
+        );
+    }
+
+    #[test]
+    fn combined_arena_state_one_completed_one_failed_returns_failed() {
+        // Failed takes precedence over Completed (strongest final state).
+        assert_eq!(
+            combined_arena_state(TaskState::Completed, TaskState::Failed),
+            TaskState::Failed,
+        );
+    }
+
+    #[test]
+    fn combined_arena_state_one_stopped_one_completed_returns_completed() {
+        assert_eq!(
+            combined_arena_state(TaskState::Stopped, TaskState::Completed),
+            TaskState::Completed,
+        );
+    }
+
+    #[test]
+    fn combined_arena_state_both_stopped_returns_stopped() {
+        assert_eq!(
+            combined_arena_state(TaskState::Stopped, TaskState::Stopped),
+            TaskState::Stopped,
+        );
+    }
+
+    #[test]
+    fn combined_arena_state_one_stopping_one_running_returns_stopping() {
+        assert_eq!(
+            combined_arena_state(TaskState::Stopping, TaskState::Running),
+            TaskState::Stopping,
+        );
+    }
+
+    #[test]
+    fn combined_arena_state_both_queued_returns_queued() {
+        assert_eq!(
+            combined_arena_state(TaskState::Queued, TaskState::Queued),
+            TaskState::Queued,
+        );
+    }
+
+    #[test]
+    fn combined_arena_state_one_provisioning_one_running_returns_running() {
+        assert_eq!(
+            combined_arena_state(TaskState::Provisioning, TaskState::Running),
+            TaskState::Running,
+        );
+    }
+
+    #[test]
+    fn combined_arena_state_merged_takes_priority_over_everything() {
+        for state in [
+            TaskState::Completed,
+            TaskState::Failed,
+            TaskState::Cancelled,
+            TaskState::Stopped,
+        ] {
+            assert_eq!(
+                combined_arena_state(TaskState::Merged, state),
+                TaskState::Merged,
+                "Merged should take priority over {:?}",
+                state,
+            );
+            assert_eq!(
+                combined_arena_state(state, TaskState::Merged),
+                TaskState::Merged,
+                "Merged should take priority over {:?} (symmetric)",
+                state,
+            );
+        }
+    }
+
+    #[test]
+    fn combined_arena_state_paused_plus_stopped_returns_paused() {
+        // Stopped is final-ish; paused side is idle. Both idle → Paused.
+        assert_eq!(
+            combined_arena_state(TaskState::Paused, TaskState::Stopped),
+            TaskState::Paused,
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // try_collapse_arena_to_winner() tests
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn collapse_returns_none_when_not_finalized() {
+        let mut card = make_test_arena_card();
+        // Arena is not finalized (no winner marked).
+        assert!(card.arena.as_ref().unwrap().is_finalized() == false);
+        assert!(card.try_collapse_arena_to_winner().is_none());
+        // Arena should still be present.
+        assert!(card.arena.is_some());
+    }
+
+    #[test]
+    fn collapse_returns_none_when_loser_not_terminal() {
+        let mut card = make_test_arena_card();
+        card.mark_arena_winner(ArenaSide::Left);
+        // Right side (loser) is still Running — not terminal yet.
+        assert_eq!(card.arena.as_ref().unwrap().right.state, TaskState::Running);
+        assert!(card.try_collapse_arena_to_winner().is_none());
+        assert!(card.arena.is_some());
+    }
+
+    #[test]
+    fn collapse_succeeds_when_loser_stopped() {
+        let mut card = make_test_arena_card();
+        let settings = Settings::default();
+
+        // Mark left as winner.
+        card.mark_arena_winner(ArenaSide::Left);
+
+        // Set right side (loser) to Stopped via a status event.
+        card.process_task_event_for_session(
+            "session-right",
+            status_event(TaskState::Stopped),
+            &settings,
+        );
+
+        // If collapse already happened in process_task_event_arena, arena is None.
+        if card.arena.is_some() {
+            let result = card.try_collapse_arena_to_winner();
+            assert_eq!(result, Some("session-right".to_string()));
+        }
+        // Either way, arena should now be None.
+        assert!(card.arena.is_none(), "arena should be collapsed");
+    }
+
+    #[test]
+    fn collapse_preserves_winner_recent_output() {
+        let mut card = make_test_arena_card();
+        let settings = Settings::default();
+
+        // Push some output to the left (winner) side.
+        card.process_task_event_for_session(
+            "session-left",
+            SessionEvent::Log {
+                level: LogLevel::Info,
+                message: "winner output line".to_string(),
+                tool_execution_id: None,
+                ts: Utc::now(),
+            },
+            &settings,
+        );
+
+        card.mark_arena_winner(ArenaSide::Left);
+
+        // Stop the loser.
+        card.process_task_event_for_session(
+            "session-right",
+            status_event(TaskState::Stopped),
+            &settings,
+        );
+
+        // Arena should be collapsed.
+        assert!(card.arena.is_none());
+        // Winner's recent output should be preserved on the main card.
+        assert!(
+            card.recent_output
+                .iter()
+                .any(|line| line.contains("winner output")),
+            "winner's arena-side output should be preserved in card.recent_output after collapse, got: {:?}",
+            card.recent_output,
+        );
+    }
+
+    #[test]
+    fn collapse_is_idempotent() {
+        let mut card = make_test_arena_card();
+        let settings = Settings::default();
+
+        card.mark_arena_winner(ArenaSide::Left);
+        card.process_task_event_for_session(
+            "session-right",
+            status_event(TaskState::Stopped),
+            &settings,
+        );
+
+        // First collapse happened in process_task_event_arena.
+        assert!(card.arena.is_none());
+
+        // Second call should return None (already collapsed).
+        let result = card.try_collapse_arena_to_winner();
+        assert!(result.is_none());
+    }
+
+    #[test]
+    fn collapse_returns_none_when_no_arena() {
+        // Non-arena card.
+        let mut card = make_test_arena_card();
+        card.arena = None;
+        assert!(card.try_collapse_arena_to_winner().is_none());
+    }
+
+    #[test]
+    fn collapse_for_each_terminal_state() {
+        // Verify collapse works when loser reaches any terminal state.
+        for terminal in [
+            TaskState::Completed,
+            TaskState::Failed,
+            TaskState::Cancelled,
+            TaskState::Stopped,
+            TaskState::Merged,
+        ] {
+            let mut card = make_test_arena_card();
+            let settings = Settings::default();
+
+            card.mark_arena_winner(ArenaSide::Right);
+
+            // Move left (loser) to terminal state.
+            card.process_task_event_for_session(
+                "session-left",
+                status_event(terminal),
+                &settings,
+            );
+
+            assert!(
+                card.arena.is_none(),
+                "arena should collapse when loser reaches {:?}",
+                terminal,
+            );
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // format_elapsed() tests
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn format_elapsed_seconds_only() {
+        assert_eq!(format_elapsed(chrono::Duration::seconds(5)), "5s");
+        assert_eq!(format_elapsed(chrono::Duration::seconds(0)), "0s");
+        assert_eq!(format_elapsed(chrono::Duration::seconds(59)), "59s");
+    }
+
+    #[test]
+    fn format_elapsed_minutes_and_seconds() {
+        assert_eq!(format_elapsed(chrono::Duration::seconds(60)), "1m 00s");
+        assert_eq!(format_elapsed(chrono::Duration::seconds(154)), "2m 34s");
+        assert_eq!(format_elapsed(chrono::Duration::seconds(3599)), "59m 59s");
+    }
+
+    #[test]
+    fn format_elapsed_hours() {
+        assert_eq!(format_elapsed(chrono::Duration::seconds(3600)), "1h 00m");
+        assert_eq!(format_elapsed(chrono::Duration::seconds(3660)), "1h 01m");
+        assert_eq!(format_elapsed(chrono::Duration::seconds(7500)), "2h 05m");
+    }
+
+    #[test]
+    fn format_elapsed_negative_clamps_to_zero() {
+        assert_eq!(format_elapsed(chrono::Duration::seconds(-10)), "0s");
+    }
+
+    // -----------------------------------------------------------------------
+    // format_tokens() tests
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn format_tokens_small() {
+        assert_eq!(format_tokens(0), "0");
+        assert_eq!(format_tokens(42), "42");
+        assert_eq!(format_tokens(999), "999");
+    }
+
+    #[test]
+    fn format_tokens_thousands() {
+        assert_eq!(format_tokens(1000), "1.0K");
+        assert_eq!(format_tokens(1500), "1.5K");
+        assert_eq!(format_tokens(999_999), "1000.0K");
+    }
+
+    #[test]
+    fn format_tokens_millions() {
+        assert_eq!(format_tokens(1_000_000), "1.0M");
+        assert_eq!(format_tokens(2_500_000), "2.5M");
+    }
+
+    // -----------------------------------------------------------------------
+    // ArenaSideViewModel::elapsed() tests
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn elapsed_returns_none_before_start() {
+        let side = ArenaSideViewModel {
+            agent: AgentChoice {
+                agent: AgentSoftwareBuild {
+                    software: AgentSoftware::Claude,
+                    version: "latest".to_string(),
+                },
+                model: "opus".to_string(),
+                count: 1,
+                settings: HashMap::new(),
+                display_name: None,
+                acp_stdio_launch_command: None,
+            },
+            session_id: None,
+            state: TaskState::Queued,
+            outcome: ArenaOutcome::Running,
+            recent_output: vec![],
+            started_at: None,
+            stopped_at: None,
+            estimated_input_tokens: 0,
+            estimated_output_tokens: 0,
+        };
+        assert!(side.elapsed(Utc::now()).is_none());
+    }
+
+    #[test]
+    fn elapsed_uses_now_when_still_running() {
+        let start = Utc::now() - chrono::Duration::seconds(10);
+        let side = ArenaSideViewModel {
+            agent: AgentChoice {
+                agent: AgentSoftwareBuild {
+                    software: AgentSoftware::Claude,
+                    version: "latest".to_string(),
+                },
+                model: "opus".to_string(),
+                count: 1,
+                settings: HashMap::new(),
+                display_name: None,
+                acp_stdio_launch_command: None,
+            },
+            session_id: None,
+            state: TaskState::Running,
+            outcome: ArenaOutcome::Running,
+            recent_output: vec![],
+            started_at: Some(start),
+            stopped_at: None,
+            estimated_input_tokens: 0,
+            estimated_output_tokens: 0,
+        };
+        let elapsed = side.elapsed(Utc::now()).unwrap();
+        // Should be approximately 10 seconds (±1s for test timing).
+        assert!(elapsed.num_seconds() >= 9 && elapsed.num_seconds() <= 12);
+    }
+
+    #[test]
+    fn elapsed_uses_stopped_at_when_finished() {
+        let start = Utc::now() - chrono::Duration::seconds(100);
+        let stop = start + chrono::Duration::seconds(30);
+        let side = ArenaSideViewModel {
+            agent: AgentChoice {
+                agent: AgentSoftwareBuild {
+                    software: AgentSoftware::Claude,
+                    version: "latest".to_string(),
+                },
+                model: "opus".to_string(),
+                count: 1,
+                settings: HashMap::new(),
+                display_name: None,
+                acp_stdio_launch_command: None,
+            },
+            session_id: None,
+            state: TaskState::Completed,
+            outcome: ArenaOutcome::Running,
+            recent_output: vec![],
+            started_at: Some(start),
+            stopped_at: Some(stop),
+            estimated_input_tokens: 0,
+            estimated_output_tokens: 0,
+        };
+        let elapsed = side.elapsed(Utc::now()).unwrap();
+        assert_eq!(elapsed.num_seconds(), 30);
+    }
+
+    // -----------------------------------------------------------------------
+    // Token and timing accumulation via process_task_event_arena()
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn arena_timing_set_on_first_running_status() {
+        let mut card = make_test_arena_card();
+        let settings = Settings::default();
+        let t0 = Utc::now();
+
+        card.process_task_event_for_session(
+            "session-left",
+            status_event_at(TaskState::Running, t0),
+            &settings,
+        );
+
+        let arena = card.arena.as_ref().unwrap();
+        assert_eq!(arena.left.started_at, Some(t0));
+        // Right side should not be affected.
+        assert!(arena.right.started_at.is_none());
+    }
+
+    #[test]
+    fn arena_timing_stopped_at_set_on_terminal_status() {
+        let mut card = make_test_arena_card();
+        let settings = Settings::default();
+        let t0 = Utc::now();
+        let t1 = t0 + chrono::Duration::seconds(30);
+
+        // Start left side.
+        card.process_task_event_for_session(
+            "session-left",
+            status_event_at(TaskState::Running, t0),
+            &settings,
+        );
+        // Complete left side.
+        card.process_task_event_for_session(
+            "session-left",
+            status_event_at(TaskState::Completed, t1),
+            &settings,
+        );
+
+        let arena = card.arena.as_ref().unwrap();
+        assert_eq!(arena.left.started_at, Some(t0));
+        assert_eq!(arena.left.stopped_at, Some(t1));
+    }
+
+    #[test]
+    fn arena_timing_reprompt_clears_stopped_at() {
+        let mut card = make_test_arena_card();
+        let settings = Settings::default();
+        let t0 = Utc::now();
+        let t1 = t0 + chrono::Duration::seconds(10);
+        let t2 = t1 + chrono::Duration::seconds(5);
+
+        // Run → Paused → Running (reprompt).
+        card.process_task_event_for_session(
+            "session-left",
+            status_event_at(TaskState::Running, t0),
+            &settings,
+        );
+        card.process_task_event_for_session(
+            "session-left",
+            status_event_at(TaskState::Paused, t1),
+            &settings,
+        );
+        // Check that Paused does NOT set stopped_at (Paused is not terminal).
+        assert!(card.arena.as_ref().unwrap().left.stopped_at.is_none());
+
+        // Reprompt: Running again clears stopped_at.
+        card.process_task_event_for_session(
+            "session-left",
+            status_event_at(TaskState::Running, t2),
+            &settings,
+        );
+
+        let arena = card.arena.as_ref().unwrap();
+        // started_at should still be the original start time (not overwritten).
+        assert_eq!(arena.left.started_at, Some(t0));
+        // stopped_at should be cleared on reprompt.
+        assert!(arena.left.stopped_at.is_none());
+    }
+
+    #[test]
+    fn arena_output_tokens_accumulated_from_sandbox_completed() {
+        let mut card = make_test_arena_card();
+        let settings = Settings::default();
+
+        card.process_task_event_for_session(
+            "session-left",
+            sandbox_completed_event(Some(150)),
+            &settings,
+        );
+        card.process_task_event_for_session(
+            "session-left",
+            sandbox_completed_event(Some(50)),
+            &settings,
+        );
+
+        let arena = card.arena.as_ref().unwrap();
+        assert_eq!(arena.left.estimated_output_tokens, 200);
+        // Right side should be unaffected.
+        assert_eq!(arena.right.estimated_output_tokens, 0);
+    }
+
+    #[test]
+    fn arena_output_tokens_none_estimated_does_not_accumulate() {
+        let mut card = make_test_arena_card();
+        let settings = Settings::default();
+
+        card.process_task_event_for_session(
+            "session-left",
+            sandbox_completed_event(None),
+            &settings,
+        );
+
+        let arena = card.arena.as_ref().unwrap();
+        assert_eq!(arena.left.estimated_output_tokens, 0);
+    }
+
+    #[test]
+    fn arena_input_tokens_accumulated_from_tool_result() {
+        let mut card = make_test_arena_card();
+        let settings = Settings::default();
+
+        // 100 bytes → ~25 tokens heuristic.
+        let output = "x".repeat(100);
+        card.process_task_event_for_session(
+            "session-right",
+            tool_result_event(&output),
+            &settings,
+        );
+
+        let arena = card.arena.as_ref().unwrap();
+        assert_eq!(arena.right.estimated_input_tokens, 25);
+        assert_eq!(arena.left.estimated_input_tokens, 0);
+    }
+
+    #[test]
+    fn arena_input_tokens_accumulate_across_multiple_tool_results() {
+        let mut card = make_test_arena_card();
+        let settings = Settings::default();
+
+        let output1 = "a".repeat(80); // 20 tokens
+        let output2 = "b".repeat(40); // 10 tokens
+        card.process_task_event_for_session(
+            "session-right",
+            tool_result_event(&output1),
+            &settings,
+        );
+        card.process_task_event_for_session(
+            "session-right",
+            tool_result_event(&output2),
+            &settings,
+        );
+
+        let arena = card.arena.as_ref().unwrap();
+        assert_eq!(arena.right.estimated_input_tokens, 30);
+    }
+
+    // -----------------------------------------------------------------------
+    // Arena reprompt detection (Paused→Running on user input events)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn arena_reprompt_on_user_input_resumes_paused_side() {
+        let mut card = make_test_arena_card();
+        let settings = Settings::default();
+
+        // Pause the left side.
+        card.process_task_event_for_session(
+            "session-left",
+            status_event(TaskState::Paused),
+            &settings,
+        );
+        assert_eq!(card.arena.as_ref().unwrap().left.state, TaskState::Paused);
+
+        // UserInput event on the paused side should resume it.
+        card.process_task_event_for_session(
+            "session-left",
+            SessionEvent::UserInput {
+                author: "user".to_string(),
+                content: "continue".to_string(),
+                ts: Utc::now(),
+            },
+            &settings,
+        );
+
+        let arena = card.arena.as_ref().unwrap();
+        assert_eq!(arena.left.state, TaskState::Running);
+    }
+
+    // -----------------------------------------------------------------------
+    // ArenaTaskViewModel unit tests
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn arena_not_created_for_same_software() {
+        let agent = AgentChoice {
+            agent: AgentSoftwareBuild {
+                software: AgentSoftware::Claude,
+                version: "latest".to_string(),
+            },
+            model: "opus".to_string(),
+            count: 1,
+            settings: HashMap::new(),
+            display_name: None,
+            acp_stdio_launch_command: None,
+        };
+        let result = ArenaTaskViewModel::maybe_from_agents(
+            &[agent.clone(), agent],
+            TaskState::Running,
+        );
+        assert!(result.is_none(), "same software should not create arena");
+    }
+
+    #[test]
+    fn arena_not_created_for_single_agent() {
+        let agent = AgentChoice {
+            agent: AgentSoftwareBuild {
+                software: AgentSoftware::Claude,
+                version: "latest".to_string(),
+            },
+            model: "opus".to_string(),
+            count: 1,
+            settings: HashMap::new(),
+            display_name: None,
+            acp_stdio_launch_command: None,
+        };
+        assert!(ArenaTaskViewModel::maybe_from_agents(&[agent], TaskState::Running).is_none());
+    }
+
+    #[test]
+    fn arena_mark_winner_sets_outcomes() {
+        let mut card = make_test_arena_card();
+        let arena = card.arena.as_mut().unwrap();
+        arena.mark_winner(ArenaSide::Left);
+        assert_eq!(arena.left.outcome, ArenaOutcome::Winner);
+        assert_eq!(arena.right.outcome, ArenaOutcome::Loser);
+        assert!(arena.is_finalized());
+    }
+
+    #[test]
+    fn arena_assign_unbound_session() {
+        let card = make_test_arena_card();
+        let arena = card.arena.as_ref().unwrap();
+        // Pre-assigned sessions should be found.
+        assert_eq!(
+            arena.side_for_session_id("session-left"),
+            Some(ArenaSide::Left),
+        );
+        assert_eq!(
+            arena.side_for_session_id("session-right"),
+            Some(ArenaSide::Right),
+        );
+        // Unknown session should not match.
+        assert!(arena.side_for_session_id("unknown").is_none());
     }
 }

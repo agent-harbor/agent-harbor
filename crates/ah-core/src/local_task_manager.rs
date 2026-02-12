@@ -1238,6 +1238,12 @@ pub struct GenericLocalTaskManager<M: Multiplexer + Send + Sync + 'static> {
     accept_loop_running: Arc<Mutex<bool>>,
     /// Handle to the accept loop task
     accept_loop_handle: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
+    /// Optional snapshot provider for COW workspace isolation (arena mode).
+    /// When present, each arena agent gets its own copy-on-write filesystem branch
+    /// so they can't interfere with each other's file changes.
+    snapshot_provider: Option<Arc<dyn ah_fs_snapshots_traits::FsSnapshotProvider>>,
+    /// Active COW workspaces keyed by session ID, for cleanup on keep/cancel.
+    arena_workspaces: Arc<Mutex<HashMap<String, ah_fs_snapshots_traits::PreparedWorkspace>>>,
 }
 
 impl<M> GenericLocalTaskManager<M>
@@ -1249,11 +1255,26 @@ where
         self.agent_executor.set_mcp_config_path(mcp_config_path);
     }
 
-    /// Create a new generic local task manager with the specified multiplexer
+    /// Create a new generic local task manager with the specified multiplexer.
+    ///
+    /// If `snapshot_provider` is `Some`, arena-mode launches will use COW workspace
+    /// isolation so each agent gets its own copy-on-write filesystem branch.
+    /// If `None`, arena mode still works but both agents share the same directory
+    /// (the current behavior).
     pub fn new(
         config: crate::AgentExecutionConfig,
         multiplexer: M,
         tui_user_shell: Option<String>,
+    ) -> anyhow::Result<Self> {
+        Self::new_with_snapshot_provider(config, multiplexer, tui_user_shell, None)
+    }
+
+    /// Create a new local task manager with an optional snapshot provider for COW isolation.
+    pub fn new_with_snapshot_provider(
+        config: crate::AgentExecutionConfig,
+        multiplexer: M,
+        tui_user_shell: Option<String>,
+        snapshot_provider: Option<Arc<dyn ah_fs_snapshots_traits::FsSnapshotProvider>>,
     ) -> anyhow::Result<Self> {
         let agent_executor = std::sync::Arc::new(crate::AgentExecutor::new(config));
         let db_manager = DatabaseManager::new()?;
@@ -1267,6 +1288,7 @@ where
         let accept_loop_running = Arc::new(Mutex::new(false));
         let accept_loop_handle = Arc::new(Mutex::new(None));
         let shared_tasks_window = Arc::new(Mutex::new(None));
+        let arena_workspaces = Arc::new(Mutex::new(HashMap::new()));
         Ok(Self {
             agent_executor,
             db_manager,
@@ -1281,6 +1303,8 @@ where
             stop_requested_sessions,
             accept_loop_running,
             accept_loop_handle,
+            snapshot_provider,
+            arena_workspaces,
         })
     }
 
@@ -2036,11 +2060,60 @@ where
             }
         };
 
-        // Launch a task for each model instance (respecting count)
+        // Detect arena-like launch: exactly 2 sessions from 2 different agent providers.
+        let total_sessions: usize = params.models().iter().map(|m| m.count).sum();
+        let is_arena_like = total_sessions == 2
+            && params.models().len() == 2
+            && params.models().iter().all(|m| m.count == 1)
+            && params.models()[0].agent.software != params.models()[1].agent.software;
+
+        // For arena launches with a snapshot provider, create a base snapshot from the
+        // working directory so we can branch per-session below.
+        let arena_base_snapshot = if is_arena_like {
+            if let Some(provider) = &self.snapshot_provider {
+                match provider.prepare_writable_workspace(
+                    &current_dir,
+                    ah_fs_snapshots_traits::WorkingCopyMode::CowOverlay,
+                ) {
+                    Ok(base_ws) => {
+                        match provider.snapshot_now(&base_ws, Some("arena-base")) {
+                            Ok(snap) => {
+                                tracing::info!(
+                                    snapshot_id = %snap.id,
+                                    "Created base snapshot for arena COW isolation"
+                                );
+                                Some((snap, provider.clone()))
+                            }
+                            Err(e) => {
+                                tracing::warn!(
+                                    error = %e,
+                                    "Failed to create arena base snapshot; falling back to shared directory"
+                                );
+                                None
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            error = %e,
+                            "Failed to prepare arena base workspace; falling back to shared directory"
+                        );
+                        None
+                    }
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        // Launch a task for each model instance (respecting count).
+        // session_plans: Vec<(session_id, command, per_session_cwd)>
         let mut launched_task_ids = Vec::new();
         let mut errors = Vec::new();
         let mut global_instance_index = 0;
-        let mut session_plans = Vec::new();
+        let mut session_plans: Vec<(String, String, std::path::PathBuf)> = Vec::new();
 
         for (model_index, model) in params.models().iter().enumerate() {
             for instance_index in 0..model.count {
@@ -2158,7 +2231,38 @@ where
                     agent_cmd_inner
                 );
 
-                session_plans.push((session_id, agent_cmd_inner));
+                // For arena launches with COW isolation, branch from the base
+                // snapshot to give this session its own writable workspace.
+                let session_cwd = if let Some((ref snap, ref provider)) = arena_base_snapshot {
+                    match provider.branch_from_snapshot(
+                        snap,
+                        ah_fs_snapshots_traits::WorkingCopyMode::CowOverlay,
+                    ) {
+                        Ok(workspace) => {
+                            let exec_path = workspace.exec_path.clone();
+                            tracing::info!(
+                                session_id = %session_id,
+                                exec_path = %exec_path.display(),
+                                "Created COW branch for arena session"
+                            );
+                            let mut workspaces = self.arena_workspaces.lock().unwrap();
+                            workspaces.insert(session_id.clone(), workspace);
+                            exec_path
+                        }
+                        Err(e) => {
+                            tracing::warn!(
+                                session_id = %session_id,
+                                error = %e,
+                                "Failed to create COW branch; using shared directory"
+                            );
+                            current_dir.clone()
+                        }
+                    }
+                } else {
+                    current_dir.clone()
+                };
+
+                session_plans.push((session_id, agent_cmd_inner, session_cwd));
             }
         }
 
@@ -2346,7 +2450,7 @@ where
         // - Single-session tasks go into a shared "ah-tasks" window (panes per task).
         // - Multi-session tasks (e.g., arena mode) get a dedicated task window so the
         //   related panes stay adjacent and easy to focus as a unit.
-        let total_sessions = params.models().iter().map(|model| model.count).sum::<usize>();
+        // total_sessions was computed earlier for arena detection.
         // Disable shared-window mode: each agent gets its own dedicated tmux window (tab)
         // so agents always appear fullscreen instead of in split-screen layouts.
         // The shared-window code path is kept dormant for potential future use.
@@ -2378,7 +2482,9 @@ where
             }
         };
 
-        for (session_id, agent_cmd_inner) in session_plans {
+        for (session_id, agent_cmd_inner, session_cwd) in session_plans {
+            // Use per-session cwd when COW isolation is active, otherwise current_dir.
+            let effective_cwd = &session_cwd;
             if window_id.is_none() {
                 let mut layout_split_mode = *params.split_mode();
 
@@ -2420,7 +2526,7 @@ where
                                     split_direction,
                                     Some(50),
                                     &CommandOptions {
-                                        cwd: Some(&current_dir),
+                                        cwd: Some(effective_cwd),
                                         env: env_slice,
                                     },
                                     Some(&agent_cmd_inner),
@@ -2445,7 +2551,7 @@ where
                             } else {
                                 let window_opts = WindowOptions {
                                     title: Some(TMUX_TASKS_WINDOW_TITLE),
-                                    cwd: Some(&current_dir),
+                                    cwd: Some(effective_cwd),
                                     profile: None,
                                     init_command: Some(&agent_cmd_inner),
                                     // Keep the dashboard focused unless explicitly requested.
@@ -2499,7 +2605,7 @@ where
                                     split_direction,
                                     Some(50),
                                     &CommandOptions {
-                                        cwd: Some(&current_dir),
+                                        cwd: Some(effective_cwd),
                                         env: env_slice,
                                     },
                                     Some(&agent_cmd_inner),
@@ -2552,7 +2658,7 @@ where
 
                 let layout_config = LayoutConfig {
                     task_id: &base_task_id,
-                    working_dir: &current_dir,
+                    working_dir: effective_cwd,
                     editor_cmd: None,
                     agent_cmd: &agent_cmd_inner,
                     log_cmd: None, // No separate log command for now
@@ -2571,7 +2677,7 @@ where
                         );
                         let fallback_config = LayoutConfig {
                             task_id: &base_task_id,
-                            working_dir: &current_dir,
+                            working_dir: effective_cwd,
                             editor_cmd: None,
                             agent_cmd: &agent_cmd_inner,
                             log_cmd: None,
@@ -2645,7 +2751,7 @@ where
                 split_direction,
                 Some(50),
                 &CommandOptions {
-                    cwd: Some(&current_dir),
+                    cwd: Some(effective_cwd),
                     env: env_slice,
                 },
                 Some(&agent_cmd_inner),
@@ -2681,10 +2787,7 @@ where
 
         // Return result based on what was launched
         let expected_total_sessions = total_sessions;
-        let is_arena_like_launch = expected_total_sessions == 2
-            && params.models().len() == 2
-            && params.models().iter().all(|model| model.count == 1)
-            && params.models()[0].agent.software != params.models()[1].agent.software;
+        let is_arena_like_launch = is_arena_like;
 
         if launched_task_ids.is_empty() {
             TaskLaunchResult::Failure {
@@ -2980,6 +3083,26 @@ where
         });
 
         TaskStopResult::Success
+    }
+
+    async fn cleanup_arena_workspace(&self, session_id: &str) -> Result<(), String> {
+        let workspace = {
+            let mut workspaces = self.arena_workspaces.lock().unwrap();
+            workspaces.remove(session_id)
+        };
+        if let Some(workspace) = workspace {
+            if let Some(provider) = &self.snapshot_provider {
+                provider
+                    .cleanup(&workspace.cleanup_token)
+                    .map_err(|e| format!("Failed to cleanup arena workspace for {}: {}", session_id, e))?;
+                tracing::info!(
+                    session_id = %session_id,
+                    cleanup_token = %workspace.cleanup_token,
+                    "Cleaned up arena COW workspace"
+                );
+            }
+        }
+        Ok(())
     }
 
     fn description(&self) -> &str {
