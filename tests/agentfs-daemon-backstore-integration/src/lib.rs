@@ -7,10 +7,10 @@
 //! backstore configurations and provides correct backstore status information.
 
 use std::io::{Read, Write};
-use std::path::PathBuf;
-use std::process::{Child, Command};
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
+use std::process::{Child, Command};
 
 use agentfs_core::config::BackstoreMode;
 use agentfs_daemon::handshake::{

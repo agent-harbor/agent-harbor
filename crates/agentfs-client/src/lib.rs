@@ -264,43 +264,43 @@ impl AgentFsClient {
 
         #[cfg(unix)]
         {
-        let socket_display = socket_path.display();
-        let mut stream = UnixStream::connect(socket_path)
-            .with_context(|| format!("failed to connect to {}", socket_display))?;
+            let socket_display = socket_path.display();
+            let mut stream = UnixStream::connect(socket_path)
+                .with_context(|| format!("failed to connect to {}", socket_display))?;
 
-        if let Some(timeout) = config.read_timeout {
+            if let Some(timeout) = config.read_timeout {
+                stream
+                    .set_read_timeout(Some(timeout))
+                    .with_context(|| format!("failed to set read timeout on {}", socket_display))?;
+            }
+            if let Some(timeout) = config.write_timeout {
+                stream.set_write_timeout(Some(timeout)).with_context(|| {
+                    format!("failed to set write timeout on {}", socket_display)
+                })?;
+            }
+
+            let handshake = build_handshake(config)?;
+            let handshake_bytes = encode_ssz_message(&handshake);
+            let handshake_len = handshake_bytes.len() as u32;
+
             stream
-                .set_read_timeout(Some(timeout))
-                .with_context(|| format!("failed to set read timeout on {}", socket_display))?;
-        }
-        if let Some(timeout) = config.write_timeout {
-            stream
-                .set_write_timeout(Some(timeout))
-                .with_context(|| format!("failed to set write timeout on {}", socket_display))?;
-        }
+                .write_all(&handshake_len.to_le_bytes())
+                .and_then(|_| stream.write_all(&handshake_bytes))
+                .with_context(|| format!("failed to send handshake to {}", socket_display))?;
 
-        let handshake = build_handshake(config)?;
-        let handshake_bytes = encode_ssz_message(&handshake);
-        let handshake_len = handshake_bytes.len() as u32;
+            let mut ack_buf = vec![0u8; 1024];
+            let ack_len = stream.read(&mut ack_buf).with_context(|| {
+                format!(
+                    "failed to read handshake acknowledgement from {}",
+                    socket_display
+                )
+            })?;
+            ack_buf.truncate(ack_len);
 
-        stream
-            .write_all(&handshake_len.to_le_bytes())
-            .and_then(|_| stream.write_all(&handshake_bytes))
-            .with_context(|| format!("failed to send handshake to {}", socket_display))?;
-
-        let mut ack_buf = vec![0u8; 1024];
-        let ack_len = stream.read(&mut ack_buf).with_context(|| {
-            format!(
-                "failed to read handshake acknowledgement from {}",
-                socket_display
-            )
-        })?;
-        ack_buf.truncate(ack_len);
-
-        Ok(Self {
-            stream,
-            handshake_ack: ack_buf,
-        })
+            Ok(Self {
+                stream,
+                handshake_ack: ack_buf,
+            })
         }
     }
 

@@ -733,9 +733,7 @@ mod tests {
         tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
 
         // Connect a client
-        let mut client = ah_ipc::connect(&socket_path)
-            .await
-            .expect("Failed to connect client");
+        let mut client = ah_ipc::connect(&socket_path).await.expect("Failed to connect client");
 
         // Wait for the server to accept the connection and set up the subscriber.
         // The connection handler spawns a task that subscribes to the broadcast channel.

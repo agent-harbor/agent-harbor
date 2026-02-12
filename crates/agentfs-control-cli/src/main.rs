@@ -7,9 +7,9 @@ use clap::{Parser, Subcommand};
 use ssz::{Decode, Encode};
 use std::fs::OpenOptions;
 use std::io;
-use std::path::{Path, PathBuf};
 #[cfg(unix)]
 use std::os::fd::AsRawFd;
+use std::path::{Path, PathBuf};
 
 const AGENTFS_IOCTL_CMD: libc::c_ulong = 0xD000_4146;
 

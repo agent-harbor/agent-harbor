@@ -54,10 +54,10 @@ use ssz::{Decode, Encode};
 use ssz_derive::{Decode as SszDecode, Encode as SszEncode};
 use std::ffi::CStr;
 use std::io::{Read, Write};
-use std::sync::Mutex;
-use std::time::SystemTime;
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
+use std::sync::Mutex;
+use std::time::SystemTime;
 
 #[cfg(unix)]
 type NotifierSocket = UnixStream;

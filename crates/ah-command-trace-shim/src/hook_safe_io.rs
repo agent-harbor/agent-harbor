@@ -140,11 +140,7 @@ impl SocketIO for HookSafeIO {
         }
     }
 
-    fn set_write_timeout(
-        &self,
-        fd: SocketHandle,
-        timeout: std::time::Duration,
-    ) -> io::Result<()> {
+    fn set_write_timeout(&self, fd: SocketHandle, timeout: std::time::Duration) -> io::Result<()> {
         let timeval = libc::timeval {
             tv_sec: timeout.as_secs() as libc::time_t,
             tv_usec: timeout.subsec_micros() as libc::suseconds_t,

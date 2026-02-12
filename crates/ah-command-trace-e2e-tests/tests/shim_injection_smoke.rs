@@ -53,7 +53,10 @@ async fn shim_injection_smoke_with_socket() {
 
     // Start the test server
     let server = TestServer::new(&socket_path);
-    let _ = writeln!(io::stderr(), "[shim_injection_smoke_with_socket] server created");
+    let _ = writeln!(
+        io::stderr(),
+        "[shim_injection_smoke_with_socket] server created"
+    );
 
     // Run server and test concurrently
     let server_future = server.run();

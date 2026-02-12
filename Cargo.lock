@@ -965,6 +965,7 @@ dependencies = [
  "ethereum_ssz",
  "ethereum_ssz_derive",
  "jsonschema 0.29.1",
+ "libc",
  "once_cell",
  "regex",
  "rusqlite",
@@ -1070,6 +1071,7 @@ version = "0.1.0"
 dependencies = [
  "agentfs-core",
  "ah-core",
+ "ah-domain-types",
  "ah-logging",
  "ah-recorder",
  "ah-sandbox-macos",

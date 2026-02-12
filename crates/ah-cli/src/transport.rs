@@ -220,11 +220,18 @@ async fn send_winfsp_control_request(
 
     let drive = volume_path.trim_end_matches('\\').trim_end_matches(':');
     let control_path = format!("{}:\\.agentfs\\control", drive);
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(&control_path)
-        .map_err(|err| anyhow!("failed to open AgentFS control file {}: {}", control_path, err))?;
+    let file =
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&control_path)
+            .map_err(|err| {
+                anyhow!(
+                    "failed to open AgentFS control file {}: {}",
+                    control_path,
+                    err
+                )
+            })?;
 
     let mut buffer = Vec::with_capacity(4096);
     buffer.extend_from_slice(&(request_bytes.len() as u32).to_le_bytes());

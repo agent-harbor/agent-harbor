@@ -76,10 +76,7 @@ pub fn path_hash(path: &Path) -> String {
 ///
 /// This format is more readable than a hash alone while still being unique.
 pub fn workspace_identifier(path: &Path) -> String {
-    let dirname = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("workspace");
+    let dirname = path.file_name().and_then(|n| n.to_str()).unwrap_or("workspace");
     let hash = path_hash(path);
     format!("{}-{}", dirname, hash)
 }
@@ -127,8 +124,8 @@ impl DaemonPaths {
         #[cfg(target_os = "linux")]
         {
             let uid = unsafe { libc::getuid() };
-            let runtime_dir = std::env::var("XDG_RUNTIME_DIR")
-                .unwrap_or_else(|_| format!("/run/user/{}", uid));
+            let runtime_dir =
+                std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| format!("/run/user/{}", uid));
 
             Self {
                 socket_base: PathBuf::from(&runtime_dir).join("agentfsd"),
@@ -142,8 +139,7 @@ impl DaemonPaths {
         {
             let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
             Self {
-                socket_base: PathBuf::from(&home)
-                    .join("Library/Caches/agent-harbor/run/agentfsd"),
+                socket_base: PathBuf::from(&home).join("Library/Caches/agent-harbor/run/agentfsd"),
                 socket_name: "ah-fs-snapshots-daemon".to_string(),
                 mount_base: PathBuf::from("/tmp"),
                 mount_prefix: "agentfs-fuse".to_string(),
@@ -152,8 +148,9 @@ impl DaemonPaths {
 
         #[cfg(target_os = "windows")]
         {
-            let local_app_data = std::env::var("LOCALAPPDATA")
-                .unwrap_or_else(|_| std::env::var("TEMP").unwrap_or_else(|_| "C:\\Temp".to_string()));
+            let local_app_data = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| {
+                std::env::var("TEMP").unwrap_or_else(|_| "C:\\Temp".to_string())
+            });
             Self {
                 socket_base: PathBuf::from(&local_app_data).join("AgentHarbor\\run"),
                 socket_name: "ah-fs-snapshots-daemon".to_string(),

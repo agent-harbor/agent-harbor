@@ -12,7 +12,7 @@ use clap::Parser;
 #[cfg(target_os = "windows")]
 use {
     agentfs_core::{BranchId, FsCore, FsError, HandleId, OpenOptions, PID, ShareMode},
-    agentfs_proto::{validate_request, BranchInfo, Request, Response, SnapshotInfo},
+    agentfs_proto::{BranchInfo, Request, Response, SnapshotInfo, validate_request},
     ssz::{Decode, Encode},
     std::{
         ffi::c_void,
@@ -20,16 +20,17 @@ use {
         sync::{Arc, Mutex},
     },
     tracing::{error, info},
+    winfsp::FspError,
     winfsp::{
+        Result as WinFspResult, U16CStr,
         constants::FspCleanupFlags,
         filesystem::{
             DirInfo, DirMarker, FileInfo, FileSecurity, FileSystemContext, OpenFileInfo,
             VolumeInfo, WideNameInfo,
         },
         host::{FileSystemHost, VolumeParams},
-        winfsp_init, Result as WinFspResult, U16CStr,
+        winfsp_init,
     },
-    winfsp::FspError,
     winfsp_sys::{FILE_ACCESS_RIGHTS, FILE_FLAGS_AND_ATTRIBUTES},
 };
 
@@ -206,7 +207,11 @@ impl AgentFsWinFsp {
         self.core.register_process(pid, pid, 0, 0)
     }
 
-    fn convert_open_options(&self, _create_options: u32, granted_access: FILE_ACCESS_RIGHTS) -> OpenOptions {
+    fn convert_open_options(
+        &self,
+        _create_options: u32,
+        granted_access: FILE_ACCESS_RIGHTS,
+    ) -> OpenOptions {
         let granted = granted_access as u32;
         let share_read = (granted & FILE_SHARE_READ) != 0;
         let share_write = (granted & FILE_SHARE_WRITE) != 0;
@@ -270,13 +275,13 @@ impl AgentFsWinFsp {
 
     fn fs_error_to_errno(err: &FsError) -> u32 {
         match err {
-            FsError::NotFound => 2,               // ENOENT
-            FsError::AlreadyExists => 17,         // EEXIST
-            FsError::AccessDenied => 13,          // EACCES
-            FsError::OperationNotPermitted => 1,  // EPERM
-            FsError::InvalidArgument => 22,       // EINVAL
-            FsError::Busy => 16,                  // EBUSY
-            _ => 5,                               // EIO
+            FsError::NotFound => 2,              // ENOENT
+            FsError::AlreadyExists => 17,        // EEXIST
+            FsError::AccessDenied => 13,         // EACCES
+            FsError::OperationNotPermitted => 1, // EPERM
+            FsError::InvalidArgument => 22,      // EINVAL
+            FsError::Busy => 16,                 // EBUSY
+            _ => 5,                              // EIO
         }
     }
 
@@ -328,8 +333,10 @@ impl AgentFsWinFsp {
                         Ok(Self::frame_response_bytes(response.as_ssz_bytes()))
                     }
                     Err(err) => {
-                        let response =
-                            Response::error(format!("{:?}", err), Some(Self::fs_error_to_errno(&err)));
+                        let response = Response::error(
+                            format!("{:?}", err),
+                            Some(Self::fs_error_to_errno(&err)),
+                        );
                         Ok(Self::frame_response_bytes(response.as_ssz_bytes()))
                     }
                 }
@@ -348,9 +355,8 @@ impl AgentFsWinFsp {
             }
             Request::BranchCreate((_, req)) => {
                 let from = String::from_utf8_lossy(&req.from);
-                let snapshot_id = from
-                    .parse()
-                    .map_err(|_| FspError::NTSTATUS(STATUS_INVALID_DEVICE_REQUEST))?;
+                let snapshot_id =
+                    from.parse().map_err(|_| FspError::NTSTATUS(STATUS_INVALID_DEVICE_REQUEST))?;
                 let name = req.name.as_ref().map(|n| String::from_utf8_lossy(n).to_string());
                 match self.core.branch_create_from_snapshot(snapshot_id, name.as_deref()) {
                     Ok(branch_id) => {
@@ -371,8 +377,10 @@ impl AgentFsWinFsp {
                         Ok(Self::frame_response_bytes(response.as_ssz_bytes()))
                     }
                     Err(err) => {
-                        let response =
-                            Response::error(format!("{:?}", err), Some(Self::fs_error_to_errno(&err)));
+                        let response = Response::error(
+                            format!("{:?}", err),
+                            Some(Self::fs_error_to_errno(&err)),
+                        );
                         Ok(Self::frame_response_bytes(response.as_ssz_bytes()))
                     }
                 }
@@ -388,8 +396,10 @@ impl AgentFsWinFsp {
                         Ok(Self::frame_response_bytes(response.as_ssz_bytes()))
                     }
                     Err(err) => {
-                        let response =
-                            Response::error(format!("{:?}", err), Some(Self::fs_error_to_errno(&err)));
+                        let response = Response::error(
+                            format!("{:?}", err),
+                            Some(Self::fs_error_to_errno(&err)),
+                        );
                         Ok(Self::frame_response_bytes(response.as_ssz_bytes()))
                     }
                 }
@@ -448,9 +458,7 @@ impl AgentFsWinFsp {
 
     fn list_branches(&self, buffer: &mut [u8]) -> WinFspResult<u32> {
         let mut cursor = 0;
-        let branches = self
-            .core
-            .branch_list();
+        let branches = self.core.branch_list();
 
         for branch in branches {
             let mut entry = DirInfo::<255>::new();
@@ -705,7 +713,8 @@ impl FileSystemContext for AgentFsWinFsp {
             format!("\\{}", context.path)
         });
 
-        if let ResolvedPath::BranchPath(branch_id, branch_path) = resolve_winfsp_path(&virtual_path) {
+        if let ResolvedPath::BranchPath(branch_id, branch_path) = resolve_winfsp_path(&virtual_path)
+        {
             let pid = self.get_client_pid();
             let result = if context.is_dir {
                 self.core.rmdir_in_branch(branch_id, &pid, &branch_path)
@@ -718,7 +727,11 @@ impl FileSystemContext for AgentFsWinFsp {
         }
     }
 
-    fn flush(&self, context: Option<&Self::FileContext>, file_info: &mut FileInfo) -> WinFspResult<()> {
+    fn flush(
+        &self,
+        context: Option<&Self::FileContext>,
+        file_info: &mut FileInfo,
+    ) -> WinFspResult<()> {
         if let Some(ctx) = context {
             if ctx.handle_id.is_some() {
                 self.get_file_info(ctx, file_info)?;
@@ -727,7 +740,11 @@ impl FileSystemContext for AgentFsWinFsp {
         Ok(())
     }
 
-    fn get_file_info(&self, context: &Self::FileContext, file_info: &mut FileInfo) -> WinFspResult<()> {
+    fn get_file_info(
+        &self,
+        context: &Self::FileContext,
+        file_info: &mut FileInfo,
+    ) -> WinFspResult<()> {
         let virtual_path = PathBuf::from(if context.path.starts_with('\\') {
             context.path.clone()
         } else {
@@ -766,10 +783,13 @@ impl FileSystemContext for AgentFsWinFsp {
         }
     }
 
-    fn read(&self, context: &Self::FileContext, buffer: &mut [u8], offset: u64) -> WinFspResult<u32> {
-        let handle = context
-            .handle_id
-            .ok_or(FspError::NTSTATUS(STATUS_INVALID_DEVICE_REQUEST))?;
+    fn read(
+        &self,
+        context: &Self::FileContext,
+        buffer: &mut [u8],
+        offset: u64,
+    ) -> WinFspResult<u32> {
+        let handle = context.handle_id.ok_or(FspError::NTSTATUS(STATUS_INVALID_DEVICE_REQUEST))?;
         let pid = self.get_client_pid();
         let read = self
             .core
@@ -787,9 +807,7 @@ impl FileSystemContext for AgentFsWinFsp {
         _constrained_io: bool,
         file_info: &mut FileInfo,
     ) -> WinFspResult<u32> {
-        let handle = context
-            .handle_id
-            .ok_or(FspError::NTSTATUS(STATUS_INVALID_DEVICE_REQUEST))?;
+        let handle = context.handle_id.ok_or(FspError::NTSTATUS(STATUS_INVALID_DEVICE_REQUEST))?;
         let pid = self.get_client_pid();
         let wrote = self
             .core
@@ -820,16 +838,20 @@ impl FileSystemContext for AgentFsWinFsp {
             ResolvedPath::BranchesContainer => self.list_branches(buffer),
             ResolvedPath::ControlDir => self.list_control_dir(buffer),
             ResolvedPath::BranchRoot(_) | ResolvedPath::BranchPath(_, _) => {
-                let handle = context
-                    .handle_id
-                    .ok_or(FspError::NTSTATUS(STATUS_INVALID_DEVICE_REQUEST))?;
+                let handle =
+                    context.handle_id.ok_or(FspError::NTSTATUS(STATUS_INVALID_DEVICE_REQUEST))?;
                 self.list_branch_path(handle, buffer)
             }
             _ => Err(FspError::NTSTATUS(STATUS_NOT_A_DIRECTORY)),
         }
     }
 
-    fn set_delete(&self, context: &Self::FileContext, _file_name: &U16CStr, delete_file: bool) -> WinFspResult<()> {
+    fn set_delete(
+        &self,
+        context: &Self::FileContext,
+        _file_name: &U16CStr,
+        delete_file: bool,
+    ) -> WinFspResult<()> {
         let mut pending = context
             .pending_delete
             .lock()
@@ -845,9 +867,7 @@ impl FileSystemContext for AgentFsWinFsp {
         _set_allocation_size: bool,
         file_info: &mut FileInfo,
     ) -> WinFspResult<()> {
-        let handle = context
-            .handle_id
-            .ok_or(FspError::NTSTATUS(STATUS_INVALID_DEVICE_REQUEST))?;
+        let handle = context.handle_id.ok_or(FspError::NTSTATUS(STATUS_INVALID_DEVICE_REQUEST))?;
         let pid = self.get_client_pid();
         self.core
             .ftruncate(&pid, handle, new_size)
@@ -865,10 +885,14 @@ impl FileSystemContext for AgentFsWinFsp {
         let old_path = Self::to_virtual_path(file_name);
         let new_path = Self::to_virtual_path(new_file_name);
 
-        match (resolve_winfsp_path(&old_path), resolve_winfsp_path(&new_path)) {
-            (ResolvedPath::BranchPath(old_branch, old_rel), ResolvedPath::BranchPath(new_branch, new_rel))
-                if old_branch == new_branch =>
-            {
+        match (
+            resolve_winfsp_path(&old_path),
+            resolve_winfsp_path(&new_path),
+        ) {
+            (
+                ResolvedPath::BranchPath(old_branch, old_rel),
+                ResolvedPath::BranchPath(new_branch, new_rel),
+            ) if old_branch == new_branch => {
                 let pid = self.get_client_pid();
                 self.core
                     .rename_in_branch(old_branch, &pid, &old_rel, &new_rel)
@@ -886,7 +910,10 @@ impl FileSystemContext for AgentFsWinFsp {
     ) -> WinFspResult<()> {
         let path = Self::to_virtual_path(file_name);
         match resolve_winfsp_path(&path) {
-            ResolvedPath::Root | ResolvedPath::BranchesContainer | ResolvedPath::ControlDir | ResolvedPath::BranchRoot(_) => {
+            ResolvedPath::Root
+            | ResolvedPath::BranchesContainer
+            | ResolvedPath::ControlDir
+            | ResolvedPath::BranchRoot(_) => {
                 out_dir_info.file_info_mut().file_attributes = FILE_ATTRIBUTE_DIRECTORY;
                 Ok(())
             }
@@ -914,12 +941,20 @@ impl FileSystemContext for AgentFsWinFsp {
             .total_size
             .saturating_sub((stats.bytes_in_memory + stats.bytes_spilled) as u64);
 
-        let label = self.volume_label.lock().map(|l| l.clone()).unwrap_or_else(|_| "AgentFS".to_string());
+        let label = self
+            .volume_label
+            .lock()
+            .map(|l| l.clone())
+            .unwrap_or_else(|_| "AgentFS".to_string());
         out_volume_info.set_volume_label(label);
         Ok(())
     }
 
-    fn set_volume_label(&self, volume_label: &U16CStr, volume_info: &mut VolumeInfo) -> WinFspResult<()> {
+    fn set_volume_label(
+        &self,
+        volume_label: &U16CStr,
+        volume_info: &mut VolumeInfo,
+    ) -> WinFspResult<()> {
         let label = volume_label.to_string_lossy();
         if let Ok(mut existing) = self.volume_label.lock() {
             *existing = label.clone();
@@ -928,7 +963,13 @@ impl FileSystemContext for AgentFsWinFsp {
         Ok(())
     }
 
-    fn control(&self, context: &Self::FileContext, control_code: u32, input: &[u8], output: &mut [u8]) -> WinFspResult<u32> {
+    fn control(
+        &self,
+        context: &Self::FileContext,
+        control_code: u32,
+        input: &[u8],
+        output: &mut [u8],
+    ) -> WinFspResult<u32> {
         // Route control requests by handle identity instead of path text.
         // For the control pseudo-file we always create a non-directory context
         // with no backing core handle.
@@ -947,7 +988,11 @@ impl FileSystemContext for AgentFsWinFsp {
         }
 
         if control_code != AGENTFS_IOCTL_CMD {
-            info!(code = control_code, expected = AGENTFS_IOCTL_CMD, "unexpected control code");
+            info!(
+                code = control_code,
+                expected = AGENTFS_IOCTL_CMD,
+                "unexpected control code"
+            );
             return Err(FspError::NTSTATUS(STATUS_INVALID_DEVICE_REQUEST));
         }
 
@@ -959,7 +1004,11 @@ impl FileSystemContext for AgentFsWinFsp {
         Ok(response.len() as u32)
     }
 
-    fn get_security(&self, _context: &Self::FileContext, _security_descriptor: Option<&mut [c_void]>) -> WinFspResult<u64> {
+    fn get_security(
+        &self,
+        _context: &Self::FileContext,
+        _security_descriptor: Option<&mut [c_void]>,
+    ) -> WinFspResult<u64> {
         Ok(0)
     }
 
@@ -976,8 +1025,7 @@ impl FileSystemContext for AgentFsWinFsp {
 fn main() -> Result<()> {
     #[cfg(not(target_os = "windows"))]
     {
-        println!("agentfs-winfsp-host is Windows-only");
-        return Ok(());
+        anyhow::bail!("agentfs-winfsp-host is Windows-only");
     }
 
     #[cfg(target_os = "windows")]
@@ -1036,7 +1084,10 @@ fn main() -> Result<()> {
         host.start()?;
 
         info!(mount = %args.mount_point, "AgentFS WinFSP host started");
-        println!("Mounted AgentFS at {}. Press Ctrl+C to stop.", args.mount_point);
+        println!(
+            "Mounted AgentFS at {}. Press Ctrl+C to stop.",
+            args.mount_point
+        );
 
         loop {
             std::thread::sleep(std::time::Duration::from_secs(60));

@@ -1128,8 +1128,11 @@ impl Drop for VMInstance {
 
 #[cfg(unix)]
 fn send_sigterm(pid: i32) -> std::result::Result<(), String> {
-    nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), nix::sys::signal::Signal::SIGTERM)
-        .map_err(|e| e.to_string())
+    nix::sys::signal::kill(
+        nix::unistd::Pid::from_raw(pid),
+        nix::sys::signal::Signal::SIGTERM,
+    )
+    .map_err(|e| e.to_string())
 }
 
 #[cfg(windows)]
@@ -1147,8 +1150,11 @@ fn send_sigterm(pid: i32) -> std::result::Result<(), String> {
 
 #[cfg(unix)]
 fn send_sigkill(pid: i32) -> std::result::Result<(), String> {
-    nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), nix::sys::signal::Signal::SIGKILL)
-        .map_err(|e| e.to_string())
+    nix::sys::signal::kill(
+        nix::unistd::Pid::from_raw(pid),
+        nix::sys::signal::Signal::SIGKILL,
+    )
+    .map_err(|e| e.to_string())
 }
 
 #[cfg(windows)]

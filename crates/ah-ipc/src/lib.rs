@@ -9,10 +9,10 @@ use std::io;
 use std::path::{Path, PathBuf};
 use tokio::io::{AsyncRead, AsyncWrite};
 
-#[cfg(unix)]
-use tokio::net::{UnixListener, UnixStream};
 #[cfg(windows)]
 use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeServer, ServerOptions};
+#[cfg(unix)]
+use tokio::net::{UnixListener, UnixStream};
 
 pub trait IpcStream: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T> IpcStream for T where T: AsyncRead + AsyncWrite + Unpin + Send {}

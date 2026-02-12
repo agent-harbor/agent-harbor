@@ -1327,7 +1327,10 @@ pub async fn prepare_workspace_with_fallback(
                             #[cfg(not(target_os = "windows"))]
                             {
                                 if effective_socket != socket_path {
-                                    std::env::set_var("AGENTFS_INTERPOSE_SOCKET", &effective_socket);
+                                    std::env::set_var(
+                                        "AGENTFS_INTERPOSE_SOCKET",
+                                        &effective_socket,
+                                    );
                                 }
                                 if let Some(parent) = effective_socket.parent() {
                                     std::env::set_var("AGENTFS_INTERPOSE_RUNTIME_DIR", parent);
@@ -3248,7 +3251,7 @@ pub fn parse_bool_flag(s: &str) -> Result<bool> {
 /// Normalize an AgentFS control endpoint path for the current platform.
 #[cfg(feature = "agentfs")]
 fn normalize_agentfs_control_endpoint(workspace_path: &Path, endpoint: &Path) -> PathBuf {
-#[cfg(target_os = "linux")]
+    #[cfg(target_os = "linux")]
     {
         let workspace_control = workspace_path.join(".agentfs/control");
         if workspace_control.exists() {
@@ -3259,10 +3262,7 @@ fn normalize_agentfs_control_endpoint(workspace_path: &Path, endpoint: &Path) ->
             let dir_name = socket_dir.file_name()?.to_str()?;
             if dir_name.starts_with("worktree-") {
                 let base = socket_dir.parent()?.parent()?;
-                Some(
-                    base.join(format!("agentfs-{}", dir_name))
-                        .join(".agentfs/control"),
-                )
+                Some(base.join(format!("agentfs-{}", dir_name)).join(".agentfs/control"))
             } else {
                 let base = socket_dir.parent()?;
                 Some(base.join("agentfs/.agentfs/control"))
@@ -3274,13 +3274,14 @@ fn normalize_agentfs_control_endpoint(workspace_path: &Path, endpoint: &Path) ->
                 return fuse_control;
             }
         }
-        return endpoint.to_path_buf();
+        endpoint.to_path_buf()
     }
 
     #[cfg(target_os = "windows")]
     {
         let endpoint_str = endpoint.to_string_lossy();
-        if endpoint_str.ends_with("\\.agentfs\\control") || endpoint_str.ends_with("/.agentfs/control")
+        if endpoint_str.ends_with("\\.agentfs\\control")
+            || endpoint_str.ends_with("/.agentfs/control")
         {
             return endpoint.to_path_buf();
         }

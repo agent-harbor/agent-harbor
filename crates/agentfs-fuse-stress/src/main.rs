@@ -4,7 +4,6 @@
 use anyhow::{Context, Result, bail};
 use blake3::Hasher;
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use libc;
 use rand::{Rng, RngCore, SeedableRng, rngs::SmallRng, seq::IteratorRandom};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
