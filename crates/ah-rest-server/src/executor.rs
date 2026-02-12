@@ -575,11 +575,25 @@ impl TaskExecutor {
 
         // Build sandbox CLI arguments from session's sandbox config.
         // These will be appended to the agent command line.
-        let sandbox_args = if let Some(ref sandbox_config) = internal_session.session.sandbox {
+        let mut extra_cli_args = if let Some(ref sandbox_config) = internal_session.session.sandbox
+        {
             ah_core::AgentExecutor::sandbox_config_to_cli_args(sandbox_config)
         } else {
             Vec::new()
         };
+
+        // Add ACP launch command if specified in the agent configuration.
+        // This allows REST API clients to specify a custom ACP agent command like:
+        //   --acp-agent-cmd "mock-agent --scenario /path/to/scenario.yaml"
+        if let Some(ref acp_cmd) = internal_session.session.agent.acp_stdio_launch_command {
+            extra_cli_args.push("--acp-agent-cmd".to_string());
+            extra_cli_args.push(acp_cmd.to_command_string());
+            debug!(
+                session_id = %session_id,
+                acp_cmd = %acp_cmd.to_command_string(),
+                "Using ACP stdio launch command from agent config"
+            );
+        }
 
         // Set up command tracing if enabled.
         // The CommandTraceBridge listens on a Unix socket for command execution events
@@ -612,13 +626,22 @@ impl TaskExecutor {
             }
         }
 
-        // Start the agent process with sandbox configuration
+        // Determine the agent type to use for spawning.
+        // If an ACP launch command is specified, use the ACP agent type to enable
+        // the ACP bridge for communication with the external agent.
+        let agent_type = if internal_session.session.agent.acp_stdio_launch_command.is_some() {
+            "acp".to_string()
+        } else {
+            format!("{:?}", internal_session.session.agent.agent.software)
+        };
+
+        // Start the agent process with sandbox and ACP configuration
         let handle = self
             .agent_executor
             .spawn_agent_process_with_env(
                 session_id,
-                &format!("{:?}", internal_session.session.agent.agent.software),
-                "sonnet", // Default model for REST server
+                &agent_type,
+                &internal_session.session.agent.model, // Use the model from agent config
                 &internal_session.session.task.prompt,
                 ah_core::WorkingCopyMode::Auto, // Server uses auto snapshot mode
                 Some(&std::path::PathBuf::from(
@@ -628,7 +651,7 @@ impl TaskExecutor {
                 Some(tm_socket),
                 Some(session_socket_path),
                 env_vars,
-                sandbox_args, // Pass sandbox configuration as CLI args
+                extra_cli_args, // Pass sandbox and ACP configuration as CLI args
             )
             .await?;
 
