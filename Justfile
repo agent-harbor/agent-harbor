@@ -765,7 +765,7 @@ fmt-rust-check:
 
 # Build release binary for sbx-helper
 build-sbx-helper-release:
-    cargo build --release --bin sbx-helper
+    cargo build --release -p sbx-helper
 
 legacy-test:
     export RUBYLIB=legacy/ruby/lib && ruby -Ilegacy/ruby/test legacy/ruby/test/run_tests_shell.rb
