@@ -67,16 +67,16 @@ mod tests {
     }
 
     /// Verifies SELECTION_PROMINENT_MODE has correct prominent operations.
+    /// Note: SELECTION_PROMINENT_MODE now has empty prominent operations to hide
+    /// footer hints when modals are open.
     #[test]
     fn test_input_minor_mode_with_prominent_operations() {
         let mode = &minor_modes::SELECTION_PROMINENT_MODE;
         assert!(mode.handles_operation(&KeyboardOperation::SelectAll));
         assert!(mode.handles_operation(&KeyboardOperation::DismissOverlay));
         assert!(mode.handles_operation(&KeyboardOperation::DraftNewTask));
-        assert_eq!(mode.prominent_operations().len(), 3);
-        assert!(mode.prominent_operations().contains(&KeyboardOperation::DismissOverlay));
-        assert!(mode.prominent_operations().contains(&KeyboardOperation::SelectAll));
-        assert!(mode.prominent_operations().contains(&KeyboardOperation::DraftNewTask));
+        // SELECTION_PROMINENT_MODE has empty prominent operations (footer hidden for modals)
+        assert_eq!(mode.prominent_operations().len(), 0);
     }
 
     /// Verifies key events resolve to correct operations per mode.
@@ -131,7 +131,7 @@ mod tests {
         // Test that static constants work and have expected properties
         assert!(mode.handles_operation(&KeyboardOperation::MoveToNextLine));
         assert!(mode.handles_operation(&KeyboardOperation::MoveToPreviousLine));
-        assert_eq!(mode.prominent_operations().len(), 4); // Basic navigation operations
+        assert_eq!(mode.prominent_operations().len(), 5); // Actionable hints: Enter, Tab, Shift-Tab, Ctrl+N, Esc
 
         // Test Debug on the static constant
         let debug_str = format!("{:?}", mode);
