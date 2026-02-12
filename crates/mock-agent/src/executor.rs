@@ -2133,6 +2133,10 @@ fn validate_file_content(
 
 impl ScenarioAgent {
     /// Replay side-effectful requests for a specific session.
+    ///
+    /// This method sends ACP requests for file reads, file writes, and permissions
+    /// to the client (REST server), enabling the client to perform actual filesystem
+    /// operations and emit corresponding events.
     async fn replay_side_effects_for_session(&self, session_id: &str) {
         let transcript = match self.get_transcript(Some(session_id)).await {
             Some(t) => t,
@@ -2211,7 +2215,7 @@ impl ScenarioAgent {
             }
         }
 
-        // File writes (simulate write_text_file for agent edits)
+        // File writes (send write_text_file for agent edits)
         for edit in &transcript.file_writes {
             let content = format!(
                 "// mock-agent wrote {} lines (+{}) (-{})\n",
