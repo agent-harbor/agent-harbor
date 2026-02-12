@@ -1450,22 +1450,19 @@ generate-store-paths VERSION="latest" OUTPUT_DIR="apps/docs.agent-harbor.com/pub
     echo "Store paths written to: $OUTPUT_FILE"
     cat "$OUTPUT_FILE"
 
-# Generate install script and store-paths.json for deployment
-# This is used by the CI workflow to deploy to Cloudflare Pages
+# Generate a bundled install script for deployment
+# Embeds lib/common.sh, install-nix.sh, and install-native.sh into a single
+# self-contained script suitable for curl|bash. The bundled script inlines all
+# dependencies so it works standalone without requiring relative paths.
 generate-install-script OUTPUT_DIR="apps/docs.agent-harbor.com/public":
     #!/usr/bin/env bash
     set -euo pipefail
-    echo "Generating install script and store-paths.json..."
+    echo "Generating bundled install script..."
     mkdir -p "{{OUTPUT_DIR}}"
-    
-    # Copy install script (removing SPDX header for distribution)
-    sed '/SPDX-License-Identifier/d' "{{root-dir}}/install/install-agent-harbor.sh" > "{{OUTPUT_DIR}}/install.sh"
-    chmod +x "{{OUTPUT_DIR}}/install.sh"
-    echo "Install script generated at: {{OUTPUT_DIR}}/install.sh"
-    
+    "{{root-dir}}/scripts/bundle-install-script.sh" "{{OUTPUT_DIR}}"
+    echo ""
     # Generate store-paths.json for latest
     just generate-store-paths latest "{{OUTPUT_DIR}}"
-    
     echo ""
     echo "All files generated in {{OUTPUT_DIR}}:"
     ls -la "{{OUTPUT_DIR}}/"*.sh "{{OUTPUT_DIR}}/"*.json 2>/dev/null || true
