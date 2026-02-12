@@ -26,11 +26,7 @@ pub trait SocketIO {
 
     fn set_read_timeout(&self, fd: SocketHandle, timeout: std::time::Duration) -> io::Result<()>;
 
-    fn set_write_timeout(
-        &self,
-        fd: SocketHandle,
-        timeout: std::time::Duration,
-    ) -> io::Result<()>;
+    fn set_write_timeout(&self, fd: SocketHandle, timeout: std::time::Duration) -> io::Result<()>;
 }
 
 /// Standard I/O implementation using platform-native syscalls.
@@ -114,11 +110,7 @@ impl SocketIO for StandardIO {
         }
     }
 
-    fn set_write_timeout(
-        &self,
-        fd: SocketHandle,
-        timeout: std::time::Duration,
-    ) -> io::Result<()> {
+    fn set_write_timeout(&self, fd: SocketHandle, timeout: std::time::Duration) -> io::Result<()> {
         let timeval = libc::timeval {
             tv_sec: timeout.as_secs() as libc::time_t,
             tv_usec: timeout.subsec_micros() as libc::suseconds_t,
@@ -187,7 +179,10 @@ impl SocketIO for StandardIO {
                 return Err(Error::last_os_error());
             }
             if n == 0 {
-                return Err(Error::new(ErrorKind::WriteZero, "named pipe wrote zero bytes"));
+                return Err(Error::new(
+                    ErrorKind::WriteZero,
+                    "named pipe wrote zero bytes",
+                ));
             }
             written += n as usize;
         }
@@ -231,11 +226,7 @@ impl SocketIO for StandardIO {
         }
     }
 
-    fn set_read_timeout(
-        &self,
-        _fd: SocketHandle,
-        _timeout: std::time::Duration,
-    ) -> io::Result<()> {
+    fn set_read_timeout(&self, _fd: SocketHandle, _timeout: std::time::Duration) -> io::Result<()> {
         Ok(())
     }
 

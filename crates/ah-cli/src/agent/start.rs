@@ -1005,8 +1005,8 @@ impl AgentStartArgs {
         config: AgentLaunchConfig,
     ) -> anyhow::Result<()> {
         use ah_agents::AcpSessionConfig;
-        use ah_core::task_manager_ipc::connect as ipc_connect;
         use ah_core::task_manager::SessionEvent;
+        use ah_core::task_manager_ipc::connect as ipc_connect;
         use ah_core::task_manager_wire::TaskManagerMessage;
         use ah_domain_types::{AgentActivitySink, AgentActivitySource};
 

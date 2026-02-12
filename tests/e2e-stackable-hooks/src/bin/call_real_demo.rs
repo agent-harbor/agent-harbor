@@ -49,7 +49,12 @@ fn main() {
                 let get_shared: GetSharedFn = std::mem::transmute(get_shared_ptr);
                 let call_real: CallRealFn = std::mem::transmute(call_real_ptr);
                 let shared = get_shared();
-                call_real(shared, STDIN_FD, buffer.as_mut_ptr() as *mut libc::c_void, 0)
+                call_real(
+                    shared,
+                    STDIN_FD,
+                    buffer.as_mut_ptr() as *mut libc::c_void,
+                    0,
+                )
             }
         } else {
             unsafe { libc::read(STDIN_FD, buffer.as_mut_ptr() as *mut libc::c_void, 0) }
@@ -57,7 +62,9 @@ fn main() {
     };
 
     #[cfg(windows)]
-    let real_result = unsafe { libc::read(STDIN_FD, buffer.as_mut_ptr() as *mut libc::c_void, 0) as libc::ssize_t };
+    let real_result = unsafe {
+        libc::read(STDIN_FD, buffer.as_mut_ptr() as *mut libc::c_void, 0) as libc::ssize_t
+    };
 
     println!("call_real! read result: {}", real_result);
 

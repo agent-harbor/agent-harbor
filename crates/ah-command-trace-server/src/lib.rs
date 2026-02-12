@@ -120,7 +120,9 @@ impl CommandTraceServer {
 
         loop {
             // Use timeout to make the server cancellable
-            match tokio::time::timeout(std::time::Duration::from_millis(100), listener.accept()).await {
+            match tokio::time::timeout(std::time::Duration::from_millis(100), listener.accept())
+                .await
+            {
                 Ok(Ok(stream)) => {
                     debug!("Accepted connection");
                     let handler = handler.clone();

@@ -11,11 +11,11 @@
 //! - PRINT_SIZE (PTY only: prints current winsize as `SIZE <cols> <rows>`)
 //! - EXIT
 
+use ah_ipc::IpcListener;
 use std::{
     io::{BufRead, Write},
     time::Duration,
 };
-use ah_ipc::IpcListener;
 use tokio::io::AsyncReadExt;
 
 #[tokio::main(flavor = "current_thread")]

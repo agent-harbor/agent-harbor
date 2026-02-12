@@ -41,11 +41,7 @@ impl FsSnapshotProvider for ZfsProvider {
         ))
     }
 
-    fn snapshot_now(
-        &self,
-        _ws: &PreparedWorkspace,
-        _label: Option<&str>,
-    ) -> Result<SnapshotRef> {
+    fn snapshot_now(&self, _ws: &PreparedWorkspace, _label: Option<&str>) -> Result<SnapshotRef> {
         Err(Error::provider(
             "ZFS support not compiled in - enable the 'zfs' feature",
         ))

@@ -35,9 +35,7 @@ pub const DEFAULT_SOCKET_PATH: &str = "/tmp/agent-harbor/ah-fs-snapshots-daemon"
 ///
 /// The path can be overridden via the `AH_FS_SNAPSHOTS_DAEMON_SOCKET` environment variable.
 pub fn get_default_socket_path() -> String {
-    ah_domain_types::get_default_socket_path()
-        .to_string_lossy()
-        .to_string()
+    ah_domain_types::get_default_socket_path().to_string_lossy().to_string()
 }
 
 /// Get the platform-specific default mount point for AgentFS FUSE.
@@ -49,9 +47,7 @@ pub fn get_default_socket_path() -> String {
 ///
 /// The path can be overridden via the `AGENTFS_FUSE_MOUNT_POINT` environment variable.
 pub fn get_default_mount_point() -> String {
-    ah_domain_types::get_default_mount_point()
-        .to_string_lossy()
-        .to_string()
+    ah_domain_types::get_default_mount_point().to_string_lossy().to_string()
 }
 
 /// Client for communicating with the filesystem snapshots daemon.

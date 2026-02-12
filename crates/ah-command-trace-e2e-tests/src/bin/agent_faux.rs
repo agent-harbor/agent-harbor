@@ -34,9 +34,7 @@ sys.stderr.write("python stderr line\n")
 #[cfg(windows)]
 fn main() {
     // 1) Direct child via cmd
-    let _ = Command::new("cmd")
-        .args(["/C", "echo direct child out"])
-        .status();
+    let _ = Command::new("cmd").args(["/C", "echo direct child out"]).status();
 
     // 2) Shell pipeline (stdout)
     let _ = Command::new("cmd")
@@ -44,9 +42,7 @@ fn main() {
         .status();
 
     // 3) Shell pipeline with stderr
-    let _ = Command::new("cmd")
-        .args(["/C", "echo shell stderr 1>&2"])
-        .status();
+    let _ = Command::new("cmd").args(["/C", "echo shell stderr 1>&2"]).status();
 
     // 4) Python spawning helpers
     let py_script = r#"
@@ -58,7 +54,5 @@ sys.stderr.write("python stderr line\n")
     let _ = Command::new("python").arg("-c").arg(py_script).status();
 
     // 5) Another direct command to ensure trailing events flush
-    let _ = Command::new("cmd")
-        .args(["/C", "echo trailing child"])
-        .status();
+    let _ = Command::new("cmd").args(["/C", "echo trailing child"]).status();
 }

@@ -1644,8 +1644,8 @@ pub async fn run_acp_client(config: AcpClientConfig) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Utc;
     use ah_core::task_manager_ipc::IpcListener;
+    use chrono::Utc;
     use tokio::io::AsyncReadExt;
 
     /// Verifies task events are serialized and forwarded to a Unix socket.

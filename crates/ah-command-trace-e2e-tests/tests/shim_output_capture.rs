@@ -128,7 +128,10 @@ async fn shim_captures_mixed_output() {
 
             // 4. Writev
             #[cfg(target_os = "windows")]
-            assert!(stdout_str.contains("writev"), "Stdout missing writev output");
+            assert!(
+                stdout_str.contains("writev"),
+                "Stdout missing writev output"
+            );
             #[cfg(not(target_os = "windows"))]
             assert!(
                 stdout_str.contains("writev stdout"),
@@ -137,11 +140,11 @@ async fn shim_captures_mixed_output() {
 
             #[cfg(not(target_os = "windows"))]
             {
-            // 5. FD 7 dup
-            assert!(
-                stdout_str.contains("Writing to FD 7"),
-                "Stdout missing FD 7 output"
-            );
+                // 5. FD 7 dup
+                assert!(
+                    stdout_str.contains("Writing to FD 7"),
+                    "Stdout missing FD 7 output"
+                );
             }
 
             // 6. ANSI and binary

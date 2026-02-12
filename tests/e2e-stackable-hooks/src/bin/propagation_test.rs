@@ -22,7 +22,11 @@ fn write_len(len: usize) -> usize {
 fn log_stderr(msg: &str) {
     let bytes = msg.as_bytes();
     unsafe {
-        libc::write(2, bytes.as_ptr() as *const libc::c_void, write_len(bytes.len()));
+        libc::write(
+            2,
+            bytes.as_ptr() as *const libc::c_void,
+            write_len(bytes.len()),
+        );
     }
 }
 

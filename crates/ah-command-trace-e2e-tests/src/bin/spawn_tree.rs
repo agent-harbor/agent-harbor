@@ -6,10 +6,10 @@
 //! This binary creates a process tree with various types of subprocess launches
 //! to test the shim's ability to detect and report command execution.
 
-use std::io::{self, Write};
-use std::process::{Command, Stdio};
 #[cfg(not(target_os = "windows"))]
 use std::ffi::CString;
+use std::io::{self, Write};
+use std::process::{Command, Stdio};
 
 #[cfg(not(target_os = "windows"))]
 fn main() {
@@ -331,7 +331,11 @@ fn spawn_tree_windows(_args: &[String]) {
         {
             Ok(mut child) => {
                 let _ = child.wait();
-                let _ = writeln!(io::stderr(), "[spawn_tree/windows] child {} exited", idx + 1);
+                let _ = writeln!(
+                    io::stderr(),
+                    "[spawn_tree/windows] child {} exited",
+                    idx + 1
+                );
             }
             Err(err) => {
                 let _ = writeln!(

@@ -6,7 +6,6 @@
 // This crate implements a privileged daemon for handling filesystem snapshot operations
 // with proper privilege escalation using sudo.
 
-pub mod types;
 #[cfg(unix)]
 pub mod client;
 #[cfg(unix)]
@@ -17,6 +16,7 @@ pub mod interpose_manager;
 pub mod operations;
 #[cfg(unix)]
 pub mod server;
+pub mod types;
 
 #[cfg(all(test, unix))]
 mod tests {

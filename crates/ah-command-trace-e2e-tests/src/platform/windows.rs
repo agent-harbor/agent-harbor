@@ -119,10 +119,7 @@ fn quote_windows_arg(arg: &str) -> String {
 }
 
 fn to_wide_null(s: &str) -> Vec<u16> {
-    std::ffi::OsStr::new(s)
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect()
+    std::ffi::OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
 }
 
 fn read_all_pipe(handle: HANDLE) -> std::io::Result<Vec<u8>> {
@@ -328,9 +325,7 @@ fn inject_shim_and_run_blocking(
         }
         if wait_rc == WAIT_FAILED {
             let win_err = unsafe { GetLastError() };
-            return Err(
-                format!("WaitForSingleObject failed (GetLastError={})", win_err).into(),
-            );
+            return Err(format!("WaitForSingleObject failed (GetLastError={})", win_err).into());
         }
         return Err(format!("unexpected WaitForSingleObject return: {}", wait_rc).into());
     }
@@ -341,12 +336,8 @@ fn inject_shim_and_run_blocking(
     }
     debug(&format!("collected exit code={}", exit_code));
 
-    let stdout = stdout_reader
-        .join()
-        .map_err(|_| "stdout reader thread panicked")??;
-    let stderr = stderr_reader
-        .join()
-        .map_err(|_| "stderr reader thread panicked")??;
+    let stdout = stdout_reader.join().map_err(|_| "stdout reader thread panicked")??;
+    let stderr = stderr_reader.join().map_err(|_| "stderr reader thread panicked")??;
     debug(&format!(
         "captured stdout={}B stderr={}B",
         stdout.len(),

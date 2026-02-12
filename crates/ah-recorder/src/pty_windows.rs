@@ -43,7 +43,9 @@ pub struct PtyController;
 
 impl PtyController {
     pub fn resize(&self, _cols: u16, _rows: u16) -> Result<()> {
-        Err(anyhow!("PTY resize is not supported on Windows in ah-recorder"))
+        Err(anyhow!(
+            "PTY resize is not supported on Windows in ah-recorder"
+        ))
     }
 }
 
@@ -85,7 +87,9 @@ impl PtyRecorder {
     }
 
     pub fn resize(&mut self, _cols: u16, _rows: u16) -> Result<()> {
-        Err(anyhow!("PTY resize is not supported on Windows in ah-recorder"))
+        Err(anyhow!(
+            "PTY resize is not supported on Windows in ah-recorder"
+        ))
     }
 
     pub fn kill(&mut self) -> Result<()> {
@@ -94,7 +98,11 @@ impl PtyRecorder {
 
     pub fn start_capture_and_get_killer(
         self,
-    ) -> (thread::JoinHandle<Result<()>>, Box<dyn ChildKiller + Send + Sync>, PtyController) {
+    ) -> (
+        thread::JoinHandle<Result<()>>,
+        Box<dyn ChildKiller + Send + Sync>,
+        PtyController,
+    ) {
         let handle = self.start_capture();
         (handle, Box::new(NoopChildKiller), PtyController)
     }
@@ -104,7 +112,9 @@ impl PtyRecorder {
     }
 
     pub fn write_input(&mut self, _data: &[u8]) -> Result<()> {
-        Err(anyhow!("PTY input is not supported on Windows in ah-recorder"))
+        Err(anyhow!(
+            "PTY input is not supported on Windows in ah-recorder"
+        ))
     }
 }
 
@@ -152,7 +162,9 @@ impl RecordingSession {
     }
 
     pub fn write_input(&mut self, _data: &[u8]) -> Result<()> {
-        Err(anyhow!("PTY input is not supported on Windows in ah-recorder"))
+        Err(anyhow!(
+            "PTY input is not supported on Windows in ah-recorder"
+        ))
     }
 
     pub fn write_bytes(&self, _bytes: &[u8]) {}

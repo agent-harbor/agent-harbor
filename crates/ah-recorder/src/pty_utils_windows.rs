@@ -37,11 +37,15 @@ impl PtyMasterHandle {
     }
 
     pub fn resize(&self, _cols: u16, _rows: u16) -> Result<()> {
-        Err(anyhow!("PTY resize is not supported on Windows in ah-recorder"))
+        Err(anyhow!(
+            "PTY resize is not supported on Windows in ah-recorder"
+        ))
     }
 
     pub fn get_size(&self) -> Result<(u16, u16)> {
-        Err(anyhow!("PTY size query is not supported on Windows in ah-recorder"))
+        Err(anyhow!(
+            "PTY size query is not supported on Windows in ah-recorder"
+        ))
     }
 
     pub fn as_raw_fd(&self) -> RawFd {
@@ -62,7 +66,9 @@ impl PtyMasterReader {
     }
 
     pub fn resize(&self, _cols: u16, _rows: u16) -> Result<()> {
-        Err(anyhow!("PTY resize is not supported on Windows in ah-recorder"))
+        Err(anyhow!(
+            "PTY resize is not supported on Windows in ah-recorder"
+        ))
     }
 }
 
@@ -88,7 +94,9 @@ impl PtyMasterWriter {
     }
 
     pub fn resize(&self, _cols: u16, _rows: u16) -> Result<()> {
-        Err(anyhow!("PTY resize is not supported on Windows in ah-recorder"))
+        Err(anyhow!(
+            "PTY resize is not supported on Windows in ah-recorder"
+        ))
     }
 }
 
@@ -138,12 +146,7 @@ pub fn recv_fds<S>(
     ))
 }
 
-pub fn send_pty_slave<S>(
-    _socket: &S,
-    _slave_fd: &RawFd,
-    _cols: u16,
-    _rows: u16,
-) -> io::Result<()> {
+pub fn send_pty_slave<S>(_socket: &S, _slave_fd: &RawFd, _cols: u16, _rows: u16) -> io::Result<()> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         "PTY FD transfer is not supported on Windows in ah-recorder",

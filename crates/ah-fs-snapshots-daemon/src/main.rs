@@ -1,11 +1,11 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use anyhow::Result;
 #[cfg(unix)]
 use crate::server::get_log_directory;
 #[cfg(unix)]
 use ah_logging::CliLogLevel;
+use anyhow::Result;
 #[cfg(unix)]
 use clap::Parser;
 #[cfg(unix)]
