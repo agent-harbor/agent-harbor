@@ -1843,8 +1843,8 @@ fn should_update_timeline(core_event: &ah_core::task_manager::SessionEvent) -> b
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ah_core::task_manager_ipc::connect as ipc_connect;
     use crate::models::InMemorySessionStore;
+    use ah_core::task_manager_ipc::connect as ipc_connect;
     use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
     use ah_rest_api_contract::{
         CreateTaskRequest, RepoConfig, RepoMode, RuntimeConfig, RuntimeType,

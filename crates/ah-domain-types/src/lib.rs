@@ -19,6 +19,7 @@ pub mod multi_os;
 pub mod repository;
 pub mod session;
 pub mod task;
+pub mod workspace;
 
 // Re-export commonly used types
 pub use agent::{
@@ -38,4 +39,10 @@ pub use task::{
     AgentOutputConfig, AgentUiStyle, DEFAULT_AGENT_UI_STYLE_STR, DEFAULT_NODEJS_INTERPRETER_STR,
     DEFAULT_TASK_EXECUTOR_STR, MultiplexerType, NodejsInterpreter, OutputFormat,
     TaskExecutorConfig, TaskExecutorEngine, TaskState, TaskStatus, ToolStatus,
+};
+
+// Re-export workspace utilities
+pub use workspace::{
+    DaemonPaths, detect_workspace_root, get_default_mount_point, get_default_socket_path,
+    get_worktree_suffix, is_dev_mode, path_hash, workspace_identifier,
 };

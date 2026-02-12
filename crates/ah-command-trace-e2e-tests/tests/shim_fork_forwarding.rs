@@ -55,7 +55,10 @@ fn count_command_starts_for(requests: &[Request], needle: &str) -> usize {
 }
 
 /// Verifies that shim forwards forked child output to server.
-#[cfg_attr(not(any(target_os = "macos", target_os = "linux", target_os = "windows")), ignore)]
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "linux", target_os = "windows")),
+    ignore
+)]
 #[allow(clippy::disallowed_methods)] // println! used for explicit skip messaging
 #[tokio::test]
 async fn shim_forwards_indirect_child_output() {

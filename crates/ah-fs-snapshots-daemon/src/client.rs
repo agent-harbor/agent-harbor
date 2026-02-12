@@ -7,7 +7,7 @@ use crate::types::{Request, Response};
 use ssz::{Decode, Encode};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 pub use crate::types::{
     AgentfsFuseBackstore, AgentfsFuseMountRequest, AgentfsFuseState, AgentfsFuseStatusData,
@@ -17,157 +17,41 @@ pub use crate::types::{
 };
 use tracing::warn;
 
+// Re-export workspace path utilities from the centralized location
+pub use ah_domain_types::workspace::{
+    DaemonPaths, detect_workspace_root, get_worktree_suffix, is_dev_mode, path_hash,
+    workspace_identifier,
+};
+
 /// Default path to the daemon socket on Linux.
 pub const DEFAULT_SOCKET_PATH: &str = "/tmp/agent-harbor/ah-fs-snapshots-daemon";
 
-/// Detect the current git worktree root, if any.
-///
-/// Returns the absolute path to the git worktree root directory,
-/// or None if not in a git repository.
-fn detect_git_worktree_root() -> Option<PathBuf> {
-    std::process::Command::new("git")
-        .args(["rev-parse", "--show-toplevel"])
-        .output()
-        .ok()
-        .filter(|output| output.status.success())
-        .and_then(|output| String::from_utf8(output.stdout).ok().map(|s| PathBuf::from(s.trim())))
-}
-
-/// Generate a short hash from a path for use in directory names.
-///
-/// Uses a simple hash to create a compact, filesystem-safe identifier.
-fn path_hash(path: &Path) -> String {
-    use std::collections::hash_map::DefaultHasher;
-    use std::hash::{Hash, Hasher};
-
-    let mut hasher = DefaultHasher::new();
-    path.hash(&mut hasher);
-    let hash = hasher.finish();
-    // Use first 8 hex chars for a reasonably unique but compact identifier
-    format!("{:08x}", hash as u32)
-}
-
-/// Get the worktree-specific socket directory name, if running inside a git worktree.
-///
-/// Returns the worktree-specific suffix (e.g., "worktree-abcd1234") or None if not in a worktree.
-fn get_worktree_suffix() -> Option<String> {
-    detect_git_worktree_root().map(|root| format!("worktree-{}", path_hash(&root)))
-}
-
 /// Get the platform-specific default socket path for the daemon.
 ///
-/// On macOS, the socket is located in the user's cache directory to avoid conflicts
-/// with sandboxed processes. On Linux, it uses a traditional /tmp location or XDG runtime dir.
+/// This is a convenience function that delegates to `DaemonPaths::default().socket_path()`.
 ///
-/// When running inside a git worktree, appends a worktree-specific suffix to ensure
-/// socket isolation between worktrees. This prevents daemon conflicts when multiple
-/// worktrees have their own daemon instances running.
+/// In production mode, returns a well-known system path shared across all workspaces.
+/// In dev mode (`AH_DEV_MODE=1`), returns a worktree-isolated path to prevent conflicts.
 ///
 /// The path can be overridden via the `AH_FS_SNAPSHOTS_DAEMON_SOCKET` environment variable.
 pub fn get_default_socket_path() -> String {
-    // Check for explicit override first - if set, use it directly without worktree isolation
-    // (assumes the user knows what they're doing with explicit configuration)
-    if let Ok(socket_path) = std::env::var("AH_FS_SNAPSHOTS_DAEMON_SOCKET") {
-        return socket_path;
-    }
-
-    // Get the worktree suffix if applicable
-    let worktree_suffix = get_worktree_suffix();
-
-    #[cfg(target_os = "macos")]
-    {
-        // On macOS, use ~/Library/Caches/agent-harbor/run/agentfsd/ah-fs-snapshots-daemon
-        // This matches the path used by scripts/start-ah-fs-snapshots-daemon.sh
-        if let Ok(home) = std::env::var("HOME") {
-            let base = format!("{}/Library/Caches/agent-harbor/run/agentfsd", home);
-            return if let Some(suffix) = worktree_suffix {
-                format!("{}/{}/ah-fs-snapshots-daemon", base, suffix)
-            } else {
-                format!("{}/ah-fs-snapshots-daemon", base)
-            };
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    {
-        // On Linux, prefer XDG_RUNTIME_DIR if available
-        if let Ok(runtime_dir) = std::env::var("XDG_RUNTIME_DIR") {
-            let base = format!("{}/agentfsd", runtime_dir);
-            return if let Some(suffix) = worktree_suffix {
-                format!("{}/{}/ah-fs-snapshots-daemon", base, suffix)
-            } else {
-                format!("{}/ah-fs-snapshots-daemon", base)
-            };
-        }
-    }
-
-    // Fallback to hardcoded default (with worktree suffix if applicable)
-    if let Some(suffix) = worktree_suffix {
-        format!("/tmp/agent-harbor/{}/ah-fs-snapshots-daemon", suffix)
-    } else {
-        DEFAULT_SOCKET_PATH.to_string()
-    }
+    ah_domain_types::get_default_socket_path()
+        .to_string_lossy()
+        .to_string()
 }
 
 /// Get the platform-specific default mount point for AgentFS FUSE.
 ///
-/// On Linux, defaults to XDG_RUNTIME_DIR/agentfs (or /run/user/<uid>/agentfs).
-/// On macOS, defaults to /tmp/agentfs-fuse.
+/// This is a convenience function that delegates to `DaemonPaths::default().mount_point()`.
 ///
-/// When running inside a git worktree, appends a worktree-specific suffix to ensure
-/// mount point isolation between worktrees. This prevents conflicts when multiple
-/// worktrees have their own daemon instances running with separate FUSE mounts.
+/// In production mode, returns a well-known system path shared across all workspaces.
+/// In dev mode (`AH_DEV_MODE=1`), returns a worktree-isolated path to prevent conflicts.
 ///
 /// The path can be overridden via the `AGENTFS_FUSE_MOUNT_POINT` environment variable.
 pub fn get_default_mount_point() -> String {
-    // Check for explicit override first - if set, use it directly without worktree isolation
-    if let Ok(mount_point) = std::env::var("AGENTFS_FUSE_MOUNT_POINT") {
-        return mount_point;
-    }
-
-    // Get the worktree suffix if applicable
-    let worktree_suffix = get_worktree_suffix();
-
-    #[cfg(target_os = "macos")]
-    {
-        // On macOS, use /tmp/agentfs-fuse as the default mount point
-        let base = "/tmp/agentfs-fuse";
-        return if let Some(suffix) = worktree_suffix {
-            format!("{}-{}", base, suffix)
-        } else {
-            base.to_string()
-        };
-    }
-
-    #[cfg(target_os = "linux")]
-    {
-        // On Linux, prefer XDG_RUNTIME_DIR if available
-        if let Ok(runtime_dir) = std::env::var("XDG_RUNTIME_DIR") {
-            return if let Some(suffix) = worktree_suffix {
-                format!("{}/agentfs-{}", runtime_dir, suffix)
-            } else {
-                format!("{}/agentfs", runtime_dir)
-            };
-        }
-
-        // Fall back to /run/user/<uid>/agentfs
-        let uid = unsafe { libc::geteuid() };
-        return if let Some(suffix) = worktree_suffix {
-            format!("/run/user/{}/agentfs-{}", uid, suffix)
-        } else {
-            format!("/run/user/{}/agentfs", uid)
-        };
-    }
-
-    // Unreachable on supported platforms, but needed for compilation
-    #[allow(unreachable_code)]
-    {
-        if let Some(suffix) = worktree_suffix {
-            format!("/tmp/agentfs-{}", suffix)
-        } else {
-            "/tmp/agentfs".to_string()
-        }
-    }
+    ah_domain_types::get_default_mount_point()
+        .to_string_lossy()
+        .to_string()
 }
 
 /// Client for communicating with the filesystem snapshots daemon.
@@ -640,23 +524,14 @@ mod tests {
     #[test]
     fn test_client_creation() {
         std::env::remove_var("AH_FS_SNAPSHOTS_DAEMON_SOCKET");
-        std::env::remove_var("XDG_RUNTIME_DIR");
-        std::env::remove_var("HOME");
+        std::env::remove_var("AH_DEV_MODE");
 
+        // In production mode (AH_DEV_MODE not set), the socket path should be a
+        // well-known system path ending with /ah-fs-snapshots-daemon
         let client = DaemonClient::new();
-        // When running in a git worktree (like during tests), the socket path includes
-        // a worktree-specific suffix. Otherwise, it falls back to DEFAULT_SOCKET_PATH.
-        // The path should always start with /tmp/agent-harbor/ and end with
-        // /ah-fs-snapshots-daemon
         assert!(
-            client.socket_path.starts_with("/tmp/agent-harbor/"),
-            "socket path should start with /tmp/agent-harbor/, got: {}",
-            client.socket_path
-        );
-        assert!(
-            client.socket_path.ends_with("/ah-fs-snapshots-daemon")
-                || client.socket_path == DEFAULT_SOCKET_PATH,
-            "socket path should end with /ah-fs-snapshots-daemon, got: {}",
+            client.socket_path.ends_with("ah-fs-snapshots-daemon"),
+            "socket path should end with ah-fs-snapshots-daemon, got: {}",
             client.socket_path
         );
 
@@ -670,6 +545,18 @@ mod tests {
         let custom_path = "/tmp/custom/socket";
         let custom_client = DaemonClient::with_socket_path(custom_path);
         assert_eq!(custom_client.socket_path, custom_path);
+
+        // In dev mode (AH_DEV_MODE=1), the socket path should include workspace identifier
+        std::env::set_var("AH_DEV_MODE", "1");
+        let dev_client = DaemonClient::new();
+        // In dev mode, when in a git worktree, path includes workspace identifier
+        // (e.g., release-management-583df8bb)
+        assert!(
+            dev_client.socket_path.ends_with("ah-fs-snapshots-daemon"),
+            "dev socket path should end with ah-fs-snapshots-daemon, got: {}",
+            dev_client.socket_path
+        );
+        std::env::remove_var("AH_DEV_MODE");
     }
 
     /// Verifies that Request constructors create correct variant types.

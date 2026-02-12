@@ -1531,8 +1531,12 @@ mod tests {
         // fail immediately if stdin is not a terminal (typical in `cargo
         // test`).  Either way the session will have been created before the
         // attach step is attempted.
+        //
+        // Clear TMUX env var so start_session doesn't short-circuit when test
+        // runs inside a tmux session.
         let name_for_thread = session_name.clone();
         let handle = thread::spawn(move || {
+            std::env::remove_var("TMUX");
             let tmux = TmuxMultiplexer::with_session_name(name_for_thread.clone());
             let opts = WindowOptions {
                 cwd: Some(Path::new("/tmp")),
@@ -1657,9 +1661,12 @@ mod tests {
 
         let _ = Command::new("tmux").args(["kill-session", "-t", &session_name]).output();
 
+        // Clear TMUX env var so start_session doesn't short-circuit when test
+        // runs inside a tmux session.
         let name_for_thread = session_name.clone();
         let marker_for_thread = marker.clone();
         let handle = thread::spawn(move || {
+            std::env::remove_var("TMUX");
             let tmux = TmuxMultiplexer::with_session_name(name_for_thread.clone());
             let opts = WindowOptions {
                 cwd: Some(Path::new("/tmp")),

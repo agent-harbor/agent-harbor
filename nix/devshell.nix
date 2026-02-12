@@ -291,6 +291,11 @@
         shellHook = ''
           export PATH="$PATH:$PWD/target/debug"
 
+          # Enable dev mode for worktree-isolated daemon and database paths.
+          # This prevents conflicts when multiple git worktrees have different daemon instances.
+          # In production, AH_DEV_MODE is not set, so a single well-known path is used.
+          export AH_DEV_MODE=1
+
           # Make GCC runtime libraries available for pip-installed packages with native extensions
           # (e.g., numpy, pyarrow). These packages have pre-compiled binaries that expect libstdc++.so.6
           # to be available in standard FHS paths, but NixOS doesn't use FHS.
