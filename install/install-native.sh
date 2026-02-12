@@ -297,13 +297,15 @@ run_native_install_internal() {
     return 1
   fi
 
-  # Verify installation using shared function
-  verify_installation
+  # Return success - verification is handled by caller (dispatcher or main)
+  return 0
 }
 
 # Standalone entry point (when script is executed directly)
 main() {
-  run_native_install_internal
+  if run_native_install_internal; then
+    verify_installation
+  fi
 }
 
 # Run if executed directly (not sourced)

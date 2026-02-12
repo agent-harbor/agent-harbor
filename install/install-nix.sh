@@ -78,13 +78,17 @@ run_nix_install_internal() {
     fi
   fi
 
-  # Verify installation using shared function
-  verify_installation
+  # Return success - verification is handled by caller (dispatcher or main)
+  return 0
 }
 
 # Standalone entry point (when script is executed directly)
 main() {
-  run_nix_install_internal
+  if run_nix_install_internal; then
+    # Ensure PATH is updated before verification
+    ensure_nix_profile_in_path
+    verify_installation
+  fi
 }
 
 # Run if executed directly (not sourced)
