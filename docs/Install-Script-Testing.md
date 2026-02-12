@@ -80,10 +80,11 @@ point to the local test repositories:
 # Start the test server
 ./scripts/serve-test-repos.sh -d dist/test-repos -p 8080 --background
 
-# Run install.sh with overridden URLs
+# Run install.sh with overridden URLs (add --yes to skip confirmations)
 APT_REPO_URL=http://localhost:8080/apt \
 SKIP_GPG_CHECK=true \
-./scripts/install.sh --dry-run
+NO_CONFIRM=true \
+./scripts/install.sh
 ```
 
 ## Repository Structure

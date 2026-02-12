@@ -25,7 +25,7 @@ After completing the above setup, test the full release pipeline:
 - [ ] Verify all workflow jobs complete successfully
 - [ ] Verify APT repository is accessible: `curl https://apt.agent-harbor.com/gpg-key.asc`
 - [ ] Verify YUM repository is accessible: `curl https://yum.agent-harbor.com/repodata/repomd.xml`
-- [ ] Test install script: `curl -fsSL https://install.agent-harbor.com | sh -s -- --dry-run`
+- [ ] Test install script: `curl -fsSL https://install.agent-harbor.com | sh -s -- --help` (shows help to verify script is accessible)
 - [ ] Delete test tag if needed: `gh release delete v0.1.0-test --cleanup-tag`
 
 ---
@@ -256,8 +256,8 @@ docker run --rm -it fedora:40 bash -c '
 ### Install Script
 
 ```bash
-# Test dry-run mode
-curl -fsSL https://install.agent-harbor.com | sh -s -- --dry-run
+# Show help (verifies script is accessible and working)
+curl -fsSL https://install.agent-harbor.com | sh -s -- --help
 
 # Full installation test
 docker run --rm -it ubuntu:24.04 bash -c '

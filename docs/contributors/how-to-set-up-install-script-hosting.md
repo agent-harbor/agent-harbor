@@ -48,11 +48,11 @@ The install script (`scripts/install.sh`) is a shell script that:
 **Usage:**
 
 ```bash
-# Standard installation
+# Standard installation (interactive - prompts before system changes)
 curl -fsSL https://install.agent-harbor.com | sh
 
-# Dry-run mode (preview without making changes)
-curl -fsSL https://install.agent-harbor.com | sh -s -- --dry-run
+# Skip confirmation prompts (for automation/CI)
+curl -fsSL https://install.agent-harbor.com | sh -s -- --yes
 
 # Show help
 curl -fsSL https://install.agent-harbor.com | sh -s -- --help
@@ -160,13 +160,14 @@ curl -I https://install.agent-harbor.com 2>&1 | grep -i content-type
 
 Expected: `content-type: text/plain; charset=utf-8`
 
-### Test Dry-Run Mode
+### Test Non-Interactive Mode
 
 ```bash
-curl -fsSL https://install.agent-harbor.com | sh -s -- --dry-run
+# Non-interactive (piped) mode defaults to accepting changes
+curl -fsSL https://install.agent-harbor.com | sh
 ```
 
-This should show what the script would do without making changes.
+This should proceed with installation (if not already installed) since piped mode defaults to "yes" for confirmations.
 
 ### Test Help Output
 
@@ -346,7 +347,7 @@ Users piping to shell should verify:
 
 1. The URL uses HTTPS (enforced by Cloudflare)
 2. The domain is correct (`install.agent-harbor.com`)
-3. They can use `--dry-run` to preview actions
+3. The script shows confirmation prompts before making system changes
 
 ### Alternative Installation
 
@@ -368,7 +369,9 @@ The install script should:
 - Exit on any error (`set -e`)
 - Use secure defaults
 - Validate inputs
-- Support `--dry-run` for preview
+- Show confirmation prompts before system changes
+- Display exact commands that will run
+- Support `--yes` for automation
 - Log actions clearly
 - Handle interrupts gracefully
 

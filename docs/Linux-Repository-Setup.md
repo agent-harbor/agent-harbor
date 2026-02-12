@@ -22,15 +22,26 @@ This script automatically:
 **Options:**
 
 ```bash
-# Preview what would happen without making changes
-curl -fsSL https://install.agent-harbor.com | sh -s -- --dry-run
+# Standard installation (interactive - will prompt before system changes)
+curl -fsSL https://install.agent-harbor.com | sh
 
-# Skip verification after installation
-curl -fsSL https://install.agent-harbor.com | sh -s -- --skip-verify
+# Skip confirmation prompts (for automation/CI)
+curl -fsSL https://install.agent-harbor.com | sh -s -- --yes
+# Or: NO_CONFIRM=true curl -fsSL https://install.agent-harbor.com | sh
 
 # Show help
 curl -fsSL https://install.agent-harbor.com | sh -s -- --help
 ```
+
+**Confirmation Dialogues:**
+
+The install script shows a confirmation prompt before making system-level changes:
+
+1. **Nix installation**: Shows the Nix installer command and explains what Nix is
+2. **Package manager setup**: Shows the exact commands for adding repositories and installing
+
+In non-interactive mode (piped via curl), confirmations default to "yes" for convenience.
+Use `--yes` or `NO_CONFIRM=true` to explicitly skip all prompts.
 
 **Supported distributions:**
 
