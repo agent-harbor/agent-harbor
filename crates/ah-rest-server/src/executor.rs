@@ -18,7 +18,7 @@ use ah_core::{
     expected_events_client::{ExpectedEventRequest, ExpectedEventsClient},
     filtered_snapshot_policy::{FilteredSnapshotPolicy, MatchingConfig, SnapshotDecision},
     observed_events::{AgentType, ObservedEvent, ObservedEventKind, SessionMetadata},
-    task_manager_ipc::{BoxedIpcStream, IpcListener, connect as ipc_connect},
+    task_manager_ipc::{BoxedIpcStream, IpcListener},
     task_manager_wire::{TaskManagerMessage, socket_dir},
 };
 use ah_local_db::Database;
@@ -1843,6 +1843,7 @@ fn should_update_timeline(core_event: &ah_core::task_manager::SessionEvent) -> b
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ah_core::task_manager_ipc::connect as ipc_connect;
     use crate::models::InMemorySessionStore;
     use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
     use ah_rest_api_contract::{

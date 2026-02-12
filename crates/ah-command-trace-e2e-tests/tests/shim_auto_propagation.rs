@@ -25,6 +25,7 @@ fn chunk_contains(requests: &[Request], needle: &str) -> bool {
     })
 }
 
+#[cfg(windows)]
 fn has_command_start_executable(requests: &[Request], needle: &str) -> bool {
     requests.iter().any(|r| {
         if let Request::CommandStart(start) = r {

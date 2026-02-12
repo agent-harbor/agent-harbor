@@ -1595,7 +1595,7 @@ mod session_backlog_tests {
 
 #[cfg(test)]
 mod session_socket_tests {
-    use super::{TaskManagerMessage, setup_session_socket};
+    use super::{TaskManagerMessage, ipc_connect, setup_session_socket};
     use tempfile::tempdir;
     use tokio::io::AsyncWriteExt;
     use tokio::time::{Duration, timeout};

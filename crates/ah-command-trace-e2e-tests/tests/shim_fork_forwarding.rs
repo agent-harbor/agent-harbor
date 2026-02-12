@@ -39,6 +39,7 @@ fn find_helper(name: &str) -> PathBuf {
     );
 }
 
+#[cfg(windows)]
 fn count_command_starts_for(requests: &[Request], needle: &str) -> usize {
     requests
         .iter()

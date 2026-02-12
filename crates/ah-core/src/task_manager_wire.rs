@@ -149,8 +149,10 @@ pub fn task_manager_socket_path() -> std::path::PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
     use std::sync::{LazyLock, Mutex};
 
+    #[cfg(windows)]
     static ENV_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
     /// Verifies all TaskManagerMessage variants serialize and deserialize correctly.

@@ -3246,6 +3246,7 @@ pub fn parse_bool_flag(s: &str) -> Result<bool> {
 }
 
 /// Normalize an AgentFS control endpoint path for the current platform.
+#[cfg(feature = "agentfs")]
 fn normalize_agentfs_control_endpoint(workspace_path: &Path, endpoint: &Path) -> PathBuf {
 #[cfg(target_os = "linux")]
     {
