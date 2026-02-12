@@ -84,14 +84,23 @@ step() {
 # Confirmation for dangerous commands
 # ============================================================================
 
-# Check if running in non-interactive mode (piped or non-TTY)
+# Check if running in non-interactive mode (no terminal access)
 # Returns 0 if non-interactive, 1 if interactive
 is_non_interactive() {
-  # Not a TTY, or we can't read from stdin
-  if [[ ! -t 0 ]] || [[ ! -t 1 ]]; then
-    return 0
+  # If stdin is a TTY, we're definitely interactive
+  if [[ -t 0 ]] && [[ -t 1 ]]; then
+    return 1
   fi
-  return 1
+
+  # Even with piped stdin (curl | bash), we might have a controlling terminal
+  # Check if /dev/tty is available for user interaction
+  if [[ -r /dev/tty ]] && [[ -c /dev/tty ]]; then
+    # We can read from the controlling terminal
+    return 1
+  fi
+
+  # No TTY access at all - truly non-interactive
+  return 0
 }
 
 # Confirm a dangerous action with the user
