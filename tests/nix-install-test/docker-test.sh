@@ -385,6 +385,18 @@ echo "  -> Agent Harbor installation complete"
 
 echo ""
 echo "[2/2] Running health check..."
+echo "  -> Ensuring Nix profile is in PATH..."
+
+# Add Nix profile directories to PATH (needed because install-nix.sh runs in subshell)
+if [ -d "$HOME/.nix-profile/bin" ]; then
+  export PATH="$HOME/.nix-profile/bin:$PATH"
+  echo "  -> Added \$HOME/.nix-profile/bin to PATH"
+fi
+if [ -d "/nix/var/nix/profiles/default/bin" ]; then
+  export PATH="/nix/var/nix/profiles/default/bin:$PATH"
+  echo "  -> Added /nix/var/nix/profiles/default/bin to PATH"
+fi
+
 echo "  -> Checking 'ah' command availability..."
 
 if ! command -v ah >/dev/null 2>&1; then
