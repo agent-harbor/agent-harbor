@@ -4095,16 +4095,16 @@ impl<'a> RepositoryCatalogStore<'a> {
     /// Set metadata for a repository.
     pub async fn set_metadata(&self, repo_id: &str, key: &str, value: &str) -> crate::Result<()> {
         // First verify the repository belongs to this tenant
-        let exists = sqlx::query(
-            "SELECT 1 FROM repository_catalog WHERE id = ? AND tenant_id = ?",
-        )
-        .bind(repo_id)
-        .bind(self.tenant.tenant_id().as_str())
-        .fetch_optional(self.pool)
-        .await?;
+        let exists = sqlx::query("SELECT 1 FROM repository_catalog WHERE id = ? AND tenant_id = ?")
+            .bind(repo_id)
+            .bind(self.tenant.tenant_id().as_str())
+            .fetch_optional(self.pool)
+            .await?;
 
         if exists.is_none() {
-            return Err(crate::Error::generic("Repository not found or access denied"));
+            return Err(crate::Error::generic(
+                "Repository not found or access denied",
+            ));
         }
 
         sqlx::query(
@@ -4338,13 +4338,17 @@ impl BranchCatalogRecord {
 /// All operations are automatically scoped to the tenant from the TenantContext.
 pub struct BranchCatalogStore<'a> {
     pool: &'a AnyPool,
-    tenant: &'a crate::tenant::TenantContext,
+    /// Tenant context for future multi-tenant filtering (branches are scoped via repository).
+    _tenant: &'a crate::tenant::TenantContext,
 }
 
 impl<'a> BranchCatalogStore<'a> {
     /// Create a new BranchCatalogStore with the given database pool and tenant context.
     pub fn new(pool: &'a AnyPool, tenant: &'a crate::tenant::TenantContext) -> Self {
-        Self { pool, tenant }
+        Self {
+            pool,
+            _tenant: tenant,
+        }
     }
 
     /// Insert a new branch into the catalog.
@@ -4513,7 +4517,10 @@ impl<'a> BranchCatalogStore<'a> {
     }
 
     /// Get all merged branches for a repository.
-    pub async fn get_merged_branches(&self, repo_id: &str) -> crate::Result<Vec<BranchCatalogRecord>> {
+    pub async fn get_merged_branches(
+        &self,
+        repo_id: &str,
+    ) -> crate::Result<Vec<BranchCatalogRecord>> {
         let rows = sqlx::query(
             r#"
             SELECT id, repo_id, name, is_default, is_protected,
@@ -4574,7 +4581,10 @@ impl<'a> BranchCatalogStore<'a> {
     }
 
     /// Get the default branch for a repository.
-    pub async fn get_default_branch(&self, repo_id: &str) -> crate::Result<Option<BranchCatalogRecord>> {
+    pub async fn get_default_branch(
+        &self,
+        repo_id: &str,
+    ) -> crate::Result<Option<BranchCatalogRecord>> {
         let row = sqlx::query(
             r#"
             SELECT id, repo_id, name, is_default, is_protected,

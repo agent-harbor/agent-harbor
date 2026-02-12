@@ -39,7 +39,7 @@ async fn main() -> anyhow::Result<()> {
     println!("═══════════════════════════════════════════════════════════\n");
 
     // Create in-memory database for demo
-    let db = Database::open_in_memory()?;
+    let db = Database::open_in_memory().await?;
 
     // Configure registry
     let config = RepositoryRegistryConfig {

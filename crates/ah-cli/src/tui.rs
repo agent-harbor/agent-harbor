@@ -658,9 +658,8 @@ impl TuiArgs {
         // Resolve repository path via registry with filesystem fallback
         // Note: Registry-based resolution is now handled through DatabaseManager,
         // so we pass None here and fall back to filesystem resolution
-        let workspace_dir = resolve_repository_path(None, repo.as_deref())
-            .await
-            .unwrap_or_else(|_| {
+        let workspace_dir =
+            resolve_repository_path(None, repo.as_deref()).await.unwrap_or_else(|_| {
                 // Fallback to filesystem path if resolution fails
                 repo.as_ref().map(std::path::PathBuf::from).unwrap_or_else(|| {
                     std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."))
