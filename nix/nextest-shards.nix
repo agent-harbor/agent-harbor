@@ -187,7 +187,8 @@
               --archive-file archive.tar.zst \
               --workspace-remap ${rustWorkspaceSource} \
               --config-file "$(pwd)/.config/nextest.toml" \
-              --partition count:${toString shard}/${toString total}
+              --partition count:${toString shard}/${toString total} \
+              --no-fail-fast
 
             runHook postCheck
           '';
