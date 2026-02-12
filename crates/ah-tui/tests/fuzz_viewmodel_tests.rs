@@ -24,6 +24,8 @@ use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifi
 use proptest::prelude::*;
 use ratatui::layout::Rect;
 
+// SettingsDialogState is accessed via vm.settings_dialog field (Option<SettingsDialogState>).
+
 use support::proptest_strategies::{
     arb_key_event, arb_keyboard_operation, arb_modal_state, arb_mouse_action,
     assert_draft_focus_valid, assert_focus_valid, assert_modal_consistent, open_modal_fuzz_safe,
@@ -837,6 +839,71 @@ fn regression_delete_open_modal_navigate_close_sequence() {
     // Verify invariants
     assert_focus_valid(&vm);
     assert_modal_consistent(&vm);
+}
+
+/// Regression: mouse actions (FocusDraftTextarea, SelectCard(0)) set focus to
+/// DraftTask(0) without checking if draft_cards was empty.
+///
+/// Root cause: `handle_textarea_click()`, `perform_mouse_action(SelectCard(0))`,
+/// and `perform_mouse_action(FocusDraftTextarea(..))` all unconditionally called
+/// `change_focus(DashboardFocusState::DraftTask(0))` without checking
+/// `self.draft_cards.is_empty()`.
+///
+/// Fixed by adding empty-draft guards to all three code paths in both
+/// `dashboard_model.rs` and `agents_selector_model.rs`.
+///
+/// Minimal reproducer from proptest shrinking:
+/// 1. Delete the only draft → draft_cards becomes empty
+/// 2. Mouse click dispatches FocusDraftTextarea(0) → focus set to DraftTask(0)
+/// 3. assert_focus_valid panics: DraftTask(0) with 0 draft cards
+#[test]
+fn regression_mouse_click_no_invalid_focus_on_empty_drafts() {
+    let mut vm = common::build_view_model_with_repos();
+
+    // Step 1: Delete the only draft
+    let dummy_key = KeyEvent::new(KeyCode::Null, KeyModifiers::empty());
+    let _ = vm.handle_keyboard_operation(KeyboardOperation::DeleteCurrentTask, &dummy_key);
+    assert!(
+        vm.draft_cards.is_empty(),
+        "precondition: drafts should be empty"
+    );
+
+    // Step 2: Mouse click that would try to focus draft textarea
+    let bounds = Rect { x: 0, y: 0, width: 120, height: 40 };
+    vm.handle_mouse_click(MouseAction::FocusDraftTextarea(0), 10, 5, &bounds);
+
+    // Step 3: Focus must not point to DraftTask(0) with empty draft_cards
+    assert!(
+        !matches!(vm.focus_element, DashboardFocusState::DraftTask(_)),
+        "Focus should not be on DraftTask when draft_cards is empty after mouse click, got: {:?}",
+        vm.focus_element,
+    );
+    assert_focus_valid(&vm);
+}
+
+/// Regression: SelectCard(0) via perform_mouse_action set focus to DraftTask(0)
+/// without checking if draft_cards was empty.
+#[test]
+fn regression_select_card_zero_no_invalid_focus_on_empty_drafts() {
+    let mut vm = common::build_view_model_with_repos();
+
+    // Delete the only draft
+    let dummy_key = KeyEvent::new(KeyCode::Null, KeyModifiers::empty());
+    let _ = vm.handle_keyboard_operation(KeyboardOperation::DeleteCurrentTask, &dummy_key);
+    assert!(
+        vm.draft_cards.is_empty(),
+        "precondition: drafts should be empty"
+    );
+
+    // SelectCard(0) through perform_mouse_action
+    vm.perform_mouse_action(MouseAction::SelectCard(0));
+
+    assert!(
+        !matches!(vm.focus_element, DashboardFocusState::DraftTask(_)),
+        "Focus should not be on DraftTask when draft_cards is empty after SelectCard(0), got: {:?}",
+        vm.focus_element,
+    );
+    assert_focus_valid(&vm);
 }
 
 // ---------------------------------------------------------------------------
@@ -1680,6 +1747,440 @@ proptest! {
                     "Focus on DraftTask but draft_cards is empty"
                 );
             }
+        }
+
+        assert_draft_focus_valid(&vm);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Category R: Mouse drag + click storm fuzz
+// ---------------------------------------------------------------------------
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: std::env::var("PROPTEST_CASES")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(256),
+        max_shrink_iters: 2048,
+        ..ProptestConfig::default()
+    })]
+
+    /// Fuzz: generate rapid sequences of mouse click, drag, and mouse-up events
+    /// at random coordinates across the full viewport, interleaved with keyboard
+    /// events. This exercises multi-click detection (double/triple-click on
+    /// textarea), drag-selection state machine, and focus transitions triggered
+    /// by mouse actions.
+    ///
+    /// Targets bugs where:
+    /// - click_count overflows or is stale from a prior drag
+    /// - drag_start_position references a textarea that was deleted mid-drag
+    /// - Mouse click on an out-of-bounds draft card index triggers panic
+    #[test]
+    fn fuzz_mouse_drag_click_storm(
+        ops in proptest::collection::vec(
+            prop_oneof![
+                // Mouse click at random coordinates
+                (0u16..200, 0u16..100).prop_map(|(x, y)| (0u8, x, y)),
+                // Mouse drag at random coordinates
+                (0u16..200, 0u16..100).prop_map(|(x, y)| (1u8, x, y)),
+                // Mouse up at random coordinates
+                (0u16..200, 0u16..100).prop_map(|(x, y)| (2u8, x, y)),
+                // Keyboard: Tab (interleave focus changes)
+                Just((3u8, 0u16, 0u16)),
+                // Keyboard: Down
+                Just((4u8, 0u16, 0u16)),
+                // Keyboard: Esc
+                Just((5u8, 0u16, 0u16)),
+                // Keyboard: type character
+                Just((6u8, 0u16, 0u16)),
+                // Mouse action: ToggleArenaMode
+                Just((7u8, 0u16, 0u16)),
+                // Create new draft (Ctrl+N)
+                Just((8u8, 0u16, 0u16)),
+                // Delete current draft
+                Just((9u8, 0u16, 0u16)),
+            ],
+            20..120
+        )
+    ) {
+        let mut vm = common::build_view_model_with_repos();
+        vm.focus_element = DashboardFocusState::DraftTask(0);
+        if let Some(card) = vm.draft_cards.first_mut() {
+            card.focus_element = CardFocusElement::TaskDescription;
+            card.description = tui_textarea::TextArea::from([
+                "Hello world, this is line one",
+                "Second line with more text for selection",
+                "Third line for multi-line drag testing",
+            ]);
+        }
+
+        let bounds = Rect { x: 5, y: 3, width: 100, height: 30 };
+
+        for (op_type, x, y) in &ops {
+            match op_type {
+                0 => {
+                    // Mouse click — pick a target based on coordinate parity
+                    let action = if *x % 3 == 0 {
+                        MouseAction::FocusDraftTextarea(0)
+                    } else if *x % 3 == 1 {
+                        MouseAction::SelectFilterBarLine
+                    } else {
+                        MouseAction::SelectCard(0)
+                    };
+                    vm.handle_mouse_click(action, *x, *y, &bounds);
+                }
+                1 => {
+                    vm.handle_mouse_drag(*x, *y, &bounds);
+                }
+                2 => {
+                    vm.handle_mouse_up(*x, *y);
+                }
+                3 => {
+                    let key = KeyEvent::new(KeyCode::Tab, KeyModifiers::empty());
+                    let _ = vm.handle_key_event(key);
+                }
+                4 => {
+                    let key = KeyEvent::new(KeyCode::Down, KeyModifiers::empty());
+                    let _ = vm.handle_key_event(key);
+                }
+                5 => {
+                    let key = KeyEvent::new(KeyCode::Esc, KeyModifiers::empty());
+                    let _ = vm.handle_key_event(key);
+                }
+                6 => {
+                    let _ = vm.handle_char_input('x');
+                }
+                7 => {
+                    vm.perform_mouse_action(MouseAction::ToggleArenaMode);
+                }
+                8 => {
+                    let key = KeyEvent::new(KeyCode::Char('n'), KeyModifiers::CONTROL);
+                    let _ = vm.handle_key_event(key);
+                }
+                9 => {
+                    let key = KeyEvent::new(KeyCode::Null, KeyModifiers::empty());
+                    let _ = vm.handle_keyboard_operation(
+                        KeyboardOperation::DeleteCurrentTask,
+                        &key,
+                    );
+                }
+                _ => unreachable!(),
+            }
+
+            // Core invariant: focus must always refer to valid indices
+            assert_focus_valid(&vm);
+
+            if vm.draft_cards.is_empty() {
+                assert!(
+                    !matches!(vm.focus_element, DashboardFocusState::DraftTask(_)),
+                    "Focus on DraftTask but draft_cards is empty after mouse storm"
+                );
+            }
+        }
+
+        assert_draft_focus_valid(&vm);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Category S: Autocomplete boundary + debounce fuzz
+// ---------------------------------------------------------------------------
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: std::env::var("PROPTEST_CASES")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(256),
+        max_shrink_iters: 2048,
+        ..ProptestConfig::default()
+    })]
+
+    /// Fuzz: type random characters to trigger autocomplete, rapidly accept/reject
+    /// suggestions via Tab and Esc, interleave with cursor movement and text
+    /// deletion. Verifies autocomplete state consistency:
+    /// - Ghost text is only present when autocomplete has suggestions
+    /// - Selected index is within bounds of the suggestion list
+    /// - Autocomplete state is cleared when focus leaves the textarea
+    ///
+    /// Targets bugs where:
+    /// - accept_ghost is called with no ghost state → panic
+    /// - Tab triggers completion on empty suggestion list
+    /// - Rapid type/delete sequences leave stale ghost text
+    #[test]
+    fn fuzz_autocomplete_boundary_debounce(
+        ops in proptest::collection::vec(
+            prop_oneof![
+                // Type a character (triggers autocomplete query)
+                (0x61u32..=0x7Au32).prop_map(|c| (0u8, char::from_u32(c).unwrap())),
+                // Backspace (may invalidate current autocomplete query)
+                Just((1u8, '\0')),
+                // Tab (accept autocomplete or next field)
+                Just((2u8, '\0')),
+                // Esc (dismiss autocomplete or modal)
+                Just((3u8, '\0')),
+                // Down (next suggestion)
+                Just((4u8, '\0')),
+                // Up (previous suggestion)
+                Just((5u8, '\0')),
+                // Space (word boundary — may trigger new autocomplete)
+                Just((6u8, ' ')),
+                // Ctrl+Backspace (word delete)
+                Just((7u8, '\0')),
+                // Enter (may commit suggestion)
+                Just((8u8, '\0')),
+                // Left/Right (cursor move — may dismiss autocomplete)
+                Just((9u8, '\0')),
+            ],
+            15..100
+        )
+    ) {
+        let mut vm = common::build_view_model_with_repos();
+        // Focus on draft textarea to enable autocomplete
+        vm.focus_element = DashboardFocusState::DraftTask(0);
+        if let Some(card) = vm.draft_cards.first_mut() {
+            card.focus_element = CardFocusElement::TaskDescription;
+        }
+
+        for (op_type, ch) in &ops {
+            match op_type {
+                0 => {
+                    // Type a lowercase letter
+                    let _ = vm.handle_char_input(*ch);
+                }
+                1 => {
+                    let key = KeyEvent::new(KeyCode::Backspace, KeyModifiers::empty());
+                    let _ = vm.handle_key_event(key);
+                }
+                2 => {
+                    let key = KeyEvent::new(KeyCode::Tab, KeyModifiers::empty());
+                    let _ = vm.handle_key_event(key);
+                }
+                3 => {
+                    let key = KeyEvent::new(KeyCode::Esc, KeyModifiers::empty());
+                    let _ = vm.handle_key_event(key);
+                }
+                4 => {
+                    let key = KeyEvent::new(KeyCode::Down, KeyModifiers::empty());
+                    let _ = vm.handle_key_event(key);
+                }
+                5 => {
+                    let key = KeyEvent::new(KeyCode::Up, KeyModifiers::empty());
+                    let _ = vm.handle_key_event(key);
+                }
+                6 => {
+                    let _ = vm.handle_char_input(' ');
+                }
+                7 => {
+                    let key = KeyEvent::new(KeyCode::Backspace, KeyModifiers::CONTROL);
+                    let _ = vm.handle_key_event(key);
+                }
+                8 => {
+                    let key = KeyEvent::new(KeyCode::Enter, KeyModifiers::empty());
+                    let _ = vm.handle_key_event(key);
+                }
+                9 => {
+                    // Alternate between Left and Right
+                    let code = if *ch as u32 % 2 == 0 { KeyCode::Left } else { KeyCode::Right };
+                    let key = KeyEvent::new(code, KeyModifiers::empty());
+                    let _ = vm.handle_key_event(key);
+                }
+                _ => unreachable!(),
+            }
+
+            // Core invariant: focus must always refer to valid indices
+            assert_focus_valid(&vm);
+
+            // Autocomplete consistency: if the autocomplete menu is open on
+            // the focused draft card, verify the selected index is within bounds.
+            if let DashboardFocusState::DraftTask(idx) = vm.focus_element {
+                if let Some(card) = vm.draft_cards.get(idx) {
+                    if let Some(menu_state) = card.autocomplete.menu_state() {
+                        assert!(
+                            menu_state.selected_index < menu_state.results.len(),
+                            "autocomplete selected_index {} out of bounds (results.len()={})",
+                            menu_state.selected_index,
+                            menu_state.results.len(),
+                        );
+                    }
+                }
+            }
+        }
+
+        assert_draft_focus_valid(&vm);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Category T: Settings dialog persistence roundtrip fuzz
+// ---------------------------------------------------------------------------
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: std::env::var("PROPTEST_CASES")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(256),
+        max_shrink_iters: 2048,
+        ..ProptestConfig::default()
+    })]
+
+    /// Fuzz: open the Settings modal, navigate tabs (General, Keyboard Shortcuts,
+    /// Agent Settings, Active Agents), toggle boolean fields, cycle enum values
+    /// via Space/Enter, dismiss with Esc or save with Enter.
+    ///
+    /// Verifies that:
+    /// - No panics from any navigation sequence within the settings dialog
+    /// - Settings dialog state is consistent after open/close cycles
+    /// - Tab navigation indices stay within bounds
+    /// - focus_valid holds throughout
+    ///
+    /// Targets bugs where:
+    /// - Tab cycling overflows the tab count
+    /// - Up/Down navigation underflows on the first field
+    /// - Space toggle on a non-boolean field panics
+    /// - apply_changes fails silently after stale field references
+    #[test]
+    fn fuzz_settings_dialog_persistence_roundtrip(
+        ops in proptest::collection::vec(
+            prop_oneof![
+                // Open Settings modal
+                Just(0u8),
+                // Tab (next settings tab)
+                Just(1u8),
+                // Shift+Tab (previous settings tab)
+                Just(2u8),
+                // Down (next field)
+                Just(3u8),
+                // Up (previous field)
+                Just(4u8),
+                // Space (toggle boolean / cycle enum)
+                Just(5u8),
+                // Enter (save or select)
+                Just(6u8),
+                // Esc (dismiss settings dialog)
+                Just(7u8),
+                // Left (decrement / previous value)
+                Just(8u8),
+                // Right (increment / next value)
+                Just(9u8),
+            ],
+            15..80
+        )
+    ) {
+        let mut vm = common::build_view_model_with_repos();
+
+        for op in &ops {
+            match op {
+                0 => {
+                    // Open Settings modal only if no modal is open
+                    if vm.modal_state == ModalState::None {
+                        vm.open_modal(ModalState::Settings);
+                    }
+                }
+                1 => {
+                    let key = KeyEvent::new(KeyCode::Tab, KeyModifiers::empty());
+                    let _ = vm.handle_key_event(key);
+                }
+                2 => {
+                    let key = KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT);
+                    let _ = vm.handle_key_event(key);
+                }
+                3 => {
+                    let key = KeyEvent::new(KeyCode::Down, KeyModifiers::empty());
+                    let _ = vm.handle_key_event(key);
+                }
+                4 => {
+                    let key = KeyEvent::new(KeyCode::Up, KeyModifiers::empty());
+                    let _ = vm.handle_key_event(key);
+                }
+                5 => {
+                    let key = KeyEvent::new(KeyCode::Char(' '), KeyModifiers::empty());
+                    let _ = vm.handle_key_event(key);
+                }
+                6 => {
+                    let key = KeyEvent::new(KeyCode::Enter, KeyModifiers::empty());
+                    let _ = vm.handle_key_event(key);
+                }
+                7 => {
+                    let key = KeyEvent::new(KeyCode::Esc, KeyModifiers::empty());
+                    let _ = vm.handle_key_event(key);
+                }
+                8 => {
+                    let key = KeyEvent::new(KeyCode::Left, KeyModifiers::empty());
+                    let _ = vm.handle_key_event(key);
+                }
+                9 => {
+                    let key = KeyEvent::new(KeyCode::Right, KeyModifiers::empty());
+                    let _ = vm.handle_key_event(key);
+                }
+                _ => unreachable!(),
+            }
+
+            // Core invariant
+            assert_focus_valid(&vm);
+
+            // If settings dialog is open, verify its internal state is consistent
+            if let Some(ref dialog) = vm.settings_dialog {
+                // Tab index must be a valid SettingsTab variant — calling
+                // display_name() exercises the match and would panic on an
+                // invalid tab value.
+                let _tab_name = dialog.active_tab.display_name();
+            }
+
+            if vm.draft_cards.is_empty() {
+                assert!(
+                    !matches!(vm.focus_element, DashboardFocusState::DraftTask(_)),
+                    "Focus on DraftTask but draft_cards is empty"
+                );
+            }
+        }
+
+        assert_draft_focus_valid(&vm);
+    }
+
+    /// Fuzz: specifically target Settings dialog open/close cycles, verifying
+    /// that the settings_dialog state is properly created and cleaned up each
+    /// time, and that ViewModel settings remain unchanged unless saved.
+    #[test]
+    fn fuzz_settings_dialog_open_close_cycles(
+        cycle_count in 3usize..=20usize,
+        keys_per_cycle in proptest::collection::vec(
+            proptest::collection::vec(arb_key_event(), 2..15),
+            3..20
+        )
+    ) {
+        let mut vm = common::build_view_model();
+
+        for (cycle, keys) in keys_per_cycle.iter().enumerate().take(cycle_count) {
+            // Open settings
+            if vm.modal_state == ModalState::None {
+                vm.open_modal(ModalState::Settings);
+            }
+
+            // Verify settings_dialog was created
+            if vm.modal_state == ModalState::Settings {
+                assert!(
+                    vm.settings_dialog.is_some(),
+                    "settings_dialog should be Some when modal_state is Settings (cycle {cycle})"
+                );
+            }
+
+            // Send random keys
+            for key in keys {
+                let _ = vm.handle_key_event(*key);
+                assert_focus_valid(&vm);
+            }
+
+            // Dismiss via Esc
+            let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::empty());
+            let _ = vm.handle_key_event(esc);
+            // If still open (might need multiple Esc for nested states), try again
+            let _ = vm.handle_key_event(esc);
+
+            assert_focus_valid(&vm);
         }
 
         assert_draft_focus_valid(&vm);

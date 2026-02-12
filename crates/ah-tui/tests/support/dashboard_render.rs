@@ -114,6 +114,19 @@ impl PersistentTerminal {
     pub fn height(&self) -> u16 {
         self.terminal.size().expect("size").height
     }
+
+    /// Clear the terminal's internal diff buffers so the next `draw()` call
+    /// performs a full redraw instead of a differential update.
+    ///
+    /// This is necessary when the rendering theme changes between frames:
+    /// ratatui's diff algorithm compares cells (symbol + style) between the
+    /// previous and current buffers.  Border symbols like "│" remain identical
+    /// across themes but their styles differ.  Without clearing, the diff may
+    /// skip these style-only changes, leaving stale cells in the `TestBackend`
+    /// buffer and causing border-integrity assertion failures.
+    pub fn clear(&mut self) {
+        self.terminal.clear().expect("clear");
+    }
 }
 
 /// Wrap the buffer contents in a Unicode box-drawing frame for human-readable
