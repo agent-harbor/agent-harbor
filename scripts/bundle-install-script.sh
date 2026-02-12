@@ -243,17 +243,8 @@ main() {
     *) die "Unknown mode: $INSTALL_MODE" ;;
   esac
 
-  # Ensure PATH includes Nix profile directories
-  ensure_nix_profile_in_path
-
-  if command -v ah >/dev/null 2>&1; then
-    info ""
-    info "✅ Agent Harbor CLI installed!"
-    ah --version
-    info "Run 'ah --help' to get started"
-  else
-    warn "'ah' not found in PATH after install"
-  fi
+  # Verify installation using shared function
+  verify_installation
 }
 
 main "$@"

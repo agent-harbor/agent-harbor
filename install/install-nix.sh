@@ -78,21 +78,8 @@ run_nix_install_internal() {
     fi
   fi
 
-  # Ensure PATH includes Nix profile directories (for ah binary)
-  ensure_nix_profile_in_path
-
-  # Verify
-  if command -v ah >/dev/null 2>&1; then
-    info "Agent Harbor CLI installed successfully!"
-    ah --version
-  else
-    error "Installation verification failed - 'ah' not in PATH"
-    return 1
-  fi
-
-  info ""
-  info "Installation complete! 🎉"
-  info "Run 'ah --help' to get started"
+  # Verify installation using shared function
+  verify_installation
 }
 
 # Standalone entry point (when script is executed directly)
