@@ -162,7 +162,15 @@ confirm_danger() {
   printf "%b[CONFIRM]%b Do you want to proceed? %s " "${YELLOW}" "${NC}" "$prompt_text" >&2
 
   local response
-  read -r response </dev/tty
+  if ! read -r response </dev/tty 2>/dev/null; then
+    # Failed to read from terminal (race condition or terminal detached)
+    warn "Could not read from terminal, using default: $default_answer"
+    if [[ "$default_answer" == "y" ]]; then
+      return 0
+    else
+      return 1
+    fi
+  fi
 
   # Normalize response
   response=$(echo "$response" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')
