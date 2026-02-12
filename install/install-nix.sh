@@ -30,6 +30,7 @@ VERSION="${VERSION:-latest}"
 
 # Run the Nix installation process. Can be called directly when sourced,
 # or via main() when run standalone.
+# Returns 0 on success, 1 on failure.
 run_nix_install_internal() {
   info "Agent Harbor Nix Installer"
   info "=========================="
@@ -41,7 +42,12 @@ run_nix_install_internal() {
 
   # Check/install Nix
   if ! check_nix_installed; then
-    install_nix
+    if ! install_nix; then
+      error "Failed to install Nix package manager"
+      return 1
+    fi
+    # Ensure Nix is in PATH immediately after installation
+    ensure_nix_profile_in_path
   fi
 
   # Try to get store path
@@ -55,12 +61,21 @@ run_nix_install_internal() {
 
   # Install
   if [[ -n "$store_path" ]]; then
-    install_from_store_path "$store_path"
+    if ! install_from_store_path "$store_path"; then
+      warn "Store path installation failed, trying flake..."
+      if ! install_from_flake "$VERSION"; then
+        error "Flake installation also failed"
+        return 1
+      fi
+    fi
   else
-    install_from_flake "$VERSION"
+    if ! install_from_flake "$VERSION"; then
+      error "Flake installation failed"
+      return 1
+    fi
   fi
 
-  # Ensure PATH includes Nix profile directories
+  # Ensure PATH includes Nix profile directories (for ah binary)
   ensure_nix_profile_in_path
 
   # Verify
@@ -68,7 +83,8 @@ run_nix_install_internal() {
     info "Agent Harbor CLI installed successfully!"
     ah --version
   else
-    die "Installation verification failed - 'ah' not in PATH"
+    error "Installation verification failed - 'ah' not in PATH"
+    return 1
   fi
 
   info ""
