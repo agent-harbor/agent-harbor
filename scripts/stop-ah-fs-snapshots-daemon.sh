@@ -2,13 +2,15 @@
 # Copyright 2025 Schelling Point Labs Inc
 # SPDX-License-Identifier: AGPL-3.0-only
 #
-# Stop the AgentFS snapshots daemon (uses sudo).
+# Stop the AgentFS snapshots daemon for the current worktree.
+#
+# This script uses worktree-isolated socket paths to ensure only the daemon
+# for the current worktree is stopped, not daemons from other worktrees.
 
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-DAEMON_BIN="$REPO_ROOT/target/release/ah-fs-snapshots-daemon"
 CLI_BIN="$REPO_ROOT/target/release/ah-fs-snapshots-daemonctl"
 
 # Get the socket path using daemonctl (handles worktree isolation)
@@ -36,6 +38,25 @@ daemon_is_running() {
   fi
 }
 
+# Find the PID of the daemon listening on the socket.
+# This ensures we only kill the daemon for THIS worktree, not others.
+find_daemon_pid() {
+  # Try lsof first (works on Linux and macOS)
+  if command -v lsof >/dev/null 2>&1; then
+    sudo lsof -t "$SOCKET_PATH" 2>/dev/null | head -1
+    return
+  fi
+
+  # Fallback to fuser on Linux
+  if command -v fuser >/dev/null 2>&1; then
+    sudo fuser "$SOCKET_PATH" 2>/dev/null | awk '{print $1}'
+    return
+  fi
+
+  # No way to find PID - return empty
+  echo ""
+}
+
 if ! daemon_is_running; then
   echo "AH filesystem snapshots daemon is not running (socket: $SOCKET_PATH)"
   exit 0
@@ -49,10 +70,24 @@ if ! sudo -n true >/dev/null 2>&1; then
   }
 fi
 
-echo "Stopping AH filesystem snapshots daemon..."
+echo "Stopping AH filesystem snapshots daemon (socket: $SOCKET_PATH)..."
 
-# Graceful stop
-sudo pkill -INT -f "$DAEMON_BIN" || true
+# Find the specific daemon PID for this socket
+DAEMON_PID=$(find_daemon_pid)
+
+if [ -z "$DAEMON_PID" ]; then
+  echo "Warning: Could not determine daemon PID from socket, daemon may not be running"
+  if [ -e "$SOCKET_PATH" ]; then
+    echo "Cleaning up stale socket..."
+    sudo rm -f "$SOCKET_PATH"
+  fi
+  exit 0
+fi
+
+echo "Found daemon PID: $DAEMON_PID"
+
+# Graceful stop (SIGINT)
+sudo kill -INT "$DAEMON_PID" 2>/dev/null || true
 
 for _ in {1..10}; do
   if ! daemon_is_running; then
@@ -63,7 +98,7 @@ for _ in {1..10}; do
 done
 
 echo "Warning: Daemon didn't shut down gracefully, force killing..."
-sudo pkill -KILL -f "$DAEMON_BIN" || true
+sudo kill -KILL "$DAEMON_PID" 2>/dev/null || true
 sleep 1
 
 if [ -e "$SOCKET_PATH" ]; then
