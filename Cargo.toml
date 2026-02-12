@@ -141,6 +141,7 @@ resolver = "2"
 
 [patch.crates-io]
 detours-rs = { path = "third_party/detours-rs" }
+winfsp-sys = { path = "third_party/winfsp-sys" }
 
 [workspace.package]
 version = "0.1.0"

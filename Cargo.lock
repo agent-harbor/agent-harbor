@@ -12077,8 +12077,6 @@ dependencies = [
 [[package]]
 name = "winfsp-sys"
 version = "0.2.2+winfsp-2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dbabd94628121ac484d3ab764430e1ded8d5fdf5f940e1f0d08971c394dbd59f"
 dependencies = [
  "bindgen",
 ]
