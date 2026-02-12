@@ -33,13 +33,13 @@ const ICON_AGENT: &str = "🤖";
 #[allow(dead_code)]
 const ICON_MODEL: &str = "🧠";
 #[allow(dead_code)]
-const ICON_WORKING_DIR: &str = "📁";
+const ICON_WORKING_DIR: &str = "[dir]";
 #[allow(dead_code)]
-const ICON_REPO: &str = "📦";
+const ICON_REPO: &str = "[repo]";
 #[allow(dead_code)]
-const ICON_WORKING_BRANCH: &str = "🌿";
+const ICON_WORKING_BRANCH: &str = "*";
 #[allow(dead_code)]
-const ICON_BASE_BRANCH: &str = "🌱";
+const ICON_BASE_BRANCH: &str = "○";
 
 /// Render active modal dialogs
 pub fn render_modals(
@@ -266,7 +266,7 @@ fn render_task_info_modal(
                 {
                     working_branch = value_text.trim_start_matches('\t').to_string();
                 }
-            } else if text.starts_with('🌿') {
+            } else if text.starts_with('*') && text.contains("Base Branch") {
                 // Base Branch label
                 if let Some(FilteredOption::Option {
                     text: value_text, ..
@@ -537,7 +537,7 @@ fn render_task_info_modal(
     );
 
     // Base Branch
-    render_section(frame, &mut current_y, "🌿", "Base Branch:", &base_branch);
+    render_section(frame, &mut current_y, "*", "Base Branch:", &base_branch);
 
     // Hint bar at the bottom (fixed position) - make "Esc" clickable
     let hint_y = inner_area.y + inner_area.height.saturating_sub(1);

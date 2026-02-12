@@ -8239,10 +8239,10 @@ impl ViewModel {
         lines.push("📦 Repo:".to_string());
         lines.push(format!("\t{}", repo_value));
         lines.push(String::new()); // spacing
-        lines.push("🛠️ Working Branch:".to_string());
+        lines.push("[wrk] Working Branch:".to_string());
         lines.push(format!("\t{}", working_branch_value));
         lines.push(String::new()); // spacing
-        lines.push("🌿 Base Branch:".to_string());
+        lines.push("* Base Branch:".to_string());
         lines.push(format!("\t{}{{ESC_HINT}}", base_branch_value));
 
         let filtered_options: Vec<FilteredOption> = lines

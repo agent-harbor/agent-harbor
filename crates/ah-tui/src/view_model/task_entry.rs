@@ -238,7 +238,7 @@ pub struct TaskEntryViewModel {
     pub repository_catalog_missing: bool,
 
     // Branch enhancement metadata for display (Phase 4.5.7)
-    /// Icon indicating the state of the current branch (🌿 default, 🌱 active, etc.)
+    /// Icon indicating the state of the current branch (* current, ○ active, etc.)
     pub branch_icon: BranchIcon,
 
     /// Current lifecycle state of the branch (Active, Merged, Stale, Unknown)

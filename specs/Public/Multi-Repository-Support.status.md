@@ -517,7 +517,7 @@ This status document tracks the implementation of multi-repository support in Ag
 - [x] Update draft persistence
   - [x] Store repository ID with draft (migration_6, `repository_id` column)
   - [x] Resolve repository on load (DraftTask/TaskInfo include repository_id)
-  - [x] Handle missing repositories (⚠️ warning icon, `repository_catalog_missing` flag)
+  - [x] Handle missing repositories (`[!]` warning icon, `repository_catalog_missing` flag)
 - [x] Write tests
   - [x] Test repository selection (inherited from 4.2)
   - [x] Test persistence (schema changes verified, existing tests pass)
@@ -806,7 +806,7 @@ This status document tracks the implementation of multi-repository support in Ag
 - Added VcsRepo methods in `crates/ah-repo/src/repo.rs`: `create_branch_from()`, `delete_branch()`, `rename_branch()`, `has_uncommitted_changes()`
 - 8 unit tests for CLI helpers (relative time formatting, branch icons)
 - All commands support `--json` flag for machine-readable output
-- Table formatting uses comfy-table with branch state icons
+- Table formatting uses GridTable with branch state icons (`*`, `○`, `✓`, `!`)
 - Remote branch deletion noted as TODO for future implementation
 - Zero clippy warnings, all tests pass
 
@@ -912,10 +912,10 @@ This status document tracks the implementation of multi-repository support in Ag
 **Status**: ✅ Complete
 
 - [x] Update draft card layout
-  - [x] Show branch with state icon (🌿 default, 🌱 active, 🪴 merged, 🍂 stale, 🔒 protected)
+  - [x] Show branch with state icon (`*` current, `○` active, `✓` merged, `!` stale, `[protected]`)
   - [x] Display ahead/behind counts (e.g., `+3 -2`)
-  - [x] Add visual indicator for dirty working tree (✱)
-  - [x] Add visual indicator for missing branch (⚠️)
+  - [x] Add visual indicator for dirty working tree (`*`)
+  - [x] Add visual indicator for missing branch (`[!]`)
 - [x] Implement branch field click handler
   - [x] Open branch selector modal (reuses BranchSearch modal from Milestone 5.5)
   - [x] Pre-select current branch when opening modal

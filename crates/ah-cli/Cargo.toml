@@ -68,6 +68,7 @@ tempfile = { workspace = true }
 tokio-stream = "0.1"
 tokio-tungstenite = "0.24"
 tokio-util = { version = "0.7", features = ["compat"] }
+unicode-width = "0.2"
 ureq = "2.9"
 url = { workspace = true }
 vt100 = { workspace = true }
@@ -85,9 +86,6 @@ chrono = { workspace = true }
 
 # UUID generation
 uuid = { workspace = true }
-
-# Table formatting
-comfy-table = "7.1"
 
 # AgentFS dependencies
 agentfs-proto = { workspace = true, optional = true }

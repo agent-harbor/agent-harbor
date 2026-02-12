@@ -119,46 +119,48 @@ impl std::str::FromStr for BranchState {
 /// Icon indicators for branch state
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum BranchIcon {
-    /// Default/primary branch (🌿)
+    /// Default/primary branch (*)
     Default,
-    /// Currently checked-out/active branch (🌱)
+    /// Currently checked-out/active branch (○)
     #[default]
     Active,
-    /// Merged branch (🪴)
+    /// Merged branch (✓)
     Merged,
-    /// Stale branch (🍂)
+    /// Stale branch (!)
     Stale,
-    /// Protected branch (🔒)
+    /// Protected branch (◈)
     Protected,
-    /// Remote-tracking branch (🌐)
+    /// Remote-tracking branch (→)
     Remote,
-    /// Unknown state (❓)
+    /// Unknown state (?)
     Unknown,
 }
 
 impl BranchIcon {
-    /// Get the display character for this icon
+    /// Get the display character for this icon.
+    /// Uses simple ASCII/Unicode symbols that work in all terminals
+    /// and are styled with colors by the rendering code.
     pub fn as_char(&self) -> char {
         match self {
-            Self::Default => '🌿',
-            Self::Active => '🌱',
-            Self::Merged => '🪴',
-            Self::Stale => '🍂',
-            Self::Protected => '🔒',
-            Self::Remote => '🌐',
-            Self::Unknown => '❓',
+            Self::Default => '*',   // Current/default branch
+            Self::Active => '○',    // Active branch (U+25CB WHITE CIRCLE)
+            Self::Merged => '✓',    // Merged branch (U+2713 CHECK MARK)
+            Self::Stale => '!',     // Stale branch
+            Self::Protected => '◈', // Protected branch (U+25C8 WHITE DIAMOND CONTAINING BLACK SMALL DIAMOND)
+            Self::Remote => '→',    // Remote branch (U+2192 RIGHTWARDS ARROW)
+            Self::Unknown => '?',   // Unknown state
         }
     }
 
-    /// Get a fallback ASCII character for terminals without emoji support
+    /// Get a fallback ASCII character for terminals without Unicode support
     pub fn as_ascii(&self) -> char {
         match self {
-            Self::Default => 'D',
-            Self::Active => '*',
-            Self::Merged => 'M',
-            Self::Stale => 's',
-            Self::Protected => 'P',
-            Self::Remote => 'R',
+            Self::Default => '*',
+            Self::Active => 'o',
+            Self::Merged => '+',
+            Self::Stale => '!',
+            Self::Protected => '#',
+            Self::Remote => '>',
             Self::Unknown => '?',
         }
     }
@@ -1101,11 +1103,11 @@ mod tests {
 
     #[test]
     fn test_icon_display() {
-        assert_eq!(BranchIcon::Default.as_char(), '🌿');
-        assert_eq!(BranchIcon::Active.as_char(), '🌱');
-        assert_eq!(BranchIcon::Merged.as_char(), '🪴');
-        assert_eq!(BranchIcon::Stale.as_char(), '🍂');
-        assert_eq!(BranchIcon::Default.as_ascii(), 'D');
+        assert_eq!(BranchIcon::Default.as_char(), '*');
+        assert_eq!(BranchIcon::Active.as_char(), '○');
+        assert_eq!(BranchIcon::Merged.as_char(), '✓');
+        assert_eq!(BranchIcon::Stale.as_char(), '!');
+        assert_eq!(BranchIcon::Default.as_ascii(), '*');
     }
 
     #[test]

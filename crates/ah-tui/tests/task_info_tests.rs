@@ -112,13 +112,13 @@ fn task_info_modal_contains_expected_lines() {
     // 4. 📁 Working Directory:
     // 5. \t/workspaces/myrepo
     // 6. (empty line)
-    // 7. 📦 Repo:
+    // 7. [repo] Repo:
     // 8. \tmyorg/myrepo
     // 9. (empty line)
-    // 10. 🛠️ Working Branch:
+    // 10. [wrk] Working Branch:
     // 11. \tfeature/xyz
     // 12. (empty line)
-    // 13. 🌿 Base Branch:
+    // 13. * Base Branch:
     // 14. \tmain{ESC_HINT}
 
     assert!(
@@ -128,8 +128,8 @@ fn task_info_modal_contains_expected_lines() {
     );
 
     // Check Group 1: Sandbox Configuration (two-column: label on line 0, values on line 1)
-    assert!(texts[0].contains("⚙") && texts[0].contains("Working Copy Mode:"));
-    assert!(texts[0].contains("💾") && texts[0].contains("FS Snapshot Mode:"));
+    assert!(texts[0].contains("Working Copy Mode:"));
+    assert!(texts[0].contains("FS Snapshot Mode:"));
     assert!(texts[1].starts_with('\t'));
     assert!(texts[1].contains("Worktree"));
     assert!(texts[1].contains("btrfs"));
@@ -138,7 +138,7 @@ fn task_info_modal_contains_expected_lines() {
     assert_eq!(texts[2], "");
 
     // Check Group 3: Working Directory (label on line 3, value on line 4)
-    assert!(texts[3].contains("📁") && texts[3].contains("Working Directory:"));
+    assert!(texts[3].contains("Working Directory:"));
     assert!(texts[4].starts_with('\t'));
     assert!(texts[4].contains("/workspaces/myrepo"));
 
@@ -146,19 +146,19 @@ fn task_info_modal_contains_expected_lines() {
     assert_eq!(texts[5], "");
 
     // Check Group 4: Repository Information (label/value pairs)
-    assert!(texts[6].contains("📦") && texts[6].contains("Repo:"));
+    assert!(texts[6].contains("Repo:"));
     assert!(texts[7].starts_with('\t'));
     assert!(texts[7].contains("myorg/myrepo"));
 
     assert_eq!(texts[8], "");
 
-    assert!(texts[9].contains("🛠") && texts[9].contains("Working Branch:"));
+    assert!(texts[9].contains("Working Branch:"));
     assert!(texts[10].starts_with('\t'));
     assert!(texts[10].contains("task-1")); // Task ID is used for working branch
 
     assert_eq!(texts[11], "");
 
-    assert!(texts[12].contains("🌿") && texts[12].contains("Base Branch:"));
+    assert!(texts[12].contains("*") && texts[12].contains("Base Branch:"));
     assert!(texts[13].starts_with('\t'));
     assert!(texts[13].contains("feature/xyz"));
     assert!(texts[13].contains("{ESC_HINT}"));
@@ -437,15 +437,13 @@ fn task_info_modal_working_branch_uses_task_id() {
         .collect();
 
     // Find Working Branch and Base Branch lines
-    let working_branch_label_idx = texts
-        .iter()
-        .position(|t| t.contains("🛠") && t.contains("Working Branch:"))
-        .unwrap();
+    let working_branch_label_idx =
+        texts.iter().position(|t| t.contains("Working Branch:")).unwrap();
     let working_branch_value = &texts[working_branch_label_idx + 1];
 
     let base_branch_label_idx = texts
         .iter()
-        .position(|t| t.contains("🌿") && t.contains("Base Branch:"))
+        .position(|t| t.contains("*") && t.contains("Base Branch:"))
         .unwrap();
     let base_branch_value = &texts[base_branch_label_idx + 1];
 
