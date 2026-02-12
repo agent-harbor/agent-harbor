@@ -96,6 +96,22 @@ win:
   icon: assets/icon.ico
   # Code signing via environment variables:
   # Set WIN_CSC_LINK (path to .pfx) and WIN_CSC_KEY_PASSWORD
+  # Bundle CLI binaries for ah webui subprocess and AgentFS WinFSP host
+  # Built by: cargo build --release --target x86_64-pc-windows-msvc -p ah-cli -p agentfs-winfsp-host
+  extraResources:
+    - from: ../target/x86_64-pc-windows-msvc/release/ah.exe
+      to: cli/ah.exe
+      filter:
+        - '**/*'
+    # Keep arch-suffixed alias for current runtime resolver in ah-webui-subprocess.ts
+    - from: ../target/x86_64-pc-windows-msvc/release/ah.exe
+      to: cli/ah-x64.exe
+      filter:
+        - '**/*'
+    - from: ../target/x86_64-pc-windows-msvc/release/agentfs-winfsp-host.exe
+      to: cli/agentfs-winfsp-host.exe
+      filter:
+        - '**/*'
 
 nsis:
   oneClick: false

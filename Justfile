@@ -3883,6 +3883,7 @@ verify-electron-appimage path="":
 #
 # For macOS: Builds separate binaries for arm64 and x64 (electron-builder handles universal)
 # For Linux: Builds separate binaries for x64 and arm64
+# For Windows: Builds x64 binaries with .exe suffix
 
 # Build CLI binaries for macOS (both architectures for universal Electron app)
 # Output: target/{aarch64,x86_64}-apple-darwin/release/{ah,ah-fs-snapshots-daemon}
@@ -3938,6 +3939,45 @@ build-cli-linux-x64:
 # Build CLI binaries for Linux arm64 only
 build-cli-linux-arm64:
     cargo build --release --target aarch64-unknown-linux-gnu --package ah-cli --package ah-fs-snapshots-daemon
+
+# Build CLI binaries for Windows x64
+# Output: target/x86_64-pc-windows-msvc/release/{ah.exe,agentfs-winfsp-host.exe}
+build-cli-windows-x64:
+    env CC_x86_64_pc_windows_msvc=clang-cl CXX_x86_64_pc_windows_msvc=clang-cl CFLAGS_x86_64_pc_windows_msvc=--target=x86_64-pc-windows-msvc CXXFLAGS_x86_64_pc_windows_msvc=--target=x86_64-pc-windows-msvc cargo build --release --target x86_64-pc-windows-msvc --package ah-cli --package agentfs-winfsp-host
+
+# ============================================================================
+# Electron Windows Desktop Application
+# ============================================================================
+# Build Electron-based desktop application for Windows.
+# Produces NSIS (.exe) and MSI installers.
+#
+# The Electron app bundles:
+#   - ah.exe (for spawning `ah webui` subprocess)
+#   - agentfs-winfsp-host.exe (WinFSP host)
+#
+# Prerequisites:
+#   - Build CLI binaries: just build-cli-windows-x64
+
+# Build Electron app for Windows x64 (NSIS + MSI)
+build-electron-windows-x64: electron-build-webui build-cli-windows-x64
+    @echo "Building Electron app for Windows x64..."
+    cd electron-app && yarn build:dev
+    cd electron-app && yarn electron-builder --win --x64
+    @echo "Windows packages built in electron-app/release/"
+
+# Build Electron NSIS installer only for Windows x64
+build-electron-windows-nsis: electron-build-webui build-cli-windows-x64
+    @echo "Building Electron NSIS installer for Windows x64..."
+    cd electron-app && yarn build:dev
+    cd electron-app && yarn electron-builder --win nsis --x64
+    @echo "NSIS installer built in electron-app/release/"
+
+# Build Electron MSI installer only for Windows x64
+build-electron-windows-msi: electron-build-webui build-cli-windows-x64
+    @echo "Building Electron MSI installer for Windows x64..."
+    cd electron-app && yarn build:dev
+    cd electron-app && yarn electron-builder --win msi --x64
+    @echo "MSI installer built in electron-app/release/"
 
 # ============================================================================
 # Electron macOS Desktop Application
