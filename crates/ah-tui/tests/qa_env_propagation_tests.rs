@@ -58,20 +58,14 @@ fn qa_script_forwards_critical_auth_vars() {
         .find("local forward_vars=(")
         .expect("forward_vars array not found in QA script — was start_dashboard() refactored?");
     let vars_section = &source[vars_start..];
-    let vars_end = vars_section
-        .find(')')
-        .expect("closing paren for forward_vars not found");
+    let vars_end = vars_section.find(')').expect("closing paren for forward_vars not found");
     let vars_block = &vars_section[..vars_end];
 
     writeln!(log, "forward_vars block:\n{}", vars_block).unwrap();
 
     // These variables MUST be in the forwarding list. If any is missing,
     // agents inside the QA tmux session will fail to authenticate.
-    let required_vars = [
-        "OPENAI_API_KEY",
-        "ANTHROPIC_API_KEY",
-        "SSH_AUTH_SOCK",
-    ];
+    let required_vars = ["OPENAI_API_KEY", "ANTHROPIC_API_KEY", "SSH_AUTH_SOCK"];
 
     for var in &required_vars {
         assert!(
@@ -154,9 +148,7 @@ fn qa_script_forwards_optional_provider_vars() {
 
     let source = read_qa_script();
 
-    let vars_start = source
-        .find("local forward_vars=(")
-        .expect("forward_vars not found");
+    let vars_start = source.find("local forward_vars=(").expect("forward_vars not found");
     let vars_section = &source[vars_start..];
     let vars_end = vars_section.find(')').expect("closing paren not found");
     let vars_block = &vars_section[..vars_end];

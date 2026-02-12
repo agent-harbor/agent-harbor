@@ -266,9 +266,7 @@ pub fn build_view_model_with_repos() -> ViewModel {
 /// minimum metadata needed for the renderer to not panic. Activity entries are
 /// left empty to keep the factory fast.
 #[allow(dead_code)]
-pub fn make_minimal_task_cards(
-    count: usize,
-) -> Vec<Arc<Mutex<TaskExecutionViewModel>>> {
+pub fn make_minimal_task_cards(count: usize) -> Vec<Arc<Mutex<TaskExecutionViewModel>>> {
     (0..count)
         .map(|i| {
             let agent_choice = AgentChoice {

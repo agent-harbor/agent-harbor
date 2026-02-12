@@ -748,7 +748,10 @@ impl TuiArgs {
                 #[allow(clippy::disallowed_methods)]
                 {
                     eprintln!("tmux auto-attach skipped: no usable TTY available");
-                    eprintln!("Run: tmux -L {} attach-session -t {}", tmux_socket, tmux_target);
+                    eprintln!(
+                        "Run: tmux -L {} attach-session -t {}",
+                        tmux_socket, tmux_target
+                    );
                 }
                 return Ok(());
             }
@@ -779,7 +782,13 @@ impl TuiArgs {
                                      set_ctty: bool|
              -> Result<std::process::Output> {
                 let mut cmd = std::process::Command::new(tmux_bin);
-                cmd.args(["-L", tmux_socket.as_str(), tmux_action, "-t", tmux_target.as_str()]);
+                cmd.args([
+                    "-L",
+                    tmux_socket.as_str(),
+                    tmux_action,
+                    "-t",
+                    tmux_target.as_str(),
+                ]);
                 match target {
                     TtyTarget::Inherit => {
                         cmd.stdin(Stdio::inherit()).stdout(Stdio::inherit());

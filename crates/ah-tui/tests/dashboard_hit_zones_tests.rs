@@ -160,9 +160,7 @@ fn render_dashboard(
 
 #[test]
 fn draft_controls_register_expected_hit_zones() {
-    let (mut log, log_path) = common::create_test_log(
-        "draft_controls_register_expected_hit_zones",
-    );
+    let (mut log, log_path) = common::create_test_log("draft_controls_register_expected_hit_zones");
     let theme = Theme::default();
     let mut vm = common::build_view_model();
     vm.change_focus(DashboardFocusState::DraftTask(0));

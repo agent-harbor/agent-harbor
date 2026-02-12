@@ -11,9 +11,7 @@ use std::sync::Arc;
 use ah_core::{BranchesEnumerator, RepositoriesEnumerator};
 use ah_domain_types::{Branch, Repository};
 use ah_tui::settings::KeyboardOperation;
-use ah_tui::view_model::agents_selector_model::{
-    FilteredOption, LaunchOptionsColumn, MouseAction,
-};
+use ah_tui::view_model::agents_selector_model::{FilteredOption, LaunchOptionsColumn, MouseAction};
 use ah_tui::view_model::task_entry::CardFocusElement;
 use ah_tui::view_model::{DashboardFocusState, ModalState, ModalType};
 use async_trait::async_trait;
@@ -552,7 +550,10 @@ fn test_launch_options_modal_opens_via_keyboard_enter() {
     )
     .expect("write log");
 
-    assert!(handled, "Enter on AdvancedOptionsButton should be handled (log: {log_hint})");
+    assert!(
+        handled,
+        "Enter on AdvancedOptionsButton should be handled (log: {log_hint})"
+    );
     assert_eq!(
         vm.modal_state,
         ModalState::LaunchOptions,
@@ -685,12 +686,7 @@ fn test_launch_options_full_keyboard_workflow() {
         panic!("Expected active modal");
     };
 
-    writeln!(
-        log,
-        "Initial allow_egress: {}",
-        initial_allow_egress
-    )
-    .expect("write log");
+    writeln!(log, "Initial allow_egress: {}", initial_allow_egress).expect("write log");
 
     // Set the option index to "Allow Egress" (index 5) and toggle
     if let Some(modal) = &mut vm.active_modal {
@@ -730,12 +726,7 @@ fn test_launch_options_full_keyboard_workflow() {
     let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::empty());
     let _ = vm.handle_key_event(enter);
 
-    writeln!(
-        log,
-        "After Enter: modal_state={:?}",
-        vm.modal_state
-    )
-    .expect("write log");
+    writeln!(log, "After Enter: modal_state={:?}", vm.modal_state).expect("write log");
 
     assert_eq!(
         vm.modal_state,
@@ -749,12 +740,7 @@ fn test_launch_options_full_keyboard_workflow() {
         .as_ref()
         .expect("advanced_options should be set after saving");
 
-    writeln!(
-        log,
-        "Saved allow_egress: {}",
-        saved_config.allow_egress
-    )
-    .expect("write log");
+    writeln!(log, "Saved allow_egress: {}", saved_config.allow_egress).expect("write log");
 
     assert_eq!(
         saved_config.allow_egress, toggled_allow_egress,
@@ -769,8 +755,7 @@ fn test_launch_options_full_keyboard_workflow() {
 /// verify the chosen branch is applied to the draft card.
 #[test]
 fn test_branch_modal_full_keyboard_workflow() {
-    let (mut log, log_path) =
-        common::create_test_log("branch_modal_full_keyboard_workflow");
+    let (mut log, log_path) = common::create_test_log("branch_modal_full_keyboard_workflow");
 
     let mut vm = common::build_view_model_with_repos();
     vm.change_focus(DashboardFocusState::DraftTask(0));
@@ -859,8 +844,7 @@ fn test_branch_modal_full_keyboard_workflow() {
 /// any available branch, press Enter, and verify it's accepted.
 #[test]
 fn test_branch_modal_free_text_entry() {
-    let (mut log, log_path) =
-        common::create_test_log("branch_modal_free_text_entry");
+    let (mut log, log_path) = common::create_test_log("branch_modal_free_text_entry");
 
     let mut vm = common::build_view_model_with_repos();
     vm.change_focus(DashboardFocusState::DraftTask(0));
@@ -917,8 +901,7 @@ fn test_branch_modal_free_text_entry() {
 /// TaskDescription.
 #[test]
 fn test_branch_modal_opens_via_keyboard_enter() {
-    let (mut log, log_path) =
-        common::create_test_log("branch_modal_opens_via_keyboard_enter");
+    let (mut log, log_path) = common::create_test_log("branch_modal_opens_via_keyboard_enter");
 
     let mut vm = common::build_view_model();
     vm.change_focus(DashboardFocusState::DraftTask(0));
@@ -934,7 +917,10 @@ fn test_branch_modal_opens_via_keyboard_enter() {
     writeln!(log, "modal_state={:?}", vm.modal_state).expect("write log");
     let log_hint = common::format_log_hint(&log_path, &mut log);
 
-    assert!(handled, "Enter should be handled for BranchSelector (log: {log_hint})");
+    assert!(
+        handled,
+        "Enter should be handled for BranchSelector (log: {log_hint})"
+    );
     assert_eq!(
         vm.modal_state,
         ModalState::BranchSearch,
@@ -975,8 +961,7 @@ fn test_branch_modal_opens_via_keyboard_enter() {
 /// (`perform_mouse_action(ActivateBranchModal)`).
 #[test]
 fn test_branch_modal_opens_via_mouse() {
-    let (mut log, log_path) =
-        common::create_test_log("branch_modal_opens_via_mouse");
+    let (mut log, log_path) = common::create_test_log("branch_modal_opens_via_mouse");
 
     let mut vm = common::build_view_model();
     vm.change_focus(DashboardFocusState::DraftTask(0));
