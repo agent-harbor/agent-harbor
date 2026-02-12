@@ -43,14 +43,15 @@
 /// assert!(unicode_width::UnicodeWidthStr::width(result.as_str()) <= 53); // 50 + "..."
 /// ```
 pub fn sanitize_display_text(text: &str, max_length: Option<usize>) -> String {
-    // First pass: strip ANSI escape sequences and control characters
+    // First pass: strip ANSI escape sequences and control characters.
+    // Returns Cow::Borrowed when no stripping was needed (zero alloc).
     let cleaned = strip_problematic_sequences(text);
 
     // Second pass: handle line length if specified
     if let Some(max_len) = max_length {
         truncate_with_ellipsis(&cleaned, max_len)
     } else {
-        cleaned
+        cleaned.into_owned()
     }
 }
 
@@ -82,7 +83,9 @@ pub fn sanitize_display_text(text: &str, max_length: Option<usize>) -> String {
 /// let clean = sanitize_single_line(text, None);
 /// assert_eq!(clean, "Analyzing the code structure");
 /// ```
-fn strip_common_prefixes(text: &str) -> String {
+fn strip_common_prefixes(text: &str) -> std::borrow::Cow<'_, str> {
+    use std::borrow::Cow;
+
     // List of prefixes to strip, in order of preference
     // We check case-insensitively and strip the exact match
     let prefixes = [
@@ -100,12 +103,12 @@ fn strip_common_prefixes(text: &str) -> String {
 
     for prefix in &prefixes {
         if let Some(stripped) = text.strip_prefix(prefix) {
-            return stripped.to_string();
+            return Cow::Owned(stripped.to_string());
         }
     }
 
-    // No prefix found, return original
-    text.to_string()
+    // No prefix found — borrow without allocating
+    Cow::Borrowed(text)
 }
 
 /// Strip ANSI escape sequences and control characters from text
@@ -127,7 +130,19 @@ fn strip_common_prefixes(text: &str) -> String {
 ///   Examples: `\x1bM` (reverse line feed), `\x1bD` (line feed)
 ///
 /// See: https://en.wikipedia.org/wiki/ANSI_escape_code
-fn strip_problematic_sequences(text: &str) -> String {
+fn strip_problematic_sequences(text: &str) -> std::borrow::Cow<'_, str> {
+    use std::borrow::Cow;
+
+    // Fast path: if no bytes < 0x20 (except \n and \t) exist, the text is
+    // clean — no escape sequences or control characters to strip. This
+    // covers the common case of agent output that has already been sanitized,
+    // avoiding a full allocation + char-by-char copy.
+    let needs_stripping = text.bytes().any(|b| b < 0x20 && b != b'\n' && b != b'\t');
+    if !needs_stripping {
+        return strip_common_prefixes(text);
+    }
+
+    // Slow path: strip ANSI escape sequences and control characters
     let mut result = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
 
@@ -215,8 +230,15 @@ fn strip_problematic_sequences(text: &str) -> String {
         }
     }
 
-    // After stripping escape sequences, strip common agent output prefixes
-    strip_common_prefixes(&result)
+    // After stripping escape sequences, strip common agent output prefixes.
+    // We already have an owned String from the slow path. strip_common_prefixes
+    // may return Borrowed (no prefix found) — in that case keep our existing
+    // `result`. If it returns Owned (prefix was stripped), use that instead.
+    let prefixed = strip_common_prefixes(&result);
+    Cow::Owned(match prefixed {
+        Cow::Borrowed(_) => result,
+        Cow::Owned(stripped) => stripped,
+    })
 }
 
 /// Truncate text to a maximum display width with ellipsis.

@@ -2156,6 +2156,9 @@ pub struct ViewModel {
 
     // Footer
     pub footer: FooterViewModel,
+    /// Cache key for the footer — (focus_element, modal_state). When the key
+    /// hasn't changed, `update_footer()` skips the rebuild entirely.
+    footer_cache_key: Option<(DashboardFocusState, ModalState)>,
 
     // Status bar
     pub status_bar: StatusBarViewModel,
@@ -2641,6 +2644,7 @@ impl ViewModel {
             active_modal: active_modal.clone(),
             settings_dialog: None,
             footer: footer.clone(),
+            footer_cache_key: None,
             status_bar: status_bar.clone(),
             scroll_offset: 0, // Row offset into the task grid; clamped/derived by the view layer.
             task_list_follow_focus: true,
@@ -2722,9 +2726,6 @@ impl ViewModel {
 impl ViewModel {
     /// Handle incoming UI messages and update ViewModel state
     pub fn update(&mut self, msg: Msg) -> Result<(), String> {
-        // Check for completed background loading tasks
-        self.check_background_loading();
-
         match msg {
             Msg::Key(key_event) => {
                 // Ignore key up events - we only want to process key down events
@@ -2803,14 +2804,17 @@ impl ViewModel {
                 }
             }
             Msg::Tick => {
-                // Handle periodic updates (activity simulation, etc.)
-                let had_activity_changes = self.update_active_task_activities();
+                // Check for completed background loading tasks (files,
+                // workflows, repos, branches, agents, terms). Results are
+                // picked up within one tick period (~16ms) — imperceptible
+                // to the user. Previously this ran on *every* message,
+                // wasting 5 try_recv() calls per keystroke/mouse event.
+                self.check_background_loading();
 
-                // Autocomplete updates are handled synchronously now
-
-                if had_activity_changes {
-                    self.needs_redraw = true;
-                }
+                // Activity updates arrive via process_pending_task_events()
+                // (called in refresh_ui), not from periodic polling.
+                // update_active_task_activities() is a no-op stub kept for
+                // future use — no need to call it on every tick.
             }
             Msg::Quit => {
                 // Application is quitting, no state changes needed
@@ -5813,9 +5817,20 @@ impl ViewModel {
         FooterViewModel { shortcuts }
     }
 
-    /// Update the footer based on current focus state
+    /// Update the footer based on current focus state.
+    ///
+    /// The footer content depends only on `focus_element` and `modal_state`
+    /// (which determine the active minor modes). We cache the last key and
+    /// skip the rebuild when it hasn't changed — saving ~60 allocations per
+    /// frame during steady-state rendering (~62 Hz → ~2-5 rebuilds/sec on
+    /// focus transitions).
     pub fn update_footer(&mut self) {
+        let key = (self.focus_element, self.modal_state);
+        if self.footer_cache_key == Some(key) {
+            return;
+        }
         self.footer = self.create_footer_from_minor_modes();
+        self.footer_cache_key = Some(key);
     }
 
     /// Change the current focus state and update dependent UI elements
@@ -6125,40 +6140,29 @@ impl ViewModel {
     }
 
     /// Process any pending task events (non-blocking).
-    /// Check if any task cards need redrawing due to recent event processing.
     ///
     /// Uses `task_events_dirty` as a fast-path hint: when no synchronous events
     /// arrived via `process_task_event()` since the last tick, the potentially
-    /// expensive mutex-scan over all task cards is skipped. Async broadcast
-    /// events (session event loops) set `needs_redraw` directly on individual
-    /// cards AND are also routed through `process_task_event`, so the flag
-    /// captures both paths.
+    /// expensive mutex-scan over all task cards is skipped.
+    ///
+    /// Single-pass implementation: each mutex is locked at most once, allowing
+    /// us to check and clear the redraw flag in the same lock scope.
     pub fn process_pending_task_events(&mut self) {
         if !self.task_events_dirty {
             return;
         }
         self.task_events_dirty = false;
 
-        // Check if any task cards need redrawing
-        let mut needs_redraw = false;
+        let mut any_dirty = false;
         for task_card in &self.task_cards {
-            if let Ok(card) = task_card.lock() {
+            if let Ok(mut card) = task_card.lock() {
                 if card.needs_redraw() {
-                    needs_redraw = true;
-                    break;
+                    card.clear_needs_redraw();
+                    any_dirty = true;
                 }
             }
         }
-
-        if needs_redraw {
-            // Clear redraw flags on all task cards that need it
-            for task_card in &self.task_cards {
-                if let Ok(mut card) = task_card.lock() {
-                    if card.needs_redraw() {
-                        card.clear_needs_redraw();
-                    }
-                }
-            }
+        if any_dirty {
             self.needs_redraw = true;
         }
     }
@@ -6409,7 +6413,12 @@ impl ViewModel {
         }
     }
 
-    /// Update active task activities (simulation)
+    /// Update active task activities (simulation).
+    ///
+    /// Currently a no-op — real activity updates arrive via SSE and are
+    /// processed by `process_pending_task_events()`. Kept as a stub for
+    /// future integration with activity simulation.
+    #[allow(dead_code)]
     pub fn update_active_task_activities(&mut self) -> bool {
         // Simulate activity updates for active tasks
         let mut had_changes = false;
