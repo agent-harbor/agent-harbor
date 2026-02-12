@@ -21,7 +21,16 @@ use std::process::Command;
 use std::sync::Once;
 
 /// Ensure the shim cdylib has been built before we try to load it.
+///
+/// In CI environments (where the `CI` env var is set), this function is a no-op
+/// because the shim is pre-built by the `build-rust-test-binaries` Justfile target
+/// before tests run. Attempting `cargo build` in CI is wasteful at best, and in
+/// sandboxed environments like Nix build derivations it fails outright because
+/// there is no network access to fetch git dependencies.
 fn ensure_shim_built() {
+    if std::env::var("CI").is_ok() {
+        return;
+    }
     static BUILD_ONCE: Once = Once::new();
     BUILD_ONCE.call_once(|| {
         let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());

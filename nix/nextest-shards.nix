@@ -99,19 +99,74 @@
             pkgs.cargo-nextest
           ];
 
-          # Build all test binaries and create the archive
-          # Write to current directory first (can't write to $out during build phase)
+          # Build all test binaries and create the archive, then build helper
+          # binaries and cdylibs that tests invoke at runtime.
+          #
+          # The nextest archive only contains test binaries (executables produced
+          # by `cargo test --no-run`). It does NOT include:
+          # - cdylib shared libraries (e.g. libah_command_trace_shim.so)
+          # - Helper/tool binaries (e.g. test-exit, tui-testing-cmd, ah-fleetctl)
+          #
+          # These are built by the non-nix CI via `just build-rust-test-binaries`
+          # before running tests. We replicate that here so shard derivations can
+          # make them available at the paths tests expect.
+          #
+          # The list mirrors CARGO_BUILD_RUST_TEST_BINARIES from the Justfile.
           buildPhaseCargoCommand = ''
             cargo nextest archive \
               --workspace \
               --archive-file nextest-archive.tar.zst \
               --cargo-profile test
+
+            cargo build \
+              -p fs-snapshots-test-harness \
+              -p sbx-helper \
+              -p agentfs-daemon \
+              -p agentfs-e2e-tests \
+              -p debugging-enforcement \
+              -p tui-testing \
+              -p agent-activity-integration \
+              -p agentfs-interpose-shim \
+              -p e2e-call-real-shim \
+              -p e2e-shim-a \
+              -p e2e-shim-b \
+              -p e2e-auto-propagation-shim \
+              -p e2e-stackable-hooks \
+              -p e2e-stackable-hooks-b \
+              -p ah-command-trace-shim \
+              -p ah-fleetctl \
+              -p ah-followerd \
+              -p ah-access-pointd \
+              -p cgroup-enforcement-tests \
+              -p overlay-enforcement-tests
           '';
 
-          # Move the archive to $out in the install phase
+          # Move the archive and helper artifacts to $out
           installPhaseCommand = ''
             mkdir -p $out
             mv nextest-archive.tar.zst $out/
+
+            # Copy helper binaries and cdylibs that tests need at runtime.
+            # Preserve the target/debug/ directory structure so tests can find
+            # artifacts via their env!("CARGO_MANIFEST_DIR")-based path resolution
+            # (e.g. <workspace_root>/target/debug/deps/libah_command_trace_shim.so).
+            mkdir -p $out/target-artifacts/debug/deps
+
+            # Copy ONLY shared libraries from deps/, not all the .rlib/.rmeta junk.
+            # The .rlib and .rmeta files are intermediate artifacts that bloat
+            # the archive from ~3GB to ~40GB - we only need .so/.dylib cdylibs.
+            for f in target/debug/deps/*.{so,dylib}; do
+              [ -f "$f" ] && cp "$f" $out/target-artifacts/debug/deps/
+            done
+            # Also copy any versioned .so files (e.g., libfoo.so.1.2.3)
+            for f in target/debug/deps/*.so.*; do
+              [ -f "$f" ] && cp "$f" $out/target-artifacts/debug/deps/
+            done
+
+            # Copy top-level binaries (test helpers, CLI tools, etc.)
+            for f in target/debug/*; do
+              [ -f "$f" ] && [ -x "$f" ] && cp "$f" $out/target-artifacts/debug/
+            done
           '';
           doInstallCargoArtifacts = false;
 
@@ -198,10 +253,28 @@
             # See: https://nexte.st/book/reusing-builds.html#making-tests-relocatable
             #
             # The proper fix is to change tests to use std::env::var("CARGO_MANIFEST_DIR"),
-            # but as a pragmatic workaround we create a symlink from the build-time
-            # workspace path to the actual source in the Nix store.
-            mkdir -p /build
-            ln -sfn ${rustWorkspaceSource} /build/source
+            # but as a pragmatic workaround we create /build/source/ as a writable
+            # directory with symlinks to the Nix store source, plus a real target/
+            # directory containing pre-built helper binaries and cdylibs.
+            mkdir -p /build/source
+            # Symlink all top-level source entries so crate paths resolve correctly
+            for entry in ${rustWorkspaceSource}/*; do
+              ln -sfn "$entry" /build/source/"$(basename "$entry")"
+            done
+
+            # Make pre-built helper binaries and cdylibs available at the path
+            # tests expect: <workspace_root>/target/debug/.
+            # The nextest archive only contains test executables. Other artifacts
+            # like cdylibs (libah_command_trace_shim.so) and helper binaries
+            # (test-exit, tui-testing-cmd, ah-fleetctl, etc.) are built alongside
+            # the archive and shipped in target-artifacts/.
+            # Tests locate them via env!("CARGO_MANIFEST_DIR")-relative paths,
+            # which resolve to /build/source/target/debug/ at runtime.
+            if [ -d ${nextestArchive}/target-artifacts ]; then
+              mkdir -p /build/source/target
+              cp -a ${nextestArchive}/target-artifacts/debug /build/source/target/debug
+              chmod -R u+w /build/source/target/debug
+            fi
 
             # Run this shard's partition of tests
             # --workspace-remap handles path differences between build and run environments

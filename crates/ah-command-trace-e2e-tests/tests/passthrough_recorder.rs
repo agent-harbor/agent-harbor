@@ -144,16 +144,20 @@ impl Follower {
 
 fn assert_helper_bin(name: &str) -> PathBuf {
     static BUILD_ONCE: Once = Once::new();
-    BUILD_ONCE.call_once(|| {
-        let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
-        let status = std::process::Command::new(cargo)
-            .args(["build", "-p", "ah-command-trace-e2e-tests", "--bin", name])
-            .status()
-            .expect("failed to run cargo build for helper bin");
-        if !status.success() {
-            panic!("failed to build helper binary {name}");
-        }
-    });
+    // In CI the helper binaries are pre-built by `build-rust-test-binaries`.
+    // Attempting `cargo build` inside the Nix sandbox fails (no network).
+    if std::env::var("CI").is_err() {
+        BUILD_ONCE.call_once(|| {
+            let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+            let status = std::process::Command::new(cargo)
+                .args(["build", "-p", "ah-command-trace-e2e-tests", "--bin", name])
+                .status()
+                .expect("failed to run cargo build for helper bin");
+            if !status.success() {
+                panic!("failed to build helper binary {name}");
+            }
+        });
+    }
 
     let profile = std::env::var("PROFILE").unwrap_or_else(|_| "debug".into());
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
