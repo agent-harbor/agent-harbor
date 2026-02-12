@@ -282,28 +282,33 @@ impl InputState {
     /// # Example
     ///
     /// ```rust,ignore
-    /// // Terminal sends CTRL+J for SHIFT+ENTER
+    /// // Terminal sends CTRL+J (0x0A) — common when user wants a newline
     /// let ctrl_j_event = KeyEvent {
     ///     code: KeyCode::Char('j'),
     ///     modifiers: KeyModifiers::CONTROL,
     ///     // ... other fields
     /// };
     ///
-    /// // But shift is currently pressed
-    /// input_state.shift_pressed = true;
-    ///
-    /// // Preprocessing restores the correct SHIFT+ENTER combination
+    /// // Preprocessing normalizes to SHIFT+ENTER (which maps to OpenNewLine)
     /// let processed = input_state.preprocess_key_event(ctrl_j_event);
     /// assert_eq!(processed.code, KeyCode::Enter);
     /// assert_eq!(processed.modifiers, KeyModifiers::SHIFT);
     /// ```
     pub fn preprocess_key_event(&self, key: KeyEvent) -> KeyEvent {
-        // If we see CTRL+J and shift is currently pressed, treat it as SHIFT+ENTER
-        if key.code == KeyCode::Char('j')
-            && key.modifiers == KeyModifiers::CONTROL
-            && self.shift_pressed
-        {
-            tracing::debug!("SHIFT+ENTER detected: transforming CTRL+J to SHIFT+ENTER");
+        // Normalize CTRL+J to SHIFT+ENTER unconditionally.
+        //
+        // Many terminals (especially tmux without kitty keyboard protocol) emit
+        // Shift+Enter as Ctrl+J (0x0A = LF). Since Ctrl+J has no other meaningful
+        // binding in the TUI, normalizing it to Shift+Enter is always safe and
+        // ensures the "insert newline" intent is recognized.
+        //
+        // Note: The `shift_pressed` state only works when the kitty keyboard
+        // protocol is active (which provides separate modifier key events).
+        // In legacy terminals, modifier key-down/up events are not reported,
+        // so `shift_pressed` is always false. Removing the guard makes Ctrl+J
+        // work as a newline shortcut universally.
+        if key.code == KeyCode::Char('j') && key.modifiers == KeyModifiers::CONTROL {
+            tracing::debug!("Normalizing CTRL+J to SHIFT+ENTER (newline insertion)");
             KeyEvent {
                 code: KeyCode::Enter,
                 modifiers: KeyModifiers::SHIFT,

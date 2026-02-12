@@ -7381,7 +7381,7 @@ fn create_footer_view_model(
             ));
         }
         (DashboardFocusState::DraftTask(_), ModalState::None) if focused_draft.is_some() => {
-            // Draft textarea focused: "Enter Launch Agent(s) • Shift+Enter New Line • Tab Next Field"
+            // Draft textarea focused: "Enter Launch Agent(s) • Alt+Enter New Line • Tab Next Field"
             shortcuts.push(KeyboardShortcut::new(
                 KeyboardOperation::IndentOrComplete,
                 vec![KeyMatcher::new(
@@ -7395,7 +7395,7 @@ fn create_footer_view_model(
                 KeyboardOperation::OpenNewLine,
                 vec![KeyMatcher::new(
                     KeyCode::Enter,
-                    KeyModifiers::SHIFT,
+                    KeyModifiers::ALT,
                     KeyModifiers::empty(),
                     None,
                 )],

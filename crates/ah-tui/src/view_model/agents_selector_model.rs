@@ -5815,25 +5815,14 @@ impl ViewModel {
     }
 
     /// Handle keyboard events by translating to KeyboardOperation and dispatching
-    pub fn handle_key_event(&mut self, mut key: KeyEvent) -> bool {
+    pub fn handle_key_event(&mut self, key: KeyEvent) -> bool {
         use ratatui::crossterm::event::KeyCode;
 
         trace!("handle_key_event: received key event: {:?}", key);
 
-        // Some terminals emit Shift+Enter as Ctrl+J without preserving Shift state.
-        // Treat this alias as "open new line" only while the draft textarea is focused.
-        if key.code == KeyCode::Char('j')
-            && key.modifiers == KeyModifiers::CONTROL
-            && self.focused_textarea_index().is_some()
-        {
-            key = KeyEvent {
-                code: KeyCode::Enter,
-                modifiers: KeyModifiers::SHIFT,
-                kind: key.kind,
-                state: key.state,
-            };
-            trace!("Normalized Ctrl+J alias to Shift+Enter for draft textarea");
-        }
+        // NOTE: Ctrl+J → Shift+Enter normalization is handled centrally by
+        // InputState::preprocess_key_event() in the dashboard event loop,
+        // so `key` already has the correct code/modifiers by the time it arrives here.
 
         // Autocomplete dropdown "standard" UI behavior:
         // - Up/Down navigates the dropdown selection (does not wrap).
@@ -11914,7 +11903,7 @@ fn create_footer_view_model(
             ));
         }
         (DashboardFocusState::DraftTask(_), ModalState::None) if focused_draft.is_some() => {
-            // Draft textarea focused: "Ctrl+Enter Advanced Options • Enter Launch Agent(s) • Shift+Enter New Line • Tab Complete/Next Field"
+            // Draft textarea focused: "Ctrl+Enter Advanced Options • Enter Launch Agent(s) • Alt+Enter New Line • Tab Complete/Next Field"
             shortcuts.push(KeyboardShortcut::new(
                 KeyboardOperation::ShowLaunchOptions,
                 vec![KeyMatcher::new(
@@ -11937,7 +11926,7 @@ fn create_footer_view_model(
                 KeyboardOperation::OpenNewLine,
                 vec![KeyMatcher::new(
                     KeyCode::Enter,
-                    KeyModifiers::SHIFT,
+                    KeyModifiers::ALT,
                     KeyModifiers::empty(),
                     None,
                 )],
