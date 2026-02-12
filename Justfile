@@ -1768,6 +1768,40 @@ bench-agentfs-coding *args:
     cargo build -p ah-cli
     ./scripts/bench-agentfs-coding.sh {{args}}
 
+# Workspace benchmark using a non-Rust, agent-style mock workload on ZFS.
+# Compares AH (zfs+cow-overlay) against manual git worktrees.
+# Environment knobs:
+#   WSBENCH_INSTANCES=5
+#   WSBENCH_CACHE_FILES=1024
+#   WSBENCH_CACHE_FILE_SIZE_KIB=128
+#   WSBENCH_OUT_ROOT=/AH_test_zfs/test_dataset/wsbench-real-agent-<ts>
+wsbench-zfs-mock-agent:
+    bench/workspacebench/repro_zfs_mock_agent_vs_git_worktree.sh
+
+# Workspace benchmark using real LLM-backed agents on ZFS.
+# Compares AH (zfs+cow-overlay) against manual git worktrees.
+# Environment knobs:
+#   WSBENCH_INSTANCES=10
+#   WSBENCH_LLM_AGENT=claude
+#   WSBENCH_LLM_MODEL=haiku
+#   WSBENCH_OUT_ROOT=/AH_test_zfs/test_dataset/wsbench-real-llm-agent-<ts>
+wsbench-zfs-real-llm-agent:
+    bench/workspacebench/repro_zfs_real_llm_agent_vs_git_worktree.sh
+
+# Workspace benchmark using mixed real LLM-backed agents on ZFS.
+# Runs 20 instances by default:
+#   - 10 codex
+#   - 10 claude
+# Workload profiles are distinct and target durations span 45s..300s.
+# Environment knobs:
+#   WSBENCH_CODEX_INSTANCES=10
+#   WSBENCH_CLAUDE_INSTANCES=10
+#   WSBENCH_CODEX_MODEL=gpt-5
+#   WSBENCH_CODEX_REASONING_EFFORT=high
+#   WSBENCH_CLAUDE_MODEL=haiku
+wsbench-zfs-real-llm-mixed-20:
+    bench/workspacebench/repro_zfs_real_llm_mixed_20_vs_git_worktree.sh
+
 # macOS Approach 1 E2E tests (requires running daemon)
 test-macos-interpose-e2e:
     cargo build -p ah-cli

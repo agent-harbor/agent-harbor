@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Document how to run `just bench-agentfs-coding` and interpret outputs; decide whether to include `ah agent start` in-scope; consider wiring a fast smoke path into CI (keep longer perf runs manual/nightly)
-  :last_updated: 2026-02-04
-  :current_milestone: M3
+  :next_steps: Keep `just bench-agentfs-coding` as fast baseline; keep real-LLM workspace stress runs manual; improve ZFS disk-accounting methodology to avoid negative deltas from asynchronous clone/snapshot cleanup; add a small mixed-agent smoke run for CI docs.
+  :last_updated: 2026-02-12
+  :current_milestone: M4
   :END:
 
 * Introduction
@@ -155,6 +155,72 @@
     - test_name: just lint-rust
       description: Rust lint suite passes.
       status: pending
+
+** M4: Real LLM Workspace Stress (Codex + Claude)
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+*** Deliverables
+    - [X] Add a mixed real-agent workspace workload that runs 10 Codex + 10 Claude instances.
+    - [X] Ensure workload diversity with deterministic per-instance profiles spanning sub-1-minute to 5-minute durations.
+    - [X] Add reproducible ZFS AH-vs-git script and just target for the mixed workload.
+    - [X] Execute end-to-end benchmark and capture machine-generated summaries.
+
+*** Verification
+    - test_name: wsbench_mixed_real_llm_full
+      description: `just wsbench-zfs-real-llm-mixed-20` completed with both strategies and produced `run.json` / `summary.txt`.
+      status: passing
+      file: bench/workspacebench/repro_zfs_real_llm_mixed_20_vs_git_worktree.sh
+
+    - test_name: wsbench_mixed_real_llm_agent_distribution
+      description: Logs confirm exactly 10 codex + 10 claude instances per strategy.
+      status: passing
+      file: bench/workspacebench/workloads/real_llm_mixed_profiles_workload.sh
+
+    - test_name: wsbench_mixed_real_llm_profile_span
+      description: Logs confirm target profile span of 45..300 seconds.
+      status: passing
+      file: bench/workspacebench/workloads/real_llm_mixed_profiles_workload.sh
+
+*** Implementation Details
+    Implemented files:
+    - `bench/workspacebench/workloads/real_llm_mixed_profiles_workload.sh`
+      - maps instances 0..9 to Codex and 10..19 to Claude
+      - uses 20 deterministic workload profiles (`45..300` seconds)
+      - runs real non-interactive agents (`codex exec`, `claude -p`)
+      - validates edits/tests/compile output and structured report files
+      - enforces per-agent timeout via `WSBENCH_AGENT_TIMEOUT_SECONDS`
+    - `bench/workspacebench/repro_zfs_real_llm_mixed_20_vs_git_worktree.sh`
+      - runs git-worktree and AH/ZFS/cow-overlay back-to-back
+      - verifies `git_head` and `zfs_dataset` in outputs
+      - parses instance logs for agent distribution and target-duration span
+    - `Justfile`
+      - new target: `wsbench-zfs-real-llm-mixed-20`
+
+    Most recent completed run (shared dataset):
+    - run_dir: `/AH_test_zfs/test_dataset/wsbench-real-llm-mixed20-20260212-050851`
+    - outcome:
+      - `success_ah=20/20`
+      - `success_git=20/20`
+      - `ah_agent_counts={'codex': 10, 'claude': 10}`
+      - `git_agent_counts={'codex': 10, 'claude': 10}`
+      - `ah_target_seconds_min_max=45/300`
+      - `git_target_seconds_min_max=45/300`
+    - timing medians:
+      - `first_output_ms_git/ah_ratio=1.46`
+      - `exit_ms_git/ah_ratio=1.00`
+
+*** Key Source Files
+    - bench/workspacebench/workloads/real_llm_mixed_profiles_workload.sh
+    - bench/workspacebench/repro_zfs_real_llm_mixed_20_vs_git_worktree.sh
+    - bench/workspacebench/WorkspaceBench-CoW-vs-GitWorktrees.spec.md
+    - Justfile
+
+    Caveats:
+    - ZFS `used` deltas for AH can become negative when asynchronous snapshot/clone cleanup overlaps the measurement window.
+    - This is an accounting artifact, not negative physical usage.
+    - For publishable disk metrics, isolate runs in dedicated datasets/pools and include additional guards around pre/post measurement windows.
 
 * References
 

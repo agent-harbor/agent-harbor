@@ -1,0 +1,178 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+name: wsbench_mock_agent_real_workload_fast
+initialPrompt: Fix divide-by-zero handling and validate the workspace with agent-style tooling.
+repo:
+  init: false
+  files:
+    - path: .wsbench_mock_project/README.md
+      contents: |
+        # WorkspaceBench Real Agent Workload
+
+        Small Python project used to benchmark workspace setup + agent-style iteration.
+    - path: .wsbench_mock_project/src/__init__.py
+      contents: |
+        # Package marker for unittest imports.
+    - path: .wsbench_mock_project/src/calculator.py
+      contents: |
+        def add(a, b):
+            return a + b
+
+        def subtract(a, b):
+            return a - b
+
+        def multiply(a, b):
+            return a * b
+
+        def divide(a, b):
+            return a / b
+    - path: .wsbench_mock_project/tests/test_calculator.py
+      contents: |
+        import unittest
+        import src.calculator as calculator
+
+
+        class CalculatorTests(unittest.TestCase):
+            def test_add(self):
+                self.assertEqual(calculator.add(2, 3), 5)
+
+            def test_divide(self):
+                self.assertEqual(calculator.divide(10, 2), 5)
+
+            def test_divide_by_zero_raises_value_error(self):
+                with self.assertRaisesRegex(ValueError, "Cannot divide by zero"):
+                    calculator.divide(10, 0)
+
+
+        if __name__ == "__main__":
+            unittest.main()
+
+timeline:
+  - think:
+      - [10, 'Checking whether the warm cache from the base workspace is available.']
+  - agentToolUse:
+      toolName: runCmd
+      args:
+        command: |
+          python - <<'PY'
+          import hashlib
+          import os
+          from pathlib import Path
+
+          cache_root = Path(".wsbench_cache")
+          files = int(os.environ.get("WSBENCH_CACHE_FILES", "1024"))
+          kib = int(os.environ.get("WSBENCH_CACHE_FILE_SIZE_KIB", "32"))
+          bytes_per_file = kib * 1024
+
+          def make_chunk(index: int, size: int) -> bytes:
+              out = bytearray()
+              counter = 0
+              while len(out) < size:
+                  seed = f"{index}:{counter}".encode("utf-8")
+                  out.extend(hashlib.blake2b(seed, digest_size=32).digest())
+                  counter += 1
+              return bytes(out[:size])
+
+          if cache_root.exists():
+              existing = sorted(cache_root.glob("chunk-*.bin"))
+              if len(existing) == files:
+                  print(f"cache_state=warm files={len(existing)} bytes_per_file={bytes_per_file}")
+                  raise SystemExit(0)
+
+          cache_root.mkdir(parents=True, exist_ok=True)
+          for i in range(files):
+              (cache_root / f"chunk-{i:05d}.bin").write_bytes(make_chunk(i, bytes_per_file))
+          print(f"cache_state=generated files={files} bytes_per_file={bytes_per_file}")
+          PY
+        cwd: .
+      status: ok
+  - agentToolUse:
+      toolName: runCmd
+      args:
+        command: sync
+        cwd: .
+      status: ok
+  - think:
+      - [15, 'Inspecting project and reproducing the user-reported bug.']
+  - agentToolUse:
+      toolName: runCmd
+      args:
+        command: python -m unittest discover -s tests -p 'test_*.py' -q
+        cwd: .wsbench_mock_project
+      status: ok
+  - agentToolUse:
+      toolName: readFile
+      args:
+        path: .wsbench_mock_project/src/calculator.py
+      status: ok
+  - think:
+      - [10, 'Applying targeted edit to convert ZeroDivisionError into ValueError.']
+  - agentToolUse:
+      toolName: editFile
+      args:
+        path: .wsbench_mock_project/src/calculator.py
+        old_string: |
+          def divide(a, b):
+              return a / b
+        new_string: |
+          def divide(a, b):
+              if b == 0:
+                  raise ValueError("Cannot divide by zero")
+              return a / b
+      status: ok
+  - agentToolUse:
+      toolName: runCmd
+      args:
+        command: python -m unittest discover -s tests -p 'test_*.py' -q
+        cwd: .wsbench_mock_project
+      status: ok
+  - agentToolUse:
+      toolName: runCmd
+      args:
+        command: python -m compileall -q src tests
+        cwd: .wsbench_mock_project
+      status: ok
+  - agentToolUse:
+      toolName: runCmd
+      args:
+        command: sync
+        cwd: .
+      status: ok
+  - agentToolUse:
+      toolName: runCmd
+      args:
+        command: |
+          python - <<'PY'
+          import json
+          from pathlib import Path
+
+          out = Path(".agent-cache")
+          out.mkdir(parents=True, exist_ok=True)
+          report = {
+              "files_indexed": len(list(Path(".").rglob("*.py"))),
+              "status": "ok",
+          }
+          (out / "report.json").write_text(json.dumps(report, sort_keys=True), encoding="utf-8")
+          print("wrote .agent-cache/report.json")
+          PY
+        cwd: .wsbench_mock_project
+      status: ok
+  - agentToolUse:
+      toolName: grep
+      args:
+        pattern: Cannot divide by zero
+        path: .wsbench_mock_project/src
+      status: ok
+  - assistant:
+      - [10, 'Fix applied, tests pass, and project artifacts regenerated.']
+
+expect:
+  exitCode: 0
+  artifacts:
+    - type: taskFile
+      pattern: .wsbench_mock_project/src/calculator.py
+    - type: taskFile
+      pattern: .wsbench_mock_project/tests/test_calculator.py
+    - type: taskFile
+      pattern: .wsbench_mock_project/.agent-cache/report.json
