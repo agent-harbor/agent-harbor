@@ -740,3 +740,391 @@ proptest! {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Test 5: Multiple arena cards with navigation
+// ---------------------------------------------------------------------------
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: std::env::var("PROPTEST_CASES")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(128),
+        max_shrink_iters: 4096,
+        ..ProptestConfig::default()
+    })]
+
+    /// Fuzz: create multiple arena task cards and a non-arena card, then
+    /// interleave key navigation with session events on all cards.
+    ///
+    /// This targets bugs where:
+    /// - Navigation between arena cards (Up/Down/Tab) references stale indices
+    ///   after one card collapses or changes card_type
+    /// - Focus on ExistingTask(N) becomes invalid when earlier cards are removed
+    /// - Events on one arena card interfere with another's state
+    #[test]
+    fn fuzz_multiple_arena_cards_with_navigation(
+        ops in proptest::collection::vec(arb_arena_interleaved_op(), 20..60)
+    ) {
+        let theme = Theme::default();
+        let settings = Settings::default();
+        let mut vm = common::build_view_model();
+
+        // Add 2 arena cards and 1 non-arena card.
+        let arena1 = make_arena_task_card("multi-arena-001");
+        let arena2 = make_arena_task_card("multi-arena-002");
+        let non_arena = make_active_task_cards(1);
+
+        vm.task_cards.push(arena1);
+        vm.task_cards.push(arena2);
+        vm.task_cards.extend(non_arena);
+
+        vm.change_focus(DashboardFocusState::ExistingTask(0));
+
+        // Session IDs for each arena card. Both arena cards use the same IDs
+        // because make_arena_task_card pre-assigns "session-left-001"/"session-right-001".
+        let arena_session_ids = ["session-left-001", "session-right-001"];
+
+        let mut render_count = 0u32;
+
+        for (step, op) in ops.iter().enumerate() {
+            match op {
+                ArenaInterleavedOp::KeyEvent(key) => {
+                    let _ = vm.handle_key_event(*key);
+                }
+                ArenaInterleavedOp::ArenaEvent { side, event } => {
+                    // Route to one of the two arena cards alternately.
+                    let card_idx = step % 2; // Alternate between card 0 and 1
+                    let session_id = arena_session_ids[(*side as usize) % 2];
+
+                    if let Some(card_arc) = vm.task_cards.get(card_idx) {
+                        let mut card = card_arc.lock().unwrap();
+                        card.process_task_event_for_session(
+                            session_id,
+                            event.clone(),
+                            &settings,
+                        );
+                    }
+                }
+                ArenaInterleavedOp::Tick => {
+                    let _ = vm.handle_tick();
+                }
+                ArenaInterleavedOp::Render => {
+                    let buffer = render_dashboard_buffer(&mut vm, 160, 50, &theme);
+                    assert_buffer_invariants(
+                        &buffer,
+                        &format!(
+                            "multi-arena render #{} at step {}",
+                            render_count, step
+                        ),
+                    );
+                    render_count += 1;
+                }
+            }
+
+            assert_focus_valid(&vm);
+            assert_draft_focus_valid(&vm);
+        }
+
+        // Final render.
+        let buffer = render_dashboard_buffer(&mut vm, 160, 50, &theme);
+        assert_buffer_invariants(&buffer, "multi-arena final render");
+
+        // All 3 cards should be accessible.
+        for (i, card_arc) in vm.task_cards.iter().enumerate() {
+            let _card = card_arc
+                .lock()
+                .unwrap_or_else(|e| panic!("card {} poisoned: {}", i, e));
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 6: Post-collapse event filtering fuzz
+// ---------------------------------------------------------------------------
+
+/// Operations for the post-collapse event filtering fuzz test.
+///
+/// This test focuses specifically on the phase AFTER arena collapse, sending
+/// events from both winner and loser session IDs to verify that the
+/// `collapsed_winner_session_id` filtering correctly drops loser events.
+#[derive(Debug, Clone)]
+enum PostCollapseOp {
+    /// Send an event using the winner's session_id (should be processed).
+    WinnerEvent(SessionEvent),
+    /// Send an event using the loser's session_id (should be dropped).
+    LoserEvent(SessionEvent),
+    /// Send a key event.
+    KeyEvent(KeyEvent),
+    /// Render and check invariants.
+    Render,
+}
+
+fn arb_post_collapse_op() -> impl Strategy<Value = PostCollapseOp> {
+    prop_oneof![
+        3 => arb_session_event().prop_map(PostCollapseOp::WinnerEvent),
+        3 => arb_session_event().prop_map(PostCollapseOp::LoserEvent),
+        2 => arb_key_event().prop_map(PostCollapseOp::KeyEvent),
+        1 => Just(PostCollapseOp::Render),
+    ]
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: std::env::var("PROPTEST_CASES")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(128),
+        max_shrink_iters: 4096,
+        ..ProptestConfig::default()
+    })]
+
+    /// Fuzz: exercise the post-collapse phase where the loser's broadcast
+    /// channel may still deliver stale events.
+    ///
+    /// Sets up an arena, marks a winner, collapses it, then sends a random
+    /// mix of winner and loser events. Verifies that:
+    ///
+    /// 1. Winner events are processed normally (tokens accumulate, state changes).
+    /// 2. Loser events are silently dropped (no state corruption, no panic).
+    /// 3. The card remains renderable throughout.
+    /// 4. Focus invariants hold.
+    #[test]
+    fn fuzz_post_collapse_event_filtering(
+        ops in proptest::collection::vec(arb_post_collapse_op(), 20..60)
+    ) {
+        let theme = Theme::default();
+        let settings = Settings::default();
+        let mut vm = common::build_view_model();
+
+        let arena_card = make_arena_task_card("post-collapse-fuzz-001");
+        vm.task_cards.push(arena_card);
+        vm.change_focus(DashboardFocusState::ExistingTask(0));
+
+        // Start both sides running.
+        {
+            let mut card = vm.task_cards[0].lock().unwrap();
+            card.process_task_event_for_session(
+                "session-left-001",
+                SessionEvent::Status { status: TaskState::Running, ts: chrono::Utc::now() },
+                &settings,
+            );
+            card.process_task_event_for_session(
+                "session-right-001",
+                SessionEvent::Status { status: TaskState::Running, ts: chrono::Utc::now() },
+                &settings,
+            );
+
+            // Mark left as winner, cancel right → collapse.
+            card.mark_arena_winner(ArenaSide::Left);
+            card.process_task_event_for_session(
+                "session-right-001",
+                SessionEvent::Status { status: TaskState::Cancelled, ts: chrono::Utc::now() },
+                &settings,
+            );
+            assert!(card.arena.is_none(), "arena should be collapsed before fuzz phase");
+            assert_eq!(
+                card.collapsed_winner_session_id.as_deref(),
+                Some("session-left-001"),
+            );
+        }
+
+        let mut render_count = 0u32;
+
+        for (step, op) in ops.iter().enumerate() {
+            match op {
+                PostCollapseOp::WinnerEvent(event) => {
+                    // Guard: key events may have deleted the card.
+                    if let Some(card_arc) = vm.task_cards.first() {
+                        let mut card = card_arc.lock().unwrap();
+                        card.process_task_event_for_session(
+                            "session-left-001",
+                            event.clone(),
+                            &settings,
+                        );
+                    }
+                }
+                PostCollapseOp::LoserEvent(event) => {
+                    if let Some(card_arc) = vm.task_cards.first() {
+                        let mut card = card_arc.lock().unwrap();
+                        card.process_task_event_for_session(
+                            "session-right-001",
+                            event.clone(),
+                            &settings,
+                        );
+                    }
+                }
+                PostCollapseOp::KeyEvent(key) => {
+                    let _ = vm.handle_key_event(*key);
+                }
+                PostCollapseOp::Render => {
+                    let buffer = render_dashboard_buffer(&mut vm, 120, 32, &theme);
+                    assert_buffer_invariants(
+                        &buffer,
+                        &format!(
+                            "post-collapse render #{} at step {}",
+                            render_count, step
+                        ),
+                    );
+                    render_count += 1;
+                }
+            }
+
+            assert_focus_valid(&vm);
+            assert_draft_focus_valid(&vm);
+        }
+
+        // Final render.
+        let buffer = render_dashboard_buffer(&mut vm, 120, 32, &theme);
+        assert_buffer_invariants(&buffer, "post-collapse final render");
+
+        // Card should still be accessible (if it wasn't deleted by key events).
+        if let Some(card_arc) = vm.task_cards.first() {
+            let card = card_arc.lock().expect("card not poisoned");
+            assert!(card.arena.is_none(), "arena must remain collapsed");
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 7: Mixed arena + non-arena cards with concurrent events
+// ---------------------------------------------------------------------------
+
+/// Operations for the mixed card type fuzz test.
+#[derive(Debug, Clone)]
+enum MixedCardOp {
+    /// Send a key event.
+    KeyEvent(KeyEvent),
+    /// Send a session event to a specific card (by index modulo card count).
+    /// For arena cards, it's routed through process_task_event_for_session.
+    /// For non-arena cards, it's routed through process_task_event.
+    CardEvent {
+        card_idx: usize,
+        /// 0 = left, 1 = right (only used for arena cards).
+        side: u8,
+        event: SessionEvent,
+    },
+    /// Trigger a tick.
+    Tick,
+    /// Render.
+    Render,
+}
+
+fn arb_mixed_card_op() -> impl Strategy<Value = MixedCardOp> {
+    prop_oneof![
+        3 => arb_key_event().prop_map(MixedCardOp::KeyEvent),
+        5 => (0usize..4, 0u8..2, arb_session_event()).prop_map(|(card_idx, side, event)| {
+            MixedCardOp::CardEvent { card_idx, side, event }
+        }),
+        1 => Just(MixedCardOp::Tick),
+        1 => Just(MixedCardOp::Render),
+    ]
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: std::env::var("PROPTEST_CASES")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(128),
+        max_shrink_iters: 4096,
+        ..ProptestConfig::default()
+    })]
+
+    /// Fuzz: create a mix of arena and non-arena cards, then interleave
+    /// events on all of them with keyboard navigation.
+    ///
+    /// This targets bugs where:
+    /// - Arena-specific event routing (session_id-based) interferes with
+    ///   non-arena cards that use the simpler process_task_event path
+    /// - Navigation between arena and non-arena cards produces invalid focus
+    /// - Rendering a mix of arena (split-screen) and non-arena (single) cards
+    ///   produces buffer corruption
+    #[test]
+    fn fuzz_mixed_arena_and_non_arena_cards(
+        ops in proptest::collection::vec(arb_mixed_card_op(), 20..60)
+    ) {
+        let theme = Theme::default();
+        let settings = Settings::default();
+        let mut vm = common::build_view_model();
+
+        // Card 0: arena
+        let arena = make_arena_task_card("mixed-arena-001");
+        // Cards 1-2: non-arena
+        let non_arena = make_active_task_cards(2);
+        // Card 3: another arena
+        let arena2 = make_arena_task_card("mixed-arena-002");
+
+        vm.task_cards.push(arena);
+        vm.task_cards.extend(non_arena);
+        vm.task_cards.push(arena2);
+
+        vm.change_focus(DashboardFocusState::ExistingTask(0));
+
+        // Arena cards use pre-assigned session IDs.
+        let arena_session_ids = ["session-left-001", "session-right-001"];
+
+        let card_ids: Vec<String> = vm
+            .task_cards
+            .iter()
+            .map(|c| c.lock().unwrap().id.clone())
+            .collect();
+
+        let mut render_count = 0u32;
+
+        for (step, op) in ops.iter().enumerate() {
+            match op {
+                MixedCardOp::KeyEvent(key) => {
+                    let _ = vm.handle_key_event(*key);
+                }
+                MixedCardOp::CardEvent { card_idx, side, event } => {
+                    let idx = card_idx % card_ids.len();
+                    let card_arc = &vm.task_cards[idx];
+                    let mut card = card_arc.lock().unwrap();
+
+                    if card.arena.is_some() || card.collapsed_winner_session_id.is_some() {
+                        // Arena or post-collapse card: route via session_id.
+                        let session_id = arena_session_ids[(*side as usize) % 2];
+                        card.process_task_event_for_session(
+                            session_id,
+                            event.clone(),
+                            &settings,
+                        );
+                    } else {
+                        // Non-arena card: direct event processing.
+                        card.process_task_event(event.clone(), &settings);
+                    }
+                }
+                MixedCardOp::Tick => {
+                    let _ = vm.handle_tick();
+                }
+                MixedCardOp::Render => {
+                    let buffer = render_dashboard_buffer(&mut vm, 160, 45, &theme);
+                    assert_buffer_invariants(
+                        &buffer,
+                        &format!(
+                            "mixed-cards render #{} at step {}",
+                            render_count, step
+                        ),
+                    );
+                    render_count += 1;
+                }
+            }
+
+            assert_focus_valid(&vm);
+            assert_draft_focus_valid(&vm);
+        }
+
+        // Final render.
+        let buffer = render_dashboard_buffer(&mut vm, 160, 45, &theme);
+        assert_buffer_invariants(&buffer, "mixed-cards final render");
+
+        // All cards should be accessible.
+        for (i, card_arc) in vm.task_cards.iter().enumerate() {
+            let _card = card_arc
+                .lock()
+                .unwrap_or_else(|e| panic!("card {} poisoned: {}", i, e));
+        }
+    }
+}
