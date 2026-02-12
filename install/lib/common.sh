@@ -342,6 +342,27 @@ ensure_nix_profile_in_path() {
   fi
 }
 
+# Verify installation and print appropriate message
+# Returns 0 if ah is found, 1 otherwise (but doesn't exit)
+verify_installation() {
+  # Ensure PATH is up to date before checking
+  ensure_nix_profile_in_path
+
+  if command -v ah >/dev/null 2>&1; then
+    info ""
+    info "✅ Agent Harbor CLI installed!"
+    ah --version
+    info "Run 'ah --help' to get started"
+    return 0
+  else
+    warn "'ah' not immediately available in current shell"
+    info ""
+    info "Installation complete! 🎉"
+    info "To use 'ah', start a new shell session or run: exec \$SHELL"
+    return 1
+  fi
+}
+
 # Install Nix package manager
 # Returns 0 on success, 1 on failure.
 install_nix() {
