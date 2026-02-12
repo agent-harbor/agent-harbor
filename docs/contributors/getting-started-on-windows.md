@@ -429,6 +429,7 @@ source ./scripts/env.sh
 ```
 
 Notes:
+
 - `cargo-nextest` and `just` are intentionally not installed by default in this path.
 - DIY installs pinned `prek` from GitHub releases and puts it on `PATH` for hook workflows.
 - DIY installs pinned Neovim (`nvim`) and Windows Terminal (`wt`) from official GitHub releases.
@@ -510,6 +511,7 @@ C:\Users\zahary\.cargo\bin\cargo-nextest.exe --version
 ```
 
 Expected:
+
 - Rust: 1.92.0
 - Node: 24.13.0
 - cargo-nextest: 0.9.124
@@ -523,7 +525,9 @@ just test-rust
 ## Troubleshooting
 
 ### Spack fails to concretize (clingo bootstrap error)
+
 Ensure:
+
 - Python 3.12 is installed (ARM64).
 - You are invoking Spack through Python 3.12 directly.
 - `clingo` is installed in Spack’s Python:
@@ -539,7 +543,9 @@ If `ls` disappears or `PATH` flips to `C:\...;` after `direnv allow`, this is du
 ```
 
 ### cargo-nextest install fails on ring (missing vcruntime.h)
+
 You are missing VC include paths for ARM64. Re-run the install command in step 5 exactly to set `INCLUDE` and `LIB`.
 
 ### `VsDevCmd.bat` doesn’t find `cl`
+
 The VC tools are not installed (or ARM64 is missing). Re-check Visual Studio Installer and ensure the ARM64 components are selected.

@@ -4,6 +4,7 @@ This folder contains a Spack environment intended to mirror the Nix dev shell
 enough to run `just test-rust` on Windows ARM64, using Spack-managed tools.
 
 Pinned versions (from `nix eval` in the Nix flake):
+
 - rust@1.92.0
 - nodejs@24.13.0
 - cargo-nextest@0.9.124

@@ -80,7 +80,9 @@ rust-embed = { workspace = true }
 ah-agents = { workspace = true }
 ah-command-trace-proto = { workspace = true }
 ah-core = { workspace = true }
-ah-fs-snapshots = { workspace = true, default-features = false, features = ["git"] }
+ah-fs-snapshots = { workspace = true, default-features = false, features = [
+  "git",
+] }
 ah-logging = { workspace = true }
 ah-repo = { workspace = true }
 # Platform-specific dependencies

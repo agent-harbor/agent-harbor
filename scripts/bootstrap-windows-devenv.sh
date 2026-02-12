@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -20,41 +23,41 @@ EOF
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --devenv)
-      if [[ $# -lt 2 ]]; then
-        echo "--devenv requires a value" >&2
-        exit 2
-      fi
-      DEVENV="$2"
-      shift 2
-      ;;
-    --enable-powershell-direnv)
-      ENABLE_POWERSHELL_DIRENV=1
-      shift
-      ;;
-    --disable-powershell-direnv)
-      ENABLE_POWERSHELL_DIRENV=0
-      shift
-      ;;
-    -h|--help)
-      usage
-      exit 0
-      ;;
-    *)
-      echo "Unknown argument: $1" >&2
-      usage >&2
+  --devenv)
+    if [[ $# -lt 2 ]]; then
+      echo "--devenv requires a value" >&2
       exit 2
-      ;;
+    fi
+    DEVENV="$2"
+    shift 2
+    ;;
+  --enable-powershell-direnv)
+    ENABLE_POWERSHELL_DIRENV=1
+    shift
+    ;;
+  --disable-powershell-direnv)
+    ENABLE_POWERSHELL_DIRENV=0
+    shift
+    ;;
+  -h | --help)
+    usage
+    exit 0
+    ;;
+  *)
+    echo "Unknown argument: $1" >&2
+    usage >&2
+    exit 2
+    ;;
   esac
 done
 
 case "$DEVENV" in
-  diy|pixi|winget|spack) ;;
-  *)
-    echo "Unsupported --devenv value: $DEVENV" >&2
-    usage >&2
-    exit 2
-    ;;
+diy | pixi | winget | spack) ;;
+*)
+  echo "Unsupported --devenv value: $DEVENV" >&2
+  usage >&2
+  exit 2
+  ;;
 esac
 
 if ! command -v winget.exe >/dev/null 2>&1; then
@@ -66,9 +69,9 @@ detect_windows_arch() {
   local arch
   arch="$(powershell.exe -NoProfile -Command "(Get-CimInstance Win32_ComputerSystem).SystemType" | tr -d '\r')"
   case "$(echo "$arch" | tr '[:upper:]' '[:lower:]')" in
-    *arm64*) echo "aarch64" ;;
-    *x64*|*x86_64*) echo "x86_64" ;;
-    *) echo "unsupported" ;;
+  *arm64*) echo "aarch64" ;;
+  *x64* | *x86_64*) echo "x86_64" ;;
+  *) echo "unsupported" ;;
   esac
 }
 
@@ -123,26 +126,26 @@ run_powershell_script() {
 
 run_selected_devenv_setup() {
   case "$DEVENV" in
-    diy)
-      echo "Selected devenv: diy"
-      run_powershell_script "$SCRIPT_DIR/bootstrap-windows-diy.ps1"
-      ;;
-    pixi)
-      echo "Selected devenv: pixi"
-      install_pixi
-      ;;
-    winget)
-      echo "Selected devenv: winget"
-      run_powershell_script "$SCRIPT_DIR/bootstrap-windows-winget.ps1"
-      ;;
-    spack)
-      echo "Selected devenv: spack"
-      if command -v spack >/dev/null 2>&1; then
-        echo "Spack is available in PATH."
-      else
-        echo "Spack not found in PATH. Install Spack first, then run setup docs for spack/spack.yaml." >&2
-      fi
-      ;;
+  diy)
+    echo "Selected devenv: diy"
+    run_powershell_script "$SCRIPT_DIR/bootstrap-windows-diy.ps1"
+    ;;
+  pixi)
+    echo "Selected devenv: pixi"
+    install_pixi
+    ;;
+  winget)
+    echo "Selected devenv: winget"
+    run_powershell_script "$SCRIPT_DIR/bootstrap-windows-winget.ps1"
+    ;;
+  spack)
+    echo "Selected devenv: spack"
+    if command -v spack >/dev/null 2>&1; then
+      echo "Spack is available in PATH."
+    else
+      echo "Spack not found in PATH. Install Spack first, then run setup docs for spack/spack.yaml." >&2
+    fi
+    ;;
   esac
 }
 
@@ -157,10 +160,10 @@ extract_versions() {
   if [[ ! -f "$file" ]]; then
     return 0
   fi
-  grep -Eo "# BEGIN ${prefix} v[0-9]+" "$file" \
-    | awk '{print $NF}' \
-    | sed 's/^v//' \
-    | sort -u || true
+  grep -Eo "# BEGIN ${prefix} v[0-9]+" "$file" |
+    awk '{print $NF}' |
+    sed 's/^v//' |
+    sort -u || true
 }
 
 strip_blocks() {
@@ -173,7 +176,7 @@ strip_blocks() {
     $0 ~ "^\\s*# END " prefix " v[0-9]+" {skip=0; next}
     skip {next}
     {print}
-  ' "$file" > "$tmp"
+  ' "$file" >"$tmp"
   mv "$tmp" "$file"
 }
 
@@ -197,7 +200,7 @@ ensure_block() {
         needs_prompt=1
         break
       fi
-    done <<< "$versions"
+    done <<<"$versions"
 
     if [[ "$needs_prompt" -eq 1 ]]; then
       local versions_csv
@@ -216,7 +219,7 @@ ensure_block() {
     printf '%s\n' "$begin_marker"
     printf '%s\n' "$block_body"
     printf '%s\n' "$end_marker"
-  } >> "$file"
+  } >>"$file"
 
   echo "Ensured block in $file"
 }
@@ -234,7 +237,8 @@ if [[ "$DEVENV" == "pixi" ]]; then
   ensure_block "$BASHRC" "AGENT-HARBOR PIXI PATH" "$PIXI_PATH_SNIPPET_VERSION" "$PIXI_PATH_BODY"
 fi
 
-AUTOENV_BODY="$(cat <<'EOF'
+AUTOENV_BODY="$(
+  cat <<'EOF'
 export AGENT_HARBOR_AUTOENV_ALLOW_FILE="${AGENT_HARBOR_AUTOENV_ALLOW_FILE:-$HOME/.config/agent-harbor/autoenv-allow}"
 
 _ah_autoenv_abs_path() {
@@ -373,7 +377,8 @@ if [[ "$ENABLE_POWERSHELL_DIRENV" -eq 1 ]]; then
   ps_profile_5_unix="$(cygpath -u "$ps_profile_5")"
   ps_profile_7_unix="$(cygpath -u "$ps_profile_7")"
 
-  PS_BODY="$(cat <<'EOF'
+  PS_BODY="$(
+    cat <<'EOF'
 $psv = $PSVersionTable.PSVersion
 if ($psv.Major -gt 7 -or ($psv.Major -eq 7 -and $psv.Minor -ge 2)) {
   $hook = & direnv hook pwsh
@@ -385,7 +390,7 @@ if ($psv.Major -gt 7 -or ($psv.Major -eq 7 -and $psv.Minor -ge 2)) {
   }
 }
 EOF
-)"
+  )"
 
   ensure_block "$ps_profile_5_unix" "AGENT-HARBOR DIRENV" "$DIRENV_SNIPPET_VERSION" "$PS_BODY"
   ensure_block "$ps_profile_7_unix" "AGENT-HARBOR DIRENV" "$DIRENV_SNIPPET_VERSION" "$PS_BODY"

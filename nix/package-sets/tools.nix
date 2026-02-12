@@ -213,28 +213,30 @@
 
         # AI-powered coding assistants and related tools
         # Includes both nixpkgs packages and external flake inputs
-        aiCodingAgents = lib.optional (pkgs ? goose-cli) pkgs.goose-cli ++ [
-          pkgs.claude-code
-          pkgs.gemini-cli
-          pkgs.opencode
-          pkgs.qwen-code
-          pkgs.cursor-cli
-          inputs'.codex.packages.codex-rs
-          opencode-local-wrapper
-          goose-local-wrapper
-          claude-with-playwright
-          inputs'.nix-ai-tools.packages.copilot-cli
-          inputs'.nix-ai-tools.packages.crush
-          # inputs'.nix-ai-tools.packages.groq-code-cli
-          inputs'.nix-ai-tools.packages.amp
-          inputs'.nix-ai-tools.packages.claude-code-acp
-          inputs'.nix-ai-tools.packages.codex-acp
-          inputs'.nix-ai-tools.packages.ccusage
-          inputs'.nix-ai-tools.packages.ccusage-codex
-        ]
-        ++ pkgs.lib.optionals (system != "aarch64-linux") [
-          pkgs.windsurf
-        ];
+        aiCodingAgents =
+          lib.optional (pkgs ? goose-cli) pkgs.goose-cli
+          ++ [
+            pkgs.claude-code
+            pkgs.gemini-cli
+            pkgs.opencode
+            pkgs.qwen-code
+            pkgs.cursor-cli
+            inputs'.codex.packages.codex-rs
+            opencode-local-wrapper
+            goose-local-wrapper
+            claude-with-playwright
+            inputs'.nix-ai-tools.packages.copilot-cli
+            inputs'.nix-ai-tools.packages.crush
+            # inputs'.nix-ai-tools.packages.groq-code-cli
+            inputs'.nix-ai-tools.packages.amp
+            inputs'.nix-ai-tools.packages.claude-code-acp
+            inputs'.nix-ai-tools.packages.codex-acp
+            inputs'.nix-ai-tools.packages.ccusage
+            inputs'.nix-ai-tools.packages.ccusage-codex
+          ]
+          ++ pkgs.lib.optionals (system != "aarch64-linux") [
+            pkgs.windsurf
+          ];
 
         # Terminal multiplexer applications
         # Tools for managing multiple terminal sessions within a single window

@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repo_root="$(cd "$script_dir/.." && pwd)"
@@ -8,17 +10,17 @@ gc=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --sync)
-      sync=1
-      shift
-      ;;
-    --gc)
-      gc=1
-      shift
-      ;;
-    *)
-      break
-      ;;
+  --sync)
+    sync=1
+    shift
+    ;;
+  --gc)
+    gc=1
+    shift
+    ;;
+  *)
+    break
+    ;;
   esac
 done
 
@@ -49,13 +51,13 @@ ensure_synced() {
     return
   fi
   shopt -s nullglob
-  local node_matches=( $node_glob )
-  local yarn_matches=( $yarn_glob )
+  local node_matches=($node_glob)
+  local yarn_matches=($yarn_glob)
   shopt -s globstar
-  local python_matches=( $python_glob )
-  local llvm_matches=( $llvm_glob )
-  local neovim_matches=( $neovim_glob )
-  local wt_matches=( $wt_glob )
+  local python_matches=($python_glob)
+  local llvm_matches=($llvm_glob)
+  local neovim_matches=($neovim_glob)
+  local wt_matches=($wt_glob)
   shopt -u globstar nullglob
   if [[ ${#node_matches[@]} -eq 0 || ${#yarn_matches[@]} -eq 0 || ${#python_matches[@]} -eq 0 || ${#llvm_matches[@]} -eq 0 || ! -f "$jq_exe" || ${#neovim_matches[@]} -eq 0 || ${#wt_matches[@]} -eq 0 ]]; then
     powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$(to_windows_path "$script_dir/windows-diy-sync.ps1")" -InstallRoot "$(to_windows_path "$install_root")"
@@ -70,7 +72,7 @@ activate_env() {
   export CARGO_HOME="$install_root/cargo"
 
   shopt -s nullglob
-  local node_matches=( "$install_root"/node/"$DIY_NODE_VERSION"/node-v"$DIY_NODE_VERSION"-* )
+  local node_matches=("$install_root"/node/"$DIY_NODE_VERSION"/node-v"$DIY_NODE_VERSION"-*)
   shopt -u nullglob
   if [[ ${#node_matches[@]} -eq 0 ]]; then
     echo "Node directory not found under $install_root/node/$DIY_NODE_VERSION" >&2
@@ -86,8 +88,8 @@ activate_env() {
   local system_type
   system_type="$(powershell.exe -NoProfile -Command "(Get-CimInstance Win32_ComputerSystem).SystemType" | tr -d '\r' | tr '[:upper:]' '[:lower:]')"
   case "$system_type" in
-    *arm64*) py_suffixes=("windows-aarch64-none" "windows-x86_64-none") ;;
-    *x64*|*x86_64*) py_suffixes=("windows-x86_64-none") ;;
+  *arm64*) py_suffixes=("windows-aarch64-none" "windows-x86_64-none") ;;
+  *x64* | *x86_64*) py_suffixes=("windows-x86_64-none") ;;
   esac
   local python_exe=""
   local suffix
@@ -105,7 +107,7 @@ activate_env() {
   local python_bin
   python_bin="$(dirname "$python_exe")"
   shopt -s nullglob
-  local clang_matches=( "$install_root"/llvm/"$DIY_LLVM_VERSION"/clang+llvm-"$DIY_LLVM_VERSION"-*/bin/clang.exe )
+  local clang_matches=("$install_root"/llvm/"$DIY_LLVM_VERSION"/clang+llvm-"$DIY_LLVM_VERSION"-*/bin/clang.exe)
   shopt -u nullglob
   if [[ ${#clang_matches[@]} -eq 0 ]]; then
     echo "LLVM clang not found under $install_root/llvm/$DIY_LLVM_VERSION" >&2
@@ -121,8 +123,8 @@ activate_env() {
   local uv_dir="$install_root/uv/$UV_VERSION"
   local prek_dir="$install_root/prek/$PREK_VERSION"
   shopt -s nullglob globstar
-  local neovim_matches=( "$install_root"/neovim/"$DIY_NEOVIM_VERSION"/**/nvim.exe )
-  local wt_matches=( "$install_root"/windows-terminal/"$DIY_WINDOWS_TERMINAL_VERSION"/**/wt.exe )
+  local neovim_matches=("$install_root"/neovim/"$DIY_NEOVIM_VERSION"/**/nvim.exe)
+  local wt_matches=("$install_root"/windows-terminal/"$DIY_WINDOWS_TERMINAL_VERSION"/**/wt.exe)
   shopt -u globstar nullglob
   if [[ ! -f "$prek_dir/prek.exe" ]]; then
     echo "prek $PREK_VERSION not found under $prek_dir" >&2

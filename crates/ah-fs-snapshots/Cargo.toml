@@ -53,9 +53,6 @@ libc = "0.2"
 regex = "1.10"
 serial_test = { version = "3", features = ["file_locks"] }
 
-[target.'cfg(target_os = "windows")'.dev-dependencies]
-fs-snapshots-test-harness = { workspace = true, features = ["git", "agentfs"] }
-
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dev-dependencies]
 fs-snapshots-test-harness = { workspace = true, features = [
   "git",
@@ -69,8 +66,15 @@ agentfs = { workspace = true }
 agentfs-client = { workspace = true }
 agentfs-e2e-tests = { workspace = true }
 
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.59", features = [
+  "Win32_Foundation",
+  "Win32_Storage_FileSystem",
+  "Win32_System_IO",
+] }
+
+[target.'cfg(target_os = "windows")'.dev-dependencies]
+fs-snapshots-test-harness = { workspace = true, features = ["git", "agentfs"] }
+
 [target.'cfg(unix)'.dependencies]
 ah-fs-snapshots-daemon = { workspace = true, optional = true }
-
-[target.'cfg(target_os = "windows")'.dependencies]
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_IO"] }

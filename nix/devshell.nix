@@ -225,7 +225,8 @@
       hooksPackages = [
         pkgs.git
         pkgs.pre-commit
-      ] ++ config.pre-commit.settings.enabledPackages;
+      ]
+      ++ config.pre-commit.settings.enabledPackages;
 
       # Platform-specific shell hook additions
       exportLinuxEnvVars =
