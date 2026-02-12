@@ -26,6 +26,7 @@ tokio-test = "0.4"
 [target.'cfg(unix)'.dependencies]
 agentfs-core = { workspace = true }
 ah-core = { workspace = true }
+ah-domain-types = { workspace = true }
 ah-logging = { workspace = true }
 ah-recorder = { workspace = true }
 ah-sandbox-macos = { workspace = true }

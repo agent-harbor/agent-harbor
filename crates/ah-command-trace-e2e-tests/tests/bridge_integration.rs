@@ -208,13 +208,10 @@ async fn test_bridge_handles_multiple_commands() {
         #[cfg(windows)]
         {
             let helper = find_test_helper_path();
-            let _output = execute_test_scenario(
-                &socket_path_str,
-                &helper.to_string_lossy(),
-                &["print_pid"],
-            )
-            .await
-            .expect("Failed to execute test scenario");
+            let _output =
+                execute_test_scenario(&socket_path_str, &helper.to_string_lossy(), &["print_pid"])
+                    .await
+                    .expect("Failed to execute test scenario");
         }
 
         #[cfg(not(windows))]

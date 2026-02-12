@@ -29,9 +29,7 @@ fn chunk_contains(requests: &[Request], needle: &str) -> bool {
 fn has_command_start_executable(requests: &[Request], needle: &str) -> bool {
     requests.iter().any(|r| {
         if let Request::CommandStart(start) = r {
-            String::from_utf8_lossy(&start.executable)
-                .to_lowercase()
-                .contains(needle)
+            String::from_utf8_lossy(&start.executable).to_lowercase().contains(needle)
         } else {
             false
         }

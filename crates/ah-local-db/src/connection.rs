@@ -357,35 +357,6 @@ pub struct Database {
 }
 
 impl Database {
-    /// Detect the current git worktree root, if any.
-    ///
-    /// Returns the absolute path to the git worktree root directory,
-    /// or None if not in a git repository.
-    fn detect_git_worktree_root() -> Option<PathBuf> {
-        std::process::Command::new("git")
-            .args(["rev-parse", "--show-toplevel"])
-            .output()
-            .ok()
-            .filter(|output| output.status.success())
-            .and_then(|output| {
-                String::from_utf8(output.stdout).ok().map(|s| PathBuf::from(s.trim()))
-            })
-    }
-
-    /// Generate a short hash from a path for use in directory names.
-    ///
-    /// Uses a simple hash to create a compact, filesystem-safe identifier.
-    fn path_hash(path: &Path) -> String {
-        use std::collections::hash_map::DefaultHasher;
-        use std::hash::{Hash, Hasher};
-
-        let mut hasher = DefaultHasher::new();
-        path.hash(&mut hasher);
-        let hash = hasher.finish();
-        // Use first 8 hex chars for a reasonably unique but compact identifier
-        format!("{:08x}", hash as u32)
-    }
-
     /// Get the default agent-harbor base directory based on AH_HOME environment variable or platform defaults.
     ///
     /// This returns the base directory where agent-harbor stores its data files.
@@ -396,9 +367,9 @@ impl Database {
     ///    - macOS: `~/Library/Application Support/agent-harbor/`
     ///    - Windows: `%LOCALAPPDATA%\agent-harbor/`
     ///
-    /// When running inside a git worktree, appends a worktree-specific suffix
-    /// to ensure database isolation between worktrees. This prevents schema
-    /// migration conflicts when multiple worktrees have different database versions.
+    /// In dev mode (`AH_DEV_MODE=1`), appends a worktree-specific suffix to ensure
+    /// database isolation between worktrees. This prevents schema migration conflicts
+    /// when multiple worktrees have different database versions.
     pub fn default_base_dir() -> crate::Result<PathBuf> {
         // Check AH_HOME first - if set, use it directly without worktree isolation
         // (assumes the user knows what they're doing with explicit configuration)
@@ -409,10 +380,9 @@ impl Database {
         // Get platform-specific base directory
         let base_dir = Self::platform_base_dir()?;
 
-        // Check if we're in a git worktree and add isolation suffix if so
-        if let Some(worktree_root) = Self::detect_git_worktree_root() {
-            let hash = Self::path_hash(&worktree_root);
-            Ok(base_dir.join(format!("worktree-{}", hash)))
+        // In dev mode, add worktree isolation suffix
+        if let Some(suffix) = ah_domain_types::get_worktree_suffix() {
+            Ok(base_dir.join(suffix))
         } else {
             Ok(base_dir)
         }
