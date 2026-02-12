@@ -3611,4 +3611,612 @@ mod tests {
         assert_eq!(card.task.state, TaskState::Completed);
         assert!(matches!(card.card_type, TaskCardType::Completed { .. }));
     }
+
+    // -----------------------------------------------------------------------
+    // Arena state machine edge case tests
+    // -----------------------------------------------------------------------
+
+    /// Right side wins (mirrors the left-wins tests for symmetry).
+    #[test]
+    fn arena_keep_right_side_wins() {
+        let mut card = make_test_arena_card();
+        let settings = Settings::default();
+
+        card.process_task_event_for_session(
+            "session-left",
+            status_event(TaskState::Running),
+            &settings,
+        );
+        card.process_task_event_for_session(
+            "session-right",
+            status_event(TaskState::Running),
+            &settings,
+        );
+
+        // Keep right → left is loser.
+        card.mark_arena_winner(ArenaSide::Right);
+
+        // Loser (left) gets cancelled.
+        card.process_task_event_for_session(
+            "session-left",
+            status_event(TaskState::Cancelled),
+            &settings,
+        );
+
+        // Arena should collapse, winner state preserved.
+        assert!(card.arena.is_none(), "arena should collapse");
+        assert_eq!(card.task.state, TaskState::Running);
+        assert_eq!(
+            card.collapsed_winner_session_id.as_deref(),
+            Some("session-right"),
+            "right side winner session_id recorded"
+        );
+    }
+
+    /// Both sides complete before keep is called — keep the left side.
+    /// The card should show Completed (winner's terminal state).
+    #[test]
+    fn arena_both_sides_complete_before_keep() {
+        let mut card = make_test_arena_card();
+        let settings = Settings::default();
+
+        card.process_task_event_for_session(
+            "session-left",
+            status_event(TaskState::Running),
+            &settings,
+        );
+        card.process_task_event_for_session(
+            "session-right",
+            status_event(TaskState::Running),
+            &settings,
+        );
+
+        // Both complete.
+        card.process_task_event_for_session(
+            "session-left",
+            status_event(TaskState::Completed),
+            &settings,
+        );
+        card.process_task_event_for_session(
+            "session-right",
+            status_event(TaskState::Completed),
+            &settings,
+        );
+
+        // Arena not yet finalized — no winner marked, so no collapse yet.
+        // (The combined_arena_state picks "worst" non-finalized state, so
+        // Completed is correct.)
+        assert!(card.arena.is_some(), "no winner marked yet, arena stays");
+
+        // Now keep left.
+        card.mark_arena_winner(ArenaSide::Left);
+
+        // Loser is already in terminal state → collapse should succeed.
+        let loser_sid = card.try_collapse_arena_to_winner();
+        assert_eq!(loser_sid.as_deref(), Some("session-right"));
+        assert!(card.arena.is_none());
+        assert_eq!(card.task.state, TaskState::Completed);
+        assert!(matches!(card.card_type, TaskCardType::Completed { .. }));
+    }
+
+    /// Mark winner twice on the same side should be idempotent.
+    #[test]
+    fn arena_mark_winner_idempotent() {
+        let mut card = make_test_arena_card();
+        let settings = Settings::default();
+
+        card.process_task_event_for_session(
+            "session-left",
+            status_event(TaskState::Running),
+            &settings,
+        );
+        card.process_task_event_for_session(
+            "session-right",
+            status_event(TaskState::Running),
+            &settings,
+        );
+
+        card.mark_arena_winner(ArenaSide::Left);
+        let arena1 = card.arena.clone();
+
+        card.mark_arena_winner(ArenaSide::Left);
+        let arena2 = card.arena.clone();
+
+        assert_eq!(arena1, arena2, "double mark_winner should be idempotent");
+    }
+
+    /// Loser goes through Stopping → Stopped (multi-step shutdown).
+    #[test]
+    fn arena_loser_multi_step_shutdown() {
+        let mut card = make_test_arena_card();
+        let settings = Settings::default();
+
+        card.process_task_event_for_session(
+            "session-left",
+            status_event(TaskState::Running),
+            &settings,
+        );
+        card.process_task_event_for_session(
+            "session-right",
+            status_event(TaskState::Running),
+            &settings,
+        );
+
+        card.mark_arena_winner(ArenaSide::Left);
+
+        // Loser transitions: Running → Stopping.
+        card.process_task_event_for_session(
+            "session-right",
+            status_event(TaskState::Stopping),
+            &settings,
+        );
+        assert!(
+            card.arena.is_some(),
+            "Stopping is not terminal, no collapse yet"
+        );
+        assert_eq!(
+            card.task.state,
+            TaskState::Running,
+            "winner state should be reflected"
+        );
+
+        // Loser transitions: Stopping → Stopped.
+        card.process_task_event_for_session(
+            "session-right",
+            status_event(TaskState::Stopped),
+            &settings,
+        );
+        assert!(
+            card.arena.is_none(),
+            "Stopped is terminal, should collapse now"
+        );
+        assert_eq!(card.task.state, TaskState::Running);
+    }
+
+    /// After collapse, late loser Failed event should be ignored.
+    #[test]
+    fn post_collapse_loser_failed_event_is_ignored() {
+        let mut card = make_test_arena_card();
+        let settings = Settings::default();
+
+        card.process_task_event_for_session(
+            "session-left",
+            status_event(TaskState::Running),
+            &settings,
+        );
+        card.process_task_event_for_session(
+            "session-right",
+            status_event(TaskState::Running),
+            &settings,
+        );
+        card.mark_arena_winner(ArenaSide::Left);
+        card.process_task_event_for_session(
+            "session-right",
+            status_event(TaskState::Stopped),
+            &settings,
+        );
+        assert!(card.arena.is_none());
+
+        // Late loser Failed event — must be ignored.
+        card.process_task_event_for_session(
+            "session-right",
+            status_event(TaskState::Failed),
+            &settings,
+        );
+        assert_eq!(
+            card.task.state,
+            TaskState::Running,
+            "loser's late Failed must not corrupt winner state"
+        );
+    }
+
+    /// After collapse, late loser Thought event should not accumulate tokens.
+    #[test]
+    fn post_collapse_loser_thought_event_is_ignored() {
+        let mut card = make_test_arena_card();
+        let settings = Settings::default();
+
+        card.process_task_event_for_session(
+            "session-left",
+            status_event(TaskState::Running),
+            &settings,
+        );
+        card.process_task_event_for_session(
+            "session-right",
+            status_event(TaskState::Running),
+            &settings,
+        );
+        card.mark_arena_winner(ArenaSide::Left);
+        card.process_task_event_for_session(
+            "session-right",
+            status_event(TaskState::Cancelled),
+            &settings,
+        );
+        assert!(card.arena.is_none());
+
+        let tokens_before = card.estimated_output_tokens;
+
+        // Late loser Thought — should be silently dropped.
+        card.process_task_event_for_session(
+            "session-right",
+            thought_event("loser still thinking"),
+            &settings,
+        );
+        assert_eq!(
+            card.estimated_output_tokens, tokens_before,
+            "loser's late Thought must not add output tokens"
+        );
+    }
+
+    /// After collapse, late loser UserInput event should not accumulate tokens.
+    #[test]
+    fn post_collapse_loser_user_input_event_is_ignored() {
+        let mut card = make_test_arena_card();
+        let settings = Settings::default();
+
+        card.process_task_event_for_session(
+            "session-left",
+            status_event(TaskState::Running),
+            &settings,
+        );
+        card.process_task_event_for_session(
+            "session-right",
+            status_event(TaskState::Running),
+            &settings,
+        );
+        card.mark_arena_winner(ArenaSide::Left);
+        card.process_task_event_for_session(
+            "session-right",
+            status_event(TaskState::Cancelled),
+            &settings,
+        );
+        assert!(card.arena.is_none());
+
+        let tokens_before = card.estimated_input_tokens;
+
+        // Late loser UserInput — should be silently dropped.
+        card.process_task_event_for_session(
+            "session-right",
+            user_input_event("stale reprompt from loser"),
+            &settings,
+        );
+        assert_eq!(
+            card.estimated_input_tokens, tokens_before,
+            "loser's late UserInput must not add input tokens"
+        );
+    }
+
+    /// Reprompt (Paused→Running) on arena side should work before finalization.
+    #[test]
+    fn arena_reprompt_before_finalization_clears_stopped_at() {
+        let mut card = make_test_arena_card();
+        let settings = Settings::default();
+        let t0 = Utc::now();
+        let t1 = t0 + chrono::Duration::seconds(10);
+        let t2 = t0 + chrono::Duration::seconds(20);
+
+        card.process_task_event_for_session(
+            "session-left",
+            status_event_at(TaskState::Running, t0),
+            &settings,
+        );
+        card.process_task_event_for_session(
+            "session-right",
+            status_event_at(TaskState::Running, t0),
+            &settings,
+        );
+
+        // Left side stops.
+        card.process_task_event_for_session(
+            "session-left",
+            status_event_at(TaskState::Stopped, t1),
+            &settings,
+        );
+        let arena = card.arena.as_ref().unwrap();
+        assert_eq!(arena.left.stopped_at, Some(t1));
+
+        // Left side resumes (reprompt).
+        card.process_task_event_for_session(
+            "session-left",
+            status_event_at(TaskState::Running, t2),
+            &settings,
+        );
+        let arena = card.arena.as_ref().unwrap();
+        assert!(
+            arena.left.stopped_at.is_none(),
+            "reprompt should clear stopped_at"
+        );
+        assert_eq!(
+            arena.left.started_at,
+            Some(t0),
+            "started_at should not change on reprompt"
+        );
+    }
+
+    /// Winner's state transitions after collapse should work normally.
+    /// Specifically: Running → Paused → Running (reprompt) → Completed.
+    #[test]
+    fn post_collapse_winner_full_lifecycle() {
+        let mut card = make_test_arena_card();
+        let settings = Settings::default();
+
+        card.process_task_event_for_session(
+            "session-left",
+            status_event(TaskState::Running),
+            &settings,
+        );
+        card.process_task_event_for_session(
+            "session-right",
+            status_event(TaskState::Running),
+            &settings,
+        );
+        card.mark_arena_winner(ArenaSide::Left);
+        card.process_task_event_for_session(
+            "session-right",
+            status_event(TaskState::Cancelled),
+            &settings,
+        );
+        assert!(card.arena.is_none());
+
+        // Winner pauses.
+        card.process_task_event_for_session(
+            "session-left",
+            status_event(TaskState::Paused),
+            &settings,
+        );
+        assert_eq!(card.task.state, TaskState::Paused);
+
+        // Winner receives reprompt via UserInput — should auto-resume.
+        card.process_task_event_for_session(
+            "session-left",
+            user_input_event("continue with fixes"),
+            &settings,
+        );
+        assert_eq!(
+            card.task.state,
+            TaskState::Running,
+            "UserInput should auto-resume from Paused"
+        );
+
+        // Winner completes.
+        card.process_task_event_for_session(
+            "session-left",
+            status_event(TaskState::Completed),
+            &settings,
+        );
+        assert_eq!(card.task.state, TaskState::Completed);
+        assert!(matches!(card.card_type, TaskCardType::Completed { .. }));
+    }
+
+    /// Collapse with right-side winner — verify tokens and timing are correct.
+    #[test]
+    fn arena_collapse_right_winner_preserves_metrics() {
+        let mut card = make_test_arena_card();
+        let settings = Settings::default();
+        let t0 = Utc::now();
+        let t1 = t0 + chrono::Duration::seconds(3);
+
+        card.process_task_event_for_session(
+            "session-left",
+            status_event_at(TaskState::Running, t0),
+            &settings,
+        );
+        card.process_task_event_for_session(
+            "session-right",
+            status_event_at(TaskState::Running, t1),
+            &settings,
+        );
+
+        // Right side generates output tokens.
+        card.process_task_event_for_session(
+            "session-right",
+            log_event(&"r".repeat(200)),
+            &settings,
+        );
+        // Left side generates different tokens (should be discarded on collapse).
+        card.process_task_event_for_session(
+            "session-left",
+            log_event(&"l".repeat(800)),
+            &settings,
+        );
+
+        // Keep right.
+        card.mark_arena_winner(ArenaSide::Right);
+        card.process_task_event_for_session(
+            "session-left",
+            status_event(TaskState::Cancelled),
+            &settings,
+        );
+
+        assert!(card.arena.is_none());
+        assert_eq!(card.started_at, Some(t1), "right's start time preserved");
+        // Right had 200 bytes / 4 = 50 output tokens.
+        assert_eq!(card.estimated_output_tokens, 50);
+    }
+
+    /// Verify that no winner marked + no terminal state = no collapse.
+    #[test]
+    fn arena_no_collapse_without_winner() {
+        let mut card = make_test_arena_card();
+        let settings = Settings::default();
+
+        card.process_task_event_for_session(
+            "session-left",
+            status_event(TaskState::Running),
+            &settings,
+        );
+        card.process_task_event_for_session(
+            "session-right",
+            status_event(TaskState::Running),
+            &settings,
+        );
+
+        // Right side stops — but no winner was marked.
+        card.process_task_event_for_session(
+            "session-right",
+            status_event(TaskState::Stopped),
+            &settings,
+        );
+
+        // Arena should still be present (no winner = no collapse).
+        assert!(
+            card.arena.is_some(),
+            "no winner marked, arena should not collapse"
+        );
+    }
+
+    /// Arena with loser reaching Failed (not Cancelled/Stopped) should collapse.
+    #[test]
+    fn arena_collapse_on_loser_failed() {
+        let mut card = make_test_arena_card();
+        let settings = Settings::default();
+
+        card.process_task_event_for_session(
+            "session-left",
+            status_event(TaskState::Running),
+            &settings,
+        );
+        card.process_task_event_for_session(
+            "session-right",
+            status_event(TaskState::Running),
+            &settings,
+        );
+
+        card.mark_arena_winner(ArenaSide::Left);
+
+        // Loser fails (rather than being cancelled/stopped).
+        card.process_task_event_for_session(
+            "session-right",
+            status_event(TaskState::Failed),
+            &settings,
+        );
+
+        assert!(card.arena.is_none(), "Failed is terminal, should collapse");
+        assert_eq!(
+            card.task.state,
+            TaskState::Running,
+            "winner still running"
+        );
+    }
+
+    /// Arena with loser reaching Completed (unusual but possible) should collapse.
+    #[test]
+    fn arena_collapse_on_loser_completed() {
+        let mut card = make_test_arena_card();
+        let settings = Settings::default();
+
+        card.process_task_event_for_session(
+            "session-left",
+            status_event(TaskState::Running),
+            &settings,
+        );
+        card.process_task_event_for_session(
+            "session-right",
+            status_event(TaskState::Running),
+            &settings,
+        );
+
+        card.mark_arena_winner(ArenaSide::Left);
+
+        // Loser completes (e.g. agent finished before the cancel propagated).
+        card.process_task_event_for_session(
+            "session-right",
+            status_event(TaskState::Completed),
+            &settings,
+        );
+
+        assert!(card.arena.is_none(), "Completed is terminal, should collapse");
+        assert_eq!(card.task.state, TaskState::Running, "winner still running");
+    }
+
+    /// Both arena sides receive rapid interleaved events without finalization.
+    /// The card state should always reflect combined_arena_state.
+    #[test]
+    fn arena_rapid_interleaved_events_no_finalization() {
+        let mut card = make_test_arena_card();
+        let settings = Settings::default();
+
+        // Alternate events on both sides rapidly.
+        let events = vec![
+            ("session-left", status_event(TaskState::Running)),
+            ("session-right", status_event(TaskState::Running)),
+            ("session-left", log_event("left thinking...")),
+            ("session-right", log_event("right thinking...")),
+            ("session-left", thought_event("left reasoning")),
+            ("session-right", thought_event("right reasoning")),
+            ("session-left", log_event("left editing file")),
+            ("session-right", log_event("right editing file")),
+            (
+                "session-left",
+                status_event(TaskState::Pausing),
+            ),
+            ("session-right", log_event("right still going")),
+            (
+                "session-left",
+                status_event(TaskState::Paused),
+            ),
+        ];
+
+        for (sid, event) in events {
+            card.process_task_event_for_session(sid, event, &settings);
+        }
+
+        assert!(card.arena.is_some(), "arena should still be active");
+
+        let arena = card.arena.as_ref().unwrap();
+        assert_eq!(arena.left.state, TaskState::Paused);
+        assert_eq!(arena.right.state, TaskState::Running);
+
+        // Both sides should have accumulated output tokens.
+        assert!(arena.left.estimated_output_tokens > 0);
+        assert!(arena.right.estimated_output_tokens > 0);
+
+        // Both sides should have recent output lines.
+        assert!(!arena.left.recent_output.is_empty());
+        assert!(!arena.right.recent_output.is_empty());
+    }
+
+    /// Token accumulation should be independent per arena side.
+    #[test]
+    fn arena_token_accumulation_per_side() {
+        let mut card = make_test_arena_card();
+        let settings = Settings::default();
+
+        card.process_task_event_for_session(
+            "session-left",
+            status_event(TaskState::Running),
+            &settings,
+        );
+        card.process_task_event_for_session(
+            "session-right",
+            status_event(TaskState::Running),
+            &settings,
+        );
+
+        // Left gets 100 bytes of log → 25 output tokens.
+        card.process_task_event_for_session(
+            "session-left",
+            log_event(&"a".repeat(100)),
+            &settings,
+        );
+        // Right gets 400 bytes of log → 100 output tokens.
+        card.process_task_event_for_session(
+            "session-right",
+            log_event(&"b".repeat(400)),
+            &settings,
+        );
+
+        // Left gets tool result → input tokens.
+        card.process_task_event_for_session(
+            "session-left",
+            tool_result_event(&"x".repeat(200)),
+            &settings,
+        );
+
+        let arena = card.arena.as_ref().unwrap();
+        assert_eq!(arena.left.estimated_output_tokens, 25);
+        assert_eq!(arena.right.estimated_output_tokens, 100);
+        assert_eq!(arena.left.estimated_input_tokens, 50);
+        assert_eq!(arena.right.estimated_input_tokens, 0);
+    }
 }
