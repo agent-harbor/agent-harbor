@@ -351,3 +351,14 @@ vt100 = { git = "https://github.com/blocksense-network/vt100-rust", branch = "ag
 lto = "thin"
 codegen-units = 1
 panic = "abort"
+
+# Profiling profile: release-level optimization with debug symbols retained.
+# Use for flamegraph generation and perf analysis where inlined/optimized code
+# is required but symbol resolution needs to work.
+#
+# Usage: cargo build --profile profiling -p ah-tui --bench render_benchmarks
+# Or:    cargo flamegraph --profile profiling --bench render_benchmarks
+[profile.profiling]
+inherits = "release"
+debug = true
+strip = false
