@@ -109,6 +109,7 @@ fn make_active_task_cards(count: usize) -> Vec<Arc<Mutex<TaskExecutionViewModel>
                 stopped_at: None,
                 estimated_input_tokens: 0,
                 estimated_output_tokens: 0,
+                collapsed_winner_session_id: None,
             }))
         })
         .collect()
@@ -191,6 +192,7 @@ fn make_arena_task_card(task_id: &str) -> Arc<Mutex<TaskExecutionViewModel>> {
         stopped_at: None,
         estimated_input_tokens: 0,
         estimated_output_tokens: 0,
+        collapsed_winner_session_id: None,
     }))
 }
 

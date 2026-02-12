@@ -1557,6 +1557,7 @@ proptest! {
                 stopped_at: None,
                 estimated_input_tokens: 0,
                 estimated_output_tokens: 0,
+                collapsed_winner_session_id: None,
             },
         ))];
         vm.change_focus(DashboardFocusState::ExistingTask(0));

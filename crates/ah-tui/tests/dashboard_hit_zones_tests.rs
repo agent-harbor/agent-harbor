@@ -86,6 +86,7 @@ fn make_task_vm_with_state(id: &str, state: TaskState) -> TaskExecutionViewModel
         stopped_at: None,
         estimated_input_tokens: 0,
         estimated_output_tokens: 0,
+        collapsed_winner_session_id: None,
     }
 }
 
@@ -150,6 +151,7 @@ fn make_arena_task_vm(id: &str) -> TaskExecutionViewModel {
         stopped_at: None,
         estimated_input_tokens: 0,
         estimated_output_tokens: 0,
+        collapsed_winner_session_id: None,
     }
 }
 

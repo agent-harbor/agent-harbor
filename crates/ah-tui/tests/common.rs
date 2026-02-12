@@ -402,6 +402,7 @@ pub fn make_minimal_task_cards(count: usize) -> Vec<Arc<Mutex<TaskExecutionViewM
                 stopped_at: None,
                 estimated_input_tokens: 0,
                 estimated_output_tokens: 0,
+                collapsed_winner_session_id: None,
             }))
         })
         .collect()
@@ -508,6 +509,7 @@ pub fn make_task_cards_with_activity(
                 stopped_at: None,
                 estimated_input_tokens: 0,
                 estimated_output_tokens: 0,
+                collapsed_winner_session_id: None,
             }))
         })
         .collect()
