@@ -345,6 +345,7 @@ mod tests {
             stopped_at: None,
             estimated_input_tokens: 0,
             estimated_output_tokens: 0,
+            collapsed_winner_session_id: None,
         };
 
         vm.task_cards = vec![Arc::new(Mutex::new(task_vm))];

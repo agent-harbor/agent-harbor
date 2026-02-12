@@ -322,6 +322,7 @@ mod keyboard {
                 stopped_at: None,
                 estimated_input_tokens: 0,
                 estimated_output_tokens: 0,
+                collapsed_winner_session_id: None,
             },
         )));
 
@@ -403,6 +404,7 @@ mod keyboard {
                 stopped_at: None,
                 estimated_input_tokens: 0,
                 estimated_output_tokens: 0,
+                collapsed_winner_session_id: None,
             },
         )));
 
@@ -1016,6 +1018,7 @@ mod keyboard {
                 stopped_at: None,
                 estimated_input_tokens: 0,
                 estimated_output_tokens: 0,
+                collapsed_winner_session_id: None,
             },
         )));
 
@@ -1243,6 +1246,7 @@ mod keyboard {
                 stopped_at: None,
                 estimated_input_tokens: 0,
                 estimated_output_tokens: 0,
+                collapsed_winner_session_id: None,
             },
         )));
 
@@ -2132,6 +2136,7 @@ mod mouse {
                 stopped_at: None,
                 estimated_input_tokens: 0,
                 estimated_output_tokens: 0,
+                collapsed_winner_session_id: None,
             },
         )));
 
@@ -2612,6 +2617,7 @@ mod mouse {
                 stopped_at: None,
                 estimated_input_tokens: 0,
                 estimated_output_tokens: 0,
+                collapsed_winner_session_id: None,
             },
         )));
 
@@ -2701,6 +2707,7 @@ mod mouse {
                 stopped_at: None,
                 estimated_input_tokens: 0,
                 estimated_output_tokens: 0,
+                collapsed_winner_session_id: None,
             },
         )));
         vm.update(Msg::TaskSessionsUpdated {
@@ -2898,6 +2905,7 @@ esac
                 stopped_at: None,
                 estimated_input_tokens: 0,
                 estimated_output_tokens: 0,
+                collapsed_winner_session_id: None,
             },
         )));
 
@@ -4144,6 +4152,7 @@ esac
                 stopped_at: None,
                 estimated_input_tokens: 0,
                 estimated_output_tokens: 0,
+                collapsed_winner_session_id: None,
             },
         )));
     }
