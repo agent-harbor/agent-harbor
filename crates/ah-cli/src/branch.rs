@@ -102,6 +102,10 @@ pub struct ListArgs {
     /// Sort by field (name, date, state)
     #[arg(long, default_value = "name")]
     pub sort: String,
+
+    /// Compact output (no borders, minimal columns)
+    #[arg(long)]
+    pub compact: bool,
 }
 
 /// Arguments for `ah repo branch show`
@@ -326,7 +330,7 @@ async fn list_branches(vcs_repo: &VcsRepo, args: &ListArgs, json_output: bool) -
     if json_output {
         print_branches_json(&branches)?;
     } else {
-        print_branches_table(&branches)?;
+        print_branches_table(&branches, args.compact)?;
     }
 
     Ok(())
@@ -369,19 +373,23 @@ fn print_branches_json(branches: &[VcsBranchInfo]) -> Result<()> {
 /// This function uses GridTable to render a properly formatted table with row
 /// and column separators that adapts to the current terminal width, ensuring
 /// columns are never truncated in the middle of content.
-fn print_branches_table(branches: &[VcsBranchInfo]) -> Result<()> {
+fn print_branches_table(branches: &[VcsBranchInfo], compact: bool) -> Result<()> {
     if branches.is_empty() {
         println!("No branches found.");
         return Ok(());
     }
 
     // Build the grid table with headers
-    let mut table = GridTable::new().title("Branches").headers(vec![
-        "Branch",
-        "State",
-        "Ahead/Behind",
-        "Last Commit",
-    ]);
+    let mut table = if compact {
+        GridTable::new().compact(true).headers(vec!["Branch", "State"])
+    } else {
+        GridTable::new().title("Branches").headers(vec![
+            "Branch",
+            "State",
+            "Ahead/Behind",
+            "Last Commit",
+        ])
+    };
 
     // Build data rows
     for branch in branches {
@@ -389,8 +397,6 @@ fn print_branches_table(branches: &[VcsBranchInfo]) -> Result<()> {
         let name = format_branch_name_plain(branch);
         let state_str = format_branch_state_plain(&branch.state);
         let state_style = get_branch_state_style(&branch.state);
-        let ahead_behind = branch.ahead_behind_display().unwrap_or_else(|| "-".to_string());
-        let last_commit = format_relative_time(branch.tip_commit_time);
 
         // Combine icon with state
         let state_with_icon = format!("{} {}", icon, state_str);
@@ -402,12 +408,22 @@ fn print_branches_table(branches: &[VcsBranchInfo]) -> Result<()> {
             Style::default()
         };
 
-        table = table.row(vec![
-            StyledCell::styled(name, name_style),
-            StyledCell::styled(state_with_icon, state_style),
-            StyledCell::new(ahead_behind),
-            StyledCell::new(last_commit),
-        ]);
+        if compact {
+            table = table.row(vec![
+                StyledCell::styled(name, name_style),
+                StyledCell::styled(state_with_icon, state_style),
+            ]);
+        } else {
+            let ahead_behind = branch.ahead_behind_display().unwrap_or_else(|| "-".to_string());
+            let last_commit = format_relative_time(branch.tip_commit_time);
+
+            table = table.row(vec![
+                StyledCell::styled(name, name_style),
+                StyledCell::styled(state_with_icon, state_style),
+                StyledCell::new(ahead_behind),
+                StyledCell::new(last_commit),
+            ]);
+        }
     }
 
     print!("{}", table.render());
