@@ -705,23 +705,28 @@ fn render_tasks_grid(
 /// columns each, so a naïve `chars().count()` check would undercount and
 /// allow content to overflow the intended cell width.
 ///
+/// Returns `Cow::Borrowed` when the text already fits (zero allocation),
+/// or `Cow::Owned` when truncation is needed.
+///
 /// When truncation is needed the last visible position is replaced with `…`
 /// (1 column wide).
-fn truncate_to_width(text: &str, max_width: usize) -> String {
+fn truncate_to_width(text: &str, max_width: usize) -> std::borrow::Cow<'_, str> {
+    use std::borrow::Cow;
     use unicode_width::UnicodeWidthChar;
 
     if max_width == 0 {
-        return String::new();
+        return Cow::Borrowed("");
     }
 
     // Fast path: measure the full string's display width first.
     let total_width: usize = text.chars().map(|ch| ch.width().unwrap_or(0)).sum();
     if total_width <= max_width {
-        return text.to_string();
+        // Text fits — borrow without allocating.
+        return Cow::Borrowed(text);
     }
 
     if max_width <= 1 {
-        return "…".to_string();
+        return Cow::Owned("…".to_string());
     }
 
     // Reserve 1 column for the ellipsis character.
@@ -737,7 +742,7 @@ fn truncate_to_width(text: &str, max_width: usize) -> String {
         used += w;
     }
     out.push('…');
-    out
+    Cow::Owned(out)
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -1558,7 +1563,7 @@ fn render_filter_bar(
     area: Rect,
     view_model: &ViewModel,
     theme: &Theme,
-    _cache: &mut ViewCache,
+    cache: &mut ViewCache,
     hit_registry: &mut HitTestRegistry<MouseAction>,
 ) {
     let repo_label = "Repo: All".to_string(); // TODO: bind to view_model
@@ -1627,24 +1632,32 @@ fn render_filter_bar(
     let label_text = " Existing Tasks ";
     let sep_width = left_space.saturating_sub(label_text.len() + 2 + 2); // +2 for leading ──
 
+    // Pre-populate the border/space cache for all widths used below.
+    // After this, get_border()/get_spaces() are zero-alloc lookups.
+    let space_between = sep_width.saturating_sub(2);
+    cache.ensure_strings(
+        &[label_text.len(), repo_w, status_w, creator_w, sep_width.saturating_sub(2)],
+        &[space_between],
+    );
+
     // Line 0: top caps for "Existing Tasks" box and filter boxes
     // "Existing Tasks" box starts at position 2, filter boxes align with line 1
-    let label_box_top = format!("╭{}╮", "─".repeat(label_text.len()));
+    let label_box_top = format!("╭{}╮", cache.get_border(label_text.len()));
     // Filter boxes in line 1 start at: 2 + 1 + 17 + 1 + (sep_width - 2) + 1 = 20 + sep_width
-    let space_between = sep_width.saturating_sub(2);
     let top_line = format!(
         "  {}{}╭{}┬{}┬{}╮",
         label_box_top,
-        " ".repeat(space_between),
-        "─".repeat(repo_w),
-        "─".repeat(status_w),
-        "─".repeat(creator_w)
+        cache.get_spaces(space_between),
+        cache.get_border(repo_w),
+        cache.get_border(status_w),
+        cache.get_border(creator_w)
     );
 
     // Line 1: separator with "Existing Tasks" label on left, filter boxes on right
     // Left side: separator starts at edge, then "Existing Tasks" label (aligned with title box)
     // With CARD_HORIZONTAL_PADDING = 0, cards start at position 0: ╭─┤ Title
     // So we want: ──┤ Existing Tasks ├─ to align the ┤ at position 2 (after ──)
+    let mid_sep = cache.get_border(sep_width.saturating_sub(2)).into_owned();
     let line1_spans = vec![
         Span::styled("──", border_style), // Leading separator (2 chars)
         Span::styled("┤", border_style),
@@ -1654,7 +1667,7 @@ fn render_filter_bar(
         ),
         Span::styled("├", border_style),
         // Middle: separator to filters (shortened to make room for trailing separator)
-        Span::styled("─".repeat(sep_width.saturating_sub(2)), border_style), // -2 to make room for trailing separator
+        Span::styled(mid_sep, border_style), // -2 to make room for trailing separator
         // Right side: filter boxes with proper separators
         Span::styled("┤", border_style),
         repo_span,
@@ -1668,14 +1681,14 @@ fn render_filter_bar(
     ];
 
     // Line 2: bottom caps for "Existing Tasks" box and filter boxes
-    let label_box_bottom = format!("╰{}╯", "─".repeat(label_text.len()));
+    let label_box_bottom = format!("╰{}╯", cache.get_border(label_text.len()));
     let bottom_line = format!(
         "  {}{}╰{}┴{}┴{}╯",
         label_box_bottom,
-        " ".repeat(space_between),
-        "─".repeat(repo_w),
-        "─".repeat(status_w),
-        "─".repeat(creator_w)
+        cache.get_spaces(space_between),
+        cache.get_border(repo_w),
+        cache.get_border(status_w),
+        cache.get_border(creator_w)
     );
 
     // Build the lines based on control variables

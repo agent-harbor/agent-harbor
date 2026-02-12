@@ -84,7 +84,11 @@ pub mod title_box; // Shared floating title boxes
 pub use dashboard_view::render;
 pub use hit_test::{HitMatch, HitTestRegistry, HitZone};
 
-/// Cache for view-related computations and state
+/// Cache for view-related computations and state.
+///
+/// Includes pre-computed repeated strings (`"─" * width`, `" " * width`) that
+/// are used extensively during rendering. The first frame populates the cache;
+/// subsequent frames are zero-cost HashMap lookups.
 pub struct ViewCache {
     // Image rendering state
     pub picker: Option<ratatui_image::picker::Picker>,
@@ -93,6 +97,11 @@ pub struct ViewCache {
     // Cached computed strings - only recompute if inputs changed
     last_separator_width: Option<u16>,
     cached_separator: Option<String>,
+
+    // Pre-computed repeated-character strings keyed by width.
+    // Eliminates per-frame allocations from `"─".repeat(n)` / `" ".repeat(n)`.
+    border_strings: std::collections::HashMap<usize, String>,
+    space_strings: std::collections::HashMap<usize, String>,
 
     // Cursor management state - track focused textarea and current cursor style
     focused_textarea_rect: Option<ratatui::layout::Rect>,
@@ -106,6 +115,8 @@ impl ViewCache {
             logo_protocol: None,
             last_separator_width: None,
             cached_separator: None,
+            border_strings: std::collections::HashMap::new(),
+            space_strings: std::collections::HashMap::new(),
             focused_textarea_rect: None,
             current_cursor_style: None,
         }
@@ -118,6 +129,67 @@ impl ViewCache {
             self.last_separator_width = Some(width);
         }
         self.cached_separator.as_ref().unwrap()
+    }
+
+    /// Get a cached horizontal border string (`"─" * width`).
+    ///
+    /// The first call for a given width allocates and caches the string;
+    /// subsequent calls are a HashMap lookup — zero allocation.
+    pub fn horizontal_border(&mut self, width: usize) -> &str {
+        self.border_strings
+            .entry(width)
+            .or_insert_with(|| "─".repeat(width))
+    }
+
+    /// Get a cached space string (`" " * width`).
+    ///
+    /// The first call for a given width allocates and caches the string;
+    /// subsequent calls are a HashMap lookup — zero allocation.
+    pub fn spaces(&mut self, width: usize) -> &str {
+        self.space_strings
+            .entry(width)
+            .or_insert_with(|| " ".repeat(width))
+    }
+
+    /// Pre-populate border and space caches for a set of widths.
+    ///
+    /// Call this once at the start of a render pass with all widths that
+    /// will be needed. After this, `get_border()` / `get_spaces()` return
+    /// `&str` without requiring `&mut self`, enabling multiple references
+    /// in a single expression (e.g. inside `format!()`).
+    pub fn ensure_strings(&mut self, border_widths: &[usize], space_widths: &[usize]) {
+        for &w in border_widths {
+            self.border_strings
+                .entry(w)
+                .or_insert_with(|| "─".repeat(w));
+        }
+        for &w in space_widths {
+            self.space_strings
+                .entry(w)
+                .or_insert_with(|| " ".repeat(w));
+        }
+    }
+
+    /// Get a previously-cached border string (immutable borrow).
+    ///
+    /// Returns the cached string or falls back to a fresh allocation.
+    /// Prefer calling `ensure_strings()` first to guarantee cache hits.
+    pub fn get_border(&self, width: usize) -> std::borrow::Cow<'_, str> {
+        match self.border_strings.get(&width) {
+            Some(s) => std::borrow::Cow::Borrowed(s.as_str()),
+            None => std::borrow::Cow::Owned("─".repeat(width)),
+        }
+    }
+
+    /// Get a previously-cached space string (immutable borrow).
+    ///
+    /// Returns the cached string or falls back to a fresh allocation.
+    /// Prefer calling `ensure_strings()` first to guarantee cache hits.
+    pub fn get_spaces(&self, width: usize) -> std::borrow::Cow<'_, str> {
+        match self.space_strings.get(&width) {
+            Some(s) => std::borrow::Cow::Borrowed(s.as_str()),
+            None => std::borrow::Cow::Owned(" ".repeat(width)),
+        }
     }
 
     /// Update the focused textarea rect for cursor positioning

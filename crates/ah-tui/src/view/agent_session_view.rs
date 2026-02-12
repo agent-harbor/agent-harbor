@@ -978,8 +978,13 @@ pub fn render_agent_session(
     };
     let hero_idx = vm.activity().len().saturating_sub(1);
     let hero_row = vm.activity().get(hero_idx);
-    let hero_height = hero_row
-        .map(|row| card_height(&format_activity_row(row, theme, false)))
+    // Pre-compute the hero card data once. It is used for both height
+    // measurement (here) and rendering (below), eliminating ~5-10
+    // duplicate String allocations per frame from format_activity_row().
+    let hero_card_data = hero_row.map(|row| format_activity_row(row, theme, false));
+    let hero_height = hero_card_data
+        .as_ref()
+        .map(card_height)
         .unwrap_or(6);
 
     let header_height = 2u16;
@@ -1103,9 +1108,9 @@ pub fn render_agent_session(
         y = y.saturating_add(height + 1);
     }
 
-    // Hero card pinned above instructions
-    if let Some(hero) = hero_row {
-        let data = format_activity_row(hero, theme, false);
+    // Hero card pinned above instructions — use pre-computed hero_card_data
+    // to avoid a second call to format_activity_row().
+    if let Some(data) = hero_card_data {
         let [hero_left, hero_center_raw, hero_right] = split_with_spines(layout[2]);
         render_spine(frame, hero_left, theme);
         render_spine(frame, hero_right, theme);
