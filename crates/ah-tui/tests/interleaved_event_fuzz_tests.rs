@@ -104,6 +104,11 @@ fn make_active_task_cards(count: usize) -> Vec<Arc<Mutex<TaskExecutionViewModel>
                 launch_command: None,
                 focus_element: TaskExecutionFocusState::None,
                 needs_redraw: false,
+                show_logs: false,
+                started_at: None,
+                stopped_at: None,
+                estimated_input_tokens: 0,
+                estimated_output_tokens: 0,
             }))
         })
         .collect()
@@ -181,6 +186,11 @@ fn make_arena_task_card(task_id: &str) -> Arc<Mutex<TaskExecutionViewModel>> {
         launch_command: None,
         focus_element: TaskExecutionFocusState::None,
         needs_redraw: false,
+        show_logs: false,
+        started_at: None,
+        stopped_at: None,
+        estimated_input_tokens: 0,
+        estimated_output_tokens: 0,
     }))
 }
 

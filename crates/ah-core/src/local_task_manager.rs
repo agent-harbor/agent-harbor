@@ -1093,6 +1093,26 @@ fn best_effort_disable_tmux_window_auto_rename(window_id: &str) {
         .status();
 }
 
+/// Sanitize a name for use as a tmux window title.
+///
+/// Replaces characters that tmux disallows or that interfere with tmux
+/// target parsing (`.` and `:`) with underscores, and truncates to 40
+/// characters to keep `Ctrl+B w` listings readable.
+fn sanitize_tmux_window_name(name: &str) -> String {
+    name.chars()
+        .map(|c| if c == '.' || c == ':' { '_' } else { c })
+        .take(40)
+        .collect()
+}
+
+/// Rename a tmux window to a human-readable task title.
+fn best_effort_rename_tmux_window(window_id: &str, name: &str) {
+    let safe_name = sanitize_tmux_window_name(name);
+    let _ = tmux_command()
+        .args(["rename-window", "-t", window_id, &safe_name])
+        .status();
+}
+
 fn best_effort_set_tmux_window_background(window_id: &str) {
     // Some agent CLIs (notably Codex) render background colours only behind drawn characters.
     // When the window background is left as the terminal default, "empty" lines can show up as
@@ -2743,6 +2763,24 @@ where
                     Ok(layout_handle) => {
                         if is_tmux {
                             best_effort_disable_tmux_window_auto_rename(&layout_handle.window_id);
+                            // Rename the window to the human-readable task title so that
+                            // `Ctrl+B w` (tmux window list) shows meaningful descriptions
+                            // instead of generic "ah-task-..." identifiers.
+                            let window_title = params
+                                .title()
+                                .map(|t| {
+                                    // Append short task ID suffix for uniqueness when
+                                    // multiple tasks have similar descriptions.
+                                    let suffix = &session_id[session_id.len().saturating_sub(4)..];
+                                    format!("{} [{}]", t, suffix)
+                                })
+                                .unwrap_or_else(|| {
+                                    format!("ah-task-{}", session_id)
+                                });
+                            best_effort_rename_tmux_window(
+                                &layout_handle.window_id,
+                                &window_title,
+                            );
                             // Keep blank rows visually consistent with rendered rows in agent TUIs.
                             best_effort_set_tmux_window_background(&layout_handle.window_id);
                             best_effort_enable_tmux_window_mouse(&layout_handle.window_id);
@@ -7094,5 +7132,37 @@ mod tests {
         }
 
         let _ = writeln!(log.file, "PASS: no oscillation after fast path Paused");
+    }
+
+    // -----------------------------------------------------------------------
+    // sanitize_tmux_window_name() tests
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn sanitize_tmux_window_name_replaces_dot_and_colon() {
+        assert_eq!(
+            super::sanitize_tmux_window_name("fix.auth:bug"),
+            "fix_auth_bug"
+        );
+    }
+
+    #[test]
+    fn sanitize_tmux_window_name_truncates_to_40_chars() {
+        let long_name = "a".repeat(60);
+        let sanitized = super::sanitize_tmux_window_name(&long_name);
+        assert_eq!(sanitized.len(), 40);
+    }
+
+    #[test]
+    fn sanitize_tmux_window_name_preserves_normal_chars() {
+        assert_eq!(
+            super::sanitize_tmux_window_name("Fix auth bug [a3f2]"),
+            "Fix auth bug [a3f2]"
+        );
+    }
+
+    #[test]
+    fn sanitize_tmux_window_name_empty_input() {
+        assert_eq!(super::sanitize_tmux_window_name(""), "");
     }
 }

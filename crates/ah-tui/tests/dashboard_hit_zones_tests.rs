@@ -81,6 +81,11 @@ fn make_task_vm_with_state(id: &str, state: TaskState) -> TaskExecutionViewModel
         launch_command: None,
         focus_element: ah_tui::view_model::TaskExecutionFocusState::None,
         needs_redraw: false,
+        show_logs: false,
+        started_at: None,
+        stopped_at: None,
+        estimated_input_tokens: 0,
+        estimated_output_tokens: 0,
     }
 }
 
@@ -140,6 +145,11 @@ fn make_arena_task_vm(id: &str) -> TaskExecutionViewModel {
         launch_command: None,
         focus_element: ah_tui::view_model::TaskExecutionFocusState::None,
         needs_redraw: false,
+        show_logs: false,
+        started_at: None,
+        stopped_at: None,
+        estimated_input_tokens: 0,
+        estimated_output_tokens: 0,
     }
 }
 
