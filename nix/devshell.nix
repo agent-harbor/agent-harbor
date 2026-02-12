@@ -59,6 +59,7 @@
         autotoolsBuildDeps
         playwrightTools
         nativeBuildTools
+        profilingTools
         ;
 
       # Yarn plugins

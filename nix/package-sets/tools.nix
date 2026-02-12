@@ -380,6 +380,16 @@
           pkgs.cargo-outdated
           pkgs.cargo-nextest
           pkgs.cargo-insta
+          pkgs.cargo-flamegraph
+        ];
+
+        # Profiling tools for TUI and general Rust performance analysis (Linux-only)
+        # perf requires kernel.perf_event_paranoid <= 1:
+        #   sudo sysctl kernel.perf_event_paranoid=1
+        # See: docs/TUI-Profiling-Guide.md
+        profilingTools = pkgs.lib.optionals isLinux [
+          pkgs.linuxPackages.perf
+          pkgs.samply
         ];
 
         # Autotools for building C projects

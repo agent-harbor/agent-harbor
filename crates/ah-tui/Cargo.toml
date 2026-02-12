@@ -37,6 +37,9 @@ config-core = { workspace = true }
 crossbeam-channel = "0.5"
 crossterm = { workspace = true }
 ctrlc = "3.4"
+# Optional: DHAT heap profiling instrumentation for the dhat_profile binary.
+# Viewable at https://nnethercote.github.io/dh_view/dh_view.html
+dhat = { version = "0.3", optional = true }
 ethereum_ssz = { workspace = true }
 ethereum_ssz_derive = { workspace = true }
 futures = { workspace = true }
@@ -78,10 +81,15 @@ default = []
 # When enabled, set AH_ACP_RAW_LOG to specify the output file path.
 # The file will contain newline-delimited JSON objects with direction and message fields.
 acp-raw-log = []
+# Enable DHAT heap profiling instrumentation.
+# Used by the dhat_profile binary to capture per-function allocation data.
+# Viewable at https://nnethercote.github.io/dh_view/dh_view.html
+dhat-heap = ["dep:dhat"]
 
 [dev-dependencies]
 ah-rest-mock-client = { workspace = true }
 ah-test-scenarios = { workspace = true }
+criterion = { version = "0.5", features = ["html_reports"] }
 expectrl = "0.3"
 insta = { version = "1.40", features = ["json"] }
 nix = { workspace = true, features = ["fs", "ioctl", "term", "process"] }
@@ -90,3 +98,7 @@ regex = "1.0"
 tokio-test = "0.4"
 tui-testing = { workspace = true }
 url = { workspace = true }
+
+[[bench]]
+name = "render_benchmarks"
+harness = false
