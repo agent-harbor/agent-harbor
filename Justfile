@@ -72,6 +72,7 @@ CARGO_BUILD_OVERLAY_ENFORCEMENT_TESTS := "-p overlay-enforcement-tests"
 CARGO_BUILD_AH_FLEETCTL := "-p ah-fleetctl"
 CARGO_BUILD_AH_FOLLOWERD := "-p ah-followerd"
 CARGO_BUILD_AH_ACCESS_POINTD := "-p ah-access-pointd"
+CARGO_BUILD_AH_FS_SNAPSHOTS_DAEMON := "-p ah-fs-snapshots-daemon"
 CARGO_BUILD_FS_SNAPSHOTS_HARNESS := "-p fs-snapshots-test-harness"
 CARGO_BUILD_AGENTFS_FUSE_HOST := "--package agentfs-fuse-host --features fuse"
 CARGO_RELEASE_BUILD_AGENTFS_FUSE_STRESS := "--package agentfs-fuse-stress --release"
@@ -82,6 +83,7 @@ CARGO_BUILD_RUST_TEST_BINARIES := \
   CARGO_BUILD_FS_SNAPSHOTS_HARNESS + " " + \
   CARGO_BUILD_SBX_HELPER + " " + \
   CARGO_BUILD_AGENTFS_DAEMON + " " + \
+  CARGO_BUILD_AH_FS_SNAPSHOTS_DAEMON + " " + \
   CARGO_BUILD_AGENTFS_INTERPOSE_TEST + " " + \
   CARGO_BUILD_DEBUGGING_ENFORCEMENT + " " + \
   CARGO_BUILD_TUI_TESTING + " " + \
