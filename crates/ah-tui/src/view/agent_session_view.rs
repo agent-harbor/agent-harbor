@@ -22,7 +22,7 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Block, Borders, Clear, Paragraph},
 };
-use unicode_width::UnicodeWidthStr;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 const CARD_HEADER_HEIGHT: u16 = 3;
 const CARD_BOTTOM_HEIGHT: u16 = 1;
@@ -58,11 +58,13 @@ fn draw_char_at(frame: &mut Frame, x: u16, y: u16, ch: char, color: Color) {
 }
 
 fn draw_string_at(frame: &mut Frame, x: u16, y: u16, s: &str, color: Color) {
-    for (i, ch) in s.chars().enumerate() {
-        if let Some(cell) = frame.buffer_mut().cell_mut((x + i as u16, y)) {
+    let mut col = x;
+    for ch in s.chars() {
+        if let Some(cell) = frame.buffer_mut().cell_mut((col, y)) {
             cell.set_char(ch);
             cell.set_fg(color);
         }
+        col += UnicodeWidthChar::width(ch).unwrap_or(0) as u16;
     }
 }
 
@@ -79,7 +81,7 @@ impl From<&str> for ControlSegment {
         ControlSegment {
             content: s.to_string(),
             style: Style::default(),
-            width: s.chars().count(),
+            width: UnicodeWidthStr::width(s),
         }
     }
 }
@@ -87,7 +89,7 @@ impl From<&str> for ControlSegment {
 impl From<String> for ControlSegment {
     fn from(s: String) -> Self {
         ControlSegment {
-            width: s.chars().count(),
+            width: UnicodeWidthStr::width(s.as_str()),
             content: s,
             style: Style::default(),
         }
@@ -313,7 +315,7 @@ impl Measureable for Card {
                 height: 0,
             },
             |tb| Size {
-                width: (7 + tb.label.as_ref().chars().count()) as u16,
+                width: (7 + UnicodeWidthStr::width(tb.label.as_ref())) as u16,
                 height: 3,
             },
         );

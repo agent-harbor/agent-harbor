@@ -54,6 +54,7 @@ use crate::view_model::{MouseAction, ViewModel};
 use ah_domain_types::TaskState;
 use ratatui::{prelude::*, widgets::*};
 use ratatui_image::StatefulImage;
+use unicode_width::UnicodeWidthStr;
 
 // ============================================================================
 // CONTROL CONSTANTS
@@ -913,11 +914,11 @@ fn render_compact_task_card(
     let mut open_rect = None;
     let mut stop_rect = None;
     if inner.height >= 2 {
-        let info_width = info_label.chars().count() as u16;
-        let open_width = open_label.chars().count() as u16;
+        let info_width = UnicodeWidthStr::width(info_label) as u16;
+        let open_width = UnicodeWidthStr::width(open_label) as u16;
 
         if let Some(action) = action_label {
-            let action_width = action.chars().count() as u16;
+            let action_width = UnicodeWidthStr::width(action) as u16;
             let full_buttons_width = info_width
                 .saturating_add(1)
                 .saturating_add(open_width)
@@ -1293,7 +1294,7 @@ fn render_arena_side(
     } else {
         agent_label
     };
-    let action_width = label.chars().count() as u16;
+    let action_width = UnicodeWidthStr::width(label) as u16;
     let mut keep_rect = None;
 
     if !label.is_empty() && header.width > action_width.saturating_add(1) {
@@ -1411,7 +1412,7 @@ fn render_filter_bar(
     // Build filter boxes with inner padding (1 char on each side)
     // Returns: (width, label_span)
     let build_box = |label: &str, is_active: bool| -> (usize, Span) {
-        let content_width = label.chars().count();
+        let content_width = UnicodeWidthStr::width(label);
         let padded_width = content_width + 2; // inner padding
 
         let label_style = if is_active {
@@ -1493,8 +1494,8 @@ fn render_filter_bar(
         Span::styled("│", border_style),
         creator_span,
         Span::styled("├", border_style),
-        // Trailing separator (3 chars)
-        Span::styled("───", border_style),
+        // Trailing separator (2 chars — must match the room left by saturating_sub(2) above)
+        Span::styled("──", border_style),
     ];
 
     // Line 2: bottom caps for "Existing Tasks" box and filter boxes
