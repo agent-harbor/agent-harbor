@@ -779,19 +779,9 @@ This status document tracks the implementation of multi-repository support in Ag
   - [x] Add `--remote` flag to delete remote branch (noted as TODO in code)
   - [x] Prevent deletion of protected branches without force
   - [x] Add confirmation prompt
-- [x] Implement `ah repo branch switch` command
-  - [x] Add `--create` flag to create if not exists
-  - [x] Warn on uncommitted changes
-  - [ ] Update current_branch in registry (not needed - VCS is source of truth)
-- [x] Implement `ah repo branch rename` command
-  - [x] Validate new branch name
-  - [ ] Handle remote branch renaming (deferred)
-- [x] Implement `ah repo branch cleanup` command
-  - [x] Add `--merged` flag
-  - [x] Add `--stale-days <N>` flag
-  - [x] Add `--dry-run` flag
-  - [x] Show summary of branches to delete
-  - [x] Require confirmation for destructive operation
+- [x] ~~Implement `ah repo branch switch` command~~ (removed - use native VCS commands)
+- [x] ~~Implement `ah repo branch rename` command~~ (removed - use native VCS commands)
+- [x] ~~Implement `ah repo branch cleanup` command~~ (removed - use native VCS commands)
 
 **Verification**:
 
@@ -803,12 +793,13 @@ This status document tracks the implementation of multi-repository support in Ag
 
 **Notes**:
 
-- Implemented in `crates/ah-cli/src/branch.rs` (new file, ~950 lines)
-- Added VcsRepo methods in `crates/ah-repo/src/repo.rs`: `create_branch_from()`, `delete_branch()`, `rename_branch()`, `has_uncommitted_changes()`
+- Implemented in `crates/ah-cli/src/branch.rs` (~700 lines after removing switch/rename/cleanup)
+- Added VcsRepo methods in `crates/ah-repo/src/repo.rs`: `create_branch_from()`, `delete_branch()`, `has_uncommitted_changes()`
 - 8 unit tests for CLI helpers (relative time formatting, branch icons)
 - All commands support `--json` flag for machine-readable output
 - Table formatting uses GridTable with branch state icons (`*`, `○`, `✓`, `!`)
 - Remote branch deletion noted as TODO for future implementation
+- `switch`, `rename`, and `cleanup` commands removed - users should use native VCS commands (e.g., `git switch`, `git branch -m`, `git branch -d`)
 - Zero clippy warnings, all tests pass
 
 #### Milestone 5.5: TUI Branch Selector Modal

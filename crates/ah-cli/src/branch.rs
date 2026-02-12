@@ -5,7 +5,7 @@
 //!
 //! This module implements the `ah repo branch` subcommands for managing branches
 //! in version-controlled repositories. It provides commands for listing, creating,
-//! deleting, switching, renaming, and cleaning up branches.
+//! showing, and deleting branches.
 //!
 //! # Commands
 //!
@@ -13,9 +13,6 @@
 //! - `ah repo branch show` - Show detailed information about a branch
 //! - `ah repo branch create` - Create a new branch
 //! - `ah repo branch delete` - Delete a branch
-//! - `ah repo branch switch` - Switch to a branch
-//! - `ah repo branch rename` - Rename a branch
-//! - `ah repo branch cleanup` - Clean up merged or stale branches
 
 #![allow(clippy::disallowed_methods)] // CLI commands intentionally print to stdout/stderr
 
@@ -69,15 +66,6 @@ pub enum BranchCommands {
 
     /// Delete a branch
     Delete(DeleteArgs),
-
-    /// Switch to a branch
-    Switch(SwitchArgs),
-
-    /// Rename a branch
-    Rename(RenameArgs),
-
-    /// Clean up merged or stale branches
-    Cleanup(CleanupArgs),
 }
 
 /// Arguments for `ah repo branch list`
@@ -150,47 +138,6 @@ pub struct DeleteArgs {
     pub yes: bool,
 }
 
-/// Arguments for `ah repo branch switch`
-#[derive(Debug, Clone, Args)]
-pub struct SwitchArgs {
-    /// Branch name to switch to
-    pub branch: String,
-
-    /// Create the branch if it doesn't exist
-    #[arg(long, short = 'c')]
-    pub create: bool,
-}
-
-/// Arguments for `ah repo branch rename`
-#[derive(Debug, Clone, Args)]
-pub struct RenameArgs {
-    /// Current branch name (or new name if only one argument)
-    pub old_name: String,
-
-    /// New branch name (optional if renaming current branch)
-    pub new_name: Option<String>,
-}
-
-/// Arguments for `ah repo branch cleanup`
-#[derive(Debug, Clone, Args)]
-pub struct CleanupArgs {
-    /// Delete branches that have been merged
-    #[arg(long)]
-    pub merged: bool,
-
-    /// Delete branches not updated in N days
-    #[arg(long, value_name = "DAYS")]
-    pub stale_days: Option<u32>,
-
-    /// Only show what would be deleted, don't actually delete
-    #[arg(long)]
-    pub dry_run: bool,
-
-    /// Skip confirmation prompt
-    #[arg(short = 'y', long)]
-    pub yes: bool,
-}
-
 impl BranchArgs {
     /// Execute the branch command.
     ///
@@ -211,9 +158,6 @@ impl BranchArgs {
             BranchCommands::Show(args) => show_branch(&vcs_repo, &args, self.json).await,
             BranchCommands::Create(args) => create_branch(&vcs_repo, &args, self.json).await,
             BranchCommands::Delete(args) => delete_branches(&vcs_repo, &args, self.json).await,
-            BranchCommands::Switch(args) => switch_branch(&vcs_repo, &args, self.json).await,
-            BranchCommands::Rename(args) => rename_branch(&vcs_repo, &args, self.json).await,
-            BranchCommands::Cleanup(args) => cleanup_branches(&vcs_repo, &args, self.json).await,
         }
     }
 
@@ -733,244 +677,6 @@ async fn delete_branches(vcs_repo: &VcsRepo, args: &DeleteArgs, json_output: boo
             deleted.len(),
             errors.len()
         );
-    }
-
-    Ok(())
-}
-
-/// Switch to a branch.
-async fn switch_branch(vcs_repo: &VcsRepo, args: &SwitchArgs, json_output: bool) -> Result<()> {
-    let branch_exists = vcs_repo.branch_exists(&args.branch)?;
-
-    // If branch doesn't exist and --create is set, create it
-    if !branch_exists {
-        if args.create {
-            vcs_repo
-                .create_local_branch(&args.branch)
-                .with_context(|| format!("Failed to create branch '{}'", args.branch))?;
-        } else {
-            anyhow::bail!(
-                "Branch '{}' does not exist. Use --create to create it.",
-                args.branch
-            );
-        }
-    }
-
-    // Check for uncommitted changes
-    if vcs_repo.has_uncommitted_changes()? {
-        if json_output {
-            eprintln!("Warning: You have uncommitted changes");
-        } else {
-            println!(
-                "{} You have uncommitted changes that may be affected by switching branches.",
-                "Warning:".yellow()
-            );
-        }
-    }
-
-    // Switch to the branch
-    vcs_repo
-        .checkout_branch(&args.branch)
-        .with_context(|| format!("Failed to switch to branch '{}'", args.branch))?;
-
-    if json_output {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&json!({
-                "switched": true,
-                "branch": args.branch,
-                "created": !branch_exists && args.create
-            }))?
-        );
-    } else {
-        let created_msg = if !branch_exists && args.create {
-            " (newly created)"
-        } else {
-            ""
-        };
-        println!(
-            "✓ Switched to branch '{}'{}",
-            args.branch.clone().green(),
-            created_msg
-        );
-    }
-
-    Ok(())
-}
-
-/// Rename a branch.
-async fn rename_branch(vcs_repo: &VcsRepo, args: &RenameArgs, json_output: bool) -> Result<()> {
-    // Determine old and new names
-    let (old_name, new_name) = if let Some(new) = &args.new_name {
-        (args.old_name.clone(), new.clone())
-    } else {
-        // If only one name provided, rename current branch to that name
-        let current = vcs_repo.current_branch().context("Failed to get current branch")?;
-        (current, args.old_name.clone())
-    };
-
-    // Validate new name
-    if !VcsRepo::valid_branch_name(&new_name) {
-        anyhow::bail!("Invalid branch name: {}", new_name);
-    }
-
-    // Perform rename
-    vcs_repo
-        .rename_branch(&old_name, &new_name)
-        .with_context(|| format!("Failed to rename branch '{}' to '{}'", old_name, new_name))?;
-
-    if json_output {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&json!({
-                "renamed": true,
-                "old_name": old_name,
-                "new_name": new_name
-            }))?
-        );
-    } else {
-        println!("✓ Renamed branch '{}' to '{}'", old_name, new_name.green());
-    }
-
-    Ok(())
-}
-
-/// Clean up merged or stale branches.
-async fn cleanup_branches(vcs_repo: &VcsRepo, args: &CleanupArgs, json_output: bool) -> Result<()> {
-    if !args.merged && args.stale_days.is_none() {
-        anyhow::bail!("Specify at least one of --merged or --stale-days");
-    }
-
-    let mut branches_to_delete = Vec::new();
-
-    // Find merged branches
-    if args.merged {
-        let merged = vcs_repo.get_merged_branches().context("Failed to get merged branches")?;
-        for name in merged {
-            // Don't delete current or protected branches
-            if !vcs_repo.is_protected_branch(&name) {
-                if let Ok(current) = vcs_repo.current_branch() {
-                    if name != current {
-                        branches_to_delete.push((name, "merged"));
-                    }
-                }
-            }
-        }
-    }
-
-    // Find stale branches
-    if let Some(days) = args.stale_days {
-        let branches = vcs_repo.list_branches_with_info().context("Failed to list branches")?;
-        for branch in branches {
-            if !branch.is_current
-                && !branch.is_protected
-                && !branch.is_remote
-                && vcs_repo.is_branch_stale(&branch.name, days).unwrap_or(false)
-            {
-                // Check if already in list
-                if !branches_to_delete.iter().any(|(n, _)| n == &branch.name) {
-                    branches_to_delete.push((branch.name, "stale"));
-                }
-            }
-        }
-    }
-
-    if branches_to_delete.is_empty() {
-        if json_output {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&json!({
-                    "branches_found": 0,
-                    "deleted": []
-                }))?
-            );
-        } else {
-            println!("No branches to clean up.");
-        }
-        return Ok(());
-    }
-
-    // Show what would be deleted
-    if !json_output {
-        println!("Branches to delete:");
-        for (name, reason) in &branches_to_delete {
-            println!("  - {} ({})", name, reason);
-        }
-    }
-
-    // Dry run - just show and exit
-    if args.dry_run {
-        if json_output {
-            let branches: Vec<_> = branches_to_delete
-                .iter()
-                .map(|(name, reason)| json!({"name": name, "reason": reason}))
-                .collect();
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&json!({
-                    "dry_run": true,
-                    "branches_found": branches.len(),
-                    "branches": branches
-                }))?
-            );
-        } else {
-            println!("\n(Dry run - no branches deleted)");
-        }
-        return Ok(());
-    }
-
-    // Confirm deletion unless --yes flag is set
-    if !args.yes && !json_output {
-        print!("\nDelete {} branch(es)? [y/N] ", branches_to_delete.len());
-        io::stdout().flush()?;
-
-        let mut response = String::new();
-        io::stdin().read_line(&mut response)?;
-
-        if !response.trim().eq_ignore_ascii_case("y") {
-            println!("Cancelled.");
-            return Ok(());
-        }
-    }
-
-    // Delete branches
-    let mut deleted = Vec::new();
-    let mut errors = Vec::new();
-
-    for (name, reason) in &branches_to_delete {
-        match vcs_repo.delete_branch(name, false) {
-            Ok(()) => {
-                deleted.push((name.clone(), reason.to_string()));
-                if !json_output {
-                    println!("  ✓ Deleted: {} ({})", name, reason);
-                }
-            }
-            Err(e) => {
-                errors.push((name.clone(), e.to_string()));
-                if !json_output {
-                    eprintln!("  ✗ Failed to delete {}: {}", name, e);
-                }
-            }
-        }
-    }
-
-    if json_output {
-        let deleted_json: Vec<_> = deleted
-            .iter()
-            .map(|(name, reason)| json!({"name": name, "reason": reason}))
-            .collect();
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&json!({
-                "deleted": deleted_json,
-                "errors": errors,
-            }))?
-        );
-    } else {
-        println!("\n✓ Deleted {} branch(es)", deleted.len());
-        if !errors.is_empty() {
-            println!("  Errors: {}", errors.len());
-        }
     }
 
     Ok(())
