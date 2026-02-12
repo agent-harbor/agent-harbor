@@ -1063,15 +1063,11 @@ struct SharedTasksWindowState {
 }
 
 fn best_effort_set_tmux_pane_title(pane_id: &str, title: &str) {
-    let _ = tmux_command()
-        .args(["select-pane", "-t", pane_id, "-T", title])
-        .status();
+    let _ = tmux_command().args(["select-pane", "-t", pane_id, "-T", title]).status();
 }
 
 fn best_effort_set_tmux_pane_user_option(pane_id: &str, option: &str, value: &str) {
-    let _ = tmux_command()
-        .args(["set-option", "-p", "-t", pane_id, option, value])
-        .status();
+    let _ = tmux_command().args(["set-option", "-p", "-t", pane_id, option, value]).status();
 }
 
 fn best_effort_tag_tmux_task_pane(pane_id: &str, task_id: &str, session_id: &str) {

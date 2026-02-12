@@ -38,8 +38,8 @@ use support::buffer_invariants::{
     check_border_integrity, check_no_orphan_status_indicators,
 };
 use support::dashboard_render::{
-    render_dashboard_buffer, render_dashboard_buffer_with_cache, PersistentTerminal,
-    DASHBOARD_VIEWPORTS,
+    DASHBOARD_VIEWPORTS, PersistentTerminal, render_dashboard_buffer,
+    render_dashboard_buffer_with_cache,
 };
 use support::proptest_strategies::{
     arb_adversarial_char, arb_key_event, arb_modal_state, arb_mouse_action, arb_viewport,
@@ -530,9 +530,15 @@ fn soak_rendered_long_session() {
                 let _ = vm.handle_key_event(key);
             }
             // Type "abc"
-            1 => { let _ = vm.handle_char_input('a'); }
-            2 => { let _ = vm.handle_char_input('b'); }
-            3 => { let _ = vm.handle_char_input('c'); }
+            1 => {
+                let _ = vm.handle_char_input('a');
+            }
+            2 => {
+                let _ = vm.handle_char_input('b');
+            }
+            3 => {
+                let _ = vm.handle_char_input('c');
+            }
             // Tab ×3 (move through draft card fields)
             4 | 5 | 6 => {
                 let key = KeyEvent::new(KeyCode::Tab, KeyModifiers::empty());
@@ -569,7 +575,9 @@ fn soak_rendered_long_session() {
                 }
             }
             // Type 'a' (in modal or textarea)
-            15 => { let _ = vm.handle_char_input('a'); }
+            15 => {
+                let _ = vm.handle_char_input('a');
+            }
             // Esc (dismiss modal)
             16 => {
                 let key = KeyEvent::new(KeyCode::Esc, KeyModifiers::empty());
@@ -578,9 +586,7 @@ fn soak_rendered_long_session() {
             // Delete current task
             17 => {
                 let dummy = KeyEvent::new(KeyCode::Null, KeyModifiers::empty());
-                let _ = vm.handle_keyboard_operation(
-                    KeyboardOperation::DeleteCurrentTask, &dummy,
-                );
+                let _ = vm.handle_keyboard_operation(KeyboardOperation::DeleteCurrentTask, &dummy);
             }
             // Down / Up
             18 => {
@@ -597,7 +603,9 @@ fn soak_rendered_long_session() {
                     vm.open_modal(ModalState::BranchSearch);
                 }
             }
-            21 => { let _ = vm.handle_char_input('m'); }
+            21 => {
+                let _ = vm.handle_char_input('m');
+            }
             22 => {
                 let key = KeyEvent::new(KeyCode::Esc, KeyModifiers::empty());
                 let _ = vm.handle_key_event(key);
@@ -618,7 +626,11 @@ fn soak_rendered_long_session() {
         // would be too slow for 1000 events)
         if (i + 1) % 50 == 0 {
             render_and_check(
-                &mut vm, 80, 24, &theme, &mut cache,
+                &mut vm,
+                80,
+                24,
+                &theme,
+                &mut cache,
                 &format!("soak_rendered_long_session iteration #{}", i + 1),
             );
         }
@@ -626,7 +638,11 @@ fn soak_rendered_long_session() {
 
     // Final render and thorough check
     render_and_check(
-        &mut vm, 80, 24, &theme, &mut cache,
+        &mut vm,
+        80,
+        24,
+        &theme,
+        &mut cache,
         "soak_rendered_long_session final",
     );
     assert_draft_focus_valid(&vm);

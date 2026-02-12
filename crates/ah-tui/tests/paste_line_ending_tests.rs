@@ -81,7 +81,11 @@ fn test_cr_only_with_normalization_produces_multiple_lines() {
     // Cursor should be at end of last line
     let (row, col) = textarea.cursor();
     assert_eq!(row, 2, "Cursor row should be on last line");
-    assert_eq!(col, "GAMMA_END".chars().count(), "Cursor col should be at end");
+    assert_eq!(
+        col,
+        "GAMMA_END".chars().count(),
+        "Cursor col should be at end"
+    );
 
     writeln!(log, "PASS: normalized \\r produces 3 correct lines").unwrap();
 }
@@ -223,7 +227,10 @@ fn test_paste_into_existing_content() {
     writeln!(log, "Lines: {:?}", lines).unwrap();
 
     assert_eq!(lines.len(), 2);
-    assert_eq!(lines[0], "Hello World", "First line should have existing + pasted text");
+    assert_eq!(
+        lines[0], "Hello World",
+        "First line should have existing + pasted text"
+    );
     assert_eq!(lines[1], "Second Line");
 
     writeln!(log, "PASS: paste into existing content works").unwrap();

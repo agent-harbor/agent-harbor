@@ -1103,7 +1103,11 @@ mod viewmodel_tests {
             // Dismiss with Esc
             let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::empty());
             let _ = vm.handle_key_event(esc);
-            assert_eq!(vm.modal_state, ModalState::None, "Modal should close on Esc");
+            assert_eq!(
+                vm.modal_state,
+                ModalState::None,
+                "Modal should close on Esc"
+            );
 
             // Focus returns to TaskDescription after modal dismiss (consistent with other selectors)
             assert_eq!(vm.focus_element, DashboardFocusState::DraftTask(0));
@@ -1202,10 +1206,7 @@ mod viewmodel_tests {
                 ModalState::LaunchOptions,
                 "Launch options modal should open"
             );
-            assert!(
-                vm.active_modal.is_some(),
-                "active_modal should be set"
-            );
+            assert!(vm.active_modal.is_some(), "active_modal should be set");
 
             // Press ESC to dismiss the modal
             let esc_result =

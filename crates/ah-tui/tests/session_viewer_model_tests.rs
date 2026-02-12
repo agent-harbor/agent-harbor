@@ -1206,7 +1206,7 @@ fn live_recording_up_arrow_passes_through_to_agent() {
     let log = std::fs::File::create("/tmp/ah-test-live-up-passthrough.log").unwrap();
     let _guard = log;
 
-    let mut vm = create_test_view_model(120, 40, 100);
+    let vm = create_test_view_model(120, 40, 100);
     assert_eq!(vm.session_mode, SessionViewerMode::LiveRecording);
 
     let up_key = key_event(KeyCode::Up, KeyModifiers::NONE);
@@ -1222,7 +1222,7 @@ fn live_recording_down_arrow_passes_through_to_agent() {
     let log = std::fs::File::create("/tmp/ah-test-live-down-passthrough.log").unwrap();
     let _guard = log;
 
-    let mut vm = create_test_view_model(120, 40, 100);
+    let vm = create_test_view_model(120, 40, 100);
     assert_eq!(vm.session_mode, SessionViewerMode::LiveRecording);
 
     let down_key = key_event(KeyCode::Down, KeyModifiers::NONE);
@@ -1239,7 +1239,7 @@ fn live_recording_tab_passes_through_to_agent() {
     let log = std::fs::File::create("/tmp/ah-test-live-tab-passthrough.log").unwrap();
     let _guard = log;
 
-    let mut vm = create_test_view_model(120, 40, 100);
+    let vm = create_test_view_model(120, 40, 100);
     assert_eq!(vm.session_mode, SessionViewerMode::LiveRecording);
 
     let tab_key = key_event(KeyCode::Tab, KeyModifiers::NONE);
@@ -1255,7 +1255,7 @@ fn live_recording_shift_tab_passes_through_to_agent() {
     let log = std::fs::File::create("/tmp/ah-test-live-shift-tab-passthrough.log").unwrap();
     let _guard = log;
 
-    let mut vm = create_test_view_model(120, 40, 100);
+    let vm = create_test_view_model(120, 40, 100);
     assert_eq!(vm.session_mode, SessionViewerMode::LiveRecording);
 
     let shift_tab_key = key_event(KeyCode::BackTab, KeyModifiers::SHIFT);
@@ -1272,7 +1272,7 @@ fn live_recording_scroll_keys_still_claimed() {
     let log = std::fs::File::create("/tmp/ah-test-live-scroll-claimed.log").unwrap();
     let _guard = log;
 
-    let mut vm = create_test_view_model(120, 40, 100);
+    let vm = create_test_view_model(120, 40, 100);
     assert_eq!(vm.session_mode, SessionViewerMode::LiveRecording);
 
     let page_up = key_event(KeyCode::PageUp, KeyModifiers::NONE);

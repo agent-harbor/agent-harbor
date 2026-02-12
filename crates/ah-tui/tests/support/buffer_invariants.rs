@@ -321,8 +321,11 @@ pub fn check_no_orphan_status_indicators(
                         detail: format!(
                             "task status indicator '{}' found in forbidden region \
                              ({},{})–({},{}) at ({x},{y})",
-                            ch, region.x, region.y,
-                            x_end.saturating_sub(1), y_end.saturating_sub(1),
+                            ch,
+                            region.x,
+                            region.y,
+                            x_end.saturating_sub(1),
+                            y_end.saturating_sub(1),
                         ),
                     });
                 }
@@ -585,9 +588,7 @@ pub fn check_arena_gap_cleanliness(
                 }
                 for ch in symbol.chars() {
                     // Benign gap content: space, box-drawing (from sub-borders)
-                    if ch == ' '
-                        || ('\u{2500}'..='\u{257F}').contains(&ch)
-                    {
+                    if ch == ' ' || ('\u{2500}'..='\u{257F}').contains(&ch) {
                         continue;
                     }
                     violations.push(BufferViolation {

@@ -402,9 +402,7 @@ impl ViewModel {
         // expectation that ESC stops the running agent before offering to quit.
         // Guard: request_stop_task() uses tokio::spawn, so only attempt this when
         // a Tokio runtime is available (headless/test environments may lack one).
-        if !self.exit_confirmation_armed
-            && tokio::runtime::Handle::try_current().is_ok()
-        {
+        if !self.exit_confirmation_armed && tokio::runtime::Handle::try_current().is_ok() {
             if let DashboardFocusState::ExistingTask(idx) = self.focus_element {
                 if let Some(task_card) = self.task_cards.get(idx) {
                     let is_running = task_card
