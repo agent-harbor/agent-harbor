@@ -21,10 +21,10 @@
    Before starting implementation, read the following documents thoroughly:
 
    1. *[[file:Scenario-Format.md][Scenario-Format.md]]* - Explains the "mock only LLM" test philosophy
-   2. *tests/e2e-tests/acp-client-runs-scenario/DESIGN.md* - Technical architecture, ACP roles
+   2. *tests/e2e-tests/acp-client-runs-scenario/E2E-Test-Design.md* - Technical architecture, ACP roles
    3. *tests/e2e-tests/acp-client-runs-scenario/README.md* - Current limitations documented
 
-   Understanding the ACP protocol roles (Agent vs Client) is CRITICAL. The DESIGN.md
+   Understanding the ACP protocol roles (Agent vs Client) is CRITICAL. The E2E-Test-Design.md
    document has a dedicated section "Understanding ACP Protocol Roles" that explains
    the counterintuitive naming convention.
 
@@ -251,7 +251,7 @@
     - crates/ah-tui/src/acp_client.rs - Production ACP client code
 
     *Documentation*:
-    - tests/e2e-tests/acp-client-runs-scenario/DESIGN.md - "Understanding ACP Protocol Roles"
+    - tests/e2e-tests/acp-client-runs-scenario/E2E-Test-Design.md - "Understanding ACP Protocol Roles"
     - specs/Public/Scenario-Format.md - Test architecture philosophy
 
 *** Verification
@@ -356,7 +356,7 @@
     - crates/agent-client-protocol/src/lib.rs - Client trait, request/response types
 
     *Documentation*:
-    - tests/e2e-tests/acp-client-runs-scenario/DESIGN.md - ACP roles explanation
+    - tests/e2e-tests/acp-client-runs-scenario/E2E-Test-Design.md - ACP roles explanation
     - crates/mock-agent/src/executor.rs:2134-2333 - What ACP Client methods mock-agent calls
 
 ** M2: Enable Real Agent Spawning in REST Server
@@ -463,7 +463,7 @@
     - crates/mock-agent/src/executor.rs - ACP message generation
 
     *Documentation*:
-    - tests/e2e-tests/acp-client-runs-scenario/DESIGN.md - Event flow diagrams
+    - tests/e2e-tests/acp-client-runs-scenario/E2E-Test-Design.md - Event flow diagrams
 
 ** M3: Update RestTaskHarness to Use Real Agent Mode
    :PROPERTIES:
@@ -534,7 +534,7 @@
 
     *Documentation*:
     - tests/e2e-tests/acp-client-runs-scenario/README.md - Test running instructions
-    - tests/e2e-tests/acp-client-runs-scenario/DESIGN.md - Harness comparison
+    - tests/e2e-tests/acp-client-runs-scenario/E2E-Test-Design.md - Harness comparison
 
 ** M4: Add Tool Execution Verification Tests
    :PROPERTIES:
@@ -710,7 +710,7 @@
     - tests/e2e-tests/acp-client-runs-scenario/src/test_harness.rs - TestEvent for comparison
 
     *Documentation*:
-    - tests/e2e-tests/acp-client-runs-scenario/DESIGN.md - "Matrix Testing Infrastructure"
+    - tests/e2e-tests/acp-client-runs-scenario/E2E-Test-Design.md - "Matrix Testing Infrastructure"
 
 * Success Criteria
 
@@ -756,7 +756,7 @@
    | Document | Purpose | Key Sections |
    |----------|---------|--------------|
    | [[file:Scenario-Format.md][Scenario-Format.md]] | Test architecture philosophy | "Real-Agent Integration Tests" - explains mock-only-LLM approach |
-   | tests/e2e-tests/acp-client-runs-scenario/DESIGN.md | Technical design | "ACP Protocol Roles", "RestTaskHarness" current vs intended |
+   | tests/e2e-tests/acp-client-runs-scenario/E2E-Test-Design.md | Technical design | "ACP Protocol Roles", "RestTaskHarness" current vs intended |
    | tests/e2e-tests/acp-client-runs-scenario/README.md | User-facing docs | "Test Architecture Philosophy", "Known Limitations" |
    | [[file:Unified-Test-Harness.status.org][Unified-Test-Harness.status.org]] | Parent initiative | M3 limitations, overall harness architecture |
 

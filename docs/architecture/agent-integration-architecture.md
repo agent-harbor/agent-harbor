@@ -436,5 +436,5 @@ See the [status.org template](how-to-add-support-for-new-agents.md#appendix-3-st
 
 ### Testing
 
-- [E2E Test Design](../../tests/e2e-tests/acp-client-runs-scenario/DESIGN.md)
+- [E2E Test Design](../../tests/e2e-tests/acp-client-runs-scenario/E2E-Test-Design.md)
 - [Scenario Format](../../specs/Public/Scenario-Format.md)

@@ -11,7 +11,7 @@
 * Introduction
   :PROPERTIES:
   :initiative_goals: Implement comprehensive MVVM testing architecture for WebUI with 300+ tests covering all PRD features using class-based stores, Effect.ts services, and scenario-driven testing
-  :related_specs: [[file:TUI-Testing-Architecture.md][TUI-Testing-Architecture.md]], [[file:../../tests/e2e-tests/acp-client-runs-scenario/DESIGN.md][E2E Tests DESIGN.md]], [[file:WebUI-PRD.md][WebUI-PRD.md]]
+  :related_specs: [[file:TUI-Testing-Architecture.md][TUI-Testing-Architecture.md]], [[file:../../tests/e2e-tests/acp-client-runs-scenario/E2E-Test-Design.md][E2E Tests Design]], [[file:WebUI-PRD.md][WebUI-PRD.md]]
   :END:
 
   This initiative brings comprehensive test coverage to the WebUI, mirroring the TUI's proven
@@ -2071,7 +2071,7 @@
 * References
   - Plan file v2: [[file:../../.claude/plans/jolly-plotting-rainbow-v2.md][jolly-plotting-rainbow-v2.md]]
   - TUI Testing Architecture: [[file:TUI-Testing-Architecture.md][TUI-Testing-Architecture.md]]
-  - E2E Tests Design: [[file:../../tests/e2e-tests/acp-client-runs-scenario/DESIGN.md][E2E Tests DESIGN.md]]
+  - E2E Tests Design: [[file:../../tests/e2e-tests/acp-client-runs-scenario/E2E-Test-Design.md][E2E Tests Design]]
   - WebUI PRD: [[file:WebUI-PRD.md][WebUI-PRD.md]]
   - Effect.ts Testing: https://effect.website/docs/testing/introduction
   - SolidJS Testing: https://docs.solidjs.com/guides/testing
