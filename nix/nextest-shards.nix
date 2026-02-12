@@ -183,12 +183,17 @@
             # Run this shard's partition of tests
             # --workspace-remap handles path differences between build and run environments
             # --config-file points to our custom config with writable store.dir
+            # --color never + --show-progress=none disable all TUI rendering
+            # (progress bar, cursor movement, \r) for clean CI log output.
             cargo-nextest nextest run \
               --archive-file archive.tar.zst \
               --workspace-remap ${rustWorkspaceSource} \
               --config-file "$(pwd)/.config/nextest.toml" \
               --partition count:${toString shard}/${toString total} \
-              --no-fail-fast
+              --no-fail-fast \
+              --color never \
+              --no-input-handler \
+              --show-progress=none
 
             runHook postCheck
           '';
