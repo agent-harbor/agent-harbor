@@ -297,18 +297,8 @@ run_native_install_internal() {
     return 1
   fi
 
-  # Verify
-  if command -v ah >/dev/null 2>&1; then
-    info "Agent Harbor CLI installed successfully!"
-    ah --version
-  else
-    warn "'ah' command not found in PATH after installation"
-    return 1
-  fi
-
-  info ""
-  info "Installation complete! 🎉"
-  info "Run 'ah --help' to get started"
+  # Verify installation using shared function
+  verify_installation
 }
 
 # Standalone entry point (when script is executed directly)
