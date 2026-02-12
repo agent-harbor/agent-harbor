@@ -141,6 +141,9 @@ parse_args() {
 try_nix_install() {
   info "Attempting Nix-based installation..."
 
+  # Ensure Nix is in PATH first (in case it was installed previously but PATH not set)
+  ensure_nix_profile_in_path
+
   # Check/install Nix
   if ! check_nix_installed; then
     info "Nix not found, installing Nix package manager..."
@@ -148,6 +151,8 @@ try_nix_install() {
       warn "Failed to install Nix"
       return 1
     fi
+    # Ensure PATH is updated immediately after installation
+    ensure_nix_profile_in_path
   fi
 
   # Try to get store path

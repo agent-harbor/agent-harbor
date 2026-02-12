@@ -1467,12 +1467,17 @@ generate-store-paths VERSION="latest" OUTPUT_DIR="apps/docs.agent-harbor.com/pub
 # Embeds lib/common.sh, install-nix.sh, and install-native.sh into a single
 # self-contained script suitable for curl|bash. The bundled script inlines all
 # dependencies so it works standalone without requiring relative paths.
-generate-install-script OUTPUT_DIR="apps/docs.agent-harbor.com/public":
+#
+# Usage:
+#   just generate-install-script                    # Use default URL
+#   just generate-install-script ./output           # Custom output dir
+#   just generate-install-script ./output --base-url https://preview.example.com
+generate-install-script OUTPUT_DIR="apps/docs.agent-harbor.com/public" *ARGS="":
     #!/usr/bin/env bash
     set -euo pipefail
     echo "Generating bundled install script..."
     mkdir -p "{{OUTPUT_DIR}}"
-    "{{root-dir}}/scripts/bundle-install-script.sh" "{{OUTPUT_DIR}}"
+    "{{root-dir}}/scripts/bundle-install-script.sh" {{ARGS}} "{{OUTPUT_DIR}}"
     echo ""
     # Generate store-paths.json for latest
     just generate-store-paths latest "{{OUTPUT_DIR}}"
