@@ -1239,9 +1239,7 @@ impl KeymapConfig {
             KeyboardOperation::DeleteCurrentTask => {
                 self.delete_current_task.clone().unwrap_or_default()
             }
-            KeyboardOperation::FocusDashboard => {
-                self.focus_dashboard.clone().unwrap_or_default()
-            }
+            KeyboardOperation::FocusDashboard => self.focus_dashboard.clone().unwrap_or_default(),
             KeyboardOperation::MoveToPreviousLine => {
                 self.move_to_previous_line.clone().unwrap_or_default()
             }
@@ -1532,9 +1530,7 @@ impl Default for KeymapConfig {
                     KeyboardOperation::DeleteCurrentTask => {
                         config.delete_current_task = Some(matchers)
                     }
-                    KeyboardOperation::FocusDashboard => {
-                        config.focus_dashboard = Some(matchers)
-                    }
+                    KeyboardOperation::FocusDashboard => config.focus_dashboard = Some(matchers),
                     KeyboardOperation::MoveToPreviousLine => {
                         config.move_to_previous_line = Some(matchers)
                     }

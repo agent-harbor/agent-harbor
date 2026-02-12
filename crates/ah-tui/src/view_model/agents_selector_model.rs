@@ -1677,6 +1677,30 @@ impl ViewModel {
 
             builder = builder.task_id(card.id.clone()); // Use the draft card's stable ID
 
+            // For arena launches, set the workspace isolation mode.
+            // Default to CowOverlay unless the user explicitly set a working_copy_mode
+            // in the advanced options. Parse the string from AdvancedLaunchOptions into
+            // the ah_fs_snapshots_traits::WorkingCopyMode enum.
+            if card_arena_mode_enabled {
+                let user_ws_mode = advanced_options.as_ref().and_then(|opts| {
+                    let s = opts.working_copy_mode.trim().to_lowercase();
+                    match s.as_str() {
+                        "cowoverlay" | "cow_overlay" | "cow" => {
+                            Some(ah_fs_snapshots_traits::WorkingCopyMode::CowOverlay)
+                        }
+                        "worktree" => Some(ah_fs_snapshots_traits::WorkingCopyMode::Worktree),
+                        "inplace" | "in_place" => {
+                            Some(ah_fs_snapshots_traits::WorkingCopyMode::InPlace)
+                        }
+                        // "auto" or empty/default → None (use CowOverlay default)
+                        _ => None,
+                    }
+                });
+                let arena_ws_mode =
+                    user_ws_mode.unwrap_or(ah_fs_snapshots_traits::WorkingCopyMode::CowOverlay);
+                builder = builder.arena_workspace_mode(arena_ws_mode);
+            }
+
             // Pass a human-readable title for tmux window naming.
             // Use summarize_description() to extract a concise title from the task prompt,
             // matching what the dashboard card will display.
@@ -9961,6 +9985,7 @@ fn create_task_card_from_execution(
         height: 1, // Will be calculated in the view layer
         card_type,
         recent_output,
+        arena_originated: arena.is_some(),
         arena,
         launch_command: None,
         focus_element: TaskExecutionFocusState::None, // Default focus for task cards (not used)
@@ -10150,6 +10175,7 @@ fn create_task_card_view_models(
                             .rev()
                             .cloned()
                             .collect(),
+                        arena_originated: arena.is_some(),
                         arena,
                         launch_command: None,
                         focus_element: TaskExecutionFocusState::None,

@@ -299,7 +299,7 @@ fn launch_options_esc_dismissal_priority() {
     );
     writeln!(log, "Second Esc: modal closed, no exit armed").expect("write log");
 
-    println!("OK. Log: {log_hint}");
+    tracing::info!("OK. Log: {log_hint}");
 }
 
 /// Verifies that the BranchSearch modal opens and closes cleanly with Esc
@@ -349,5 +349,5 @@ fn branch_modal_esc_dismissal() {
         "Exit confirmation should not be armed after closing branch modal (log: {log_hint})"
     );
 
-    println!("OK. Log: {log_hint}");
+    tracing::info!("OK. Log: {log_hint}");
 }

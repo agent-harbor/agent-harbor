@@ -69,7 +69,7 @@ fn test_repository_modal_accepts_existing_directory_path() {
     let log_hint = common::format_log_hint(&log_path, &mut log);
     let draft = vm
         .draft_cards
-        .get(0)
+        .first()
         .unwrap_or_else(|| panic!("expected a draft card (log: {})", log_hint));
     let initial_repo = draft.repository.clone();
 
@@ -287,7 +287,7 @@ fn test_repository_modal_rejects_missing_directory_path() {
     let log_hint = common::format_log_hint(&log_path, &mut log);
     let draft = vm
         .draft_cards
-        .get(0)
+        .first()
         .unwrap_or_else(|| panic!("expected a draft card (log: {})", log_hint));
     let initial_repo = draft.repository.clone();
 
@@ -596,7 +596,7 @@ fn test_launch_options_modal_opens_via_keyboard_enter() {
         "active_modal should be cleared after Esc (log: {log_hint})"
     );
 
-    println!("OK. Log: {log_hint}");
+    tracing::info!("OK. Log: {log_hint}");
 }
 
 /// Verifies that `MouseAction::ActivateAdvancedOptionsModal` opens the
@@ -651,7 +651,7 @@ fn test_launch_options_modal_opens_via_mouse() {
         "Modal should be closed after Esc (log: {log_hint})"
     );
 
-    println!("OK. Log: {log_hint}");
+    tracing::info!("OK. Log: {log_hint}");
 }
 
 /// Full keyboard workflow: open LaunchOptions, navigate columns with Tab,
@@ -747,7 +747,7 @@ fn test_launch_options_full_keyboard_workflow() {
         "Saved config should reflect the toggled value (log: {log_hint})"
     );
 
-    println!("OK. Log: {log_hint}");
+    tracing::info!("OK. Log: {log_hint}");
 }
 
 /// Full keyboard workflow for BranchSearch: open modal via Enter on
@@ -837,7 +837,7 @@ fn test_branch_modal_full_keyboard_workflow() {
         "Branch should not be empty after selection (log: {log_hint})"
     );
 
-    println!("OK. Log: {log_hint}");
+    tracing::info!("OK. Log: {log_hint}");
 }
 
 /// Verifies free-text branch entry: type a branch name that doesn't match
@@ -893,7 +893,7 @@ fn test_branch_modal_free_text_entry() {
         "Branch should be the custom free-text value (log: {log_hint})"
     );
 
-    println!("OK. Log: {log_hint}");
+    tracing::info!("OK. Log: {log_hint}");
 }
 
 /// Verifies the BranchSearch modal opens via the keyboard Enter path
@@ -954,7 +954,7 @@ fn test_branch_modal_opens_via_keyboard_enter() {
         "Card focus should return to TaskDescription after modal dismiss (log: {log_hint})"
     );
 
-    println!("OK. Log: {log_hint}");
+    tracing::info!("OK. Log: {log_hint}");
 }
 
 /// Verifies the BranchSearch modal opens via mouse click
@@ -982,5 +982,5 @@ fn test_branch_modal_opens_via_mouse() {
         "active_modal should be set after mouse activation (log: {log_hint})"
     );
 
-    println!("OK. Log: {log_hint}");
+    tracing::info!("OK. Log: {log_hint}");
 }

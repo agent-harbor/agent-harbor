@@ -77,6 +77,7 @@ fn make_task_vm_with_state(id: &str, state: TaskState) -> TaskExecutionViewModel
             },
         },
         recent_output: vec![],
+        arena_originated: false,
         arena: None,
         launch_command: None,
         focus_element: ah_tui::view_model::TaskExecutionFocusState::None,
@@ -142,6 +143,7 @@ fn make_arena_task_vm(id: &str) -> TaskExecutionViewModel {
             pause_delete_buttons: String::new(),
         },
         recent_output: vec![],
+        arena_originated: false,
         arena,
         launch_command: None,
         focus_element: ah_tui::view_model::TaskExecutionFocusState::None,
@@ -288,12 +290,10 @@ fn task_cards_register_open_task_info_actions() {
 
     let Some(info_zone) = zones.iter().find(|zone| zone.action == MouseAction::OpenTaskInfo(0))
     else {
-        assert!(
-            false,
+        panic!(
             "expected a task card OpenTaskInfo hit zone; log={}",
             common::format_log_hint(&log_path, &mut log)
         );
-        return;
     };
 
     writeln!(log, "info zone rect: {:?}", info_zone.rect).expect("write log");
@@ -326,12 +326,10 @@ fn task_cards_register_open_task_window_actions() {
 
     let Some(open_zone) = zones.iter().find(|zone| zone.action == MouseAction::OpenTaskWindow(0))
     else {
-        assert!(
-            false,
+        panic!(
             "expected a task card OpenTaskWindow hit zone; log={}",
             common::format_log_hint(&log_path, &mut log)
         );
-        return;
     };
 
     writeln!(log, "open zone rect: {:?}", open_zone.rect).expect("write log");
@@ -362,12 +360,10 @@ fn running_task_cards_register_stop_actions() {
     writeln!(log, "registered zones: {}", zones.len()).expect("write log");
 
     let Some(stop_zone) = zones.iter().find(|zone| zone.action == MouseAction::StopTask(0)) else {
-        assert!(
-            false,
+        panic!(
             "expected a task card StopTask hit zone; log={}",
             common::format_log_hint(&log_path, &mut log)
         );
-        return;
     };
 
     let hit = hits.hit_test(stop_zone.rect.x, stop_zone.rect.y).expect("hit inside stop zone");
@@ -397,12 +393,10 @@ fn idle_task_cards_register_kill_actions_via_stop_mouse_action() {
     writeln!(log, "registered zones: {}", zones.len()).expect("write log");
 
     let Some(kill_zone) = zones.iter().find(|zone| zone.action == MouseAction::StopTask(0)) else {
-        assert!(
-            false,
+        panic!(
             "expected idle task card to expose StopTask action (kill flow); log={}",
             common::format_log_hint(&log_path, &mut log)
         );
-        return;
     };
 
     let hit = hits.hit_test(kill_zone.rect.x, kill_zone.rect.y).expect("hit inside kill zone");
@@ -433,12 +427,10 @@ fn completed_task_cards_register_clear_actions() {
 
     let Some(clear_zone) = zones.iter().find(|zone| zone.action == MouseAction::DeleteTask(0))
     else {
-        assert!(
-            false,
+        panic!(
             "expected a task card DeleteTask hit zone; log={}",
             common::format_log_hint(&log_path, &mut log)
         );
-        return;
     };
 
     let hit = hits

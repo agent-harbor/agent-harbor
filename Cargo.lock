@@ -1469,6 +1469,7 @@ dependencies = [
  "ah-client-api",
  "ah-core",
  "ah-domain-types",
+ "ah-fs-snapshots-traits",
  "ah-logging",
  "ah-mux",
  "ah-mux-core",

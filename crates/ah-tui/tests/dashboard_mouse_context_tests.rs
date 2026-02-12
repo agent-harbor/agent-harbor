@@ -57,6 +57,7 @@ fn make_running_task_vm(task_id: &str) -> TaskExecutionViewModel {
             pause_delete_buttons: "Pause | Delete".to_string(),
         },
         recent_output: Vec::new(),
+        arena_originated: false,
         arena: None,
         launch_command: None,
         focus_element: TaskExecutionFocusState::None,
@@ -130,7 +131,7 @@ fn branch_mouse_action_opens_modal_when_draft_is_focused() {
         log_hint
     );
 
-    println!("OK. Log: {log_hint}");
+    tracing::info!("OK. Log: {log_hint}");
 }
 
 #[test]

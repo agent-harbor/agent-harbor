@@ -336,6 +336,7 @@ mod tests {
                 pause_delete_buttons: String::new(),
             },
             recent_output: vec![],
+            arena_originated: false,
             arena: None,
             launch_command: None,
             focus_element: TaskExecutionFocusState::None,

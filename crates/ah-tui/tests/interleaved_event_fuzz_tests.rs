@@ -100,6 +100,7 @@ fn make_active_task_cards(count: usize) -> Vec<Arc<Mutex<TaskExecutionViewModel>
                     pause_delete_buttons: "Pause | Delete".to_string(),
                 },
                 recent_output: vec![],
+                arena_originated: false,
                 arena: None,
                 launch_command: None,
                 focus_element: TaskExecutionFocusState::None,
@@ -183,6 +184,7 @@ fn make_arena_task_card(task_id: &str) -> Arc<Mutex<TaskExecutionViewModel>> {
             pause_delete_buttons: "Pause | Delete".to_string(),
         },
         recent_output: vec![],
+        arena_originated: false,
         arena: Some(arena),
         launch_command: None,
         focus_element: TaskExecutionFocusState::None,
@@ -1070,7 +1072,7 @@ proptest! {
         // Arena cards use pre-assigned session IDs.
         let arena_session_ids = ["session-left-001", "session-right-001"];
 
-        let card_ids: Vec<String> = vm
+        let _card_ids: Vec<String> = vm
             .task_cards
             .iter()
             .map(|c| c.lock().unwrap().id.clone())

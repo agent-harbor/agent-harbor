@@ -540,7 +540,7 @@ fn soak_rendered_long_session() {
                 let _ = vm.handle_char_input('c');
             }
             // Tab ×3 (move through draft card fields)
-            4 | 5 | 6 => {
+            4..=6 => {
                 let key = KeyEvent::new(KeyCode::Tab, KeyModifiers::empty());
                 let _ = vm.handle_key_event(key);
             }
@@ -1545,6 +1545,7 @@ proptest! {
                     pause_delete_buttons: String::new(),
                 },
                 recent_output: vec![],
+                arena_originated: false,
                 arena: ah_tui::view_model::task_execution::ArenaTaskViewModel::maybe_from_agents(
                     &agents,
                     TaskState::Running,

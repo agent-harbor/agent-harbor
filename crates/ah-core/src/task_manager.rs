@@ -131,6 +131,13 @@ pub struct TaskLaunchParams {
     /// Human-readable title for the task, used for tmux window names.
     /// Derived from the dashboard card title (e.g. first line of description).
     title: Option<String>,
+    /// Workspace isolation mode for arena launches.
+    ///
+    /// When set, the arena workspace setup in `local_task_manager` uses this mode
+    /// instead of hardcoding `CowOverlay`. Defaults to `CowOverlay` when arena
+    /// mode is enabled and the user hasn't explicitly selected a different mode.
+    /// When `InPlace`, workspace isolation is skipped entirely (shared directory).
+    arena_workspace_mode: Option<ah_fs_snapshots_traits::WorkingCopyMode>,
 }
 
 /// Builder for TaskLaunchParams
@@ -174,6 +181,8 @@ pub struct TaskLaunchParamsBuilder {
     headless: Option<bool>,
     /// Human-readable title for tmux window naming
     title: Option<String>,
+    /// Workspace isolation mode for arena launches (see TaskLaunchParams).
+    arena_workspace_mode: Option<ah_fs_snapshots_traits::WorkingCopyMode>,
 }
 
 impl TaskLaunchParams {
@@ -342,6 +351,14 @@ impl TaskLaunchParams {
         self.title.as_deref()
     }
 
+    /// Get the arena workspace isolation mode.
+    ///
+    /// Returns `None` for non-arena launches or when the caller should fall
+    /// back to the default (`CowOverlay`).
+    pub fn arena_workspace_mode(&self) -> Option<ah_fs_snapshots_traits::WorkingCopyMode> {
+        self.arena_workspace_mode
+    }
+
     /// Create TaskLaunchParams from a DraftRecord
     ///
     /// This is useful for resuming draft tasks.
@@ -407,6 +424,7 @@ impl TaskLaunchParamsBuilder {
             mcp_servers: None,
             headless: None,
             title: None,
+            arena_workspace_mode: None,
         }
     }
 
@@ -649,6 +667,15 @@ impl TaskLaunchParamsBuilder {
         self
     }
 
+    /// Set the arena workspace isolation mode.
+    ///
+    /// When set, arena launches in `local_task_manager` use this mode for
+    /// workspace isolation instead of the default `CowOverlay`.
+    pub fn arena_workspace_mode(mut self, mode: ah_fs_snapshots_traits::WorkingCopyMode) -> Self {
+        self.arena_workspace_mode = Some(mode);
+        self
+    }
+
     /// Build the TaskLaunchParams with validation
     ///
     /// # Errors
@@ -783,6 +810,7 @@ impl TaskLaunchParamsBuilder {
             mcp_servers: self.mcp_servers,
             headless: self.headless.unwrap_or(false),
             title: self.title,
+            arena_workspace_mode: self.arena_workspace_mode,
         })
     }
 }

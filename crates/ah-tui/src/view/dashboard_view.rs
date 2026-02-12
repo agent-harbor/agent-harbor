@@ -910,12 +910,21 @@ fn render_compact_task_card(
     };
 
     let info_label = "Info";
-    let logs_label = if card.show_logs { "Logs*" } else { "Logs" };
+    let logs_label = if card.arena_originated {
+        "Logs" // Arena-originated cards always show metrics; Logs toggle is disabled.
+    } else if card.show_logs {
+        "Logs*"
+    } else {
+        "Logs"
+    };
     let open_label = "Open";
     let info_style = Style::default().fg(theme.primary).add_modifier(Modifier::BOLD);
     let open_style = info_style;
     // Highlight the Logs button when toggled on so the active state is visible.
-    let logs_style = if card.show_logs {
+    // For arena-originated cards, dim the button to indicate the toggle is disabled.
+    let logs_style = if card.arena_originated {
+        Style::default().fg(theme.muted).add_modifier(Modifier::DIM)
+    } else if card.show_logs {
         Style::default().fg(theme.bg).bg(theme.primary).add_modifier(Modifier::BOLD)
     } else {
         Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)
@@ -1184,7 +1193,7 @@ fn render_compact_task_card(
                 TaskCardType::Active {
                     activity_entries, ..
                 } => {
-                    if card.show_logs {
+                    if card.show_logs && !card.arena_originated {
                         // Toggled on: show activity log entries (previous default)
                         let mut selected: Vec<&AgentActivityRow> =
                             activity_entries.iter().rev().take(max_lines).collect();

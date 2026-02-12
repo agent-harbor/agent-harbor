@@ -93,17 +93,30 @@ pub async fn prepare_session_claude_home(
 
         #[cfg(not(target_os = "macos"))]
         {
-            // On Linux/other platforms, copy from file system
+            // On Linux/other platforms, symlink credential files from the session
+            // HOME to the real HOME so that OAuth token refreshes performed by the
+            // agent write through to the real HOME. This prevents stale tokens when
+            // subsequent agent tasks start a new session.
             if let Some(system_home) = ah_core::resolve_real_user_home() {
                 if system_home != session_home {
                     let paths = credential_paths();
                     if let Err(e) =
-                        crate::credentials::copy_files(&paths, &system_home, session_home).await
+                        crate::credentials::symlink_files(&paths, &system_home, session_home).await
                     {
-                        debug!(
-                            "Failed to copy Claude credentials (may not exist in system home): {}",
+                        // Symlink can fail on cross-filesystem mounts or permission issues.
+                        // Fall back to the original copy-based approach.
+                        warn!(
+                            "Failed to symlink Claude credentials, falling back to copy: {}",
                             e
                         );
+                        if let Err(e) =
+                            crate::credentials::copy_files(&paths, &system_home, session_home).await
+                        {
+                            debug!(
+                                "Failed to copy Claude credentials (may not exist in system home): {}",
+                                e
+                            );
+                        }
                     }
                 }
             }

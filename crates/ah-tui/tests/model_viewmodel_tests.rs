@@ -474,7 +474,7 @@ mod viewmodel_tests {
             vm.draft_cards[0]
                 .selected_agents
                 .iter()
-                .map(|a| (a.display_name(), a.agent.software.clone()))
+                .map(|a| (a.display_name(), a.agent.software))
                 .collect::<Vec<_>>()
         )
         .expect("write log");

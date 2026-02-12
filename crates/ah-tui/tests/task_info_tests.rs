@@ -67,6 +67,7 @@ fn make_sample_task_card() -> TaskExecutionViewModel {
             pause_delete_buttons: String::new(),
         },
         recent_output: Vec::new(),
+        arena_originated: false,
         arena: None,
         launch_command: None,
         focus_element: TaskExecutionFocusState::None,
