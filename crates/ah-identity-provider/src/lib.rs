@@ -1,0 +1,1488 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Identity provider abstraction for mTLS authentication.
+//!
+//! This crate provides a trait-based abstraction (`IdentityProvider`) that decouples
+//! TLS credential acquisition from connection establishment. Different identity
+//! providers can supply certificates and keys from various sources (filesystem,
+//! SPIFFE Workload API, Vault PKI, external commands) through a uniform interface.
+//!
+//! # Architecture
+//!
+//! The core abstraction is the [`IdentityProvider`] trait, which returns
+//! [`TlsMaterials`] containing everything needed to configure a `rustls`
+//! `ClientConfig` for mutual TLS authentication:
+//!
+//! - Certificate chain (leaf + intermediates)
+//! - Private key
+//! - CA root certificates for peer validation
+//! - A [`PeerPolicy`] that specifies how to validate the remote peer's identity
+//!
+//! # Included Providers
+//!
+//! - [`FilesIdentityProvider`]: Loads PEM-encoded certificates and keys from disk.
+//!   Suitable for static environments, testing, and container deployments where
+//!   secrets are mounted as files.
+//!
+//! # Peer Validation Policies
+//!
+//! [`PeerPolicy`] supports three modes:
+//!
+//! - **SpiffeId**: Validates that the peer's certificate contains a specific
+//!   SPIFFE ID in the SAN URI extension. Used in SPIRE-based zero-trust networks.
+//! - **SanAllowlist**: Validates that the peer's SAN entries (DNS names, URIs)
+//!   match an allowlist. Supports exact match and wildcard DNS patterns.
+//! - **WebPki**: No additional identity validation beyond standard TLS chain
+//!   verification. The peer certificate must still be valid and signed by a
+//!   trusted CA.
+//!
+//! # References
+//!
+//! - SPIFFE specification: <https://spiffe.io/docs/latest/spiffe-about/overview/>
+//! - X.509 SAN extension: RFC 5280, Section 4.2.1.6
+//! - rustls documentation: <https://docs.rs/rustls/latest/rustls/>
+
+use anyhow::{Context, Result, bail};
+use async_trait::async_trait;
+use rustls::RootCertStore;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use std::path::{Path, PathBuf};
+use tracing::{debug, info};
+use x509_parser::extensions::GeneralName;
+use x509_parser::prelude::FromDer;
+
+// =============================================================================
+// Core Types
+// =============================================================================
+
+/// TLS materials returned by identity providers.
+///
+/// Contains everything needed to configure a `rustls` `ClientConfig` for mutual
+/// TLS authentication. The materials include the local identity (certificate chain
+/// and private key), the trust anchors for validating the remote peer, and a
+/// policy governing how the peer's identity should be validated beyond standard
+/// chain verification.
+///
+/// # Certificate Chain Format
+///
+/// The `cert_chain` must contain the leaf certificate first, followed by any
+/// intermediate certificates in order. The certificates are in DER format
+/// (binary X.509), which is what rustls expects internally.
+///
+/// # Root CA Certificates
+///
+/// The `ca_roots` store contains the trust anchors used to verify the peer's
+/// certificate chain. This can be populated from:
+/// - A custom CA certificate file (for private PKI)
+/// - The system's native certificate store (for public CAs)
+/// - A combination of both
+pub struct TlsMaterials {
+    /// Certificate chain (leaf + intermediates) in DER format.
+    ///
+    /// The leaf certificate must be first in the vector, followed by intermediate
+    /// certificates in chain order (each certificate is signed by the next one).
+    pub cert_chain: Vec<CertificateDer<'static>>,
+
+    /// Private key in DER format, corresponding to the leaf certificate.
+    pub key: PrivateKeyDer<'static>,
+
+    /// Root CA certificates for validating the peer's certificate chain.
+    pub ca_roots: RootCertStore,
+
+    /// Policy for validating the peer's identity beyond standard TLS verification.
+    pub peer_policy: PeerPolicy,
+}
+
+// Manual Debug impl because `PrivateKeyDer` should not be printed in logs
+// (to avoid accidentally leaking key material in debug output).
+impl std::fmt::Debug for TlsMaterials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TlsMaterials")
+            .field("cert_chain_len", &self.cert_chain.len())
+            .field("key", &"<redacted>")
+            .field("ca_roots_len", &self.ca_roots.len())
+            .field("peer_policy", &self.peer_policy)
+            .finish()
+    }
+}
+
+/// Policy for validating the identity of the TLS peer.
+///
+/// After standard TLS chain verification succeeds (the peer's certificate is
+/// valid and signed by a trusted CA), the peer policy provides an additional
+/// layer of identity validation by inspecting the peer certificate's Subject
+/// Alternative Name (SAN) extensions.
+///
+/// This is important in environments where multiple services share a CA but
+/// need to restrict which specific identities are allowed to connect.
+///
+/// # Examples
+///
+/// ```
+/// use ah_identity_provider::PeerPolicy;
+///
+/// // Validate that the server has a specific SPIFFE identity
+/// let policy = PeerPolicy::SpiffeId {
+///     expected_id: "spiffe://example.org/ah/access-point".to_string(),
+/// };
+///
+/// // Allow servers matching specific DNS patterns
+/// let policy = PeerPolicy::SanAllowlist {
+///     allowed_dns: vec!["*.example.com".to_string()],
+///     allowed_uris: vec![],
+/// };
+///
+/// // No additional validation (standard WebPKI only)
+/// let policy = PeerPolicy::WebPki;
+/// ```
+#[derive(Debug, Clone)]
+pub enum PeerPolicy {
+    /// Validate that the peer certificate contains a specific SPIFFE ID
+    /// in the SAN URI extension.
+    ///
+    /// SPIFFE IDs are URIs of the form `spiffe://<trust-domain>/<workload-path>`.
+    /// This variant extracts all URI SANs from the peer certificate and checks
+    /// that at least one matches the expected SPIFFE ID exactly.
+    ///
+    /// Reference: <https://spiffe.io/docs/latest/spiffe-about/spiffe-concepts/#spiffe-id>
+    SpiffeId {
+        /// The expected SPIFFE ID URI that must appear in the peer's SAN.
+        expected_id: String,
+    },
+
+    /// Validate that the peer's SAN entries match an allowlist.
+    ///
+    /// This variant checks both DNS name SANs and URI SANs against their
+    /// respective allowlists. A match on *either* list is sufficient for
+    /// validation to succeed.
+    ///
+    /// DNS names support wildcard matching: a pattern like `*.example.com`
+    /// will match `foo.example.com` but not `bar.baz.example.com` (wildcards
+    /// only match a single label, per RFC 6125 Section 6.4.3).
+    SanAllowlist {
+        /// Allowed DNS names (exact match or wildcard patterns like `*.example.com`).
+        allowed_dns: Vec<String>,
+        /// Allowed URI SANs (exact match).
+        allowed_uris: Vec<String>,
+    },
+
+    /// No specific peer identity validation beyond standard TLS verification.
+    ///
+    /// The certificate must still be valid and signed by a trusted CA in the
+    /// `ca_roots` store. This mode is appropriate when the CA itself is
+    /// sufficiently restrictive (e.g., a private CA that only issues
+    /// certificates to authorized services).
+    WebPki,
+}
+
+impl PeerPolicy {
+    /// Validate a peer certificate against this policy.
+    ///
+    /// Parses the DER-encoded X.509 certificate and extracts Subject Alternative
+    /// Name (SAN) extensions, then checks them against the policy's requirements.
+    ///
+    /// # Arguments
+    ///
+    /// * `cert_der` - The peer's leaf certificate in DER format.
+    ///
+    /// # Returns
+    ///
+    /// * `Ok(())` if the certificate satisfies the policy.
+    /// * `Err` with a descriptive message if validation fails.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    /// - The certificate cannot be parsed as valid X.509 DER
+    /// - The certificate lacks a SAN extension (for SpiffeId and SanAllowlist)
+    /// - No SAN entry matches the policy's requirements
+    pub fn validate_peer_cert(&self, cert_der: &[u8]) -> Result<()> {
+        match self {
+            PeerPolicy::WebPki => {
+                // Standard TLS verification is sufficient; no additional checks needed.
+                Ok(())
+            }
+            PeerPolicy::SpiffeId { expected_id } => {
+                let (_, cert) = x509_parser::certificate::X509Certificate::from_der(cert_der)
+                    .map_err(|e| {
+                        anyhow::anyhow!(
+                            "failed to parse X.509 certificate for SPIFFE ID validation: {e}"
+                        )
+                    })?;
+
+                let san_ext = cert
+                    .subject_alternative_name()
+                    .map_err(|e| anyhow::anyhow!("failed to parse SAN extension: {e}"))?
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "certificate has no Subject Alternative Name extension; \
+                             expected SPIFFE ID '{expected_id}'"
+                        )
+                    })?;
+
+                // Search all URI SANs for the expected SPIFFE ID.
+                let matched = san_ext
+                    .value
+                    .general_names
+                    .iter()
+                    .any(|gn| matches!(gn, GeneralName::URI(uri) if *uri == expected_id));
+
+                if matched {
+                    debug!(
+                        expected_id = %expected_id,
+                        "SPIFFE ID validation succeeded"
+                    );
+                    Ok(())
+                } else {
+                    // Collect the actual URI SANs for a helpful error message.
+                    let found_uris: Vec<&str> = san_ext
+                        .value
+                        .general_names
+                        .iter()
+                        .filter_map(|gn| match gn {
+                            GeneralName::URI(uri) => Some(*uri),
+                            _ => None,
+                        })
+                        .collect();
+
+                    bail!(
+                        "SPIFFE ID mismatch: expected '{}', found URI SANs: {:?}",
+                        expected_id,
+                        found_uris
+                    )
+                }
+            }
+            PeerPolicy::SanAllowlist {
+                allowed_dns,
+                allowed_uris,
+            } => {
+                let (_, cert) = x509_parser::certificate::X509Certificate::from_der(cert_der)
+                    .map_err(|e| {
+                        anyhow::anyhow!(
+                            "failed to parse X.509 certificate for SAN allowlist validation: {e}"
+                        )
+                    })?;
+
+                let san_ext = cert
+                    .subject_alternative_name()
+                    .map_err(|e| anyhow::anyhow!("failed to parse SAN extension: {e}"))?
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "certificate has no Subject Alternative Name extension; \
+                             expected SAN entries matching the allowlist"
+                        )
+                    })?;
+
+                // Check DNS SANs against the allowed DNS patterns.
+                for gn in &san_ext.value.general_names {
+                    match gn {
+                        GeneralName::DNSName(dns_name) => {
+                            if allowed_dns.iter().any(|pattern| dns_name_matches(dns_name, pattern))
+                            {
+                                debug!(
+                                    dns_name = %dns_name,
+                                    "SAN allowlist validation succeeded (DNS match)"
+                                );
+                                return Ok(());
+                            }
+                        }
+                        GeneralName::URI(uri) => {
+                            if allowed_uris.iter().any(|allowed| allowed == uri) {
+                                debug!(
+                                    uri = %uri,
+                                    "SAN allowlist validation succeeded (URI match)"
+                                );
+                                return Ok(());
+                            }
+                        }
+                        _ => {
+                            // Ignore other SAN types (IP addresses, email, etc.)
+                        }
+                    }
+                }
+
+                // No match found; build a descriptive error with what was found.
+                let found_dns: Vec<&str> = san_ext
+                    .value
+                    .general_names
+                    .iter()
+                    .filter_map(|gn| match gn {
+                        GeneralName::DNSName(dns) => Some(*dns),
+                        _ => None,
+                    })
+                    .collect();
+                let found_uris: Vec<&str> = san_ext
+                    .value
+                    .general_names
+                    .iter()
+                    .filter_map(|gn| match gn {
+                        GeneralName::URI(uri) => Some(*uri),
+                        _ => None,
+                    })
+                    .collect();
+
+                bail!(
+                    "SAN allowlist mismatch: certificate DNS SANs {:?} and URI SANs {:?} \
+                     do not match allowed DNS {:?} or allowed URIs {:?}",
+                    found_dns,
+                    found_uris,
+                    allowed_dns,
+                    allowed_uris
+                )
+            }
+        }
+    }
+}
+
+/// Check whether a DNS name matches a pattern, supporting single-label wildcards.
+///
+/// Implements wildcard matching per RFC 6125 Section 6.4.3:
+/// - A wildcard `*` in the leftmost label matches any single DNS label.
+/// - Wildcards do NOT match across label boundaries (dots).
+/// - Non-wildcard patterns require exact case-insensitive match.
+///
+/// # Examples
+///
+/// - `dns_name_matches("foo.example.com", "*.example.com")` => true
+/// - `dns_name_matches("bar.baz.example.com", "*.example.com")` => false
+/// - `dns_name_matches("example.com", "example.com")` => true
+/// - `dns_name_matches("Example.COM", "example.com")` => true
+fn dns_name_matches(dns_name: &str, pattern: &str) -> bool {
+    let dns_lower = dns_name.to_ascii_lowercase();
+    let pattern_lower = pattern.to_ascii_lowercase();
+
+    if let Some(suffix) = pattern_lower.strip_prefix("*.") {
+        // Wildcard pattern: match a single label followed by the suffix.
+        // The DNS name must have at least one label before the suffix.
+        if let Some(rest) = dns_lower.strip_suffix(&format!(".{suffix}")) {
+            // The matched label must not contain dots (single label only).
+            !rest.contains('.') && !rest.is_empty()
+        } else {
+            false
+        }
+    } else {
+        // Exact match (case-insensitive).
+        dns_lower == pattern_lower
+    }
+}
+
+// =============================================================================
+// Trait Definition
+// =============================================================================
+
+/// Identity provider that supplies TLS materials for mTLS authentication.
+///
+/// Implementations of this trait are responsible for loading or fetching
+/// cryptographic credentials (certificates, private keys, CA roots) from
+/// their respective backends. The trait is designed to be called once at
+/// startup and again on credential rotation events.
+///
+/// # Thread Safety
+///
+/// Implementations must be `Send + Sync` to allow sharing across async tasks
+/// and transport layers.
+///
+/// # Error Handling
+///
+/// The `load` method returns `anyhow::Result` to allow providers to surface
+/// detailed, human-readable error messages that include context about what
+/// went wrong (missing files, parse errors, network failures, etc.).
+#[async_trait]
+pub trait IdentityProvider: Send + Sync {
+    /// Load TLS materials (certificates, keys, CA roots).
+    ///
+    /// This is called once at startup and may be called again on rotation events
+    /// (e.g., when SPIFFE SVIDs are renewed or Vault certificates expire).
+    ///
+    /// # Returns
+    ///
+    /// * `Ok(TlsMaterials)` containing the loaded credentials.
+    /// * `Err` with a descriptive error if loading fails.
+    async fn load(&self) -> Result<TlsMaterials>;
+
+    /// Human-readable name for logging and diagnostics.
+    ///
+    /// This should return a stable, short identifier like "files", "spiffe",
+    /// "vault", or "exec" that can be used in structured log fields.
+    fn name(&self) -> &str;
+}
+
+// =============================================================================
+// Files Identity Provider
+// =============================================================================
+
+/// Files-based identity provider that loads PEM-encoded certificates from disk.
+///
+/// This provider reads certificate chain, private key, and (optionally) CA
+/// certificates from local filesystem paths. It is suitable for:
+///
+/// - Static environments where certificates are provisioned ahead of time
+/// - Container deployments where secrets are mounted as files
+/// - Testing and development scenarios
+/// - Kubernetes pods using mounted secrets or cert-manager volumes
+///
+/// # PEM File Formats
+///
+/// - **cert_path**: Must contain one or more PEM-encoded X.509 certificates.
+///   The leaf certificate should appear first, followed by intermediates.
+/// - **key_path**: Must contain exactly one PEM-encoded private key (RSA,
+///   ECDSA, or Ed25519). PKCS#8 and SEC1 formats are both supported.
+/// - **ca_path** (optional): Must contain one or more PEM-encoded CA
+///   certificates to use as trust anchors. If not provided, no CA roots
+///   are loaded (the caller may add system roots separately).
+///
+/// # Example
+///
+/// ```no_run
+/// use ah_identity_provider::{FilesIdentityProvider, PeerPolicy, IdentityProvider};
+///
+/// # async fn example() -> anyhow::Result<()> {
+/// let provider = FilesIdentityProvider::new(
+///     "/etc/certs/client.pem",
+///     "/etc/certs/client-key.pem",
+///     Some("/etc/certs/ca.pem".into()),
+///     PeerPolicy::WebPki,
+/// );
+///
+/// let materials = provider.load().await?;
+/// println!("Loaded {} certificates", materials.cert_chain.len());
+/// # Ok(())
+/// # }
+/// ```
+pub struct FilesIdentityProvider {
+    /// Path to the PEM-encoded certificate chain file.
+    cert_path: PathBuf,
+    /// Path to the PEM-encoded private key file.
+    key_path: PathBuf,
+    /// Optional path to the PEM-encoded CA certificate file.
+    ca_path: Option<PathBuf>,
+    /// Policy for validating the remote peer's identity.
+    peer_policy: PeerPolicy,
+}
+
+impl FilesIdentityProvider {
+    /// Create a new files-based identity provider.
+    ///
+    /// # Arguments
+    ///
+    /// * `cert_path` - Path to the PEM-encoded certificate chain file.
+    /// * `key_path` - Path to the PEM-encoded private key file.
+    /// * `ca_path` - Optional path to the PEM-encoded CA certificate file.
+    /// * `peer_policy` - Policy for validating the remote peer's identity.
+    pub fn new(
+        cert_path: impl Into<PathBuf>,
+        key_path: impl Into<PathBuf>,
+        ca_path: Option<PathBuf>,
+        peer_policy: PeerPolicy,
+    ) -> Self {
+        Self {
+            cert_path: cert_path.into(),
+            key_path: key_path.into(),
+            ca_path,
+            peer_policy,
+        }
+    }
+}
+
+#[async_trait]
+impl IdentityProvider for FilesIdentityProvider {
+    async fn load(&self) -> Result<TlsMaterials> {
+        info!(
+            provider = "files",
+            cert_path = %self.cert_path.display(),
+            key_path = %self.key_path.display(),
+            ca_path = ?self.ca_path.as_ref().map(|p| p.display().to_string()),
+            "loading TLS materials from disk"
+        );
+
+        // Load and parse the certificate chain.
+        let cert_chain = load_cert_chain(&self.cert_path)?;
+
+        // Load and parse the private key.
+        let key = load_private_key(&self.key_path)?;
+
+        // Load CA roots if a CA file path is provided.
+        let ca_roots = if let Some(ca_path) = &self.ca_path {
+            load_ca_roots(ca_path)?
+        } else {
+            debug!(
+                provider = "files",
+                "no CA path specified; returning empty root store"
+            );
+            RootCertStore::empty()
+        };
+
+        info!(
+            provider = "files",
+            cert_count = cert_chain.len(),
+            ca_count = ca_roots.len(),
+            "TLS materials loaded successfully"
+        );
+
+        Ok(TlsMaterials {
+            cert_chain,
+            key,
+            ca_roots,
+            peer_policy: self.peer_policy.clone(),
+        })
+    }
+
+    fn name(&self) -> &str {
+        "files"
+    }
+}
+
+// =============================================================================
+// PEM Loading Helpers
+// =============================================================================
+
+/// Load and parse a PEM-encoded certificate chain from a file.
+///
+/// Returns the certificates in DER format, preserving the order from the
+/// PEM file (leaf first, then intermediates).
+///
+/// # Errors
+///
+/// Returns an error if:
+/// - The file does not exist or cannot be read
+/// - The file contains no valid PEM certificate blocks
+/// - Any PEM block fails to parse
+fn load_cert_chain(path: &Path) -> Result<Vec<CertificateDer<'static>>> {
+    let pem_bytes = std::fs::read(path)
+        .with_context(|| format!("failed to read certificate file: {}", path.display()))?;
+
+    if pem_bytes.is_empty() {
+        bail!("certificate file is empty: {}", path.display());
+    }
+
+    let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut pem_bytes.as_slice())
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .with_context(|| format!("failed to parse PEM certificates from: {}", path.display()))?;
+
+    if certs.is_empty() {
+        bail!(
+            "no valid certificates found in PEM file: {} \
+             (the file may contain non-certificate PEM blocks or malformed data)",
+            path.display()
+        );
+    }
+
+    debug!(
+        path = %path.display(),
+        cert_count = certs.len(),
+        "parsed certificate chain"
+    );
+
+    Ok(certs)
+}
+
+/// Load and parse a PEM-encoded private key from a file.
+///
+/// Supports RSA, ECDSA (SEC1), and PKCS#8 key formats. The file must
+/// contain exactly one private key.
+///
+/// # Errors
+///
+/// Returns an error if:
+/// - The file does not exist or cannot be read
+/// - The file contains no valid PEM private key block
+/// - The PEM block fails to parse
+fn load_private_key(path: &Path) -> Result<PrivateKeyDer<'static>> {
+    let pem_bytes = std::fs::read(path)
+        .with_context(|| format!("failed to read private key file: {}", path.display()))?;
+
+    if pem_bytes.is_empty() {
+        bail!("private key file is empty: {}", path.display());
+    }
+
+    let key = rustls_pemfile::private_key(&mut pem_bytes.as_slice())
+        .with_context(|| format!("failed to parse PEM private key from: {}", path.display()))?
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "no private key found in PEM file: {} \
+                 (expected RSA, ECDSA, or PKCS#8 private key block)",
+                path.display()
+            )
+        })?;
+
+    debug!(
+        path = %path.display(),
+        "parsed private key"
+    );
+
+    Ok(key)
+}
+
+/// Load and parse PEM-encoded CA certificates into a `RootCertStore`.
+///
+/// Each certificate in the PEM file is added as a trust anchor. If any
+/// individual certificate fails to be added (e.g., it's not a valid CA
+/// certificate), the error is logged but processing continues to handle
+/// files that may contain a mix of valid and problematic certificates.
+///
+/// # Errors
+///
+/// Returns an error if:
+/// - The file does not exist or cannot be read
+/// - The file contains no valid PEM certificate blocks
+/// - All certificates fail to parse or add to the store
+fn load_ca_roots(path: &Path) -> Result<RootCertStore> {
+    let pem_bytes = std::fs::read(path)
+        .with_context(|| format!("failed to read CA certificate file: {}", path.display()))?;
+
+    if pem_bytes.is_empty() {
+        bail!("CA certificate file is empty: {}", path.display());
+    }
+
+    let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut pem_bytes.as_slice())
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .with_context(|| {
+            format!(
+                "failed to parse PEM CA certificates from: {}",
+                path.display()
+            )
+        })?;
+
+    if certs.is_empty() {
+        bail!(
+            "no valid CA certificates found in PEM file: {}",
+            path.display()
+        );
+    }
+
+    let mut store = RootCertStore::empty();
+    let mut added = 0;
+    for cert in &certs {
+        match store.add(cert.clone()) {
+            Ok(_) => added += 1,
+            Err(e) => {
+                // Log a warning but continue; some CA files may include non-CA
+                // certs or certs with features we don't handle.
+                tracing::warn!(
+                    path = %path.display(),
+                    error = %e,
+                    "failed to add a certificate to the root store (skipping)"
+                );
+            }
+        }
+    }
+
+    if added == 0 {
+        bail!(
+            "none of the {} certificates in {} could be added to the root store",
+            certs.len(),
+            path.display()
+        );
+    }
+
+    debug!(
+        path = %path.display(),
+        total = certs.len(),
+        added = added,
+        "loaded CA root certificates"
+    );
+
+    Ok(store)
+}
+
+// =============================================================================
+// Test Utilities
+// =============================================================================
+
+/// Test utilities for generating certificates and setting up test logging.
+///
+/// These helpers are available in both `#[cfg(test)]` and as a public module
+/// for use by integration tests in downstream crates.
+#[cfg(test)]
+pub(crate) mod test_utils {
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    /// Monotonically increasing counter for unique log file names.
+    static LOG_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    /// Create a unique log file path for a test.
+    ///
+    /// The log file is created under the system temp directory in a
+    /// subdirectory named `ah-identity-provider-tests`. Each call returns
+    /// a unique path to avoid collisions between parallel test runs.
+    pub fn test_log_path(test_name: &str) -> PathBuf {
+        let counter = LOG_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let log_dir = std::env::temp_dir().join("ah-identity-provider-tests");
+        std::fs::create_dir_all(&log_dir).expect("failed to create test log directory");
+        log_dir.join(format!("test-{test_name}-{counter}.log"))
+    }
+
+    /// Set up test logging and return the log file path.
+    ///
+    /// Writes an initial entry to the log file. On test failure, the path
+    /// is printed so developers (or AI agents) can open the log directly.
+    pub fn setup_test_logging(test_name: &str) -> PathBuf {
+        let log_path = test_log_path(test_name);
+        if let Err(e) = std::fs::write(&log_path, format!("Starting test: {test_name}\n")) {
+            eprintln!(
+                "WARNING: failed to write test log file {}: {}",
+                log_path.display(),
+                e
+            );
+        }
+        log_path
+    }
+
+    /// Append a message to a test log file.
+    pub fn log_to_file(path: &Path, message: &str) {
+        use std::io::Write;
+        if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(path) {
+            let _ = writeln!(f, "{message}");
+        }
+    }
+
+    /// Guard that prints the log file path on drop if the test panicked.
+    ///
+    /// Wrap this in each test to ensure the log file path is surfaced on
+    /// failure without flooding the console on success.
+    pub struct TestLogGuard {
+        pub path: PathBuf,
+    }
+
+    impl Drop for TestLogGuard {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                let size = std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);
+                eprintln!(
+                    "\n=== TEST LOG (size: {} bytes): {} ===",
+                    size,
+                    self.path.display()
+                );
+            }
+        }
+    }
+}
+
+// =============================================================================
+// Tests
+// =============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_utils::{TestLogGuard, log_to_file, setup_test_logging};
+
+    // =========================================================================
+    // Helper: Generate a self-signed CA certificate using rcgen
+    // =========================================================================
+
+    /// Generate a self-signed CA certificate and key pair.
+    ///
+    /// Returns the CA's `rcgen::CertifiedKey` which can be used to sign leaf
+    /// certificates.
+    fn generate_ca() -> rcgen::CertifiedKey {
+        let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new())
+            .expect("failed to create CA params");
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        // Distinguished name for the CA
+        ca_params.distinguished_name.push(rcgen::DnType::CommonName, "Test CA");
+
+        let ca_key = rcgen::KeyPair::generate().expect("failed to generate CA key pair");
+        let ca_cert = ca_params.self_signed(&ca_key).expect("failed to self-sign CA certificate");
+
+        rcgen::CertifiedKey {
+            cert: ca_cert,
+            key_pair: ca_key,
+        }
+    }
+
+    /// Generate a leaf certificate signed by the given CA.
+    ///
+    /// The leaf certificate will have the specified SANs (Subject Alternative
+    /// Names). Both DNS names and URI SANs can be included.
+    fn generate_leaf_cert(
+        ca: &rcgen::CertifiedKey,
+        dns_sans: &[&str],
+        uri_sans: &[&str],
+    ) -> rcgen::CertifiedKey {
+        let mut san_types: Vec<rcgen::SanType> = Vec::new();
+        for dns in dns_sans {
+            san_types.push(rcgen::SanType::DnsName((*dns).try_into().unwrap()));
+        }
+        for uri in uri_sans {
+            san_types.push(rcgen::SanType::URI((*uri).try_into().unwrap()));
+        }
+
+        let mut leaf_params = rcgen::CertificateParams::new(Vec::<String>::new())
+            .expect("failed to create leaf params");
+        leaf_params.subject_alt_names = san_types;
+        leaf_params.distinguished_name.push(rcgen::DnType::CommonName, "Test Leaf");
+
+        let leaf_key = rcgen::KeyPair::generate().expect("failed to generate leaf key pair");
+        let leaf_cert = leaf_params
+            .signed_by(&leaf_key, &ca.cert, &ca.key_pair)
+            .expect("failed to sign leaf certificate");
+
+        rcgen::CertifiedKey {
+            cert: leaf_cert,
+            key_pair: leaf_key,
+        }
+    }
+
+    /// Write PEM files to a directory and return the paths.
+    ///
+    /// Creates cert.pem, key.pem, and ca.pem files in the given directory.
+    fn write_pem_files(
+        dir: &std::path::Path,
+        leaf: &rcgen::CertifiedKey,
+        ca: &rcgen::CertifiedKey,
+    ) -> (PathBuf, PathBuf, PathBuf) {
+        let cert_path = dir.join("cert.pem");
+        let key_path = dir.join("key.pem");
+        let ca_path = dir.join("ca.pem");
+
+        std::fs::write(&cert_path, leaf.cert.pem()).expect("failed to write cert PEM");
+        std::fs::write(&key_path, leaf.key_pair.serialize_pem()).expect("failed to write key PEM");
+        std::fs::write(&ca_path, ca.cert.pem()).expect("failed to write CA PEM");
+
+        (cert_path, key_path, ca_path)
+    }
+
+    // =========================================================================
+    // Test: test_files_identity_provider_loads_pem
+    // =========================================================================
+
+    /// Verify that `FilesIdentityProvider::load()` successfully loads valid PEM
+    /// files and returns correctly populated `TlsMaterials`.
+    ///
+    /// This test:
+    /// 1. Uses `rcgen` to generate a self-signed CA and a CA-signed leaf cert
+    /// 2. Writes the PEM files to a temporary directory
+    /// 3. Calls `FilesIdentityProvider::load()` and asserts success
+    /// 4. Verifies the cert chain length and CA roots count
+    /// 5. Verifies that a `rustls::ClientConfig` can be built from the materials
+    #[tokio::test]
+    async fn test_files_identity_provider_loads_pem() {
+        let log_path = setup_test_logging("files_identity_provider_loads_pem");
+        let _guard = TestLogGuard {
+            path: log_path.clone(),
+        };
+        log_to_file(&log_path, "generating CA and leaf certificates");
+
+        // Generate CA + leaf cert
+        let ca = generate_ca();
+        let leaf = generate_leaf_cert(&ca, &["localhost"], &[]);
+
+        // Write PEM files to a temp directory
+        let temp_dir = tempfile::TempDir::new().expect("failed to create temp dir");
+        let (cert_path, key_path, ca_path) = write_pem_files(temp_dir.path(), &leaf, &ca);
+
+        log_to_file(&log_path, "created PEM files, loading via provider");
+
+        // Create provider and load
+        let provider =
+            FilesIdentityProvider::new(cert_path, key_path, Some(ca_path), PeerPolicy::WebPki);
+
+        let materials = provider.load().await.expect("load() should succeed");
+
+        // Verify cert chain: should have exactly 1 leaf certificate
+        assert_eq!(
+            materials.cert_chain.len(),
+            1,
+            "expected exactly 1 certificate in chain (the leaf)"
+        );
+
+        // Verify CA roots: should have exactly 1 root CA
+        assert_eq!(
+            materials.ca_roots.len(),
+            1,
+            "expected exactly 1 CA root certificate"
+        );
+
+        log_to_file(&log_path, "verifying rustls ClientConfig can be built");
+
+        // Verify a rustls ClientConfig can be built from the materials.
+        // This ensures the cert chain and key are compatible and properly formatted.
+        rustls::crypto::aws_lc_rs::default_provider().install_default().ok(); // Ignore if already installed
+        let _client_config = rustls::ClientConfig::builder()
+            .with_root_certificates(materials.ca_roots)
+            .with_client_auth_cert(materials.cert_chain, materials.key)
+            .expect("ClientConfig construction should succeed");
+
+        log_to_file(&log_path, "test passed");
+    }
+
+    // =========================================================================
+    // Test: test_files_identity_provider_invalid_cert_rejected
+    // =========================================================================
+
+    /// Verify that `FilesIdentityProvider::load()` returns descriptive errors
+    /// when given malformed PEM files.
+    ///
+    /// Tests three flavors of invalid content:
+    /// 1. Truncated PEM (valid header but corrupted body)
+    /// 2. Invalid base64 content within PEM delimiters
+    /// 3. Non-certificate PEM content (e.g., a plaintext file)
+    #[tokio::test]
+    async fn test_files_identity_provider_invalid_cert_rejected() {
+        let log_path = setup_test_logging("files_identity_provider_invalid_cert_rejected");
+        let _guard = TestLogGuard {
+            path: log_path.clone(),
+        };
+
+        let temp_dir = tempfile::TempDir::new().expect("failed to create temp dir");
+
+        // Generate a valid key to use (we want to isolate cert parsing errors)
+        let ca = generate_ca();
+        let leaf = generate_leaf_cert(&ca, &["localhost"], &[]);
+        let key_path = temp_dir.path().join("key.pem");
+        std::fs::write(&key_path, leaf.key_pair.serialize_pem()).expect("failed to write key PEM");
+        let ca_path = temp_dir.path().join("ca.pem");
+        std::fs::write(&ca_path, ca.cert.pem()).expect("failed to write CA PEM");
+
+        // --- Case 1: Truncated PEM ---
+        log_to_file(&log_path, "testing truncated PEM certificate");
+        let truncated_cert_path = temp_dir.path().join("truncated_cert.pem");
+        let full_pem = leaf.cert.pem();
+        // Truncate roughly in the middle of the base64 data
+        let truncated = &full_pem[..full_pem.len() / 2];
+        std::fs::write(&truncated_cert_path, truncated).expect("failed to write truncated cert");
+
+        let provider = FilesIdentityProvider::new(
+            &truncated_cert_path,
+            &key_path,
+            Some(ca_path.clone()),
+            PeerPolicy::WebPki,
+        );
+        let result = provider.load().await;
+        assert!(
+            result.is_err(),
+            "load() should fail for truncated PEM certificate"
+        );
+        let err_msg = result.unwrap_err().to_string();
+        log_to_file(&log_path, &format!("truncated PEM error: {err_msg}"));
+        // The error should mention either the file path or a PEM/certificate parse issue
+        assert!(
+            err_msg.contains("certificate") || err_msg.contains("PEM") || err_msg.contains("parse"),
+            "error message should reference certificate/PEM parsing: {err_msg}"
+        );
+
+        // --- Case 2: Invalid base64 within PEM delimiters ---
+        log_to_file(&log_path, "testing invalid base64 PEM certificate");
+        let bad_b64_cert_path = temp_dir.path().join("bad_b64_cert.pem");
+        std::fs::write(
+            &bad_b64_cert_path,
+            "-----BEGIN CERTIFICATE-----\n\
+             THIS_IS_NOT_VALID_BASE64!@#$%^&*()\n\
+             -----END CERTIFICATE-----\n",
+        )
+        .expect("failed to write bad base64 cert");
+
+        let provider = FilesIdentityProvider::new(
+            &bad_b64_cert_path,
+            &key_path,
+            Some(ca_path.clone()),
+            PeerPolicy::WebPki,
+        );
+        let result = provider.load().await;
+        assert!(
+            result.is_err(),
+            "load() should fail for invalid base64 PEM certificate"
+        );
+        let err_msg = result.unwrap_err().to_string();
+        log_to_file(&log_path, &format!("invalid base64 error: {err_msg}"));
+
+        // --- Case 3: Non-certificate content ---
+        log_to_file(&log_path, "testing non-certificate PEM content");
+        let non_cert_path = temp_dir.path().join("non_cert.pem");
+        std::fs::write(
+            &non_cert_path,
+            "This is just plain text, not a PEM file at all.\n",
+        )
+        .expect("failed to write non-cert content");
+
+        let provider = FilesIdentityProvider::new(
+            &non_cert_path,
+            &key_path,
+            Some(ca_path),
+            PeerPolicy::WebPki,
+        );
+        let result = provider.load().await;
+        assert!(
+            result.is_err(),
+            "load() should fail for non-certificate content"
+        );
+        let err_msg = result.unwrap_err().to_string();
+        log_to_file(&log_path, &format!("non-certificate error: {err_msg}"));
+        // Should mention missing certificates
+        assert!(
+            err_msg.contains("no valid certificates") || err_msg.contains("certificate"),
+            "error message should mention missing certificates: {err_msg}"
+        );
+
+        log_to_file(&log_path, "test passed");
+    }
+
+    // =========================================================================
+    // Test: test_files_identity_provider_missing_file_error
+    // =========================================================================
+
+    /// Verify that `FilesIdentityProvider::load()` returns clear errors when
+    /// configured with non-existent file paths.
+    ///
+    /// Tests each missing file type independently:
+    /// 1. Missing certificate file
+    /// 2. Missing private key file
+    /// 3. Missing CA certificate file
+    #[tokio::test]
+    async fn test_files_identity_provider_missing_file_error() {
+        let log_path = setup_test_logging("files_identity_provider_missing_file_error");
+        let _guard = TestLogGuard {
+            path: log_path.clone(),
+        };
+
+        let temp_dir = tempfile::TempDir::new().expect("failed to create temp dir");
+
+        // Generate valid certs for the files that DO exist in each sub-test
+        let ca = generate_ca();
+        let leaf = generate_leaf_cert(&ca, &["localhost"], &[]);
+        let cert_path = temp_dir.path().join("cert.pem");
+        let key_path = temp_dir.path().join("key.pem");
+        let ca_path = temp_dir.path().join("ca.pem");
+        std::fs::write(&cert_path, leaf.cert.pem()).expect("write cert");
+        std::fs::write(&key_path, leaf.key_pair.serialize_pem()).expect("write key");
+        std::fs::write(&ca_path, ca.cert.pem()).expect("write ca");
+
+        // --- Case 1: Missing certificate file ---
+        log_to_file(&log_path, "testing missing certificate file");
+        let missing_cert = temp_dir.path().join("nonexistent_cert.pem");
+        let provider = FilesIdentityProvider::new(
+            &missing_cert,
+            &key_path,
+            Some(ca_path.clone()),
+            PeerPolicy::WebPki,
+        );
+        let result = provider.load().await;
+        assert!(result.is_err(), "load() should fail for missing cert file");
+        let err_msg = result.unwrap_err().to_string();
+        log_to_file(&log_path, &format!("missing cert error: {err_msg}"));
+        assert!(
+            err_msg.contains("certificate") || err_msg.contains("nonexistent_cert.pem"),
+            "error should reference the missing certificate file: {err_msg}"
+        );
+
+        // --- Case 2: Missing private key file ---
+        log_to_file(&log_path, "testing missing private key file");
+        let missing_key = temp_dir.path().join("nonexistent_key.pem");
+        let provider = FilesIdentityProvider::new(
+            &cert_path,
+            &missing_key,
+            Some(ca_path.clone()),
+            PeerPolicy::WebPki,
+        );
+        let result = provider.load().await;
+        assert!(result.is_err(), "load() should fail for missing key file");
+        let err_msg = result.unwrap_err().to_string();
+        log_to_file(&log_path, &format!("missing key error: {err_msg}"));
+        assert!(
+            err_msg.contains("key") || err_msg.contains("nonexistent_key.pem"),
+            "error should reference the missing key file: {err_msg}"
+        );
+
+        // --- Case 3: Missing CA certificate file ---
+        log_to_file(&log_path, "testing missing CA certificate file");
+        let missing_ca = temp_dir.path().join("nonexistent_ca.pem");
+        let provider =
+            FilesIdentityProvider::new(&cert_path, &key_path, Some(missing_ca), PeerPolicy::WebPki);
+        let result = provider.load().await;
+        assert!(result.is_err(), "load() should fail for missing CA file");
+        let err_msg = result.unwrap_err().to_string();
+        log_to_file(&log_path, &format!("missing CA error: {err_msg}"));
+        assert!(
+            err_msg.contains("CA") || err_msg.contains("nonexistent_ca.pem"),
+            "error should reference the missing CA file: {err_msg}"
+        );
+
+        log_to_file(&log_path, "test passed");
+    }
+
+    // =========================================================================
+    // Test: test_peer_policy_spiffe_id_validation
+    // =========================================================================
+
+    /// Verify that `PeerPolicy::SpiffeId` correctly validates SPIFFE IDs
+    /// in the certificate's SAN URI extension.
+    ///
+    /// Tests:
+    /// 1. Matching SPIFFE ID: validation succeeds
+    /// 2. Non-matching SPIFFE ID: validation fails with descriptive error
+    /// 3. Certificate without URI SAN: validation fails
+    #[tokio::test]
+    async fn test_peer_policy_spiffe_id_validation() {
+        let log_path = setup_test_logging("peer_policy_spiffe_id_validation");
+        let _guard = TestLogGuard {
+            path: log_path.clone(),
+        };
+
+        let ca = generate_ca();
+        let spiffe_id = "spiffe://example.org/ah/access-point";
+
+        // Generate a certificate with a SPIFFE ID in the SAN URI
+        let leaf_with_spiffe = generate_leaf_cert(&ca, &[], &[spiffe_id]);
+        let cert_der = leaf_with_spiffe.cert.der().to_vec();
+
+        // --- Case 1: Matching SPIFFE ID ---
+        log_to_file(&log_path, "testing matching SPIFFE ID");
+        let policy = PeerPolicy::SpiffeId {
+            expected_id: spiffe_id.to_string(),
+        };
+        let result = policy.validate_peer_cert(&cert_der);
+        assert!(
+            result.is_ok(),
+            "validation should succeed for matching SPIFFE ID: {:?}",
+            result.err()
+        );
+
+        // --- Case 2: Non-matching SPIFFE ID ---
+        log_to_file(&log_path, "testing non-matching SPIFFE ID");
+        let wrong_policy = PeerPolicy::SpiffeId {
+            expected_id: "spiffe://example.org/ah/wrong-service".to_string(),
+        };
+        let result = wrong_policy.validate_peer_cert(&cert_der);
+        assert!(
+            result.is_err(),
+            "validation should fail for non-matching SPIFFE ID"
+        );
+        let err_msg = result.unwrap_err().to_string();
+        log_to_file(
+            &log_path,
+            &format!("non-matching SPIFFE ID error: {err_msg}"),
+        );
+        // The error should mention the mismatch and the expected ID
+        assert!(
+            err_msg.contains("mismatch") || err_msg.contains("SPIFFE"),
+            "error should mention SPIFFE ID mismatch: {err_msg}"
+        );
+        // The error should show the actual URI SANs found
+        assert!(
+            err_msg.contains(spiffe_id),
+            "error should show the actual SPIFFE ID found: {err_msg}"
+        );
+
+        // --- Case 3: Certificate without any URI SAN ---
+        log_to_file(&log_path, "testing certificate without URI SAN");
+        let leaf_no_uri = generate_leaf_cert(&ca, &["localhost"], &[]);
+        let cert_no_uri_der = leaf_no_uri.cert.der().to_vec();
+        let result = policy.validate_peer_cert(&cert_no_uri_der);
+        assert!(
+            result.is_err(),
+            "validation should fail for certificate without URI SAN"
+        );
+        let err_msg = result.unwrap_err().to_string();
+        log_to_file(&log_path, &format!("no URI SAN error: {err_msg}"));
+        // Should indicate either missing SAN or mismatch (cert has DNS SANs but no URI SANs)
+        assert!(
+            err_msg.contains("mismatch") || err_msg.contains("SPIFFE") || err_msg.contains("SAN"),
+            "error should reference SAN issue: {err_msg}"
+        );
+
+        log_to_file(&log_path, "test passed");
+    }
+
+    // =========================================================================
+    // Test: test_peer_policy_san_allowlist_validation
+    // =========================================================================
+
+    /// Verify that `PeerPolicy::SanAllowlist` correctly matches and rejects
+    /// certificates based on their DNS and URI SANs.
+    ///
+    /// Tests:
+    /// 1. DNS name exact match
+    /// 2. DNS wildcard match
+    /// 3. URI SAN match
+    /// 4. Rejection when no SAN matches the allowlist
+    /// 5. Wildcard does not match multi-level subdomain
+    #[tokio::test]
+    async fn test_peer_policy_san_allowlist_validation() {
+        let log_path = setup_test_logging("peer_policy_san_allowlist_validation");
+        let _guard = TestLogGuard {
+            path: log_path.clone(),
+        };
+
+        let ca = generate_ca();
+
+        // --- Case 1: DNS name exact match ---
+        log_to_file(&log_path, "testing DNS name exact match");
+        let leaf_dns = generate_leaf_cert(&ca, &["server.example.com"], &[]);
+        let cert_der = leaf_dns.cert.der().to_vec();
+
+        let policy = PeerPolicy::SanAllowlist {
+            allowed_dns: vec!["server.example.com".to_string()],
+            allowed_uris: vec![],
+        };
+        let result = policy.validate_peer_cert(&cert_der);
+        assert!(
+            result.is_ok(),
+            "exact DNS match should succeed: {:?}",
+            result.err()
+        );
+
+        // --- Case 2: DNS wildcard match ---
+        log_to_file(&log_path, "testing DNS wildcard match");
+        let wildcard_policy = PeerPolicy::SanAllowlist {
+            allowed_dns: vec!["*.example.com".to_string()],
+            allowed_uris: vec![],
+        };
+        let result = wildcard_policy.validate_peer_cert(&cert_der);
+        assert!(
+            result.is_ok(),
+            "wildcard DNS match should succeed: {:?}",
+            result.err()
+        );
+
+        // --- Case 3: URI SAN match ---
+        log_to_file(&log_path, "testing URI SAN match");
+        let uri = "https://api.example.com/v1";
+        let leaf_uri = generate_leaf_cert(&ca, &[], &[uri]);
+        let cert_uri_der = leaf_uri.cert.der().to_vec();
+
+        let uri_policy = PeerPolicy::SanAllowlist {
+            allowed_dns: vec![],
+            allowed_uris: vec![uri.to_string()],
+        };
+        let result = uri_policy.validate_peer_cert(&cert_uri_der);
+        assert!(
+            result.is_ok(),
+            "URI SAN match should succeed: {:?}",
+            result.err()
+        );
+
+        // --- Case 4: Rejection when no SAN matches ---
+        log_to_file(&log_path, "testing rejection for non-matching SANs");
+        let reject_policy = PeerPolicy::SanAllowlist {
+            allowed_dns: vec!["other.example.com".to_string()],
+            allowed_uris: vec!["https://other.example.com".to_string()],
+        };
+        let result = reject_policy.validate_peer_cert(&cert_der);
+        assert!(
+            result.is_err(),
+            "validation should fail when no SAN matches the allowlist"
+        );
+        let err_msg = result.unwrap_err().to_string();
+        log_to_file(&log_path, &format!("rejection error: {err_msg}"));
+        assert!(
+            err_msg.contains("allowlist") || err_msg.contains("mismatch"),
+            "error should reference allowlist mismatch: {err_msg}"
+        );
+
+        // --- Case 5: Wildcard does NOT match multi-level subdomain ---
+        log_to_file(
+            &log_path,
+            "testing wildcard does not match multi-level subdomain",
+        );
+        let leaf_multi = generate_leaf_cert(&ca, &["deep.sub.example.com"], &[]);
+        let cert_multi_der = leaf_multi.cert.der().to_vec();
+
+        let single_wildcard_policy = PeerPolicy::SanAllowlist {
+            allowed_dns: vec!["*.example.com".to_string()],
+            allowed_uris: vec![],
+        };
+        let result = single_wildcard_policy.validate_peer_cert(&cert_multi_der);
+        assert!(
+            result.is_err(),
+            "wildcard *.example.com should NOT match deep.sub.example.com"
+        );
+        log_to_file(&log_path, "multi-level subdomain correctly rejected");
+
+        log_to_file(&log_path, "test passed");
+    }
+
+    // =========================================================================
+    // Test: integration_files_provider_quic_handshake
+    // =========================================================================
+
+    /// End-to-end integration test: generate CA + server/client certs, start a
+    /// mock QUIC server requiring client auth, use `FilesIdentityProvider` to
+    /// load client certs, connect, and verify the handshake succeeds.
+    ///
+    /// This test validates the full chain from PEM loading through to a real
+    /// QUIC/TLS handshake using the quinn transport library.
+    #[tokio::test]
+    async fn integration_files_provider_quic_handshake() {
+        let log_path = setup_test_logging("integration_files_provider_quic_handshake");
+        let _guard = TestLogGuard {
+            path: log_path.clone(),
+        };
+
+        // Install the default crypto provider for rustls.
+        rustls::crypto::aws_lc_rs::default_provider().install_default().ok();
+
+        log_to_file(&log_path, "generating CA, server, and client certificates");
+
+        // Generate a CA
+        let ca = generate_ca();
+
+        // Generate server cert (the QUIC server's identity)
+        let server_leaf = generate_leaf_cert(&ca, &["localhost"], &[]);
+
+        // Generate client cert (what FilesIdentityProvider will load)
+        let client_leaf = generate_leaf_cert(&ca, &["client.localhost"], &[]);
+
+        // Write client PEM files for the provider
+        let client_temp = tempfile::TempDir::new().expect("client tempdir");
+        let (client_cert_path, client_key_path, client_ca_path) =
+            write_pem_files(client_temp.path(), &client_leaf, &ca);
+
+        log_to_file(&log_path, "setting up mock QUIC server with client auth");
+
+        // Build server TLS config requiring client authentication
+        let server_ca_roots = {
+            let mut store = RootCertStore::empty();
+            let ca_der = ca.cert.der().clone();
+            store.add(ca_der).expect("add CA to server root store");
+            store
+        };
+
+        let server_cert_chain = vec![CertificateDer::from(server_leaf.cert.der().to_vec())];
+        let server_key =
+            PrivateKeyDer::try_from(server_leaf.key_pair.serialize_der()).expect("server key DER");
+
+        // The server verifier requires client certificates from our CA.
+        let client_cert_verifier = rustls::server::WebPkiClientVerifier::builder(
+            std::sync::Arc::new(server_ca_roots.clone()),
+        )
+        .build()
+        .expect("build client cert verifier");
+
+        let server_tls_config = rustls::ServerConfig::builder()
+            .with_client_cert_verifier(client_cert_verifier)
+            .with_single_cert(server_cert_chain, server_key)
+            .expect("build server TLS config");
+
+        let server_quic_config =
+            quinn::crypto::rustls::QuicServerConfig::try_from(server_tls_config)
+                .expect("build server QUIC config");
+        let server_config =
+            quinn::ServerConfig::with_crypto(std::sync::Arc::new(server_quic_config));
+
+        // Bind the QUIC server to a random port on localhost
+        let server_endpoint = quinn::Endpoint::server(
+            server_config,
+            "127.0.0.1:0".parse().expect("parse server addr"),
+        )
+        .expect("bind QUIC server");
+        let server_addr = server_endpoint.local_addr().expect("server local addr");
+
+        log_to_file(
+            &log_path,
+            &format!("QUIC server listening on {server_addr}"),
+        );
+
+        // Spawn a task that accepts one incoming connection and verifies the handshake
+        let server_handle = tokio::spawn(async move {
+            let incoming = server_endpoint.accept().await.expect("accept incoming connection");
+            let connection = incoming.await.expect("complete server handshake");
+            // Handshake succeeded on server side - read the client's identity
+            let peer_identity =
+                connection.peer_identity().expect("server should see client identity (mTLS)");
+            let peer_certs = peer_identity
+                .downcast::<Vec<CertificateDer<'static>>>()
+                .expect("peer identity should be cert chain");
+            assert!(
+                !peer_certs.is_empty(),
+                "server should receive at least one client certificate"
+            );
+            // Clean up
+            connection.close(0u32.into(), b"done");
+            server_endpoint.close(0u32.into(), b"shutdown");
+        });
+
+        log_to_file(
+            &log_path,
+            "loading client identity via FilesIdentityProvider",
+        );
+
+        // Use FilesIdentityProvider to load the client materials
+        let provider = FilesIdentityProvider::new(
+            client_cert_path,
+            client_key_path,
+            Some(client_ca_path),
+            PeerPolicy::WebPki,
+        );
+        let materials =
+            provider.load().await.expect("FilesIdentityProvider::load() should succeed");
+
+        // Build client TLS config from the loaded materials
+        let client_tls_config = rustls::ClientConfig::builder()
+            .with_root_certificates(materials.ca_roots)
+            .with_client_auth_cert(materials.cert_chain, materials.key)
+            .expect("build client TLS config");
+
+        let client_quic_config =
+            quinn::crypto::rustls::QuicClientConfig::try_from(client_tls_config)
+                .expect("build client QUIC config");
+        let client_config = quinn::ClientConfig::new(std::sync::Arc::new(client_quic_config));
+
+        let mut client_endpoint =
+            quinn::Endpoint::client("127.0.0.1:0".parse().expect("parse client addr"))
+                .expect("bind QUIC client");
+        client_endpoint.set_default_client_config(client_config);
+
+        log_to_file(&log_path, "connecting to QUIC server");
+
+        // Connect to the server
+        let connection = client_endpoint
+            .connect(server_addr, "localhost")
+            .expect("initiate QUIC connection")
+            .await
+            .expect("complete client handshake");
+
+        log_to_file(&log_path, "QUIC handshake succeeded");
+
+        // Verify server identity is visible from client side
+        let server_identity =
+            connection.peer_identity().expect("client should see server identity");
+        let server_certs = server_identity
+            .downcast::<Vec<CertificateDer<'static>>>()
+            .expect("server identity should be cert chain");
+        assert!(
+            !server_certs.is_empty(),
+            "client should receive at least one server certificate"
+        );
+
+        // Clean up
+        connection.close(0u32.into(), b"done");
+        client_endpoint.close(0u32.into(), b"shutdown");
+
+        // Wait for server task to complete
+        server_handle.await.expect("server task should complete without panic");
+
+        log_to_file(&log_path, "test passed");
+    }
+
+    // =========================================================================
+    // Unit tests for dns_name_matches helper
+    // =========================================================================
+
+    #[test]
+    fn test_dns_name_matches_exact() {
+        assert!(dns_name_matches("example.com", "example.com"));
+        assert!(dns_name_matches("Example.COM", "example.com"));
+        assert!(!dns_name_matches("other.com", "example.com"));
+    }
+
+    #[test]
+    fn test_dns_name_matches_wildcard() {
+        assert!(dns_name_matches("foo.example.com", "*.example.com"));
+        assert!(dns_name_matches("bar.example.com", "*.example.com"));
+        // Wildcard should NOT match multi-level subdomains
+        assert!(!dns_name_matches("foo.bar.example.com", "*.example.com"));
+        // Wildcard should NOT match the bare domain
+        assert!(!dns_name_matches("example.com", "*.example.com"));
+        // Empty label before the dot should not match
+        assert!(!dns_name_matches(".example.com", "*.example.com"));
+    }
+
+    #[test]
+    fn test_dns_name_matches_case_insensitive() {
+        assert!(dns_name_matches("FOO.EXAMPLE.COM", "*.example.com"));
+        assert!(dns_name_matches("foo.example.com", "*.EXAMPLE.COM"));
+    }
+}
