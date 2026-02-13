@@ -13,7 +13,7 @@ use ah_command_trace_proto::messages::{
     CommandStart as ProtoCommandStart, FileWrite as ProtoFileWrite,
 };
 use ah_core::{
-    AgentExecutionConfig, AgentExecutor, ShimEventAdapter,
+    AgentExecutionConfig, AgentExecutor, ShimEventAdapter, WorkingCopyMode,
     expected_events::{ApiFormat, ExpectedEvent},
     expected_events_client::{ExpectedEventRequest, ExpectedEventsClient},
     filtered_snapshot_policy::{FilteredSnapshotPolicy, MatchingConfig, SnapshotDecision},
@@ -111,6 +111,31 @@ impl SnapshotCache {
                     info!("Evicted snapshot: {:?}", path);
                 }
             }
+        }
+    }
+}
+
+/// Parse a working copy mode string to the WorkingCopyMode enum.
+///
+/// Supports the following modes:
+/// - "auto" / "Auto" → WorkingCopyMode::Auto
+/// - "in_place" / "in-place" / "InPlace" → WorkingCopyMode::InPlace
+/// - "git_worktree" / "worktree" / "Worktree" → WorkingCopyMode::Worktree
+/// - "overlay" / "cow_overlay" / "cow-overlay" / "CowOverlay" → WorkingCopyMode::CowOverlay
+/// - Any other value defaults to Auto
+fn parse_working_copy_mode(mode_str: &str) -> WorkingCopyMode {
+    match mode_str.to_lowercase().as_str() {
+        "auto" => WorkingCopyMode::Auto,
+        "in_place" | "in-place" | "inplace" => WorkingCopyMode::InPlace,
+        "git_worktree" | "git-worktree" | "worktree" => WorkingCopyMode::Worktree,
+        "overlay" | "cow_overlay" | "cow-overlay" | "cowoverlay" => WorkingCopyMode::CowOverlay,
+        "snapshot" => WorkingCopyMode::Auto, // Snapshot is handled by Auto with ZFS/Btrfs
+        _ => {
+            warn!(
+                "Unknown working_copy_mode '{}', defaulting to Auto",
+                mode_str
+            );
+            WorkingCopyMode::Auto
         }
     }
 }
@@ -213,6 +238,14 @@ impl TaskExecutor {
         let short_uuid = &short_uuid[..8];
         let task_manager_socket_path =
             socket_dir().join(format!("tm-{}-{}.sock", std::process::id(), short_uuid));
+
+        // Debug: trace socket path creation to diagnose potential executor reuse issues
+        debug!(
+            socket_path = %task_manager_socket_path.display(),
+            process_id = std::process::id(),
+            uuid_prefix = short_uuid,
+            "TaskExecutor::with_options: created new task manager socket path"
+        );
 
         Self {
             db,
@@ -502,15 +535,37 @@ impl TaskExecutor {
             .take(self.max_concurrent_tasks - running_count)
             .collect();
 
+        // Debug: trace which sessions this executor is picking up
+        if !queued_sessions.is_empty() {
+            let queued_ids: Vec<_> = queued_sessions.iter().map(|s| s.id.as_str()).collect();
+            debug!(
+                executor_socket = %self.task_manager_socket_path.display(),
+                queued_sessions = ?queued_ids,
+                "process_queued_tasks: executor found queued sessions"
+            );
+        }
+
         for session in queued_sessions {
             if let Err(e) = self.start_task(&session.id).await {
                 error!("Failed to start task {}: {}", session.id, e);
-                // Mark as failed
+                // Mark as failed and send status event to SSE stream
                 if let Some(mut internal_session) =
                     self.session_store.get_session(&session.id).await?
                 {
                     internal_session.session.status = SessionStatus::Failed;
                     let _ = self.session_store.update_session(&session.id, &internal_session).await;
+
+                    // Send status event so clients know the task failed
+                    let _ = self
+                        .session_store
+                        .add_session_event(
+                            &session.id,
+                            SessionEvent::status(
+                                SessionStatus::Failed,
+                                chrono::Utc::now().timestamp_millis() as u64,
+                            ),
+                        )
+                        .await;
                 }
             }
         }
@@ -529,6 +584,12 @@ impl TaskExecutor {
         internal_session.session.status = SessionStatus::Provisioning;
         self.session_store.update_session(session_id, &internal_session).await?;
 
+        // Debug: trace which executor is starting which task (helps diagnose cross-cell issues)
+        debug!(
+            session_id = %session_id,
+            executor_socket = %self.task_manager_socket_path.display(),
+            "start_task: executor beginning task provisioning"
+        );
         info!("Starting task {}: provisioning", session_id);
 
         // Provision workspace
@@ -541,6 +602,18 @@ impl TaskExecutor {
                 );
                 internal_session.session.status = SessionStatus::Failed;
                 self.session_store.update_session(session_id, &internal_session).await?;
+
+                // Send status event so clients know the task failed
+                let _ = self
+                    .session_store
+                    .add_session_event(
+                        session_id,
+                        SessionEvent::status(
+                            SessionStatus::Failed,
+                            chrono::Utc::now().timestamp_millis() as u64,
+                        ),
+                    )
+                    .await;
                 return Err(e);
             }
         };
@@ -635,7 +708,21 @@ impl TaskExecutor {
             format!("{:?}", internal_session.session.agent.agent.software)
         };
 
-        // Start the agent process with sandbox and ACP configuration
+        // Determine the working copy mode from session configuration.
+        // The workspace.snapshot_provider field stores the requested mode (e.g., "in_place",
+        // "git_worktree", "overlay", "snapshot"). Default to Auto if not specified.
+        let working_copy_mode =
+            parse_working_copy_mode(&internal_session.session.workspace.snapshot_provider);
+
+        debug!(
+            session_id = %session_id,
+            requested_mode = %internal_session.session.workspace.snapshot_provider,
+            resolved_mode = ?working_copy_mode,
+            "Using working copy mode from session configuration"
+        );
+
+        // Start the agent process with sandbox and ACP configuration.
+        // REST API execution is always headless since there's no terminal attached.
         let handle = self
             .agent_executor
             .spawn_agent_process_with_env(
@@ -643,7 +730,7 @@ impl TaskExecutor {
                 &agent_type,
                 &internal_session.session.agent.model, // Use the model from agent config
                 &internal_session.session.task.prompt,
-                ah_core::WorkingCopyMode::Auto, // Server uses auto snapshot mode
+                working_copy_mode, // Use configured working copy mode
                 Some(&std::path::PathBuf::from(
                     &internal_session.session.workspace.mount_path,
                 )),
@@ -652,6 +739,7 @@ impl TaskExecutor {
                 Some(session_socket_path),
                 env_vars,
                 extra_cli_args, // Pass sandbox and ACP configuration as CLI args
+                true,           // headless: REST API execution has no terminal
             )
             .await?;
 
@@ -935,10 +1023,25 @@ impl TaskExecutor {
     /// Provision workspace for the task
     ///
     /// This implements the snapshot caching strategy:
-    /// 1. Check if snapshot exists for the commit
-    /// 2. If yes, mount it as workspace
-    /// 3. If no, acquire lock, checkout commit, let agent create snapshot
+    /// 1. Check if workspace is already prepared (mount_path is set and exists)
+    /// 2. Check if snapshot exists for the commit
+    /// 3. If yes, mount it as workspace
+    /// 4. If no, acquire lock, checkout commit, let agent create snapshot
     async fn provision_workspace(&self, session: &Session) -> Result<Option<String>> {
+        // Check if workspace is already prepared (for tests with pre-existing local directories)
+        // This allows tests to set workspace_path in CreateTaskRequest and skip provisioning
+        let mount_path = &session.workspace.mount_path;
+        if !mount_path.is_empty() && mount_path != "/tmp/workspace" {
+            let path = PathBuf::from(mount_path);
+            if path.exists() && path.is_dir() {
+                info!(
+                    "Using pre-provisioned workspace at {} (skipping provisioning)",
+                    mount_path
+                );
+                return Ok(None);
+            }
+        }
+
         // Get repository and commit information
         let repo_url = session.vcs.repo_url.as_ref().ok_or_else(|| {
             anyhow::anyhow!("Repository URL is required for workspace provisioning")
@@ -1080,11 +1183,25 @@ impl TaskExecutor {
             // Clean up command trace bridge if it exists
             self.cleanup_command_trace_bridge(&session_id).await;
 
-            // Update session status to completed
+            // Update session status to completed and send status event to SSE stream.
+            // The status event is critical for clients (including test harnesses) that wait
+            // for a terminal state to know when the task has finished.
             if let Some(mut internal_session) = self.session_store.get_session(&session_id).await? {
                 internal_session.session.status = SessionStatus::Completed;
                 internal_session.session.ended_at = Some(chrono::Utc::now());
                 let _ = self.session_store.update_session(&session_id, &internal_session).await;
+
+                // Send status event to SSE stream so clients know the task completed
+                let _ = self
+                    .session_store
+                    .add_session_event(
+                        &session_id,
+                        SessionEvent::status(
+                            SessionStatus::Completed,
+                            chrono::Utc::now().timestamp_millis() as u64,
+                        ),
+                    )
+                    .await;
             }
 
             // TODO: Clean up workspace, logs, etc.

@@ -617,7 +617,7 @@ impl AgentExecutor {
         task_manager_socket_path: Option<std::path::PathBuf>,
         session_socket_path: Option<std::path::PathBuf>,
     ) -> Result<JoinHandle<()>> {
-        // Delegate to the new method with empty environment variables and extra args
+        // Delegate to the new method with empty environment variables, extra args, and headless=false
         self.spawn_agent_process_with_env(
             session_id,
             agent_type,
@@ -630,6 +630,7 @@ impl AgentExecutor {
             session_socket_path,
             Vec::new(),
             Vec::new(),
+            false, // backwards compatibility: default to non-headless (TUI) mode
         )
         .await
     }
@@ -647,6 +648,7 @@ impl AgentExecutor {
     ///   Each entry is a (key, value) tuple.
     /// * `extra_cli_args` - Additional CLI arguments to append to the agent command.
     ///   These are typically sandbox-related arguments like --allow-network, --allow-containers, etc.
+    /// * `headless` - If true, disables terminal setup. Use for REST API execution which doesn't have a TTY.
     #[allow(clippy::too_many_arguments)]
     pub async fn spawn_agent_process_with_env(
         &self,
@@ -661,6 +663,7 @@ impl AgentExecutor {
         session_socket_path: Option<std::path::PathBuf>,
         env_vars: Vec<(String, String)>,
         extra_cli_args: Vec<String>,
+        headless: bool,
     ) -> Result<JoinHandle<()>> {
         let session_id = session_id.to_string();
         let agent_type = agent_type.to_string();
@@ -700,7 +703,7 @@ impl AgentExecutor {
                         .map(|p| p.to_string_lossy().to_string())
                         .as_deref(),
                     session_socket_path.as_deref(),
-                    false, // spawn_agent_process: headless default false for backwards compatibility
+                    headless, // Pass through headless flag for REST API execution without TTY
                 ) {
                     Ok(args) => args,
                     Err(e) => {

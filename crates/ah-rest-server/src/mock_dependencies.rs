@@ -10,6 +10,7 @@ use crate::{
     models::{InternalSession, SessionStore},
     state::AppState,
 };
+use ah_domain_types::WorkspacePrepareOutput;
 use ah_local_db::Database;
 use ah_rest_api_contract::*;
 use ah_scenario_format::{
@@ -28,6 +29,120 @@ use tokio::{
     sync::broadcast,
     time::{Duration, sleep},
 };
+
+/// Configuration for workspace provisioning.
+///
+/// When provided, the server will provision an isolated workspace before
+/// spawning the agent, matching the behavior of `ah agent start --working-copy`.
+#[derive(Debug, Clone)]
+pub struct WorkspaceProvisionConfig {
+    /// The working copy mode (e.g., "in_place", "git_worktree", "overlay", "snapshot")
+    pub working_copy_mode: String,
+    /// The source workspace path (repository root)
+    pub source_path: PathBuf,
+}
+
+/// Result of workspace provisioning.
+#[derive(Debug)]
+struct ProvisionedWorkspace {
+    /// Path where the agent should execute (may be different from source)
+    exec_path: PathBuf,
+    /// The actual working copy mode used (may differ from requested if auto)
+    #[allow(dead_code)]
+    working_copy: String,
+    /// The snapshot provider used
+    #[allow(dead_code)]
+    provider: String,
+}
+
+/// Provision an isolated workspace by calling `ah agent workspace prepare`.
+///
+/// This mirrors the workspace provisioning logic in `ah agent start` - it runs
+/// the workspace prepare command and returns the path where the agent should execute.
+///
+/// # Arguments
+/// * `source_path` - The source repository path
+/// * `working_copy_mode` - The desired isolation mode ("git_worktree", "overlay", etc.)
+///
+/// # Returns
+/// * `Ok(Some(workspace))` - Successfully provisioned workspace
+/// * `Ok(None)` - In-place mode or already in isolated workspace
+/// * `Err(_)` - Provisioning failed
+async fn provision_workspace(
+    source_path: &std::path::Path,
+    working_copy_mode: &str,
+) -> Result<Option<ProvisionedWorkspace>> {
+    // In-place mode doesn't need provisioning
+    if working_copy_mode == "in_place" || working_copy_mode == "in-place" {
+        tracing::debug!("Using in_place mode, no workspace provisioning needed");
+        return Ok(None);
+    }
+
+    // Map working copy mode names from test format to CLI format
+    // Test uses: "git_worktree", "overlay", "in_place"
+    // CLI expects: "worktree", "cow-overlay", "in-place"
+    let cli_mode = match working_copy_mode {
+        "git_worktree" => "worktree",
+        "overlay" => "cow-overlay",
+        "snapshot" => "auto", // Let CLI auto-detect for snapshot mode
+        other => other,       // Pass through any other values
+    };
+
+    // Find the ah binary using the same logic as agent_executor
+    let ah_path = ah_core::agent_executor::ah_full_path().map_err(|e| {
+        anyhow::anyhow!(
+            "Failed to find 'ah' binary for workspace provisioning: {}",
+            e
+        )
+    })?;
+
+    // Build the workspace prepare command
+    let mut cmd = tokio::process::Command::new(&ah_path);
+    cmd.arg("agent")
+        .arg("workspace")
+        .arg("prepare")
+        .arg("--json")
+        .arg("--working-copy")
+        .arg(cli_mode)
+        .arg("--cwd")
+        .arg(source_path);
+
+    tracing::debug!("Executing workspace prepare: {:?}", cmd);
+
+    // Execute and capture output
+    let output = cmd
+        .output()
+        .await
+        .map_err(|e| anyhow::anyhow!("Failed to execute workspace prepare command: {}", e))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(anyhow::anyhow!(
+            "Workspace prepare failed: {}",
+            stderr.trim()
+        ));
+    }
+
+    // Parse JSON output using the shared WorkspacePrepareOutput type
+    let stdout = String::from_utf8(output.stdout)
+        .map_err(|e| anyhow::anyhow!("Invalid UTF-8 in workspace prepare output: {}", e))?;
+
+    let workspace_output: WorkspacePrepareOutput = serde_json::from_str(&stdout)
+        .map_err(|e| anyhow::anyhow!("Failed to parse workspace prepare JSON: {}", e))?;
+
+    tracing::info!(
+        "Provisioned workspace at: {} (mode: {}, provider: {})",
+        workspace_output.exec_path.display(),
+        workspace_output.working_copy,
+        workspace_output.provider
+    );
+
+    Ok(Some(ProvisionedWorkspace {
+        exec_path: workspace_output.exec_path,
+        working_copy: workspace_output.working_copy,
+        provider: workspace_output.provider,
+    }))
+}
 use tracing::warn;
 use uuid::Uuid;
 
@@ -941,22 +1056,67 @@ impl AcpBridgeSessionStore {
     ///
     /// This is called internally when a session is created with `acp_stdio_launch_command`,
     /// but can also be called externally if needed for testing.
+    ///
+    /// # Arguments
+    /// * `session_id` - The session ID for this agent
+    /// * `launch_command` - The ACP command to spawn
+    /// * `prompt` - The initial prompt for the agent
+    /// * `workspace_config` - Optional workspace provisioning config. If provided,
+    ///   the workspace will be provisioned (e.g., git worktree created) before spawning.
+    ///
+    /// # Returns
+    /// The actual workspace path where the agent is running.
     pub async fn spawn_agent_for_session(
         &self,
         session_id: &str,
         launch_command: &ah_domain_types::AcpLaunchCommand,
         prompt: &str,
-    ) -> Result<()> {
+        workspace_config: Option<&WorkspaceProvisionConfig>,
+    ) -> Result<PathBuf> {
+        // Determine the working directory - provision workspace if config provided
+        let working_dir = if let Some(config) = workspace_config {
+            // Provision the workspace based on working_copy_mode
+            match provision_workspace(&config.source_path, &config.working_copy_mode).await {
+                Ok(Some(provisioned)) => {
+                    tracing::info!(
+                        session_id = %session_id,
+                        exec_path = %provisioned.exec_path.display(),
+                        "Using provisioned workspace for agent"
+                    );
+                    provisioned.exec_path
+                }
+                Ok(None) => {
+                    // In-place mode or already isolated - use source path
+                    tracing::debug!(
+                        session_id = %session_id,
+                        "Using source path directly (in_place mode)"
+                    );
+                    config.source_path.clone()
+                }
+                Err(e) => {
+                    tracing::error!(
+                        session_id = %session_id,
+                        error = %e,
+                        "Failed to provision workspace, falling back to default"
+                    );
+                    self.inner.working_dir.clone()
+                }
+            }
+        } else {
+            // No workspace config - use the default working dir
+            self.inner.working_dir.clone()
+        };
+
         let config = AcpAgentSpawnConfig {
             launch_command: launch_command.clone(),
-            working_dir: self.inner.working_dir.clone(),
+            working_dir: working_dir.clone(),
             session_id: session_id.to_string(),
             prompt: prompt.to_string(),
             protocol_version: 1,
         };
 
         self.inner.bridge.spawn_agent(config).await?;
-        Ok(())
+        Ok(working_dir)
     }
 }
 
@@ -965,6 +1125,18 @@ impl SessionStore for AcpBridgeSessionStore {
     async fn create_session(&self, request: &CreateTaskRequest) -> anyhow::Result<Vec<String>> {
         // Create sessions in the underlying store
         let session_ids = self.inner.store.create_session(request).await?;
+
+        // Extract workspace provisioning config from request if available
+        let workspace_config = if let (Some(mode), Some(path)) =
+            (&request.working_copy_mode, &request.workspace_path)
+        {
+            Some(WorkspaceProvisionConfig {
+                working_copy_mode: mode.clone(),
+                source_path: PathBuf::from(path),
+            })
+        } else {
+            None
+        };
 
         // Spawn agents for sessions that have acp_stdio_launch_command
         for (agent_idx, agent_config) in request.agents.iter().enumerate() {
@@ -980,31 +1152,55 @@ impl SessionStore for AcpBridgeSessionStore {
                         tracing::info!(
                             session_id = %session_id,
                             command = %launch_cmd.to_command_string(),
+                            working_copy_mode = ?request.working_copy_mode,
                             "Spawning ACP agent for session"
                         );
 
-                        // Spawn the agent
-                        if let Err(e) = self
-                            .spawn_agent_for_session(session_id, launch_cmd, &request.prompt)
+                        // Spawn the agent with workspace provisioning if configured
+                        match self
+                            .spawn_agent_for_session(
+                                session_id,
+                                launch_cmd,
+                                &request.prompt,
+                                workspace_config.as_ref(),
+                            )
                             .await
                         {
-                            tracing::error!(
-                                session_id = %session_id,
-                                error = %e,
-                                "Failed to spawn ACP agent for session"
-                            );
-                            // Update session status to failed
-                            let _ = self
-                                .inner
-                                .store
-                                .add_session_event(
-                                    session_id,
-                                    SessionEvent::status(
-                                        SessionStatus::Failed,
-                                        current_timestamp(),
-                                    ),
-                                )
-                                .await;
+                            Ok(workspace_path) => {
+                                // Update session's workspace info with the provisioned path
+                                if let Ok(Some(mut session)) =
+                                    self.inner.store.get_session(session_id).await
+                                {
+                                    session.session.workspace.mount_path =
+                                        workspace_path.to_string_lossy().to_string();
+                                    let _ =
+                                        self.inner.store.update_session(session_id, &session).await;
+                                    tracing::debug!(
+                                        session_id = %session_id,
+                                        mount_path = %workspace_path.display(),
+                                        "Updated session workspace path"
+                                    );
+                                }
+                            }
+                            Err(e) => {
+                                tracing::error!(
+                                    session_id = %session_id,
+                                    error = %e,
+                                    "Failed to spawn ACP agent for session"
+                                );
+                                // Update session status to failed
+                                let _ = self
+                                    .inner
+                                    .store
+                                    .add_session_event(
+                                        session_id,
+                                        SessionEvent::status(
+                                            SessionStatus::Failed,
+                                            current_timestamp(),
+                                        ),
+                                    )
+                                    .await;
+                            }
                         }
                     }
                 }
