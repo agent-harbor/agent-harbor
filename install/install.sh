@@ -68,6 +68,7 @@ Options:
   --version VERSION   Specific version to install (default: latest)
   --yes, -y           Skip confirmation prompts (same as --no-confirm)
   --no-confirm        Skip confirmation prompts (for automation)
+  --verbose, -v       Enable verbose debug output
   -h, --help          Show this help message
 
 Environment Variables:
@@ -75,6 +76,7 @@ Environment Variables:
   VERSION             Version to install (default: latest)
   PACKAGE_VARIANT     Package variant (default: agent-harbor)
   NO_CONFIRM          Skip confirmation prompts: true or false (default: false)
+  VERBOSE             Enable verbose debug output: true or false (default: false)
   NO_COLOR            Disable colored output
 
 Examples:
@@ -135,6 +137,10 @@ parse_args() {
       NO_CONFIRM="true"
       shift
       ;;
+    --verbose | -v)
+      VERBOSE="true"
+      shift
+      ;;
     -h | --help)
       usage
       exit 0
@@ -154,8 +160,10 @@ parse_args() {
 # Returns 0 on success, 1 on failure
 try_nix_install() {
   info "Attempting Nix-based installation..."
+  debug "Nix install version: $VERSION"
 
   # Ensure Nix is in PATH first (in case it was installed previously but PATH not set)
+  debug "Ensuring Nix profile is in PATH..."
   ensure_nix_profile_in_path
 
   # Check/install Nix
@@ -167,12 +175,16 @@ try_nix_install() {
     fi
     # Ensure PATH is updated immediately after installation
     ensure_nix_profile_in_path
+  else
+    debug "Nix already installed"
   fi
 
   # Try to get store path
+  debug "Fetching store paths..."
   local store_path=""
   if ! store_path=$(fetch_store_paths "$VERSION"); then
     warn "Could not fetch store paths from hosted JSON"
+    debug "Trying GitHub API fallback..."
     if ! store_path=$(fetch_store_paths_from_github "$VERSION"); then
       warn "Could not fetch store paths from GitHub either"
       return 1
@@ -180,8 +192,10 @@ try_nix_install() {
   fi
 
   # Install from store path
+  debug "Installing from store path: $store_path"
   if ! install_from_store_path "$store_path"; then
     warn "Store path installation failed, trying flake..."
+    debug "Attempting flake installation..."
     if ! install_from_flake "$VERSION"; then
       warn "Flake installation also failed"
       return 1
@@ -202,7 +216,8 @@ try_native_install() {
   fi
 
   # Run native install
-  PACKAGE_VARIANT="$PACKAGE_VARIANT" "${SCRIPT_DIR}/install-native.sh"
+  debug "Running native install script: ${SCRIPT_DIR}/install-native.sh"
+  PACKAGE_VARIANT="$PACKAGE_VARIANT" VERBOSE="$VERBOSE" "${SCRIPT_DIR}/install-native.sh"
 }
 
 # Auto-detect best installation method
@@ -214,24 +229,36 @@ auto_install() {
   info "Auto-detecting best installation method..."
 
   # 1. Nix already installed? Use it (developer path - they already have it)
+  debug "Checking if Nix is already installed..."
   if check_nix_installed; then
     info "Nix detected - using Nix install (fast from binary cache)"
+    debug "Running Nix installation backend..."
     if try_nix_install; then
       return 0
     fi
     warn "Nix install failed, trying native packages..."
+  else
+    debug "Nix not found in PATH"
   fi
 
   # 2. Try native packages first (preferred for regular users - no Nix needed)
   # In the future, this will be the common path for most users
   info "Attempting native package installation (preferred)..."
-  if try_native_install 2>/dev/null; then
-    return 0
+  debug "Checking native packages..."
+  if [[ "${VERBOSE:-false}" == "true" ]]; then
+    if try_native_install; then
+      return 0
+    fi
+  else
+    if try_native_install 2>/dev/null; then
+      return 0
+    fi
   fi
+  warn "Native packages not available"
 
   # 3. Native not available - install Nix and use binary cache
-  warn "Native packages not available for this system"
-  warn "Installing Nix package manager as fallback..."
+  warn "Installing Nix as fallback..."
+  debug "Starting Nix installation (fallback)..."
   if try_nix_install; then
     return 0
   fi
@@ -255,20 +282,30 @@ main() {
   info "Version: $VERSION"
   info "Package variant: $PACKAGE_VARIANT"
   info "Confirm: $([[ "${NO_CONFIRM:-false}" == "true" ]] && echo "no" || echo "yes")"
+  info "Verbose: $([[ "${VERBOSE:-false}" == "true" ]] && echo "yes" || echo "no")"
+
+  # Enable shell tracing in verbose mode for maximum debugging
+  if [[ "${VERBOSE:-false}" == "true" ]]; then
+    debug "Verbose mode enabled - shell tracing active"
+    set -x
+  fi
 
   # Dispatch to appropriate backend
   case "$INSTALL_MODE" in
   nix)
+    debug "Dispatching to Nix installation backend..."
     if ! try_nix_install; then
       die "Nix installation failed"
     fi
     ;;
   native)
+    debug "Dispatching to native installation backend..."
     if ! try_native_install; then
       die "Native installation failed"
     fi
     ;;
   auto)
+    debug "Dispatching to auto-detect installation..."
     if ! auto_install; then
       die "Installation failed"
     fi
