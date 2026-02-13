@@ -911,6 +911,68 @@ fn regression_select_card_zero_no_invalid_focus_on_empty_drafts() {
     assert_focus_valid(&vm);
 }
 
+/// Regression: try_start_auto_save panicked with "Draft auto-save requires
+/// an active Tokio runtime" when handle_tick() was called outside a Tokio
+/// executor. This happens in synchronous fuzz/proptest harnesses.
+///
+/// Root cause: `tokio::runtime::Handle::try_current().expect(...)` was called
+/// after mutating card state (pending_save_request_id, save_state, etc.),
+/// causing both a panic and potential stuck-in-Saving state.
+///
+/// Fixed by checking for the Tokio runtime handle *before* modifying any card
+/// state and returning false (skip/retry) when no runtime is available.
+///
+/// Discovered by `fuzz_multiple_arena_cards_with_navigation` at
+/// PROPTEST_CASES=8192 (QA campaign round 5).
+#[test]
+fn regression_auto_save_no_panic_without_tokio_runtime() {
+    let mut vm = common::build_view_model();
+
+    // Precondition: at least one draft card exists.
+    assert!(
+        !vm.draft_cards.is_empty(),
+        "precondition: need at least one draft card"
+    );
+
+    // Focus the draft card so text input goes to it.
+    vm.change_focus(DashboardFocusState::DraftTask(0));
+
+    // Enter edit mode on the draft card.
+    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::empty());
+    let _ = vm.handle_key_event(enter);
+
+    // Type a character to trigger on_content_changed(), which sets
+    // auto_save_timer and increments dirty_generation.
+    let char_key = KeyEvent::new(KeyCode::Char('x'), KeyModifiers::empty());
+    let _ = vm.handle_key_event(char_key);
+
+    // Force the auto_save_timer to the past so the debounce window has elapsed.
+    vm.draft_cards[0].auto_save_timer =
+        Some(std::time::Instant::now() - std::time::Duration::from_secs(2));
+
+    // Ensure dirty_generation > last_saved_generation (should already be true
+    // after typing, but be explicit).
+    assert!(
+        vm.draft_cards[0].dirty_generation > vm.draft_cards[0].last_saved_generation,
+        "precondition: draft should be dirty"
+    );
+
+    // This tick triggers try_start_auto_save.  Before the fix, this panicked
+    // with "Draft auto-save requires an active Tokio runtime".  After the fix
+    // it gracefully returns false and the auto_save_timer remains set for a
+    // future retry.
+    let _ = vm.handle_tick();
+
+    // The save should NOT have started (no runtime), so the pending request
+    // should remain None.
+    assert!(
+        vm.draft_cards[0].pending_save_request_id.is_none(),
+        "save should not start without Tokio runtime"
+    );
+
+    assert_focus_valid(&vm);
+}
+
 // ---------------------------------------------------------------------------
 // Category J: Repository modal suggestion navigation fuzz
 // ---------------------------------------------------------------------------
