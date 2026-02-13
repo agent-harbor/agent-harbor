@@ -67,6 +67,7 @@ mod isolation;
 pub mod leader_execution;
 mod mock_executor;
 mod orchestrator;
+pub mod scenarios;
 pub mod sync_fence;
 
 // Re-export public API
@@ -97,6 +98,14 @@ pub use event_verification::{
     ExtractedSummary, SummaryAggregator, TimestampIssue, TimestampValidator, ValidationError,
     ValidationResult, is_valid_fleet_event_stream, validate_event_stream,
     validate_fleet_event_stream,
+};
+
+// Re-export scenario types (M13.4)
+pub use scenarios::{
+    ExpectedScenarioOutcome, HostConfig, HostExecutionResult, MockResponseConfig,
+    MockScenarioExecutorRunner, ScenarioConfig, ScenarioResult,
+    ValidationResult as ScenarioValidationResult, happy_path_three_hosts, partial_failure,
+    reconnection, selector_filtering, sync_divergence, timeout_handling,
 };
 
 /// Environment variable to enable fleet E2E tests.
