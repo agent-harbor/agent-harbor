@@ -251,7 +251,7 @@ pub fn render(
             width: size.width,
             height: 1,
         };
-        render_footer(frame, footer_area, view_model, &theme);
+        render_footer(frame, footer_area, view_model, &theme, cache);
     }
 
     // Render bottom padding
@@ -1657,9 +1657,13 @@ fn render_filter_bar(
     area: Rect,
     view_model: &ViewModel,
     theme: &Theme,
-    cache: &mut ViewCache,
+    _cache: &mut ViewCache,
     hit_registry: &mut HitTestRegistry<MouseAction>,
 ) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+
     let repo_label = "Repo: All"; // TODO: bind to view_model
     let status_label = "Status: All"; // TODO: bind to view_model
     let creator_label = "Creator: All"; // TODO: bind to view_model
@@ -1677,9 +1681,9 @@ fn render_filter_bar(
     };
     let border_style = Style::default().fg(border_color);
 
-    // Build filter boxes with inner padding (1 char on each side)
-    // Returns: (width, label_span)
-    let build_box = |label: &str, is_active: bool| -> (usize, Span) {
+    // Build filter boxes with inner padding (1 char on each side).
+    // Returns: (padded_width, label_style)
+    let build_box = |label: &str, is_active: bool| -> (usize, Style) {
         let content_width = UnicodeWidthStr::width(label);
         let padded_width = content_width + 2; // inner padding
 
@@ -1695,8 +1699,7 @@ fn render_filter_bar(
             style
         };
 
-        let label_span = Span::styled(format!(" {} ", label), label_style);
-        (padded_width, label_span)
+        (padded_width, label_style)
     };
 
     // Determine which filter is active
@@ -1707,108 +1710,106 @@ fn render_filter_bar(
         None
     };
 
-    let (repo_w, repo_span) =
+    let (repo_w, repo_style) =
         build_box(repo_label, active_filter == Some(FilterControl::Repository));
-    let (status_w, status_span) =
+    let (status_w, status_style) =
         build_box(status_label, active_filter == Some(FilterControl::Status));
-    let (creator_w, creator_span) =
+    let (creator_w, creator_style) =
         build_box(creator_label, active_filter == Some(FilterControl::Creator));
 
-    // Calculate positions - filters are right-aligned
-    // Total width includes the box contents plus the connectors (┤│││├)
-    let filters_width = repo_w + status_w + creator_w + 4; // +4 for ┤ │ │ ├
-    let left_space = (area.width as usize).saturating_sub(filters_width);
-
+    // Draw a single-line filter bar directly into the buffer to avoid per-frame
+    // Paragraph/Text/Span allocations.
+    //
+    // Layout (total columns):
+    //   "──" + "┤" + label + "├" + ("─" * mid) + "┤" + repo + "│" + status + "│" + creator + "├" + "──"
+    // Where repo/status/creator are padded with spaces on both sides.
     let label_text = " Existing Tasks ";
-    let sep_width = left_space.saturating_sub(label_text.len() + 2 + 2); // +2 for leading ──
+    let label_width = UnicodeWidthStr::width(label_text);
 
-    // Pre-populate the border/space cache for all widths used below.
-    // After this, get_border()/get_spaces() are zero-alloc lookups.
-    let space_between = sep_width.saturating_sub(2);
-    cache.ensure_strings(
-        &[
-            label_text.len(),
-            repo_w,
-            status_w,
-            creator_w,
-            sep_width.saturating_sub(2),
-        ],
-        &[space_between],
+    // Fixed width of all segments except the middle "─" run.
+    // (2)── + (1)┤ + label + (1)├ + (1)┤ + repo + (1)│ + status + (1)│ + creator + (1)├ + (2)──
+    let fixed_width = 10usize
+        .saturating_add(label_width)
+        .saturating_add(repo_w)
+        .saturating_add(status_w)
+        .saturating_add(creator_w);
+    let mid_len = (area.width as usize).saturating_sub(fixed_width);
+
+    let y = area.y;
+    let right = area.x.saturating_add(area.width);
+
+    let buf = frame.buffer_mut();
+    let mut x = area.x;
+
+    fn write_segment(
+        buf: &mut ratatui::buffer::Buffer,
+        x: &mut u16,
+        right: u16,
+        y: u16,
+        text: &str,
+        style: Style,
+    ) {
+        if *x >= right {
+            return;
+        }
+        let avail = right.saturating_sub(*x) as usize;
+        *x = buf.set_stringn(*x, y, text, avail, style).0;
+    }
+
+    fn fill_segment(
+        buf: &mut ratatui::buffer::Buffer,
+        x: &mut u16,
+        right: u16,
+        y: u16,
+        count: usize,
+        ch: char,
+        style: Style,
+    ) {
+        if *x >= right {
+            return;
+        }
+        let avail = right.saturating_sub(*x) as usize;
+        let n = count.min(avail);
+        for dx in 0..n {
+            if let Some(cell) = buf.cell_mut((x.saturating_add(dx as u16), y)) {
+                cell.set_char(ch);
+                cell.set_style(style);
+            }
+        }
+        *x = x.saturating_add(n as u16);
+    }
+
+    // Left: label.
+    write_segment(buf, &mut x, right, y, "──", border_style);
+    write_segment(buf, &mut x, right, y, "┤", border_style);
+    write_segment(
+        buf,
+        &mut x,
+        right,
+        y,
+        label_text,
+        Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
     );
+    write_segment(buf, &mut x, right, y, "├", border_style);
 
-    // Line 0: top caps for "Existing Tasks" box and filter boxes
-    // "Existing Tasks" box starts at position 2, filter boxes align with line 1
-    let label_box_top = format!("╭{}╮", cache.get_border(label_text.len()));
-    // Filter boxes in line 1 start at: 2 + 1 + 17 + 1 + (sep_width - 2) + 1 = 20 + sep_width
-    let top_line = format!(
-        "  {}{}╭{}┬{}┬{}╮",
-        label_box_top,
-        cache.get_spaces(space_between),
-        cache.get_border(repo_w),
-        cache.get_border(status_w),
-        cache.get_border(creator_w)
-    );
+    // Middle: separator to right-aligned filters.
+    fill_segment(buf, &mut x, right, y, mid_len, '─', border_style);
 
-    // Line 1: separator with "Existing Tasks" label on left, filter boxes on right
-    // Left side: separator starts at edge, then "Existing Tasks" label (aligned with title box)
-    // With CARD_HORIZONTAL_PADDING = 0, cards start at position 0: ╭─┤ Title
-    // So we want: ──┤ Existing Tasks ├─ to align the ┤ at position 2 (after ──)
-    let mid_sep = cache.get_border(sep_width.saturating_sub(2)).into_owned();
-    let line1_spans = vec![
-        Span::styled("──", border_style), // Leading separator (2 chars)
-        Span::styled("┤", border_style),
-        Span::styled(
-            label_text,
-            Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
-        ),
-        Span::styled("├", border_style),
-        // Middle: separator to filters (shortened to make room for trailing separator)
-        Span::styled(mid_sep, border_style), // -2 to make room for trailing separator
-        // Right side: filter boxes with proper separators
-        Span::styled("┤", border_style),
-        repo_span,
-        Span::styled("│", border_style),
-        status_span,
-        Span::styled("│", border_style),
-        creator_span,
-        Span::styled("├", border_style),
-        // Trailing separator (2 chars — must match the room left by saturating_sub(2) above)
-        Span::styled("──", border_style),
-    ];
-
-    // Line 2: bottom caps for "Existing Tasks" box and filter boxes
-    let label_box_bottom = format!("╰{}╯", cache.get_border(label_text.len()));
-    let bottom_line = format!(
-        "  {}{}╰{}┴{}┴{}╯",
-        label_box_bottom,
-        cache.get_spaces(space_between),
-        cache.get_border(repo_w),
-        cache.get_border(status_w),
-        cache.get_border(creator_w)
-    );
-
-    // Build the lines based on control variables
-    let mut lines = Vec::new();
-
-    if DRAW_CAP_PADDING && DRAW_FILTER_CAPS {
-        lines.push(Line::from("")); // Empty line above
-    }
-
-    if DRAW_FILTER_CAPS {
-        lines.push(Line::from(Span::styled(top_line, border_style)));
-    }
-
-    lines.push(Line::from(line1_spans));
-
-    if DRAW_FILTER_CAPS {
-        lines.push(Line::from(Span::styled(bottom_line, border_style)));
-    }
-
-    if DRAW_CAP_PADDING && DRAW_FILTER_CAPS {
-        lines.push(Line::from("")); // Empty line below
-    }
-
-    frame.render_widget(Paragraph::new(Text::from(lines)), area);
+    // Right: filter boxes.
+    write_segment(buf, &mut x, right, y, "┤", border_style);
+    write_segment(buf, &mut x, right, y, " ", repo_style);
+    write_segment(buf, &mut x, right, y, repo_label, repo_style);
+    write_segment(buf, &mut x, right, y, " ", repo_style);
+    write_segment(buf, &mut x, right, y, "│", border_style);
+    write_segment(buf, &mut x, right, y, " ", status_style);
+    write_segment(buf, &mut x, right, y, status_label, status_style);
+    write_segment(buf, &mut x, right, y, " ", status_style);
+    write_segment(buf, &mut x, right, y, "│", border_style);
+    write_segment(buf, &mut x, right, y, " ", creator_style);
+    write_segment(buf, &mut x, right, y, creator_label, creator_style);
+    write_segment(buf, &mut x, right, y, " ", creator_style);
+    write_segment(buf, &mut x, right, y, "├", border_style);
+    write_segment(buf, &mut x, right, y, "──", border_style);
 
     // Register individual hit zones for each filter button so they're clickable
     // independently. The filter buttons sit on the main content line (line1_spans),
@@ -1846,7 +1847,13 @@ fn render_filter_bar(
     hit_registry.register(area, MouseAction::SelectFilterBarLine);
 }
 
-fn render_footer(frame: &mut Frame<'_>, area: Rect, view_model: &ViewModel, theme: &Theme) {
+fn render_footer(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    view_model: &ViewModel,
+    theme: &Theme,
+    cache: &mut ViewCache,
+) {
     let mut footer_area = area;
     if area.width >= 4 {
         let horizontal_chunks = Layout::default()
@@ -1856,27 +1863,56 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, view_model: &ViewModel, them
         footer_area = horizontal_chunks[1];
     }
 
-    let mut spans: Vec<Span> = Vec::new();
     let bullet = " • ";
 
-    // Get shortcuts from view_model and render them
+    if footer_area.width == 0 || footer_area.height == 0 {
+        return;
+    }
+
+    // Render the footer directly into the buffer to avoid per-frame Paragraph/Span allocations.
+    let y = footer_area.y;
+    let right = footer_area.x.saturating_add(footer_area.width);
+    let buf = frame.buffer_mut();
+    let mut x = footer_area.x;
+
+    fn write_segment(
+        buf: &mut ratatui::buffer::Buffer,
+        x: &mut u16,
+        right: u16,
+        y: u16,
+        text: &str,
+        style: Style,
+    ) {
+        if *x >= right {
+            return;
+        }
+        let avail = right.saturating_sub(*x) as usize;
+        *x = buf.set_stringn(*x, y, text, avail, style).0;
+    }
+
+    let scratch = cache.scratch_line_mut();
     for (index, shortcut) in view_model.footer.shortcuts.iter().enumerate() {
         if index > 0 {
-            spans.push(Span::styled(
-                bullet.to_string(),
+            write_segment(
+                buf,
+                &mut x,
+                right,
+                y,
+                bullet,
                 Style::default().fg(theme.muted),
-            ));
+            );
         }
 
-        // Get display strings for the shortcut
-        let display_strings = shortcut.display_strings();
-        let key_display = if display_strings.is_empty() {
-            "?".to_string()
+        // Display the first binding (the UI only has room for one key per operation).
+        scratch.clear();
+        if let Some(binding) = shortcut.bindings.first() {
+            use std::fmt::Write as _;
+            let _ = write!(scratch, "{}", binding);
         } else {
-            display_strings[0].clone()
-        };
+            scratch.push('?');
+        }
 
-        // Style based on operation type
+        // Style based on operation type.
         let style = match shortcut.operation {
             crate::settings::KeyboardOperation::MoveToNextLine
             | crate::settings::KeyboardOperation::MoveToPreviousLine => theme.text_style(),
@@ -1888,18 +1924,28 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, view_model: &ViewModel, them
             _ => theme.warning_style(),
         };
 
-        spans.push(Span::styled(key_display, theme.primary_style()));
-        spans.push(Span::raw(" "));
-        spans.push(Span::styled(
-            shortcut.operation.english_description().to_string(),
+        write_segment(
+            buf,
+            &mut x,
+            right,
+            y,
+            scratch.as_str(),
+            theme.primary_style(),
+        );
+        write_segment(buf, &mut x, right, y, " ", Style::default());
+        write_segment(
+            buf,
+            &mut x,
+            right,
+            y,
+            shortcut.operation.english_description(),
             style,
-        ));
-    }
+        );
 
-    frame.render_widget(
-        Paragraph::new(Line::from(spans)).style(Style::default().bg(theme.bg)),
-        footer_area,
-    );
+        if x >= right {
+            break;
+        }
+    }
 }
 
 /// Format a DraftSaveState for display.
