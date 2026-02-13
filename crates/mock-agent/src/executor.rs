@@ -445,9 +445,12 @@ impl Agent for ScenarioAgent {
         })?;
 
         let load_cap = transcript.initialize_response.agent_capabilities.load_session;
-        // Only replay historical on session/new when loadSession is not advertised.
+        // Only replay historical notifications on session/new when loadSession is not advertised.
+        // NOTE: We do NOT execute side effects (tool calls, file operations) here.
+        // Per ACP spec, session/new should only stream conversation history as notifications.
+        // Side effects are executed during session/prompt when the client is ready to process
+        // incoming requests (unlike session/new where the client blocks waiting for the response).
         if !load_cap {
-            self.replay_side_effects_for_session(&session_id).await;
             // Note: For new_session, we don't need to check cancellation return value
             // since cancellation is only relevant during prompt streaming
             let _ = self.stream_notifications(transcript.historical.clone(), &session_id).await;
@@ -501,7 +504,9 @@ impl Agent for ScenarioAgent {
 
         if !self.is_load_replayed(&session_id).await {
             if let Some(transcript) = self.get_transcript(Some(&session_id)).await {
-                self.replay_side_effects_for_session(&session_id).await;
+                // NOTE: We do NOT execute side effects here, only stream conversation history.
+                // Per ACP spec, session/load replays conversation history as notifications.
+                // Side effects are executed during session/prompt.
                 // Note: For load_session, we don't need to check cancellation return value
                 // since cancellation is only relevant during prompt streaming
                 let _ = self.stream_notifications(transcript.historical.clone(), &session_id).await;
