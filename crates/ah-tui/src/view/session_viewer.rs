@@ -9,7 +9,7 @@
 //! updates.
 
 use crate::view::draft_card::render_draft_card;
-use crate::view::{HitTestRegistry, Theme};
+use crate::view::{HitTestRegistry, Theme, ViewCache};
 use crate::view_model::TaskEntryViewModel;
 use crate::view_model::session_viewer_model::{
     GutterConfig, GutterPosition, SearchState, SessionViewerFocusState, SessionViewerMode,
@@ -155,6 +155,7 @@ fn map_vt100_bg_color(c: vt100::Color, default_bg: Color) -> Color {
 pub fn render_session_viewer(
     frame: &mut Frame<'_>,
     view_model: &mut SessionViewerViewModel,
+    cache: &mut ViewCache,
     hit_registry: &mut HitTestRegistry<SessionViewerMouseAction>,
     theme: &Theme,
 ) {
@@ -177,7 +178,7 @@ pub fn render_session_viewer(
 
         let (terminal_area, status_area) = (chunks[0], chunks[1]);
 
-        render_terminal_content(frame, terminal_area, view_model, hit_registry, theme);
+        render_terminal_content(frame, terminal_area, view_model, cache, hit_registry, theme);
 
         if let Some(search) = &view_model.search_state {
             render_search_overlay(frame, search, theme);
@@ -215,12 +216,18 @@ pub fn render_session_viewer(
             (chunks[0], None, chunks[1])
         };
 
-        render_terminal_content(frame, terminal_area, view_model, hit_registry, theme);
+        render_terminal_content(frame, terminal_area, view_model, cache, hit_registry, theme);
 
         if let Some(task_entry_area) = draft_card_area {
             if view_model.task_entry_visible {
                 frame.render_widget(Clear, task_entry_area);
-                render_instruction_entry(frame, task_entry_area, &view_model.task_entry, theme);
+                render_instruction_entry(
+                    frame,
+                    task_entry_area,
+                    &view_model.task_entry,
+                    theme,
+                    cache,
+                );
             }
         }
 
@@ -237,8 +244,9 @@ fn render_instruction_entry(
     area: Rect,
     task_entry: &TaskEntryViewModel,
     theme: &Theme,
+    cache: &mut ViewCache,
 ) {
-    let layout = render_draft_card(frame, area, task_entry, theme, true);
+    let layout = render_draft_card(frame, area, task_entry, theme, true, cache);
 
     // Position cursor in the textarea
     let (cursor_row, cursor_col) = task_entry.description.cursor();
@@ -351,6 +359,7 @@ fn render_terminal_content(
     frame: &mut Frame<'_>,
     area: Rect,
     view_model: &mut SessionViewerViewModel,
+    cache: &mut ViewCache,
     _hit_registry: &mut HitTestRegistry<SessionViewerMouseAction>,
     theme: &Theme,
 ) {
@@ -471,7 +480,7 @@ fn render_terminal_content(
 
         // Render task entry
         frame.render_widget(Clear, terminal_chunk);
-        render_instruction_entry(frame, terminal_chunk, &view_model.task_entry, theme);
+        render_instruction_entry(frame, terminal_chunk, &view_model.task_entry, theme, cache);
 
         current_row += task_entry_height;
     }

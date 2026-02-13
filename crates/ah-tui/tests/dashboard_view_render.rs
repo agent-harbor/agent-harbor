@@ -282,10 +282,11 @@ fn render_draft_card(
 
     let backend = ratatui::backend::TestBackend::new(width, height);
     let mut terminal = ratatui::Terminal::new(backend).unwrap();
+    let mut cache = ah_tui::view::ViewCache::new();
 
     terminal
         .draw(|frame| {
-            draft_card::render_draft_card(frame, area, card, theme, is_selected);
+            draft_card::render_draft_card(frame, area, card, theme, is_selected, &mut cache);
         })
         .unwrap();
 

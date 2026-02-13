@@ -8,6 +8,24 @@ use ratatui::prelude::*;
 use std::borrow::Cow;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+fn draw_repeat_at(
+    frame: &mut Frame,
+    x: u16,
+    y: u16,
+    ch: char,
+    count: usize,
+    color: ratatui::style::Color,
+) {
+    // Box-drawing and ASCII characters are 1 column wide; this helper is only used with those.
+    let count = u16::try_from(count).unwrap_or(u16::MAX);
+    for dx in 0..count {
+        if let Some(cell) = frame.buffer_mut().cell_mut((x.saturating_add(dx), y)) {
+            cell.set_char(ch);
+            cell.set_fg(color);
+        }
+    }
+}
+
 /// Floating title box that spans three lines and connects into surrounding borders.
 #[derive(Debug, Clone)]
 pub struct TitleBox<'a> {
@@ -22,11 +40,12 @@ impl<'a> TitleBox<'a> {
 
         // Top cap (indented by 2 spaces)
         draw_string_at(frame, area.x + 2, area.y, "╭", border_color);
-        draw_string_at(
+        draw_repeat_at(
             frame,
             area.x + 3,
             area.y,
-            &"─".repeat(label_width + 2),
+            '─',
+            label_width + 2,
             border_color,
         );
         draw_string_at(
@@ -51,11 +70,12 @@ impl<'a> TitleBox<'a> {
         // Bottom cap (starts with card border vertical line)
         draw_string_at(frame, area.x, area.y + 2, "│ ", border_color);
         draw_string_at(frame, area.x + 2, area.y + 2, "╰", border_color);
-        draw_string_at(
+        draw_repeat_at(
             frame,
             area.x + 3,
             area.y + 2,
-            &"─".repeat(label_width + 2),
+            '─',
+            label_width + 2,
             border_color,
         );
         draw_string_at(
@@ -113,13 +133,7 @@ pub fn render_title_box_three_lines(
 
     // Top: ╭─────╮
     draw_string_at(frame, x, top_y, "╭", border_color);
-    draw_string_at(
-        frame,
-        x + 1,
-        top_y,
-        &"─".repeat(label_len + 2),
-        border_color,
-    );
+    draw_repeat_at(frame, x + 1, top_y, '─', label_len + 2, border_color);
     draw_string_at(
         frame,
         x + 1 + (label_len + 2) as u16,
@@ -135,13 +149,7 @@ pub fn render_title_box_three_lines(
 
     // Bot: ╰─────╯
     draw_string_at(frame, x, bottom_y, "╰", border_color);
-    draw_string_at(
-        frame,
-        x + 1,
-        bottom_y,
-        &"─".repeat(label_len + 2),
-        border_color,
-    );
+    draw_repeat_at(frame, x + 1, bottom_y, '─', label_len + 2, border_color);
     draw_string_at(
         frame,
         x + 1 + (label_len + 2) as u16,
