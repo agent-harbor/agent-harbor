@@ -1203,10 +1203,10 @@ async fn late_session_join_after_work() -> Result<()> {
         );
 
         // Verify that the follower command actually executed and connected to the session socket
-        // The passthrough recorder runs real commands which produce real output
-        // - "ls -la src/" produces "No such file or directory" (no src/ in temp workspace)
-        // - "cargo test --lib" produces "could not find Cargo.toml"
-        // - "cargo test --test integration" produces "could not find Cargo.toml"
+        // The passthrough recorder runs real commands which produce real output.
+        //
+        // The acp_round_trip scenario intentionally uses fast commands that always produce an
+        // "error-ish" message, so this test remains deterministic even under load.
         debug!(
             "Follower command output ({} bytes): {:?}",
             cmd.output.len(),
@@ -1235,9 +1235,9 @@ async fn late_session_join_after_work() -> Result<()> {
         );
     }
 
-    // Verify that at least one command got expected output from the passthrough recorder
-    // The ls command should produce "No such file or directory" or similar
-    // The cargo commands should produce "could not find Cargo.toml" or similar
+    // Verify at least one command got expected output from the passthrough recorder.
+    // The scenario commands should include an obvious failure marker like "No such file or
+    // directory", "Cargo.toml", or "error".
     let has_expected_output = terminal_commands.iter().any(|cmd| {
         cmd.output.contains("No such file or directory")
             || cmd.output.contains("Cargo.toml")
