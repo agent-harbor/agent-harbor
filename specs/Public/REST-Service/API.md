@@ -132,6 +132,20 @@ Request (multi-modal prompt, ACP-compatible):
     "mode": "pr",
     "targetBranch": "main"
   },
+  "fleet": {
+    "mode": "multi-os",
+    "shape": {
+      "linux": { "min": 1, "max": 2 },
+      "macos": { "min": 1, "max": 1 },
+      "windows": { "min": 0, "max": 1 }
+    },
+    "requiredHosts": ["linux-build-01"],
+    "optionalHosts": ["windows-11-01"],
+    "leader": {
+      "os": "linux",
+      "host": "linux-build-01"
+    }
+  },
   "labels": { "priority": "p2" },
   "webhooks": [{ "event": "session.completed", "url": "https://hooks.acme.dev/agents" }]
 }
@@ -261,6 +275,23 @@ Notes:
     - `cpu-max`: CPU quota/period (e.g., `"80000 100000"` = 80% of one core)
     - `io-max`: I/O throttle settings
 
+- `fleet` is an optional field that configures multi-OS fleet execution (see [Multi-OS Testing](../Multi-OS-Testing.md)):
+  - `mode`: Fleet execution mode
+    - `"single"` (default): Execute on a single executor
+    - `"multi-os"`: Execute with a leader and one or more followers across multiple OSes
+  - `shape`: OS requirements with min/max counts. The server selects available executors matching these constraints.
+    - Each OS key (`linux`, `macos`, `windows`) can specify:
+      - `min`: Minimum required executors (hard requirement, task fails if unmet)
+      - `max`: Maximum executors to use (soft limit)
+    - Example: `{ "linux": { "min": 1, "max": 2 }, "macos": { "min": 1 } }` requires at least 1 Linux and 1 macOS
+  - `requiredHosts`: Specific hosts that MUST participate (hard requirement, task fails if unavailable)
+  - `optionalHosts`: Specific hosts to include if available (soft requirement)
+  - `leader`: Leader selection configuration
+    - `os`: Preferred OS for leader (Linux recommended for CoW snapshot support)
+    - `host`: Specific host to use as leader (takes precedence over `os`)
+  - When both `requiredHosts` and `shape` are specified, the shape is filled with available hosts after required hosts are assigned
+  - If the fleet requirements cannot be satisfied, the server returns `409 Conflict` with details on unmet requirements
+
 Response `201 Created`:
 
 ```json
@@ -276,6 +307,58 @@ Response `201 Created`:
 ```
 
 Note: When multiple agent configurations are specified or when agent configurations have `count > 1`, multiple sessions are created and `session_ids` will contain multiple IDs.
+
+When `fleet.mode: "multi-os"` is specified, the response includes fleet assignment:
+
+```json
+{
+  "session_ids": ["01HVZ6K9T1N8S6M3V3Q3F0X5B7"],
+  "status": "queued",
+  "fleet": {
+    "leader": {
+      "name": "linux-build-01",
+      "os": "linux",
+      "assignment": "required"
+    },
+    "followers": [
+      { "name": "macos-arm64-01", "os": "macos", "assignment": "shape" },
+      { "name": "windows-11-01", "os": "windows", "assignment": "optional" }
+    ]
+  },
+  "links": {
+    "self": "/api/v1/sessions/01HVZ6K9T1...",
+    "events": "/api/v1/sessions/01HVZ6K9T1.../events",
+    "logs": "/api/v1/sessions/01HVZ6K9T1.../logs"
+  }
+}
+```
+
+Fleet assignment types:
+
+- `required`: Host was specified in `requiredHosts`
+- `shape`: Host was assigned to satisfy `shape` requirements
+- `optional`: Host was specified in `optionalHosts`
+
+Response `409 Conflict` when fleet requirements cannot be satisfied:
+
+```json
+{
+  "type": "https://docs.agent-harbor.com/errors/fleet-requirements-unmet",
+  "title": "Fleet requirements cannot be satisfied",
+  "status": 409,
+  "detail": "Required minimum of 1 macOS host but none available",
+  "requirements": {
+    "unmet": [{ "os": "macos", "required": 1, "available": 0 }],
+    "unavailableHosts": [
+      { "name": "macos-arm64-01", "reason": "busy", "currentSession": "01HVZ..." }
+    ],
+    "availableHosts": [
+      { "name": "linux-build-01", "os": "linux", "status": "available" },
+      { "name": "linux-build-02", "os": "linux", "status": "available" }
+    ]
+  }
+}
+```
 
 Notes:
 
@@ -1716,6 +1799,114 @@ Accepted event types (minimum set):
   - Long‑lived executors:
     - Executors register with the Remote Service when `ah serve` starts and send heartbeats including overlay status and addresses (MagicDNS/IP).
     - The `GET /executors` response includes `overlay`: `{ provider, address, magicName, state }` and `controller` hints (typically `server`).
+
+- `GET /api/v1/executors/fleet-availability` → Check current fleet availability for multi-OS task planning.
+
+  Response `200 OK`:
+
+  ```json
+  {
+    "summary": {
+      "available": { "linux": 2, "macos": 1, "windows": 0 },
+      "busy": { "linux": 1, "macos": 0, "windows": 1 },
+      "offline": { "linux": 0, "macos": 0, "windows": 0 }
+    },
+    "hosts": [
+      {
+        "name": "linux-build-01",
+        "os": "linux",
+        "arch": "x86_64",
+        "status": "available",
+        "tags": ["os=linux", "arch=x86_64", "has-zfs"],
+        "snapshotCapabilities": ["zfs", "overlay"],
+        "lastSeen": "2025-01-01T12:00:00Z"
+      },
+      {
+        "name": "linux-build-02",
+        "os": "linux",
+        "arch": "x86_64",
+        "status": "busy",
+        "currentSession": "01HVZ6K9T1N8S6M3V3Q3F0X5B7",
+        "tags": ["os=linux", "arch=x86_64"],
+        "snapshotCapabilities": ["btrfs", "overlay"],
+        "lastSeen": "2025-01-01T12:00:00Z"
+      },
+      {
+        "name": "macos-arm64-01",
+        "os": "macos",
+        "arch": "arm64",
+        "status": "available",
+        "tags": ["os=macos", "arch=arm64"],
+        "snapshotCapabilities": ["overlay", "copy"],
+        "lastSeen": "2025-01-01T12:00:00Z"
+      },
+      {
+        "name": "windows-11-01",
+        "os": "windows",
+        "arch": "x86_64",
+        "status": "busy",
+        "currentSession": "01HVZ6K9T1N8S6M3V3Q3F0X5C8",
+        "tags": ["os=windows", "arch=x86_64"],
+        "snapshotCapabilities": ["copy"],
+        "lastSeen": "2025-01-01T12:00:00Z"
+      }
+    ],
+    "canSatisfy": {
+      "description": "Check if a fleet shape can be satisfied",
+      "example": "POST /api/v1/executors/fleet-availability/check"
+    }
+  }
+  ```
+
+  Query parameters:
+  - `os`: Filter by OS (comma-separated: `linux,macos`)
+  - `status`: Filter by status (`available`, `busy`, `offline`)
+  - `tag`: Filter by tag (repeatable: `tag=has-zfs&tag=arch=x86_64`)
+
+- `POST /api/v1/executors/fleet-availability/check` → Validate if a fleet shape can be satisfied without creating a task.
+
+  Request:
+
+  ```json
+  {
+    "shape": {
+      "linux": { "min": 1, "max": 2 },
+      "macos": { "min": 1, "max": 1 },
+      "windows": { "min": 0, "max": 1 }
+    },
+    "requiredHosts": ["linux-build-01"],
+    "optionalHosts": ["windows-11-01"]
+  }
+  ```
+
+  Response `200 OK` (can be satisfied):
+
+  ```json
+  {
+    "canSatisfy": true,
+    "proposedAssignment": {
+      "leader": { "name": "linux-build-01", "os": "linux" },
+      "followers": [{ "name": "macos-arm64-01", "os": "macos", "assignment": "shape" }]
+    },
+    "unassigned": {
+      "optional": ["windows-11-01"]
+    }
+  }
+  ```
+
+  Response `200 OK` (cannot be satisfied):
+
+  ```json
+  {
+    "canSatisfy": false,
+    "unmet": [{ "os": "macos", "required": 1, "available": 0 }],
+    "unavailableHosts": [
+      { "name": "macos-arm64-01", "reason": "busy", "currentSession": "01HVZ..." }
+    ]
+  }
+  ```
+
+  This endpoint allows clients to validate fleet requirements before submitting a task, enabling better UX (e.g., showing which executors are needed and available).
 
 #### Repository Branches
 
