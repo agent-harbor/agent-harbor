@@ -445,6 +445,7 @@ impl AgentSessionViewModel {
         // Adjust scroll if needed to keep selection visible
         if new < self.scroll {
             self.scroll = new;
+            self.clamp_scroll();
         }
         self.auto_follow = false;
     }
@@ -480,6 +481,7 @@ impl AgentSessionViewModel {
         let bottom = self.scroll + self.viewport_rows;
         if new >= bottom {
             self.scroll = new.saturating_sub(self.viewport_rows).saturating_add(1);
+            self.clamp_scroll();
         }
 
         if new == max_idx {
@@ -784,6 +786,7 @@ impl AgentSessionViewModel {
         let idx = self.search_matches[start_idx];
         self.selected = Some(idx);
         self.scroll = idx.saturating_sub(self.viewport_rows / 2);
+        self.clamp_scroll();
         self.auto_follow = false;
     }
 
@@ -805,6 +808,7 @@ impl AgentSessionViewModel {
         let idx = self.search_matches[next];
         self.selected = Some(idx);
         self.scroll = idx.saturating_sub(self.viewport_rows / 2);
+        self.clamp_scroll();
         self.auto_follow = false;
     }
 }

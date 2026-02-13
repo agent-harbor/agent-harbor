@@ -315,6 +315,16 @@ fn get_renderable_options<'a>(config: &AdvancedLaunchOptions) -> Vec<RenderableO
         indent: 1,
     });
     options.push(RenderableOption {
+        label: "Arena Mode",
+        value: if config.arena_non_interactive {
+            "Non-Interactive".to_string()
+        } else {
+            "Interactive".to_string()
+        },
+        is_header: false,
+        indent: 1,
+    });
+    options.push(RenderableOption {
         label: "Timeout",
         value: config.timeout.clone(),
         is_header: false,

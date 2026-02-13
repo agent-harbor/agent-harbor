@@ -1270,6 +1270,11 @@ impl ViewModel {
                         let draft_id = view_model.draft_id.clone();
                         let config = view_model.config.clone();
 
+                        // Propagate arena mode back to in-memory settings
+                        // so the arena state machine picks it up at runtime.
+                        self.settings.agent_arena_non_interactive =
+                            Some(config.arena_non_interactive);
+
                         // Save the advanced options to the draft card BEFORE launching
                         // This ensures they are available when launch_task_with_option reads them
                         if let Some(card) = self.draft_cards.iter_mut().find(|c| c.id == draft_id) {
@@ -3631,6 +3636,9 @@ pub struct AdvancedLaunchOptions {
     /// Agent UI style: "native" or "ah"
     pub agent_ui_style: String,
     pub record_output: bool,
+    /// Non-interactive arena mode: both sides run to completion, no reprompting,
+    /// picking a winner does not kill the loser or collapse the arena.
+    pub arena_non_interactive: bool,
     pub timeout: String,
     pub llm_provider: String,
     pub environment_variables: Vec<(String, String)>,
@@ -3664,6 +3672,7 @@ impl Default for AdvancedLaunchOptions {
             output_format: DEFAULT_OUTPUT_FORMAT_STR.to_string(),
             agent_ui_style: DEFAULT_AGENT_UI_STYLE_STR.to_string(),
             record_output: DEFAULT_RECORD_OUTPUT,
+            arena_non_interactive: false,
             timeout: "".to_string(),
             llm_provider: "".to_string(),
             environment_variables: vec![],
@@ -3686,6 +3695,7 @@ impl AdvancedLaunchOptions {
             agent_ui_style: settings.agent_ui_style(),
             allow_egress: settings.allow_network(),
             record_output: settings.record_output(),
+            arena_non_interactive: settings.arena_non_interactive(),
             ..Self::default()
         }
     }
@@ -4965,7 +4975,9 @@ impl ViewModel {
                                 if let Some(selected_value) =
                                     popup.options.get(popup.selected_index)
                                 {
-                                    // Apply the selected value to the config
+                                    // Apply the selected value to the config.
+                                    // Indices map to the flat list returned by
+                                    // `get_renderable_options()` (including headers).
                                     match popup.option_index {
                                         1 => {
                                             view_model.config.sandbox_profile =
@@ -4990,11 +5002,11 @@ impl ViewModel {
                                                     _ => selected_value.clone(),
                                                 }
                                         }
-                                        17 => {
+                                        18 => {
                                             view_model.config.delivery_method =
                                                 selected_value.clone()
                                         }
-                                        23 => view_model.config.fleet = selected_value.clone(),
+                                        24 => view_model.config.fleet = selected_value.clone(),
                                         _ => {}
                                     }
                                     // Close the popup
@@ -5004,7 +5016,9 @@ impl ViewModel {
                                 }
                                 false // Invalid popup selection
                             } else if view_model.active_column == LaunchOptionsColumn::Options {
-                                // Handle options editing
+                                // Handle options editing.
+                                // Indices map to the flat list returned by
+                                // `get_renderable_options()` (including headers).
                                 match view_model.selected_option_index {
                                     // Boolean toggles
                                     5 => {
@@ -5031,15 +5045,21 @@ impl ViewModel {
                                         view_model.config.record_output =
                                             !view_model.config.record_output
                                     }
-                                    19 => {
+                                    // Index 14 is "Arena Mode" — toggles between
+                                    // Interactive and Non-Interactive
+                                    14 => {
+                                        view_model.config.arena_non_interactive =
+                                            !view_model.config.arena_non_interactive
+                                    }
+                                    20 => {
                                         view_model.config.create_task_files =
                                             !view_model.config.create_task_files
                                     }
-                                    20 => {
+                                    21 => {
                                         view_model.config.create_metadata_commits =
                                             !view_model.config.create_metadata_commits
                                     }
-                                    21 => {
+                                    22 => {
                                         view_model.config.notifications =
                                             !view_model.config.notifications
                                     }
@@ -5109,7 +5129,7 @@ impl ViewModel {
                                         });
                                         self.exit_confirmation_armed = false;
                                     }
-                                    17 => {
+                                    18 => {
                                         view_model.inline_enum_popup = Some(InlineEnumPopup {
                                             options: vec![
                                                 "pr".to_string(),
@@ -5121,7 +5141,7 @@ impl ViewModel {
                                         });
                                         self.exit_confirmation_armed = false;
                                     }
-                                    23 => {
+                                    24 => {
                                         view_model.inline_enum_popup = Some(InlineEnumPopup {
                                             options: vec!["default".to_string()], // TODO: add actual fleet options
                                             selected_index: 0,
@@ -5670,6 +5690,12 @@ impl ViewModel {
                                 // Save the config changes to the draft card
                                 let draft_id = view_model.draft_id.clone();
                                 let config = view_model.config.clone();
+
+                                // Propagate arena mode back to in-memory settings
+                                // so the arena state machine picks it up at runtime
+                                // (it reads from self.settings, not launch params).
+                                self.settings.agent_arena_non_interactive =
+                                    Some(config.arena_non_interactive);
 
                                 if let Some(card) =
                                     self.draft_cards.iter_mut().find(|c| c.id == draft_id)
@@ -8704,6 +8730,10 @@ impl ViewModel {
                 // Apply changes and close modal (same logic as 'A' key)
                 if let Some(modal) = &self.active_modal {
                     if let ModalType::LaunchOptions { view_model } = &modal.modal_type {
+                        // Propagate arena mode back to in-memory settings
+                        self.settings.agent_arena_non_interactive =
+                            Some(view_model.config.arena_non_interactive);
+
                         // Save the current config to the draft card
                         if let Some(card) =
                             self.draft_cards.iter_mut().find(|card| card.id == view_model.draft_id)
@@ -9136,6 +9166,13 @@ impl ViewModel {
         // For Launch Options modal, save or restore the config based on save_changes flag
         if let Some(modal) = &self.active_modal {
             if let ModalType::LaunchOptions { view_model } = &modal.modal_type {
+                if save_changes {
+                    // Propagate arena mode back to in-memory settings
+                    // so the arena state machine picks it up at runtime.
+                    self.settings.agent_arena_non_interactive =
+                        Some(view_model.config.arena_non_interactive);
+                }
+
                 // Find the draft card
                 if let Some(card) =
                     self.draft_cards.iter_mut().find(|card| card.id == view_model.draft_id)
