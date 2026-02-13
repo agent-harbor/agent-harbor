@@ -19,7 +19,7 @@ This plan assumes current baseline and tooling in:
 ## Targets
 
 - Keep steady-state diff-frame render time under 0.35 ms at `160x40` with 4 cards.
-- Reduce steady-state allocations for 4 cards at `160x40` to <= 50 allocs/frame (stretch: <= 45).
+- Reduce steady-state allocations for 4 cards at `160x40` to <= 35 allocs/frame (stretch: <= 30).
   - Baseline source of truth: latest "Reprofile" section in `docs/TUI-Profiling-Results.md`.
 - Eliminate known synchronous UI-thread stalls in autocomplete path.
 - Resolve or narrow `DS-147` (post-idle 10-20s input delay) to reproducible root cause and fix.
