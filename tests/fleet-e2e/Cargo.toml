@@ -22,6 +22,10 @@ path = "tests/orchestrator_tests.rs"
 name = "event_collector_tests"
 path = "tests/event_collector_tests.rs"
 
+[[test]]
+name = "leader_execution_tests"
+path = "tests/leader_execution_tests.rs"
+
 [dependencies]
 # Workspace crates
 ah-domain-types = { workspace = true }
