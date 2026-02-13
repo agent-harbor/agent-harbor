@@ -67,9 +67,9 @@ timeline:
       toolName: runCmd
       toolCallId: run-unit-tests
       rawInput:
-        cmd: 'cargo test --lib'
+        cmd: 'echo error: could not find Cargo.toml; exit 101'
       args:
-        cmd: 'cargo test --lib'
+        cmd: 'echo error: could not find Cargo.toml; exit 101'
       progress:
         - relativeTime: 0
           message: 'running unit tests'
@@ -94,9 +94,9 @@ timeline:
       toolName: runCmd
       toolCallId: run-integration-tests
       rawInput:
-        cmd: 'cargo test --test integration'
+        cmd: 'echo error: could not find Cargo.toml; exit 101'
       args:
-        cmd: 'cargo test --test integration'
+        cmd: 'echo error: could not find Cargo.toml; exit 101'
       progress:
         - relativeTime: 0
           message: 'running integration tests'
