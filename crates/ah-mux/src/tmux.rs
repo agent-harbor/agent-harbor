@@ -24,8 +24,9 @@ pub const DEFAULT_TMUX_SOCKET: &str = "agent-harbor";
 ///
 /// Resolution priority (first match wins):
 /// 1. `TMUX_TEST_SOCKET` — explicitly set by the test harness for per-test isolation.
-/// 2. `NEXTEST` guard — when running inside cargo-nextest, use `ah-test-guard` to
-///    prevent test code from accidentally operating on a production tmux server.
+/// 2. `NEXTEST` guard — when running inside cargo-nextest, use a per-process
+///    `ah-test-guard-<pid>` socket to prevent test code from accidentally operating on a
+///    production tmux server.
 ///    This MUST take priority over `AH_TMUX_SOCKET` because that variable leaks
 ///    from the dashboard into agent child processes and their test suites. Without
 ///    this guard, tests calling `best_effort_kill_all_ah_tmux_sessions()` would
@@ -37,11 +38,18 @@ pub fn resolve_tmux_socket() -> String {
         return socket;
     }
     if std::env::var("NEXTEST").is_ok() {
+        // Nextest runs multiple test binaries in parallel. If they all share a single
+        // tmux socket, the first-time server startup becomes a race and can yield
+        // flake failures like "server exited unexpectedly". Use a per-process socket
+        // to isolate servers while still guaranteeing we never touch the production
+        // Agent Harbor tmux socket.
+        let socket = format!("ah-test-guard-{}", std::process::id());
         warn!(
+            socket = %socket,
             "resolve_tmux_socket() called inside cargo-nextest without TMUX_TEST_SOCKET; \
-             using isolated socket 'ah-test-guard' to protect production sessions"
+             using per-process isolated socket to protect production sessions"
         );
-        return "ah-test-guard".to_string();
+        return socket;
     }
     if let Ok(socket) = std::env::var("AH_TMUX_SOCKET") {
         return socket;

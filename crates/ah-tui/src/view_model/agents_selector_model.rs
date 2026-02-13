@@ -11097,7 +11097,7 @@ mod tests {
         // takes priority over the NEXTEST fallback.
 
         // Case 1: NEXTEST is set (the default in our CI/dev test runner),
-        // TMUX_TEST_SOCKET is unset → should use "ah-test-guard" socket.
+        // TMUX_TEST_SOCKET is unset → should use an "ah-test-guard-<pid>" socket.
         std::env::remove_var("TMUX_TEST_SOCKET");
         std::env::set_var("NEXTEST", "1");
 
@@ -11108,9 +11108,14 @@ mod tests {
             "tmux_command() must include -L flag when NEXTEST is set, got args: {:?}",
             args
         );
+        let socket_arg = args
+            .windows(2)
+            .find(|w| w[0] == std::ffi::OsStr::new("-L"))
+            .map(|w| w[1])
+            .expect("tmux_command() must include a socket argument immediately after -L");
         assert!(
-            args.contains(&std::ffi::OsStr::new("ah-test-guard")),
-            "tmux_command() must target 'ah-test-guard' socket as NEXTEST fallback, got args: {:?}",
+            socket_arg.to_string_lossy().starts_with("ah-test-guard"),
+            "tmux_command() must target an 'ah-test-guard-*' socket as NEXTEST fallback, got args: {:?}",
             args
         );
 
@@ -11147,9 +11152,12 @@ mod tests {
         );
         // Resolution order is: TMUX_TEST_SOCKET > NEXTEST > AH_TMUX_SOCKET > default.
         // TMUX_TEST_SOCKET is unset, NEXTEST is "1", AH_TMUX_SOCKET is "ah-dev".
-        // NEXTEST guard must take priority → expect "ah-test-guard", NOT "ah-dev".
+        // NEXTEST guard must take priority → expect "ah-test-guard-*", NOT "ah-dev".
         assert!(
-            args.contains(&std::ffi::OsStr::new("ah-test-guard")),
+            args.windows(2)
+                .find(|w| w[0] == std::ffi::OsStr::new("-L"))
+                .map(|w| w[1].to_string_lossy().starts_with("ah-test-guard"))
+                .unwrap_or(false),
             "NEXTEST guard must override AH_TMUX_SOCKET to prevent test-to-production kills, got args: {:?}",
             args
         );
