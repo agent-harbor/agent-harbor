@@ -101,6 +101,7 @@ jobs:
           cachix-cache: ${{ vars.CACHIX_CACHE }}
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
           substituters: ${{ vars.SUBSTITUTERS }}
+          push-to-cache: true
 
       # =======================================================================
       # Lightweight packages (M17/M18) - Built with nfpm from portable binaries
@@ -998,6 +999,7 @@ jobs:
   generate-install-manifest:
     name: Generate install manifest
     runs-on: [self-hosted, nixos, x86-64-v3]
+    needs: build-linux  # Ensure packages are built before generating manifest
 
     steps:
       - uses: actions/checkout@v5
@@ -1009,6 +1011,14 @@ jobs:
           cachix-cache: ${{ vars.CACHIX_CACHE }}
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
           substituters: ${{ vars.SUBSTITUTERS }}
+          push-to-cache: true
+
+      - name: Build and push packages to Cachix
+        run: |
+          echo "Building and pushing packages to Cachix..."
+          # Build for x86_64-linux (native platform for this runner)
+          # The build-linux job already built these, but we ensure they're pushed
+          nix build .#packages.x86_64-linux.ah --no-link --print-out-paths | cachix push ${{ vars.CACHIX_CACHE }}
 
       - name: Evaluate store paths for all platforms
         run: |
