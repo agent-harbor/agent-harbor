@@ -1415,6 +1415,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-proc-inspect"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 1.0.69",
+]
+
+[[package]]
 name = "ah-recorder"
 version = "0.2.0"
 dependencies = [
