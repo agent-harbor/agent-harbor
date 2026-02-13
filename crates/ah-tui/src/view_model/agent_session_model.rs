@@ -698,6 +698,7 @@ impl AgentSessionViewModel {
         // Adjust scroll if needed to keep selection visible
         if new < self.scroll {
             self.scroll = new;
+            self.clamp_scroll();
         }
         self.auto_follow = false;
         // Update docking state when selection changes scroll position
@@ -735,6 +736,7 @@ impl AgentSessionViewModel {
         let bottom = self.scroll + self.viewport_rows;
         if new >= bottom {
             self.scroll = new.saturating_sub(self.viewport_rows).saturating_add(1);
+            self.clamp_scroll();
         }
 
         if new == max_idx {
@@ -1074,6 +1076,25 @@ impl AgentSessionViewModel {
             .collect()
     }
 
+    fn activate_search(&mut self, direction: SearchDirection) {
+        self.search_matches = self.compute_matches();
+        if self.search_matches.is_empty() {
+            self.search_cursor = None;
+            return;
+        }
+
+        let start_idx = match direction {
+            SearchDirection::Forward => 0,
+            SearchDirection::Backward => self.search_matches.len().saturating_sub(1),
+        };
+        self.search_cursor = Some(start_idx);
+        let idx = self.search_matches[start_idx];
+        self.selected = Some(idx);
+        self.scroll = idx.saturating_sub(self.viewport_rows / 2);
+        self.clamp_scroll();
+        self.auto_follow = false;
+    }
+
     fn advance_search(&mut self, direction: SearchDirection) {
         if self.search_matches.is_empty() {
             self.search_matches = self.compute_matches();
@@ -1092,6 +1113,7 @@ impl AgentSessionViewModel {
         let idx = self.search_matches[next];
         self.selected = Some(idx);
         self.scroll = idx.saturating_sub(self.viewport_rows / 2);
+        self.clamp_scroll();
         self.auto_follow = false;
     }
 }
