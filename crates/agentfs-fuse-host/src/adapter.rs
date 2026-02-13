@@ -5685,16 +5685,17 @@ impl fuser::Filesystem for AgentFsFuse {
             if let Some(parent_node_id) =
                 self.resolve_parent_node_id_strict(&client_pid, parent, parent_path_bytes)
             {
+                let full_path = Self::build_child_path(parent_path_bytes, name_bytes);
+                let path = self.path_from_bytes(&full_path);
                 match self.core.mkdir_child_by_id_name_with_owner(
                     &client_pid,
                     parent_node_id,
-                    name.as_bytes(),
+                    name_bytes,
                     masked_mode,
-                    Path::new(""),
+                    path,
                     Some((req.uid(), req.gid())),
                 ) {
                     Ok((node_id, attr)) => {
-                        let full_path = Self::build_child_path(parent_path_bytes, name_bytes);
                         let ino = self.record_new_path_for_node_non_overlay(full_path, node_id);
                         let fuse_attr = self.attr_to_fuse(&attr, ino);
                         reply.entry(&self.entry_ttl, &fuse_attr, 0);

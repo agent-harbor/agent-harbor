@@ -2048,6 +2048,11 @@ impl FsCore {
             let mut nodes = self.nodes.lock().unwrap();
             {
                 let parent_node = nodes.get_mut(&parent_id).ok_or(FsError::NotFound)?;
+                if let Some(user_ref) = user.as_ref() {
+                    if !self.allowed_for_user(parent_node, user_ref, false, true, true) {
+                        return Err(FsError::AccessDenied);
+                    }
+                }
                 match &mut parent_node.kind {
                     NodeKind::Directory { children } => {
                         use std::collections::hash_map::Entry;
