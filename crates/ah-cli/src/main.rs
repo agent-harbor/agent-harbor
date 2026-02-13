@@ -62,10 +62,11 @@ async fn main() -> Result<()> {
     }
 
     // Set up centralized logging using the merged configuration, with ACP override for log file.
-    let default_level = if cfg!(debug_assertions) {
-        CliLogLevel::Debug
-    } else {
-        CliLogLevel::Info
+    // Repo commands default to Warn level to reduce noise in normal CLI usage.
+    let default_level = match &cli.command {
+        Commands::Repo(_) => CliLogLevel::Warn,
+        _ if cfg!(debug_assertions) => CliLogLevel::Debug,
+        _ => CliLogLevel::Info,
     };
     let mut logging_args = config_result.config.logging().to_cli_logging_args();
     if is_access_point && logging_args.log_file.is_none() && logging_args.log_dir.is_none() {
