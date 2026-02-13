@@ -4,11 +4,11 @@
 
 //! Health check commands
 
-mod agents;
+pub(crate) mod agents;
 mod formatters;
 mod fs_snapshot;
 mod self_test;
-mod terminal;
+pub(crate) mod terminal;
 mod types;
 
 pub use self_test::{SelfTestReport, run_self_test};
