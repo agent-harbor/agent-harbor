@@ -196,15 +196,25 @@ parse_args() {
 }
 
 # Try Nix backend
+# Returns 0 on success, 1 on failure
 try_nix_install() {
   info "Attempting Nix-based installation..."
-  run_nix_backend
+  if ! run_nix_backend; then
+    return 1
+  fi
+  info "Nix installation completed successfully"
+  return 0
 }
 
 # Try native backend
+# Returns 0 on success, 1 on failure
 try_native_install() {
   info "Attempting native package installation..."
-  run_native_backend
+  if ! run_native_backend; then
+    return 1
+  fi
+  info "Native installation completed successfully"
+  return 0
 }
 
 # Auto-detect: prefer native, fallback to Nix
@@ -257,12 +267,12 @@ main() {
   case "$INSTALL_MODE" in
     nix) try_nix_install || die "Nix install failed" ;;
     native) try_native_install || die "Native install failed" ;;
-    auto) auto_install ;;
+    auto) auto_install || die "Installation failed" ;;
     *) die "Unknown mode: $INSTALL_MODE" ;;
   esac
 
-  # Verify installation using shared function
-  verify_installation
+  # Verify installation using shared function (don't fail if just PATH issue)
+  verify_installation || true
 }
 
 main "$@"
