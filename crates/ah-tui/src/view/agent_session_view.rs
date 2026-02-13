@@ -3,10 +3,10 @@
 
 //! Agent Activity TUI view (mock mode).
 
-use crate::view::Theme;
 use crate::view::draft_card::{self, DraftCardLayout};
 use crate::view::hit_test::HitTestRegistry;
 use crate::view::title_box::TitleBox;
+use crate::view::{Theme, ViewCache};
 use crate::view_model::agent_session_model::{
     AgentSessionMouseAction, AgentSessionViewModel, ControlFocus, FocusArea, OutputModalKind,
 };
@@ -945,14 +945,16 @@ fn render_task_entry_card(
     vm: &AgentSessionViewModel,
     theme: &Theme,
     is_selected: bool,
+    cache: &mut ViewCache,
 ) -> DraftCardLayout {
-    draft_card::render_draft_card(frame, area, vm.task_entry(), theme, is_selected)
+    draft_card::render_draft_card(frame, area, vm.task_entry(), theme, is_selected, cache)
 }
 #[allow(clippy::needless_option_as_deref)]
 pub fn render_agent_session(
     frame: &mut Frame,
     vm: &AgentSessionViewModel,
     theme: &Theme,
+    cache: &mut ViewCache,
     mut hits: Option<&mut HitTestRegistry<AgentSessionMouseAction>>,
 ) {
     if let Some(h) = hits.as_deref_mut() {
@@ -1153,7 +1155,7 @@ pub fn render_agent_session(
             height: instr_center_raw.height,
         };
         let is_focused = matches!(vm.focus(), FocusArea::Instructions);
-        let card_layout = render_task_entry_card(frame, instr_center, vm, theme, is_focused);
+        let card_layout = render_task_entry_card(frame, instr_center, vm, theme, is_focused, cache);
 
         // Set cursor position when task entry textarea is focused
         // Ratatui hides the cursor by default each frame, so we need to explicitly position it

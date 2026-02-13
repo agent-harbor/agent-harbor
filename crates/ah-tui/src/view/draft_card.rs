@@ -11,6 +11,7 @@ use ah_domain_types::AgentChoice;
 use std::fmt::Write;
 
 use super::Theme;
+use super::ViewCache;
 use super::colors::brighten_color;
 use crate::view_model::task_entry::{
     CardFocusElement, MIN_TEXTAREA_VISIBLE_LINES, TASK_ENTRY_BOTTOM_STACK_HEIGHT,
@@ -76,44 +77,38 @@ pub struct DraftCardLayout {
     pub advanced_options_button: Rect,
 }
 
-#[derive(Debug, Clone)]
-struct ControlSegment {
-    content: std::borrow::Cow<'static, str>,
-    style: Style,
-    width: usize,
-}
-
-impl ControlSegment {
-    fn new(content: impl Into<std::borrow::Cow<'static, str>>, style: Style) -> Self {
-        let content = content.into();
-        let width = width_of(content.as_ref()).max(MIN_SEGMENT_WIDTH);
-        Self {
-            content,
-            style,
-            width,
-        }
-    }
-}
-
 fn width_of(text: &str) -> usize {
     UnicodeWidthStr::width(text)
 }
 
-fn control_box_width(segments: &[ControlSegment]) -> usize {
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DraftCardVisibility {
+    pub show_branch_selector: bool,
+    pub show_advanced_options_button: bool,
+}
+
+impl DraftCardVisibility {
+    pub const ALL: Self = Self {
+        show_branch_selector: true,
+        show_advanced_options_button: true,
+    };
+}
+
+fn control_box_width_from_widths(segments: &[usize]) -> usize {
     if segments.is_empty() {
         return 0;
     }
     // ╭ ... ╮ (or ╰ ... ╯): 2 corners + (n-1) separators + sum(widths)
     2usize
         .saturating_add(segments.len().saturating_sub(1))
-        .saturating_add(segments.iter().map(|seg| seg.width).sum::<usize>())
+        .saturating_add(segments.iter().copied().sum::<usize>())
 }
 
-fn draw_control_box_top(
+fn draw_control_box_top_from_widths(
     buf: &mut ratatui::buffer::Buffer,
     x: u16,
     y: u16,
-    segments: &[ControlSegment],
+    segments: &[usize],
     border_style: Style,
 ) {
     if segments.is_empty() {
@@ -124,61 +119,68 @@ fn draw_control_box_top(
     set_cell(buf, col, y, '╭', border_style);
     col = col.saturating_add(1);
 
-    for (idx, seg) in segments.iter().enumerate() {
+    for (idx, seg_width) in segments.iter().enumerate() {
         if idx > 0 {
             set_cell(buf, col, y, '┬', border_style);
             col = col.saturating_add(1);
         }
-        fill_cells(buf, col, y, seg.width as u16, '─', border_style);
-        col = col.saturating_add(seg.width as u16);
+        fill_cells(buf, col, y, *seg_width as u16, '─', border_style);
+        col = col.saturating_add(*seg_width as u16);
     }
 
     set_cell(buf, col, y, '╮', border_style);
 }
 
-fn draw_control_box_mid(
+fn draw_control_box_mid_from_widths(
     buf: &mut ratatui::buffer::Buffer,
-    x: u16,
-    y: u16,
-    segments: &[ControlSegment],
+    pos: (u16, u16),
+    segments: &[usize],
+    segment_styles: &[Style],
     border_style: Style,
+    scratch: &mut String,
+    mut write_segment_content: impl FnMut(usize, &mut String),
 ) {
-    if segments.is_empty() {
+    if segments.is_empty() || segments.len() != segment_styles.len() {
         return;
     }
 
+    let (x, y) = pos;
     let mut col = x;
     set_cell(buf, col, y, '┤', border_style);
     col = col.saturating_add(1);
 
-    for (idx, seg) in segments.iter().enumerate() {
+    for (idx, seg_width) in segments.iter().enumerate() {
         if idx > 0 {
             set_cell(buf, col, y, '│', border_style);
             col = col.saturating_add(1);
         }
 
-        let content_width = width_of(seg.content.as_ref());
-        let total_pad = seg.width.saturating_sub(content_width);
+        scratch.clear();
+        write_segment_content(idx, scratch);
+
+        let style = segment_styles[idx];
+        let content_width = width_of(scratch.as_str());
+        let total_pad = seg_width.saturating_sub(content_width);
         let pad_left = total_pad / 2;
         let pad_right = total_pad - pad_left;
 
-        fill_cells(buf, col, y, pad_left as u16, ' ', seg.style);
+        fill_cells(buf, col, y, pad_left as u16, ' ', style);
         col = col.saturating_add(pad_left as u16);
 
-        col = buf.set_stringn(col, y, seg.content.as_ref(), seg.width, seg.style).0;
+        col = buf.set_stringn(col, y, scratch.as_str(), *seg_width, style).0;
 
-        fill_cells(buf, col, y, pad_right as u16, ' ', seg.style);
+        fill_cells(buf, col, y, pad_right as u16, ' ', style);
         col = col.saturating_add(pad_right as u16);
     }
 
     set_cell(buf, col, y, '├', border_style);
 }
 
-fn draw_control_box_bottom(
+fn draw_control_box_bottom_from_widths(
     buf: &mut ratatui::buffer::Buffer,
     x: u16,
     y: u16,
-    segments: &[ControlSegment],
+    segments: &[usize],
     border_style: Style,
 ) {
     if segments.is_empty() {
@@ -189,13 +191,13 @@ fn draw_control_box_bottom(
     set_cell(buf, col, y, '╰', border_style);
     col = col.saturating_add(1);
 
-    for (idx, seg) in segments.iter().enumerate() {
+    for (idx, seg_width) in segments.iter().enumerate() {
         if idx > 0 {
             set_cell(buf, col, y, '┴', border_style);
             col = col.saturating_add(1);
         }
-        fill_cells(buf, col, y, seg.width as u16, '─', border_style);
-        col = col.saturating_add(seg.width as u16);
+        fill_cells(buf, col, y, *seg_width as u16, '─', border_style);
+        col = col.saturating_add(*seg_width as u16);
     }
 
     set_cell(buf, col, y, '╯', border_style);
@@ -210,8 +212,7 @@ fn push_agent_display_name(out: &mut String, agent: &AgentChoice) {
     }
 }
 
-fn build_repository_segment_content(card: &TaskEntryViewModel) -> String {
-    let mut out = String::new();
+fn write_repository_segment_content(out: &mut String, card: &TaskEntryViewModel) {
     out.push(' ');
     if card.repository.is_empty() {
         out.push_str("📁 Repository");
@@ -224,11 +225,9 @@ fn build_repository_segment_content(card: &TaskEntryViewModel) -> String {
         out.push_str(repo_name);
     }
     out.push(' ');
-    out
 }
 
-fn build_branch_segment_content(card: &TaskEntryViewModel) -> String {
-    let mut out = String::new();
+fn write_branch_segment_content(out: &mut String, card: &TaskEntryViewModel) {
     out.push(' ');
     if card.branch.is_empty() {
         out.push_str("🌿 Branch");
@@ -237,11 +236,9 @@ fn build_branch_segment_content(card: &TaskEntryViewModel) -> String {
         out.push_str(card.branch.as_str());
     }
     out.push(' ');
-    out
 }
 
-fn build_models_segment_content(card: &TaskEntryViewModel) -> String {
-    let mut out = String::new();
+fn write_models_segment_content(out: &mut String, card: &TaskEntryViewModel) {
     out.push(' ');
     if card.selected_agents.is_empty() {
         out.push_str("🤖 AGENTS");
@@ -251,7 +248,7 @@ fn build_models_segment_content(card: &TaskEntryViewModel) -> String {
             if idx > 0 {
                 out.push_str(", ");
             }
-            push_agent_display_name(&mut out, agent);
+            push_agent_display_name(out, agent);
             if agent.count > 1 {
                 out.push_str(" x");
                 let _ = write!(out, "{}", agent.count);
@@ -259,206 +256,44 @@ fn build_models_segment_content(card: &TaskEntryViewModel) -> String {
         }
     }
     out.push(' ');
-    out
 }
 
-fn build_primary_segment_content(card: &TaskEntryViewModel) -> String {
-    let mut out = String::new();
+fn write_primary_segment_content(out: &mut String, card: &TaskEntryViewModel) {
     out.push(' ');
     if let Some(agent) = card.selected_agents.first() {
         out.push_str("🤖 ");
-        push_agent_display_name(&mut out, agent);
+        push_agent_display_name(out, agent);
     } else {
         out.push_str("🤖 PRIMARY");
     }
     out.push(' ');
-    out
 }
 
-fn build_opponent_segment_content(card: &TaskEntryViewModel) -> String {
-    let mut out = String::new();
+fn write_opponent_segment_content(out: &mut String, card: &TaskEntryViewModel) {
     out.push(' ');
     if let Some(agent) = card.selected_agents.get(1).or(card.arena_opponent.as_ref()) {
         out.push_str("🆚 ");
-        push_agent_display_name(&mut out, agent);
+        push_agent_display_name(out, agent);
     } else {
         out.push_str("🆚 OPPONENT");
     }
     out.push(' ');
-    out
 }
 
-fn build_left_segments(
-    card: &TaskEntryViewModel,
-    theme: &Theme,
-    is_selected: bool,
-    show_branch_selector: bool,
-) -> (
-    Vec<ControlSegment>,
-    usize,
-    Option<usize>,
-    Option<usize>,
-    usize,
-    Option<usize>,
-) {
-    let has_enumerators =
-        card.repositories_enumerator.is_some() && card.branches_enumerator.is_some();
-
-    let mut segments = Vec::new();
-    let arena_idx = segments.len();
-    let mut repo_idx = None;
-    let mut branch_idx = None;
-    let mut opponent_model_idx = None;
-
-    let arena_style = {
-        let base_color = if !card.arena_mode_available {
-            theme.dim_text
-        } else if card.arena_mode_enabled {
-            theme.accent
-        } else {
-            theme.primary
-        };
-
-        if is_selected && matches!(card.focus_element, CardFocusElement::ArenaModeButton) {
-            Style::default().fg(brighten_color(base_color)).add_modifier(Modifier::BOLD)
-        } else {
-            let mut style = Style::default().fg(base_color);
-            if BOLD_UNSELECTED_BUTTONS {
-                style = style.add_modifier(Modifier::BOLD);
-            }
-            style
-        }
-    };
-    segments.push(ControlSegment::new(" ⚔ ARENA ", arena_style));
-
-    if has_enumerators {
-        let repo_label = build_repository_segment_content(card);
-        repo_idx = Some(segments.len());
-        let repo_style =
-            if is_selected && matches!(card.focus_element, CardFocusElement::RepositorySelector) {
-                // Use brightened version of primary color when selected
-                Style::default().fg(brighten_color(theme.primary)).add_modifier(Modifier::BOLD)
-            } else {
-                // Non-selected state: optionally bold based on constant
-                let mut style = Style::default().fg(theme.primary);
-                if BOLD_UNSELECTED_BUTTONS {
-                    style = style.add_modifier(Modifier::BOLD);
-                }
-                style
-            };
-        segments.push(ControlSegment::new(repo_label, repo_style));
-
-        if show_branch_selector {
-            let branch_label = build_branch_segment_content(card);
-            branch_idx = Some(segments.len());
-            let branch_style =
-                if is_selected && matches!(card.focus_element, CardFocusElement::BranchSelector) {
-                    // Use brightened version of primary color when selected
-                    Style::default().fg(brighten_color(theme.primary)).add_modifier(Modifier::BOLD)
-                } else {
-                    // Non-selected state: optionally bold based on constant
-                    let mut style = Style::default().fg(theme.primary);
-                    if BOLD_UNSELECTED_BUTTONS {
-                        style = style.add_modifier(Modifier::BOLD);
-                    }
-                    style
-                };
-            segments.push(ControlSegment::new(branch_label, branch_style));
-        }
-    }
-
-    let model_idx = segments.len();
-    if card.arena_mode_enabled {
-        let primary_label = build_primary_segment_content(card);
-        let primary_style =
-            if is_selected && matches!(card.focus_element, CardFocusElement::ModelSelector) {
-                Style::default().fg(brighten_color(theme.primary)).add_modifier(Modifier::BOLD)
-            } else {
-                let mut style = Style::default().fg(theme.primary);
-                if BOLD_UNSELECTED_BUTTONS {
-                    style = style.add_modifier(Modifier::BOLD);
-                }
-                style
-            };
-        segments.push(ControlSegment::new(primary_label, primary_style));
-
-        let opponent_label = build_opponent_segment_content(card);
-        let opponent_style = if is_selected
-            && matches!(
-                card.focus_element,
-                CardFocusElement::ArenaOpponentModelSelector
-            ) {
-            Style::default().fg(brighten_color(theme.primary)).add_modifier(Modifier::BOLD)
-        } else {
-            let mut style = Style::default().fg(theme.primary);
-            if BOLD_UNSELECTED_BUTTONS {
-                style = style.add_modifier(Modifier::BOLD);
-            }
-            style
-        };
-        opponent_model_idx = Some(segments.len());
-        segments.push(ControlSegment::new(opponent_label, opponent_style));
-    } else {
-        let model_label = build_models_segment_content(card);
-        let model_style =
-            if is_selected && matches!(card.focus_element, CardFocusElement::ModelSelector) {
-                Style::default().fg(brighten_color(theme.primary)).add_modifier(Modifier::BOLD)
-            } else {
-                let mut style = Style::default().fg(theme.primary);
-                if BOLD_UNSELECTED_BUTTONS {
-                    style = style.add_modifier(Modifier::BOLD);
-                }
-                style
-            };
-        segments.push(ControlSegment::new(model_label, model_style));
-    }
-
-    (
-        segments,
-        arena_idx,
-        repo_idx,
-        branch_idx,
-        model_idx,
-        opponent_model_idx,
-    )
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LeftSegmentKind {
+    Arena,
+    Repository,
+    Branch,
+    Models,
+    Primary,
+    Opponent,
 }
 
-fn build_right_segments(
-    card: &TaskEntryViewModel,
-    theme: &Theme,
-    is_selected: bool,
-    show_advanced_options_button: bool,
-) -> Vec<ControlSegment> {
-    let go_style = if is_selected && matches!(card.focus_element, CardFocusElement::GoButton) {
-        // Use brightened version of accent color when selected (no underline)
-        Style::default().fg(brighten_color(theme.accent)).add_modifier(Modifier::BOLD)
-    } else {
-        // Non-selected state: optionally bold based on constant
-        let mut style = Style::default().fg(theme.accent);
-        if BOLD_UNSELECTED_BUTTONS {
-            style = style.add_modifier(Modifier::BOLD);
-        }
-        style
-    };
-
-    let options_style =
-        if is_selected && matches!(card.focus_element, CardFocusElement::AdvancedOptionsButton) {
-            // Use brightened version of primary color when selected
-            Style::default().fg(brighten_color(theme.primary)).add_modifier(Modifier::BOLD)
-        } else {
-            // Non-selected state: optionally bold based on constant
-            let mut style = Style::default().fg(theme.primary);
-            if BOLD_UNSELECTED_BUTTONS {
-                style = style.add_modifier(Modifier::BOLD);
-            }
-            style
-        };
-
-    let mut segments = vec![ControlSegment::new(" ⏎ GO ", go_style)];
-    if show_advanced_options_button {
-        segments.push(ControlSegment::new(" ≡ OPTIONS ", options_style));
-    }
-    segments
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RightSegmentKind {
+    Go,
+    Options,
 }
 
 /// Render a draft card using the shared floating-box treatment.
@@ -468,8 +303,17 @@ pub fn render_draft_card(
     card: &TaskEntryViewModel,
     theme: &Theme,
     is_selected: bool,
+    cache: &mut ViewCache,
 ) -> DraftCardLayout {
-    render_draft_card_with_visibility(frame, area, card, theme, is_selected, true, true)
+    render_draft_card_with_visibility(
+        frame,
+        area,
+        card,
+        theme,
+        is_selected,
+        DraftCardVisibility::ALL,
+        cache,
+    )
 }
 
 /// Render a draft card with optional visibility for branch/options controls.
@@ -479,8 +323,8 @@ pub fn render_draft_card_with_visibility(
     card: &TaskEntryViewModel,
     theme: &Theme,
     is_selected: bool,
-    show_branch_selector: bool,
-    show_advanced_options_button: bool,
+    visibility: DraftCardVisibility,
+    cache: &mut ViewCache,
 ) -> DraftCardLayout {
     let min_height = TASK_ENTRY_TOP_BORDER_HEIGHT
         + TASK_ENTRY_BOTTOM_STACK_HEIGHT
@@ -620,16 +464,132 @@ pub fn render_draft_card_with_visibility(
         frame.render_widget(&card.description, content_area);
     }
 
-    // Floating control boxes
-    let (left_segments, arena_idx, repo_idx, branch_idx, model_idx, opponent_model_idx) =
-        build_left_segments(card, theme, is_selected, show_branch_selector);
+    // Floating control boxes.
+    //
+    // This section is intentionally allocation-free in steady state:
+    // - Segment labels are written into a shared scratch String (`ViewCache`) and rendered directly.
+    // - Segment widths/styles are kept in fixed-size arrays (no Vec allocations).
+    let has_enumerators =
+        card.repositories_enumerator.is_some() && card.branches_enumerator.is_some();
 
-    let right_segments =
-        build_right_segments(card, theme, is_selected, show_advanced_options_button);
+    let arena_style = {
+        let base_color = if !card.arena_mode_available {
+            theme.dim_text
+        } else if card.arena_mode_enabled {
+            theme.accent
+        } else {
+            theme.primary
+        };
+
+        if is_selected && matches!(card.focus_element, CardFocusElement::ArenaModeButton) {
+            Style::default().fg(brighten_color(base_color)).add_modifier(Modifier::BOLD)
+        } else {
+            let mut style = Style::default().fg(base_color);
+            if BOLD_UNSELECTED_BUTTONS {
+                style = style.add_modifier(Modifier::BOLD);
+            }
+            style
+        }
+    };
+
+    let segment_style = |focused: CardFocusElement, base_color: Color| {
+        if is_selected && card.focus_element == focused {
+            Style::default().fg(brighten_color(base_color)).add_modifier(Modifier::BOLD)
+        } else {
+            let mut style = Style::default().fg(base_color);
+            if BOLD_UNSELECTED_BUTTONS {
+                style = style.add_modifier(Modifier::BOLD);
+            }
+            style
+        }
+    };
+
+    let mut left_kinds = [LeftSegmentKind::Arena; 5];
+    let mut left_widths = [0usize; 5];
+    let mut left_styles = [Style::default(); 5];
+    let mut left_len = 0usize;
+
+    let arena_idx = left_len;
+    left_kinds[left_len] = LeftSegmentKind::Arena;
+    left_styles[left_len] = arena_style;
+    left_len += 1;
+
+    let mut repo_idx = None;
+    let mut branch_idx = None;
+    if has_enumerators {
+        repo_idx = Some(left_len);
+        left_kinds[left_len] = LeftSegmentKind::Repository;
+        left_styles[left_len] = segment_style(CardFocusElement::RepositorySelector, theme.primary);
+        left_len += 1;
+
+        if visibility.show_branch_selector {
+            branch_idx = Some(left_len);
+            left_kinds[left_len] = LeftSegmentKind::Branch;
+            left_styles[left_len] = segment_style(CardFocusElement::BranchSelector, theme.primary);
+            left_len += 1;
+        }
+    }
+
+    let model_idx = left_len;
+    let mut opponent_model_idx = None;
+    if card.arena_mode_enabled {
+        left_kinds[left_len] = LeftSegmentKind::Primary;
+        left_styles[left_len] = segment_style(CardFocusElement::ModelSelector, theme.primary);
+        left_len += 1;
+
+        opponent_model_idx = Some(left_len);
+        left_kinds[left_len] = LeftSegmentKind::Opponent;
+        left_styles[left_len] =
+            segment_style(CardFocusElement::ArenaOpponentModelSelector, theme.primary);
+        left_len += 1;
+    } else {
+        left_kinds[left_len] = LeftSegmentKind::Models;
+        left_styles[left_len] = segment_style(CardFocusElement::ModelSelector, theme.primary);
+        left_len += 1;
+    }
+
+    let mut right_kinds = [RightSegmentKind::Go; 2];
+    let mut right_widths = [0usize; 2];
+    let mut right_styles = [Style::default(); 2];
+    let mut right_len = 0usize;
+
+    right_kinds[right_len] = RightSegmentKind::Go;
+    right_styles[right_len] = segment_style(CardFocusElement::GoButton, theme.accent);
+    right_len += 1;
+
+    if visibility.show_advanced_options_button {
+        right_kinds[right_len] = RightSegmentKind::Options;
+        right_styles[right_len] =
+            segment_style(CardFocusElement::AdvancedOptionsButton, theme.primary);
+        right_len += 1;
+    }
+
+    let scratch = cache.scratch_line_mut();
+    for idx in 0..left_len {
+        scratch.clear();
+        match left_kinds[idx] {
+            LeftSegmentKind::Arena => scratch.push_str(" ⚔ ARENA "),
+            LeftSegmentKind::Repository => write_repository_segment_content(scratch, card),
+            LeftSegmentKind::Branch => write_branch_segment_content(scratch, card),
+            LeftSegmentKind::Models => write_models_segment_content(scratch, card),
+            LeftSegmentKind::Primary => write_primary_segment_content(scratch, card),
+            LeftSegmentKind::Opponent => write_opponent_segment_content(scratch, card),
+        }
+        left_widths[idx] = width_of(scratch.as_str()).max(MIN_SEGMENT_WIDTH);
+    }
+
+    for idx in 0..right_len {
+        scratch.clear();
+        match right_kinds[idx] {
+            RightSegmentKind::Go => scratch.push_str(" ⏎ GO "),
+            RightSegmentKind::Options => scratch.push_str(" ≡ OPTIONS "),
+        }
+        right_widths[idx] = width_of(scratch.as_str()).max(MIN_SEGMENT_WIDTH);
+    }
 
     let inner_w = w.saturating_sub(pad_left + pad_right + 2); // inside borders
-    let left_box_width = control_box_width(&left_segments);
-    let right_box_width = control_box_width(&right_segments);
+    let left_box_width = control_box_width_from_widths(&left_widths[..left_len]);
+    let right_box_width = control_box_width_from_widths(&right_widths[..right_len]);
     let spacer_len = inner_w.saturating_sub(left_box_width + right_box_width + 2);
 
     let bottom_area = Rect {
@@ -656,7 +616,13 @@ pub fn render_draft_card_with_visibility(
             fill_cells(buf, area.x, line0_y, pad_left as u16, ' ', pad_style);
         }
         draw_text(buf, base_x, line0_y, "│ ", border_style);
-        draw_control_box_top(buf, left_box_x, line0_y, &left_segments, border_style);
+        draw_control_box_top_from_widths(
+            buf,
+            left_box_x,
+            line0_y,
+            &left_widths[..left_len],
+            border_style,
+        );
         fill_cells(
             buf,
             left_box_x.saturating_add(left_box_width as u16),
@@ -665,7 +631,13 @@ pub fn render_draft_card_with_visibility(
             ' ',
             pad_style,
         );
-        draw_control_box_top(buf, right_box_x, line0_y, &right_segments, border_style);
+        draw_control_box_top_from_widths(
+            buf,
+            right_box_x,
+            line0_y,
+            &right_widths[..right_len],
+            border_style,
+        );
         draw_text(
             buf,
             right_box_x.saturating_add(right_box_width as u16),
@@ -689,7 +661,22 @@ pub fn render_draft_card_with_visibility(
             fill_cells(buf, area.x, line1_y, pad_left as u16, ' ', pad_style);
         }
         draw_text(buf, base_x, line1_y, "╰─", border_style);
-        draw_control_box_mid(buf, left_box_x, line1_y, &left_segments, border_style);
+        draw_control_box_mid_from_widths(
+            buf,
+            (left_box_x, line1_y),
+            &left_widths[..left_len],
+            &left_styles[..left_len],
+            border_style,
+            scratch,
+            |idx, out| match left_kinds[idx] {
+                LeftSegmentKind::Arena => out.push_str(" ⚔ ARENA "),
+                LeftSegmentKind::Repository => write_repository_segment_content(out, card),
+                LeftSegmentKind::Branch => write_branch_segment_content(out, card),
+                LeftSegmentKind::Models => write_models_segment_content(out, card),
+                LeftSegmentKind::Primary => write_primary_segment_content(out, card),
+                LeftSegmentKind::Opponent => write_opponent_segment_content(out, card),
+            },
+        );
         fill_cells(
             buf,
             left_box_x.saturating_add(left_box_width as u16),
@@ -698,7 +685,18 @@ pub fn render_draft_card_with_visibility(
             '─',
             border_style,
         );
-        draw_control_box_mid(buf, right_box_x, line1_y, &right_segments, border_style);
+        draw_control_box_mid_from_widths(
+            buf,
+            (right_box_x, line1_y),
+            &right_widths[..right_len],
+            &right_styles[..right_len],
+            border_style,
+            scratch,
+            |idx, out| match right_kinds[idx] {
+                RightSegmentKind::Go => out.push_str(" ⏎ GO "),
+                RightSegmentKind::Options => out.push_str(" ≡ OPTIONS "),
+            },
+        );
         draw_text(
             buf,
             right_box_x.saturating_add(right_box_width as u16),
@@ -722,7 +720,13 @@ pub fn render_draft_card_with_visibility(
             fill_cells(buf, area.x, line2_y, pad_left as u16, ' ', pad_style);
         }
         fill_cells(buf, base_x, line2_y, 2, ' ', pad_style);
-        draw_control_box_bottom(buf, left_box_x, line2_y, &left_segments, border_style);
+        draw_control_box_bottom_from_widths(
+            buf,
+            left_box_x,
+            line2_y,
+            &left_widths[..left_len],
+            border_style,
+        );
         fill_cells(
             buf,
             left_box_x.saturating_add(left_box_width as u16),
@@ -731,7 +735,13 @@ pub fn render_draft_card_with_visibility(
             ' ',
             pad_style,
         );
-        draw_control_box_bottom(buf, right_box_x, line2_y, &right_segments, border_style);
+        draw_control_box_bottom_from_widths(
+            buf,
+            right_box_x,
+            line2_y,
+            &right_widths[..right_len],
+            border_style,
+        );
         fill_cells(
             buf,
             right_box_x.saturating_add(right_box_width as u16),
@@ -764,7 +774,7 @@ pub fn render_draft_card_with_visibility(
         let mut model_offset = cursor;
         let mut opponent_offset = None;
 
-        for (idx, seg) in left_segments.iter().enumerate() {
+        for (idx, seg_width) in left_widths.iter().enumerate().take(left_len) {
             if idx > 0 {
                 cursor = cursor.saturating_add(1);
             }
@@ -785,7 +795,7 @@ pub fn render_draft_card_with_visibility(
                 opponent_offset = Some(cursor);
             }
 
-            cursor = cursor.saturating_add(seg.width as u16);
+            cursor = cursor.saturating_add(*seg_width as u16);
         }
 
         (
@@ -800,7 +810,7 @@ pub fn render_draft_card_with_visibility(
     let arena_mode_button = Rect {
         x: left_box_start_x + arena_offset,
         y: buttons_y,
-        width: left_segments[arena_idx].width as u16,
+        width: left_widths[arena_idx] as u16,
         height: 1,
     };
 
@@ -809,7 +819,7 @@ pub fn render_draft_card_with_visibility(
         .map(|(idx, offset)| Rect {
             x: left_box_start_x + offset,
             y: buttons_y,
-            width: left_segments[idx].width as u16,
+            width: left_widths[idx] as u16,
             height: 1,
         })
         .unwrap_or_default();
@@ -819,7 +829,7 @@ pub fn render_draft_card_with_visibility(
         .map(|(idx, offset)| Rect {
             x: left_box_start_x + offset,
             y: buttons_y,
-            width: left_segments[idx].width as u16,
+            width: left_widths[idx] as u16,
             height: 1,
         })
         .unwrap_or_default();
@@ -827,7 +837,7 @@ pub fn render_draft_card_with_visibility(
     let model_button = Rect {
         x: left_box_start_x + model_offset,
         y: buttons_y,
-        width: left_segments[model_idx].width as u16,
+        width: left_widths[model_idx] as u16,
         height: 1,
     };
 
@@ -836,7 +846,7 @@ pub fn render_draft_card_with_visibility(
         .map(|(idx, offset)| Rect {
             x: left_box_start_x + offset,
             y: buttons_y,
-            width: left_segments[idx].width as u16,
+            width: left_widths[idx] as u16,
             height: 1,
         })
         .unwrap_or_default();
@@ -848,7 +858,7 @@ pub fn render_draft_card_with_visibility(
         let mut go_offset = cursor;
         let mut options_offset = None;
 
-        for (idx, seg) in right_segments.iter().enumerate() {
+        for (idx, seg_width) in right_widths.iter().enumerate().take(right_len) {
             if idx > 0 {
                 cursor = cursor.saturating_add(1);
             }
@@ -860,7 +870,7 @@ pub fn render_draft_card_with_visibility(
                 options_offset = Some(cursor);
             }
 
-            cursor = cursor.saturating_add(seg.width as u16);
+            cursor = cursor.saturating_add(*seg_width as u16);
         }
 
         (go_offset, options_offset)
@@ -869,16 +879,16 @@ pub fn render_draft_card_with_visibility(
     let go_button = Rect {
         x: right_box_start_x + go_offset,
         y: buttons_y,
-        width: right_segments[0].width as u16,
+        width: right_widths[0] as u16,
         height: 1,
     };
 
     let advanced_options_button = options_offset
-        .filter(|_| right_segments.len() > 1)
+        .filter(|_| right_len > 1)
         .map(|offset| Rect {
             x: right_box_start_x + offset,
             y: buttons_y,
-            width: right_segments[1].width as u16,
+            width: right_widths[1] as u16,
             height: 1,
         })
         .unwrap_or_default();

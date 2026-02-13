@@ -11,6 +11,7 @@ use crate::session_viewer_deps::{AgentSessionDependencies, AgentSessionUiMode};
 use crate::terminal::{self, TerminalConfig};
 use crate::theme::Theme;
 use crate::view::TuiDependencies;
+use crate::view::ViewCache;
 use crate::view_model::autocomplete::AutocompleteDependencies;
 use crate::view_model::session_viewer_model::{GutterConfig, GutterPosition, SessionViewerMsg};
 use crate::view_model::task_execution::AgentActivityRow;
@@ -932,7 +933,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
         // cleanup_terminal() which uses `let _ =` to silently ignore I/O errors.
         let terminal = ManuallyDrop::new(ratatui::Terminal::new(backend)?);
 
-        Some((view_model, viewer_config, terminal))
+        Some((view_model, viewer_config, terminal, ViewCache::new()))
     } else {
         // Drop the receiver since we won't use it in headless mode
         None
@@ -1028,7 +1029,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
 
 
                 // Only process input events if we have a viewer
-                if let Some((view_model, viewer_config, terminal)) = &mut viewer_setup {
+                if let Some((view_model, viewer_config, terminal, _view_cache)) = &mut viewer_setup {
                     match event {
                         Event::Key(key) => {
                             // Debug logging for key events
@@ -1480,13 +1481,14 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
         }
 
         // Always re-render viewer after handling any event
-        if let Some((view_model, viewer_config, terminal)) = &mut viewer_setup {
+        if let Some((view_model, viewer_config, terminal, view_cache)) = &mut viewer_setup {
             update_row_metadata_with_autofollow(view_model, viewer_config);
             let recorded_dims = view_model.recording_dims();
             if let Err(e) = terminal.draw(|f| {
                 render_view_frame(
                     f,
                     view_model,
+                    view_cache,
                     viewer_config,
                     exit_confirmation_armed,
                     recorded_dims,

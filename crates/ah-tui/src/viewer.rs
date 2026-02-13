@@ -14,6 +14,7 @@ use crate::settings::Settings;
 use crate::terminal::{self, TerminalConfig};
 use crate::theme::Theme;
 use crate::view::HitTestRegistry;
+use crate::view::ViewCache;
 use crate::view::session_viewer::render_session_viewer;
 use crate::view_model::autocomplete::AutocompleteDependencies;
 use crate::view_model::session_viewer_model::{
@@ -170,6 +171,7 @@ pub fn update_row_metadata_with_autofollow(
 pub(crate) fn render_view_frame(
     frame: &mut Frame,
     view_model: &mut SessionViewerViewModel,
+    view_cache: &mut ViewCache,
     _config: &ViewerConfig,
     _exit_confirmation_armed: bool,
     _recorded_dims: (u16, u16),
@@ -178,7 +180,7 @@ pub(crate) fn render_view_frame(
     // Create hit test registry for session viewer mouse interactions
     let mut hit_registry = HitTestRegistry::<SessionViewerMouseAction>::new();
 
-    render_session_viewer(frame, view_model, &mut hit_registry, theme);
+    render_session_viewer(frame, view_model, view_cache, &mut hit_registry, theme);
 }
 
 pub(crate) fn handle_mouse_click_for_view(
@@ -302,6 +304,7 @@ pub struct ViewerEventLoop {
     config: ViewerConfig,
     task_manager: std::sync::Arc<dyn TaskManager>,
     theme: Theme,
+    view_cache: ViewCache,
 }
 
 impl ViewerEventLoop {
@@ -343,6 +346,7 @@ impl ViewerEventLoop {
             config,
             task_manager,
             theme,
+            view_cache: ViewCache::new(),
         })
     }
 
@@ -357,11 +361,13 @@ impl ViewerEventLoop {
             let exit_confirmation = self.view_model.exit_confirmation_armed;
             let recorded_dims = self.view_model.recording_dims();
             let view_model_ptr = &mut self.view_model;
+            let view_cache_ptr = &mut self.view_cache;
             let theme = &self.theme;
             self.terminal.draw(|f| {
                 render_view_frame(
                     f,
                     view_model_ptr,
+                    view_cache_ptr,
                     config_ref,
                     exit_confirmation,
                     recorded_dims,
