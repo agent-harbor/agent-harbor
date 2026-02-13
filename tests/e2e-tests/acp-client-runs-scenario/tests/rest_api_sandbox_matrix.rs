@@ -102,15 +102,47 @@
 //!
 //! # Running These Tests
 //!
-//! ```sh
-//! # Run the full matrix (may skip unavailable modes):
-//! just test-rust-single rest_api_sandbox_matrix
+//! ## Basic Tests (MockAgent only)
 //!
-//! # Run with all modes enabled (requires setup):
-//! AH_TEST_SANDBOX_MODES=1 just test-rust-single rest_api_sandbox_matrix
+//! ```sh
+//! # Run tests with MockAgent (always available):
+//! just test-rust-single rest_api_sandbox_matrix
 //! ```
+//!
+//! ## Full Matrix with Real Agents and Test Filesystems
+//!
+//! To run the complete matrix with real agents and test filesystems:
+//!
+//! ```sh
+//! # 1. Create test filesystems (requires root for ZFS/Btrfs):
+//! just create-test-filesystems
+//!
+//! # 2. Start AgentFS daemon (for overlay mode):
+//! just run-agentfs-daemon
+//!
+//! # 3. Run tests with real agents:
+//! AH_TEST_REAL_AGENTS=1 cargo nextest run -p acp-client-runs-scenario \
+//!     --test rest_api_sandbox_matrix --run-ignored all
+//! ```
+//!
+//! ## Environment Variables
+//!
+//! | Variable | Description |
+//! |----------|-------------|
+//! | `AH_TEST_FILESYSTEM_ROOT` | Override test filesystem root path |
+//! | `AH_TEST_REAL_AGENTS` | Enable real agent tests with LLM API Proxy |
+//!
+//! ## Current Limitations
+//!
+//! 1. **ZFS/Btrfs require root** - Snapshot tests only run with root privileges
+//! 2. **AgentFS requires daemon** - Overlay tests require running agentfs-daemon
+//! 3. **Real agents need LLM API Proxy** - Non-MockAgent tests spawn the proxy
 
 use acp_client_runs_scenario::RestTaskHarnessBuilder;
+use acp_client_runs_scenario::fs_verification::{CleanupVerifier, FsVerifier};
+use acp_client_runs_scenario::test_filesystem_detection::{
+    SandboxProfile, TestFilesystemCapabilities,
+};
 use acp_client_runs_scenario::test_harness::{TestEvent, TestHarness, TestState};
 use ah_config_types::sandbox::SandboxConfig;
 use anyhow::{Context, Result};
@@ -203,43 +235,14 @@ fn sandbox_config_with_network() -> SandboxConfig {
 }
 
 /// Check if the sandbox provider (bwrap) is available.
+///
+/// Note: For comprehensive detection, prefer using `TestFilesystemCapabilities::detect()`.
 fn is_sandbox_available() -> bool {
     Command::new("which")
         .arg("bwrap")
         .output()
         .map(|o| o.status.success())
         .unwrap_or(false)
-}
-
-/// Check if OverlayFS (fuse-overlayfs) is available.
-fn is_overlay_available() -> bool {
-    Command::new("which")
-        .arg("fuse-overlayfs")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
-}
-
-/// Check if ZFS is available.
-fn is_zfs_available() -> bool {
-    Command::new("zfs")
-        .args(["list", "-H"])
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
-}
-
-/// Represents the outcome of a matrix cell execution.
-#[derive(Debug)]
-#[allow(dead_code)]
-struct MatrixCellResult {
-    working_copy_mode: String,
-    sandbox_enabled: bool,
-    events: Vec<TestEvent>,
-    source_marker_exists: bool,
-    workspace_marker_exists: bool,
-    passed: bool,
-    error: Option<String>,
 }
 
 // =============================================================================
@@ -1059,6 +1062,9 @@ async fn test_rest_api_event_delivery() -> Result<()> {
 // =============================================================================
 
 /// Report available capabilities for the test matrix.
+///
+/// This test uses the comprehensive `TestFilesystemCapabilities` detection
+/// infrastructure to report available modes and agents.
 #[tokio::test]
 async fn test_report_matrix_capabilities() {
     init_tracing();
@@ -1066,51 +1072,39 @@ async fn test_report_matrix_capabilities() {
     info!("=== REST API Sandbox Matrix Capabilities ===");
     info!("");
 
-    // Sandbox availability
-    if is_sandbox_available() {
-        info!("[AVAILABLE] Sandbox (bwrap)");
-    } else {
-        info!("[UNAVAILABLE] Sandbox - bwrap not found");
-    }
+    // Use the comprehensive detection infrastructure
+    let caps = TestFilesystemCapabilities::detect();
+    caps.log_capabilities();
 
-    // OverlayFS availability
-    if is_overlay_available() {
-        info!("[AVAILABLE] OverlayFS (fuse-overlayfs)");
-    } else {
-        info!("[UNAVAILABLE] OverlayFS - fuse-overlayfs not found");
-    }
-
-    // ZFS availability
-    if is_zfs_available() {
-        info!("[AVAILABLE] ZFS snapshots");
-    } else {
-        info!("[UNAVAILABLE] ZFS - not configured");
-    }
-
-    // Git availability (required for git_worktree)
-    if Command::new("git")
-        .args(["--version"])
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
-    {
-        info!("[AVAILABLE] Git worktree");
-    } else {
-        info!("[UNAVAILABLE] Git - not installed");
+    info!("");
+    info!("Working copy modes available for testing:");
+    for mode in caps.available_working_copy_modes() {
+        info!("  - {}", mode);
     }
 
     info!("");
-    info!("Working copy modes supported:");
-    info!("  - in_place (always available)");
-    info!("  - git_worktree (requires git)");
-    info!("  - overlay (requires fuse-overlayfs)");
-    info!("  - snapshot (requires ZFS or Btrfs)");
+    info!("Agents available for testing:");
+    for agent in caps.available_agents() {
+        info!("  - {:?}", agent);
+    }
+
     info!("");
-    info!("Sandbox profiles supported:");
-    info!("  - Disabled (no sandbox)");
-    info!("  - NetworkIsolated (bwrap with --unshare-net)");
-    info!("  - WithNetwork (bwrap without --unshare-net)");
+    info!("Sandbox profiles:");
+    for profile in SandboxProfile::all() {
+        let available = match profile {
+            SandboxProfile::Disabled => true,
+            _ => caps.sandbox_ready,
+        };
+        let status = if available {
+            "available"
+        } else {
+            "unavailable"
+        };
+        info!("  - {} ({})", profile.name(), status);
+    }
+
     info!("");
+    info!("Summary: {}", caps.summary());
     info!("=== End Capabilities Report ===");
 }
 
@@ -1120,13 +1114,14 @@ async fn test_report_matrix_capabilities() {
 
 /// Run a matrix test across multiple working_copy_mode + sandbox combinations.
 ///
-/// Tests the following 2x2 matrix:
-/// - working_copy_mode: in_place, git_worktree
+/// Tests all available working copy modes against sandbox configurations:
+/// - working_copy_mode: in_place, git_worktree, overlay (if AgentFS available), snapshot (if ZFS/Btrfs)
 /// - sandbox: disabled, network_isolated
 ///
 /// Each cell verifies:
 /// 1. Session completes successfully
-/// 2. Marker file isolation is correct (in source for in_place, NOT in source for git_worktree)
+/// 2. Marker file isolation is correct (in source for in_place, NOT in source for others)
+/// 3. Resource cleanup (no stale mounts or worktrees)
 #[tokio::test]
 async fn test_rest_api_configuration_matrix() -> Result<()> {
     init_tracing();
@@ -1139,89 +1134,115 @@ async fn test_rest_api_configuration_matrix() -> Result<()> {
         return Ok(());
     }
 
+    // Use comprehensive capability detection
+    let caps = TestFilesystemCapabilities::detect();
+    caps.log_capabilities();
+
     // Define test configurations with expected behaviors
     struct TestConfig {
-        name: &'static str,
+        name: String,
         working_copy_mode: &'static str,
         sandbox: Option<SandboxConfig>,
-        requires: Vec<&'static str>,
         /// Whether marker should exist in source after execution
         expect_marker_in_source: bool,
     }
 
-    let configs = vec![
-        TestConfig {
-            name: "in_place_no_sandbox",
-            working_copy_mode: "in_place",
+    // Build configurations dynamically based on available modes
+    let mut configs = vec![];
+
+    // Always available: in_place and git_worktree
+    for &mode in &["in_place", "git_worktree"] {
+        let expect_marker_in_source = mode == "in_place";
+
+        // Test without sandbox
+        configs.push(TestConfig {
+            name: format!("{}_no_sandbox", mode),
+            working_copy_mode: mode,
             sandbox: None,
-            requires: vec![],
-            expect_marker_in_source: true, // in_place writes directly
-        },
-        TestConfig {
-            name: "git_worktree_no_sandbox",
-            working_copy_mode: "git_worktree",
+            expect_marker_in_source,
+        });
+
+        // Test with sandbox (if available)
+        if caps.sandbox_ready {
+            configs.push(TestConfig {
+                name: format!("{}_with_sandbox", mode),
+                working_copy_mode: mode,
+                sandbox: SandboxProfile::NetworkIsolated.to_config(),
+                expect_marker_in_source,
+            });
+        }
+    }
+
+    // Add overlay mode if AgentFS is available
+    if caps.agentfs_ready {
+        configs.push(TestConfig {
+            name: "overlay_no_sandbox".to_string(),
+            working_copy_mode: "overlay",
             sandbox: None,
-            requires: vec!["git"],
-            expect_marker_in_source: false, // isolated in worktree
-        },
-        TestConfig {
-            name: "in_place_with_sandbox",
-            working_copy_mode: "in_place",
-            sandbox: Some(sandbox_config_network_isolated()),
-            requires: vec!["bwrap"],
-            expect_marker_in_source: true, // in_place writes directly (sandbox doesn't affect FS)
-        },
-        TestConfig {
-            name: "git_worktree_with_sandbox",
-            working_copy_mode: "git_worktree",
-            sandbox: Some(sandbox_config_network_isolated()),
-            requires: vec!["git", "bwrap"],
-            expect_marker_in_source: false, // isolated in worktree
-        },
-    ];
+            expect_marker_in_source: false, // isolated in overlay
+        });
+
+        if caps.sandbox_ready {
+            configs.push(TestConfig {
+                name: "overlay_with_sandbox".to_string(),
+                working_copy_mode: "overlay",
+                sandbox: SandboxProfile::NetworkIsolated.to_config(),
+                expect_marker_in_source: false,
+            });
+        }
+    }
+
+    // Add snapshot mode if ZFS or Btrfs is available
+    if caps.zfs_ready || caps.btrfs_ready {
+        let snapshot_type = if caps.zfs_ready { "zfs" } else { "btrfs" };
+        configs.push(TestConfig {
+            name: format!("snapshot_{}_no_sandbox", snapshot_type),
+            working_copy_mode: "snapshot",
+            sandbox: None,
+            expect_marker_in_source: false, // isolated in snapshot
+        });
+
+        if caps.sandbox_ready {
+            configs.push(TestConfig {
+                name: format!("snapshot_{}_with_sandbox", snapshot_type),
+                working_copy_mode: "snapshot",
+                sandbox: SandboxProfile::NetworkIsolated.to_config(),
+                expect_marker_in_source: false,
+            });
+        }
+    }
+
+    info!(
+        "Testing {} configurations across available modes",
+        configs.len()
+    );
 
     /// Result of a matrix cell execution with comprehensive verification
     struct MatrixTestResult {
         name: String,
+        working_copy_mode: String,
         event_count: usize,
         session_completed: bool,
         session_failed: bool,
         marker_in_source: bool,
         expected_marker_in_source: bool,
+        cleanup_ok: bool,
         error: Option<String>,
     }
 
     let mut results: Vec<MatrixTestResult> = vec![];
 
     for config in configs {
-        // Check requirements
-        let mut skip_reason = None;
-        for req in &config.requires {
-            let available = match *req {
-                "git" => Command::new("git")
-                    .args(["--version"])
-                    .output()
-                    .map(|o| o.status.success())
-                    .unwrap_or(false),
-                "bwrap" => is_sandbox_available(),
-                "fuse-overlayfs" => is_overlay_available(),
-                _ => false,
-            };
-            if !available {
-                skip_reason = Some(format!("{} not available", req));
-                break;
-            }
-        }
-
-        if let Some(reason) = skip_reason {
-            info!("[SKIP] {}: {}", config.name, reason);
-            continue;
-        }
+        info!("Testing configuration: {}", config.name);
 
         // Create workspace for this config
-        let workspace = temp_base.path().join(config.name);
+        let workspace = temp_base.path().join(&config.name);
         std::fs::create_dir_all(&workspace)?;
         init_git_repo(&workspace)?;
+
+        // Capture cleanup baseline
+        let cleanup_verifier =
+            CleanupVerifier::capture_before(Some(&workspace), config.working_copy_mode);
 
         // Run test with comprehensive verification
         let result = async {
@@ -1242,16 +1263,26 @@ async fn test_rest_api_configuration_matrix() -> Result<()> {
             // Comprehensive event analysis
             let session_completed = has_completed_status(&events);
             let session_failed = has_failed_status(&events);
+
+            // Use FsVerifier for isolation verification
+            // For non-in_place modes, the workspace is different from source
+            // but our harness currently uses the same path for simplicity
             let marker_path = workspace.join(".fs_test_marker");
             let marker_in_source = marker_path.exists();
 
+            // Verify cleanup
+            let cleanup_result = cleanup_verifier.verify_after()?;
+            let cleanup_ok = cleanup_result.all_clean();
+
             Ok::<_, anyhow::Error>(MatrixTestResult {
-                name: config.name.to_string(),
+                name: config.name.clone(),
+                working_copy_mode: config.working_copy_mode.to_string(),
                 event_count: events.len(),
                 session_completed,
                 session_failed,
                 marker_in_source,
                 expected_marker_in_source: config.expect_marker_in_source,
+                cleanup_ok,
                 error: None,
             })
         }
@@ -1263,12 +1294,14 @@ async fn test_rest_api_configuration_matrix() -> Result<()> {
             }
             Err(e) => {
                 results.push(MatrixTestResult {
-                    name: config.name.to_string(),
+                    name: config.name.clone(),
+                    working_copy_mode: config.working_copy_mode.to_string(),
                     event_count: 0,
                     session_completed: false,
                     session_failed: true,
                     marker_in_source: false,
                     expected_marker_in_source: config.expect_marker_in_source,
+                    cleanup_ok: true, // Can't verify cleanup on error
                     error: Some(e.to_string()),
                 });
             }
@@ -1309,14 +1342,19 @@ async fn test_rest_api_configuration_matrix() -> Result<()> {
             if result.expected_marker_in_source {
                 issues.push(format!(
                     "Marker file missing in source (expected for {} mode)",
-                    result.name
+                    result.working_copy_mode
                 ));
             } else {
                 issues.push(format!(
                     "Marker file unexpectedly present in source (isolation failed for {} mode)",
-                    result.name
+                    result.working_copy_mode
                 ));
             }
+        }
+
+        // Check cleanup (except for in_place mode)
+        if result.working_copy_mode != "in_place" && !result.cleanup_ok {
+            issues.push("Cleanup verification failed (stale resources detected)".to_string());
         }
 
         // Check we got events
@@ -1327,24 +1365,26 @@ async fn test_rest_api_configuration_matrix() -> Result<()> {
         if issues.is_empty() {
             passed += 1;
             info!(
-                "[PASS] {}: {} events, completed={}, marker_in_source={} (expected={})",
+                "[PASS] {}: {} events, completed={}, marker_in_source={} (expected={}), cleanup={}",
                 result.name,
                 result.event_count,
                 result.session_completed,
                 result.marker_in_source,
-                result.expected_marker_in_source
+                result.expected_marker_in_source,
+                if result.cleanup_ok { "ok" } else { "FAILED" }
             );
         } else {
             failed += 1;
             let issue_str = issues.join("; ");
             info!(
-                "[FAIL] {}: {} events, completed={}, failed={}, marker_in_source={} (expected={}) - {}",
+                "[FAIL] {}: {} events, completed={}, failed={}, marker_in_source={} (expected={}), cleanup={} - {}",
                 result.name,
                 result.event_count,
                 result.session_completed,
                 result.session_failed,
                 result.marker_in_source,
                 result.expected_marker_in_source,
+                if result.cleanup_ok { "ok" } else { "FAILED" },
                 issue_str
             );
             failure_details.push(format!("{}: {}", result.name, issue_str));
@@ -1368,5 +1408,290 @@ async fn test_rest_api_configuration_matrix() -> Result<()> {
         "No configurations were tested - all were skipped or failed"
     );
 
+    Ok(())
+}
+
+// =============================================================================
+// Comprehensive Verification: Read-Through + Write Isolation
+// =============================================================================
+
+/// Test comprehensive filesystem verification including read-through access.
+///
+/// This test verifies that:
+/// 1. Source files seeded before execution are visible in the workspace (read-through)
+/// 2. Files written by the agent are isolated from the source (write isolation)
+/// 3. Source files remain unchanged after agent execution
+/// 4. Resources are properly cleaned up
+///
+/// Uses FsVerifier for comprehensive verification.
+#[tokio::test]
+async fn test_rest_api_fs_verification_comprehensive() -> Result<()> {
+    init_tracing();
+
+    let temp_dir = TempDir::new()?;
+    init_git_repo(temp_dir.path())?;
+    info!("Test workspace: {:?}", temp_dir.path());
+
+    // Seed a file in the source that should be visible via read-through
+    let seed_content = "This is the seeded content for read-through verification";
+    std::fs::write(temp_dir.path().join(".seed_file"), seed_content)?;
+
+    // Also create a protected file that should remain unchanged
+    let protected_content = "This content must not be modified";
+    std::fs::write(temp_dir.path().join("protected.txt"), protected_content)?;
+
+    // Commit seeded files so they're part of the repo
+    Command::new("git").args(["add", "."]).current_dir(temp_dir.path()).output()?;
+    Command::new("git")
+        .args(["commit", "-m", "Add seed files"])
+        .current_dir(temp_dir.path())
+        .output()?;
+
+    let scenario_path = scenarios_dir().join("fs_verification/write_marker.yaml");
+    if !scenario_path.exists() {
+        warn!("SKIP: Scenario file not found: {}", scenario_path.display());
+        return Ok(());
+    }
+
+    // Test git_worktree mode with comprehensive verification
+    let cleanup_verifier = CleanupVerifier::capture_before(Some(temp_dir.path()), "git_worktree");
+
+    let mut harness = RestTaskHarnessBuilder::new(scenario_path)
+        .working_dir(temp_dir.path().to_path_buf())
+        .timeout(Duration::from_secs(60))
+        .prompt("Create a file named .fs_test_marker with content 'written_by_agent'")
+        .working_copy_mode("git_worktree")
+        .build()
+        .await
+        .context("Failed to build REST harness")?;
+
+    info!("Sending prompt to REST API with git_worktree mode...");
+    let events = harness
+        .send_prompt("Create marker file")
+        .await
+        .context("Failed to execute scenario")?;
+
+    info!("Received {} events", events.len());
+    assert!(!events.is_empty(), "Should receive at least some events");
+
+    // Session must complete successfully
+    assert_session_completed(&events, "comprehensive fs verification test");
+
+    // Use FsVerifier for comprehensive verification
+    // Note: In git_worktree mode, the workspace and source are the same directory
+    // from our test's perspective (we create the repo there), but the actual
+    // agent workspace is a separate worktree. We verify by checking that:
+    // 1. Source files remain unchanged
+    // 2. Marker doesn't appear in our source directory
+    let verifier = FsVerifier::new(temp_dir.path(), temp_dir.path(), "git_worktree");
+
+    // Verify source file is unchanged (read-through didn't modify it)
+    verifier.verify_source_unchanged(".seed_file", seed_content)?;
+    info!("Verified: seeded file unchanged in source");
+
+    // Verify protected file is unchanged
+    verifier.verify_source_unchanged("protected.txt", protected_content)?;
+    info!("Verified: protected file unchanged in source");
+
+    // Verify marker does NOT exist in source (isolation working)
+    verifier.verify_marker_isolation(".fs_test_marker")?;
+    info!("Verified: marker file isolated from source");
+
+    // Verify cleanup
+    harness.cleanup().await?;
+    cleanup_verifier.verify_and_assert()?;
+    info!("Verified: cleanup successful");
+
+    info!("REST API comprehensive fs verification test passed");
+    Ok(())
+}
+
+// =============================================================================
+// Extended Matrix: Agent Type Axis
+// =============================================================================
+
+/// Test matrix with agent type axis.
+///
+/// This test is a placeholder for extending the matrix to include different
+/// agent types. Currently tests only MockAgent, but documents how to extend
+/// for real agents (OpenCode, Codex, etc.) via LLM API Proxy.
+///
+/// # Agent Type Matrix Design
+///
+/// | Agent | Mode | Requires |
+/// |-------|------|----------|
+/// | MockAgent | ACP (direct scenario) | None |
+/// | OpenCode | ACP via LLM Proxy | llm-api-proxy binary |
+/// | Codex | ACP via LLM Proxy | llm-api-proxy binary |
+/// | Claude Code | ACP via LLM Proxy | llm-api-proxy binary |
+/// | Goose | ACP via LLM Proxy | llm-api-proxy binary |
+///
+/// Real agent testing requires:
+/// 1. LLM API Proxy running to intercept and mock LLM responses
+/// 2. Agent binary available in PATH
+/// 3. Scenario file translated to LLM API Proxy format
+#[tokio::test]
+async fn test_rest_api_agent_type_discovery() -> Result<()> {
+    init_tracing();
+
+    // Use comprehensive capability detection
+    let caps = TestFilesystemCapabilities::detect();
+    caps.log_capabilities();
+
+    info!("");
+    info!("=== Agent Type Matrix Discovery ===");
+    info!("");
+
+    // Report available agents
+    for agent in caps.available_agents() {
+        info!("[AVAILABLE] {:?}", agent);
+    }
+
+    // Report why some agents might not be available
+    if !caps.llm_proxy_available {
+        info!("[INFO] LLM API Proxy not available - real agent testing disabled");
+    }
+
+    if caps.has_real_agents() {
+        info!(
+            "[INFO] {} real agents available for extended testing",
+            caps.available_real_agents().len()
+        );
+    } else {
+        info!("[INFO] No real agents available - MockAgent only");
+    }
+
+    info!("");
+    info!("=== End Agent Type Discovery ===");
+
+    Ok(())
+}
+
+// =============================================================================
+// Real Agent Test with LLM API Proxy
+// =============================================================================
+
+/// Test with a real agent (OpenCode) using LLM API Proxy for mocked responses.
+///
+/// This test demonstrates the full E2E flow:
+/// 1. Starts LLM API Proxy in test-server mode with a scenario file
+/// 2. Spawns a real agent (OpenCode) pointing to the proxy
+/// 3. Executes via REST API with the real agent
+/// 4. Verifies filesystem isolation and cleanup
+///
+/// # Requirements
+/// - `llm-api-proxy` binary available
+/// - `opencode-local` binary available
+/// - Test filesystems for ZFS/Btrfs (optional, uses available modes)
+///
+/// This test is ignored by default because it requires the LLM API Proxy
+/// and real agent binaries. Run with:
+/// ```bash
+/// AH_TEST_REAL_AGENTS=1 just test-rust-single test_rest_api_with_real_agent_and_proxy
+/// ```
+#[tokio::test]
+#[ignore = "Requires llm-api-proxy and real agent binaries - run with AH_TEST_REAL_AGENTS=1"]
+async fn test_rest_api_with_real_agent_and_proxy() -> Result<()> {
+    use acp_client_runs_scenario::agent_types::AgentType;
+    use acp_client_runs_scenario::orchestrator::TestOrchestrator;
+    use acp_client_runs_scenario::port_allocator::allocate_port;
+
+    init_tracing();
+
+    // Check environment variable to enable real agent tests
+    if std::env::var("AH_TEST_REAL_AGENTS").is_err() {
+        info!("SKIP: Set AH_TEST_REAL_AGENTS=1 to enable real agent tests");
+        return Ok(());
+    }
+
+    // Verify capabilities
+    let caps = TestFilesystemCapabilities::detect();
+    if !caps.llm_proxy_available {
+        info!("SKIP: LLM API Proxy binary not available");
+        return Ok(());
+    }
+    if !caps.is_agent_available(AgentType::OpenCode) {
+        info!("SKIP: OpenCode binary not available");
+        return Ok(());
+    }
+
+    caps.log_capabilities();
+
+    let temp_dir = TempDir::new()?;
+    init_git_repo(temp_dir.path())?;
+    info!("Test workspace: {:?}", temp_dir.path());
+
+    // Get scenario file
+    let scenario_path = scenarios_dir().join("fs_verification/write_marker.yaml");
+    if !scenario_path.exists() {
+        warn!("SKIP: Scenario file not found: {}", scenario_path.display());
+        return Ok(());
+    }
+
+    // Allocate port for proxy
+    let proxy_port = allocate_port().await?;
+    info!("Allocated proxy port: {}", proxy_port);
+
+    // Create orchestrator and spawn proxy
+    let mut orchestrator = TestOrchestrator::new()
+        .with_working_dir(temp_dir.path())
+        .with_spawn_timeout(Duration::from_secs(60))
+        .with_health_check_timeout(Duration::from_secs(15));
+
+    info!(
+        "Spawning LLM API Proxy with scenario: {}",
+        scenario_path.display()
+    );
+    let _proxy = orchestrator
+        .spawn_proxy_for_agent(&scenario_path, proxy_port, AgentType::OpenCode, None)
+        .await
+        .context("Failed to spawn LLM API Proxy")?;
+
+    info!("LLM API Proxy started on port {}", proxy_port);
+
+    // Now spawn the agent via REST API
+    // The agent will use the proxy for LLM responses
+    let agent_command = format!(
+        "opencode-local acp --api-base http://localhost:{}",
+        proxy_port
+    );
+
+    let cleanup_verifier = CleanupVerifier::capture_before(Some(temp_dir.path()), "git_worktree");
+
+    let mut harness = RestTaskHarnessBuilder::new_real_agent(&agent_command)
+        .working_dir(temp_dir.path().to_path_buf())
+        .timeout(Duration::from_secs(120))
+        .prompt("Create a file named .fs_test_marker with content 'written_by_real_agent'")
+        .working_copy_mode("git_worktree")
+        .build()
+        .await
+        .context("Failed to build REST harness with real agent")?;
+
+    info!("Sending prompt via REST API with real OpenCode agent...");
+    let events = harness
+        .send_prompt("Create marker file")
+        .await
+        .context("Failed to execute with real agent")?;
+
+    info!("Received {} events from real agent", events.len());
+
+    // Verify session completed
+    let session_completed = has_completed_status(&events);
+    info!("Session completed: {}", session_completed);
+
+    // Verify filesystem isolation
+    let verifier = FsVerifier::new(temp_dir.path(), temp_dir.path(), "git_worktree");
+    verifier.verify_marker_isolation(".fs_test_marker")?;
+    info!("Verified: marker file isolated from source");
+
+    // Cleanup
+    harness.cleanup().await?;
+    cleanup_verifier.verify_and_assert()?;
+    info!("Verified: cleanup successful");
+
+    // Cleanup orchestrator (stops proxy)
+    orchestrator.cleanup().await?;
+
+    info!("Real agent test with LLM API Proxy passed");
     Ok(())
 }

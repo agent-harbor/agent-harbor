@@ -111,45 +111,79 @@ impl TestFilesystemCapabilities {
     pub fn detect() -> Self {
         let mut status_messages = Vec::new();
 
+        // Check if the ah-fs-snapshots-daemon is available
+        // This daemon handles privileged ZFS/Btrfs operations without requiring root
+        // See specs/Public/FS-Snapshots/FS-Snapshots-Overview.md
+        let daemon_available = Self::check_agentfs_socket();
+
         // Detect ZFS availability
+        // ZFS operations can be performed via daemon (no root needed) or directly (root needed)
         let zfs_tools_available = fs_snapshots_test_harness::zfs_available();
         let zfs_is_root = fs_snapshots_test_harness::zfs_is_root();
         let zfs_dataset_exists = test_config::get_zfs_test_mount_point().is_ok();
 
-        let zfs_ready = zfs_tools_available && zfs_is_root && zfs_dataset_exists;
+        // ZFS is ready if tools are available, dataset exists, and either:
+        // - Running as root (direct operations)
+        // - Daemon is available (privileged operations via socket)
+        let zfs_has_privileges = zfs_is_root || daemon_available;
+        let zfs_ready = zfs_tools_available && zfs_has_privileges && zfs_dataset_exists;
 
         if !zfs_tools_available {
             status_messages.push("ZFS: tools not installed".to_string());
-        } else if !zfs_is_root {
-            status_messages.push("ZFS: not running as root".to_string());
         } else if !zfs_dataset_exists {
             status_messages.push(
                 "ZFS: test dataset not found (run `just create-test-filesystems`)".to_string(),
             );
+        } else if !zfs_has_privileges {
+            status_messages.push(
+                "ZFS: requires daemon or root (run `just start-ah-fs-snapshots-daemon`)"
+                    .to_string(),
+            );
         } else {
-            status_messages.push("ZFS: ready".to_string());
+            let method = if daemon_available {
+                "via daemon"
+            } else {
+                "as root"
+            };
+            status_messages.push(format!("ZFS: ready ({})", method));
         }
 
         // Detect Btrfs availability
+        // Btrfs operations can also be performed via daemon
         let btrfs_tools_available = fs_snapshots_test_harness::btrfs_available();
         let btrfs_is_root = fs_snapshots_test_harness::btrfs_is_root();
+        // Check for Btrfs test mount using standard cache location or environment override
+        let btrfs_mount_exists = Self::check_btrfs_test_mount();
 
-        let btrfs_ready = btrfs_tools_available && btrfs_is_root;
+        let btrfs_has_privileges = btrfs_is_root || daemon_available;
+        let btrfs_ready = btrfs_tools_available && btrfs_has_privileges && btrfs_mount_exists;
 
         if !btrfs_tools_available {
             status_messages.push("Btrfs: tools not installed".to_string());
-        } else if !btrfs_is_root {
-            status_messages.push("Btrfs: not running as root".to_string());
+        } else if !btrfs_mount_exists {
+            status_messages.push(
+                "Btrfs: test mount not found (run `just create-test-filesystems`)".to_string(),
+            );
+        } else if !btrfs_has_privileges {
+            status_messages.push(
+                "Btrfs: requires daemon or root (run `just start-ah-fs-snapshots-daemon`)"
+                    .to_string(),
+            );
         } else {
-            status_messages.push("Btrfs: ready".to_string());
+            let method = if daemon_available {
+                "via daemon"
+            } else {
+                "as root"
+            };
+            status_messages.push(format!("Btrfs: ready ({})", method));
         }
 
         // Git is always ready (required dependency)
         let git_ready = true;
         status_messages.push("Git: ready".to_string());
 
-        // Detect AgentFS availability
-        let agentfs_ready = Self::check_agentfs_socket();
+        // Detect AgentFS/daemon availability
+        let agentfs_ready = daemon_available;
         if agentfs_ready {
             status_messages.push("AgentFS: daemon socket available".to_string());
         } else {
@@ -227,16 +261,35 @@ impl TestFilesystemCapabilities {
 
     /// Check if the AgentFS daemon socket exists and is connectable.
     fn check_agentfs_socket() -> bool {
-        // AgentFS daemon socket is typically at a well-known location
-        // Check for the existence of the socket file
-        let socket_paths = [
+        // AgentFS daemon socket locations to check
+        let mut socket_paths = vec![
             // Standard locations for AgentFS socket
-            "/run/agentfs/daemon.sock",
-            "/tmp/agentfs/daemon.sock",
+            "/run/agentfs/daemon.sock".to_string(),
+            "/tmp/agentfs/daemon.sock".to_string(),
         ];
+
+        // User-specific location: /run/user/{uid}/agentfsd/ah-fs-snapshots-daemon
+        if let Ok(uid) = std::env::var("UID").or_else(|_| {
+            // Try to get UID from id command
+            std::process::Command::new("id")
+                .arg("-u")
+                .output()
+                .ok()
+                .and_then(|o| String::from_utf8(o.stdout).ok())
+                .map(|s| s.trim().to_string())
+                .ok_or(std::env::VarError::NotPresent)
+        }) {
+            socket_paths.push(format!("/run/user/{}/agentfsd/ah-fs-snapshots-daemon", uid));
+        }
+
+        // Also try with XDG_RUNTIME_DIR
+        if let Ok(runtime_dir) = std::env::var("XDG_RUNTIME_DIR") {
+            socket_paths.push(format!("{}/agentfsd/ah-fs-snapshots-daemon", runtime_dir));
+        }
 
         for path in &socket_paths {
             if std::path::Path::new(path).exists() {
+                debug!("Found AgentFS socket at: {}", path);
                 return true;
             }
         }
@@ -244,6 +297,29 @@ impl TestFilesystemCapabilities {
         // Also check environment variable for custom socket path
         if let Ok(socket_path) = std::env::var("AGENTFS_SOCKET") {
             if std::path::Path::new(&socket_path).exists() {
+                return true;
+            }
+        }
+
+        false
+    }
+
+    /// Check if the Btrfs test mount exists.
+    ///
+    /// Checks standard locations based on test_config and environment variables.
+    fn check_btrfs_test_mount() -> bool {
+        // Check environment variable override first
+        if let Ok(path) = std::env::var("AH_BTRFS_TEST_PATH") {
+            if std::path::Path::new(&path).exists() {
+                return true;
+            }
+        }
+
+        // Check standard cache location
+        // Based on test_config::btrfs module conventions
+        if let Ok(home) = std::env::var("HOME") {
+            let standard_path = format!("{}/.cache/agent-harbor/btrfs_mount/test_subvol", home);
+            if std::path::Path::new(&standard_path).exists() {
                 return true;
             }
         }
