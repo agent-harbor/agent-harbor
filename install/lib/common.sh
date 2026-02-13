@@ -139,7 +139,7 @@ confirm_danger() {
   fi
 
   printf "\n" >&2
-  step "%s" "$intent"
+  step "$intent"
 
   # Print the command in a visually distinct block
   printf "%b┃%b %s\n" "${BLUE}" "${NC}" "This will run the following command:" >&2
