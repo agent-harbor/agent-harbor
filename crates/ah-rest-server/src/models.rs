@@ -156,8 +156,15 @@ impl SessionStore for InMemorySessionStore {
                     agent: agent_config.clone(),
                     runtime: request.runtime.clone(),
                     workspace: WorkspaceInfo {
-                        snapshot_provider: "git".to_string(),     // placeholder
-                        mount_path: "/tmp/workspace".to_string(), // placeholder
+                        // Use working_copy_mode from request, default to "auto" if not specified
+                        snapshot_provider: request
+                            .working_copy_mode
+                            .clone()
+                            .unwrap_or_else(|| "auto".to_string()),
+                        mount_path: request
+                            .workspace_path
+                            .clone()
+                            .unwrap_or_else(|| "/tmp/workspace".to_string()),
                         host: None,
                         devcontainer_details: None,
                     },
@@ -399,6 +406,12 @@ pub struct DatabaseSessionStore {
     ///
     /// Note: Currently stored in-memory; future iterations may persist to database.
     observed_timelines: tokio::sync::RwLock<HashMap<String, ObservedEventTimeline>>,
+    /// In-memory cache for sessions to preserve fields not stored in DB (e.g., working_copy_mode).
+    ///
+    /// The database schema doesn't store all Session fields (like working_copy_mode/snapshot_provider).
+    /// This cache preserves the original values from session creation so that get_session returns
+    /// the correct configuration rather than hardcoded defaults.
+    sessions: tokio::sync::RwLock<HashMap<String, InternalSession>>,
 }
 
 impl DatabaseSessionStore {
@@ -408,6 +421,7 @@ impl DatabaseSessionStore {
             events: tokio::sync::RwLock::new(HashMap::new()),
             broadcasters: tokio::sync::RwLock::new(HashMap::new()),
             observed_timelines: tokio::sync::RwLock::new(HashMap::new()),
+            sessions: tokio::sync::RwLock::new(HashMap::new()),
         }
     }
 
@@ -608,6 +622,78 @@ impl SessionStore for DatabaseSessionStore {
                     format!("{}-{}-{}", uuid::Uuid::new_v4(), agent_index, instance)
                 };
 
+                // IMPORTANT: Cache the session FIRST before DB insert.
+                // This prevents a race condition where the executor's poll loop detects
+                // the DB record (status=queued) before the cache is populated. If that
+                // happens, get_session falls back to the DB which hardcodes snapshot_provider
+                // as "git" instead of preserving the requested working_copy_mode.
+                let now = Utc::now();
+                let now_ms = now.timestamp_millis() as u64;
+                let internal_session = InternalSession {
+                    session: Session {
+                        id: session_id.clone(),
+                        tenant_id: request.tenant_id.clone(),
+                        project_id: request.project_id.clone(),
+                        task: TaskInfo {
+                            prompt: request.prompt.clone(),
+                            attachments: HashMap::new(),
+                            labels: request.labels.clone(),
+                        },
+                        agent: agent_config.clone(),
+                        runtime: request.runtime.clone(),
+                        workspace: WorkspaceInfo {
+                            // Use working_copy_mode from request, default to "auto" if not specified
+                            snapshot_provider: request
+                                .working_copy_mode
+                                .clone()
+                                .unwrap_or_else(|| "auto".to_string()),
+                            mount_path: request
+                                .workspace_path
+                                .clone()
+                                .unwrap_or_else(|| "/tmp/workspace".to_string()),
+                            host: None,
+                            devcontainer_details: None,
+                        },
+                        vcs: VcsInfo {
+                            repo_url: request.repo.url.as_ref().map(|u| u.to_string()),
+                            branch: request.repo.branch.clone(),
+                            commit: request.repo.commit.clone(),
+                        },
+                        sandbox: request.sandbox.clone(),
+                        status: SessionStatus::Queued,
+                        started_at: None,
+                        ended_at: None,
+                        links: SessionLinks {
+                            self_link: format!("/api/v1/sessions/{}", session_id),
+                            events: format!("/api/v1/sessions/{}/events", session_id),
+                            logs: format!("/api/v1/sessions/{}/logs", session_id),
+                        },
+                    },
+                    created_at: now,
+                    updated_at: now,
+                    logs: vec![],
+                    events: vec![SessionEvent::status(SessionStatus::Queued, now_ms)],
+                    observed_timeline: None,
+                };
+                tracing::debug!(
+                    session_id = %session_id,
+                    snapshot_provider = %internal_session.session.workspace.snapshot_provider,
+                    "create_session: caching session with snapshot_provider"
+                );
+                self.sessions.write().await.insert(session_id.clone(), internal_session);
+
+                // Seed per-session event history and broadcaster (in-memory)
+                let (tx, _) = broadcast::channel(128);
+                let status_event = SessionEvent::status(SessionStatus::Queued, now_ms);
+                {
+                    let mut events = self.events.write().await;
+                    events.insert(session_id.clone(), vec![status_event.clone()]);
+                }
+                self.broadcasters.write().await.insert(session_id.clone(), tx);
+                if let Some(sender) = self.broadcasters.read().await.get(&session_id) {
+                    let _ = sender.send(status_event);
+                }
+
                 {
                     // DB writes scoped to avoid holding the connection across awaits
                     let tenant = ah_local_db::TenantContext::default();
@@ -667,21 +753,6 @@ impl SessionStore for DatabaseSessionStore {
                 }
 
                 session_ids.push(session_id.clone());
-
-                // Seed per-session event history and broadcaster (in-memory)
-                let (tx, _) = broadcast::channel(128);
-                let status_event = SessionEvent::status(
-                    SessionStatus::Queued,
-                    Utc::now().timestamp_millis() as u64,
-                );
-                {
-                    let mut events = self.events.write().await;
-                    events.insert(session_id.clone(), vec![status_event.clone()]);
-                }
-                self.broadcasters.write().await.insert(session_id.clone(), tx);
-                if let Some(sender) = self.broadcasters.read().await.get(&session_id) {
-                    let _ = sender.send(status_event);
-                }
             }
         }
 
@@ -689,6 +760,34 @@ impl SessionStore for DatabaseSessionStore {
     }
 
     async fn get_session(&self, session_id: &str) -> anyhow::Result<Option<InternalSession>> {
+        // Check in-memory cache first - this preserves fields not stored in DB
+        // (e.g., working_copy_mode which becomes snapshot_provider).
+        let cache = self.sessions.read().await;
+        let cache_keys: Vec<_> = cache.keys().collect();
+        tracing::debug!(
+            session_id = %session_id,
+            cache_size = cache.len(),
+            cache_keys = ?cache_keys,
+            "get_session: checking cache"
+        );
+
+        if let Some(cached_session) = cache.get(session_id) {
+            let snapshot_provider = &cached_session.session.workspace.snapshot_provider;
+            tracing::debug!(
+                session_id = %session_id,
+                snapshot_provider = %snapshot_provider,
+                "get_session: CACHE HIT"
+            );
+            return Ok(Some(cached_session.clone()));
+        }
+        drop(cache);
+
+        tracing::debug!(
+            session_id = %session_id,
+            "get_session: CACHE MISS - falling back to DB"
+        );
+
+        // Fall back to database for sessions created before this server instance
         let tenant = ah_local_db::TenantContext::default();
         let session_store = DbSessionStore::new(self.db.pool(), &tenant);
         let tenant = ah_local_db::TenantContext::default();
@@ -697,6 +796,12 @@ impl SessionStore for DatabaseSessionStore {
         if let Some(session_record) = session_store.get(session_id).await? {
             let task_record = task_store.get_by_session(session_id).await?;
             let internal_session = Self::record_to_internal_session(session_record, task_record);
+            let snapshot_provider = &internal_session.session.workspace.snapshot_provider;
+            tracing::debug!(
+                session_id = %session_id,
+                snapshot_provider = %snapshot_provider,
+                "get_session: loaded from DB with snapshot_provider"
+            );
             Ok(Some(internal_session))
         } else {
             Ok(None)
@@ -708,6 +813,9 @@ impl SessionStore for DatabaseSessionStore {
         session_id: &str,
         session: &InternalSession,
     ) -> anyhow::Result<()> {
+        // Update the in-memory cache
+        self.sessions.write().await.insert(session_id.to_string(), session.clone());
+
         let record = Self::internal_session_to_record(session);
         {
             let tenant = ah_local_db::TenantContext::default();
