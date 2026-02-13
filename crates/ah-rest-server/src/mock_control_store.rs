@@ -17,7 +17,8 @@ use crate::models::{InternalSession, SessionStore};
 use ah_rest_api_contract::LogEntry;
 use ah_rest_api_contract::{FilterQuery, LogQuery, Session, SessionEvent, SessionStatus};
 use async_trait::async_trait;
-use tokio::sync::broadcast;
+use std::collections::HashMap;
+use tokio::sync::{RwLock, broadcast};
 
 /// SessionStore backed by MockControlState with tenant isolation.
 ///
@@ -28,16 +29,30 @@ use tokio::sync::broadcast;
 #[derive(Clone)]
 pub struct MockControlSessionStore {
     mock_state: MockControlState,
+    /// Per-session event history so SSE subscribers can replay past events.
+    ///
+    /// This is intentionally in-memory (like InMemorySessionStore) since the mock control
+    /// store is only used for E2E tests and local development.
+    events: std::sync::Arc<RwLock<HashMap<String, Vec<SessionEvent>>>>,
 }
 
 impl MockControlSessionStore {
     pub fn new(mock_state: MockControlState) -> Self {
-        Self { mock_state }
+        Self {
+            mock_state,
+            events: std::sync::Arc::new(RwLock::new(HashMap::new())),
+        }
     }
 
     /// Push an event through the broadcast channel for a given session.
     /// Uses O(1) lookup via session index.
-    fn push_event(&self, session_id: &str, event: SessionEvent) -> anyhow::Result<()> {
+    async fn push_event(&self, session_id: &str, event: SessionEvent) -> anyhow::Result<()> {
+        // Persist history so late SSE subscribers can replay events via get_session_events().
+        {
+            let mut events = self.events.write().await;
+            events.entry(session_id.to_string()).or_default().push(event.clone());
+        }
+
         // Use O(1) index lookup to find tenant, then push event
         if let Some(tenant_key) = self.mock_state.get_tenant_key_for_session(session_id) {
             if let Some(tenant) = self.mock_state.get_tenant(&tenant_key) {
@@ -112,7 +127,6 @@ impl SessionStore for MockControlSessionStore {
                 // (e.g. ACP gateway connections) can receive live events.
                 let (tx, _) = broadcast::channel(128);
                 let now_ms = chrono::Utc::now().timestamp_millis() as u64;
-                tx.send(SessionEvent::status(SessionStatus::Queued, now_ms)).ok();
 
                 // Add session and broadcaster to tenant state (single lock acquisition)
                 {
@@ -123,6 +137,12 @@ impl SessionStore for MockControlSessionStore {
 
                 // Register session in global index for O(1) lookups
                 self.mock_state.register_session(session_id.clone(), tenant_key.clone());
+
+                self.push_event(
+                    &session_id,
+                    SessionEvent::status(SessionStatus::Queued, now_ms),
+                )
+                .await?;
 
                 session_ids.push(session_id);
             }
@@ -179,7 +199,8 @@ impl SessionStore for MockControlSessionStore {
                         session.session.status.clone(),
                         chrono::Utc::now().timestamp_millis() as u64,
                     ),
-                )?;
+                )
+                .await?;
             }
         }
 
@@ -197,6 +218,7 @@ impl SessionStore for MockControlSessionStore {
 
         // Remove from global session index
         self.mock_state.unregister_session(session_id);
+        self.events.write().await.remove(session_id);
 
         Ok(())
     }
@@ -213,7 +235,7 @@ impl SessionStore for MockControlSessionStore {
     }
 
     async fn add_session_event(&self, session_id: &str, event: SessionEvent) -> anyhow::Result<()> {
-        self.push_event(session_id, event)
+        self.push_event(session_id, event).await
     }
 
     async fn add_session_log(&self, _session_id: &str, _log: LogEntry) -> anyhow::Result<()> {
@@ -231,8 +253,8 @@ impl SessionStore for MockControlSessionStore {
     }
 
     async fn get_session_events(&self, _session_id: &str) -> anyhow::Result<Vec<SessionEvent>> {
-        // For mock tests, return empty events
-        Ok(Vec::new())
+        let events = self.events.read().await;
+        Ok(events.get(_session_id).cloned().unwrap_or_default())
     }
 
     fn subscribe_session_events(
