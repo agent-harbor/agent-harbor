@@ -1354,10 +1354,16 @@ impl AgentStartArgs {
         stderr_task.await.context("codex stderr forwarding task failed to join")??;
 
         if status.success() {
-            Ok(())
-        } else {
-            anyhow::bail!("Codex process exited with status {}", status)
+            return Ok(());
         }
+
+        if let Some(exit_code) = codex_child_exit_code(&status) {
+            // Match the behavior of direct exec() path where the child exit code is
+            // observable by callers (automation/scripting relies on this contract).
+            std::process::exit(exit_code);
+        }
+
+        anyhow::bail!("Codex process exited with status {}", status)
     }
 
     /// Prepare a session with the LLM API proxy
@@ -3056,6 +3062,24 @@ fn codex_json_snapshot_trigger_key(line: &str) -> Option<String> {
     Some(format!("{event_type}:{call_id}"))
 }
 
+/// Convert a child process status to a shell-style numeric exit code.
+fn codex_child_exit_code(status: &std::process::ExitStatus) -> Option<i32> {
+    if let Some(code) = status.code() {
+        return Some(code);
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(signal) = status.signal() {
+            // Shell convention for signal termination.
+            return signal.checked_add(128);
+        }
+    }
+
+    None
+}
+
 /// Execute snapshot command for a detected Codex tool-completion event.
 async fn execute_snapshot_command(snapshot_cmd: &str, working_dir: &Path) -> anyhow::Result<()> {
     let output = tokio::process::Command::new("sh")
@@ -3884,6 +3908,26 @@ mod tests {
             "test",
         ]);
         assert!(non_interactive.args.should_use_codex_json_snapshot_path(AgentSoftware::Codex));
+    }
+
+    /// Verifies child exit code mapping preserves normal non-zero codes.
+    #[cfg(unix)]
+    #[test]
+    fn test_codex_child_exit_code_preserves_non_zero_exit() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let status = std::process::ExitStatus::from_raw(42 << 8);
+        assert_eq!(codex_child_exit_code(&status), Some(42));
+    }
+
+    /// Verifies signal exits map to shell-style 128+signal convention.
+    #[cfg(unix)]
+    #[test]
+    fn test_codex_child_exit_code_maps_signal() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let status = std::process::ExitStatus::from_raw(9);
+        assert_eq!(codex_child_exit_code(&status), Some(137));
     }
 
     /// Verifies --acp-agent-cmd flag parses binary path and arguments.

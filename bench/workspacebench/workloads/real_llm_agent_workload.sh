@@ -170,15 +170,32 @@ RESULT_JSON="$PROJECT_ROOT/.agent-cache/agent-result.json"
   "${MODEL_ARGS[@]}" \
   --prompt "$PROMPT" >"$RESULT_JSON"
 
-python3 - "$RESULT_JSON" <<'PY'
+python3 - "$RESULT_JSON" "$LLM_AGENT" <<'PY'
 import json
 import sys
 from pathlib import Path
 
 result_path = Path(sys.argv[1])
-payload = json.loads(result_path.read_text(encoding="utf-8"))
-if payload.get("subtype") != "success":
-    raise SystemExit(f"agent run failed: {payload}")
+agent = sys.argv[2]
+raw = result_path.read_text(encoding="utf-8")
+
+if agent == "codex":
+    parsed = 0
+    for line_no, line in enumerate(raw.splitlines(), start=1):
+        if not line.strip():
+            continue
+        try:
+            json.loads(line)
+        except json.JSONDecodeError as exc:
+            raise SystemExit(f"invalid codex JSONL output at line {line_no}: {exc}") from exc
+        parsed += 1
+
+    if parsed == 0:
+        raise SystemExit("codex output is empty")
+else:
+    payload = json.loads(raw)
+    if payload.get("subtype") != "success":
+        raise SystemExit(f"agent run failed: {payload}")
 PY
 
 (cd "$PROJECT_ROOT" && python3 -m unittest discover -s tests -p 'test_*.py' -q)
