@@ -1251,6 +1251,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-hang-diag-fixtures"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "tempfile",
+]
+
+[[package]]
 name = "ah-harness-containers"
 version = "0.2.0"
 dependencies = [
