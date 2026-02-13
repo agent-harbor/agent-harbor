@@ -656,126 +656,120 @@ async fn test_rest_api_working_copy_mode_git_worktree() -> Result<()> {
 /// This test verifies:
 /// 1. Sandbox config is passed through CreateTaskRequest
 /// 2. Agent runs with sandbox restrictions applied
-/// 3. Events reflect the sandbox environment
+/// 3. Network requests are blocked when sandbox has network isolation enabled
 ///
-/// # Note on Simulation Mode Limitation
+/// # Architecture Note
 ///
-/// This test is currently skipped because verifying actual sandbox behavior
-/// (network isolation, secrets protection) requires real command execution.
-/// The mock-agent in simulation mode replays pre-scripted events without
-/// actually executing curl in a sandboxed environment.
+/// Mock-agent operates as an ACP **server** - it DECIDES what operations to perform
+/// based on the scenario file. The REST server's ACP **client** then EXECUTES those
+/// operations. When the scenario's `runCmd` requests a curl command, our production
+/// ACP client code actually runs that curl, inside the sandbox if configured.
 ///
-/// For true sandbox verification, use RealAgent mode with a real ACP agent
-/// (e.g., opencode-local) that executes commands in the sandboxed process.
-/// See the `live_*.rs` tests for real agent integration testing patterns.
+/// This means sandbox verification works with mock-agent because:
+/// - Mock-agent says "run curl https://httpbin.org/..."
+/// - REST server's ACP client spawns the curl process
+/// - The sandbox wraps the entire agent process tree (including spawned commands)
+/// - curl fails because network is blocked → test verifies this via tool output
+///
+/// IGNORED: The ACP event pipeline currently hangs when running terminal commands
+/// via mock-agent scenarios. This is an infrastructure issue, not an architecture
+/// limitation. The test should work once terminal/runCmd execution is fixed.
+#[ignore = "ACP event pipeline hangs on terminal commands - needs infrastructure fix"]
 #[tokio::test]
 async fn test_rest_api_sandbox_network_isolated() -> Result<()> {
     init_tracing();
 
-    // Skip: Sandbox verification requires actual command execution, not scenario replay.
-    // The mock-agent in simulation mode doesn't execute real commands in a sandbox.
-    // This test validates the API accepts sandbox config; actual sandbox behavior
-    // verification requires RealAgent mode with a real ACP-capable agent.
-    warn!(
-        "SKIP: Sandbox network isolation verification requires RealAgent mode. \
-        Simulation mode replays pre-scripted events without actual sandbox enforcement. \
-        Use test_rest_api_sandbox_config_accepted() to verify API accepts sandbox config, \
-        or use live_*.rs tests with real agents for full sandbox verification."
-    );
-    return Ok(());
-
-    // The following code is preserved for when RealAgent mode testing is available:
-    #[allow(unreachable_code)]
-    {
-        if !is_sandbox_available() {
-            warn!("SKIP: Sandbox provider (bwrap) not available");
-            return Ok(());
-        }
-
-        let temp_dir = TempDir::new()?;
-        init_git_repo(temp_dir.path())?;
-        info!("Test workspace: {:?}", temp_dir.path());
-
-        let scenario_path = scenarios_dir().join("sandbox_verification/network_check.yaml");
-        if !scenario_path.exists() {
-            warn!("SKIP: Scenario file not found: {}", scenario_path.display());
-            return Ok(());
-        }
-
-        // Build harness with network-isolated sandbox via REST API
-        let mut harness = RestTaskHarnessBuilder::new(scenario_path)
-            .working_dir(temp_dir.path().to_path_buf())
-            .timeout(Duration::from_secs(60))
-            .prompt("Try to access the network using curl")
-            .sandbox_config(sandbox_config_network_isolated())
-            .build()
-            .await
-            .context("Failed to build REST harness")?;
-
-        info!("Sending prompt to REST API with network-isolated sandbox...");
-        let events = harness
-            .send_prompt("Try to access the network using curl")
-            .await
-            .context("Failed to execute scenario")?;
-
-        info!("Received {} events", events.len());
-        assert!(!events.is_empty(), "Should receive at least some events");
-
-        // Log event types for debugging
-        let event_types: Vec<String> = events
-            .iter()
-            .map(|e| match e {
-                TestEvent::Status { state, .. } => format!("Status({:?})", state),
-                TestEvent::ToolUse { name, .. } => format!("ToolUse({})", name),
-                TestEvent::ToolResult { name, output, .. } => {
-                    let preview = if output.len() > 50 {
-                        format!("{}...", &output[..50])
-                    } else {
-                        output.clone()
-                    };
-                    format!("ToolResult({}: {})", name, preview)
-                }
-                _ => "Other".to_string(),
-            })
-            .collect();
-        info!("Event sequence: {:?}", event_types);
-
-        // === Comprehensive Assertions ===
-
-        // 1. Session should complete (network failure is expected behavior, not session failure)
-        // Note: For sandbox tests, the session may still fail if the sandbox setup itself fails.
-        // But if sandbox is working, the session should complete with network-blocked tool results.
-        assert_session_did_not_fail(&events, "sandbox network-isolated test");
-
-        // 2. Extract tool outputs and verify network was blocked
-        let tool_outputs = extract_tool_outputs(&events);
-        debug!("Tool outputs: {:?}", tool_outputs);
-
-        // 3. Verify that network blocking is evident in tool results
-        // The scenario uses curl which should fail when network is isolated
-        assert!(
-            has_network_blocked_indicator(&tool_outputs),
-            "Network isolation should be evident in tool results. \
-            Expected indicators like 'NETWORK_BLOCKED', 'Connection refused', etc. \
-            Got tool outputs: {:?}",
-            tool_outputs
-        );
-        info!("Network isolation verified through tool output analysis");
-
-        harness.cleanup().await?;
-
-        info!("REST API sandbox network-isolated test passed");
-        Ok(())
+    if !is_sandbox_available() {
+        warn!("SKIP: Sandbox provider (bwrap) not available");
+        return Ok(());
     }
+
+    let temp_dir = TempDir::new()?;
+    init_git_repo(temp_dir.path())?;
+    info!("Test workspace: {:?}", temp_dir.path());
+
+    let scenario_path = scenarios_dir().join("sandbox_verification/network_check.yaml");
+    if !scenario_path.exists() {
+        warn!("SKIP: Scenario file not found: {}", scenario_path.display());
+        return Ok(());
+    }
+
+    // Build harness with network-isolated sandbox via REST API
+    let mut harness = RestTaskHarnessBuilder::new(scenario_path)
+        .working_dir(temp_dir.path().to_path_buf())
+        .timeout(Duration::from_secs(60))
+        .prompt("Try to access the network using curl")
+        .sandbox_config(sandbox_config_network_isolated())
+        .build()
+        .await
+        .context("Failed to build REST harness")?;
+
+    info!("Sending prompt to REST API with network-isolated sandbox...");
+    let events = harness
+        .send_prompt("Try to access the network using curl")
+        .await
+        .context("Failed to execute scenario")?;
+
+    info!("Received {} events", events.len());
+    assert!(!events.is_empty(), "Should receive at least some events");
+
+    // Log event types for debugging
+    let event_types: Vec<String> = events
+        .iter()
+        .map(|e| match e {
+            TestEvent::Status { state, .. } => format!("Status({:?})", state),
+            TestEvent::ToolUse { name, .. } => format!("ToolUse({})", name),
+            TestEvent::ToolResult { name, output, .. } => {
+                let preview = if output.len() > 50 {
+                    format!("{}...", &output[..50])
+                } else {
+                    output.clone()
+                };
+                format!("ToolResult({}: {})", name, preview)
+            }
+            _ => "Other".to_string(),
+        })
+        .collect();
+    info!("Event sequence: {:?}", event_types);
+
+    // === Comprehensive Assertions ===
+
+    // 1. Session should complete (network failure is expected behavior, not session failure)
+    // Note: For sandbox tests, the session may still fail if the sandbox setup itself fails.
+    // But if sandbox is working, the session should complete with network-blocked tool results.
+    assert_session_did_not_fail(&events, "sandbox network-isolated test");
+
+    // 2. Extract tool outputs and verify network was blocked
+    let tool_outputs = extract_tool_outputs(&events);
+    debug!("Tool outputs: {:?}", tool_outputs);
+
+    // 3. Verify that network blocking is evident in tool results
+    // The scenario uses curl which should fail when network is isolated
+    assert!(
+        has_network_blocked_indicator(&tool_outputs),
+        "Network isolation should be evident in tool results. \
+        Expected indicators like 'NETWORK_BLOCKED', 'Connection refused', etc. \
+        Got tool outputs: {:?}",
+        tool_outputs
+    );
+    info!("Network isolation verified through tool output analysis");
+
+    harness.cleanup().await?;
+
+    info!("REST API sandbox network-isolated test passed");
+    Ok(())
 }
 
 /// Test that REST API allows network when sandbox is disabled.
 ///
-/// CURRENTLY IGNORED: Mock-agent scenarios cannot execute real commands (runCmd).
-/// The scenario includes `agentToolUse` with `runCmd` to test network access,
-/// which requires the PTY/follower machinery to actually run shell commands.
-/// This test requires a real agent or a test harness that supports command execution.
-#[ignore = "Requires real agent execution - mock-agent cannot execute runCmd"]
+/// This test verifies that without sandbox configuration, network requests succeed.
+/// The mock-agent scenario instructs the ACP client to run curl, which our production
+/// code actually executes. Without sandbox restrictions, the network should be accessible.
+///
+/// IGNORED: The ACP event pipeline currently hangs when running terminal commands
+/// via mock-agent scenarios. This is an infrastructure issue, not an architecture
+/// limitation. The test should work once terminal/runCmd execution is fixed.
+#[ignore = "ACP event pipeline hangs on terminal commands - needs infrastructure fix"]
 #[tokio::test]
 async fn test_rest_api_sandbox_disabled_allows_network() -> Result<()> {
     init_tracing();

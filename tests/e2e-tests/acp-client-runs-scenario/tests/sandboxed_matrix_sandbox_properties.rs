@@ -333,16 +333,19 @@ async fn test_disabled_sandbox_allows_all() {
 /// - T16.2 from test-agentfs-sandbox.sh: Write isolation
 /// - T16.5 from test-agentfs-sandbox.sh: Network isolation
 ///
-/// NOTE: This test requires working sandbox functionality AND real command execution.
-/// It will skip if:
-/// - Sandbox binaries (bwrap, slirp4netns) are not available
-/// - The test environment doesn't support sandboxing
+/// NOTE: This test requires working sandbox functionality.
+/// It will skip if sandbox binaries (bwrap, slirp4netns) are not available.
 ///
-/// CURRENTLY IGNORED: Mock-agent scenarios cannot execute real commands (runCmd).
-/// The scenario includes `agentToolUse` with `runCmd` to test network isolation,
-/// which requires the PTY/follower machinery to actually run shell commands.
-/// This test requires a real agent or a test harness that supports command execution.
-#[ignore = "Requires real agent execution - mock-agent cannot execute runCmd"]
+/// Architecture Note: Mock-agent operates as an ACP **server** that DECIDES what
+/// operations to perform. The REST server's ACP **client** then EXECUTES those
+/// operations (including terminal commands via `runCmd`). This means sandbox
+/// verification works because our production ACP client code runs commands
+/// inside the sandboxed environment.
+///
+/// IGNORED: The ACP event pipeline currently hangs when running terminal commands
+/// via mock-agent scenarios. This is an infrastructure issue, not an architecture
+/// limitation. The test should work once terminal/runCmd execution is fixed.
+#[ignore = "ACP event pipeline hangs on terminal commands - needs infrastructure fix"]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_combined_fs_and_sandbox_via_rest_api() {
     use acp_client_runs_scenario::sandboxed_matrix_runner::ExecutionMode;

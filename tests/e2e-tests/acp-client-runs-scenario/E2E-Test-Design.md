@@ -360,17 +360,13 @@ handles tool execution internally when used with this harness.
 
 **File**: `src/rest_task_harness.rs`
 
-Events flow through the REST server via Server-Sent Events (SSE).
-
-#### Current Implementation (Simulation Mode)
-
-**IMPORTANT:** The current RestTaskHarness implementation uses `ScenarioPlaybackOptions`
-which **bypasses the entire ACP flow**. No agent is spawned, no tools are executed.
-Events are replayed directly from the scenario file at the REST server level.
+Events flow through the REST server via Server-Sent Events (SSE). The harness uses
+`DefaultServerDependencies` which exercises the full production code path including
+real agent spawning and tool execution.
 
 ```
 ┌─────────────────────────────────────────────────────────────────────────────┐
-│ CURRENT IMPLEMENTATION (Simulation Mode - NO real tool execution)           │
+│ RestTaskHarness Architecture (Real tool execution via ACP)                  │
 │                                                                             │
 │  Test Runner                                                                │
 │      │                                                                      │
@@ -378,85 +374,73 @@ Events are replayed directly from the scenario file at the REST server level.
 │              │ POST /api/v1/tasks                                           │
 │              ▼                                                              │
 │  ┌──────────────────────────────────────────────────────────────┐          │
-│  │ REST Server with MockServerDependencies                       │          │
-│  │   └─▶ ScenarioPlaybackOptions.with_files([scenario.yaml])    │          │
-│  │         └─▶ ScenarioSessionStore (replays events directly)   │          │
-│  │               └─▶ SessionStore.broadcast(SessionEvent)       │          │
-│  │                                                               │          │
-│  │   ❌ NO mock-agent spawned                                    │          │
-│  │   ❌ NO ACP protocol communication                            │          │
-│  │   ❌ NO tool execution (terminal/create, readTextFile, etc.) │          │
+│  │ REST Server with DefaultServerDependencies                    │          │
+│  │   └─▶ TaskExecutor.spawn_agent()                             │          │
+│  │         └─▶ mock-agent --scenario scenario.yaml              │          │
+│  │               │                                               │          │
+│  │               │ ACP JSON-RPC (mock-agent as ACP SERVER)      │          │
+│  │               ▼                                               │          │
+│  │         REST Server's ACP Client (EXECUTES operations)       │          │
+│  │           ├─▶ terminal/create → Actually runs command        │          │
+│  │           ├─▶ writeTextFile → Actually writes file           │          │
+│  │           └─▶ readTextFile → Actually reads file             │          │
+│  │                       │                                       │          │
+│  │                       ▼                                       │          │
+│  │               SessionStore.broadcast(SessionEvent)           │          │
 │  └──────────────────────────┬───────────────────────────────────┘          │
-│                             │ SSE events (pre-scripted)                     │
+│                             │ SSE events (from real execution)              │
 │                             ▼                                               │
 │  ┌──────────────────────────────────────────────────────────────┐          │
 │  │ RestTaskManager.task_events_receiver()                       │          │
 │  │   └─▶ SSE stream → TaskEvent → TestEvent                     │          │
 │  └──────────────────────────────────────────────────────────────┘          │
-└─────────────────────────────────────────────────────────────────────────────┘
-```
-
-#### Intended Implementation (Real Integration)
-
-The intended architecture would spawn mock-agent and execute real tools:
-
-```
-┌─────────────────────────────────────────────────────────────────────────────┐
-│ INTENDED IMPLEMENTATION (Real tool execution via ACP)                       │
 │                                                                             │
-│  Test Runner                                                                │
-│      │                                                                      │
-│      └─▶ RestTaskManager.launch_task(params)                                │
-│              │ POST /api/v1/tasks                                           │
-│              ▼                                                              │
 │  ┌──────────────────────────────────────────────────────────────┐          │
-│  │ REST Server (ah-rest-server)                                  │          │
-│  │   └─▶ SessionService.create_session()                        │          │
-│  │         └─▶ spawns: ah agent start --agent acp               │          │
-│  │               └─▶ mock-agent --scenario scenario.yaml        │          │
-│  │                       │                                       │          │
-│  │                       │ ACP requests (terminal/create, etc.) │          │
-│  │                       ▼                                       │          │
-│  │               REST Server as ACP Client ◀────────────────────┼──────┐   │
-│  │               (EXECUTES tools on test filesystem)            │      │   │
-│  │                       │                                       │      │   │
-│  │                       ▼                                       │      │   │
-│  │               SessionStore.broadcast(SessionEvent)           │      │   │
-│  └──────────────────────────┬───────────────────────────────────┘      │   │
-│                             │ SSE events (from real execution)         │   │
-│                             ▼                                          │   │
-│  ┌──────────────────────────────────────────────────────────────┐     │   │
-│  │ RestTaskManager.task_events_receiver()                       │     │   │
-│  │   └─▶ SSE stream → TaskEvent → TestEvent                     │     │   │
-│  └──────────────────────────────────────────────────────────────┘     │   │
-│                                                                        │   │
-│  ┌──────────────────────────────────────────────────────────────┐     │   │
-│  │ Test Filesystem (real side-effects)                          │◀────┘   │
-│  └──────────────────────────────────────────────────────────────┘         │
+│  │ Test Filesystem (REAL side-effects)                          │          │
+│  │   • Files are actually written                               │          │
+│  │   • Commands are actually executed                           │          │
+│  │   • Sandbox restrictions are actually enforced               │          │
+│  └──────────────────────────────────────────────────────────────┘          │
 └─────────────────────────────────────────────────────────────────────────────┘
 ```
 
-**What Current Implementation Tests:**
+**Key Architecture Point - Mock-Agent as ACP Server:**
 
-- HTTP/SSE network path
-- REST API contract compliance
-- Event serialization/deserialization
+The naming can be confusing. In ACP protocol terms:
 
-**What Current Implementation Does NOT Test:**
+- **Mock-agent** operates as an **ACP server/agent** - it DECIDES what operations to perform
+- **REST server's ACP client** EXECUTES those operations on the real filesystem
 
-- ACP protocol communication
-- Tool execution (terminal commands, file operations)
-- Real side-effects on the filesystem
-- The REST server's ACP client implementation
+When mock-agent's scenario says "write file X", our production ACP client code actually
+creates that file. This makes these true E2E tests with real side-effects.
 
-**Known Limitations**:
+**What This Tests:**
 
-- **Uses ScenarioPlayback (Simulation Mode)**: The current implementation does NOT spawn
-  mock-agent or execute any tools. It replays pre-scripted events directly from the
-  scenario file. This means RestTaskHarness does NOT validate the end-to-end pipeline.
+- Full REST API + SSE event pipeline
+- Production ACP client implementation (executes real operations)
+- Sandbox enforcement (commands run inside sandbox when configured)
+- Working copy isolation (git_worktree, overlay, snapshot modes)
+- File system side-effects (verifiable after test completion)
 
-Note: `inject_tool_result()` is not implemented because it's not needed - scenario
-playback handles event generation internally when used with this harness.
+**Event Flow:**
+
+1. Test creates REST server with `DefaultServerDependencies`
+2. Creates task via POST /api/v1/tasks with `acp_stdio_launch_command`
+3. TaskExecutor spawns mock-agent with scenario file
+4. Mock-agent (ACP server) sends requests to REST server's ACP client
+5. REST server executes operations and broadcasts events via SSE
+6. Test collects events and verifies filesystem state
+
+**Implementation Notes:**
+
+- Uses `DefaultServerDependencies` for production code path
+- Unique SQLite database per test cell prevents cross-test interference
+- Supports sandbox configuration via `CreateTaskRequest.sandbox`
+- Supports working copy modes via `CreateTaskRequest.working_copy_mode`
+
+Note: `inject_tool_result()` is not implemented because mock-agent handles tool
+execution internally - our ACP client executes real operations based on mock-agent's
+scenario-driven requests.
 
 ## Matrix Testing Infrastructure
 
