@@ -1,0 +1,104 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Scenario: partial_failure
+#
+# Purpose: Verify that when one follower fails, the aggregate result
+# correctly reflects the failure while other hosts succeed.
+#
+# This scenario tests M13.4's partial failure handling requirement.
+#
+# References:
+# - Multi-OS Testing spec: specs/Public/Multi-OS-Testing.status.md (M13.4)
+
+name: partial_failure
+description: 'Partial failure: One follower returns non-zero exit, aggregate reflects failure'
+
+# Fleet configuration
+fleet:
+  hosts:
+    - name: linux-leader
+      os: linux
+      is_leader: true
+      tags:
+        os: linux
+        role: leader
+      response:
+        exit_code: 0
+        stdout: 'Linux leader execution successful'
+        duration_ms: 100
+
+    - name: macos-follower
+      os: macos
+      is_leader: false
+      tags:
+        os: macos
+        role: follower
+      response:
+        exit_code: 0
+        stdout: 'macOS follower execution successful'
+        duration_ms: 150
+
+    - name: windows-follower
+      os: windows
+      is_leader: false
+      tags:
+        os: windows
+        role: follower
+      response:
+        exit_code: 1
+        stderr: 'Test failure on Windows'
+        duration_ms: 100
+
+# Workspace files to create
+workspace:
+  files:
+    - path: '.marker'
+      content: 'partial-failure-test-marker'
+
+# Test configuration
+timeout: 30s
+
+# Expected outcome
+expected:
+  outcome: PartialFailure
+  failed_hosts:
+    - windows-follower
+  validations:
+    - name: partial_failure
+      description: Windows follower should fail with exit code 1
+    - name: other_hosts_pass
+      description: Linux leader and macOS follower should succeed
+
+# Expected SSE events
+expected_events:
+  - type: fenceStarted
+  - type: fenceResult
+    fields:
+      success: true
+
+  - type: hostStarted
+    for_each_host: true
+
+  - type: hostExited
+    host: linux-leader
+    fields:
+      code: 0
+
+  - type: hostExited
+    host: macos-follower
+    fields:
+      code: 0
+
+  - type: hostExited
+    host: windows-follower
+    fields:
+      code: 1
+
+  - type: summary
+    fields:
+      passed:
+        - linux-leader
+        - macos-follower
+      failed:
+        - windows-follower
