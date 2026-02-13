@@ -5,8 +5,8 @@ checkpoint:
   date: '2026-02-13'
   repo: 'agent-harbor-4'
   branch: 'tui-linux-dashboard-optimization'
-  focus: 'tui-dashboard-performance-baselines-empty-draft-placeholder-fast-path'
-  commit: '0386a1bd0'
+  focus: 'tui-dashboard-performance-baselines-draft-control-labels-borrowed'
+  commit: 'aa3312500'
 
 commands:
   reproduce:
@@ -28,7 +28,7 @@ artifacts:
   - path: 'docs/dashboard-performance-codex-plan.md'
     why: 'Perf plan including macro baselines + competitor comparison approach (Codex CLI / Claude Code).'
   - path: 'crates/ah-tui/src/view/draft_card.rs'
-    why: 'Draft-card rendering: direct Buffer writes for controls + placeholder-only fast path to avoid `tui_textarea` allocations.'
+    why: 'Draft-card rendering: direct Buffer writes for controls + allocation-light control label building + placeholder-only fast path to avoid `tui_textarea` allocations.'
   - path: 'crates/ah-tui/src/settings.rs'
     why: 'Allocation-free key-display formatting (KeyMatcher/KeyBinding Display impls).'
   - path: 'crates/ah-tui/src/view/dashboard_view.rs'
