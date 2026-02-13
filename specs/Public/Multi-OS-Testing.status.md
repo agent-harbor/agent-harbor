@@ -900,3 +900,204 @@ ah-fleetctl (lib)       ──┬──→ ah-fleetctl (bin) [standalone]
 - **Verification**
   - `just lint-specs` includes this file and passes.
   - Review hook: PR template requires verification checkboxes per milestone touched.
+
+## M12 — REST API Fleet Task Control 🚧
+
+**Motivation**: Enable external clients (WebUI, CI systems, custom tooling) to request multi-OS fleet execution via the REST API with explicit control over fleet shape, machine assignment, and error handling when requirements cannot be met.
+
+**Design Document**: See [REST Service API](REST-Service/API.md) for the full specification of fleet-related endpoints.
+
+**Dependency Graph**:
+
+```
+M9 (REST Observability) ───┐
+                          ├──→ M12.1 (Fleet Shape Types)
+M11 (Unified CLI)  ────────┤       │
+                          │       └──→ M12.2 (Task Creation with Fleet)
+                          │               │
+                          └──→ M12.3 (Fleet Availability) ──→ M12.4 (E2E Validation)
+```
+
+### M12.1 — Fleet Shape Domain Types 🚧
+
+- **Deliverables**
+  - Add fleet shape types to `ah-rest-api-contract`:
+    - `FleetMode`: `Single` | `MultiOs`
+    - `OsRequirement`: `{ min: u32, max: Option<u32> }`
+    - `FleetShape`: `{ linux: Option<OsRequirement>, macos: Option<OsRequirement>, windows: Option<OsRequirement> }`
+    - `LeaderPreference`: `{ os: Option<Os>, host: Option<String> }`
+    - `FleetConfig`: `{ mode, shape, requiredHosts, optionalHosts, leader }`
+    - `FleetAssignment`: `{ leader: HostAssignment, followers: Vec<HostAssignment> }`
+    - `HostAssignment`: `{ name, os, assignment: AssignmentType }`
+    - `AssignmentType`: `Required` | `Shape` | `Optional`
+    - `FleetRequirementsError`: `{ unmet, unavailableHosts, availableHosts }`
+  - JSON Schema generation and validation tests
+  - Serde round-trip tests for all types
+- **Verification**
+  - [ ] Unit tests: serde round-trip for all fleet types
+  - [ ] Schema tests: JSON Schema validation for fleet configs
+  - [ ] Validation tests: min > max rejected, empty shape with multi-os mode rejected
+
+### M12.2 — Task Creation with Fleet Shape 🚧
+
+- **Deliverables**
+  - Extend `POST /api/v1/tasks` to accept `fleet` field in request body
+  - Implement fleet assignment logic in `ah-rest-server`:
+    - Parse and validate fleet requirements
+    - Query executor registry for available hosts
+    - Assign hosts to satisfy shape (required hosts first, then fill shape)
+    - Select leader based on preference (prefer Linux for CoW snapshots)
+  - Return `409 Conflict` with structured error when requirements cannot be satisfied
+  - Include `fleet` assignment in successful response
+  - Wire assigned fleet to session provisioning (pass to `ah agent access-point`)
+- **Verification**
+  - [ ] Unit test: fleet shape parsing and validation
+  - [ ] Unit test: host assignment algorithm (required, shape, optional)
+  - [ ] Unit test: leader selection (explicit host > os preference > first Linux)
+  - [ ] Integration test: task creation with fleet shape returns assignment
+  - [ ] Integration test: task creation fails with 409 when requirements unmet
+  - [ ] Integration test: session receives correct fleet configuration
+
+### M12.3 — Fleet Availability Endpoints 🚧
+
+- **Deliverables**
+  - `GET /api/v1/executors/fleet-availability`: Return current executor availability by OS
+  - `POST /api/v1/executors/fleet-availability/check`: Validate if a fleet shape can be satisfied
+  - Query parameters for filtering (os, status, tag)
+  - Integration with executor registry (real-time status from QUIC connections)
+- **Verification**
+  - [ ] Unit test: availability aggregation by OS
+  - [ ] Unit test: shape satisfaction check algorithm
+  - [ ] Integration test: availability reflects real executor connections
+  - [ ] Integration test: check endpoint returns correct proposed assignment
+  - [ ] API contract test: response schema matches specification
+
+### M12.4 — Fleet Task Control E2E Validation 🚧
+
+- **Deliverables**
+  - E2E test suite validating the full flow:
+    1. Check fleet availability via REST
+    2. Create task with fleet shape
+    3. Verify fleet assignment in response
+    4. Verify session starts with correct fleet configuration
+    5. Verify SSE events include fleet-related events (fenceStarted, hostStarted, etc.)
+  - Failure scenario tests:
+    - Required host unavailable → 409
+    - Shape cannot be satisfied → 409 with unmet details
+    - Optional host unavailable → task succeeds without optional host
+- **Verification**
+  - [ ] E2E test: full fleet task creation and execution flow
+  - [ ] E2E test: fleet requirements validation before task creation
+  - [ ] E2E test: SSE stream includes fleet events
+  - [ ] E2E test: failure scenarios return correct errors
+
+## M13 — Comprehensive Fleet E2E Test 🚧
+
+**Motivation**: Validate the complete multi-OS fleet testing flow end-to-end, from REST API task creation through leader execution and follower synchronization to aggregated results. This test exercises all components together: access point, executor enrollment, REST API, Mutagen sync, SSH-over-CONNECT, and run-everywhere command dispatch.
+
+**Design Document**: See [`tests/fleet-e2e/Fleet-E2E-Test-Design.md`](../../tests/fleet-e2e/Fleet-E2E-Test-Design.md) for detailed architecture.
+
+**Prerequisites**:
+
+- M11 (Unified CLI Integration) ✅
+- M12 (REST API Fleet Task Control) 🚧
+- M8 (Real SSH + Mutagen Sync) ✅
+- M9 (REST Observability) ✅
+
+**Dependency Graph**:
+
+```
+M11 (Unified CLI) ─────────┐
+                          │
+M12 (REST Fleet Control) ──┼──→ M13.1 (Test Infrastructure)
+                          │       │
+M8 (Real SSH + Mutagen) ───┤       └──→ M13.2 (Leader Execution)
+                          │               │
+M9 (REST Observability) ───┘               └──→ M13.3 (Event Verification)
+                                                  │
+                                                  └──→ M13.4 (Full E2E Scenarios)
+```
+
+### M13.1 — Fleet E2E Test Infrastructure 🚧
+
+- **Deliverables**
+  - New test crate `tests/fleet-e2e/` with comprehensive test infrastructure
+  - `FleetTestOrchestrator`: Manages access point + multiple executors lifecycle
+    - Spawns `ah agent access-point` with fleet services enabled
+    - Spawns multiple `ah agent enroll` processes (or mock executors)
+    - Manages Mutagen sync sessions
+    - Handles cleanup on test completion/failure
+  - `MockScenarioExecutor`: Executes test scenarios with deterministic responses
+  - `FleetEventCollector`: Collects and validates SSE events from REST API
+  - Configuration for test fleet (local processes, containers, or real VMs)
+  - Test isolation: unique ports, temp directories, isolated Mutagen projects
+- **Verification**
+  - [ ] Unit test: orchestrator starts/stops access point cleanly
+  - [ ] Unit test: orchestrator enrolls mock executors
+  - [ ] Integration test: access point + 2 executors start and enroll successfully
+  - [ ] Cleanup test: resources cleaned up on panic/failure
+
+### M13.2 — Leader Execution with Sync-Fence 🚧
+
+- **Deliverables**
+  - Test scenario that validates leader execution flow:
+    1. Create task via REST API with fleet shape
+    2. Leader receives scenario and begins execution
+    3. Leader creates files in workspace
+    4. Leader triggers sync-fence (Mutagen flush)
+    5. Verify files appear on followers
+    6. Leader executes `ah agent followers run` command
+  - Mock agent scenarios for deterministic testing
+  - Mutagen sync validation helpers
+- **Verification**
+  - [ ] Test: sync-fence propagates files to all followers
+  - [ ] Test: sync-fence completes within timeout
+  - [ ] Test: sync-fence failure surfaces actionable error
+  - [ ] Test: followers receive correct workspace state
+
+### M13.3 — Event Verification and Aggregation 🚧
+
+- **Deliverables**
+  - SSE event stream validation:
+    - Verify `fenceStarted` event with snapshot ID
+    - Verify `fenceResult` event with per-host status
+    - Verify `hostStarted` events for each follower
+    - Verify `hostLog` events with command output
+    - Verify `hostExited` events with exit codes
+    - Verify `summary` event with pass/fail lists
+  - Event ordering validation (fence before exec, hosts in parallel)
+  - Event completeness validation (all expected events received)
+  - `FleetEventMatcher`: Pattern-based event stream assertions
+- **Verification**
+  - [ ] Test: SSE stream includes all expected event types
+  - [ ] Test: event timestamps are monotonically increasing
+  - [ ] Test: fence events precede host execution events
+  - [ ] Test: summary event aggregates all host results correctly
+
+### M13.4 — Full E2E Scenarios 🚧
+
+- **Deliverables**
+  - Comprehensive E2E scenarios (gated by `AH_FLEET_E2E_TESTS=1`):
+    1. **Happy path**: 3 executors (Linux leader, macOS follower, Windows follower), all succeed
+    2. **Partial failure**: One follower returns non-zero exit, aggregate reflects failure
+    3. **Sync divergence**: File conflict detection and resolution
+    4. **Timeout handling**: Slow follower times out, others succeed
+    5. **Reconnection**: Follower disconnects and reconnects mid-session
+    6. **Selector filtering**: `--tag os=linux` executes only on Linux hosts
+  - Test with mock executors (fast, no real infrastructure)
+  - Test with container executors (more realistic, requires Docker)
+  - Test with real VMs (full fidelity, requires `AH_FLEET_VM_E2E_TESTS=1`)
+- **Verification**
+  - [ ] E2E test: happy path with 3 executors (mock)
+  - [ ] E2E test: partial failure aggregation
+  - [ ] E2E test: sync-fence timeout handling
+  - [ ] E2E test: selector filtering
+  - [ ] E2E test: full flow with container executors (gated)
+  - [ ] E2E test: full flow with real VMs (gated)
+- **Key Source Files** (planned)
+  - `tests/fleet-e2e/src/lib.rs` — FleetTestOrchestrator, test utilities
+  - `tests/fleet-e2e/src/orchestrator.rs` — Process lifecycle management
+  - `tests/fleet-e2e/src/event_collector.rs` — SSE event collection and matching
+  - `tests/fleet-e2e/src/scenarios/` — Test scenario definitions
+  - `tests/fleet-e2e/tests/` — E2E test cases
+  - `tests/fleet-e2e/DESIGN.md` — Architecture documentation
