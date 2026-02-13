@@ -82,7 +82,7 @@ Dependencies in `[workspace.dependencies]` must be organized into three groups, 
 
 ### 6) Formatting with cargo-sort
 
-[`cargo-sort`](https://crates.io/crates/cargo-sort) enforces consistent ordering of dependencies. It runs automatically via a pre-commit hook defined in `git-hooks.nix` with the `--grouped` option to preserve the dependency grouping described above.
+[`cargo-sort`](https://crates.io/crates/cargo-sort) enforces consistent ordering of dependencies. It runs automatically via a pre-commit hook defined in `.pre-commit-config.yaml` with the `--grouped` option to preserve the dependency grouping described above.
 
 To manually run the formatter:
 
