@@ -67,6 +67,8 @@ members = [
   "crates/ah-ipc",
   "crates/ah-local-db",
   "crates/ah-logging",
+  # Agent loop detection for anti-halting system
+  "crates/ah-loop-detector",
   "crates/ah-macos-launcher",
   "crates/ah-mutagen-sync",
   "crates/ah-mux",
@@ -233,6 +235,7 @@ ah-identity-provider = { path = "./crates/ah-identity-provider" }
 ah-ipc = { path = "./crates/ah-ipc" }
 ah-local-db = { path = "./crates/ah-local-db" }
 ah-logging = { path = "./crates/ah-logging" }
+ah-loop-detector = { path = "./crates/ah-loop-detector" }
 ah-macos-launcher = { path = "./crates/ah-macos-launcher" }
 ah-mutagen-sync = { path = "./crates/ah-mutagen-sync" }
 ah-mux = { path = "./crates/ah-mux" }
