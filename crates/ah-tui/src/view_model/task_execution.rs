@@ -765,16 +765,13 @@ impl TaskExecutionViewModel {
                     self.estimated_output_tokens.saturating_add(approx_tokens);
             }
             SessionEvent::Log { message, .. } => {
-                // Log events are the primary event type from the LocalTaskManager's
-                // PTY monitor. They carry all agent terminal output — a mix of model
-                // reasoning (output tokens) and tool/command results that the agent
-                // reads back (input tokens). Count toward both estimates so that
-                // input tokens are non-zero for local PTY agents.
+                // Log events carry raw PTY output which mixes model reasoning
+                // with tool results. We can't separate them without ACP, so
+                // count only as output tokens. Counting toward both input and
+                // output makes the two fields identical, which is misleading.
                 let approx_tokens = (message.len() as u64) / 4;
                 self.estimated_output_tokens =
                     self.estimated_output_tokens.saturating_add(approx_tokens);
-                self.estimated_input_tokens =
-                    self.estimated_input_tokens.saturating_add(approx_tokens);
             }
             SessionEvent::UserInput { content, .. } => {
                 // User prompts are model input context — count as input tokens.
@@ -994,13 +991,10 @@ impl TaskExecutionViewModel {
                             side_vm.estimated_output_tokens.saturating_add(approx_tokens);
                     }
                     SessionEvent::Log { message, .. } => {
-                        // PTY output interleaves model reasoning and tool results.
-                        // Count toward both input and output (see non-arena comment).
+                        // PTY output — count as output only (see non-arena comment).
                         let approx_tokens = (message.len() as u64) / 4;
                         side_vm.estimated_output_tokens =
                             side_vm.estimated_output_tokens.saturating_add(approx_tokens);
-                        side_vm.estimated_input_tokens =
-                            side_vm.estimated_input_tokens.saturating_add(approx_tokens);
                     }
                     SessionEvent::UserInput { content, .. } => {
                         // User prompts — input tokens.
