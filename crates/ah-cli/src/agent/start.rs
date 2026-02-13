@@ -510,10 +510,83 @@ impl AgentStartArgs {
         // If ACP with socket forwarding, use the special path
         if is_acp_with_socket {
             tracing::info!("Using ACP socket forwarding path");
+
+            // Override working directory if we prepared an isolated workspace
+            let config = if let Some(ref workspace) = prepared_workspace {
+                tracing::info!(
+                    "Using isolated workspace at: {} (mode: {:?}, provider: {:?})",
+                    workspace.exec_path.display(),
+                    workspace.working_copy,
+                    workspace.provider
+                );
+                config.working_dir(workspace.exec_path.clone())
+            } else {
+                config
+            };
+
             let result = self.run_acp_with_socket_forwarding(config).await;
             if let Err(ref e) = result {
                 tracing::error!("ACP socket forwarding failed: {:?}", e);
             }
+
+            // Clean up the prepared workspace after the ACP session completes
+            if let Some(workspace) = prepared_workspace {
+                if workspace.provider != ah_fs_snapshots::SnapshotProviderKind::Disable {
+                    tracing::info!(
+                        "Cleaning up workspace: {} (token: {})",
+                        workspace.exec_path.display(),
+                        workspace.cleanup_token
+                    );
+                    // Use the provider that matches the cleanup token, not the auto-detected one.
+                    // The cleanup token prefix indicates which provider created the workspace.
+                    // This is necessary because provider_for() auto-detects based on filesystem
+                    // type (e.g., ZFS), but the cleanup token is provider-specific.
+                    let provider: Box<dyn ah_fs_snapshots_traits::FsSnapshotProvider> =
+                        if workspace.cleanup_token.starts_with("git:") {
+                            Box::new(ah_fs_snapshots::GitProvider::new())
+                        } else if workspace.cleanup_token.starts_with("zfs:") {
+                            Box::new(ah_fs_snapshots::ZfsProvider::new())
+                        } else if workspace.cleanup_token.starts_with("btrfs:") {
+                            Box::new(ah_fs_snapshots::BtrfsProvider::new())
+                        } else if workspace.cleanup_token.starts_with("agentfs:") {
+                            Box::new(ah_fs_snapshots::AgentFsProvider::new())
+                        } else {
+                            // Fallback to auto-detection for unknown tokens
+                            match ah_fs_snapshots::provider_for(&workspace.exec_path) {
+                                Ok(p) => p,
+                                Err(err) => {
+                                    tracing::warn!(
+                                        exec_path = %workspace.exec_path.display(),
+                                        error = %err,
+                                        "Failed to get provider for workspace cleanup"
+                                    );
+                                    return result;
+                                }
+                            }
+                        };
+
+                    if let Err(err) = provider.cleanup(&workspace.cleanup_token) {
+                        tracing::warn!(
+                            cleanup_token = %workspace.cleanup_token,
+                            error = %err,
+                            "Failed to cleanup workspace"
+                        );
+                    } else {
+                        tracing::info!(
+                            "Successfully cleaned up workspace: {}",
+                            workspace.exec_path.display()
+                        );
+                    }
+                } else {
+                    tracing::debug!(
+                        "Skipping cleanup for disabled provider workspace: {}",
+                        workspace.exec_path.display()
+                    );
+                }
+            } else {
+                tracing::debug!("No prepared workspace to clean up (in-place mode)");
+            }
+
             return result;
         }
 
@@ -644,6 +717,26 @@ impl AgentStartArgs {
 
                 if let Err(err) = sandbox.cleanup().await {
                     tracing::warn!(error = %err, "Sandbox filesystem cleanup encountered an error");
+                }
+
+                // Clean up the prepared workspace after sandbox execution completes
+                if let Some(workspace) = prepared_workspace {
+                    if workspace.provider != ah_fs_snapshots::SnapshotProviderKind::Disable {
+                        tracing::info!(
+                            "Cleaning up workspace: {} (token: {})",
+                            workspace.exec_path.display(),
+                            workspace.cleanup_token
+                        );
+                        if let Ok(provider) = ah_fs_snapshots::provider_for(&workspace.exec_path) {
+                            if let Err(err) = provider.cleanup(&workspace.cleanup_token) {
+                                tracing::warn!(
+                                    cleanup_token = %workspace.cleanup_token,
+                                    error = %err,
+                                    "Failed to cleanup workspace"
+                                );
+                            }
+                        }
+                    }
                 }
 
                 exec_result.context("Failed to execute agent in sandbox")?;
