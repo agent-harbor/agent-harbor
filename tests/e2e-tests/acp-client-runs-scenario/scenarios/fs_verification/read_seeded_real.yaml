@@ -1,0 +1,68 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Scenario: read_seeded_real
+#
+# Purpose: Test read-through access by having the agent read a pre-seeded file.
+# The test harness seeds .seed_file in the source directory before execution.
+# This scenario exercises REAL file reads through the mock-agent.
+#
+# Based on T18.3 from scripts/test-agentfs-sandbox.sh:
+# "Source files are readable via read-through"
+#
+# This validates that:
+# - Overlay mode provides read-through to source files
+# - Git worktree includes the original repository content
+# - Snapshot mode includes the original filesystem content
+#
+# NOTE: loadSession is disabled because the REST harness doesn't implement
+# prompt injection yet - events are streamed after session/new instead.
+
+name: read_seeded_real
+description: 'Agent reads .seed_file to verify read-through access'
+tags: [acp, fs_verification, read_through]
+
+acp:
+  capabilities:
+    loadSession: false
+    promptCapabilities:
+      image: false
+      audio: false
+      embeddedContext: false
+    mcpCapabilities:
+      http: false
+      sse: false
+
+timeline:
+  # User asks the agent to read the seed file
+  - userInputs:
+      - relativeTime: 0
+        input: 'Read the contents of .seed_file and tell me what you find'
+
+  # LLM response with thinking
+  - llmResponse:
+      - think:
+          - relativeTime: 100
+            content: 'I need to read the contents of .seed_file to see what is in it.'
+      - assistant:
+          - relativeTime: 50
+            content: 'Let me read the seed file for you.'
+
+  # Agent reads the seeded file via ACP fs/read_text_file
+  # The test harness seeds this file before scenario execution
+  - agentFileReads:
+      files:
+        - path: '.seed_file'
+          expectedContent: 'seeded_content=test'
+
+  # Final response reporting the content
+  - llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: 'The .seed_file contains: seeded_content=test'
+
+  # Signal scenario completion
+  - complete: true
+
+expect:
+  exitCode: 0
