@@ -589,7 +589,8 @@ impl AcpBridge {
             debug!(session_id = %session_id, "Sent session/prompt request");
 
             // Track the session/prompt request so we can recognize the response with stopReason.
-            // When we receive the response, handle_agent_message will return Ok(false) to signal completion.
+            // When we receive the response, handle_agent_message will return Ok(false) to signal
+            // turn completion (stopReason). The agent process may remain alive for subsequent turns.
             pending_requests.insert(3, "session/prompt".to_string());
 
             // We don't wait for the prompt response immediately - the agent will
@@ -624,9 +625,19 @@ impl AcpBridge {
                                         // Continue processing
                                     }
                                     Ok(false) => {
-                                        // Session completed (e.g., received stopReason)
-                                        info!(session_id = %session_id, "Session completed normally");
-                                        break;
+                                        // Turn completed (e.g., received stopReason). The agent may keep running
+                                        // after end_turn, so don't break the IO loop here.
+                                        let ts = chrono::Utc::now().timestamp_millis() as u64;
+                                        let _ = session_store
+                                            .add_session_event(
+                                                &session_id,
+                                                SessionEvent::status(SessionStatus::Completed, ts),
+                                            )
+                                            .await;
+                                        info!(
+                                            session_id = %session_id,
+                                            "Turn completed (stopReason); session marked completed"
+                                        );
                                     }
                                     Err(e) => {
                                         warn!(session_id = %session_id, error = %e, "Error handling agent message");
@@ -677,22 +688,56 @@ impl AcpBridge {
             // Unregister session
             client.unregister_session(&session_id).await;
 
-            // Emit completion event
-            let final_status = if exit_code == 0 {
-                SessionStatus::Completed
-            } else {
-                SessionStatus::Failed
-            };
+            // Emit a terminal status only if the session isn't already in a terminal state.
+            //
+            // Some ACP agents (Codex CLI / Claude Code) keep running after emitting a stopReason.
+            // In that case we already mark the turn as completed and later process teardown
+            // (shutdown/kill) must not downgrade the session to Failed.
+            let should_emit_terminal_status =
+                match session_store.get_session_events(&session_id).await {
+                    Ok(events) => {
+                        let last_status = events.iter().rev().find_map(|event| match event {
+                            SessionEvent::Status(status) => Some(status.status.clone()),
+                            _ => None,
+                        });
 
-            let _ = session_store
-                .add_session_event(
-                    &session_id,
-                    SessionEvent::status(
-                        final_status,
-                        chrono::Utc::now().timestamp_millis() as u64,
-                    ),
-                )
-                .await;
+                        !matches!(
+                            last_status,
+                            Some(
+                                SessionStatus::Completed
+                                    | SessionStatus::Failed
+                                    | SessionStatus::Cancelled
+                                    | SessionStatus::Stopped
+                            )
+                        )
+                    }
+                    Err(e) => {
+                        warn!(
+                            session_id = %session_id,
+                            error = %e,
+                            "Failed to read session events before emitting terminal status"
+                        );
+                        true
+                    }
+                };
+
+            if should_emit_terminal_status {
+                let final_status = if exit_code == 0 {
+                    SessionStatus::Completed
+                } else {
+                    SessionStatus::Failed
+                };
+
+                let _ = session_store
+                    .add_session_event(
+                        &session_id,
+                        SessionEvent::status(
+                            final_status,
+                            chrono::Utc::now().timestamp_millis() as u64,
+                        ),
+                    )
+                    .await;
+            }
 
             let _ = exit_tx.send(exit_code);
             info!(session_id = %session_id, exit_code, "Agent process exited");
@@ -701,7 +746,8 @@ impl AcpBridge {
 
     /// Handle an incoming JSON-RPC message from the agent.
     ///
-    /// Returns `Ok(true)` to continue processing, `Ok(false)` to signal session completion.
+    /// Returns `Ok(true)` to continue processing, `Ok(false)` to signal turn completion (e.g.
+    /// stopReason on `session/prompt`). The agent process may remain alive after end_turn.
     #[allow(clippy::too_many_arguments)]
     async fn handle_agent_message(
         line: &str,
@@ -732,7 +778,7 @@ impl AcpBridge {
                                     stop_reason = %stop_reason,
                                     "Agent completed with stopReason"
                                 );
-                                // Signal session completion
+                                // Signal turn completion (agent may keep running)
                                 return Ok(false);
                             }
                         }

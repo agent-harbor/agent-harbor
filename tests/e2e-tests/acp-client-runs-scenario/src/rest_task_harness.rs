@@ -861,6 +861,13 @@ impl RestTaskHarnessBuilder {
             .working_dir
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
 
+        crate::local_task_harness::ensure_minimal_git_repo(&working_dir).with_context(|| {
+            format!(
+                "RestTaskHarness requires a minimal git repo in working dir: {}",
+                working_dir.display()
+            )
+        })?;
+
         match &self.spawn_mode {
             SpawnMode::Simulation { scenario_path } => {
                 // Load scenario for simulation mode

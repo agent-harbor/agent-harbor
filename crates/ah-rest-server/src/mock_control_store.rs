@@ -22,6 +22,11 @@ pub struct MockControlSessionStore {
     mock_state: MockControlState,
     /// Per-session event broadcasters for live subscription.
     broadcasters: std::sync::Arc<RwLock<HashMap<String, broadcast::Sender<SessionEvent>>>>,
+    /// Per-session event history so SSE subscribers can replay past events.
+    ///
+    /// This is intentionally in-memory (like InMemorySessionStore) since the mock control
+    /// store is only used for E2E tests and local development.
+    events: std::sync::Arc<RwLock<HashMap<String, Vec<SessionEvent>>>>,
 }
 
 impl MockControlSessionStore {
@@ -29,11 +34,18 @@ impl MockControlSessionStore {
         Self {
             mock_state,
             broadcasters: std::sync::Arc::new(RwLock::new(HashMap::new())),
+            events: std::sync::Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
     /// Push an event through the broadcast channel for a given session.
     async fn push_event(&self, session_id: &str, event: SessionEvent) -> anyhow::Result<()> {
+        // Persist history so late SSE subscribers can replay events via get_session_events().
+        {
+            let mut events = self.events.write().await;
+            events.entry(session_id.to_string()).or_default().push(event.clone());
+        }
+
         let broadcasters = self.broadcasters.read().await;
         if let Some(tx) = broadcasters.get(session_id) {
             // It's fine if there are no active receivers
@@ -112,8 +124,12 @@ impl SessionStore for MockControlSessionStore {
                 // (e.g. ACP gateway connections) can receive live events.
                 let (tx, _) = broadcast::channel(128);
                 let now_ms = chrono::Utc::now().timestamp_millis() as u64;
-                tx.send(SessionEvent::status(SessionStatus::Queued, now_ms)).ok();
                 self.broadcasters.write().await.insert(session_id.clone(), tx);
+                self.push_event(
+                    &session_id,
+                    SessionEvent::status(SessionStatus::Queued, now_ms),
+                )
+                .await?;
 
                 session_ids.push(session_id);
             }
@@ -193,6 +209,7 @@ impl SessionStore for MockControlSessionStore {
 
         // Remove the broadcaster for this session
         self.broadcasters.write().await.remove(session_id);
+        self.events.write().await.remove(session_id);
 
         Ok(())
     }
@@ -228,8 +245,8 @@ impl SessionStore for MockControlSessionStore {
     }
 
     async fn get_session_events(&self, _session_id: &str) -> anyhow::Result<Vec<SessionEvent>> {
-        // For mock tests, return empty events
-        Ok(Vec::new())
+        let events = self.events.read().await;
+        Ok(events.get(_session_id).cloned().unwrap_or_default())
     }
 
     fn subscribe_session_events(
