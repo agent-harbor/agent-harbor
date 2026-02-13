@@ -123,7 +123,7 @@ struct Args {
     prime_fraction: f64,
 
     /// Command to run in each workspace (pass after `--`).
-    #[arg(last = true, required = true)]
+    #[arg(last = true)]
     command: Vec<String>,
 }
 
@@ -286,6 +286,11 @@ async fn main() -> Result<()> {
     if !args.prime_only && args.instances == 0 {
         return Err(anyhow!(
             "--instances must be >= 1 (use --prime-only to skip instances)"
+        ));
+    }
+    if !args.prime_only && args.command.is_empty() {
+        return Err(anyhow!(
+            "missing command: pass workload command after `--`, or use --prime-only"
         ));
     }
 
@@ -2480,5 +2485,19 @@ fn working_copy_config_str(mode: WorkingCopyMode) -> &'static str {
         WorkingCopyMode::CowOverlay => "cow-overlay",
         WorkingCopyMode::Worktree => "worktree",
         WorkingCopyMode::InPlace => "in-place",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Args;
+    use clap::Parser;
+
+    #[test]
+    fn parse_prime_only_allows_missing_command() {
+        let args =
+            Args::try_parse_from(["workspace_bench", "--prime-only"]).expect("parse should work");
+        assert!(args.prime_only);
+        assert!(args.command.is_empty());
     }
 }
