@@ -12,7 +12,7 @@ For the research that motivated this work, see
 
 ## Reprofile (Post-Rebase) — 2026-02-13
 
-Rebased branch commit: `2cda2be0b` (post-optimization).
+Rebased branch commit: `b09018baf` (post-optimization).
 
 ### Per-Frame Allocation Counts (Steady-State Diff Frames)
 
@@ -33,17 +33,28 @@ From `just bench-tui -- event_to_render` at 160x40 with 4 cards:
 
 | Action              |             Median |
 | ------------------- | -----------------: |
-| Character input     | 271.6 µs (0.27 ms) |
-| Tab focus cycling   | 255.2 µs (0.26 ms) |
-| Scroll with 8 cards | 292.3 µs (0.29 ms) |
+| Character input     | 274.5 µs (0.27 ms) |
+| Tab focus cycling   | 259.2 µs (0.26 ms) |
+| Scroll with 8 cards | 281.2 µs (0.28 ms) |
 
 ### DHAT Summary (100 Frames, 160x40, 4 Cards)
 
 From `just profile-tui-heap`:
 
-- Total: 12,425,314 bytes in 43,269 blocks
+- Total: 12,413,146 bytes in 43,246 blocks
 - Peak live: 1,259,284 bytes in 720 blocks
 - End residual: 41,096 bytes in 76 blocks
+
+### Differential Rendering (Frame 2+)
+
+From `just bench-tui -- multi_frame_diff` with 4 cards and 3 activity entries:
+
+| Viewport | Diff Frame (Median) |
+| -------- | ------------------: |
+| 80x24    |               71 µs |
+| 120x32   |              111 µs |
+| 160x40   |              166 µs |
+| 188x45   |              206 µs |
 
 ## 1. Render Speed (Criterion Benchmarks)
 
