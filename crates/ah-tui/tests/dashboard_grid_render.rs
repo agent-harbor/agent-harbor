@@ -22,7 +22,7 @@ use ah_tui::view_model::{DashboardFocusState, Msg, ViewModel};
 use chrono::Utc;
 use serde_json::json;
 
-use support::buffer_invariants::check_arena_gap_cleanliness;
+use support::buffer_invariants::{check_arena_gap_cleanliness, check_wide_char_consistency};
 use support::dashboard_render::{framed_ascii, render_dashboard_buffer};
 
 fn make_settings() -> insta::Settings {
@@ -201,6 +201,32 @@ fn dashboard_grid_uses_two_columns_when_width_allows() {
         "expected 2 task columns on wide terminal (log: {})",
         log_hint
     );
+}
+
+#[test]
+fn dashboard_logs_view_preserves_wide_char_continuations() {
+    let (mut log, log_path) = common::create_test_log("dashboard_grid_logs_wide_chars");
+    let theme = Theme::default();
+    let mut vm = common::build_view_model();
+
+    let mut card = make_task_vm(0, TaskState::Running);
+    card.show_logs = true;
+    vm.task_cards = vec![Arc::new(Mutex::new(card))];
+    vm.change_focus(DashboardFocusState::ExistingTask(0));
+
+    let buffer = render_dashboard_buffer(&mut vm, 80, 24, &theme);
+    let ascii = framed_ascii(&buffer);
+    let _ = writeln!(log, "{ascii}");
+
+    let violations = check_wide_char_consistency(&buffer);
+    if !violations.is_empty() {
+        let _ = writeln!(log, "wide-char consistency violations:");
+        for v in &violations {
+            let _ = writeln!(log, "  {v}");
+        }
+        let log_hint = common::format_log_hint(&log_path, &mut log);
+        panic!("wide-char consistency violations (log: {log_hint})");
+    }
 }
 
 #[test]

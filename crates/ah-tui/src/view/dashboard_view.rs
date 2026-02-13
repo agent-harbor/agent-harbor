@@ -44,7 +44,9 @@ use crate::view::draft_card;
 use crate::view::header::render_agent_harbor_ascii_logo;
 use crate::view::{HitTestRegistry, Theme, ViewCache};
 use crate::view_model::AgentActivityRow;
-use crate::view_model::task_execution::{ArenaOutcome, format_elapsed, format_tokens};
+use crate::view_model::task_execution::{
+    ArenaOutcome, format_elapsed, format_elapsed_into, format_tokens, format_tokens_into,
+};
 use crate::view_model::{DashboardFocusState, TaskCardType};
 use crate::view_model::{
     DraftSaveState, TaskEntryViewModel, TaskExecutionFocusState, TaskExecutionViewModel,
@@ -663,7 +665,7 @@ fn render_tasks_grid(
         );
 
         let (hit_zones, task_state) =
-            render_compact_task_card(frame, rect, &card_guard, theme, is_selected);
+            render_compact_task_card(frame, rect, &card_guard, theme, is_selected, cache);
 
         // Keep mouse selection semantics consistent with ViewModel::perform_mouse_action:
         // index 0 selects the primary draft card; tasks are offset by +1.
@@ -745,6 +747,15 @@ fn truncate_to_width(text: &str, max_width: usize) -> std::borrow::Cow<'_, str> 
     Cow::Owned(out)
 }
 
+fn draw_text_line(frame: &mut Frame<'_>, area: Rect, text: &str, style: Style) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    // Use ratatui's buffer writer to correctly handle wide graphemes and reset
+    // the hidden trailing cells for 2-column symbols (emoji, CJK).
+    frame.buffer_mut().set_stringn(area.x, area.y, text, area.width as usize, style);
+}
+
 #[derive(Debug, Default, Clone, Copy)]
 struct TaskCardHitZones {
     info_rect: Option<Rect>,
@@ -761,6 +772,7 @@ fn render_compact_task_card(
     card: &TaskExecutionViewModel,
     theme: &Theme,
     is_selected: bool,
+    cache: &mut ViewCache,
 ) -> (TaskCardHitZones, TaskState) {
     frame.render_widget(Clear, area);
 
@@ -800,7 +812,6 @@ fn render_compact_task_card(
         TaskState::Paused => "⏸ [IDLE] ",
         _ => "",
     };
-    let title = format!("{}{}", title_prefix, card.title);
     let title_style = if is_reprompt_state || is_completion_state || is_battle_complete {
         let color = if is_reprompt_state {
             theme.warning
@@ -814,17 +825,23 @@ fn render_compact_task_card(
         Style::default().fg(theme.text).add_modifier(Modifier::BOLD)
     };
 
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(border_color))
-        .style(Style::default().bg(card_bg))
-        .title(Span::styled(
-            truncate_to_width(&title, area.width.saturating_sub(4) as usize),
-            title_style,
-        ));
+    let inner = {
+        let scratch = cache.scratch_line_mut();
+        scratch.clear();
+        scratch.push_str(title_prefix);
+        scratch.push_str(&card.title);
+        let title = truncate_to_width(scratch.as_str(), area.width.saturating_sub(4) as usize);
 
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(border_color))
+            .style(Style::default().bg(card_bg))
+            .title(Span::styled(title, title_style));
+
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+        inner
+    };
     if inner.height == 0 || inner.width == 0 {
         return (hit_zones, state);
     }
@@ -833,9 +850,6 @@ fn render_compact_task_card(
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or(&card.metadata.repository);
-
-    let repo_branch = format!("{} • {}", repo_name, card.metadata.branch);
-    let repo_branch = truncate_to_width(&repo_branch, inner.width as usize);
 
     let (state_icon, state_color, state_label) = match state {
         TaskState::Queued | TaskState::Provisioning => ("◌", theme.warning, "Queued"),
@@ -853,11 +867,6 @@ fn render_compact_task_card(
         TaskState::Cancelled => ("⏸", theme.warning, "Cancelled"),
         TaskState::Draft => ("◌", theme.muted, "Draft"),
     };
-
-    let status_left = format!(
-        "{} {} • {}",
-        state_icon, state_label, card.metadata.timestamp
-    );
 
     let status_style = if is_reprompt_state || is_completion_state || is_battle_complete {
         Style::default().fg(state_color).add_modifier(Modifier::BOLD)
@@ -905,14 +914,25 @@ fn render_compact_task_card(
 
     // Row 0: repo/branch
     if inner.height >= 1 {
-        frame.render_widget(
-            Paragraph::new(repo_branch).style(Style::default().fg(theme.muted)),
-            Rect {
-                x: inner.x,
-                y: inner.y,
-                width: inner.width,
-                height: 1,
-            },
+        let row0 = Rect {
+            x: inner.x,
+            y: inner.y,
+            width: inner.width,
+            height: 1,
+        };
+        let repo_branch = {
+            let scratch = cache.scratch_line_mut();
+            scratch.clear();
+            scratch.push_str(repo_name);
+            scratch.push_str(" • ");
+            scratch.push_str(&card.metadata.branch);
+            truncate_to_width(scratch.as_str(), row0.width as usize)
+        };
+        draw_text_line(
+            frame,
+            row0,
+            repo_branch.as_ref(),
+            Style::default().fg(theme.muted),
         );
     }
 
@@ -950,6 +970,17 @@ fn render_compact_task_card(
     let mut open_rect = None;
     let mut stop_rect = None;
     if inner.height >= 2 {
+        let status_left = {
+            let scratch = cache.scratch_line_mut();
+            scratch.clear();
+            scratch.push_str(state_icon);
+            scratch.push(' ');
+            scratch.push_str(state_label);
+            scratch.push_str(" • ");
+            scratch.push_str(&card.metadata.timestamp);
+            scratch.as_str()
+        };
+
         let info_width = UnicodeWidthStr::width(info_label) as u16;
         let logs_width = UnicodeWidthStr::width(logs_label) as u16;
         let open_width = UnicodeWidthStr::width(open_label) as u16;
@@ -1011,15 +1042,12 @@ fn render_compact_task_card(
                     height: 1,
                 };
 
-                frame.render_widget(
-                    Paragraph::new(truncate_to_width(&status_left, left_width as usize))
-                        .style(status_style),
-                    left_area,
-                );
-                frame.render_widget(Paragraph::new(info_label).style(info_style), info_area);
-                frame.render_widget(Paragraph::new(logs_label).style(logs_style), logs_area);
-                frame.render_widget(Paragraph::new(open_label).style(open_style), open_area);
-                frame.render_widget(Paragraph::new(action).style(action_style), action_area);
+                let status_left = truncate_to_width(status_left, left_width as usize);
+                draw_text_line(frame, left_area, status_left.as_ref(), status_style);
+                draw_text_line(frame, info_area, info_label, info_style);
+                draw_text_line(frame, logs_area, logs_label, logs_style);
+                draw_text_line(frame, open_area, open_label, open_style);
+                draw_text_line(frame, action_area, action, action_style);
 
                 info_rect = Some(info_area);
                 logs_rect = Some(logs_area);
@@ -1057,14 +1085,11 @@ fn render_compact_task_card(
                     height: 1,
                 };
 
-                frame.render_widget(
-                    Paragraph::new(truncate_to_width(&status_left, left_width as usize))
-                        .style(status_style),
-                    left_area,
-                );
-                frame.render_widget(Paragraph::new(logs_label).style(logs_style), logs_area);
-                frame.render_widget(Paragraph::new(open_label).style(open_style), open_area);
-                frame.render_widget(Paragraph::new(action).style(action_style), action_area);
+                let status_left = truncate_to_width(status_left, left_width as usize);
+                draw_text_line(frame, left_area, status_left.as_ref(), status_style);
+                draw_text_line(frame, logs_area, logs_label, logs_style);
+                draw_text_line(frame, open_area, open_label, open_style);
+                draw_text_line(frame, action_area, action, action_style);
 
                 logs_rect = Some(logs_area);
                 open_rect = Some(open_area);
@@ -1095,13 +1120,10 @@ fn render_compact_task_card(
                     height: 1,
                 };
 
-                frame.render_widget(
-                    Paragraph::new(truncate_to_width(&status_left, left_width as usize))
-                        .style(status_style),
-                    left_area,
-                );
-                frame.render_widget(Paragraph::new(open_label).style(open_style), open_area);
-                frame.render_widget(Paragraph::new(action).style(action_style), action_area);
+                let status_left = truncate_to_width(status_left, left_width as usize);
+                draw_text_line(frame, left_area, status_left.as_ref(), status_style);
+                draw_text_line(frame, open_area, open_label, open_style);
+                draw_text_line(frame, action_area, action, action_style);
 
                 open_rect = Some(open_area);
                 stop_rect = Some(action_area);
@@ -1120,19 +1142,13 @@ fn render_compact_task_card(
                     width: action_width,
                     height: 1,
                 };
-                frame.render_widget(
-                    Paragraph::new(truncate_to_width(&status_left, left_width as usize))
-                        .style(status_style),
-                    left_area,
-                );
-                frame.render_widget(Paragraph::new(action).style(action_style), right_area);
+                let status_left = truncate_to_width(status_left, left_width as usize);
+                draw_text_line(frame, left_area, status_left.as_ref(), status_style);
+                draw_text_line(frame, right_area, action, action_style);
                 stop_rect = Some(right_area);
             } else {
-                frame.render_widget(
-                    Paragraph::new(truncate_to_width(&status_left, status_row.width as usize))
-                        .style(status_style),
-                    status_row,
-                );
+                let status_left = truncate_to_width(status_left, status_row.width as usize);
+                draw_text_line(frame, status_row, status_left.as_ref(), status_style);
             }
         } else if open_width > 0 && status_row.width > open_width.saturating_add(1) {
             let left_width = status_row.width - open_width - 1;
@@ -1148,12 +1164,9 @@ fn render_compact_task_card(
                 width: open_width,
                 height: 1,
             };
-            frame.render_widget(
-                Paragraph::new(truncate_to_width(&status_left, left_width as usize))
-                    .style(status_style),
-                left_area,
-            );
-            frame.render_widget(Paragraph::new(open_label).style(open_style), right_area);
+            let status_left = truncate_to_width(status_left, left_width as usize);
+            draw_text_line(frame, left_area, status_left.as_ref(), status_style);
+            draw_text_line(frame, right_area, open_label, open_style);
             open_rect = Some(right_area);
         } else if info_width > 0 && status_row.width > info_width.saturating_add(1) {
             let left_width = status_row.width - info_width - 1;
@@ -1169,19 +1182,13 @@ fn render_compact_task_card(
                 width: info_width,
                 height: 1,
             };
-            frame.render_widget(
-                Paragraph::new(truncate_to_width(&status_left, left_width as usize))
-                    .style(status_style),
-                left_area,
-            );
-            frame.render_widget(Paragraph::new(info_label).style(info_style), right_area);
+            let status_left = truncate_to_width(status_left, left_width as usize);
+            draw_text_line(frame, left_area, status_left.as_ref(), status_style);
+            draw_text_line(frame, right_area, info_label, info_style);
             info_rect = Some(right_area);
         } else {
-            frame.render_widget(
-                Paragraph::new(truncate_to_width(&status_left, status_row.width as usize))
-                    .style(status_style),
-                status_row,
-            );
+            let status_left = truncate_to_width(status_left, status_row.width as usize);
+            draw_text_line(frame, status_row, status_left.as_ref(), status_style);
         }
     }
 
@@ -1203,52 +1210,78 @@ fn render_compact_task_card(
         // Row 2+: default shows metrics summary; toggle to activity logs via show_logs.
         let max_lines = inner.height.saturating_sub(2) as usize;
         if max_lines > 0 {
-            let mut lines: Vec<(String, Style)> = Vec::new();
             match &card.card_type {
                 TaskCardType::Active {
                     activity_entries, ..
                 } => {
                     if card.show_logs && !card.arena_originated {
                         // Toggled on: show activity log entries (previous default)
-                        let mut selected: Vec<&AgentActivityRow> =
-                            activity_entries.iter().rev().take(max_lines).collect();
-                        selected.reverse();
-                        for entry in selected {
-                            let line = match entry {
-                                AgentActivityRow::AgentThought { thought } => {
-                                    format!("💭 {}", thought)
-                                }
-                                AgentActivityRow::AgentEdit { file_path, .. } => {
-                                    format!("📝 {}", file_path)
-                                }
-                                AgentActivityRow::AgentRead { file_path, .. } => {
-                                    format!("📖 {}", file_path)
-                                }
-                                AgentActivityRow::AgentDeleted { file_path, .. } => {
-                                    format!("🗑 {}", file_path)
-                                }
-                                AgentActivityRow::UserInput { author, .. } => {
-                                    format!("👤 {}", author)
-                                }
-                                AgentActivityRow::ToolUse { tool_name, .. } => {
-                                    format!("🔧 {}", tool_name)
-                                }
-                                AgentActivityRow::Plan {
-                                    entries, is_update, ..
-                                } => {
-                                    let done = entries
-                                        .iter()
-                                        .filter(|e| {
-                                            e.status
-                                                == crate::view_model::task_execution::PlanStatusVM::Completed
-                                        })
-                                        .count();
-                                    let total = entries.len();
-                                    let verb = if *is_update { "Updated" } else { "Plan" };
-                                    format!("📋 {} ({}/{})", verb, done, total)
-                                }
+                        let start = activity_entries.len().saturating_sub(max_lines);
+                        for (idx, entry) in activity_entries[start..].iter().enumerate() {
+                            let area = Rect {
+                                x: inner.x,
+                                y: inner.y.saturating_add(2 + idx as u16),
+                                width: inner.width,
+                                height: 1,
                             };
-                            lines.push((line, Style::default().fg(theme.text)));
+
+                            let line = {
+                                let scratch = cache.scratch_line_mut();
+                                scratch.clear();
+                                match entry {
+                                    AgentActivityRow::AgentThought { thought } => {
+                                        scratch.push_str("💭 ");
+                                        scratch.push_str(thought);
+                                    }
+                                    AgentActivityRow::AgentEdit { file_path, .. } => {
+                                        scratch.push_str("📝 ");
+                                        scratch.push_str(file_path);
+                                    }
+                                    AgentActivityRow::AgentRead { file_path, .. } => {
+                                        scratch.push_str("📖 ");
+                                        scratch.push_str(file_path);
+                                    }
+                                    AgentActivityRow::AgentDeleted { file_path, .. } => {
+                                        scratch.push_str("🗑 ");
+                                        scratch.push_str(file_path);
+                                    }
+                                    AgentActivityRow::UserInput { author, .. } => {
+                                        scratch.push_str("👤 ");
+                                        scratch.push_str(author);
+                                    }
+                                    AgentActivityRow::ToolUse { tool_name, .. } => {
+                                        scratch.push_str("🔧 ");
+                                        scratch.push_str(tool_name);
+                                    }
+                                    AgentActivityRow::Plan {
+                                        entries, is_update, ..
+                                    } => {
+                                        let done = entries
+                                            .iter()
+                                            .filter(|e| {
+                                                e.status
+                                                    == crate::view_model::task_execution::PlanStatusVM::Completed
+                                            })
+                                            .count();
+                                        let total = entries.len();
+                                        scratch.push_str("📋 ");
+                                        scratch.push_str(if *is_update { "Updated" } else { "Plan" });
+                                        scratch.push_str(" (");
+                                        scratch.push_str(&done.to_string());
+                                        scratch.push('/');
+                                        scratch.push_str(&total.to_string());
+                                        scratch.push(')');
+                                    }
+                                }
+                                truncate_to_width(scratch.as_str(), inner.width as usize)
+                            };
+
+                            draw_text_line(
+                                frame,
+                                area,
+                                line.as_ref(),
+                                Style::default().fg(theme.text),
+                            );
                         }
                     } else {
                         // Default: show agent name + elapsed time + token counts
@@ -1264,24 +1297,53 @@ fn render_compact_task_card(
                                     .map(|a| a.model.as_str())
                                     .unwrap_or("Agent")
                             });
-                        lines.push((
-                            agent_name.to_string(),
-                            Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
-                        ));
 
-                        let now = chrono::Utc::now();
-                        let elapsed_str = card
-                            .elapsed(now)
-                            .map(format_elapsed)
-                            .unwrap_or_else(|| "—".to_string());
-                        let in_tokens = format_tokens(card.estimated_input_tokens);
-                        let out_tokens = format_tokens(card.estimated_output_tokens);
-                        let metrics_line =
-                            format!("⏱ {}  ↑{} ↓{}", elapsed_str, in_tokens, out_tokens);
-                        lines.push((
-                            metrics_line,
-                            Style::default().fg(theme.muted).add_modifier(Modifier::DIM),
-                        ));
+                        if max_lines >= 1 {
+                            let area = Rect {
+                                x: inner.x,
+                                y: inner.y.saturating_add(2),
+                                width: inner.width,
+                                height: 1,
+                            };
+                            let agent_name = truncate_to_width(agent_name, inner.width as usize);
+                            draw_text_line(
+                                frame,
+                                area,
+                                agent_name.as_ref(),
+                                Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
+                            );
+                        }
+
+                        if max_lines >= 2 {
+                            let area = Rect {
+                                x: inner.x,
+                                y: inner.y.saturating_add(3),
+                                width: inner.width,
+                                height: 1,
+                            };
+                            let now = chrono::Utc::now();
+                            let metrics_line = {
+                                let scratch = cache.scratch_line_mut();
+                                scratch.clear();
+                                scratch.push_str("⏱ ");
+                                if let Some(duration) = card.elapsed(now) {
+                                    format_elapsed_into(scratch, duration);
+                                } else {
+                                    scratch.push('—');
+                                }
+                                scratch.push_str("  ↑");
+                                format_tokens_into(scratch, card.estimated_input_tokens);
+                                scratch.push_str(" ↓");
+                                format_tokens_into(scratch, card.estimated_output_tokens);
+                                truncate_to_width(scratch.as_str(), inner.width as usize)
+                            };
+                            draw_text_line(
+                                frame,
+                                area,
+                                metrics_line.as_ref(),
+                                Style::default().fg(theme.muted).add_modifier(Modifier::DIM),
+                            );
+                        }
                     }
                 }
                 TaskCardType::Completed {
@@ -1290,33 +1352,51 @@ fn render_compact_task_card(
                 | TaskCardType::Merged {
                     delivery_indicators,
                 } => {
-                    if !delivery_indicators.is_empty() {
-                        lines.push((delivery_indicators.clone(), Style::default().fg(theme.text)));
+                    let mut row = 0usize;
+                    if !delivery_indicators.is_empty() && row < max_lines {
+                        let area = Rect {
+                            x: inner.x,
+                            y: inner.y.saturating_add(2 + row as u16),
+                            width: inner.width,
+                            height: 1,
+                        };
+                        let line = truncate_to_width(delivery_indicators, inner.width as usize);
+                        draw_text_line(frame, area, line.as_ref(), Style::default().fg(theme.text));
+                        row += 1;
                     }
-                    // Also show final metrics for completed/merged cards
-                    let now = chrono::Utc::now();
-                    let elapsed_str =
-                        card.elapsed(now).map(format_elapsed).unwrap_or_else(|| "—".to_string());
-                    let in_tokens = format_tokens(card.estimated_input_tokens);
-                    let out_tokens = format_tokens(card.estimated_output_tokens);
-                    let metrics_line = format!("⏱ {}  ↑{} ↓{}", elapsed_str, in_tokens, out_tokens);
-                    lines.push((
-                        metrics_line,
-                        Style::default().fg(theme.muted).add_modifier(Modifier::DIM),
-                    ));
-                }
-            }
 
-            for (idx, (line, style)) in lines.into_iter().take(max_lines).enumerate() {
-                frame.render_widget(
-                    Paragraph::new(truncate_to_width(&line, inner.width as usize)).style(style),
-                    Rect {
-                        x: inner.x,
-                        y: inner.y.saturating_add(2 + idx as u16),
-                        width: inner.width,
-                        height: 1,
-                    },
-                );
+                    // Also show final metrics for completed/merged cards
+                    if row < max_lines {
+                        let area = Rect {
+                            x: inner.x,
+                            y: inner.y.saturating_add(2 + row as u16),
+                            width: inner.width,
+                            height: 1,
+                        };
+                        let now = chrono::Utc::now();
+                        let metrics_line = {
+                            let scratch = cache.scratch_line_mut();
+                            scratch.clear();
+                            scratch.push_str("⏱ ");
+                            if let Some(duration) = card.elapsed(now) {
+                                format_elapsed_into(scratch, duration);
+                            } else {
+                                scratch.push('—');
+                            }
+                            scratch.push_str("  ↑");
+                            format_tokens_into(scratch, card.estimated_input_tokens);
+                            scratch.push_str(" ↓");
+                            format_tokens_into(scratch, card.estimated_output_tokens);
+                            truncate_to_width(scratch.as_str(), inner.width as usize)
+                        };
+                        draw_text_line(
+                            frame,
+                            area,
+                            metrics_line.as_ref(),
+                            Style::default().fg(theme.muted).add_modifier(Modifier::DIM),
+                        );
+                    }
+                }
             }
         }
     }
@@ -1580,9 +1660,9 @@ fn render_filter_bar(
     cache: &mut ViewCache,
     hit_registry: &mut HitTestRegistry<MouseAction>,
 ) {
-    let repo_label = "Repo: All".to_string(); // TODO: bind to view_model
-    let status_label = "Status: All".to_string(); // TODO: bind to view_model
-    let creator_label = "Creator: All".to_string(); // TODO: bind to view_model
+    let repo_label = "Repo: All"; // TODO: bind to view_model
+    let status_label = "Status: All"; // TODO: bind to view_model
+    let creator_label = "Creator: All"; // TODO: bind to view_model
 
     let is_separator_focused = matches!(
         view_model.focus_element,
@@ -1627,16 +1707,12 @@ fn render_filter_bar(
         None
     };
 
-    let (repo_w, repo_span) = build_box(
-        &repo_label,
-        active_filter == Some(FilterControl::Repository),
-    );
+    let (repo_w, repo_span) =
+        build_box(repo_label, active_filter == Some(FilterControl::Repository));
     let (status_w, status_span) =
-        build_box(&status_label, active_filter == Some(FilterControl::Status));
-    let (creator_w, creator_span) = build_box(
-        &creator_label,
-        active_filter == Some(FilterControl::Creator),
-    );
+        build_box(status_label, active_filter == Some(FilterControl::Status));
+    let (creator_w, creator_span) =
+        build_box(creator_label, active_filter == Some(FilterControl::Creator));
 
     // Calculate positions - filters are right-aligned
     // Total width includes the box contents plus the connectors (┤│││├)

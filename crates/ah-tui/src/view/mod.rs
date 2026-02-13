@@ -111,6 +111,9 @@ pub struct ViewCache {
     // Cursor management state - track focused textarea and current cursor style
     focused_textarea_rect: Option<ratatui::layout::Rect>,
     current_cursor_style: Option<crossterm::cursor::SetCursorStyle>,
+
+    // Scratch buffers used during rendering to avoid per-frame heap allocations.
+    scratch_line: String,
 }
 
 impl ViewCache {
@@ -124,6 +127,7 @@ impl ViewCache {
             space_strings: std::collections::HashMap::new(),
             focused_textarea_rect: None,
             current_cursor_style: None,
+            scratch_line: String::new(),
         }
     }
 
@@ -218,6 +222,14 @@ impl ViewCache {
             self.current_cursor_style = Some(new_style);
         }
         Ok(())
+    }
+
+    /// Get a reusable scratch buffer for one-line string assembly during rendering.
+    ///
+    /// The buffer is shared across the view layer and persists across frames, so callers
+    /// should `clear()` it before use.
+    pub fn scratch_line_mut(&mut self) -> &mut String {
+        &mut self.scratch_line
     }
 }
 

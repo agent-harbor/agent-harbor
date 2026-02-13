@@ -57,29 +57,47 @@ impl ArenaSideViewModel {
 }
 
 /// Format a duration as a human-readable string (e.g. "2m 34s", "1h 05m").
-pub fn format_elapsed(duration: chrono::Duration) -> String {
+pub fn format_elapsed_into(out: &mut String, duration: chrono::Duration) {
+    use std::fmt::Write as _;
+
     let total_secs = duration.num_seconds().max(0);
     let hours = total_secs / 3600;
     let minutes = (total_secs % 3600) / 60;
     let seconds = total_secs % 60;
     if hours > 0 {
-        format!("{}h {:02}m", hours, minutes)
+        let _ = write!(out, "{}h {:02}m", hours, minutes);
     } else if minutes > 0 {
-        format!("{}m {:02}s", minutes, seconds)
+        let _ = write!(out, "{}m {:02}s", minutes, seconds);
     } else {
-        format!("{}s", seconds)
+        let _ = write!(out, "{}s", seconds);
+    }
+}
+
+/// Format a token count with K/M suffixes for readability.
+pub fn format_elapsed(duration: chrono::Duration) -> String {
+    let mut out = String::new();
+    format_elapsed_into(&mut out, duration);
+    out
+}
+
+/// Append a token count formatted with K/M suffixes for readability to `out`.
+pub fn format_tokens_into(out: &mut String, count: u64) {
+    use std::fmt::Write as _;
+
+    if count >= 1_000_000 {
+        let _ = write!(out, "{:.1}M", count as f64 / 1_000_000.0);
+    } else if count >= 1_000 {
+        let _ = write!(out, "{:.1}K", count as f64 / 1_000.0);
+    } else {
+        let _ = write!(out, "{}", count);
     }
 }
 
 /// Format a token count with K/M suffixes for readability.
 pub fn format_tokens(count: u64) -> String {
-    if count >= 1_000_000 {
-        format!("{:.1}M", count as f64 / 1_000_000.0)
-    } else if count >= 1_000 {
-        format!("{:.1}K", count as f64 / 1_000.0)
-    } else {
-        count.to_string()
-    }
+    let mut out = String::new();
+    format_tokens_into(&mut out, count);
+    out
 }
 
 #[derive(Debug, Clone, PartialEq)]
