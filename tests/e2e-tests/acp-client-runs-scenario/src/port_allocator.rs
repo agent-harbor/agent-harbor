@@ -73,16 +73,33 @@ pub async fn allocate_port() -> Result<u16> {
 /// This is useful when a test needs multiple ports (e.g., for multiple
 /// proxy instances).
 ///
+/// All listeners are held open until every port is allocated, preventing
+/// the OS from reusing a recently-freed port for a subsequent allocation.
+///
 /// # Arguments
 /// * `count` - Number of ports to allocate
 ///
 /// # Returns
 /// A vector of available port numbers.
 pub async fn allocate_ports(count: usize) -> Result<Vec<u16>> {
-    let mut ports = Vec::with_capacity(count);
+    // Hold all listeners open simultaneously so the OS cannot reassign a
+    // port that was already allocated in this batch.
+    let mut listeners = Vec::with_capacity(count);
     for _ in 0..count {
-        ports.push(allocate_port().await?);
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .context("Failed to bind to port 0 for port allocation")?;
+        listeners.push(listener);
     }
+
+    let ports = listeners
+        .iter()
+        .map(|l| l.local_addr().map(|a| a.port()).context("Failed to get local address"))
+        .collect::<Result<Vec<_>>>()?;
+
+    // Drop all listeners at once, releasing all ports together
+    drop(listeners);
+
     Ok(ports)
 }
 
@@ -122,6 +139,27 @@ mod tests {
         sorted.sort();
         sorted.dedup();
         assert_eq!(sorted.len(), 5, "All ports should be unique");
+    }
+
+    /// Regression: allocate_ports must return distinct ports even when the
+    /// OS would recycle the same ephemeral port if listeners were released
+    /// one-by-one. The fix holds all listeners open until every port has
+    /// been assigned, guaranteeing uniqueness within a single batch.
+    #[tokio::test]
+    async fn test_allocate_ports_uniqueness_stress() {
+        // 50 ports is well above the typical duplicate window observed in
+        // the original (sequential-drop) implementation.
+        let ports = allocate_ports(50).await.expect("Should allocate 50 ports");
+        assert_eq!(ports.len(), 50);
+
+        let unique: std::collections::HashSet<u16> = ports.iter().copied().collect();
+        assert_eq!(
+            unique.len(),
+            50,
+            "All 50 ports must be unique; got {} unique out of {:?}",
+            unique.len(),
+            ports
+        );
     }
 
     /// Tests is_port_available returns correct state before/after binding.

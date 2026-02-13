@@ -8406,6 +8406,14 @@ impl ViewModel {
             return false;
         }
 
+        // Acquire the Tokio runtime handle *before* mutating card state.
+        // If no runtime is available (e.g. in synchronous fuzz/proptest
+        // harnesses), skip this save attempt — the timer stays set and
+        // the save will be retried on a subsequent tick.
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return false;
+        };
+
         let request_id = self.save_request_counter;
         self.save_request_counter = self.save_request_counter.wrapping_add(1);
 
@@ -8430,11 +8438,6 @@ impl ViewModel {
         if update_footer_needed {
             self.update_footer();
         }
-
-        let handle = tokio::runtime::Handle::try_current().expect(
-            "Draft auto-save requires an active Tokio runtime; \
-             ensure ViewModel operations run inside a Tokio executor",
-        );
         let tx = self.ui_tx.clone();
         let task_manager = Arc::clone(&self.task_manager);
         let payload_clone = payload.clone();
