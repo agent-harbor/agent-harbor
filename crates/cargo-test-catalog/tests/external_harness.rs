@@ -82,6 +82,115 @@ use cargo_test_catalog::yaml::discovery::{DiscoveryConfig, discover_yaml_tests};
 /// easy filtering with nextest expressions like `test(ext::)`.
 const EXTERNAL_TEST_PREFIX: &str = "ext::";
 
+fn command_exists(binary: &str) -> bool {
+    std::process::Command::new(binary)
+        .arg("--version")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+fn current_platform_tag() -> &'static str {
+    if cfg!(target_os = "linux") {
+        "linux"
+    } else if cfg!(target_os = "macos") {
+        "macos"
+    } else if cfg!(target_os = "windows") {
+        "windows"
+    } else {
+        "unknown"
+    }
+}
+
+fn agentfs_daemon_socket_exists() -> bool {
+    use std::path::Path;
+
+    // Keep this logic aligned with:
+    // crates/ah-fs-snapshots-daemon/src/client.rs:get_default_socket_path
+    if let Ok(socket_path) = std::env::var("AH_FS_SNAPSHOTS_DAEMON_SOCKET") {
+        return Path::new(&socket_path).exists();
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(home) = std::env::var("HOME") {
+            let candidate = PathBuf::from(home)
+                .join("Library")
+                .join("Caches")
+                .join("agent-harbor")
+                .join("run")
+                .join("agentfsd")
+                .join("ah-fs-snapshots-daemon");
+            if candidate.exists() {
+                return true;
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(runtime_dir) = std::env::var("XDG_RUNTIME_DIR") {
+            let candidate =
+                PathBuf::from(runtime_dir).join("agentfsd").join("ah-fs-snapshots-daemon");
+            if candidate.exists() {
+                return true;
+            }
+        }
+    }
+
+    Path::new("/tmp/agent-harbor/ah-fs-snapshots-daemon").exists()
+}
+
+fn missing_requirements(test: &ExternalTestDefinition) -> Vec<String> {
+    let mut missing = Vec::new();
+
+    if let Some(ref platform) = test.platform {
+        let normalized = platform.trim().to_ascii_lowercase();
+        if !normalized.is_empty() && normalized != current_platform_tag() {
+            missing.push(format!(
+                "platform={} (current platform is {})",
+                normalized,
+                current_platform_tag()
+            ));
+        }
+    }
+
+    for req in &test.requires {
+        match req.as_str() {
+            "agentfs-daemon" => {
+                if !agentfs_daemon_socket_exists() {
+                    missing.push(format!(
+                        "{req} (socket missing; start with: just start-ah-fs-snapshots-daemon)"
+                    ));
+                }
+            }
+            "git" => {
+                if !command_exists("git") {
+                    missing.push(format!("{req} (git not found in PATH)"));
+                }
+            }
+            "zfs" => {
+                if !command_exists("zfs") {
+                    missing.push(format!("{req} (zfs not found in PATH)"));
+                } else if !agentfs_daemon_socket_exists() {
+                    missing.push(format!(
+                        "{req} (daemon socket missing; start with: just start-ah-fs-snapshots-daemon)"
+                    ));
+                }
+            }
+            other => {
+                // Safer default: unknown requirements are treated as missing so they don't
+                // fail unexpectedly on developer machines until the runner supports them.
+                missing.push(format!("{other} (unsupported requirement)"));
+            }
+        }
+    }
+
+    missing
+}
+
 /// Create a libtest-mimic Trial from an external test definition.
 ///
 /// This function converts a YAML test definition into a Trial that can be run by
@@ -100,156 +209,25 @@ const EXTERNAL_TEST_PREFIX: &str = "ext::";
 ///
 /// A Trial configured with the test name and a stub execution function.
 fn create_trial(test: ExternalTestDefinition, cwd_override: Option<PathBuf>) -> Trial {
-    fn current_platform_tag() -> &'static str {
-        if cfg!(target_os = "linux") {
-            "linux"
-        } else if cfg!(target_os = "macos") {
-            "macos"
-        } else if cfg!(target_os = "windows") {
-            "windows"
-        } else {
-            "unknown"
-        }
-    }
-
-    fn agentfs_daemon_socket_exists() -> bool {
-        use std::path::Path;
-
-        // Keep this logic aligned with:
-        // crates/ah-fs-snapshots-daemon/src/client.rs:get_default_socket_path
-        if let Ok(socket_path) = std::env::var("AH_FS_SNAPSHOTS_DAEMON_SOCKET") {
-            return Path::new(&socket_path).exists();
-        }
-
-        #[cfg(target_os = "macos")]
-        {
-            if let Ok(home) = std::env::var("HOME") {
-                let candidate = PathBuf::from(home)
-                    .join("Library")
-                    .join("Caches")
-                    .join("agent-harbor")
-                    .join("run")
-                    .join("agentfsd")
-                    .join("ah-fs-snapshots-daemon");
-                if candidate.exists() {
-                    return true;
-                }
-            }
-        }
-
-        #[cfg(target_os = "linux")]
-        {
-            if let Ok(runtime_dir) = std::env::var("XDG_RUNTIME_DIR") {
-                let candidate =
-                    PathBuf::from(runtime_dir).join("agentfsd").join("ah-fs-snapshots-daemon");
-                if candidate.exists() {
-                    return true;
-                }
-            }
-        }
-
-        Path::new("/tmp/agent-harbor/ah-fs-snapshots-daemon").exists()
-    }
-
-    /// Check whether the current process has the ability to call chroot(2).
-    ///
-    /// The AgentFS sandbox relies on chroot for filesystem isolation. This
-    /// requires either running as root (uid 0) or having the
-    /// CAP_SYS_CHROOT Linux capability set on the process.
-    ///
-    /// We check the effective UID via /proc/self/status on Linux and
-    /// the `id -u` command on other Unix systems.
-    fn has_chroot_capability() -> bool {
-        // On Linux, check both euid and CAP_SYS_CHROOT via /proc/self/status.
-        #[cfg(target_os = "linux")]
-        {
-            if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
-                for line in status.lines() {
-                    // Check effective UID — root (0) always has chroot.
-                    if let Some(uid_str) = line.strip_prefix("Uid:\t") {
-                        // Format: real effective saved filesystem (tab-separated)
-                        let fields: Vec<&str> = uid_str.split_whitespace().collect();
-                        if let Some(euid) = fields.get(1) {
-                            if *euid == "0" {
-                                return true;
-                            }
-                        }
-                    }
-                    // Check capability bitmask — CAP_SYS_CHROOT is bit 18.
-                    if let Some(hex) = line.strip_prefix("CapEff:\t") {
-                        if let Ok(caps) = u64::from_str_radix(hex.trim(), 16) {
-                            const CAP_SYS_CHROOT: u64 = 1 << 18;
-                            if caps & CAP_SYS_CHROOT != 0 {
-                                return true;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // Fallback for non-Linux Unix: check `id -u`.
-        #[cfg(unix)]
-        {
-            if let Ok(output) = std::process::Command::new("id").arg("-u").output() {
-                if let Ok(uid) = String::from_utf8_lossy(&output.stdout).trim().parse::<u32>() {
-                    return uid == 0;
-                }
-            }
-        }
-
-        false
-    }
-
     // Use ext:: prefix for consistent naming and filtering
     let test_name = format!("{}{}", EXTERNAL_TEST_PREFIX, test.id);
+
+    let missing_reqs = missing_requirements(&test);
+    let ignore_reason = (!missing_reqs.is_empty())
+        .then(|| format!("missing requirements: {}", missing_reqs.join(", ")));
 
     // Clone the test for use in the closure
     let test_clone = test;
     let test_name_for_closure = test_name.clone();
 
-    // Mark tests as ignored when the current platform does not match the
-    // YAML-defined platform constraint.
-    let mut ignore_reason: Option<String> = None;
-    if let Some(ref platform) = test_clone.platform {
-        let normalized = platform.trim().to_ascii_lowercase();
-        if !normalized.is_empty() && normalized != current_platform_tag() {
-            ignore_reason = Some(format!(
-                "platform mismatch (required={}, current={})",
-                normalized,
-                current_platform_tag()
-            ));
-        }
-    }
-
-    // Mark tests as ignored when required runtime infrastructure is not present.
-    if ignore_reason.is_none() {
-        for req in &test_clone.requires {
-            match req.trim().to_ascii_lowercase().as_str() {
-                "agentfs-daemon" => {
-                    if !agentfs_daemon_socket_exists() {
-                        ignore_reason = Some("missing agentfs-daemon".to_string());
-                        break;
-                    }
-                }
-                "chroot" => {
-                    if !has_chroot_capability() {
-                        ignore_reason = Some(
-                            "chroot not available (requires root or CAP_SYS_CHROOT)".to_string(),
-                        );
-                        break;
-                    }
-                }
-                _ => {
-                    // Unknown requirements are treated as satisfied for now.
-                    // This keeps the harness backwards-compatible while we
-                    // incrementally add checks for known requirements.
-                }
-            }
-        }
-    }
-
     let mut trial = Trial::test(test_name, move || {
+        let missing_reqs = missing_requirements(&test_clone);
+        if !missing_reqs.is_empty() {
+            return Err(Failed::from(format!(
+                "Missing requirements: {}",
+                missing_reqs.join(", ")
+            )));
+        }
         // Check if this test should be skipped in CI.
         //
         // When `skip_in_ci` is set and the CI environment variable is present,
