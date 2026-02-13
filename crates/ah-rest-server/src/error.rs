@@ -49,6 +49,9 @@ pub enum ServerError {
 
     #[error("Not implemented: {0}")]
     NotImplemented(String),
+
+    #[error("Fleet requirements cannot be satisfied")]
+    FleetRequirementsUnmet(ah_rest_api_contract::FleetRequirementsError),
 }
 
 impl ServerError {
@@ -132,6 +135,33 @@ impl ServerError {
                 detail: format!("Feature '{}' is not yet implemented", feature),
                 errors: Default::default(),
             },
+            ServerError::FleetRequirementsUnmet(fleet_err) => {
+                // Format the unmet requirements as a human-readable message
+                let mut detail_parts = Vec::new();
+                for unmet in &fleet_err.unmet {
+                    detail_parts.push(format!("{}: {}", unmet.requirement, unmet.reason));
+                }
+                if !fleet_err.unavailable_hosts.is_empty() {
+                    detail_parts.push(format!(
+                        "Unavailable hosts: {}",
+                        fleet_err.unavailable_hosts.join(", ")
+                    ));
+                }
+                let detail = if detail_parts.is_empty() {
+                    "Fleet requirements cannot be satisfied".to_string()
+                } else {
+                    detail_parts.join("; ")
+                };
+
+                ProblemDetails {
+                    problem_type: "https://docs.example.com/errors/fleet-requirements-unmet"
+                        .to_string(),
+                    title: "Fleet Requirements Unmet".to_string(),
+                    status: Some(StatusCode::CONFLICT.as_u16()),
+                    detail,
+                    errors: Default::default(),
+                }
+            }
         }
     }
 }

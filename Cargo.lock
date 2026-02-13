@@ -1477,6 +1477,8 @@ dependencies = [
  "chrono",
  "ethereum_ssz",
  "ethereum_ssz_derive",
+ "jsonschema 0.29.1",
+ "schemars 0.8.22",
  "serde",
  "serde_json",
  "thiserror 1.0.69",

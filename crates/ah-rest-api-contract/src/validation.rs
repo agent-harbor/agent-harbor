@@ -163,6 +163,7 @@ mod tests {
             task_executor: None, // Uses default (native for API)
             labels: Default::default(),
             webhooks: vec![],
+            fleet: None, // No fleet configuration
         };
 
         assert!(validate_create_task_request(&request).is_ok());
@@ -208,6 +209,7 @@ mod tests {
             task_executor: None, // Uses default (native for API)
             labels: Default::default(),
             webhooks: vec![],
+            fleet: None,
         };
 
         assert!(validate_create_task_request(&request).is_err());
@@ -302,6 +304,7 @@ mod tests {
             task_executor: None, // Uses default (native for API)
             labels: Default::default(),
             webhooks: vec![],
+            fleet: None,
         };
 
         let json = serde_json::to_string(&original).unwrap();
@@ -585,6 +588,7 @@ mod tests {
             task_executor: Some(TaskExecutorRequest::agent_harbor_with_electron()),
             labels: Default::default(),
             webhooks: vec![],
+            fleet: None,
         };
 
         assert!(validate_create_task_request(&request).is_ok());
