@@ -829,10 +829,19 @@ dependencies = [
 name = "ah-command-trace-server"
 version = "0.2.0"
 dependencies = [
+ "ah-background-proc",
  "ah-command-trace-proto",
+ "ah-hang-diag",
  "ah-ipc",
+ "ah-loop-detector",
+ "ah-output-guard",
+ "ah-proc-contain",
+ "ah-proc-inspect",
+ "ah-stall-detector",
  "ethereum_ssz",
  "futures",
+ "serde",
+ "serde_json",
  "tempfile",
  "thiserror 1.0.69",
  "tokio",

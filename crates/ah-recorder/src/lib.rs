@@ -15,6 +15,7 @@ pub mod ipc;
 #[cfg(windows)]
 #[path = "ipc_windows.rs"]
 pub mod ipc;
+pub mod non_interactive;
 #[cfg(unix)]
 pub mod passthrough_recorder;
 #[cfg(windows)]
@@ -68,6 +69,12 @@ pub use terminal_state::{
     ColumnIndex, InMemoryLineIndex, LineIndex, ScreenLineIndex, TermFeatures, TerminalState,
 };
 pub use writer::{AhrWriter, WriterConfig, now_ns};
+
+// Non-interactive environment detection
+pub use non_interactive::{
+    NonInteractiveInfo, get_auto_flags, get_command_auto_flags, get_git_auto_flags,
+    is_non_interactive, non_interactive_reason,
+};
 
 pub mod ahr_events;
 pub mod reader;

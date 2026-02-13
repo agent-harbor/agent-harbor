@@ -1,0 +1,647 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! SSE (Server-Sent Events) for the anti-halting system.
+//!
+//! This module provides [`AntiHaltingEvent`] and the [`EventEmitter`] trait
+//! for emitting real-time updates about anti-halting system activity.
+//! These events can be consumed by monitoring dashboards, logging systems,
+//! or other interested parties.
+//!
+//! # Event Types
+//!
+//! The system emits several types of events:
+//!
+//! - **DiagnosticStarted**: A diagnostic process has begun for a PID
+//! - **DiagnosticComplete**: Diagnosis finished with a classification
+//! - **TimeoutExtended**: Process timeout was extended due to progress
+//! - **OutputTruncated**: Output exceeded limits and was truncated
+//! - **FeedbackGenerated**: Feedback was generated for the agent
+//! - **ProcessTerminated**: A monitored process was terminated
+//! - **LoopDetected**: A command loop pattern was detected
+//! - **StallDetected**: An agent stall pattern was detected
+//!
+//! # Usage
+//!
+//! ```ignore
+//! use ah_command_trace_server::anti_halting::{AntiHaltingEvent, EventEmitter};
+//! use ah_command_trace_server::anti_halting::events::ChannelEventEmitter;
+//! use tokio::sync::mpsc;
+//!
+//! // Create a channel-based emitter
+//! let (tx, mut rx) = mpsc::channel(100);
+//! let emitter = ChannelEventEmitter::new(tx);
+//!
+//! // Emit an event using the constructor helper
+//! emitter.emit(AntiHaltingEvent::diagnostic_started(12345, 1));
+//!
+//! // Receive events elsewhere
+//! // while let Some(event) = rx.recv().await { ... }
+//! ```
+
+use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+use tokio::sync::mpsc;
+
+/// Events emitted by the anti-halting system.
+///
+/// These events provide real-time visibility into the system's activity
+/// and can be used for monitoring, logging, or triggering external actions.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum AntiHaltingEvent {
+    /// A diagnostic process has started for a PID.
+    ///
+    /// This event is emitted when the system begins investigating
+    /// a potentially stuck process.
+    DiagnosticStarted {
+        /// Process ID being diagnosed.
+        pid: u32,
+        /// Diagnostic level (0 = quick, 1 = detailed, 2 = stack, 3 = network).
+        level: u8,
+        /// Unix timestamp of the event.
+        #[serde(default = "current_timestamp")]
+        timestamp_secs: u64,
+    },
+
+    /// Diagnostic analysis completed with a classification.
+    ///
+    /// This event is emitted when diagnosis finishes, providing
+    /// the determined category and confidence level.
+    DiagnosticComplete {
+        /// Process ID that was diagnosed.
+        pid: u32,
+        /// Classification category (e.g., "Interactive", "Network", "BusyLoop").
+        category: String,
+        /// Confidence level (0.0 to 1.0).
+        confidence: f32,
+        /// Whether intervention is required.
+        requires_intervention: bool,
+        /// Unix timestamp of the event.
+        #[serde(default = "current_timestamp")]
+        timestamp_secs: u64,
+    },
+
+    /// Process timeout was extended due to detected progress.
+    ///
+    /// This event indicates that the system detected forward progress
+    /// (CPU usage, I/O, output) and extended the timeout accordingly.
+    TimeoutExtended {
+        /// Process ID whose timeout was extended.
+        pid: u32,
+        /// Reason for the extension.
+        reason: String,
+        /// New deadline (Unix timestamp in seconds).
+        new_deadline_secs: u64,
+        /// Number of times timeout has been extended for this process.
+        extension_count: u32,
+        /// Unix timestamp of the event.
+        #[serde(default = "current_timestamp")]
+        timestamp_secs: u64,
+    },
+
+    /// Output was truncated due to exceeding limits.
+    ///
+    /// This event is emitted when command output exceeds the configured
+    /// limits and is being truncated.
+    OutputTruncated {
+        /// Process ID whose output was truncated.
+        pid: u32,
+        /// Number of lines dropped.
+        lines_dropped: usize,
+        /// Total bytes processed.
+        total_bytes: usize,
+        /// Path to the file containing full output, if any.
+        redirect_path: Option<String>,
+        /// Unix timestamp of the event.
+        #[serde(default = "current_timestamp")]
+        timestamp_secs: u64,
+    },
+
+    /// Agent feedback was generated.
+    ///
+    /// This event is emitted whenever feedback is generated for
+    /// injection into the agent's context.
+    FeedbackGenerated {
+        /// The feedback kind (e.g., "stuck_process", "loop_detected").
+        feedback_kind: String,
+        /// Summary of the feedback message.
+        summary: String,
+        /// Whether the feedback requires agent action.
+        requires_action: bool,
+        /// Unix timestamp of the event.
+        #[serde(default = "current_timestamp")]
+        timestamp_secs: u64,
+    },
+
+    /// A monitored process was terminated.
+    ///
+    /// This event is emitted when the anti-halting system terminates
+    /// a process due to a detected hang or other issue.
+    ProcessTerminated {
+        /// Process ID that was terminated.
+        pid: u32,
+        /// Reason for termination.
+        reason: String,
+        /// Signal used (e.g., 9 for SIGKILL, 15 for SIGTERM).
+        signal: Option<i32>,
+        /// Unix timestamp of the event.
+        #[serde(default = "current_timestamp")]
+        timestamp_secs: u64,
+    },
+
+    /// A command loop pattern was detected.
+    ///
+    /// This event is emitted when the loop detector identifies
+    /// a repetitive command pattern.
+    LoopDetected {
+        /// The detected pattern type (e.g., "command_loop", "oscillation").
+        pattern_type: String,
+        /// Number of repetitions detected.
+        repetition_count: usize,
+        /// The repeated command or pattern.
+        pattern: String,
+        /// Unix timestamp of the event.
+        #[serde(default = "current_timestamp")]
+        timestamp_secs: u64,
+    },
+
+    /// An agent stall pattern was detected.
+    ///
+    /// This event is emitted when the stall detector identifies
+    /// a problematic thinking pattern.
+    StallDetected {
+        /// The detected stall type (e.g., "analysis_paralysis", "research_loop").
+        stall_type: String,
+        /// Duration of the stall in seconds.
+        duration_secs: u64,
+        /// Unix timestamp of the event.
+        #[serde(default = "current_timestamp")]
+        timestamp_secs: u64,
+    },
+
+    /// Progress monitoring started for a process.
+    ProgressMonitoringStarted {
+        /// Process ID being monitored.
+        pid: u32,
+        /// Configured timeout in seconds.
+        timeout_secs: u64,
+        /// Unix timestamp of the event.
+        #[serde(default = "current_timestamp")]
+        timestamp_secs: u64,
+    },
+
+    /// Progress monitoring stopped for a process.
+    ProgressMonitoringStopped {
+        /// Process ID that was being monitored.
+        pid: u32,
+        /// Reason monitoring stopped.
+        reason: String,
+        /// Unix timestamp of the event.
+        #[serde(default = "current_timestamp")]
+        timestamp_secs: u64,
+    },
+}
+
+impl AntiHaltingEvent {
+    /// Returns the event type as a string.
+    #[must_use]
+    pub fn event_type(&self) -> &'static str {
+        match self {
+            Self::DiagnosticStarted { .. } => "diagnostic_started",
+            Self::DiagnosticComplete { .. } => "diagnostic_complete",
+            Self::TimeoutExtended { .. } => "timeout_extended",
+            Self::OutputTruncated { .. } => "output_truncated",
+            Self::FeedbackGenerated { .. } => "feedback_generated",
+            Self::ProcessTerminated { .. } => "process_terminated",
+            Self::LoopDetected { .. } => "loop_detected",
+            Self::StallDetected { .. } => "stall_detected",
+            Self::ProgressMonitoringStarted { .. } => "progress_monitoring_started",
+            Self::ProgressMonitoringStopped { .. } => "progress_monitoring_stopped",
+        }
+    }
+
+    /// Returns the PID associated with this event, if any.
+    #[must_use]
+    pub fn pid(&self) -> Option<u32> {
+        match self {
+            Self::DiagnosticStarted { pid, .. }
+            | Self::DiagnosticComplete { pid, .. }
+            | Self::TimeoutExtended { pid, .. }
+            | Self::OutputTruncated { pid, .. }
+            | Self::ProcessTerminated { pid, .. }
+            | Self::ProgressMonitoringStarted { pid, .. }
+            | Self::ProgressMonitoringStopped { pid, .. } => Some(*pid),
+            Self::FeedbackGenerated { .. }
+            | Self::LoopDetected { .. }
+            | Self::StallDetected { .. } => None,
+        }
+    }
+
+    /// Returns the timestamp of this event.
+    #[must_use]
+    pub fn timestamp(&self) -> u64 {
+        match self {
+            Self::DiagnosticStarted { timestamp_secs, .. }
+            | Self::DiagnosticComplete { timestamp_secs, .. }
+            | Self::TimeoutExtended { timestamp_secs, .. }
+            | Self::OutputTruncated { timestamp_secs, .. }
+            | Self::FeedbackGenerated { timestamp_secs, .. }
+            | Self::ProcessTerminated { timestamp_secs, .. }
+            | Self::LoopDetected { timestamp_secs, .. }
+            | Self::StallDetected { timestamp_secs, .. }
+            | Self::ProgressMonitoringStarted { timestamp_secs, .. }
+            | Self::ProgressMonitoringStopped { timestamp_secs, .. } => *timestamp_secs,
+        }
+    }
+
+    /// Formats this event as a Server-Sent Event (SSE) message.
+    ///
+    /// The format follows the SSE specification:
+    /// ```text
+    /// event: <event_type>
+    /// data: <json_payload>
+    ///
+    /// ```
+    #[must_use]
+    pub fn to_sse_message(&self) -> String {
+        let json = serde_json::to_string(self).unwrap_or_else(|_| "{}".to_string());
+        format!("event: {}\ndata: {}\n\n", self.event_type(), json)
+    }
+}
+
+/// Trait for emitting anti-halting events.
+///
+/// Implementations of this trait can send events to various destinations
+/// (channels, logging systems, external APIs, etc.).
+pub trait EventEmitter: Send + Sync {
+    /// Emits an event.
+    ///
+    /// This method should be non-blocking. If the destination is full
+    /// or unavailable, the event may be dropped.
+    fn emit(&self, event: AntiHaltingEvent);
+
+    /// Returns true if the emitter is still active.
+    ///
+    /// Returns false if the receiver has been dropped or the emitter
+    /// has been shut down.
+    fn is_active(&self) -> bool;
+}
+
+/// A no-op event emitter that discards all events.
+///
+/// Useful for testing or when event emission is disabled.
+#[derive(Debug, Clone, Default)]
+pub struct NoOpEventEmitter;
+
+impl EventEmitter for NoOpEventEmitter {
+    fn emit(&self, _event: AntiHaltingEvent) {
+        // Intentionally do nothing
+    }
+
+    fn is_active(&self) -> bool {
+        true
+    }
+}
+
+/// An event emitter that sends events to a tokio mpsc channel.
+///
+/// This is the primary production implementation for async event handling.
+#[derive(Debug, Clone)]
+pub struct ChannelEventEmitter {
+    sender: mpsc::Sender<AntiHaltingEvent>,
+}
+
+impl ChannelEventEmitter {
+    /// Creates a new channel-based event emitter.
+    #[must_use]
+    pub fn new(sender: mpsc::Sender<AntiHaltingEvent>) -> Self {
+        Self { sender }
+    }
+
+    /// Creates a new channel-based event emitter wrapped in an Arc.
+    #[must_use]
+    pub fn new_arc(sender: mpsc::Sender<AntiHaltingEvent>) -> Arc<Self> {
+        Arc::new(Self::new(sender))
+    }
+}
+
+impl EventEmitter for ChannelEventEmitter {
+    fn emit(&self, event: AntiHaltingEvent) {
+        // Use try_send to avoid blocking
+        let _ = self.sender.try_send(event);
+    }
+
+    fn is_active(&self) -> bool {
+        !self.sender.is_closed()
+    }
+}
+
+/// An event emitter that logs events using tracing.
+///
+/// Useful for debugging or when a simple logging destination is desired.
+#[derive(Debug, Clone, Default)]
+pub struct LoggingEventEmitter;
+
+impl EventEmitter for LoggingEventEmitter {
+    fn emit(&self, event: AntiHaltingEvent) {
+        tracing::info!(
+            event_type = event.event_type(),
+            pid = ?event.pid(),
+            "Anti-halting event: {:?}",
+            event
+        );
+    }
+
+    fn is_active(&self) -> bool {
+        true
+    }
+}
+
+/// An event emitter that broadcasts to multiple underlying emitters.
+///
+/// Useful when events need to be sent to multiple destinations.
+pub struct BroadcastEventEmitter {
+    emitters: Vec<Arc<dyn EventEmitter>>,
+}
+
+impl BroadcastEventEmitter {
+    /// Creates a new broadcast emitter with the given underlying emitters.
+    #[must_use]
+    pub fn new(emitters: Vec<Arc<dyn EventEmitter>>) -> Self {
+        Self { emitters }
+    }
+
+    /// Adds an emitter to the broadcast list.
+    pub fn add_emitter(&mut self, emitter: Arc<dyn EventEmitter>) {
+        self.emitters.push(emitter);
+    }
+}
+
+impl EventEmitter for BroadcastEventEmitter {
+    fn emit(&self, event: AntiHaltingEvent) {
+        for emitter in &self.emitters {
+            emitter.emit(event.clone());
+        }
+    }
+
+    fn is_active(&self) -> bool {
+        self.emitters.iter().any(|e| e.is_active())
+    }
+}
+
+impl std::fmt::Debug for BroadcastEventEmitter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BroadcastEventEmitter")
+            .field("emitter_count", &self.emitters.len())
+            .finish()
+    }
+}
+
+/// Returns the current Unix timestamp in seconds.
+fn current_timestamp() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Helper functions for creating events with current timestamp.
+impl AntiHaltingEvent {
+    /// Creates a DiagnosticStarted event.
+    #[must_use]
+    pub fn diagnostic_started(pid: u32, level: u8) -> Self {
+        Self::DiagnosticStarted {
+            pid,
+            level,
+            timestamp_secs: current_timestamp(),
+        }
+    }
+
+    /// Creates a DiagnosticComplete event.
+    #[must_use]
+    pub fn diagnostic_complete(
+        pid: u32,
+        category: impl Into<String>,
+        confidence: f32,
+        requires_intervention: bool,
+    ) -> Self {
+        Self::DiagnosticComplete {
+            pid,
+            category: category.into(),
+            confidence,
+            requires_intervention,
+            timestamp_secs: current_timestamp(),
+        }
+    }
+
+    /// Creates a TimeoutExtended event.
+    #[must_use]
+    pub fn timeout_extended(
+        pid: u32,
+        reason: impl Into<String>,
+        new_deadline_secs: u64,
+        extension_count: u32,
+    ) -> Self {
+        Self::TimeoutExtended {
+            pid,
+            reason: reason.into(),
+            new_deadline_secs,
+            extension_count,
+            timestamp_secs: current_timestamp(),
+        }
+    }
+
+    /// Creates an OutputTruncated event.
+    #[must_use]
+    pub fn output_truncated(
+        pid: u32,
+        lines_dropped: usize,
+        total_bytes: usize,
+        redirect_path: Option<String>,
+    ) -> Self {
+        Self::OutputTruncated {
+            pid,
+            lines_dropped,
+            total_bytes,
+            redirect_path,
+            timestamp_secs: current_timestamp(),
+        }
+    }
+
+    /// Creates a FeedbackGenerated event.
+    #[must_use]
+    pub fn feedback_generated(
+        feedback_kind: impl Into<String>,
+        summary: impl Into<String>,
+        requires_action: bool,
+    ) -> Self {
+        Self::FeedbackGenerated {
+            feedback_kind: feedback_kind.into(),
+            summary: summary.into(),
+            requires_action,
+            timestamp_secs: current_timestamp(),
+        }
+    }
+
+    /// Creates a ProcessTerminated event.
+    #[must_use]
+    pub fn process_terminated(pid: u32, reason: impl Into<String>, signal: Option<i32>) -> Self {
+        Self::ProcessTerminated {
+            pid,
+            reason: reason.into(),
+            signal,
+            timestamp_secs: current_timestamp(),
+        }
+    }
+
+    /// Creates a LoopDetected event.
+    #[must_use]
+    pub fn loop_detected(
+        pattern_type: impl Into<String>,
+        repetition_count: usize,
+        pattern: impl Into<String>,
+    ) -> Self {
+        Self::LoopDetected {
+            pattern_type: pattern_type.into(),
+            repetition_count,
+            pattern: pattern.into(),
+            timestamp_secs: current_timestamp(),
+        }
+    }
+
+    /// Creates a StallDetected event.
+    #[must_use]
+    pub fn stall_detected(stall_type: impl Into<String>, duration_secs: u64) -> Self {
+        Self::StallDetected {
+            stall_type: stall_type.into(),
+            duration_secs,
+            timestamp_secs: current_timestamp(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_event_type() {
+        let event = AntiHaltingEvent::diagnostic_started(123, 1);
+        assert_eq!(event.event_type(), "diagnostic_started");
+
+        let event = AntiHaltingEvent::timeout_extended(123, "progress detected", 1000, 1);
+        assert_eq!(event.event_type(), "timeout_extended");
+    }
+
+    #[test]
+    fn test_event_pid() {
+        let event = AntiHaltingEvent::diagnostic_started(123, 1);
+        assert_eq!(event.pid(), Some(123));
+
+        let event = AntiHaltingEvent::loop_detected("command_loop", 5, "git status");
+        assert_eq!(event.pid(), None);
+    }
+
+    #[test]
+    fn test_event_timestamp() {
+        let before = current_timestamp();
+        let event = AntiHaltingEvent::diagnostic_started(123, 1);
+        let after = current_timestamp();
+
+        assert!(event.timestamp() >= before);
+        assert!(event.timestamp() <= after);
+    }
+
+    #[test]
+    fn test_event_serialization() {
+        let event = AntiHaltingEvent::diagnostic_complete(123, "Interactive", 0.95, true);
+
+        let json = serde_json::to_string(&event);
+        assert!(json.is_ok());
+
+        let json_str = json.unwrap_or_default();
+        assert!(json_str.contains("\"type\":\"diagnostic_complete\""));
+        assert!(json_str.contains("\"pid\":123"));
+        assert!(json_str.contains("\"category\":\"Interactive\""));
+    }
+
+    #[test]
+    fn test_sse_message_format() {
+        let event = AntiHaltingEvent::feedback_generated("stuck_process", "Process stuck", true);
+
+        let sse = event.to_sse_message();
+
+        assert!(sse.starts_with("event: feedback_generated\ndata: "));
+        assert!(sse.ends_with("\n\n"));
+    }
+
+    #[test]
+    fn test_noop_emitter() {
+        let emitter = NoOpEventEmitter;
+        assert!(emitter.is_active());
+        emitter.emit(AntiHaltingEvent::diagnostic_started(123, 1));
+        // Should not panic or do anything
+    }
+
+    #[test]
+    fn test_channel_emitter() {
+        let (tx, mut rx) = mpsc::channel(10);
+        let emitter = ChannelEventEmitter::new(tx);
+
+        assert!(emitter.is_active());
+
+        emitter.emit(AntiHaltingEvent::diagnostic_started(123, 1));
+
+        let received = rx.try_recv();
+        assert!(received.is_ok());
+        assert_eq!(received.map(|e| e.pid()), Ok(Some(123)));
+    }
+
+    #[test]
+    fn test_channel_emitter_inactive_when_closed() {
+        let (tx, rx) = mpsc::channel::<AntiHaltingEvent>(10);
+        let emitter = ChannelEventEmitter::new(tx);
+
+        drop(rx);
+
+        assert!(!emitter.is_active());
+    }
+
+    #[test]
+    fn test_broadcast_emitter() {
+        let (tx1, mut rx1) = mpsc::channel(10);
+        let (tx2, mut rx2) = mpsc::channel(10);
+
+        let emitter1: Arc<dyn EventEmitter> = Arc::new(ChannelEventEmitter::new(tx1));
+        let emitter2: Arc<dyn EventEmitter> = Arc::new(ChannelEventEmitter::new(tx2));
+
+        let broadcast = BroadcastEventEmitter::new(vec![emitter1, emitter2]);
+        assert!(broadcast.is_active());
+
+        broadcast.emit(AntiHaltingEvent::diagnostic_started(123, 1));
+
+        assert!(rx1.try_recv().is_ok());
+        assert!(rx2.try_recv().is_ok());
+    }
+
+    #[test]
+    fn test_event_creation_helpers() {
+        let _ = AntiHaltingEvent::diagnostic_started(123, 0);
+        let _ = AntiHaltingEvent::diagnostic_complete(123, "Network", 0.8, false);
+        let _ = AntiHaltingEvent::timeout_extended(123, "I/O activity detected", 2000, 3);
+        let _ = AntiHaltingEvent::output_truncated(123, 5000, 1000000, Some("/tmp/out.log".into()));
+        let _ = AntiHaltingEvent::feedback_generated("loop_detected", "Detected loop", true);
+        let _ = AntiHaltingEvent::process_terminated(123, "No progress", Some(9));
+        let _ = AntiHaltingEvent::loop_detected("command_loop", 5, "git status");
+        let _ = AntiHaltingEvent::stall_detected("analysis_paralysis", 300);
+    }
+
+    #[test]
+    fn test_logging_emitter() {
+        let emitter = LoggingEventEmitter;
+        assert!(emitter.is_active());
+        emitter.emit(AntiHaltingEvent::diagnostic_started(123, 1));
+        // Should not panic, just logs
+    }
+}

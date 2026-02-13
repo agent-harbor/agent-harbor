@@ -53,6 +53,10 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::oneshot;
 use tracing::{debug, error, info};
 
+// Anti-halting subsystem for hang detection and diagnosis
+pub mod anti_halting;
+pub use anti_halting::{AgentFeedback, AntiHaltingConfig, AntiHaltingMonitor};
+
 /// Errors that can occur when running the command trace server
 #[derive(Error, Debug)]
 pub enum ServerError {
