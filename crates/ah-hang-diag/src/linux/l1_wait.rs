@@ -1,0 +1,597 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! L1 (Detailed) wait analysis for blocked processes.
+//!
+//! This module implements the L1 diagnostic level, which provides detailed
+//! classification within a 1 second budget. L1 extends L0 analysis with:
+//!
+//! - Per-thread syscall and wchan analysis
+//! - Full file descriptor enumeration and correlation
+//! - Stack hints when available
+//! - Higher confidence scoring through evidence aggregation
+//!
+//! # Performance Budget
+//!
+//! L1 classification must complete within 1 second (L1_BUDGET_MS). The
+//! implementation performs L0 first, then adds depth if confidence is low:
+//!
+//! 1. Run L0 classification first (200ms)
+//! 2. If L0 confidence >= 0.7, return L0 result
+//! 3. Otherwise, perform per-thread analysis
+//! 4. Enumerate all FDs and correlate with blocking syscalls
+//! 5. Aggregate evidence for final classification
+//!
+//! # Confidence Levels
+//!
+//! L1 classification can achieve higher confidence than L0:
+//!
+//! - **0.95+**: Multiple threads show consistent blocking pattern
+//! - **0.9-0.95**: Syscall + wchan + FD type all match
+//! - **0.8-0.9**: Strong evidence with minor ambiguity
+//! - **0.7-0.8**: Reasonable evidence but some uncertainty
+//! - **< 0.7**: Conflicting or insufficient evidence
+//!
+//! # Example
+//!
+//! ```ignore
+//! use ah_hang_diag::linux::l1_wait::L1Classifier;
+//! use ah_hang_diag::DiagnosticBudget;
+//!
+//! let classifier = L1Classifier::new();
+//! let budget = DiagnosticBudget::l1();
+//!
+//! match classifier.classify(1234, &budget) {
+//!     Ok(result) => {
+//!         println!("Category: {}", result.category.description());
+//!         println!("Confidence: {:.0}%", result.confidence * 100.0);
+//!         println!("Threads analyzed: {}", result.threads.len());
+//!     }
+//!     Err(e) => println!("Classification failed: {}", e),
+//! }
+//! ```
+
+use crate::budget::DiagnosticBudget;
+use crate::category::BlockedCategory;
+use crate::classification::{BlockedInfo, Classification};
+use crate::error::DiagError;
+
+use super::l0_quick::L0Classifier;
+use super::syscall_map::{SyscallContext, classify_syscall_with_context};
+use super::wchan_map::{WchanContext, classify_wchan_with_context};
+
+use ah_proc_inspect::linux::procfs::syscall::{SyscallState, read_thread_syscall};
+use ah_proc_inspect::linux::procfs::wchan::{WchanState, read_thread_wchan};
+use ah_proc_inspect::linux::procfs::{proc_path, process_exists};
+use ah_proc_inspect::{FdInfo, FdType, ProcessInspector};
+
+use std::collections::HashMap;
+use std::fs;
+use std::time::Duration;
+
+/// L1-level detailed wait classifier for blocked processes.
+///
+/// This classifier provides detailed classification within the 1 second L1
+/// budget by performing per-thread analysis and FD correlation.
+#[derive(Debug)]
+pub struct L1Classifier {
+    /// The L0 classifier used for initial quick classification.
+    l0_classifier: L0Classifier,
+
+    /// The process inspector used for thread and FD enumeration.
+    inspector: ah_proc_inspect::LinuxProcessInspector,
+}
+
+impl Default for L1Classifier {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl L1Classifier {
+    /// Creates a new L1 classifier.
+    pub fn new() -> Self {
+        Self {
+            l0_classifier: L0Classifier::new(),
+            inspector: ah_proc_inspect::LinuxProcessInspector::new(),
+        }
+    }
+
+    /// Performs L1 classification on the given process.
+    ///
+    /// This method first attempts L0 classification. If L0 achieves high
+    /// confidence, its result is returned immediately. Otherwise, detailed
+    /// analysis is performed within the remaining budget.
+    ///
+    /// # Arguments
+    ///
+    /// * `pid` - The process ID to classify
+    /// * `budget` - The time budget for classification
+    ///
+    /// # Returns
+    ///
+    /// A classification result with category, confidence, and evidence.
+    ///
+    /// # Errors
+    ///
+    /// - `DiagError::ProcessNotFound` - The process does not exist
+    /// - `DiagError::PermissionDenied` - Insufficient permissions
+    /// - `DiagError::InspectionError` - Error reading process information
+    pub fn classify(
+        &self,
+        pid: u32,
+        budget: &DiagnosticBudget,
+    ) -> Result<Classification, DiagError> {
+        // Quick existence check
+        if !process_exists(pid) {
+            return Err(DiagError::ProcessNotFound(pid));
+        }
+
+        // 1. Run L0 classification first
+        let l0_budget = budget.child(Duration::from_millis(200));
+        let l0_result = self.l0_classifier.classify(pid, &l0_budget)?;
+
+        // 2. If L0 is high confidence or budget is tight, return L0 result
+        if l0_result.confidence >= 0.7 || !budget.has_time_for(Duration::from_millis(500)) {
+            return Ok(l0_result);
+        }
+
+        // 3. Perform detailed L1 analysis
+        self.detailed_analysis(pid, budget, l0_result)
+    }
+
+    /// Performs L0 classification only (for use by the main classifier).
+    pub fn classify_l0(
+        &self,
+        pid: u32,
+        budget: &DiagnosticBudget,
+    ) -> Result<Classification, DiagError> {
+        self.l0_classifier.classify(pid, budget)
+    }
+
+    /// Refines L0 result with detailed analysis.
+    ///
+    /// This is called when L0 confidence is below threshold and we have
+    /// budget remaining for deeper analysis.
+    pub fn refine_l0(
+        &self,
+        pid: u32,
+        budget: &DiagnosticBudget,
+        l0_result: Classification,
+    ) -> Result<Classification, DiagError> {
+        self.detailed_analysis(pid, budget, l0_result)
+    }
+
+    /// Performs detailed L1 analysis.
+    fn detailed_analysis(
+        &self,
+        pid: u32,
+        budget: &DiagnosticBudget,
+        l0_result: Classification,
+    ) -> Result<Classification, DiagError> {
+        let mut evidence = l0_result.evidence.clone();
+        let mut threads = Vec::new();
+
+        // Collect per-thread information
+        let thread_results = self.analyze_threads(pid, budget);
+
+        // Enumerate FDs for correlation
+        let fd_map = self.enumerate_fds_as_map(pid);
+
+        // Build thread info with FD correlation
+        for (tid, thread_evidence) in thread_results {
+            if budget.is_expired() {
+                evidence.push("L1 analysis interrupted: budget expired".to_string());
+                break;
+            }
+
+            let thread_info = self.classify_thread(tid, &thread_evidence, &fd_map);
+            evidence.push(format!(
+                "Thread {} -> {} ({:.0}% confidence)",
+                tid,
+                thread_info.category.description(),
+                self.thread_confidence(&thread_evidence, &fd_map) * 100.0
+            ));
+            threads.push(thread_info);
+        }
+
+        // Synthesize final classification from all threads
+        let (category, confidence) = self.aggregate_thread_classifications(&threads, &l0_result);
+
+        // Add FD summary to evidence
+        if !fd_map.is_empty() {
+            let fd_summary = self.summarize_fds(&fd_map);
+            evidence.push(fd_summary);
+        }
+
+        Ok(Classification::new(category, confidence)
+            .with_evidence_list(evidence)
+            .with_threads(threads))
+    }
+
+    /// Analyzes all threads of a process.
+    fn analyze_threads(&self, pid: u32, budget: &DiagnosticBudget) -> Vec<(u32, ThreadEvidence)> {
+        let mut results = Vec::new();
+
+        // Get thread list
+        let tids = match self.enumerate_thread_ids(pid) {
+            Some(tids) => tids,
+            None => return results,
+        };
+
+        for tid in tids {
+            if budget.is_expired() {
+                break;
+            }
+
+            let evidence = self.gather_thread_evidence(pid, tid);
+            results.push((tid, evidence));
+        }
+
+        results
+    }
+
+    /// Enumerates thread IDs for a process.
+    fn enumerate_thread_ids(&self, pid: u32) -> Option<Vec<u32>> {
+        let task_dir = proc_path(pid, "task");
+        let entries = fs::read_dir(&task_dir).ok()?;
+
+        let tids: Vec<u32> = entries
+            .filter_map(|e| e.ok())
+            .filter_map(|e| e.file_name().to_string_lossy().parse().ok())
+            .collect();
+
+        if tids.is_empty() { None } else { Some(tids) }
+    }
+
+    /// Gathers evidence for a single thread.
+    fn gather_thread_evidence(&self, pid: u32, tid: u32) -> ThreadEvidence {
+        let mut evidence = ThreadEvidence::default();
+
+        // Read syscall info for this thread
+        if let Ok(SyscallState::InSyscall(info)) = read_thread_syscall(pid, tid) {
+            evidence.syscall_number = Some(info.number);
+            evidence.syscall_name = info.name;
+        }
+
+        // Read wchan for this thread
+        if let Ok(WchanState::Waiting(wchan)) = read_thread_wchan(pid, tid) {
+            evidence.wchan = Some(wchan);
+        }
+
+        evidence
+    }
+
+    /// Enumerates FDs as a map for quick lookup.
+    fn enumerate_fds_as_map(&self, pid: u32) -> HashMap<u32, FdInfo> {
+        match self.inspector.enumerate_fds(pid) {
+            Ok(fds) => fds.into_iter().map(|fd| (fd.fd, fd)).collect(),
+            Err(_) => HashMap::new(),
+        }
+    }
+
+    /// Classifies a single thread based on its evidence and FD context.
+    fn classify_thread(
+        &self,
+        tid: u32,
+        evidence: &ThreadEvidence,
+        fd_map: &HashMap<u32, FdInfo>,
+    ) -> BlockedInfo {
+        let mut category = BlockedCategory::Unknown;
+        let mut best_confidence = 0.0f32;
+
+        // Classify based on syscall
+        if let Some(syscall_nr) = evidence.syscall_number {
+            // Determine FD type if syscall is read/write on a known FD
+            let ctx = self.build_syscall_context(syscall_nr, fd_map);
+            let syscall_class = classify_syscall_with_context(syscall_nr, &ctx);
+
+            if syscall_class.confidence > best_confidence {
+                category = syscall_class.category;
+                best_confidence = syscall_class.confidence;
+            }
+        }
+
+        // Classify based on wchan
+        if let Some(ref wchan) = evidence.wchan {
+            let ctx = self.build_wchan_context(fd_map);
+            let wchan_class = classify_wchan_with_context(wchan, &ctx);
+
+            // If wchan matches syscall category, boost confidence
+            if wchan_class.category == category {
+                // Increase confidence when evidence agrees (value used for comparison)
+                #[allow(unused_assignments)]
+                {
+                    best_confidence = (best_confidence + wchan_class.confidence * 0.5).min(0.95);
+                }
+            } else if wchan_class.confidence > best_confidence {
+                category = wchan_class.category;
+                // best_confidence is updated here for completeness, though not read after
+                #[allow(unused_assignments)]
+                {
+                    best_confidence = wchan_class.confidence;
+                }
+            }
+        }
+
+        // Note: best_confidence is used for comparison above; the final value
+        // isn't stored in BlockedInfo (which only tracks category per-thread).
+        let _ = best_confidence;
+
+        let mut info = BlockedInfo::new(tid, category);
+
+        if let Some(ref name) = evidence.syscall_name {
+            info = info.with_syscall(name);
+        }
+        if let Some(ref wchan) = evidence.wchan {
+            info = info.with_wchan(wchan);
+        }
+
+        info
+    }
+
+    /// Builds syscall context from FD map.
+    fn build_syscall_context(
+        &self,
+        syscall_nr: i64,
+        fd_map: &HashMap<u32, FdInfo>,
+    ) -> SyscallContext {
+        // For read/write syscalls, try to determine FD type
+        // Note: We don't have the actual FD from the syscall args here,
+        // but we can check stdin for interactive detection
+        if syscall_nr == 0 {
+            // read syscall - check stdin
+            if let Some(stdin_info) = fd_map.get(&0) {
+                return SyscallContext::stdin(stdin_info.fd_type);
+            }
+        }
+
+        SyscallContext::empty()
+    }
+
+    /// Builds wchan context from FD map.
+    fn build_wchan_context(&self, fd_map: &HashMap<u32, FdInfo>) -> WchanContext {
+        let stdin_type = fd_map.get(&0).map(|fd| fd.fd_type);
+        let has_tty = stdin_type == Some(FdType::Tty);
+
+        WchanContext {
+            has_tty_stdin: has_tty,
+            stdin_fd_type: stdin_type,
+            syscall_name: None,
+        }
+    }
+
+    /// Calculates confidence for a thread based on evidence and FD context.
+    fn thread_confidence(&self, evidence: &ThreadEvidence, fd_map: &HashMap<u32, FdInfo>) -> f32 {
+        let mut confidence = 0.0f32;
+
+        if evidence.syscall_number.is_some() {
+            confidence += 0.5;
+        }
+        if evidence.wchan.is_some() {
+            confidence += 0.3;
+        }
+        if !fd_map.is_empty() {
+            confidence += 0.1;
+        }
+
+        confidence.min(0.9)
+    }
+
+    /// Aggregates thread classifications into overall classification.
+    fn aggregate_thread_classifications(
+        &self,
+        threads: &[BlockedInfo],
+        l0_result: &Classification,
+    ) -> (BlockedCategory, f32) {
+        if threads.is_empty() {
+            return (l0_result.category, l0_result.confidence);
+        }
+
+        // Count categories across threads
+        let mut category_counts: HashMap<BlockedCategory, u32> = HashMap::new();
+        for thread in threads {
+            *category_counts.entry(thread.category).or_insert(0) += 1;
+        }
+
+        // Find the dominant category
+        let (dominant_category, count) = category_counts
+            .into_iter()
+            .max_by_key(|(_, count)| *count)
+            .unwrap_or((l0_result.category, 1));
+
+        // Calculate confidence based on thread agreement
+        let agreement_ratio = count as f32 / threads.len() as f32;
+
+        // Base confidence on thread agreement and L0 result
+        let confidence = if dominant_category == l0_result.category {
+            // Threads agree with L0 - boost confidence
+            (l0_result.confidence + agreement_ratio * 0.2).min(0.95)
+        } else if agreement_ratio >= 0.8 {
+            // Strong thread agreement overrides L0
+            0.8 + (agreement_ratio - 0.8)
+        } else {
+            // Mixed results - moderate confidence
+            0.6 + agreement_ratio * 0.1
+        };
+
+        (dominant_category, confidence)
+    }
+
+    /// Creates a summary of FD types for evidence.
+    fn summarize_fds(&self, fd_map: &HashMap<u32, FdInfo>) -> String {
+        let mut type_counts: HashMap<FdType, u32> = HashMap::new();
+        for fd in fd_map.values() {
+            *type_counts.entry(fd.fd_type).or_insert(0) += 1;
+        }
+
+        let parts: Vec<String> = type_counts
+            .into_iter()
+            .map(|(fd_type, count)| format!("{}={}", fd_type.description(), count))
+            .collect();
+
+        format!("FDs: {} total ({})", fd_map.len(), parts.join(", "))
+    }
+}
+
+/// Evidence gathered for a single thread.
+#[derive(Debug, Default)]
+struct ThreadEvidence {
+    /// The syscall number the thread is blocked in, if any.
+    syscall_number: Option<i64>,
+
+    /// The syscall name, if known.
+    syscall_name: Option<String>,
+
+    /// The wait channel name, if any.
+    wchan: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn test_l1_classifier_creation() {
+        let classifier = L1Classifier::new();
+        // Just verify it can be created
+        let _ = classifier;
+    }
+
+    #[test]
+    fn test_thread_evidence_default() {
+        let evidence = ThreadEvidence::default();
+        assert!(evidence.syscall_number.is_none());
+        assert!(evidence.syscall_name.is_none());
+        assert!(evidence.wchan.is_none());
+    }
+
+    #[test]
+    fn test_l1_classify_current_process() {
+        let budget = DiagnosticBudget::l1();
+        let classifier = L1Classifier::new();
+
+        // Classify the current process
+        let pid = std::process::id();
+        let result = classifier.classify(pid, &budget);
+
+        assert!(result.is_ok());
+        let classification = result.ok();
+        assert!(classification.is_some());
+    }
+
+    #[test]
+    fn test_l1_nonexistent_process() {
+        let budget = DiagnosticBudget::l1();
+        let classifier = L1Classifier::new();
+
+        // Use a very high PID unlikely to exist
+        let result = classifier.classify(4000000000, &budget);
+
+        assert!(matches!(result, Err(DiagError::ProcessNotFound(_))));
+    }
+
+    #[test]
+    fn test_l1_budget_respected() {
+        // Create a minimal budget
+        let budget = DiagnosticBudget::new(Duration::from_millis(50));
+        let classifier = L1Classifier::new();
+
+        let pid = std::process::id();
+        let result = classifier.classify(pid, &budget);
+
+        // Should still return a result (L0 or partial L1)
+        assert!(result.is_ok());
+    }
+
+    #[test]
+    fn test_aggregate_empty_threads() {
+        let classifier = L1Classifier::new();
+        let threads: Vec<BlockedInfo> = vec![];
+        let l0_result = Classification::new(BlockedCategory::Unknown, 0.5);
+
+        let (category, confidence) =
+            classifier.aggregate_thread_classifications(&threads, &l0_result);
+
+        // Should return L0 result when no threads
+        assert_eq!(category, BlockedCategory::Unknown);
+        assert!((confidence - 0.5).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn test_aggregate_matching_threads() {
+        let classifier = L1Classifier::new();
+        let threads = vec![
+            BlockedInfo::new(1, BlockedCategory::Interactive),
+            BlockedInfo::new(2, BlockedCategory::Interactive),
+            BlockedInfo::new(3, BlockedCategory::Interactive),
+        ];
+        let l0_result = Classification::new(BlockedCategory::Interactive, 0.7);
+
+        let (category, confidence) =
+            classifier.aggregate_thread_classifications(&threads, &l0_result);
+
+        // Should have high confidence with matching threads
+        assert_eq!(category, BlockedCategory::Interactive);
+        assert!(confidence > 0.8);
+    }
+
+    #[test]
+    fn test_aggregate_mixed_threads() {
+        let classifier = L1Classifier::new();
+        let threads = vec![
+            BlockedInfo::new(1, BlockedCategory::Interactive),
+            BlockedInfo::new(2, BlockedCategory::WaitingForEvent),
+            BlockedInfo::new(3, BlockedCategory::Network),
+        ];
+        let l0_result = Classification::new(BlockedCategory::Interactive, 0.7);
+
+        let (_category, confidence) =
+            classifier.aggregate_thread_classifications(&threads, &l0_result);
+
+        // Should have lower confidence with mixed threads
+        // Interactive should still be dominant (tied but may be first in iteration)
+        assert!(confidence < 0.9);
+    }
+
+    #[test]
+    fn test_summarize_fds() {
+        let classifier = L1Classifier::new();
+        let mut fd_map = HashMap::new();
+        fd_map.insert(0, FdInfo::new(0, FdType::Tty));
+        fd_map.insert(1, FdInfo::new(1, FdType::Tty));
+        fd_map.insert(2, FdInfo::new(2, FdType::Tty));
+        fd_map.insert(3, FdInfo::new(3, FdType::Socket));
+
+        let summary = classifier.summarize_fds(&fd_map);
+
+        assert!(summary.contains("4 total"));
+        assert!(summary.contains("tty"));
+        assert!(summary.contains("socket"));
+    }
+
+    #[test]
+    fn test_build_syscall_context_with_tty_stdin() {
+        let classifier = L1Classifier::new();
+        let mut fd_map = HashMap::new();
+        fd_map.insert(0, FdInfo::new(0, FdType::Tty));
+
+        let ctx = classifier.build_syscall_context(0, &fd_map); // read syscall
+
+        assert!(ctx.is_stdin);
+        assert_eq!(ctx.fd_type, Some(FdType::Tty));
+    }
+
+    #[test]
+    fn test_build_wchan_context() {
+        let classifier = L1Classifier::new();
+        let mut fd_map = HashMap::new();
+        fd_map.insert(0, FdInfo::new(0, FdType::Tty));
+
+        let ctx = classifier.build_wchan_context(&fd_map);
+
+        assert!(ctx.has_tty_stdin);
+        assert_eq!(ctx.stdin_fd_type, Some(FdType::Tty));
+    }
+}

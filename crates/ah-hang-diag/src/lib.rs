@@ -102,6 +102,8 @@ pub mod category;
 pub mod classification;
 pub mod error;
 pub mod interactive;
+#[cfg(target_os = "linux")]
+pub mod linux;
 pub mod traits;
 
 // Re-export commonly used types for convenience
@@ -113,6 +115,8 @@ pub use category::BlockedCategory;
 pub use classification::{BlockedInfo, Classification};
 pub use error::DiagError;
 pub use interactive::InteractivePatternMatcher;
+#[cfg(target_os = "linux")]
+pub use linux::LinuxClassifier;
 pub use traits::{Classifier, ClassifierExt};
 
 #[cfg(test)]
