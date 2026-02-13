@@ -550,11 +550,10 @@ async fn test_rest_api_working_copy_mode_in_place() -> Result<()> {
 
 /// Test that REST API correctly applies git_worktree isolation.
 ///
-/// NOTE: This test is currently ignored because it relies on client-side workspace
-/// setup which has been removed. For proper server-side workspace provisioning,
-/// the test needs to use the executor path (TaskExecutor) instead of AcpBridge.
-/// See the TODO in rest_task_harness.rs for details.
-#[ignore = "Requires executor path for server-side git_worktree provisioning"]
+/// Verifies that when `working_copy_mode: "git_worktree"` is sent to the REST API:
+/// 1. The agent runs `ah agent start --working-copy worktree`
+/// 2. File writes go to the git worktree, not the source directory
+/// 3. The source directory remains unchanged (isolation)
 #[tokio::test]
 async fn test_rest_api_working_copy_mode_git_worktree() -> Result<()> {
     init_tracing();
@@ -873,12 +872,9 @@ async fn test_rest_api_sandbox_disabled_allows_network() -> Result<()> {
 
 /// Test the combination of working_copy_mode and sandbox configuration.
 ///
-/// This is the most comprehensive test that exercises both features together.
-///
-/// NOTE: This test is currently ignored because it relies on client-side workspace
-/// setup which has been removed. For proper server-side workspace provisioning,
-/// the test needs to use the executor path (TaskExecutor) instead of AcpBridge.
-#[ignore = "Requires executor path for server-side git_worktree provisioning"]
+/// This is the most comprehensive test that exercises both features together:
+/// 1. Filesystem isolation via git worktree (writes don't affect source)
+/// 2. Sandbox isolation (network restrictions via bubblewrap)
 #[tokio::test]
 async fn test_rest_api_combined_git_worktree_with_sandbox() -> Result<()> {
     init_tracing();
@@ -1124,13 +1120,13 @@ async fn test_report_matrix_capabilities() {
 
 /// Run a matrix test across multiple working_copy_mode + sandbox combinations.
 ///
-/// This test exercises multiple configurations and reports results.
+/// Tests the following 2x2 matrix:
+/// - working_copy_mode: in_place, git_worktree
+/// - sandbox: disabled, network_isolated
 ///
-/// NOTE: This test is currently ignored because the git_worktree mode relies on
-/// client-side workspace setup which has been removed. For proper server-side
-/// workspace provisioning, the test needs to use the executor path (TaskExecutor)
-/// instead of AcpBridge.
-#[ignore = "Requires executor path for server-side workspace provisioning"]
+/// Each cell verifies:
+/// 1. Session completes successfully
+/// 2. Marker file isolation is correct (in source for in_place, NOT in source for git_worktree)
 #[tokio::test]
 async fn test_rest_api_configuration_matrix() -> Result<()> {
     init_tracing();
