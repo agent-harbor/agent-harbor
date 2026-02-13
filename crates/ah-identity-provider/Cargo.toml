@@ -14,7 +14,7 @@ repository.workspace = true
 default = []
 # Enable the SPIFFE Workload API identity provider.
 # This pulls in the `spiffe` crate with gRPC transport support.
-spiffe = ["dep:spiffe", "dep:tokio"]
+spiffe = ["dep:spiffe"]
 
 [dependencies]
 anyhow = { workspace = true }
@@ -24,6 +24,24 @@ rustls-pemfile = "2.1"
 tracing = { workspace = true }
 x509-parser = "0.16"
 
+# Streaming and async utilities for the watch() method on IdentityProvider.
+# futures-core provides the Stream trait; tokio-stream provides combinators
+# and adapters for async streams.
+futures-core = "0.3"
+pin-project-lite = "0.2"
+tokio-stream = "0.1"
+
+# Tokio is needed for the default polling-based watch() implementation,
+# file-system watcher async integration, and the SPIFFE provider.
+tokio = { workspace = true, features = ["net", "time", "sync", "rt"] }
+
+# Cross-platform filesystem notification library for the Files provider's
+# watch() implementation. Uses inotify on Linux, kqueue on macOS/BSD.
+# Reference: https://docs.rs/notify/latest/notify/
+notify = { version = "8", default-features = false, features = [
+  "macos_kqueue",
+] }
+
 # SPIFFE Workload API client (optional, behind "spiffe" feature).
 # Uses the `workload-api` feature for Unix-domain-socket gRPC transport.
 # Reference: https://github.com/maxlambrecht/rust-spiffe
@@ -31,12 +49,8 @@ spiffe = { version = "0.11", default-features = false, features = [
   "workload-api",
 ], optional = true }
 
-# Tokio is needed by the SPIFFE provider for async runtime.
-# It is a regular dependency (not just dev) because the SPIFFE provider
-# connects to a Unix domain socket at runtime.
-tokio = { workspace = true, features = ["net"], optional = true }
-
 [dev-dependencies]
+futures = "0.3"
 quinn = { version = "0.11", default-features = false, features = [
   "rustls",
   "runtime-tokio",
@@ -48,4 +62,7 @@ tokio = { workspace = true, features = [
   "macros",
   "time",
   "net",
+  "sync",
+  "test-util",
 ] }
+tokio-stream = { version = "0.1", features = ["net"] }
