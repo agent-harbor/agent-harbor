@@ -377,7 +377,7 @@ impl AcpAgentSession {
             "Spawning ACP agent subprocess"
         );
 
-        let init_config = AgentInitConfig::new()
+        let mut init_config = AgentInitConfig::new()
             .protocol_version(self.config.protocol_version as u32)
             .client_capabilities(serde_json::json!({
                 "promptCapabilities": {"image": false, "audio": false, "embeddedContext": false},
@@ -386,6 +386,13 @@ impl AcpAgentSession {
             }))
             .request_id(1)
             .env_vars(self.config.agent_env_vars.clone());
+
+        // Pass workspace directory to the agent subprocess.
+        // This is essential for `in_place` working copy mode where the REST client
+        // specifies the workspace directory and file operations use relative paths.
+        if let Some(ref workspace_dir) = self.config.workspace_dir {
+            init_config = init_config.working_dir(workspace_dir.clone());
+        }
 
         let mut init_result = spawn_and_initialize(&self.config.agent_command, &init_config)
             .await
@@ -1222,12 +1229,26 @@ impl AcpAgentSession {
                 if let Some(request_id) = &original_request_id {
                     // Actually write the file if possible
                     if let Some(params) = val.get("params") {
-                        if let (Some(path), Some(content)) = (
+                        if let (Some(path_str), Some(content)) = (
                             params.get("path").and_then(|p| p.as_str()),
                             params.get("content").and_then(|c| c.as_str()),
                         ) {
-                            let _ = std::fs::write(path, content);
-                            debug!(session_id = %session_id, path = %path, "Wrote file");
+                            // Resolve relative paths against the workspace directory.
+                            // This is essential for `in_place` working copy mode where
+                            // the agent sends relative paths like ".fs_test_marker".
+                            let path = std::path::Path::new(path_str);
+                            let full_path = if path.is_relative() {
+                                workspace_dir
+                                    .as_ref()
+                                    .cloned()
+                                    .or_else(|| std::env::current_dir().ok())
+                                    .unwrap_or_else(|| PathBuf::from("/"))
+                                    .join(path)
+                            } else {
+                                path.to_path_buf()
+                            };
+                            let _ = std::fs::write(&full_path, content);
+                            debug!(session_id = %session_id, path = %full_path.display(), "Wrote file");
                         }
                     }
 
@@ -1252,14 +1273,28 @@ impl AcpAgentSession {
                 if let Some(request_id) = &original_request_id {
                     // Read the file content if possible
                     let content = if let Some(params) = val.get("params") {
-                        if let Some(path) = params.get("path").and_then(|p| p.as_str()) {
-                            match std::fs::read_to_string(path) {
+                        if let Some(path_str) = params.get("path").and_then(|p| p.as_str()) {
+                            // Resolve relative paths against the workspace directory.
+                            // This is essential for `in_place` working copy mode where
+                            // the agent sends relative paths.
+                            let path = std::path::Path::new(path_str);
+                            let full_path = if path.is_relative() {
+                                workspace_dir
+                                    .as_ref()
+                                    .cloned()
+                                    .or_else(|| std::env::current_dir().ok())
+                                    .unwrap_or_else(|| PathBuf::from("/"))
+                                    .join(path)
+                            } else {
+                                path.to_path_buf()
+                            };
+                            match std::fs::read_to_string(&full_path) {
                                 Ok(content) => {
-                                    debug!(session_id = %session_id, path = %path, "Read file");
+                                    debug!(session_id = %session_id, path = %full_path.display(), "Read file");
                                     content
                                 }
                                 Err(e) => {
-                                    debug!(session_id = %session_id, path = %path, err = %e, "Failed to read file");
+                                    debug!(session_id = %session_id, path = %full_path.display(), err = %e, "Failed to read file");
                                     String::new()
                                 }
                             }

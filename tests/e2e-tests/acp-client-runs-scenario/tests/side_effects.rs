@@ -10,7 +10,7 @@
 //! - e2e_tool_execution_count: Verify tool execution counts
 
 use acp_client_runs_scenario::assertions::{AssertionRunner, SessionResult, TokenUsageData};
-use ah_scenario_format::Scenario;
+use ah_scenario_format::{AgentEditsData, FileEditSpec, Scenario};
 use anyhow::Result;
 use std::fs;
 use std::path::PathBuf;
@@ -124,22 +124,36 @@ async fn e2e_diff_lines_verification() -> Result<()> {
     // Validate the lines_added and lines_removed in each edit
     for event in &scenario.timeline {
         if let ah_scenario_format::TimelineEvent::AgentEdits { agent_edits, .. } = event {
-            tracing::info!(
-                "Validating edit: path={}, lines_added={}, lines_removed={}",
-                agent_edits.path,
-                agent_edits.lines_added,
-                agent_edits.lines_removed
-            );
+            // Convert AgentEditsData to list of file edit specs
+            let specs: Vec<FileEditSpec> = match agent_edits {
+                AgentEditsData::Extended(ext) => ext.files.clone(),
+                AgentEditsData::Simple(simple) => vec![FileEditSpec {
+                    path: simple.path.clone(),
+                    content: None,
+                    mode: None,
+                    lines_added: simple.lines_added,
+                    lines_removed: simple.lines_removed,
+                }],
+            };
 
-            // Basic validation: lines_added and lines_removed are u32, so always non-negative
-            // Just verify they exist
-            let _lines_added = agent_edits.lines_added;
-            let _lines_removed = agent_edits.lines_removed;
+            for spec in specs {
+                tracing::info!(
+                    "Validating edit: path={}, lines_added={}, lines_removed={}",
+                    spec.path,
+                    spec.lines_added,
+                    spec.lines_removed
+                );
 
-            // In a real implementation, we would:
-            // 1. Receive ToolCallUpdate with ToolCallContent::Diff
-            // 2. Calculate actual lines added/removed from old_text/new_text
-            // 3. Compare with expected values from agentEdits
+                // Basic validation: lines_added and lines_removed are u32, so always non-negative
+                // Just verify they exist
+                let _lines_added = spec.lines_added;
+                let _lines_removed = spec.lines_removed;
+
+                // In a real implementation, we would:
+                // 1. Receive ToolCallUpdate with ToolCallContent::Diff
+                // 2. Calculate actual lines added/removed from old_text/new_text
+                // 3. Compare with expected values from agentEdits
+            }
         }
     }
 

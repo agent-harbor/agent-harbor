@@ -51,7 +51,7 @@
 
 use crate::TestError;
 use crate::test_harness::{TestEvent, TestState};
-use ah_scenario_format::{Scenario, TimelineEvent};
+use ah_scenario_format::{AgentEditsData, FileEditSpec, Scenario, TimelineEvent};
 use anyhow::Result;
 use std::collections::HashMap;
 use tracing::{debug, warn};
@@ -267,16 +267,30 @@ impl TestEventMatcher {
             }
 
             TimelineEvent::AgentEdits { agent_edits, .. } => {
-                debug!(
-                    "Expecting file edit: {} (+{} -{})",
-                    agent_edits.path, agent_edits.lines_added, agent_edits.lines_removed
-                );
+                // Convert AgentEditsData to list of file edit specs
+                let specs: Vec<FileEditSpec> = match agent_edits {
+                    AgentEditsData::Extended(ext) => ext.files.clone(),
+                    AgentEditsData::Simple(simple) => vec![FileEditSpec {
+                        path: simple.path.clone(),
+                        content: None,
+                        mode: None,
+                        lines_added: simple.lines_added,
+                        lines_removed: simple.lines_removed,
+                    }],
+                };
 
-                expected.push(ExpectedTestEvent::FileEdit {
-                    path: agent_edits.path.clone(),
-                    lines_added: agent_edits.lines_added,
-                    lines_removed: agent_edits.lines_removed,
-                });
+                for spec in specs {
+                    debug!(
+                        "Expecting file edit: {} (+{} -{})",
+                        spec.path, spec.lines_added, spec.lines_removed
+                    );
+
+                    expected.push(ExpectedTestEvent::FileEdit {
+                        path: spec.path.clone(),
+                        lines_added: spec.lines_added,
+                        lines_removed: spec.lines_removed,
+                    });
+                }
             }
 
             TimelineEvent::AgentFileReads {

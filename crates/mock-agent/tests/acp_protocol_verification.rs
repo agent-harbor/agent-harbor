@@ -17,14 +17,14 @@
 
 use agent_client_protocol_schema::SessionUpdate;
 use ah_scenario_format::{
-    self, AcpCapabilities, AcpConfig, AcpMcpCapabilities, AcpPromptCapabilities,
+    self, AcpCapabilities, AcpConfig, AcpMcpCapabilities, AcpPromptCapabilities, AgentEditsData,
     AgentFileReadsData, AgentPermissionRequestData, AgentPlanData, AssertionData, AssistantStep,
     ClientCapabilities, ClientInfo, ContentAnnotation, ContentBlock, EmbeddedResource, ErrorData,
-    ExpectedInitializeResponse, ExpectedPromptResponse, FileEditData, FileReadSpec,
-    FilesystemCapabilities, InitializeData, InputContent, McpServerConfig, PermissionOption,
-    PlanEntry, ProgressStep, ResponseElement, RichContentBlock, Scenario, SessionStartData,
-    SetModeData, SetModelData, ThinkingStep, TimelineEvent, TokenUsage, ToolResultData,
-    ToolUseData, UserDecision, UserInputEntry,
+    ExpectedInitializeResponse, ExpectedPromptResponse, FileReadSpec, FilesystemCapabilities,
+    InitializeData, InputContent, McpServerConfig, PermissionOption, PlanEntry, ProgressStep,
+    ResponseElement, RichContentBlock, Scenario, SessionStartData, SetModeData, SetModelData,
+    SimpleFileEditData, ThinkingStep, TimelineEvent, TokenUsage, ToolResultData, ToolUseData,
+    UserDecision, UserInputEntry,
 };
 use mock_agent::executor::AcpAction;
 use mock_agent::executor::ScenarioExecutor;
@@ -1415,11 +1415,11 @@ fn test_scenario_format_exhaustive_coverage() {
         },
         // File edits
         TimelineEvent::AgentEdits {
-            agent_edits: FileEditData {
+            agent_edits: AgentEditsData::Simple(SimpleFileEditData {
                 path: "file.txt".to_string(),
                 lines_added: 1,
                 lines_removed: 0,
-            },
+            }),
             meta: None,
         },
         // Permission request
@@ -1681,11 +1681,11 @@ fn test_scenario_timeline_comprehensive_events() {
             meta: None,
         },
         TimelineEvent::AgentEdits {
-            agent_edits: FileEditData {
+            agent_edits: AgentEditsData::Simple(SimpleFileEditData {
                 path: "/tmp/output".to_string(),
                 lines_added: 5,
                 lines_removed: 2,
-            },
+            }),
             meta: None,
         },
         // Permission flow
@@ -1973,11 +1973,11 @@ fn test_client_fs_write_simulation() {
             meta: None,
         },
         TimelineEvent::AgentEdits {
-            agent_edits: FileEditData {
+            agent_edits: AgentEditsData::Simple(SimpleFileEditData {
                 path: "/workspace/output.txt".to_string(),
                 lines_added: 10,
                 lines_removed: 5,
-            },
+            }),
             meta: None,
         },
     ];
@@ -2324,11 +2324,11 @@ fn test_acp_notification_all_types() {
         },
         // File edit
         TimelineEvent::AgentEdits {
-            agent_edits: FileEditData {
+            agent_edits: AgentEditsData::Simple(SimpleFileEditData {
                 path: "/workspace/edit.txt".to_string(),
                 lines_added: 3,
                 lines_removed: 1,
-            },
+            }),
             meta: None,
         },
         // Terminal (runCmd)
@@ -2610,11 +2610,11 @@ fn test_acp_comprehensive_scenario_execution() {
         },
         // Phase 6: File operations
         TimelineEvent::AgentEdits {
-            agent_edits: FileEditData {
+            agent_edits: AgentEditsData::Simple(SimpleFileEditData {
                 path: "/workspace/src/auth.ts".to_string(),
                 lines_added: 45,
                 lines_removed: 30,
-            },
+            }),
             meta: None,
         },
         TimelineEvent::LlmResponse {

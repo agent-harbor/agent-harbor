@@ -11,32 +11,56 @@
 //! # Test Philosophy
 //!
 //! These tests follow the "Mock Only the LLM" principle:
-//! - LLM responses are mocked via scenario files
-//! - Agent binaries run for real (mock-agent via --acp-agent-cmd)
+//! - LLM responses are mocked via scenario files and the LLM API Proxy
+//! - Agent binaries run for real (via --acp-agent-cmd or directly)
 //! - REST server, TaskExecutor, sandbox, and FS isolation run for real
 //! - Side effects are verified (files created/not created, events produced)
 //!
-//! # DESIGN NOTE: Server-Side Workspace Provisioning
+//! # FULL TEST MATRIX
 //!
-//! **IMPORTANT**: The REST server should initialize workspaces, not the test executor.
-//! This is essential for testing the full code path:
+//! The REST E2E tests should exercise a 3-dimensional matrix:
 //!
-//!   REST API → TaskExecutor → WorkspaceProvisioner → Sandbox/FS Snapshot setup → Agent
+//! ## Axis 1: Agent Type
 //!
-//! When the test executor sets up workspaces client-side, we bypass testing of:
-//! - Workspace provisioning logic in TaskExecutor
-//! - Sandbox configuration application
-//! - FS snapshot provider initialization (ZFS, Btrfs, OverlayFS, git_worktree)
-//! - Working directory setup and isolation enforcement
+//! | Agent Type          | Binary            | Proxy Required | Notes                    |
+//! |---------------------|-------------------|----------------|--------------------------|
+//! | MockAgent (ACP)     | mock-agent        | No             | Replays scenarios        |
+//! | Codex (ACP)         | codex-acp         | Yes            | Via LLM API Proxy        |
+//! | Claude Code (ACP)   | claude-code-acp   | Yes            | Via LLM API Proxy        |
+//! | OpenCode (ACP)      | opencode-local acp| Yes            | Via LLM API Proxy        |
+//! | Goose (ACP)         | goose-local acp   | Yes            | Via LLM API Proxy        |
+//! | Claude Code (Native)| claude-code       | Yes            | Direct mode, not ACP     |
+//! | Codex (Native)      | codex             | Yes            | Direct mode, not ACP     |
+//! | OpenCode (Native)   | opencode          | Yes            | Direct mode, not ACP     |
 //!
-//! **Current Issue**: Some tests use `in_place` mode with client-side git init,
-//! which weakens the test by bypassing server-side workspace provisioning.
-//! This was a temporary workaround for test failures but needs to be fixed.
+//! **ACP vs Native modes:**
+//! - ACP mode: Agent runs via `--acp-agent-cmd`, communicates with REST server's ACP client
+//! - Native mode: Agent runs directly (not via ACP), LLM calls are intercepted by proxy
 //!
-//! **TODO**: Refactor tests to let the REST server/TaskExecutor provision workspaces:
-//! - `in_place` mode: Test executor can set up the workspace (acceptable)
-//! - `git_worktree`, `overlay`, `snapshot` modes: Server MUST provision (required)
-//! - The `working_copy_mode` should be a parameter in the test matrix
+//! ## Axis 2: Working Copy Mode
+//!
+//! | Mode          | Provisioned By | Isolation | How it works                     |
+//! |---------------|----------------|-----------|----------------------------------|
+//! | `in_place`    | Client         | None      | Client specifies workspace_path  |
+//! | `git_worktree`| Server         | Git       | Server creates git worktree      |
+//! | `cow-overlay` | Server         | OverlayFS | Server sets up overlay mount     |
+//! | `snapshot`    | Server         | ZFS/Btrfs | Server takes filesystem snapshot |
+//!
+//! **IMPORTANT: Provisioning Model**
+//! - `in_place` mode: REST client specifies `workspace_path`, server uses it directly
+//! - All other modes: Server provisions workspace based on `repo_url` and `commit`
+//!
+//! For `in_place`, the client creates the workspace and passes it via `workspace_path`.
+//! For `git_worktree`, `cow-overlay`, `snapshot`: the server receives `repo_url` and
+//! `commit`, then provisions an isolated workspace before spawning the agent.
+//!
+//! ## Axis 3: Sandbox Profile
+//!
+//! | Profile           | Network | Secrets | Description                    |
+//! |-------------------|---------|---------|--------------------------------|
+//! | `Disabled`        | Yes     | Yes     | No sandbox, full access        |
+//! | `NetworkIsolated` | No      | No      | Network blocked, secrets hidden|
+//! | `WithNetwork`     | Yes     | No      | Network allowed, secrets hidden|
 //!
 //! # DESIGN NOTE: Mock-Agent Architecture (ACP Server Role)
 //!
@@ -58,12 +82,6 @@
 //! terminal command, our production ACP client code (in the REST server)
 //! actually performs that operation on the filesystem.
 //!
-//! **Previously fixed issue**: Mock-agent was incorrectly delivering side-effect
-//! notifications (file edits, tool calls) when a session was LOADED (replaying
-//! history). Loading session history should NOT re-execute actions - you're
-//! loading what happened previously. This was fixed in mock-agent to only
-//! deliver side-effect requests during active scenario execution.
-//!
 //! **Test implications**:
 //! - File isolation CAN be verified because our ACP client creates real files
 //! - Terminal commands CAN be executed because our ACP client runs them
@@ -71,28 +89,16 @@
 //!
 //! # Test Flow
 //!
-//! 1. Start REST server with test configuration
-//! 2. Create task via REST API with sandbox + working_copy_mode config
-//! 3. Execute scenario through mock-agent
-//! 4. Verify events via SSE stream
-//! 5. Verify filesystem side effects (isolation, no leakage)
-//!
-//! # Working Copy Modes Tested
-//!
-//! | Mode          | Isolation | How it works                          |
-//! |---------------|-----------|---------------------------------------|
-//! | `in_place`    | None      | Direct execution, no isolation        |
-//! | `git_worktree`| Git       | Separate worktree, shared objects     |
-//! | `overlay`     | OverlayFS | Copy-on-write, upper/lower layers     |
-//! | `snapshot`    | ZFS/Btrfs | Filesystem-level CoW snapshots        |
-//!
-//! # Sandbox Profiles Tested
-//!
-//! | Profile           | Network | Secrets | Description                    |
-//! |-------------------|---------|---------|--------------------------------|
-//! | `Disabled`        | Yes     | Yes     | No sandbox, full access        |
-//! | `NetworkIsolated` | No      | No      | Network blocked, secrets hidden|
-//! | `WithNetwork`     | Yes     | No      | Network allowed, secrets hidden|
+//! 1. Start LLM API Proxy (if agent requires it)
+//! 2. Start REST server with test configuration
+//! 3. Create task via REST API with:
+//!    - Agent type (via `acp_stdio_launch_command` or direct agent selection)
+//!    - Working copy mode (via `working_copy_mode`)
+//!    - Sandbox profile (via `sandbox` config)
+//!    - Workspace path (for `in_place`) or repo URL/commit (for server-provisioned modes)
+//! 4. Execute scenario through agent
+//! 5. Verify events via SSE stream
+//! 6. Verify filesystem side effects (isolation, no leakage to source)
 //!
 //! # Running These Tests
 //!
@@ -402,39 +408,35 @@ fn assert_session_completed(events: &[TestEvent], context: &str) {
 /// 3. Agent writes a marker file
 /// 4. Marker file is isolated from source (for non-in_place modes)
 ///
-/// # FIXME: Test Weakness - Needs Investigation
+/// # Test Status: Partially Working - Investigation Needed
 ///
-/// This test was weakened to work around test infrastructure issues:
+/// This test verifies the REST API → TaskExecutor → ACP flow works for `in_place` mode.
 ///
-/// 1. **Client-side git init**: The test initializes a git repo client-side before
-///    passing to the REST API. For `in_place` mode this is acceptable, but for
-///    `git_worktree`, `overlay`, `snapshot` modes, the SERVER should provision
-///    the workspace to test the full provisioning code path.
+/// ## Architecture (Correct Understanding)
 ///
-/// 2. **No marker file verification**: The marker file assertion was removed, but
-///    it SHOULD work because our ACP client (production code) actually executes
-///    file operations. The mock-agent sends ACP requests, and our client creates
-///    real files. Need to investigate why marker file wasn't being created.
+/// Mock-agent operates as an ACP SERVER. The scenario includes `agentEdits` with
+/// file content. The REST server's ACP client (our production code) should receive
+/// this request and actually create the file. Effects are REAL.
 ///
-/// 3. **Explicit working_copy_mode**: We set `working_copy_mode("in_place")` to
-///    bypass auto-detection. This is correct for testing `in_place` mode, but
-///    the matrix tests should exercise all modes including auto-detection.
+/// ## Current Status
 ///
-/// **What this test DOES verify (currently)**:
-/// - REST API accepts working_copy_mode parameter
-/// - Agent spawns and completes successfully
-/// - Event stream is delivered via SSE
+/// 1. **Client-side git init**: Acceptable for `in_place` mode. For `git_worktree`,
+///    `overlay`, `snapshot` modes, server MUST provision the workspace.
 ///
-/// **What this test SHOULD verify (TODO)**:
-/// - Server-side workspace provisioning for non-in_place modes
-/// - Actual file isolation (marker in workspace, not in source)
-/// - FS snapshot provider initialization and cleanup
+/// 2. **Marker file verification**: The scenario now includes proper `agentEdits`
+///    with `files[].content` and `verifyWrite: true`. If the ACP flow is working,
+///    the file should be created. Currently using soft assertion while investigating.
 ///
-/// **Investigation needed**:
-/// - Why wasn't the marker file being created? Is the scenario missing the
-///   appropriate agentToolUse/runCmd events that would trigger file creation?
-/// - Are the ACP requests from mock-agent reaching the REST server's ACP client?
-/// - Is the workspace path being correctly passed to the ACP client?
+/// 3. **Explicit working_copy_mode**: Correct for testing `in_place` specifically.
+///    Matrix tests should exercise all modes.
+///
+/// ## Investigation Needed
+///
+/// If the marker file is NOT being created, investigate:
+/// - Is `agentEdits` being translated to ACP `writeTextFile` request?
+/// - Is the ACP client receiving and processing the request?
+/// - Is the workspace path passed correctly to the ACP client?
+/// - Check the RestTaskHarness event handling for agentEdits
 #[tokio::test]
 async fn test_rest_api_working_copy_mode_in_place() -> Result<()> {
     init_tracing();
@@ -503,14 +505,36 @@ async fn test_rest_api_working_copy_mode_in_place() -> Result<()> {
     // 1. Session must complete successfully (not fail)
     assert_session_completed(&events, "in_place working copy mode test");
 
-    // NOTE: We cannot verify marker file creation here because mock-agent scenarios
-    // only replay scripted events - they don't actually execute file operations.
-    // For actual filesystem write isolation tests, use real agent executions.
-    // The important verification is that working_copy_mode is correctly passed through
-    // the REST API → TaskExecutor → agent flow, which we verify by checking the
-    // agent completed successfully with in_place mode configured.
+    // 2. Verify marker file was created by ACP client
+    //
+    // ARCHITECTURE: Mock-agent is an ACP SERVER that sends requests to the ACP CLIENT.
+    // The scenario includes `agentEdits` with file content and `verifyWrite: true`.
+    // The REST server's ACP client (our production code) should execute this request
+    // and actually create the file.
+    //
+    // The file should be created because:
+    // - Mock-agent reads `agentEdits` from scenario and sends `fs/write_text_file` ACP request
+    // - `ah agent start --cwd <workspace_path>` stores the cwd in AgentConfig
+    // - AcpSessionConfig receives `workspace_dir` from the config
+    // - spawn_and_initialize() sets .current_dir() on the agent subprocess
+    // - The ACP client's write_text_file handler writes the file relative to cwd
+    let marker_path = temp_dir.path().join(".fs_test_marker");
+    assert!(
+        marker_path.exists(),
+        "Marker file should be created by ACP client at {:?}. \
+        This verifies the full chain: scenario -> mock-agent -> ACP write_text_file -> \
+        ACP client in `ah agent start` -> file creation in workspace.",
+        marker_path
+    );
 
-    // 2. Verify source file is still readable (confirms the test setup worked)
+    let marker_content = std::fs::read_to_string(&marker_path)?;
+    assert_eq!(
+        marker_content, "written_by_agent",
+        "Marker file should contain expected content from scenario's agentEdits.files[].content"
+    );
+    info!("Marker file verification passed: content matches scenario");
+
+    // 3. Verify source file is still readable (confirms the test setup worked)
     let source_content = std::fs::read_to_string(&source_file)?;
     assert_eq!(
         source_content, "Original source content",

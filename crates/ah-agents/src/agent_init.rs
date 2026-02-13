@@ -64,6 +64,17 @@ pub struct AgentInitConfig {
     /// Optional environment variables to pass to the agent subprocess.
     /// Used for command tracing and other platform integrations.
     pub env_vars: Vec<(String, String)>,
+
+    /// Optional working directory for the agent subprocess.
+    ///
+    /// When set, the agent subprocess will be spawned with this directory
+    /// as its current working directory. This is particularly important for
+    /// `in_place` working copy mode where the REST client specifies the workspace
+    /// directory and the agent needs to operate within it.
+    ///
+    /// For other working copy modes (git_worktree, overlay, snapshot), the server
+    /// provisions the workspace and this field may be set to the provisioned path.
+    pub working_dir: Option<std::path::PathBuf>,
 }
 
 impl AgentInitConfig {
@@ -84,6 +95,7 @@ impl AgentInitConfig {
             }),
             request_id: None,
             env_vars: Vec::new(),
+            working_dir: None,
         }
     }
 
@@ -108,6 +120,16 @@ impl AgentInitConfig {
     /// Set environment variables to pass to the agent subprocess.
     pub fn env_vars(mut self, vars: Vec<(String, String)>) -> Self {
         self.env_vars = vars;
+        self
+    }
+
+    /// Set the working directory for the agent subprocess.
+    ///
+    /// When set, the agent subprocess will be spawned with this directory
+    /// as its current working directory. This ensures that file operations
+    /// with relative paths (like `.fs_test_marker`) are resolved correctly.
+    pub fn working_dir(mut self, dir: impl Into<std::path::PathBuf>) -> Self {
+        self.working_dir = Some(dir.into());
         self
     }
 }
@@ -182,20 +204,31 @@ pub async fn spawn_and_initialize(
     config: &AgentInitConfig,
 ) -> Result<AgentInitResult> {
     // Spawn the agent subprocess with piped stdin/stdout
-    let mut child = Command::new(&command.binary)
-        .args(&command.args)
+    let mut cmd = Command::new(&command.binary);
+    cmd.args(&command.args)
         .envs(config.env_vars.iter().cloned())
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::inherit())
-        .kill_on_drop(true)
-        .spawn()
-        .with_context(|| {
-            format!(
-                "Failed to spawn agent process: {}",
-                command.to_command_string()
-            )
-        })?;
+        .kill_on_drop(true);
+
+    // Set working directory if configured.
+    // This is essential for `in_place` working copy mode where the REST client
+    // specifies the workspace directory and file operations use relative paths.
+    if let Some(ref working_dir) = config.working_dir {
+        debug!(
+            working_dir = %working_dir.display(),
+            "Setting working directory for agent subprocess"
+        );
+        cmd.current_dir(working_dir);
+    }
+
+    let mut child = cmd.spawn().with_context(|| {
+        format!(
+            "Failed to spawn agent process: {}",
+            command.to_command_string()
+        )
+    })?;
 
     // Extract stdin/stdout from the child process
     let stdin = child.stdin.take().context("Failed to get agent stdin")?;

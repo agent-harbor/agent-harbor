@@ -18,9 +18,9 @@ use agent_client_protocol_schema::{
     ToolCallStatus, ToolKind, WaitForTerminalExitRequest,
 };
 use ah_scenario_format::{
-    AgentFileReadsData, AgentPermissionRequestData, AgentPlanData, AssistantStep, FileEditData,
-    InitializeData, ResponseElement, Scenario, SessionStartData, TimelineEvent, ToolResultData,
-    ToolUseData, UserInputEntry,
+    AgentEditsData, AgentFileReadsData, AgentPermissionRequestData, AgentPlanData, AssistantStep,
+    FileEditSpec, InitializeData, ResponseElement, Scenario, SessionStartData, TimelineEvent,
+    ToolResultData, ToolUseData, UserInputEntry,
 };
 use anyhow::Result;
 use std::collections::HashMap;
@@ -63,7 +63,7 @@ pub enum AcpAction {
         plan: AgentPlanData,
     },
     UpdateFileEdit {
-        edit: FileEditData,
+        edit: AgentEditsData,
     },
     Status {
         status: String,
@@ -107,7 +107,7 @@ struct ActionsResult {
     permission_requests: Vec<AgentPermissionRequestData>,
     file_reads: Vec<AgentFileReadsData>,
     tool_runs: Vec<ToolReplay>,
-    file_writes: Vec<FileEditData>,
+    file_writes: Vec<FileEditSpec>,
 }
 /// ACP-ready transcript produced from a playbook.
 #[derive(Debug, Clone)]
@@ -119,7 +119,7 @@ pub struct AcpTranscript {
     pub permission_requests: Vec<AgentPermissionRequestData>,
     pub file_reads: Vec<AgentFileReadsData>,
     pub tool_runs: Vec<ToolReplay>,
-    pub file_writes: Vec<FileEditData>,
+    pub file_writes: Vec<FileEditSpec>,
     pub initialize_response: agent_client_protocol_schema::InitializeResponse,
     pub new_session_response: agent_client_protocol_schema::NewSessionResponse,
     pub cwd_override: Option<std::path::PathBuf>,
@@ -1656,23 +1656,42 @@ fn actions_to_notifications(
                 None
             }
             AcpAction::UpdateFileEdit { edit } => {
-                file_writes.push(edit.clone());
-                // Emit an AgentMessageChunk with file edit metadata so it can be translated to SessionEvent::FileEdit
-                Some(SessionUpdate::AgentMessageChunk {
-                    content: ContentBlock::Text(TextContent {
-                        annotations: None,
-                        text: format!(
-                            "Edited {} (+{} -{} lines)",
-                            edit.path, edit.lines_added, edit.lines_removed
-                        ),
-                        meta: Some(serde_json::json!({
-                            "is_file_edit": true,
-                            "file_path": edit.path,
-                            "lines_added": edit.lines_added,
-                            "lines_removed": edit.lines_removed
-                        })),
-                    }),
-                })
+                // Expand AgentEditsData into individual FileEditSpec items
+                let specs: Vec<FileEditSpec> = match &edit {
+                    AgentEditsData::Extended(ext) => ext.files.clone(),
+                    AgentEditsData::Simple(simple) => vec![FileEditSpec {
+                        path: simple.path.clone(),
+                        content: None,
+                        mode: None,
+                        lines_added: simple.lines_added,
+                        lines_removed: simple.lines_removed,
+                    }],
+                };
+
+                // Emit file edit notifications for each file
+                for spec in &specs {
+                    file_writes.push(spec.clone());
+                    notifications.push(SessionNotification {
+                        session_id: session_id.clone(),
+                        update: SessionUpdate::AgentMessageChunk {
+                            content: ContentBlock::Text(TextContent {
+                                annotations: None,
+                                text: format!(
+                                    "Edited {} (+{} -{} lines)",
+                                    spec.path, spec.lines_added, spec.lines_removed
+                                ),
+                                meta: Some(serde_json::json!({
+                                    "is_file_edit": true,
+                                    "file_path": spec.path,
+                                    "lines_added": spec.lines_added,
+                                    "lines_removed": spec.lines_removed
+                                })),
+                            }),
+                        },
+                        meta: action.meta.as_ref().map(yaml_to_json),
+                    });
+                }
+                None // Notifications already pushed above
             }
             AcpAction::Cancel => {
                 cancel = true;
@@ -2222,10 +2241,13 @@ impl ScenarioAgent {
 
         // File writes (send write_text_file for agent edits)
         for edit in &transcript.file_writes {
-            let content = format!(
-                "// mock-agent wrote {} lines (+{}) (-{})\n",
-                edit.path, edit.lines_added, edit.lines_removed
-            );
+            // Use content from scenario if available, otherwise generate default content
+            let content = edit.content.clone().unwrap_or_else(|| {
+                format!(
+                    "// mock-agent wrote {} lines (+{}) (-{})\n",
+                    edit.path, edit.lines_added, edit.lines_removed
+                )
+            });
             // Include file edit metadata so ah-acp-bridge can emit SessionEvent::FileEdit
             let meta = serde_json::json!({
                 "is_file_edit": true,

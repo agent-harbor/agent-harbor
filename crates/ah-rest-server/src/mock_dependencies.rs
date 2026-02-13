@@ -14,8 +14,8 @@ use ah_domain_types::WorkspacePrepareOutput;
 use ah_local_db::Database;
 use ah_rest_api_contract::*;
 use ah_scenario_format::{
-    PlaybackEventKind, PlaybackIterator, PlaybackOptions, Scenario, ScenarioLoader,
-    ScenarioMatcher, ScenarioRecord, ScenarioSource, SymbolTable,
+    AgentEditsData, FileEditSpec, PlaybackEventKind, PlaybackIterator, PlaybackOptions, Scenario,
+    ScenarioLoader, ScenarioMatcher, ScenarioRecord, ScenarioSource, SymbolTable,
 };
 use anyhow::Result;
 use async_trait::async_trait;
@@ -746,16 +746,31 @@ impl ScenarioSessionStore {
                 self.end_tool(session_id);
             }
             PlaybackEventKind::FileEdit(data) => {
-                self.push_event(
-                    session_id,
-                    SessionEvent::file_edit(
-                        data.path.clone(),
-                        data.lines_added as usize,
-                        data.lines_removed as usize,
-                        None,
-                        timestamp_ms,
-                    ),
-                )?;
+                // Convert AgentEditsData to list of file edit specs
+                let specs: Vec<FileEditSpec> = match &data {
+                    AgentEditsData::Extended(ext) => ext.files.clone(),
+                    AgentEditsData::Simple(simple) => vec![FileEditSpec {
+                        path: simple.path.clone(),
+                        content: None,
+                        mode: None,
+                        lines_added: simple.lines_added,
+                        lines_removed: simple.lines_removed,
+                    }],
+                };
+
+                // Emit file edit events for each file
+                for spec in specs {
+                    self.push_event(
+                        session_id,
+                        SessionEvent::file_edit(
+                            spec.path.clone(),
+                            spec.lines_added as usize,
+                            spec.lines_removed as usize,
+                            None,
+                            timestamp_ms,
+                        ),
+                    )?;
+                }
             }
             PlaybackEventKind::UserInput { target, value } => {
                 // Emit proper user input event

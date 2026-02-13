@@ -121,9 +121,9 @@ use crate::{
     proxy::{ProxyRequest, ProxyResponse},
 };
 use ah_scenario_format::{
-    AssistantStep, ErrorData, FileEditData, ResponseElement, Scenario, ScenarioLoader,
-    ScenarioMatcher, ScenarioRecord, ScenarioSource, SymbolTable, ThinkingStep, TimelineEvent,
-    ToolResultData, ToolUseData, UserInputEntry, extract_prompt_from_input_content,
+    AgentEditsData, AssistantStep, ErrorData, FileEditSpec, ResponseElement, Scenario,
+    ScenarioLoader, ScenarioMatcher, ScenarioRecord, ScenarioSource, SymbolTable, ThinkingStep,
+    TimelineEvent, ToolResultData, ToolUseData, UserInputEntry, extract_prompt_from_input_content,
     extract_text_from_content_block,
 };
 
@@ -795,7 +795,7 @@ pub enum ResponsePart {
     Think(Vec<ThinkingStep>),
     ToolUse(ToolUseData),
     ToolResult(ToolResultData),
-    FileEdit(FileEditData),
+    FileEdit(AgentEditsData),
     Assistant(Vec<AssistantStep>),
 }
 
@@ -1698,34 +1698,55 @@ impl ScenarioSession {
                     // For now, we skip them in response generation
                 }
                 ResponsePart::FileEdit(edit_data) => {
-                    let mut args = HashMap::new();
-                    args.insert(
-                        "path".to_string(),
-                        serde_yaml::Value::String(edit_data.path.clone()),
-                    );
-                    args.insert(
-                        "linesAdded".to_string(),
-                        serde_yaml::Value::Number(serde_yaml::Number::from(
-                            edit_data.lines_added as u64,
-                        )),
-                    );
-                    args.insert(
-                        "linesRemoved".to_string(),
-                        serde_yaml::Value::Number(serde_yaml::Number::from(
-                            edit_data.lines_removed as u64,
-                        )),
-                    );
+                    // Convert AgentEditsData to list of file edit specs
+                    let specs: Vec<FileEditSpec> = match &edit_data {
+                        AgentEditsData::Extended(ext) => ext.files.clone(),
+                        AgentEditsData::Simple(simple) => vec![FileEditSpec {
+                            path: simple.path.clone(),
+                            content: None,
+                            mode: None,
+                            lines_added: simple.lines_added,
+                            lines_removed: simple.lines_removed,
+                        }],
+                    };
 
-                    if let Some(call) =
-                        self.tool_profiles.map_tool_call(self.agent_type, "agentEdits", &args)
-                    {
-                        aggregate.tool_calls.push(call);
-                    } else {
-                        aggregate.tool_calls.push(ToolCall {
-                            id: format!("call_{}", uuid::Uuid::new_v4()),
-                            name: "edit_file".to_string(),
-                            args,
-                        });
+                    // Generate a tool call for each file edit
+                    for spec in specs {
+                        let mut args = HashMap::new();
+                        args.insert(
+                            "path".to_string(),
+                            serde_yaml::Value::String(spec.path.clone()),
+                        );
+                        args.insert(
+                            "linesAdded".to_string(),
+                            serde_yaml::Value::Number(serde_yaml::Number::from(
+                                spec.lines_added as u64,
+                            )),
+                        );
+                        args.insert(
+                            "linesRemoved".to_string(),
+                            serde_yaml::Value::Number(serde_yaml::Number::from(
+                                spec.lines_removed as u64,
+                            )),
+                        );
+                        if let Some(content) = &spec.content {
+                            args.insert(
+                                "content".to_string(),
+                                serde_yaml::Value::String(content.clone()),
+                            );
+                        }
+
+                        if let Some(call) =
+                            self.tool_profiles.map_tool_call(self.agent_type, "agentEdits", &args)
+                        {
+                            aggregate.tool_calls.push(call);
+                        } else {
+                            aggregate.tool_calls.push(ToolCall {
+                                id: format!("call_{}", uuid::Uuid::new_v4()),
+                                name: "edit_file".to_string(),
+                                args,
+                            });
+                        }
                     }
                 }
             }

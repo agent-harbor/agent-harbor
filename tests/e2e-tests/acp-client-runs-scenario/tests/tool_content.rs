@@ -11,7 +11,7 @@
 //! - agentEdits mapping to Diff content
 
 use acp_client_runs_scenario::*;
-use ah_scenario_format::Scenario;
+use ah_scenario_format::{AgentEditsData, FileEditSpec, Scenario};
 use anyhow::Result;
 use std::path::PathBuf;
 
@@ -124,12 +124,24 @@ async fn e2e_tool_content_diff() -> Result<()> {
     // Extract the expected diff information
     for event in matcher.scenario().timeline.iter() {
         if let ah_scenario_format::TimelineEvent::AgentEdits { agent_edits, .. } = event {
-            tracing::info!(
-                "Expected diff: path={}, linesAdded={}, linesRemoved={}",
-                agent_edits.path,
-                agent_edits.lines_added,
-                agent_edits.lines_removed
-            );
+            let specs: Vec<FileEditSpec> = match agent_edits {
+                AgentEditsData::Extended(ext) => ext.files.clone(),
+                AgentEditsData::Simple(simple) => vec![FileEditSpec {
+                    path: simple.path.clone(),
+                    content: None,
+                    mode: None,
+                    lines_added: simple.lines_added,
+                    lines_removed: simple.lines_removed,
+                }],
+            };
+            for spec in specs {
+                tracing::info!(
+                    "Expected diff: path={}, linesAdded={}, linesRemoved={}",
+                    spec.path,
+                    spec.lines_added,
+                    spec.lines_removed
+                );
+            }
         }
     }
 
@@ -292,17 +304,33 @@ async fn e2e_agent_edits_to_diff() -> Result<()> {
     // Log the expected diff stats from agentEdits
     for event in matcher.scenario().timeline.iter() {
         if let ah_scenario_format::TimelineEvent::AgentEdits { agent_edits, .. } = event {
-            tracing::info!(
-                "agentEdits -> Diff mapping expected: path={}, linesAdded={}, linesRemoved={}",
-                agent_edits.path,
-                agent_edits.lines_added,
-                agent_edits.lines_removed
-            );
+            let specs: Vec<FileEditSpec> = match agent_edits {
+                AgentEditsData::Extended(ext) => ext.files.clone(),
+                AgentEditsData::Simple(simple) => vec![FileEditSpec {
+                    path: simple.path.clone(),
+                    content: None,
+                    mode: None,
+                    lines_added: simple.lines_added,
+                    lines_removed: simple.lines_removed,
+                }],
+            };
+
+            for spec in &specs {
+                tracing::info!(
+                    "agentEdits -> Diff mapping expected: path={}, linesAdded={}, linesRemoved={}",
+                    spec.path,
+                    spec.lines_added,
+                    spec.lines_removed
+                );
+            }
 
             // Verify the expected values from the realistic scenario
-            assert_eq!(agent_edits.path, "services/payments/retry.ts");
-            assert_eq!(agent_edits.lines_added, 12);
-            assert_eq!(agent_edits.lines_removed, 4);
+            // (check first file spec)
+            if let Some(spec) = specs.first() {
+                assert_eq!(spec.path, "services/payments/retry.ts");
+                assert_eq!(spec.lines_added, 12);
+                assert_eq!(spec.lines_removed, 4);
+            }
         }
     }
 
@@ -394,22 +422,27 @@ fn test_agent_edits_in_scenario() {
     let scenario = Scenario::from_file(scenarios_dir().join("tool_content_diff.yaml"))
         .expect("Failed to load scenario");
 
-    // Verify agentEdits is present in the timeline
-    let edits: Vec<_> = scenario
-        .timeline
-        .iter()
-        .filter_map(|e| {
-            if let ah_scenario_format::TimelineEvent::AgentEdits { agent_edits, .. } = e {
-                Some(agent_edits)
-            } else {
-                None
-            }
-        })
-        .collect();
+    // Verify agentEdits is present in the timeline and extract file specs
+    let mut all_specs: Vec<FileEditSpec> = Vec::new();
+    for event in &scenario.timeline {
+        if let ah_scenario_format::TimelineEvent::AgentEdits { agent_edits, .. } = event {
+            let specs: Vec<FileEditSpec> = match agent_edits {
+                AgentEditsData::Extended(ext) => ext.files.clone(),
+                AgentEditsData::Simple(simple) => vec![FileEditSpec {
+                    path: simple.path.clone(),
+                    content: None,
+                    mode: None,
+                    lines_added: simple.lines_added,
+                    lines_removed: simple.lines_removed,
+                }],
+            };
+            all_specs.extend(specs);
+        }
+    }
 
-    assert_eq!(edits.len(), 1, "Expected exactly one agentEdits entry");
+    assert_eq!(all_specs.len(), 1, "Expected exactly one file edit spec");
 
-    let edit = edits[0];
+    let edit = &all_specs[0];
     assert_eq!(edit.path, "src/database.ts");
     assert_eq!(edit.lines_added, 8);
     assert_eq!(edit.lines_removed, 2);

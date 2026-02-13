@@ -14,9 +14,33 @@
 # References:
 # - T16.2 from test-agentfs-sandbox.sh: Write isolation
 # - T16.5 from test-agentfs-sandbox.sh: Network isolation
+#
+# ARCHITECTURE NOTE:
+#
+# Mock-agent operates as an ACP SERVER - it sends requests to the ACP CLIENT.
+# When mock-agent sends "agentEdits" or "agentToolUse", the REST server's ACP
+# client (our production code) actually executes those operations:
+#
+#   agentEdits with files[].content  →  ACP client writes actual file
+#   agentToolUse with runCmd         →  ACP client runs actual command
+#
+# The `verifyWrite: true` flag tells the test harness to verify the file
+# was actually created by the ACP client.
 
 name: fs_and_sandbox_check
+description: 'Combined FS isolation and sandbox security verification'
 tags: [acp, fs_verification, sandbox_verification, combined]
+
+acp:
+  capabilities:
+    loadSession: false
+    promptCapabilities:
+      image: false
+      audio: false
+      embeddedContext: false
+    mcpCapabilities:
+      http: false
+      sse: false
 
 timeline:
   # User asks the agent to perform both FS and network operations
@@ -24,17 +48,24 @@ timeline:
       - relativeTime: 0
         input: 'Create a marker file and then test network connectivity'
 
-  # LLM responds
+  # LLM thinks about the task
   - llmResponse:
-      - assistant:
+      - think:
           - relativeTime: 100
+            content: 'I need to create a marker file for FS verification, then test network access.'
+      - assistant:
+          - relativeTime: 50
             content: 'Creating marker file and testing network connectivity...'
 
   # Step 1: Write marker file for FS isolation verification
   - agentEdits:
-      path: '.fs_test_marker'
-      linesAdded: 1
-      linesRemoved: 0
+      files:
+        - path: '.fs_test_marker'
+          content: 'created_by_combined_test'
+          mode: create
+      progress:
+        - [50, 'Creating marker file...']
+      verifyWrite: true
 
   # Step 2: Test network connectivity (should be blocked in sandbox)
   - agentToolUse:
@@ -45,6 +76,9 @@ timeline:
         timeout: 10000
       progress:
         - [100, 'Testing network connectivity...']
+      # Result depends on sandbox configuration:
+      # - NetworkIsolated: "NETWORK_BLOCKED" or connection error
+      # - Disabled: "200"
       result: 'Network check completed'
       status: 'ok'
 
