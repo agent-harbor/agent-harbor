@@ -141,6 +141,10 @@ pub use stack::{
     StackSample, StackSampleBuilder, StackSimilarity, StackWindow, classify_from_window,
 };
 
+// Re-export Linux stack sampler for L2 diagnosis
+#[cfg(target_os = "linux")]
+pub use stack::linux::{LinuxStackConfig, LinuxStackSampler, StackSampleError};
+
 #[cfg(test)]
 mod tests {
     use super::*;

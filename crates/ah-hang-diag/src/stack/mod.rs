@@ -92,6 +92,8 @@
 mod classify;
 mod fingerprint;
 mod frame;
+#[cfg(target_os = "linux")]
+pub mod linux;
 mod sample;
 mod similarity;
 mod window;
