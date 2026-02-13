@@ -200,29 +200,6 @@ impl CodexAgent {
         }
     }
 
-    async fn supports_rollout_hook(&self, needs_exec: bool) -> bool {
-        let mut cmd = Command::new(&self.binary_path);
-        if needs_exec {
-            cmd.arg("exec");
-        }
-        cmd.arg("--help");
-
-        match cmd.output().await {
-            Ok(output) => {
-                let stdout = String::from_utf8_lossy(&output.stdout);
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                stdout.contains("--rollout-hook") || stderr.contains("--rollout-hook")
-            }
-            Err(error) => {
-                warn!(
-                    error = %error,
-                    "Failed to probe Codex CLI help; skipping rollout hook"
-                );
-                false
-            }
-        }
-    }
-
     fn extract_env_reference(value: &str) -> Option<&str> {
         value.strip_prefix("${").and_then(|inner| inner.strip_suffix('}'))
     }
@@ -682,14 +659,9 @@ impl AgentExecutor for CodexAgent {
             cmd.arg("--full-auto");
         }
 
-        if let Some(snapshot_cmd) = &config.snapshot_cmd {
-            if self.supports_rollout_hook(needs_exec).await {
-                cmd.arg("--rollout-hook");
-                cmd.arg(crate::snapshot::build_snapshot_command(snapshot_cmd));
-            } else {
-                warn!("Codex CLI does not support --rollout-hook; skipping snapshot hook");
-            }
-        }
+        // Codex `exec` no longer accepts `--rollout-hook` in current releases.
+        // Snapshot triggering is handled internally by the launcher when consuming
+        // the JSON event stream.
 
         // Add model specification
         let mut model = config.model.as_deref().unwrap_or("gpt-5.2-codex");
@@ -1413,6 +1385,56 @@ mod tests {
         assert!(status.auth_source.is_none());
         assert!(status.error.is_some());
         assert!(status.error.unwrap().contains("not found in PATH"));
+    }
+
+    /// Verifies prepare_launch does not inject deprecated --rollout-hook.
+    #[tokio::test]
+    async fn test_prepare_launch_omits_rollout_hook() {
+        use ah_domain_types::AgentOutputConfig;
+        use tempfile::TempDir;
+
+        let agent = CodexAgent {
+            binary_path: "true".to_string(),
+        };
+
+        let temp_home = TempDir::new().unwrap();
+        let temp_work = TempDir::new().unwrap();
+        let config = AgentLaunchConfig {
+            home_dir: temp_home.path().to_path_buf(),
+            working_dir: temp_work.path().to_path_buf(),
+            prompt: Some("test".to_string()),
+            api_key: Some("test-key".to_string()),
+            api_server: None,
+            model: None,
+            interactive: false,
+            output_config: AgentOutputConfig {
+                output_format: OutputFormat::Json,
+                ..AgentOutputConfig::default()
+            },
+            unrestricted: false,
+            web_search: false,
+            copy_credentials: false,
+            env_vars: vec![],
+            snapshot_cmd: Some("ah agent fs snapshot".to_string()),
+            mcp_servers: vec![],
+            acp_binary: None,
+            acp_stdio_command: None,
+            task_manager_socket: None,
+        };
+
+        let cmd = agent.prepare_launch(config).await.unwrap();
+        let args: Vec<String> =
+            cmd.as_std().get_args().map(|arg| arg.to_string_lossy().to_string()).collect();
+
+        assert!(
+            !args.iter().any(|arg| arg == "--rollout-hook"),
+            "prepare_launch should not include deprecated --rollout-hook: {:?}",
+            args
+        );
+        assert!(
+            args.iter().any(|arg| arg == "--json"),
+            "JSON output should still be enabled for Codex exec"
+        );
     }
 
     /// Verifies status handles version detection timeout gracefully.

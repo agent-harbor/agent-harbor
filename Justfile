@@ -1768,6 +1768,15 @@ bench-agentfs-coding *args:
     cargo build -p ah-cli
     ./scripts/bench-agentfs-coding.sh {{args}}
 
+# Workspace benchmark using a Rust-test-dominated workload on ZFS.
+# Compares AH (zfs+cow-overlay) against git worktrees with a shared primed base.
+# Environment knobs:
+#   WSBENCH_INSTANCES=5
+#   WSBENCH_PRIME_FRACTION=0.5
+#   WSBENCH_OUT_ROOT=/AH_test_zfs/test_dataset/wsbench-pr-rust-<ts>
+wsbench-zfs-rust-cow:
+    bench/workspacebench/repro_zfs_cow_vs_git_worktree.sh
+
 # Workspace benchmark using a non-Rust, agent-style mock workload on ZFS.
 # Compares AH (zfs+cow-overlay) against manual git worktrees.
 # Environment knobs:

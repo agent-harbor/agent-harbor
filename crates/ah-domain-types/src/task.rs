@@ -331,7 +331,7 @@ impl MultiplexerType {
 ///
 /// Supported agents:
 /// - Claude Code: `text`, `basic-text` (via `--print`), `json`, `stream-json` via `--output-format`
-/// - Codex: `text`, `basic-text` (via `exec`) only (no native JSON support)
+/// - Codex: `text`, `basic-text` (via `exec`), `json`, `stream-json` via `--json` on `exec`
 /// - Cursor CLI: `text`, `basic-text` (via `-p`), `json`, `stream-json` via `--output-format`
 /// - Gemini CLI: `text`, `basic-text` (via positional prompt), `json`, `stream-json` via `--output-format`
 /// - Qwen Code: `text`, `json`, `stream-json` via `--output-format`

@@ -5,6 +5,7 @@
 
 use clap::Args;
 use serde_json::json;
+use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::fs;
 use std::io::Write as _;
@@ -865,15 +866,23 @@ impl AgentStartArgs {
             config = config.working_dir(workspace.exec_path.clone());
         }
 
+        if self.should_use_codex_json_snapshot_path(agent_software) {
+            tracing::info!("Using Codex JSON path with internal snapshot triggering");
+            let result = self.run_codex_json_with_internal_snapshots(agent.as_ref(), config).await;
+            if let Some(workspace) = prepared_workspace.as_ref() {
+                cleanup_prepared_workspace(workspace);
+            }
+            return result;
+        }
+
         // Devcontainer sandbox: handle separately from local/VM sandbox paths.
         // When --sandbox --sandbox-type devcontainer is specified, the agent runs
         // entirely inside a devcontainer with the REST access point managing execution.
         if self.sandbox && self.sandbox_type == "devcontainer" {
             tracing::info!("Devcontainer sandbox mode enabled");
             let result = self.run_in_devcontainer(config, agent_software).await;
-            // Clean up the prepared workspace after devcontainer execution completes
-            if let Some(workspace) = prepared_workspace {
-                cleanup_prepared_workspace(&workspace);
+            if let Some(workspace) = prepared_workspace.as_ref() {
+                cleanup_prepared_workspace(workspace);
             }
             return result;
         }
@@ -884,9 +893,8 @@ impl AgentStartArgs {
         if self.sandbox && self.sandbox_type == "vm" {
             tracing::info!("VM sandbox mode enabled");
             let result = self.run_in_vm(config, agent_software).await;
-            // Clean up the prepared workspace after VM execution completes
-            if let Some(workspace) = prepared_workspace {
-                cleanup_prepared_workspace(&workspace);
+            if let Some(workspace) = prepared_workspace.as_ref() {
+                cleanup_prepared_workspace(workspace);
             }
             return result;
         }
@@ -1248,6 +1256,107 @@ impl AgentStartArgs {
             }
             agent.exec(config).await?;
             unreachable!("exec() should replace the current process")
+        }
+    }
+
+    /// Determine whether Codex should run through the JSON stream handling path.
+    ///
+    /// This path is currently enabled only for non-sandboxed, non-interactive
+    /// Codex runs that request JSON output, because snapshot triggering relies
+    /// on consuming the `--json` event stream directly in-process.
+    fn should_use_codex_json_snapshot_path(&self, agent_software: AgentSoftware) -> bool {
+        if agent_software != AgentSoftware::Codex || self.sandbox || !self.non_interactive {
+            return false;
+        }
+
+        matches!(
+            self.output_format,
+            OutputFormat::Json | OutputFormat::StreamJson
+        )
+    }
+
+    /// Launch Codex with JSON output and trigger snapshots internally from event stream.
+    async fn run_codex_json_with_internal_snapshots(
+        &self,
+        agent: &dyn AgentExecutor,
+        config: AgentLaunchConfig,
+    ) -> anyhow::Result<()> {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let snapshot_cmd =
+            config.snapshot_cmd.as_deref().map(ah_agents::snapshot::build_snapshot_command);
+
+        let mut child = agent
+            .launch(config.clone())
+            .await
+            .map_err(|e| anyhow::anyhow!("failed to launch codex process: {e}"))?;
+
+        let stdout = child.stdout.take().context("codex process missing stdout pipe")?;
+        let stderr = child.stderr.take().context("codex process missing stderr pipe")?;
+
+        let working_dir = config.working_dir.clone();
+        let stdout_snapshot_cmd = snapshot_cmd.clone();
+
+        let stdout_task = tokio::spawn(async move {
+            let mut lines = BufReader::new(stdout).lines();
+            let mut stdout_writer = tokio::io::stdout();
+            let mut seen_snapshot_keys = HashSet::<String>::new();
+
+            while let Some(line) = lines.next_line().await? {
+                stdout_writer.write_all(line.as_bytes()).await?;
+                stdout_writer.write_all(b"\n").await?;
+                stdout_writer.flush().await?;
+
+                let Some(snapshot_cmd) = stdout_snapshot_cmd.as_deref() else {
+                    continue;
+                };
+                let Some(snapshot_key) = codex_json_snapshot_trigger_key(&line) else {
+                    continue;
+                };
+
+                if !seen_snapshot_keys.insert(snapshot_key.clone()) {
+                    continue;
+                }
+
+                if let Err(err) = execute_snapshot_command(snapshot_cmd, &working_dir).await {
+                    tracing::warn!(
+                        snapshot_key = %snapshot_key,
+                        error = %err,
+                        "Failed to execute internal Codex snapshot command"
+                    );
+                } else {
+                    tracing::debug!(
+                        snapshot_key = %snapshot_key,
+                        "Executed internal Codex snapshot command"
+                    );
+                }
+            }
+
+            anyhow::Ok(())
+        });
+
+        let stderr_task = tokio::spawn(async move {
+            let mut lines = BufReader::new(stderr).lines();
+            let mut stderr_writer = tokio::io::stderr();
+
+            while let Some(line) = lines.next_line().await? {
+                stderr_writer.write_all(line.as_bytes()).await?;
+                stderr_writer.write_all(b"\n").await?;
+                stderr_writer.flush().await?;
+            }
+
+            anyhow::Ok(())
+        });
+
+        let status = child.wait().await.context("failed waiting for codex process")?;
+
+        stdout_task.await.context("codex stdout forwarding task failed to join")??;
+        stderr_task.await.context("codex stderr forwarding task failed to join")??;
+
+        if status.success() {
+            Ok(())
+        } else {
+            anyhow::bail!("Codex process exited with status {}", status)
         }
     }
 
@@ -2922,6 +3031,56 @@ fn cleanup_prepared_workspace(workspace: &PreparedWorkspace) {
     }
 }
 
+/// Return a stable dedupe key when a Codex JSON event should trigger snapshotting.
+///
+/// Codex `--json` emits `{"id": "...", "msg": {"type": "...", ...}}` lines.
+/// We trigger snapshots for tool completion events that can mutate workspace state.
+fn codex_json_snapshot_trigger_key(line: &str) -> Option<String> {
+    let json: serde_json::Value = serde_json::from_str(line).ok()?;
+    let msg = json.get("msg")?;
+    let event_type = msg.get("type")?.as_str()?;
+
+    if !matches!(
+        event_type,
+        "exec_command_end" | "patch_apply_end" | "mcp_tool_call_end"
+    ) {
+        return None;
+    }
+
+    let call_id = msg
+        .get("call_id")
+        .and_then(|v| v.as_str())
+        .or_else(|| json.get("id").and_then(|v| v.as_str()))
+        .unwrap_or("missing-call-id");
+
+    Some(format!("{event_type}:{call_id}"))
+}
+
+/// Execute snapshot command for a detected Codex tool-completion event.
+async fn execute_snapshot_command(snapshot_cmd: &str, working_dir: &Path) -> anyhow::Result<()> {
+    let output = tokio::process::Command::new("sh")
+        .arg("-lc")
+        .arg(snapshot_cmd)
+        .current_dir(working_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .await
+        .with_context(|| format!("failed to run snapshot command: {snapshot_cmd}"))?;
+
+    if output.status.success() {
+        return Ok(());
+    }
+
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    anyhow::bail!(
+        "snapshot command failed with status {}: {}",
+        output.status,
+        stderr
+    )
+}
+
 /// Convert SessionEvent to SessionEvent for task manager socket forwarding.
 ///
 /// This function is based on the implementation in ah-tui/src/acp_client.rs
@@ -3662,6 +3821,69 @@ mod tests {
         assert!(!parse_bool("n").unwrap());
 
         assert!(parse_bool("invalid").is_err());
+    }
+
+    /// Verifies Codex JSON exec command completion events trigger snapshot key extraction.
+    #[test]
+    fn test_codex_json_snapshot_trigger_key_exec_command_end() {
+        let line =
+            r#"{"id":"sub-1","msg":{"type":"exec_command_end","call_id":"call-42","exit_code":0}}"#;
+        let key = codex_json_snapshot_trigger_key(line);
+        assert_eq!(key.as_deref(), Some("exec_command_end:call-42"));
+    }
+
+    /// Verifies non-tool JSON lines are ignored by snapshot trigger detection.
+    #[test]
+    fn test_codex_json_snapshot_trigger_key_ignores_non_tool_events() {
+        let task_started =
+            r#"{"id":"sub-1","msg":{"type":"task_started","model_context_window":272000}}"#;
+        let config_summary = r#"{"sandbox":"danger-full-access","model":"gpt-5-codex"}"#;
+
+        assert_eq!(codex_json_snapshot_trigger_key(task_started), None);
+        assert_eq!(codex_json_snapshot_trigger_key(config_summary), None);
+    }
+
+    /// Verifies snapshot dedupe key stays stable for duplicate event retransmits.
+    #[test]
+    fn test_codex_json_snapshot_trigger_key_supports_dedupe() {
+        let line1 =
+            r#"{"id":"sub-1","msg":{"type":"patch_apply_end","call_id":"patch-7","success":true}}"#;
+        let line2 = r#"{"id":"sub-1","msg":{"type":"patch_apply_end","call_id":"patch-7","success":true,"stdout":"ok"}}"#;
+
+        let key1 = codex_json_snapshot_trigger_key(line1).expect("line1 should trigger snapshot");
+        let key2 = codex_json_snapshot_trigger_key(line2).expect("line2 should trigger snapshot");
+
+        assert_eq!(key1, key2);
+
+        let mut seen = HashSet::new();
+        assert!(seen.insert(key1));
+        assert!(!seen.insert(key2));
+    }
+
+    /// Verifies Codex JSON snapshot path requires non-interactive mode.
+    #[test]
+    fn test_should_use_codex_json_snapshot_path_requires_non_interactive() {
+        #[derive(Parser)]
+        struct Wrapper {
+            #[command(flatten)]
+            args: AgentStartArgs,
+        }
+
+        let interactive =
+            Wrapper::parse_from(["cmd", "--agent", "codex", "--output-format", "json"]);
+        assert!(!interactive.args.should_use_codex_json_snapshot_path(AgentSoftware::Codex));
+
+        let non_interactive = Wrapper::parse_from([
+            "cmd",
+            "--agent",
+            "codex",
+            "--output-format",
+            "json",
+            "--non-interactive",
+            "--prompt",
+            "test",
+        ]);
+        assert!(non_interactive.args.should_use_codex_json_snapshot_path(AgentSoftware::Codex));
     }
 
     /// Verifies --acp-agent-cmd flag parses binary path and arguments.

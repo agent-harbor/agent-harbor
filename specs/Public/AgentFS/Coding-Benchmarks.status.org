@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Keep `just bench-agentfs-coding` as fast baseline; keep real-LLM workspace stress runs manual; improve ZFS disk-accounting methodology to avoid negative deltas from asynchronous clone/snapshot cleanup; add a small mixed-agent smoke run for CI docs.
-  :last_updated: 2026-02-12
-  :current_milestone: M4
+  :next_steps: Land PR with rust-dominated + mixed real-LLM benchmark evidence; keep real-LLM runs manual; improve ZFS disk-accounting methodology to avoid negative AH deltas from async cleanup windows; investigate unrelated `just test-rust` environment-dependent failures separately.
+  :last_updated: 2026-02-13
+  :current_milestone: M5
   :END:
 
 * Introduction
@@ -139,7 +139,7 @@
 
 ** M3: CI Integration + Documentation + PR
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :END:
 
 *** Deliverables
@@ -150,11 +150,95 @@
 *** Verification
     - test_name: just test-rust
       description: Full Rust test suite passes.
-      status: pending
+      status: failing
+      notes: Fails in this host environment in multiple pre-existing suites (`ah-fs-snapshots` AgentFS/FUSE provider tests, `cargo-test-catalog` external AgentFS harness tests, and existing `ah-rest-server`/`loop-driver-poc` tests). Not introduced by this PR.
 
     - test_name: just lint-rust
       description: Rust lint suite passes.
-      status: pending
+      status: passing
+
+    - test_name: prek run
+      description: Pre-commit hooks pass for changed files.
+      status: passing
+      notes: Passed against the staged PR diff after running formatting/license hooks.
+
+    - test_name: test_codex_json_snapshot_trigger_key_exec_command_end
+      description: Codex JSON snapshot-trigger parsing test passes via `just test-rust-single`.
+      status: passing
+      file: crates/ah-cli/src/agent/start.rs
+
+    - test_name: test_prepare_launch_omits_rollout_hook
+      description: Codex launcher no longer injects deprecated rollout hook.
+      status: passing
+      file: crates/ah-agents/src/codex.rs
+
+** M5: Rust-Dominated WorkspaceBench + PR Hardening
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+*** Deliverables
+    - [X] Migrate rust-dominated repro from unstable AgentFS-mounted git-worktree path to AH `zfs + cow-overlay`.
+    - [X] Add fast-fail provider preflight and avoid late failure after expensive prime step.
+    - [X] Add `just wsbench-zfs-rust-cow` entrypoint and update benchmark spec docs.
+    - [X] Re-run both benchmark tracks end-to-end and record outputs for PR review.
+    - [X] Consolidate PR review actions into one checklist with must-fix vs follow-up buckets.
+
+*** Verification
+    - test_name: just wsbench-zfs-rust-cow
+      description: `just wsbench-zfs-rust-cow` completed with AH and git strategies (`5/5` success each).
+      status: passing
+
+    - test_name: bash repro_zfs_cow_vs_git_worktree.sh provider preflight
+      description: Script validates zfs provider availability before prime-only execution.
+      status: passing
+
+    - test_name: just wsbench-zfs-real-llm-mixed-20 latest
+      description: `just wsbench-zfs-real-llm-mixed-20` completed with `20/20` success on both strategies.
+      status: passing
+
+*** Implementation Details
+    Updated files:
+    - `bench/workspacebench/repro_zfs_cow_vs_git_worktree.sh`
+      - switched measured AH path to `--fs-snapshots zfs --working-copy cow-overlay`
+      - removed dependence on AgentFS-mounted git worktree creation
+      - added zfs-provider preflight probe (fails fast if binary/provider mismatch)
+      - made prime run directory reflect configured `WSBENCH_PRIME_FRACTION`
+    - `Justfile`
+      - new target: `wsbench-zfs-rust-cow`
+    - `bench/workspacebench/WorkspaceBench-CoW-vs-GitWorktrees.spec.md`
+      - aligned smoke/repro commands with AH zfs+cow path and stable workload subset
+
+    Latest rust-dominated run:
+    - run_dir: `/AH_test_zfs/test_dataset/wsbench-pr-rust-20260213-031005`
+    - config:
+      - `instances=5`
+      - `prime_fraction=0.1` (runtime-focused rerun)
+    - outcome:
+      - `success_ah=5/5`
+      - `success_git=5/5`
+    - timing medians:
+      - `first_test_ms_git/ah_ratio=30.87`
+      - `exit_ms_git/ah_ratio=11.31`
+    - zfs used-byte deltas before cleanup:
+      - `prime_only=15145783296`
+      - `ah=137681408`
+      - `git=1106954240`
+      - `git/ah=8.04x`
+
+*** Outstanding Tasks
+    Must-fix before PR:
+    - [X] Replace deprecated Codex `--rollout-hook` launch behavior with JSON-event internal snapshot triggering.
+    - [X] Add unit coverage for Codex JSON snapshot trigger parsing and launch argument changes.
+    - [X] Stabilize rust-dominated workspace benchmark path on this host (AH zfs+cow vs git worktree).
+    - [X] Execute and capture two benchmark tracks:
+      - rust-test-dominated (`wsbench-zfs-rust-cow`)
+      - live mixed real LLM (`wsbench-zfs-real-llm-mixed-20`)
+    - [X] Run validation commands (`just lint-rust`, targeted `just test-rust-single`, `prek run`) and record outcomes.
+    Follow-up after PR:
+    - [ ] Investigate re-enabling robust AgentFS-mounted rust benchmark path (current host shows broken/incomplete git worktree materialization in mount and related sandbox/provider environment issues).
+    - [ ] Improve disk accounting isolation to reduce/avoid negative AH `zfs used` deltas from async cleanup overlap.
+    - [ ] Add optional lightweight CI smoke docs for mixed-agent workload (with mocked agent path only, no external credentials).
 
 ** M4: Real LLM Workspace Stress (Codex + Claude)
    :PROPERTIES:
@@ -168,20 +252,17 @@
     - [X] Execute end-to-end benchmark and capture machine-generated summaries.
 
 *** Verification
-    - test_name: wsbench_mixed_real_llm_full
+    - test_name: just wsbench-zfs-real-llm-mixed-20
       description: `just wsbench-zfs-real-llm-mixed-20` completed with both strategies and produced `run.json` / `summary.txt`.
       status: passing
-      file: bench/workspacebench/repro_zfs_real_llm_mixed_20_vs_git_worktree.sh
 
-    - test_name: wsbench_mixed_real_llm_agent_distribution
+    - test_name: python verify wsbench mixed agent distribution
       description: Logs confirm exactly 10 codex + 10 claude instances per strategy.
       status: passing
-      file: bench/workspacebench/workloads/real_llm_mixed_profiles_workload.sh
 
-    - test_name: wsbench_mixed_real_llm_profile_span
+    - test_name: python verify wsbench mixed profile span
       description: Logs confirm target profile span of 45..300 seconds.
       status: passing
-      file: bench/workspacebench/workloads/real_llm_mixed_profiles_workload.sh
 
 *** Implementation Details
     Implemented files:
@@ -199,7 +280,7 @@
       - new target: `wsbench-zfs-real-llm-mixed-20`
 
     Most recent completed run (shared dataset):
-    - run_dir: `/AH_test_zfs/test_dataset/wsbench-real-llm-mixed20-20260212-050851`
+    - run_dir: `/AH_test_zfs/test_dataset/wsbench-pr-live-mixed20-20260213-032303`
     - outcome:
       - `success_ah=20/20`
       - `success_git=20/20`
@@ -208,8 +289,8 @@
       - `ah_target_seconds_min_max=45/300`
       - `git_target_seconds_min_max=45/300`
     - timing medians:
-      - `first_output_ms_git/ah_ratio=1.46`
-      - `exit_ms_git/ah_ratio=1.00`
+      - `first_output_ms_git/ah_ratio=1.47`
+      - `exit_ms_git/ah_ratio=0.96`
 
 *** Key Source Files
     - bench/workspacebench/workloads/real_llm_mixed_profiles_workload.sh

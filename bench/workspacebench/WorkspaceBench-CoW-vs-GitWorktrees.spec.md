@@ -44,10 +44,14 @@ This skips known host-dependent tests and also skips doctests (which have been b
 
 ```bash
 cargo test -j 1 \
-  -p agentfs-core -p ah-agents -p agent-browser-profiles \
-  --lib --tests --bins \
+  -p agentfs-core -p agent-browser-profiles \
+  --lib --tests \
   -- --test-threads=1
 ```
+
+Rationale:
+
+- Avoid crates/tests that require per-worktree helper binaries under `target/debug` (for example mock-agent spawn paths), which can fail in isolated workspace benchmarks for reasons unrelated to filesystem strategy.
 
 ### Workload C (non-Rust, agent-style workflow)
 
@@ -149,7 +153,7 @@ Prime-only (writes `prime.log`, `run.json`, `summary.txt`):
 cargo run -p ah-cli --bin workspace_bench -- \
   --prime-only \
   --prime-fraction 0.5 \
-  -- cargo test -j 1 -p agentfs-core -p ah-agents -p agent-browser-profiles --lib --tests --bins -- --test-threads=1
+  -- cargo test -j 1 -p agentfs-core -p agent-browser-profiles --lib --tests -- --test-threads=1
 ```
 
 Measured run (warm base already primed; no priming during the run):
@@ -157,7 +161,7 @@ Measured run (warm base already primed; no priming during the run):
 ```bash
 cargo run -p ah-cli --bin workspace_bench -- \
   --instances 5 \
-  -- cargo test -j 1 -p agentfs-core -p ah-agents -p agent-browser-profiles --lib --tests --bins -- --test-threads=1
+  -- cargo test -j 1 -p agentfs-core -p agent-browser-profiles --lib --tests -- --test-threads=1
 ```
 
 Notes:
@@ -200,16 +204,16 @@ cargo run -p ah-cli --bin workspace_bench -- --help
 
 ### Smoke test (2 instances)
 
-Example: AgentFS (CoW overlay), 2 instances:
+Example: AH (`zfs + cow-overlay`), 2 instances:
 
 ```bash
-cargo run -p ah-cli --features agentfs --bin workspace_bench -- \
+cargo run -p ah-cli --features "agentfs zfs" --bin workspace_bench -- \
   --strategy ah \
-  --fs-snapshots agentfs \
+  --fs-snapshots zfs \
   --working-copy cow-overlay \
   --instances 2 \
   --prime-base \
-  -- cargo test -j 1 -p agentfs-core -p ah-agents -p agent-browser-profiles --lib --tests --bins -- --test-threads=1
+  -- cargo test -j 1 -p agentfs-core -p agent-browser-profiles --lib --tests -- --test-threads=1
 ```
 
 Example: Git worktrees baseline, 2 instances:
@@ -219,7 +223,7 @@ cargo run -p ah-cli --bin workspace_bench -- \
   --strategy git-worktree \
   --instances 2 \
   --prime-base \
-  -- cargo test -j 1 -p agentfs-core -p ah-agents -p agent-browser-profiles --lib --tests --bins -- --test-threads=1
+  -- cargo test -j 1 -p agentfs-core -p agent-browser-profiles --lib --tests -- --test-threads=1
 ```
 
 ### Full run (5 instances)
@@ -228,13 +232,24 @@ Repeat the same commands with `--instances 5` to match the headline benchmark.
 
 ### Repro script (ZFS “real disk” proof)
 
-If you are on a ZFS-backed Linux host and already have an AgentFS mount running, use:
+If you are on a ZFS-backed Linux host with the snapshots daemon running, use:
 
 ```bash
 bench/workspacebench/repro_zfs_cow_vs_git_worktree.sh
 ```
 
-This runs (in order): prime-only (`--prime-fraction 0.5`) → AgentFS CoW `i=5` → git worktrees `i=5`, and prints the ZFS `used` deltas plus the output directories containing `run.json` and `summary.txt`.
+Or via Just:
+
+```bash
+just wsbench-zfs-rust-cow
+```
+
+This runs (in order): prime-only (`--prime-fraction 0.5`) → AH (`zfs + cow-overlay`) `i=5` → git worktrees `i=5`, and prints the ZFS `used` deltas plus the output directories containing `run.json` and `summary.txt`.
+
+Notes:
+
+- The script performs a small zfs-provider preflight probe before the expensive prime step, so missing zfs support fails fast.
+- `WSBENCH_PRIME_FRACTION` is configurable; for fast reruns, use a smaller value (for example `0.1`).
 
 ### Repro script (ZFS, mock-agent workload; no Rust tests)
 
@@ -278,6 +293,21 @@ This runs `ah agent start --non-interactive` inside each workspace, then prints:
 - success counts per variant
 - `t_first_output_ms` and `t_exit_ms` min/median/max
 - ZFS used-byte deltas and git/AH ratio
+
+Latest validated runs (2026-02-13):
+
+- Rust-dominated (`wsbench-zfs-rust-cow`, `instances=5`, `prime_fraction=0.1`):
+  - run root: `/AH_test_zfs/test_dataset/wsbench-pr-rust-20260213-031005`
+  - `success_ah=5/5`, `success_git=5/5`
+  - `first_test_ms_git/ah_ratio=30.87`
+  - `exit_ms_git/ah_ratio=11.31`
+  - `zfs_used_bytes_delta_before_cleanup`: `ah=137681408`, `git=1106954240` (`git/ah=8.04x`)
+
+- Mixed real LLM (`wsbench-zfs-real-llm-mixed-20`, `10 codex + 10 claude`):
+  - run root: `/AH_test_zfs/test_dataset/wsbench-pr-live-mixed20-20260213-032303`
+  - `success_ah=20/20`, `success_git=20/20`
+  - `first_output_ms_git/ah_ratio=1.47`
+  - `exit_ms_git/ah_ratio=0.96`
 
 If you want **publishable** numbers (minimal host-write noise + variance reporting), use:
 
