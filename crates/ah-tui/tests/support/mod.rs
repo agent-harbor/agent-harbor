@@ -43,8 +43,11 @@ pub fn render_snapshot_with_theme(
 /// Render and return the raw buffer for style-aware assertions.
 pub fn render_buffer(vm: &AgentSessionViewModel, width: u16, height: u16, theme: &Theme) -> Buffer {
     let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+    let mut cache = ah_tui::view::ViewCache::new();
     terminal
-        .draw(|f| ah_tui::view::agent_session_view::render_agent_session(f, vm, theme, None))
+        .draw(|f| {
+            ah_tui::view::agent_session_view::render_agent_session(f, vm, theme, &mut cache, None)
+        })
         .unwrap();
     terminal.backend().buffer().clone()
 }
@@ -281,12 +284,14 @@ pub fn render_hits(
 ) -> HitTestRegistry<AgentSessionMouseAction> {
     let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
     let mut hits = HitTestRegistry::new();
+    let mut cache = ah_tui::view::ViewCache::new();
     terminal
         .draw(|f| {
             ah_tui::view::agent_session_view::render_agent_session(
                 f,
                 vm,
                 &ah_tui::Theme::default(),
+                &mut cache,
                 Some(&mut hits),
             )
         })
