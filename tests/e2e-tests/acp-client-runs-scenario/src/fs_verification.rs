@@ -62,6 +62,7 @@
 use anyhow::{Context, Result};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use tracing::{debug, info, warn};
 
 /// Filesystem verification result.
@@ -360,8 +361,6 @@ impl FsVerifier {
 
     /// Check for stale overlay mounts.
     fn check_stale_mounts(&self) -> Result<bool> {
-        use std::process::Command;
-
         // Check if workspace path is still mounted
         let output = Command::new("mountpoint").arg("-q").arg(&self.workspace_path).status();
 
@@ -387,8 +386,6 @@ impl FsVerifier {
 
     /// Check for stale git worktrees.
     fn check_stale_worktrees(&self) -> Result<bool> {
-        use std::process::Command;
-
         // List worktrees and check if our workspace is still there
         let output = Command::new("git")
             .arg("-C")
@@ -756,6 +753,409 @@ impl FsVerifier {
 
         info!("Verification (without cleanup): {}", combined.summary());
         Ok(combined)
+    }
+}
+
+// =============================================================================
+// Cleanup Verification (T16.10-12)
+//
+// This section implements cleanup verification by capturing mount and worktree
+// state before and after scenario execution, based on patterns from
+// scripts/test-agentfs-sandbox.sh.
+// =============================================================================
+
+/// Snapshot of mount and worktree state for cleanup verification.
+///
+/// This captures the system state before scenario execution so it can be
+/// compared with the state after execution to detect resource leaks.
+#[derive(Debug, Clone)]
+pub struct CleanupSnapshot {
+    /// Number of FUSE/AgentFS mounts at snapshot time.
+    pub fuse_mount_count: usize,
+
+    /// Number of overlayfs mounts at snapshot time.
+    pub overlay_mount_count: usize,
+
+    /// Number of git worktrees at snapshot time (for a specific repo).
+    pub worktree_count: usize,
+
+    /// Git repository path (for worktree counting).
+    pub git_repo_path: Option<PathBuf>,
+}
+
+impl CleanupSnapshot {
+    /// Capture current mount and worktree state.
+    ///
+    /// # Arguments
+    ///
+    /// * `git_repo_path` - Optional path to git repo for worktree counting.
+    ///   If None, worktree_count will be 0.
+    pub fn capture(git_repo_path: Option<&Path>) -> Self {
+        let fuse_mount_count = count_fuse_mounts();
+        let overlay_mount_count = count_overlay_mounts();
+        let worktree_count = git_repo_path.map_or(0, count_git_worktrees);
+
+        debug!(
+            "Captured cleanup snapshot: fuse={}, overlay={}, worktrees={}",
+            fuse_mount_count, overlay_mount_count, worktree_count
+        );
+
+        Self {
+            fuse_mount_count,
+            overlay_mount_count,
+            worktree_count,
+            git_repo_path: git_repo_path.map(|p| p.to_path_buf()),
+        }
+    }
+
+    /// Capture current state and compare with this snapshot.
+    ///
+    /// Returns a `CleanupVerificationResult` indicating whether resources
+    /// were properly cleaned up.
+    pub fn verify_cleanup(&self) -> CleanupVerificationResult {
+        let after = Self::capture(self.git_repo_path.as_deref());
+
+        let fuse_diff = after.fuse_mount_count as isize - self.fuse_mount_count as isize;
+        let overlay_diff = after.overlay_mount_count as isize - self.overlay_mount_count as isize;
+        let worktree_diff = after.worktree_count as isize - self.worktree_count as isize;
+
+        let mut result = CleanupVerificationResult {
+            fuse_mounts_clean: fuse_diff <= 0,
+            overlay_mounts_clean: overlay_diff <= 0,
+            worktrees_clean: worktree_diff <= 0,
+            fuse_mount_diff: fuse_diff,
+            overlay_mount_diff: overlay_diff,
+            worktree_diff,
+            messages: Vec::new(),
+        };
+
+        // Add messages about what we found
+        if fuse_diff > 0 {
+            result.messages.push(format!(
+                "FUSE mount leak detected: {} new mounts (before={}, after={})",
+                fuse_diff, self.fuse_mount_count, after.fuse_mount_count
+            ));
+            warn!("Cleanup verification failed: {} new FUSE mounts", fuse_diff);
+        } else {
+            result.messages.push(format!(
+                "FUSE mounts clean: before={}, after={}",
+                self.fuse_mount_count, after.fuse_mount_count
+            ));
+        }
+
+        if overlay_diff > 0 {
+            result.messages.push(format!(
+                "Overlay mount leak detected: {} new mounts (before={}, after={})",
+                overlay_diff, self.overlay_mount_count, after.overlay_mount_count
+            ));
+            warn!(
+                "Cleanup verification failed: {} new overlay mounts",
+                overlay_diff
+            );
+        } else {
+            result.messages.push(format!(
+                "Overlay mounts clean: before={}, after={}",
+                self.overlay_mount_count, after.overlay_mount_count
+            ));
+        }
+
+        if worktree_diff > 0 {
+            result.messages.push(format!(
+                "Git worktree leak detected: {} new worktrees (before={}, after={})",
+                worktree_diff, self.worktree_count, after.worktree_count
+            ));
+            warn!(
+                "Cleanup verification failed: {} new git worktrees",
+                worktree_diff
+            );
+        } else if self.git_repo_path.is_some() {
+            result.messages.push(format!(
+                "Git worktrees clean: before={}, after={}",
+                self.worktree_count, after.worktree_count
+            ));
+        }
+
+        info!(
+            "Cleanup verification: fuse={}, overlay={}, worktrees={}",
+            if result.fuse_mounts_clean {
+                "clean"
+            } else {
+                "LEAKED"
+            },
+            if result.overlay_mounts_clean {
+                "clean"
+            } else {
+                "LEAKED"
+            },
+            if result.worktrees_clean {
+                "clean"
+            } else {
+                "LEAKED"
+            }
+        );
+
+        result
+    }
+}
+
+/// Result of cleanup verification.
+#[derive(Debug, Clone)]
+pub struct CleanupVerificationResult {
+    /// Whether FUSE mounts were properly cleaned up.
+    pub fuse_mounts_clean: bool,
+
+    /// Whether overlay mounts were properly cleaned up.
+    pub overlay_mounts_clean: bool,
+
+    /// Whether git worktrees were properly cleaned up.
+    pub worktrees_clean: bool,
+
+    /// Change in FUSE mount count (positive = leak).
+    pub fuse_mount_diff: isize,
+
+    /// Change in overlay mount count (positive = leak).
+    pub overlay_mount_diff: isize,
+
+    /// Change in worktree count (positive = leak).
+    pub worktree_diff: isize,
+
+    /// Detailed messages about cleanup verification.
+    pub messages: Vec<String>,
+}
+
+impl CleanupVerificationResult {
+    /// Check if all resources were properly cleaned up.
+    pub fn all_clean(&self) -> bool {
+        self.fuse_mounts_clean && self.overlay_mounts_clean && self.worktrees_clean
+    }
+
+    /// Get a summary string.
+    pub fn summary(&self) -> String {
+        if self.all_clean() {
+            "CLEAN: all resources properly cleaned up".to_string()
+        } else {
+            let mut leaks = Vec::new();
+            if !self.fuse_mounts_clean {
+                leaks.push(format!("fuse+{}", self.fuse_mount_diff));
+            }
+            if !self.overlay_mounts_clean {
+                leaks.push(format!("overlay+{}", self.overlay_mount_diff));
+            }
+            if !self.worktrees_clean {
+                leaks.push(format!("worktree+{}", self.worktree_diff));
+            }
+            format!("LEAKED: {}", leaks.join(", "))
+        }
+    }
+}
+
+/// Count FUSE and AgentFS mounts on the system.
+///
+/// This parses /proc/mounts to count relevant mount types.
+fn count_fuse_mounts() -> usize {
+    // Try reading /proc/mounts directly
+    match fs::read_to_string("/proc/mounts") {
+        Ok(mounts) => {
+            let count = mounts
+                .lines()
+                .filter(|line| {
+                    // Match FUSE and AgentFS mount types
+                    line.contains("fuse") || line.contains("agentfs")
+                })
+                .count();
+            debug!("Counted {} FUSE/AgentFS mounts from /proc/mounts", count);
+            count
+        }
+        Err(e) => {
+            // Fall back to running mount command
+            debug!("/proc/mounts not readable, trying mount command: {}", e);
+            count_mounts_via_command(&["fuse", "agentfs"])
+        }
+    }
+}
+
+/// Count overlayfs mounts on the system.
+fn count_overlay_mounts() -> usize {
+    match fs::read_to_string("/proc/mounts") {
+        Ok(mounts) => {
+            let count = mounts.lines().filter(|line| line.contains("overlay")).count();
+            debug!("Counted {} overlay mounts from /proc/mounts", count);
+            count
+        }
+        Err(e) => {
+            debug!("/proc/mounts not readable, trying mount command: {}", e);
+            count_mounts_via_command(&["overlay"])
+        }
+    }
+}
+
+/// Count mounts matching keywords using mount command.
+fn count_mounts_via_command(keywords: &[&str]) -> usize {
+    let output = Command::new("mount").output();
+
+    match output {
+        Ok(output) if output.status.success() => {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let count = stdout
+                .lines()
+                .filter(|line| keywords.iter().any(|kw| line.contains(kw)))
+                .count();
+            debug!(
+                "Counted {} mounts matching {:?} via mount command",
+                count, keywords
+            );
+            count
+        }
+        Ok(_) => {
+            debug!("mount command failed");
+            0
+        }
+        Err(e) => {
+            debug!("Failed to run mount command: {}", e);
+            0
+        }
+    }
+}
+
+/// Count git worktrees for a repository.
+fn count_git_worktrees(repo_path: &Path) -> usize {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(repo_path)
+        .arg("worktree")
+        .arg("list")
+        .arg("--porcelain")
+        .output();
+
+    match output {
+        Ok(output) if output.status.success() => {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            // Each worktree entry starts with "worktree "
+            let count = stdout.lines().filter(|line| line.starts_with("worktree ")).count();
+            debug!(
+                "Counted {} worktrees for repo at {}",
+                count,
+                repo_path.display()
+            );
+            count
+        }
+        Ok(_) => {
+            debug!("git worktree list failed for {}", repo_path.display());
+            0
+        }
+        Err(e) => {
+            debug!("Failed to run git worktree list: {}", e);
+            0
+        }
+    }
+}
+
+/// Verifier that wraps cleanup snapshot functionality for easier use.
+///
+/// This provides a convenient interface for capturing cleanup state before
+/// scenario execution and verifying it afterward.
+///
+/// # Example
+///
+/// ```rust,ignore
+/// let cleanup_verifier = CleanupVerifier::capture_before(Some(repo_path));
+///
+/// // ... run scenario ...
+///
+/// let result = cleanup_verifier.verify_after()?;
+/// assert!(result.all_clean(), "Resource leak detected: {}", result.summary());
+/// ```
+#[derive(Debug, Clone)]
+pub struct CleanupVerifier {
+    before_snapshot: CleanupSnapshot,
+    working_copy_mode: String,
+}
+
+impl CleanupVerifier {
+    /// Capture state before scenario execution.
+    ///
+    /// # Arguments
+    ///
+    /// * `git_repo_path` - Optional path to git repo for worktree tracking.
+    /// * `working_copy_mode` - The working copy mode being tested.
+    pub fn capture_before(git_repo_path: Option<&Path>, working_copy_mode: &str) -> Self {
+        info!("Capturing cleanup baseline for {} mode", working_copy_mode);
+        Self {
+            before_snapshot: CleanupSnapshot::capture(git_repo_path),
+            working_copy_mode: working_copy_mode.to_string(),
+        }
+    }
+
+    /// Verify cleanup after scenario execution.
+    ///
+    /// Returns Ok if cleanup was successful, Err with details if leaks detected.
+    pub fn verify_after(&self) -> Result<CleanupVerificationResult> {
+        info!("Verifying cleanup for {} mode", self.working_copy_mode);
+        let result = self.before_snapshot.verify_cleanup();
+
+        // For certain modes, we have specific expectations
+        match self.working_copy_mode.as_str() {
+            "in_place" => {
+                // No cleanup needed for in_place mode
+                debug!("in_place mode: skipping cleanup verification");
+            }
+            "git_worktree" => {
+                if !result.worktrees_clean {
+                    warn!(
+                        "Git worktree leak in git_worktree mode: {}",
+                        result.summary()
+                    );
+                }
+            }
+            "overlay" | "snapshot" => {
+                if !result.fuse_mounts_clean {
+                    warn!(
+                        "FUSE mount leak in {} mode: {}",
+                        self.working_copy_mode,
+                        result.summary()
+                    );
+                }
+                if !result.overlay_mounts_clean {
+                    warn!(
+                        "Overlay mount leak in {} mode: {}",
+                        self.working_copy_mode,
+                        result.summary()
+                    );
+                }
+            }
+            _ => {}
+        }
+
+        Ok(result)
+    }
+
+    /// Verify cleanup and return error if not clean.
+    ///
+    /// This is a convenience method that fails with an error if any resources leaked.
+    pub fn verify_and_assert(&self) -> Result<()> {
+        let result = self.verify_after()?;
+
+        // For in_place mode, always pass
+        if self.working_copy_mode == "in_place" {
+            return Ok(());
+        }
+
+        if !result.all_clean() {
+            anyhow::bail!(
+                "Cleanup verification failed for {} mode.\n\
+                 Summary: {}\n\
+                 Details:\n{}",
+                self.working_copy_mode,
+                result.summary(),
+                result.messages.join("\n")
+            );
+        }
+
+        debug!(
+            "Cleanup verification passed for {} mode",
+            self.working_copy_mode
+        );
+        Ok(())
     }
 }
 

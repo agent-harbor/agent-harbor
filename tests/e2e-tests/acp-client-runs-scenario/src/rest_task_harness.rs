@@ -53,7 +53,7 @@ use ah_rest_api_contract::{
     CreateTaskRequest, OutputConfig, RepoConfig, RepoMode, RuntimeConfig, RuntimeType,
 };
 use ah_rest_client::{RestClient, auth::AuthConfig};
-use ah_rest_server::{Server, config::ServerConfig, mock_dependencies::RealAgentDependencies};
+use ah_rest_server::{Server, config::ServerConfig, dependencies::DefaultServerDependencies};
 use ah_scenario_format::Scenario;
 use anyhow::{Context, Result};
 use async_trait::async_trait;
@@ -233,6 +233,12 @@ pub struct RestTaskHarness {
     /// resource limits, and path restrictions.
     sandbox_config: Option<SandboxConfig>,
 
+    /// Git commit hash for workspace provisioning.
+    ///
+    /// Required by TaskExecutor for workspace provisioning. Should be the HEAD
+    /// commit of the repository passed as workspace_path.
+    commit_hash: Option<String>,
+
     /// REST server instance (spawned when needed)
     server: Option<Server>,
 
@@ -302,6 +308,7 @@ impl RestTaskHarness {
             prompt: "Test scenario execution".to_string(),
             working_copy_mode: None,
             sandbox_config: None,
+            commit_hash: None,
             server: None,
             server_addr: None,
             rest_client: None,
@@ -335,6 +342,7 @@ impl RestTaskHarness {
             prompt,
             working_copy_mode: None,
             sandbox_config: None,
+            commit_hash: None,
             server: None,
             server_addr: None,
             rest_client: None,
@@ -383,29 +391,42 @@ impl RestTaskHarness {
 
         info!("Starting REST server for testing");
 
-        // Handle working copy mode isolation before setting up the server
-        let agent_working_dir = self.setup_working_copy_isolation().await?;
-
         // Allocate a real port so we know the address before the server starts
         // (Server::addr() only returns the config address, not the actual bound address)
         let port = allocate_port().await.context("Failed to allocate port for REST server")?;
         let bind_addr: SocketAddr = format!("127.0.0.1:{}", port).parse()?;
 
-        // Create server config with allocated port
+        // Create server config with allocated port and UNIQUE database file.
+        // CRITICAL: We use a unique temp file database to ensure each test cell
+        // has an ISOLATED database. The default ":memory:" uses cache=shared
+        // which causes all in-memory DBs in the process to share the same
+        // underlying database - leading to cross-cell executor interference
+        // where cell 1's executor picks up cell 2's sessions.
+        //
+        // Using a temp file database ensures complete isolation between cells.
+        let unique_db_path = std::env::temp_dir().join(format!(
+            "ah_test_db_{}.sqlite",
+            uuid::Uuid::new_v4().as_simple()
+        ));
         let config = ServerConfig {
             bind_addr,
             enable_cors: true, // Enable CORS for testing
+            database_path: unique_db_path.to_string_lossy().to_string(),
             ..Default::default()
         };
 
-        // Create dependencies with real agent spawning via AcpBridge.
-        // When sessions are created with acp_stdio_launch_command, the AcpBridge
-        // will spawn the actual mock-agent process and handle ACP communication.
-        // This enables the full M3 event flow:
-        //   mock-agent → AcpBridge → SessionStore → SSE → RestTaskManager
-        let deps = RealAgentDependencies::new(config.clone(), agent_working_dir)
+        // Use DefaultServerDependencies to exercise the production code path.
+        //
+        // This uses TaskExecutor for agent spawning, which:
+        // - Applies sandbox configuration via CLI args (--sandbox, --network-access, etc.)
+        // - Handles workspace provisioning via `ah agent start --working-copy <mode>`
+        // - Supports acp_stdio_launch_command for custom agent commands (e.g., mock-agent)
+        //
+        // The workspace_path and working_copy_mode come from the CreateTaskRequest,
+        // and the TaskExecutor uses them to provision the workspace before spawning the agent.
+        let deps = DefaultServerDependencies::new(config.clone())
             .await
-            .context("Failed to create real agent dependencies")?;
+            .context("Failed to create server dependencies")?;
 
         // Create and start the server
         let server = Server::with_state(config, deps.into_state())
@@ -428,77 +449,6 @@ impl RestTaskHarness {
         tokio::time::sleep(Duration::from_millis(200)).await;
 
         Ok(())
-    }
-
-    /// Set up working copy isolation based on the configured mode.
-    ///
-    /// For `git_worktree` mode, this creates a git worktree in a temporary location
-    /// and returns the worktree path. For other modes, returns the original working_dir.
-    ///
-    /// This method also populates `source_path` and `worktree_path` for test verification.
-    async fn setup_working_copy_isolation(&mut self) -> Result<PathBuf> {
-        let mode = self.working_copy_mode.as_deref().unwrap_or("in_place");
-
-        match mode {
-            "git_worktree" => {
-                // Create a git worktree for isolation
-                let source_path = self.working_dir.clone();
-                info!(
-                    "Creating git worktree for isolation from source: {:?}",
-                    source_path
-                );
-
-                // Create a unique worktree path based on source directory name
-                let source_name = source_path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().to_string())
-                    .unwrap_or_else(|| "worktree".to_string());
-                let worktree_name = format!("{}_worktree_{}", source_name, uuid::Uuid::new_v4());
-
-                // Create worktree in the system temp directory
-                let worktree_path = std::env::temp_dir().join(&worktree_name);
-
-                // Create a new branch for the worktree based on HEAD
-                let branch_name = format!("test-worktree-{}", uuid::Uuid::new_v4());
-
-                // Create the worktree using git command
-                let output = std::process::Command::new("git")
-                    .args(["worktree", "add", "-b", &branch_name])
-                    .arg(&worktree_path)
-                    .arg("HEAD")
-                    .current_dir(&source_path)
-                    .output()
-                    .context("Failed to execute git worktree add")?;
-
-                if !output.status.success() {
-                    let stderr = String::from_utf8_lossy(&output.stderr);
-                    anyhow::bail!(
-                        "Failed to create git worktree at {:?}: {}",
-                        worktree_path,
-                        stderr
-                    );
-                }
-
-                info!(
-                    "Created git worktree at {:?} from source {:?}",
-                    worktree_path, source_path
-                );
-
-                // Store paths for verification
-                self.source_path = Some(source_path);
-                self.worktree_path = Some(worktree_path.clone());
-
-                Ok(worktree_path)
-            }
-            _ => {
-                // No isolation (in_place or any other mode) - use working_dir directly
-                info!(
-                    "Using mode '{}' at {:?} (no isolation)",
-                    mode, self.working_dir
-                );
-                Ok(self.working_dir.clone())
-            }
-        }
     }
 
     /// Create REST client and task manager if not already created
@@ -575,7 +525,7 @@ impl RestTaskHarness {
                 mode: RepoMode::Git,
                 url: Some(repo_url),
                 branch: Some("main".to_string()),
-                commit: None,
+                commit: self.commit_hash.clone(),
             },
             runtime: RuntimeConfig {
                 runtime_type: RuntimeType::Local,
@@ -583,7 +533,9 @@ impl RestTaskHarness {
                 resources: None,
             },
             workspace: None,
-            workspace_path: None,
+            // Set workspace_path so the server can provision the workspace
+            // based on working_copy_mode (git_worktree, overlay, snapshot, etc.)
+            workspace_path: Some(self.working_dir.to_string_lossy().to_string()),
             working_copy_mode: self.working_copy_mode.clone(),
             sandbox: self.sandbox_config.clone(),
             agents: vec![agent_choice],
@@ -607,6 +559,27 @@ impl RestTaskHarness {
 
         let session_id = response.session_ids[0].clone();
         info!("Task created successfully with session ID: {}", session_id);
+
+        // Query the session to get the provisioned workspace path
+        // The server updates workspace.mount_path after provisioning
+        if let Ok(session) = rest_client.get_session(&session_id).await {
+            let mount_path = &session.workspace.mount_path;
+            if !mount_path.is_empty() && mount_path != "/tmp/workspace" {
+                let provisioned_path = PathBuf::from(mount_path);
+                if provisioned_path.exists() {
+                    info!(
+                        "Server provisioned workspace at: {}",
+                        provisioned_path.display()
+                    );
+                    self.worktree_path = Some(provisioned_path);
+                } else {
+                    debug!(
+                        "Workspace path {} does not exist yet, using working_dir",
+                        mount_path
+                    );
+                }
+            }
+        }
 
         self.session_id = Some(session_id);
 
@@ -984,6 +957,12 @@ pub struct RestTaskHarnessBuilder {
 
     /// Sandbox configuration for security isolation.
     sandbox_config: Option<SandboxConfig>,
+
+    /// Git commit hash for workspace provisioning.
+    ///
+    /// Required by TaskExecutor for workspace provisioning. Should be the HEAD
+    /// commit of the repository passed as workspace_path.
+    commit_hash: Option<String>,
 }
 
 impl RestTaskHarnessBuilder {
@@ -998,6 +977,7 @@ impl RestTaskHarnessBuilder {
             prompt: None,
             working_copy_mode: None,
             sandbox_config: None,
+            commit_hash: None,
         }
     }
 
@@ -1028,6 +1008,7 @@ impl RestTaskHarnessBuilder {
             prompt: None,
             working_copy_mode: None,
             sandbox_config: None,
+            commit_hash: None,
         }
     }
 
@@ -1040,6 +1021,7 @@ impl RestTaskHarnessBuilder {
             prompt: None,
             working_copy_mode: None,
             sandbox_config: None,
+            commit_hash: None,
         }
     }
 
@@ -1111,6 +1093,25 @@ impl RestTaskHarnessBuilder {
     /// ```
     pub fn sandbox_config(mut self, config: SandboxConfig) -> Self {
         self.sandbox_config = Some(config);
+        self
+    }
+
+    /// Set the git commit hash for workspace provisioning.
+    ///
+    /// Required by TaskExecutor for workspace provisioning when using
+    /// DefaultServerDependencies. Should be the HEAD commit of the
+    /// repository passed as workspace_path.
+    ///
+    /// # Example
+    ///
+    /// ```rust,ignore
+    /// let harness = RestTaskHarnessBuilder::new(scenario_path)
+    ///     .commit_hash("abc123def456")
+    ///     .build()
+    ///     .await?;
+    /// ```
+    pub fn commit_hash(mut self, hash: impl Into<String>) -> Self {
+        self.commit_hash = Some(hash.into());
         self
     }
 
@@ -1188,6 +1189,7 @@ impl RestTaskHarnessBuilder {
                     prompt,
                     working_copy_mode: self.working_copy_mode,
                     sandbox_config: self.sandbox_config,
+                    commit_hash: self.commit_hash,
                     server: None,
                     server_addr: None,
                     rest_client: None,
@@ -1217,6 +1219,7 @@ impl RestTaskHarnessBuilder {
                     prompt,
                     working_copy_mode: self.working_copy_mode,
                     sandbox_config: self.sandbox_config,
+                    commit_hash: self.commit_hash,
                     server: None,
                     server_addr: None,
                     rest_client: None,

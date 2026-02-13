@@ -30,8 +30,10 @@
 //! }
 //! ```
 
+use crate::agent_types::AgentType;
 use ah_cli::test_config;
 use std::path::PathBuf;
+use std::process::Command;
 use tracing::{debug, info};
 
 /// Unified detection results for E2E matrix tests.
@@ -79,6 +81,23 @@ pub struct TestFilesystemCapabilities {
     /// 1. `AH_TEST_FILESYSTEM_ROOT` environment variable
     /// 2. ZFS test mount point from `just create-test-filesystems`
     pub test_root: Option<PathBuf>,
+
+    /// Whether OpenCode agent binary is available.
+    pub opencode_available: bool,
+
+    /// Whether Codex agent binary is available.
+    pub codex_available: bool,
+
+    /// Whether Claude Code agent binary is available.
+    pub claude_code_available: bool,
+
+    /// Whether Goose agent binary is available.
+    pub goose_available: bool,
+
+    /// Whether the LLM API Proxy binary is available.
+    ///
+    /// Required for running real agents with mocked LLM responses.
+    pub llm_proxy_available: bool,
 
     /// Detailed status messages for debugging.
     pub status_messages: Vec<String>,
@@ -154,6 +173,38 @@ impl TestFilesystemCapabilities {
             status_messages.push("Test root: not configured".to_string());
         }
 
+        // Detect agent availability
+        let opencode_available = Self::check_binary_available(AgentType::OpenCode.binary_name());
+        let codex_available = Self::check_binary_available(AgentType::Codex.binary_name());
+        let claude_code_available =
+            Self::check_binary_available(AgentType::ClaudeCode.binary_name());
+        let goose_available = Self::check_binary_available(AgentType::Goose.binary_name());
+        let llm_proxy_available = Self::check_binary_available("llm-api-proxy");
+
+        // Add agent status messages
+        let agents_available: Vec<&str> = [
+            ("OpenCode", opencode_available),
+            ("Codex", codex_available),
+            ("ClaudeCode", claude_code_available),
+            ("Goose", goose_available),
+        ]
+        .iter()
+        .filter(|(_, available)| *available)
+        .map(|(name, _)| *name)
+        .collect();
+
+        if agents_available.is_empty() {
+            status_messages.push("Agents: none available".to_string());
+        } else {
+            status_messages.push(format!("Agents: {} available", agents_available.join(", ")));
+        }
+
+        if llm_proxy_available {
+            status_messages.push("LLM API Proxy: available".to_string());
+        } else {
+            status_messages.push("LLM API Proxy: not found".to_string());
+        }
+
         let caps = Self {
             zfs_ready,
             btrfs_ready,
@@ -161,6 +212,11 @@ impl TestFilesystemCapabilities {
             agentfs_ready,
             sandbox_ready,
             test_root,
+            opencode_available,
+            codex_available,
+            claude_code_available,
+            goose_available,
+            llm_proxy_available,
             status_messages,
         };
 
@@ -220,6 +276,14 @@ impl TestFilesystemCapabilities {
         bwrap_available || bubblewrap_available
     }
 
+    /// Check if a binary is available in PATH.
+    fn check_binary_available(binary_name: &str) -> bool {
+        Command::new("which")
+            .arg(binary_name)
+            .output()
+            .is_ok_and(|o| o.status.success())
+    }
+
     /// Get the test filesystem root, or create a temporary one.
     ///
     /// If a configured test root exists, returns it. Otherwise, returns None.
@@ -269,6 +333,62 @@ impl TestFilesystemCapabilities {
             "Available working copy modes: {:?}",
             self.available_working_copy_modes()
         );
+        info!("Available agents: {:?}", self.available_agents());
+    }
+
+    /// Get available agent types for matrix testing.
+    ///
+    /// Always includes MockAgent. Real agents are included only if:
+    /// 1. Their binary is available
+    /// 2. The LLM API Proxy is available (required for mocking LLM responses)
+    pub fn available_agents(&self) -> Vec<AgentType> {
+        let mut agents = vec![AgentType::MockAgent];
+
+        // Real agents require the LLM API Proxy
+        if self.llm_proxy_available {
+            if self.opencode_available {
+                agents.push(AgentType::OpenCode);
+            }
+            if self.codex_available {
+                agents.push(AgentType::Codex);
+            }
+            if self.claude_code_available {
+                agents.push(AgentType::ClaudeCode);
+            }
+            if self.goose_available {
+                agents.push(AgentType::Goose);
+            }
+        }
+
+        agents
+    }
+
+    /// Get available real agents (excluding MockAgent).
+    pub fn available_real_agents(&self) -> Vec<AgentType> {
+        self.available_agents()
+            .into_iter()
+            .filter(|a| *a != AgentType::MockAgent)
+            .collect()
+    }
+
+    /// Check if any real agents are available for testing.
+    pub fn has_real_agents(&self) -> bool {
+        self.llm_proxy_available
+            && (self.opencode_available
+                || self.codex_available
+                || self.claude_code_available
+                || self.goose_available)
+    }
+
+    /// Check if a specific agent type is available.
+    pub fn is_agent_available(&self, agent: AgentType) -> bool {
+        match agent {
+            AgentType::MockAgent => true,
+            AgentType::OpenCode => self.llm_proxy_available && self.opencode_available,
+            AgentType::Codex => self.llm_proxy_available && self.codex_available,
+            AgentType::ClaudeCode => self.llm_proxy_available && self.claude_code_available,
+            AgentType::Goose => self.llm_proxy_available && self.goose_available,
+        }
     }
 
     /// Create a summary string suitable for test output.
