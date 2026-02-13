@@ -742,10 +742,9 @@ impl TaskExecutionViewModel {
         // Important: The LocalTaskManager only emits `Log` and `Status` events through
         // its broadcast channel (all PTY output → Log). Rich event types like
         // SandboxCommandCompleted, ToolResult, CommandChunk, and UserInput are only
-        // available when the ACP bridge is active. To ensure input token estimates are
-        // non-zero for local PTY agents, Log events count toward BOTH input and output:
-        // agent PTY output interleaves model reasoning with tool/command results that
-        // get fed back into context.
+        // available when the ACP bridge is active. Since we can't reliably distinguish
+        // "input tokens" vs "output tokens" from raw PTY output, Log events are treated
+        // as output-only and input tokens may legitimately remain 0 for local PTY agents.
         match &event {
             SessionEvent::SandboxCommandCompleted { stats, .. } => {
                 // Command output (stdout+stderr) is fed back to the agent as tool
@@ -2996,21 +2995,20 @@ mod tests {
     }
 
     #[test]
-    fn non_arena_log_events_accumulate_both_token_counters() {
+    fn non_arena_log_events_accumulate_output_tokens_only() {
         let mut card = make_test_non_arena_card();
         let settings = Settings::default();
         card.process_task_event(status_event(TaskState::Running), &settings);
 
-        // 200 bytes / 4 = 50 tokens — Log counts toward both input and output
-        // because PTY output interleaves agent reasoning and tool results.
+        // 200 bytes / 4 = 50 tokens — Log counts toward output only.
         card.process_task_event(log_event(&"a".repeat(200)), &settings);
         assert_eq!(card.estimated_output_tokens, 50);
-        assert_eq!(card.estimated_input_tokens, 50);
+        assert_eq!(card.estimated_input_tokens, 0);
 
         // + 100 bytes / 4 = 25 more tokens
         card.process_task_event(log_event(&"b".repeat(100)), &settings);
         assert_eq!(card.estimated_output_tokens, 75);
-        assert_eq!(card.estimated_input_tokens, 75);
+        assert_eq!(card.estimated_input_tokens, 0);
     }
 
     #[test]
@@ -3036,7 +3034,7 @@ mod tests {
     }
 
     #[test]
-    fn arena_log_events_accumulate_side_both_token_counters() {
+    fn arena_log_events_accumulate_side_output_tokens_only() {
         let mut card = make_test_arena_card();
         let settings = Settings::default();
 
@@ -3044,7 +3042,7 @@ mod tests {
 
         let arena = card.arena.as_ref().unwrap();
         assert_eq!(arena.left.estimated_output_tokens, 50);
-        assert_eq!(arena.left.estimated_input_tokens, 50);
+        assert_eq!(arena.left.estimated_input_tokens, 0);
         assert_eq!(arena.right.estimated_output_tokens, 0);
         assert_eq!(arena.right.estimated_input_tokens, 0);
     }
@@ -3077,12 +3075,11 @@ mod tests {
         card.process_task_event(thought_event(&"t".repeat(120)), &settings);
         assert_eq!(card.estimated_output_tokens, 80);
 
-        // Input tokens: Log (200/4=50) + SandboxCompleted (500) + ToolResult (400/4=100) + UserInput (100/4=25) = 675
-        // (Log counts toward both input and output since PTY output mixes reasoning with tool results.)
+        // Input tokens: SandboxCompleted (500) + ToolResult (400/4=100) + UserInput (100/4=25) = 625
         card.process_task_event(sandbox_completed_event(Some(500)), &settings);
         card.process_task_event(tool_result_event(&"x".repeat(400)), &settings);
         card.process_task_event(user_input_event(&"q".repeat(100)), &settings);
-        assert_eq!(card.estimated_input_tokens, 675);
+        assert_eq!(card.estimated_input_tokens, 625);
     }
 
     // -----------------------------------------------------------------------
@@ -4095,9 +4092,9 @@ mod tests {
             &settings,
         );
 
-        // Left gets 100 bytes of log → 25 tokens (both input and output).
+        // Left gets 100 bytes of log → 25 output tokens.
         card.process_task_event_for_session("session-left", log_event(&"a".repeat(100)), &settings);
-        // Right gets 400 bytes of log → 100 tokens (both input and output).
+        // Right gets 400 bytes of log → 100 output tokens.
         card.process_task_event_for_session(
             "session-right",
             log_event(&"b".repeat(400)),
@@ -4114,9 +4111,9 @@ mod tests {
         let arena = card.arena.as_ref().unwrap();
         assert_eq!(arena.left.estimated_output_tokens, 25);
         assert_eq!(arena.right.estimated_output_tokens, 100);
-        // Left: Log(25) + ToolResult(50) = 75. Right: Log(100).
-        assert_eq!(arena.left.estimated_input_tokens, 75);
-        assert_eq!(arena.right.estimated_input_tokens, 100);
+        // Left: ToolResult(50). Right: no input tokens from log-only output.
+        assert_eq!(arena.left.estimated_input_tokens, 50);
+        assert_eq!(arena.right.estimated_input_tokens, 0);
     }
 
     // -----------------------------------------------------------------------
