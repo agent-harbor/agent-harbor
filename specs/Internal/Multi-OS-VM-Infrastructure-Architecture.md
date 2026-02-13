@@ -1429,7 +1429,6 @@ agent-harbor/fleets/
 │   │       └── macos/                      # macOS VM builders (future - M16-M19)
 │   │           ├── default.nix            # makeMacOSVM function
 │   │           └── yaml-automation.nix    # YAML automation runner
-│   ├── pre-commit.nix                      # Pre-commit hooks
 │   ├── rust-toolchain.nix                  # Rust toolchain config
 │   └── ah-status-lint.nix                  # Status file linter
 ├── crates/

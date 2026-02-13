@@ -370,11 +370,15 @@
         ];
 
         # Code formatting and linting tools
+        # These tools are used by pre-commit hooks configured in .pre-commit-config.yaml
         formattingTools = [
-          pkgs.shfmt
-          pkgs.taplo
-          pkgs.addlicense
-          pkgs.nodePackages."@commitlint/cli"
+          pkgs.nixfmt # Nix formatting
+          pkgs.shfmt # Shell script formatting
+          pkgs.taplo # TOML formatting
+          pkgs.addlicense # SPDX license header insertion
+          pkgs.nodePackages."@commitlint/cli" # Commit message linting
+          pkgs.cargo-sort # Cargo.toml dependency sorting
+          pkgs.ripgrep # Used by check-merge-conflict hook
         ];
 
         # Cargo/Rust development tools
