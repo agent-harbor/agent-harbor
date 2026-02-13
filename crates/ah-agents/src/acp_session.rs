@@ -1172,6 +1172,49 @@ impl AcpAgentSession {
         let modified = rewriter.rewrite_agent_message(&mut val);
         drop(rewriter);
 
+        // Check for prompt response with stop_reason: end_turn.
+        // When we receive this, the prompt has completed and we should terminate the agent.
+        // This is especially important for REST API tasks where we don't want the agent
+        // to stay running after the initial prompt completes.
+        if let Some(result) = val.get("result") {
+            if let Some(stop_reason) =
+                result.get("stopReason").or_else(|| result.get("stop_reason"))
+            {
+                let reason = stop_reason.as_str().unwrap_or("");
+                if reason == "end_turn" || reason == "endTurn" || reason == "EndTurn" {
+                    debug!(
+                        session_id = %session_id,
+                        stop_reason = %reason,
+                        "Received EndTurn response, terminating agent"
+                    );
+
+                    // Kill the agent process to trigger clean shutdown.
+                    // The output processor will detect stdout closed and set ended = true.
+                    let mut process_guard = agent_process.lock().await;
+                    if let Some(process) = process_guard.as_mut() {
+                        // First try to send a cancel notification for graceful shutdown
+                        let cancel_notification = serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "method": "session/cancel",
+                            "params": {
+                                "sessionId": session_id
+                            }
+                        });
+                        let _ = process.stdin_writer.send(cancel_notification.to_string()).await;
+
+                        // Give a short grace period, then kill if still running
+                        drop(process_guard);
+                        tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+
+                        let mut process_guard = agent_process.lock().await;
+                        if let Some(process) = process_guard.as_mut() {
+                            let _ = process.child.kill().await;
+                        }
+                    }
+                }
+            }
+        }
+
         // Check for state changes and handle requests that need responses
         if let Some(method) = val.get("method").and_then(|m| m.as_str()) {
             // Handle fs/write_text_file requests - auto-respond to unblock agent

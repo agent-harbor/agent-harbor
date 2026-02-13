@@ -694,7 +694,6 @@ impl FsSnapshotProvider for GitProvider {
             WorkingCopyMode::Worktree => {
                 // Create a git worktree for isolated workspace
                 let session_id = ah_fs_snapshots_traits::generate_unique_id();
-                let branch_name = format!("ah-worktree-{}", session_id);
                 let worktree_path = self.worktree_path(&session_id, "main");
 
                 // Create worktree
@@ -723,11 +722,13 @@ impl FsSnapshotProvider for GitProvider {
                     ));
                 }
 
+                // The cleanup token must match the directory naming scheme.
+                // We create the worktree with "main" suffix, so cleanup must use "main" too.
                 Ok(PreparedWorkspace {
                     exec_path: worktree_path,
                     working_copy: mode,
                     provider: self.kind(),
-                    cleanup_token: format!("git:worktree:{}:{}", session_id, branch_name),
+                    cleanup_token: format!("git:worktree:{}:main", session_id),
                 })
             }
             WorkingCopyMode::CowOverlay | WorkingCopyMode::Auto => {
@@ -877,7 +878,29 @@ impl FsSnapshotProvider for GitProvider {
                 let branch_name = parts[3];
                 let worktree_path = self.worktree_path(session_id, branch_name);
 
-                // Remove worktree
+                // Read the .git file to find the parent repo for pruning later
+                let parent_repo = worktree_path
+                    .join(".git")
+                    .is_file()
+                    .then(|| {
+                        std::fs::read_to_string(worktree_path.join(".git")).ok().and_then(
+                            |content| {
+                                // Format: gitdir: /path/to/parent/.git/worktrees/name
+                                content.strip_prefix("gitdir: ").and_then(|p| {
+                                    // Navigate up from .git/worktrees/name to repo root
+                                    let p = p.trim();
+                                    std::path::Path::new(p)
+                                        .parent() // .git/worktrees
+                                        .and_then(|p| p.parent()) // .git
+                                        .and_then(|p| p.parent()) // repo root
+                                        .map(|p| p.to_path_buf())
+                                })
+                            },
+                        )
+                    })
+                    .flatten();
+
+                // Try to remove worktree using git command (this also cleans up the entry)
                 let _ = Command::new("git")
                     .args(["worktree", "remove", "--force"])
                     .arg(&worktree_path)
@@ -887,6 +910,17 @@ impl FsSnapshotProvider for GitProvider {
 
                 // Remove worktree directory if it still exists
                 let _ = std::fs::remove_dir_all(&worktree_path);
+
+                // Prune the parent repo to remove any stale worktree entries
+                if let Some(parent) = parent_repo {
+                    let _ = Command::new("git")
+                        .args(["-C"])
+                        .arg(&parent)
+                        .args(["worktree", "prune"])
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status();
+                }
             }
             self.cleanup_readonly_mounts()
         } else if token.starts_with("git:branch:") {
@@ -897,6 +931,27 @@ impl FsSnapshotProvider for GitProvider {
                 let branch_name = parts[3];
                 let worktree_path = self.worktree_path(session_id, branch_name);
 
+                // Read the .git file to find the parent repo for pruning later
+                let parent_repo = worktree_path
+                    .join(".git")
+                    .is_file()
+                    .then(|| {
+                        std::fs::read_to_string(worktree_path.join(".git")).ok().and_then(
+                            |content| {
+                                // Format: gitdir: /path/to/parent/.git/worktrees/name
+                                content.strip_prefix("gitdir: ").and_then(|p| {
+                                    let p = p.trim();
+                                    std::path::Path::new(p)
+                                        .parent() // .git/worktrees
+                                        .and_then(|p| p.parent()) // .git
+                                        .and_then(|p| p.parent()) // repo root
+                                        .map(|p| p.to_path_buf())
+                                })
+                            },
+                        )
+                    })
+                    .flatten();
+
                 // Remove worktree
                 let _ = Command::new("git")
                     .args(["worktree", "remove", "--force"])
@@ -907,6 +962,17 @@ impl FsSnapshotProvider for GitProvider {
 
                 // Remove worktree directory if it still exists
                 let _ = std::fs::remove_dir_all(&worktree_path);
+
+                // Prune the parent repo to remove any stale worktree entries
+                if let Some(parent) = parent_repo {
+                    let _ = Command::new("git")
+                        .args(["-C"])
+                        .arg(&parent)
+                        .args(["worktree", "prune"])
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status();
+                }
             }
             self.cleanup_readonly_mounts()
         } else if token.starts_with("git:reuse:") {
