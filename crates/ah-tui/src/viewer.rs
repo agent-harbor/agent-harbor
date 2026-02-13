@@ -118,13 +118,53 @@ pub fn update_row_metadata_with_autofollow(
     view_model: &mut SessionViewerViewModel,
     _config: &ViewerConfig,
 ) {
+    let viewport = view_model.display_rows() as usize;
+    let total = view_model.total_rows();
+
     // Keep scroll_offset synchronized with total_rows when auto-following.
     // This ensures the status bar shows the correct scroll position and
     // that any user interaction (e.g., scroll up) starts from the true bottom.
     // Auto-follow is suppressed when task entry is visible (editing mode).
     if view_model.auto_follow && !view_model.task_entry_visible {
-        view_model.scroll_to_bottom(view_model.display_rows() as usize);
+        view_model.scroll_to_bottom(viewport);
+    } else if !view_model.auto_follow && !view_model.task_entry_visible {
+        // Re-engage auto_follow when content has grown and the user was near
+        // the bottom at the time of the last check.
+        //
+        // This handles the "Codex overscroll" scenario:
+        //   1. User accidentally scrolls mouse wheel (tmux sends Ctrl+Up)
+        //   2. Session viewer scrolls up 3 lines, sets auto_follow=false
+        //   3. Codex TUI redraws add frames to virtual scrollback, growing
+        //      total_rows rapidly
+        //   4. scroll_offset stays fixed → view drifts far from the bottom
+        //
+        // By checking whether the user's last-visible line was near the old
+        // total, we can detect that the scroll-up was small and snap back
+        // when new content arrives. Larger scroll actions (Page Up, Home)
+        // are not affected because they move further from the bottom.
+        let prev_total = view_model.prev_total_rows;
+        if total > prev_total && prev_total > 0 {
+            let last_visible = view_model.scroll_offset.as_usize() + viewport;
+            // Threshold: re-engage if the user was within 10 lines of the
+            // old bottom. Mouse wheel scrolls 3 lines at a time, so this
+            // catches up to ~3 accidental scroll notches while preserving
+            // Page Up (viewport_height ~44 lines) and Home.
+            const NEAR_BOTTOM_THRESHOLD: usize = 10;
+            if last_visible + NEAR_BOTTOM_THRESHOLD >= prev_total {
+                tracing::debug!(
+                    scroll_offset = view_model.scroll_offset.as_usize(),
+                    last_visible,
+                    prev_total,
+                    total,
+                    "Re-engaging auto_follow: user was near bottom when content grew"
+                );
+                view_model.auto_follow = true;
+                view_model.scroll_to_bottom(viewport);
+            }
+        }
     }
+
+    view_model.prev_total_rows = total;
 }
 
 pub(crate) fn render_view_frame(
