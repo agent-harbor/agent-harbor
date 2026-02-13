@@ -58,4 +58,5 @@ Source of truth: `docs/TUI-Profiling-Results.md` ("Reprofile (Direct-Draw Task C
 2. Continue reducing the base "empty" diff allocations (currently ~200 allocs/frame): likely draft
    card + filter bar + header/footer (use DHAT call tree to pick targets).
 3. Implement the macro baseline harness for tmux/terminal latency + process metrics to compare vs
-   Codex CLI / Claude Code (see `docs/dashboard-performance-codex-plan.md`).
+   Codex CLI / Claude Code (see `docs/dashboard-performance-codex-plan.md` and
+   `docs/TUI-Competitor-Baselines.md`).

@@ -23,6 +23,8 @@ commands:
 artifacts:
   - path: 'docs/TUI-Profiling-Results.md'
     why: 'Committed baseline numbers for allocations, responsiveness, diff-frame timings, and DHAT.'
+  - path: 'docs/TUI-Competitor-Baselines.md'
+    why: 'Macro + competitor baseline definitions for Codex CLI / Claude Code comparisons (tmux/terminal IO + /proc metrics).'
   - path: 'docs/dashboard-performance-codex-plan.md'
     why: 'Perf plan including macro baselines + competitor comparison approach (Codex CLI / Claude Code).'
   - path: 'crates/ah-tui/src/view/dashboard_view.rs'
