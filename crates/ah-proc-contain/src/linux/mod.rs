@@ -6,6 +6,7 @@
 //! This module provides process containment using Linux-specific mechanisms:
 //!
 //! - [`cgroup`]: cgroup v2-based containment with atomic freeze/kill support
+//! - [`pidfd`]: Race-free process signaling via pidfd syscalls (kernel 5.3+)
 //!
 //! # Usage
 //!
@@ -40,13 +41,20 @@
 //! | Feature                    | Minimum Kernel | Benefit                          |
 //! | -------------------------- | -------------- | -------------------------------- |
 //! | cgroup v2 basic            | 4.5            | Escape-proof containment         |
+//! | pidfd_send_signal          | 5.1            | Race-free signaling (with fd)    |
 //! | cgroup.freeze              | 5.2            | Atomic freeze/thaw               |
+//! | pidfd_open                 | 5.3            | Open pidfd for any process       |
 //! | clone3 + CLONE_INTO_CGROUP | 5.7            | Race-free process spawning       |
+//! | PIDFD_NONBLOCK             | 5.10           | Non-blocking pidfd operations    |
 //! | cgroup.kill                | 5.14           | Atomic kill (vs. PID enumeration)|
 
 pub mod cgroup;
+pub mod pidfd;
 
 // Re-export main types at the linux module level for convenience
 pub use cgroup::{
     CgroupCapabilities, CgroupContainedProcess, CgroupContainer, CgroupContainerConfig,
 };
+
+// Re-export pidfd types for convenience
+pub use pidfd::{PidFd, PidFdError, kill_process, pidfd_available};
