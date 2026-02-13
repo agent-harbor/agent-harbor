@@ -10,7 +10,7 @@
 //! Bug: `parse_key_token()` lacked a branch for "f1".."f24", causing them to
 //! fall through to the single-character handler which rejected multi-char tokens.
 
-use ah_tui::settings::{KeyBinding, KeymapConfig, KeyboardOperation};
+use ah_tui::settings::{KeyBinding, KeyboardOperation, KeymapConfig};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 /// Regression test: "F1" must parse to KeyCode::F(1) and produce a valid matcher.
@@ -19,9 +19,7 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 #[test]
 fn test_f1_key_binding_parses_and_matches() {
     let binding = KeyBinding::from_string("F1").expect("F1 should parse as a KeyBinding");
-    let matcher = binding
-        .to_matcher()
-        .expect("F1 binding should produce a valid KeyMatcher");
+    let matcher = binding.to_matcher().expect("F1 binding should produce a valid KeyMatcher");
 
     // Verify the matcher matches an F1 key event
     let f1_event = KeyEvent::new(KeyCode::F(1), KeyModifiers::empty());
@@ -145,10 +143,7 @@ fn test_default_keymap_has_focus_dashboard_binding() {
 fn test_out_of_range_function_keys_rejected() {
     // F0 is not a valid function key
     let binding = KeyBinding::from_string("F0");
-    assert!(
-        binding.is_ok(),
-        "F0 parses as a KeyBinding (key is 'F0')"
-    );
+    assert!(binding.is_ok(), "F0 parses as a KeyBinding (key is 'F0')");
     let result = binding.unwrap().to_matcher();
     assert!(
         result.is_err(),
@@ -169,9 +164,7 @@ fn test_out_of_range_function_keys_rejected() {
 #[test]
 fn test_function_key_case_insensitive() {
     let binding = KeyBinding::from_string("f1").expect("f1 (lowercase) should parse");
-    let matcher = binding
-        .to_matcher()
-        .expect("f1 binding should produce a matcher");
+    let matcher = binding.to_matcher().expect("f1 binding should produce a matcher");
 
     let event = KeyEvent::new(KeyCode::F(1), KeyModifiers::empty());
     assert!(matcher.matches(&event), "f1 should match F1 key event");

@@ -1865,6 +1865,17 @@ pub struct Settings {
     /// Whether to record agent sessions by default
     pub agent_record_sessions: Option<bool>,
 
+    /// Whether arena mode should be non-interactive.
+    ///
+    /// When enabled, arena agents get a single prompt and run to completion (no
+    /// reprompting). After picking a winner, both sides persist visually — the
+    /// loser is not killed and the arena is not collapsed to a single-agent view.
+    ///
+    /// When disabled (the default), arena mode is interactive: agents can be
+    /// reprompted, picking a winner kills the loser, and the arena collapses to
+    /// a single-agent view once the loser terminates.
+    pub agent_arena_non_interactive: Option<bool>,
+
     /// Output format for agent execution (text, basic-text, json, stream-json)
     pub output_format: Option<String>,
 
@@ -1901,6 +1912,7 @@ impl Default for Settings {
             agent_output_format: None,
             agent_allow_network: None,
             agent_record_sessions: None,
+            agent_arena_non_interactive: None,
             // Output settings default to native UI style with text format
             output_format: Some(DEFAULT_OUTPUT_FORMAT_STR.to_string()),
             agent_ui_style: Some(DEFAULT_AGENT_UI_STYLE_STR.to_string()),
@@ -1970,6 +1982,9 @@ impl Settings {
                 }
                 if let Some(v) = agent_obj.get("record-sessions").and_then(|v| v.as_bool()) {
                     settings.agent_record_sessions = Some(v);
+                }
+                if let Some(v) = agent_obj.get("arena-non-interactive").and_then(|v| v.as_bool()) {
+                    settings.agent_arena_non_interactive = Some(v);
                 }
             }
         }
@@ -2102,6 +2117,14 @@ impl Settings {
     /// Get the record_output setting (defaults to false)
     pub fn record_output(&self) -> bool {
         self.record_output.unwrap_or(DEFAULT_RECORD_OUTPUT)
+    }
+
+    /// Whether arena mode is non-interactive (defaults to false — interactive).
+    ///
+    /// When true, arena agents run to completion without reprompting, and
+    /// picking a winner does not kill the loser or collapse the arena.
+    pub fn arena_non_interactive(&self) -> bool {
+        self.agent_arena_non_interactive.unwrap_or(false)
     }
 }
 

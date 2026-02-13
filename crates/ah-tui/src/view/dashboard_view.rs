@@ -1422,7 +1422,10 @@ fn render_arena_side(
         let elapsed_str = side.elapsed(now).map(format_elapsed).unwrap_or_else(|| "—".to_string());
         let in_tokens = format_tokens(side.estimated_input_tokens);
         let out_tokens = format_tokens(side.estimated_output_tokens);
-        format!("{} | {} {}in {}out", agent_label, elapsed_str, in_tokens, out_tokens)
+        format!(
+            "{} | {} {}in {}out",
+            agent_label, elapsed_str, in_tokens, out_tokens
+        )
     } else {
         agent_label
     };

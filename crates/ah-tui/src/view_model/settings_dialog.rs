@@ -277,6 +277,8 @@ pub struct AgentSettingsTabState {
     pub allow_network: bool,
     /// Record sessions toggle
     pub record_sessions: bool,
+    /// Non-interactive arena mode toggle
+    pub arena_non_interactive: bool,
     /// MCP config path
     pub mcp_config_path: Option<String>,
     /// Whether MCP config path is being edited
@@ -291,7 +293,7 @@ impl Default for AgentSettingsTabState {
     fn default() -> Self {
         Self {
             selected_field: 0,
-            field_count: 8, // sandbox, working_copy, fs_snapshots, output_format, agent_ui_style, allow_network, record_sessions, mcp_config_path
+            field_count: 9, // sandbox, working_copy, fs_snapshots, output_format, agent_ui_style, allow_network, record_sessions, arena_non_interactive, mcp_config_path
             sandbox_profile: "local".to_string(),
             working_copy_mode: "auto".to_string(),
             fs_snapshots_provider: "auto".to_string(),
@@ -300,6 +302,7 @@ impl Default for AgentSettingsTabState {
             agent_ui_style: DEFAULT_AGENT_UI_STYLE_STR.to_string(),
             allow_network: DEFAULT_ALLOW_NETWORK,
             record_sessions: DEFAULT_RECORD_OUTPUT,
+            arena_non_interactive: false,
             mcp_config_path: None,
             mcp_config_path_editing: false,
             mcp_config_path_buffer: String::new(),
@@ -313,7 +316,7 @@ impl AgentSettingsTabState {
     pub fn from_settings(settings: &crate::Settings) -> Self {
         Self {
             selected_field: 0,
-            field_count: 8, // sandbox, working_copy, fs_snapshots, output_format, agent_ui_style, allow_network, record_sessions, mcp_config_path
+            field_count: 9, // sandbox, working_copy, fs_snapshots, output_format, agent_ui_style, allow_network, record_sessions, arena_non_interactive, mcp_config_path
             sandbox_profile: "local".to_string(),
             working_copy_mode: "in-place".to_string(),
             fs_snapshots_provider: "disable".to_string(),
@@ -321,6 +324,7 @@ impl AgentSettingsTabState {
             agent_ui_style: settings.agent_ui_style(),
             allow_network: settings.allow_network(),
             record_sessions: settings.record_output(),
+            arena_non_interactive: settings.arena_non_interactive(),
             mcp_config_path: settings.mcp_config_path(),
             mcp_config_path_editing: false,
             mcp_config_path_buffer: String::new(),
@@ -568,6 +572,9 @@ impl SettingsDialogState {
         if let Some(record) = settings.agent_record_sessions {
             self.agent.record_sessions = record;
         }
+        if let Some(non_interactive) = settings.agent_arena_non_interactive {
+            self.agent.arena_non_interactive = non_interactive;
+        }
 
         // Initialize keyboard shortcuts tab operation count based on the
         // operations currently exposed in the Settings dialog.
@@ -664,6 +671,13 @@ impl SettingsDialogState {
                 if let Some(record_sessions) = agent_table.get("record-sessions") {
                     if let Some(b) = record_sessions.as_bool() {
                         self.agent.record_sessions = b;
+                    }
+                }
+
+                // Load arena non-interactive mode
+                if let Some(arena_ni) = agent_table.get("arena-non-interactive") {
+                    if let Some(b) = arena_ni.as_bool() {
+                        self.agent.arena_non_interactive = b;
                     }
                 }
 
@@ -954,6 +968,10 @@ impl SettingsDialogState {
                     // Record sessions toggle
                     self.agent.record_sessions = !self.agent.record_sessions;
                 }
+                7 => {
+                    // Arena non-interactive mode toggle
+                    self.agent.arena_non_interactive = !self.agent.arena_non_interactive;
+                }
                 _ => {}
             },
             SettingsTab::ActiveAgents => {
@@ -1047,6 +1065,7 @@ impl SettingsDialogState {
         new_settings.agent_ui_style = Some(self.agent.agent_ui_style.clone());
         new_settings.agent_allow_network = Some(self.agent.allow_network);
         new_settings.agent_record_sessions = Some(self.agent.record_sessions);
+        new_settings.agent_arena_non_interactive = Some(self.agent.arena_non_interactive);
 
         // Apply keyboard shortcut overrides into the in-memory keymap so that
         // changes made in the Settings dialog take effect immediately for the
@@ -1237,6 +1256,12 @@ impl SettingsDialogState {
             &mut toml,
             "record-sessions = {}",
             self.agent.record_sessions
+        )
+        .map_err(|e| format!("Failed to write TOML: {}", e))?;
+        writeln!(
+            &mut toml,
+            "arena-non-interactive = {}",
+            self.agent.arena_non_interactive
         )
         .map_err(|e| format!("Failed to write TOML: {}", e))?;
         if let Some(path) = &self.agent.mcp_config_path {
@@ -1633,8 +1658,8 @@ impl SettingsDialogState {
                 true
             }
             KeyCode::Enter | KeyCode::Char(' ') if key.modifiers.is_empty() => {
-                // For MCP config path field (field 7), enter edit mode
-                if self.agent.selected_field == 7 {
+                // For MCP config path field (field 8), enter edit mode
+                if self.agent.selected_field == 8 {
                     self.agent.mcp_config_path_editing = true;
                     self.agent.mcp_config_path_buffer =
                         self.agent.mcp_config_path.clone().unwrap_or_default();
@@ -1646,7 +1671,7 @@ impl SettingsDialogState {
             }
             KeyCode::Left | KeyCode::Char('h') if key.modifiers.is_empty() => {
                 // Don't cycle for MCP config path field
-                if self.agent.selected_field == 7 {
+                if self.agent.selected_field == 8 {
                     return false;
                 }
                 // Cycle through enum values backward
@@ -1655,7 +1680,7 @@ impl SettingsDialogState {
             }
             KeyCode::Right | KeyCode::Char('l') if key.modifiers.is_empty() => {
                 // Don't cycle for MCP config path field
-                if self.agent.selected_field == 9 {
+                if self.agent.selected_field == 8 {
                     return false;
                 }
                 // Cycle through enum values forward

@@ -1159,20 +1159,16 @@ impl TaskExecutionViewModel {
                         ArenaSide::Left => &mut arena.left,
                         ArenaSide::Right => &mut arena.right,
                     };
-                    if side_vm.state == TaskState::Paused {
+                    // In interactive mode, a UserInput/ToolUse event while Paused
+                    // means the agent was reprompted — resume to Running.
+                    // In non-interactive mode, Paused should not resume (agents
+                    // run to completion without reprompting).
+                    if !settings.arena_non_interactive() && side_vm.state == TaskState::Paused {
                         side_vm.state = clamp_status_update(side_vm.state, TaskState::Running);
                     }
                 }
 
-                let derived = if arena.is_finalized() {
-                    match (arena.left.outcome, arena.right.outcome) {
-                        (ArenaOutcome::Winner, _) => arena.left.state,
-                        (_, ArenaOutcome::Winner) => arena.right.state,
-                        _ => combined_arena_state(arena.left.state, arena.right.state),
-                    }
-                } else {
-                    combined_arena_state(arena.left.state, arena.right.state)
-                };
+                let derived = derive_arena_card_state(arena, settings);
                 self.apply_status_update(derived);
             }
         }
@@ -1217,13 +1213,21 @@ impl TaskExecutionViewModel {
                     };
                     side_vm.state = clamp_status_update(side_vm.state, *status);
 
+                    // In non-interactive mode, Paused means the agent finished
+                    // its single prompt — remap to Completed immediately.
+                    if settings.arena_non_interactive() && side_vm.state == TaskState::Paused {
+                        side_vm.state = TaskState::Completed;
+                    }
+
                     // Track timing: record when the agent first starts running.
                     if *status == TaskState::Running && side_vm.started_at.is_none() {
                         side_vm.started_at = Some(*ts);
                     }
                     // Record when the agent reaches a terminal state.
+                    // In non-interactive mode, Paused→Completed also counts as
+                    // terminal (checked via the post-remap `side_vm.state`).
                     let is_terminal = matches!(
-                        status,
+                        side_vm.state,
                         TaskState::Completed
                             | TaskState::Failed
                             | TaskState::Cancelled
@@ -1233,32 +1237,26 @@ impl TaskExecutionViewModel {
                         side_vm.stopped_at = Some(*ts);
                     }
                     // On reprompt (Paused→Running transition), clear stopped_at.
-                    if *status == TaskState::Running && side_vm.stopped_at.is_some() {
+                    // Only applies in interactive mode — non-interactive agents
+                    // never resume from Paused.
+                    if !settings.arena_non_interactive()
+                        && *status == TaskState::Running
+                        && side_vm.stopped_at.is_some()
+                    {
                         side_vm.stopped_at = None;
                     }
                 }
 
-                // After finalization, the card state should reflect the winner's
-                // state, not a combination of both sides. Without this, the
-                // loser's Cancelled/Failed transition propagates via
-                // combined_arena_state and the card incorrectly shows
-                // "Cancelled" while the winner is still running.
-                let derived = if arena.is_finalized() {
-                    match (arena.left.outcome, arena.right.outcome) {
-                        (ArenaOutcome::Winner, _) => arena.left.state,
-                        (_, ArenaOutcome::Winner) => arena.right.state,
-                        _ => combined_arena_state(arena.left.state, arena.right.state),
-                    }
-                } else {
-                    combined_arena_state(arena.left.state, arena.right.state)
-                };
+                let derived = derive_arena_card_state(arena, settings);
                 self.apply_status_update(derived);
             }
 
-            // Attempt arena collapse when a side reaches a terminal state after
-            // a winner has been marked. The loser's session_id is returned for
-            // workspace cleanup by the caller.
-            let _ = self.try_collapse_arena_to_winner();
+            // In interactive mode, attempt arena collapse when a side reaches a
+            // terminal state after a winner has been marked.
+            // In non-interactive mode, both sides persist — no collapse.
+            if !settings.arena_non_interactive() {
+                let _ = self.try_collapse_arena_to_winner();
+            }
 
             return;
         }
@@ -2013,6 +2011,51 @@ fn combined_arena_state(left: TaskState, right: TaskState) -> TaskState {
         return TaskState::Provisioning;
     }
     TaskState::Queued
+}
+
+/// Derive the overall arena card state, accounting for the arena mode setting.
+///
+/// In interactive mode (the default), the card state after finalization reflects
+/// the winner's state directly — the loser is killed and its state is irrelevant.
+///
+/// In non-interactive mode, both sides persist after finalization. The card
+/// stays Running while the loser is still working, and uses the winner's state
+/// once the loser reaches a terminal state (so a loser failure doesn't poison
+/// the card).
+fn derive_arena_card_state(arena: &ArenaTaskViewModel, settings: &Settings) -> TaskState {
+    if !arena.is_finalized() {
+        return combined_arena_state(arena.left.state, arena.right.state);
+    }
+
+    if settings.arena_non_interactive() {
+        // Non-interactive: both sides persist. Derive state from the winner,
+        // but keep the card Running while the loser is still active.
+        let (winner, loser) = match (arena.left.outcome, arena.right.outcome) {
+            (ArenaOutcome::Winner, _) => (&arena.left, &arena.right),
+            (_, ArenaOutcome::Winner) => (&arena.right, &arena.left),
+            _ => return combined_arena_state(arena.left.state, arena.right.state),
+        };
+        let loser_terminal = matches!(
+            loser.state,
+            TaskState::Completed
+                | TaskState::Failed
+                | TaskState::Cancelled
+                | TaskState::Stopped
+                | TaskState::Merged
+        );
+        if loser_terminal {
+            winner.state
+        } else {
+            TaskState::Running
+        }
+    } else {
+        // Interactive: the card state is the winner's state.
+        match (arena.left.outcome, arena.right.outcome) {
+            (ArenaOutcome::Winner, _) => arena.left.state,
+            (_, ArenaOutcome::Winner) => arena.right.state,
+            _ => combined_arena_state(arena.left.state, arena.right.state),
+        }
+    }
 }
 
 fn summarize_event_for_dashboard(event: &SessionEvent) -> Option<String> {
@@ -4862,6 +4905,328 @@ mod tests {
         assert!(
             card.arena_originated,
             "arena_originated must be preserved after force collapse"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Non-interactive arena mode tests
+    // -----------------------------------------------------------------------
+
+    /// Helper: build Settings with non-interactive arena mode enabled.
+    fn non_interactive_settings() -> Settings {
+        Settings {
+            agent_arena_non_interactive: Some(true),
+            ..Settings::default()
+        }
+    }
+
+    /// In non-interactive mode, a Paused status event should be remapped to
+    /// Completed — the agent finished its single prompt.
+    #[test]
+    fn non_interactive_arena_paused_maps_to_completed() {
+        let mut card = make_test_arena_card();
+        let settings = non_interactive_settings();
+
+        // Start both sides.
+        card.process_task_event_for_session(
+            "session-left",
+            status_event(TaskState::Running),
+            &settings,
+        );
+        card.process_task_event_for_session(
+            "session-right",
+            status_event(TaskState::Running),
+            &settings,
+        );
+
+        // Left side sends Paused — should become Completed in non-interactive.
+        card.process_task_event_for_session(
+            "session-left",
+            status_event(TaskState::Paused),
+            &settings,
+        );
+
+        let arena = card.arena.as_ref().unwrap();
+        assert_eq!(
+            arena.left.state,
+            TaskState::Completed,
+            "Paused should be remapped to Completed in non-interactive mode"
+        );
+    }
+
+    /// In non-interactive mode, UserInput events should NOT resume a paused
+    /// (now Completed) arena side — agents are one-shot.
+    #[test]
+    fn non_interactive_arena_user_input_does_not_resume() {
+        let mut card = make_test_arena_card();
+        let settings = non_interactive_settings();
+
+        // Start and complete the left side.
+        card.process_task_event_for_session(
+            "session-left",
+            status_event(TaskState::Running),
+            &settings,
+        );
+        card.process_task_event_for_session(
+            "session-left",
+            status_event(TaskState::Paused),
+            &settings,
+        );
+        assert_eq!(
+            card.arena.as_ref().unwrap().left.state,
+            TaskState::Completed,
+        );
+
+        // UserInput on the completed side should NOT resume it.
+        card.process_task_event_for_session(
+            "session-left",
+            SessionEvent::UserInput {
+                author: "user".to_string(),
+                content: "continue".to_string(),
+                ts: Utc::now(),
+            },
+            &settings,
+        );
+
+        let arena = card.arena.as_ref().unwrap();
+        assert_eq!(
+            arena.left.state,
+            TaskState::Completed,
+            "UserInput should not resume a Completed side in non-interactive mode"
+        );
+    }
+
+    /// In non-interactive mode, picking a winner should NOT trigger collapse.
+    /// Both sides remain visible in the arena.
+    #[test]
+    fn non_interactive_arena_winner_selection_does_not_collapse() {
+        let mut card = make_test_arena_card();
+        let settings = non_interactive_settings();
+
+        // Both sides run and complete.
+        card.process_task_event_for_session(
+            "session-left",
+            status_event(TaskState::Running),
+            &settings,
+        );
+        card.process_task_event_for_session(
+            "session-right",
+            status_event(TaskState::Running),
+            &settings,
+        );
+        card.process_task_event_for_session(
+            "session-left",
+            status_event(TaskState::Paused),
+            &settings,
+        );
+        card.process_task_event_for_session(
+            "session-right",
+            status_event(TaskState::Paused),
+            &settings,
+        );
+
+        // Both should be Completed.
+        let arena = card.arena.as_ref().unwrap();
+        assert_eq!(arena.left.state, TaskState::Completed);
+        assert_eq!(arena.right.state, TaskState::Completed);
+
+        // Pick a winner.
+        card.mark_arena_winner(ArenaSide::Left);
+
+        // Arena should NOT collapse — both sides persist.
+        assert!(
+            card.arena.is_some(),
+            "Arena should persist after winner selection in non-interactive mode"
+        );
+
+        // A status event on the loser side should also NOT trigger collapse.
+        card.process_task_event_for_session(
+            "session-right",
+            status_event(TaskState::Completed),
+            &settings,
+        );
+        assert!(
+            card.arena.is_some(),
+            "Arena should still persist after loser status event"
+        );
+    }
+
+    /// In non-interactive mode, the card state should be Completed when both
+    /// sides are done and a winner is picked.
+    #[test]
+    fn non_interactive_arena_both_completed_card_state() {
+        let mut card = make_test_arena_card();
+        let settings = non_interactive_settings();
+
+        card.process_task_event_for_session(
+            "session-left",
+            status_event(TaskState::Running),
+            &settings,
+        );
+        card.process_task_event_for_session(
+            "session-right",
+            status_event(TaskState::Running),
+            &settings,
+        );
+        card.process_task_event_for_session(
+            "session-left",
+            status_event(TaskState::Paused),
+            &settings,
+        );
+        card.process_task_event_for_session(
+            "session-right",
+            status_event(TaskState::Paused),
+            &settings,
+        );
+        card.mark_arena_winner(ArenaSide::Left);
+
+        // Trigger state re-derive via a status event.
+        card.process_task_event_for_session(
+            "session-left",
+            status_event(TaskState::Completed),
+            &settings,
+        );
+
+        assert_eq!(
+            card.metadata.state,
+            TaskState::Completed,
+            "Card should be Completed when both sides are done and winner is picked"
+        );
+    }
+
+    /// In non-interactive mode, the card stays Running while the loser side is
+    /// still active, even after a winner is picked.
+    #[test]
+    fn non_interactive_arena_loser_still_running_card_running() {
+        let mut card = make_test_arena_card();
+        let settings = non_interactive_settings();
+
+        card.process_task_event_for_session(
+            "session-left",
+            status_event(TaskState::Running),
+            &settings,
+        );
+        card.process_task_event_for_session(
+            "session-right",
+            status_event(TaskState::Running),
+            &settings,
+        );
+
+        // Left completes, right is still running.
+        card.process_task_event_for_session(
+            "session-left",
+            status_event(TaskState::Paused),
+            &settings,
+        );
+
+        card.mark_arena_winner(ArenaSide::Left);
+
+        // Card should stay Running because the loser (right) is still active.
+        assert_eq!(
+            card.metadata.state,
+            TaskState::Running,
+            "Card should stay Running while loser is still active"
+        );
+
+        // Now the loser finishes.
+        card.process_task_event_for_session(
+            "session-right",
+            status_event(TaskState::Paused),
+            &settings,
+        );
+
+        // Card should now reflect the winner's state (Completed).
+        assert_eq!(
+            card.metadata.state,
+            TaskState::Completed,
+            "Card should be Completed once loser finishes"
+        );
+    }
+
+    /// In non-interactive mode, stopped_at should be set when Paused→Completed
+    /// remap fires, not cleared.
+    #[test]
+    fn non_interactive_arena_stopped_at_set_on_paused() {
+        let mut card = make_test_arena_card();
+        let settings = non_interactive_settings();
+        let t0 = Utc::now();
+        let t1 = t0 + chrono::Duration::seconds(10);
+
+        card.process_task_event_for_session(
+            "session-left",
+            status_event_at(TaskState::Running, t0),
+            &settings,
+        );
+        card.process_task_event_for_session(
+            "session-left",
+            status_event_at(TaskState::Paused, t1),
+            &settings,
+        );
+
+        let arena = card.arena.as_ref().unwrap();
+        assert_eq!(arena.left.state, TaskState::Completed);
+        assert_eq!(
+            arena.left.stopped_at,
+            Some(t1),
+            "stopped_at should be set when Paused remaps to Completed"
+        );
+    }
+
+    /// Verify that interactive mode (default settings) still works: Paused stays
+    /// Paused, not remapped to Completed.
+    #[test]
+    fn interactive_arena_paused_stays_paused() {
+        let mut card = make_test_arena_card();
+        let settings = Settings::default();
+
+        card.process_task_event_for_session(
+            "session-left",
+            status_event(TaskState::Running),
+            &settings,
+        );
+        card.process_task_event_for_session(
+            "session-left",
+            status_event(TaskState::Paused),
+            &settings,
+        );
+
+        let arena = card.arena.as_ref().unwrap();
+        assert_eq!(
+            arena.left.state,
+            TaskState::Paused,
+            "Paused should stay Paused in interactive (default) mode"
+        );
+    }
+
+    /// Interactive mode: collapse still works after picking a winner.
+    #[test]
+    fn interactive_arena_winner_triggers_collapse() {
+        let mut card = make_test_arena_card();
+        let settings = Settings::default();
+
+        card.process_task_event_for_session(
+            "session-left",
+            status_event(TaskState::Running),
+            &settings,
+        );
+        card.process_task_event_for_session(
+            "session-right",
+            status_event(TaskState::Running),
+            &settings,
+        );
+
+        card.mark_arena_winner(ArenaSide::Left);
+
+        // Loser reaches terminal state — should trigger collapse.
+        card.process_task_event_for_session(
+            "session-right",
+            status_event(TaskState::Cancelled),
+            &settings,
+        );
+
+        assert!(
+            card.arena.is_none(),
+            "Arena should collapse after loser terminates in interactive mode"
         );
     }
 }

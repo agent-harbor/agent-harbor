@@ -447,6 +447,69 @@ async fn arena_keep_stops_losing_session_only() {
     assert_eq!(arena.right.outcome, ArenaOutcome::Loser);
 }
 
+/// In non-interactive arena mode, picking a winner should NOT kill the loser
+/// or send any clear/stop requests. Both sides persist.
+#[tokio::test]
+async fn arena_keep_does_not_stop_loser_in_non_interactive_mode() {
+    let (mut log, log_path) =
+        common::create_test_log("arena_keep_does_not_stop_loser_in_non_interactive_mode");
+    let (stop_tx, mut stop_rx) = mpsc::unbounded_channel();
+    let (clear_tx, mut clear_rx) = mpsc::unbounded_channel();
+    let task_manager: Arc<dyn TaskManager> =
+        Arc::new(StopTrackingTaskManager::new(stop_tx, clear_tx));
+
+    let mut vm = build_view_model_with_task_manager(task_manager);
+
+    // Enable non-interactive arena mode.
+    vm.settings.agent_arena_non_interactive = Some(true);
+
+    let task_id = "task-arena-ni-1";
+    vm.task_cards.push(Arc::new(Mutex::new(make_arena_task_card(
+        task_id,
+        TaskState::Running,
+    ))));
+
+    vm.update(Msg::TaskSessionsUpdated {
+        task_id: task_id.to_string(),
+        session_ids: vec!["session-left".to_string(), "session-right".to_string()],
+    })
+    .expect("session mapping update ok");
+
+    vm.perform_mouse_action(MouseAction::ArenaKeepLeft(0));
+
+    // In non-interactive mode, no clear or stop request should be sent.
+    assert!(
+        timeout(Duration::from_millis(300), clear_rx.recv()).await.is_err(),
+        "no clear request should be sent in non-interactive mode"
+    );
+    assert!(
+        timeout(Duration::from_millis(200), stop_rx.recv()).await.is_err(),
+        "no stop request should be sent in non-interactive mode"
+    );
+
+    let card = vm.task_cards[0].lock().expect("task card lock");
+    let arena = card.arena.as_ref().expect("arena must still exist");
+
+    writeln!(
+        log,
+        "left.outcome={:?}, right.outcome={:?}",
+        arena.left.outcome, arena.right.outcome
+    )
+    .expect("write log");
+    let log_hint = common::format_log_hint(&log_path, &mut log);
+
+    assert_eq!(
+        arena.left.outcome,
+        ArenaOutcome::Winner,
+        "left should be winner (log: {log_hint})"
+    );
+    assert_eq!(
+        arena.right.outcome,
+        ArenaOutcome::Loser,
+        "right should be loser (log: {log_hint})"
+    );
+}
+
 #[tokio::test]
 async fn stop_button_targets_session_ids_from_mapping() {
     let (mut log, log_path) =

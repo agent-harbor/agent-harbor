@@ -1290,7 +1290,8 @@ mod viewmodel_tests {
                     // Copilot + Gemini + OpenCode + Cursor CLI + Goose = 17 agents
                     assert_eq!(options.len(), 17);
                     // Find the "Claude Opus 4.6" that was selected
-                    let test_model = options.iter().find(|opt| opt.name == "Claude Opus 4.6").unwrap();
+                    let test_model =
+                        options.iter().find(|opt| opt.name == "Claude Opus 4.6").unwrap();
                     assert_eq!(test_model.count, 1);
                     assert!(test_model.is_selected);
                 }
