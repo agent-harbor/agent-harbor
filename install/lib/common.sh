@@ -59,6 +59,9 @@ setup_colors
 # Logging functions
 # ============================================================================
 
+# Verbose mode flag - set to "true" to enable debug output
+VERBOSE="${VERBOSE:-false}"
+
 info() {
   printf "%b[INFO]%b %s\n" "${GREEN}" "${NC}" "$*" >&2
 }
@@ -78,6 +81,13 @@ die() {
 
 step() {
   printf "\n%b==>%b %b%s%b\n" "${BLUE}" "${NC}" "${BOLD}" "$*" "${NC}" >&2
+}
+
+# Debug logging - only prints when VERBOSE is "true"
+debug() {
+  if [[ "$VERBOSE" == "true" ]]; then
+    printf "%b[DEBUG]%b %s\n" "${BLUE}" "${NC}" "$*" >&2
+  fi
 }
 
 # ============================================================================
@@ -359,10 +369,20 @@ fetch_store_paths() {
     store_paths_url="$INSTALL_BASE_URL/store-paths-$version.json"
   fi
 
+  debug "Store paths URL: $store_paths_url"
+
   local store_paths_json
-  if ! store_paths_json=$(fetch "$store_paths_url" 2>/dev/null); then
-    warn "Failed to download store-paths.json from $store_paths_url"
-    return 1
+  if [[ "$VERBOSE" == "true" ]]; then
+    debug "Fetching store paths (verbose mode - errors will be shown)..."
+    if ! store_paths_json=$(fetch "$store_paths_url"); then
+      warn "Failed to download store-paths.json from $store_paths_url"
+      return 1
+    fi
+  else
+    if ! store_paths_json=$(fetch "$store_paths_url" 2>/dev/null); then
+      warn "Failed to download store-paths.json from $store_paths_url"
+      return 1
+    fi
   fi
 
   local store_path
@@ -390,15 +410,26 @@ fetch_store_paths_from_github() {
     api_url="https://api.github.com/repos/${GITHUB_REPO}/releases/tags/${version}"
   fi
 
+  debug "GitHub API URL: $api_url"
+
   local curl_auth=()
   if [[ -n "${GITHUB_TOKEN:-}" ]]; then
     curl_auth=(-H "Authorization: Bearer ${GITHUB_TOKEN}")
+    debug "Using GitHub token for authentication"
   fi
 
   local release_json
-  if ! release_json=$(fetch "$api_url" "${curl_auth[@]}" 2>/dev/null); then
-    warn "Failed to fetch release info from GitHub API"
-    return 1
+  if [[ "$VERBOSE" == "true" ]]; then
+    debug "Fetching from GitHub API (verbose mode - errors will be shown)..."
+    if ! release_json=$(fetch "$api_url" "${curl_auth[@]}"); then
+      warn "Failed to fetch release info from GitHub API"
+      return 1
+    fi
+  else
+    if ! release_json=$(fetch "$api_url" "${curl_auth[@]}" 2>/dev/null); then
+      warn "Failed to fetch release info from GitHub API"
+      return 1
+    fi
   fi
 
   local asset_url
@@ -462,6 +493,7 @@ $cmd"
 
 # Check if Nix is already installed
 check_nix_installed() {
+  debug "Checking for 'nix' command..."
   has_cmd nix
 }
 
@@ -637,13 +669,25 @@ nix_profile_install() {
   local extra_args=("${@:2}")
 
   # Try nix profile add first (preferred, non-deprecated)
-  if nix profile add --help >/dev/null 2>&1; then
-    info "Using 'nix profile add'"
-    nix profile add "$target" "${extra_args[@]}"
-    return 0
+  if [[ "$VERBOSE" == "true" ]]; then
+    debug "Checking if 'nix profile add' is available..."
+    if nix profile add --help >/dev/null 2>&1; then
+      info "Using 'nix profile add'"
+      nix profile add "$target" "${extra_args[@]}"
+      return 0
+    fi
+  else
+    if nix profile add --help >/dev/null 2>&1; then
+      info "Using 'nix profile add'"
+      nix profile add "$target" "${extra_args[@]}"
+      return 0
+    fi
   fi
 
   # Fall back to nix profile install (deprecated alias)
+  if [[ "$VERBOSE" == "true" ]]; then
+    debug "Falling back to 'nix profile install'..."
+  fi
   if nix profile install --help >/dev/null 2>&1; then
     warn "Using 'nix profile install' (deprecated alias)"
     nix profile install "$target" "${extra_args[@]}"
@@ -651,6 +695,9 @@ nix_profile_install() {
   fi
 
   # Fall back to nix-env (legacy)
+  if [[ "$VERBOSE" == "true" ]]; then
+    debug "Falling back to 'nix-env -i'..."
+  fi
   warn "Using 'nix-env -i' (legacy nix-env)"
   nix-env -i "$target"
   return 0
@@ -662,8 +709,10 @@ install_from_store_path() {
   local store_path="$1"
 
   info "Installing from store path: $store_path"
+  debug "Cachix URL: $CACHIX_URL"
 
   # Fetch from binary cache
+  debug "Fetching from binary cache with nix-store -r..."
   if ! nix-store -r "$store_path" \
     --option extra-substituters "$CACHIX_URL" \
     --option trusted-public-keys "$NIXPKGS_KEY $CACHIX_KEY" \
@@ -687,6 +736,7 @@ install_from_flake() {
   local version="$1"
 
   warn "Installing from flake (this may take longer)..."
+  debug "Flake version requested: $version"
 
   local flake_ref="github:${GITHUB_REPO}"
   if [[ "$version" != "latest" ]]; then
@@ -698,7 +748,10 @@ install_from_flake() {
     if [[ "$version" != "latest" ]]; then
       flake_ref="git+https://oauth2:$GITHUB_TOKEN@github.com/${GITHUB_REPO}?ref=${version}"
     fi
+    debug "Using authenticated GitHub access"
   fi
+
+  debug "Flake ref: $flake_ref"
 
   # Build nix options array
   local nix_options=(
