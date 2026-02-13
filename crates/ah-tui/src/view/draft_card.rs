@@ -5,7 +5,7 @@
 //! with the Agent Activity TUI.
 
 use ratatui::{prelude::*, widgets::*};
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use unicode_width::UnicodeWidthStr;
 
 use super::Theme;
 use super::colors::brighten_color;
@@ -34,19 +34,29 @@ const MIN_SEGMENT_WIDTH: usize = 3;
 // HELPER FUNCTIONS
 // ============================================================================
 
-/// Helper to draw a string at a specific position with color.
-///
-/// Advances the column cursor by the **display width** of each character
-/// (via `UnicodeWidthChar`), not by 1 per `char`. This correctly positions
-/// cells after wide characters (CJK, emoji, box-drawing with ambiguous width).
-fn draw_string_at(frame: &mut Frame, x: u16, y: u16, s: &str, color: ratatui::style::Color) {
-    let mut col = x;
-    for ch in s.chars() {
-        if let Some(cell) = frame.buffer_mut().cell_mut((col, y)) {
-            cell.set_char(ch);
-            cell.set_fg(color);
-        }
-        col += UnicodeWidthChar::width(ch).unwrap_or(0) as u16;
+fn draw_text(buf: &mut ratatui::buffer::Buffer, x: u16, y: u16, text: &str, style: Style) -> u16 {
+    // Use ratatui's buffer writer to correctly handle wide graphemes and reset
+    // the hidden trailing cells for 2-column symbols (emoji, CJK).
+    buf.set_stringn(x, y, text, usize::MAX, style).0
+}
+
+fn set_cell(buf: &mut ratatui::buffer::Buffer, x: u16, y: u16, ch: char, style: Style) {
+    if let Some(cell) = buf.cell_mut((x, y)) {
+        cell.set_char(ch);
+        cell.set_style(style);
+    }
+}
+
+fn fill_cells(
+    buf: &mut ratatui::buffer::Buffer,
+    x: u16,
+    y: u16,
+    count: u16,
+    ch: char,
+    style: Style,
+) {
+    for dx in 0..count {
+        set_cell(buf, x.saturating_add(dx), y, ch, style);
     }
 }
 
@@ -82,71 +92,110 @@ impl ControlSegment {
     }
 }
 
-#[derive(Debug, Clone)]
-struct ControlBoxLines {
-    top: String,
-    mid: Vec<Span<'static>>,
-    bottom: String,
-    width: usize,
-    segment_offsets: Vec<usize>,
-    segment_widths: Vec<usize>,
-}
-
 fn width_of(text: &str) -> usize {
     UnicodeWidthStr::width(text)
 }
 
-fn build_control_box(segments: &[ControlSegment], border_style: Style) -> ControlBoxLines {
-    let widths: Vec<usize> = segments.iter().map(|s| s.width).collect();
-    let mut top = String::from("╭");
-    let mut bottom = String::from("╰");
-    let mut segment_offsets = Vec::new();
-    let mut cursor = 1; // after the leading corner
-
-    for (idx, width) in widths.iter().enumerate() {
-        if idx > 0 {
-            top.push('┬');
-            bottom.push('┴');
-            cursor += 1;
-        }
-        top.push_str(&"─".repeat(*width));
-        bottom.push_str(&"─".repeat(*width));
-        segment_offsets.push(cursor);
-        cursor += *width;
+fn control_box_width(segments: &[ControlSegment]) -> usize {
+    if segments.is_empty() {
+        return 0;
     }
-    top.push('╮');
-    bottom.push('╯');
+    // ╭ ... ╮ (or ╰ ... ╯): 2 corners + (n-1) separators + sum(widths)
+    2usize
+        .saturating_add(segments.len().saturating_sub(1))
+        .saturating_add(segments.iter().map(|seg| seg.width).sum::<usize>())
+}
 
-    let mut mid = Vec::new();
-    mid.push(Span::styled("┤", border_style));
+fn draw_control_box_top(
+    buf: &mut ratatui::buffer::Buffer,
+    x: u16,
+    y: u16,
+    segments: &[ControlSegment],
+    border_style: Style,
+) {
+    if segments.is_empty() {
+        return;
+    }
+
+    let mut col = x;
+    set_cell(buf, col, y, '╭', border_style);
+    col = col.saturating_add(1);
+
     for (idx, seg) in segments.iter().enumerate() {
+        if idx > 0 {
+            set_cell(buf, col, y, '┬', border_style);
+            col = col.saturating_add(1);
+        }
+        fill_cells(buf, col, y, seg.width as u16, '─', border_style);
+        col = col.saturating_add(seg.width as u16);
+    }
+
+    set_cell(buf, col, y, '╮', border_style);
+}
+
+fn draw_control_box_mid(
+    buf: &mut ratatui::buffer::Buffer,
+    x: u16,
+    y: u16,
+    segments: &[ControlSegment],
+    border_style: Style,
+) {
+    if segments.is_empty() {
+        return;
+    }
+
+    let mut col = x;
+    set_cell(buf, col, y, '┤', border_style);
+    col = col.saturating_add(1);
+
+    for (idx, seg) in segments.iter().enumerate() {
+        if idx > 0 {
+            set_cell(buf, col, y, '│', border_style);
+            col = col.saturating_add(1);
+        }
+
         let content_width = width_of(&seg.content);
         let total_pad = seg.width.saturating_sub(content_width);
         let pad_left = total_pad / 2;
         let pad_right = total_pad - pad_left;
-        let padded = format!(
-            "{}{}{}",
-            " ".repeat(pad_left),
-            seg.content,
-            " ".repeat(pad_right)
-        );
 
-        mid.push(Span::styled(padded, seg.style));
-        if idx + 1 != segments.len() {
-            mid.push(Span::styled("│", border_style));
+        fill_cells(buf, col, y, pad_left as u16, ' ', seg.style);
+        col = col.saturating_add(pad_left as u16);
+
+        col = buf.set_stringn(col, y, seg.content.as_str(), seg.width, seg.style).0;
+
+        fill_cells(buf, col, y, pad_right as u16, ' ', seg.style);
+        col = col.saturating_add(pad_right as u16);
+    }
+
+    set_cell(buf, col, y, '├', border_style);
+}
+
+fn draw_control_box_bottom(
+    buf: &mut ratatui::buffer::Buffer,
+    x: u16,
+    y: u16,
+    segments: &[ControlSegment],
+    border_style: Style,
+) {
+    if segments.is_empty() {
+        return;
+    }
+
+    let mut col = x;
+    set_cell(buf, col, y, '╰', border_style);
+    col = col.saturating_add(1);
+
+    for (idx, seg) in segments.iter().enumerate() {
+        if idx > 0 {
+            set_cell(buf, col, y, '┴', border_style);
+            col = col.saturating_add(1);
         }
+        fill_cells(buf, col, y, seg.width as u16, '─', border_style);
+        col = col.saturating_add(seg.width as u16);
     }
-    mid.push(Span::styled("├", border_style));
 
-    let total_width = width_of(&top);
-    ControlBoxLines {
-        top,
-        mid,
-        bottom,
-        width: total_width,
-        segment_offsets,
-        segment_widths: widths,
-    }
+    set_cell(buf, col, y, '╯', border_style);
 }
 
 fn build_models_label(card: &TaskEntryViewModel) -> String {
@@ -437,10 +486,13 @@ pub fn render_draft_card_with_visibility(
     // Top: "  "
     // Mid: "╭─"
     // Bot: "│ "
-    draw_string_at(frame, x, top_y, "  ", border_fg);
-    draw_string_at(frame, x, main_y, "╭─", border_fg);
-    draw_string_at(frame, x, bottom_y, "│ ", border_fg);
-    x += 2;
+    {
+        let buf = frame.buffer_mut();
+        draw_text(buf, x, top_y, "  ", border_style);
+        draw_text(buf, x, main_y, "╭─", border_style);
+        draw_text(buf, x, bottom_y, "│ ", border_style);
+    }
+    x = x.saturating_add(2);
 
     // 2) Title box ("New Task")
     let title_label = "New Task";
@@ -456,18 +508,24 @@ pub fn render_draft_card_with_visibility(
 
     // 3) Rest of top border to the right edge
     let remaining = w.saturating_sub((x - area.x) as usize).saturating_sub(pad_right + 1);
-    draw_string_at(frame, x, top_y, &" ".repeat(remaining), border_fg);
-    draw_string_at(frame, x, main_y, &"─".repeat(remaining), border_fg);
-    draw_string_at(frame, x, bottom_y, &" ".repeat(remaining), border_fg);
-    x += remaining as u16;
+    {
+        let buf = frame.buffer_mut();
+        fill_cells(buf, x, top_y, remaining as u16, ' ', border_style);
+        fill_cells(buf, x, main_y, remaining as u16, '─', border_style);
+        fill_cells(buf, x, bottom_y, remaining as u16, ' ', border_style);
+    }
+    x = x.saturating_add(remaining as u16);
 
     // 4) Closing corner
     // Top: " "
     // Mid: "╮"
     // Bot: "│"
-    draw_string_at(frame, x, top_y, " ", border_fg);
-    draw_string_at(frame, x, main_y, "╮", border_fg);
-    draw_string_at(frame, x, bottom_y, "│", border_fg);
+    {
+        let buf = frame.buffer_mut();
+        draw_text(buf, x, top_y, " ", border_style);
+        draw_text(buf, x, main_y, "╮", border_style);
+        draw_text(buf, x, bottom_y, "│", border_style);
+    }
 
     // Body area (textarea)
     let body_height = area
@@ -499,47 +557,14 @@ pub fn render_draft_card_with_visibility(
     // Floating control boxes
     let (left_segments, arena_idx, repo_idx, branch_idx, model_idx, opponent_model_idx) =
         build_left_segments(card, theme, is_selected, show_branch_selector);
-    let left_box = build_control_box(&left_segments, border_style);
 
     let right_segments =
         build_right_segments(card, theme, is_selected, show_advanced_options_button);
-    let right_box = build_control_box(&right_segments, border_style);
 
     let inner_w = w.saturating_sub(pad_left + pad_right + 2); // inside borders
-    let spacer_len = inner_w.saturating_sub(left_box.width + right_box.width + 2);
-
-    // Line 0: top caps of buttons (inside body)
-    let line0 = vec![
-        Span::styled(" ".repeat(pad_left), pad_style),
-        Span::styled("│ ", border_style),
-        Span::styled(left_box.top.clone(), border_style),
-        Span::styled(" ".repeat(spacer_len), pad_style),
-        Span::styled(right_box.top.clone(), border_style),
-        Span::styled(" │", border_style),
-        Span::styled(" ".repeat(pad_right), pad_style),
-    ];
-
-    // Line 1: border with buttons
-    let mut line1 = vec![
-        Span::styled(" ".repeat(pad_left), pad_style),
-        Span::styled("╰─", border_style),
-    ];
-    line1.extend(left_box.mid.clone());
-    line1.push(Span::styled("─".repeat(spacer_len), border_style));
-    line1.extend(right_box.mid.clone());
-    line1.push(Span::styled("─╯", border_style));
-    line1.push(Span::styled(" ".repeat(pad_right), pad_style));
-
-    // Line 2: bottom caps (outside)
-    let line2 = vec![
-        Span::styled(" ".repeat(pad_left), pad_style),
-        Span::styled("  ", pad_style),
-        Span::styled(left_box.bottom.clone(), border_style),
-        Span::styled(" ".repeat(spacer_len), pad_style),
-        Span::styled(right_box.bottom.clone(), border_style),
-        Span::styled("  ", pad_style),
-        Span::styled(" ".repeat(pad_right), pad_style),
-    ];
+    let left_box_width = control_box_width(&left_segments);
+    let right_box_width = control_box_width(&right_segments);
+    let spacer_len = inner_w.saturating_sub(left_box_width + right_box_width + 2);
 
     let bottom_area = Rect {
         x: area.x,
@@ -547,80 +572,250 @@ pub fn render_draft_card_with_visibility(
         width: area.width,
         height: TASK_ENTRY_BOTTOM_STACK_HEIGHT,
     };
-    frame.render_widget(
-        Paragraph::new(Text::from(vec![
-            Line::from(line0),
-            Line::from(line1),
-            Line::from(line2),
-        ]))
-        .style(Style::default().bg(theme.bg)),
-        bottom_area,
-    );
+    {
+        let buf = frame.buffer_mut();
+
+        let base_x = area.x + pad_left as u16;
+        let left_box_x = base_x.saturating_add(2);
+        let right_box_x = left_box_x
+            .saturating_add(left_box_width as u16)
+            .saturating_add(spacer_len as u16);
+
+        let line0_y = bottom_area.y;
+        let line1_y = bottom_area.y.saturating_add(1);
+        let line2_y = bottom_area.y.saturating_add(2);
+
+        // Line 0: top caps of buttons (inside body): "│ " + left_box.top + spacer + right_box.top + " │"
+        if pad_left > 0 {
+            fill_cells(buf, area.x, line0_y, pad_left as u16, ' ', pad_style);
+        }
+        draw_text(buf, base_x, line0_y, "│ ", border_style);
+        draw_control_box_top(buf, left_box_x, line0_y, &left_segments, border_style);
+        fill_cells(
+            buf,
+            left_box_x.saturating_add(left_box_width as u16),
+            line0_y,
+            spacer_len as u16,
+            ' ',
+            pad_style,
+        );
+        draw_control_box_top(buf, right_box_x, line0_y, &right_segments, border_style);
+        draw_text(
+            buf,
+            right_box_x.saturating_add(right_box_width as u16),
+            line0_y,
+            " │",
+            border_style,
+        );
+        if pad_right > 0 {
+            fill_cells(
+                buf,
+                area.x + area.width.saturating_sub(pad_right as u16),
+                line0_y,
+                pad_right as u16,
+                ' ',
+                pad_style,
+            );
+        }
+
+        // Line 1: border with buttons: "╰─" + left_box.mid + "─"*spacer + right_box.mid + "─╯"
+        if pad_left > 0 {
+            fill_cells(buf, area.x, line1_y, pad_left as u16, ' ', pad_style);
+        }
+        draw_text(buf, base_x, line1_y, "╰─", border_style);
+        draw_control_box_mid(buf, left_box_x, line1_y, &left_segments, border_style);
+        fill_cells(
+            buf,
+            left_box_x.saturating_add(left_box_width as u16),
+            line1_y,
+            spacer_len as u16,
+            '─',
+            border_style,
+        );
+        draw_control_box_mid(buf, right_box_x, line1_y, &right_segments, border_style);
+        draw_text(
+            buf,
+            right_box_x.saturating_add(right_box_width as u16),
+            line1_y,
+            "─╯",
+            border_style,
+        );
+        if pad_right > 0 {
+            fill_cells(
+                buf,
+                area.x + area.width.saturating_sub(pad_right as u16),
+                line1_y,
+                pad_right as u16,
+                ' ',
+                pad_style,
+            );
+        }
+
+        // Line 2: bottom caps (outside): "  " + left_box.bottom + spacer + right_box.bottom + "  "
+        if pad_left > 0 {
+            fill_cells(buf, area.x, line2_y, pad_left as u16, ' ', pad_style);
+        }
+        fill_cells(buf, base_x, line2_y, 2, ' ', pad_style);
+        draw_control_box_bottom(buf, left_box_x, line2_y, &left_segments, border_style);
+        fill_cells(
+            buf,
+            left_box_x.saturating_add(left_box_width as u16),
+            line2_y,
+            spacer_len as u16,
+            ' ',
+            pad_style,
+        );
+        draw_control_box_bottom(buf, right_box_x, line2_y, &right_segments, border_style);
+        fill_cells(
+            buf,
+            right_box_x.saturating_add(right_box_width as u16),
+            line2_y,
+            2,
+            ' ',
+            pad_style,
+        );
+        if pad_right > 0 {
+            fill_cells(
+                buf,
+                area.x + area.width.saturating_sub(pad_right as u16),
+                line2_y,
+                pad_right as u16,
+                ' ',
+                pad_style,
+            );
+        }
+    }
 
     // Hit-test rectangles (middle line of the stack)
     let buttons_y = bottom_area.y + 1;
     let left_box_start_x = area.x + pad_left as u16 + 2; // after "╰─"
 
+    let (arena_offset, repo_offset, branch_offset, model_offset, opponent_offset) = {
+        let mut cursor = 1u16; // after the leading "┤"
+        let mut arena_offset = cursor;
+        let mut repo_offset = None;
+        let mut branch_offset = None;
+        let mut model_offset = cursor;
+        let mut opponent_offset = None;
+
+        for (idx, seg) in left_segments.iter().enumerate() {
+            if idx > 0 {
+                cursor = cursor.saturating_add(1);
+            }
+
+            if idx == arena_idx {
+                arena_offset = cursor;
+            }
+            if repo_idx == Some(idx) {
+                repo_offset = Some(cursor);
+            }
+            if branch_idx == Some(idx) {
+                branch_offset = Some(cursor);
+            }
+            if idx == model_idx {
+                model_offset = cursor;
+            }
+            if opponent_model_idx == Some(idx) {
+                opponent_offset = Some(cursor);
+            }
+
+            cursor = cursor.saturating_add(seg.width as u16);
+        }
+
+        (
+            arena_offset,
+            repo_offset,
+            branch_offset,
+            model_offset,
+            opponent_offset,
+        )
+    };
+
     let arena_mode_button = Rect {
-        x: left_box_start_x + left_box.segment_offsets[arena_idx] as u16,
+        x: left_box_start_x + arena_offset,
         y: buttons_y,
-        width: left_box.segment_widths[arena_idx] as u16,
+        width: left_segments[arena_idx].width as u16,
         height: 1,
     };
 
     let repository_button = repo_idx
-        .map(|idx| Rect {
-            x: left_box_start_x + left_box.segment_offsets[idx] as u16,
+        .zip(repo_offset)
+        .map(|(idx, offset)| Rect {
+            x: left_box_start_x + offset,
             y: buttons_y,
-            width: left_box.segment_widths[idx] as u16,
+            width: left_segments[idx].width as u16,
             height: 1,
         })
         .unwrap_or_default();
 
     let branch_button = branch_idx
-        .map(|idx| Rect {
-            x: left_box_start_x + left_box.segment_offsets[idx] as u16,
+        .zip(branch_offset)
+        .map(|(idx, offset)| Rect {
+            x: left_box_start_x + offset,
             y: buttons_y,
-            width: left_box.segment_widths[idx] as u16,
+            width: left_segments[idx].width as u16,
             height: 1,
         })
         .unwrap_or_default();
 
     let model_button = Rect {
-        x: left_box_start_x + left_box.segment_offsets[model_idx] as u16,
+        x: left_box_start_x + model_offset,
         y: buttons_y,
-        width: left_box.segment_widths[model_idx] as u16,
+        width: left_segments[model_idx].width as u16,
         height: 1,
     };
 
     let opponent_model_button = opponent_model_idx
-        .map(|idx| Rect {
-            x: left_box_start_x + left_box.segment_offsets[idx] as u16,
+        .zip(opponent_offset)
+        .map(|(idx, offset)| Rect {
+            x: left_box_start_x + offset,
             y: buttons_y,
-            width: left_box.segment_widths[idx] as u16,
+            width: left_segments[idx].width as u16,
             height: 1,
         })
         .unwrap_or_default();
 
-    let right_box_start_x = left_box_start_x + left_box.width as u16 + spacer_len as u16;
+    let right_box_start_x = left_box_start_x + left_box_width as u16 + spacer_len as u16;
+
+    let (go_offset, options_offset) = {
+        let mut cursor = 1u16; // after the leading "┤"
+        let mut go_offset = cursor;
+        let mut options_offset = None;
+
+        for (idx, seg) in right_segments.iter().enumerate() {
+            if idx > 0 {
+                cursor = cursor.saturating_add(1);
+            }
+
+            if idx == 0 {
+                go_offset = cursor;
+            }
+            if idx == 1 {
+                options_offset = Some(cursor);
+            }
+
+            cursor = cursor.saturating_add(seg.width as u16);
+        }
+
+        (go_offset, options_offset)
+    };
 
     let go_button = Rect {
-        x: right_box_start_x + right_box.segment_offsets[0] as u16,
+        x: right_box_start_x + go_offset,
         y: buttons_y,
-        width: right_box.segment_widths[0] as u16,
+        width: right_segments[0].width as u16,
         height: 1,
     };
 
-    let advanced_options_button = if right_box.segment_widths.len() > 1 {
-        Rect {
-            x: right_box_start_x + right_box.segment_offsets[1] as u16,
+    let advanced_options_button = options_offset
+        .filter(|_| right_segments.len() > 1)
+        .map(|offset| Rect {
+            x: right_box_start_x + offset,
             y: buttons_y,
-            width: right_box.segment_widths[1] as u16,
+            width: right_segments[1].width as u16,
             height: 1,
-        }
-    } else {
-        Rect::default()
-    };
+        })
+        .unwrap_or_default();
 
     DraftCardLayout {
         textarea: content_area,
