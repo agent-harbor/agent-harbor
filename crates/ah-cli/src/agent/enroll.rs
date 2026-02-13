@@ -527,14 +527,40 @@ impl EnrollArgs {
     async fn load_identity(&self) -> Result<Option<ClientIdentity>> {
         match self.identity {
             IdentityProvider::Spiffe => {
-                // TODO: Implement SPIFFE Workload API integration
-                // For now, return None (no client auth) as a placeholder
+                use ah_identity_provider::IdentityProvider as IdentityProviderTrait;
+                use ah_identity_provider::spiffe_provider::SpiffeIdentityProvider;
+
+                // Resolve the socket path: CLI flag > default SPIRE socket location.
+                let socket_path = self.spiffe_socket.clone().unwrap_or_else(|| {
+                    PathBuf::from(ah_identity_provider::spiffe_provider::DEFAULT_SPIFFE_SOCKET_PATH)
+                });
+
+                info!(
+                    component = "ah-cli",
+                    socket = %socket_path.display(),
+                    expected_server_id = ?self.expected_server_id,
+                    "loading identity from SPIFFE Workload API"
+                );
+
+                let provider =
+                    SpiffeIdentityProvider::new(socket_path, self.expected_server_id.clone());
+
+                let materials = provider.load().await.context(
+                    "failed to load SPIFFE identity. Ensure the SPIRE agent is running \
+                     and this workload is registered",
+                )?;
+
                 debug!(
                     component = "ah-cli",
-                    socket = ?self.spiffe_socket,
-                    "SPIFFE identity provider not yet implemented, proceeding without client auth"
+                    cert_count = materials.cert_chain.len(),
+                    ca_count = materials.ca_roots.len(),
+                    "loaded SPIFFE identity"
                 );
-                Ok(None)
+
+                Ok(Some(ClientIdentity {
+                    cert_chain: materials.cert_chain,
+                    key: materials.key,
+                }))
             }
             IdentityProvider::Files => {
                 let cert_path = self.cert_file.as_ref().unwrap();

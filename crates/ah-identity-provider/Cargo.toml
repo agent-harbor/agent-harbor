@@ -10,6 +10,12 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 
+[features]
+default = []
+# Enable the SPIFFE Workload API identity provider.
+# This pulls in the `spiffe` crate with gRPC transport support.
+spiffe = ["dep:spiffe", "dep:tokio"]
+
 [dependencies]
 anyhow = { workspace = true }
 async-trait = { workspace = true }
@@ -17,6 +23,18 @@ rustls = { version = "0.23", features = ["std", "tls12", "aws-lc-rs"] }
 rustls-pemfile = "2.1"
 tracing = { workspace = true }
 x509-parser = "0.16"
+
+# SPIFFE Workload API client (optional, behind "spiffe" feature).
+# Uses the `workload-api` feature for Unix-domain-socket gRPC transport.
+# Reference: https://github.com/maxlambrecht/rust-spiffe
+spiffe = { version = "0.11", default-features = false, features = [
+  "workload-api",
+], optional = true }
+
+# Tokio is needed by the SPIFFE provider for async runtime.
+# It is a regular dependency (not just dev) because the SPIFFE provider
+# connects to a Unix domain socket at runtime.
+tokio = { workspace = true, features = ["net"], optional = true }
 
 [dev-dependencies]
 quinn = { version = "0.11", default-features = false, features = [
