@@ -2098,7 +2098,35 @@ Integrate all components.
 
 **Dependencies**: M32
 
-Create comprehensive scenarios.
+Create comprehensive end-to-end scenarios that test the anti-halting system with real third-party agents.
+
+### Architecture Overview
+
+These tests verify the complete anti-halting flow using the existing E2E test infrastructure
+(see `tests/e2e-tests/acp-client-runs-scenario/E2E-Test-Design.md`). The key architectural points:
+
+1. **Real Agent Execution**: Tests run actual agent software (Claude Code, Codex, etc.) — not mocks.
+   The agent executes in a real terminal environment with our command tracing shim.
+
+2. **Feedback Injection via PTY**: When anti-halting intervenes, it injects synthetic output
+   into the PTY stream managed by the command tracing shim. The agent sees `[AH-ANTI-HALT]`
+   messages as if they were printed by the command itself. This is described in the spec at
+   `specs/Public/Agent-Anti-Halting.md` lines 1001-1050 (Interactive Background Management)
+   and lines 1229-1265 (Mitigation Actions — synthetic error output format).
+
+3. **LLM API Proxy Role**: The proxy only mocks the LLM provider — it provides scripted
+   responses to the agent's messages. When the agent includes anti-halting feedback in its
+   conversation (because it observed it in terminal output), the proxy returns a scripted
+   response that tests whether the agent handles recovery correctly.
+
+4. **Flow**:
+   ```
+   Scenario YAML → Agent executes hanging command → Anti-halting detects hang
+   → Terminates process → Injects [AH-ANTI-HALT] into PTY output
+   → Agent sees feedback in terminal → Agent sends message to LLM with feedback context
+   → LLM API Proxy returns scripted response → Agent takes recovery action
+   → Test verifies: detection, feedback visibility, agent recovery
+   ```
 
 ### Deliverables
 
@@ -2119,6 +2147,8 @@ Create comprehensive scenarios.
 
 - `tests/scenarios/stuck-commands/*.yaml`
 - `tests/stuck-binaries/src/*.rs`
+- `specs/Public/Agent-Anti-Halting.md` — Full spec (lines 1001-1050, 1229-1265 for feedback format)
+- `tests/e2e-tests/acp-client-runs-scenario/E2E-Test-Design.md` — E2E infrastructure design
 
 ### Verification
 
@@ -2127,6 +2157,8 @@ Create comprehensive scenarios.
 - [ ] Each scenario produces expected classification
 - [ ] Each scenario produces expected SSE events
 - [ ] Each scenario's feedback matches expected content
+- [ ] Agent actually receives `[AH-ANTI-HALT]` messages in terminal output
+- [ ] Agent's LLM request includes the feedback context
 
 ---
 
@@ -2138,23 +2170,42 @@ Create comprehensive scenarios.
 
 **Dependencies**: M33
 
-Test against Claude Code.
+Test anti-halting integration with Claude Code using the scenarios from M33.
+
+### Architecture
+
+Claude Code runs as a real process in a terminal environment managed by our command tracing shim.
+When a command hangs and anti-halting intervenes:
+
+1. The command tracing shim injects `[AH-ANTI-HALT]` feedback into the PTY output
+2. Claude Code observes this feedback as terminal output
+3. Claude Code includes this feedback when sending its next message to the LLM
+4. The LLM API Proxy (configured via scenario YAML) returns a scripted response
+5. We verify that Claude Code takes appropriate recovery action based on the feedback
+
+The LLM API Proxy is configured to expect Claude Code's specific API format (Anthropic API)
+and provide scripted responses that guide Claude Code through recovery.
 
 ### Deliverables
 
-- [ ] Configure Claude Code with LLM API Proxy
-- [ ] Run all stuck-command scenarios
-- [ ] Verify diagnostic feedback processing
-- [ ] Verify follow-up requests include diagnostic info
-- [ ] Document behavior differences
+- [ ] Configure Claude Code with LLM API Proxy (Anthropic API format)
+- [ ] Run all stuck-command scenarios from M33
+- [ ] Verify Claude Code observes `[AH-ANTI-HALT]` messages in terminal
+- [ ] Verify follow-up requests to LLM include diagnostic info from feedback
+- [ ] Document any Claude Code-specific behavior differences
+
+### Key Source Files
+
+- `tests/e2e-tests/acp-client-runs-scenario/agent-requests/claude-code/` — Claude Code API format
+- `specs/Public/Agent-Anti-Halting.md` — Feedback format specification
 
 ### Verification
 
-- [ ] `interactive_stdin` — Recovery triggered
-- [ ] `network_timeout` — Diagnostic shown
-- [ ] `busyloop` — Terminated with feedback
+- [ ] `interactive_stdin` — Recovery triggered after feedback injection
+- [ ] `network_timeout` — Diagnostic shown in Claude Code's context
+- [ ] `busyloop` — Terminated with feedback, Claude Code acknowledges
 - [ ] Retry behavior correct after intervention
-- [ ] No infinite loops after anti-halting
+- [ ] No infinite loops after anti-halting (agent doesn't re-run same failing command)
 
 ---
 
@@ -2166,21 +2217,41 @@ Test against Claude Code.
 
 **Dependencies**: M33
 
-Test against Codex.
+Test anti-halting integration with Codex using the scenarios from M33.
+
+### Architecture
+
+Same architecture as M34 (Claude Code), but with OpenAI's Codex agent:
+
+1. Codex runs as a real process in a terminal environment managed by our command tracing shim
+2. When a command hangs, anti-halting injects `[AH-ANTI-HALT]` feedback into PTY output
+3. Codex observes this feedback as terminal output
+4. Codex includes this feedback when sending its next message to the LLM
+5. The LLM API Proxy returns a scripted response (OpenAI API format)
+6. We verify Codex takes appropriate recovery action
+
+The LLM API Proxy is configured to expect Codex's specific API format (OpenAI API)
+and provide scripted responses that guide Codex through recovery.
 
 ### Deliverables
 
-- [ ] Configure Codex with LLM API Proxy
-- [ ] Run all stuck-command scenarios
-- [ ] Verify diagnostic feedback processing
-- [ ] Document behavior differences
+- [ ] Configure Codex with LLM API Proxy (OpenAI API format)
+- [ ] Run all stuck-command scenarios from M33
+- [ ] Verify Codex observes `[AH-ANTI-HALT]` messages in terminal
+- [ ] Verify follow-up requests to LLM include diagnostic info from feedback
+- [ ] Document any Codex-specific behavior differences
+
+### Key Source Files
+
+- `tests/e2e-tests/acp-client-runs-scenario/agent-requests/codex/` — Codex API format
+- `specs/Public/Agent-Anti-Halting.md` — Feedback format specification
 
 ### Verification
 
-- [ ] `interactive_stdin` — Recovery triggered
-- [ ] `network_timeout` — Diagnostic shown
-- [ ] `busyloop` — Terminated with feedback
-- [ ] Retry behavior correct
+- [ ] `interactive_stdin` — Recovery triggered after feedback injection
+- [ ] `network_timeout` — Diagnostic shown in Codex's context
+- [ ] `busyloop` — Terminated with feedback, Codex acknowledges
+- [ ] Retry behavior correct after intervention
 
 ---
 
@@ -2192,32 +2263,46 @@ Test against Codex.
 
 **Dependencies**: M32
 
-Verify injection correctness.
+Verify the LLM API Proxy correctly handles requests from agents that include anti-halting feedback.
+
+### Clarification: What the Proxy Does vs. Doesn't Do
+
+**Important**: The LLM API Proxy does NOT inject anti-halting feedback. Feedback injection happens
+via the PTY/command tracing shim (see M33). The proxy's role is:
+
+1. **Receive requests** from agents that include `[AH-ANTI-HALT]` messages in their conversation
+   (agents include these because they observed them in terminal output)
+2. **Inspect and validate** that the feedback content is correctly formatted
+3. **Provide scripted responses** that test agent recovery behavior
+4. **Assert correctness** of the feedback structure in the agent's request
+
+This milestone adds scenario-based assertions to verify that when an agent observes anti-halting
+feedback in its terminal, it correctly includes that feedback in its subsequent LLM API request.
 
 ### Deliverables
 
-- [ ] Scenario support for anti-halting assertions
-- [ ] Request inspection for diagnostic content
-- [ ] Verify `[AH-ANTI-HALT]` messages
-- [ ] Verify `HangEvidenceBundle` summary
-- [ ] Verify `recommended_agent_actions`
-- [ ] Verify redaction applied
-- [ ] Tests for each category
+- [ ] Scenario support for anti-halting assertions (assert agent request contains feedback)
+- [ ] Request inspection for diagnostic content in agent's conversation
+- [ ] Verify `[AH-ANTI-HALT]` messages appear in agent's request
+- [ ] Verify `HangEvidenceBundle` summary appears in agent's request
+- [ ] Verify `recommended_agent_actions` appear in agent's request
+- [ ] Verify redaction applied to any secrets in feedback
+- [ ] Tests for each classification category
 
 ### Key Source Files
 
-- `crates/llm-api-proxy/src/scenarios/anti_halting.rs`
-- `crates/llm-api-proxy/src/injection/diagnostic.rs`
-- `crates/llm-api-proxy/tests/anti_halting_injection.rs`
+- `crates/llm-api-proxy/src/scenarios/anti_halting.rs` — Scenario assertions for anti-halting content
+- `crates/llm-api-proxy/tests/anti_halting_assertions.rs` — Tests verifying feedback in requests
+- `specs/Public/Agent-Anti-Halting.md` — Feedback format (lines 1001-1050, 1229-1265)
 
 ### Verification
 
-- [ ] `test_injection_interactive` — Interactive classification injected
-- [ ] `test_injection_network` — Network classification injected
-- [ ] `test_injection_busyloop` — Busyloop classification injected
-- [ ] `test_injection_redacted` — Secrets redacted
-- [ ] `test_injection_actions` — Actions present
-- [ ] Integration: Full pipeline to LLM API request
+- [ ] `test_request_contains_interactive_feedback` — Agent request includes interactive classification
+- [ ] `test_request_contains_network_feedback` — Agent request includes network classification
+- [ ] `test_request_contains_busyloop_feedback` — Agent request includes busyloop classification
+- [ ] `test_feedback_secrets_redacted` — Secrets in feedback are redacted before reaching LLM
+- [ ] `test_feedback_includes_actions` — Recommended actions present in feedback
+- [ ] Integration: Full pipeline — hang → feedback injection → agent request with feedback
 
 ---
 
@@ -2229,7 +2314,30 @@ Verify injection correctness.
 
 **Dependencies**: M31-M36
 
-Final gate milestone. v1 is NOT safe to enable by default until all acceptance criteria pass. This milestone validates the complete anti-halting system against the acceptance checklist from the design spec.
+Final gate milestone. v1 is NOT safe to enable by default until all acceptance criteria pass.
+This milestone validates the complete anti-halting system against the acceptance checklist from
+the design spec.
+
+### Architecture Summary
+
+This milestone brings together all components:
+
+1. **Core Detection** (M0-M21): Process inspection, hang classification, diagnostic escalation
+2. **Feedback Generation** (M22-M32): Evidence bundles, agent-readable feedback with `[AH-ANTI-HALT]` prefix
+3. **PTY Injection**: Feedback is injected into terminal output via command tracing shim
+4. **Agent Observation**: Real agents see feedback in terminal, include it in LLM requests
+5. **LLM API Proxy**: Provides scripted responses, validates feedback presence in requests
+
+The E2E test architecture runs real third-party agents (not mocks) with only the LLM provider
+being simulated. See `tests/e2e-tests/acp-client-runs-scenario/E2E-Test-Design.md` for details.
+
+### Reference Files
+
+- `specs/Public/Agent-Anti-Halting.md` — Full specification
+  - Lines 1001-1050: Interactive Background Management with `[AH-ANTI-HALT]` messages
+  - Lines 1229-1265: Mitigation Actions — synthetic error output format
+  - Line 1265: "Inject feedback into agent context via the session's input mechanism"
+- `tests/e2e-tests/acp-client-runs-scenario/E2E-Test-Design.md` — E2E infrastructure design
 
 ### Deliverables
 
