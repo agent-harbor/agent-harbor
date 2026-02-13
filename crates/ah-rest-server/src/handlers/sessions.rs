@@ -379,6 +379,8 @@ pub async fn stream_session_events(
             });
             Box::pin(history_stream.chain(live_stream))
         } else {
+            let history = state.session_store.get_session_events(&session_id).await?;
+            let history_stream = stream::iter(history.into_iter().map(session_event_to_sse));
             let heartbeat = stream::unfold(0, |count| async move {
                 tokio::time::sleep(Duration::from_secs(30)).await;
                 Some((
@@ -386,7 +388,7 @@ pub async fn stream_session_events(
                     count + 1,
                 ))
             });
-            Box::pin(heartbeat)
+            Box::pin(history_stream.chain(heartbeat))
         };
 
     Ok(Sse::new(stream)
