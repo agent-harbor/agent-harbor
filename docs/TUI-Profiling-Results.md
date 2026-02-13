@@ -5,11 +5,62 @@ built in this branch. All benchmarks run in release mode on Linux x86_64.
 
 Additional measurements were captured on 2026-02-13 after rebasing this branch
 onto the latest `tui-linux-dashboard` changes. See "Reprofile (Post-Rebase)" and
-"Reprofile (Direct-Draw Task Cards)", and "Reprofile (Direct-Draw Draft Card Controls)" below.
+"Reprofile (Direct-Draw Task Cards)", "Reprofile (Direct-Draw Draft Card Controls)", and
+"Reprofile (Direct-Draw Filter Bar + Footer)" below.
 
 For methodology and how to reproduce, see [TUI-Profiling-Guide.md](TUI-Profiling-Guide.md).
 For the research that motivated this work, see
 [TUI-Rendering-Optimization-Research.md](TUI-Rendering-Optimization-Research.md).
+
+## Reprofile (Direct-Draw Filter Bar + Footer) — 2026-02-13
+
+Rebased branch commit: `bf9ec8d98` (filter bar/footer direct draw + alloc-free key display).
+
+### Per-Frame Allocation Counts (Steady-State Diff Frames)
+
+From `just profile-tui-alloc`:
+
+<!-- markdownlint-disable MD060 -->
+
+| Config                       | Allocs |   Bytes |
+| ---------------------------- | -----: | ------: |
+| Empty (0 cards), 160x40      |     52 |  6.3 KB |
+| 1 card, 160x40               |     55 |  7.3 KB |
+| 4 cards, 160x40              |     62 |  9.6 KB |
+| 8 cards + 6 activity, 160x40 |     70 | 10.6 KB |
+| 4 cards, 188x45 (4K)         |     62 |  9.6 KB |
+| 4 cards, 80x24 (minimal)     |     74 |  9.8 KB |
+
+<!-- markdownlint-enable MD060 -->
+
+### Responsiveness (Event-to-Render Latency)
+
+From `just bench-tui -- event_to_render` at 160x40 with 4 cards:
+
+| Action              |             Median |
+| ------------------- | -----------------: |
+| Character input     | 252.9 µs (0.25 ms) |
+| Tab focus cycling   | 235.0 µs (0.24 ms) |
+| Scroll with 8 cards | 252.2 µs (0.25 ms) |
+
+### DHAT Summary (100 Frames, 160x40, 4 Cards)
+
+From `just profile-tui-heap`:
+
+- Total: 3,768,875 bytes in 9,746 blocks
+- Peak live: 1,258,333 bytes in 713 blocks
+- End residual: 41,096 bytes in 76 blocks
+
+### Differential Rendering (Frame 2+)
+
+From `just bench-tui -- multi_frame_diff` with 4 cards and 3 activity entries:
+
+| Viewport | Diff Frame (Median) |
+| -------- | ------------------: |
+| 80x24    |               58 µs |
+| 120x32   |               98 µs |
+| 160x40   |              151 µs |
+| 188x45   |              187 µs |
 
 ## Reprofile (Direct-Draw Draft Card Controls) — 2026-02-13
 
