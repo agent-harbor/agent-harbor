@@ -58,13 +58,19 @@ Goal: Implement the Credentials Management system described in [Credentials-Mana
   - [x] Failure-path tests (login aborted, missing binaries) with actionable error messages.
   - [x] Concurrency test ensuring two acquisitions for different agents do not leak temp dirs or cross-contaminate HOME.
 
-**M4. Account Management CLI Surface**
+**M4. Account Management CLI Surface** _(Status: Partial – Feb 13, 2026)_
 
 - **Deliverables:**
-  - Implement CLI commands: `ah credentials add/list/remove/verify/reauth/encrypt/decrypt/encrypt-status`, following the formatting rules in CLI.md and confirmation/backup prompts in the spec.
+  - Implement CLI commands: `ah credentials add/list/remove/verify/reauth/import/encrypt/decrypt/encrypt-status`, following the formatting rules in CLI.md and confirmation/backup prompts in the spec.
   - JSON and human output with color/status indicators; `--compact` flag support.
   - Alias handling, default account inference, and clear errors for unknown/expired accounts.
   - Test log file generation per AGENTS testing guidelines.
+- **Completed:**
+  - [x] `ah credentials add <agent> [name]` - Interactive credential acquisition with isolated HOME
+  - [x] `ah credentials import <agent> [name]` - Import credentials from system locations (HOME, CODEX_HOME, keychain)
+  - [x] `ah credentials list` - Display all stored accounts grouped by agent type
+  - [x] Hierarchical storage layout: `keys/{account}/{agent}.json`
+  - [x] Account uniqueness by (name, agent) pair - same name can be reused across agents
 - **Verification:**
   - [ ] Snapshot tests for help/usage output and list rendering (standard + `--compact`).
   - [ ] Command integration tests covering happy paths and error handling (missing account, double-remove, expired).
@@ -95,16 +101,18 @@ Goal: Implement the Credentials Management system described in [Credentials-Mana
   - [ ] Telemetry persistence tests (status and limits updated atomically; survives process restart).
   - [ ] Log redaction tests asserting no secrets appear in structured logs.
 
-**M7. Migration & Compatibility**
+**M7. Migration & Compatibility** _(Status: Simplified – Feb 13, 2026)_
 
 - **Deliverables:**
-  - Migration tool to import legacy single-account credentials into new layout, preserving paths/permissions and creating default labels.
-  - Backward-compatible reads from legacy locations with deprecation warnings until migrated.
-  - User prompts/guides integrated into CLI/TUI when legacy creds detected.
+  - ~~Migration tool to import legacy single-account credentials into new layout~~ (Not needed - pre-release software)
+  - Backward-compatible reads from legacy locations (flat `keys/{name}.json`) as fallback
+  - Import command (`ah credentials import`) for users to manually migrate credentials
+- **Completed:**
+  - [x] Legacy path fallback in storage layer (`credential_file_path_legacy`)
+  - [x] Import command for manual migration from system locations
 - **Verification:**
-  - [ ] Migration integration test converting legacy files to new format with idempotent reruns.
-  - [ ] Backward-compatibility test ensuring legacy paths still usable pre-migration.
-  - [ ] UX snapshot tests for migration prompts in CLI and TUI.
+  - [x] Storage layer handles both hierarchical and legacy layouts
+  - [ ] Backward-compatibility test ensuring legacy paths still usable
 
 ### Cross-Spec Dependencies
 
@@ -116,5 +124,8 @@ Goal: Implement the Credentials Management system described in [Credentials-Mana
 
 ### Outstanding tasks
 
-- Relocate the removed acquisition orchestration into `ah-agents` (helpers) and `ah-cli` (glue) per the new layering; add corresponding tests there.
-- Wire `ah-cli` to call `ah-agents` extractors and persist via `ah-credentials`, then reintroduce acquisition integration tests in their new home.
+- Complete remaining CLI commands: `remove`, `verify`, `reauth`, `encrypt`, `decrypt`, `encrypt-status`
+- Wire `ah agent start` to use credential selection from `ah-credentials`
+- TUI integration for account selection in launch options
+- Health command integration for credential status reporting
+- Add comprehensive test coverage for CLI commands

@@ -200,8 +200,26 @@ pub async fn save_registry(config: &CredentialsConfig, registry: &AccountRegistr
     Ok(())
 }
 
-/// Get the credential file path for an account
+/// Get the credential file path for an account.
+///
+/// The new layout stores credentials as: `keys/{account_name}/{agent}.{ext}`
+/// This allows the same account name to hold credentials for multiple agents.
 pub fn credential_file_path(
+    config: &CredentialsConfig,
+    account_name: &str,
+    agent: &crate::types::AgentSoftware,
+    encrypted: bool,
+) -> Result<std::path::PathBuf> {
+    let keys_dir = config.keys_dir()?;
+    let extension = if encrypted { "enc" } else { "json" };
+    let agent_filename = agent.cli_arg(); // e.g., "codex", "claude", "cursor"
+    Ok(keys_dir.join(account_name).join(format!("{}.{}", agent_filename, extension)))
+}
+
+/// Get the credential file path for an account (legacy layout for migration).
+///
+/// The old layout stored credentials as: `keys/{account_name}.{ext}`
+pub fn credential_file_path_legacy(
     config: &CredentialsConfig,
     account_name: &str,
     encrypted: bool,
@@ -223,10 +241,10 @@ pub async fn write_account_credentials(
         let pass = passphrase
             .ok_or_else(|| Error::Encryption("Passphrase required for encrypted account".into()))?;
         let ciphertext = encrypt_credential_data(data, pass, kdf_params)?;
-        write_credential_file(config, &account.name, true, &ciphertext).await
+        write_credential_file(config, &account.name, &account.agent, true, &ciphertext).await
     } else {
         let bytes = serde_json::to_vec(data)?;
-        write_credential_file(config, &account.name, false, &bytes).await
+        write_credential_file(config, &account.name, &account.agent, false, &bytes).await
     }
 }
 
@@ -236,13 +254,27 @@ pub async fn read_account_credentials(
     account: &Account,
     passphrase: Option<&str>,
 ) -> Result<serde_json::Value> {
-    let path = credential_file_path(config, &account.name, account.encrypted)?;
+    let path = credential_file_path(config, &account.name, &account.agent, account.encrypted)?;
 
-    if !path.exists() {
-        return Err(Error::FileCorruption(path));
-    }
+    // Try new layout first, fall back to legacy layout for migration
+    let actual_path = if path.exists() {
+        path
+    } else {
+        let legacy_path = credential_file_path_legacy(config, &account.name, account.encrypted)?;
+        if legacy_path.exists() {
+            tracing::debug!(
+                "Using legacy credential path for account '{}': {}",
+                account.name,
+                legacy_path.display()
+            );
+            legacy_path
+        } else {
+            // Return error with new path for clarity
+            return Err(Error::FileCorruption(path));
+        }
+    };
 
-    let bytes = async_fs::read(&path).await?;
+    let bytes = async_fs::read(&actual_path).await?;
 
     if account.encrypted {
         let pass = passphrase
@@ -257,13 +289,22 @@ pub async fn read_account_credentials(
 pub async fn write_credential_file(
     config: &CredentialsConfig,
     account_name: &str,
+    agent: &crate::types::AgentSoftware,
     encrypted: bool,
     data: &[u8],
 ) -> Result<std::path::PathBuf> {
     // Ensure directory structure exists
     ensure_credentials_dirs(config).await?;
 
-    let path = credential_file_path(config, account_name, encrypted)?;
+    let path = credential_file_path(config, account_name, agent, encrypted)?;
+
+    // Create account subdirectory if it doesn't exist
+    if let Some(parent) = path.parent() {
+        if !parent.exists() {
+            create_dir_with_permissions(parent, 0o700).await?;
+        }
+    }
+
     async_fs::write(&path, data).await?;
 
     // Restrict permissions to owner read/write
@@ -282,10 +323,16 @@ pub async fn write_credential_file(
 pub async fn credential_file_exists(
     config: &CredentialsConfig,
     account_name: &str,
+    agent: &crate::types::AgentSoftware,
     encrypted: bool,
 ) -> Result<bool> {
-    let path = credential_file_path(config, account_name, encrypted)?;
-    Ok(path.exists())
+    let path = credential_file_path(config, account_name, agent, encrypted)?;
+    // Also check legacy path for migration period
+    if path.exists() {
+        return Ok(true);
+    }
+    let legacy_path = credential_file_path_legacy(config, account_name, encrypted)?;
+    Ok(legacy_path.exists())
 }
 
 /// Clean up stale temporary directories

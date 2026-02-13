@@ -69,9 +69,11 @@ fn encrypt_then_decrypt_round_trip() -> Result<(), Box<dyn std::error::Error>> {
     rt.block_on(async { save_registry(&cfg, &registry).await.unwrap() });
 
     let keys = cfg.keys_dir()?;
-    std::fs::create_dir_all(&keys)?;
+    // Hierarchical layout: keys/{account}/{agent}.json
+    let account_dir = keys.join("codex-secure");
+    std::fs::create_dir_all(&account_dir)?;
     std::fs::write(
-        keys.join("codex-secure.json"),
+        account_dir.join("codex.json"),
         r#"{ "api_key": "sk-test-123" }"#,
     )?;
 
@@ -87,9 +89,9 @@ fn encrypt_then_decrypt_round_trip() -> Result<(), Box<dyn std::error::Error>> {
     let enc_out = encrypt.assert().success().get_output().stdout.clone();
     std::fs::write(home.path().join("log-credentials-encrypt.txt"), &enc_out)?;
 
-    assert!(keys.join("codex-secure.enc").exists());
+    assert!(account_dir.join("codex.enc").exists());
     assert!(
-        !keys.join("codex-secure.json").exists(),
+        !account_dir.join("codex.json").exists(),
         "plaintext should be removed after encryption"
     );
 
@@ -105,7 +107,7 @@ fn encrypt_then_decrypt_round_trip() -> Result<(), Box<dyn std::error::Error>> {
     std::fs::write(home.path().join("log-credentials-decrypt.txt"), &dec_out)?;
 
     assert!(
-        keys.join("codex-secure.json").exists(),
+        account_dir.join("codex.json").exists(),
         "plaintext should be restored after decrypt"
     );
 

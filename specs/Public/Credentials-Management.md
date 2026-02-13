@@ -20,48 +20,67 @@ Credentials are stored in Agent Harbor's standard configuration directory under 
 
 ```
 {config-dir}/credentials/
-├── accounts.toml          # Account metadata and labels
-├── keys/                  # Encrypted credential storage
-│   ├── codex-12345.enc
-│   ├── claude-work.enc
-│   └── cursor-personal.enc
+├── accounts.toml          # Account metadata and registry
+├── keys/                  # Credential storage (hierarchical by account)
+│   ├── work/              # Account folder (can contain multiple agents)
+│   │   ├── codex.json     # Codex credentials for "work" account
+│   │   └── claude.json    # Claude credentials for "work" account
+│   ├── personal/
+│   │   └── cursor.json    # Cursor credentials for "personal" account
+│   └── blocksense/
+│       ├── codex.json
+│       ├── claude.json
+│       └── cursor.json    # All three agents under same account name
 └── temp/                  # Temporary directories for credential acquisition
 ```
+
+**Note**: The hierarchical `keys/{account}/{agent}.json` layout allows the same account name to be used across different agents. This is useful for organizing credentials by organization or purpose (e.g., "work", "personal", "blocksense") rather than by agent type. Encrypted credentials use the `.enc` extension instead of `.json`.
 
 Where `{config-dir}` follows Agent Harbor's user configuration directory in the[configuration hierarchy](./Configuration.md) (typically `~/.config/agent-harbor/` on Linux, `$HOME/Library/Application Support/agent-harbor/` on macOS, or `%APPDATA%/agent-harbor/` on Windows).
 
 ### Account Metadata
 
-The `accounts.toml` file maintains account registry with user-friendly names, automatically derived aliases, and per-account encryption settings:
+The `accounts.toml` file maintains account registry with user-friendly names, automatically derived aliases, and per-account encryption settings. Account uniqueness is determined by the (name, agent) pair, allowing the same name to be reused across different agents:
 
 ```toml
 [[accounts]]
-name = "codex-work"
+name = "work"
 agent = "codex"
-aliases = ["john.doe@company.com", "work-codex"]
+aliases = ["john.doe@company.com"]
 encrypted = false  # Default: false, can be set to true for sensitive accounts
 created = "2025-01-15T10:30:00Z"
 last_used = "2025-01-20T14:22:00Z"
 status = "active"
 
 [[accounts]]
-name = "claude-personal"
+name = "work"
 agent = "claude"
-aliases = ["john.doe@gmail.com", "personal-claude"]
+aliases = ["john.doe@company.com"]
 encrypted = false
 created = "2025-01-10T09:15:00Z"
 last_used = "2025-01-19T16:45:00Z"
 status = "active"
 
 [[accounts]]
-name = "cursor-sensitive"
-agent = "cursor"
-aliases = ["john.doe@company.com", "sensitive-cursor"]
+name = "blocksense"
+agent = "codex"
+aliases = ["dev@blocksense.io"]
+encrypted = false
+created = "2025-01-12T11:20:00Z"
+last_used = "2025-01-18T13:10:00Z"
+status = "active"
+
+[[accounts]]
+name = "blocksense"
+agent = "claude"
+aliases = []
 encrypted = true   # This account requires passphrase for access
 created = "2025-01-12T11:20:00Z"
 last_used = "2025-01-18T13:10:00Z"
 status = "active"
 ```
+
+**Note**: Aliases must be globally unique across all accounts (unlike names which can be shared across agents). This prevents ambiguity when looking up accounts by alias.
 
 ### Credential Encryption (Optional)
 
@@ -77,19 +96,19 @@ Credentials can be optionally encrypted at rest using AES-256-GCM:
 
 ## CLI Commands
 
-### `ah credentials add <agent> [label]`
+### `ah credentials add <agent> [name]`
 
 Interactively acquires and stores credentials for a specific agent:
 
 ```bash
-# Add a new Codex account
-ah credentials add codex "Work Account"
+# Add a new Codex account named "work"
+ah credentials add codex work
 
-# Add Claude account with auto-generated label
-ah credentials add claude
+# Add Claude account with same "work" name (stored separately)
+ah credentials add claude work
 
-# Add Cursor account for team usage
-ah credentials add cursor "Team Cursor"
+# Add Codex account with auto-generated name
+ah credentials add codex
 ```
 
 **Process Flow:**
@@ -121,18 +140,22 @@ Agent Harbor Credentials
 
 Codex Accounts:
 ├── work (john.doe@company.com) - Active
+├── blocksense (dev@blocksense.io) - Active
 └── personal (john.doe@gmail.com) - Active
 
 Claude Accounts:
-├── pro (claude-pro@anthropic.com) - Active
-└── team (team@company.com) - Active
+├── work (john.doe@company.com) - Active
+├── blocksense - Active
+└── personal (john.doe@gmail.com) - Active
 
 Cursor Accounts:
-├── personal (john.doe@gmail.com) - Active
-└── work (john.doe@company.com) - Expired
+├── work (john.doe@company.com) - Expired
+└── personal (john.doe@gmail.com) - Active
 
-Total: 6 accounts
+Total: 8 accounts
 ```
+
+Note: Account names like "work" and "blocksense" can appear under multiple agent types since uniqueness is determined by (name, agent) pairs.
 
 **Display Features:**
 
@@ -141,13 +164,17 @@ Total: 6 accounts
 - **Status indicators**: Last used timestamp and current validity
 - **Compact view**: `--compact` flag for dense output
 
-### `ah credentials remove <account-name>`
+### `ah credentials remove <agent> <account-name>`
 
-Remove stored credentials:
+Remove stored credentials for a specific agent/account pair:
 
 ```bash
-ah credentials remove codex-work
-Removed credentials for account: codex-work
+ah credentials remove codex work
+Removed credentials for account: work (codex)
+
+# Can also use fully qualified format
+ah credentials remove claude blocksense
+Removed credentials for account: blocksense (claude)
 ```
 
 **Safety Features:**
@@ -181,6 +208,30 @@ Re-acquire credentials for an existing account:
 ah credentials reauth cursor-work
 # Launches agent software, user logs in again, updates stored credentials
 ```
+
+### `ah credentials import <agent> [name]`
+
+Import credentials from the user's system (home directory, keychain, environment variables) without re-authenticating:
+
+```bash
+# Import Codex credentials from ~/.codex/auth.json
+ah credentials import codex blocksense
+
+# Import Codex from custom location via CODEX_HOME
+CODEX_HOME=~/.codex/work ah credentials import codex work
+
+# Import Claude credentials from system keychain (macOS) or config files (Linux)
+ah credentials import claude personal
+
+# Import with encryption
+ah credentials import --encrypted codex sensitive
+```
+
+**Import Sources:**
+
+- **Codex**: Reads from `$CODEX_HOME/auth.json` if set, otherwise `~/.codex/auth.json`
+- **Claude**: Reads from macOS Keychain (`claude.ai` entries) or `~/.config/claude/` on Linux
+- **Cursor**: Reads from Cursor's SQLite database in the application data directory
 
 ### `ah credentials encrypt <account-name>`
 
@@ -225,51 +276,53 @@ ah credentials encrypt-status cursor-sensitive
 The `ah agent start` command automatically selects appropriate credentials:
 
 ```bash
-# Use specific account (implies --agent codex)
-ah agent start --account codex-work task-123
+# Use specific account for a specific agent
+ah agent start --agent codex --account work task-123
 
 # Use default account for agent type
-ah agent start task-456  # Uses first active Codex account
+ah agent start --agent codex task-456  # Uses first active Codex account
 
 # List available accounts for selection
-ah agent start --account ? task-789
+ah agent start --agent codex --account ? task-789
 ```
 
 **Selection Logic:**
 
-1. **Explicit account**: Use `--account` flag if provided (implies corresponding `--agent`)
-2. **Task metadata**: Check if task specifies required account
-3. **Agent default**: Use first active account for the agent type
+1. **Explicit account**: Use `--agent` and `--account` flags if provided
+2. **Task metadata**: Check if task specifies required agent and account
+3. **Agent default**: Use most recently used active account for the agent type
 4. **Interactive selection**: Prompt user if multiple accounts exist and none specified
 
-**Note**: Specifying `--account` automatically infers the corresponding `--agent` type from the account metadata, making `--agent` optional when `--account` is provided.
+**Note**: The `--agent` flag is required to specify which agent type to use. The `--account` flag selects a specific account within that agent type.
 
 ### Account Resolution
 
 ```rust
 // Pseudocode for account resolution
-fn resolve_account(requested_agent: Option<AgentType>, requested_account: Option<String>) -> Result<Account> {
-    // If account is specified, infer agent type from account metadata
-    let agent_type = match (requested_agent, &requested_account) {
-        (Some(agent), _) => agent,
-        (None, Some(account_name)) => get_agent_type_from_account(account_name)?,
-        (None, None) => return Err(Error::AgentRequired),
-    };
-
-    let accounts = get_accounts_for_agent(agent_type)?;
+fn resolve_account(
+    agent: AgentType,
+    requested_account: Option<String>
+) -> Result<Account> {
+    let accounts = get_accounts_for_agent(agent)?;
 
     match requested_account {
-        Some(name) => accounts.get(name).ok_or(Error::AccountNotFound),
+        Some(name) => {
+            // Look up by (name, agent) pair
+            accounts.find_by_name(&name)
+                .ok_or(Error::AccountNotFound(name, agent))
+        }
         None => {
-            // Use most recently used active account
+            // Use most recently used active account for this agent
             accounts.iter()
                 .filter(|a| a.status == Active)
                 .max_by_key(|a| a.last_used)
-                .ok_or(Error::NoActiveAccount)
+                .ok_or(Error::NoActiveAccount(agent))
         }
     }
 }
 ```
+
+**Note**: Since the same account name can exist for different agents, the `--agent` flag is required to disambiguate. The account name alone is not sufficient for lookup.
 
 ## TUI Integration
 
@@ -311,7 +364,7 @@ Agent Harbor Health Report
 
 System Status: ✓ Healthy
 Database: ✓ Connected
-Credentials: 6 accounts (5 active, 1 expired)
+Credentials: 8 accounts (7 active, 1 expired)
 
 Codex Accounts:
 ├── work (john.doe@company.com)
@@ -319,6 +372,10 @@ Codex Accounts:
 │   ├── Plan: team
 │   ├── Primary: 0% used (resets 2h 15m)
 │   └── Secondary: 100% used (resets 16h 30m)
+├── blocksense (dev@blocksense.io)
+│   ├── Status: ✓ Active
+│   ├── Plan: team
+│   └── Primary: 10% used (resets 5h 45m)
 └── personal (john.doe@gmail.com)
     ├── Status: ✓ Active
     ├── Plan: free
@@ -326,24 +383,27 @@ Codex Accounts:
     └── Secondary: 0% used (resets 1d 2h)
 
 Claude Accounts:
-├── pro (claude-pro@anthropic.com)
+├── work (john.doe@company.com)
 │   ├── Status: ✓ Active
 │   └── Usage: 234 tokens (2.1% of limit)
-└── team (team@company.com)
+├── blocksense
+│   ├── Status: ✓ Active
+│   └── Usage: 1,247 tokens (12.3% of limit)
+└── personal (john.doe@gmail.com)
     ├── Status: ✓ Active
-    └── Usage: 1,247 tokens (12.3% of limit)
+    └── Usage: 567 tokens (5.6% of limit)
 
 Cursor Accounts:
-├── personal (john.doe@gmail.com)
-│   ├── Status: ✓ Active
-│   └── Plan: pro
-└── work (john.doe@company.com)
-    ├── Status: ⚠️ Expired
-    └── Last valid: 2025-01-18 13:10:00
+├── work (john.doe@company.com)
+│   ├── Status: ⚠️ Expired
+│   └── Last valid: 2025-01-18 13:10:00
+└── personal (john.doe@gmail.com)
+    ├── Status: ✓ Active
+    └── Plan: pro
 
 Issues: 1 expired account
 Recommendations:
-- Re-authenticate cursor-work account
+- Re-authenticate: ah credentials reauth cursor work
 ```
 
 **Health Features:**
@@ -425,45 +485,56 @@ When `use-preferred-account` is selected, check whether the user has multiple cr
 
 ### Credential Storage Format
 
-Each credential file contains encrypted JSON with agent-specific data:
+Each credential file (`keys/{account}/{agent}.json`) stores the raw credential payload extracted from the agent software. The format varies by agent:
+
+**Codex** (`keys/blocksense/codex.json`):
 
 ```json
 {
-  "version": "1.0",
-  "agent": "codex",
-  "account_name": "codex-work",
-  "aliases": ["john.doe@company.com", "work-codex"],
-  "created": "2025-01-15T10:30:00Z",
-  "credentials": {
-    "access_token": "eyJ...",
-    "refresh_token": "refresh_123...",
-    "expires_at": "2025-02-15T10:30:00Z"
-  },
-  "metadata": {
-    "email": "john.doe@company.com",
-    "plan": "team",
-    "verified_at": "2025-01-20T14:22:00Z"
+  "id_token": "eyJ...",
+  "access_token": "sk-...",
+  "refresh_token": "refresh_...",
+  "account_id": "user_abc123"
+}
+```
+
+**Claude** (`keys/blocksense/claude.json`):
+
+```json
+{
+  "claudeAiOauth": {
+    "accessToken": "sk-ant-oat01-...",
+    "refreshToken": "sk-ant-ort01-...",
+    "expiresAt": 1771032153776,
+    "rateLimitTier": "default_claude_max_20x",
+    "scopes": ["user:inference", "user:profile"],
+    "subscriptionType": "max"
   }
 }
 ```
 
+Account metadata (name, aliases, creation time, status) is stored separately in `accounts.toml`, keeping credential files simple and agent-native.
+
 ### Account Resolution Algorithm
 
-1. **Explicit specification**: Use `--account` flag or TUI selection (account implies agent type)
-2. **Task configuration**: Check task metadata for required account
-3. **Default mapping**: Use `default-accounts` configuration
-4. **Most recent**: Fall back to most recently used active account
-5. **Interactive**: Prompt user for selection if ambiguous
+1. **Explicit specification**: Use `--agent` and `--account` flags or TUI selection
+2. **Task configuration**: Check task metadata for required agent and account
+3. **Default mapping**: Use `default-accounts` configuration for the agent type
+4. **Most recent**: Fall back to most recently used active account for the agent
+5. **Interactive**: Prompt user for account selection if ambiguous
 6. **Encryption handling**: For encrypted accounts, prompt for passphrase if not already unlocked in current session
 
-### Migration Path
+### Legacy Credentials
 
-For existing single-account users:
+The system can read credentials from legacy locations (flat `keys/{name}.json` layout) as a fallback when hierarchical credentials are not found. This allows users to continue using existing credentials while transitioning to the new layout.
 
-1. **Automatic migration**: Convert existing credentials to new format
-2. **Backward compatibility**: Maintain support for old credential locations
-3. **Gradual adoption**: New features work alongside existing setup
-4. **Migration prompts**: Guide users through credential organization
+For users wishing to adopt the new hierarchical layout, the `import` command provides a simple migration path:
+
+```bash
+# Import existing credentials from system locations
+ah credentials import codex work
+ah credentials import claude work
+```
 
 ## Error Handling
 

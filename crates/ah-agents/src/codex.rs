@@ -479,12 +479,38 @@ impl CredentialAcquirer for CodexAgent {
     }
 
     async fn launch_for_login(&self, home_dir: &Path) -> AgentResult<Child> {
-        let mut config = AgentLaunchConfig::new(home_dir).interactive(true).copy_credentials(false);
-        config = config.working_dir(home_dir);
+        use std::process::Stdio;
 
-        let mut cmd = self.prepare_launch(config).await?;
+        info!(
+            "Launching Codex login flow with isolated HOME: {:?}",
+            home_dir
+        );
+
+        // Create the .codex directory in the isolated HOME for auth.json storage
+        let codex_home = home_dir.join(".codex");
+        tokio::fs::create_dir_all(&codex_home).await.map_err(|e| {
+            AgentError::ConfigCreationFailed(format!(
+                "Failed to create CODEX_HOME directory {:?}: {}",
+                codex_home, e
+            ))
+        })?;
+
+        // Run `codex login` which handles the OAuth/device auth flow
+        let mut cmd = tokio::process::Command::new(&self.binary_path);
+        cmd.arg("login");
+
+        // Set HOME to the isolated temp directory so auth.json is written there
         cmd.env("HOME", home_dir);
         cmd.env("USERPROFILE", home_dir);
+        cmd.env("CODEX_HOME", &codex_home);
+
+        // Set working directory
+        cmd.current_dir(home_dir);
+
+        // Inherit stdio for interactive login flow (user needs to see prompts/URLs)
+        cmd.stdin(Stdio::inherit());
+        cmd.stdout(Stdio::inherit());
+        cmd.stderr(Stdio::inherit());
 
         let child = cmd.spawn().map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
@@ -507,6 +533,43 @@ impl CredentialAcquirer for CodexAgent {
                 e
             ))
         })
+    }
+
+    /// Read Codex credentials from the system, checking CODEX_HOME first.
+    ///
+    /// Priority order:
+    /// 1. CODEX_HOME environment variable (if set, reads auth.json from there)
+    /// 2. System home directory (~/.codex/auth.json)
+    async fn read_system_credentials(&self) -> AgentResult<serde_json::Value> {
+        // Check CODEX_HOME first
+        if let Ok(codex_home) = std::env::var("CODEX_HOME") {
+            let codex_home_path = PathBuf::from(&codex_home);
+            let auth_path = codex_home_path.join("auth.json");
+            if auth_path.exists() {
+                debug!("Reading Codex credentials from CODEX_HOME: {}", codex_home);
+                let content = tokio::fs::read_to_string(&auth_path).await.map_err(|e| {
+                    AgentError::CredentialCopyFailed(format!(
+                        "Failed to read Codex auth file from CODEX_HOME {}: {}",
+                        auth_path.display(),
+                        e
+                    ))
+                })?;
+                return serde_json::from_str(&content).map_err(|e| {
+                    AgentError::OutputParsingFailed(format!(
+                        "Failed to parse Codex auth JSON from CODEX_HOME: {}",
+                        e
+                    ))
+                });
+            }
+        }
+
+        // Fall back to system home directory
+        let home = dirs::home_dir().ok_or_else(|| {
+            AgentError::CredentialCopyFailed(
+                "Could not determine system home directory".to_string(),
+            )
+        })?;
+        self.extract_credentials(&home).await
     }
 }
 

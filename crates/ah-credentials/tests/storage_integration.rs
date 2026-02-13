@@ -256,12 +256,14 @@ async fn test_plain_and_encrypted_credentials_coexist() {
     .unwrap();
 
     // Ensure encrypted file does not contain plaintext token
-    let enc_path = config.keys_dir().unwrap().join("enc.enc");
+    // Hierarchical layout: keys/{account}/{agent}.enc
+    let enc_path = config.keys_dir().unwrap().join("enc").join("claude.enc");
     let enc_contents = std::fs::read(&enc_path).unwrap();
     assert!(!String::from_utf8_lossy(&enc_contents).contains("secret-token"));
 
     // Plain file should include plaintext
-    let plain_path = config.keys_dir().unwrap().join("plain.json");
+    // Hierarchical layout: keys/{account}/{agent}.json
+    let plain_path = config.keys_dir().unwrap().join("plain").join("codex.json");
     let plain_contents = std::fs::read(&plain_path).unwrap();
     assert!(String::from_utf8_lossy(&plain_contents).contains("plain-token"));
 
@@ -386,9 +388,15 @@ async fn test_credential_file_permissions_and_validation() {
     };
 
     // Create credential file (plaintext for test)
-    let path = write_credential_file(&config, "perm-test", false, br#"{ "token": "abc" }"#)
-        .await
-        .unwrap();
+    let path = write_credential_file(
+        &config,
+        "perm-test",
+        &ah_credentials::AgentSoftware::Codex,
+        false,
+        br#"{ "token": "abc" }"#,
+    )
+    .await
+    .unwrap();
 
     // Verify permissions 0600
     let perms = std::fs::metadata(&path).unwrap().permissions();
