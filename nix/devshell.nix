@@ -200,13 +200,15 @@
 
       # All packages combined
       # Note: prek is included in commonPackages for pre-commit hook execution
+      # Note: ah-status-lint is needed for the status-lint pre-commit hook
       allPackages =
         commonPackages
         ++ linuxPackages
         ++ darwinPackages
         ++ terminalTestTools
         ++ videoToolsOverride
-        ++ guiTestTools;
+        ++ guiTestTools
+        ++ [ self'.packages.ah-status-lint ];
 
       # Dynamically detect Chromium revision from playwright-driver.browsers
       # This prevents hardcoded revision numbers from going stale when nixpkgs is updated.
