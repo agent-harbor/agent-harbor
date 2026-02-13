@@ -111,8 +111,40 @@ Record:
 - Macro + competitor baselines: this file
 - Work-in-progress notes and run logs: `.checkpoint/STATUS.md` and `.checkpoint/MANIFEST.yml`
 
+## Results Tables (Macro Baselines)
+
+These tables are intended to be filled in with numbers captured using the standard measurement
+setup above (same host, tmux pane size, and scenario).
+
+When recording competitor results (Codex CLI / Claude Code), prefer storing **deltas vs the Agent
+Harbor row from the same run setup**, not deltas vs `bench-tui`.
+
+### Keypress -> Visible Update Latency (tmux capture-pane)
+
+| Date | Tool         | Version      | Pane (WxH) | Action | Samples | p50 (ms) | p95 (ms) | p99 (ms) | Notes |
+| ---- | ------------ | ------------ | ---------- | ------ | ------: | -------: | -------: | -------: | ----- |
+|      | Agent Harbor | git:<commit> |            |        |         |          |          |          |       |
+|      | Codex CLI    |              |            |        |         |          |          |          |       |
+|      | Claude Code  |              |            |        |         |          |          |          |       |
+
+### Idle-Resume Latency (DS-147 class)
+
+| Date | Tool         | Version      | Pane (WxH) | Idle (min) | Samples | p50 (ms) | p95 (ms) | p99 (ms) | Notes |
+| ---- | ------------ | ------------ | ---------- | ---------: | ------: | -------: | -------: | -------: | ----- |
+|      | Agent Harbor | git:<commit> |            |            |         |          |          |          |       |
+|      | Codex CLI    |              |            |            |         |          |          |          |       |
+|      | Claude Code  |              |            |            |         |          |          |          |       |
+
+### Process Metrics (/proc sampler)
+
+| Date | Tool         | Version      | Duration (s) | RSS mean/max (MB) | CPU mean/max (%) | FDs max | Ctx switches/s | Notes |
+| ---- | ------------ | ------------ | -----------: | ----------------: | ---------------: | ------: | -------------: | ----- |
+|      | Agent Harbor | git:<commit> |              |                   |                  |         |                |       |
+|      | Codex CLI    |              |              |                   |                  |         |                |       |
+|      | Claude Code  |              |              |                   |                  |         |                |       |
+
 ## Current Status
 
 As of 2026-02-13, this branch has locked micro baselines in `docs/TUI-Profiling-Results.md`.
 The macro harness results and the Codex CLI / Claude Code comparison numbers are planned
-but not yet recorded in a committed table.
+but not yet recorded in the tables above.
