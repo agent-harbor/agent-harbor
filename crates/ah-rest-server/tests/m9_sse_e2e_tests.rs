@@ -141,6 +141,7 @@ fn create_mock_session(mock_control: &MockControlState, prompt: &str) -> (String
             branch: None,
             commit: None,
         },
+        sandbox: None,
         status: SessionStatus::Queued,
         started_at: None,
         ended_at: None,
