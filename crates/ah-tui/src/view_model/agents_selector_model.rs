@@ -4134,6 +4134,10 @@ pub struct ViewModel {
     pub needs_redraw: bool,     // Flag to indicate when UI needs to be redrawn
     pub needs_full_clear: bool, // Flag to indicate when terminal buffer needs complete clearing (e.g., after closing modal)
 
+    /// Fast-path hint for `process_pending_task_events()`: skip the mutex
+    /// scan when no events arrived via `process_task_event()` since last tick.
+    task_events_dirty: bool,
+
     // Temporary storage for launch options modal state during enum selection
     temp_launch_options: Option<LaunchOptionsViewModel>,
 
@@ -4510,6 +4514,7 @@ impl ViewModel {
 
             needs_redraw: true,
             needs_full_clear: false,
+            task_events_dirty: false,
             temp_launch_options: None,
             _pending_bubbled_operation: None,
             _bubbled_operation_consumed: false,
@@ -10208,6 +10213,7 @@ impl ViewModel {
                     if card_info.index < self.task_cards.len() {
                         if let Ok(mut card) = self.task_cards[card_info.index].lock() {
                             card.process_task_event(event, &self.settings);
+                            self.task_events_dirty = true;
                         }
                     }
                 }
@@ -10215,17 +10221,20 @@ impl ViewModel {
         }
     }
 
-    /// Process any pending task events (non-blocking)
-    /// Check if any task cards need redrawing due to recent event processing
+    /// Process any pending task events (non-blocking).
+    /// Skips the mutex scan when no events arrived since the last tick.
     pub fn process_pending_task_events(&mut self) {
+        if !self.task_events_dirty {
+            return;
+        }
+        self.task_events_dirty = false;
+
         // Check if any task cards need redrawing
         let mut needs_redraw = false;
         for task_card in &self.task_cards {
             if let Ok(card) = task_card.lock() {
                 if card.needs_redraw() {
                     needs_redraw = true;
-                    // Clear the flag after checking (lazy redrawing)
-                    // We can't modify the card here since we have a read lock
                     break;
                 }
             }
@@ -11047,6 +11056,7 @@ fn create_task_card_from_execution(
         estimated_input_tokens: 0,
         estimated_output_tokens: 0,
         collapsed_winner_session_id: None,
+        last_tool_use_event: None,
     }
 }
 
@@ -11260,6 +11270,7 @@ fn create_task_card_view_models(
                         estimated_input_tokens: 0,
                         estimated_output_tokens: 0,
                         collapsed_winner_session_id: None,
+                        last_tool_use_event: None,
                     }
                 }
                 TaskItem::Draft(_) => {

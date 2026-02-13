@@ -88,6 +88,7 @@ fn make_task_vm_with_state(id: &str, state: TaskState) -> TaskExecutionViewModel
         estimated_input_tokens: 0,
         estimated_output_tokens: 0,
         collapsed_winner_session_id: None,
+        last_tool_use_event: None,
     }
 }
 
@@ -154,6 +155,7 @@ fn make_arena_task_vm(id: &str) -> TaskExecutionViewModel {
         estimated_input_tokens: 0,
         estimated_output_tokens: 0,
         collapsed_winner_session_id: None,
+        last_tool_use_event: None,
     }
 }
 

@@ -657,6 +657,15 @@ impl KeyBinding {
             "end" => (KeyCode::End, None),
             "pageup" | "page-up" | "pgup" => (KeyCode::PageUp, None),
             "pagedown" | "page-down" | "pgdown" => (KeyCode::PageDown, None),
+            // Function keys: f1..f24
+            s if s.starts_with('f') && s[1..].parse::<u8>().is_ok() => {
+                let n: u8 = s[1..].parse().unwrap();
+                if (1..=24).contains(&n) {
+                    (KeyCode::F(n), None)
+                } else {
+                    return Err(KeyboardShortcutError::UnsupportedKey(token.clone()));
+                }
+            }
             _ => {
                 // Single character
                 let mut chars = token.chars();

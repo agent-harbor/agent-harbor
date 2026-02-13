@@ -2253,6 +2253,13 @@ pub struct ViewModel {
     pub needs_redraw: bool,     // Flag to indicate when UI needs to be redrawn
     pub needs_full_clear: bool, // Flag to indicate when terminal buffer needs complete clearing (e.g., after closing modal)
 
+    /// Set by `process_task_event()` when an event is dispatched to a task card.
+    /// Checked by `process_pending_task_events()` to skip the mutex iteration on
+    /// tick frames where no synchronous events arrived. Events from the async
+    /// broadcast channel (session event loops) set `needs_redraw` on individual
+    /// cards directly, so the scan still runs when this flag is true.
+    task_events_dirty: bool,
+
     #[allow(unused)]
     pending_bubbled_operation: Option<KeyboardOperation>,
     #[allow(unused)]
@@ -2385,7 +2392,21 @@ impl ViewModel {
         let available_repositories = vec![];
         let repository_path_to_id = std::collections::HashMap::new();
         let available_branches = vec![];
+        // Hardcoded initial models shown before async catalog load completes.
+        // Must stay in sync with RemoteAgentCatalog::default_catalog() in
+        // ah-core/src/agent_catalog.rs.
         let available_models = vec![
+            AgentChoice {
+                agent: AgentSoftwareBuild {
+                    software: AgentSoftware::Claude,
+                    version: "latest".to_string(),
+                },
+                model: "opus".to_string(),
+                count: 1,
+                settings: std::collections::HashMap::new(),
+                display_name: Some("Claude Opus 4.6".to_string()),
+                acp_stdio_launch_command: None,
+            },
             AgentChoice {
                 agent: AgentSoftwareBuild {
                     software: AgentSoftware::Claude,
@@ -2402,10 +2423,21 @@ impl ViewModel {
                     software: AgentSoftware::Claude,
                     version: "latest".to_string(),
                 },
-                model: "opus".to_string(),
+                model: "haiku".to_string(),
                 count: 1,
                 settings: std::collections::HashMap::new(),
-                display_name: Some("Claude Opus 4.1".to_string()),
+                display_name: Some("Claude Haiku 4.5".to_string()),
+                acp_stdio_launch_command: None,
+            },
+            AgentChoice {
+                agent: AgentSoftwareBuild {
+                    software: AgentSoftware::Codex,
+                    version: "latest".to_string(),
+                },
+                model: "gpt-5.2-codex".to_string(),
+                count: 1,
+                settings: std::collections::HashMap::new(),
+                display_name: Some("GPT-5.2 Codex".to_string()),
                 acp_stdio_launch_command: None,
             },
             AgentChoice {
@@ -2427,7 +2459,7 @@ impl ViewModel {
                 model: "gpt-5.1-codex-mini".to_string(),
                 count: 1,
                 settings: std::collections::HashMap::new(),
-                display_name: Some("GPT-5.1 Codex (Mini)".to_string()),
+                display_name: Some("GPT-5.1 Codex Mini".to_string()),
                 acp_stdio_launch_command: None,
             },
             AgentChoice {
@@ -2664,6 +2696,7 @@ impl ViewModel {
             // ratatui's diff state so every cell is rewritten, flushing any content
             // left over from the alternate screen switch or tmux reattach.
             needs_full_clear: true,
+            task_events_dirty: false,
             pending_bubbled_operation: None,
             bubbled_operation_consumed: false,
         };
@@ -6072,6 +6105,7 @@ impl ViewModel {
                     if card_info.index < self.task_cards.len() {
                         if let Ok(mut card) = self.task_cards[card_info.index].lock() {
                             card.process_task_event(event, &self.settings);
+                            self.task_events_dirty = true;
                         }
                     }
                 }
@@ -6079,17 +6113,27 @@ impl ViewModel {
         }
     }
 
-    /// Process any pending task events (non-blocking)
-    /// Check if any task cards need redrawing due to recent event processing
+    /// Process any pending task events (non-blocking).
+    /// Check if any task cards need redrawing due to recent event processing.
+    ///
+    /// Uses `task_events_dirty` as a fast-path hint: when no synchronous events
+    /// arrived via `process_task_event()` since the last tick, the potentially
+    /// expensive mutex-scan over all task cards is skipped. Async broadcast
+    /// events (session event loops) set `needs_redraw` directly on individual
+    /// cards AND are also routed through `process_task_event`, so the flag
+    /// captures both paths.
     pub fn process_pending_task_events(&mut self) {
+        if !self.task_events_dirty {
+            return;
+        }
+        self.task_events_dirty = false;
+
         // Check if any task cards need redrawing
         let mut needs_redraw = false;
         for task_card in &self.task_cards {
             if let Ok(card) = task_card.lock() {
                 if card.needs_redraw() {
                     needs_redraw = true;
-                    // Clear the flag after checking (lazy redrawing)
-                    // We can't modify the card here since we have a read lock
                     break;
                 }
             }
@@ -6900,6 +6944,7 @@ fn create_task_card_from_execution(
         estimated_input_tokens: 0,
         estimated_output_tokens: 0,
         collapsed_winner_session_id: None,
+        last_tool_use_event: None,
     }
 }
 
@@ -7103,6 +7148,7 @@ fn create_task_card_view_models(
                         estimated_input_tokens: 0,
                         estimated_output_tokens: 0,
                         collapsed_winner_session_id: None,
+                        last_tool_use_event: None,
                     }
                 }
                 TaskItem::Draft(_) => {
