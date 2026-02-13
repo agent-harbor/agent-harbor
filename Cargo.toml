@@ -97,6 +97,8 @@ members = [
   "crates/ah-scenario-format",
   "crates/ah-snapshot-service",
   "crates/ah-ssh-bridge",
+  # Agent stall detector for anti-halting system (thinking progress watchdog)
+  "crates/ah-stall-detector",
   "crates/ah-starting-point",
   "crates/ah-status-lint",
   "crates/ah-test-scenarios",
@@ -259,6 +261,7 @@ ah-sandbox-macos = { path = "./crates/ah-sandbox-macos" }
 ah-scenario-format = { path = "./crates/ah-scenario-format" }
 ah-snapshot-service = { path = "./crates/ah-snapshot-service" }
 ah-ssh-bridge = { path = "./crates/ah-ssh-bridge" }
+ah-stall-detector = { path = "./crates/ah-stall-detector" }
 ah-starting-point = { path = "./crates/ah-starting-point" }
 ah-test-scenarios = { path = "./crates/ah-test-scenarios" }
 # ah-tui-test = { path = "./crates/ah-tui-test" } # Temporarily disabled - needs updates for new TUI architecture
