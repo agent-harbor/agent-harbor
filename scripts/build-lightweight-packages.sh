@@ -144,15 +144,15 @@ collect_binaries() {
 
   # Agent Harbor core binaries
   local ah_portable
-  ah_portable=$(nix build .#ah-portable --print-out-paths --no-link 2>/dev/null)
+  ah_portable=$(nix build .#ah-portable --print-out-paths --no-link)
   local daemon_portable
-  daemon_portable=$(nix build .#ah-fs-snapshots-daemon-portable --print-out-paths --no-link 2>/dev/null)
+  daemon_portable=$(nix build .#ah-fs-snapshots-daemon-portable --print-out-paths --no-link)
   local agentfs_portable
-  agentfs_portable=$(nix build .#agentfs-fuse-portable --print-out-paths --no-link 2>/dev/null)
+  agentfs_portable=$(nix build .#agentfs-fuse-portable --print-out-paths --no-link)
 
   # AI coding tools
   local ai_tools_portable
-  ai_tools_portable=$(nix build .#ai-coding-agents-portable --print-out-paths --no-link 2>/dev/null)
+  ai_tools_portable=$(nix build .#ai-coding-agents-portable --print-out-paths --no-link)
 
   # Copy binaries
   cp "${ah_portable}/bin/ah" "${staging_dir}/bin/"
