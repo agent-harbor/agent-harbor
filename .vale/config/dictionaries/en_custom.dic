@@ -1,4 +1,4 @@
-1798
+1830
 "Fran\xE7ois"
 "fa\xE7ade"
 AAAAC
@@ -68,6 +68,7 @@ Charmbracelet
 Chatbox
 Checkpointing
 Chuniversiteit
+Clickability
 Cloudflare
 ConPTY
 Conformances
@@ -81,9 +82,11 @@ DALL
 DATAGRAM
 DDTHHMMSS
 DEBUGTEST
+DECCKM
 DEEPSEARCH
 DEVNULL
 DGRAM
+DHAT
 DNAT
 DPAI
 DPAIA
@@ -333,6 +336,8 @@ Ratatui
 Reentrancy
 Replit
 Repomix
+Reprofile
+Reprompted
 Respawn
 Rootfs
 Rubo
@@ -393,6 +398,7 @@ Subshells
 Subvolume
 Suda
 Supabase
+Superlinear
 TCGETS
 TCPROW
 TEAMID
@@ -456,6 +462,7 @@ WWDC
 Wayland
 Weaveworks
 Winspool
+Workstream
 Workstreams
 Worktrees
 XFAIL
@@ -507,6 +514,7 @@ asyncio
 auditd
 autocompletions
 autodetection
+autofollow
 automatable
 automations
 autopep
@@ -522,6 +530,7 @@ backoffs
 backpressure
 backstore
 backstores
+backtab
 baprs
 basenames
 basesystem
@@ -675,6 +684,7 @@ defescape
 defscrollback
 defun
 dentry
+descheduled
 deserialize
 destructured
 desynchronization
@@ -688,6 +698,7 @@ devpts
 devshell
 devshells
 dhall
+dhat
 direnv
 dirfd
 dirfds
@@ -810,6 +821,7 @@ filtergraph
 findstr
 findutils
 firejail
+flamegraph
 fleetctl
 flexbox
 flistxattr
@@ -834,6 +846,7 @@ fsbench
 fsetxattr
 fseventsd
 fskit
+fskitd
 fslckout
 fsmodule
 fsprogs
@@ -851,12 +864,15 @@ futimens
 futimes
 gbac
 gdbus
+georgizlatarev
 getattr
 getattrlist
 getattrlistbulk
 getcwd
+getent
 getenv
 getfattr
+getfd
 getgid
 getpeereid
 getpeerucred
@@ -907,6 +923,7 @@ hidepid
 hostfs
 hostfwd
 hostnames
+hotspot
 hotspots
 htons
 httptest
@@ -930,6 +947,7 @@ initialise
 initialprompt
 inlining
 inmem
+inmemory
 inodes
 inotify
 inplace
@@ -962,6 +980,7 @@ joshka
 journaling
 json
 jsonlines
+jsrsasign
 juhaku
 jziw
 karabiner
@@ -1305,12 +1324,14 @@ ptmxmode
 pton
 ptrace
 ptys
+publickey
 pushd
 pwait
 pwauth
 pwrite
 pwritev
 pwsh
+pwuser
 pyarrow
 pycache
 pydantic
@@ -1346,6 +1367,7 @@ readahead
 readlines
 readlink
 readlinkat
+readv
 readyz
 realpath
 reanchor
@@ -1374,6 +1396,11 @@ renamex
 reparenting
 replayable
 repr
+reprofile
+reprompt
+repromptable
+reprompted
+reprompting
 reqeusts
 reqwest
 rescan
@@ -1534,6 +1561,7 @@ streamable
 streamlit
 strenum
 stringly
+stringn
 struct
 stty
 subcrate
@@ -1550,12 +1578,14 @@ subvol
 subvolume
 subvolumes
 supabase
+superlinear
 superproject
 swaymsg
 sweap
 swtpm
 symlinkat
 sympy
+syntaxhighlight
 sysadminctl
 syscall
 syscalls
@@ -1644,6 +1674,7 @@ unallowed
 unasserted
 unattend
 unddownloaded
+undock
 unentitled
 unidiff
 uniffi
@@ -1660,6 +1691,7 @@ unsanitized
 unshares
 unsynchronized
 unvalidated
+unzoomed
 updateable
 uppercased
 upperdir
