@@ -54,7 +54,8 @@ async fn test_registry_alias_collision_detection() {
     assert!(registry.add_account(account3).await.is_err());
 }
 
-/// Verifies that duplicate account names and alias-name conflicts are prevented.
+/// Verifies that (name, agent) pair collisions and alias-name conflicts are prevented.
+/// The same account name CAN be used for different agents (hierarchical layout).
 #[tokio::test]
 async fn test_registry_name_collision_prevention() {
     let log_path =
@@ -77,22 +78,23 @@ async fn test_registry_name_collision_prevention() {
     let registry = AccountRegistry::new(config);
 
     // Add first account
-    let account1 = Account::new("test-account".to_string(), AgentSoftware::Codex);
+    let account1 = Account::new("blocksense".to_string(), AgentSoftware::Codex);
     registry.add_account(account1).await.unwrap();
 
-    // Try to add account with same name
-    let account2 = Account::new("test-account".to_string(), AgentSoftware::Claude);
-    assert!(registry.add_account(account2).await.is_err());
+    // Same name, different agent = OK (hierarchical layout allows this)
+    let account2 = Account::new("blocksense".to_string(), AgentSoftware::Claude);
+    assert!(registry.add_account(account2).await.is_ok());
 
-    // Try to add alias that matches existing account name
-    assert!(
-        registry
-            .add_alias("test-account", "some-other-account".to_string())
-            .await
-            .is_ok()
-    );
-    let account3 = Account::new("some-other-account".to_string(), AgentSoftware::CursorCli);
+    // Same name, same agent = collision
+    let account3 = Account::new("blocksense".to_string(), AgentSoftware::Codex);
     assert!(registry.add_account(account3).await.is_err());
+
+    // Add alias that matches existing account name - this should create a collision
+    // because aliases must be globally unique
+    assert!(registry.add_alias("blocksense", "work-alias".to_string()).await.is_ok());
+    let mut account4 = Account::new("different-name".to_string(), AgentSoftware::CursorCli);
+    account4.add_alias("work-alias".to_string()); // Alias conflicts with existing alias
+    assert!(registry.add_account(account4).await.is_err());
 }
 
 /// Tests valid and invalid account name patterns at boundary conditions.
@@ -306,20 +308,21 @@ async fn test_registry_concurrent_operations() {
     assert!(count >= 10, "Expected at least 10 accounts, got {}", count);
 }
 
-/// Tests validate_no_conflicts detects name and alias collisions correctly.
+/// Tests validate_no_conflicts detects (name, agent) pair and alias collisions correctly.
+/// Same name with different agent is allowed (hierarchical layout).
 #[tokio::test]
 async fn test_registry_validation_edge_cases() {
     // Test validate_no_conflicts with various edge cases
 
     let mut registry = ah_credentials::types::AccountRegistry::new();
 
-    // Add account with name "test"
-    let account1 = Account::new("test".to_string(), AgentSoftware::Codex);
+    // Add account with name "blocksense" for Codex
+    let account1 = Account::new("blocksense".to_string(), AgentSoftware::Codex);
     registry.add_account(account1);
 
-    // Test various collision scenarios
+    // Same name, same agent = collision
     let collision_cases = vec![
-        ("test", AgentSoftware::Claude), // Same name as existing account
+        ("blocksense", AgentSoftware::Codex), // Exact (name, agent) match
     ];
 
     for (name, agent) in collision_cases {
@@ -332,22 +335,29 @@ async fn test_registry_validation_edge_cases() {
         );
     }
 
-    // Test non-colliding case
-    let non_collision_account = Account::new("alias".to_string(), AgentSoftware::Claude);
+    // Same name, different agent = OK (hierarchical layout)
+    let same_name_diff_agent = Account::new("blocksense".to_string(), AgentSoftware::Claude);
     assert!(
-        validate_no_conflicts(&non_collision_account, &registry).is_ok(),
-        "Should not have detected collision for account: alias (Claude)"
+        validate_no_conflicts(&same_name_diff_agent, &registry).is_ok(),
+        "Same name with different agent should NOT be a collision"
     );
 
-    // Test alias collisions
-    let mut account_with_alias = Account::new("different".to_string(), AgentSoftware::Claude);
-    account_with_alias.add_alias("test".to_string()); // Alias matches existing account name
-    assert!(validate_no_conflicts(&account_with_alias, &registry).is_err());
+    // Test alias collisions - aliases must be globally unique
+    let mut account1_with_alias = Account::new("other".to_string(), AgentSoftware::Claude);
+    account1_with_alias.add_alias("work-email".to_string());
+    registry.add_account(account1_with_alias);
+
+    // New account with alias that conflicts with existing alias
+    let mut account_with_conflicting_alias =
+        Account::new("different".to_string(), AgentSoftware::CursorCli);
+    account_with_conflicting_alias.add_alias("work-email".to_string());
+    assert!(validate_no_conflicts(&account_with_conflicting_alias, &registry).is_err());
 
     // Test non-colliding cases
     let non_collision_cases = vec![
-        ("other", AgentSoftware::Claude),
-        ("different", AgentSoftware::Codex),
+        ("new-account", AgentSoftware::Claude),
+        ("another", AgentSoftware::Codex),
+        ("blocksense", AgentSoftware::CursorCli), // Same name, different agent = OK
     ];
 
     for (name, agent) in non_collision_cases {

@@ -491,13 +491,45 @@ impl CredentialAcquirer for CursorAgent {
     }
 
     async fn launch_for_login(&self, home_dir: &Path) -> AgentResult<Child> {
-        let mut config = AgentLaunchConfig::new(home_dir).interactive(true).copy_credentials(false);
-        config = config.working_dir(home_dir);
+        use std::process::Stdio;
+        use tracing::info;
 
-        let mut cmd = self.prepare_launch(config).await?;
+        info!(
+            "Launching Cursor IDE for login with isolated HOME: {:?}",
+            home_dir
+        );
+
+        // Create the Cursor config directory structure in the isolated HOME
+        let cursor_config_dir = home_dir.join(".config").join("Cursor");
+        tokio::fs::create_dir_all(&cursor_config_dir).await.map_err(|e| {
+            AgentError::ConfigCreationFailed(format!(
+                "Failed to create Cursor config directory {:?}: {}",
+                cursor_config_dir, e
+            ))
+        })?;
+
+        // Launch Cursor IDE - user will sign in through the UI
+        let mut cmd = tokio::process::Command::new(&self.binary_path);
+
+        // Use --user-data-dir to isolate Cursor's data to the temp directory
+        cmd.arg("--user-data-dir");
+        cmd.arg(cursor_config_dir.join("User"));
+
+        // Wait for the window to close (so we know when user is done)
+        cmd.arg("--wait");
+
+        // Set HOME to the isolated temp directory
         cmd.env("HOME", home_dir);
         cmd.env("USERPROFILE", home_dir);
         cmd.env("XDG_CONFIG_HOME", home_dir.join(".config"));
+
+        // Set working directory
+        cmd.current_dir(home_dir);
+
+        // Inherit stdio for any terminal output
+        cmd.stdin(Stdio::inherit());
+        cmd.stdout(Stdio::inherit());
+        cmd.stderr(Stdio::inherit());
 
         let child = cmd.spawn().map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
@@ -538,6 +570,38 @@ impl CredentialAcquirer for CursorAgent {
                 e
             ))
         })
+    }
+
+    /// Read Cursor credentials from the system.
+    ///
+    /// Cursor stores credentials in a SQLite database at platform-specific locations:
+    /// - macOS: ~/Library/Application Support/Cursor/User/globalStorage/state.vscdb
+    /// - Linux: ~/.config/Cursor/User/globalStorage/state.vscdb
+    /// - Windows: %APPDATA%/Cursor/User/globalStorage/state.vscdb
+    async fn read_system_credentials(&self) -> AgentResult<serde_json::Value> {
+        let home = dirs::home_dir().ok_or_else(|| {
+            AgentError::CredentialCopyFailed(
+                "Could not determine system home directory".to_string(),
+            )
+        })?;
+
+        // Try to read from the SQLite database
+        if let Some(cursor_auth) = self.cursor_auth_data_for_home(&home)? {
+            if !cursor_auth.is_empty() {
+                let mut map = serde_json::Map::new();
+                for (k, v) in cursor_auth {
+                    map.insert(k, serde_json::json!(v));
+                }
+                return Ok(serde_json::Value::Object(map));
+            }
+        }
+
+        let db_path = Self::cursor_db_path_for_home(&home);
+        Err(AgentError::CredentialCopyFailed(format!(
+            "No Cursor credentials found in system. Expected database at: {}\n\
+             Ensure you are logged into Cursor IDE.",
+            db_path.display()
+        )))
     }
 }
 

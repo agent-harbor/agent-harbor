@@ -55,16 +55,43 @@ impl AccountRegistry {
         Ok(())
     }
 
-    /// Remove an account from the registry
+    /// Remove an account from the registry by name.
+    ///
+    /// Note: With the new storage layout, multiple accounts can share the same name
+    /// (for different agents). Use `remove_account_by_name_and_agent` for precise removal.
     pub async fn remove_account(&self, identifier: &str) -> Result<Option<Account>> {
         let mut registry = self.registry.write().await;
         Ok(registry.remove_account(identifier))
     }
 
-    /// Find an account by name or alias
+    /// Remove an account by (name, agent) pair for precise removal.
+    pub async fn remove_account_by_name_and_agent(
+        &self,
+        name: &str,
+        agent: &AgentSoftware,
+    ) -> Result<Option<Account>> {
+        let mut registry = self.registry.write().await;
+        Ok(registry.remove_account_by_name_and_agent(name, agent))
+    }
+
+    /// Find an account by name or alias.
+    ///
+    /// Note: With the new storage layout, if multiple accounts share the same name
+    /// (for different agents), this returns the first match. Use
+    /// `find_account_by_name_and_agent` for precise lookup.
     pub async fn find_account(&self, identifier: &str) -> Option<Account> {
         let registry = self.registry.read().await;
         registry.find_account(identifier).cloned()
+    }
+
+    /// Find an account by exact (name, agent) pair.
+    pub async fn find_account_by_name_and_agent(
+        &self,
+        name: &str,
+        agent: &AgentSoftware,
+    ) -> Option<Account> {
+        let registry = self.registry.read().await;
+        registry.find_account_by_name_and_agent(name, agent).cloned()
     }
 
     /// Update an account's last used timestamp
@@ -122,10 +149,26 @@ impl AccountRegistry {
         registry.accounts.clone()
     }
 
-    /// Check if an identifier is available
+    /// Check if an identifier is available.
+    ///
+    /// Note: With the new storage layout, this checks if the identifier is used
+    /// as a name OR alias by ANY account. Account names can be shared across
+    /// different agents, so use `is_name_available_for_agent` for precise checks.
     pub async fn is_identifier_available(&self, identifier: &str) -> bool {
         let registry = self.registry.read().await;
         !registry.is_identifier_taken(identifier)
+    }
+
+    /// Check if a (name, agent) pair is available for a new account.
+    pub async fn is_name_available_for_agent(&self, name: &str, agent: &AgentSoftware) -> bool {
+        let registry = self.registry.read().await;
+        registry.find_account_by_name_and_agent(name, agent).is_none()
+    }
+
+    /// Check if an alias is already taken (ignores account names).
+    pub async fn is_alias_taken(&self, alias: &str) -> bool {
+        let registry = self.registry.read().await;
+        registry.is_alias_taken(alias)
     }
 
     /// Get the number of accounts

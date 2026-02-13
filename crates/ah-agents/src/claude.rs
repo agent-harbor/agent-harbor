@@ -1205,13 +1205,39 @@ impl CredentialAcquirer for ClaudeAgent {
     }
 
     async fn launch_for_login(&self, home_dir: &Path) -> AgentResult<Child> {
-        let mut config = AgentLaunchConfig::new(home_dir).interactive(true).copy_credentials(false);
-        config = config.working_dir(home_dir);
+        use std::process::Stdio;
+        use tracing::info;
 
-        let mut cmd = self.prepare_launch(config).await?;
+        info!(
+            "Launching Claude Code login flow with isolated HOME: {:?}",
+            home_dir
+        );
+
+        // Create the .claude directory in the isolated HOME for credentials storage
+        let claude_dir = home_dir.join(".claude");
+        tokio::fs::create_dir_all(&claude_dir).await.map_err(|e| {
+            AgentError::ConfigCreationFailed(format!(
+                "Failed to create Claude config directory {:?}: {}",
+                claude_dir, e
+            ))
+        })?;
+
+        // Launch Claude Code directly - it will prompt for authentication if not logged in
+        // We don't use prepare_launch here because it validates credentials exist
+        let mut cmd = tokio::process::Command::new(&self.binary_path);
+
+        // Set HOME to the isolated temp directory so credentials are written there
         cmd.env("HOME", home_dir);
         cmd.env("USERPROFILE", home_dir);
         cmd.env("XDG_CONFIG_HOME", home_dir.join(".config"));
+
+        // Set working directory
+        cmd.current_dir(home_dir);
+
+        // Inherit stdio for interactive login flow (user needs to see prompts/URLs)
+        cmd.stdin(Stdio::inherit());
+        cmd.stdout(Stdio::inherit());
+        cmd.stderr(Stdio::inherit());
 
         let child = cmd.spawn().map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
@@ -1236,6 +1262,27 @@ impl CredentialAcquirer for ClaudeAgent {
             }),
             None => Err(AgentError::CredentialCopyFailed(
                 "No Claude credentials found after login; ensure authentication completed"
+                    .to_string(),
+            )),
+        }
+    }
+
+    /// Read Claude credentials from the system.
+    ///
+    /// On macOS: Retrieves from Keychain (system-wide storage, ignores HOME)
+    /// On Linux: Reads from ~/.claude/.credentials.json or ~/.config/claude/.credentials.json
+    async fn read_system_credentials(&self) -> AgentResult<serde_json::Value> {
+        match self.retrieve_credentials(None).await? {
+            Some(json_str) => serde_json::from_str(&json_str).map_err(|e| {
+                AgentError::OutputParsingFailed(format!(
+                    "Failed to parse Claude credentials JSON: {}",
+                    e
+                ))
+            }),
+            None => Err(AgentError::CredentialCopyFailed(
+                "No Claude credentials found in system. On macOS, ensure you are logged in \
+                 via Claude Code (credentials stored in Keychain). On Linux, check \
+                 ~/.claude/.credentials.json or ~/.config/claude/.credentials.json"
                     .to_string(),
             )),
         }

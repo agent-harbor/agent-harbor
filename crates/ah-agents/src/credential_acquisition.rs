@@ -85,6 +85,23 @@ pub trait CredentialAcquirer: Send + Sync {
     fn detect_expiry(&self, credentials: &Value) -> Option<DateTime<Utc>> {
         extract_expiry(credentials)
     }
+
+    /// Read credentials from the user's system (home directory, keychain, env vars, etc.).
+    ///
+    /// This is used by the `import` command to copy existing credentials into AH storage
+    /// without re-authenticating. The default implementation reads from the system home
+    /// directory, but agents can override this to handle:
+    /// - Custom home directory env vars (e.g., CODEX_HOME)
+    /// - Platform-specific storage (e.g., macOS Keychain for Claude)
+    /// - Database-backed storage (e.g., Cursor's SQLite)
+    async fn read_system_credentials(&self) -> AgentResult<Value> {
+        let home = dirs::home_dir().ok_or_else(|| {
+            crate::AgentError::CredentialCopyFailed(
+                "Could not determine system home directory".to_string(),
+            )
+        })?;
+        self.extract_credentials(&home).await
+    }
 }
 
 /// Run the acquisition pipeline for the given agent helper.

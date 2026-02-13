@@ -87,16 +87,25 @@ pub fn validate_account(account: &Account, registry: &AccountRegistry) -> Result
     Ok(())
 }
 
-/// Validate that an account doesn't conflict with existing accounts
+/// Validate that an account doesn't conflict with existing accounts.
+///
+/// The new storage layout allows the same account name for different agents
+/// (e.g., "blocksense" can exist for both codex and claude). Conflicts are
+/// only detected when (name, agent) pairs match, or when aliases conflict
+/// globally (since aliases must be unique across all accounts).
 pub fn validate_no_conflicts(account: &Account, registry: &AccountRegistry) -> Result<()> {
-    // Check if account name conflicts
-    if registry.find_account(&account.name).is_some() {
-        return Err(Error::AccountExists(account.name.clone()));
+    // Check if account (name, agent) pair conflicts
+    if registry.find_account_by_name_and_agent(&account.name, &account.agent).is_some() {
+        return Err(Error::AccountExists(format!(
+            "{} ({})",
+            account.name,
+            account.agent.cli_arg()
+        )));
     }
 
-    // Check if any alias conflicts
+    // Check if any alias conflicts (aliases must be globally unique)
     for alias in &account.aliases {
-        if registry.is_identifier_taken(alias) {
+        if registry.is_alias_taken(alias) {
             return Err(Error::DuplicateAlias(alias.clone()));
         }
     }
@@ -181,19 +190,25 @@ mod tests {
         assert!(validate_account_name("invalid@name").is_err());
     }
 
-    /// Tests that duplicate account names are detected as conflicts.
+    /// Tests that (name, agent) pairs are checked for conflicts, not just names.
+    /// The same account name can be used for different agents.
     #[test]
     fn test_validate_no_conflicts() {
         let mut registry = AccountRegistry::new();
-        let account1 = Account::new("test1".to_string(), AgentSoftware::Codex);
+        let account1 = Account::new("blocksense".to_string(), AgentSoftware::Codex);
         registry.add_account(account1);
 
-        let account2 = Account::new("test2".to_string(), AgentSoftware::Claude);
+        // Different name, different agent = OK
+        let account2 = Account::new("work".to_string(), AgentSoftware::Claude);
         assert!(validate_no_conflicts(&account2, &registry).is_ok());
 
-        // Try to add account with conflicting name
-        let account3 = Account::new("test1".to_string(), AgentSoftware::CursorCli);
-        assert!(validate_no_conflicts(&account3, &registry).is_err());
+        // Same name, different agent = OK (new hierarchical layout allows this)
+        let account3 = Account::new("blocksense".to_string(), AgentSoftware::Claude);
+        assert!(validate_no_conflicts(&account3, &registry).is_ok());
+
+        // Same name, same agent = conflict
+        let account4 = Account::new("blocksense".to_string(), AgentSoftware::Codex);
+        assert!(validate_no_conflicts(&account4, &registry).is_err());
     }
 
     #[test]

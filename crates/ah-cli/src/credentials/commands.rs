@@ -55,6 +55,20 @@ pub enum CredentialCommands {
         #[arg(long)]
         passphrase: Option<String>,
     },
+    /// Import existing credentials from the system (home directory, keychain, etc.)
+    Import {
+        /// Agent to import credentials for
+        #[arg(value_enum)]
+        agent: AgentKind,
+        /// Account name/label (auto-generated when omitted)
+        name: Option<String>,
+        /// Store credentials encrypted at rest
+        #[arg(long)]
+        encrypted: bool,
+        /// Passphrase to use for encryption (falls back to prompt)
+        #[arg(long)]
+        passphrase: Option<String>,
+    },
     /// List stored credential accounts
     List,
     /// Remove an account and its credentials
@@ -99,6 +113,16 @@ pub enum CredentialCommands {
         /// Optional account filter
         account: Option<String>,
     },
+    /// Migrate legacy credentials to new storage layout
+    ///
+    /// Moves credentials from flat files (keys/{name}.json) to the new
+    /// hierarchical layout (keys/{name}/{agent}.json). This allows the
+    /// same account name to be used for different agents.
+    Migrate {
+        /// Only show what would be migrated, don't actually move files
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 #[derive(Debug, Clone, ValueEnum)]
@@ -130,6 +154,23 @@ impl CredentialsArgs {
             } => {
                 let pass = maybe_prompt_passphrase(passphrase, encrypted, "Enter passphrase: ")?;
                 add_account(agent, name, encrypted, pass.as_deref(), &credentials_config).await
+            }
+            CredentialCommands::Import {
+                agent,
+                name,
+                encrypted,
+                passphrase,
+            } => {
+                let pass = maybe_prompt_passphrase(passphrase, encrypted, "Enter passphrase: ")?;
+                import_account(
+                    agent,
+                    name,
+                    encrypted,
+                    pass.as_deref(),
+                    &credentials_config,
+                    self.json,
+                )
+                .await
             }
             CredentialCommands::List => {
                 list_accounts(&credentials_config, self.json, self.compact).await
@@ -184,6 +225,9 @@ impl CredentialsArgs {
                 )
                 .await
             }
+            CredentialCommands::Migrate { dry_run } => {
+                migrate_credentials(&credentials_config, dry_run, self.json).await
+            }
         }
     }
 }
@@ -223,8 +267,21 @@ async fn add_account(
     validate_account_name(&account_name)
         .map_err(|e| anyhow::anyhow!("Invalid account name '{}': {}", account_name, e))?;
 
-    if !registry.is_identifier_available(&account_name).await {
-        anyhow::bail!("Account or alias '{}' already exists", account_name);
+    // Convert AgentKind to AgentSoftware for validation
+    let agent_software = agent_kind_to_software(&agent);
+
+    // Check for (name, agent) conflict - same name allowed for different agents
+    if !registry.is_name_available_for_agent(&account_name, &agent_software).await {
+        anyhow::bail!(
+            "Account '{}' already exists for {} agent",
+            account_name,
+            agent_software.cli_arg()
+        );
+    }
+
+    // Check if the name is used as an alias (aliases must be globally unique)
+    if registry.is_alias_taken(&account_name).await {
+        anyhow::bail!("'{}' is already used as an alias", account_name);
     }
 
     let acquisition = match agent {
@@ -280,6 +337,128 @@ async fn acquire<A: CredentialAcquirer>(
     // Cleanup stale temp dirs opportunistically
     let _ = cleanup_temp_dirs(config, 24 * 3600).await;
     Ok(stored)
+}
+
+/// Convert CLI AgentKind to AgentSoftware
+fn agent_kind_to_software(agent: &AgentKind) -> ah_credentials::AgentSoftware {
+    match agent {
+        AgentKind::Codex => ah_credentials::AgentSoftware::Codex,
+        AgentKind::Claude => ah_credentials::AgentSoftware::Claude,
+        AgentKind::Cursor => ah_credentials::AgentSoftware::CursorCli,
+    }
+}
+
+/// Import existing credentials from the system without re-authenticating.
+///
+/// This reads credentials from the user's home directory, keychain, or environment
+/// variables (depending on the agent) and stores them in AH's credential storage.
+async fn import_account(
+    agent: AgentKind,
+    name: Option<String>,
+    encrypted: bool,
+    passphrase: Option<&str>,
+    config: &CredentialsConfig,
+    json_output: bool,
+) -> Result<()> {
+    use ah_credentials::{Account, storage::write_account_credentials};
+
+    let registry = AccountRegistry::new(config.clone());
+    registry.load().await?;
+
+    let account_name = name.unwrap_or_else(|| auto_name(&agent));
+    validate_account_name(&account_name)
+        .map_err(|e| anyhow::anyhow!("Invalid account name '{}': {}", account_name, e))?;
+
+    // Convert AgentKind to AgentSoftware for validation
+    let agent_software = agent_kind_to_software(&agent);
+
+    // Check for (name, agent) conflict - same name allowed for different agents
+    if !registry.is_name_available_for_agent(&account_name, &agent_software).await {
+        anyhow::bail!(
+            "Account '{}' already exists for {} agent",
+            account_name,
+            agent_software.cli_arg()
+        );
+    }
+
+    // Check if the name is used as an alias (aliases must be globally unique)
+    if registry.is_alias_taken(&account_name).await {
+        anyhow::bail!("'{}' is already used as an alias", account_name);
+    }
+
+    // Read credentials from the system using agent-specific logic
+    let (credentials, agent_software) = match agent {
+        AgentKind::Codex => {
+            let agent = CodexAgent::new();
+            let creds = agent.read_system_credentials().await.map_err(|e| {
+                anyhow::anyhow!(
+                    "Failed to read Codex credentials from system: {}\n\
+                     Hint: Ensure you are logged in via 'codex login' or CODEX_HOME is set correctly.",
+                    e
+                )
+            })?;
+            (creds, ah_credentials::AgentSoftware::Codex)
+        }
+        AgentKind::Claude => {
+            let agent = ClaudeAgent::new();
+            let creds = agent.read_system_credentials().await.map_err(|e| {
+                anyhow::anyhow!(
+                    "Failed to read Claude credentials from system: {}\n\
+                     Hint: On macOS, credentials are in Keychain. On Linux, check ~/.claude/.credentials.json",
+                    e
+                )
+            })?;
+            (creds, ah_credentials::AgentSoftware::Claude)
+        }
+        AgentKind::Cursor => {
+            let agent = CursorAgent::new();
+            let creds = agent.read_system_credentials().await.map_err(|e| {
+                anyhow::anyhow!(
+                    "Failed to read Cursor credentials from system: {}\n\
+                     Hint: Ensure you are logged into Cursor IDE.",
+                    e
+                )
+            })?;
+            (creds, ah_credentials::AgentSoftware::CursorCli)
+        }
+    };
+
+    // Create account metadata
+    let mut account = Account::new(account_name.clone(), agent_software);
+    account.encrypted = encrypted;
+    account.status = AccountStatus::Active;
+    account.last_used = Utc::now();
+
+    // Store in registry
+    registry.add_account(account.clone()).await?;
+    registry.save().await?;
+
+    // Write credential file
+    let kdf = if encrypted {
+        Some(config.kdf_params()?)
+    } else {
+        None
+    };
+
+    let credential_file =
+        write_account_credentials(config, &account, &credentials, passphrase, kdf).await?;
+
+    if json_output {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "action": "imported",
+                "account": account_name,
+                "agent": format!("{:?}", agent),
+                "encrypted": encrypted,
+                "credential_file": credential_file.display().to_string()
+            }))?
+        );
+    } else {
+        print_add_output(&account, &credential_file, true);
+    }
+
+    Ok(())
 }
 
 async fn list_accounts(config: &CredentialsConfig, json: bool, compact: bool) -> Result<()> {
@@ -342,11 +521,22 @@ async fn remove_account(config: &CredentialsConfig, identifier: &str, json: bool
         .ok_or_else(|| anyhow::anyhow!("Account '{}' not found", identifier))?;
     registry.save().await?;
 
-    // Remove credential files (both enc/plain if present)
+    // Remove credential files (both enc/plain if present, both new and legacy layouts)
     for encrypted in [true, false] {
-        let path = credential_file_path(config, &target.name, encrypted)?;
+        // New layout: keys/{account}/{agent}.{ext}
+        let path = credential_file_path(config, &target.name, &target.agent, encrypted)?;
         if path.exists() {
             let _ = tokio::fs::remove_file(&path).await;
+        }
+        // Also try to remove account directory if empty
+        if let Some(parent) = path.parent() {
+            let _ = tokio::fs::remove_dir(parent).await; // Only succeeds if empty
+        }
+        // Legacy layout: keys/{account}.{ext}
+        let legacy_path =
+            ah_credentials::storage::credential_file_path_legacy(config, &target.name, encrypted)?;
+        if legacy_path.exists() {
+            let _ = tokio::fs::remove_file(&legacy_path).await;
         }
     }
 
@@ -506,10 +696,15 @@ async fn encrypt_account(
     let kdf = Some(config.kdf_params()?);
     write_account_credentials(config, &account, &data, passphrase, kdf).await?;
 
-    // Remove plaintext
-    let plain = credential_file_path(config, &account.name, false)?;
+    // Remove plaintext (both new and legacy layouts)
+    let plain = credential_file_path(config, &account.name, &account.agent, false)?;
     if plain.exists() {
         let _ = tokio::fs::remove_file(&plain).await;
+    }
+    let legacy_plain =
+        ah_credentials::storage::credential_file_path_legacy(config, &account.name, false)?;
+    if legacy_plain.exists() {
+        let _ = tokio::fs::remove_file(&legacy_plain).await;
     }
 
     registry.remove_account(&account.name).await?;
@@ -552,10 +747,15 @@ async fn decrypt_account(
     account.encrypted = false;
     write_account_credentials(config, &account, &data, None, None).await?;
 
-    // Remove encrypted payload
-    let enc = credential_file_path(config, &account.name, true)?;
+    // Remove encrypted payload (both new and legacy layouts)
+    let enc = credential_file_path(config, &account.name, &account.agent, true)?;
     if enc.exists() {
         let _ = tokio::fs::remove_file(&enc).await;
+    }
+    let legacy_enc =
+        ah_credentials::storage::credential_file_path_legacy(config, &account.name, true)?;
+    if legacy_enc.exists() {
+        let _ = tokio::fs::remove_file(&legacy_enc).await;
     }
 
     registry.remove_account(&account.name).await?;
@@ -669,20 +869,162 @@ fn status_label(status: &AccountStatus, compact: bool) -> String {
     }
 }
 
-fn print_add_output(account: &ah_credentials::Account, path: &std::path::Path, json: bool) {
-    if json {
-        let payload = json!({
-            "account": account.name,
-            "agent": format!("{:?}", account.agent).to_lowercase(),
-            "encrypted": account.encrypted,
-            "path": path.display().to_string()
-        });
-        println!("{}", serde_json::to_string_pretty(&payload).unwrap());
-    } else {
-        println!(
-            "Stored credentials for {} at {}",
-            account.name.as_str().green(),
-            path.display()
-        );
+fn print_add_output(account: &ah_credentials::Account, path: &std::path::Path, imported: bool) {
+    let action = if imported { "Imported" } else { "Stored" };
+    println!(
+        "{} credentials for {} at {}",
+        action,
+        account.name.as_str().green(),
+        path.display()
+    );
+}
+
+/// Migrate legacy credentials from flat files to the new hierarchical layout.
+///
+/// Moves credentials from: keys/{name}.json
+/// To: keys/{name}/{agent}.json
+///
+/// This allows the same account name to be used across different agents.
+async fn migrate_credentials(
+    config: &CredentialsConfig,
+    dry_run: bool,
+    json_output: bool,
+) -> Result<()> {
+    use ah_credentials::storage::credential_file_path_legacy;
+
+    let registry = AccountRegistry::new(config.clone());
+    registry.load().await?;
+
+    let accounts = registry.all_accounts().await;
+
+    let mut migrated = Vec::new();
+    let mut skipped = Vec::new();
+    let mut errors = Vec::new();
+
+    for account in &accounts {
+        // Check for legacy file (both encrypted and plaintext)
+        for encrypted in [false, true] {
+            let legacy_path = credential_file_path_legacy(config, &account.name, encrypted)?;
+
+            if !legacy_path.exists() {
+                continue;
+            }
+
+            let new_path = credential_file_path(config, &account.name, &account.agent, encrypted)?;
+
+            // Skip if new path already exists
+            if new_path.exists() {
+                skipped.push((
+                    account.name.clone(),
+                    legacy_path.clone(),
+                    "new path exists".to_string(),
+                ));
+                continue;
+            }
+
+            if dry_run {
+                migrated.push((account.name.clone(), legacy_path.clone(), new_path.clone()));
+            } else {
+                // Create parent directory
+                if let Some(parent) = new_path.parent() {
+                    if let Err(e) = tokio::fs::create_dir_all(parent).await {
+                        errors.push((
+                            account.name.clone(),
+                            format!("Failed to create directory: {}", e),
+                        ));
+                        continue;
+                    }
+
+                    // Set directory permissions
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        if let Ok(metadata) = tokio::fs::metadata(parent).await {
+                            let mut perms = metadata.permissions();
+                            perms.set_mode(0o700);
+                            let _ = tokio::fs::set_permissions(parent, perms).await;
+                        }
+                    }
+                }
+
+                // Move the file
+                match tokio::fs::rename(&legacy_path, &new_path).await {
+                    Ok(()) => {
+                        migrated.push((
+                            account.name.clone(),
+                            legacy_path.clone(),
+                            new_path.clone(),
+                        ));
+                    }
+                    Err(e) => {
+                        errors.push((account.name.clone(), format!("Failed to move file: {}", e)));
+                    }
+                }
+            }
+        }
     }
+
+    // Output results
+    if json_output {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "dry_run": dry_run,
+                "migrated": migrated.iter().map(|(name, from, to)| json!({
+                    "account": name,
+                    "from": from.display().to_string(),
+                    "to": to.display().to_string()
+                })).collect::<Vec<_>>(),
+                "skipped": skipped.iter().map(|(name, path, reason)| json!({
+                    "account": name,
+                    "path": path.display().to_string(),
+                    "reason": reason
+                })).collect::<Vec<_>>(),
+                "errors": errors.iter().map(|(name, err)| json!({
+                    "account": name,
+                    "error": err
+                })).collect::<Vec<_>>()
+            }))?
+        );
+    } else {
+        if dry_run {
+            println!("Dry run - no files will be moved\n");
+        }
+
+        if migrated.is_empty() && skipped.is_empty() && errors.is_empty() {
+            println!("No legacy credentials found to migrate.");
+            return Ok(());
+        }
+
+        if !migrated.is_empty() {
+            let action = if dry_run { "Would migrate" } else { "Migrated" };
+            println!("{} {} credential file(s):", action, migrated.len());
+            for (name, from, to) in &migrated {
+                println!(
+                    "  {} {} -> {}",
+                    name.as_str().green(),
+                    from.display(),
+                    to.display()
+                );
+            }
+            println!();
+        }
+
+        if !skipped.is_empty() {
+            println!("Skipped {} file(s):", skipped.len());
+            for (name, path, reason) in &skipped {
+                println!("  {} {} ({})", name, path.display(), reason);
+            }
+            println!();
+        }
+
+        if !errors.is_empty() {
+            println!("Errors ({}):", errors.len());
+            for (name, err) in &errors {
+                println!("  {}: {}", name.as_str().red(), err);
+            }
+        }
+    }
+
+    Ok(())
 }

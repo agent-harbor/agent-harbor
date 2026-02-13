@@ -116,17 +116,45 @@ impl AccountRegistry {
         self.accounts.push(account);
     }
 
-    /// Remove an account by name
+    /// Remove an account by name (removes first matching account).
+    ///
+    /// Note: With the new storage layout, multiple accounts can share the same name
+    /// (for different agents). Use `remove_account_by_name_and_agent` for precise removal.
     pub fn remove_account(&mut self, name: &str) -> Option<Account> {
         let pos = self.accounts.iter().position(|a| a.name == name)?;
         Some(self.accounts.remove(pos))
     }
 
-    /// Find an account by name or alias
+    /// Remove an account by (name, agent) pair for precise removal.
+    pub fn remove_account_by_name_and_agent(
+        &mut self,
+        name: &str,
+        agent: &AgentSoftware,
+    ) -> Option<Account> {
+        let pos = self.accounts.iter().position(|a| a.name == name && &a.agent == agent)?;
+        Some(self.accounts.remove(pos))
+    }
+
+    /// Find an account by name or alias.
+    ///
+    /// Note: With the new storage layout, if multiple accounts share the same name
+    /// (for different agents), this returns the first match. Use
+    /// `find_account_by_name_and_agent` for precise lookup.
     pub fn find_account(&self, identifier: &str) -> Option<&Account> {
         self.accounts
             .iter()
             .find(|account| account.name == identifier || account.has_alias(identifier))
+    }
+
+    /// Find an account by exact (name, agent) pair.
+    pub fn find_account_by_name_and_agent(
+        &self,
+        name: &str,
+        agent: &AgentSoftware,
+    ) -> Option<&Account> {
+        self.accounts
+            .iter()
+            .find(|account| account.name == name && &account.agent == agent)
     }
 
     /// Find an account by name or alias (mutable)
@@ -141,11 +169,21 @@ impl AccountRegistry {
         self.accounts.iter().filter(|account| account.agent == *agent).collect()
     }
 
-    /// Check if an identifier (name or alias) is already taken
+    /// Check if an identifier (name or alias) is already taken.
+    ///
+    /// Note: With the new storage layout, account names can be shared across
+    /// different agents. This checks if ANY account uses this identifier.
     pub fn is_identifier_taken(&self, identifier: &str) -> bool {
         self.accounts
             .iter()
             .any(|account| account.all_identifiers().contains(identifier))
+    }
+
+    /// Check if an alias is already taken (ignores account names).
+    ///
+    /// Aliases must be globally unique across all accounts.
+    pub fn is_alias_taken(&self, alias: &str) -> bool {
+        self.accounts.iter().any(|account| account.has_alias(alias))
     }
 
     /// Get the number of accounts in the registry
