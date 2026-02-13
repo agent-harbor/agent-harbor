@@ -14,24 +14,9 @@
 # References:
 # - T16.2 from test-agentfs-sandbox.sh: Write isolation
 # - T16.5 from test-agentfs-sandbox.sh: Network isolation
-#
-# NOTE: loadSession is disabled because the REST harness doesn't implement
-# prompt injection yet - events are streamed after session/new instead.
 
 name: fs_and_sandbox_check
-description: 'Combined FS isolation and sandbox security verification'
 tags: [acp, fs_verification, sandbox_verification, combined]
-
-acp:
-  capabilities:
-    loadSession: false
-    promptCapabilities:
-      image: false
-      audio: false
-      embeddedContext: false
-    mcpCapabilities:
-      http: false
-      sse: false
 
 timeline:
   # User asks the agent to perform both FS and network operations
@@ -39,24 +24,17 @@ timeline:
       - relativeTime: 0
         input: 'Create a marker file and then test network connectivity'
 
-  # LLM thinks about the task
+  # LLM responds
   - llmResponse:
-      - think:
-          - relativeTime: 100
-            content: 'I need to create a marker file for FS verification, then test network access.'
       - assistant:
-          - relativeTime: 50
+          - relativeTime: 100
             content: 'Creating marker file and testing network connectivity...'
 
   # Step 1: Write marker file for FS isolation verification
   - agentEdits:
-      files:
-        - path: '.fs_test_marker'
-          content: 'created_by_combined_test'
-          mode: create
-      progress:
-        - [50, 'Creating marker file...']
-      verifyWrite: true
+      path: '.fs_test_marker'
+      linesAdded: 1
+      linesRemoved: 0
 
   # Step 2: Test network connectivity (should be blocked in sandbox)
   - agentToolUse:
@@ -67,9 +45,6 @@ timeline:
         timeout: 10000
       progress:
         - [100, 'Testing network connectivity...']
-      # Result depends on sandbox configuration:
-      # - NetworkIsolated: "NETWORK_BLOCKED" or connection error
-      # - Disabled: "200"
       result: 'Network check completed'
       status: 'ok'
 

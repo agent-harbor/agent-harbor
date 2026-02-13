@@ -633,9 +633,22 @@ async fn run_scenario_with_harness(
             // Build the RestTaskHarness
             use crate::rest_task_harness::RestTaskHarnessBuilder;
 
+            // Initialize the temp directory as a git repo for REST task harness
+            // This is needed because the REST API path goes through `ah agent start`
+            // which requires a valid git repo or explicit working_copy_mode
+            let git_init_result = std::process::Command::new("git")
+                .args(["init"])
+                .current_dir(temp_dir.path())
+                .output();
+            if let Err(e) = git_init_result {
+                warn!("Failed to initialize git repo in temp dir: {}", e);
+            }
+
             let mut harness = RestTaskHarnessBuilder::new(scenario_path.to_path_buf())
                 .working_dir(temp_dir.path().to_path_buf())
                 .timeout(Duration::from_secs(30))
+                .working_copy_mode("in_place")
+                .prompt(&first_prompt)
                 .build()
                 .await?;
 

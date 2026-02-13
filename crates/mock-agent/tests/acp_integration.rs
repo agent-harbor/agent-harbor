@@ -411,7 +411,7 @@ async fn permission_and_file_reads_are_forwarded() {
                 .await
                 .expect("initialize failed");
 
-            client_conn
+            let session = client_conn
                 .new_session(NewSessionRequest {
                     mcp_servers: vec![],
                     cwd: std::path::PathBuf::from("/tmp"),
@@ -419,6 +419,16 @@ async fn permission_and_file_reads_are_forwarded() {
                 })
                 .await
                 .expect("new_session failed");
+
+            // Side effects are replayed during prompt, not new_session
+            client_conn
+                .prompt(PromptRequest {
+                    session_id: session.session_id,
+                    prompt: vec!["test".into()],
+                    meta: None,
+                })
+                .await
+                .expect("prompt failed");
 
             tokio::task::yield_now().await;
             assert_eq!(test_client.permissions.lock().await.len(), 1);
@@ -765,7 +775,7 @@ sys.exit(0)
                 .await
                 .expect("initialize failed");
 
-            client_conn
+            let session = client_conn
                 .new_session(NewSessionRequest {
                     mcp_servers: vec![],
                     cwd: std::path::PathBuf::from("/tmp"),
@@ -773,6 +783,16 @@ sys.exit(0)
                 })
                 .await
                 .expect("new_session failed");
+
+            // Side effects are replayed during prompt, not new_session
+            client_conn
+                .prompt(PromptRequest {
+                    session_id: session.session_id,
+                    prompt: vec!["test".into()],
+                    meta: None,
+                })
+                .await
+                .expect("prompt failed");
 
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
             let created = client.creates.lock().await;

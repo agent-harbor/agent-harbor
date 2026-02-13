@@ -72,6 +72,11 @@ impl Notifier {
                         // Drain notification channel
                         while let Some(msg) = rx.recv().await {
                             let _ = conn.notify(msg.method.clone(), msg.params.clone());
+                            // Yield multiple times to allow io_task and outgoing_loop to process
+                            // the notification. A single yield may not be enough under load.
+                            for _ in 0..3 {
+                                tokio::task::yield_now().await;
+                            }
                         }
 
                         // Drop the subscription task once the channel closes.

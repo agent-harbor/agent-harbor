@@ -6,15 +6,14 @@
 # Purpose: Simple scenario to verify the REST API → TaskExecutor → agent flow
 # with proper working_copy_mode propagation.
 #
-# NOTE: This is a minimal scenario that completes quickly without triggering
-# any side effects that could cause deadlocks during session/new processing.
+# NOTE: This is a minimal scenario that completes quickly. Mock-agent scenarios
+# replay scripted events - they don't actually execute file operations or commands.
+# For actual filesystem write isolation tests, use real agent executions.
+#
 # The mock-agent will:
 # 1. Receive initialize and respond
 # 2. Receive session/new and respond
 # 3. Receive prompt and respond with end_turn
-#
-# For actual filesystem write isolation tests, we need scenarios that use
-# sessionStart + loadSession (so side effects happen during prompt, not session/new).
 
 name: write_marker
 tags: [acp, fs_verification]
