@@ -249,6 +249,15 @@ impl FleetOrchestrator {
         self.execute(OrchestrationStage::verify_stages()).await
     }
 
+    /// Execute enroll stages (connect + provision + enroll).
+    ///
+    /// This is typically run once per VM to set up the follower binding.
+    /// After successful enrollment, the VMs can be used for execution via
+    /// `ah-fleetctl`.
+    pub async fn execute_enroll(&self) -> Result<OrchestrationResult> {
+        self.execute(OrchestrationStage::enroll_stages()).await
+    }
+
     /// Execute custom stages.
     pub async fn execute_custom(
         &self,

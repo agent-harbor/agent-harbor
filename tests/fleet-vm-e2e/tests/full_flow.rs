@@ -118,18 +118,18 @@ async fn test_full_fleet_orchestration() {
         ))
         .unwrap();
 
-    // Phase 2: Full orchestration (provision + sync + build)
-    logger.log("Phase 2: Running full orchestration").unwrap();
-    let full_result = match orchestrator.execute_full().await {
+    // Phase 2: Provision and Enroll (setup stage)
+    logger.log("Phase 2: Running setup (provision + enroll)").unwrap();
+    let setup_result = match orchestrator.execute_setup().await {
         Ok(r) => r,
         Err(e) => {
-            logger.report_failure(&format!("Full orchestration failed: {e}"));
-            panic!("Full orchestration failed: {e}");
+            logger.report_failure(&format!("Setup phase failed: {e}"));
+            panic!("Setup phase failed: {e}");
         }
     };
 
-    // Log per-VM results
-    for vm_result in &full_result.vm_results {
+    // Log per-VM setup results
+    for vm_result in &setup_result.vm_results {
         let status = if vm_result.is_success() {
             "SUCCESS"
         } else {
@@ -137,7 +137,7 @@ async fn test_full_fleet_orchestration() {
         };
         logger
             .log(&format!(
-                "  {} [{:?}]: {} in {:.2}s",
+                "  Setup {} [{:?}]: {} in {:.2}s",
                 vm_result.vm_name,
                 vm_result.os,
                 status,
@@ -150,22 +150,155 @@ async fn test_full_fleet_orchestration() {
         }
     }
 
-    if !full_result.success {
-        let failed = full_result.failed_vms();
+    if !setup_result.success {
+        let failed = setup_result.failed_vms();
         logger.report_failure(&format!(
-            "Orchestration failed for {} VMs: {:?}",
+            "Setup failed for {} VMs: {:?}",
             failed.len(),
             failed
         ));
-        panic!("Orchestration failed");
+        panic!("Setup failed");
     }
 
     logger
         .log(&format!(
-            "Full orchestration completed: {} succeeded, {} failed, duration: {:.2}s",
-            full_result.success_count,
-            full_result.failure_count,
-            full_result.total_duration.as_secs_f64()
+            "Phase 2 completed: {} succeeded, {} failed, duration: {:.2}s",
+            setup_result.success_count,
+            setup_result.failure_count,
+            setup_result.total_duration.as_secs_f64()
+        ))
+        .unwrap();
+
+    // Phase 3: Sync (Mutagen sync to VMs)
+    logger.log("Phase 3: Running sync stage").unwrap();
+    let sync_result = match orchestrator.execute_sync().await {
+        Ok(r) => r,
+        Err(e) => {
+            logger.report_failure(&format!("Sync phase failed: {e}"));
+            panic!("Sync phase failed: {e}");
+        }
+    };
+
+    if !sync_result.success {
+        let failed = sync_result.failed_vms();
+        logger.report_failure(&format!(
+            "Sync failed for {} VMs: {:?}",
+            failed.len(),
+            failed
+        ));
+        panic!("Sync failed");
+    }
+
+    logger
+        .log(&format!(
+            "Phase 3 (Sync) completed: {} succeeded, {} failed, duration: {:.2}s",
+            sync_result.success_count,
+            sync_result.failure_count,
+            sync_result.total_duration.as_secs_f64()
+        ))
+        .unwrap();
+
+    // Phase 4: Build (remote build execution)
+    logger.log("Phase 4: Running build stage").unwrap();
+    let build_result = match orchestrator.execute_build().await {
+        Ok(r) => r,
+        Err(e) => {
+            logger.report_failure(&format!("Build phase failed: {e}"));
+            panic!("Build phase failed: {e}");
+        }
+    };
+
+    // Log per-VM build results
+    for vm_result in &build_result.vm_results {
+        let status = if vm_result.is_success() {
+            "SUCCESS"
+        } else {
+            "FAILED"
+        };
+        logger
+            .log(&format!(
+                "  Build {} [{:?}]: {} in {:.2}s",
+                vm_result.vm_name,
+                vm_result.os,
+                status,
+                vm_result.total_duration.as_secs_f64()
+            ))
+            .unwrap();
+
+        if let Some(ref log_path) = vm_result.build_log_path {
+            logger.log(&format!("    Build log: {}", log_path.display())).unwrap();
+        }
+        if let Some(error) = vm_result.last_error() {
+            logger.log(&format!("    Error: {error}")).unwrap();
+        }
+    }
+
+    if !build_result.success {
+        let failed = build_result.failed_vms();
+        logger.report_failure(&format!(
+            "Build failed for {} VMs: {:?}",
+            failed.len(),
+            failed
+        ));
+        panic!("Build failed");
+    }
+
+    logger
+        .log(&format!(
+            "Phase 4 (Build) completed: {} succeeded, {} failed, duration: {:.2}s",
+            build_result.success_count,
+            build_result.failure_count,
+            build_result.total_duration.as_secs_f64()
+        ))
+        .unwrap();
+
+    // Phase 5: Test (run tests on VMs)
+    logger.log("Phase 5: Running tests on fleet").unwrap();
+    let test_result = match orchestrator
+        .run_tests(
+            TestSelector::all(),
+            "echo 'Fleet test execution successful'",
+            Duration::from_secs(120),
+            None,
+        )
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            logger.report_failure(&format!("Test phase failed: {e}"));
+            panic!("Test phase failed: {e}");
+        }
+    };
+
+    // Log per-host test results
+    for host_result in &test_result.host_results {
+        let status = if host_result.exit_code == 0 {
+            "PASS"
+        } else {
+            "FAIL"
+        };
+        logger
+            .log(&format!(
+                "  Test {} [{:?}]: {} (exit: {})",
+                host_result.hostname, host_result.os, status, host_result.exit_code
+            ))
+            .unwrap();
+    }
+
+    if !test_result.is_success() {
+        let failed = test_result.failed_hosts();
+        logger.report_failure(&format!(
+            "Tests failed on {} hosts: {:?}",
+            failed.len(),
+            failed
+        ));
+        panic!("Tests failed");
+    }
+
+    logger
+        .log(&format!(
+            "Phase 5 (Test) completed: {} passed, {} failed, duration: {:?}",
+            test_result.success_count, test_result.failure_count, test_result.total_duration
         ))
         .unwrap();
 

@@ -490,19 +490,21 @@ fn test_stage_serialization() {
 /// Test stage sets for different operations.
 #[test]
 fn test_stage_sets() {
-    // Full stages include all stages
+    // Full stages include all stages (now includes Enroll)
     let full = OrchestrationStage::full_stages();
-    assert_eq!(full.len(), 4);
+    assert_eq!(full.len(), 5);
     assert!(full.contains(&OrchestrationStage::Connect));
     assert!(full.contains(&OrchestrationStage::Provision));
+    assert!(full.contains(&OrchestrationStage::Enroll));
     assert!(full.contains(&OrchestrationStage::Sync));
     assert!(full.contains(&OrchestrationStage::Build));
 
-    // Setup stages: connect + provision
+    // Setup stages: connect + provision + enroll
     let setup = OrchestrationStage::setup_stages();
-    assert_eq!(setup.len(), 2);
+    assert_eq!(setup.len(), 3);
     assert!(setup.contains(&OrchestrationStage::Connect));
     assert!(setup.contains(&OrchestrationStage::Provision));
+    assert!(setup.contains(&OrchestrationStage::Enroll));
 
     // Build stages: connect + sync + build
     let build = OrchestrationStage::build_stages();

@@ -10,8 +10,9 @@
 //!
 //! 1. **Connect**: SSH reachability check with timeout
 //! 2. **Provision**: (optional) Run provisioning steps (Nix, tools, workspace)
-//! 3. **Sync**: Start/flush Mutagen sync
-//! 4. **Build**: Build on the VM using the configured profile
+//! 3. **Enroll**: Register VM as a fleet follower (generates enrollment record)
+//! 4. **Sync**: Start/flush Mutagen sync
+//! 5. **Build**: Build on the VM using the configured profile
 //!
 //! # Stage Independence
 //!
@@ -19,12 +20,14 @@
 //! and results are collected separately.
 
 use ah_domain_types::OperatingSystem;
+use ah_followerd::EnrollmentRecord;
 use ah_remote_exec::{RemoteExecutor, RemoteHost, SshConfig, SshRemoteExecutor};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use tracing::{debug, info, warn};
 
 use crate::config::{FleetSettings, VmConfig};
+use crate::enrollment::{enroll_vm, enroll_vm_default_tenant};
 use crate::result::{StageEvent, StagePhase, StageResult};
 
 /// Orchestration stages that can be executed on VMs.
@@ -35,6 +38,8 @@ pub enum OrchestrationStage {
     Connect,
     /// VM provisioning (Nix install, tools, workspace setup).
     Provision,
+    /// Follower enrollment (generates enrollment record binding VM to tenant).
+    Enroll,
     /// Mutagen sync start/flush.
     Sync,
     /// Build execution on the VM.
@@ -47,6 +52,7 @@ impl OrchestrationStage {
         match self {
             Self::Connect => "Connect",
             Self::Provision => "Provision",
+            Self::Enroll => "Enroll",
             Self::Sync => "Sync",
             Self::Build => "Build",
         }
@@ -54,7 +60,13 @@ impl OrchestrationStage {
 
     /// Get all stages in their natural execution order.
     pub fn all_stages() -> Vec<Self> {
-        vec![Self::Connect, Self::Provision, Self::Sync, Self::Build]
+        vec![
+            Self::Connect,
+            Self::Provision,
+            Self::Enroll,
+            Self::Sync,
+            Self::Build,
+        ]
     }
 
     /// Get the stages for a "full" orchestration (all stages).
@@ -62,9 +74,9 @@ impl OrchestrationStage {
         Self::all_stages()
     }
 
-    /// Get the stages for a "setup" operation (connect + provision).
+    /// Get the stages for a "setup" operation (connect + provision + enroll).
     pub fn setup_stages() -> Vec<Self> {
-        vec![Self::Connect, Self::Provision]
+        vec![Self::Connect, Self::Provision, Self::Enroll]
     }
 
     /// Get the stages for a "sync" operation (connect + sync).
@@ -80,6 +92,13 @@ impl OrchestrationStage {
     /// Get the stages for a "verify" operation (connect only).
     pub fn verify_stages() -> Vec<Self> {
         vec![Self::Connect]
+    }
+
+    /// Get the stages for an "enroll" operation (connect + provision + enroll).
+    ///
+    /// This is typically run once per VM to set up the follower binding.
+    pub fn enroll_stages() -> Vec<Self> {
+        vec![Self::Connect, Self::Provision, Self::Enroll]
     }
 }
 
@@ -99,6 +118,12 @@ pub struct StageExecutor {
 
     /// SSH public key for provisioning (if needed).
     ssh_public_key: Option<String>,
+
+    /// Tenant ID for enrollment (None = use default tenant).
+    tenant_id: Option<String>,
+
+    /// Last enrollment record (stored after successful enroll stage).
+    last_enrollment: Option<EnrollmentRecord>,
 }
 
 impl StageExecutor {
@@ -108,12 +133,22 @@ impl StageExecutor {
             vm_config,
             settings,
             ssh_public_key: None,
+            tenant_id: None,
+            last_enrollment: None,
         }
     }
 
     /// Set the SSH public key for provisioning.
     pub fn with_ssh_public_key(mut self, key: impl Into<String>) -> Self {
         self.ssh_public_key = Some(key.into());
+        self
+    }
+
+    /// Set the tenant ID for enrollment.
+    ///
+    /// If not set, the default tenant (nil UUID) is used for single-user mode.
+    pub fn with_tenant_id(mut self, tenant_id: impl Into<String>) -> Self {
+        self.tenant_id = Some(tenant_id.into());
         self
     }
 
@@ -125,6 +160,13 @@ impl StageExecutor {
     /// Get the VM operating system.
     pub fn os(&self) -> OperatingSystem {
         self.vm_config.os
+    }
+
+    /// Get the last enrollment record, if available.
+    ///
+    /// This is populated after a successful Enroll stage.
+    pub fn last_enrollment(&self) -> Option<&EnrollmentRecord> {
+        self.last_enrollment.as_ref()
     }
 
     /// Execute the connect stage.
@@ -370,6 +412,71 @@ impl StageExecutor {
         }
     }
 
+    /// Execute the enrollment stage.
+    ///
+    /// Enrolls the VM as a fleet follower, generating an enrollment record that
+    /// binds the VM to a tenant. This record can be used for subsequent execution
+    /// via `ah-fleetctl`.
+    ///
+    /// The enrollment is a local operation that creates metadata - it does not
+    /// require network access to the VM (that was already verified in Connect).
+    pub async fn execute_enroll(&mut self) -> StageResult {
+        let started_at = Utc::now();
+        let stage = OrchestrationStage::Enroll;
+
+        StageEvent::new(stage, StagePhase::Starting)
+            .with_vm(&self.vm_config.name)
+            .emit();
+
+        info!("Enrolling VM {} as fleet follower", self.vm_config.name);
+
+        let start = std::time::Instant::now();
+
+        // Create enrollment record based on tenant configuration
+        let record = match &self.tenant_id {
+            Some(tenant_id) => {
+                info!(
+                    "Enrolling {} with tenant {}",
+                    self.vm_config.name, tenant_id
+                );
+                enroll_vm(&self.vm_config, tenant_id)
+            }
+            None => {
+                info!(
+                    "Enrolling {} with default tenant (single-user mode)",
+                    self.vm_config.name
+                );
+                enroll_vm_default_tenant(&self.vm_config)
+            }
+        };
+
+        let duration = start.elapsed();
+
+        // Store the enrollment record for later use
+        self.last_enrollment = Some(record.clone());
+
+        info!(
+            "Enrollment completed for {}: tenant={}, enrolled_at={}",
+            self.vm_config.name, record.tenant_id, record.enrolled_at
+        );
+
+        StageEvent::new(stage, StagePhase::Completed)
+            .with_vm(&self.vm_config.name)
+            .with_message(format!("Enrolled with tenant {}", record.tenant_id))
+            .emit();
+
+        StageResult::success(
+            &self.vm_config.name,
+            stage,
+            format!(
+                "Enrolled {} as follower (tenant: {})",
+                record.host.name, record.tenant_id
+            ),
+            duration,
+            started_at,
+        )
+    }
+
     /// Execute the sync stage.
     ///
     /// Note: This stage depends on external Mutagen project setup.
@@ -551,10 +658,15 @@ impl StageExecutor {
     }
 
     /// Execute a specific stage.
-    pub async fn execute_stage(&self, stage: OrchestrationStage) -> StageResult {
+    /// Execute a specific stage.
+    ///
+    /// Note: This method takes `&mut self` to allow stages like Enroll to store
+    /// state (e.g., the enrollment record) for use by subsequent stages.
+    pub async fn execute_stage(&mut self, stage: OrchestrationStage) -> StageResult {
         match stage {
             OrchestrationStage::Connect => self.execute_connect().await,
             OrchestrationStage::Provision => self.execute_provision().await,
+            OrchestrationStage::Enroll => self.execute_enroll().await,
             OrchestrationStage::Sync => self.execute_sync().await,
             OrchestrationStage::Build => self.execute_build().await,
         }
@@ -596,24 +708,27 @@ mod tests {
     fn test_orchestration_stage_display() {
         assert_eq!(OrchestrationStage::Connect.display_name(), "Connect");
         assert_eq!(OrchestrationStage::Provision.display_name(), "Provision");
+        assert_eq!(OrchestrationStage::Enroll.display_name(), "Enroll");
         assert_eq!(OrchestrationStage::Sync.display_name(), "Sync");
         assert_eq!(OrchestrationStage::Build.display_name(), "Build");
     }
 
     #[test]
     fn test_stage_sets() {
-        assert_eq!(OrchestrationStage::full_stages().len(), 4);
-        assert_eq!(OrchestrationStage::setup_stages().len(), 2);
+        assert_eq!(OrchestrationStage::full_stages().len(), 5);
+        assert_eq!(OrchestrationStage::setup_stages().len(), 3);
         assert_eq!(OrchestrationStage::sync_stages().len(), 2);
         assert_eq!(OrchestrationStage::build_stages().len(), 3);
         assert_eq!(OrchestrationStage::verify_stages().len(), 1);
+        assert_eq!(OrchestrationStage::enroll_stages().len(), 3);
 
         // Verify order
         let full = OrchestrationStage::full_stages();
         assert_eq!(full[0], OrchestrationStage::Connect);
         assert_eq!(full[1], OrchestrationStage::Provision);
-        assert_eq!(full[2], OrchestrationStage::Sync);
-        assert_eq!(full[3], OrchestrationStage::Build);
+        assert_eq!(full[2], OrchestrationStage::Enroll);
+        assert_eq!(full[3], OrchestrationStage::Sync);
+        assert_eq!(full[4], OrchestrationStage::Build);
     }
 
     #[test]
@@ -640,5 +755,59 @@ mod tests {
         let executor = StageExecutor::new(vm_config, settings);
         assert_eq!(executor.vm_name(), "test-vm");
         assert_eq!(executor.os(), OperatingSystem::Linux);
+    }
+
+    #[test]
+    fn test_stage_serialization_enroll() {
+        let stage = OrchestrationStage::Enroll;
+        let json = serde_json::to_string(&stage).unwrap();
+        assert_eq!(json, "\"enroll\"");
+
+        let parsed: OrchestrationStage = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, OrchestrationStage::Enroll);
+    }
+
+    #[tokio::test]
+    async fn test_execute_enroll_default_tenant() {
+        let vm_config = VmConfig::new(
+            "test-vm",
+            "192.168.1.100",
+            "user",
+            OperatingSystem::Linux,
+            "/workspace",
+        );
+        let settings = FleetSettings::default();
+        let mut executor = StageExecutor::new(vm_config, settings);
+
+        let result = executor.execute_enroll().await;
+
+        assert!(result.status.is_success());
+        assert_eq!(result.stage, OrchestrationStage::Enroll);
+
+        // Verify enrollment record was stored
+        let enrollment = executor.last_enrollment().expect("enrollment should be stored");
+        assert_eq!(enrollment.host.name, "test-vm");
+        assert_eq!(enrollment.tenant_id, "00000000-0000-0000-0000-000000000000");
+    }
+
+    #[tokio::test]
+    async fn test_execute_enroll_custom_tenant() {
+        let vm_config = VmConfig::new(
+            "test-vm",
+            "192.168.1.100",
+            "user",
+            OperatingSystem::Linux,
+            "/workspace",
+        );
+        let settings = FleetSettings::default();
+        let mut executor =
+            StageExecutor::new(vm_config, settings).with_tenant_id("custom-tenant-123");
+
+        let result = executor.execute_enroll().await;
+
+        assert!(result.status.is_success());
+
+        let enrollment = executor.last_enrollment().expect("enrollment should be stored");
+        assert_eq!(enrollment.tenant_id, "custom-tenant-123");
     }
 }

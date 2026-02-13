@@ -257,12 +257,13 @@ fn test_stage_skipping_after_failure() {
 /// Test correct step ordering per VM.
 #[test]
 fn test_step_ordering_per_vm() {
-    // Full stages should be in order: Connect, Provision, Sync, Build
+    // Full stages should be in order: Connect, Provision, Enroll, Sync, Build
     let full_stages = OrchestrationStage::full_stages();
     assert_eq!(full_stages[0], OrchestrationStage::Connect);
     assert_eq!(full_stages[1], OrchestrationStage::Provision);
-    assert_eq!(full_stages[2], OrchestrationStage::Sync);
-    assert_eq!(full_stages[3], OrchestrationStage::Build);
+    assert_eq!(full_stages[2], OrchestrationStage::Enroll);
+    assert_eq!(full_stages[3], OrchestrationStage::Sync);
+    assert_eq!(full_stages[4], OrchestrationStage::Build);
 
     // Build stages: Connect, Sync, Build
     let build_stages = OrchestrationStage::build_stages();
