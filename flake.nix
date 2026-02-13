@@ -62,7 +62,8 @@
       ];
 
       imports = [
-        ./nix/pre-commit.nix
+        # Note: pre-commit hooks are configured via the manually-maintained
+        # .pre-commit-config.yaml file (cross-platform, uses prek).
         ./nix/ah-status-lint.nix
         ./nix/package-sets
         ./nix/packages.nix

@@ -1,0 +1,294 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Pre-commit configuration for Agent Harbor
+#
+# This file is manually maintained for cross-platform compatibility.
+# It uses `language: system` hooks that rely on tools being in PATH,
+# allowing it to work on:
+#   - Linux/macOS: Tools provided by the Nix devshell
+#   - Windows: Tools installed via winget/chocolatey/scoop
+#
+# Installation:
+#   prek install --install-hooks
+#
+# Usage:
+#   prek run              # Run on staged files
+#   prek run --all-files  # Run on all files
+#
+# Tool requirements (must be in PATH):
+#   - nixfmt, prettier, eslint (via yarn), shfmt, taplo
+#   - cargo, rustfmt, clippy, cargo-sort
+#   - markdownlint-cli2, cspell, addlicense
+#   - ah-status-lint (from this project's cargo build)
+#   - rg (ripgrep), git, bash, just
+
+# Use minimum_pre_commit_version to ensure compatibility
+# prek is fully compatible with pre-commit configs
+minimum_pre_commit_version: '3.0.0'
+
+default_stages: [pre-commit]
+
+repos:
+  - repo: local
+    hooks:
+      # ========================================================================
+      # Cargo dependency ordering
+      # ========================================================================
+      - id: cargo-sort
+        name: cargo-sort
+        entry: cargo-sort --grouped --workspace .
+        language: system
+        files: Cargo\.toml$
+        pass_filenames: false
+        types: [file]
+
+      # ========================================================================
+      # Sanity checks (portable, no Python deps)
+      # ========================================================================
+      - id: check-added-large-files
+        name: check added large files (>1MB)
+        entry: |
+          bash -lc 'set -e; limit="$LIMIT"; [ -z "$limit" ] && limit=1048576; rc=0; for f in "$@"; do [ -f "$f" ] || continue; sz=$(stat -c %s "$f" 2>/dev/null || stat -f %z "$f"); if [ "$sz" -gt "$limit" ]; then echo "File too large: $f ($sz bytes)"; rc=1; fi; done; exit $rc' --
+        language: system
+        # Exclude vendored third-party files that exceed the size limit
+        exclude: ^third_party/detours-rs/
+        stages: [pre-commit, pre-push, manual]
+        types: [file]
+
+      - id: check-merge-conflict
+        name: check merge conflict markers
+        entry: |
+          bash -lc 'set -e; rc=0; for f in "$@"; do [ -f "$f" ] || continue; if rg -n "^(<<<<<<<|=======|>>>>>>>)" --color never --hidden --glob "!*.rej" --no-ignore-vcs -- "$f" >/dev/null; then echo "Merge conflict markers in $f"; rc=1; fi; done; exit $rc' --
+        language: system
+        types: [text]
+        # Exclude third-party files with header underlines that look like merge conflict markers
+        exclude: ^third_party/detours-rs/
+
+      # ========================================================================
+      # Rust linting
+      # ========================================================================
+      - id: clippy
+        name: clippy
+        entry: |
+          bash -lc '
+          # Skip in nix build environment
+          if [ -n "${NIX_BUILD_TOP:-}" ]; then
+            echo "Skipping clippy in nix build." >&2
+            exit 0
+          fi
+          exec cargo clippy --workspace --exclude agent-client-protocol --tests --all-targets --all-features --no-deps -- -D warnings
+          ' --
+        language: system
+        files: \.rs$
+        exclude: (^vendor/|^third_party/)
+        pass_filenames: false
+        types: [file]
+
+      # ========================================================================
+      # Commit message linting (commit-msg stage)
+      # ========================================================================
+      - id: commitlint
+        name: commitlint
+        entry: |
+          bash -lc '
+          # Skip in nix build environment
+          if [ -n "${NIX_BUILD_TOP:-}" ]; then
+            echo "Skipping commitlint in nix build." >&2
+            exit 0
+          fi
+          exec yarn run -T commitlint --edit "$@"
+          ' --
+        language: system
+        stages: [commit-msg]
+        types: [file]
+
+      # ========================================================================
+      # Spelling
+      # ========================================================================
+      - id: cspell
+        name: cspell
+        entry: cspell --no-progress --cache --config .cspell.json --exclude .obsidian/**
+        language: system
+        files: \.(md)$
+        types: [file]
+
+      # ========================================================================
+      # JavaScript/TypeScript linting
+      # ========================================================================
+      - id: eslint
+        name: eslint
+        entry: |
+          bash -lc '
+          # Skip in nix build environment
+          if [ -n "${NIX_BUILD_TOP:-}" ]; then
+            echo "Skipping eslint in nix build." >&2
+            exit 0
+          fi
+          exec yarn run -T eslint --fix "$@"
+          ' --
+        language: system
+        files: \.[jt]s(x?)$
+        exclude: (\.obsidian|\.yarn|electron-app|^third_party/)
+        types: [file]
+
+      # ========================================================================
+      # Markdown linting
+      # ========================================================================
+      - id: lint-specs
+        name: Lint Markdown specs
+        # This hook calls markdownlint-cli2 directly with pass_filenames=true,
+        # so it only processes modified .md files (incremental linting for fast pre-commits).
+        # The --no-globs flag disables the .markdownlint-cli2.yaml config's "specs/**/*.md" glob,
+        # ensuring only the specific files passed by prek are linted.
+        # The justfile's lint-specs target calls prek with --all-files for comprehensive checks.
+        entry: markdownlint-cli2 --no-globs
+        language: system
+        files: \.md$
+        exclude: ^third_party/
+        types: [file]
+
+      - id: markdownlint-fix
+        name: markdownlint-cli2 (fix)
+        entry: markdownlint-cli2 --fix
+        language: system
+        files: \.md$
+        exclude: ^third_party/
+        types: [file]
+
+      # ========================================================================
+      # Nix formatting
+      # ========================================================================
+      - id: nixfmt
+        name: nixfmt
+        entry: nixfmt
+        language: system
+        files: \.nix$
+        types: [file]
+
+      # ========================================================================
+      # JavaScript/TypeScript/etc formatting
+      # ========================================================================
+      - id: prettier
+        name: prettier
+        # --check --write: check first, then auto-fix
+        # --ignore-unknown: skip files prettier doesn't understand
+        # --log-level warn: reduce noise
+        entry: prettier --check --ignore-unknown --log-level warn --write
+        language: system
+        types: [text]
+        exclude: (\.yarn|^third_party/)
+
+      # ========================================================================
+      # Rust formatting
+      # ========================================================================
+      - id: rustfmt
+        name: cargo fmt
+        entry: cargo fmt --
+        language: system
+        files: \.rs$
+        exclude: ^third_party/
+        types: [file]
+
+      # ========================================================================
+      # Shell formatting
+      # ========================================================================
+      - id: shfmt
+        name: shfmt
+        entry: shfmt -w
+        language: system
+        files: \.(sh|bash)$
+        exclude: ^third_party/
+        types: [shell]
+
+      # ========================================================================
+      # License headers
+      # ========================================================================
+      - id: spdx-addlicense
+        name: SPDX headers (addlicense, fix then fail-on-change)
+        entry: |
+          bash -lc '
+          set -euo pipefail
+          # Run addlicense in-place on the files given by prek
+          addlicense -l AGPL-3.0-only -s=only -c "Schelling Point Labs Inc" "$@"
+
+          # If anything changed, fail the hook (so the commit stops).
+          # Users re-stage and commit again, like with formatters.
+          if ! git diff --exit-code -- "$@"; then
+            echo
+            echo "addlicense inserted SPDX headers in the files above."
+            echo "Please review, stage the changes, and re-run your commit."
+            exit 1
+          fi
+          ' --
+        language: system
+        files: \.(c|cc|h|hpp|hh|cpp|go|rs|py|sh|bash|zsh|js|jsx|ts|tsx|yml|yaml|toml)$
+        exclude: (\.yarn|next-env\.d\.ts|^third_party/)
+        types: [file]
+
+      # ========================================================================
+      # Status file linting
+      # ========================================================================
+      - id: status-lint
+        name: Lint status.org files
+        # Uses pre-built binary from cargo build for fast execution.
+        # The --skip-test-check flag avoids slow test verification on every commit.
+        # Full test verification can be done via `just lint-status-files`
+        entry: ah-status-lint --skip-test-check --skip-path-check
+        language: system
+        files: \.status\.org$
+        types: [file]
+
+      # ========================================================================
+      # TOML formatting
+      # ========================================================================
+      - id: taplo-fmt
+        name: taplo fmt
+        entry: taplo fmt
+        language: system
+        files: \.toml$
+        exclude: ^third_party/
+        types: [file]
+
+      # ========================================================================
+      # WebUI type checking
+      # ========================================================================
+      - id: webui-type-check
+        name: webui type-check
+        entry: |
+          bash -lc '
+          # Skip in nix build environment
+          if [ -n "${NIX_BUILD_TOP:-}" ]; then
+            echo "Skipping webui-type-check in nix build." >&2
+            exit 0
+          fi
+          exec just webui-type-check
+          ' --
+        language: system
+        files: ^webui/.*\.[jt]sx?$
+        pass_filenames: false
+        types: [file]
+
+      # ========================================================================
+      # Disabled hooks (uncomment to enable)
+      # ========================================================================
+
+      # Link checker - disabled by default (slow, requires network)
+      # - id: lychee-fast
+      #   name: lychee-fast
+      #   entry: lychee --no-progress --require-https --cache --config .lychee.toml
+      #   language: system
+      #   files: \.(md|mdx)$
+
+      # Test catalog lint - disabled by default
+      # NOTE: Requires:
+      #   1. A nightly Rust toolchain for rustdoc JSON generation
+      #   2. A pre-built test catalog (run `just build-test-catalog` first)
+      # Enable this hook to enforce test documentation on every commit.
+      # For CI, use `just ci-lint-test-catalog` in a workflow with nightly Rust.
+      # - id: test-catalog-lint
+      #   name: cargo test-catalog lint
+      #   entry: cargo run --bin cargo-test-catalog -- lint
+      #   language: system
+      #   files: \.(rs)$
+      #   pass_filenames: false
