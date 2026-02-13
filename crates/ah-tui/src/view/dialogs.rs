@@ -523,6 +523,15 @@ fn render_agent_settings_tab(
             },
             "Persist agent session recordings",
         ),
+        (
+            "Arena Mode",
+            if settings_state.agent.arena_non_interactive {
+                "Non-Interactive"
+            } else {
+                "Interactive"
+            },
+            "Interactive: reprompt & collapse; Non-Interactive: one-shot",
+        ),
     ];
 
     let mut lines = Vec::new();
@@ -566,8 +575,8 @@ fn render_agent_settings_tab(
     ));
     lines.push(Line::from(""));
 
-    // Add MCP Config Path field (field index 7)
-    let is_mcp_selected = 7 == settings_state.agent.selected_field;
+    // Add MCP Config Path field (field index 8)
+    let is_mcp_selected = 8 == settings_state.agent.selected_field;
 
     let mcp_label_style = if is_mcp_selected {
         Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)
