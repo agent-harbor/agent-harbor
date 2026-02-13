@@ -59,6 +59,10 @@ mod socket_info;
 mod traits;
 mod types;
 
+// Platform-specific implementations
+#[cfg(target_os = "linux")]
+pub mod linux;
+
 // Re-export all public types
 pub use classify::{ClassificationHelpers, TcpStateClassification};
 pub use diagnostics::NetworkDiagnostics;
@@ -66,6 +70,10 @@ pub use error::NetworkDiagError;
 pub use socket_info::SocketInfo;
 pub use traits::{NetworkClassifier, NetworkClassifierExt, NetworkDiagConfig};
 pub use types::{AddressFamily, Protocol, TcpState};
+
+// Platform-specific re-exports
+#[cfg(target_os = "linux")]
+pub use linux::LinuxNetworkClassifier;
 
 #[cfg(test)]
 mod tests;
