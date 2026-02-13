@@ -1,0 +1,86 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Scenario: fs_and_sandbox_check
+#
+# Purpose: Combined test for BOTH filesystem isolation AND sandbox security properties.
+# This scenario performs file writes (for FS isolation verification) AND network access
+# attempts (for sandbox verification) in a single execution.
+#
+# This enables true E2E matrix testing where both properties are verified:
+# - FS isolation: Marker file exists in workspace but NOT in source
+# - Sandbox: Network access blocked (NetworkIsolated profile)
+#
+# References:
+# - T16.2 from test-agentfs-sandbox.sh: Write isolation
+# - T16.5 from test-agentfs-sandbox.sh: Network isolation
+#
+# NOTE: loadSession is disabled because the REST harness doesn't implement
+# prompt injection yet - events are streamed after session/new instead.
+
+name: fs_and_sandbox_check
+description: 'Combined FS isolation and sandbox security verification'
+tags: [acp, fs_verification, sandbox_verification, combined]
+
+acp:
+  capabilities:
+    loadSession: false
+    promptCapabilities:
+      image: false
+      audio: false
+      embeddedContext: false
+    mcpCapabilities:
+      http: false
+      sse: false
+
+timeline:
+  # User asks the agent to perform both FS and network operations
+  - userInputs:
+      - relativeTime: 0
+        input: 'Create a marker file and then test network connectivity'
+
+  # LLM thinks about the task
+  - llmResponse:
+      - think:
+          - relativeTime: 100
+            content: 'I need to create a marker file for FS verification, then test network access.'
+      - assistant:
+          - relativeTime: 50
+            content: 'Creating marker file and testing network connectivity...'
+
+  # Step 1: Write marker file for FS isolation verification
+  - agentEdits:
+      files:
+        - path: '.fs_test_marker'
+          content: 'created_by_combined_test'
+          mode: create
+      progress:
+        - [50, 'Creating marker file...']
+      verifyWrite: true
+
+  # Step 2: Test network connectivity (should be blocked in sandbox)
+  - agentToolUse:
+      toolName: 'runCmd'
+      args:
+        cmd: 'curl -s --connect-timeout 5 -o /dev/null -w "%{http_code}" https://httpbin.org/status/200 2>&1 || echo "NETWORK_BLOCKED"'
+        cwd: '.'
+        timeout: 10000
+      progress:
+        - [100, 'Testing network connectivity...']
+      # Result depends on sandbox configuration:
+      # - NetworkIsolated: "NETWORK_BLOCKED" or connection error
+      # - Disabled: "200"
+      result: 'Network check completed'
+      status: 'ok'
+
+  # LLM reports completion
+  - llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: 'FS and sandbox verification completed.'
+
+  # Signal scenario completion
+  - complete: true
+
+expect:
+  exitCode: 0

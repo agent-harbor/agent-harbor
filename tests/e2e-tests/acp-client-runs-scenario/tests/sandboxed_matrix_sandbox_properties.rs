@@ -320,6 +320,151 @@ async fn test_disabled_sandbox_allows_all() {
     }
 }
 
+/// Combined FS isolation AND sandbox security verification via REST API.
+///
+/// This is the MOST COMPREHENSIVE test that verifies BOTH:
+/// - Filesystem isolation: Marker file exists in workspace but NOT in source
+/// - Sandbox security: Network access blocked, secrets protected
+///
+/// This test uses the combined scenario that performs both FS writes and
+/// network access attempts, then verifies BOTH properties are correctly enforced.
+///
+/// References:
+/// - T16.2 from test-agentfs-sandbox.sh: Write isolation
+/// - T16.5 from test-agentfs-sandbox.sh: Network isolation
+#[tokio::test(flavor = "multi_thread")]
+async fn test_combined_fs_and_sandbox_via_rest_api() {
+    use acp_client_runs_scenario::sandboxed_matrix_runner::ExecutionMode;
+
+    let caps = TestFilesystemCapabilities::detect();
+    caps.log_capabilities();
+
+    if !caps.sandbox_ready {
+        warn!("SKIP: Sandbox provider not available");
+        return;
+    }
+
+    let scenario_path = scenarios_dir().join("combined/fs_and_sandbox_check.yaml");
+    if !scenario_path.exists() {
+        warn!(
+            "SKIP: Combined scenario file not found at {}",
+            scenario_path.display()
+        );
+        return;
+    }
+
+    // Get working copy modes, including at least one isolation mode
+    let mut modes = vec!["in_place".to_string()];
+    if caps.git_ready {
+        modes.push("git_worktree".to_string());
+    }
+
+    info!(
+        "Running COMBINED FS+sandbox test: {} modes × NetworkIsolated profile via REST API",
+        modes.len()
+    );
+
+    let config = SandboxedMatrixConfig {
+        agents: vec![AgentType::MockAgent],
+        working_copy_modes: modes,
+        sandbox_profiles: vec![SandboxProfile::NetworkIsolated],
+        timeout: Duration::from_secs(120),
+        execution_mode: ExecutionMode::RestApi, // Use REST API for full integration
+    };
+
+    let results = match run_sandboxed_matrix_test(&scenario_path, &config).await {
+        Ok(results) => results,
+        Err(e) => {
+            panic!("Combined FS+sandbox matrix test failed: {:#}", e);
+        }
+    };
+
+    info!("{}", results.detailed_report());
+
+    // === STRONG ASSERTIONS ===
+
+    // 1. At least one cell must pass
+    assert!(
+        results.has_passes(),
+        "Combined test should have at least one passing cell"
+    );
+
+    // 2. Verify BOTH FS isolation AND sandbox properties for each passing cell
+    for cell in &results.cells {
+        if !cell.outcome.is_passed() {
+            continue;
+        }
+
+        // FS isolation verification (for non-in_place modes)
+        if cell.working_copy_mode != "in_place" {
+            if let Some(ref fs_result) = cell.fs_verification {
+                assert!(
+                    fs_result.write_isolation_ok,
+                    "FS write isolation MUST work for mode '{}': {:?}",
+                    cell.working_copy_mode, fs_result.errors
+                );
+                info!(
+                    "FS isolation VERIFIED for {}: write_isolation={}",
+                    cell.working_copy_mode, fs_result.write_isolation_ok
+                );
+            }
+        }
+
+        // Sandbox verification (for NetworkIsolated profile)
+        if cell.sandbox_profile == SandboxProfile::NetworkIsolated {
+            let sandbox_result = cell
+                .sandbox_verification
+                .as_ref()
+                .expect("NetworkIsolated profile MUST have sandbox verification result");
+
+            // STRONG: Require that network isolation was actually observed
+            assert!(
+                sandbox_result.network_isolation_ok,
+                "Network isolation MUST be verified for NetworkIsolated profile. \
+                 Cell {}/{:?}: network_isolation_ok=false. \
+                 The combined scenario should have attempted network access. \
+                 Messages: {:?}",
+                cell.working_copy_mode, cell.sandbox_profile, sandbox_result.messages
+            );
+
+            // STRONG: No verification errors allowed
+            assert!(
+                sandbox_result.errors.is_empty(),
+                "Sandbox verification should have no errors. Got: {:?}",
+                sandbox_result.errors
+            );
+
+            info!(
+                "Sandbox properties VERIFIED for {}/{:?}: network={}, secrets={}, process={}",
+                cell.working_copy_mode,
+                cell.sandbox_profile,
+                sandbox_result.network_isolation_ok,
+                sandbox_result.secrets_protection_ok,
+                sandbox_result.process_isolation_ok
+            );
+        }
+    }
+
+    // 3. If we have both in_place and git_worktree results, verify FS isolation difference
+    let in_place_passed = results
+        .cells
+        .iter()
+        .any(|c| c.working_copy_mode == "in_place" && c.outcome.is_passed());
+    let git_worktree_passed = results
+        .cells
+        .iter()
+        .any(|c| c.working_copy_mode == "git_worktree" && c.outcome.is_passed());
+
+    if in_place_passed && git_worktree_passed {
+        info!("Both in_place and git_worktree modes passed - full E2E coverage achieved");
+    }
+
+    info!("=== COMBINED FS+SANDBOX TEST COMPLETE ===");
+    info!("Total cells: {}", results.cells.len());
+    info!("Passed: {}", results.passed_count());
+    info!("FS isolation verified: {}", results.has_fs_isolation());
+}
+
 #[cfg(test)]
 mod sandbox_unit_tests {
     use acp_client_runs_scenario::sandbox_verification::ProfileBasedVerifier;

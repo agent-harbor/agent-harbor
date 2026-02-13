@@ -218,6 +218,10 @@ struct MatrixAssertConfig {
     /// Require sandbox verification for sandbox-enabled cells.
     /// When true, cells with NetworkIsolated profile MUST verify network isolation.
     require_sandbox_verification: bool,
+    /// Require that sandbox properties were ACTUALLY verified (not just absence of errors).
+    /// When true, sandbox_verification must show the expected property was observed.
+    /// Use this for security-focused scenarios (network_check, secrets_check, process_check).
+    require_sandbox_property_observed: bool,
 }
 
 impl Default for MatrixAssertConfig {
@@ -230,6 +234,7 @@ impl Default for MatrixAssertConfig {
             strict_event_matching: false, // Can be enabled for stricter tests
             min_modes_required: 2,  // At least in_place + one isolation mode must run
             require_sandbox_verification: true, // Verify sandbox properties for enabled profiles
+            require_sandbox_property_observed: false, // Only enable for security-specific scenarios
         }
     }
 }
@@ -246,6 +251,7 @@ impl MatrixAssertConfig {
             strict_event_matching: false,
             min_modes_required: 1,               // At least one mode must run
             require_sandbox_verification: false, // Don't require sandbox verification
+            require_sandbox_property_observed: false, // Don't require property observation
         }
     }
 
@@ -260,6 +266,25 @@ impl MatrixAssertConfig {
             strict_event_matching: true,
             min_modes_required: 2,              // At least 2 modes must run
             require_sandbox_verification: true, // Require sandbox verification
+            require_sandbox_property_observed: true, // Require property observation
+        }
+    }
+
+    /// Create a config for security-focused tests that REQUIRE sandbox properties to be observed.
+    ///
+    /// Use this for tests that run security scenarios (network_check, secrets_check, process_check)
+    /// and need to verify that sandbox properties were actually enforced.
+    #[allow(dead_code)]
+    fn security_focused() -> Self {
+        Self {
+            require_full_adherence: false, // Security scenarios may have simpler event patterns
+            require_isolation_for_non_inplace: false, // Focus on sandbox, not FS isolation
+            required_event_types: vec!["tool_result"], // Need tool results to verify sandbox behavior
+            min_events_per_cell: 2,
+            strict_event_matching: false,
+            min_modes_required: 1,              // At least one mode must run
+            require_sandbox_verification: true, // Require sandbox verification
+            require_sandbox_property_observed: true, // REQUIRE property was actually observed
         }
     }
 }
@@ -461,9 +486,7 @@ fn assert_matrix_results(
                     SandboxProfile::NetworkIsolated => {
                         // NetworkIsolated profile MUST have verified network isolation
                         if let Some(ref sandbox_result) = cell.sandbox_verification {
-                            // Note: network_isolation_ok may be false if the scenario didn't
-                            // actually attempt network access. We only fail if there was an
-                            // explicit verification failure (errors present).
+                            // Check for explicit verification failures
                             if !sandbox_result.errors.is_empty() {
                                 panic!(
                                     "Sandbox verification failed for NetworkIsolated cell {}/{:?}: {:?}",
@@ -472,11 +495,53 @@ fn assert_matrix_results(
                                     sandbox_result.errors
                                 );
                             }
-                            info!(
-                                "Sandbox verification passed for {}/{:?}: network_isolation={}",
-                                cell.working_copy_mode,
-                                cell.sandbox_profile,
-                                sandbox_result.network_isolation_ok
+
+                            // STRONG ASSERTION: When require_sandbox_property_observed is true,
+                            // we REQUIRE that the expected sandbox property was actually observed.
+                            // This ensures security scenarios actually test sandbox enforcement.
+                            if config.require_sandbox_property_observed {
+                                assert!(
+                                    sandbox_result.network_isolation_ok,
+                                    "NetworkIsolated profile MUST have observed network isolation. \
+                                     Cell {}/{:?}: network_isolation_ok=false. \
+                                     The scenario must attempt network access for verification. \
+                                     Messages: {:?}",
+                                    cell.working_copy_mode,
+                                    cell.sandbox_profile,
+                                    sandbox_result.messages
+                                );
+                                assert!(
+                                    sandbox_result.secrets_protection_ok,
+                                    "NetworkIsolated profile MUST have observed secrets protection. \
+                                     Cell {}/{:?}: secrets_protection_ok=false. \
+                                     Messages: {:?}",
+                                    cell.working_copy_mode,
+                                    cell.sandbox_profile,
+                                    sandbox_result.messages
+                                );
+                                info!(
+                                    "Sandbox properties VERIFIED for {}/{:?}: network={}, secrets={}, process={}",
+                                    cell.working_copy_mode,
+                                    cell.sandbox_profile,
+                                    sandbox_result.network_isolation_ok,
+                                    sandbox_result.secrets_protection_ok,
+                                    sandbox_result.process_isolation_ok
+                                );
+                            } else {
+                                info!(
+                                    "Sandbox verification passed (no errors) for {}/{:?}: network={}, secrets={}, process={}",
+                                    cell.working_copy_mode,
+                                    cell.sandbox_profile,
+                                    sandbox_result.network_isolation_ok,
+                                    sandbox_result.secrets_protection_ok,
+                                    sandbox_result.process_isolation_ok
+                                );
+                            }
+                        } else if config.require_sandbox_property_observed {
+                            panic!(
+                                "NetworkIsolated profile MUST have sandbox verification result. \
+                                 Cell {}/{:?} has no sandbox_verification.",
+                                cell.working_copy_mode, cell.sandbox_profile
                             );
                         }
                     }
@@ -487,6 +552,15 @@ fn assert_matrix_results(
                                 warn!(
                                     "Sandbox verification issues for WithNetwork cell: {:?}",
                                     sandbox_result.errors
+                                );
+                            }
+                            // When requiring property observation, secrets must still be protected
+                            if config.require_sandbox_property_observed {
+                                assert!(
+                                    sandbox_result.secrets_protection_ok,
+                                    "WithNetwork profile MUST protect secrets. \
+                                     Cell {}/{:?}: secrets_protection_ok=false.",
+                                    cell.working_copy_mode, cell.sandbox_profile
                                 );
                             }
                         }
@@ -771,6 +845,7 @@ async fn test_multi_file_operations_via_rest_api() {
         strict_event_matching: false,
         min_modes_required: 2,
         require_sandbox_verification: false, // Multi-file test focuses on FS, not sandbox
+        require_sandbox_property_observed: false, // Not a security test
     };
 
     assert_matrix_results(
