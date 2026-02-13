@@ -110,6 +110,7 @@ pub mod network;
 pub mod progress;
 pub mod remediation;
 pub mod runtime;
+pub mod stack;
 pub mod traits;
 
 // Re-export commonly used types for convenience
@@ -133,6 +134,12 @@ pub use runtime::{
     RuntimeProbe, RuntimeProbeRegistry,
 };
 pub use traits::{Classifier, ClassifierExt};
+
+// Re-export stack sampling types for L2 diagnosis
+pub use stack::{
+    DEFAULT_L2_BUDGET, StackClassification, StackFingerprint, StackFrame, StackFrameBuilder,
+    StackSample, StackSampleBuilder, StackSimilarity, StackWindow, classify_from_window,
+};
 
 #[cfg(test)]
 mod tests {
