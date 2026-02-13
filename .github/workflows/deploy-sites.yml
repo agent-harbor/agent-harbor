@@ -112,6 +112,7 @@ jobs:
           cachix-cache: ${{ vars.CACHIX_CACHE }}
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
           substituters: ${{ vars.SUBSTITUTERS }}
+          push-to-cache: true
 
       - name: Build & activate the Nix Dev Shell
         run: |
@@ -133,6 +134,15 @@ jobs:
           ALIAS=$(echo "$ALIAS" | sed -E 's/-+$//')
           echo "alias=$ALIAS" >> "$GITHUB_OUTPUT"
           echo "Branch: $BRANCH → Alias: $ALIAS"
+
+      - name: Build and push packages to Cachix
+        run: |
+          echo "Building and pushing packages to Cachix..."
+          # Build for all supported platforms and push to Cachix
+          # x86_64-linux (current runner architecture)
+          nix build .#packages.x86_64-linux.ah --no-link --print-out-paths | cachix push ${{ vars.CACHIX_CACHE }}
+          # Other platforms can be cross-compiled or built on native runners
+          # For now we ensure the current platform is available for the install script
 
       - name: Generate install script
         env:
