@@ -1620,8 +1620,19 @@ async fn test_real_agents_via_acp_with_proxy() -> Result<()> {
 
     caps.log_capabilities();
 
-    // Get scenario file
-    let scenario_path = scenarios_dir().join("e2e/simple_text.yaml");
+    // Get scenario file from the main tests/scenarios directory
+    // (not the local scenarios_dir which points to acp-client-runs-scenario/scenarios)
+    let scenario_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("tests")
+        .join("scenarios")
+        .join("e2e")
+        .join("simple_text.yaml");
     if !scenario_path.exists() {
         warn!("SKIP: Scenario file not found: {}", scenario_path.display());
         return Ok(());
