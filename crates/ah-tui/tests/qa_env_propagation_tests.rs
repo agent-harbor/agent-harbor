@@ -32,8 +32,21 @@ fn read_qa_script() -> String {
     let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let workspace_root = manifest_dir
         .ancestors()
-        .find(|p| p.join("Cargo.toml").exists() && p.join("scripts").exists())
-        .expect("could not find workspace root with scripts/ directory");
+        .find(|p| {
+            let cargo_toml = p.join("Cargo.toml");
+            if !cargo_toml.exists() {
+                return false;
+            }
+
+            // Avoid matching the crate root (crates/ah-tui) which also has a
+            // Cargo.toml and a scripts/ directory. We want the workspace root.
+            let is_workspace_root = std::fs::read_to_string(&cargo_toml)
+                .map(|content| content.contains("[workspace]"))
+                .unwrap_or(false);
+
+            is_workspace_root && p.join(QA_SCRIPT_RELATIVE).exists()
+        })
+        .expect("could not find workspace root with scripts/qa-dashboard-live.sh");
 
     let script_path = workspace_root.join(QA_SCRIPT_RELATIVE);
     std::fs::read_to_string(&script_path).unwrap_or_else(|e| {

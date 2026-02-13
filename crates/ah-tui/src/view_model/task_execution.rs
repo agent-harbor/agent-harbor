@@ -1080,10 +1080,9 @@ impl TaskExecutionViewModel {
         // Important: The LocalTaskManager only emits `Log` and `Status` events through
         // its broadcast channel (all PTY output → Log). Rich event types like
         // SandboxCommandCompleted, ToolResult, CommandChunk, and UserInput are only
-        // available when the ACP bridge is active. To ensure input token estimates are
-        // non-zero for local PTY agents, Log events count toward BOTH input and output:
-        // agent PTY output interleaves model reasoning with tool/command results that
-        // get fed back into context.
+        // available when the ACP bridge is active. Since we can't reliably distinguish
+        // "input tokens" vs "output tokens" from raw PTY output, Log events are treated
+        // as output-only and input tokens may legitimately remain 0 for local PTY agents.
         match &event {
             SessionEvent::SandboxCommandCompleted { stats, .. } => {
                 // Command output (stdout+stderr) is fed back to the agent as tool

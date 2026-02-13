@@ -2745,10 +2745,15 @@ impl ViewModel {
                 // Ignore key up events - we only want to process key down events
                 // to avoid double processing (key down and key up)
                 use ratatui::crossterm::event::KeyEventKind;
-                if matches!(key_event.kind, KeyEventKind::Press | KeyEventKind::Repeat)
-                    && self.handle_key_event(key_event)
-                {
-                    self.needs_redraw = true;
+                if matches!(key_event.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
+                    // Match the runtime input pipeline: normalize terminal-specific key
+                    // translations (e.g. Ctrl+J -> Shift+Enter for newline insertion).
+                    let key_event = crate::view_model::input::InputState::default()
+                        .preprocess_key_event(key_event);
+
+                    if self.handle_key_event(key_event) {
+                        self.needs_redraw = true;
+                    }
                 }
             }
             Msg::MouseClick {
