@@ -37,6 +37,7 @@ also depends on tmux/terminal IO and long-idle behavior. Use both:
   - Keypress -> visible update latency (p50/p95/p99) in a real tmux pane
   - CPU%, RSS, context switches, FD count over time (idle + interaction)
   - Idle-resume latency (DS-147): time to first key processed/rendered after 5-10 min idle
+  - Startup -> first visible frame (cold start) in a real tmux pane (optional, but comparable)
 
 Baseline sources of truth:
 
@@ -64,7 +65,9 @@ For competitor comparisons:
 - `just bench-tui`
 - `just profile-tui-alloc`
 - `just profile-tui-heap`
-- `just flamegraph-tui` (when perf permissions allow)
+- Flamegraph (when perf permissions allow):
+  - Prefer a _targeted_ flamegraph of a single benchmark case (run-to-completion) over
+    `just flamegraph-tui`, which can generate a very large `perf.data` if killed mid-run.
 
 2. Store run metadata (git commit, terminal size, CPU model, timestamp).
 3. Add a small reproducible script for `DS-147` so idle-latency checks are repeatable.

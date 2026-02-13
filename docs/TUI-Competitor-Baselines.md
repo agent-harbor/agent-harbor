@@ -39,6 +39,21 @@ Use the same setup for every run:
 
 If any of these differ, record it explicitly next to the results.
 
+## Standard Scenarios (Cross-Tool)
+
+Macro comparisons only make sense if the action is "local" (no network IO) and the visible
+screen change is unambiguous.
+
+Recommended baseline actions (choose what exists in each tool, but keep the spirit identical):
+
+- **Type 1 character in the prompt/input** (should immediately update the input line).
+- **Backspace 1 character** (should immediately update the input line).
+- **Focus cycle / panel toggle** (a key that changes focus locally without triggering network work).
+
+For `DS-147` (idle-resume), use the _same_ "type 1 character" action after the configured idle
+period (e.g. 10 minutes), so the measured latency reflects idle effects rather than workload
+differences.
+
 ## Metrics (What We Record)
 
 ### 1) Keypress -> Visible Update Latency
