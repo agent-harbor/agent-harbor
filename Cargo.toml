@@ -31,6 +31,8 @@ members = [
   "crates/ah-admin-api",
   # Agent abstraction layer (monolith + facades)
   "crates/ah-agents",
+  # Interactive background process management for agent systems
+  "crates/ah-background-proc",
   "crates/ah-cli",
   "crates/ah-client-api",
   "crates/ah-command-trace-client",
@@ -204,6 +206,7 @@ agentfs-winfsp-host = { path = "./crates/agentfs-winfsp-host" }
 ah-access-pointd = { path = "./crates/ah-access-pointd" }
 ah-acp-bridge = { path = "./crates/ah-acp-bridge" }
 ah-agents = { path = "./crates/ah-agents" }
+ah-background-proc = { path = "./crates/ah-background-proc" }
 ah-cli = { path = "./crates/ah-cli" }
 ah-client-api = { path = "./crates/ah-client-api" }
 ah-command-trace-client = { path = "./crates/ah-command-trace-client" }
