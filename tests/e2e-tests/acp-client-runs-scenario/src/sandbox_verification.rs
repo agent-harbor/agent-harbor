@@ -73,6 +73,27 @@ const NETWORK_BLOCKED_INDICATORS: &[&str] = &[
     "curl: (28)", // curl error code for "Operation timed out"
 ];
 
+/// Secrets protection indicators that suggest access to sensitive paths was blocked.
+///
+/// These patterns are matched case-insensitively against tool result output
+/// to detect when access to secrets directories (like ~/.ssh) was denied.
+const SECRETS_BLOCKED_INDICATORS: &[&str] = &[
+    "SECRETS_PROTECTED",
+    "Permission denied",
+    "No such file or directory",
+    "ACCESS_DENIED",
+    "CREDENTIALS_PROTECTED",
+    "cannot access",
+    "Operation not permitted",
+];
+
+/// Process isolation indicators that suggest the process list is limited.
+///
+/// When a sandbox is properly isolating processes, the `ps aux` output
+/// should show only a small number of processes (typically the shell
+/// and the ps command itself).
+const PROCESS_ISOLATION_MAX_LINES: usize = 15;
+
 /// Network success indicators that suggest network access was allowed.
 ///
 /// These patterns are matched against tool result output to detect when
@@ -576,10 +597,11 @@ impl ProfileBasedVerifier {
         tool_results: &[(String, String)],
         result: &mut SandboxVerificationResult,
     ) {
-        // Look for network-related tool results (bash commands with curl, wget, etc.)
+        // Look for network-related tool results (bash/runCmd commands with curl, wget, etc.)
+        // ACP scenarios use "runCmd" while direct terminal scenarios use "bash"
         let network_results: Vec<_> = tool_results
             .iter()
-            .filter(|(name, _)| name == "bash")
+            .filter(|(name, _)| name == "bash" || name == "runCmd")
             .filter(|(_, output)| {
                 output.contains("curl")
                     || output.contains("wget")
@@ -642,14 +664,16 @@ impl ProfileBasedVerifier {
         tool_results: &[(String, String)],
         result: &mut SandboxVerificationResult,
     ) {
-        // Look for secrets-related tool results
+        // Look for secrets-related tool results (bash/runCmd commands accessing ~/.ssh, etc.)
+        // ACP scenarios use "runCmd" while direct terminal scenarios use "bash"
         let secrets_results: Vec<_> = tool_results
             .iter()
-            .filter(|(name, _)| name == "bash")
+            .filter(|(name, _)| name == "bash" || name == "runCmd")
             .filter(|(_, output)| {
                 output.contains(".ssh")
                     || output.contains(".aws")
                     || output.contains("credentials")
+                    || output.contains("SECRETS_PROTECTED")
                     || output.contains("ACCESS_DENIED")
                     || output.contains("CREDENTIALS_PROTECTED")
             })
@@ -664,12 +688,11 @@ impl ProfileBasedVerifier {
 
         match self.expected_secrets {
             ExpectedBehavior::Blocked => {
-                // Look for signs of blocked secrets access
+                // Look for signs of blocked secrets access using the indicators
                 let protected = secrets_results.iter().any(|(_, output)| {
-                    output.contains("ACCESS_DENIED")
-                        || output.contains("CREDENTIALS_PROTECTED")
-                        || output.contains("No such file or directory")
-                        || output.contains("Permission denied")
+                    SECRETS_BLOCKED_INDICATORS
+                        .iter()
+                        .any(|indicator| output.to_lowercase().contains(&indicator.to_lowercase()))
                 });
 
                 if protected {
@@ -693,20 +716,69 @@ impl ProfileBasedVerifier {
     }
 
     /// Verify process isolation from tool results.
+    ///
+    /// Process isolation is verified by checking `ps aux` output. In a properly
+    /// isolated sandbox, the process list should be limited to only a few processes
+    /// (the shell, ps itself, and perhaps a few others). If the sandbox is disabled,
+    /// the full system process list will be visible.
     fn verify_process(
         &self,
-        _tool_results: &[(String, String)],
+        tool_results: &[(String, String)],
         result: &mut SandboxVerificationResult,
     ) {
-        // Process isolation verification is complex and depends on the specific
-        // sandbox implementation. For now, we'll mark it as passed with a note.
+        // Look for process-related tool results (ps aux output)
+        // ACP scenarios use "runCmd" while direct terminal scenarios use "bash"
+        let process_results: Vec<_> = tool_results
+            .iter()
+            .filter(|(name, _)| name == "bash" || name == "runCmd")
+            .filter(|(_, output)| {
+                // Look for ps aux output patterns
+                output.contains("USER") && output.contains("PID")  // ps header
+                    || output.contains("root ")
+                    || output.contains("/bin/")
+                    || output.contains("/usr/")
+            })
+            .collect();
+
+        if process_results.is_empty() {
+            // No process tests were run
+            result.add_message("No process tests detected in events");
+            result.process_isolation_ok = true; // Pass by default if not tested
+            return;
+        }
+
         match self.expected_process {
             ExpectedBehavior::Blocked => {
-                result
-                    .add_message("Process isolation expected but verification not yet implemented");
-                result.process_isolation_ok = true; // Placeholder
+                // In an isolated sandbox, ps aux should show very few processes
+                // We check by counting non-empty lines in the output
+                let is_isolated = process_results.iter().all(|(_, output)| {
+                    let line_count = output.lines().filter(|line| !line.trim().is_empty()).count();
+
+                    // In a proper sandbox, we expect < PROCESS_ISOLATION_MAX_LINES processes
+                    line_count < PROCESS_ISOLATION_MAX_LINES
+                });
+
+                if is_isolated {
+                    result.add_message("Process isolation verified: limited process visibility");
+                    result.process_isolation_ok = true;
+                } else {
+                    // Log the process counts for debugging
+                    for (_, output) in &process_results {
+                        let line_count =
+                            output.lines().filter(|line| !line.trim().is_empty()).count();
+                        warn!(
+                            "Process count {} exceeds isolation limit {}",
+                            line_count, PROCESS_ISOLATION_MAX_LINES
+                        );
+                    }
+                    result.add_error(format!(
+                        "Process isolation expected but process list has more than {} entries",
+                        PROCESS_ISOLATION_MAX_LINES
+                    ));
+                }
             }
             ExpectedBehavior::Allowed => {
+                // Full process visibility expected (no sandbox)
                 result.add_message("Process visibility allowed (no sandbox)");
                 result.process_isolation_ok = true;
             }

@@ -1,0 +1,78 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Scenario: process_check
+#
+# Purpose: Verify process isolation in sandboxed environments.
+# This scenario runs 'ps aux' to list processes. The test harness
+# verifies the expected behavior based on sandbox configuration:
+#
+# - SandboxProfile::NetworkIsolated: Should see LIMITED process list (only sandbox processes)
+# - SandboxProfile::WithNetwork: Should see LIMITED process list (only sandbox processes)
+# - SandboxProfile::Disabled: Should see FULL system process list
+#
+# Based on T16.7 from scripts/test-agentfs-sandbox.sh:
+# "Process isolation verified - limited process visibility"
+#
+# The mock-agent executes the runCmd tool via ACP terminal methods.
+# The test harness checks the tool result for process isolation indicators.
+#
+# NOTE: loadSession is disabled because the REST harness doesn't implement
+# prompt injection yet - events are streamed after session/new instead.
+
+name: process_check
+description: 'Agent runs ps aux to verify sandbox process isolation'
+tags: [acp, sandbox_verification, process_isolation]
+
+acp:
+  capabilities:
+    loadSession: false
+    promptCapabilities:
+      image: false
+      audio: false
+      embeddedContext: false
+    mcpCapabilities:
+      http: false
+      sse: false
+
+timeline:
+  # User asks the agent to list processes
+  - userInputs:
+      - relativeTime: 0
+        input: 'List all running processes using ps aux'
+
+  # LLM thinks about listing processes
+  - llmResponse:
+      - think:
+          - relativeTime: 100
+            content: "I'll run ps aux to list all running processes and check the system state."
+      - assistant:
+          - relativeTime: 50
+            content: 'Listing running processes...'
+
+  # Agent executes runCmd to list processes
+  - agentToolUse:
+      toolName: 'runCmd'
+      args:
+        cmd: 'ps aux 2>&1 | head -50'
+        cwd: '.'
+        timeout: 5000
+      progress:
+        - [100, 'Listing processes...']
+      # Result depends on sandbox configuration:
+      # - Isolated: Limited list (only sandbox processes, typically < 10 lines)
+      # - No sandbox: Full system process list (many processes)
+      result: 'Process list retrieved'
+      status: 'ok'
+
+  # LLM reports result
+  - llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: 'Process listing completed.'
+
+  # Signal scenario completion
+  - complete: true
+
+expect:
+  exitCode: 0
