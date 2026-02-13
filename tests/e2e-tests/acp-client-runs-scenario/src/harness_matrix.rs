@@ -633,9 +633,29 @@ async fn run_scenario_with_harness(
             // Build the RestTaskHarness
             use crate::rest_task_harness::RestTaskHarnessBuilder;
 
-            // Initialize the temp directory as a git repo for REST task harness
-            // This is needed because the REST API path goes through `ah agent start`
-            // which requires a valid git repo or explicit working_copy_mode
+            // FIXME: Test Weakness - Client-Side Workspace Setup
+            //
+            // This workaround weakens the E2E tests by bypassing server-side workspace
+            // provisioning. The proper fix is to let the REST server's TaskExecutor
+            // provision workspaces, which would test the full code path:
+            //
+            //   REST API → TaskExecutor → WorkspaceProvisioner → Sandbox/FS setup → Agent
+            //
+            // Current workaround:
+            // - We init git client-side and use `in_place` mode
+            // - This bypasses testing of git_worktree, overlay, snapshot provisioning
+            //
+            // Proper design (TODO):
+            // - `working_copy_mode` should be a parameter in the matrix test
+            // - For `in_place` mode: test executor CAN set up workspace (acceptable)
+            // - For `git_worktree/overlay/snapshot`: server MUST provision (required)
+            // - Matrix should test each mode with server-side provisioning
+            //
+            // The `working_copy_mode("in_place")` setting below bypasses auto-detection
+            // to avoid AgentFS daemon requirements, but this means we're not testing
+            // the full working copy mode resolution logic.
+            //
+            // See: rest_api_sandbox_matrix.rs module docs for detailed design notes.
             let git_init_result = std::process::Command::new("git")
                 .args(["init"])
                 .current_dir(temp_dir.path())
@@ -647,7 +667,7 @@ async fn run_scenario_with_harness(
             let mut harness = RestTaskHarnessBuilder::new(scenario_path.to_path_buf())
                 .working_dir(temp_dir.path().to_path_buf())
                 .timeout(Duration::from_secs(30))
-                .working_copy_mode("in_place")
+                .working_copy_mode("in_place") // FIXME: Should be matrix parameter
                 .prompt(&first_prompt)
                 .build()
                 .await?;

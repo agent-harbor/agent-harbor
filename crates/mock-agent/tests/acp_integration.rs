@@ -420,7 +420,30 @@ async fn permission_and_file_reads_are_forwarded() {
                 .await
                 .expect("new_session failed");
 
-            // Side effects are replayed during prompt, not new_session
+            // FIXME: Investigate side-effects timing
+            //
+            // This prompt() call was added as a workaround when scenario side-effects
+            // (permissions, file reads, tool calls) stopped being delivered during
+            // new_session(). However, this may be masking an underlying issue.
+            //
+            // Key distinction that needs clarification:
+            // - **Session LOADING** (replaying a recording): Side effects should NOT
+            //   be re-delivered because you're loading history, not re-executing it.
+            //   This was previously fixed in mock-agent.
+            // - **Scenario EXECUTION** (fresh run): Scenario events SHOULD be
+            //   delivered as the scenario progresses.
+            //
+            // The question is: for a mock-agent running a scenario, when should
+            // permission requests and file reads from the scenario timeline be
+            // delivered to the client?
+            //
+            // Previously these were delivered during new_session(). Now they require
+            // a prompt() call. This change might be correct (events flow as part of
+            // agent turn execution) or might be a bug (initialization events should
+            // come with session setup).
+            //
+            // TODO: Review the intended design for scenario event delivery timing
+            // and update this test accordingly.
             client_conn
                 .prompt(PromptRequest {
                     session_id: session.session_id,
@@ -784,7 +807,11 @@ sys.exit(0)
                 .await
                 .expect("new_session failed");
 
-            // Side effects are replayed during prompt, not new_session
+            // FIXME: Investigate side-effects timing (see permission_and_file_reads_are_forwarded)
+            //
+            // This prompt() call was added as a workaround for scenario side-effects
+            // (terminal create, command execution) not being delivered during new_session().
+            // See the detailed comment in permission_and_file_reads_are_forwarded test.
             client_conn
                 .prompt(PromptRequest {
                     session_id: session.session_id,
