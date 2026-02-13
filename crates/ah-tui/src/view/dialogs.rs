@@ -1165,8 +1165,11 @@ pub fn render_model_selection_modal_with_hit_regions(
     let input_paragraph = Paragraph::new(input_text);
     frame.render_widget(input_paragraph, input_area);
 
-    // Set cursor position at the end of the input text
-    let cursor_x = input_area.x + modal.input_value.len() as u16;
+    // Set cursor position at the end of the input text.
+    // Use unicode display width instead of byte count to handle non-ASCII input
+    // correctly (e.g. CJK characters, emoji, accented letters).
+    let cursor_x =
+        input_area.x + unicode_width::UnicodeWidthStr::width(modal.input_value.as_str()) as u16;
     let cursor_y = input_area.y;
     frame.set_cursor_position((cursor_x, cursor_y));
 
