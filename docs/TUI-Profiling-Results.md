@@ -3,28 +3,66 @@
 Baseline profiling data captured on 2026-02-12 from the profiling infrastructure
 built in this branch. All benchmarks run in release mode on Linux x86_64.
 
+Additional measurements were captured on 2026-02-13 after rebasing this branch
+onto the latest `tui-linux-dashboard` changes. See "Reprofile (Post-Rebase)" below.
+
 For methodology and how to reproduce, see [TUI-Profiling-Guide.md](TUI-Profiling-Guide.md).
 For the research that motivated this work, see
 [TUI-Rendering-Optimization-Research.md](TUI-Rendering-Optimization-Research.md).
+
+## Reprofile (Post-Rebase) — 2026-02-13
+
+Rebased branch commit: `2cda2be0b` (post-optimization).
+
+### Per-Frame Allocation Counts (Steady-State Diff Frames)
+
+From `just profile-tui-alloc`:
+
+| Config                       | Allocs |    Bytes |
+| ---------------------------- | -----: | -------: |
+| Empty (0 cards), 160x40      |    203 |  58.9 KB |
+| 1 card, 160x40               |    252 |  68.4 KB |
+| 4 cards, 160x40              |    397 |  96.3 KB |
+| 8 cards + 6 activity, 160x40 |    589 | 131.3 KB |
+| 4 cards, 188x45 (4K)         |    397 |  96.8 KB |
+| 4 cards, 80x24 (minimal)     |    348 |  66.2 KB |
+
+### Responsiveness (Event-to-Render Latency)
+
+From `just bench-tui -- event_to_render` at 160x40 with 4 cards:
+
+| Action              |             Median |
+| ------------------- | -----------------: |
+| Character input     | 271.6 µs (0.27 ms) |
+| Tab focus cycling   | 255.2 µs (0.26 ms) |
+| Scroll with 8 cards | 292.3 µs (0.29 ms) |
+
+### DHAT Summary (100 Frames, 160x40, 4 Cards)
+
+From `just profile-tui-heap`:
+
+- Total: 12,425,314 bytes in 43,269 blocks
+- Peak live: 1,259,284 bytes in 720 blocks
+- End residual: 41,096 bytes in 76 blocks
 
 ## 1. Render Speed (Criterion Benchmarks)
 
 ### Full Render Timing (median, µs)
 
-| Config | 80x24 | 120x32 | 160x40 | 188x45 |
-|--------|------:|-------:|-------:|-------:|
-| 0 cards, 0 activity | 78 | 141 | 224 | 286 |
-| 0 cards, 3 activity | 79 | 143 | 223 | 292 |
-| 0 cards, 6 activity | 79 | 141 | 225 | 285 |
-| 1 card, 0 activity | 82 | 145 | 231 | 290 |
-| 1 card, 3 activity | 82 | 145 | 226 | 292 |
-| 1 card, 6 activity | 82 | 145 | 229 | 295 |
-| 4 cards, 0 activity | 94 | 159 | 244 | 308 |
-| 4 cards, 3 activity | 94 | 169 | 248 | 318 |
-| 4 cards, 6 activity | 93 | 158 | 248 | 319 |
-| 8 cards, 0 activity | 94 | 182 | 377 | 690 |
-| 8 cards, 3 activity | 120 | 289 | 311 | 615 |
-| 8 cards, 6 activity | 103 | 228 | 280 | 376 |
+| Config              | 80x24 | 120x32 | 160x40 | 188x45 |
+| ------------------- | ----: | -----: | -----: | -----: |
+| 0 cards, 0 activity |    78 |    141 |    224 |    286 |
+| 0 cards, 3 activity |    79 |    143 |    223 |    292 |
+| 0 cards, 6 activity |    79 |    141 |    225 |    285 |
+| 1 card, 0 activity  |    82 |    145 |    231 |    290 |
+| 1 card, 3 activity  |    82 |    145 |    226 |    292 |
+| 1 card, 6 activity  |    82 |    145 |    229 |    295 |
+| 4 cards, 0 activity |    94 |    159 |    244 |    308 |
+| 4 cards, 3 activity |    94 |    169 |    248 |    318 |
+| 4 cards, 6 activity |    93 |    158 |    248 |    319 |
+| 8 cards, 0 activity |    94 |    182 |    377 |    690 |
+| 8 cards, 3 activity |   120 |    289 |    311 |    615 |
+| 8 cards, 6 activity |   103 |    228 |    280 |    376 |
 
 **Key finding**: Viewport size is the dominant factor. Going from 80x24 to 188x45
 adds ~210 µs (3.6x) regardless of card count. The base cost (~222 µs at 160x40
@@ -36,11 +74,11 @@ Steady-state cost with 4 cards and 3 activity entries, measured on a persistent
 terminal (diff path, not cold start):
 
 | Viewport | Diff Frame |
-|----------|----------:|
-| 80x24 | 82 µs |
-| 120x32 | 184 µs |
-| 160x40 | 187 µs |
-| 188x45 | 208 µs |
+| -------- | ---------: |
+| 80x24    |      82 µs |
+| 120x32   |     184 µs |
+| 160x40   |     187 µs |
+| 188x45   |     208 µs |
 
 Diff frames are 15-25% cheaper than cold-start frames. The savings are modest
 because ratatui's double-buffering already handles most of the optimization
@@ -51,13 +89,13 @@ internally.
 Card count vs render time at 160x40, 3 activity entries per card:
 
 | Cards | Median (µs) |
-|------:|----------:|
-| 1 | 227 |
-| 2 | 233 |
-| 4 | 246 |
-| 8 | 274 |
-| 16 | 275 |
-| 32 | 275 |
+| ----: | ----------: |
+|     1 |         227 |
+|     2 |         233 |
+|     4 |         246 |
+|     8 |         274 |
+|    16 |         275 |
+|    32 |         275 |
 
 **Scaling is sub-linear** and plateaus at ~8 cards. Cards beyond the visible
 viewport are not rendered, so adding more cards has negligible cost. No O(n^2)
@@ -67,10 +105,10 @@ algorithms detected.
 
 Full cycle: `handle_key_event()` + `render()` at 160x40 with 4 cards:
 
-| Action | Median |
-|--------|-------:|
-| Character input | 268 µs (0.27 ms) |
-| Tab focus cycling | 247 µs (0.25 ms) |
+| Action              |           Median |
+| ------------------- | ---------------: |
+| Character input     | 268 µs (0.27 ms) |
+| Tab focus cycling   | 247 µs (0.25 ms) |
 | Scroll with 8 cards | 277 µs (0.28 ms) |
 
 **Responsiveness is excellent.** All interactions complete in under 0.3 ms,
@@ -78,10 +116,10 @@ well below the 16.6 ms budget for 60 fps. Not a bottleneck.
 
 ## 4. Text Processing
 
-| Function | Clean text | ANSI-heavy | With truncation |
-|----------|----------:|----------:|---------------:|
-| `sanitize_display_text` | 124 ns | 118 ns | 628 ns |
-| `sanitize_single_line` | 175 ns | 154 ns | n/a |
+| Function                | Clean text | ANSI-heavy | With truncation |
+| ----------------------- | ---------: | ---------: | --------------: |
+| `sanitize_display_text` |     124 ns |     118 ns |          628 ns |
+| `sanitize_single_line`  |     175 ns |     154 ns |             n/a |
 
 **Text processing is not a bottleneck.** Nanosecond-scale costs, ~1000x smaller
 than a single render frame. ANSI-heavy text is actually slightly faster than
@@ -91,14 +129,14 @@ clean text (likely due to early-exit branch prediction).
 
 ### Per-Frame Allocation Counts (Steady-State Diff Frames)
 
-| Config | Allocs | Bytes | Note |
-|--------|-------:|------:|------|
-| Empty (0 cards), 160x40 | 213 | 59 KB | Baseline |
-| 1 card, 160x40 | 272 | 69 KB | +59 allocs per card |
-| 4 cards, 160x40 | 450 | 98 KB | Typical workload |
-| 8 cards + 6 activity, 160x40 | 687 | 138 KB | Heavy workload |
-| 4 cards, 188x45 (4K) | 496 | 108 KB | Larger viewport |
-| 4 cards, 80x24 (minimal) | 361 | 67 KB | Smallest viewport |
+| Config                       | Allocs |  Bytes | Note                |
+| ---------------------------- | -----: | -----: | ------------------- |
+| Empty (0 cards), 160x40      |    213 |  59 KB | Baseline            |
+| 1 card, 160x40               |    272 |  69 KB | +59 allocs per card |
+| 4 cards, 160x40              |    450 |  98 KB | Typical workload    |
+| 8 cards + 6 activity, 160x40 |    687 | 138 KB | Heavy workload      |
+| 4 cards, 188x45 (4K)         |    496 | 108 KB | Larger viewport     |
+| 4 cards, 80x24 (minimal)     |    361 |  67 KB | Smallest viewport   |
 
 Cold start (frame 0) is 2-7x more expensive: e.g. empty dashboard allocates
 686 blocks / 401 KB on the first frame due to ViewCache population, theme
@@ -113,19 +151,20 @@ primary optimization target.
 Top allocation sources across 100 frames with 4 cards and 3 activity entries
 at 160x40 (total: 48,315 blocks, 12.6 MB):
 
-| # | Function | Total Bytes | Blocks | Per-Frame |
-|---|----------|----------:|-------:|----------:|
-| 1 | `render_tasks_grid` | 5,831 KB | 25,701 | 58 KB |
-| 2 | `render_draft_card_with_visibility` | 2,541 KB | 6,100 | 25 KB |
-| 3 | `render` (top-level) | 1,031 KB | 2,965 | 10 KB |
-| 4 | `build_control_box` | 342 KB | 4,500 | 3 KB |
-| 5 | `InlineAutocomplete::with_dependencies` | 267 KB | 4 | 3 KB |
-| 6 | `truncate_to_width` | 36 KB | 2,000 | 360 B |
-| 7 | `KeyMatcher::fmt` (keybinding display) | 22 KB | 1,400 | 217 B |
-| 8 | `render_filter_bar` | 12 KB | 900 | 117 B |
-| -- | **Ratatui Text/Line/Span conversions** | **1,064 KB** | **9,600** | **11 KB** |
+| #   | Function                                |  Total Bytes |    Blocks | Per-Frame |
+| --- | --------------------------------------- | -----------: | --------: | --------: |
+| 1   | `render_tasks_grid`                     |     5,831 KB |    25,701 |     58 KB |
+| 2   | `render_draft_card_with_visibility`     |     2,541 KB |     6,100 |     25 KB |
+| 3   | `render` (top-level)                    |     1,031 KB |     2,965 |     10 KB |
+| 4   | `build_control_box`                     |       342 KB |     4,500 |      3 KB |
+| 5   | `InlineAutocomplete::with_dependencies` |       267 KB |         4 |      3 KB |
+| 6   | `truncate_to_width`                     |        36 KB |     2,000 |     360 B |
+| 7   | `KeyMatcher::fmt` (keybinding display)  |        22 KB |     1,400 |     217 B |
+| 8   | `render_filter_bar`                     |        12 KB |       900 |     117 B |
+| --  | **Ratatui Text/Line/Span conversions**  | **1,064 KB** | **9,600** | **11 KB** |
 
 **DHAT summary**:
+
 - Total: 48,315 blocks / 12.6 MB over 100 frames (~483 allocs/frame, ~126 KB/frame)
 - Peak live heap: 1.25 MB (594 live blocks at peak)
 - End-of-run residual: 41 KB (76 blocks) — no significant leaks
@@ -177,39 +216,39 @@ with `just profile-tui-alloc` (steady-state diff frames).
 
 ### Implemented Optimizations
 
-| # | Optimization | Scope |
-|---|-------------|-------|
-| 1 | **Event batching** — drain pending `rx_ui` / `rx_ev` events before rendering | `dashboard_loop.rs` |
-| 2 | **Single-pass `process_pending_task_events()`** — lock each mutex once, not twice | `dashboard_model.rs` |
-| 3 | **`Cow<str>` for `truncate_to_width()`** — borrow when text fits, allocate only on truncation | `dashboard_view.rs` |
-| 4 | **`Cow<str>` for text_utils** — fast-path `strip_problematic_sequences()` and `strip_common_prefixes()` | `text_utils.rs` |
-| 5 | **Footer cache** — skip rebuild when `(focus_element, modal_state)` unchanged | `dashboard_model.rs` |
-| 6 | **Format hero card once** — pre-compute `format_activity_row()`, reuse for height + render | `agent_session_view.rs` |
-| 7 | **Border/space string cache in ViewCache** — `ensure_strings()` + `get_border()`/`get_spaces()` | `mod.rs`, `dashboard_view.rs` |
-| 9 | **Remove no-op `update_active_task_activities()`** — skip per-tick mutex lock storm | `dashboard_model.rs` |
-| 10 | **Move `check_background_loading()` to tick-only** — skip 5 `try_recv()` per keystroke | `dashboard_model.rs` |
+| #   | Optimization                                                                                            | Scope                         |
+| --- | ------------------------------------------------------------------------------------------------------- | ----------------------------- |
+| 1   | **Event batching** — drain pending `rx_ui` / `rx_ev` events before rendering                            | `dashboard_loop.rs`           |
+| 2   | **Single-pass `process_pending_task_events()`** — lock each mutex once, not twice                       | `dashboard_model.rs`          |
+| 3   | **`Cow<str>` for `truncate_to_width()`** — borrow when text fits, allocate only on truncation           | `dashboard_view.rs`           |
+| 4   | **`Cow<str>` for text_utils** — fast-path `strip_problematic_sequences()` and `strip_common_prefixes()` | `text_utils.rs`               |
+| 5   | **Footer cache** — skip rebuild when `(focus_element, modal_state)` unchanged                           | `dashboard_model.rs`          |
+| 6   | **Format hero card once** — pre-compute `format_activity_row()`, reuse for height + render              | `agent_session_view.rs`       |
+| 7   | **Border/space string cache in ViewCache** — `ensure_strings()` + `get_border()`/`get_spaces()`         | `mod.rs`, `dashboard_view.rs` |
+| 9   | **Remove no-op `update_active_task_activities()`** — skip per-tick mutex lock storm                     | `dashboard_model.rs`          |
+| 10  | **Move `check_background_loading()` to tick-only** — skip 5 `try_recv()` per keystroke                  | `dashboard_model.rs`          |
 
 Opt 8 (single geometry pass) was skipped — `compute_task_grid_geometry()` is
 pure arithmetic with zero allocations; cost/benefit didn't justify the complexity.
 
 ### Per-Frame Allocation Counts: Before vs After
 
-| Config | Before Allocs | After Allocs | Delta |
-|--------|------:|------:|-------|
-| Empty (0 cards), 160x40 | 213 | 203 | **-10 (-4.7%)** |
-| 1 card, 160x40 | 272 | 251 | **-21 (-7.7%)** |
-| 4 cards, 160x40 | 450 | 396 | **-54 (-12.0%)** |
-| 8 cards, 160x40 | 687 | 589 | **-98 (-14.3%)** |
-| 4 cards, 188x45 (4K) | 496 | 396 | **-100 (-20.2%)** |
-| 4 cards, 80x24 (minimal) | 361 | 347 | **-14 (-3.9%)** |
+| Config                   | Before Allocs | After Allocs | Delta             |
+| ------------------------ | ------------: | -----------: | ----------------- |
+| Empty (0 cards), 160x40  |           213 |          203 | **-10 (-4.7%)**   |
+| 1 card, 160x40           |           272 |          251 | **-21 (-7.7%)**   |
+| 4 cards, 160x40          |           450 |          396 | **-54 (-12.0%)**  |
+| 8 cards, 160x40          |           687 |          589 | **-98 (-14.3%)**  |
+| 4 cards, 188x45 (4K)     |           496 |          396 | **-100 (-20.2%)** |
+| 4 cards, 80x24 (minimal) |           361 |          347 | **-14 (-3.9%)**   |
 
 ### Cold Start Allocation Counts
 
-| Config | Before | After | Delta |
-|--------|------:|------:|-------|
-| Empty, 160x40 | 686 | 692 | +6 (+0.9%) — within noise |
-| 4 cards, 160x40 | N/A | 418 | — |
-| 8 cards, 160x40 | N/A | 612 | — |
+| Config          | Before | After | Delta                     |
+| --------------- | -----: | ----: | ------------------------- |
+| Empty, 160x40   |    686 |   692 | +6 (+0.9%) — within noise |
+| 4 cards, 160x40 |    N/A |   418 | —                         |
+| 8 cards, 160x40 |    N/A |   612 | —                         |
 
 ### Event Loop Improvements (Not Captured by Allocation Counter)
 
