@@ -866,6 +866,86 @@ fs-snapshots = "zfs"
         unsafe { std::env::remove_var("AH_FS_SNAPSHOTS") };
     }
 
+    /// Verifies that `[general].multiplexer` written by `ah onboard` is
+    /// correctly hoisted to root level and populates `TuiConfig.multiplexer`.
+    ///
+    /// This is a regression test for the bug where the onboarding wizard
+    /// wrote `multiplexer` under a `[general]` TOML section, but the config
+    /// system only understood root-level keys — resulting in the configured
+    /// multiplexer being silently ignored.
+    #[test]
+    #[serial]
+    fn test_general_section_multiplexer_loaded_into_tui_config() {
+        use std::fs;
+        use tempfile::TempDir;
+
+        let temp_dir = TempDir::new().unwrap();
+
+        // Simulate a config file written by `ah onboard`.
+        let user_config = r#"
+ui = "tui"
+
+[general]
+multiplexer = "zellij"
+"#;
+        let user_path = temp_dir.path().join("user-config.toml");
+        fs::write(&user_path, user_config).unwrap();
+
+        let mock_paths = config_core::paths::Paths {
+            system: Default::default(),
+            user: user_path,
+            repo: None,
+            repo_user: None,
+            cli_config: None,
+        };
+
+        let resolved = load_all(&mock_paths, None).unwrap();
+        let config: Config = serde_json::from_value(resolved.json).unwrap();
+
+        assert_eq!(
+            config.tui.multiplexer.as_deref(),
+            Some("zellij"),
+            "[general].multiplexer should be hoisted and loaded into TuiConfig"
+        );
+    }
+
+    /// Verifies that a root-level `multiplexer` key takes precedence over one
+    /// placed under `[general]` (in case both exist in the same file).
+    #[test]
+    #[serial]
+    fn test_root_multiplexer_overrides_general_section() {
+        use std::fs;
+        use tempfile::TempDir;
+
+        let temp_dir = TempDir::new().unwrap();
+
+        let user_config = r#"
+multiplexer = "tmux"
+
+[general]
+multiplexer = "zellij"
+"#;
+        let user_path = temp_dir.path().join("user-config.toml");
+        fs::write(&user_path, user_config).unwrap();
+
+        let mock_paths = config_core::paths::Paths {
+            system: Default::default(),
+            user: user_path,
+            repo: None,
+            repo_user: None,
+            cli_config: None,
+        };
+
+        let resolved = load_all(&mock_paths, None).unwrap();
+        let config: Config = serde_json::from_value(resolved.json).unwrap();
+
+        assert_eq!(
+            config.tui.multiplexer.as_deref(),
+            Some("tmux"),
+            "root-level multiplexer should take precedence over [general]"
+        );
+    }
+
     /// Tests partial CLI overrides preserve non-overridden config values.
     #[test]
     #[serial]

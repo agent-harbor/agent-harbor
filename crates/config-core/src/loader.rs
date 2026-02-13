@@ -60,8 +60,46 @@ pub fn read_layer_from_file(path: &Path, scope: crate::Scope) -> Result<Layer> {
     let content =
         std::fs::read_to_string(path).with_context(|| format!("reading config file {:?}", path))?;
 
-    let json = parse_toml_to_json(&content)?;
+    let mut json = parse_toml_to_json(&content)?;
+    flatten_general_section(&mut json);
     validate_against_schema(&json)?;
 
     Ok(Layer { scope, json })
+}
+
+/// Hoist keys from the `[general]` TOML section to the root level.
+///
+/// The onboarding wizard (`ah onboard`) and the TUI settings dialog persist
+/// several user-facing options under a `[general]` table in the TOML config
+/// file (e.g. `[general].multiplexer`, `[general].agents`).  The config
+/// system, however, expects these keys as **root-level** properties — the
+/// `Config` struct uses `#[serde(flatten)]` and has no `general` field.
+///
+/// This function bridges the gap: any key found inside `general` is promoted
+/// to the root level, unless a key with the same name already exists there
+/// (root-level keys take precedence).  The `general` object itself is then
+/// removed so it does not trip the schema validator.
+pub fn flatten_general_section(json: &mut J) {
+    let general = match json.as_object_mut().and_then(|o| o.remove("general")) {
+        Some(g) => g,
+        None => return,
+    };
+
+    let general_obj = match general {
+        J::Object(map) => map,
+        other => {
+            // `general` is not a table — put it back unchanged so the schema
+            // validator can report the problem.
+            json.as_object_mut()
+                .expect("json is an object")
+                .insert("general".to_string(), other);
+            return;
+        }
+    };
+
+    let root = json.as_object_mut().expect("json is an object");
+    for (key, value) in general_obj {
+        // Root-level keys take precedence over [general] keys.
+        root.entry(&key).or_insert(value);
+    }
 }

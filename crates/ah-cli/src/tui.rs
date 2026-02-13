@@ -429,6 +429,37 @@ impl TuiArgs {
         }
     }
 
+    /// Resolve whether auto-detection mode is active, considering both the
+    /// CLI `--multiplexer` flag and the config file's `multiplexer` preference.
+    ///
+    /// Returns `true` when the resolution should rely on environment detection
+    /// (auto mode), and `false` when a concrete multiplexer has been selected
+    /// either via the CLI flag or the config file.
+    ///
+    /// Resolution order:
+    /// 1. Explicit CLI flag (not `Auto`) → explicit mode.
+    /// 2. Config `multiplexer` value (not "auto") → explicit mode.
+    /// 3. Otherwise → auto-detection mode.
+    fn is_auto_mode(&self, tui_config: &TuiConfig) -> bool {
+        // An explicit CLI flag always takes us out of auto mode
+        if let Some(ref m) = self.multiplexer {
+            if !m.is_auto() {
+                return false;
+            }
+        }
+
+        // CLI is absent or Auto: check config for a concrete preference.
+        // `ValueEnum::from_str` handles case-insensitive parsing of the config
+        // string into a `TerminalMultiplexer` variant.
+        let has_config_preference = tui_config
+            .multiplexer
+            .as_ref()
+            .and_then(|s| TerminalMultiplexer::from_str(s, true).ok())
+            .is_some_and(|m| !m.is_auto());
+
+        !has_config_preference
+    }
+
     /// Run the main TUI command with multiplexer session management
     async fn run_with_multiplexer(
         &self,
@@ -446,9 +477,20 @@ impl TuiArgs {
         // Determine which multiplexer to use based on terminal environment detection
         let multiplexer_choice = determine_multiplexer_choice(&terminal_envs);
 
-        // Treat both `None` (flag omitted) and `Some(Auto)` (explicit --multiplexer auto)
-        // as auto-detection mode.
-        let is_auto = self.multiplexer.as_ref().is_none_or(|m| m.is_auto());
+        // Resolve auto-detection mode: the CLI flag, the config file's
+        // `multiplexer` preference, and finally environment detection.  When
+        // the config carries a concrete multiplexer value (not "auto"), that
+        // preference takes priority over environment detection and the flow
+        // behaves as if the user had passed the flag explicitly.
+        let is_auto = self.is_auto_mode(&tui_config);
+
+        // Log when a config preference is overriding auto-detection.
+        if !is_auto && self.multiplexer.as_ref().is_none_or(|m| m.is_auto()) {
+            tracing::info!(
+                configured_multiplexer = tui_config.multiplexer.as_deref().unwrap_or("?"),
+                "Config specifies multiplexer preference, overriding auto-detection"
+            );
+        }
 
         match (is_auto, multiplexer_choice) {
             // Auto mode: detect terminal environment and choose appropriate action
@@ -500,7 +542,8 @@ impl TuiArgs {
                 )
                 .await
             }
-            // Explicit multiplexer type specified - always create/manage session
+            // Explicit multiplexer type specified (via CLI flag or config
+            // preference) — always create/manage a multiplexer session.
             (false, _) => {
                 let multiplexer = self.create_multiplexer(&tui_config)?;
                 self.create_and_enter_multiplexer_session(
@@ -1167,5 +1210,132 @@ mod tests {
             !cmd.contains("--multiplexer"),
             "multiplexer must never appear in the dashboard command"
         );
+    }
+
+    // -- is_auto_mode tests ---------------------------------------------------
+
+    /// When no CLI flag and no config preference, auto-detection is active.
+    #[test]
+    fn test_is_auto_mode_no_cli_no_config() {
+        let args = make_tui_args(None, None, None, None);
+        let config = TuiConfig::default();
+        assert!(
+            args.is_auto_mode(&config),
+            "should be auto when nothing is configured"
+        );
+    }
+
+    /// Explicit `--multiplexer auto` with no config preference stays in auto mode.
+    #[test]
+    fn test_is_auto_mode_auto_cli_no_config() {
+        let args = make_tui_args(None, None, None, Some(TerminalMultiplexer::Auto));
+        let config = TuiConfig::default();
+        assert!(
+            args.is_auto_mode(&config),
+            "explicit Auto should behave like omitted flag"
+        );
+    }
+
+    /// When CLI is auto but config specifies a concrete multiplexer, auto mode
+    /// is disabled in favour of the configured preference.
+    #[test]
+    fn test_is_auto_mode_auto_cli_config_tmux() {
+        let args = make_tui_args(None, None, None, Some(TerminalMultiplexer::Auto));
+        let config = TuiConfig {
+            multiplexer: Some("tmux".to_string()),
+            ..TuiConfig::default()
+        };
+        assert!(
+            !args.is_auto_mode(&config),
+            "config 'tmux' should override auto-detection"
+        );
+    }
+
+    /// Config value "auto" does not override auto-detection.
+    #[test]
+    fn test_is_auto_mode_auto_cli_config_auto() {
+        let args = make_tui_args(None, None, None, Some(TerminalMultiplexer::Auto));
+        let config = TuiConfig {
+            multiplexer: Some("auto".to_string()),
+            ..TuiConfig::default()
+        };
+        assert!(
+            args.is_auto_mode(&config),
+            "config 'auto' should not override auto-detection"
+        );
+    }
+
+    /// An explicit CLI flag always wins, regardless of config.
+    #[test]
+    fn test_is_auto_mode_explicit_cli_overrides_config() {
+        let args = make_tui_args(None, None, None, Some(TerminalMultiplexer::Tmux));
+        let config = TuiConfig {
+            multiplexer: Some("zellij".to_string()),
+            ..TuiConfig::default()
+        };
+        assert!(
+            !args.is_auto_mode(&config),
+            "explicit CLI flag should not be auto regardless of config"
+        );
+    }
+
+    /// No CLI flag but config specifies zellij: auto mode disabled.
+    #[test]
+    fn test_is_auto_mode_no_cli_config_zellij() {
+        let args = make_tui_args(None, None, None, None);
+        let config = TuiConfig {
+            multiplexer: Some("zellij".to_string()),
+            ..TuiConfig::default()
+        };
+        assert!(
+            !args.is_auto_mode(&config),
+            "config 'zellij' should override auto-detection when CLI is omitted"
+        );
+    }
+
+    /// No CLI flag but config specifies screen: auto mode disabled.
+    #[test]
+    fn test_is_auto_mode_no_cli_config_screen() {
+        let args = make_tui_args(None, None, None, None);
+        let config = TuiConfig {
+            multiplexer: Some("screen".to_string()),
+            ..TuiConfig::default()
+        };
+        assert!(
+            !args.is_auto_mode(&config),
+            "config 'screen' should override auto-detection when CLI is omitted"
+        );
+    }
+
+    /// Unrecognized config value falls through to auto-detection.
+    #[test]
+    fn test_is_auto_mode_config_unrecognized_value() {
+        let args = make_tui_args(None, None, None, None);
+        let config = TuiConfig {
+            multiplexer: Some("unknown-mux".to_string()),
+            ..TuiConfig::default()
+        };
+        assert!(
+            args.is_auto_mode(&config),
+            "unrecognized config value should fall through to auto-detection"
+        );
+    }
+
+    /// Config value is case-insensitive (e.g. "Tmux" or "TMUX" should work).
+    #[test]
+    fn test_is_auto_mode_config_case_insensitive() {
+        let args = make_tui_args(None, None, None, None);
+
+        for value in &["Tmux", "TMUX", "tMuX", "Zellij", "SCREEN"] {
+            let config = TuiConfig {
+                multiplexer: Some(value.to_string()),
+                ..TuiConfig::default()
+            };
+            assert!(
+                !args.is_auto_mode(&config),
+                "config value '{}' should be recognised (case-insensitive)",
+                value
+            );
+        }
     }
 }
