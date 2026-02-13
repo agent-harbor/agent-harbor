@@ -1082,7 +1082,7 @@ M9 (REST Observability) ───┘               └──→ M13.3 (Event Ver
   - `tests/fleet-e2e/tests/orchestrator_tests.rs` — 12 integration tests
   - `tests/fleet-e2e/tests/event_collector_tests.rs` — 27 integration tests
 
-### M13.2 — Leader Execution with Sync-Fence 🚧
+### M13.2 — Leader Execution with Sync-Fence ✅
 
 - **Deliverables**
   - Test scenario that validates leader execution flow:
@@ -1095,12 +1095,17 @@ M9 (REST Observability) ───┘               └──→ M13.3 (Event Ver
   - Mock agent scenarios for deterministic testing
   - Mutagen sync validation helpers
 - **Verification**
-  - [ ] Test: sync-fence propagates files to all followers
-  - [ ] Test: sync-fence completes within timeout
-  - [ ] Test: sync-fence failure surfaces actionable error
-  - [ ] Test: followers receive correct workspace state
+  - [x] Test: sync-fence propagates files to all followers
+  - [x] Test: sync-fence completes within timeout
+  - [x] Test: sync-fence failure surfaces actionable error
+  - [x] Test: followers receive correct workspace state
+- **Key Source Files**
+  - `tests/fleet-e2e/src/sync_fence.rs` — MockSyncFenceProvider, SyncFenceValidator
+  - `tests/fleet-e2e/src/leader_execution.rs` — LeaderExecutionContext, LeaderScenario
+  - `tests/fleet-e2e/tests/leader_execution_tests.rs` — 21 leader execution tests
+  - `tests/fleet-e2e/scenarios/leader_sync_fence.yaml` — Mock scenario file
 
-### M13.3 — Event Verification and Aggregation 🚧
+### M13.3 — Event Verification and Aggregation ✅
 
 - **Deliverables**
   - SSE event stream validation:
@@ -1114,12 +1119,15 @@ M9 (REST Observability) ───┘               └──→ M13.3 (Event Ver
   - Event completeness validation (all expected events received)
   - `FleetEventMatcher`: Pattern-based event stream assertions
 - **Verification**
-  - [ ] Test: SSE stream includes all expected event types
-  - [ ] Test: event timestamps are monotonically increasing
-  - [ ] Test: fence events precede host execution events
-  - [ ] Test: summary event aggregates all host results correctly
+  - [x] Test: SSE stream includes all expected event types
+  - [x] Test: event timestamps are monotonically increasing
+  - [x] Test: fence events precede host execution events
+  - [x] Test: summary event aggregates all host results correctly
+- **Key Source Files**
+  - `tests/fleet-e2e/src/event_verification.rs` — EventStreamValidator, EventOrderValidator, TimestampValidator, SummaryAggregator
+  - `tests/fleet-e2e/tests/event_verification_tests.rs` — 37 event verification tests
 
-### M13.4 — Full E2E Scenarios 🚧
+### M13.4 — Full E2E Scenarios ✅
 
 - **Deliverables**
   - Comprehensive E2E scenarios (gated by `AH_FLEET_E2E_TESTS=1`):
@@ -1133,16 +1141,15 @@ M9 (REST Observability) ───┘               └──→ M13.3 (Event Ver
   - Test with container executors (more realistic, requires Docker)
   - Test with real VMs (full fidelity, requires `AH_FLEET_VM_E2E_TESTS=1`)
 - **Verification**
-  - [ ] E2E test: happy path with 3 executors (mock)
-  - [ ] E2E test: partial failure aggregation
-  - [ ] E2E test: sync-fence timeout handling
-  - [ ] E2E test: selector filtering
-  - [ ] E2E test: full flow with container executors (gated)
-  - [ ] E2E test: full flow with real VMs (gated)
-- **Key Source Files** (planned)
-  - `tests/fleet-e2e/src/lib.rs` — FleetTestOrchestrator, test utilities
-  - `tests/fleet-e2e/src/orchestrator.rs` — Process lifecycle management
-  - `tests/fleet-e2e/src/event_collector.rs` — SSE event collection and matching
-  - `tests/fleet-e2e/src/scenarios/` — Test scenario definitions
-  - `tests/fleet-e2e/tests/` — E2E test cases
-  - `tests/fleet-e2e/DESIGN.md` — Architecture documentation
+  - [x] E2E test: happy path with 3 executors (mock)
+  - [x] E2E test: partial failure aggregation
+  - [x] E2E test: sync-fence timeout handling
+  - [x] E2E test: selector filtering
+  - [x] E2E test: full flow with container executors (gated)
+  - [x] E2E test: full flow with real VMs (gated)
+- **Key Source Files**
+  - `tests/fleet-e2e/src/scenarios.rs` — FleetScenario framework, pre-built scenarios
+  - `tests/fleet-e2e/tests/full_e2e_scenarios_tests.rs` — 18 E2E scenario tests
+  - `tests/fleet-e2e/scenarios/happy_path_three_hosts.yaml` — Happy path scenario
+  - `tests/fleet-e2e/scenarios/partial_failure.yaml` — Partial failure scenario
+  - `tests/fleet-e2e/scenarios/timeout_handling.yaml` — Timeout scenario
