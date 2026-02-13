@@ -1387,19 +1387,25 @@ controlling TTY is available for tmux.",
             anyhow::bail!("tmux bind-key failed for TripleClick1Pane");
         }
 
-        // MouseDragEnd1Pane: copy selection and exit copy-mode in one step.
+        // MouseDragEnd1Pane: copy selection to paste buffer, keep highlight visible.
         //
         // When the user finishes a drag-select, we want the selected text to be copied
-        // to the tmux paste buffer AND copy-mode to exit cleanly. This avoids the
-        // previous bug (DS-089/DS-161) where `copy-selection` kept copy-mode alive but
-        // cleared the visual highlight, trapping the user in an invisible copy-mode
-        // that required pressing Enter to escape.
+        // to the tmux paste buffer while keeping the visual highlight visible so the
+        // user can see what they selected. `copy-selection-no-clear` achieves this by:
+        //   1. Copying the selected text to the tmux paste buffer.
+        //   2. Keeping copy-mode active so the highlight stays on screen.
+        //   3. NOT clearing the visual selection overlay.
         //
-        // `copy-selection-and-cancel` copies the selection to the paste buffer and
-        // immediately exits copy-mode, returning the user to normal pane interaction.
-        // The selected text remains available for paste via tmux's paste-buffer.
+        // The user exits copy-mode manually (q, Escape, or Enter) when done reviewing.
+        // This is preferable to `copy-selection-and-cancel` which immediately exits
+        // copy-mode and makes the highlight disappear — confusing in alternate-screen
+        // panes (like agent session viewers) where there's no scrollback to re-anchor.
         //
-        // Ref: tmux(1) — COPY MODE section, `copy-selection-and-cancel` command
+        // History: DS-089/DS-161 used `copy-selection` (without -no-clear or -and-cancel)
+        // which cleared the highlight but stayed in copy-mode, trapping users in an
+        // invisible mode. `copy-selection-no-clear` avoids both failure modes.
+        //
+        // Ref: tmux(1) — COPY MODE section, `copy-selection-no-clear` command
         for table in &["copy-mode", "copy-mode-vi"] {
             let status = ah_mux::tmux::tmux_command()
                 .args([
@@ -1409,7 +1415,7 @@ controlling TTY is available for tmux.",
                     "MouseDragEnd1Pane",
                     "send-keys",
                     "-X",
-                    "copy-selection-and-cancel",
+                    "copy-selection-no-clear",
                 ])
                 .status()
                 .with_context(|| format!("Failed to bind tmux MouseDragEnd1Pane in {table}"))?;
@@ -2047,19 +2053,19 @@ printf '%s\n' "$*" >> "$FAKE_TMUX_LOG_FILE"
             "expected WheelDownPane to send C-Down for alternate-screen panes (log: {log_hint})"
         );
 
-        // MouseDragEnd1Pane: copy selection and exit copy-mode (copy-selection-and-cancel).
-        // Fixes DS-089/DS-161: prevents user from getting stuck in invisible copy-mode.
+        // MouseDragEnd1Pane: copy selection, keep highlight visible (copy-selection-no-clear).
+        // The highlight persists so the user can see what was selected. Press q/Escape to exit.
         assert!(
             tmux_log.contains(
-                "bind-key -T copy-mode MouseDragEnd1Pane send-keys -X copy-selection-and-cancel"
+                "bind-key -T copy-mode MouseDragEnd1Pane send-keys -X copy-selection-no-clear"
             ),
-            "expected MouseDragEnd1Pane in copy-mode to use copy-selection-and-cancel (log: {log_hint})"
+            "expected MouseDragEnd1Pane in copy-mode to use copy-selection-no-clear (log: {log_hint})"
         );
         assert!(
             tmux_log.contains(
-                "bind-key -T copy-mode-vi MouseDragEnd1Pane send-keys -X copy-selection-and-cancel"
+                "bind-key -T copy-mode-vi MouseDragEnd1Pane send-keys -X copy-selection-no-clear"
             ),
-            "expected MouseDragEnd1Pane in copy-mode-vi to use copy-selection-and-cancel (log: {log_hint})"
+            "expected MouseDragEnd1Pane in copy-mode-vi to use copy-selection-no-clear (log: {log_hint})"
         );
 
         let _ = std::fs::remove_dir_all(&fake_tmux_dir);

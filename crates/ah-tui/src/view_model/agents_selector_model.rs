@@ -8778,8 +8778,14 @@ impl ViewModel {
                 // Just close the settings dialog without saving
                 let _ = self.handle_dismiss_overlay();
             }
+            MouseAction::EditFilter(filter) => {
+                // Click on an individual filter button in the filter bar.
+                let new_focus = DashboardFocusState::Filter(filter);
+                self.close_autocomplete_if_leaving_textarea(new_focus);
+                self.change_focus(new_focus);
+            }
             _ => {
-                // TODO: Handle other mouse actions like ActivateGoButton, StopTask, EditFilter, Footer
+                // TODO: Handle other mouse actions like ActivateGoButton, StopTask, Footer
             }
         }
         self.needs_redraw = true;

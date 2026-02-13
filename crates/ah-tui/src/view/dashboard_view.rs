@@ -1412,10 +1412,17 @@ fn render_arena_side(
         height: 1,
     };
     let agent_label = side.agent.display_name();
-    let latest = side.recent_output.last().cloned().unwrap_or_else(|| "…".to_string());
-    let show_output_inline = inner.height <= 1;
-    let left_text = if show_output_inline {
-        format!("{}: {}", agent_label, latest)
+    let show_metrics_inline = inner.height <= 1;
+    let left_text = if show_metrics_inline {
+        // Compact metrics inline when the arena side pane is too short for a
+        // separate metrics row. Shows "AgentName | 1m23s 0in 123out" instead
+        // of the last log line, because token counts are more informative than
+        // a truncated output snippet.
+        let now = chrono::Utc::now();
+        let elapsed_str = side.elapsed(now).map(format_elapsed).unwrap_or_else(|| "—".to_string());
+        let in_tokens = format_tokens(side.estimated_input_tokens);
+        let out_tokens = format_tokens(side.estimated_output_tokens);
+        format!("{} | {} {}in {}out", agent_label, elapsed_str, in_tokens, out_tokens)
     } else {
         agent_label
     };
@@ -1655,6 +1662,39 @@ fn render_filter_bar(
 
     frame.render_widget(Paragraph::new(Text::from(lines)), area);
 
+    // Register individual hit zones for each filter button so they're clickable
+    // independently. The filter buttons sit on the main content line (line1_spans),
+    // which is the first rendered line when DRAW_FILTER_CAPS is false, or the second
+    // line (after the top cap) when true.
+    let filter_line_y = if DRAW_FILTER_CAPS {
+        area.y + if DRAW_CAP_PADDING { 2 } else { 1 }
+    } else {
+        area.y + if DRAW_CAP_PADDING { 1 } else { 0 }
+    };
+
+    // Filters are right-aligned. The layout ends with: ┤repo│status│creator├──
+    // Working backwards from the right edge:
+    //   "──" (2) + "├" (1) + creator_w + "│" (1) + status_w + "│" (1) + repo_w + "┤" (1)
+    // So repo starts at: area.right() - 2 - 1 - creator_w - 1 - status_w - 1 - repo_w
+    let right_edge = area.x + area.width;
+    let creator_x = right_edge - 2 - 1 - creator_w as u16;
+    let status_x = creator_x - 1 - status_w as u16;
+    let repo_x = status_x - 1 - repo_w as u16;
+
+    hit_registry.register(
+        Rect::new(repo_x, filter_line_y, repo_w as u16, 1),
+        MouseAction::EditFilter(FilterControl::Repository),
+    );
+    hit_registry.register(
+        Rect::new(status_x, filter_line_y, status_w as u16, 1),
+        MouseAction::EditFilter(FilterControl::Status),
+    );
+    hit_registry.register(
+        Rect::new(creator_x, filter_line_y, creator_w as u16, 1),
+        MouseAction::EditFilter(FilterControl::Creator),
+    );
+
+    // Register the rest of the filter bar area for general focus (clicking the label area).
     hit_registry.register(area, MouseAction::SelectFilterBarLine);
 }
 

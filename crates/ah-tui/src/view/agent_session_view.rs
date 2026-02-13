@@ -242,7 +242,10 @@ impl Renderable for ContentArea {
             let content_x = area.x + 2;
             let max_content_width = area.width.saturating_sub(4); // borders and padding
 
-            // Render content differently based on whether we have spans or plain text
+            // Render content differently based on whether we have spans or plain text.
+            // All paths use unicode display width to correctly handle CJK double-width
+            // characters and emoji. Byte-index slicing is avoided to prevent panics on
+            // multi-byte UTF-8 boundaries.
             let content_len = if line.has_spans() {
                 // Multi-span mode: render each span with its own style
                 let mut x_offset: u16 = 0;
@@ -250,37 +253,58 @@ impl Renderable for ContentArea {
                     let style =
                         span_style.unwrap_or_else(|| Style::default().fg(theme.text).bg(theme.bg));
                     for ch in span_text.chars() {
-                        if x_offset >= max_content_width {
+                        let ch_width =
+                            unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0) as u16;
+                        if x_offset + ch_width > max_content_width {
                             break;
                         }
                         if let Some(cell) = frame.buffer_mut().cell_mut((content_x + x_offset, y)) {
                             cell.set_char(ch);
                             cell.set_style(style);
                         }
-                        x_offset += 1;
+                        x_offset += ch_width;
                     }
                 }
                 x_offset as usize
             } else {
-                // Single-style mode: render plain text with optional style
-                let truncated = if line.text.len() > max_content_width as usize {
-                    format!(
-                        "{}...",
-                        &line.text[..max_content_width.saturating_sub(3) as usize]
-                    )
+                // Single-style mode: render plain text with optional style.
+                // Truncate by display width to avoid slicing inside multi-byte chars.
+                let max_w = max_content_width as usize;
+                let text_width = unicode_width::UnicodeWidthStr::width(line.text.as_str());
+                let truncated: String = if text_width > max_w {
+                    let target = max_w.saturating_sub(3);
+                    let mut w = 0usize;
+                    let mut result = String::with_capacity(target + 3);
+                    for ch in line.text.chars() {
+                        let ch_w = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+                        if w + ch_w > target {
+                            break;
+                        }
+                        result.push(ch);
+                        w += ch_w;
+                    }
+                    result.push_str("...");
+                    result
                 } else {
                     line.text.clone()
                 };
 
                 let line_style =
                     line.style.unwrap_or_else(|| Style::default().fg(theme.text).bg(theme.bg));
-                for (idx, ch) in truncated.chars().enumerate() {
-                    if let Some(cell) = frame.buffer_mut().cell_mut((content_x + idx as u16, y)) {
+                let mut x_offset: u16 = 0;
+                for ch in truncated.chars() {
+                    let ch_width =
+                        unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0) as u16;
+                    if x_offset + ch_width > max_content_width {
+                        break;
+                    }
+                    if let Some(cell) = frame.buffer_mut().cell_mut((content_x + x_offset, y)) {
                         cell.set_char(ch);
                         cell.set_style(line_style);
                     }
+                    x_offset += ch_width;
                 }
-                truncated.len()
+                x_offset as usize
             };
 
             // Fill remaining space
@@ -645,7 +669,11 @@ fn format_activity_row(row: &AgentActivityRow, theme: &Theme, _dimmed: bool) -> 
                 focused_segment: None,
             },
             content_area: ContentArea {
-                lines: vec![ContentLine::plain(thought.clone())],
+                // Split on newlines so each line maps to its own terminal row.
+                // Previously the single-ContentLine path stored `\n` chars in cells,
+                // which only appeared as line breaks in the test-backend snapshot but
+                // was visually broken on real terminals.
+                lines: thought.split('\n').map(ContentLine::plain).collect(),
             },
         },
         AgentActivityRow::AgentEdit {
@@ -784,7 +812,8 @@ fn format_activity_row(row: &AgentActivityRow, theme: &Theme, _dimmed: bool) -> 
                     focused_segment: None,
                 },
                 content_area: ContentArea {
-                    lines: vec![ContentLine::plain(display_content)],
+                    // Split on newlines so each line maps to its own terminal row.
+                    lines: display_content.split('\n').map(ContentLine::plain).collect(),
                 },
             }
         }

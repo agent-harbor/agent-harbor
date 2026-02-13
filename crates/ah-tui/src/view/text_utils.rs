@@ -37,10 +37,10 @@
 /// let with_control = "Hello\x07World";
 /// assert_eq!(sanitize_display_text(with_control, None), "HelloWorld");
 ///
-/// // Truncate long lines
+/// // Truncate long lines by display width
 /// let long = "a".repeat(200);
 /// let result = sanitize_display_text(&long, Some(50));
-/// assert!(result.len() <= 53); // 50 + "..."
+/// assert!(unicode_width::UnicodeWidthStr::width(result.as_str()) <= 53); // 50 + "..."
 /// ```
 pub fn sanitize_display_text(text: &str, max_length: Option<usize>) -> String {
     // First pass: strip ANSI escape sequences and control characters
@@ -219,22 +219,28 @@ fn strip_problematic_sequences(text: &str) -> String {
     strip_common_prefixes(&result)
 }
 
-/// Truncate text to a maximum length with ellipsis
+/// Truncate text to a maximum display width with ellipsis.
 ///
-/// If the text exceeds max_length, it will be truncated and "..." will be appended.
-/// The total length will be at most max_length + 3.
+/// If the text's display width exceeds `max_width`, it will be truncated and "..."
+/// will be appended. The total display width will be at most `max_width` + 3.
 ///
-/// This function is unicode-aware and won't break in the middle of multi-byte characters.
-fn truncate_with_ellipsis(text: &str, max_length: usize) -> String {
-    if text.chars().count() <= max_length {
+/// This function uses unicode display width (not char count) so CJK double-width
+/// characters and emoji are measured correctly and won't overflow containers.
+fn truncate_with_ellipsis(text: &str, max_width: usize) -> String {
+    use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+
+    if text.width() <= max_width {
         text.to_string()
     } else {
-        let mut result = String::with_capacity(max_length + 3);
-        for (i, ch) in text.chars().enumerate() {
-            if i >= max_length {
+        let mut result = String::with_capacity(max_width + 3);
+        let mut w = 0usize;
+        for ch in text.chars() {
+            let ch_w = ch.width().unwrap_or(0);
+            if w + ch_w > max_width {
                 break;
             }
             result.push(ch);
+            w += ch_w;
         }
         result.push_str("...");
         result
