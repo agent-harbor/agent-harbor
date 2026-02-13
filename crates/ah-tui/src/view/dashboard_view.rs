@@ -1642,7 +1642,13 @@ fn render_filter_bar(
     // After this, get_border()/get_spaces() are zero-alloc lookups.
     let space_between = sep_width.saturating_sub(2);
     cache.ensure_strings(
-        &[label_text.len(), repo_w, status_w, creator_w, sep_width.saturating_sub(2)],
+        &[
+            label_text.len(),
+            repo_w,
+            status_w,
+            creator_w,
+            sep_width.saturating_sub(2),
+        ],
         &[space_between],
     );
 

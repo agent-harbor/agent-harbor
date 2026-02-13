@@ -39,6 +39,7 @@ use ah_domain_types::{
     AgentChoice, AgentSoftware, AgentSoftwareBuild, Branch, Repository, TaskExecution, TaskInfo,
     TaskState, ToolStatus,
 };
+use ah_tui::Settings;
 use ah_tui::theme::Theme;
 use ah_tui::tui_config::TuiConfig;
 use ah_tui::view::{HitTestRegistry, ViewCache, render};
@@ -46,9 +47,10 @@ use ah_tui::view_model::task_execution::{
     TaskCardType, TaskExecutionViewModel, TaskMetadataViewModel,
 };
 use ah_tui::view_model::{AgentActivityRow, MouseAction, TaskExecutionFocusState, ViewModel};
-use ah_tui::Settings;
 
-use ah_core::{DefaultWorkspaceTermsEnumerator, WorkspaceFilesEnumerator, WorkspaceTermsEnumerator};
+use ah_core::{
+    DefaultWorkspaceTermsEnumerator, WorkspaceFilesEnumerator, WorkspaceTermsEnumerator,
+};
 use ah_workflows::{WorkflowCommand, WorkflowError, WorkspaceWorkflowsEnumerator};
 
 use ratatui::Terminal;
@@ -125,38 +127,62 @@ impl NoopTaskManager {
 impl ah_core::TaskManager for NoopTaskManager {
     fn set_mcp_config_path(&self, _mcp_config_path: Option<String>) {}
     async fn launch_task(&self, _params: TaskLaunchParams) -> TaskLaunchResult {
-        TaskLaunchResult::Failure { error: "not implemented".into() }
+        TaskLaunchResult::Failure {
+            error: "not implemented".into(),
+        }
     }
-    fn task_events_receiver(&self, _task_id: &str) -> tokio::sync::broadcast::Receiver<SessionEvent> {
+    fn task_events_receiver(
+        &self,
+        _task_id: &str,
+    ) -> tokio::sync::broadcast::Receiver<SessionEvent> {
         self.event_tx.subscribe()
     }
     async fn get_initial_tasks(&self) -> (Vec<TaskInfo>, Vec<TaskExecution>) {
         (vec![], vec![])
     }
-    async fn save_draft_task(&self, _: &str, _: &str, _: &str, _: &str, _: &[AgentChoice]) -> SaveDraftResult {
+    async fn save_draft_task(
+        &self,
+        _: &str,
+        _: &str,
+        _: &str,
+        _: &str,
+        _: &[AgentChoice],
+    ) -> SaveDraftResult {
         SaveDraftResult::Success
     }
     async fn stop_task(&self, _task_id: &str) -> TaskStopResult {
         TaskStopResult::Success
     }
-    fn description(&self) -> &str { "noop-alloc-count" }
-    fn launch_commands(&self, _params: &TaskLaunchParams) -> Vec<TaskLaunchCommand> { vec![] }
+    fn description(&self) -> &str {
+        "noop-alloc-count"
+    }
+    fn launch_commands(&self, _params: &TaskLaunchParams) -> Vec<TaskLaunchCommand> {
+        vec![]
+    }
 }
 
 struct NoopRepositoriesEnumerator;
 
 #[async_trait::async_trait]
 impl ah_core::RepositoriesEnumerator for NoopRepositoriesEnumerator {
-    async fn list_repositories(&self) -> Vec<Repository> { vec![] }
-    fn description(&self) -> &str { "noop" }
+    async fn list_repositories(&self) -> Vec<Repository> {
+        vec![]
+    }
+    fn description(&self) -> &str {
+        "noop"
+    }
 }
 
 struct NoopBranchesEnumerator;
 
 #[async_trait::async_trait]
 impl ah_core::BranchesEnumerator for NoopBranchesEnumerator {
-    async fn list_branches(&self, _repository_id: &str) -> Vec<Branch> { vec![] }
-    fn description(&self) -> &str { "noop" }
+    async fn list_branches(&self, _repository_id: &str) -> Vec<Branch> {
+        vec![]
+    }
+    fn description(&self) -> &str {
+        "noop"
+    }
 }
 
 #[derive(Clone)]
@@ -164,10 +190,18 @@ struct AllocFilesEnumerator;
 
 #[async_trait::async_trait]
 impl WorkspaceFilesEnumerator for AllocFilesEnumerator {
-    async fn stream_repository_files(&self) -> Result<ah_core::FileStream, ah_core::RepositoryError> {
+    async fn stream_repository_files(
+        &self,
+    ) -> Result<ah_core::FileStream, ah_core::RepositoryError> {
         let files = vec![
-            ah_core::RepositoryFile { path: "src/main.rs".into(), detail: None },
-            ah_core::RepositoryFile { path: "Cargo.toml".into(), detail: None },
+            ah_core::RepositoryFile {
+                path: "src/main.rs".into(),
+                detail: None,
+            },
+            ah_core::RepositoryFile {
+                path: "Cargo.toml".into(),
+                detail: None,
+            },
         ];
         Ok(Box::pin(futures::stream::iter(files.into_iter().map(Ok))))
     }
@@ -185,23 +219,38 @@ impl WorkspaceWorkflowsEnumerator for AllocWorkflowsEnumerator {
 
 fn build_alloc_view_model() -> ViewModel {
     let workspace_files: Arc<dyn WorkspaceFilesEnumerator> = Arc::new(AllocFilesEnumerator);
-    let workspace_workflows: Arc<dyn WorkspaceWorkflowsEnumerator> = Arc::new(AllocWorkflowsEnumerator);
-    let workspace_terms: Arc<dyn WorkspaceTermsEnumerator> =
-        Arc::new(DefaultWorkspaceTermsEnumerator::new(Arc::clone(&workspace_files)));
+    let workspace_workflows: Arc<dyn WorkspaceWorkflowsEnumerator> =
+        Arc::new(AllocWorkflowsEnumerator);
+    let workspace_terms: Arc<dyn WorkspaceTermsEnumerator> = Arc::new(
+        DefaultWorkspaceTermsEnumerator::new(Arc::clone(&workspace_files)),
+    );
     let task_manager = NoopTaskManager::new();
-    let repositories_enumerator: Arc<dyn ah_core::RepositoriesEnumerator> = Arc::new(NoopRepositoriesEnumerator);
-    let branches_enumerator: Arc<dyn ah_core::BranchesEnumerator> = Arc::new(NoopBranchesEnumerator);
+    let repositories_enumerator: Arc<dyn ah_core::RepositoriesEnumerator> =
+        Arc::new(NoopRepositoriesEnumerator);
+    let branches_enumerator: Arc<dyn ah_core::BranchesEnumerator> =
+        Arc::new(NoopBranchesEnumerator);
     let agents_enumerator: Arc<dyn ah_core::AgentsEnumerator> =
         Arc::new(ah_core::agent_catalog::MockAgentsEnumerator::new(
             ah_core::agent_catalog::RemoteAgentCatalog::default_catalog(),
         ));
-    let settings = Settings { workspace_suggestions: Some(true), ..Default::default() };
+    let settings = Settings {
+        workspace_suggestions: Some(true),
+        ..Default::default()
+    };
     let (ui_tx, _ui_rx) = crossbeam_channel::unbounded();
 
     let mut vm = ViewModel::new_with_background_loading_and_current_repo(
-        workspace_files, workspace_workflows, workspace_terms, task_manager,
-        repositories_enumerator, branches_enumerator, agents_enumerator,
-        settings, TuiConfig::default(), None, ui_tx,
+        workspace_files,
+        workspace_workflows,
+        workspace_terms,
+        task_manager,
+        repositories_enumerator,
+        branches_enumerator,
+        agents_enumerator,
+        settings,
+        TuiConfig::default(),
+        None,
+        ui_tx,
     );
 
     let catalog = ah_core::agent_catalog::RemoteAgentCatalog::default_catalog();
@@ -209,50 +258,90 @@ fn build_alloc_view_model() -> ViewModel {
     vm
 }
 
-fn make_alloc_task_cards(count: usize, activity_per_card: usize) -> Vec<Arc<Mutex<TaskExecutionViewModel>>> {
+fn make_alloc_task_cards(
+    count: usize,
+    activity_per_card: usize,
+) -> Vec<Arc<Mutex<TaskExecutionViewModel>>> {
     (0..count)
         .map(|i| {
             let agent_choice = AgentChoice {
-                agent: AgentSoftwareBuild { software: AgentSoftware::Codex, version: "latest".into() },
-                model: "gpt-5".into(), count: 1, settings: HashMap::new(),
-                display_name: Some("GPT-5".into()), acp_stdio_launch_command: None,
+                agent: AgentSoftwareBuild {
+                    software: AgentSoftware::Codex,
+                    version: "latest".into(),
+                },
+                model: "gpt-5".into(),
+                count: 1,
+                settings: HashMap::new(),
+                display_name: Some("GPT-5".into()),
+                acp_stdio_launch_command: None,
             };
             let mut activity_entries = Vec::with_capacity(activity_per_card);
             for j in 0..activity_per_card {
                 activity_entries.push(match j % 3 {
-                    0 => AgentActivityRow::AgentThought { thought: format!("Analyzing module {j} for task {i}") },
+                    0 => AgentActivityRow::AgentThought {
+                        thought: format!("Analyzing module {j} for task {i}"),
+                    },
                     1 => AgentActivityRow::ToolUse {
-                        tool_name: "sed".into(), tool_execution_id: format!("exec-{i}-{j}"),
+                        tool_name: "sed".into(),
+                        tool_execution_id: format!("exec-{i}-{j}"),
                         last_line: Some(format!("editing file_{j}.rs")),
                         completed: j % 2 == 0,
-                        status: if j % 2 == 0 { ToolStatus::Completed } else { ToolStatus::Started },
+                        status: if j % 2 == 0 {
+                            ToolStatus::Completed
+                        } else {
+                            ToolStatus::Started
+                        },
                         pipeline: None,
                     },
                     _ => AgentActivityRow::AgentEdit {
-                        file_path: format!("src/module_{j}.rs"), lines_added: j + 1,
-                        lines_removed: j.saturating_sub(1), description: Some(format!("refactor module {j}")),
+                        file_path: format!("src/module_{j}.rs"),
+                        lines_added: j + 1,
+                        lines_removed: j.saturating_sub(1),
+                        description: Some(format!("refactor module {j}")),
                     },
                 });
             }
             let task = TaskExecution {
-                id: format!("task-{i:04}"), repository: "test-repo".into(), branch: "main".into(),
-                agents: vec![agent_choice.clone()], state: TaskState::Running,
-                timestamp: "2026-01-01T00:00:00Z".into(), activity: vec![], delivery_status: vec![],
+                id: format!("task-{i:04}"),
+                repository: "test-repo".into(),
+                branch: "main".into(),
+                agents: vec![agent_choice.clone()],
+                state: TaskState::Running,
+                timestamp: "2026-01-01T00:00:00Z".into(),
+                activity: vec![],
+                delivery_status: vec![],
             };
             let metadata = TaskMetadataViewModel {
-                repository: task.repository.clone(), branch: task.branch.clone(),
-                models: vec![agent_choice], state: TaskState::Running,
-                timestamp: "00:00".into(), delivery_indicators: String::new(),
+                repository: task.repository.clone(),
+                branch: task.branch.clone(),
+                models: vec![agent_choice],
+                state: TaskState::Running,
+                timestamp: "00:00".into(),
+                delivery_indicators: String::new(),
             };
             let height = (3 + activity_entries.len() + 1).min(20) as u16;
             Arc::new(Mutex::new(TaskExecutionViewModel {
-                id: task.id.clone(), task, title: format!("Task {i} — alloc count"),
-                metadata, info: Default::default(), height,
-                card_type: TaskCardType::Active { activity_entries, pause_delete_buttons: "Pause | Delete".into() },
-                recent_output: vec![], arena: None, launch_command: None,
-                focus_element: TaskExecutionFocusState::None, needs_redraw: false,
-                show_logs: false, started_at: None, stopped_at: None,
-                estimated_input_tokens: 0, estimated_output_tokens: 0,
+                id: task.id.clone(),
+                task,
+                title: format!("Task {i} — alloc count"),
+                metadata,
+                info: Default::default(),
+                height,
+                card_type: TaskCardType::Active {
+                    activity_entries,
+                    pause_delete_buttons: "Pause | Delete".into(),
+                },
+                recent_output: vec![],
+                arena: None,
+                launch_command: None,
+                focus_element: TaskExecutionFocusState::None,
+                needs_redraw: false,
+                show_logs: false,
+                arena_originated: false,
+                started_at: None,
+                stopped_at: None,
+                estimated_input_tokens: 0,
+                estimated_output_tokens: 0,
                 collapsed_winner_session_id: None,
             }))
         })
@@ -274,12 +363,48 @@ struct FrameConfig {
 
 fn main() {
     let configs = [
-        FrameConfig { label: "empty",    cards: 0, activity: 0, viewport: (160, 40), num_frames: 10 },
-        FrameConfig { label: "1 card",   cards: 1, activity: 3, viewport: (160, 40), num_frames: 10 },
-        FrameConfig { label: "4 cards",  cards: 4, activity: 3, viewport: (160, 40), num_frames: 10 },
-        FrameConfig { label: "8 cards",  cards: 8, activity: 6, viewport: (160, 40), num_frames: 10 },
-        FrameConfig { label: "4K pane",  cards: 4, activity: 3, viewport: (188, 45), num_frames: 10 },
-        FrameConfig { label: "minimal",  cards: 4, activity: 3, viewport: (80, 24),  num_frames: 10 },
+        FrameConfig {
+            label: "empty",
+            cards: 0,
+            activity: 0,
+            viewport: (160, 40),
+            num_frames: 10,
+        },
+        FrameConfig {
+            label: "1 card",
+            cards: 1,
+            activity: 3,
+            viewport: (160, 40),
+            num_frames: 10,
+        },
+        FrameConfig {
+            label: "4 cards",
+            cards: 4,
+            activity: 3,
+            viewport: (160, 40),
+            num_frames: 10,
+        },
+        FrameConfig {
+            label: "8 cards",
+            cards: 8,
+            activity: 6,
+            viewport: (160, 40),
+            num_frames: 10,
+        },
+        FrameConfig {
+            label: "4K pane",
+            cards: 4,
+            activity: 3,
+            viewport: (188, 45),
+            num_frames: 10,
+        },
+        FrameConfig {
+            label: "minimal",
+            cards: 4,
+            activity: 3,
+            viewport: (80, 24),
+            num_frames: 10,
+        },
     ];
 
     println!(
@@ -301,7 +426,11 @@ fn main() {
             if frame > 0 {
                 for card in &vm.task_cards {
                     let mut card = card.lock().unwrap();
-                    if let TaskCardType::Active { ref mut activity_entries, .. } = card.card_type {
+                    if let TaskCardType::Active {
+                        ref mut activity_entries,
+                        ..
+                    } = card.card_type
+                    {
                         if let Some(entry) = activity_entries.first_mut() {
                             *entry = AgentActivityRow::AgentThought {
                                 thought: format!("Frame {frame}: step {}", frame % 10),

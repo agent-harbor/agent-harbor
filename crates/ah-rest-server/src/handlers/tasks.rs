@@ -1,13 +1,14 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Task management REST API endpoints (STUB)
+//! Task management REST API endpoints
 //!
 //! NOTE: Loop-specific task management has been removed from the database layer.
 //! The loop driver now manages its own state in files rather than the database.
 //!
-//! These endpoints are stubs that return NotImplemented until they are redesigned
-//! to work with the new architecture where the database only tracks sessions.
+//! Most task endpoints are stubs that return NotImplemented until they are
+//! redesigned to work with the new architecture where the database only tracks
+//! sessions.
 //!
 //! See: User feedback on layer separation in Long-Horizon Loop Driver spec
 

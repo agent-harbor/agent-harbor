@@ -141,9 +141,7 @@ impl ViewCache {
     /// The first call for a given width allocates and caches the string;
     /// subsequent calls are a HashMap lookup — zero allocation.
     pub fn horizontal_border(&mut self, width: usize) -> &str {
-        self.border_strings
-            .entry(width)
-            .or_insert_with(|| "─".repeat(width))
+        self.border_strings.entry(width).or_insert_with(|| "─".repeat(width))
     }
 
     /// Get a cached space string (`" " * width`).
@@ -151,9 +149,7 @@ impl ViewCache {
     /// The first call for a given width allocates and caches the string;
     /// subsequent calls are a HashMap lookup — zero allocation.
     pub fn spaces(&mut self, width: usize) -> &str {
-        self.space_strings
-            .entry(width)
-            .or_insert_with(|| " ".repeat(width))
+        self.space_strings.entry(width).or_insert_with(|| " ".repeat(width))
     }
 
     /// Pre-populate border and space caches for a set of widths.
@@ -164,14 +160,10 @@ impl ViewCache {
     /// in a single expression (e.g. inside `format!()`).
     pub fn ensure_strings(&mut self, border_widths: &[usize], space_widths: &[usize]) {
         for &w in border_widths {
-            self.border_strings
-                .entry(w)
-                .or_insert_with(|| "─".repeat(w));
+            self.border_strings.entry(w).or_insert_with(|| "─".repeat(w));
         }
         for &w in space_widths {
-            self.space_strings
-                .entry(w)
-                .or_insert_with(|| " ".repeat(w));
+            self.space_strings.entry(w).or_insert_with(|| " ".repeat(w));
         }
     }
 
