@@ -5,11 +5,61 @@ built in this branch. All benchmarks run in release mode on Linux x86_64.
 
 Additional measurements were captured on 2026-02-13 after rebasing this branch
 onto the latest `tui-linux-dashboard` changes. See "Reprofile (Post-Rebase)" and
-"Reprofile (Direct-Draw Task Cards)" below.
+"Reprofile (Direct-Draw Task Cards)", and "Reprofile (Direct-Draw Draft Card Controls)" below.
 
 For methodology and how to reproduce, see [TUI-Profiling-Guide.md](TUI-Profiling-Guide.md).
 For the research that motivated this work, see
 [TUI-Rendering-Optimization-Research.md](TUI-Rendering-Optimization-Research.md).
+
+## Reprofile (Direct-Draw Draft Card Controls) — 2026-02-13
+
+Rebased branch commit: `9a31464de` (draft-card direct-draw optimization).
+
+### Per-Frame Allocation Counts (Steady-State Diff Frames)
+
+From `just profile-tui-alloc`:
+
+<!-- markdownlint-disable MD060 -->
+
+| Config                       | Allocs |   Bytes |
+| ---------------------------- | -----: | ------: |
+| Empty (0 cards), 160x40      |    124 | 34.1 KB |
+| 1 card, 160x40               |    127 | 35.1 KB |
+| 4 cards, 160x40              |    134 | 37.4 KB |
+| 8 cards + 6 activity, 160x40 |    142 | 38.4 KB |
+| 4 cards, 188x45 (4K)         |    134 | 37.6 KB |
+| 4 cards, 80x24 (minimal)     |    145 | 29.1 KB |
+
+<!-- markdownlint-enable MD060 -->
+
+### Responsiveness (Event-to-Render Latency)
+
+From `just bench-tui -- event_to_render` at 160x40 with 4 cards:
+
+| Action              |             Median |
+| ------------------- | -----------------: |
+| Character input     | 254.8 µs (0.25 ms) |
+| Tab focus cycling   | 233.4 µs (0.23 ms) |
+| Scroll with 8 cards | 253.1 µs (0.25 ms) |
+
+### DHAT Summary (100 Frames, 160x40, 4 Cards)
+
+From `just profile-tui-heap`:
+
+- Total: 6,613,617 bytes in 16,950 blocks
+- Peak live: 1,259,307 bytes in 721 blocks
+- End residual: 41,096 bytes in 76 blocks
+
+### Differential Rendering (Frame 2+)
+
+From `just bench-tui -- multi_frame_diff` with 4 cards and 3 activity entries:
+
+| Viewport | Diff Frame (Median) |
+| -------- | ------------------: |
+| 80x24    |               61 µs |
+| 120x32   |              101 µs |
+| 160x40   |              155 µs |
+| 188x45   |              194 µs |
 
 ## Reprofile (Direct-Draw Task Cards) — 2026-02-13
 
