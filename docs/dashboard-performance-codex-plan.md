@@ -36,8 +36,19 @@ also depends on tmux/terminal IO and long-idle behavior. Use both:
   - CPU%, RSS, context switches, FD count over time (idle + interaction)
   - Idle-resume latency (DS-147): time to first key processed/rendered after 5-10 min idle
 
+Baseline sources of truth:
+
+- Committed baselines live in `docs/TUI-Profiling-Results.md` (numbers + methodology pointer).
+- For future changes, treat the latest "Reprofile (Post-Rebase)" section as the baseline to beat.
+
 Cross-tool comparisons (Codex CLI / Claude Code) should be done using the _macro_ baselines,
 not Criterion numbers, since their architectures and rendering paths differ.
+
+For competitor comparisons:
+
+- Measure the same macro baselines (keypress->visible latency, idle-resume, CPU/RSS/ctx switches/FDs)
+  in the same tmux pane size and on the same host.
+- Store competitor results as deltas vs the Agent Harbor macro baseline (not vs `bench-tui`).
 
 ## Phase 0: Baseline Lock + Repro Harness
 
