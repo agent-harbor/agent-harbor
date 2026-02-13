@@ -7,18 +7,11 @@ on:
   # Enable option to manually run the action:
   workflow_dispatch:
 
-  # Deploy previews on PRs that target `main`:
-  pull_request:
-    branches:
-      - main
-
-  # Deploy production on pushes to `main`:
-  push:
-    branches:
-      - main
-
-  # Run the pipeline for each PR part of merge queues as well
-  merge_group:
+  # Deploy after CI succeeds (ensures packages are built and in Cachix)
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+    branches: [main, "**"]
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.repository }}-${{ github.event.pull_request.number || github.ref }}
@@ -112,7 +105,6 @@ jobs:
           cachix-cache: ${{ vars.CACHIX_CACHE }}
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
           substituters: ${{ vars.SUBSTITUTERS }}
-          push-to-cache: true
 
       - name: Build & activate the Nix Dev Shell
         run: |
@@ -134,15 +126,6 @@ jobs:
           ALIAS=$(echo "$ALIAS" | sed -E 's/-+$//')
           echo "alias=$ALIAS" >> "$GITHUB_OUTPUT"
           echo "Branch: $BRANCH → Alias: $ALIAS"
-
-      - name: Build and push packages to Cachix
-        run: |
-          echo "Building and pushing packages to Cachix..."
-          # Build for all supported platforms and push to Cachix
-          # x86_64-linux (current runner architecture)
-          nix build .#packages.x86_64-linux.ah --no-link --print-out-paths | cachix push ${{ vars.CACHIX_CACHE }}
-          # Other platforms can be cross-compiled or built on native runners
-          # For now we ensure the current platform is available for the install script
 
       - name: Generate install script
         env:
