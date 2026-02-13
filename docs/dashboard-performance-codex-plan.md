@@ -13,6 +13,7 @@ This plan assumes current baseline and tooling in:
 
 - `docs/TUI-Profiling-Guide.md`
 - `docs/TUI-Profiling-Results.md`
+- `docs/TUI-Competitor-Baselines.md`
 - `docs/TUI-Rendering-Optimization-Research.md`
 
 ## Targets
@@ -39,6 +40,7 @@ also depends on tmux/terminal IO and long-idle behavior. Use both:
 Baseline sources of truth:
 
 - Committed baselines live in `docs/TUI-Profiling-Results.md` (numbers + methodology pointer).
+- Competitor and end-to-end (tmux/terminal) baselines live in `docs/TUI-Competitor-Baselines.md`.
 - For future changes, treat the latest "Reprofile" section as the baseline to beat.
 
 Cross-tool comparisons (Codex CLI / Claude Code) should be done using the _macro_ baselines,
@@ -49,6 +51,10 @@ For competitor comparisons:
 - Measure the same macro baselines (keypress->visible latency, idle-resume, CPU/RSS/ctx switches/FDs)
   in the same tmux pane size and on the same host.
 - Store competitor results as deltas vs the Agent Harbor macro baseline (not vs `bench-tui`).
+- Use `python3 crates/ah-tui/scripts/live_profile_proc.py <PID>` for `/proc` sampling (RSS, CPU ticks,
+  context switches, FDs) for both Agent Harbor and competitor processes.
+- Use a tmux-driven latency harness (see `docs/TUI-Competitor-Baselines.md`) for keypress->visible and
+  idle-resume latency; do not rely on Criterion for cross-tool comparisons.
 
 ## Phase 0: Baseline Lock + Repro Harness
 
@@ -65,6 +71,7 @@ For competitor comparisons:
    - Record keypress -> visible update latency distribution (p50/p95/p99)
    - Record idle-resume latency after 5-10 min idle
    - Record process metrics (CPU/RSS/ctx switches/FDs) during the run
+   - Optionally record syscall-level terminal IO rates using `strace -c` (write/read/futex)
 5. Capture competitor baselines using the same harness + same pane size/workload:
    - Codex CLI
    - Claude Code
@@ -73,7 +80,8 @@ Deliverables:
 
 - Baseline numbers committed to `docs/TUI-Profiling-Results.md`.
 - Repro steps for `DS-147` documented with exact timings and environment.
-- A short "Competitor Baselines" section documenting measurement setup + results deltas.
+- A short "Competitor Baselines" section documenting measurement setup + results deltas in
+  `docs/TUI-Competitor-Baselines.md`.
 
 ## Phase 1: Remove UI-Thread Blocking Hotspots (Responsiveness First)
 
