@@ -14,6 +14,8 @@ description = "Process inspection traits and types for the anti-halting system"
 default = []
 # Enable the mock inspector for testing purposes
 mock = []
+# Enable Linux-specific process inspection via procfs
+linux = []
 
 [dependencies]
 serde = { workspace = true }
@@ -21,3 +23,6 @@ thiserror = { workspace = true }
 
 [dev-dependencies]
 serde_json = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = { workspace = true }

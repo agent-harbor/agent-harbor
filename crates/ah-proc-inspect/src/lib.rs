@@ -49,12 +49,16 @@
 #![deny(clippy::unwrap_used, clippy::expect_used)]
 
 pub mod error;
+#[cfg(target_os = "linux")]
+pub mod linux;
 pub mod mock;
 pub mod traits;
 pub mod types;
 
 // Re-export commonly used types for convenience
 pub use error::InspectError;
+#[cfg(target_os = "linux")]
+pub use linux::LinuxProcessInspector;
 pub use mock::MockProcessInspector;
 pub use traits::ProcessInspector;
 pub use types::{
