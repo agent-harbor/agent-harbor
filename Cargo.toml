@@ -141,7 +141,8 @@ exclude = ["PoC", "tests/agentfs-daemon-backstore-integration", "vendor"]
 resolver = "2"
 
 [patch.crates-io]
-detours-rs = { path = "third_party/detours-rs" }
+# NOTE: detours-rs patch removed - Windows builds should use crates.io version
+# or set CARGO_PATCH_DETOURS_RS_PATH to patch locally if needed
 winfsp-sys = { path = "third_party/winfsp-sys" }
 
 [workspace.package]
