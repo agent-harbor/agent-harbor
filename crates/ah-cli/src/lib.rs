@@ -15,6 +15,7 @@ pub mod config;
 pub mod config_commands;
 pub mod credentials;
 pub mod health;
+pub mod onboard;
 pub mod repo;
 pub mod sandbox;
 pub mod show_execution;
@@ -88,6 +89,8 @@ pub enum Commands {
         subcommand: config_commands::ConfigCommands,
     },
     Health(health::HealthArgs),
+    /// Launch the interactive onboarding wizard
+    Onboard(onboard::OnboardArgs),
     /// Credential management commands
     Credentials(credentials::CredentialsArgs),
     /// Start the Agent Harbor WebUI server
@@ -190,6 +193,7 @@ impl Cli {
             Commands::Agent { .. } => {}
             Commands::ShowSandboxExecution(_) => {}
             Commands::Config { .. } => {}
+            Commands::Onboard(_) => {}
             Commands::Credentials(_) => {}
             Commands::Webui(_) => {}
             Commands::Completions(_) => {}
