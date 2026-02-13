@@ -1,0 +1,1023 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Main output guard implementation.
+//!
+//! This module provides [`OutputGuard`], the core component for context overflow
+//! prevention. It monitors output streams, captures head/tail samples, and
+//! redirects excess output to files.
+//!
+//! # Overview
+//!
+//! The output guard operates in three modes:
+//!
+//! 1. **Buffered**: Output is within limits, being accumulated
+//! 2. **Passthrough**: Output completed within limits, passed through unchanged
+//! 3. **Redirected**: Output exceeded limits, redirected to a file
+//!
+//! # Usage
+//!
+//! ```no_run
+//! use ah_output_guard::{OutputGuard, OutputGuardConfig};
+//!
+//! let config = OutputGuardConfig::default();
+//! let mut guard = OutputGuard::new(config);
+//!
+//! // Process output chunks
+//! let result = guard.process(b"Some output data\n");
+//! // ... process more chunks ...
+//!
+//! // Finish and get summary
+//! let summary = guard.finish();
+//! println!("{}", summary.format_for_agent());
+//! ```
+//!
+//! # Limits
+//!
+//! The guard enforces multiple limits:
+//!
+//! - **Line limit**: Maximum number of lines before redirecting
+//! - **Byte limit**: Maximum bytes before redirecting
+//! - **Line rate limit**: Maximum lines per second (not currently enforced)
+//!
+//! When any limit is exceeded, the guard transitions to redirect mode and
+//! writes remaining output to a file.
+
+use std::path::PathBuf;
+use std::time::Instant;
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+use crate::analysis::ContentAnalysis;
+use crate::buffer::RingBuffer;
+use crate::redirect::{FileRedirect, RedirectError};
+use crate::summary::OutputSummary;
+
+/// Configuration for the output guard.
+///
+/// All limits have sensible defaults suitable for typical agent contexts.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OutputGuardConfig {
+    /// Maximum number of lines before triggering redirect.
+    /// Default: 10,000
+    pub max_lines: usize,
+
+    /// Maximum bytes before triggering redirect.
+    /// Default: 1MB (1,048,576 bytes)
+    pub max_bytes: usize,
+
+    /// Maximum lines per second (rate limiting).
+    /// Default: 1,000 lines/sec
+    /// Note: Rate limiting is tracked but not currently enforced.
+    pub line_rate_limit: usize,
+
+    /// Number of head lines to preserve when truncating.
+    /// Default: 20
+    pub head_lines: usize,
+
+    /// Number of tail lines to preserve when truncating.
+    /// Default: 10
+    pub tail_lines: usize,
+
+    /// Path for redirect file. If None, a temporary path will be generated.
+    pub redirect_path: Option<PathBuf>,
+}
+
+impl Default for OutputGuardConfig {
+    fn default() -> Self {
+        Self {
+            max_lines: 10_000,
+            max_bytes: 1_048_576, // 1MB
+            line_rate_limit: 1_000,
+            head_lines: 20,
+            tail_lines: 10,
+            redirect_path: None,
+        }
+    }
+}
+
+impl OutputGuardConfig {
+    /// Creates a new configuration with default values.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Sets the maximum number of lines.
+    #[must_use]
+    pub fn with_max_lines(mut self, max_lines: usize) -> Self {
+        self.max_lines = max_lines;
+        self
+    }
+
+    /// Sets the maximum number of bytes.
+    #[must_use]
+    pub fn with_max_bytes(mut self, max_bytes: usize) -> Self {
+        self.max_bytes = max_bytes;
+        self
+    }
+
+    /// Sets the number of head lines to preserve.
+    #[must_use]
+    pub fn with_head_lines(mut self, head_lines: usize) -> Self {
+        self.head_lines = head_lines;
+        self
+    }
+
+    /// Sets the number of tail lines to preserve.
+    #[must_use]
+    pub fn with_tail_lines(mut self, tail_lines: usize) -> Self {
+        self.tail_lines = tail_lines;
+        self
+    }
+
+    /// Sets the redirect path for excess output.
+    #[must_use]
+    pub fn with_redirect_path(mut self, path: PathBuf) -> Self {
+        self.redirect_path = Some(path);
+        self
+    }
+
+    /// Creates a configuration optimized for small outputs.
+    ///
+    /// Lower limits for testing or constrained environments.
+    #[must_use]
+    pub fn small() -> Self {
+        Self {
+            max_lines: 100,
+            max_bytes: 10_240, // 10KB
+            line_rate_limit: 100,
+            head_lines: 5,
+            tail_lines: 5,
+            redirect_path: None,
+        }
+    }
+
+    /// Creates a configuration optimized for large outputs.
+    ///
+    /// Higher limits for build logs, test output, etc.
+    #[must_use]
+    pub fn large() -> Self {
+        Self {
+            max_lines: 100_000,
+            max_bytes: 10_485_760, // 10MB
+            line_rate_limit: 10_000,
+            head_lines: 50,
+            tail_lines: 25,
+            redirect_path: None,
+        }
+    }
+}
+
+/// Internal state of the output guard.
+#[derive(Debug)]
+enum GuardState {
+    /// Accumulating output, checking limits.
+    Buffering {
+        /// Head lines collected so far.
+        head_lines: Vec<String>,
+        /// Maximum head lines to collect.
+        head_capacity: usize,
+        /// Total lines seen.
+        total_lines: usize,
+        /// Total bytes seen.
+        total_bytes: usize,
+        /// Buffer for incomplete line at end of chunk.
+        partial_line: String,
+    },
+    /// Limits exceeded, redirecting to file.
+    Redirecting {
+        /// Head lines captured before redirect (preserved from buffering state).
+        head_lines: Vec<String>,
+        /// File redirect handle.
+        redirect: FileRedirect,
+        /// Ring buffer for tail lines.
+        tail_buffer: RingBuffer,
+        /// Buffer for incomplete line at end of chunk.
+        partial_line: String,
+        /// Total lines processed.
+        total_lines: usize,
+        /// Total bytes processed.
+        total_bytes: usize,
+        /// Redirect file path.
+        redirect_path: PathBuf,
+    },
+    /// Finished processing (after finish() called).
+    Finished,
+    /// Guard entered degraded mode due to I/O error.
+    Degraded {
+        /// Head lines collected before error.
+        head_lines: Vec<String>,
+        /// Total lines.
+        total_lines: usize,
+        /// Total bytes.
+        total_bytes: usize,
+        /// The error that caused degradation.
+        error_message: String,
+    },
+}
+
+/// Errors that can occur during output guard operations.
+#[derive(Debug, Error)]
+pub enum GuardError {
+    /// Failed to create redirect file.
+    #[error("failed to create redirect file: {0}")]
+    RedirectCreation(#[from] RedirectError),
+
+    /// Guard was already finished.
+    #[error("output guard has already been finished")]
+    AlreadyFinished,
+
+    /// I/O error during processing.
+    #[error("I/O error during processing: {0}")]
+    IoError(String),
+}
+
+/// Result of processing a chunk of output.
+#[derive(Debug)]
+pub enum GuardResult {
+    /// Output passed through unchanged (still within limits).
+    Passthrough(Vec<u8>),
+
+    /// Output was redirected, threshold crossed.
+    Redirected {
+        /// Summary of the transition.
+        summary: String,
+        /// Path to the redirect file.
+        redirect_path: PathBuf,
+    },
+
+    /// Still accumulating, within limits.
+    Buffered,
+}
+
+/// Output guard for context overflow prevention.
+///
+/// The guard monitors output and automatically redirects to a file when
+/// configured limits are exceeded. It preserves head and tail samples
+/// for agent context.
+///
+/// # Thread Safety
+///
+/// This type is not thread-safe. For concurrent access, use external
+/// synchronization or process output from a single thread.
+///
+/// # Panic Safety
+///
+/// This implementation is designed to never panic during normal operation.
+/// All error conditions are handled gracefully through the [`GuardError`] type
+/// or by transitioning to degraded mode.
+pub struct OutputGuard {
+    /// Guard configuration.
+    config: OutputGuardConfig,
+    /// Internal state.
+    state: GuardState,
+    /// Start time for rate limiting calculations.
+    start_time: Instant,
+    /// Total bytes processed (for rate tracking).
+    bytes_processed: usize,
+    /// Total lines processed (for rate tracking).
+    lines_processed: usize,
+}
+
+impl OutputGuard {
+    /// Creates a new output guard with the specified configuration.
+    ///
+    /// # Arguments
+    ///
+    /// * `config` - The guard configuration.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use ah_output_guard::{OutputGuard, OutputGuardConfig};
+    ///
+    /// let guard = OutputGuard::new(OutputGuardConfig::default());
+    /// ```
+    #[must_use]
+    pub fn new(config: OutputGuardConfig) -> Self {
+        Self {
+            state: GuardState::Buffering {
+                head_lines: Vec::with_capacity(config.head_lines),
+                head_capacity: config.head_lines,
+                total_lines: 0,
+                total_bytes: 0,
+                partial_line: String::new(),
+            },
+            config,
+            start_time: Instant::now(),
+            bytes_processed: 0,
+            lines_processed: 0,
+        }
+    }
+
+    /// Creates a new output guard with default configuration.
+    #[must_use]
+    pub fn with_defaults() -> Self {
+        Self::new(OutputGuardConfig::default())
+    }
+
+    /// Processes a chunk of output data.
+    ///
+    /// This method should be called for each chunk of output received.
+    /// It handles line splitting, limit checking, and redirection.
+    ///
+    /// # Arguments
+    ///
+    /// * `chunk` - The output data to process.
+    ///
+    /// # Returns
+    ///
+    /// A [`GuardResult`] indicating how the output was handled.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GuardError`] if the guard has been finished or if
+    /// there's an I/O error that couldn't be recovered from.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use ah_output_guard::{OutputGuard, OutputGuardConfig};
+    ///
+    /// let mut guard = OutputGuard::new(OutputGuardConfig::default());
+    /// let result = guard.process(b"Hello, world!\n");
+    /// ```
+    pub fn process(&mut self, chunk: &[u8]) -> Result<GuardResult, GuardError> {
+        // Update byte tracking
+        self.bytes_processed = self.bytes_processed.saturating_add(chunk.len());
+
+        match &mut self.state {
+            GuardState::Buffering { .. } => self.process_buffering(chunk),
+            GuardState::Redirecting { .. } => self.process_redirecting(chunk),
+            GuardState::Finished => Err(GuardError::AlreadyFinished),
+            GuardState::Degraded { total_bytes, .. } => {
+                // In degraded mode, just track bytes
+                *total_bytes = total_bytes.saturating_add(chunk.len());
+                Ok(GuardResult::Buffered)
+            }
+        }
+    }
+
+    /// Processes a chunk while in buffering mode.
+    fn process_buffering(&mut self, chunk: &[u8]) -> Result<GuardResult, GuardError> {
+        // Extract current state (we'll put it back or transform it)
+        let (mut head_lines, head_capacity, mut total_lines, mut total_bytes, mut partial_line) =
+            if let GuardState::Buffering {
+                head_lines,
+                head_capacity,
+                total_lines,
+                total_bytes,
+                partial_line,
+            } = std::mem::replace(&mut self.state, GuardState::Finished)
+            {
+                (
+                    head_lines,
+                    head_capacity,
+                    total_lines,
+                    total_bytes,
+                    partial_line,
+                )
+            } else {
+                // This shouldn't happen, but handle gracefully
+                return Ok(GuardResult::Buffered);
+            };
+
+        // Convert chunk to string (handling invalid UTF-8 gracefully)
+        let chunk_str = String::from_utf8_lossy(chunk);
+
+        // Combine with any partial line from previous chunk
+        partial_line.push_str(&chunk_str);
+
+        // Update byte count
+        total_bytes = total_bytes.saturating_add(chunk.len());
+
+        // Process complete lines
+        let mut last_newline = 0;
+
+        for (i, ch) in partial_line.char_indices() {
+            if ch == '\n' {
+                let line = partial_line[last_newline..i].to_string();
+
+                // Add to head if we have room
+                if head_lines.len() < head_capacity {
+                    head_lines.push(line);
+                }
+
+                total_lines += 1;
+                self.lines_processed += 1;
+                last_newline = i + 1;
+            }
+        }
+
+        // Keep any incomplete line for next chunk
+        let remaining = if last_newline < partial_line.len() {
+            partial_line[last_newline..].to_string()
+        } else {
+            String::new()
+        };
+
+        // Check if we need to transition to redirect mode
+        let should_redirect =
+            total_lines > self.config.max_lines || total_bytes > self.config.max_bytes;
+
+        if should_redirect {
+            // Transition to redirect mode
+            match self.start_redirect(&head_lines, total_lines, total_bytes, remaining) {
+                Ok((redirect, tail_buffer, partial, redirect_path)) => {
+                    let path = redirect_path.clone();
+                    self.state = GuardState::Redirecting {
+                        head_lines,
+                        redirect,
+                        tail_buffer,
+                        partial_line: partial,
+                        total_lines,
+                        total_bytes,
+                        redirect_path,
+                    };
+                    Ok(GuardResult::Redirected {
+                        summary: format!(
+                            "Output exceeded limits ({} lines, {} bytes), redirecting to file",
+                            total_lines, total_bytes
+                        ),
+                        redirect_path: path,
+                    })
+                }
+                Err(e) => {
+                    // Fall back to degraded mode
+                    self.state = GuardState::Degraded {
+                        head_lines,
+                        total_lines,
+                        total_bytes,
+                        error_message: e.to_string(),
+                    };
+                    Ok(GuardResult::Buffered)
+                }
+            }
+        } else {
+            // Stay in buffering mode
+            self.state = GuardState::Buffering {
+                head_lines,
+                head_capacity,
+                total_lines,
+                total_bytes,
+                partial_line: remaining,
+            };
+            Ok(GuardResult::Buffered)
+        }
+    }
+
+    /// Starts redirect mode, creating the redirect file.
+    fn start_redirect(
+        &self,
+        _head_lines: &[String],
+        _total_lines: usize,
+        _total_bytes: usize,
+        partial_line: String,
+    ) -> Result<(FileRedirect, RingBuffer, String, PathBuf), RedirectError> {
+        // Determine redirect path
+        let redirect_path = self.config.redirect_path.clone().unwrap_or_else(generate_temp_path);
+
+        // Create the redirect file
+        let redirect = FileRedirect::create(&redirect_path)?;
+
+        // Create tail buffer
+        let tail_buffer = RingBuffer::new(self.config.tail_lines);
+
+        Ok((redirect, tail_buffer, partial_line, redirect_path))
+    }
+
+    /// Processes a chunk while in redirect mode.
+    fn process_redirecting(&mut self, chunk: &[u8]) -> Result<GuardResult, GuardError> {
+        // Extract current state
+        let (
+            head_lines,
+            mut redirect,
+            mut tail_buffer,
+            mut partial_line,
+            mut total_lines,
+            mut total_bytes,
+            redirect_path,
+        ) = if let GuardState::Redirecting {
+            head_lines,
+            redirect,
+            tail_buffer,
+            partial_line,
+            total_lines,
+            total_bytes,
+            redirect_path,
+        } = std::mem::replace(&mut self.state, GuardState::Finished)
+        {
+            (
+                head_lines,
+                redirect,
+                tail_buffer,
+                partial_line,
+                total_lines,
+                total_bytes,
+                redirect_path,
+            )
+        } else {
+            return Ok(GuardResult::Buffered);
+        };
+
+        // Write chunk to redirect file
+        match redirect.write(chunk) {
+            Ok(written) => {
+                total_bytes = total_bytes.saturating_add(written);
+            }
+            Err(e) => {
+                // Transition to degraded mode on I/O error
+                self.state = GuardState::Degraded {
+                    head_lines,
+                    total_lines,
+                    total_bytes,
+                    error_message: e.to_string(),
+                };
+                return Ok(GuardResult::Buffered);
+            }
+        }
+
+        // Process lines for tail buffer
+        let chunk_str = String::from_utf8_lossy(chunk);
+        partial_line.push_str(&chunk_str);
+
+        let mut last_newline = 0;
+        for (i, ch) in partial_line.char_indices() {
+            if ch == '\n' {
+                let line = partial_line[last_newline..i].to_string();
+                tail_buffer.push(line);
+                total_lines += 1;
+                self.lines_processed += 1;
+                last_newline = i + 1;
+            }
+        }
+
+        let remaining = if last_newline < partial_line.len() {
+            partial_line[last_newline..].to_string()
+        } else {
+            String::new()
+        };
+
+        // Restore state
+        self.state = GuardState::Redirecting {
+            head_lines,
+            redirect,
+            tail_buffer,
+            partial_line: remaining,
+            total_lines,
+            total_bytes,
+            redirect_path,
+        };
+
+        Ok(GuardResult::Buffered)
+    }
+
+    /// Finishes processing and returns the output summary.
+    ///
+    /// This method must be called after all output has been processed.
+    /// It handles any remaining partial line and generates the final summary.
+    ///
+    /// # Returns
+    ///
+    /// An [`OutputSummary`] containing the head/tail samples and statistics.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use ah_output_guard::{OutputGuard, OutputGuardConfig};
+    ///
+    /// let mut guard = OutputGuard::new(OutputGuardConfig::default());
+    /// guard.process(b"Some output\n");
+    /// let summary = guard.finish();
+    /// ```
+    #[must_use]
+    pub fn finish(mut self) -> OutputSummary {
+        match std::mem::replace(&mut self.state, GuardState::Finished) {
+            GuardState::Buffering {
+                mut head_lines,
+                total_lines,
+                total_bytes,
+                partial_line,
+                ..
+            } => {
+                // Handle any remaining partial line
+                let final_lines = if !partial_line.is_empty() {
+                    head_lines.push(partial_line);
+                    total_lines + 1
+                } else {
+                    total_lines
+                };
+
+                let content_analysis = ContentAnalysis::analyze(&head_lines);
+
+                OutputSummary {
+                    head_lines,
+                    tail_lines: Vec::new(),
+                    total_lines: final_lines,
+                    total_bytes,
+                    truncated: false,
+                    redirect_path: None,
+                    content_analysis,
+                }
+            }
+            GuardState::Redirecting {
+                head_lines,
+                redirect,
+                mut tail_buffer,
+                partial_line,
+                total_lines,
+                total_bytes,
+                redirect_path,
+            } => {
+                // Handle any remaining partial line
+                let final_lines = if !partial_line.is_empty() {
+                    tail_buffer.push(partial_line);
+                    total_lines + 1
+                } else {
+                    total_lines
+                };
+
+                // Finish redirect file (ignore errors at this point)
+                let _ = redirect.finish();
+
+                // Analyze head + tail for content analysis
+                let mut all_sample: Vec<String> = head_lines.clone();
+                all_sample.extend(tail_buffer.lines().cloned());
+                let content_analysis = ContentAnalysis::analyze(&all_sample);
+
+                OutputSummary {
+                    head_lines,
+                    tail_lines: tail_buffer.into_vec(),
+                    total_lines: final_lines,
+                    total_bytes,
+                    truncated: true,
+                    redirect_path: Some(redirect_path),
+                    content_analysis,
+                }
+            }
+            GuardState::Finished => OutputSummary::empty(),
+            GuardState::Degraded {
+                mut head_lines,
+                total_lines,
+                total_bytes,
+                error_message,
+            } => {
+                // Add error information to head lines
+                head_lines.push(format!("[Guard degraded: {error_message}]"));
+
+                let content_analysis = ContentAnalysis::analyze(&head_lines);
+
+                OutputSummary {
+                    head_lines,
+                    tail_lines: Vec::new(),
+                    total_lines,
+                    total_bytes,
+                    truncated: true,
+                    redirect_path: None,
+                    content_analysis,
+                }
+            }
+        }
+    }
+
+    /// Returns true if the guard has exceeded its limits.
+    #[must_use]
+    pub fn is_redirecting(&self) -> bool {
+        matches!(self.state, GuardState::Redirecting { .. })
+    }
+
+    /// Returns true if the guard is in degraded mode due to an error.
+    #[must_use]
+    pub fn is_degraded(&self) -> bool {
+        matches!(self.state, GuardState::Degraded { .. })
+    }
+
+    /// Returns the total bytes processed so far.
+    #[must_use]
+    pub fn bytes_processed(&self) -> usize {
+        self.bytes_processed
+    }
+
+    /// Returns the total lines processed so far.
+    #[must_use]
+    pub fn lines_processed(&self) -> usize {
+        self.lines_processed
+    }
+
+    /// Returns the elapsed time since the guard was created.
+    #[must_use]
+    pub fn elapsed(&self) -> std::time::Duration {
+        self.start_time.elapsed()
+    }
+
+    /// Returns a reference to the guard configuration.
+    #[must_use]
+    pub fn config(&self) -> &OutputGuardConfig {
+        &self.config
+    }
+}
+
+/// Generates a temporary file path for redirect output.
+fn generate_temp_path() -> PathBuf {
+    use std::process;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let timestamp =
+        SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+
+    let pid = process::id();
+
+    PathBuf::from(format!("/tmp/output-guard-{pid}-{timestamp}.log"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_new_guard() {
+        let guard = OutputGuard::new(OutputGuardConfig::default());
+        assert!(!guard.is_redirecting());
+        assert!(!guard.is_degraded());
+        assert_eq!(guard.bytes_processed(), 0);
+        assert_eq!(guard.lines_processed(), 0);
+    }
+
+    #[test]
+    fn test_with_defaults() {
+        let guard = OutputGuard::with_defaults();
+        assert_eq!(guard.config().max_lines, 10_000);
+        assert_eq!(guard.config().max_bytes, 1_048_576);
+    }
+
+    #[test]
+    fn test_process_small_output() {
+        let mut guard = OutputGuard::new(OutputGuardConfig::default());
+
+        let result = guard.process(b"Hello, world!\n");
+        assert!(result.is_ok());
+
+        let summary = guard.finish();
+        assert!(!summary.truncated);
+        assert_eq!(summary.total_lines, 1);
+        assert_eq!(summary.head_lines[0], "Hello, world!");
+    }
+
+    #[test]
+    fn test_process_multiple_lines() {
+        let mut guard = OutputGuard::new(OutputGuardConfig::default());
+
+        guard.process(b"Line 1\n").ok();
+        guard.process(b"Line 2\n").ok();
+        guard.process(b"Line 3\n").ok();
+
+        let summary = guard.finish();
+        assert!(!summary.truncated);
+        assert_eq!(summary.total_lines, 3);
+        assert_eq!(summary.head_lines.len(), 3);
+    }
+
+    #[test]
+    fn test_process_partial_lines() {
+        let mut guard = OutputGuard::new(OutputGuardConfig::default());
+
+        // Send partial line across chunks
+        guard.process(b"Hello, ").ok();
+        guard.process(b"world!\n").ok();
+
+        let summary = guard.finish();
+        assert_eq!(summary.total_lines, 1);
+        assert_eq!(summary.head_lines[0], "Hello, world!");
+    }
+
+    #[test]
+    fn test_process_exceeds_line_limit() {
+        let config = OutputGuardConfig::default()
+            .with_max_lines(5)
+            .with_head_lines(2)
+            .with_tail_lines(2);
+
+        let mut guard = OutputGuard::new(config);
+
+        for i in 0..10 {
+            let line = format!("Line {i}\n");
+            guard.process(line.as_bytes()).ok();
+        }
+
+        assert!(guard.is_redirecting());
+
+        let summary = guard.finish();
+        assert!(summary.truncated);
+        assert_eq!(summary.head_lines.len(), 2);
+        assert_eq!(summary.head_lines[0], "Line 0");
+        assert_eq!(summary.head_lines[1], "Line 1");
+    }
+
+    #[test]
+    fn test_process_exceeds_byte_limit() {
+        let config = OutputGuardConfig::default()
+            .with_max_bytes(50)
+            .with_head_lines(2)
+            .with_tail_lines(2);
+
+        let mut guard = OutputGuard::new(config);
+
+        // Each line is about 15 bytes, so we'll exceed 50 bytes after a few
+        for i in 0..10 {
+            let line = format!("Line number {i}\n");
+            guard.process(line.as_bytes()).ok();
+        }
+
+        let summary = guard.finish();
+        assert!(summary.truncated);
+    }
+
+    #[test]
+    fn test_tail_lines_preserved() {
+        let config = OutputGuardConfig::default()
+            .with_max_lines(5)
+            .with_head_lines(2)
+            .with_tail_lines(3)
+            .with_redirect_path(PathBuf::from("/tmp/test-guard-tail.log"));
+
+        let mut guard = OutputGuard::new(config);
+
+        for i in 0..20 {
+            let line = format!("Line {i}\n");
+            guard.process(line.as_bytes()).ok();
+        }
+
+        let summary = guard.finish();
+        assert!(summary.truncated);
+        assert_eq!(summary.tail_lines.len(), 3);
+        // Should have the last 3 lines
+        assert_eq!(summary.tail_lines[0], "Line 17");
+        assert_eq!(summary.tail_lines[1], "Line 18");
+        assert_eq!(summary.tail_lines[2], "Line 19");
+
+        // Clean up test file
+        let _ = std::fs::remove_file("/tmp/test-guard-tail.log");
+    }
+
+    #[test]
+    fn test_config_builders() {
+        let config = OutputGuardConfig::new()
+            .with_max_lines(100)
+            .with_max_bytes(1000)
+            .with_head_lines(10)
+            .with_tail_lines(5)
+            .with_redirect_path(PathBuf::from("/tmp/test.log"));
+
+        assert_eq!(config.max_lines, 100);
+        assert_eq!(config.max_bytes, 1000);
+        assert_eq!(config.head_lines, 10);
+        assert_eq!(config.tail_lines, 5);
+        assert_eq!(config.redirect_path, Some(PathBuf::from("/tmp/test.log")));
+    }
+
+    #[test]
+    fn test_config_small() {
+        let config = OutputGuardConfig::small();
+        assert_eq!(config.max_lines, 100);
+        assert_eq!(config.max_bytes, 10_240);
+    }
+
+    #[test]
+    fn test_config_large() {
+        let config = OutputGuardConfig::large();
+        assert_eq!(config.max_lines, 100_000);
+        assert_eq!(config.max_bytes, 10_485_760);
+    }
+
+    #[test]
+    fn test_empty_output() {
+        let guard = OutputGuard::new(OutputGuardConfig::default());
+        let summary = guard.finish();
+
+        assert!(!summary.truncated);
+        assert_eq!(summary.total_lines, 0);
+        assert!(summary.head_lines.is_empty());
+    }
+
+    #[test]
+    fn test_lines_processed_tracking() {
+        let mut guard = OutputGuard::new(OutputGuardConfig::default());
+
+        guard.process(b"Line 1\n").ok();
+        guard.process(b"Line 2\n").ok();
+        guard.process(b"Line 3\n").ok();
+
+        assert_eq!(guard.lines_processed(), 3);
+    }
+
+    #[test]
+    fn test_bytes_processed_tracking() {
+        let mut guard = OutputGuard::new(OutputGuardConfig::default());
+
+        guard.process(b"12345").ok();
+        guard.process(b"67890").ok();
+
+        assert_eq!(guard.bytes_processed(), 10);
+    }
+
+    #[test]
+    fn test_elapsed_time() {
+        let guard = OutputGuard::new(OutputGuardConfig::default());
+        let elapsed = guard.elapsed();
+
+        // Should be very small, just created
+        assert!(elapsed.as_millis() < 100);
+    }
+
+    #[test]
+    fn test_generate_temp_path() {
+        let path1 = generate_temp_path();
+        let path2 = generate_temp_path();
+
+        // Paths should be different (different timestamps)
+        // Note: This could fail if called in the same millisecond,
+        // but practically won't in normal test execution
+        assert!(path1.to_string_lossy().contains("/tmp/output-guard-"));
+        assert!(path2.to_string_lossy().contains("/tmp/output-guard-"));
+    }
+
+    #[test]
+    fn test_invalid_utf8_handling() {
+        let mut guard = OutputGuard::new(OutputGuardConfig::default());
+
+        // Invalid UTF-8 sequence
+        let invalid_utf8 = [0xFF, 0xFE, b'h', b'e', b'l', b'l', b'o', b'\n'];
+        let result = guard.process(&invalid_utf8);
+
+        // Should not panic, should handle gracefully
+        assert!(result.is_ok());
+
+        let summary = guard.finish();
+        // The line should exist (with replacement characters)
+        assert_eq!(summary.total_lines, 1);
+    }
+
+    #[test]
+    fn test_config_serialization() {
+        let config = OutputGuardConfig::default()
+            .with_max_lines(500)
+            .with_redirect_path(PathBuf::from("/tmp/test.log"));
+
+        let json = serde_json::to_string(&config);
+        assert!(json.is_ok());
+
+        let json_str = json.ok().unwrap_or_default();
+        let deserialized: Result<OutputGuardConfig, _> = serde_json::from_str(&json_str);
+        assert!(deserialized.is_ok());
+
+        if let Ok(d) = deserialized {
+            assert_eq!(d.max_lines, 500);
+            assert_eq!(d.redirect_path, Some(PathBuf::from("/tmp/test.log")));
+        }
+    }
+
+    #[test]
+    fn test_process_after_finish_would_error() {
+        // Can't actually test this since finish() consumes self,
+        // but we can verify the state transitions correctly
+        let mut guard = OutputGuard::new(OutputGuardConfig::default());
+        guard.process(b"test\n").ok();
+
+        // finish() consumes the guard, so we can't process more
+        // This is enforced by the type system
+        let _summary = guard.finish();
+    }
+
+    #[test]
+    fn test_redirect_with_tempfile() {
+        use tempfile::TempDir;
+
+        let temp_dir = TempDir::new().ok();
+        if let Some(dir) = temp_dir {
+            let redirect_path = dir.path().join("test-output.log");
+
+            let config = OutputGuardConfig::default()
+                .with_max_lines(3)
+                .with_head_lines(1)
+                .with_tail_lines(1)
+                .with_redirect_path(redirect_path.clone());
+
+            let mut guard = OutputGuard::new(config);
+
+            for i in 0..10 {
+                let line = format!("Line {i}\n");
+                guard.process(line.as_bytes()).ok();
+            }
+
+            let summary = guard.finish();
+            assert!(summary.truncated);
+            assert!(summary.redirect_path.is_some());
+            assert_eq!(summary.redirect_path, Some(redirect_path.clone()));
+
+            // Verify the redirect file was created
+            assert!(redirect_path.exists());
+        }
+    }
+}

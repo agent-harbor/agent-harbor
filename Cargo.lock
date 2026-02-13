@@ -1429,6 +1429,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-output-guard"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 1.0.69",
+]
+
+[[package]]
 name = "ah-proc-contain"
 version = "0.2.0"
 dependencies = [
