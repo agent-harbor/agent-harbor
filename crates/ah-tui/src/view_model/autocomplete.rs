@@ -40,6 +40,7 @@ const COMMAND_REFRESH_INTERVAL: Duration = Duration::from_secs(300);
 const COMMAND_RESULTS: usize = 10;
 const COMMAND_QUERY_DEBOUNCE: Duration = Duration::from_millis(150);
 const COMMAND_CACHE_MAX_ENTRIES: usize = 64;
+const PATH_COMPLETION_CACHE_MAX_ENTRIES: usize = 64;
 const SHELL_COMMAND_TIMEOUT: Duration = Duration::from_millis(200);
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
@@ -213,6 +214,10 @@ pub struct CacheState {
     pub files_index: Option<Arc<WorkspaceIndex>>,
     pub path_commands: Option<Vec<CommandEntry>>,
     pub shell_commands: Option<Vec<CommandEntry>>,
+    pub path_completion_cache: HashMap<(Trigger, String), Vec<Item>>,
+    pub path_completion_cache_order: VecDeque<(Trigger, String)>,
+    pub path_completion_in_progress: HashSet<(Trigger, String)>,
+    pub path_completion_ready: HashSet<(Trigger, String)>,
     pub contextual_shell_completions: Option<Vec<CommandEntry>>,
     pub detected_shell: Option<ShellInfo>,
     pub files_refresh_in_progress: bool,
@@ -384,6 +389,10 @@ impl InlineAutocomplete {
                 files_index: None,
                 path_commands: None,
                 shell_commands: None,
+                path_completion_cache: HashMap::new(),
+                path_completion_cache_order: VecDeque::new(),
+                path_completion_in_progress: HashSet::new(),
+                path_completion_ready: HashSet::new(),
                 contextual_shell_completions: None,
                 detected_shell: None,
                 files_refresh_in_progress: false,
@@ -426,6 +435,10 @@ impl InlineAutocomplete {
                 files_index: None,
                 path_commands: None,
                 shell_commands: None,
+                path_completion_cache: HashMap::new(),
+                path_completion_cache_order: VecDeque::new(),
+                path_completion_in_progress: HashSet::new(),
+                path_completion_ready: HashSet::new(),
                 contextual_shell_completions: None,
                 detected_shell: None,
                 files_refresh_in_progress: false,
@@ -671,6 +684,59 @@ impl InlineAutocomplete {
                 }
             }
             Trigger::Slash | Trigger::Tilde => {}
+        }
+    }
+
+    fn get_cached_path_completions(&mut self, trigger: Trigger, needle: &str) -> Option<Vec<Item>> {
+        let key = (trigger, needle.to_string());
+        let mut state = self.cache_state.lock().unwrap();
+        let results = state.path_completion_cache.get(&key).cloned()?;
+
+        // Refresh LRU order for cache hits.
+        state.path_completion_cache_order.retain(|existing| existing != &key);
+        state.path_completion_cache_order.push_back(key);
+
+        Some(results)
+    }
+
+    fn start_path_completion_refresh(&mut self, trigger: Trigger, needle: &str) {
+        if !matches!(trigger, Trigger::Slash | Trigger::Tilde) {
+            return;
+        }
+
+        let key = (trigger, needle.to_string());
+        let cache_state = Arc::clone(&self.cache_state);
+        {
+            let mut state = cache_state.lock().unwrap();
+            if state.path_completion_cache.contains_key(&key)
+                || state.path_completion_in_progress.contains(&key)
+            {
+                return;
+            }
+            state.path_completion_in_progress.insert(key.clone());
+        }
+
+        let key_for_worker = key.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let worker_key = key_for_worker.clone();
+                let items = tokio::task::spawn_blocking(move || {
+                    complete_absolute_paths(worker_key.0, worker_key.1.as_str())
+                })
+                .await
+                .unwrap_or_default();
+
+                let mut state = cache_state.lock().unwrap();
+                state.path_completion_in_progress.remove(&key_for_worker);
+                state.path_completion_ready.insert(key_for_worker.clone());
+                cache_path_completion_result(&mut state, key_for_worker, items);
+            });
+        } else {
+            let items = complete_absolute_paths(key.0, key.1.as_str());
+            let mut state = cache_state.lock().unwrap();
+            state.path_completion_in_progress.remove(&key);
+            state.path_completion_ready.insert(key.clone());
+            cache_path_completion_result(&mut state, key, items);
         }
     }
 
@@ -930,18 +996,28 @@ impl InlineAutocomplete {
 
     /// Check if cache has been updated and refresh search results if needed
     fn check_cache_updates(&mut self) -> bool {
-        // For `@` completion, we may be waiting on an async index build; don't require the menu
-        // to already be open in order to refresh and show results.
-        if self.vm.query.is_empty() {
-            return false;
-        }
-
         let Some(MenuContext::Trigger(trigger)) = self.vm.context else {
             return false;
         };
 
-        // Absolute-path completion does not depend on cached indices.
+        // `@` and backtick require at least one typed character after the trigger.
+        // `/` and `~` should still refresh when query is empty (e.g. bare `/`).
+        if self.vm.query.is_empty() && !matches!(trigger, Trigger::Slash | Trigger::Tilde) {
+            return false;
+        }
+
         if matches!(trigger, Trigger::Slash | Trigger::Tilde) {
+            let key = (trigger, self.vm.query.clone());
+            let has_ready = {
+                let mut state = self.cache_state.lock().unwrap();
+                state.path_completion_ready.remove(&key)
+            };
+
+            if has_ready {
+                self.perform_search_immediate(trigger, self.vm.query.clone());
+                return true;
+            }
+
             return false;
         }
 
@@ -1626,29 +1702,37 @@ impl InlineAutocomplete {
                 return;
             }
 
-            // Absolute-path completion continues below.
             if matches!(trigger, Trigger::Slash | Trigger::Tilde) {
-                let previous_selected_id =
-                    self.vm.results.get(self.vm.selected).map(|item| item.item.id.clone());
+                if let Some(items) = self.get_cached_path_completions(trigger, needle.as_str()) {
+                    let previous_selected_id =
+                        self.vm.results.get(self.vm.selected).map(|item| item.item.id.clone());
 
-                self.vm.results = complete_absolute_paths(trigger, needle.as_str())
-                    .into_iter()
-                    .map(|item| ScoredMatch {
-                        item,
-                        score: 0,
-                        indices: Vec::new(),
-                    })
-                    .collect();
-                self.vm.last_applied_id += 1;
+                    self.vm.results = items
+                        .into_iter()
+                        .map(|item| ScoredMatch {
+                            item,
+                            score: 0,
+                            indices: Vec::new(),
+                        })
+                        .collect();
+                    self.vm.last_applied_id += 1;
 
-                if self.vm.reset_selection_on_update {
-                    self.vm.selected = 0;
-                    self.vm.reset_selection_on_update = false;
-                    self.finalize_search_results(None);
+                    if self.vm.reset_selection_on_update {
+                        self.vm.selected = 0;
+                        self.vm.reset_selection_on_update = false;
+                        self.finalize_search_results(None);
+                    } else {
+                        self.finalize_search_results(previous_selected_id);
+                    }
+                    self.show_or_hide_menu();
                 } else {
-                    self.finalize_search_results(previous_selected_id);
+                    // Kick async path completion work and wait for tick-driven refresh.
+                    self.start_path_completion_refresh(trigger, needle.as_str());
+                    // Preserve open/closed state while fresh async results are pending to
+                    // avoid UI flicker and keep navigation semantics stable.
+                    self.vm.results.clear();
+                    let _ = self.set_ghost_state(None);
                 }
-                self.show_or_hide_menu();
                 return;
             }
         }
@@ -3025,6 +3109,22 @@ fn complete_from_absolute_prefix(
             command_source: None,
         })
         .collect()
+}
+
+fn cache_path_completion_result(state: &mut CacheState, key: (Trigger, String), items: Vec<Item>) {
+    let is_new = !state.path_completion_cache.contains_key(&key);
+    state.path_completion_cache_order.retain(|existing| existing != &key);
+
+    if is_new && state.path_completion_cache.len() >= PATH_COMPLETION_CACHE_MAX_ENTRIES {
+        if let Some(oldest) = state.path_completion_cache_order.pop_front() {
+            state.path_completion_cache.remove(&oldest);
+            state.path_completion_ready.remove(&oldest);
+            state.path_completion_in_progress.remove(&oldest);
+        }
+    }
+
+    state.path_completion_cache_order.push_back(key.clone());
+    state.path_completion_cache.insert(key, items);
 }
 
 fn split_dir_and_segment(absolute_prefix: &str) -> (PathBuf, String) {

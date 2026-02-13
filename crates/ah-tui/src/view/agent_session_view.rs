@@ -982,10 +982,7 @@ pub fn render_agent_session(
     // measurement (here) and rendering (below), eliminating ~5-10
     // duplicate String allocations per frame from format_activity_row().
     let hero_card_data = hero_row.map(|row| format_activity_row(row, theme, false));
-    let hero_height = hero_card_data
-        .as_ref()
-        .map(card_height)
-        .unwrap_or(6);
+    let hero_height = hero_card_data.as_ref().map(card_height).unwrap_or(6);
 
     let header_height = 2u16;
     let footer_height = 1u16;

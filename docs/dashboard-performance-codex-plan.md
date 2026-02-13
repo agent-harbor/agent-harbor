@@ -1,0 +1,151 @@
+# Dashboard Performance Codex Plan
+
+## Scope
+
+Improve dashboard performance across:
+
+- CPU usage under interaction and idle load
+- RAM pressure (steady-state and burst)
+- Render throughput (frame cost and allocations)
+- Responsiveness (input-to-render latency, especially after idle)
+
+This plan assumes current baseline and tooling in:
+
+- `docs/TUI-Profiling-Guide.md`
+- `docs/TUI-Profiling-Results.md`
+- `docs/TUI-Rendering-Optimization-Research.md`
+
+## Targets
+
+- Keep steady-state diff-frame render time under 0.35 ms at `160x40` with 4 cards.
+- Reduce steady-state allocations for 4 cards from ~396 to <= 300 allocs/frame.
+- Eliminate known synchronous UI-thread stalls in autocomplete path.
+- Resolve or narrow `DS-147` (post-idle 10-20s input delay) to reproducible root cause and fix.
+- Establish end-to-end (tmux + terminal) responsiveness baselines and keep them regression-tested.
+
+## Baseline Metrics (What We Track)
+
+Agent Harbor has good microbenchmark + allocation instrumentation, but user-perceived performance
+also depends on tmux/terminal IO and long-idle behavior. Use both:
+
+- Render microbenchmark suite: `just bench-tui` (especially `event_to_render`, `multi_frame_diff`)
+- Render allocations: `just profile-tui-alloc` (steady-state diff frames are the main KPI)
+- Heap attribution: `just profile-tui-heap` (call-tree root cause, not a KPI)
+- End-to-end macro baselines (to add):
+  - Keypress -> visible update latency (p50/p95/p99) in a real tmux pane
+  - CPU%, RSS, context switches, FD count over time (idle + interaction)
+  - Idle-resume latency (DS-147): time to first key processed/rendered after 5-10 min idle
+
+Cross-tool comparisons (Codex CLI / Claude Code) should be done using the _macro_ baselines,
+not Criterion numbers, since their architectures and rendering paths differ.
+
+## Phase 0: Baseline Lock + Repro Harness
+
+1. Capture fresh baseline artifacts on rebased branch:
+
+- `just bench-tui`
+- `just profile-tui-alloc`
+- `just profile-tui-heap`
+- `just flamegraph-tui` (when perf permissions allow)
+
+2. Store run metadata (git commit, terminal size, CPU model, timestamp).
+3. Add a small reproducible script for `DS-147` so idle-latency checks are repeatable.
+4. Add an end-to-end baseline harness for tmux/terminal latency:
+   - Record keypress -> visible update latency distribution (p50/p95/p99)
+   - Record idle-resume latency after 5-10 min idle
+   - Record process metrics (CPU/RSS/ctx switches/FDs) during the run
+5. Capture competitor baselines using the same harness + same pane size/workload:
+   - Codex CLI
+   - Claude Code
+
+Deliverables:
+
+- Baseline numbers committed to `docs/TUI-Profiling-Results.md`.
+- Repro steps for `DS-147` documented with exact timings and environment.
+- A short "Competitor Baselines" section documenting measurement setup + results deltas.
+
+## Phase 1: Remove UI-Thread Blocking Hotspots (Responsiveness First)
+
+1. Make absolute-path completion async:
+
+- Move `read_dir` work off the UI thread in `crates/ah-tui/src/view_model/autocomplete.rs`.
+
+2. Make fuzzy scoring async:
+
+- Replace synchronous `search()` scoring path with background worker flow.
+
+3. Make shell contextual completions async:
+
+- Run `collect_shell_contextual_completions` off-thread and surface a loading state.
+
+Verification:
+
+- `just bench-tui -- event_to_render`
+- Live checks for typing latency during autocomplete in large directories.
+- Confirm no regressions in autocomplete tests and behavior.
+
+## Phase 2: Cut Per-Frame Allocations in Rendering Path
+
+1. Cache rendered task-card text structures (`Text`/`Line`/`Span`) and rebuild only on mutations.
+2. Cache draft-card render fragments and invalidate only on draft state changes.
+3. Audit repeated short-lived string creation in card/filter/footer rendering and replace with cached or borrowed forms where safe.
+
+Verification:
+
+- `just profile-tui-alloc` should show measurable drop in 4-card and 8-card diff frames.
+- `just profile-tui-heap` should show lower totals in `render_tasks_grid` and `render_draft_card_with_visibility`.
+
+## Phase 3: Investigate Idle-Resume Latency (`DS-147`)
+
+1. Instrument resume path:
+
+- Event backlog depth
+- Tick cadence recovery time
+- Time to first processed key after idle
+
+2. Validate tmux/session interaction:
+
+- Compare dashboard behavior with/without focus changes and mouse handoff states.
+
+3. Fix identified bottleneck, then run long-idle scenario repeatedly.
+
+Verification:
+
+- Add/upgrade regression scenario tied to `DS-147` in `specs/Public/TUI-Dashboard-Test-Scenarios.md`.
+- Run targeted and full rust tests.
+
+## Phase 4: Guardrails and CI-Facing Performance Checks
+
+1. Define perf budgets for key benchmark groups:
+
+- `event_to_render`
+- `multi_frame_diff`
+- allocation counter thresholds
+
+2. Add lightweight check script that fails only on significant regressions (not noise).
+3. Document accepted variance and hardware notes.
+
+Verification:
+
+- Budgets tested locally and tuned to avoid flaky failures.
+- `just test-rust`, `just lint-rust`, `prek run` all pass after integration.
+
+## Execution Order
+
+1. Phase 0
+2. Phase 1
+3. Phase 2
+4. Phase 3
+5. Phase 4
+
+Rationale:
+
+- Responsiveness issues from synchronous work can dominate perceived slowness even when render cost is low.
+- Allocation reductions then improve CPU/RAM and reduce tail latency.
+- Idle-latency work follows with better instrumentation in place.
+
+## Definition of Done
+
+- Documented before/after metrics for CPU, RAM/allocs, render speed, and responsiveness.
+- `DS-147` has either a fix with regression coverage or a tightly scoped root-cause report with next actionable step.
+- No functional regressions in dashboard behavior and QA scenarios.

@@ -1,19 +1,22 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Task management REST API endpoints (STUB)
+//! Task management REST API endpoints
 //!
 //! NOTE: Loop-specific task management has been removed from the database layer.
 //! The loop driver now manages its own state in files rather than the database.
 //!
-//! These endpoints are stubs that return NotImplemented until they are redesigned
-//! to work with the new architecture where the database only tracks sessions.
+//! Most task endpoints are stubs that return NotImplemented until they are
+//! redesigned to work with the new architecture where the database only tracks
+//! sessions.
 //!
 //! See: User feedback on layer separation in Long-Horizon Loop Driver spec
 
 use crate::config::ExecutionConfig;
 use crate::error::{ServerError, ServerResult};
+use crate::services::SessionService;
 use crate::state::AppState;
+use ah_rest_api_contract::validation::validate_create_task_request;
 use ah_rest_api_contract::{
     CreateLongHorizonTaskRequest, CreateLongHorizonTaskResponse, CreateTaskRequest,
     CreateTaskResponse, LongHorizonTaskListResponse, LongHorizonTaskResponse, PauseTaskRequest,
@@ -118,29 +121,38 @@ fn normalize_path_components(path: &FilePath) -> Result<PathBuf, String> {
 // Task Endpoints (STUBS - Loop-specific functionality removed)
 // =============================================================================
 
-/// Create a new task - STUB
+/// Create a new task
 ///
 /// POST /api/v1/tasks
 ///
-/// Note: This endpoint is a stub. Use POST /api/v1/sessions directly for
-/// session creation. Task management is now handled by the loop driver
-/// at a higher layer.
+/// Compatibility endpoint that forwards task requests to session creation.
+/// This preserves `agents[].count` fanout semantics for clients and local tools
+/// while loop-driver specific task orchestration is still evolving.
 #[utoipa::path(
     post,
     path = "/api/v1/tasks",
     request_body = CreateTaskRequest,
     responses(
-        (status = 501, description = "Not implemented - use POST /api/v1/sessions instead")
+        (status = 200, description = "Task accepted and session(s) created", body = CreateTaskResponse),
+        (status = 400, description = "Invalid request"),
+        (status = 500, description = "Internal server error")
     )
 )]
 pub async fn create_task(
-    State(_state): State<AppState>,
-    Json(_request): Json<CreateTaskRequest>,
+    State(state): State<AppState>,
+    Json(request): Json<CreateTaskRequest>,
 ) -> ServerResult<Json<CreateTaskResponse>> {
-    Err(ServerError::NotImplemented(
-        "Task creation is now handled by the loop driver. Use POST /api/v1/sessions directly."
-            .to_string(),
-    ))
+    validate_create_task_request(&request)
+        .map_err(|err| ServerError::BadRequest(format!("invalid create_task request: {err}")))?;
+
+    if let Some(ws_path) = request.workspace_path.as_deref() {
+        validate_workspace_path(ws_path, &state.config.execution)
+            .map_err(ServerError::BadRequest)?;
+    }
+
+    let service = SessionService::new(state.session_store.clone());
+    let response = service.create_session(&request).await?;
+    Ok(Json(response))
 }
 
 /// Create a new long-horizon task - STUB

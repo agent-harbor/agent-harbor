@@ -121,6 +121,7 @@ Thumbs.db
 # Rust coverage and profiling
 *.profraw
 coverage/
+dhat-*.json
 
 # Python
 __pycache__/

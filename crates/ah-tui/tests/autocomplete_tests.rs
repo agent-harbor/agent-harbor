@@ -83,7 +83,7 @@ async fn prepare_path_autocomplete(vm: &mut ViewModel, _fixture: &PathFixture, t
         vm.autocomplete.after_textarea_change(&card.description, &mut vm.needs_redraw);
     }
 
-    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    settle_path_autocomplete(vm).await;
 }
 
 async fn prepare_command_palette(vm: &mut ViewModel, commands: Vec<String>, query: &str) {
@@ -123,6 +123,30 @@ async fn settle_command_palette(vm: &mut ViewModel) {
 
         if waited >= MAX_WAIT_MS {
             vm.autocomplete.tick();
+            break;
+        }
+
+        tokio::time::sleep(std::time::Duration::from_millis(STEP_MS)).await;
+        waited += STEP_MS;
+    }
+}
+
+async fn settle_path_autocomplete(vm: &mut ViewModel) {
+    const STEP_MS: u64 = 10;
+    const MAX_WAIT_MS: u64 = 250;
+
+    let mut waited = 0u64;
+    loop {
+        if vm.autocomplete.menu_state().is_some() {
+            break;
+        }
+
+        vm.autocomplete.tick();
+        if vm.autocomplete.menu_state().is_some() {
+            break;
+        }
+
+        if waited >= MAX_WAIT_MS {
             break;
         }
 
@@ -661,8 +685,7 @@ async fn mouse_selection_commits_autocomplete_entry() {
         vm.autocomplete.after_textarea_change(&card.description, &mut vm.needs_redraw);
     }
 
-    // Wait for any async operations to complete
-    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    settle_path_autocomplete(&mut vm).await;
 
     // Assert: Verify autocomplete menu is open with expected state
     let menu_state = vm
@@ -848,7 +871,7 @@ async fn autocomplete_triggers_after_single_character_slash() {
     vm.draft_cards[0].focus_element = CardFocusElement::TaskDescription;
     vm.draft_cards[0].description = tui_textarea::TextArea::default();
     vm.handle_char_input('/');
-    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    settle_path_autocomplete(&mut vm).await;
 
     let state = vm.autocomplete.menu_state().expect("menu should open after '/'");
     assert_eq!(state.context, MenuContext::Trigger(Trigger::Slash));
@@ -1369,9 +1392,12 @@ async fn single_character_autocomplete_immediate_vs_debounced() {
     );
 
     // Now test that longer queries still refresh immediately (path completion is non-debounced).
-    let card = vm.draft_cards.get_mut(0).expect("draft card");
-    card.description.insert_char('e');
-    vm.autocomplete.after_textarea_change(&card.description, &mut vm.needs_redraw);
+    {
+        let card = vm.draft_cards.get_mut(0).expect("draft card");
+        card.description.insert_char('e');
+        vm.autocomplete.after_textarea_change(&card.description, &mut vm.needs_redraw);
+    }
+    settle_path_autocomplete(&mut vm).await;
 
     let state = vm.autocomplete.menu_state().expect("menu should still be open");
     assert!(
@@ -1380,8 +1406,12 @@ async fn single_character_autocomplete_immediate_vs_debounced() {
     );
 
     // Add more characters.
-    card.description.insert_char('s');
-    vm.autocomplete.after_textarea_change(&card.description, &mut vm.needs_redraw);
+    {
+        let card = vm.draft_cards.get_mut(0).expect("draft card");
+        card.description.insert_char('s');
+        vm.autocomplete.after_textarea_change(&card.description, &mut vm.needs_redraw);
+    }
+    settle_path_autocomplete(&mut vm).await;
 
     let state = vm.autocomplete.menu_state().expect("menu should be open");
     assert!(
@@ -1452,6 +1482,8 @@ async fn absolute_path_completion_directory_accept_appends_slash_and_keeps_menu_
         text.ends_with("/test-dir/"),
         "directory acceptance must append a trailing slash, got: {text}"
     );
+
+    settle_path_autocomplete(&mut vm).await;
 
     // Menu should remain open and refresh to show children of the selected directory.
     assert!(vm.autocomplete.is_open(), "menu should remain open");
