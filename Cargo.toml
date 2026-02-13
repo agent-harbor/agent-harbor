@@ -133,6 +133,7 @@ members = [
   "tests/e2e-tests/task-executor-integration",
   "tests/fleet-connectivity-harness-local",
   "tests/fleet-connectivity-harness-local",
+  "tests/fleet-e2e",
   "tests/fleet-vm-e2e",
   "tests/fs-snapshots-test-harness",
   "tests/network-enforcement",
@@ -254,6 +255,7 @@ e2e-shim-a = { path = "./tests/e2e-shim-a" }
 e2e-shim-b = { path = "./tests/e2e-shim-b" }
 e2e-stackable-hooks = { path = "./tests/e2e-stackable-hooks" }
 e2e-stackable-hooks-b = { path = "./tests/e2e-stackable-hooks-b" }
+fleet-e2e = { path = "./tests/fleet-e2e" }
 fleet-vm-e2e = { path = "./tests/fleet-vm-e2e" }
 fs-snapshots-test-harness = { path = "./tests/fs-snapshots-test-harness" }
 libah-expected-events-notifier = { path = "./crates/libah-expected-events-notifier" }
