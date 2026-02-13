@@ -2,11 +2,11 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 
 checkpoint:
-  date: '2026-02-13'
+  date: '2026-02-14'
   repo: 'agent-harbor-4'
   branch: 'tui-linux-dashboard-optimization'
-  focus: 'tui-dashboard-performance-baselines-in-place-truncation'
-  commit: 'f2444226c'
+  focus: 'tui-dashboard-performance-baselines-viewcache-control-boxes'
+  commit: '3a63d3c2b'
 
 commands:
   reproduce:
@@ -16,7 +16,7 @@ commands:
     - 'just profile-tui-heap'
   validate:
     - 'just lint-rust'
-    - 'just test-rust-single -p ah-tui -E "test(/dashboard_grid/)"'
+    - 'just test-rust -E "package\\(ah-tui\\)"'
     - 'just test-rust'
     - 'prek run'
 
@@ -27,8 +27,18 @@ artifacts:
     why: 'Macro + competitor baseline definitions for Codex CLI / Claude Code comparisons (tmux/terminal IO + /proc metrics).'
   - path: 'docs/dashboard-performance-codex-plan.md'
     why: 'Perf plan including macro baselines + competitor comparison approach (Codex CLI / Claude Code).'
+  - path: 'crates/ah-tui/src/view/title_box.rs'
+    why: 'Title box rendering: avoid per-frame allocations by direct buffer writes for border repeats.'
   - path: 'crates/ah-tui/src/view/draft_card.rs'
-    why: 'Draft-card rendering: direct Buffer writes for controls + allocation-light control label building + placeholder-only fast path to avoid `tui_textarea` allocations.'
+    why: 'Draft-card rendering: allocation-free control boxes via ViewCache scratch strings + fixed-size segment arrays.'
+  - path: 'crates/ah-tui/src/view/session_viewer.rs'
+    why: 'Session viewer: plumb ViewCache into draft-card rendering so viewer mode stays allocation-light.'
+  - path: 'crates/ah-tui/src/view/agent_session_view.rs'
+    why: 'Agent session view: plumb ViewCache into draft-card rendering so activity TUI stays allocation-light.'
+  - path: 'crates/ah-tui/src/viewer.rs'
+    why: 'Viewer event loop owns the ViewCache so per-frame scratch buffers are reused across draws.'
+  - path: 'crates/ah-tui/src/record.rs'
+    why: 'Record mode viewer setup passes ViewCache into the render path.'
   - path: 'crates/ah-tui/src/settings.rs'
     why: 'Allocation-free key-display formatting (KeyMatcher/KeyBinding Display impls).'
   - path: 'crates/ah-tui/src/view/dashboard_view.rs'
