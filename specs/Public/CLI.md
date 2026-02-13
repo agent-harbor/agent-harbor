@@ -768,25 +768,29 @@ Default exclusions: `node_modules`, `.git`, `target`, `build`, `dist`, `vendor`,
 #### ah repo show
 
 ```text
-ah repo show <PATH> [OPTIONS]
+ah repo show [OPTIONS]
 
 DESCRIPTION
-  Display detailed information about a specific repository.
+  Display detailed information about a specific repository including branch count
+  and worktree information.
 
 OPTIONS
+  --repo-name <NAME>    Repository name to look up
+  --repo-id <ID>        Repository ID to look up
+  --repo-path <PATH>    Repository path to look up
   --branches            Include list of all branches
   --json                Output as JSON for automation
 
-ARGUMENTS
-  PATH                  Repository path (absolute or relative)
+At least one of --repo-name, --repo-id, or --repo-path must be specified.
 
 EXAMPLES
-  ah repo show .
-  ah repo show ~/code/myproject --branches
-  ah repo show /home/user/repo --json
+  ah repo show --repo-path .
+  ah repo show --repo-name myproject --branches
+  ah repo show --repo-id abc123 --json
 ```
 
-Shows: ID, path, VCS type, state, remote URL, current branch, and optionally all branches.
+Shows: ID, name, path, VCS type, state, remote URL, current branch, branch count,
+worktree count (split by AH-managed and unmanaged), and optionally all branches.
 
 #### ah repo add
 

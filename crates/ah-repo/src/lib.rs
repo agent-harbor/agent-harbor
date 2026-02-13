@@ -16,5 +16,5 @@ pub mod vcs_types;
 pub use branch::{VcsBranchInfo, VcsBranchState};
 pub use branch_cache::{BranchCache, BranchCacheConfig};
 pub use error::{VcsError, VcsResult};
-pub use repo::{FileStream, VcsRepo};
+pub use repo::{FileStream, VcsRepo, WorktreeInfo};
 pub use vcs_types::VcsType;

@@ -107,16 +107,21 @@ pub struct ScanArgs {
 /// Arguments for `ah repo show`
 #[derive(Debug, Clone, Args)]
 pub struct ShowArgs {
-    /// Repository path or ID
-    pub repository: String,
+    /// Repository name to look up
+    #[arg(long = "repo-name")]
+    pub repo_name: Option<String>,
 
-    /// Show branches
+    /// Repository ID to look up
+    #[arg(long = "repo-id")]
+    pub repo_id: Option<String>,
+
+    /// Repository path to look up
+    #[arg(long = "repo-path")]
+    pub repo_path: Option<PathBuf>,
+
+    /// Show all branches
     #[arg(long)]
     pub branches: bool,
-
-    /// Show commit history (last N commits)
-    #[arg(long)]
-    pub commits: Option<usize>,
 }
 
 /// Arguments for `ah repo add`
@@ -500,14 +505,51 @@ async fn show_repository(
     args: &ShowArgs,
     json_output: bool,
 ) -> Result<()> {
-    // Try to find repository by ID or path
-    let repo = match registry.get_by_id(&args.repository).await? {
-        Some(r) => r,
-        None => {
-            let path = PathBuf::from(&args.repository);
-            registry.get_by_path(&path).await?.context("Repository not found")?
-        }
+    // Require at least one identifier
+    if args.repo_id.is_none() && args.repo_name.is_none() && args.repo_path.is_none() {
+        anyhow::bail!(
+            "At least one of --repo-id, --repo-name, or --repo-path must be specified.\n\
+             Use 'ah repo list' to see available repositories."
+        );
+    }
+
+    // Try to find repository by the provided identifier(s)
+    let repo = if let Some(id) = &args.repo_id {
+        registry
+            .get_by_id(id)
+            .await?
+            .context("Repository not found with the specified ID")?
+    } else if let Some(path) = &args.repo_path {
+        registry
+            .get_by_path(path)
+            .await?
+            .context("Repository not found at the specified path")?
+    } else if let Some(name) = &args.repo_name {
+        // Search by name
+        let results = registry.search(name).await?;
+        results
+            .into_iter()
+            .find(|r| r.name.eq_ignore_ascii_case(name))
+            .context("Repository not found with the specified name")?
+    } else {
+        unreachable!("Already checked that at least one identifier is provided")
     };
+
+    // Get VCS repo for additional info
+    let vcs_repo = registry.get_vcs_repo(&repo.path).ok();
+
+    // Get branch count
+    let branch_count = vcs_repo
+        .as_ref()
+        .and_then(|vcs| vcs.branches().ok())
+        .map(|b| b.len())
+        .unwrap_or(0);
+
+    // Get worktree info
+    let worktrees = vcs_repo.as_ref().and_then(|vcs| vcs.list_worktrees().ok()).unwrap_or_default();
+
+    let ah_managed_worktrees: Vec<_> = worktrees.iter().filter(|w| w.is_ah_managed).collect();
+    let unmanaged_worktrees: Vec<_> = worktrees.iter().filter(|w| !w.is_ah_managed).collect();
 
     if json_output {
         let mut data = json!({
@@ -519,12 +561,23 @@ async fn show_repository(
             "vcs_type": format!("{:?}", repo.vcs_type),
             "state": format!("{}", repo.state),
             "metadata": repo.metadata,
+            "branch_count": branch_count,
+            "worktrees": {
+                "total": worktrees.len(),
+                "ah_managed": ah_managed_worktrees.len(),
+                "unmanaged": unmanaged_worktrees.len(),
+                "list": worktrees.iter().map(|w| json!({
+                    "path": w.path,
+                    "branch": w.branch,
+                    "is_ah_managed": w.is_ah_managed,
+                })).collect::<Vec<_>>(),
+            },
         });
 
         // Add branches if requested
         if args.branches {
-            if let Ok(vcs_repo) = registry.get_vcs_repo(&repo.path) {
-                if let Ok(branches) = vcs_repo.branches() {
+            if let Some(vcs) = &vcs_repo {
+                if let Ok(branches) = vcs.branches() {
                     data["branches"] = json!(branches);
                 }
             }
@@ -547,6 +600,15 @@ async fn show_repository(
             println!("  Branch:       {}", branch);
         }
 
+        // Show branch and worktree counts
+        println!("  Branches:     {}", branch_count);
+        println!(
+            "  Worktrees:    {} total ({} AH-managed, {} unmanaged)",
+            worktrees.len(),
+            ah_managed_worktrees.len(),
+            unmanaged_worktrees.len()
+        );
+
         // Show metadata if any
         if !repo.metadata.is_empty() {
             println!("\n  Metadata:");
@@ -557,8 +619,8 @@ async fn show_repository(
 
         // Show branches if requested
         if args.branches {
-            if let Ok(vcs_repo) = registry.get_vcs_repo(&repo.path) {
-                if let Ok(branches) = vcs_repo.branches() {
+            if let Some(vcs) = &vcs_repo {
+                if let Ok(branches) = vcs.branches() {
                     println!("\n  Branches:");
                     for branch in branches {
                         println!("    {}", branch);
@@ -567,10 +629,22 @@ async fn show_repository(
             }
         }
 
-        // Show commits if requested
-        if let Some(count) = args.commits {
-            println!("\n  Recent commits:");
-            println!("    (Not yet implemented - showing last {} commits)", count);
+        // Show worktree details if there are any non-main worktrees
+        if worktrees.len() > 1 {
+            println!("\n  Worktree details:");
+            for wt in &worktrees {
+                let managed_indicator = if wt.is_ah_managed { " (AH)" } else { "" };
+                println!(
+                    "    {} [{}]{}",
+                    wt.path.display(),
+                    if wt.branch.is_empty() {
+                        "(no branch)"
+                    } else {
+                        &wt.branch
+                    },
+                    managed_indicator
+                );
+            }
         }
     }
 

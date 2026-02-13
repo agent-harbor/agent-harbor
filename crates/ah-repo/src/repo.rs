@@ -16,6 +16,17 @@ use crate::vcs_types::VcsType;
 /// Stream type for VCS files
 pub type FileStream = Pin<Box<dyn Stream<Item = Result<String, VcsError>> + Send>>;
 
+/// Information about a git worktree.
+#[derive(Debug, Clone)]
+pub struct WorktreeInfo {
+    /// Path to the worktree directory.
+    pub path: PathBuf,
+    /// Branch name checked out in this worktree (empty if detached HEAD).
+    pub branch: String,
+    /// Whether this worktree is managed by Agent Harbor.
+    pub is_ah_managed: bool,
+}
+
 #[derive(Debug)]
 pub struct VcsRepo {
     pub root: PathBuf,
@@ -361,6 +372,104 @@ impl VcsRepo {
             .filter(|line| !line.is_empty())
             .collect();
         Ok(branches)
+    }
+
+    /// List all worktrees for this repository.
+    ///
+    /// Returns a list of `WorktreeInfo` structs containing path, branch, and
+    /// whether the worktree is managed by Agent Harbor (based on path patterns).
+    ///
+    /// # Errors
+    ///
+    /// Returns `VcsError::UnsupportedVcs` for non-Git repositories.
+    ///
+    /// # Example
+    ///
+    /// ```ignore
+    /// let repo = VcsRepo::new(".")?;
+    /// let worktrees = repo.list_worktrees()?;
+    /// for wt in worktrees {
+    ///     println!("{}: {} (managed: {})", wt.path.display(), wt.branch, wt.is_ah_managed);
+    /// }
+    /// ```
+    ///
+    /// See: <https://git-scm.com/docs/git-worktree>
+    pub fn list_worktrees(&self) -> VcsResult<Vec<WorktreeInfo>> {
+        if self.vcs_type != VcsType::Git {
+            return Err(VcsError::Other(format!(
+                "Worktree listing is only supported for Git repositories, not {:?}",
+                self.vcs_type
+            )));
+        }
+
+        let cmd = vec![
+            "git".to_string(),
+            "worktree".to_string(),
+            "list".to_string(),
+            "--porcelain".to_string(),
+        ];
+
+        let output = self.run_command(&cmd)?;
+        let mut worktrees = Vec::new();
+        let mut current_path: Option<PathBuf> = None;
+        let mut current_branch: Option<String> = None;
+        let mut is_bare = false;
+
+        for line in output.lines() {
+            if let Some(path_str) = line.strip_prefix("worktree ") {
+                // Save previous worktree if any
+                if let Some(path) = current_path.take() {
+                    let branch = current_branch.take().unwrap_or_default();
+                    let is_ah_managed = Self::is_ah_managed_worktree(&path);
+                    worktrees.push(WorktreeInfo {
+                        path,
+                        branch,
+                        is_ah_managed,
+                    });
+                }
+                current_path = Some(PathBuf::from(path_str));
+                current_branch = None;
+                is_bare = false;
+            } else if let Some(branch_ref) = line.strip_prefix("branch ") {
+                // Extract branch name from refs/heads/branch-name
+                current_branch =
+                    Some(branch_ref.strip_prefix("refs/heads/").unwrap_or(branch_ref).to_string());
+            } else if line == "bare" {
+                is_bare = true;
+            } else if line == "detached" {
+                current_branch = Some("(detached HEAD)".to_string());
+            }
+        }
+
+        // Don't forget the last worktree
+        if let Some(path) = current_path {
+            if !is_bare {
+                let branch = current_branch.unwrap_or_default();
+                let is_ah_managed = Self::is_ah_managed_worktree(&path);
+                worktrees.push(WorktreeInfo {
+                    path,
+                    branch,
+                    is_ah_managed,
+                });
+            }
+        }
+
+        Ok(worktrees)
+    }
+
+    /// Check if a worktree path is managed by Agent Harbor.
+    ///
+    /// Agent Harbor managed worktrees are identified by path patterns:
+    /// - Contains `.ah/worktrees/` in the path
+    /// - Contains `.cache/ah/git-worktrees/` in the path
+    /// - Path contains `ah-task-` prefix in the directory name
+    /// - Path contains `ah_` prefix (Agent Harbor worktree naming convention)
+    fn is_ah_managed_worktree(path: &Path) -> bool {
+        let path_str = path.to_string_lossy();
+        path_str.contains(".ah/worktrees/")
+            || path_str.contains(".cache/ah/git-worktrees/")
+            || path_str.contains("ah-task-")
+            || path_str.contains("/ah_")
     }
 
     // =========================================================================

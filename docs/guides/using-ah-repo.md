@@ -88,14 +88,20 @@ ah repo list --compact
 ### Working with Specific Repositories
 
 ```bash
-# Get detailed info
-ah repo show ~/code/my-project
+# Get detailed info by path
+ah repo show --repo-path ~/code/my-project
+
+# Get detailed info by name
+ah repo show --repo-name my-project
+
+# Get detailed info by ID
+ah repo show --repo-id abc123
 
 # See all branches
-ah repo show ~/code/my-project --branches
+ah repo show --repo-path ~/code/my-project --branches
 
 # Machine-readable output
-ah repo show ~/code/my-project --json
+ah repo show --repo-name my-project --json
 ```
 
 ### Managing Your Catalog
