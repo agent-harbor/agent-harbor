@@ -1513,8 +1513,8 @@ fn test_agent_settings_field_count() {
     .expect("write log");
 
     assert_eq!(
-        state.agent.field_count, 8,
-        "Agent settings should have 8 fields (sandbox, working_copy, fs_snapshots, output_format, agent_ui_style, allow_network, record_sessions, mcp_config_path) (log: {log_hint})"
+        state.agent.field_count, 9,
+        "Agent settings should have 9 fields (sandbox, working_copy, fs_snapshots, output_format, agent_ui_style, allow_network, record_sessions, arena_non_interactive, mcp_config_path) (log: {log_hint})"
     );
 }
 
@@ -1557,8 +1557,8 @@ fn test_mcp_config_path_whitespace_handling() {
 
     // Navigate to Agent Settings tab
     state.active_tab = SettingsTab::AgentSettings;
-    // Select the MCP config path field (index 7)
-    state.agent.selected_field = 7;
+    // Select the MCP config path field (index 8)
+    state.agent.selected_field = 8;
 
     // Start editing the MCP config path field
     use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -1980,8 +1980,8 @@ fn test_agent_settings_tab_navigation_to_config_path() {
     .expect("write log");
     assert_eq!(state.agent.selected_field, 0, "Should start at first field");
 
-    // Navigate through all fields in Agent Execution Settings section (fields 0-6)
-    for expected_field in 0..7 {
+    // Navigate through all fields in Agent Execution Settings section (fields 0-7)
+    for expected_field in 0..8 {
         assert_eq!(
             state.agent.selected_field, expected_field,
             "Should be at field {} (log: {log_hint})",
@@ -1997,10 +1997,10 @@ fn test_agent_settings_tab_navigation_to_config_path() {
     )
     .expect("write log");
 
-    // Should now be at Config Path field (field 7)
+    // Should now be at Config Path field (field 8)
     assert_eq!(
-        state.agent.selected_field, 7,
-        "Should navigate to Config Path field (7) after Agent Execution Settings (log: {log_hint})"
+        state.agent.selected_field, 8,
+        "Should navigate to Config Path field (8) after Agent Execution Settings (log: {log_hint})"
     );
 
     // Verify we can navigate further (should wrap around)
@@ -2022,7 +2022,7 @@ fn test_agent_settings_reverse_tab_navigation_from_config_path() {
 
     // Switch to Agent Settings tab and select Config Path field
     state.active_tab = SettingsTab::AgentSettings;
-    state.agent.selected_field = 7; // Config Path field
+    state.agent.selected_field = 8; // Config Path field
 
     writeln!(
         log,
@@ -2031,7 +2031,7 @@ fn test_agent_settings_reverse_tab_navigation_from_config_path() {
     )
     .expect("write log");
     assert_eq!(
-        state.agent.selected_field, 7,
+        state.agent.selected_field, 8,
         "Should start at Config Path field"
     );
 
@@ -2039,14 +2039,14 @@ fn test_agent_settings_reverse_tab_navigation_from_config_path() {
     state.agent.previous_field();
     writeln!(log, "After previous_field: {}", state.agent.selected_field).expect("write log");
 
-    // Should go to last field in Agent Execution Settings (Record Sessions, field 6)
+    // Should go to last field in Agent Execution Settings (Arena Mode, field 7)
     assert_eq!(
-        state.agent.selected_field, 6,
-        "Should navigate back to Record Sessions field (6) from Config Path (log: {log_hint})"
+        state.agent.selected_field, 7,
+        "Should navigate back to Arena Mode field (7) from Config Path (log: {log_hint})"
     );
 
     // Verify we can continue navigating backward through Agent Execution Settings
-    for expected_field in (0..6).rev() {
+    for expected_field in (0..7).rev() {
         state.agent.previous_field();
         assert_eq!(
             state.agent.selected_field, expected_field,
@@ -2058,8 +2058,8 @@ fn test_agent_settings_reverse_tab_navigation_from_config_path() {
     // Should wrap around to Config Path field
     state.agent.previous_field();
     assert_eq!(
-        state.agent.selected_field, 7,
-        "Should wrap around to Config Path field (7) (log: {log_hint})"
+        state.agent.selected_field, 8,
+        "Should wrap around to Config Path field (8) (log: {log_hint})"
     );
 }
 
@@ -2089,7 +2089,7 @@ fn test_agent_settings_down_arrow_navigation() {
     );
 
     // Navigate down through all fields using Down arrow (navigate_down method)
-    for expected_field in 1..=7 {
+    for expected_field in 1..=8 {
         state.navigate_down();
         writeln!(
             log,
@@ -2119,8 +2119,8 @@ fn test_agent_settings_down_arrow_navigation() {
     .expect("write log");
 
     assert_eq!(
-        state.agent.selected_field, 7,
-        "Field should remain at last field (7) (log: {log_hint})"
+        state.agent.selected_field, 8,
+        "Field should remain at last field (8) (log: {log_hint})"
     );
     assert!(
         state.scope_selector_focused,
@@ -2139,7 +2139,7 @@ fn test_agent_settings_up_arrow_navigation() {
 
     // Switch to Agent Settings tab and start at last field
     state.active_tab = SettingsTab::AgentSettings;
-    state.agent.selected_field = 7; // Start at Config Path field
+    state.agent.selected_field = 8; // Start at Config Path field
 
     writeln!(
         log,
@@ -2148,14 +2148,14 @@ fn test_agent_settings_up_arrow_navigation() {
     )
     .expect("write log");
 
-    assert_eq!(state.agent.selected_field, 7, "Should start at last field");
+    assert_eq!(state.agent.selected_field, 8, "Should start at last field");
     assert!(
         !state.scope_selector_focused,
         "Scope selector should not be focused initially"
     );
 
     // Navigate up through all fields using Up arrow (navigate_up method)
-    for expected_field in (0..7).rev() {
+    for expected_field in (0..8).rev() {
         state.navigate_up();
         writeln!(
             log,
@@ -2207,7 +2207,7 @@ fn test_agent_settings_scope_selector_focus_transitions() {
     state.active_tab = SettingsTab::AgentSettings;
 
     // Test transition from last field to scope selector
-    state.agent.selected_field = 7; // Config Path field
+    state.agent.selected_field = 8; // Config Path field
     assert!(
         !state.scope_selector_focused,
         "Scope selector should not be focused"
@@ -2219,7 +2219,7 @@ fn test_agent_settings_scope_selector_focus_transitions() {
         "Down arrow from last field should focus scope selector (log: {log_hint})"
     );
     assert_eq!(
-        state.agent.selected_field, 7,
+        state.agent.selected_field, 8,
         "Field should remain at last field when moving to scope selector (log: {log_hint})"
     );
 
@@ -2230,8 +2230,8 @@ fn test_agent_settings_scope_selector_focus_transitions() {
         "Up arrow from scope selector should move focus back to fields (log: {log_hint})"
     );
     assert_eq!(
-        state.agent.selected_field, 7,
-        "Should return to last field (7) when moving focus back from scope selector (log: {log_hint})"
+        state.agent.selected_field, 8,
+        "Should return to last field (8) when moving focus back from scope selector (log: {log_hint})"
     );
 }
 

@@ -293,8 +293,7 @@ impl Renderable for ContentArea {
                     line.style.unwrap_or_else(|| Style::default().fg(theme.text).bg(theme.bg));
                 let mut x_offset: u16 = 0;
                 for ch in truncated.chars() {
-                    let ch_width =
-                        unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0) as u16;
+                    let ch_width = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0) as u16;
                     if x_offset + ch_width > max_content_width {
                         break;
                     }

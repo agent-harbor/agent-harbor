@@ -2227,12 +2227,16 @@ impl ViewModel {
         task_index: usize,
         side: crate::view_model::task_execution::ArenaSide,
     ) {
+        let non_interactive = self.settings.arena_non_interactive();
+
         let Some(task_card) = self.task_cards.get(task_index) else {
             tracing::warn!(task_index, "Arena keep requested for missing task card");
             return;
         };
 
-        let (task_id, loser_session_id, message) = if let Ok(mut card) = task_card.lock() {
+        // Extract task_id, loser_session_id (only needed in interactive mode),
+        // and the status bar message from inside the card lock.
+        let result = if let Ok(mut card) = task_card.lock() {
             let task_id = card.id.clone();
 
             let Some(arena) = card.arena.as_ref() else {
@@ -2278,16 +2282,28 @@ impl ViewModel {
                 ),
             };
 
-            let message = Some(format!("Kept {}; stopping {}", winner_label, loser_label));
+            let message = if non_interactive {
+                // Non-interactive: both sides persist, no loser kill.
+                Some(format!("Chose {} as winner", winner_label))
+            } else {
+                Some(format!("Kept {}; stopping {}", winner_label, loser_label))
+            };
 
             card.mark_arena_winner(side);
 
-            // Attempt immediate collapse (handles case where loser already stopped).
-            let _ = card.try_collapse_arena_to_winner();
+            if !non_interactive {
+                // Interactive mode: attempt immediate collapse (handles case
+                // where loser already stopped).
+                let _ = card.try_collapse_arena_to_winner();
+            }
 
-            (task_id, loser_session_id, message)
+            Some((task_id, loser_session_id, message))
         } else {
             tracing::warn!(task_index, "Arena keep requested for locked task card");
+            None
+        };
+
+        let Some((task_id, loser_session_id, message)) = result else {
             return;
         };
 
@@ -2295,6 +2311,11 @@ impl ViewModel {
         self.status_bar.status_message = message;
         self.status_bar.error_message = None;
         self.needs_redraw = true;
+
+        // In non-interactive mode, the loser keeps running — no kill request.
+        if non_interactive {
+            return;
+        }
 
         let task_manager = Arc::clone(&self.task_manager);
         let ui_tx = self.ui_tx.clone();
@@ -4449,67 +4470,80 @@ impl ViewModel {
                 task_id,
                 loser_session_id,
             } => {
-                // Attempt to collapse the arena card to a single-agent view now
-                // that the loser session has been cleared. The collapse may have
-                // already happened event-driven (in process_task_event_arena)
-                // — try_collapse_arena_to_winner is idempotent.
-                for task_card in &self.task_cards {
-                    let Ok(mut card) = task_card.lock() else {
-                        continue;
-                    };
-                    if card.id == task_id {
-                        let collapsed_session = card.try_collapse_arena_to_winner();
-                        if collapsed_session.is_some() {
-                            tracing::info!(
-                                task_id = %task_id,
-                                loser_session_id = %loser_session_id,
-                                "Arena collapsed to single-agent view after loser cleared"
-                            );
-                            self.needs_redraw = true;
-                        } else if let Some(arena) = card.arena.as_mut() {
-                            // The loser's terminal status event hasn't arrived yet,
-                            // but the clear request already succeeded — the loser IS
-                            // being stopped. Force the loser side to Stopped so that
-                            // the collapse can proceed immediately.
-                            let forced = match (arena.left.outcome, arena.right.outcome) {
-                                (ArenaOutcome::Loser, _) => {
-                                    arena.left.state = TaskState::Stopped;
-                                    true
-                                }
-                                (_, ArenaOutcome::Loser) => {
-                                    arena.right.state = TaskState::Stopped;
-                                    true
-                                }
-                                _ => false,
-                            };
-                            if forced {
-                                let collapsed_session = card.try_collapse_arena_to_winner();
-                                if collapsed_session.is_some() {
-                                    tracing::info!(
-                                        task_id = %task_id,
-                                        loser_session_id = %loser_session_id,
-                                        "Arena collapsed after forcing loser to Stopped"
-                                    );
-                                    self.needs_redraw = true;
-                                } else {
-                                    // Last resort: the loser was forced to Stopped but
-                                    // try_collapse still failed (e.g. due to state
-                                    // inconsistency). Force-collapse unconditionally.
-                                    let force_result = card.force_collapse_arena();
-                                    if force_result.is_some() {
-                                        tracing::warn!(
+                // In non-interactive mode, the loser is never killed, so this
+                // message should not arrive. Handle it as a no-op.
+                if self.settings.arena_non_interactive() {
+                    tracing::debug!(
+                        task_id = %task_id,
+                        loser_session_id = %loser_session_id,
+                        "ArenaLoserClearedUp ignored in non-interactive arena mode"
+                    );
+                } else {
+                    // Interactive mode: attempt to collapse the arena card to a
+                    // single-agent view now that the loser session has been
+                    // cleared. The collapse may have already happened
+                    // event-driven (in process_task_event_arena) —
+                    // try_collapse_arena_to_winner is idempotent.
+                    for task_card in &self.task_cards {
+                        let Ok(mut card) = task_card.lock() else {
+                            continue;
+                        };
+                        if card.id == task_id {
+                            let collapsed_session = card.try_collapse_arena_to_winner();
+                            if collapsed_session.is_some() {
+                                tracing::info!(
+                                    task_id = %task_id,
+                                    loser_session_id = %loser_session_id,
+                                    "Arena collapsed to single-agent view after loser cleared"
+                                );
+                                self.needs_redraw = true;
+                            } else if let Some(arena) = card.arena.as_mut() {
+                                // The loser's terminal status event hasn't arrived
+                                // yet, but the clear request already succeeded —
+                                // the loser IS being stopped. Force the loser side
+                                // to Stopped so that the collapse can proceed.
+                                let forced = match (arena.left.outcome, arena.right.outcome) {
+                                    (ArenaOutcome::Loser, _) => {
+                                        arena.left.state = TaskState::Stopped;
+                                        true
+                                    }
+                                    (_, ArenaOutcome::Loser) => {
+                                        arena.right.state = TaskState::Stopped;
+                                        true
+                                    }
+                                    _ => false,
+                                };
+                                if forced {
+                                    let collapsed_session = card.try_collapse_arena_to_winner();
+                                    if collapsed_session.is_some() {
+                                        tracing::info!(
                                             task_id = %task_id,
                                             loser_session_id = %loser_session_id,
-                                            "Arena force-collapsed after regular collapse failed"
+                                            "Arena collapsed after forcing loser to Stopped"
                                         );
                                         self.needs_redraw = true;
+                                    } else {
+                                        // Last resort: the loser was forced to
+                                        // Stopped but try_collapse still failed
+                                        // (e.g. due to state inconsistency).
+                                        // Force-collapse unconditionally.
+                                        let force_result = card.force_collapse_arena();
+                                        if force_result.is_some() {
+                                            tracing::warn!(
+                                                task_id = %task_id,
+                                                loser_session_id = %loser_session_id,
+                                                "Arena force-collapsed after regular collapse failed"
+                                            );
+                                            self.needs_redraw = true;
+                                        }
                                     }
                                 }
                             }
+                            // Future: call task_manager.cleanup_arena_workspace(
+                            // &loser_session_id) here once COW workspace isolation
+                            // is wired up.
+                            break;
                         }
-                        // Future: call task_manager.cleanup_arena_workspace(&loser_session_id)
-                        // here once COW workspace isolation is wired up.
-                        break;
                     }
                 }
             }
