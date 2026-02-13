@@ -5,8 +5,8 @@ checkpoint:
   date: '2026-02-13'
   repo: 'agent-harbor-4'
   branch: 'tui-linux-dashboard-optimization'
-  focus: 'tui-dashboard-performance-baselines-direct-draw'
-  commit: '973b2258d'
+  focus: 'tui-dashboard-performance-baselines-draft-card-direct-draw'
+  commit: '9a31464de'
 
 commands:
   reproduce:
@@ -27,6 +27,8 @@ artifacts:
     why: 'Macro + competitor baseline definitions for Codex CLI / Claude Code comparisons (tmux/terminal IO + /proc metrics).'
   - path: 'docs/dashboard-performance-codex-plan.md'
     why: 'Perf plan including macro baselines + competitor comparison approach (Codex CLI / Claude Code).'
+  - path: 'crates/ah-tui/src/view/draft_card.rs'
+    why: 'Draft-card rendering: switched control-box/button stack from Paragraph + format!/repeat churn to direct Buffer writes.'
   - path: 'crates/ah-tui/src/view/dashboard_view.rs'
     why: 'Task-card rendering: switched single-line text from Paragraph + format! churn to direct Buffer writes and scratch.'
   - path: 'crates/ah-tui/src/view/mod.rs'
@@ -42,4 +44,3 @@ artifacts:
 
 known_caveats:
   - 'alloc_count cold-start (frame 0) numbers are not comparable across configs because scenarios run sequentially in-process.'
-  - 'Persistent-terminal wide-char invariants are currently relaxed due to a known draft-card control-box overlap issue.'

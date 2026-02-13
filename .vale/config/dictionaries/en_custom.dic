@@ -1,4 +1,4 @@
-1981
+2005
 "fa\xE7ade"
 "Fran\xE7ois"
 AAAAC
@@ -82,6 +82,7 @@ autocompletions
 AUTOCONFIRM
 autodetection
 autoenv
+autofollow
 AUTOINCREMENT
 automatable
 automations
@@ -109,6 +110,7 @@ backstore
 Backstore
 BACKSTORE
 backstores
+backtab
 baprs
 basebackup
 basenames
@@ -218,6 +220,7 @@ chrtpm
 Chuniversiteit
 clangarm
 classmethod
+Clickability
 clickjacking
 clingo
 clippy
@@ -318,6 +321,7 @@ debootstrap
 debugfs
 debuginfo
 DEBUGTEST
+DECCKM
 decrc
 dedup
 deepsearch
@@ -332,6 +336,7 @@ delaycompress
 Deliverables
 dentry
 Deque
+descheduled
 deserialize
 Deserialize
 destructured
@@ -349,6 +354,8 @@ devshells
 DGRAM
 Dgroup
 dhall
+dhat
+DHAT
 Dhuliawala
 Dinteractive
 direnv
@@ -541,6 +548,7 @@ firejail
 Firewalling
 FIRSTHDR
 Fitzl
+flamegraph
 Flathub
 fleetctl
 flexbox
@@ -595,11 +603,13 @@ gdbus
 Genspark
 geoip
 Georgi
+georgizlatarev
 getattr
 Getattr
 getattrlist
 getattrlistbulk
 getcwd
+getent
 getenv
 getfattr
 getfd
@@ -678,6 +688,7 @@ hostfs
 hostfwd
 hostnames
 hostssl
+hotspot
 hotspots
 HPET
 HSTS
@@ -1278,6 +1289,7 @@ ptrace
 PTRACER
 ptys
 pubin
+publickey
 pushd
 PVOID
 pwait
@@ -1373,6 +1385,13 @@ repomd
 Repomix
 repr
 reprepro
+reprofile
+Reprofile
+reprompt
+repromptable
+reprompted
+Reprompted
+reprompting
 reqeusts
 reqwest
 rescan
@@ -1607,6 +1626,7 @@ streamable
 streamlit
 strenum
 stringly
+stringn
 struct
 stty
 subcrate
@@ -1631,6 +1651,8 @@ Suda
 SUIDSGID
 supabase
 Supabase
+superlinear
+Superlinear
 superproject
 SVID
 SVIDs
@@ -1790,6 +1812,7 @@ unsanitized
 unshares
 unsynchronized
 unvalidated
+unzoomed
 updateable
 uppercased
 upperdir
@@ -1914,6 +1937,7 @@ wiremock
 wmctrl
 wmkdir
 wopen
+Workstream
 Workstreams
 worktree
 worktrees
