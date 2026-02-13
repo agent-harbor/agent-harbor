@@ -8,11 +8,13 @@
 //! the mock server, production server, and REST client implementations.
 
 pub mod error;
+pub mod fleet;
 pub mod types;
 pub mod validation;
 
 pub use ah_domain_types::{AcpLaunchCommand, AgentCatalog, AgentChoice, AgentMetadata, LogLevel};
 pub use error::*;
+pub use fleet::*;
 pub use types::*;
 
 /// Generate OpenAPI schema for the API contract types
@@ -84,7 +86,18 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             ProblemDetails,
             TaskExecutorEngineConfig,
             NodejsInterpreterConfig,
-            TaskExecutorRequest
+            TaskExecutorRequest,
+            // Fleet shape types
+            FleetMode,
+            OsRequirement,
+            FleetShape,
+            LeaderPreference,
+            FleetConfig,
+            AssignmentType,
+            HostAssignment,
+            FleetAssignment,
+            FleetRequirementsError,
+            UnmetRequirement
         ))
     )]
     struct ApiDoc;
