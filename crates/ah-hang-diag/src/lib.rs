@@ -105,6 +105,7 @@ pub mod evidence;
 pub mod interactive;
 #[cfg(target_os = "linux")]
 pub mod linux;
+pub mod network;
 pub mod progress;
 pub mod remediation;
 pub mod traits;
