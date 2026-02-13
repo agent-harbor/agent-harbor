@@ -44,9 +44,7 @@ use crate::view::draft_card;
 use crate::view::header::render_agent_harbor_ascii_logo;
 use crate::view::{HitTestRegistry, Theme, ViewCache};
 use crate::view_model::AgentActivityRow;
-use crate::view_model::task_execution::{
-    ArenaOutcome, format_elapsed, format_elapsed_into, format_tokens, format_tokens_into,
-};
+use crate::view_model::task_execution::{ArenaOutcome, format_elapsed_into, format_tokens_into};
 use crate::view_model::{DashboardFocusState, TaskCardType};
 use crate::view_model::{
     DraftSaveState, TaskEntryViewModel, TaskExecutionFocusState, TaskExecutionViewModel,
@@ -712,39 +710,41 @@ fn render_tasks_grid(
 ///
 /// When truncation is needed the last visible position is replaced with `…`
 /// (1 column wide).
-fn truncate_to_width(text: &str, max_width: usize) -> std::borrow::Cow<'_, str> {
-    use std::borrow::Cow;
+fn truncate_to_width_in_place(text: &mut String, max_width: usize) {
     use unicode_width::UnicodeWidthChar;
 
     if max_width == 0 {
-        return Cow::Borrowed("");
+        text.clear();
+        return;
     }
 
     // Fast path: measure the full string's display width first.
     let total_width: usize = text.chars().map(|ch| ch.width().unwrap_or(0)).sum();
     if total_width <= max_width {
-        // Text fits — borrow without allocating.
-        return Cow::Borrowed(text);
+        // Text fits — no changes needed.
+        return;
     }
 
-    if max_width <= 1 {
-        return Cow::Owned("…".to_string());
+    if max_width == 1 {
+        text.clear();
+        text.push('…');
+        return;
     }
 
     // Reserve 1 column for the ellipsis character.
     let budget = max_width.saturating_sub(1);
-    let mut out = String::new();
     let mut used = 0usize;
-    for ch in text.chars() {
+    let mut cut_byte_idx = 0usize;
+    for (idx, ch) in text.char_indices() {
         let w = ch.width().unwrap_or(0);
         if used + w > budget {
             break;
         }
-        out.push(ch);
         used += w;
+        cut_byte_idx = idx + ch.len_utf8();
     }
-    out.push('…');
-    Cow::Owned(out)
+    text.truncate(cut_byte_idx);
+    text.push('…');
 }
 
 fn draw_text_line(frame: &mut Frame<'_>, area: Rect, text: &str, style: Style) {
@@ -830,13 +830,13 @@ fn render_compact_task_card(
         scratch.clear();
         scratch.push_str(title_prefix);
         scratch.push_str(&card.title);
-        let title = truncate_to_width(scratch.as_str(), area.width.saturating_sub(4) as usize);
+        truncate_to_width_in_place(scratch, area.width.saturating_sub(4) as usize);
 
         let block = Block::default()
             .borders(Borders::ALL)
             .border_style(Style::default().fg(border_color))
             .style(Style::default().bg(card_bg))
-            .title(Span::styled(title, title_style));
+            .title(Span::styled(scratch.as_str(), title_style));
 
         let inner = block.inner(area);
         frame.render_widget(block, area);
@@ -926,14 +926,10 @@ fn render_compact_task_card(
             scratch.push_str(repo_name);
             scratch.push_str(" • ");
             scratch.push_str(&card.metadata.branch);
-            truncate_to_width(scratch.as_str(), row0.width as usize)
+            truncate_to_width_in_place(scratch, row0.width as usize);
+            scratch.as_str()
         };
-        draw_text_line(
-            frame,
-            row0,
-            repo_branch.as_ref(),
-            Style::default().fg(theme.muted),
-        );
+        draw_text_line(frame, row0, repo_branch, Style::default().fg(theme.muted));
     }
 
     // Row 1: status + action button (right aligned)
@@ -970,7 +966,7 @@ fn render_compact_task_card(
     let mut open_rect = None;
     let mut stop_rect = None;
     if inner.height >= 2 {
-        let status_left = {
+        let mut draw_status_left = |area: Rect| {
             let scratch = cache.scratch_line_mut();
             scratch.clear();
             scratch.push_str(state_icon);
@@ -978,7 +974,8 @@ fn render_compact_task_card(
             scratch.push_str(state_label);
             scratch.push_str(" • ");
             scratch.push_str(&card.metadata.timestamp);
-            scratch.as_str()
+            truncate_to_width_in_place(scratch, area.width as usize);
+            draw_text_line(frame, area, scratch.as_str(), status_style);
         };
 
         let info_width = UnicodeWidthStr::width(info_label) as u16;
@@ -1042,8 +1039,7 @@ fn render_compact_task_card(
                     height: 1,
                 };
 
-                let status_left = truncate_to_width(status_left, left_width as usize);
-                draw_text_line(frame, left_area, status_left.as_ref(), status_style);
+                draw_status_left(left_area);
                 draw_text_line(frame, info_area, info_label, info_style);
                 draw_text_line(frame, logs_area, logs_label, logs_style);
                 draw_text_line(frame, open_area, open_label, open_style);
@@ -1085,8 +1081,7 @@ fn render_compact_task_card(
                     height: 1,
                 };
 
-                let status_left = truncate_to_width(status_left, left_width as usize);
-                draw_text_line(frame, left_area, status_left.as_ref(), status_style);
+                draw_status_left(left_area);
                 draw_text_line(frame, logs_area, logs_label, logs_style);
                 draw_text_line(frame, open_area, open_label, open_style);
                 draw_text_line(frame, action_area, action, action_style);
@@ -1120,8 +1115,7 @@ fn render_compact_task_card(
                     height: 1,
                 };
 
-                let status_left = truncate_to_width(status_left, left_width as usize);
-                draw_text_line(frame, left_area, status_left.as_ref(), status_style);
+                draw_status_left(left_area);
                 draw_text_line(frame, open_area, open_label, open_style);
                 draw_text_line(frame, action_area, action, action_style);
 
@@ -1142,13 +1136,11 @@ fn render_compact_task_card(
                     width: action_width,
                     height: 1,
                 };
-                let status_left = truncate_to_width(status_left, left_width as usize);
-                draw_text_line(frame, left_area, status_left.as_ref(), status_style);
+                draw_status_left(left_area);
                 draw_text_line(frame, right_area, action, action_style);
                 stop_rect = Some(right_area);
             } else {
-                let status_left = truncate_to_width(status_left, status_row.width as usize);
-                draw_text_line(frame, status_row, status_left.as_ref(), status_style);
+                draw_status_left(status_row);
             }
         } else if open_width > 0 && status_row.width > open_width.saturating_add(1) {
             let left_width = status_row.width - open_width - 1;
@@ -1164,8 +1156,7 @@ fn render_compact_task_card(
                 width: open_width,
                 height: 1,
             };
-            let status_left = truncate_to_width(status_left, left_width as usize);
-            draw_text_line(frame, left_area, status_left.as_ref(), status_style);
+            draw_status_left(left_area);
             draw_text_line(frame, right_area, open_label, open_style);
             open_rect = Some(right_area);
         } else if info_width > 0 && status_row.width > info_width.saturating_add(1) {
@@ -1182,13 +1173,11 @@ fn render_compact_task_card(
                 width: info_width,
                 height: 1,
             };
-            let status_left = truncate_to_width(status_left, left_width as usize);
-            draw_text_line(frame, left_area, status_left.as_ref(), status_style);
+            draw_status_left(left_area);
             draw_text_line(frame, right_area, info_label, info_style);
             info_rect = Some(right_area);
         } else {
-            let status_left = truncate_to_width(status_left, status_row.width as usize);
-            draw_text_line(frame, status_row, status_left.as_ref(), status_style);
+            draw_status_left(status_row);
         }
     }
 
@@ -1202,7 +1191,7 @@ fn render_compact_task_card(
                 height: inner.height.saturating_sub(2),
             };
             let (keep_left, keep_right) =
-                render_arena_task_contents(frame, arena_area, arena, theme, card_bg);
+                render_arena_task_contents(frame, arena_area, arena, theme, card_bg, cache);
             hit_zones.arena_keep_left = keep_left;
             hit_zones.arena_keep_right = keep_right;
         }
@@ -1225,42 +1214,39 @@ fn render_compact_task_card(
                                 height: 1,
                             };
 
-                            let line = {
-                                let scratch = cache.scratch_line_mut();
-                                scratch.clear();
-                                match entry {
-                                    AgentActivityRow::AgentThought { thought } => {
-                                        scratch.push_str("💭 ");
-                                        scratch.push_str(thought);
-                                    }
-                                    AgentActivityRow::AgentEdit { file_path, .. } => {
-                                        scratch.push_str("📝 ");
-                                        scratch.push_str(file_path);
-                                    }
-                                    AgentActivityRow::AgentRead { file_path, .. } => {
-                                        scratch.push_str("📖 ");
-                                        scratch.push_str(file_path);
-                                    }
-                                    AgentActivityRow::AgentDeleted { file_path, .. } => {
-                                        scratch.push_str("🗑 ");
-                                        scratch.push_str(file_path);
-                                    }
-                                    AgentActivityRow::UserInput { author, .. } => {
-                                        scratch.push_str("👤 ");
-                                        scratch.push_str(author);
-                                    }
-                                    AgentActivityRow::ToolUse { tool_name, .. } => {
-                                        scratch.push_str("🔧 ");
-                                        scratch.push_str(tool_name);
-                                    }
+                            let scratch = cache.scratch_line_mut();
+                            scratch.clear();
+                            match entry {
+                                AgentActivityRow::AgentThought { thought } => {
+                                    scratch.push_str("💭 ");
+                                    scratch.push_str(thought);
                                 }
-                                truncate_to_width(scratch.as_str(), inner.width as usize)
-                            };
-
+                                AgentActivityRow::AgentEdit { file_path, .. } => {
+                                    scratch.push_str("📝 ");
+                                    scratch.push_str(file_path);
+                                }
+                                AgentActivityRow::AgentRead { file_path, .. } => {
+                                    scratch.push_str("📖 ");
+                                    scratch.push_str(file_path);
+                                }
+                                AgentActivityRow::AgentDeleted { file_path, .. } => {
+                                    scratch.push_str("🗑 ");
+                                    scratch.push_str(file_path);
+                                }
+                                AgentActivityRow::UserInput { author, .. } => {
+                                    scratch.push_str("👤 ");
+                                    scratch.push_str(author);
+                                }
+                                AgentActivityRow::ToolUse { tool_name, .. } => {
+                                    scratch.push_str("🔧 ");
+                                    scratch.push_str(tool_name);
+                                }
+                            }
+                            truncate_to_width_in_place(scratch, inner.width as usize);
                             draw_text_line(
                                 frame,
                                 area,
-                                line.as_ref(),
+                                scratch.as_str(),
                                 Style::default().fg(theme.text),
                             );
                         }
@@ -1286,11 +1272,14 @@ fn render_compact_task_card(
                                 width: inner.width,
                                 height: 1,
                             };
-                            let agent_name = truncate_to_width(agent_name, inner.width as usize);
+                            let scratch = cache.scratch_line_mut();
+                            scratch.clear();
+                            scratch.push_str(agent_name);
+                            truncate_to_width_in_place(scratch, inner.width as usize);
                             draw_text_line(
                                 frame,
                                 area,
-                                agent_name.as_ref(),
+                                scratch.as_str(),
                                 Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
                             );
                         }
@@ -1303,25 +1292,23 @@ fn render_compact_task_card(
                                 height: 1,
                             };
                             let now = chrono::Utc::now();
-                            let metrics_line = {
-                                let scratch = cache.scratch_line_mut();
-                                scratch.clear();
-                                scratch.push_str("⏱ ");
-                                if let Some(duration) = card.elapsed(now) {
-                                    format_elapsed_into(scratch, duration);
-                                } else {
-                                    scratch.push('—');
-                                }
-                                scratch.push_str("  ↑");
-                                format_tokens_into(scratch, card.estimated_input_tokens);
-                                scratch.push_str(" ↓");
-                                format_tokens_into(scratch, card.estimated_output_tokens);
-                                truncate_to_width(scratch.as_str(), inner.width as usize)
-                            };
+                            let scratch = cache.scratch_line_mut();
+                            scratch.clear();
+                            scratch.push_str("⏱ ");
+                            if let Some(duration) = card.elapsed(now) {
+                                format_elapsed_into(scratch, duration);
+                            } else {
+                                scratch.push('—');
+                            }
+                            scratch.push_str("  ↑");
+                            format_tokens_into(scratch, card.estimated_input_tokens);
+                            scratch.push_str(" ↓");
+                            format_tokens_into(scratch, card.estimated_output_tokens);
+                            truncate_to_width_in_place(scratch, inner.width as usize);
                             draw_text_line(
                                 frame,
                                 area,
-                                metrics_line.as_ref(),
+                                scratch.as_str(),
                                 Style::default().fg(theme.muted).add_modifier(Modifier::DIM),
                             );
                         }
@@ -1341,8 +1328,16 @@ fn render_compact_task_card(
                             width: inner.width,
                             height: 1,
                         };
-                        let line = truncate_to_width(delivery_indicators, inner.width as usize);
-                        draw_text_line(frame, area, line.as_ref(), Style::default().fg(theme.text));
+                        let scratch = cache.scratch_line_mut();
+                        scratch.clear();
+                        scratch.push_str(delivery_indicators);
+                        truncate_to_width_in_place(scratch, inner.width as usize);
+                        draw_text_line(
+                            frame,
+                            area,
+                            scratch.as_str(),
+                            Style::default().fg(theme.text),
+                        );
                         row += 1;
                     }
 
@@ -1355,25 +1350,23 @@ fn render_compact_task_card(
                             height: 1,
                         };
                         let now = chrono::Utc::now();
-                        let metrics_line = {
-                            let scratch = cache.scratch_line_mut();
-                            scratch.clear();
-                            scratch.push_str("⏱ ");
-                            if let Some(duration) = card.elapsed(now) {
-                                format_elapsed_into(scratch, duration);
-                            } else {
-                                scratch.push('—');
-                            }
-                            scratch.push_str("  ↑");
-                            format_tokens_into(scratch, card.estimated_input_tokens);
-                            scratch.push_str(" ↓");
-                            format_tokens_into(scratch, card.estimated_output_tokens);
-                            truncate_to_width(scratch.as_str(), inner.width as usize)
-                        };
+                        let scratch = cache.scratch_line_mut();
+                        scratch.clear();
+                        scratch.push_str("⏱ ");
+                        if let Some(duration) = card.elapsed(now) {
+                            format_elapsed_into(scratch, duration);
+                        } else {
+                            scratch.push('—');
+                        }
+                        scratch.push_str("  ↑");
+                        format_tokens_into(scratch, card.estimated_input_tokens);
+                        scratch.push_str(" ↓");
+                        format_tokens_into(scratch, card.estimated_output_tokens);
+                        truncate_to_width_in_place(scratch, inner.width as usize);
                         draw_text_line(
                             frame,
                             area,
-                            metrics_line.as_ref(),
+                            scratch.as_str(),
                             Style::default().fg(theme.muted).add_modifier(Modifier::DIM),
                         );
                     }
@@ -1395,6 +1388,7 @@ fn render_arena_task_contents(
     arena: &crate::view_model::task_execution::ArenaTaskViewModel,
     theme: &Theme,
     background: Color,
+    cache: &mut ViewCache,
 ) -> (Option<Rect>, Option<Rect>) {
     if area.width == 0 || area.height == 0 {
         return (None, None);
@@ -1434,8 +1428,24 @@ fn render_arena_task_contents(
         frame.render_widget(gap_bg, chunks[1]);
     }
 
-    let keep_left = render_arena_side(frame, left_area, &arena.left, arena, theme, background);
-    let keep_right = render_arena_side(frame, right_area, &arena.right, arena, theme, background);
+    let keep_left = render_arena_side(
+        frame,
+        left_area,
+        &arena.left,
+        arena,
+        theme,
+        background,
+        cache,
+    );
+    let keep_right = render_arena_side(
+        frame,
+        right_area,
+        &arena.right,
+        arena,
+        theme,
+        background,
+        cache,
+    );
 
     (keep_left, keep_right)
 }
@@ -1447,6 +1457,7 @@ fn render_arena_side(
     arena: &crate::view_model::task_execution::ArenaTaskViewModel,
     theme: &Theme,
     background: Color,
+    cache: &mut ViewCache,
 ) -> Option<Rect> {
     if area.width == 0 || area.height == 0 {
         return None;
@@ -1501,26 +1512,49 @@ fn render_arena_side(
         width: inner.width,
         height: 1,
     };
-    let agent_label = side.agent.display_name();
+    let now = chrono::Utc::now();
     let show_metrics_inline = inner.height <= 1;
-    let left_text = if show_metrics_inline {
-        // Compact metrics inline when the arena side pane is too short for a
-        // separate metrics row. Shows "AgentName | 1m23s 0in 123out" instead
-        // of the last log line, because token counts are more informative than
-        // a truncated output snippet.
-        let now = chrono::Utc::now();
-        let elapsed_str = side.elapsed(now).map(format_elapsed).unwrap_or_else(|| "—".to_string());
-        let in_tokens = format_tokens(side.estimated_input_tokens);
-        let out_tokens = format_tokens(side.estimated_output_tokens);
-        format!(
-            "{} | {} {}in {}out",
-            agent_label, elapsed_str, in_tokens, out_tokens
-        )
-    } else {
-        agent_label
-    };
+    let agent_style = Style::default().fg(theme.text).add_modifier(Modifier::BOLD);
     let action_width = UnicodeWidthStr::width(label) as u16;
     let mut keep_rect = None;
+
+    let mut draw_left_text = |area: Rect| {
+        let scratch = cache.scratch_line_mut();
+        scratch.clear();
+
+        if let Some(name) = side.agent.display_name.as_deref() {
+            scratch.push_str(name);
+        } else {
+            // Match AgentChoice::display_name() without allocating an intermediate String.
+            use std::fmt::Write as _;
+            let _ = write!(
+                scratch,
+                "{:?} {}",
+                side.agent.agent.software, side.agent.model
+            );
+        }
+
+        if show_metrics_inline {
+            // Compact metrics inline when the arena side pane is too short for a
+            // separate metrics row. Shows "AgentName | 1m23s 0in 123out" instead
+            // of the last log line, because token counts are more informative than
+            // a truncated output snippet.
+            scratch.push_str(" | ");
+            if let Some(duration) = side.elapsed(now) {
+                format_elapsed_into(scratch, duration);
+            } else {
+                scratch.push('—');
+            }
+            scratch.push(' ');
+            format_tokens_into(scratch, side.estimated_input_tokens);
+            scratch.push_str("in ");
+            format_tokens_into(scratch, side.estimated_output_tokens);
+            scratch.push_str("out");
+        }
+
+        truncate_to_width_in_place(scratch, area.width as usize);
+        draw_text_line(frame, area, scratch.as_str(), agent_style);
+    };
 
     if !label.is_empty() && header.width > action_width.saturating_add(1) {
         let left_width = header.width - action_width - 1;
@@ -1537,22 +1571,14 @@ fn render_arena_side(
             height: 1,
         };
 
-        frame.render_widget(
-            Paragraph::new(truncate_to_width(&left_text, left_width as usize))
-                .style(Style::default().fg(theme.text).add_modifier(Modifier::BOLD)),
-            left_area,
-        );
-        frame.render_widget(Paragraph::new(label).style(label_style), right_area);
+        draw_left_text(left_area);
+        draw_text_line(frame, right_area, label, label_style);
 
         if is_keep_action {
             keep_rect = Some(right_area);
         }
     } else {
-        frame.render_widget(
-            Paragraph::new(truncate_to_width(&left_text, header.width as usize))
-                .style(Style::default().fg(theme.text).add_modifier(Modifier::BOLD)),
-            header,
-        );
+        draw_left_text(header);
     }
 
     // Metrics row: elapsed time + token counts.
@@ -1562,22 +1588,30 @@ fn render_arena_side(
     // after borders, title, and status rows.
     if inner.height >= 2 {
         let metrics_y = inner.y.saturating_add(1);
-        let now = chrono::Utc::now();
-        let elapsed_str = side.elapsed(now).map(format_elapsed).unwrap_or_else(|| "—".to_string());
-        let in_tokens = format_tokens(side.estimated_input_tokens);
-        let out_tokens = format_tokens(side.estimated_output_tokens);
-        let metrics_text = format!("{} | {}in {}out", elapsed_str, in_tokens, out_tokens);
-
         let metrics_row = Rect {
             x: inner.x,
             y: metrics_y,
             width: inner.width,
             height: 1,
         };
-        frame.render_widget(
-            Paragraph::new(truncate_to_width(&metrics_text, metrics_row.width as usize))
-                .style(Style::default().fg(theme.muted).add_modifier(Modifier::DIM)),
+        let scratch = cache.scratch_line_mut();
+        scratch.clear();
+        if let Some(duration) = side.elapsed(now) {
+            format_elapsed_into(scratch, duration);
+        } else {
+            scratch.push('—');
+        }
+        scratch.push_str(" | ");
+        format_tokens_into(scratch, side.estimated_input_tokens);
+        scratch.push_str("in ");
+        format_tokens_into(scratch, side.estimated_output_tokens);
+        scratch.push_str("out");
+        truncate_to_width_in_place(scratch, metrics_row.width as usize);
+        draw_text_line(
+            frame,
             metrics_row,
+            scratch.as_str(),
+            Style::default().fg(theme.muted).add_modifier(Modifier::DIM),
         );
     }
 
