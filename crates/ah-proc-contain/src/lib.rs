@@ -82,6 +82,14 @@ pub mod tier;
 pub mod timeout;
 pub mod traits;
 
+// Platform-specific implementations
+#[cfg(target_os = "linux")]
+pub mod linux;
+
+// Re-export Linux cgroup container for convenience
+#[cfg(target_os = "linux")]
+pub use linux::CgroupContainer;
+
 // Re-export commonly used types for convenience
 pub use error::ContainError;
 pub use id::ContainerId;

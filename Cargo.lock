@@ -1418,9 +1418,13 @@ dependencies = [
 name = "ah-proc-contain"
 version = "0.2.0"
 dependencies = [
+ "libc",
+ "nix 0.30.1",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 1.0.69",
+ "tracing",
 ]
 
 [[package]]
