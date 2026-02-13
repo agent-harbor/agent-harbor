@@ -552,7 +552,33 @@ pub fn render_draft_card_with_visibility(
         width: body_area.width.saturating_sub(4),
         height: body_area.height,
     };
-    frame.render_widget(&card.description, content_area);
+    if card.description.is_empty() && !card.description.placeholder_text().is_empty() {
+        // Avoid per-frame `tui_textarea` allocations when the draft is empty.
+        // This preserves the visible placeholder text (including the leading cursor-space) but
+        // skips Paragraph/Text/Span construction in the widget render path.
+        if content_area.width > 0 && content_area.height > 0 {
+            let style =
+                card.description.placeholder_style().unwrap_or_else(|| card.description.style());
+            let y = content_area.y;
+            let right = content_area.x.saturating_add(content_area.width);
+            let buf = frame.buffer_mut();
+            let mut x = content_area.x;
+
+            let mut write = |text: &str| {
+                if x >= right {
+                    return;
+                }
+                let avail = right.saturating_sub(x) as usize;
+                x = buf.set_stringn(x, y, text, avail, style).0;
+            };
+
+            // Mirror tui-textarea's placeholder_widget(): leading cursor-space + placeholder text.
+            write(" ");
+            write(card.description.placeholder_text());
+        }
+    } else {
+        frame.render_widget(&card.description, content_area);
+    }
 
     // Floating control boxes
     let (left_segments, arena_idx, repo_idx, branch_idx, model_idx, opponent_model_idx) =
