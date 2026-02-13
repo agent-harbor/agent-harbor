@@ -8,12 +8,13 @@
 ## Current Branch / Commit
 
 - Branch: `tui-linux-dashboard-optimization`
-- Latest perf commit: `aa3312500` (`perf(tui): cut draft control label allocs with borrowed/static segments`)
+- Latest perf commit: `f2444226c` (`perf(tui): avoid truncation allocs in task/arena render path`)
 
 ## Findings (Biggest Bottlenecks)
 
-- After the empty-draft placeholder fast path, the next steady-state allocator hotspot was the draft
-  control-label construction (per-frame `format!/join` + `AgentChoice::display_name()` clones).
+- After cutting draft-card control-label churn, the remaining steady-state alloc spike on narrow
+  terminals (80x24) came from per-frame `truncate_to_width(..)` owned ellipsis strings in task-card
+  and arena rendering.
 - For full-suite stability, tmux-backed tests can fail intermittently when many test binaries
   share a single nextest tmux socket (server-start races).
 
@@ -33,6 +34,9 @@
 - Cut draft-card control segment churn:
   - Store static control segment labels without per-frame String allocations.
   - Build repository/branch/model labels without `join` or `AgentChoice::display_name()` clones.
+- Remove per-frame truncation allocations in task cards (and arena panes):
+  - Truncate in the `ViewCache::scratch_line` buffer in-place (no `Cow::Owned` allocations).
+  - Render arena header/metrics via direct buffer writes and avoid `AgentChoice::display_name()` clones.
 
 Key files:
 
@@ -44,16 +48,18 @@ Key files:
 
 ## Performance Results (Reprofile)
 
-Source of truth: `docs/TUI-Profiling-Results.md` ("Reprofile (Draft Control Labels Borrowed)").
+Source of truth: `docs/TUI-Profiling-Results.md` ("Reprofile (In-Place Truncation)").
 
 - `just profile-tui-alloc` steady-state diff (160x40, 4 cards): **43 allocs / 5,546 bytes**
-  - Previous baseline (empty-draft placeholder fast path): 55 allocs / 5,700 bytes
+  - Previous baseline (draft control labels borrowed): 43 allocs / 5,546 bytes
 - `just profile-tui-alloc` steady-state diff (160x40, empty): **33 allocs / 2,186 bytes**
-  - Previous baseline (empty-draft placeholder fast path): 45 allocs / 2,340 bytes
-- `just bench-tui -- multi_frame_diff` (160x40): ~151 µs median (previous ~148 µs)
-- `just bench-tui -- event_to_render` char input: ~250 µs median (previous ~247 µs)
-- `just profile-tui-heap` DHAT total: 3,339,699 bytes / 7,835 blocks
-  - Previous baseline (empty-draft placeholder fast path): 3,357,827 bytes / 9,043 blocks
+  - Previous baseline (draft control labels borrowed): 33 allocs / 2,186 bytes
+- `just profile-tui-alloc` steady-state diff (80x24, 4 cards): **43 allocs / 5,546 bytes**
+  - Previous baseline (draft control labels borrowed): 55 allocs / 5,770 bytes
+- `just bench-tui -- multi_frame_diff` (160x40): ~147 µs median (previous ~151 µs)
+- `just bench-tui -- event_to_render` char input: ~250 µs median (previous ~250 µs)
+- `just profile-tui-heap` DHAT total: 3,341,379 bytes / 7,840 blocks
+  - Previous baseline (draft control labels borrowed): 3,339,699 bytes / 7,835 blocks
 
 ## Validation
 
@@ -68,9 +74,8 @@ Source of truth: `docs/TUI-Profiling-Results.md` ("Reprofile (Draft Control Labe
 
 ## Next Steps
 
-1. Confirm whether the small Criterion timing regressions are real (or noise/thermal), and if real,
-   profile the remaining CPU hotspots now that alloc pressure is much lower.
-2. Add macro baseline harness runs and fill the committed tables; then capture competitor numbers:
+1. Add macro baseline harness runs and fill the committed tables; then capture competitor numbers:
    Codex CLI / Claude Code (see `docs/dashboard-performance-codex-plan.md` and
    `docs/TUI-Competitor-Baselines.md`).
-3. Investigate the `tui_textarea` render path when the draft is non-empty (still uses Paragraph/Text/Span).
+2. Investigate the `tui_textarea` render path when the draft is non-empty (still uses Paragraph/Text/Span).
+3. Generate a targeted flamegraph for `event_to_render/char_input` and optimize remaining CPU hotspots.

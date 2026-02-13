@@ -5,8 +5,8 @@ checkpoint:
   date: '2026-02-13'
   repo: 'agent-harbor-4'
   branch: 'tui-linux-dashboard-optimization'
-  focus: 'tui-dashboard-performance-baselines-draft-control-labels-borrowed'
-  commit: 'aa3312500'
+  focus: 'tui-dashboard-performance-baselines-in-place-truncation'
+  commit: 'f2444226c'
 
 commands:
   reproduce:
@@ -32,7 +32,7 @@ artifacts:
   - path: 'crates/ah-tui/src/settings.rs'
     why: 'Allocation-free key-display formatting (KeyMatcher/KeyBinding Display impls).'
   - path: 'crates/ah-tui/src/view/dashboard_view.rs'
-    why: 'Dashboard rendering: direct buffer writes for filter bar/footer and other single-line text to cut per-frame allocations.'
+    why: 'Dashboard rendering: allocation-free truncation (no per-frame `Cow::Owned` ellipsis strings) + other direct buffer writes.'
   - path: 'crates/ah-tui/src/view/mod.rs'
     why: 'ViewCache scratch buffer used to avoid per-frame heap allocations during rendering.'
   - path: 'crates/ah-tui/src/view_model/agents_selector_model.rs'
