@@ -89,50 +89,12 @@ use ah_domain_types::{
     AgentSoftware, AgentSoftwareBuild, ExperimentalFeature,
 };
 use async_trait::async_trait;
-use std::collections::{HashMap, HashSet};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
 use std::time::{Duration, Instant};
 use tokio::sync::RwLock;
-
-fn normalize_codex_acp_models(models: Vec<ModelInfo>) -> Vec<ModelInfo> {
-    // Codex ACP exposes per-effort model ids (e.g. `gpt-5.2-codex/high`), but those
-    // are rejected for ChatGPT OAuth-based Codex sessions. Keep only the base model
-    // ids so the catalog lists launchable choices.
-    //
-    // We prefer the `/medium` variant description when present, otherwise keep the
-    // first description we see for that base model id.
-    let mut seen = HashSet::new();
-    let mut order: Vec<String> = Vec::new();
-    let mut by_base: HashMap<String, ModelInfo> = HashMap::new();
-
-    for model in models {
-        let (base, effort) = model
-            .model_id
-            .split_once('/')
-            .map(|(base, effort)| (base.to_string(), Some(effort)))
-            .unwrap_or((model.model_id.clone(), None));
-
-        if seen.insert(base.clone()) {
-            order.push(base.clone());
-        }
-
-        let entry = by_base.entry(base.clone()).or_insert_with(|| ModelInfo {
-            model_id: base.clone(),
-            name: base.clone(),
-            description: None,
-        });
-
-        let prefer_description = effort == Some("medium");
-        if (prefer_description || entry.description.is_none()) && model.description.is_some() {
-            entry.description = model.description;
-        }
-    }
-
-    order.into_iter().filter_map(|base| by_base.remove(&base)).collect()
-}
 
 /// Result type for agent catalog operations
 pub type AgentCatalogResult<T> = Result<T, AgentCatalogError>;
@@ -440,12 +402,48 @@ impl RemoteAgentCatalog {
                     supported_models: vec!["haiku".to_string()],
                     supports_multi_instance: true,
                     supports_custom_settings: true,
-                    capabilities: claude_capabilities,
+                    capabilities: claude_capabilities.clone(),
                 },
                 default_model: "haiku".to_string(),
+                acp_stdio_launch_command: claude_acp_cmd.clone(),
+            },
+            // Claude Sonnet 3.5
+            ah_domain_types::AgentMetadata {
+                agent: ah_domain_types::AgentSoftwareBuild {
+                    software: AgentSoftware::Claude,
+                    version: "latest".to_string(),
+                },
+                display_name: "Claude Sonnet 3.5".to_string(),
+                description: "Anthropic's Claude Code — previous generation Sonnet".to_string(),
+                experimental: false,
+                capabilities: ah_domain_types::AgentCapabilities {
+                    supported_models: vec!["claude-3-5-sonnet-20241022".to_string()],
+                    supports_multi_instance: true,
+                    supports_custom_settings: true,
+                    capabilities: claude_capabilities.clone(),
+                },
+                default_model: "claude-3-5-sonnet-20241022".to_string(),
+                acp_stdio_launch_command: claude_acp_cmd.clone(),
+            },
+            // Claude Haiku 3.5
+            ah_domain_types::AgentMetadata {
+                agent: ah_domain_types::AgentSoftwareBuild {
+                    software: AgentSoftware::Claude,
+                    version: "latest".to_string(),
+                },
+                display_name: "Claude Haiku 3.5".to_string(),
+                description: "Anthropic's Claude Code — previous generation Haiku".to_string(),
+                experimental: false,
+                capabilities: ah_domain_types::AgentCapabilities {
+                    supported_models: vec!["claude-3-5-haiku-20241022".to_string()],
+                    supports_multi_instance: true,
+                    supports_custom_settings: true,
+                    capabilities: claude_capabilities,
+                },
+                default_model: "claude-3-5-haiku-20241022".to_string(),
                 acp_stdio_launch_command: claude_acp_cmd,
             },
-            // GPT-5.2 Codex
+            // GPT-5.2 Codex (default reasoning)
             ah_domain_types::AgentMetadata {
                 agent: ah_domain_types::AgentSoftwareBuild {
                     software: AgentSoftware::Codex,
@@ -461,6 +459,60 @@ impl RemoteAgentCatalog {
                     capabilities: codex_capabilities.clone(),
                 },
                 default_model: "gpt-5.2-codex".to_string(),
+                acp_stdio_launch_command: codex_acp_cmd.clone(),
+            },
+            // GPT-5.2 Codex — high reasoning effort
+            ah_domain_types::AgentMetadata {
+                agent: ah_domain_types::AgentSoftwareBuild {
+                    software: AgentSoftware::Codex,
+                    version: "latest".to_string(),
+                },
+                display_name: "GPT-5.2 Codex (high)".to_string(),
+                description: "OpenAI's Codex CLI — high reasoning effort".to_string(),
+                experimental: false,
+                capabilities: ah_domain_types::AgentCapabilities {
+                    supported_models: vec!["gpt-5.2-codex/high".to_string()],
+                    supports_multi_instance: true,
+                    supports_custom_settings: true,
+                    capabilities: codex_capabilities.clone(),
+                },
+                default_model: "gpt-5.2-codex/high".to_string(),
+                acp_stdio_launch_command: codex_acp_cmd.clone(),
+            },
+            // GPT-5.2 Codex — medium reasoning effort
+            ah_domain_types::AgentMetadata {
+                agent: ah_domain_types::AgentSoftwareBuild {
+                    software: AgentSoftware::Codex,
+                    version: "latest".to_string(),
+                },
+                display_name: "GPT-5.2 Codex (medium)".to_string(),
+                description: "OpenAI's Codex CLI — medium reasoning effort".to_string(),
+                experimental: false,
+                capabilities: ah_domain_types::AgentCapabilities {
+                    supported_models: vec!["gpt-5.2-codex/medium".to_string()],
+                    supports_multi_instance: true,
+                    supports_custom_settings: true,
+                    capabilities: codex_capabilities.clone(),
+                },
+                default_model: "gpt-5.2-codex/medium".to_string(),
+                acp_stdio_launch_command: codex_acp_cmd.clone(),
+            },
+            // GPT-5.2 Codex — low reasoning effort
+            ah_domain_types::AgentMetadata {
+                agent: ah_domain_types::AgentSoftwareBuild {
+                    software: AgentSoftware::Codex,
+                    version: "latest".to_string(),
+                },
+                display_name: "GPT-5.2 Codex (low)".to_string(),
+                description: "OpenAI's Codex CLI — low reasoning effort".to_string(),
+                experimental: false,
+                capabilities: ah_domain_types::AgentCapabilities {
+                    supported_models: vec!["gpt-5.2-codex/low".to_string()],
+                    supports_multi_instance: true,
+                    supports_custom_settings: true,
+                    capabilities: codex_capabilities.clone(),
+                },
+                default_model: "gpt-5.2-codex/low".to_string(),
                 acp_stdio_launch_command: codex_acp_cmd.clone(),
             },
             // GPT-5.1 Codex
@@ -1068,10 +1120,7 @@ impl LocalAgentCatalog {
         if let Some(cmd) = acp_cmd {
             // Probe via ACP protocol to get actual models
             let prefix = software.cli_arg();
-            if let Ok((mut models, _agent_name)) = probe_agent_models(&cmd, prefix).await {
-                if !models.is_empty() && matches!(software, AgentSoftware::Codex) {
-                    models = normalize_codex_acp_models(models);
-                }
+            if let Ok((models, _agent_name)) = probe_agent_models(&cmd, prefix).await {
                 if !models.is_empty() {
                     return (models, Some(cmd));
                 }
@@ -1098,15 +1147,43 @@ impl LocalAgentCatalog {
                         name: "Claude Haiku 4.5".to_string(),
                         description: Some("Claude Haiku 4.5 — fastest".to_string()),
                     },
+                    // Older generations
+                    ModelInfo {
+                        model_id: "claude-3-5-sonnet-20241022".to_string(),
+                        name: "Claude Sonnet 3.5".to_string(),
+                        description: Some("Previous generation Sonnet".to_string()),
+                    },
+                    ModelInfo {
+                        model_id: "claude-3-5-haiku-20241022".to_string(),
+                        name: "Claude Haiku 3.5".to_string(),
+                        description: Some("Previous generation Haiku".to_string()),
+                    },
                 ],
                 self.get_acp_launch_command(software),
             ),
             AgentSoftware::Codex => (
                 vec![
+                    // Base models
                     ModelInfo {
                         model_id: "gpt-5.2-codex".to_string(),
                         name: "GPT-5.2 Codex".to_string(),
-                        description: Some("GPT-5.2 Codex".to_string()),
+                        description: Some("GPT-5.2 Codex — default reasoning".to_string()),
+                    },
+                    // GPT-5.2 reasoning effort levels
+                    ModelInfo {
+                        model_id: "gpt-5.2-codex/high".to_string(),
+                        name: "GPT-5.2 Codex (high)".to_string(),
+                        description: Some("High reasoning effort".to_string()),
+                    },
+                    ModelInfo {
+                        model_id: "gpt-5.2-codex/medium".to_string(),
+                        name: "GPT-5.2 Codex (medium)".to_string(),
+                        description: Some("Medium reasoning effort".to_string()),
+                    },
+                    ModelInfo {
+                        model_id: "gpt-5.2-codex/low".to_string(),
+                        name: "GPT-5.2 Codex (low)".to_string(),
+                        description: Some("Low reasoning effort".to_string()),
                     },
                     ModelInfo {
                         model_id: "gpt-5.1-codex".to_string(),
@@ -1451,8 +1528,13 @@ impl LocalAgentCatalog {
         let display_name = match software {
             AgentSoftware::Claude => match model.as_str() {
                 "sonnet" => "Claude Sonnet 4.5".to_string(),
-                "haiku" => "Claude Haiku".to_string(),
-                "opus" => "Claude Opus 4.6".to_string(),
+                "haiku" => "Claude Haiku 4.5".to_string(),
+                // claude-code-acp returns "default" as the model ID for the most
+                // capable model (currently Opus 4.6).
+                "opus" | "default" => "Claude Opus 4.6".to_string(),
+                // Older generations using full model identifiers
+                "claude-3-5-sonnet-20241022" => "Claude Sonnet 3.5".to_string(),
+                "claude-3-5-haiku-20241022" => "Claude Haiku 3.5".to_string(),
                 _ => format!("{} {}", base_display_name, model),
             },
             AgentSoftware::Codex => {
@@ -1629,5 +1711,68 @@ impl AgentsEnumerator for MockAgentsEnumerator {
 
     async fn refresh(&self) -> AgentCatalogResult<ah_domain_types::AgentCatalog> {
         Ok(self.catalog.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Regression test: claude-code-acp (v0.13.1+) returns model ID "default"
+    /// for the most capable model (Opus 4.6), not "opus". The display name
+    /// mapping must handle both IDs.
+    #[test]
+    fn acp_default_model_id_maps_to_claude_opus() {
+        let config = LocalAgentCatalogConfig {
+            executable_paths: vec![],
+            health_check_timeout: Duration::from_secs(5),
+            query_third_party_apis: false,
+            cache_ttl: Duration::from_secs(300),
+            experimental_features: vec![],
+        };
+        let catalog = LocalAgentCatalog::new(config);
+
+        // Simulate the model IDs returned by claude-code-acp ACP probe:
+        // "default", "sonnet", "haiku"
+        let acp_model_ids = vec!["default", "sonnet", "haiku"];
+
+        for model_id in &acp_model_ids {
+            let model_info = crate::acp_probing::ModelInfo {
+                model_id: model_id.to_string(),
+                name: model_id.to_string(), // ACP name is irrelevant; display name comes from mapping
+                description: None,
+            };
+            let metadata =
+                catalog.create_agent_metadata_for_model(AgentSoftware::Claude, model_info, None);
+
+            match *model_id {
+                "default" => {
+                    assert_eq!(
+                        metadata.display_name, "Claude Opus 4.6",
+                        "ACP model ID 'default' must map to 'Claude Opus 4.6'"
+                    );
+                }
+                "sonnet" => {
+                    assert_eq!(metadata.display_name, "Claude Sonnet 4.5");
+                }
+                "haiku" => {
+                    assert_eq!(metadata.display_name, "Claude Haiku 4.5");
+                }
+                _ => unreachable!(),
+            }
+        }
+
+        // Also verify the static fallback model ID "opus" still works
+        let opus_info = crate::acp_probing::ModelInfo {
+            model_id: "opus".to_string(),
+            name: "Claude Opus 4.6".to_string(),
+            description: None,
+        };
+        let metadata =
+            catalog.create_agent_metadata_for_model(AgentSoftware::Claude, opus_info, None);
+        assert_eq!(
+            metadata.display_name, "Claude Opus 4.6",
+            "Static fallback model ID 'opus' must still map to 'Claude Opus 4.6'"
+        );
     }
 }

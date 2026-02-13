@@ -44,11 +44,17 @@ const OPPONENT_ORDER_GENERIC: &[AgentSoftware] = &[
     AgentSoftware::Acp,
 ];
 
-fn preferred_model_id_for_software(software: AgentSoftware) -> Option<&'static str> {
+/// Preferred model IDs for each agent software, in decreasing priority.
+///
+/// claude-code-acp returns `"default"` as the model ID for the most capable
+/// model (currently Opus 4.6), while the static fallback catalog uses `"opus"`.
+/// We try both so that arena opponent selection works regardless of which
+/// catalog source was used.
+fn preferred_model_ids_for_software(software: AgentSoftware) -> &'static [&'static str] {
     match software {
-        AgentSoftware::Codex => Some("gpt-5.2-codex"),
-        AgentSoftware::Claude => Some("opus"),
-        _ => None,
+        AgentSoftware::Codex => &["gpt-5.2-codex"],
+        AgentSoftware::Claude => &["opus", "default"],
+        _ => &[],
     }
 }
 
@@ -65,9 +71,10 @@ fn pick_best_candidate_for_software(
         return None;
     }
 
-    if let Some(preferred_model) = preferred_model_id_for_software(software) {
+    let preferred_models = preferred_model_ids_for_software(software);
+    for preferred_model in preferred_models {
         if let Some(candidate) =
-            candidates.iter().find(|candidate| candidate.model == preferred_model)
+            candidates.iter().find(|candidate| candidate.model == *preferred_model)
         {
             let mut opponent = (*candidate).clone();
             opponent.count = 1;

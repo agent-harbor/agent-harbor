@@ -84,6 +84,56 @@ fn arena_opponent_prefers_claude_opus_when_available() {
     );
 }
 
+/// Regression: claude-code-acp returns model ID "default" instead of "opus"
+/// for the most capable model. The arena opponent picker must still prefer it.
+#[test]
+fn arena_opponent_prefers_claude_default_model_id_from_acp() {
+    let (mut log, log_path) =
+        common::create_test_log("arena_opponent_prefers_claude_default_model_id_from_acp");
+
+    let mut vm = common::build_view_model();
+
+    let codex = make_choice(AgentSoftware::Codex, "gpt-5.2-codex", "GPT-5.2 Codex");
+    let claude_sonnet = make_choice(AgentSoftware::Claude, "sonnet", "Claude Sonnet 4.5");
+    // ACP returns "default" as the model ID for Opus
+    let claude_default = make_choice(AgentSoftware::Claude, "default", "Claude Opus 4.6");
+
+    vm.available_models = vec![claude_sonnet, claude_default.clone(), codex.clone()];
+
+    vm.focus_element = DashboardFocusState::DraftTask(0);
+    vm.draft_cards[0].selected_agents = vec![codex];
+    vm.draft_cards[0].focus_element = CardFocusElement::ArenaModeButton;
+
+    let handled = vm.handle_keyboard_operation(
+        KeyboardOperation::ActivateCurrentItem,
+        &KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+    );
+
+    let _ = writeln!(log, "handled={}", handled);
+    let _ = writeln!(log, "arena_opponent={:?}", vm.draft_cards[0].arena_opponent);
+    let log_hint = common::format_log_hint(&log_path, &mut log);
+
+    assert!(handled, "expected arena toggle handled (log: {})", log_hint);
+
+    let opponent = vm.draft_cards[0]
+        .arena_opponent
+        .as_ref()
+        .unwrap_or_else(|| panic!("expected an arena opponent (log: {})", log_hint));
+    assert_eq!(
+        opponent.agent.software,
+        AgentSoftware::Claude,
+        "expected Claude as opponent (log: {})",
+        log_hint
+    );
+    // With ACP model IDs, "default" should be preferred over "sonnet" via
+    // preferred_model_ids_for_software fallback list.
+    assert_eq!(
+        opponent.model, "default",
+        "expected ACP 'default' model ID as preferred opponent (log: {})",
+        log_hint
+    );
+}
+
 #[test]
 fn arena_opponent_prefers_gpt_5_2_codex_for_claude_primary() {
     let (mut log, log_path) =
