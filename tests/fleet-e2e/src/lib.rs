@@ -61,6 +61,7 @@
 mod config;
 mod event_collector;
 mod event_matcher;
+pub mod event_verification;
 mod handles;
 mod isolation;
 pub mod leader_execution;
@@ -86,6 +87,16 @@ pub use leader_execution::{
 pub use sync_fence::{
     ExpectedFile, FileValidationError, FollowerSyncStatus, MockSyncFenceProvider, SyncBehavior,
     SyncEvent, SyncFenceError, SyncFenceResult, SyncFenceValidator,
+};
+
+// Re-export event verification types (M13.3)
+pub use event_verification::{
+    ALL_EVENT_TYPES, CompletenessResult, EVENT_FENCE_RESULT, EVENT_FENCE_STARTED,
+    EVENT_HOST_EXITED, EVENT_HOST_LOG, EVENT_HOST_STARTED, EVENT_SUMMARY, EventCompletenessChecker,
+    EventOrderValidator, EventStreamConfig, EventStreamStats, EventStreamValidator,
+    ExtractedSummary, SummaryAggregator, TimestampIssue, TimestampValidator, ValidationError,
+    ValidationResult, is_valid_fleet_event_stream, validate_event_stream,
+    validate_fleet_event_stream,
 };
 
 /// Environment variable to enable fleet E2E tests.
