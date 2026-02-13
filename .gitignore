@@ -26,7 +26,6 @@ PoC/
 
 # Ruby linter cache
 .rubocop-cache/
-.pre-commit-config.yaml
 
 # Man-in-the-middle proxy dumps
 .mitmproxy/

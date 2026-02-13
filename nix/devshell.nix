@@ -196,11 +196,11 @@
           videoTools;
 
       # All packages combined
+      # Note: prek is included in commonPackages for pre-commit hook execution
       allPackages =
         commonPackages
         ++ linuxPackages
         ++ darwinPackages
-        ++ [ config.pre-commit.settings.package ]
         ++ terminalTestTools
         ++ videoToolsOverride
         ++ guiTestTools;
@@ -220,13 +220,13 @@
         export PLAYWRIGHT_CHROMIUM_REVISION="$CHROMIUM_REV"
       '';
 
-      # Minimal shell for hook config generation/installation only.
+      # Minimal shell for hook installation only.
       # This intentionally avoids heavy platform-specific runtime deps from the default shell.
+      # Uses prek (Rust-based pre-commit alternative) for fast hook execution.
       hooksPackages = [
         pkgs.git
-        pkgs.pre-commit
-      ]
-      ++ config.pre-commit.settings.enabledPackages;
+        pkgs.prek
+      ];
 
       # Platform-specific shell hook additions
       exportLinuxEnvVars =
@@ -301,8 +301,11 @@
           # (e.g., numpy, pyarrow). These packages have pre-compiled binaries that expect libstdc++.so.6
           # to be available in standard FHS paths, but NixOS doesn't use FHS.
           export LD_LIBRARY_PATH="${pkgs.stdenv.cc.cc.lib}/lib:''${LD_LIBRARY_PATH:-}"
-          # Install git pre-commit hook invoking our Nix-defined hooks
-          ${config.pre-commit.settings.installationScript}
+
+          # Install git pre-commit hooks using prek (Rust-based pre-commit alternative)
+          # The .pre-commit-config.yaml is manually maintained for cross-platform compatibility.
+          # This uses `language: system` hooks that rely on tools being in PATH.
+          prek install --install-hooks 2>/dev/null || true
 
           # Set default license for addlicense tool
           export ADDLICENSE_LICENSE="AGPL-3.0-only"
@@ -412,8 +415,8 @@
         buildInputs = hooksPackages;
 
         shellHook = ''
-          # Install git pre-commit hook invoking our Nix-defined hooks.
-          ${config.pre-commit.settings.installationScript}
+          # Install git pre-commit hooks using prek (Rust-based pre-commit alternative)
+          prek install --install-hooks 2>/dev/null || true
           echo "Agent harbor hooks shell loaded."
         '';
       };
