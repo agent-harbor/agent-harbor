@@ -28,12 +28,34 @@ timeline:
 
 ### Mock Agent
 
-**Binary:** `mock-agent` in `tests/tools/mock-agent/`
+**Binary:** `mock-agent` in `crates/mock-agent/`
 
-ACP-compliant agent that returns deterministic responses from scenario files. Two usage modes:
+ACP-compliant agent that provides deterministic behavior from scenario files.
+
+**Architecture Note - ACP Server Role:**
+
+Mock-agent operates as an **ACP server/agent** - it tells the ACP client what to do:
+
+```
+  Mock-Agent (ACP Server)              ACP Client (executes operations)
+  =====================               ================================
+  Reads scenario file                 Receives ACP requests
+  Sends ACP requests:                 Executes them on real filesystem:
+    "writeTextFile X"         →         Actually writes file X
+    "terminal/create cmd"     →         Actually runs command
+    "requestPermission"       →         Prompts for permission
+```
+
+**Key insight:** When mock-agent's scenario includes file edits or terminal commands,
+the **ACP client** (REST server, LocalTaskManager, etc.) actually executes those
+operations. The effects are REAL, making these true E2E tests.
+
+**Two usage modes:**
 
 1. **With LLM API Proxy:** Real agents connect to proxy, proxy returns scripted LLM responses
 2. **Direct:** `mock-agent --scenario path.yaml` reads scenarios directly (no proxy needed)
+
+In both modes, the ACP client that connects to mock-agent executes real operations.
 
 ### Test Catalog
 
@@ -106,7 +128,7 @@ Tests mock **only the LLM** via LLM API Proxy. Everything else runs for real: ag
 | REST server         | `live_access_point.rs`, `rest_workspace_modes.rs`, `rest_task_tool_execution.rs`    | Full REST API with real agents               |
 | Session writers     | `opencode_session_writer.rs`, `codex_session_writer.rs`, `goose_session_writer.rs`  | Third-party agent output parsing             |
 | Native TUI parsing  | `native_tui_harness_tests.rs`, `native_tui_parity.rs`, `opencode_native_tui.rs`     | Terminal output → structured events          |
-| API translation     | `live_api_styles.rs`, `live_translation.rs`                                         | OpenAI ↔ Anthropic format conversion        |
+| API translation     | `live_api_styles.rs`, `live_translation.rs`                                         | OpenAI/Anthropic format conversion           |
 | Matrix tests        | `matrix_*.rs`                                                                       | Same scenario across all agents              |
 | Harness parity      | `matrix_harness_parity.rs`                                                          | Event consistency across delivery mechanisms |
 

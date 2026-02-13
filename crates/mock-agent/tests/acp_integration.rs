@@ -424,26 +424,25 @@ async fn permission_and_file_reads_are_forwarded() {
             //
             // This prompt() call was added as a workaround when scenario side-effects
             // (permissions, file reads, tool calls) stopped being delivered during
-            // new_session(). However, this may be masking an underlying issue.
+            // new_session(). This may be the correct behavior or may mask an issue.
             //
-            // Key distinction that needs clarification:
+            // Key distinction (confirmed design):
             // - **Session LOADING** (replaying a recording): Side effects should NOT
             //   be re-delivered because you're loading history, not re-executing it.
-            //   This was previously fixed in mock-agent.
-            // - **Scenario EXECUTION** (fresh run): Scenario events SHOULD be
-            //   delivered as the scenario progresses.
+            //   This was the fix that changed the timing.
+            // - **Scenario EXECUTION** (fresh run with prompt): Events ARE delivered
+            //   when the agent processes prompts and decides what actions to take.
             //
-            // The question is: for a mock-agent running a scenario, when should
-            // permission requests and file reads from the scenario timeline be
-            // delivered to the client?
+            // Architecture note: Mock-agent is an ACP SERVER. When it sends requests
+            // like "writeTextFile" or "terminal/create", the ACP CLIENT (test harness)
+            // actually executes those operations. The effects are REAL.
             //
-            // Previously these were delivered during new_session(). Now they require
-            // a prompt() call. This change might be correct (events flow as part of
-            // agent turn execution) or might be a bug (initialization events should
-            // come with session setup).
+            // The current behavior (events delivered during prompt, not new_session)
+            // may be correct - agents typically don't take actions until they receive
+            // a prompt. But this needs verification against the intended ACP protocol
+            // design.
             //
-            // TODO: Review the intended design for scenario event delivery timing
-            // and update this test accordingly.
+            // TODO: Verify this is the intended behavior in the ACP protocol spec.
             client_conn
                 .prompt(PromptRequest {
                     session_id: session.session_id,

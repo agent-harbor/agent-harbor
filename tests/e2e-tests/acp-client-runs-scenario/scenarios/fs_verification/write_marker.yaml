@@ -3,32 +3,35 @@
 
 # Scenario: write_marker
 #
-# Purpose: Simple scenario to verify the REST API → TaskExecutor → agent flow
-# with proper working_copy_mode propagation.
+# Purpose: Verify the REST API → TaskExecutor → ACP client flow for workspace
+# isolation with proper working_copy_mode propagation.
 #
-# LIMITATIONS OF THIS SCENARIO:
+# ARCHITECTURE NOTE:
 #
-# Mock-agent scenarios replay scripted events but DON'T execute real operations.
-# This means:
-# - FileEdit events are emitted but files are NOT created on disk
-# - runCmd/ToolUse events are emitted but commands are NOT executed
-# - The scenario verifies event delivery, NOT actual side effects
+# Mock-agent operates as an ACP SERVER - it tells the ACP CLIENT what to do.
+# The REST server's ACP client (our production code) EXECUTES the operations:
 #
-# For true filesystem isolation verification (marker file created in workspace
-# but not in source), you need:
-# - A real agent (e.g., opencode, codex) that executes tool calls
-# - Or a test harness that verifies FileEdit events in the event stream
+#   Mock-Agent (ACP Server)          REST Server (ACP Client)
+#   =====================           ========================
+#   Reads this scenario file        Connects to mock-agent
+#   Sends ACP requests:             Executes requests:
+#     "edit file X"          →        Actually writes file X
+#     "run command Y"        →        Actually runs command Y
 #
-# WHAT THIS SCENARIO VERIFIES:
-# 1. REST API accepts working_copy_mode configuration
-# 2. TaskExecutor spawns agent with correct configuration
-# 3. ACP protocol messages flow correctly (initialize → new_session → prompt)
-# 4. Agent completes successfully with end_turn
+# So file edits and commands ARE REAL when the scenario includes the
+# appropriate agentToolUse/runCmd events.
 #
-# WHAT THIS SCENARIO DOES NOT VERIFY (requires real agent):
-# - Actual file creation in isolated workspace
-# - File isolation (write goes to workspace, not source)
-# - FS snapshot provider behavior (overlay, git_worktree, etc.)
+# CURRENT LIMITATION:
+#
+# This scenario is MINIMAL - it only has a text response, no tool calls.
+# To test actual file creation, the scenario needs agentToolUse events
+# that request file writes. The test infrastructure will then execute
+# those writes via the ACP client.
+#
+# TODO: Expand this scenario to include:
+# - agentToolUse with writeTextFile to create marker file
+# - Or agentToolUse with runCmd to create file via shell
+# - Then the test can verify the file exists in the isolated workspace
 
 name: write_marker
 tags: [acp, fs_verification]

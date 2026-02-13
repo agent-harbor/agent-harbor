@@ -38,22 +38,36 @@
 //! - `git_worktree`, `overlay`, `snapshot` modes: Server MUST provision (required)
 //! - The `working_copy_mode` should be a parameter in the test matrix
 //!
-//! # DESIGN NOTE: Mock-Agent and Side Effects
+//! # DESIGN NOTE: Mock-Agent Architecture (ACP Server Role)
 //!
-//! The mock-agent replays scenario events but does NOT execute real commands.
-//! This means:
-//! - File edits (FileEdit events) are reported but files are not created
-//! - Terminal commands (runCmd/ToolUse) are reported but not executed
-//! - The scenario timeline drives what events are emitted
+//! **IMPORTANT**: Mock-agent operates as an ACP **server/agent**, not a client.
+//! The REST server's ACP client executes the actual operations:
+//!
+//! ```text
+//!   Mock-Agent (ACP Server)          REST Server (ACP Client)
+//!   =====================           ========================
+//!   Reads scenario file             Connects to mock-agent
+//!   Sends ACP requests:             Executes requests:
+//!     "edit file X"          →        Actually writes file X
+//!     "run command Y"        →        Actually runs command Y
+//!     "request permission"   →        Shows permission dialog
+//!   Reports events back             Receives events via ACP
+//! ```
+//!
+//! **Effects are REAL**: When mock-agent's scenario includes a file edit or
+//! terminal command, our production ACP client code (in the REST server)
+//! actually performs that operation on the filesystem.
 //!
 //! **Previously fixed issue**: Mock-agent was incorrectly delivering side-effect
-//! events (file edits, tool calls) when a session was loaded. Loading session
-//! history should NOT replay actions - you're loading what happened previously,
-//! not re-executing it. This was fixed in mock-agent.
+//! notifications (file edits, tool calls) when a session was LOADED (replaying
+//! history). Loading session history should NOT re-execute actions - you're
+//! loading what happened previously. This was fixed in mock-agent to only
+//! deliver side-effect requests during active scenario execution.
 //!
-//! **Implication for tests**: Tests cannot verify actual file creation or command
-//! execution with mock-agent scenarios. For those verifications, use real agents
-//! or design scenarios that emit verifiable events without requiring real execution.
+//! **Test implications**:
+//! - File isolation CAN be verified because our ACP client creates real files
+//! - Terminal commands CAN be executed because our ACP client runs them
+//! - The matrix should test sandbox + FS snapshot modes to verify isolation
 //!
 //! # Test Flow
 //!
@@ -388,7 +402,7 @@ fn assert_session_completed(events: &[TestEvent], context: &str) {
 /// 3. Agent writes a marker file
 /// 4. Marker file is isolated from source (for non-in_place modes)
 ///
-/// # FIXME: Test Weakness
+/// # FIXME: Test Weakness - Needs Investigation
 ///
 /// This test was weakened to work around test infrastructure issues:
 ///
@@ -397,11 +411,10 @@ fn assert_session_completed(events: &[TestEvent], context: &str) {
 ///    `git_worktree`, `overlay`, `snapshot` modes, the SERVER should provision
 ///    the workspace to test the full provisioning code path.
 ///
-/// 2. **No marker file verification**: Mock-agent scenarios emit FileEdit events
-///    but don't actually create files. We removed the marker file assertion, but
-///    ideally we should either:
-///    - Use a real agent that creates actual files
-///    - Verify FileEdit events in the event stream instead
+/// 2. **No marker file verification**: The marker file assertion was removed, but
+///    it SHOULD work because our ACP client (production code) actually executes
+///    file operations. The mock-agent sends ACP requests, and our client creates
+///    real files. Need to investigate why marker file wasn't being created.
 ///
 /// 3. **Explicit working_copy_mode**: We set `working_copy_mode("in_place")` to
 ///    bypass auto-detection. This is correct for testing `in_place` mode, but
@@ -416,6 +429,12 @@ fn assert_session_completed(events: &[TestEvent], context: &str) {
 /// - Server-side workspace provisioning for non-in_place modes
 /// - Actual file isolation (marker in workspace, not in source)
 /// - FS snapshot provider initialization and cleanup
+///
+/// **Investigation needed**:
+/// - Why wasn't the marker file being created? Is the scenario missing the
+///   appropriate agentToolUse/runCmd events that would trigger file creation?
+/// - Are the ACP requests from mock-agent reaching the REST server's ACP client?
+/// - Is the workspace path being correctly passed to the ACP client?
 #[tokio::test]
 async fn test_rest_api_working_copy_mode_in_place() -> Result<()> {
     init_tracing();
