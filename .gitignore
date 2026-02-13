@@ -122,6 +122,7 @@ test_output*.txt
 # Rust coverage and profiling
 *.profraw
 coverage/
+dhat-*.json
 
 # Local Windows DIY toolchain caches
 .tools/

@@ -27,19 +27,25 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild, TaskExecution, TaskState, ToolStatus};
+use ah_domain_types::{
+    AgentChoice, AgentSoftware, AgentSoftwareBuild, TaskExecution, TaskState, ToolStatus,
+};
+use ah_tui::Settings;
 use ah_tui::theme::Theme;
 use ah_tui::tui_config::TuiConfig;
 use ah_tui::view::{HitTestRegistry, ViewCache, render};
-use ah_tui::view_model::task_execution::{TaskCardType, TaskExecutionViewModel, TaskMetadataViewModel};
+use ah_tui::view_model::task_execution::{
+    TaskCardType, TaskExecutionViewModel, TaskMetadataViewModel,
+};
 use ah_tui::view_model::{AgentActivityRow, MouseAction, TaskExecutionFocusState, ViewModel};
-use ah_tui::Settings;
 
 use ah_core::{
     DefaultWorkspaceTermsEnumerator, WorkspaceFilesEnumerator, WorkspaceTermsEnumerator,
 };
 use ah_rest_mock_client::MockRestClient;
-use ah_workflows::{WorkflowCommand, WorkflowCommandSource, WorkflowError, WorkspaceWorkflowsEnumerator};
+use ah_workflows::{
+    WorkflowCommand, WorkflowCommandSource, WorkflowError, WorkspaceWorkflowsEnumerator,
+};
 
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
 use ratatui::Terminal;
@@ -82,9 +88,7 @@ struct BenchWorkspaceWorkflowsEnumerator;
 
 #[async_trait::async_trait]
 impl WorkspaceWorkflowsEnumerator for BenchWorkspaceWorkflowsEnumerator {
-    async fn enumerate_workflow_commands(
-        &self,
-    ) -> Result<Vec<WorkflowCommand>, WorkflowError> {
+    async fn enumerate_workflow_commands(&self) -> Result<Vec<WorkflowCommand>, WorkflowError> {
         Ok(vec![WorkflowCommand {
             name: "bench-workflow".to_string(),
             source: WorkflowCommandSource::Script(std::path::PathBuf::from("bench.sh")),
@@ -119,8 +123,10 @@ fn build_bench_view_model() -> ViewModel {
         Arc::new(ah_core::agent_catalog::MockAgentsEnumerator::new(
             ah_core::agent_catalog::RemoteAgentCatalog::default_catalog(),
         ));
-    let mut settings = Settings::default();
-    settings.workspace_suggestions = Some(true);
+    let settings = Settings {
+        workspace_suggestions: Some(true),
+        ..Default::default()
+    };
     let (ui_tx, _ui_rx) = crossbeam_channel::unbounded();
 
     let mut vm = ViewModel::new_with_background_loading_and_current_repo(
@@ -232,6 +238,7 @@ fn make_bench_task_cards(
                 focus_element: TaskExecutionFocusState::None,
                 needs_redraw: false,
                 show_logs: false,
+                arena_originated: false,
                 started_at: None,
                 stopped_at: None,
                 estimated_input_tokens: 0,
@@ -252,18 +259,16 @@ fn render_with_cache(
 ) -> ratatui::buffer::Buffer {
     let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("terminal");
     let mut hits = HitTestRegistry::<MouseAction>::new();
-    terminal
-        .draw(|f| render(f, vm, cache, &mut hits, theme))
-        .expect("render");
+    terminal.draw(|f| render(f, vm, cache, &mut hits, theme)).expect("render");
     terminal.backend().buffer().clone()
 }
 
 /// Standard viewport dimensions for benchmarks (subset of DASHBOARD_VIEWPORTS).
 const BENCH_VIEWPORTS: &[(u16, u16)] = &[
-    (80, 24),   // minimal
-    (120, 32),  // medium
-    (160, 40),  // common 1080p tmux split
-    (188, 45),  // full 4K tmux pane
+    (80, 24),  // minimal
+    (120, 32), // medium
+    (160, 40), // common 1080p tmux split
+    (188, 45), // full 4K tmux pane
 ];
 
 // ──────────────────────────────────────────────────────────────────────
@@ -289,15 +294,19 @@ fn bench_full_render(c: &mut Criterion) {
                     format!("cards={cards}_activity={activity}"),
                     format!("{w}x{h}"),
                 );
-                group.bench_with_input(id, &(cards, activity, w, h), |b, &(cards, activity, w, h)| {
-                    let mut vm = build_bench_view_model();
-                    vm.task_cards = make_bench_task_cards(cards, activity);
-                    let mut cache = ViewCache::default();
+                group.bench_with_input(
+                    id,
+                    &(cards, activity, w, h),
+                    |b, &(cards, activity, w, h)| {
+                        let mut vm = build_bench_view_model();
+                        vm.task_cards = make_bench_task_cards(cards, activity);
+                        let mut cache = ViewCache::default();
 
-                    b.iter(|| {
-                        render_with_cache(&mut vm, w, h, &theme, &mut cache);
-                    });
-                });
+                        b.iter(|| {
+                            render_with_cache(&mut vm, w, h, &theme, &mut cache);
+                        });
+                    },
+                );
             }
         }
     }

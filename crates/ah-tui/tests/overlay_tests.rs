@@ -117,6 +117,19 @@ async fn dismiss_overlay_behaviour_follows_priority_and_exit_rules() {
     card.description.input(key_event);
     vm.autocomplete.after_textarea_change(&card.description, &mut vm.needs_redraw);
 
+    // Path completion is hydrated asynchronously; allow the tick loop to surface results.
+    const STEP_MS: u64 = 10;
+    const MAX_WAIT_MS: u64 = 250;
+    let mut waited = 0u64;
+    while !vm.autocomplete.is_open() && waited < MAX_WAIT_MS {
+        vm.autocomplete.tick();
+        if vm.autocomplete.is_open() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(STEP_MS)).await;
+        waited += STEP_MS;
+    }
+
     assert!(
         vm.autocomplete.is_open(),
         "menu should be open before ESC (log: {log_hint})"
