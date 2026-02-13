@@ -392,24 +392,122 @@ async fn test_default_catalog_contents() {
     assert!(goose.experimental, "Goose should be marked as experimental");
 
     // Non-experimental agents should not be marked as experimental
-    let claude = catalog
+    // Claude now has per-model entries; check all are non-experimental
+    let claude_agents: Vec<_> = catalog
         .agents
         .iter()
-        .find(|a| a.agent.software == AgentSoftware::Claude)
-        .unwrap();
+        .filter(|a| a.agent.software == AgentSoftware::Claude)
+        .collect();
+    assert!(
+        claude_agents.len() >= 3,
+        "Default catalog should contain at least 3 Claude model entries (opus, sonnet, haiku)"
+    );
+    for claude in &claude_agents {
+        assert!(
+            !claude.experimental,
+            "Claude should not be marked as experimental"
+        );
+    }
+
     let copilot = catalog
         .agents
         .iter()
         .find(|a| a.agent.software == AgentSoftware::Copilot)
         .unwrap();
-
-    assert!(
-        !claude.experimental,
-        "Claude should not be marked as experimental"
-    );
     assert!(
         !copilot.experimental,
         "Copilot should not be marked as experimental"
+    );
+}
+
+/// Regression test: default catalog must have per-model entries for Claude and Codex
+/// so the agent selector shows individual model choices (e.g. "Claude Opus 4.6")
+/// rather than a single aggregated entry.
+#[tokio::test]
+async fn test_default_catalog_per_model_entries() {
+    let catalog = RemoteAgentCatalog::default_catalog();
+
+    // Claude should have 3 per-model entries: opus, sonnet, haiku
+    let claude_entries: Vec<_> = catalog
+        .agents
+        .iter()
+        .filter(|a| a.agent.software == AgentSoftware::Claude)
+        .collect();
+    assert_eq!(
+        claude_entries.len(),
+        3,
+        "Default catalog should have 3 Claude entries (one per model)"
+    );
+
+    // Verify each Claude model entry
+    let opus = claude_entries
+        .iter()
+        .find(|a| a.default_model == "opus")
+        .expect("Claude catalog should have an opus entry");
+    assert_eq!(opus.display_name, "Claude Opus 4.6");
+    assert_eq!(opus.capabilities.supported_models, vec!["opus"]);
+
+    let sonnet = claude_entries
+        .iter()
+        .find(|a| a.default_model == "sonnet")
+        .expect("Claude catalog should have a sonnet entry");
+    assert_eq!(sonnet.display_name, "Claude Sonnet 4.5");
+    assert_eq!(sonnet.capabilities.supported_models, vec!["sonnet"]);
+
+    let haiku = claude_entries
+        .iter()
+        .find(|a| a.default_model == "haiku")
+        .expect("Claude catalog should have a haiku entry");
+    assert_eq!(haiku.display_name, "Claude Haiku 4.5");
+    assert_eq!(haiku.capabilities.supported_models, vec!["haiku"]);
+
+    // Codex should have 4 per-model entries
+    let codex_entries: Vec<_> = catalog
+        .agents
+        .iter()
+        .filter(|a| a.agent.software == AgentSoftware::Codex)
+        .collect();
+    assert_eq!(
+        codex_entries.len(),
+        4,
+        "Default catalog should have 4 Codex entries (one per model)"
+    );
+
+    let codex_models: Vec<&str> = codex_entries.iter().map(|a| a.default_model.as_str()).collect();
+    assert!(codex_models.contains(&"gpt-5.2-codex"));
+    assert!(codex_models.contains(&"gpt-5.1-codex"));
+    assert!(codex_models.contains(&"gpt-5.1-codex-mini"));
+    assert!(codex_models.contains(&"gpt-5.1"));
+}
+
+/// Regression test: to_agent_choice() on per-model entries produces correct display names
+#[test]
+fn test_per_model_to_agent_choice_display_names() {
+    let catalog = RemoteAgentCatalog::default_catalog();
+
+    // Convert all agents to choices and verify display names
+    let claude_choices: Vec<_> = catalog
+        .agents
+        .iter()
+        .filter(|a| a.agent.software == AgentSoftware::Claude)
+        .map(|a| a.to_agent_choice())
+        .collect();
+
+    let display_names: Vec<String> = claude_choices.iter().map(|c| c.display_name()).collect();
+    assert!(
+        display_names.contains(&"Claude Opus 4.6".to_string()),
+        "Agent choices should include 'Claude Opus 4.6', got: {:?}",
+        display_names
+    );
+    assert!(
+        display_names.contains(&"Claude Sonnet 4.5".to_string()),
+        "Agent choices should include 'Claude Sonnet 4.5', got: {:?}",
+        display_names
+    );
+    assert!(
+        display_names.contains(&"Claude Haiku 4.5".to_string()),
+        "Agent choices should include 'Claude Haiku 4.5', got: {:?}",
+        display_names
     );
 }
 

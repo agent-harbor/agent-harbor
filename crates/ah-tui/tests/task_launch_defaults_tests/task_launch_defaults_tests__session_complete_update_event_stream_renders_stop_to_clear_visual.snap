@@ -1,5 +1,6 @@
 ---
 source: crates/ah-tui/tests/task_launch_defaults_tests.rs
+assertion_line: 1487
 expression: after
 ---
 ╔════════════════════════════════════════════════════════════════════════════════╗
@@ -26,5 +27,5 @@ expression: after
 ║                                                                                ║
 ║                                                                                ║
 ║                                                                                ║
-║  Down Move cursor to next line • Up Move cursor to previous line • Tab Move to ║
+║  F1 Dashboard • Down Move cursor to next line • Up Move cursor to previous line║
 ╚════════════════════════════════════════════════════════════════════════════════╝

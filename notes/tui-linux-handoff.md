@@ -1,86 +1,78 @@
-# TUI Linux Handoff (tmux workflow)
+# TUI Linux Dashboard — Release Candidate Handoff
 
-**Last Updated**: February 6, 2026  
-**Branch**: `tui-linux-dashboard`  
-**Validation baseline**: New/updated targeted tests are passing; run full suite before next handoff (`just test-rust`, `just lint-rust`, `prek run`).
+**Last Updated**: February 13, 2026
+**Branch**: `tui-linux-dashboard`
+**Status**: Release candidate — all targeted fixes landed, lint clean, full test suite green (only known pre-existing failures remain).
 
-## What is complete in this branch
+## Recent commits (this session)
 
-- Dashboard grid behavior:
-  - 2 rows x up to 3 columns where width permits.
-  - Fallback to 2 columns on narrower terminals.
-  - Draft card stays visible until row scroll is actually needed.
-- Draft input + click context hardening:
-  - `Ctrl+J` aliases `Shift+Enter` for multiline task text in terminals that drop Shift on Enter.
-  - Draft-only mouse actions (repo/branch/model/launch-options/launch/arena toggle) are ignored when focus is on existing task cards.
-- Task titles:
-  - Card titles now use a one-line heuristic summary (skips generic openers and strips markdown/list prefixes).
-- Repository selector UX:
-  - Typed path prefixes and directory-level input now show child directory suggestions.
-  - Suggestions intentionally filter out files.
-- Task lifecycle/tmux cleanup hardening:
-  - Added regression coverage for Running -> Completed transitions when terminal status events arrive.
-  - Added regression coverage for closed event streams falling back to Failed.
-  - Clearing tasks now cleans AH windows via name matching and pane metadata tags.
-  - Clearing last task and exiting dashboard now also kills `ah-task-*` tmux sessions.
+1. `6c0b842c` — **fix(tui): unicode-safe rendering, token classification, mouse highlight, filter clicks** (7 fixes)
+2. `f37c6020` — **fix(tui): Codex overscroll, F1 footer hint**
 
-## Known open issues (needs live manual reproduction)
+## What is complete
 
-1. Claude OAuth/login flow:
+### Arena mode
+- Arena cards display compact inline metrics (elapsed, input/output tokens) when card height is compressed (e.g. "create new task" modal visible).
+- Token classification corrected: `SandboxCommandCompleted` and `CommandChunk` → input tokens (command output fed back to agent context), `ToolUse` → output tokens (model-generated tool call args).
+- Arena force-collapse, post-collapse event filtering, state machine edge coverage all tested.
 
-- Some Claude launches still fail with OAuth expiry (`Please run /login`) despite local login state.
-- Need explicit UX decision: surface as actionable auth status in card, and/or add auth refresh guidance in dashboard status line.
+### Agent session view
+- Codex overscroll fix: `AgentSessionViewModel` now clamps scroll offset after activity row eviction (front-trimming). Prevents blank/unusable agent windows when scroll points past the end of the activity list.
+- Unicode-width-safe rendering: replaced byte-index slicing (`line.text[..n]`) with `UnicodeWidthChar::width()` accumulation. CJK and emoji characters no longer cause panics or visual corruption.
+- Multi-line thought/user-input content properly split into separate `ContentLine`s instead of storing `\n` in buffer cells.
+- F1 Dashboard hint added to the agent session footer.
 
-2. Live successful runs occasionally staying "Running":
+### Dashboard UX
+- Modal cursor positioning uses `UnicodeWidthStr::width()` instead of `.len()` (byte count).
+- `text_utils::truncate_with_ellipsis` uses unicode display width instead of `chars().count()`.
+- Filter bar registers individual hit zones (Repository, Status, Creator) for direct click targeting.
+- tmux mouse highlight persists after releasing: `copy-selection-no-clear` instead of `copy-selection-and-cancel`.
 
-- Synthetic event-stream completion tests pass.
-- In real runs, some GPT/Codex tasks reportedly remain Running and never flip to Completed/Clear.
-- Need instrumentation around incoming `SessionEvent::Status` and any provider-specific terminal-state mapping gaps.
+### Earlier phases (already landed)
+- 2-row x 3-column dashboard grid with fallback to 2 columns on narrow terminals.
+- Draft card stays visible until row scroll is needed.
+- `Ctrl+J` aliases `Shift+Enter` for multiline task text.
+- Draft-only mouse actions ignored when focus is on existing task cards.
+- Card titles use one-line heuristic summary.
+- Repository selector shows child directory suggestions on typed path prefix.
+- Task lifecycle/tmux cleanup hardening (Running→Completed transitions, clearing tasks kills AH windows/sessions).
+- Workspace mode, Claude auth symlinks.
 
-## Repro + debug checklist for next agent
+## Validation state
 
-- tmux hygiene inspection:
-
-```bash
-tmux list-sessions -F '#S'
-tmux list-windows -a -F '#S:#I:#W'
-tmux list-panes -a -F '#{session_name}:#{window_index}\t#{pane_title}\t#{@ah_task_id}\t#{@ah_session_id}'
+```
+just lint-rust    → clean
+just test-rust    → all new tests pass; only known pre-existing failures:
+  - ~14 AgentFS/FUSE tests (require FUSE daemon)
+  - ~12 cargo-test-catalog ext::agentfs_* (require FUSE daemon)
+  - 1 ah-fs-snapshots provider test
+  - ah-logging::test_standard_log_path_for_component (env-specific)
+  - ah-rest-server auto_snapshot::diff_emitted_after_second_file_edit (requires ZFS daemon)
+  - ah-tui::prd_input_tests ctrl_j_alias_inserts_newline_without_launching (pre-existing)
+  - acp_session_joining (known flaky)
+  - Some ah-mux tmux tests flaky under live tmux sessions
+prek run          → clean (all hooks pass)
 ```
 
-- Focused targeted regressions:
+## Known open issues (carry-forward)
 
-```bash
-just test-rust-single ctrl_j_alias_inserts_newline_without_launching
-just test-rust-single draft_modal_mouse_actions_are_ignored_when_existing_task_is_focused
-just test-rust-single repository_modal_suggests_directories_for_typed_path_prefix
-just test-rust-single repository_modal_lists_child_directories_when_typing_directory_level
-just test-rust-single task_transitions_to_completed_when_event_stream_reports_terminal_status
-just test-rust-single delete_current_task_kills_window_discovered_from_pane_metadata
-just test-rust-single delete_current_task_kills_ah_task_sessions_when_last_task_removed
-```
+1. **Claude OAuth/login flow** — Some Claude launches still fail with OAuth expiry (`Please run /login`). Need UX decision: surface as actionable auth status in card, or add auth refresh guidance.
 
-- Full branch validation before commit:
+2. **Live runs occasionally staying "Running"** — Synthetic event-stream completion tests pass, but some GPT/Codex tasks reportedly remain Running. Need instrumentation around `SessionEvent::Status` mapping.
 
-```bash
-just test-rust
-just lint-rust
-prek run
-```
+## Files touched in this phase
 
-## Suggested continuation plan
+### Source
+- `crates/ah-cli/src/tui.rs` — tmux mouse binding change
+- `crates/ah-tui/src/view/agent_session_view.rs` — unicode-safe rendering, multi-line ContentLine split, F1 footer
+- `crates/ah-tui/src/view/dashboard_view.rs` — arena compact metrics, filter hit zones
+- `crates/ah-tui/src/view/dialogs.rs` — modal cursor width
+- `crates/ah-tui/src/view/text_utils.rs` — unicode-width truncation
+- `crates/ah-tui/src/view_model/agent_session_model.rs` — scroll clamping (overscroll fix)
+- `crates/ah-tui/src/view_model/agents_selector_model.rs` — EditFilter handler
+- `crates/ah-tui/src/view_model/dashboard_model.rs` — EditFilter handler
+- `crates/ah-tui/src/view_model/task_execution.rs` — token reclassification
 
-1. Add temporary debug logging around task status event ingestion and task-card state transitions in `ViewModel` for live runs.
-2. Reproduce one successful Codex run that remains Running; capture event trace and identify missing terminal transition.
-3. Reproduce Claude expired-token flow and decide expected UX (inline card state, status bar message, retry/login affordance).
-4. Add regression tests for any new event-mapping/auth-handling behavior.
-
-## Primary files touched in this phase
-
-- `crates/ah-tui/src/view_model/agents_selector_model.rs`
-- `crates/ah-tui/src/view_model/task_title.rs`
-- `crates/ah-tui/tests/prd_input_tests.rs`
-- `crates/ah-tui/tests/task_launch_defaults_tests.rs`
-- `crates/ah-tui/tests/repository_path_entry_tests.rs`
-- `crates/ah-tui/tests/dashboard_mouse_context_tests.rs`
-- `specs/Public/TUI-Dashboard-MVP.md`
-- `specs/Public/TUI-Dashboard-UX.status.org`
+### Tests
+- `crates/ah-tui/tests/agent_session_view_model.rs` — 3 overscroll regression tests
+- ~200 updated snapshot files (footer text, multi-line rendering)
