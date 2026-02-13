@@ -41,11 +41,13 @@
 use crate::{IdentityProvider, PeerPolicy, TlsMaterials};
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
+use futures_core::Stream;
 use rustls::RootCertStore;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use spiffe::workload_api::client::WorkloadApiClient;
 use std::path::{Path, PathBuf};
-use tracing::{debug, info};
+use std::pin::Pin;
+use tracing::{debug, info, warn};
 
 /// Default path to the SPIRE agent's Workload API Unix socket.
 ///
@@ -411,6 +413,192 @@ impl IdentityProvider for SpiffeIdentityProvider {
     fn name(&self) -> &str {
         "spiffe"
     }
+
+    /// Watch for SVID rotation by subscribing to the SPIFFE Workload API's
+    /// streaming RPC (`stream_x509_contexts`).
+    ///
+    /// The SPIRE agent pushes new X509Contexts whenever SVIDs are renewed
+    /// or trust bundles are updated. Each context is converted to
+    /// `TlsMaterials` and yielded.
+    ///
+    /// If the initial connection or stream setup fails, the error is yielded
+    /// as the first item and the stream ends, letting the caller (e.g., the
+    /// `CertRotationManager`) apply backoff and retry.
+    ///
+    /// Reference: SPIFFE Workload API spec, Section 5 (X.509-SVID Profile)
+    /// <https://github.com/spiffe/spiffe/blob/main/standards/SPIFFE_Workload_API.md>
+    fn watch(&self) -> Pin<Box<dyn Stream<Item = Result<TlsMaterials>> + Send + '_>> {
+        // We need to flatten the async setup into the stream. Use a
+        // once-async + stream_concat approach: create a future that
+        // resolves to a stream, then flatten it into a single stream.
+        // `tokio_stream::once` + `flat_map` does not work cleanly, so
+        // we use a channel-based approach instead.
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<TlsMaterials>>(16);
+        let socket_path = self.socket_path.clone();
+        let expected_server_id = self.expected_server_id.clone();
+
+        // Spawn a task that sets up the stream and forwards items.
+        tokio::spawn(async move {
+            if let Err(e) =
+                run_spiffe_watch_loop(&socket_path, expected_server_id.as_deref(), &tx).await
+            {
+                // If setup fails, send the error and let the stream end.
+                let _ = tx.send(Err(e)).await;
+            }
+        });
+
+        Box::pin(tokio_stream::wrappers::ReceiverStream::new(rx))
+    }
+}
+
+// =============================================================================
+// SPIFFE Watch Stream
+// =============================================================================
+
+/// Connect to the SPIFFE Workload API's streaming RPC and forward each
+/// `X509Context` as `TlsMaterials` into the provided channel.
+///
+/// This function runs until the stream ends or the channel is closed
+/// (receiver dropped). It is spawned as a tokio task from the `watch()`
+/// method.
+///
+/// # Arguments
+///
+/// * `socket_path` - Path to the SPIRE agent's Workload API Unix socket.
+/// * `expected_server_id` - Optional expected SPIFFE ID for the peer.
+/// * `tx` - Channel sender to forward `TlsMaterials` results.
+async fn run_spiffe_watch_loop(
+    socket_path: &Path,
+    expected_server_id: Option<&str>,
+    tx: &tokio::sync::mpsc::Sender<Result<TlsMaterials>>,
+) -> Result<()> {
+    use tokio_stream::StreamExt;
+
+    let endpoint = format!("unix:{}", socket_path.display());
+    debug!(
+        provider = "spiffe",
+        endpoint = %endpoint,
+        "connecting to SPIFFE Workload API for streaming"
+    );
+
+    let client = WorkloadApiClient::connect_to(&endpoint).await.map_err(|e| {
+        anyhow::anyhow!(
+            "failed to connect to SPIFFE Workload API at '{}' for streaming: {}",
+            socket_path.display(),
+            e
+        )
+    })?;
+
+    let mut stream = client.stream_x509_contexts().await.map_err(|e| {
+        anyhow::anyhow!(
+            "failed to start X.509 context stream from SPIFFE Workload API at '{}': {}",
+            socket_path.display(),
+            e
+        )
+    })?;
+
+    let expected_id_owned = expected_server_id.map(|s| s.to_string());
+
+    while let Some(ctx_result) = stream.next().await {
+        let materials_result = (|| -> Result<TlsMaterials> {
+            let ctx = ctx_result
+                .map_err(|e| anyhow::anyhow!("SPIFFE X.509 context stream error: {e}"))?;
+
+            // Extract the default SVID from the context.
+            let svid = ctx.default_svid().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "SPIFFE X.509 context has no default SVID; \
+                     the workload may not be registered"
+                )
+            })?;
+
+            let spiffe_id = svid.spiffe_id().to_string();
+            info!(
+                provider = "spiffe",
+                spiffe_id = %spiffe_id,
+                cert_chain_len = svid.cert_chain().len(),
+                "received updated X.509 SVID from stream"
+            );
+
+            // Convert SVID cert chain to rustls DER format.
+            let cert_chain: Vec<CertificateDer<'static>> = svid
+                .cert_chain()
+                .iter()
+                .map(|cert| CertificateDer::from(cert.as_bytes().to_vec()))
+                .collect();
+
+            if cert_chain.is_empty() {
+                return Err(anyhow::anyhow!(
+                    "SPIFFE SVID for '{}' has an empty certificate chain",
+                    spiffe_id
+                ));
+            }
+
+            // Convert private key.
+            let key_bytes = svid.private_key().as_bytes().to_vec();
+            let key = PrivateKeyDer::try_from(key_bytes).map_err(|e| {
+                anyhow::anyhow!(
+                    "failed to parse SPIFFE SVID private key for '{}': {}",
+                    spiffe_id,
+                    e
+                )
+            })?;
+
+            // Build CA roots from the trust bundle set.
+            let mut ca_roots = RootCertStore::empty();
+            let bundle_set = ctx.bundle_set();
+            let mut total_authorities = 0u64;
+
+            for (_td, bundle) in bundle_set.iter() {
+                for authority in bundle.authorities() {
+                    let cert_der = CertificateDer::from(authority.as_bytes().to_vec());
+                    match ca_roots.add(cert_der) {
+                        Ok(_) => total_authorities += 1,
+                        Err(e) => {
+                            warn!(
+                                provider = "spiffe",
+                                error = %e,
+                                "failed to add SPIFFE trust bundle authority (skipping)"
+                            );
+                        }
+                    }
+                }
+            }
+
+            if total_authorities == 0 {
+                return Err(anyhow::anyhow!(
+                    "no usable CA certificates in SPIFFE trust bundles for '{}' stream update",
+                    spiffe_id
+                ));
+            }
+
+            // Build peer policy.
+            let peer_policy = match &expected_id_owned {
+                Some(id) => PeerPolicy::SpiffeId {
+                    expected_id: id.clone(),
+                },
+                None => PeerPolicy::WebPki,
+            };
+
+            Ok(TlsMaterials {
+                cert_chain,
+                key,
+                ca_roots,
+                peer_policy,
+            })
+        })();
+
+        // Forward the result; stop if the channel is closed.
+        if tx.send(materials_result).await.is_err() {
+            debug!(
+                provider = "spiffe",
+                "watch channel closed, stopping SPIFFE stream loop"
+            );
+            break;
+        }
+    }
+
+    Ok(())
 }
 
 // =============================================================================

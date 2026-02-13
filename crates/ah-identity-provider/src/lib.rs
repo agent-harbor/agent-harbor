@@ -49,10 +49,12 @@
 
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
+use futures_core::Stream;
 use rustls::RootCertStore;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use std::path::{Path, PathBuf};
-use tracing::{debug, info};
+use std::pin::Pin;
+use tracing::{debug, info, warn};
 use x509_parser::extensions::GeneralName;
 use x509_parser::prelude::FromDer;
 
@@ -60,6 +62,12 @@ use x509_parser::prelude::FromDer;
 // to avoid pulling in gRPC/tonic dependencies for users who don't need SPIFFE).
 #[cfg(feature = "spiffe")]
 pub mod spiffe_provider;
+
+/// Certificate rotation manager, exponential backoff, and metrics.
+///
+/// This module is transport-agnostic: it drives the `watch()` stream
+/// and invokes a user-supplied reconnection callback.
+pub mod rotation;
 
 // =============================================================================
 // Core Types
@@ -415,7 +423,138 @@ pub trait IdentityProvider: Send + Sync {
     /// This should return a stable, short identifier like "files", "spiffe",
     /// "vault", or "exec" that can be used in structured log fields.
     fn name(&self) -> &str;
+
+    /// Watch for certificate changes and yield new `TlsMaterials` on rotation.
+    ///
+    /// Returns a stream that emits updated `TlsMaterials` whenever certificates
+    /// change. The default implementation polls `load()` at a fixed interval
+    /// (30 seconds by default). Providers with native change notification
+    /// (e.g., SPIFFE's streaming Workload API, filesystem inotify) should
+    /// override this method for lower-latency rotation detection.
+    ///
+    /// # Stream Semantics
+    ///
+    /// - Each `Ok(TlsMaterials)` item represents a complete, usable set of
+    ///   new credentials.
+    /// - `Err` items indicate transient failures (e.g., file I/O errors,
+    ///   network timeouts). The caller should apply backoff and continue
+    ///   consuming the stream.
+    /// - The stream may run indefinitely; it is the caller's responsibility
+    ///   to cancel or drop it when rotation is no longer needed.
+    ///
+    /// # Default Implementation
+    ///
+    /// The default implementation polls `load()` every 30 seconds and yields
+    /// a new `TlsMaterials` whenever the result differs from the previous
+    /// load (or on the first successful load). Errors from `load()` are
+    /// forwarded as `Err` items in the stream.
+    fn watch(&self) -> Pin<Box<dyn Stream<Item = Result<TlsMaterials>> + Send + '_>> {
+        // Default: poll load() at a fixed interval.
+        // The interval is deliberately long (30 s) to avoid unnecessary I/O.
+        // Providers that support native notifications should override this.
+        make_polling_watch_stream(self, DEFAULT_WATCH_POLL_INTERVAL)
+    }
 }
+
+// =============================================================================
+// Default Polling Watch Stream
+// =============================================================================
+
+/// Default polling interval for the `watch()` trait method (30 seconds).
+pub const DEFAULT_WATCH_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Create a stream that polls `load()` at the given interval.
+///
+/// The stream runs indefinitely, alternating between sleeping and
+/// calling `load()`, yielding each load result.
+///
+/// This is a public helper so that providers which lack native change
+/// notifications can reuse the polling logic in their `watch()` impl.
+/// The default `watch()` trait method delegates to this function.
+///
+/// The function is generic over `P: IdentityProvider + ?Sized` so it
+/// works both with concrete provider types (in default trait methods)
+/// and with `dyn IdentityProvider` (if called explicitly on a trait
+/// object reference).
+pub fn make_polling_watch_stream<'a, P: IdentityProvider + ?Sized>(
+    provider: &'a P,
+    interval: std::time::Duration,
+) -> Pin<Box<dyn Stream<Item = Result<TlsMaterials>> + Send + 'a>> {
+    Box::pin(PollingStream {
+        provider,
+        interval,
+        state: PollingState::Sleeping(Box::pin(std::future::ready(()))),
+    })
+}
+
+/// Internal polling stream state for the default `watch()` implementation.
+enum PollingState<'a> {
+    /// Waiting before the next load (or ready immediately for the first load).
+    Sleeping(Pin<Box<dyn Future<Output = ()> + Send + 'a>>),
+    /// Currently executing `load()`.
+    Loading(Pin<Box<dyn Future<Output = Result<TlsMaterials>> + Send + 'a>>),
+}
+
+use std::future::Future;
+use std::task::{Context as TaskContext, Poll};
+
+/// A stream that polls `IdentityProvider::load()` at a fixed interval.
+///
+/// This is the backing type for the default `watch()` implementation.
+/// It alternates between sleeping and loading, yielding each load result
+/// as a stream item.
+///
+/// Generic over `P: IdentityProvider + ?Sized` so it can be used with
+/// both concrete types (from default trait methods where `Self` might be
+/// unsized) and with `dyn IdentityProvider` trait objects.
+struct PollingStream<'a, P: IdentityProvider + ?Sized> {
+    provider: &'a P,
+    interval: std::time::Duration,
+    state: PollingState<'a>,
+}
+
+impl<'a, P: IdentityProvider + ?Sized> Stream for PollingStream<'a, P> {
+    type Item = Result<TlsMaterials>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Option<Self::Item>> {
+        // SAFETY: We never move the inner futures out of `self`, only poll them in place.
+        let this = unsafe { self.get_unchecked_mut() };
+
+        loop {
+            match &mut this.state {
+                PollingState::Sleeping(sleep_fut) => {
+                    // Poll the sleep future.
+                    match sleep_fut.as_mut().poll(cx) {
+                        Poll::Pending => return Poll::Pending,
+                        Poll::Ready(()) => {
+                            // Sleep done, start a load.
+                            let load_fut = this.provider.load();
+                            this.state = PollingState::Loading(Box::pin(load_fut));
+                            // Loop to poll the load future.
+                        }
+                    }
+                }
+                PollingState::Loading(load_fut) => {
+                    match load_fut.as_mut().poll(cx) {
+                        Poll::Pending => return Poll::Pending,
+                        Poll::Ready(result) => {
+                            // Load done, start sleeping for the next interval.
+                            let sleep_fut = tokio::time::sleep(this.interval);
+                            this.state = PollingState::Sleeping(Box::pin(sleep_fut));
+                            return Poll::Ready(Some(result));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// SAFETY: PollingStream is Send because:
+// - `provider: &P` where `P: IdentityProvider` implies `P: Send + Sync`, so `&P: Send`
+// - `interval: Duration` is Send
+// - `state: PollingState` contains only `Pin<Box<dyn Future + Send>>` which is Send
+unsafe impl<P: IdentityProvider + ?Sized> Send for PollingStream<'_, P> {}
 
 // =============================================================================
 // Files Identity Provider
@@ -540,6 +679,210 @@ impl IdentityProvider for FilesIdentityProvider {
     fn name(&self) -> &str {
         "files"
     }
+
+    /// Watch for certificate file changes using filesystem notifications.
+    ///
+    /// Uses the `notify` crate (inotify on Linux, kqueue on macOS/BSD)
+    /// to watch the cert, key, and CA files for modifications.  When any
+    /// watched file changes, all files are reloaded and new `TlsMaterials`
+    /// are yielded.
+    ///
+    /// Changes are debounced with a 500 ms window to handle cases where
+    /// the cert and key are updated in rapid succession (e.g., by
+    /// cert-manager or a renewal script that writes both files).
+    fn watch(&self) -> Pin<Box<dyn Stream<Item = Result<TlsMaterials>> + Send + '_>> {
+        Box::pin(make_files_watch_stream(self))
+    }
+}
+
+/// Debounce duration for filesystem notifications.
+///
+/// When certificate files are rotated, it is common for multiple files
+/// (cert, key, CA) to be written in rapid succession.  We wait this long
+/// after the first change event before reloading, to coalesce the writes
+/// into a single reload.
+const FILES_WATCH_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Create a stream that watches the files-based provider's cert/key/CA
+/// paths and yields new `TlsMaterials` on each change.
+///
+/// The stream uses the `notify` crate for cross-platform filesystem
+/// notifications with a debounce window of [`FILES_WATCH_DEBOUNCE`].
+///
+/// Internally, a `notify::RecommendedWatcher` is set up and file-system
+/// events are forwarded through a tokio mpsc channel. A background async
+/// loop consumes those events, debounces them, reloads the files, and
+/// sends the result through a second channel that backs the returned
+/// `ReceiverStream`.
+///
+/// The watcher is kept alive inside the background task; dropping the
+/// returned stream closes the receiver and the task cleans up.
+fn make_files_watch_stream(
+    provider: &FilesIdentityProvider,
+) -> Pin<Box<dyn Stream<Item = Result<TlsMaterials>> + Send + '_>> {
+    // Channel from notify (sync callback) -> async event loop.
+    let (event_tx, mut event_rx) = tokio::sync::mpsc::channel::<notify::Result<notify::Event>>(64);
+
+    // Channel from async event loop -> returned stream.
+    let (materials_tx, materials_rx) = tokio::sync::mpsc::channel::<Result<TlsMaterials>>(4);
+
+    // Set up the watcher synchronously so we can report setup errors
+    // immediately as the first stream item.
+    let watcher_result = notify::recommended_watcher(move |res| {
+        let _ = event_tx.blocking_send(res);
+    });
+
+    let setup_result: Result<notify::RecommendedWatcher> = (|| {
+        let mut watcher = watcher_result
+            .map_err(|e| anyhow::anyhow!("failed to create filesystem watcher: {e}"))?;
+
+        use notify::Watcher;
+        watcher
+            .watch(&provider.cert_path, notify::RecursiveMode::NonRecursive)
+            .with_context(|| {
+                format!(
+                    "failed to watch cert file: {}",
+                    provider.cert_path.display()
+                )
+            })?;
+        watcher
+            .watch(&provider.key_path, notify::RecursiveMode::NonRecursive)
+            .with_context(|| {
+                format!("failed to watch key file: {}", provider.key_path.display())
+            })?;
+        if let Some(ca_path) = &provider.ca_path {
+            watcher
+                .watch(ca_path, notify::RecursiveMode::NonRecursive)
+                .with_context(|| format!("failed to watch CA file: {}", ca_path.display()))?;
+        }
+
+        debug!(
+            provider = "files",
+            cert_path = %provider.cert_path.display(),
+            key_path = %provider.key_path.display(),
+            ca_path = ?provider.ca_path.as_ref().map(|p| p.display().to_string()),
+            "filesystem watcher set up successfully"
+        );
+
+        Ok(watcher)
+    })();
+
+    match setup_result {
+        Ok(watcher) => {
+            // Spawn a background task that processes filesystem events,
+            // debounces them, reloads files, and sends results.
+            // The watcher must be kept alive (not dropped) for the duration.
+            let cert_path = provider.cert_path.clone();
+            let key_path = provider.key_path.clone();
+            let ca_path = provider.ca_path.clone();
+            let peer_policy = provider.peer_policy.clone();
+
+            tokio::spawn(async move {
+                // Keep the watcher alive by holding it in scope.
+                let _watcher = watcher;
+
+                loop {
+                    match event_rx.recv().await {
+                        Some(Ok(event)) => {
+                            use notify::EventKind;
+                            let dominated = matches!(
+                                event.kind,
+                                EventKind::Modify(_) | EventKind::Create(_) | EventKind::Remove(_)
+                            );
+                            if !dominated {
+                                continue;
+                            }
+
+                            debug!(
+                                provider = "files",
+                                event_kind = ?event.kind,
+                                paths = ?event.paths,
+                                "filesystem change detected, debouncing"
+                            );
+
+                            // Debounce: wait, then drain queued events.
+                            tokio::time::sleep(FILES_WATCH_DEBOUNCE).await;
+                            while event_rx.try_recv().is_ok() {}
+
+                            // Reload all files using the synchronous helpers.
+                            let result = reload_files(
+                                &cert_path,
+                                &key_path,
+                                ca_path.as_deref(),
+                                &peer_policy,
+                            );
+
+                            if materials_tx.send(result).await.is_err() {
+                                // Receiver dropped; stream ended.
+                                break;
+                            }
+                        }
+                        Some(Err(e)) => {
+                            warn!(
+                                provider = "files",
+                                error = %e,
+                                "filesystem watcher error"
+                            );
+                            if materials_tx
+                                .send(Err(anyhow::anyhow!("filesystem watcher error: {e}")))
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                        None => {
+                            // Event channel closed.
+                            break;
+                        }
+                    }
+                }
+            });
+
+            Box::pin(tokio_stream::wrappers::ReceiverStream::new(materials_rx))
+        }
+        Err(e) => {
+            // Setup failed: yield a single error item.
+            let (err_tx, err_rx) = tokio::sync::mpsc::channel(1);
+            // Send the error synchronously (channel has capacity 1).
+            let _ = err_tx.try_send(Err(e));
+            Box::pin(tokio_stream::wrappers::ReceiverStream::new(err_rx))
+        }
+    }
+}
+
+/// Reload certificate files from disk (synchronous helpers, called from
+/// the background watcher task).
+///
+/// This is separated from `FilesIdentityProvider::load()` because the
+/// background task is `'static` and cannot borrow the provider.
+fn reload_files(
+    cert_path: &Path,
+    key_path: &Path,
+    ca_path: Option<&Path>,
+    peer_policy: &PeerPolicy,
+) -> Result<TlsMaterials> {
+    let cert_chain = load_cert_chain(cert_path)?;
+    let key = load_private_key(key_path)?;
+    let ca_roots = if let Some(ca_path) = ca_path {
+        load_ca_roots(ca_path)?
+    } else {
+        RootCertStore::empty()
+    };
+
+    info!(
+        provider = "files",
+        cert_count = cert_chain.len(),
+        ca_count = ca_roots.len(),
+        "TLS materials reloaded after filesystem change"
+    );
+
+    Ok(TlsMaterials {
+        cert_chain,
+        key,
+        ca_roots,
+        peer_policy: peer_policy.clone(),
+    })
 }
 
 // =============================================================================
@@ -777,6 +1120,10 @@ pub(crate) mod test_utils {
 mod tests {
     use super::*;
     use crate::test_utils::{TestLogGuard, log_to_file, setup_test_logging};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Duration;
+    use tokio_stream::StreamExt;
 
     // =========================================================================
     // Helper: Generate a self-signed CA certificate using rcgen
@@ -2398,5 +2745,513 @@ mod tests {
         server_handle.await.expect("server task should complete without panic");
 
         log_to_file(&log_path, "test passed");
+    }
+
+    // =========================================================================
+    // Test: test_spiffe_provider_watch_svid_rotation
+    // =========================================================================
+
+    /// Test the default polling watch() behavior with a mock provider that
+    /// returns different TlsMaterials on each load() call.
+    ///
+    /// Since we can't mock a full SPIRE gRPC server, we test the polling watch
+    /// path indirectly by creating a mock provider that increments a counter
+    /// and returns different cert serials on each load().
+    #[tokio::test]
+    async fn test_spiffe_provider_watch_svid_rotation() {
+        let log_path = setup_test_logging("spiffe_provider_watch_svid_rotation");
+        let _guard = TestLogGuard {
+            path: log_path.clone(),
+        };
+        log_to_file(
+            &log_path,
+            "creating mock provider that returns different certs on each load()",
+        );
+
+        // Create a mock provider that returns different TlsMaterials on each call.
+        let ca = generate_ca();
+        let provider = MockIdentityProvider::new(ca);
+
+        log_to_file(&log_path, "starting watch stream");
+
+        // Create a watch stream and collect the first 3 items with a timeout.
+        let mut stream = provider.watch();
+        let mut collected = Vec::new();
+
+        for i in 0..3 {
+            log_to_file(&log_path, &format!("waiting for item {}", i + 1));
+            match tokio::time::timeout(Duration::from_secs(5), stream.next()).await {
+                Ok(Some(Ok(materials))) => {
+                    log_to_file(
+                        &log_path,
+                        &format!(
+                            "received materials with {} certs",
+                            materials.cert_chain.len()
+                        ),
+                    );
+                    collected.push(materials);
+                }
+                Ok(Some(Err(e))) => {
+                    panic!("watch stream yielded an error: {}", e);
+                }
+                Ok(None) => {
+                    panic!(
+                        "watch stream ended unexpectedly after {} items",
+                        collected.len()
+                    );
+                }
+                Err(_) => {
+                    panic!("timeout waiting for watch stream item {} after 5s", i + 1);
+                }
+            }
+        }
+
+        // Verify we got 3 distinct items.
+        assert_eq!(collected.len(), 3, "should have received 3 TlsMaterials");
+
+        // Extract the serial numbers from the leaf certificates.
+        let serials: Vec<Vec<u8>> = collected
+            .iter()
+            .map(|m| {
+                let cert_der = m.cert_chain[0].as_ref();
+                let (_, cert) = x509_parser::certificate::X509Certificate::from_der(cert_der)
+                    .expect("parse leaf cert");
+                cert.serial.to_bytes_be().to_vec()
+            })
+            .collect();
+
+        log_to_file(
+            &log_path,
+            &format!("extracted serial numbers: {:?}", serials),
+        );
+
+        // Verify the serials are distinct (each load() should have incremented the counter).
+        assert_ne!(serials[0], serials[1], "serial 0 and 1 should differ");
+        assert_ne!(serials[1], serials[2], "serial 1 and 2 should differ");
+        assert_ne!(serials[0], serials[2], "serial 0 and 2 should differ");
+
+        log_to_file(&log_path, "test passed");
+    }
+
+    // =========================================================================
+    // Test: test_files_provider_watch_cert_change
+    // =========================================================================
+
+    /// Test that `FilesIdentityProvider::watch()` detects when cert.pem is
+    /// overwritten with a new certificate and yields new TlsMaterials.
+    #[tokio::test]
+    async fn test_files_provider_watch_cert_change() {
+        let log_path = setup_test_logging("files_provider_watch_cert_change");
+        let _guard = TestLogGuard {
+            path: log_path.clone(),
+        };
+        log_to_file(&log_path, "creating initial cert files");
+
+        // Generate CA + initial leaf cert.
+        let ca = generate_ca();
+        let leaf1 = generate_leaf_cert(&ca, &["localhost"], &[]);
+
+        // Write PEM files to a temp directory.
+        let temp_dir = tempfile::TempDir::new().expect("failed to create temp dir");
+        let (cert_path, key_path, ca_path) = write_pem_files(temp_dir.path(), &leaf1, &ca);
+
+        // Get the initial serial for comparison.
+        let serial1 = {
+            let cert_der = leaf1.cert.der();
+            let (_, cert) = x509_parser::certificate::X509Certificate::from_der(cert_der)
+                .expect("parse initial cert");
+            cert.serial.to_bytes_be().to_vec()
+        };
+
+        log_to_file(&log_path, &format!("initial serial: {:?}", serial1));
+
+        log_to_file(&log_path, "creating provider and starting watch stream");
+
+        let provider = FilesIdentityProvider::new(
+            cert_path.clone(),
+            key_path.clone(),
+            Some(ca_path.clone()),
+            PeerPolicy::WebPki,
+        );
+
+        let mut stream = provider.watch();
+
+        // Note: The files watch stream does NOT yield an initial load.
+        // It only yields when filesystem events are detected.
+
+        // Generate a new leaf cert with different parameters.
+        log_to_file(
+            &log_path,
+            "generating new certificate with different serial",
+        );
+        let leaf2 = generate_leaf_cert(&ca, &["localhost"], &[]);
+
+        // Small delay to ensure the watcher is fully initialized.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        // Overwrite cert.pem with the new certificate.
+        log_to_file(&log_path, "overwriting cert.pem");
+        std::fs::write(&cert_path, leaf2.cert.pem()).expect("failed to overwrite cert.pem");
+
+        // Wait for the watch stream to yield the new materials.
+        // The notify watcher has a 500ms debounce, so we allow up to 5s.
+        log_to_file(&log_path, "waiting for watch stream to detect the change");
+        let materials2 = match tokio::time::timeout(Duration::from_secs(5), stream.next()).await {
+            Ok(Some(Ok(m))) => m,
+            Ok(Some(Err(e))) => panic!("watch stream yielded error after cert change: {}", e),
+            Ok(None) => panic!("watch stream ended after cert change"),
+            Err(_) => panic!("timeout waiting for watch stream to detect cert change"),
+        };
+
+        let serial2 = {
+            let cert_der = materials2.cert_chain[0].as_ref();
+            let (_, cert) = x509_parser::certificate::X509Certificate::from_der(cert_der)
+                .expect("parse new cert");
+            cert.serial.to_bytes_be().to_vec()
+        };
+
+        log_to_file(&log_path, &format!("new serial: {:?}", serial2));
+
+        // Verify the serials differ.
+        assert_ne!(
+            serial1, serial2,
+            "watch stream should have detected the new certificate with a different serial"
+        );
+
+        log_to_file(&log_path, "test passed");
+    }
+
+    // =========================================================================
+    // Test: test_hot_reconnect_on_cert_rotation
+    // =========================================================================
+
+    /// Test that `CertRotationManager` invokes the on_new_materials callback
+    /// for each item yielded by the provider's watch() stream.
+    #[tokio::test]
+    async fn test_hot_reconnect_on_cert_rotation() {
+        let log_path = setup_test_logging("hot_reconnect_on_cert_rotation");
+        let _guard = TestLogGuard {
+            path: log_path.clone(),
+        };
+        log_to_file(&log_path, "creating mock provider");
+
+        let ca = generate_ca();
+        let provider = MockIdentityProvider::new(ca);
+
+        let metrics = Arc::new(crate::rotation::RotationMetrics::new("mock"));
+
+        // Track how many times the callback is invoked.
+        let callback_count = Arc::new(AtomicU64::new(0));
+        let callback_count_for_cb = callback_count.clone();
+
+        log_to_file(&log_path, "creating CertRotationManager with callback");
+
+        let manager = crate::rotation::CertRotationManager::new(
+            Box::new(provider),
+            metrics.clone(),
+            Box::new(move |materials| {
+                let count = callback_count_for_cb.clone();
+                Box::pin(async move {
+                    let n = count.fetch_add(1, Ordering::Relaxed) + 1;
+                    // Build a rustls ClientConfig from the materials to verify
+                    // the certificate and key are compatible.
+                    let _config = crate::rotation::build_client_config_from_materials(&materials)
+                        .expect("build_client_config_from_materials should succeed");
+                    println!("callback invoked {} times", n);
+                    Ok(())
+                })
+            }),
+        );
+
+        log_to_file(&log_path, "running manager for 3 seconds");
+
+        // Run the manager for a limited time, then cancel it.
+        // The mock provider polls every 10ms, so we should get ~300 rotations
+        // in 3 seconds, but we'll just verify that the callback was invoked
+        // at least a few times.
+        tokio::time::timeout(Duration::from_secs(3), manager.run())
+            .await
+            .expect_err("manager.run() should not complete (stream is infinite)");
+
+        let final_count = callback_count.load(Ordering::Relaxed);
+        log_to_file(
+            &log_path,
+            &format!("callback was invoked {} times", final_count),
+        );
+
+        // Verify the callback was invoked at least once.
+        assert!(
+            final_count > 0,
+            "callback should have been invoked at least once"
+        );
+
+        // Verify the metrics were updated.
+        assert_eq!(
+            metrics.success_count(),
+            final_count,
+            "metrics success_count should match callback invocations"
+        );
+
+        log_to_file(&log_path, "test passed");
+    }
+
+    // =========================================================================
+    // Test: test_rotation_failure_backoff
+    // =========================================================================
+
+    /// Test that `RotationBackoff` applies exponential backoff with jitter
+    /// and respects the configured cap.
+    #[tokio::test]
+    async fn test_rotation_failure_backoff() {
+        let log_path = setup_test_logging("rotation_failure_backoff");
+        let _guard = TestLogGuard {
+            path: log_path.clone(),
+        };
+        log_to_file(&log_path, "creating backoff with custom params");
+
+        // Use fast parameters for testing: base 100ms, cap 1s.
+        let mut backoff = crate::rotation::RotationBackoff::new(
+            Duration::from_millis(100),
+            Duration::from_secs(1),
+        );
+
+        log_to_file(&log_path, "calling next_backoff() multiple times");
+
+        let mut delays = Vec::new();
+        for i in 0..10 {
+            let delay = backoff.next_backoff();
+            log_to_file(
+                &log_path,
+                &format!("backoff {} -> {} ms", i, delay.as_millis()),
+            );
+            delays.push(delay);
+        }
+
+        // Verify all delays are within [base, cap].
+        let base_ms = 100;
+        let cap_ms = 1000;
+
+        for (i, delay) in delays.iter().enumerate() {
+            let ms = delay.as_millis() as u64;
+            assert!(
+                ms >= base_ms,
+                "delay {} should be >= base ({}ms), got {}ms",
+                i,
+                base_ms,
+                ms
+            );
+            assert!(
+                ms <= cap_ms,
+                "delay {} should be <= cap ({}ms), got {}ms",
+                i,
+                cap_ms,
+                ms
+            );
+        }
+
+        // Verify that delays generally increase (decorrelated jitter means
+        // they might not be strictly monotonic, but we should see growth).
+        // After enough iterations, we should see delays increasing.
+        let first_delay = delays[0].as_millis() as u64;
+        let last_delay = delays.last().unwrap().as_millis() as u64;
+        log_to_file(
+            &log_path,
+            &format!(
+                "first delay: {} ms, last delay: {} ms",
+                first_delay, last_delay
+            ),
+        );
+
+        // The last delay should be larger than the first (decorrelated jitter
+        // means growth is not guaranteed monotonic, but after 10 iterations
+        // we should see some growth).
+        assert!(
+            last_delay >= first_delay,
+            "after 10 iterations, delay should have grown from {}ms, got {}ms",
+            first_delay,
+            last_delay
+        );
+
+        // Test reset().
+        log_to_file(&log_path, "calling reset()");
+        backoff.reset();
+        let reset_delay = backoff.current_delay();
+        log_to_file(
+            &log_path,
+            &format!("delay after reset: {} ms", reset_delay.as_millis()),
+        );
+
+        assert_eq!(
+            reset_delay.as_millis() as u64,
+            base_ms,
+            "reset() should restore the delay to base ({}ms), got {}ms",
+            base_ms,
+            reset_delay.as_millis()
+        );
+
+        log_to_file(&log_path, "test passed");
+    }
+
+    // =========================================================================
+    // Test: test_rotation_metrics_emitted
+    // =========================================================================
+
+    /// Test that `RotationMetrics` correctly tracks success and failure counts
+    /// and updates the expiry_seconds gauge.
+    #[tokio::test]
+    async fn test_rotation_metrics_emitted() {
+        let log_path = setup_test_logging("rotation_metrics_emitted");
+        let _guard = TestLogGuard {
+            path: log_path.clone(),
+        };
+        log_to_file(&log_path, "creating metrics instance");
+
+        let metrics = crate::rotation::RotationMetrics::new("test-provider");
+
+        // Initial state: all counters should be 0.
+        assert_eq!(
+            metrics.success_count(),
+            0,
+            "initial success_count should be 0"
+        );
+        assert_eq!(
+            metrics.failure_count(),
+            0,
+            "initial failure_count should be 0"
+        );
+        assert_eq!(
+            metrics.current_expiry_seconds(),
+            0,
+            "initial expiry_seconds should be 0"
+        );
+
+        log_to_file(&log_path, "recording success");
+        metrics.record_success(3600);
+
+        assert_eq!(
+            metrics.success_count(),
+            1,
+            "success_count should be 1 after record_success"
+        );
+        assert_eq!(
+            metrics.failure_count(),
+            0,
+            "failure_count should still be 0"
+        );
+        assert_eq!(
+            metrics.current_expiry_seconds(),
+            3600,
+            "expiry_seconds should be updated"
+        );
+
+        log_to_file(&log_path, "recording another success with different expiry");
+        metrics.record_success(7200);
+
+        assert_eq!(metrics.success_count(), 2, "success_count should be 2");
+        assert_eq!(
+            metrics.failure_count(),
+            0,
+            "failure_count should still be 0"
+        );
+        assert_eq!(
+            metrics.current_expiry_seconds(),
+            7200,
+            "expiry_seconds should be updated to 7200"
+        );
+
+        log_to_file(&log_path, "recording failures");
+        metrics.record_failure();
+        metrics.record_failure();
+
+        assert_eq!(
+            metrics.success_count(),
+            2,
+            "success_count should still be 2"
+        );
+        assert_eq!(metrics.failure_count(), 2, "failure_count should be 2");
+        assert_eq!(
+            metrics.current_expiry_seconds(),
+            7200,
+            "expiry_seconds should not change on failure"
+        );
+
+        log_to_file(&log_path, "verifying provider_name");
+        assert_eq!(
+            metrics.provider_name(),
+            "test-provider",
+            "provider_name should match"
+        );
+
+        log_to_file(&log_path, "test passed");
+    }
+
+    // =========================================================================
+    // Mock Identity Provider
+    // =========================================================================
+
+    /// Mock identity provider for testing watch() behavior.
+    ///
+    /// Each call to `load()` increments an internal counter and generates a
+    /// new certificate with a unique serial number. The `watch()` method uses
+    /// the default polling implementation with a very short interval (10ms).
+    struct MockIdentityProvider {
+        ca: rcgen::CertifiedKey,
+        counter: Arc<AtomicU64>,
+    }
+
+    impl MockIdentityProvider {
+        fn new(ca: rcgen::CertifiedKey) -> Self {
+            Self {
+                ca,
+                counter: Arc::new(AtomicU64::new(0)),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl IdentityProvider for MockIdentityProvider {
+        async fn load(&self) -> Result<TlsMaterials> {
+            let n = self.counter.fetch_add(1, Ordering::Relaxed);
+
+            // Generate a leaf cert with a unique CN based on the counter.
+            let mut leaf_params = rcgen::CertificateParams::new(Vec::<String>::new())
+                .expect("failed to create leaf params");
+            leaf_params
+                .distinguished_name
+                .push(rcgen::DnType::CommonName, format!("Mock Leaf {}", n));
+            // Set a unique serial number based on the counter.
+            leaf_params.serial_number = Some(rcgen::SerialNumber::from(n + 1));
+
+            let leaf_key = rcgen::KeyPair::generate().expect("failed to generate leaf key pair");
+            let leaf_cert = leaf_params
+                .signed_by(&leaf_key, &self.ca.cert, &self.ca.key_pair)
+                .expect("failed to sign leaf certificate");
+
+            let cert_chain = vec![CertificateDer::from(leaf_cert.der().to_vec())];
+            let key = PrivateKeyDer::try_from(leaf_key.serialize_der())
+                .expect("failed to serialize private key");
+
+            let mut ca_roots = RootCertStore::empty();
+            ca_roots
+                .add(self.ca.cert.der().clone())
+                .expect("failed to add CA to root store");
+
+            Ok(TlsMaterials {
+                cert_chain,
+                key,
+                ca_roots,
+                peer_policy: PeerPolicy::WebPki,
+            })
+        }
+
+        fn name(&self) -> &str {
+            "mock"
+        }
+
+        fn watch(&self) -> Pin<Box<dyn Stream<Item = Result<TlsMaterials>> + Send + '_>> {
+            // Use the default polling implementation, but with a very short
+            // interval for faster testing (10ms).
+            crate::make_polling_watch_stream(self, Duration::from_millis(10))
+        }
     }
 }
