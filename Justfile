@@ -1426,7 +1426,7 @@ generate-store-paths VERSION="latest" OUTPUT_DIR="apps/docs.agent-harbor.com/pub
     jq_filter="{}"
 
     for platform in "${PLATFORMS[@]}"; do
-        echo "Getting store path for $platform..."
+        echo "Evaluating store path for $platform..."
 
         # Evaluate the outPath from the derivation without building
         # Use --raw to get just the path without quotes
@@ -1438,6 +1438,14 @@ generate-store-paths VERSION="latest" OUTPUT_DIR="apps/docs.agent-harbor.com/pub
         fi
 
         echo "  $platform: $STORE_PATH"
+        
+        # Check if this path is already in the local store (indicates it was built)
+        if nix path-info "$STORE_PATH" &>/dev/null; then
+            echo "    (path exists in local store - already built)"
+        else
+            echo "    WARNING: path NOT in local store - this store path will fail to install!"
+            echo "    Run: nix build .#packages.${platform}.ah && cachix push <cache>"
+        fi
 
         # Accumulate into the jq filter
         jq_filter="${jq_filter} | .[\"${platform}\"] = \"${STORE_PATH}\""
