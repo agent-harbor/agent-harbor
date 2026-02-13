@@ -10,30 +10,27 @@ Reproduce “real disk” CoW savings vs git worktrees on a ZFS-backed Linux hos
 
 Prereqs:
   - Underlying filesystem for the run output dir is ZFS (script uses `zfs list` accounting).
-  - AgentFS mount already running and accessible at $WSBENCH_AGENTFS_MOUNT
-    (defaults to /run/user/<uid>/agentfs-wsbench).
+  - AH snapshots daemon is running and reachable.
   - `jq` installed.
 
 Environment overrides:
   WSBENCH_COMMIT=<sha>            (default: repo HEAD)
   WSBENCH_INSTANCES=5             (default: 5)
   WSBENCH_PRIME_FRACTION=0.5      (default: 0.5)
-  WSBENCH_AGENTFS_MOUNT=/path     (default: /run/user/<uid>/agentfs-wsbench)
   WSBENCH_OUT_ROOT=/tmp/<dir>     (default: /tmp/wsbench-cow-vs-worktree-<timestamp>)
 
 Outputs:
   Creates $WSBENCH_OUT_ROOT with:
-    - agentfs-prime0.5/ (prime.log, run.json, summary.txt)
-    - agentfs-iN/       (run.json, summary.txt, instance logs)
+    - ah-zfs-prime*/    (prime.log, run.json, summary.txt)
+    - ah-zfs-cow-iN/    (run.json, summary.txt, instance logs)
     - git-iN/           (run.json, summary.txt, instance logs)
 
 Printed results:
-  - ZFS used deltas (physical bytes) for prime-only / AgentFS i=N / git i=N
-  - Setup + first-test + exit time summaries (min/median/max) for AgentFS and git runs
+  - ZFS used deltas (physical bytes) for prime-only / AH(zfs+cow) i=N / git i=N
+  - Setup + first-test + exit time summaries (min/median/max) for AH and git runs
 
 Example:
-  WSBENCH_AGENTFS_MOUNT="/run/user/$(id -u)/agentfs-wsbench" \
-    bench/workspacebench/repro_zfs_cow_vs_git_worktree.sh
+  bench/workspacebench/repro_zfs_cow_vs_git_worktree.sh
 USAGE
   exit 0
 fi
@@ -49,29 +46,58 @@ need git
 need df
 need jq
 need zfs
+need python3
 
 REPO_ROOT="$(git rev-parse --show-toplevel)"
 RUNNER="$REPO_ROOT/target/debug/workspace_bench"
+DAEMONCTL="$REPO_ROOT/target/release/ah-fs-snapshots-daemonctl"
 
 COMMIT_RAW="${WSBENCH_COMMIT:-HEAD}"
 COMMIT="$(git -C "$REPO_ROOT" rev-parse "$COMMIT_RAW")"
 COMMIT_SHORT="${COMMIT:0:12}"
 INSTANCES="${WSBENCH_INSTANCES:-5}"
 PRIME_FRACTION="${WSBENCH_PRIME_FRACTION:-0.5}"
-AGENTFS_MOUNT="${WSBENCH_AGENTFS_MOUNT:-/run/user/$(id -u)/agentfs-wsbench}"
 OUT_ROOT="${WSBENCH_OUT_ROOT:-/tmp/wsbench-cow-vs-worktree-$(date -u +%Y%m%d-%H%M%S)}"
 
 mkdir -p "$OUT_ROOT"
 
 if [ ! -x "$RUNNER" ]; then
   echo "workspace_bench binary not found at $RUNNER" >&2
-  echo "build it with: cargo build -p ah-cli --features agentfs --bin workspace_bench" >&2
+  echo "build it with: cargo build -p ah-cli --features \"agentfs zfs\" --bin workspace_bench" >&2
   exit 1
 fi
 
-if [ ! -e "$AGENTFS_MOUNT/.agentfs/control" ]; then
-  echo "AgentFS mount not found (missing $AGENTFS_MOUNT/.agentfs/control)" >&2
-  echo "Start the snapshots daemon first; see bench/workspacebench/WorkspaceBench-CoW-vs-GitWorktrees.spec.md" >&2
+if [ -x "$DAEMONCTL" ]; then
+  SOCKET_PATH="${AH_FS_SNAPSHOTS_DAEMON_SOCKET:-$("$DAEMONCTL" print-socket-path)}"
+  if ! "$DAEMONCTL" --socket-path "$SOCKET_PATH" ping >/dev/null 2>&1; then
+    cat >&2 <<EOF
+AH snapshots daemon is not reachable at:
+  $SOCKET_PATH
+
+Start it with:
+  AGENTFS_FUSE_AUTOMOUNT=0 just start-ah-fs-snapshots-daemon
+EOF
+    exit 1
+  fi
+  export AH_FS_SNAPSHOTS_DAEMON_SOCKET="$SOCKET_PATH"
+else
+  echo "warning: daemonctl not found at $DAEMONCTL; proceeding without explicit socket validation" >&2
+fi
+
+if ! [[ "$INSTANCES" =~ ^[1-9][0-9]*$ ]]; then
+  echo "WSBENCH_INSTANCES must be a positive integer, got: $INSTANCES" >&2
+  exit 1
+fi
+if ! [[ "$PRIME_FRACTION" =~ ^([0-9]+([.][0-9]+)?|[.][0-9]+)$ ]]; then
+  echo "WSBENCH_PRIME_FRACTION must be numeric in [0,1], got: $PRIME_FRACTION" >&2
+  exit 1
+fi
+if ! python3 - "$PRIME_FRACTION" <<'PY'; then
+import sys
+v = float(sys.argv[1])
+sys.exit(0 if 0.0 <= v <= 1.0 else 1)
+PY
+  echo "WSBENCH_PRIME_FRACTION must be within [0,1], got: $PRIME_FRACTION" >&2
   exit 1
 fi
 
@@ -86,31 +112,38 @@ fi
 DATASET="$(df -PT "$OUT_ROOT" | awk 'NR==2 {print $1}')"
 echo "zfs_dataset=$DATASET"
 
-AGENTFS_BASE_REPO="$AGENTFS_MOUNT/agent-harbor-wsbench-base-$COMMIT_SHORT"
-if [ ! -d "$AGENTFS_BASE_REPO" ]; then
-  echo "Creating AgentFS base worktree: $AGENTFS_BASE_REPO"
-  git -C "$REPO_ROOT" -c core.symlinks=false worktree add --detach "$AGENTFS_BASE_REPO" "$COMMIT"
-fi
-
-BASE_HEAD="$(git -C "$AGENTFS_BASE_REPO" rev-parse HEAD)"
-if [ "$BASE_HEAD" != "$COMMIT" ]; then
-  echo "AgentFS base HEAD mismatch: $AGENTFS_BASE_REPO is at $BASE_HEAD, expected $COMMIT" >&2
-  exit 1
-fi
-
-GIT_BASE_REPO="$OUT_ROOT/git-base-repo-$COMMIT_SHORT"
-if [ -d "$GIT_BASE_REPO" ]; then
-  echo "Refusing to overwrite existing $GIT_BASE_REPO" >&2
+BASE_REPO="$OUT_ROOT/base-repo-$COMMIT_SHORT"
+if [ -d "$BASE_REPO" ]; then
+  echo "Refusing to overwrite existing $BASE_REPO" >&2
   exit 1
 fi
 
 cleanup() {
-  git -C "$REPO_ROOT" worktree remove -f "$GIT_BASE_REPO" >/dev/null 2>&1 || true
+  git -C "$REPO_ROOT" worktree remove -f "$BASE_REPO" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
 
-echo "Creating git base worktree: $GIT_BASE_REPO"
-git -C "$REPO_ROOT" worktree add --detach "$GIT_BASE_REPO" "$COMMIT"
+echo "Creating base worktree: $BASE_REPO"
+git -C "$REPO_ROOT" -c core.symlinks=false worktree add --detach "$BASE_REPO" "$COMMIT"
+
+BASE_HEAD="$(git -C "$BASE_REPO" rev-parse HEAD)"
+if [ "$BASE_HEAD" != "$COMMIT" ]; then
+  echo "Base HEAD mismatch: $BASE_REPO is at $BASE_HEAD, expected $COMMIT" >&2
+  exit 1
+fi
+
+# Fail fast before expensive prime step if zfs provider is unavailable.
+PROBE_OUT="$OUT_ROOT/.wsbench-zfs-provider-probe"
+echo "Running zfs provider preflight probe: $PROBE_OUT"
+if ! CI=1 CARGO_TERM_COLOR=never "$RUNNER" --no-du --repo "$BASE_REPO" --out-dir "$PROBE_OUT" \
+  --strategy ah --fs-snapshots zfs --working-copy cow-overlay \
+  --instances 1 -- bash -lc "true" >/dev/null 2>&1; then
+  echo "zfs provider preflight failed (workspace_bench cannot run --fs-snapshots zfs here)" >&2
+  echo "build with: cargo build -p ah-cli --features \"agentfs zfs\" --bin workspace_bench" >&2
+  echo "check daemon status with: target/release/ah-fs-snapshots-daemonctl ping" >&2
+  exit 1
+fi
+rm -rf "$PROBE_OUT"
 
 WORKLOAD=(
   cargo
@@ -120,35 +153,33 @@ WORKLOAD=(
   -p
   agentfs-core
   -p
-  ah-agents
-  -p
   agent-browser-profiles
   --lib
   --tests
-  --bins
   --
   --test-threads=1
 )
 
-RUN_PRIME="$OUT_ROOT/agentfs-prime0.5"
-RUN_AGENTFS="$OUT_ROOT/agentfs-i$INSTANCES"
+PRIME_TAG="${PRIME_FRACTION//./_}"
+RUN_PRIME="$OUT_ROOT/ah-zfs-prime${PRIME_TAG}"
+RUN_AH="$OUT_ROOT/ah-zfs-cow-i$INSTANCES"
 RUN_GIT="$OUT_ROOT/git-i$INSTANCES"
 
-echo "Running prime-only (agentfs base, fraction=$PRIME_FRACTION): $RUN_PRIME"
-CI=1 CARGO_TERM_COLOR=never "$RUNNER" --no-du --repo "$AGENTFS_BASE_REPO" --out-dir "$RUN_PRIME" \
-  --strategy ah --fs-snapshots agentfs --working-copy cow-overlay \
+echo "Running prime-only (AH zfs+cow base, fraction=$PRIME_FRACTION): $RUN_PRIME"
+CI=1 CARGO_TERM_COLOR=never "$RUNNER" --no-du --repo "$BASE_REPO" --out-dir "$RUN_PRIME" \
+  --strategy ah --fs-snapshots zfs --working-copy cow-overlay \
   --prime-only --prime-fraction "$PRIME_FRACTION" -- "${WORKLOAD[@]}"
 
-echo "Running AgentFS CoW i=$INSTANCES: $RUN_AGENTFS"
-CI=1 CARGO_TERM_COLOR=never "$RUNNER" --no-du --repo "$AGENTFS_BASE_REPO" --out-dir "$RUN_AGENTFS" \
-  --strategy ah --fs-snapshots agentfs --working-copy cow-overlay \
+echo "Running AH zfs+cow-overlay i=$INSTANCES: $RUN_AH"
+CI=1 CARGO_TERM_COLOR=never "$RUNNER" --no-du --repo "$BASE_REPO" --out-dir "$RUN_AH" \
+  --strategy ah --fs-snapshots zfs --working-copy cow-overlay \
   --instances "$INSTANCES" -- "${WORKLOAD[@]}"
 
 echo "Running git worktree i=$INSTANCES: $RUN_GIT"
-CI=1 CARGO_TERM_COLOR=never "$RUNNER" --no-du --repo "$GIT_BASE_REPO" --out-dir "$RUN_GIT" \
+CI=1 CARGO_TERM_COLOR=never "$RUNNER" --no-du --repo "$BASE_REPO" --out-dir "$RUN_GIT" \
   --strategy git-worktree --instances "$INSTANCES" -- "${WORKLOAD[@]}"
 
-for run_dir in "$RUN_PRIME" "$RUN_AGENTFS" "$RUN_GIT"; do
+for run_dir in "$RUN_PRIME" "$RUN_AH" "$RUN_GIT"; do
   got_head="$(jq -r '.git_head // empty' "$run_dir/run.json")"
   if [ "$got_head" != "$COMMIT" ]; then
     echo "git_head mismatch for $run_dir: got $got_head expected $COMMIT" >&2
@@ -162,21 +193,21 @@ for run_dir in "$RUN_PRIME" "$RUN_AGENTFS" "$RUN_GIT"; do
 done
 
 prime_used="$(jq -r '.zfs_used_bytes_delta_before_cleanup // empty' "$RUN_PRIME/run.json")"
-agentfs_used="$(jq -r '.zfs_used_bytes_delta_before_cleanup // empty' "$RUN_AGENTFS/run.json")"
+ah_used="$(jq -r '.zfs_used_bytes_delta_before_cleanup // empty' "$RUN_AH/run.json")"
 git_used="$(jq -r '.zfs_used_bytes_delta_before_cleanup // empty' "$RUN_GIT/run.json")"
 
 echo
 echo "=== Results (ZFS used bytes delta, before cleanup) ==="
 echo "prime_only_used_delta=$prime_used"
-echo "agentfs_used_delta=$agentfs_used"
+echo "ah_zfs_cow_used_delta=$ah_used"
 echo "git_worktree_used_delta=$git_used"
 
 python3 - <<PY
-agentfs = int("$agentfs_used")
+ah = int("$ah_used")
 git = int("$git_used")
-ratio = (git / agentfs) if agentfs else float("inf")
-print(f"git/agentfs_ratio={ratio:.2f}")
-print(f"agentfs_kib={agentfs/1024:.1f}")
+ratio = (git / ah) if ah else float("inf")
+print(f"git/ah_ratio={ratio:.2f}")
+print(f"ah_kib={ah/1024:.1f}")
 print(f"git_gib={git/1024**3:.3f}")
 PY
 
@@ -202,39 +233,39 @@ def load(path):
     with open(path, "r", encoding="utf-8") as f:
         return json.load(f)
 
-agentfs_run = load(Path("$RUN_AGENTFS") / "run.json")
+ah_run = load(Path("$RUN_AH") / "run.json")
 git_run = load(Path("$RUN_GIT") / "run.json")
 
-agentfs_instances = agentfs_run.get("instance_results", [])
+ah_instances = ah_run.get("instance_results", [])
 git_instances = git_run.get("instance_results", [])
 
-a_setup = stats(agentfs_instances, "t_setup_ms")
-a_first_test = stats(agentfs_instances, "t_first_test_ms")
-a_first_test_since_cargo = stats(agentfs_instances, "t_first_test_since_cargo_ms")
-a_exit = stats(agentfs_instances, "t_exit_ms")
+a_setup = stats(ah_instances, "t_setup_ms")
+a_first_test = stats(ah_instances, "t_first_test_ms")
+a_first_test_since_cargo = stats(ah_instances, "t_first_test_since_cargo_ms")
+a_exit = stats(ah_instances, "t_exit_ms")
 
 g_setup = stats(git_instances, "t_setup_ms")
 g_first_test = stats(git_instances, "t_first_test_ms")
 g_first_test_since_cargo = stats(git_instances, "t_first_test_since_cargo_ms")
 g_exit = stats(git_instances, "t_exit_ms")
 
-print(f"agentfs_setup_ms_min_med_max={fmt(a_setup)}")
-print(f"agentfs_first_test_ms_min_med_max={fmt(a_first_test)}")
-print(f"agentfs_first_test_since_cargo_ms_min_med_max={fmt(a_first_test_since_cargo)}")
-print(f"agentfs_exit_ms_min_med_max={fmt(a_exit)}")
+print(f"ah_setup_ms_min_med_max={fmt(a_setup)}")
+print(f"ah_first_test_ms_min_med_max={fmt(a_first_test)}")
+print(f"ah_first_test_since_cargo_ms_min_med_max={fmt(a_first_test_since_cargo)}")
+print(f"ah_exit_ms_min_med_max={fmt(a_exit)}")
 print(f"git_worktree_setup_ms_min_med_max={fmt(g_setup)}")
 print(f"git_worktree_first_test_ms_min_med_max={fmt(g_first_test)}")
 print(f"git_worktree_first_test_since_cargo_ms_min_med_max={fmt(g_first_test_since_cargo)}")
 print(f"git_worktree_exit_ms_min_med_max={fmt(g_exit)}")
 
 if a_first_test is not None and g_first_test is not None and a_first_test[1] != 0:
-    print(f"first_test_ms_git/agentfs_ratio={g_first_test[1] / a_first_test[1]:.2f}")
+    print(f"first_test_ms_git/ah_ratio={g_first_test[1] / a_first_test[1]:.2f}")
 if a_exit is not None and g_exit is not None and a_exit[1] != 0:
-    print(f"exit_ms_git/agentfs_ratio={g_exit[1] / a_exit[1]:.2f}")
+    print(f"exit_ms_git/ah_ratio={g_exit[1] / a_exit[1]:.2f}")
 PY
 
 echo
 echo "Run dirs:"
 echo "  prime=$RUN_PRIME"
-echo "  agentfs=$RUN_AGENTFS"
+echo "  ah=$RUN_AH"
 echo "  git=$RUN_GIT"
