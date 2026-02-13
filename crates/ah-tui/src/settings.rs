@@ -2153,69 +2153,73 @@ impl std::fmt::Display for KeyMatcher {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         use ratatui::crossterm::event::{KeyCode, KeyModifiers};
 
-        let mut parts = Vec::new();
+        let mut wrote_any = false;
 
-        if self.required.contains(KeyModifiers::CONTROL) {
-            parts.push("Ctrl");
-        }
-        if self.required.contains(KeyModifiers::ALT) {
-            parts.push("Alt");
-        }
-        if self.required.contains(KeyModifiers::SHIFT) {
-            parts.push("Shift");
-        }
-        if self.required.contains(KeyModifiers::SUPER) {
-            parts.push("Cmd");
+        for (label, modifier) in [
+            ("Ctrl", KeyModifiers::CONTROL),
+            ("Alt", KeyModifiers::ALT),
+            ("Shift", KeyModifiers::SHIFT),
+            ("Cmd", KeyModifiers::SUPER),
+        ] {
+            if !self.required.contains(modifier) {
+                continue;
+            }
+            if wrote_any {
+                f.write_str("+")?;
+            }
+            f.write_str(label)?;
+            wrote_any = true;
         }
 
-        let key_str = match &self.code {
-            KeyCode::Char(c) => c.to_string(),
-            KeyCode::Enter => "Enter".to_string(),
-            KeyCode::Tab => "Tab".to_string(),
-            KeyCode::Esc => "Esc".to_string(),
-            KeyCode::Backspace => "Backspace".to_string(),
-            KeyCode::Delete => "Delete".to_string(),
-            KeyCode::Up => "Up".to_string(),
-            KeyCode::Down => "Down".to_string(),
-            KeyCode::Left => "Left".to_string(),
-            KeyCode::Right => "Right".to_string(),
-            KeyCode::Home => "Home".to_string(),
-            KeyCode::End => "End".to_string(),
-            KeyCode::PageUp => "PageUp".to_string(),
-            KeyCode::PageDown => "PageDown".to_string(),
-            KeyCode::F(n) => format!("F{}", n),
-            _ => "Unknown".to_string(),
-        };
+        if wrote_any {
+            f.write_str("+")?;
+        }
 
-        if !parts.is_empty() {
-            write!(f, "{}+{}", parts.join("+"), key_str)
-        } else {
-            write!(f, "{}", key_str)
+        match &self.code {
+            KeyCode::Char(c) => write!(f, "{}", c),
+            KeyCode::Enter => f.write_str("Enter"),
+            KeyCode::Tab => f.write_str("Tab"),
+            KeyCode::Esc => f.write_str("Esc"),
+            KeyCode::Backspace => f.write_str("Backspace"),
+            KeyCode::Delete => f.write_str("Delete"),
+            KeyCode::Up => f.write_str("Up"),
+            KeyCode::Down => f.write_str("Down"),
+            KeyCode::Left => f.write_str("Left"),
+            KeyCode::Right => f.write_str("Right"),
+            KeyCode::Home => f.write_str("Home"),
+            KeyCode::End => f.write_str("End"),
+            KeyCode::PageUp => f.write_str("PageUp"),
+            KeyCode::PageDown => f.write_str("PageDown"),
+            KeyCode::F(n) => write!(f, "F{}", n),
+            _ => f.write_str("Unknown"),
         }
     }
 }
 
 impl std::fmt::Display for KeyBinding {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let mut parts = Vec::new();
-        if self.ctrl {
-            parts.push("Ctrl");
-        }
-        if self.alt {
-            parts.push("Alt");
-        }
-        if self.shift {
-            parts.push("Shift");
-        }
-        if self.super_key {
-            parts.push("Cmd");
+        let mut wrote_any = false;
+
+        for (label, enabled) in [
+            ("Ctrl", self.ctrl),
+            ("Alt", self.alt),
+            ("Shift", self.shift),
+            ("Cmd", self.super_key),
+        ] {
+            if !enabled {
+                continue;
+            }
+            if wrote_any {
+                f.write_str("+")?;
+            }
+            f.write_str(label)?;
+            wrote_any = true;
         }
 
-        if !parts.is_empty() {
-            write!(f, "{}+{}", parts.join("+"), self.key)
-        } else {
-            write!(f, "{}", self.key)
+        if wrote_any {
+            f.write_str("+")?;
         }
+        f.write_str(&self.key)
     }
 }
 
