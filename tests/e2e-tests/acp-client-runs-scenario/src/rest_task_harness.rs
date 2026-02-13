@@ -590,6 +590,7 @@ impl RestTaskHarness {
             task_executor: None, // Uses default (native for API)
             labels: std::collections::HashMap::new(),
             webhooks: vec![],
+            fleet: None,
         };
 
         // Create task via REST API

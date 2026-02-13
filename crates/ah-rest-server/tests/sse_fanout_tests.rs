@@ -141,6 +141,7 @@ fn sample_task_request(prompt: &str) -> CreateTaskRequest {
         task_executor: None,
         labels: HashMap::new(),
         webhooks: Vec::new(),
+        fleet: None,
     }
 }
 

@@ -329,6 +329,7 @@ impl RestClient {
             task_executor: None, // Uses default (native for API)
             labels: std::collections::HashMap::new(),
             webhooks: vec![],
+            fleet: None, // No fleet configuration for drafts
         };
 
         // If draft_id is "draft-123" (placeholder), this is a new draft, so POST to create

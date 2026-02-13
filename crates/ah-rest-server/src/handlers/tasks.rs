@@ -20,6 +20,7 @@
 
 use crate::config::ExecutionConfig;
 use crate::error::{ServerError, ServerResult};
+use crate::fleet_assignment::{FleetAssignmentError, HostRegistry, MockHostRegistry, assign_fleet};
 use crate::state::AppState;
 use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
 use ah_local_db::{
@@ -27,9 +28,9 @@ use ah_local_db::{
 };
 use ah_rest_api_contract::{
     CreateLongHorizonTaskRequest, CreateLongHorizonTaskResponse, CreateTaskRequest,
-    CreateTaskResponse, LongHorizonTaskListResponse, LongHorizonTaskResponse, PauseTaskRequest,
-    ResumeTaskRequest, SessionStatus, TaskControlResponse, TaskExecutorEngineConfig,
-    TaskFilterQuery, TaskLinks, TaskSessionsResponse,
+    CreateTaskResponse, FleetAssignment, LongHorizonTaskListResponse, LongHorizonTaskResponse,
+    PauseTaskRequest, ResumeTaskRequest, SessionStatus, TaskControlResponse,
+    TaskExecutorEngineConfig, TaskFilterQuery, TaskLinks, TaskSessionsResponse,
 };
 use axum::{
     Extension, Json,
@@ -135,6 +136,26 @@ fn normalize_path_components(path: &FilePath) -> Result<PathBuf, String> {
 }
 
 // =============================================================================
+// Fleet Host Registry
+// =============================================================================
+
+/// Get or create a host registry for fleet assignment.
+///
+/// In production, this would query the executor registry service for available
+/// hosts. For now, we use a mock registry that provides a standard multi-OS
+/// setup for testing. This can be replaced with a real registry when the
+/// executor enrollment service is available.
+fn get_host_registry(_state: &AppState) -> Box<dyn HostRegistry> {
+    // TODO: Replace with real executor registry from AppState when available.
+    // The executor registry would track enrolled execution hosts with their
+    // OS, availability status, and capabilities.
+    //
+    // For now, use a mock registry with a standard multi-OS setup.
+    // This allows the fleet assignment code path to be exercised in tests.
+    Box::new(MockHostRegistry::standard_multi_os())
+}
+
+// =============================================================================
 // Task Endpoints
 // =============================================================================
 
@@ -161,6 +182,7 @@ fn normalize_path_components(path: &FilePath) -> Result<PathBuf, String> {
     responses(
         (status = 201, description = "Task created successfully", body = CreateTaskResponse),
         (status = 400, description = "Invalid request"),
+        (status = 409, description = "Fleet requirements cannot be satisfied"),
         (status = 500, description = "Internal server error")
     )
 )]
@@ -187,6 +209,57 @@ pub async fn create_task(
             ServerError::BadRequest(e)
         })?;
     }
+
+    // Perform fleet assignment if fleet configuration is provided
+    let fleet_assignment: Option<FleetAssignment> = if let Some(ref fleet_config) = request.fleet {
+        // Validate fleet configuration
+        fleet_config.validate_config().map_err(|e| {
+            tracing::warn!(
+                error = %e,
+                "Fleet configuration validation failed"
+            );
+            ServerError::BadRequest(format!("Invalid fleet configuration: {}", e))
+        })?;
+
+        // Get or create host registry for fleet assignment
+        // In production, this would come from the executor registry service.
+        // For now, use a mock registry that can be configured via tests.
+        let registry = get_host_registry(&state);
+
+        // Perform fleet assignment
+        let assignment = assign_fleet(fleet_config, &*registry).map_err(|e| {
+            tracing::warn!(
+                error = %e,
+                fleet_mode = ?fleet_config.mode,
+                "Fleet assignment failed"
+            );
+            match e {
+                FleetAssignmentError::RequirementsUnmet(err) => {
+                    ServerError::FleetRequirementsUnmet(err)
+                }
+                FleetAssignmentError::InvalidConfig(msg) => {
+                    ServerError::BadRequest(format!("Invalid fleet configuration: {}", msg))
+                }
+                FleetAssignmentError::NoHostsAvailable => {
+                    let mut err = ah_rest_api_contract::FleetRequirementsError::new();
+                    err.add_unmet("hosts", "no hosts available in the registry");
+                    ServerError::FleetRequirementsUnmet(err)
+                }
+            }
+        })?;
+
+        tracing::info!(
+            leader = %assignment.leader.name,
+            leader_os = ?assignment.leader.os,
+            follower_count = assignment.followers.len(),
+            total_hosts = assignment.total_hosts(),
+            "Fleet assignment successful"
+        );
+
+        Some(assignment)
+    } else {
+        None
+    };
 
     // Determine the execution mode
     let executor_engine = request
@@ -349,6 +422,7 @@ pub async fn create_task(
             events: format!("/api/v1/sessions/{}/events", first_session_id),
             logs: format!("/api/v1/sessions/{}/logs", first_session_id),
         },
+        fleet: fleet_assignment,
     }))
 }
 

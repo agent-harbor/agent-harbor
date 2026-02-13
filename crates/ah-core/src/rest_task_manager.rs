@@ -477,6 +477,7 @@ where
             task_executor: None, // Uses default (native for API)
             labels: std::collections::HashMap::new(),
             webhooks: vec![],
+            fleet: None, // No fleet configuration
         };
 
         // Make the API call

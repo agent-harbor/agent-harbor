@@ -1368,6 +1368,7 @@ mod tests {
             task_executor: None, // Uses default (native for API)
             labels: std::collections::HashMap::new(),
             webhooks: vec![],
+            fleet: None,
         };
 
         let session_ids = store.create_session(&request).await.unwrap();

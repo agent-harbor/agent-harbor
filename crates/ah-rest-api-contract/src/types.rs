@@ -552,6 +552,30 @@ pub struct CreateTaskRequest {
     pub labels: HashMap<String, String>,
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub webhooks: Vec<WebhookConfig>,
+    /// Fleet configuration for multi-OS execution.
+    ///
+    /// When specified, enables multi-host fleet execution mode. The fleet config
+    /// defines requirements for host selection (by OS, by name, or both) and
+    /// leader preference.
+    ///
+    /// If not provided, the task runs in single-host mode on the default executor.
+    ///
+    /// Example:
+    /// ```json
+    /// {
+    ///   "fleet": {
+    ///     "mode": "multiOs",
+    ///     "shape": {
+    ///       "linux": { "min": 1, "max": 2 },
+    ///       "macos": { "min": 1 }
+    ///     },
+    ///     "leader": { "os": "linux" }
+    ///   }
+    /// }
+    /// ```
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[validate(nested)]
+    pub fleet: Option<crate::fleet::FleetConfig>,
 }
 
 impl CreateTaskRequest {
@@ -639,13 +663,21 @@ pub struct SessionPromptResponse {
 }
 
 /// Task creation response
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct CreateTaskResponse {
     #[serde(rename = "session_ids")]
     pub session_ids: Vec<String>,
     pub status: SessionStatus,
     pub links: TaskLinks,
+    /// Fleet assignment result when fleet configuration was provided.
+    ///
+    /// Contains the actual host assignments (leader and followers) with
+    /// information about why each host was selected.
+    ///
+    /// Only present when the request included a `fleet` configuration.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fleet: Option<crate::fleet::FleetAssignment>,
 }
 
 /// Links for task/session resources
