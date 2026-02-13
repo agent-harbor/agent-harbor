@@ -21,6 +21,7 @@ path = "src/bin/main.rs"
 [dependencies]
 # Workspace dependencies
 ah-domain-types = { workspace = true }
+ah-followerd = { workspace = true }
 ah-mutagen-sync = { workspace = true }
 ah-remote-build = { workspace = true }
 ah-remote-exec = { workspace = true }

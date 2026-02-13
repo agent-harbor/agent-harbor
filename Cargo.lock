@@ -1016,6 +1016,7 @@ name = "ah-fleet-orchestrator"
 version = "0.1.0"
 dependencies = [
  "ah-domain-types",
+ "ah-followerd",
  "ah-mutagen-sync",
  "ah-remote-build",
  "ah-remote-exec",

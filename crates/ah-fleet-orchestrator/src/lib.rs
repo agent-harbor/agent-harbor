@@ -166,7 +166,9 @@
 #![deny(missing_docs)]
 
 pub mod config;
+pub mod enrollment;
 pub mod error;
+pub mod execution;
 pub mod orchestrator;
 pub mod result;
 pub mod selector;
@@ -188,6 +190,18 @@ pub use stage::{OrchestrationStage, StageExecutor};
 pub use table::{TableStyle, format_summary, format_table};
 pub use test_runner::{FleetTestResult, HostTestResult};
 
+// Re-export enrollment types.
+pub use enrollment::{
+    enroll_fleet, enroll_fleet_default_tenant, enroll_vm, enroll_vm_default_tenant,
+    vm_to_fleet_host,
+};
+
+// Re-export execution types.
+pub use execution::{
+    ExecutionConfig, FleetExecResult, execute_mock, execute_with_selector, vms_to_fleet_hosts,
+};
+
 // Re-export domain types that are part of our public API.
 pub use ah_domain_types::{OperatingSystem, Tag};
+pub use ah_followerd::EnrollmentRecord;
 pub use ah_remote_exec::{AuthMethod, RemoteHost};
