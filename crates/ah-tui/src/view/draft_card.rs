@@ -7,6 +7,9 @@
 use ratatui::{prelude::*, widgets::*};
 use unicode_width::UnicodeWidthStr;
 
+use ah_domain_types::AgentChoice;
+use std::fmt::Write;
+
 use super::Theme;
 use super::colors::brighten_color;
 use crate::view_model::task_entry::{
@@ -75,15 +78,15 @@ pub struct DraftCardLayout {
 
 #[derive(Debug, Clone)]
 struct ControlSegment {
-    content: String,
+    content: std::borrow::Cow<'static, str>,
     style: Style,
     width: usize,
 }
 
 impl ControlSegment {
-    fn new(content: impl Into<String>, style: Style) -> Self {
+    fn new(content: impl Into<std::borrow::Cow<'static, str>>, style: Style) -> Self {
         let content = content.into();
-        let width = width_of(&content).max(MIN_SEGMENT_WIDTH);
+        let width = width_of(content.as_ref()).max(MIN_SEGMENT_WIDTH);
         Self {
             content,
             style,
@@ -154,7 +157,7 @@ fn draw_control_box_mid(
             col = col.saturating_add(1);
         }
 
-        let content_width = width_of(&seg.content);
+        let content_width = width_of(seg.content.as_ref());
         let total_pad = seg.width.saturating_sub(content_width);
         let pad_left = total_pad / 2;
         let pad_right = total_pad - pad_left;
@@ -162,7 +165,7 @@ fn draw_control_box_mid(
         fill_cells(buf, col, y, pad_left as u16, ' ', seg.style);
         col = col.saturating_add(pad_left as u16);
 
-        col = buf.set_stringn(col, y, seg.content.as_str(), seg.width, seg.style).0;
+        col = buf.set_stringn(col, y, seg.content.as_ref(), seg.width, seg.style).0;
 
         fill_cells(buf, col, y, pad_right as u16, ' ', seg.style);
         col = col.saturating_add(pad_right as u16);
@@ -198,66 +201,108 @@ fn draw_control_box_bottom(
     set_cell(buf, col, y, '╯', border_style);
 }
 
-fn build_models_label(card: &TaskEntryViewModel) -> String {
-    if card.selected_agents.is_empty() {
-        "🤖 AGENTS".to_string()
+fn push_agent_display_name(out: &mut String, agent: &AgentChoice) {
+    if let Some(name) = agent.display_name.as_deref() {
+        out.push_str(name);
     } else {
-        let parts: Vec<String> = card
-            .selected_agents
-            .iter()
-            .map(|model| {
-                if model.count > 1 {
-                    format!("{} x{}", model.display_name(), model.count)
-                } else {
-                    model.display_name()
-                }
-            })
-            .collect();
-        format!("🤖 {}", parts.join(", "))
+        // Match AgentChoice::display_name() without allocating an intermediate String.
+        let _ = write!(out, "{:?} {}", agent.agent.software, agent.model);
     }
 }
 
-/// Build the branch label for display in the draft card.
-///
-/// Phase 4.5.7: Draft Card Branch Enhancements
-///
-/// The label includes:
-/// - State icon (* current, ○ active, ✓ merged, ! stale, ◈ protected)
-/// - Branch name
-/// - Ahead/behind counts (e.g., "+3 -2")
-/// - Warning icon (!) if branch is missing
-/// - Dirty indicator (*) if working tree has uncommitted changes
-fn build_branch_label(card: &TaskEntryViewModel) -> String {
-    if card.branch.is_empty() {
-        // No branch selected - show placeholder with default icon
-        "* Branch".to_string()
-    } else {
-        let mut parts = Vec::new();
-
-        // Branch state icon
-        let icon = card.branch_icon.as_char();
-        parts.push(format!("{}", icon));
-
-        // Branch missing warning prefix
-        if card.branch_missing {
-            parts.push("[!]".to_string());
-        }
-
-        // Branch name
-        parts.push(card.branch.clone());
-
-        // Dirty working tree indicator
-        if card.working_tree_dirty {
-            parts.push("*".to_string());
-        }
-
-        // Ahead/behind counts
-        if let Some(ref ahead_behind) = card.branch_ahead_behind {
-            parts.push(ahead_behind.clone());
-        }
-
-        parts.join(" ")
+fn build_repository_segment_content(card: &TaskEntryViewModel) -> String {
+    let mut out = String::new();
+    out.push(' ');
+    if card.repository_catalog_missing {
+        out.push_str("[!] ");
     }
+    if card.repository.is_empty() {
+        out.push_str("📁 Repository");
+    } else {
+        let repo_name = std::path::Path::new(&card.repository)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(card.repository.as_str());
+        out.push_str("📁 ");
+        out.push_str(repo_name);
+    }
+    out.push(' ');
+    out
+}
+
+fn build_branch_segment_content(card: &TaskEntryViewModel) -> String {
+    let mut out = String::new();
+    out.push(' ');
+    if card.branch.is_empty() {
+        // Keep placeholder behavior from branch enhancements.
+        out.push_str("* Branch");
+    } else {
+        out.push(card.branch_icon.as_char());
+        out.push(' ');
+        if card.branch_missing {
+            out.push_str("[!] ");
+        }
+        out.push_str(card.branch.as_str());
+        if card.working_tree_dirty {
+            out.push_str(" *");
+        }
+        if let Some(ahead_behind) = card.branch_ahead_behind.as_deref() {
+            if !ahead_behind.is_empty() {
+                out.push(' ');
+                out.push_str(ahead_behind);
+            }
+        }
+    }
+    out.push(' ');
+    out
+}
+
+fn build_models_segment_content(card: &TaskEntryViewModel) -> String {
+    let mut out = String::new();
+    out.push(' ');
+    if card.selected_agents.is_empty() {
+        out.push_str("🤖 AGENTS");
+    } else {
+        out.push_str("🤖 ");
+        for (idx, agent) in card.selected_agents.iter().enumerate() {
+            if idx > 0 {
+                out.push_str(", ");
+            }
+            push_agent_display_name(&mut out, agent);
+            if agent.count > 1 {
+                out.push_str(" x");
+                let _ = write!(out, "{}", agent.count);
+            }
+        }
+    }
+    out.push(' ');
+    out
+}
+
+fn build_primary_segment_content(card: &TaskEntryViewModel) -> String {
+    let mut out = String::new();
+    out.push(' ');
+    if let Some(agent) = card.selected_agents.first() {
+        out.push_str("🤖 ");
+        push_agent_display_name(&mut out, agent);
+    } else {
+        out.push_str("🤖 PRIMARY");
+    }
+    out.push(' ');
+    out
+}
+
+fn build_opponent_segment_content(card: &TaskEntryViewModel) -> String {
+    let mut out = String::new();
+    out.push(' ');
+    if let Some(agent) = card.selected_agents.get(1).or(card.arena_opponent.as_ref()) {
+        out.push_str("🆚 ");
+        push_agent_display_name(&mut out, agent);
+    } else {
+        out.push_str("🆚 OPPONENT");
+    }
+    out.push(' ');
+    out
 }
 
 fn build_left_segments(
@@ -304,22 +349,7 @@ fn build_left_segments(
     segments.push(ControlSegment::new(" ⚔ ARENA ", arena_style));
 
     if has_enumerators {
-        // Build repository label
-        // Show warning icon ([!]) if repository_catalog_missing is true
-        let warning_prefix = if card.repository_catalog_missing {
-            "[!] "
-        } else {
-            ""
-        };
-        let repo_label = if card.repository.is_empty() {
-            format!("{}📁 Repository", warning_prefix)
-        } else {
-            let repo_name = std::path::Path::new(&card.repository)
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or(&card.repository);
-            format!("{}📁 {}", warning_prefix, repo_name)
-        };
+        let repo_label = build_repository_segment_content(card);
         repo_idx = Some(segments.len());
         let repo_style =
             if is_selected && matches!(card.focus_element, CardFocusElement::RepositorySelector) {
@@ -333,12 +363,10 @@ fn build_left_segments(
                 }
                 style
             };
-        segments.push(ControlSegment::new(format!(" {} ", repo_label), repo_style));
+        segments.push(ControlSegment::new(repo_label, repo_style));
 
         if show_branch_selector {
-            // Build branch label with state icon, ahead/behind counts, and indicators
-            // Phase 4.5.7: Draft Card Branch Enhancements
-            let branch_label = build_branch_label(card);
+            let branch_label = build_branch_segment_content(card);
             branch_idx = Some(segments.len());
             let branch_style =
                 if is_selected && matches!(card.focus_element, CardFocusElement::BranchSelector) {
@@ -352,19 +380,13 @@ fn build_left_segments(
                     }
                     style
                 };
-            segments.push(ControlSegment::new(
-                format!(" {} ", branch_label),
-                branch_style,
-            ));
+            segments.push(ControlSegment::new(branch_label, branch_style));
         }
     }
 
     let model_idx = segments.len();
     if card.arena_mode_enabled {
-        let primary_label = card.selected_agents.first().map_or_else(
-            || "🤖 PRIMARY".to_string(),
-            |agent| format!("🤖 {}", agent.display_name()),
-        );
+        let primary_label = build_primary_segment_content(card);
         let primary_style =
             if is_selected && matches!(card.focus_element, CardFocusElement::ModelSelector) {
                 Style::default().fg(brighten_color(theme.primary)).add_modifier(Modifier::BOLD)
@@ -375,16 +397,9 @@ fn build_left_segments(
                 }
                 style
             };
-        segments.push(ControlSegment::new(
-            format!(" {} ", primary_label),
-            primary_style,
-        ));
+        segments.push(ControlSegment::new(primary_label, primary_style));
 
-        let opponent_label =
-            card.selected_agents.get(1).or(card.arena_opponent.as_ref()).map_or_else(
-                || "🆚 OPPONENT".to_string(),
-                |agent| format!("🆚 {}", agent.display_name()),
-            );
+        let opponent_label = build_opponent_segment_content(card);
         let opponent_style = if is_selected
             && matches!(
                 card.focus_element,
@@ -399,12 +414,9 @@ fn build_left_segments(
             style
         };
         opponent_model_idx = Some(segments.len());
-        segments.push(ControlSegment::new(
-            format!(" {} ", opponent_label),
-            opponent_style,
-        ));
+        segments.push(ControlSegment::new(opponent_label, opponent_style));
     } else {
-        let model_label = build_models_label(card);
+        let model_label = build_models_segment_content(card);
         let model_style =
             if is_selected && matches!(card.focus_element, CardFocusElement::ModelSelector) {
                 Style::default().fg(brighten_color(theme.primary)).add_modifier(Modifier::BOLD)
@@ -415,10 +427,7 @@ fn build_left_segments(
                 }
                 style
             };
-        segments.push(ControlSegment::new(
-            format!(" {} ", model_label),
-            model_style,
-        ));
+        segments.push(ControlSegment::new(model_label, model_style));
     }
 
     (
