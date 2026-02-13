@@ -5,8 +5,8 @@ checkpoint:
   date: '2026-02-13'
   repo: 'agent-harbor-4'
   branch: 'tui-linux-dashboard-optimization'
-  focus: 'tui-dashboard-performance-baselines-filter-footer-direct-draw'
-  commit: 'bf9ec8d98'
+  focus: 'tui-dashboard-performance-baselines-empty-draft-placeholder-fast-path'
+  commit: '0386a1bd0'
 
 commands:
   reproduce:
@@ -17,7 +17,6 @@ commands:
   validate:
     - 'just lint-rust'
     - 'just test-rust-single -p ah-tui -E "test(/dashboard_grid/)"'
-    - 'just test-rust-single -p ah-tui -E "test(/dashboard_logs_view_preserves_wide_char_continuations/)"'
     - 'just test-rust'
     - 'prek run'
 
@@ -29,7 +28,7 @@ artifacts:
   - path: 'docs/dashboard-performance-codex-plan.md'
     why: 'Perf plan including macro baselines + competitor comparison approach (Codex CLI / Claude Code).'
   - path: 'crates/ah-tui/src/view/draft_card.rs'
-    why: 'Draft-card rendering: switched control-box/button stack from Paragraph + format!/repeat churn to direct Buffer writes.'
+    why: 'Draft-card rendering: direct Buffer writes for controls + placeholder-only fast path to avoid `tui_textarea` allocations.'
   - path: 'crates/ah-tui/src/settings.rs'
     why: 'Allocation-free key-display formatting (KeyMatcher/KeyBinding Display impls).'
   - path: 'crates/ah-tui/src/view/dashboard_view.rs'

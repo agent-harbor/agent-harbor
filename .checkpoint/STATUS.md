@@ -8,13 +8,13 @@
 ## Current Branch / Commit
 
 - Branch: `tui-linux-dashboard-optimization`
-- Latest perf commit: `bf9ec8d98` (`perf(tui): direct-draw filter bar/footer and avoid key-display allocs`)
+- Latest perf commit: `0386a1bd0` (`perf(tui): render empty draft placeholder without tui-textarea allocs`)
 
 ## Findings (Biggest Bottlenecks)
 
-- After the task-card + draft-card direct-draw work, the remaining large per-frame allocators were:
-  - Filter bar rendering (`Paragraph`/`Text`/`Span` construction + border strings).
-  - Footer shortcut rendering (`Vec<Span>` construction + key formatting via `Vec/join/to_string`).
+- After the task-card + draft-card + filter/footer direct-draw work, the largest remaining steady-state
+  allocator for the _empty draft_ state was `tui_textarea` placeholder rendering (Paragraph/Text/Span
+  construction) even when no user text is present.
 - For full-suite stability, tmux-backed tests can fail intermittently when many test binaries
   share a single nextest tmux socket (server-start races).
 
@@ -28,6 +28,9 @@
   - Footer rendering uses `ViewCache::scratch_line` to format the first binding per shortcut.
 - Fix nextest tmux flake:
   - Use a per-process `ah-test-guard-<pid>` socket when `TMUX_TEST_SOCKET` is unset under nextest.
+- Avoid `tui_textarea` render allocations for the empty draft placeholder state:
+  - If the textarea is empty and only the placeholder is visible, write the leading cursor-space and
+    placeholder text directly into the ratatui buffer (single-line fast path).
 
 Key files:
 
@@ -39,31 +42,35 @@ Key files:
 
 ## Performance Results (Reprofile)
 
-Source of truth: `docs/TUI-Profiling-Results.md` ("Reprofile (Direct-Draw Filter Bar + Footer)").
+Source of truth: `docs/TUI-Profiling-Results.md` ("Reprofile (Empty Draft Placeholder Fast Path)").
 
-- `just profile-tui-alloc` steady-state diff (160x40, 4 cards): **62 allocs / 9,796 bytes**
-  - Previous baseline (draft-card direct draw): 134 allocs / 38,249 bytes
-- `just profile-tui-alloc` steady-state diff (160x40, empty): **52 allocs / 6,436 bytes**
-  - Previous baseline (draft-card direct draw): 124 allocs / 34,889 bytes
-- `just bench-tui -- multi_frame_diff` (160x40): ~151 µs median (previous ~155 µs)
-- `just bench-tui -- event_to_render` char input: ~253 µs median (previous ~255 µs)
-- `just profile-tui-heap` DHAT total: 3,768,875 bytes / 9,746 blocks
-  - Previous baseline (draft-card direct draw): 6,613,617 bytes / 16,950 blocks
+- `just profile-tui-alloc` steady-state diff (160x40, 4 cards): **55 allocs / 5,700 bytes**
+  - Previous baseline (filter/footer direct draw): 62 allocs / 9,796 bytes
+- `just profile-tui-alloc` steady-state diff (160x40, empty): **45 allocs / 2,340 bytes**
+  - Previous baseline (filter/footer direct draw): 52 allocs / 6,436 bytes
+- `just bench-tui -- multi_frame_diff` (160x40): ~148 µs median (previous ~151 µs)
+- `just bench-tui -- event_to_render` char input: ~247 µs median (previous ~253 µs)
+- `just profile-tui-heap` DHAT total: 3,357,827 bytes / 9,043 blocks
+  - Previous baseline (filter/footer direct draw): 3,768,875 bytes / 9,746 blocks
 
 ## Validation
 
 - Commands run:
   - `just lint-rust`
   - `just test-rust-single -p ah-tui -E '\"test(/dashboard_grid/)\"'`
-  - `just test-rust-single -p ah-tui -E '\"test(/dashboard_logs_view_preserves_wide_char_continuations/)\"'`
+  - `just profile-tui-alloc`
+  - `just bench-tui -- multi_frame_diff`
+  - `just bench-tui -- event_to_render`
+  - `just profile-tui-heap`
   - `just test-rust`
   - `prek run`
 
 ## Next Steps
 
-1. Continue reducing the base "empty" diff allocations (currently ~52 allocs/frame): likely `tui_textarea`
-   and any remaining `Paragraph` render paths (use DHAT call tree to pick targets).
-2. Update plan targets to reflect the new alloc baseline (previous targets assumed ~134 allocs/frame).
-3. Implement the macro baseline harness for tmux/terminal latency + process metrics to compare vs
+1. Continue reducing diff-frame allocations for 4 cards at 160x40 (currently ~55 allocs/frame) toward
+   the plan target (<= 50, stretch <= 45). Likely next candidates:
+   - `tui_textarea` render path when the draft is non-empty (still uses Paragraph/Text/Span).
+   - Remaining `Paragraph` render paths that are single-line and can be direct-drawn.
+2. Fill in committed macro baseline tables and capture competitor numbers using the same harness:
    Codex CLI / Claude Code (see `docs/dashboard-performance-codex-plan.md` and
    `docs/TUI-Competitor-Baselines.md`).
