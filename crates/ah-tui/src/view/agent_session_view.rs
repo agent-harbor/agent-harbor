@@ -1538,29 +1538,25 @@ pub fn render_agent_session(
     // Footer with left/right segments
     // When search is active, show search input box instead of normal footer
     let footer_area = layout[4];
-    if vm.search_active() {
-        render_search_footer(frame, footer_area, vm, theme);
-    } else {
-        let footer_width = footer_area.width as usize;
-        let left_text = "Alt+↑↓ Select Card   Ctrl+↑↓ Fork";
-        let context_pct = vm.context_percent();
-        let right_text = format!("Target: main   Context: {context_pct}%");
-        let left_width = width_of(left_text);
-        let right_width = width_of(&right_text);
-        let spacer = footer_width.saturating_sub(left_width + right_width + 1);
-        let line = Line::from(vec![
-            Span::raw(" ".repeat(CONTENT_MARGIN_X as usize)),
-            Span::styled(left_text, Style::default().fg(theme.muted)),
-            Span::raw(" ".repeat(spacer.max(1))),
-            Span::styled(
-                right_text,
-                Style::default().fg(context_color(context_pct, theme)),
-            ),
-            Span::raw(" ".repeat(CONTENT_MARGIN_X as usize)),
-        ]);
-        let footer = Paragraph::new(line).style(Style::default().bg(theme.bg));
-        frame.render_widget(footer, footer_area);
-    }
+    let footer_width = footer_area.width as usize;
+    let left_text = "F1 Dashboard   Alt+↑↓ Select Card   Ctrl+↑↓ Fork";
+    let context_pct = vm.context_percent();
+    let right_text = format!("Target: main   Context: {context_pct}%");
+    let left_width = width_of(left_text);
+    let right_width = width_of(&right_text);
+    let spacer = footer_width.saturating_sub(left_width + right_width + 1);
+    let line = Line::from(vec![
+        Span::raw(" ".repeat(CONTENT_MARGIN_X as usize)),
+        Span::styled(left_text, Style::default().fg(theme.muted)),
+        Span::raw(" ".repeat(spacer.max(1))),
+        Span::styled(
+            right_text,
+            Style::default().fg(context_color(context_pct, theme)),
+        ),
+        Span::raw(" ".repeat(CONTENT_MARGIN_X as usize)),
+    ]);
+    let footer = Paragraph::new(line).style(Style::default().bg(theme.bg));
+    frame.render_widget(footer, footer_area);
 
     // Output modal overlay (dim background + centered panel)
     if let Some(modal) = vm.output_modal() {

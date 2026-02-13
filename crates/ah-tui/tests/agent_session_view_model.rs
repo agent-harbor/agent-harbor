@@ -614,314 +614,142 @@ fn test_open_output_modal_sets_overlay() {
     assert!(modal.body.contains("failed"));
 }
 
-// ============================================================================
-// M11 - Timeline Search Mode Tests
-// ============================================================================
+// -----------------------------------------------------------------------
+// Overscroll regression tests
+// -----------------------------------------------------------------------
 
-/// Verifies '/' activates search mode and shows overlay.
+/// Regression: when activity entries are trimmed from the front (max_rows eviction),
+/// the scroll offset must be clamped so visible_indices() never returns an empty range.
+/// This was the root cause of blank/unusable Codex agent windows.
 #[test]
-fn test_search_mode_activation() {
-    let events = vec![
-        SessionEvent::Thought {
-            thought: "alpha".into(),
-            reasoning: None,
-            ts: chrono::Utc::now(),
-        },
-        SessionEvent::Thought {
-            thought: "beta".into(),
-            reasoning: None,
-            ts: chrono::Utc::now(),
-        },
-    ];
-    let mut vm = vm_with_timeline_focus("search-mode", events, 3);
+fn test_overscroll_clamp_after_activity_trim() {
+    // Create a VM with a small max_rows (activity_rows = 5) so trimming kicks in quickly.
+    let settings = {
+        let mut s = test_settings();
+        s.active_sessions_activity_rows = Some(5);
+        s
+    };
+    let mut vm = AgentSessionViewModel::new(
+        "overscroll-test".to_string(),
+        Vec::new(),
+        3, // viewport = 3 rows
+        settings,
+        None,
+        Theme::default(),
+    );
 
-    // Initially search mode is inactive
-    assert!(!vm.search_active());
-
-    // Press '/' to enter search mode
-    let msg = vm.handle_key_with_minor_modes(mk_key(KeyCode::Char('/')));
-    assert_eq!(msg, Some(AgentSessionMsg::RedrawRequested));
-    assert!(vm.search_active(), "search mode should be active after /");
-}
-
-/// Verifies typing in search mode appends to query and finds matches incrementally.
-#[test]
-fn test_search_incremental_typing() {
-    let events = vec![
-        SessionEvent::Thought {
-            thought: "hello world".into(),
-            reasoning: None,
-            ts: chrono::Utc::now(),
-        },
-        SessionEvent::Thought {
-            thought: "goodbye world".into(),
-            reasoning: None,
-            ts: chrono::Utc::now(),
-        },
-        SessionEvent::Thought {
-            thought: "hello again".into(),
-            reasoning: None,
-            ts: chrono::Utc::now(),
-        },
-    ];
-    let mut vm = vm_with_timeline_focus("search-typing", events, 4);
-
-    // Enter search mode
-    vm.handle_key_with_minor_modes(mk_key(KeyCode::Char('/')));
-    assert!(vm.search_active());
-
-    // Type 'h' - should match "hello world" and "hello again"
-    vm.handle_key_with_minor_modes(mk_key(KeyCode::Char('h')));
-    assert_eq!(vm.search_query(), Some("h"));
-    // "hello world", "hello again" match "h"
-    assert_eq!(vm.search_matches().len(), 2);
-
-    // Type 'e' - still matches both
-    vm.handle_key_with_minor_modes(mk_key(KeyCode::Char('e')));
-    assert_eq!(vm.search_query(), Some("he"));
-    assert_eq!(vm.search_matches().len(), 2);
-
-    // Type 'llo w' - should match only "hello world"
-    vm.handle_key_with_minor_modes(mk_key(KeyCode::Char('l')));
-    vm.handle_key_with_minor_modes(mk_key(KeyCode::Char('l')));
-    vm.handle_key_with_minor_modes(mk_key(KeyCode::Char('o')));
-    vm.handle_key_with_minor_modes(mk_key(KeyCode::Char(' ')));
-    vm.handle_key_with_minor_modes(mk_key(KeyCode::Char('w')));
-    assert_eq!(vm.search_query(), Some("hello w"));
-    assert_eq!(vm.search_matches().len(), 1);
-    assert_eq!(vm.search_matches()[0], 0);
-}
-
-/// Verifies Backspace removes characters from search query.
-#[test]
-fn test_search_backspace() {
-    let events = vec![SessionEvent::Thought {
-        thought: "test content".into(),
-        reasoning: None,
-        ts: chrono::Utc::now(),
-    }];
-    let mut vm = vm_with_timeline_focus("search-backspace", events, 2);
-
-    // Enter search mode and type
-    vm.handle_key_with_minor_modes(mk_key(KeyCode::Char('/')));
-    vm.handle_key_with_minor_modes(mk_key(KeyCode::Char('t')));
-    vm.handle_key_with_minor_modes(mk_key(KeyCode::Char('e')));
-    vm.handle_key_with_minor_modes(mk_key(KeyCode::Char('s')));
-    assert_eq!(vm.search_query(), Some("tes"));
-
-    // Backspace removes last char
-    vm.handle_key_with_minor_modes(mk_key(KeyCode::Backspace));
-    assert_eq!(vm.search_query(), Some("te"));
-
-    // More backspaces
-    vm.handle_key_with_minor_modes(mk_key(KeyCode::Backspace));
-    vm.handle_key_with_minor_modes(mk_key(KeyCode::Backspace));
-    assert!(vm.search_query().is_none());
-}
-
-/// Verifies '/' again during search navigates to next match (forward).
-#[test]
-fn test_search_navigation_forward_backward() {
-    let events = vec![
-        SessionEvent::Thought {
-            thought: "match one".into(),
-            reasoning: None,
-            ts: chrono::Utc::now(),
-        },
-        SessionEvent::Thought {
-            thought: "no hit".into(),
-            reasoning: None,
-            ts: chrono::Utc::now(),
-        },
-        SessionEvent::Thought {
-            thought: "match two".into(),
-            reasoning: None,
-            ts: chrono::Utc::now(),
-        },
-        SessionEvent::Thought {
-            thought: "match three".into(),
-            reasoning: None,
-            ts: chrono::Utc::now(),
-        },
-    ];
-    let mut vm = vm_with_timeline_focus("search-fwd-bwd", events, 4);
-
-    // Enter search mode
-    vm.handle_key_with_minor_modes(mk_key(KeyCode::Char('/')));
-    // Type search term
-    vm.handle_key_with_minor_modes(mk_key(KeyCode::Char('m')));
-    vm.handle_key_with_minor_modes(mk_key(KeyCode::Char('a')));
-    vm.handle_key_with_minor_modes(mk_key(KeyCode::Char('t')));
-    vm.handle_key_with_minor_modes(mk_key(KeyCode::Char('c')));
-    vm.handle_key_with_minor_modes(mk_key(KeyCode::Char('h')));
-
-    assert_eq!(vm.search_matches(), &[0, 2, 3]);
-    assert_eq!(vm.selected(), Some(0), "should start at first match");
-
-    // Press '/' again to navigate forward
-    vm.handle_key_with_minor_modes(mk_key(KeyCode::Char('/')));
-    assert_eq!(vm.selected(), Some(2), "should move to second match");
-
-    // Press '/' again
-    vm.handle_key_with_minor_modes(mk_key(KeyCode::Char('/')));
-    assert_eq!(vm.selected(), Some(3), "should move to third match");
-
-    // Press '/' wraps around
-    vm.handle_key_with_minor_modes(mk_key(KeyCode::Char('/')));
-    assert_eq!(vm.selected(), Some(0), "should wrap to first match");
-
-    // Press '?' to navigate backward
-    vm.handle_key_with_minor_modes(mk_key(KeyCode::Char('?')));
-    assert_eq!(vm.selected(), Some(3), "should wrap back to last match");
-
-    // Press '?' again
-    vm.handle_key_with_minor_modes(mk_key(KeyCode::Char('?')));
-    assert_eq!(vm.selected(), Some(2), "should move backward");
-}
-
-/// Verifies Enter confirms search and keeps selection at current match.
-#[test]
-fn test_search_confirm_keeps_selection() {
-    let events = vec![
-        SessionEvent::Thought {
-            thought: "match one".into(),
-            reasoning: None,
-            ts: chrono::Utc::now(),
-        },
-        SessionEvent::Thought {
-            thought: "match two".into(),
-            reasoning: None,
-            ts: chrono::Utc::now(),
-        },
-    ];
-    let mut vm = vm_with_timeline_focus("search-confirm", events, 3);
-
-    // Enter search mode and search
-    vm.handle_key_with_minor_modes(mk_key(KeyCode::Char('/')));
-    vm.handle_key_with_minor_modes(mk_key(KeyCode::Char('m')));
-    vm.handle_key_with_minor_modes(mk_key(KeyCode::Char('a')));
-    vm.handle_key_with_minor_modes(mk_key(KeyCode::Char('t')));
-    vm.handle_key_with_minor_modes(mk_key(KeyCode::Char('c')));
-    vm.handle_key_with_minor_modes(mk_key(KeyCode::Char('h')));
-
-    // Navigate to second match
-    vm.handle_key_with_minor_modes(mk_key(KeyCode::Char('/')));
-    assert_eq!(vm.selected(), Some(1));
-
-    // Press Enter to confirm
-    let msg = vm.handle_key_with_minor_modes(mk_key(KeyCode::Enter));
-    assert_eq!(msg, Some(AgentSessionMsg::RedrawRequested));
-
-    // Search mode should be inactive
-    assert!(!vm.search_active());
-    // Selection should stay at the match
-    assert_eq!(vm.selected(), Some(1));
-    // Search state should be cleared
-    assert!(vm.search_query().is_none());
-    assert!(vm.search_matches().is_empty());
-}
-
-/// Verifies Esc cancels search and restores original scroll position.
-#[test]
-fn test_search_cancel_restores_position() {
-    let mut events = Vec::new();
-    for i in 0..10 {
-        events.push(SessionEvent::Thought {
-            thought: format!("row-{}", i),
+    // Push 5 events (fills to max_rows)
+    for i in 0..5 {
+        vm.handle_session_event(&SessionEvent::Thought {
+            thought: format!("thought-{i}"),
             reasoning: None,
             ts: chrono::Utc::now(),
         });
     }
-    let mut vm = vm_with_timeline_focus("search-cancel", events, 3);
 
-    // Scroll to middle and select a card
-    vm.handle_key_with_minor_modes(mk_key(KeyCode::Home));
-    vm.handle_key_with_minor_modes(mk_key(KeyCode::Down));
-    vm.handle_key_with_minor_modes(mk_key(KeyCode::Down));
-    let original_scroll = vm.scroll();
-    let original_selected = vm.selected();
+    // Scroll up to the top, disabling auto-follow
+    vm.scroll_up(100);
+    assert_eq!(vm.scroll(), 0);
 
-    // Enter search mode (saves position)
-    vm.handle_key_with_minor_modes(mk_key(KeyCode::Char('/')));
-    assert!(vm.search_active());
+    // Push 5 more events. This causes the oldest 5 to be trimmed, but scroll was 0 so
+    // it stays valid. The key check: visible_indices() must not be empty.
+    for i in 5..10 {
+        vm.handle_session_event(&SessionEvent::Thought {
+            thought: format!("thought-{i}"),
+            reasoning: None,
+            ts: chrono::Utc::now(),
+        });
+    }
 
-    // Type search that matches a different row
-    vm.handle_key_with_minor_modes(mk_key(KeyCode::Char('r')));
-    vm.handle_key_with_minor_modes(mk_key(KeyCode::Char('o')));
-    vm.handle_key_with_minor_modes(mk_key(KeyCode::Char('w')));
-    vm.handle_key_with_minor_modes(mk_key(KeyCode::Char('-')));
-    vm.handle_key_with_minor_modes(mk_key(KeyCode::Char('8')));
-
-    // Should have jumped to match
-    assert_eq!(vm.search_matches(), &[8]);
-    assert_eq!(vm.selected(), Some(8));
-    assert_ne!(vm.scroll(), original_scroll, "scroll should have changed");
-
-    // Press Esc to cancel
-    let msg = vm.handle_key_with_minor_modes(mk_key(KeyCode::Esc));
-    assert_eq!(msg, Some(AgentSessionMsg::RedrawRequested));
-
-    // Search mode should be inactive
-    assert!(!vm.search_active());
-    // Position should be restored
-    assert_eq!(vm.scroll(), original_scroll, "scroll should be restored");
-    assert_eq!(
-        vm.selected(),
-        original_selected,
-        "selection should be restored"
+    let visible = vm.visible_indices();
+    assert!(
+        !visible.is_empty(),
+        "visible_indices() must never be empty after trim; scroll={}, activity_len={}",
+        vm.scroll(),
+        vm.activity().len()
     );
-    // Search state should be cleared
-    assert!(vm.search_query().is_none());
-    assert!(vm.search_matches().is_empty());
 }
 
-/// Verifies is_search_match and is_current_search_match return correct values.
+/// Regression: scroll_down after activity shrinks must not produce an empty viewport.
+/// Simulates the scenario where a user's scroll position becomes stale.
 #[test]
-fn test_search_highlight_helpers() {
-    let events = vec![
-        SessionEvent::Thought {
-            thought: "match".into(),
+fn test_overscroll_visible_indices_always_populated() {
+    let mut vm = AgentSessionViewModel::new(
+        "visible-test".to_string(),
+        Vec::new(),
+        3, // viewport = 3 rows
+        test_settings(),
+        None,
+        Theme::default(),
+    );
+
+    // Push 10 events
+    for i in 0..10 {
+        vm.handle_session_event(&SessionEvent::Thought {
+            thought: format!("row-{i}"),
             reasoning: None,
             ts: chrono::Utc::now(),
-        },
-        SessionEvent::Thought {
-            thought: "other".into(),
+        });
+    }
+    assert_eq!(vm.activity().len(), 10);
+
+    // Manually set scroll to a high value (simulating stale state after resize or trim)
+    vm.scroll_up(100); // go to 0
+    vm.scroll_down(100); // should clamp to max_scroll = 10 - 3 = 7
+
+    let visible = vm.visible_indices();
+    assert!(
+        !visible.is_empty(),
+        "visible_indices() must return rows even after aggressive scroll_down"
+    );
+    assert_eq!(visible.len(), 3, "viewport should show exactly 3 rows");
+}
+
+/// Verifies that visible_indices defensively clamps even when scroll > max_scroll.
+#[test]
+fn test_visible_indices_defensive_clamp() {
+    let settings = {
+        let mut s = test_settings();
+        s.active_sessions_activity_rows = Some(3);
+        s
+    };
+    let mut vm = AgentSessionViewModel::new(
+        "defensive-clamp".to_string(),
+        Vec::new(),
+        3,
+        settings,
+        None,
+        Theme::default(),
+    );
+
+    // Push 3 rows, scroll to end
+    for i in 0..3 {
+        vm.handle_session_event(&SessionEvent::Thought {
+            thought: format!("t-{i}"),
             reasoning: None,
             ts: chrono::Utc::now(),
-        },
-        SessionEvent::Thought {
-            thought: "match again".into(),
+        });
+    }
+    vm.scroll_to_end();
+
+    // Now push 3 more events (triggers trim: first 3 removed, 3 new remain)
+    // scroll was at max for 3 items = 0, so it stays valid.
+    // But let's force a stale scenario by scrolling down first:
+    vm.scroll_down(100);
+
+    // Push events causing trim
+    for i in 3..6 {
+        vm.handle_session_event(&SessionEvent::Thought {
+            thought: format!("t-{i}"),
             reasoning: None,
             ts: chrono::Utc::now(),
-        },
-    ];
-    let mut vm = vm_with_timeline_focus("search-highlight", events, 4);
+        });
+    }
 
-    // Before search mode, nothing is highlighted
-    assert!(!vm.is_search_match(0));
-    assert!(!vm.is_current_search_match(0));
-
-    // Enter search mode and search
-    vm.handle_key_with_minor_modes(mk_key(KeyCode::Char('/')));
-    vm.handle_key_with_minor_modes(mk_key(KeyCode::Char('m')));
-    vm.handle_key_with_minor_modes(mk_key(KeyCode::Char('a')));
-    vm.handle_key_with_minor_modes(mk_key(KeyCode::Char('t')));
-    vm.handle_key_with_minor_modes(mk_key(KeyCode::Char('c')));
-    vm.handle_key_with_minor_modes(mk_key(KeyCode::Char('h')));
-
-    // Rows 0 and 2 should be matches
-    assert!(vm.is_search_match(0));
-    assert!(!vm.is_search_match(1));
-    assert!(vm.is_search_match(2));
-
-    // First match (0) should be current
-    assert!(vm.is_current_search_match(0));
-    assert!(!vm.is_current_search_match(2));
-
-    // Navigate to second match
-    vm.handle_key_with_minor_modes(mk_key(KeyCode::Char('/')));
-
-    // Now second match (2) should be current
-    assert!(!vm.is_current_search_match(0));
-    assert!(vm.is_current_search_match(2));
+    // visible_indices must be non-empty regardless of internal scroll state
+    let visible = vm.visible_indices();
+    assert!(
+        !visible.is_empty(),
+        "visible_indices must be non-empty after trim"
+    );
 }
