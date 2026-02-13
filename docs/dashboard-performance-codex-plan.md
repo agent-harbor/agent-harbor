@@ -18,7 +18,7 @@ This plan assumes current baseline and tooling in:
 ## Targets
 
 - Keep steady-state diff-frame render time under 0.35 ms at `160x40` with 4 cards.
-- Reduce steady-state allocations for 4 cards from ~396 to <= 300 allocs/frame.
+- Reduce steady-state allocations for 4 cards at `160x40` from ~396 to <= 220 allocs/frame (stretch: <= 180).
 - Eliminate known synchronous UI-thread stalls in autocomplete path.
 - Resolve or narrow `DS-147` (post-idle 10-20s input delay) to reproducible root cause and fix.
 - Establish end-to-end (tmux + terminal) responsiveness baselines and keep them regression-tested.
@@ -39,7 +39,7 @@ also depends on tmux/terminal IO and long-idle behavior. Use both:
 Baseline sources of truth:
 
 - Committed baselines live in `docs/TUI-Profiling-Results.md` (numbers + methodology pointer).
-- For future changes, treat the latest "Reprofile (Post-Rebase)" section as the baseline to beat.
+- For future changes, treat the latest "Reprofile" section as the baseline to beat.
 
 Cross-tool comparisons (Codex CLI / Claude Code) should be done using the _macro_ baselines,
 not Criterion numbers, since their architectures and rendering paths differ.
@@ -98,8 +98,9 @@ Verification:
 ## Phase 2: Cut Per-Frame Allocations in Rendering Path
 
 1. Cache rendered task-card text structures (`Text`/`Line`/`Span`) and rebuild only on mutations.
-2. Cache draft-card render fragments and invalidate only on draft state changes.
-3. Audit repeated short-lived string creation in card/filter/footer rendering and replace with cached or borrowed forms where safe.
+2. Prefer direct buffer writes for simple single-line regions (avoids `Text`/`Line` allocations).
+3. Cache draft-card render fragments and invalidate only on draft state changes.
+4. Audit repeated short-lived string creation in card/filter/footer rendering and replace with cached or borrowed forms where safe.
 
 Verification:
 

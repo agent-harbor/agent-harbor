@@ -4,11 +4,62 @@ Baseline profiling data captured on 2026-02-12 from the profiling infrastructure
 built in this branch. All benchmarks run in release mode on Linux x86_64.
 
 Additional measurements were captured on 2026-02-13 after rebasing this branch
-onto the latest `tui-linux-dashboard` changes. See "Reprofile (Post-Rebase)" below.
+onto the latest `tui-linux-dashboard` changes. See "Reprofile (Post-Rebase)" and
+"Reprofile (Direct-Draw Task Cards)" below.
 
 For methodology and how to reproduce, see [TUI-Profiling-Guide.md](TUI-Profiling-Guide.md).
 For the research that motivated this work, see
 [TUI-Rendering-Optimization-Research.md](TUI-Rendering-Optimization-Research.md).
+
+## Reprofile (Direct-Draw Task Cards) — 2026-02-13
+
+Rebased branch commit: `973b2258d` (direct-draw optimization).
+
+### Per-Frame Allocation Counts (Steady-State Diff Frames)
+
+From `just profile-tui-alloc`:
+
+<!-- markdownlint-disable MD060 -->
+
+| Config                       | Allocs |   Bytes |
+| ---------------------------- | -----: | ------: |
+| Empty (0 cards), 160x40      |    200 | 58.9 KB |
+| 1 card, 160x40               |    203 | 59.9 KB |
+| 4 cards, 160x40              |    210 | 62.2 KB |
+| 8 cards + 6 activity, 160x40 |    218 | 63.3 KB |
+| 4 cards, 188x45 (4K)         |    210 | 62.8 KB |
+| 4 cards, 80x24 (minimal)     |    217 | 44.8 KB |
+
+<!-- markdownlint-enable MD060 -->
+
+### Responsiveness (Event-to-Render Latency)
+
+From `just bench-tui -- event_to_render` at 160x40 with 4 cards:
+
+| Action              |             Median |
+| ------------------- | -----------------: |
+| Character input     | 263.5 µs (0.26 ms) |
+| Tab focus cycling   | 246.5 µs (0.25 ms) |
+| Scroll with 8 cards | 258.5 µs (0.26 ms) |
+
+### DHAT Summary (100 Frames, 160x40, 4 Cards)
+
+From `just profile-tui-heap`:
+
+- Total: 9,016,761 bytes in 24,559 blocks
+- Peak live: 1,259,307 bytes in 721 blocks
+- End residual: 41,096 bytes in 76 blocks
+
+### Differential Rendering (Frame 2+)
+
+From `just bench-tui -- multi_frame_diff` with 4 cards and 3 activity entries:
+
+| Viewport | Diff Frame (Median) |
+| -------- | ------------------: |
+| 80x24    |               66 µs |
+| 120x32   |              107 µs |
+| 160x40   |              160 µs |
+| 188x45   |              201 µs |
 
 ## Reprofile (Post-Rebase) — 2026-02-13
 
