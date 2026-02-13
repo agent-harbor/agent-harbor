@@ -59,6 +59,8 @@ members = [
   "crates/ah-fs-snapshots-git",
   "crates/ah-fs-snapshots-traits",
   "crates/ah-fs-snapshots-zfs",
+  # Hang diagnosis for anti-halting system
+  "crates/ah-hang-diag",
   "crates/ah-harness-containers",
   "crates/ah-harness-vm",
   "crates/ah-identity-provider",
@@ -222,6 +224,7 @@ ah-fs-snapshots-daemon = { path = "./crates/ah-fs-snapshots-daemon" }
 ah-fs-snapshots-git = { path = "./crates/ah-fs-snapshots-git" }
 ah-fs-snapshots-traits = { path = "./crates/ah-fs-snapshots-traits" }
 ah-fs-snapshots-zfs = { path = "./crates/ah-fs-snapshots-zfs" }
+ah-hang-diag = { path = "./crates/ah-hang-diag" }
 ah-harness-local = { path = "./tests/fleet-connectivity-harness-local" }
 ah-harness-vm = { path = "./crates/ah-harness-vm" }
 ah-identity-provider = { path = "./crates/ah-identity-provider" }

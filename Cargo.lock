@@ -1222,6 +1222,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-hang-diag"
+version = "0.1.0"
+dependencies = [
+ "ah-proc-inspect",
+ "regex",
+ "serde",
+ "serde_json",
+ "thiserror 1.0.69",
+]
+
+[[package]]
 name = "ah-harness-containers"
 version = "0.2.0"
 dependencies = [
