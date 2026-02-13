@@ -26,5 +26,5 @@ expression: snapshot
 ║  │ ╭─────────┬───────────╮                             ╭──────┬───────────╮ │  ║
 ║  ╰─┤ ⚔ ARENA │ 🤖  AGENTS ├─────────────────────────────┤ ⏎ GO │ ≡ OPTIONS ├─╯  ║
 ║    ╰─────────┴───────────╯                             ╰──────┴───────────╯    ║
-║  Alt+↑↓ Select Card   Ctrl+↑↓ Fork                 Target: main   Context: 80% ║
+║  F1 Dashboard   Alt+↑↓ Select Card   Ctrl+↑↓ Fork  Target: main   Context: 80% ║
 ╚════════════════════════════════════════════════════════════════════════════════╝

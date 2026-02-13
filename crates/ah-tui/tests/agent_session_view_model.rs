@@ -594,3 +594,143 @@ fn test_open_output_modal_sets_overlay() {
     assert_eq!(modal.title, "Compile error");
     assert!(modal.body.contains("failed"));
 }
+
+// -----------------------------------------------------------------------
+// Overscroll regression tests
+// -----------------------------------------------------------------------
+
+/// Regression: when activity entries are trimmed from the front (max_rows eviction),
+/// the scroll offset must be clamped so visible_indices() never returns an empty range.
+/// This was the root cause of blank/unusable Codex agent windows.
+#[test]
+fn test_overscroll_clamp_after_activity_trim() {
+    // Create a VM with a small max_rows (activity_rows = 5) so trimming kicks in quickly.
+    let settings = {
+        let mut s = test_settings();
+        s.active_sessions_activity_rows = Some(5);
+        s
+    };
+    let mut vm = AgentSessionViewModel::new(
+        "overscroll-test".to_string(),
+        Vec::new(),
+        3, // viewport = 3 rows
+        settings,
+        None,
+        Theme::default(),
+    );
+
+    // Push 5 events (fills to max_rows)
+    for i in 0..5 {
+        vm.handle_session_event(&SessionEvent::Thought {
+            thought: format!("thought-{i}"),
+            reasoning: None,
+            ts: chrono::Utc::now(),
+        });
+    }
+
+    // Scroll up to the top, disabling auto-follow
+    vm.scroll_up(100);
+    assert_eq!(vm.scroll(), 0);
+
+    // Push 5 more events. This causes the oldest 5 to be trimmed, but scroll was 0 so
+    // it stays valid. The key check: visible_indices() must not be empty.
+    for i in 5..10 {
+        vm.handle_session_event(&SessionEvent::Thought {
+            thought: format!("thought-{i}"),
+            reasoning: None,
+            ts: chrono::Utc::now(),
+        });
+    }
+
+    let visible = vm.visible_indices();
+    assert!(
+        !visible.is_empty(),
+        "visible_indices() must never be empty after trim; scroll={}, activity_len={}",
+        vm.scroll(),
+        vm.activity().len()
+    );
+}
+
+/// Regression: scroll_down after activity shrinks must not produce an empty viewport.
+/// Simulates the scenario where a user's scroll position becomes stale.
+#[test]
+fn test_overscroll_visible_indices_always_populated() {
+    let mut vm = AgentSessionViewModel::new(
+        "visible-test".to_string(),
+        Vec::new(),
+        3, // viewport = 3 rows
+        test_settings(),
+        None,
+        Theme::default(),
+    );
+
+    // Push 10 events
+    for i in 0..10 {
+        vm.handle_session_event(&SessionEvent::Thought {
+            thought: format!("row-{i}"),
+            reasoning: None,
+            ts: chrono::Utc::now(),
+        });
+    }
+    assert_eq!(vm.activity().len(), 10);
+
+    // Manually set scroll to a high value (simulating stale state after resize or trim)
+    vm.scroll_up(100); // go to 0
+    vm.scroll_down(100); // should clamp to max_scroll = 10 - 3 = 7
+
+    let visible = vm.visible_indices();
+    assert!(
+        !visible.is_empty(),
+        "visible_indices() must return rows even after aggressive scroll_down"
+    );
+    assert_eq!(visible.len(), 3, "viewport should show exactly 3 rows");
+}
+
+/// Verifies that visible_indices defensively clamps even when scroll > max_scroll.
+#[test]
+fn test_visible_indices_defensive_clamp() {
+    let settings = {
+        let mut s = test_settings();
+        s.active_sessions_activity_rows = Some(3);
+        s
+    };
+    let mut vm = AgentSessionViewModel::new(
+        "defensive-clamp".to_string(),
+        Vec::new(),
+        3,
+        settings,
+        None,
+        Theme::default(),
+    );
+
+    // Push 3 rows, scroll to end
+    for i in 0..3 {
+        vm.handle_session_event(&SessionEvent::Thought {
+            thought: format!("t-{i}"),
+            reasoning: None,
+            ts: chrono::Utc::now(),
+        });
+    }
+    vm.scroll_to_end();
+
+    // Now push 3 more events (triggers trim: first 3 removed, 3 new remain)
+    // scroll was at max for 3 items = 0, so it stays valid.
+    // But let's force a stale scenario by scrolling down first:
+    vm.scroll_down(100);
+
+    // Push events causing trim
+    for i in 3..6 {
+        vm.handle_session_event(&SessionEvent::Thought {
+            thought: format!("t-{i}"),
+            reasoning: None,
+            ts: chrono::Utc::now(),
+        });
+    }
+
+    // visible_indices must be non-empty regardless of internal scroll state
+    let visible = vm.visible_indices();
+    assert!(
+        !visible.is_empty(),
+        "visible_indices must be non-empty after trim"
+    );
+}

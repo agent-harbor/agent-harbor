@@ -190,6 +190,10 @@ impl AgentSessionViewModel {
     /// Process a raw SessionEvent (from ACP/SSE) and update the view model.
     pub fn handle_session_event(&mut self, event: &SessionEvent) -> bool {
         if process_activity_event(&mut self.activity, event, self.settings.activity_rows()) {
+            // Activity entries may have been trimmed from the front (eviction of
+            // old rows when the max-rows limit is exceeded). Clamp the scroll
+            // offset so it never points past the end of the list.
+            self.clamp_scroll();
             if self.auto_follow {
                 self.scroll_to_end();
                 // If we are auto-following, keep the selection at the end if it was there
@@ -209,6 +213,7 @@ impl AgentSessionViewModel {
     }
 
     pub fn scroll_down(&mut self, delta: usize) {
+        self.clamp_scroll();
         let max_scroll = self.activity.len().saturating_sub(self.viewport_rows);
         self.scroll = (self.scroll + delta).min(max_scroll);
         if self.scroll == max_scroll {
@@ -219,6 +224,20 @@ impl AgentSessionViewModel {
     pub fn scroll_to_end(&mut self) {
         self.scroll = self.activity.len().saturating_sub(self.viewport_rows);
         self.auto_follow = true;
+    }
+
+    /// Clamp the scroll offset so it never exceeds the maximum valid position.
+    ///
+    /// Activity entries can shrink when old rows are evicted (see
+    /// `process_activity_event` trimming) or when the viewport is resized.
+    /// Without clamping the scroll offset becomes stale, `visible_indices()`
+    /// returns an empty range, and the viewport goes blank (the "overscroll"
+    /// bug observed in Codex sessions).
+    fn clamp_scroll(&mut self) {
+        let max_scroll = self.activity.len().saturating_sub(self.viewport_rows);
+        if self.scroll > max_scroll {
+            self.scroll = max_scroll;
+        }
     }
 
     pub fn set_fork_index(&mut self, idx: Option<usize>) {
@@ -255,8 +274,11 @@ impl AgentSessionViewModel {
     }
 
     pub fn visible_indices(&self) -> Vec<usize> {
-        let end = (self.scroll + self.viewport_rows).min(self.activity.len());
-        (self.scroll..end).collect()
+        // Defensively clamp scroll to avoid empty ranges when activity shrank.
+        let max_scroll = self.activity.len().saturating_sub(self.viewport_rows);
+        let scroll = self.scroll.min(max_scroll);
+        let end = (scroll + self.viewport_rows).min(self.activity.len());
+        (scroll..end).collect()
     }
 
     pub fn visible_rows(&self) -> impl Iterator<Item = &AgentActivityRow> {

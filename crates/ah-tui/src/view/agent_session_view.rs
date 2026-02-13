@@ -1214,7 +1214,7 @@ pub fn render_agent_session(
     // Footer with left/right segments
     let footer_area = layout[4];
     let footer_width = footer_area.width as usize;
-    let left_text = "Alt+↑↓ Select Card   Ctrl+↑↓ Fork";
+    let left_text = "F1 Dashboard   Alt+↑↓ Select Card   Ctrl+↑↓ Fork";
     let context_pct = vm.context_percent();
     let right_text = format!("Target: main   Context: {context_pct}%");
     let left_width = width_of(left_text);
