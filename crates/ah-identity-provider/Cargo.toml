@@ -1,0 +1,33 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-identity-provider"
+description = "Identity provider trait and implementations for mTLS authentication"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+anyhow = { workspace = true }
+async-trait = { workspace = true }
+rustls = { version = "0.23", features = ["std", "tls12", "aws-lc-rs"] }
+rustls-pemfile = "2.1"
+tracing = { workspace = true }
+x509-parser = "0.16"
+
+[dev-dependencies]
+quinn = { version = "0.11", default-features = false, features = [
+  "rustls",
+  "runtime-tokio",
+] }
+rcgen = "0.13"
+tempfile = { workspace = true }
+tokio = { workspace = true, features = [
+  "rt-multi-thread",
+  "macros",
+  "time",
+  "net",
+] }

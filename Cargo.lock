@@ -1245,6 +1245,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-identity-provider"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "quinn",
+ "rcgen",
+ "rustls 0.23.36",
+ "rustls-pemfile 2.2.0",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "x509-parser",
+]
+
+[[package]]
 name = "ah-ipc"
 version = "0.2.0"
 dependencies = [
