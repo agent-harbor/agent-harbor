@@ -1,0 +1,205 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Scenario: leader_sync_fence
+#
+# Purpose: Test the leader execution flow with sync-fence for multi-OS testing.
+#
+# This scenario validates the complete leader execution protocol:
+# 1. Leader receives scenario via REST API
+# 2. Leader creates files in workspace
+# 3. Leader triggers sync-fence (Mutagen flush)
+# 4. Files propagate to all followers
+# 5. Leader executes `ah agent followers run`
+#
+# References:
+# - Multi-OS Testing spec: specs/Public/Multi-OS-Testing.status.md (M13.2)
+# - Fleet orchestrator: crates/ah-fleet-orchestrator/
+
+name: leader_sync_fence
+description: 'Leader execution flow with sync-fence for multi-OS testing'
+
+# Fleet shape requirements for this scenario
+fleet:
+  shape:
+    linux: [1, 2] # 1-2 Linux hosts
+    macos: [1, 1] # Exactly 1 macOS host
+  leader_os: linux # Leader must be Linux
+
+# Initial prompt to trigger the scenario
+initialPrompt: |
+  Create a cross-platform test project that validates the sync-fence mechanism.
+  The project should include platform-specific files that need to be synced
+  to followers before execution.
+
+# Files to create in the workspace (leader creates these)
+workspace:
+  files:
+    # Main project file
+    - path: 'Cargo.toml'
+      content: |
+        [package]
+        name = "sync-fence-test"
+        version = "0.1.0"
+        edition = "2021"
+
+        [dependencies]
+
+    # Source files
+    - path: 'src/main.rs'
+      content: |
+        use std::env;
+
+        fn main() {
+            let os = env::consts::OS;
+            println!("Running on: {}", os);
+
+            // Verify sync marker exists (created by leader)
+            let marker = std::fs::read_to_string(".sync_marker")
+                .expect("sync marker should exist");
+            println!("Sync marker: {}", marker);
+        }
+
+    # Sync marker file - this file's presence on followers verifies sync-fence worked
+    - path: '.sync_marker'
+      content: |
+        sync_fence_test_marker
+        created_by: leader
+        timestamp: ${TIMESTAMP}
+
+    # Platform-specific test files
+    - path: 'tests/platform_test.rs'
+      content: |
+        #[test]
+        fn test_platform_detection() {
+            let os = std::env::consts::OS;
+            assert!(
+                os == "linux" || os == "macos" || os == "windows",
+                "Unexpected OS: {}", os
+            );
+        }
+
+        #[test]
+        fn test_sync_marker_exists() {
+            assert!(
+                std::path::Path::new(".sync_marker").exists(),
+                "Sync marker should exist after sync-fence"
+            );
+        }
+
+# Timeline of leader execution events
+timeline:
+  # Phase 1: Leader receives scenario
+  - event: scenario_received
+    description: 'Leader receives scenario from REST API'
+    assertions:
+      - scenario_name_matches: 'leader_sync_fence'
+
+  # Phase 2: Leader creates files
+  - event: files_created
+    description: 'Leader creates workspace files'
+    assertions:
+      - files_exist:
+          - 'Cargo.toml'
+          - 'src/main.rs'
+          - '.sync_marker'
+          - 'tests/platform_test.rs'
+
+  # Phase 3: Sync-fence triggered
+  - event: sync_fence_started
+    description: 'Leader triggers sync-fence (Mutagen flush)'
+    timeout: 30s
+    assertions:
+      - event_type_is: 'fenceStarted'
+
+  # Phase 4: Sync-fence completes
+  - event: sync_fence_completed
+    description: 'Sync-fence completes, files propagated to followers'
+    assertions:
+      - event_type_is: 'fenceResult'
+      - all_followers_synced: true
+
+  # Phase 5: Followers run triggered
+  - event: followers_run_started
+    description: "Leader executes 'ah agent followers run'"
+    command: "ah agent followers run --command 'cargo test'"
+    assertions:
+      - command_executed: true
+
+  # Phase 6: Results collected
+  - event: execution_completed
+    description: 'All followers complete execution'
+    assertions:
+      - all_followers_completed: true
+
+# Expected SSE events from REST API
+expected_events:
+  - type: 'fenceStarted'
+    fields:
+      snapshot_id: '*' # Any snapshot ID
+
+  - type: 'fenceResult'
+    fields:
+      success: true
+      followers:
+        - name: 'linux-*'
+          synced: true
+        - name: 'macos-*'
+          synced: true
+
+  - type: 'hostStarted'
+    repeat_for_each: follower
+    fields:
+      host: '*'
+
+  - type: 'hostExited'
+    repeat_for_each: follower
+    fields:
+      host: '*'
+      exit_code: 0
+
+  - type: 'summary'
+    fields:
+      passed: ['*']
+      failed: []
+
+# Verification criteria
+verify:
+  # Sync-fence propagation
+  sync_fence:
+    - description: 'Files propagated to all followers'
+      check: all_followers_have_files
+      files:
+        - '.sync_marker'
+        - 'Cargo.toml'
+        - 'src/main.rs'
+
+    - description: 'Sync marker content correct'
+      check: file_content_matches
+      file: '.sync_marker'
+      contains: 'sync_fence_test_marker'
+
+  # Follower execution
+  followers:
+    - description: 'All followers executed successfully'
+      check: all_exit_codes_zero
+
+    - description: 'Platform test passed on all followers'
+      check: test_output_contains
+      pattern: 'test_platform_detection ... ok'
+
+# Expected outcome
+expect:
+  exitCode: 0
+  success: true
+  artifacts:
+    - type: 'sync_marker'
+      path: '.sync_marker'
+    - type: 'test_results'
+      pattern: 'target/test-results-*'
+
+# Cleanup instructions (optional)
+cleanup:
+  remove_files:
+    - '.sync_marker'
+    - 'target/'

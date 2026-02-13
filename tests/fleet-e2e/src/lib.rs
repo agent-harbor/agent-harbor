@@ -63,8 +63,10 @@ mod event_collector;
 mod event_matcher;
 mod handles;
 mod isolation;
+pub mod leader_execution;
 mod mock_executor;
 mod orchestrator;
+pub mod sync_fence;
 
 // Re-export public API
 pub use config::{ExecutionMode, ExecutorConfig, FleetShape, FleetTestConfig, PortConfig};
@@ -74,6 +76,17 @@ pub use handles::{AccessPointHandle, ExecutorHandle};
 pub use isolation::{TempDirHandle, allocate_port, allocate_ports, create_temp_dir};
 pub use mock_executor::{MockScenarioExecutor, ScenarioCommand, ScenarioResponse};
 pub use orchestrator::FleetTestOrchestrator;
+
+// Re-export sync-fence and leader execution types
+pub use leader_execution::{
+    ExpectedOutcome, FollowerResult, FollowersRunResult, LeaderExecutionContext,
+    LeaderExecutionResult, LeaderExecutionState, LeaderExecutionTestBuilder, LeaderScenario,
+    ScenarioFile, SyncFenceBehavior,
+};
+pub use sync_fence::{
+    ExpectedFile, FileValidationError, FollowerSyncStatus, MockSyncFenceProvider, SyncBehavior,
+    SyncEvent, SyncFenceError, SyncFenceResult, SyncFenceValidator,
+};
 
 /// Environment variable to enable fleet E2E tests.
 pub const ENV_FLEET_E2E_TESTS: &str = "AH_FLEET_E2E_TESTS";
