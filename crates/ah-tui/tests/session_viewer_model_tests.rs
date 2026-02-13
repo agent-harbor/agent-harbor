@@ -1542,3 +1542,294 @@ fn manually_drop_terminal_does_not_panic() {
     )
     .unwrap();
 }
+
+// ---------------------------------------------------------------------------
+// Auto-follow re-engagement tests (Codex overscroll regression)
+//
+// Codex (Ink-based TUI) does frequent full-screen redraws that are captured
+// as virtual frame scrollback. When the user accidentally scrolls up a few
+// lines (e.g. mouse wheel via tmux WheelUpPane → Ctrl+Up), auto_follow is
+// disabled. Subsequent frame captures rapidly grow total_rows while
+// scroll_offset stays fixed, making the view drift far from the bottom.
+//
+// The fix: update_row_metadata_with_autofollow() detects when content has
+// grown and the user was near the bottom, re-engaging auto_follow.
+// ---------------------------------------------------------------------------
+
+/// Helper: call the real auto-follow logic used by the event loop.
+fn call_autofollow(view_model: &mut SessionViewerViewModel) {
+    use ah_tui::ViewerConfig;
+    use ah_tui::view_model::session_viewer_model::GutterConfig;
+    let config = ViewerConfig {
+        terminal_cols: view_model.terminal_cols,
+        terminal_rows: view_model.terminal_rows,
+        scrollback: 100_000,
+        gutter: GutterConfig::default(),
+        is_replay_mode: false,
+    };
+    ah_tui::viewer::update_row_metadata_with_autofollow(view_model, &config);
+}
+
+/// Create a view model pre-loaded with Codex-like cursor-addressed content.
+/// Returns the view model with auto_follow=true and multiple frames of
+/// virtual scrollback, ready for scroll testing.
+fn create_codex_style_view_model(
+    terminal_width: u16,
+    terminal_height: u16,
+    num_initial_frames: usize,
+) -> SessionViewerViewModel {
+    let mut vm = create_test_view_model(terminal_width, terminal_height, 100_000);
+
+    // Write initial cursor-addressed content (first frame, no scrollback yet)
+    {
+        let mut ts = vm.recording_terminal_state.borrow_mut();
+        // Fill the screen with cursor-addressed content (no newlines, uses cursor positioning)
+        let mut content = String::new();
+        content.push_str("\x1b[H"); // cursor home
+        for row in 0..terminal_height {
+            content.push_str(&format!("\x1b[{};1HInitial frame row {:3}  ", row + 1, row));
+        }
+        ts.process_data(content.as_bytes());
+    }
+
+    // Write additional frames, each capturing the previous into scrollback
+    for i in 0..num_initial_frames {
+        let mut content = String::new();
+        content.push_str("\x1b[H"); // frame boundary
+        for row in 0..terminal_height {
+            content.push_str(&format!(
+                "\x1b[{};1HFrame {:3} row {:3}       ",
+                row + 1,
+                i,
+                row
+            ));
+        }
+        {
+            let mut ts = vm.recording_terminal_state.borrow_mut();
+            ts.process_data(content.as_bytes());
+        }
+        call_autofollow(&mut vm);
+    }
+
+    vm
+}
+
+#[test]
+fn auto_follow_reengages_after_small_scroll_up_and_content_growth() {
+    use std::io::Write;
+    let log_path = "/tmp/ah-test-auto-follow-reengages-small-scroll.log";
+    let mut log = std::fs::File::create(log_path).unwrap();
+    writeln!(
+        log,
+        "=== auto_follow_reengages_after_small_scroll_up_and_content_growth ==="
+    )
+    .unwrap();
+
+    // Create a Codex-style view model with 5 initial frames of virtual scrollback
+    let mut vm = create_codex_style_view_model(80, 24, 5);
+
+    assert!(vm.auto_follow, "Should be auto_following after setup");
+    let total_before = vm.total_rows();
+    writeln!(log, "total_rows after setup: {}", total_before).unwrap();
+    assert!(
+        total_before > vm.display_rows() as usize,
+        "Should have enough content to scroll (total={}, viewport={})",
+        total_before,
+        vm.display_rows()
+    );
+
+    // Simulate mouse wheel scroll up (3 lines, matching Ctrl+Up behavior)
+    let _ = vm.update(SessionViewerMsg::Key(key_event(
+        KeyCode::Up,
+        KeyModifiers::CONTROL,
+    )));
+    assert!(
+        !vm.auto_follow,
+        "auto_follow should be disabled after Ctrl+Up scroll"
+    );
+    let scroll_after_up = vm.scroll_offset.as_usize();
+    writeln!(log, "scroll_offset after Ctrl+Up: {}", scroll_after_up).unwrap();
+
+    // Call autofollow with same total — should NOT re-engage (no content growth)
+    call_autofollow(&mut vm);
+    assert!(
+        !vm.auto_follow,
+        "auto_follow should stay disabled when content hasn't grown"
+    );
+
+    // Simulate another Codex frame (triggers capture_frame_to_scrollback, growing total)
+    {
+        let mut content = String::new();
+        content.push_str("\x1b[H"); // frame boundary
+        for row in 0..24u16 {
+            content.push_str(&format!("\x1b[{};1HNew frame row {:3}      ", row + 1, row));
+        }
+        let mut ts = vm.recording_terminal_state.borrow_mut();
+        ts.process_data(content.as_bytes());
+    }
+
+    let total_after_frame = vm.total_rows();
+    writeln!(log, "total_rows after new frame: {}", total_after_frame).unwrap();
+    assert!(
+        total_after_frame > total_before,
+        "Content should have grown from frame capture"
+    );
+
+    // Call autofollow — should re-engage because user was near bottom
+    call_autofollow(&mut vm);
+    assert!(
+        vm.auto_follow,
+        "auto_follow should re-engage after content growth when user was near bottom"
+    );
+    writeln!(
+        log,
+        "scroll_offset after re-engage: {}",
+        vm.scroll_offset.as_usize()
+    )
+    .unwrap();
+
+    // Verify we're at the bottom
+    let viewport = vm.display_rows() as usize;
+    assert_eq!(
+        vm.scroll_offset.as_usize() + viewport,
+        vm.total_rows(),
+        "Should be scrolled to the very bottom after re-engaging auto_follow"
+    );
+
+    writeln!(log, "PASS").unwrap();
+}
+
+#[test]
+fn auto_follow_stays_disabled_after_page_up_and_content_growth() {
+    use std::io::Write;
+    let log_path = "/tmp/ah-test-auto-follow-page-up-stays-disabled.log";
+    let mut log = std::fs::File::create(log_path).unwrap();
+    writeln!(
+        log,
+        "=== auto_follow_stays_disabled_after_page_up_and_content_growth ==="
+    )
+    .unwrap();
+
+    // Create a Codex-style view model with 5 initial frames
+    let mut vm = create_codex_style_view_model(80, 24, 5);
+
+    assert!(vm.auto_follow);
+    let total_before = vm.total_rows();
+    writeln!(log, "total_rows after setup: {}", total_before).unwrap();
+
+    // Press Page Up — moves viewport_height (~23) lines up
+    let _ = vm.update(SessionViewerMsg::Key(key_event(
+        KeyCode::PageUp,
+        KeyModifiers::NONE,
+    )));
+    assert!(
+        !vm.auto_follow,
+        "auto_follow should be disabled after Page Up"
+    );
+    let scroll_after_pageup = vm.scroll_offset.as_usize();
+    writeln!(log, "scroll_offset after PageUp: {}", scroll_after_pageup).unwrap();
+
+    // Simulate content growth (new Codex frame)
+    {
+        let mut content = String::new();
+        content.push_str("\x1b[H");
+        for row in 0..24u16 {
+            content.push_str(&format!(
+                "\x1b[{};1HPost-PageUp frame row {:3}",
+                row + 1,
+                row
+            ));
+        }
+        let mut ts = vm.recording_terminal_state.borrow_mut();
+        ts.process_data(content.as_bytes());
+    }
+
+    let total_after = vm.total_rows();
+    assert!(total_after > total_before, "Content should have grown");
+    writeln!(log, "total_rows after frame: {}", total_after).unwrap();
+
+    // Call autofollow — should NOT re-engage because Page Up moved far from bottom
+    call_autofollow(&mut vm);
+    assert!(
+        !vm.auto_follow,
+        "auto_follow should stay disabled after Page Up even when content grows"
+    );
+    assert_eq!(
+        vm.scroll_offset.as_usize(),
+        scroll_after_pageup,
+        "scroll_offset should not change when auto_follow stays disabled"
+    );
+
+    writeln!(log, "PASS").unwrap();
+}
+
+#[test]
+fn auto_follow_reengages_prevents_codex_drift() {
+    use std::io::Write;
+    let log_path = "/tmp/ah-test-auto-follow-codex-drift.log";
+    let mut log = std::fs::File::create(log_path).unwrap();
+    writeln!(log, "=== auto_follow_reengages_prevents_codex_drift ===").unwrap();
+
+    // Create a Codex-style view model with 5 initial frames (48-row terminal)
+    let mut vm = create_codex_style_view_model(80, 48, 5);
+    assert!(vm.auto_follow);
+
+    let total_before_scroll = vm.total_rows();
+    writeln!(log, "total_rows before scroll: {}", total_before_scroll).unwrap();
+
+    // Simulate accidental mouse wheel scroll (single notch = 3 lines)
+    let _ = vm.update(SessionViewerMsg::Key(key_event(
+        KeyCode::Up,
+        KeyModifiers::CONTROL,
+    )));
+    assert!(!vm.auto_follow);
+
+    // Simulate multiple Codex redraws (each adds frame scrollback)
+    for i in 0..10 {
+        {
+            let mut content = String::new();
+            content.push_str("\x1b[H");
+            for row in 0..48u16 {
+                content.push_str(&format!(
+                    "\x1b[{};1HDrift test frame {:3} row {:3}  ",
+                    row + 1,
+                    i,
+                    row
+                ));
+            }
+            let mut ts = vm.recording_terminal_state.borrow_mut();
+            ts.process_data(content.as_bytes());
+        }
+        call_autofollow(&mut vm);
+
+        // After the first content growth, auto_follow should be re-engaged
+        if i == 0 {
+            assert!(
+                vm.auto_follow,
+                "auto_follow should re-engage on first content growth after small scroll"
+            );
+        }
+    }
+
+    // After all frames, we should be at the bottom
+    let viewport = vm.display_rows() as usize;
+    let total_after = vm.total_rows();
+    assert!(
+        total_after > total_before_scroll,
+        "Total rows should have grown from frame captures"
+    );
+    assert_eq!(
+        vm.scroll_offset.as_usize() + viewport,
+        total_after,
+        "Should track the bottom through multiple frame captures"
+    );
+
+    writeln!(
+        log,
+        "total_rows after 10 frames: {} (grew by {})",
+        total_after,
+        total_after - total_before_scroll
+    )
+    .unwrap();
+    writeln!(log, "PASS").unwrap();
+}

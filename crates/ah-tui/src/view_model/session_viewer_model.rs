@@ -256,6 +256,13 @@ pub struct SessionViewerViewModel {
     pub scroll_offset: LineIndex,
     pub auto_follow: bool,
 
+    /// Tracks `total_rows()` from the previous render cycle. Used to detect when
+    /// content has grown (e.g. Codex frame captures adding to virtual scrollback).
+    /// When content grows and the user was near the bottom when they last scrolled
+    /// up, auto_follow is re-engaged to prevent the view from drifting far away
+    /// from the bottom due to rapid frame scrollback accumulation.
+    pub(crate) prev_total_rows: usize,
+
     /// Session mode: live recording or session review
     pub session_mode: SessionViewerMode,
 
@@ -317,6 +324,7 @@ impl SessionViewerViewModel {
             exit_requested: false,
             scroll_offset: LineIndex(0),
             auto_follow: true,
+            prev_total_rows: 0,
             session_mode,
             task_entry_visible,
             search_state: None,
