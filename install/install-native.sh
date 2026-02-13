@@ -62,6 +62,14 @@ install_apt() {
   local SUDO
   SUDO=$(maybe_sudo)
 
+  # Check if gpg is available when needed
+  if [[ "$SKIP_GPG_CHECK" != "true" ]] && ! has_cmd gpg; then
+    warn "gpg command not found - required for GPG key verification"
+    warn "Install gpg with: apt-get install gnupg"
+    warn "Or set SKIP_GPG_CHECK=true to skip GPG verification (not recommended)"
+    return 1
+  fi
+
   # Build command preview for confirmation
   local commands=""
   if [[ "$SKIP_GPG_CHECK" != "true" ]]; then
@@ -86,18 +94,31 @@ apt-get install -y ${PACKAGE_VARIANT}"
     info "Adding GPG key..."
     ensure_privileges
     mkdir -p /etc/apt/keyrings
-    fetch "${APT_REPO_URL}/gpg-key.asc" | ${SUDO} gpg --dearmor >/etc/apt/keyrings/agent-harbor.gpg
+    if ! fetch "${APT_REPO_URL}/gpg-key.asc" 2>/dev/null | ${SUDO} gpg --dearmor >/etc/apt/keyrings/agent-harbor.gpg; then
+      warn "Failed to fetch or install GPG key from ${APT_REPO_URL}"
+      warn "Repository may not exist yet, or there may be a network issue"
+      return 1
+    fi
     local apt_options="[signed-by=/etc/apt/keyrings/agent-harbor.gpg]"
   fi
 
   info "Adding APT repository..."
-  echo "deb ${apt_options} ${APT_REPO_URL} stable main" | ${SUDO} tee /etc/apt/sources.list.d/agent-harbor.list >/dev/null
+  if ! echo "deb ${apt_options} ${APT_REPO_URL} stable main" | ${SUDO} tee /etc/apt/sources.list.d/agent-harbor.list >/dev/null; then
+    warn "Failed to add APT repository"
+    return 1
+  fi
 
   info "Updating package lists..."
-  ${SUDO} apt-get update -qq
+  if ! ${SUDO} apt-get update -qq; then
+    warn "Failed to update package lists - repository may be unavailable"
+    return 1
+  fi
 
   info "Installing ${PACKAGE_VARIANT}..."
-  ${SUDO} apt-get install -y "$PACKAGE_VARIANT"
+  if ! ${SUDO} apt-get install -y "$PACKAGE_VARIANT"; then
+    warn "Failed to install ${PACKAGE_VARIANT}"
+    return 1
+  fi
 }
 
 # Install using DNF (Fedora)

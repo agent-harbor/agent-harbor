@@ -202,10 +202,12 @@ try_nix_install() {
     fi
   fi
 
+  info "Nix installation completed successfully"
   return 0
 }
 
 # Try to install via native package manager
+# Returns 0 on success, 1 on failure
 try_native_install() {
   info "Attempting native package installation..."
 
@@ -217,7 +219,13 @@ try_native_install() {
 
   # Run native install
   debug "Running native install script: ${SCRIPT_DIR}/install-native.sh"
-  PACKAGE_VARIANT="$PACKAGE_VARIANT" VERBOSE="$VERBOSE" "${SCRIPT_DIR}/install-native.sh"
+  if ! PACKAGE_VARIANT="$PACKAGE_VARIANT" VERBOSE="$VERBOSE" "${SCRIPT_DIR}/install-native.sh"; then
+    warn "Native installation script failed"
+    return 1
+  fi
+
+  info "Native installation completed successfully"
+  return 0
 }
 
 # Auto-detect best installation method
