@@ -870,7 +870,12 @@ Does not discover new repositories (use `ah repo scan` for that).
 
 #### ah repo branch
 
-The `ah repo branch` command group provides comprehensive branch management capabilities for repositories in the catalog. All subcommands support the `-C/--directory` option to specify a repository by path, name, or ID from the catalog.
+The `ah repo branch` command group provides branch viewing capabilities for repositories in the catalog. All subcommands support the `-C/--directory` option to specify a repository by path, name, or ID from the catalog.
+
+> **Note**: For branch creation and deletion, use native VCS commands:
+>
+> - Create: `git branch <name>` or `git checkout -b <name>`
+> - Delete: `git branch -d <name>` or `git branch -D <name>` (force)
 
 ##### ah repo branch list
 
@@ -927,55 +932,6 @@ EXAMPLES
   ah repo branch show
   ah repo branch show main
   ah repo branch show feature/auth --json
-```
-
-##### ah repo branch create
-
-```text
-ah repo branch create <NAME> [OPTIONS]
-
-DESCRIPTION
-  Create a new branch. Validates the branch name against VCS rules and checks
-  for protected branch patterns.
-
-OPTIONS
-  -C, --directory <PATH|NAME|ID>  Repository path, catalog name, or ID (default: current directory)
-  --from <REF>                    Base branch or commit to create from (default: current branch)
-  -c, --checkout                  Checkout the new branch after creation
-  --json                          Output as JSON for automation
-
-ARGUMENTS
-  NAME                            Name of the new branch
-
-EXAMPLES
-  ah repo branch create feature/new-ui
-  ah repo branch create hotfix/bug-123 --from main --checkout
-  ah repo branch create experiment --from v1.2.0
-```
-
-##### ah repo branch delete
-
-```text
-ah repo branch delete <BRANCH>... [OPTIONS]
-
-DESCRIPTION
-  Delete one or more branches. Prompts for confirmation unless --yes is specified.
-  Protected branches require --force to delete.
-
-OPTIONS
-  -C, --directory <PATH|NAME|ID>  Repository path, catalog name, or ID (default: current directory)
-  -f, --force                     Force deletion even if the branch has unmerged changes
-  --remote                        Also delete the remote branch (requires push access)
-  -y, --yes                       Skip confirmation prompt
-  --json                          Output as JSON for automation
-
-ARGUMENTS
-  BRANCH                          Branch name(s) to delete (can specify multiple)
-
-EXAMPLES
-  ah repo branch delete old-feature
-  ah repo branch delete feature/done bugfix/fixed --yes
-  ah repo branch delete main --force  # Delete protected branch
 ```
 
 #### ah workspace list

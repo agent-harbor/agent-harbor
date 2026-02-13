@@ -464,6 +464,18 @@ impl VcsRepo {
     /// - Contains `.cache/ah/git-worktrees/` in the path
     /// - Path contains `ah-task-` prefix in the directory name
     /// - Path contains `ah_` prefix (Agent Harbor worktree naming convention)
+    ///
+    /// # Robustness
+    ///
+    /// This heuristic-based detection has known limitations:
+    /// - False positives: User directories containing these patterns will be misidentified
+    /// - False negatives: Worktrees created by AH but later moved will not be detected
+    /// - Path sensitivity: Detection relies on string matching, not filesystem metadata
+    ///
+    /// A more robust approach would store worktree metadata (e.g., in a manifest file
+    /// or extended attributes), but the current implementation provides a reasonable
+    /// default for typical workflows where AH-managed worktrees remain in their
+    /// original locations.
     fn is_ah_managed_worktree(path: &Path) -> bool {
         let path_str = path.to_string_lossy();
         path_str.contains(".ah/worktrees/")

@@ -744,8 +744,8 @@ async fn show_repository(
     // Get worktree info
     let worktrees = vcs_repo.as_ref().and_then(|vcs| vcs.list_worktrees().ok()).unwrap_or_default();
 
-    let ah_managed_worktrees: Vec<_> = worktrees.iter().filter(|w| w.is_ah_managed).collect();
-    let unmanaged_worktrees: Vec<_> = worktrees.iter().filter(|w| !w.is_ah_managed).collect();
+    let (ah_managed_worktrees, unmanaged_worktrees): (Vec<_>, Vec<_>) =
+        worktrees.iter().partition(|w| w.is_ah_managed);
 
     if json_output {
         let mut data = json!({
@@ -1049,12 +1049,7 @@ async fn refresh_catalog(
     let repos = registry.list_all().await?;
 
     // Find repositories that no longer exist on the filesystem
-    let mut missing_repos = Vec::new();
-    for repo in &repos {
-        if !repo.path.exists() {
-            missing_repos.push(repo.clone());
-        }
-    }
+    let missing_repos: Vec<_> = repos.iter().filter(|repo| !repo.path.exists()).cloned().collect();
 
     if missing_repos.is_empty() {
         if json_output {

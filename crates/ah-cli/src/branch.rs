@@ -3,16 +3,14 @@
 
 //! CLI commands for branch management within repositories.
 //!
-//! This module implements the `ah repo branch` subcommands for managing branches
-//! in version-controlled repositories. It provides commands for listing, creating,
-//! showing, and deleting branches.
+//! This module implements the `ah repo branch` subcommands for viewing branch
+//! information in version-controlled repositories. For branch creation and deletion,
+//! users should use native VCS commands (`git branch`, `git checkout -b`, etc.).
 //!
 //! # Commands
 //!
 //! - `ah repo branch list` - List branches with filtering and formatting options
 //! - `ah repo branch show` - Show detailed information about a branch
-//! - `ah repo branch create` - Create a new branch
-//! - `ah repo branch delete` - Delete a branch
 
 #![allow(clippy::disallowed_methods)] // CLI commands intentionally print to stdout/stderr
 
@@ -23,7 +21,6 @@ use clap::{Args, Subcommand};
 use crossterm::style::Stylize;
 use ratatui::style::{Color, Modifier, Style};
 use serde_json::json;
-use std::io::{self, Write};
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -53,6 +50,10 @@ pub struct BranchArgs {
 }
 
 /// Available branch subcommands.
+///
+/// Note: For branch creation and deletion, use native VCS commands:
+/// - `git branch <name>` or `git checkout -b <name>` for creating branches
+/// - `git branch -d <name>` for deleting branches
 #[derive(Debug, Clone, Subcommand)]
 pub enum BranchCommands {
     /// List branches in the repository
@@ -60,12 +61,6 @@ pub enum BranchCommands {
 
     /// Show detailed information about a branch
     Show(ShowArgs),
-
-    /// Create a new branch
-    Create(CreateArgs),
-
-    /// Delete a branch
-    Delete(DeleteArgs),
 }
 
 /// Arguments for `ah repo branch list`
@@ -103,41 +98,6 @@ pub struct ShowArgs {
     pub branch: Option<String>,
 }
 
-/// Arguments for `ah repo branch create`
-#[derive(Debug, Clone, Args)]
-pub struct CreateArgs {
-    /// Name of the new branch
-    pub name: String,
-
-    /// Base branch or commit to create from (defaults to current branch)
-    #[arg(long)]
-    pub from: Option<String>,
-
-    /// Checkout the new branch after creation
-    #[arg(long, short = 'c')]
-    pub checkout: bool,
-}
-
-/// Arguments for `ah repo branch delete`
-#[derive(Debug, Clone, Args)]
-pub struct DeleteArgs {
-    /// Branch name(s) to delete
-    #[arg(required = true)]
-    pub branches: Vec<String>,
-
-    /// Force deletion even if the branch has unmerged changes
-    #[arg(long, short = 'f')]
-    pub force: bool,
-
-    /// Also delete the remote branch (requires push access)
-    #[arg(long)]
-    pub remote: bool,
-
-    /// Skip confirmation prompt
-    #[arg(short = 'y', long)]
-    pub yes: bool,
-}
-
 impl BranchArgs {
     /// Execute the branch command.
     ///
@@ -156,8 +116,6 @@ impl BranchArgs {
         match self.command {
             BranchCommands::List(args) => list_branches(&vcs_repo, &args, self.json).await,
             BranchCommands::Show(args) => show_branch(&vcs_repo, &args, self.json).await,
-            BranchCommands::Create(args) => create_branch(&vcs_repo, &args, self.json).await,
-            BranchCommands::Delete(args) => delete_branches(&vcs_repo, &args, self.json).await,
         }
     }
 
@@ -542,141 +500,6 @@ async fn show_branch(vcs_repo: &VcsRepo, args: &ShowArgs, json_output: bool) -> 
         if let Some(upstream) = &branch.upstream {
             println!("  Upstream:     {}", upstream);
         }
-    }
-
-    Ok(())
-}
-
-/// Create a new branch.
-async fn create_branch(vcs_repo: &VcsRepo, args: &CreateArgs, json_output: bool) -> Result<()> {
-    // Validate branch name
-    if !VcsRepo::valid_branch_name(&args.name) {
-        anyhow::bail!("Invalid branch name: {}", args.name);
-    }
-
-    // Check if branch already exists
-    if vcs_repo.branch_exists(&args.name)? {
-        anyhow::bail!("Branch '{}' already exists", args.name);
-    }
-
-    // Create branch
-    if let Some(from_ref) = &args.from {
-        vcs_repo.create_branch_from(&args.name, from_ref).with_context(|| {
-            format!(
-                "Failed to create branch '{}' from '{}'",
-                args.name, from_ref
-            )
-        })?;
-    } else {
-        vcs_repo
-            .create_local_branch(&args.name)
-            .with_context(|| format!("Failed to create branch '{}'", args.name))?;
-    }
-
-    // Checkout if requested
-    if args.checkout {
-        vcs_repo
-            .checkout_branch(&args.name)
-            .with_context(|| format!("Failed to checkout branch '{}'", args.name))?;
-    }
-
-    if json_output {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&json!({
-                "created": true,
-                "branch": args.name,
-                "from": args.from,
-                "checked_out": args.checkout
-            }))?
-        );
-    } else {
-        let from_msg = args.from.as_ref().map(|f| format!(" from '{}'", f)).unwrap_or_default();
-        println!(
-            "✓ Created branch '{}'{}",
-            args.name.clone().green(),
-            from_msg
-        );
-
-        if args.checkout {
-            println!("  Switched to branch '{}'", args.name);
-        }
-    }
-
-    Ok(())
-}
-
-/// Delete one or more branches.
-async fn delete_branches(vcs_repo: &VcsRepo, args: &DeleteArgs, json_output: bool) -> Result<()> {
-    // Check for protected branches
-    for branch in &args.branches {
-        if vcs_repo.is_protected_branch(branch) && !args.force {
-            anyhow::bail!(
-                "Branch '{}' is protected. Use --force to delete it.",
-                branch
-            );
-        }
-    }
-
-    // Confirm deletion unless --yes flag is set
-    if !args.yes && !json_output {
-        println!("Branches to delete:");
-        for branch in &args.branches {
-            println!("  - {}", branch);
-        }
-        print!("\nDelete {} branch(es)? [y/N] ", args.branches.len());
-        io::stdout().flush()?;
-
-        let mut response = String::new();
-        io::stdin().read_line(&mut response)?;
-
-        if !response.trim().eq_ignore_ascii_case("y") {
-            println!("Cancelled.");
-            return Ok(());
-        }
-    }
-
-    let mut deleted = Vec::new();
-    let mut errors = Vec::new();
-
-    for branch in &args.branches {
-        match vcs_repo.delete_branch(branch, args.force) {
-            Ok(()) => {
-                deleted.push(branch.clone());
-                if !json_output {
-                    println!("  ✓ Deleted: {}", branch);
-                }
-            }
-            Err(e) => {
-                errors.push((branch.clone(), e.to_string()));
-                if !json_output {
-                    eprintln!("  ✗ Failed to delete {}: {}", branch, e);
-                }
-            }
-        }
-    }
-
-    // TODO: Handle remote branch deletion if args.remote is true
-    if args.remote && !deleted.is_empty() && !json_output {
-        println!("\nNote: Remote branch deletion not yet implemented");
-    }
-
-    if json_output {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&json!({
-                "deleted": deleted,
-                "errors": errors,
-            }))?
-        );
-    } else if errors.is_empty() {
-        println!("\n✓ Deleted {} branch(es)", deleted.len());
-    } else {
-        println!(
-            "\nDeleted {} branch(es), {} error(s)",
-            deleted.len(),
-            errors.len()
-        );
     }
 
     Ok(())
