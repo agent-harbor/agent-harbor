@@ -97,7 +97,13 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             HostAssignment,
             FleetAssignment,
             FleetRequirementsError,
-            UnmetRequirement
+            UnmetRequirement,
+            // Fleet availability types (M12.3)
+            OsAvailability,
+            FleetAvailabilityQuery,
+            FleetAvailabilityResponse,
+            FleetAvailabilityCheckRequest,
+            FleetAvailabilityCheckResponse
         ))
     )]
     struct ApiDoc;
