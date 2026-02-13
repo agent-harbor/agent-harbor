@@ -359,7 +359,7 @@ Our testing achieves the following success criteria:
 ### Testing References
 
 - [TUI Testing Architecture](../../specs/Public/TUI-Testing-Architecture.md) - Reference implementation
-- [E2E Tests Design](../../tests/e2e-tests/acp-client-runs-scenario/E2E-Test-Design.md) - Scenario format
+- [E2E Tests Design](../../tests/e2e-tests/acp-client-runs-scenario/ACP-Scenario-Test-Design.md) - Scenario format
 - [Effect.ts Testing](https://effect.website/docs/testing/introduction) - Effect.ts docs
 - [SolidJS Testing](https://docs.solidjs.com/guides/testing) - SolidJS docs
 

@@ -66,14 +66,14 @@
       description: E2E test with mock-agent that verifies tool execution events are captured in timeline
       status: pending
       location: tests/e2e-tests/acp-client-runs-scenario/ (new test file)
-      harness: Use existing TestHarness infrastructure from E2E-Test-Design.md
+      harness: Use existing TestHarness infrastructure from DESIGN.md
 
 *** Implementation Details
     *Relevant Specs*:
     - [[file:3rd-Party-Agents/Session-Forking-Implementation-Details.md][Session-Forking-Implementation-Details.md]] - Section "Core Data Structures" defines
       ObservedEventTimeline and ObservedEventKind that need to be implemented
     - [[file:Agent-Time-Travel.md][Agent-Time-Travel.md]] - Section "Session Moment" explains why we capture events
-    - [[file:../../tests/e2e-tests/acp-client-runs-scenario/E2E-Test-Design.md][E2E Test Design]] - Section "Understanding ACP Protocol Roles" explains the
+    - [[file:../../tests/e2e-tests/acp-client-runs-scenario/ACP-Scenario-Test-Design.md][E2E Test DESIGN.md]] - Section "Understanding ACP Protocol Roles" explains the
       counterintuitive naming where the agent is the "server" and Agent Harbor is the "client"
 
     *Existing Source Files*:
@@ -202,7 +202,7 @@
     - [[file:3rd-Party-Agents/Session-Forking-Implementation-Details.md][Session-Forking-Implementation-Details.md]] - Section "ExpectedEventTimeline" defines
       the data structures; Section "Asynchronous Considerations" explains timing challenges
     - [[file:Scenario-Format.md][Scenario-Format.md]] - Describes timeline events like agentToolUse that map to expected events
-    - [[file:../../tests/e2e-tests/acp-client-runs-scenario/E2E-Test-Design.md][E2E Test Design]] - TestOrchestrator setup for spawning proxy and agent
+    - [[file:../../tests/e2e-tests/acp-client-runs-scenario/ACP-Scenario-Test-Design.md][E2E Test DESIGN.md]] - TestOrchestrator setup for spawning proxy and agent
 
     *Existing Source Files*:
     - =crates/llm-api-proxy/src/proxy.rs= - Core proxy logic, SessionManager for state
@@ -218,7 +218,7 @@
     - =crates/ah-core/src/event_matching.rs= (NEW) - Event matching logic
 
     *Test Topology*: E2E tests use proxy chain topology with two llm-api-proxy instances
-    chained together. See [[file:../../tests/e2e-tests/acp-client-runs-scenario/E2E-Test-Design.md][E2E Test Design]] for details.
+    chained together. See [[file:../../tests/e2e-tests/acp-client-runs-scenario/ACP-Scenario-Test-Design.md][E2E Test DESIGN.md]] for details.
 
     *Notification Socket Design*: Uses Unix domain socket with length-prefixed SSZ protocol
     (identical to =ah-recorder/src/ipc.rs=) for real-time expected event notifications.
@@ -1048,4 +1048,4 @@
   - [[file:../../Research/Codex-Session-File-Format.md][Codex Session File Format]] - Detailed Codex session format specification
   - [[file:../../Research/Goose-Session-File-Format.md][Goose Session File Format]] - Detailed Goose session format specification
   - [[file:../../Research/OpenCode-Session-File-Format.md][OpenCode Session File Format]] - Detailed OpenCode session format specification
-  - [[file:../../tests/e2e-tests/acp-client-runs-scenario/E2E-Test-Design.md][E2E Test Architecture]] - Test infrastructure for ACP client testing
+  - [[file:../../tests/e2e-tests/acp-client-runs-scenario/ACP-Scenario-Test-Design.md][E2E Test Architecture]] - Test infrastructure for ACP client testing
