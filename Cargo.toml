@@ -73,7 +73,6 @@ members = [
   "crates/ah-remote-exec",
   "crates/ah-repo",
   "crates/ah-repo-providers",
-  "crates/ah-vm-provision",
   # REST API and TUI
   "crates/ah-rest-api-contract",
   "crates/ah-rest-client",
@@ -225,7 +224,6 @@ ah-remote-build = { path = "./crates/ah-remote-build" }
 ah-remote-exec = { path = "./crates/ah-remote-exec" }
 ah-repo = { path = "./crates/ah-repo" }
 ah-repo-providers = { path = "./crates/ah-repo-providers" }
-ah-vm-provision = { path = "./crates/ah-vm-provision" }
 ah-rest-api-contract = { path = "./crates/ah-rest-api-contract" }
 ah-rest-client = { path = "./crates/ah-rest-client" }
 ah-rest-client-mock = { path = "./crates/ah-rest-client-mock" }

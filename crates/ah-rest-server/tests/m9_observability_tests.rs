@@ -134,8 +134,10 @@ async fn create_test_session(client: &Client, base_url: &str, prompt: &str) -> S
         prompt: prompt.to_string(),
         role: None,
         workspace_path: None,
+        sandbox: None,
         agent: None,
         output: None,
+        task_executor: None,
         labels: HashMap::new(),
     };
 
