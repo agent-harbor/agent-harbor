@@ -85,6 +85,10 @@ mod sampler;
 mod scoring;
 mod window;
 
+// Linux-specific progress signal collection
+#[cfg(target_os = "linux")]
+pub mod linux;
+
 pub use decision::{TimeoutDecision, should_timeout};
 pub use monitor::{
     DEFAULT_MAX_EXTENSIONS, DEFAULT_SAMPLING_INTERVAL_MS, DEFAULT_WINDOW_SIZE, MonitorConfig,
@@ -95,6 +99,10 @@ pub use sample::ProgressSample;
 pub use sampler::{MockSampler, ProgressSampler, SamplerError};
 pub use scoring::{ProgressScore, ScoringConfig};
 pub use window::ProgressWindow;
+
+// Re-export Linux-specific types for convenience
+#[cfg(target_os = "linux")]
+pub use linux::{LinuxProgressSampler, LinuxSamplerConfig};
 
 #[cfg(test)]
 mod tests {
