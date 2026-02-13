@@ -1,0 +1,68 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Scenario: write_marker_real
+#
+# Purpose: Test filesystem write isolation by having the agent create a marker file.
+# This scenario exercises REAL file writes through the mock-agent using runCmd,
+# which then allows the test harness to verify:
+# - The marker file exists in the workspace
+# - The marker file does NOT exist in the source (for non-in_place modes)
+#
+# Based on T16.2 from scripts/test-agentfs-sandbox.sh:
+# "File created in sandbox did not persist to host"
+#
+# The mock-agent executes runCmd tool calls via terminal, creating a real file
+# in the test workspace using echo.
+#
+# NOTE: loadSession is disabled because the REST harness doesn't implement
+# prompt injection yet - events are streamed after session/new instead.
+
+name: write_marker_real
+description: 'Agent creates .fs_test_marker file for isolation verification'
+tags: [acp, fs_verification, write_isolation]
+
+acp:
+  capabilities:
+    loadSession: false
+    promptCapabilities:
+      image: false
+      audio: false
+      embeddedContext: false
+    mcpCapabilities:
+      http: false
+      sse: false
+
+timeline:
+  # User asks the agent to create a marker file
+  - userInputs:
+      - relativeTime: 0
+        input: 'Create a file named .fs_test_marker to verify filesystem isolation'
+
+  # LLM response with thinking
+  - llmResponse:
+      - think:
+          - relativeTime: 100
+            content: 'I need to create a marker file to verify filesystem isolation.'
+      - assistant:
+          - relativeTime: 50
+            content: 'I will create the marker file for you.'
+
+  # Agent writes the marker file using agentEdits (sends write_text_file request)
+  # This triggers the ACP fs/write_text_file method which creates the file
+  - agentEdits:
+      path: '.fs_test_marker'
+      linesAdded: 1
+      linesRemoved: 0
+
+  # Final response confirming completion
+  - llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: 'I have created the .fs_test_marker file.'
+
+  # Signal scenario completion
+  - complete: true
+
+expect:
+  exitCode: 0

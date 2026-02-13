@@ -98,6 +98,20 @@ test(access_point_merges_models_with_prefixes)
 test-group = 'access-point-daemons'
 
 [[profile.default.overrides]]
+# Match sandboxed matrix tests that run across multiple working copy modes and sandbox profiles.
+# These tests exercise filesystem isolation (git_worktree, overlay, snapshot) and sandbox
+# configurations (NetworkIsolated, WithNetwork, WithContainers) across multiple matrix cells.
+# Each cell spawns a full REST server, mock-agent, and performs real file operations.
+# Timeout breakdown: 60s period × 4 = 240s total (4 minutes)
+# - Setup per cell: ~5-10s (git init, mount, etc.)
+# - Scenario execution: ~10-30s per cell
+# - Cleanup/verification: ~5-10s per cell
+# - Multiple cells (2-4 modes × 1-3 profiles): ~100-180s total
+# Filter by binary name since tests are in sandboxed_matrix_* binaries
+filter = 'package(acp-client-runs-scenario) & binary(/sandboxed_matrix/)'
+slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
+
+[[profile.default.overrides]]
 # Match all VM tests in ah-harness-vm package.
 # These tests spawn QEMU VMs with 2GB RAM each and must run serially to:
 # - Avoid excessive memory consumption (6GB+ if all 3 run in parallel)
