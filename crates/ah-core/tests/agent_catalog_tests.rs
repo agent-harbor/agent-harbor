@@ -427,7 +427,7 @@ async fn test_default_catalog_contents() {
 async fn test_default_catalog_per_model_entries() {
     let catalog = RemoteAgentCatalog::default_catalog();
 
-    // Claude should have 3 per-model entries: opus, sonnet, haiku
+    // Claude should have 5 per-model entries: opus, sonnet, haiku + older generations
     let claude_entries: Vec<_> = catalog
         .agents
         .iter()
@@ -435,8 +435,8 @@ async fn test_default_catalog_per_model_entries() {
         .collect();
     assert_eq!(
         claude_entries.len(),
-        3,
-        "Default catalog should have 3 Claude entries (one per model)"
+        5,
+        "Default catalog should have 5 Claude entries (3 current + 2 older)"
     );
 
     // Verify each Claude model entry
@@ -461,7 +461,20 @@ async fn test_default_catalog_per_model_entries() {
     assert_eq!(haiku.display_name, "Claude Haiku 4.5");
     assert_eq!(haiku.capabilities.supported_models, vec!["haiku"]);
 
-    // Codex should have 4 per-model entries
+    // Older generations
+    let sonnet35 = claude_entries
+        .iter()
+        .find(|a| a.default_model == "claude-3-5-sonnet-20241022")
+        .expect("Claude catalog should have a Sonnet 3.5 entry");
+    assert_eq!(sonnet35.display_name, "Claude Sonnet 3.5");
+
+    let haiku35 = claude_entries
+        .iter()
+        .find(|a| a.default_model == "claude-3-5-haiku-20241022")
+        .expect("Claude catalog should have a Haiku 3.5 entry");
+    assert_eq!(haiku35.display_name, "Claude Haiku 3.5");
+
+    // Codex should have 7 per-model entries (4 base + 3 reasoning efforts)
     let codex_entries: Vec<_> = catalog
         .agents
         .iter()
@@ -469,12 +482,15 @@ async fn test_default_catalog_per_model_entries() {
         .collect();
     assert_eq!(
         codex_entries.len(),
-        4,
-        "Default catalog should have 4 Codex entries (one per model)"
+        7,
+        "Default catalog should have 7 Codex entries (4 base + 3 reasoning efforts)"
     );
 
     let codex_models: Vec<&str> = codex_entries.iter().map(|a| a.default_model.as_str()).collect();
     assert!(codex_models.contains(&"gpt-5.2-codex"));
+    assert!(codex_models.contains(&"gpt-5.2-codex/high"));
+    assert!(codex_models.contains(&"gpt-5.2-codex/medium"));
+    assert!(codex_models.contains(&"gpt-5.2-codex/low"));
     assert!(codex_models.contains(&"gpt-5.1-codex"));
     assert!(codex_models.contains(&"gpt-5.1-codex-mini"));
     assert!(codex_models.contains(&"gpt-5.1"));
@@ -507,6 +523,16 @@ fn test_per_model_to_agent_choice_display_names() {
     assert!(
         display_names.contains(&"Claude Haiku 4.5".to_string()),
         "Agent choices should include 'Claude Haiku 4.5', got: {:?}",
+        display_names
+    );
+    assert!(
+        display_names.contains(&"Claude Sonnet 3.5".to_string()),
+        "Agent choices should include 'Claude Sonnet 3.5', got: {:?}",
+        display_names
+    );
+    assert!(
+        display_names.contains(&"Claude Haiku 3.5".to_string()),
+        "Agent choices should include 'Claude Haiku 3.5', got: {:?}",
         display_names
     );
 }
