@@ -1361,6 +1361,8 @@ mod tests {
                 display_name: None,
                 acp_stdio_launch_command: None,
             }],
+            llm_provider: None,
+            statistics: None,
             delivery: None,
             output: ah_rest_api_contract::OutputConfig::default(),
             task_executor: None, // Uses default (native for API)

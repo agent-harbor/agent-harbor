@@ -156,6 +156,8 @@ mod tests {
                 display_name: None,
                 acp_stdio_launch_command: None,
             }],
+            llm_provider: None,
+            statistics: None,
             delivery: None,
             output: OutputConfig::default(),
             task_executor: None, // Uses default (native for API)
@@ -199,6 +201,8 @@ mod tests {
                 display_name: None,
                 acp_stdio_launch_command: None,
             }],
+            llm_provider: None,
+            statistics: None,
             delivery: None,
             output: OutputConfig::default(),
             task_executor: None, // Uses default (native for API)
@@ -291,6 +295,8 @@ mod tests {
                 display_name: None,
                 acp_stdio_launch_command: None,
             }],
+            llm_provider: None,
+            statistics: None,
             delivery: None,
             output: OutputConfig::default(),
             task_executor: None, // Uses default (native for API)
@@ -572,6 +578,8 @@ mod tests {
                 display_name: None,
                 acp_stdio_launch_command: None,
             }],
+            llm_provider: None,
+            statistics: None,
             delivery: None,
             output: OutputConfig::default(),
             task_executor: Some(TaskExecutorRequest::agent_harbor_with_electron()),

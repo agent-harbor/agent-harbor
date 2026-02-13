@@ -407,6 +407,8 @@ where
             working_copy_mode: None,
             sandbox,
             agents,
+            llm_provider: None,
+            statistics: None,
             delivery: None,
             output,
             task_executor: None, // Uses default (native for API)

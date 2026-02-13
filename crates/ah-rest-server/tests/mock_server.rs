@@ -312,6 +312,8 @@ fn sample_task_request(prompt: &str) -> CreateTaskRequest {
         working_copy_mode: None,
         sandbox: None,
         agents: vec![sample_agent_choice()],
+        llm_provider: None,
+        statistics: None,
         delivery: None,
         output: ah_rest_api_contract::OutputConfig::default(),
         task_executor: None, // Uses default (native for API)

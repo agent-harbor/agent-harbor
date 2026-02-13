@@ -2824,6 +2824,8 @@ fn translate_create_request(params: Value) -> ServerResult<CreateTaskRequest> {
         working_copy_mode: None,
         sandbox: None,
         agents: vec![agent],
+        llm_provider: None,
+        statistics: None,
         delivery: None,
         output: ah_rest_api_contract::OutputConfig::default(),
         task_executor: None, // Uses default (native for API)

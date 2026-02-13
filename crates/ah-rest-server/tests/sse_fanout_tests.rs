@@ -134,6 +134,8 @@ fn sample_task_request(prompt: &str) -> CreateTaskRequest {
             display_name: Some("Claude Sonnet".to_string()),
             acp_stdio_launch_command: None,
         }],
+        llm_provider: None,
+        statistics: None,
         delivery: None,
         output: ah_rest_api_contract::OutputConfig::default(),
         task_executor: None,

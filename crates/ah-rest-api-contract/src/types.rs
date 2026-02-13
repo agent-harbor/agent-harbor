@@ -261,6 +261,157 @@ pub struct OutputConfig {
     pub non_interactive: bool,
 }
 
+/// LLM API style - determines request/response format for LLM provider communication.
+///
+/// Different agents have native preferences:
+/// - OpenCode, Codex, Goose: Prefer OpenAI Chat Completions format
+/// - Claude Code: Prefers Anthropic Messages format
+///
+/// When the configured provider's API style differs from the agent's native style,
+/// the LLM API Proxy is automatically enabled for format translation.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "lowercase")]
+pub enum LlmApiStyle {
+    /// OpenAI-compatible Chat Completions API format (default)
+    ///
+    /// Uses `/v1/chat/completions` endpoint with messages array format.
+    /// Native format for: OpenCode, Codex, Goose
+    #[default]
+    OpenAi,
+    /// Anthropic Messages API format
+    ///
+    /// Uses `/v1/messages` endpoint with Anthropic-specific request format.
+    /// Native format for: Claude Code
+    Anthropic,
+}
+
+/// LLM provider configuration for task execution.
+///
+/// Configures the LLM backend that the agent will use. When provided,
+/// the REST server may automatically enable the LLM API Proxy for:
+/// - **API style translation**: When provider style differs from agent's native style
+/// - **Token/cost statistics**: When statistics gathering is enabled
+/// - **Request/response logging**: For debugging and auditing
+///
+/// # Example
+/// ```json
+/// {
+///   "llmProvider": {
+///     "apiStyle": "openai",
+///     "baseUrl": "https://api.openai.com/v1",
+///     "apiKey": "sk-...",
+///     "model": "gpt-4"
+///   }
+/// }
+/// ```
+///
+/// # Proxy Auto-Detection
+///
+/// The proxy is automatically enabled when:
+/// 1. Provider's `apiStyle` differs from the selected agent's native style
+/// 2. `statistics.gatherTokenStats` is enabled (requires proxy for counting)
+/// 3. `statistics.logLlmRequests` is enabled (requires proxy for logging)
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Validate)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct LlmProviderConfig {
+    /// API style of the configured provider.
+    ///
+    /// This determines how requests are formatted and responses parsed.
+    /// Used to detect if style translation is needed based on agent's native style.
+    #[serde(rename = "apiStyle", default)]
+    pub api_style: LlmApiStyle,
+
+    /// Base URL for the LLM provider API.
+    ///
+    /// For OpenAI: typically "https://api.openai.com/v1"
+    /// For Anthropic: typically "https://api.anthropic.com"
+    /// For custom/local: e.g., "http://localhost:8080"
+    #[serde(rename = "baseUrl")]
+    pub base_url: Url,
+
+    /// API key for authentication with the LLM provider.
+    ///
+    /// This is passed to the agent via environment variables or config files.
+    /// The key format depends on the provider (e.g., "sk-..." for OpenAI).
+    #[serde(rename = "apiKey")]
+    #[validate(length(min = 1, message = "API key cannot be empty"))]
+    pub api_key: String,
+
+    /// Model identifier to use for this task.
+    ///
+    /// Examples: "gpt-4", "gpt-4-turbo", "claude-3-opus-20240229"
+    /// When not specified, the agent's default model is used.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+}
+
+/// Statistics and logging configuration for LLM interactions.
+///
+/// When statistics gathering is enabled, the LLM API Proxy is used to
+/// intercept and measure token usage, latency, and costs.
+///
+/// # Example
+/// ```json
+/// {
+///   "statistics": {
+///     "gatherTokenStats": true,
+///     "logLlmRequests": false
+///   }
+/// }
+/// ```
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct StatisticsConfig {
+    /// Enable token counting and cost estimation.
+    ///
+    /// When enabled, the LLM API Proxy counts input/output tokens and
+    /// estimates costs based on the model being used. Results are included
+    /// in task completion events.
+    #[serde(rename = "gatherTokenStats", default)]
+    pub gather_token_stats: bool,
+
+    /// Enable request/response logging for debugging.
+    ///
+    /// When enabled, full LLM request/response payloads are logged.
+    /// This is useful for debugging but may generate large log volumes.
+    #[serde(rename = "logLlmRequests", default)]
+    pub log_llm_requests: bool,
+}
+
+impl StatisticsConfig {
+    /// Check if any statistics features require the LLM API Proxy.
+    ///
+    /// Returns `true` if token statistics or request logging are enabled,
+    /// both of which require the proxy to intercept LLM traffic.
+    pub fn requires_proxy(&self) -> bool {
+        self.gather_token_stats || self.log_llm_requests
+    }
+}
+
+impl LlmApiStyle {
+    /// Convert to the string representation used in API requests.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            LlmApiStyle::OpenAi => "openai",
+            LlmApiStyle::Anthropic => "anthropic",
+        }
+    }
+}
+
+impl LlmProviderConfig {
+    /// Check if the provider requires API style translation for a given agent.
+    ///
+    /// Returns `true` if the provider's API style differs from the agent's native style,
+    /// indicating that the LLM API Proxy is needed for format translation.
+    ///
+    /// # Arguments
+    /// * `agent_native_style` - The API style natively supported by the agent
+    pub fn requires_translation(&self, agent_native_style: LlmApiStyle) -> bool {
+        self.api_style != agent_native_style
+    }
+}
+
 /// Task creation request
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Validate)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -330,6 +481,43 @@ pub struct CreateTaskRequest {
     pub sandbox: Option<SandboxConfig>,
     #[validate(length(min = 1, message = "At least one agent must be specified"))]
     pub agents: Vec<AgentChoice>,
+    /// LLM provider configuration for agent execution.
+    ///
+    /// When specified, configures the LLM backend that the agent will use.
+    /// The REST server automatically enables the LLM API Proxy when:
+    /// - Provider's `apiStyle` differs from the agent's native style (translation needed)
+    /// - Statistics gathering is enabled (requires proxy for token counting)
+    ///
+    /// # Example
+    /// ```json
+    /// {
+    ///   "llmProvider": {
+    ///     "apiStyle": "openai",
+    ///     "baseUrl": "https://api.openai.com/v1",
+    ///     "apiKey": "sk-...",
+    ///     "model": "gpt-4"
+    ///   }
+    /// }
+    /// ```
+    #[serde(rename = "llmProvider", skip_serializing_if = "Option::is_none")]
+    #[validate(nested)]
+    pub llm_provider: Option<LlmProviderConfig>,
+    /// Statistics and logging configuration for LLM interactions.
+    ///
+    /// When enabled, the LLM API Proxy is used to gather token usage statistics
+    /// and optionally log request/response payloads for debugging.
+    ///
+    /// # Example
+    /// ```json
+    /// {
+    ///   "statistics": {
+    ///     "gatherTokenStats": true,
+    ///     "logLlmRequests": false
+    ///   }
+    /// }
+    /// ```
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub statistics: Option<StatisticsConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub delivery: Option<DeliveryConfig>,
     /// Output configuration for the task execution (required)
@@ -364,6 +552,51 @@ pub struct CreateTaskRequest {
     pub labels: HashMap<String, String>,
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub webhooks: Vec<WebhookConfig>,
+}
+
+impl CreateTaskRequest {
+    /// Determine if the LLM API Proxy is required based on the request configuration.
+    ///
+    /// The proxy is required when:
+    /// 1. Statistics gathering is enabled (token counting, request logging)
+    /// 2. The configured LLM provider's API style differs from the agent's native style
+    ///
+    /// # Arguments
+    /// * `agent_native_style` - The API style natively supported by the selected agent
+    ///
+    /// # Returns
+    /// `true` if the proxy should be enabled for this request
+    ///
+    /// # Example
+    /// ```no_run
+    /// use ah_rest_api_contract::{CreateTaskRequest, LlmApiStyle};
+    ///
+    /// # fn example(request: &CreateTaskRequest) {
+    /// // Agent like OpenCode natively uses OpenAI style
+    /// let agent_style = LlmApiStyle::OpenAi;
+    ///
+    /// if request.requires_proxy(agent_style) {
+    ///     // Spawn LLM API Proxy before starting the agent
+    /// }
+    /// # }
+    /// ```
+    pub fn requires_proxy(&self, agent_native_style: LlmApiStyle) -> bool {
+        // Check if statistics features require proxy
+        if let Some(ref stats) = self.statistics {
+            if stats.requires_proxy() {
+                return true;
+            }
+        }
+
+        // Check if provider style translation is needed
+        if let Some(ref provider) = self.llm_provider {
+            if provider.requires_translation(agent_native_style) {
+                return true;
+            }
+        }
+
+        false
+    }
 }
 
 /// Webhook configuration for task events

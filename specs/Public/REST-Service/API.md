@@ -185,6 +185,40 @@ Notes:
 
   This is equivalent to the CLI flag `--acp-agent-cmd "mock-agent --scenario /path/to/scenario.yaml"`.
 
+- `llmProvider` (optional): Configures the LLM backend for agent execution. When specified, the REST server may automatically enable the LLM API Proxy for API style translation or statistics gathering:
+
+  ```json
+  "llmProvider": {
+    "apiStyle": "openai",
+    "baseUrl": "https://api.openai.com/v1",
+    "apiKey": "sk-...",
+    "model": "gpt-4"
+  }
+  ```
+
+  - `apiStyle`: Provider's API format (`"openai"` or `"anthropic"`). Used to determine if translation is needed.
+  - `baseUrl`: Base URL for the LLM provider API (e.g., `"https://api.openai.com/v1"` for OpenAI, `"https://api.anthropic.com"` for Anthropic)
+  - `apiKey`: API key for authentication with the provider
+  - `model` (optional): Model identifier to use (e.g., `"gpt-4"`, `"claude-3-opus-20240229"`)
+
+  **Automatic Proxy Enablement:** When `llmProvider` is configured and the provider's `apiStyle` differs from the agent's native style, the LLM API Proxy is automatically enabled for format translation:
+  - OpenCode, Codex, Goose: Native OpenAI format → proxy enabled if `apiStyle: "anthropic"`
+  - Claude Code: Native Anthropic format → proxy enabled if `apiStyle: "openai"`
+
+- `statistics` (optional): Configures token counting and request logging. When enabled, requires the LLM API Proxy:
+
+  ```json
+  "statistics": {
+    "gatherTokenStats": true,
+    "logLlmRequests": false
+  }
+  ```
+
+  - `gatherTokenStats`: Enable token counting and cost estimation. Results are included in task completion events.
+  - `logLlmRequests`: Enable full request/response logging for debugging. Generates large log volumes.
+
+  **Note:** Both statistics features require the LLM API Proxy to intercept traffic, so enabling either will automatically spawn the proxy even if no API style translation is needed.
+
 - `sandbox` (optional): Configures the security sandbox environment for agent execution. See [Local-Sandboxing-on-Linux](../Sandboxing/Local-Sandboxing-on-Linux.md) for full details.
   - `mode`: Sandbox operating mode
     - `"dynamic"` (default): Interactive path approval - first access to non-allowed paths prompts for approval

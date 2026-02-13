@@ -41,6 +41,8 @@ fn make_request() -> CreateTaskRequest {
             display_name: Some("sonnet".into()),
             acp_stdio_launch_command: None,
         }],
+        llm_provider: None,
+        statistics: None,
         delivery: None,
         output: ah_rest_api_contract::OutputConfig::default(),
         task_executor: None, // Uses default (native for API)

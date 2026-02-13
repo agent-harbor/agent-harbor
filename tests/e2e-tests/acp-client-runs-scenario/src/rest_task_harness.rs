@@ -539,6 +539,8 @@ impl RestTaskHarness {
             working_copy_mode: self.working_copy_mode.clone(),
             sandbox: self.sandbox_config.clone(),
             agents: vec![agent_choice],
+            llm_provider: None,
+            statistics: None,
             delivery: None,
             output: OutputConfig::default(),
             task_executor: None, // Uses default (native for API)
