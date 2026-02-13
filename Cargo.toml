@@ -136,6 +136,8 @@ members = [
   "crates/sbx-helper",
   "crates/stackable-hooks",
   "crates/tui-testing",
+  # Agent matrix tests for anti-halting stuck-command scenarios (M34)
+  "tests/agent-matrix/stuck-commands",
   "tests/agentfs-daemon-backstore-integration",
   "tests/cgroup-enforcement",
   "tests/container-enforcement",

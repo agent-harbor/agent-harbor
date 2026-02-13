@@ -164,6 +164,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "agent-matrix-stuck-commands"
+version = "0.1.0"
+dependencies = [
+ "acp-client-runs-scenario",
+ "agent-client-protocol",
+ "agent-client-protocol-schema",
+ "ah-command-trace-server",
+ "ah-scenario-format",
+ "anyhow",
+ "async-trait",
+ "regex",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "stuck-binaries",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "agentfs"
 version = "0.1.0"
 dependencies = [
