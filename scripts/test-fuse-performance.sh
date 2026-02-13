@@ -38,7 +38,9 @@ MIN_CONCURRENT_RATIO=${MIN_CONCURRENT_RATIO:-0.5}
 
 CACHE_ATTR_TTL_MS=${CACHE_ATTR_TTL_MS:-2000}
 CACHE_ENTRY_TTL_MS=${CACHE_ENTRY_TTL_MS:-2000}
-CACHE_NEGATIVE_TTL_MS=${CACHE_NEGATIVE_TTL_MS:-2000}
+# Metadata-heavy create workloads touch mostly-unique names, so negative dentry caching
+# adds little reuse but still incurs bookkeeping overhead. Default to no negative caching.
+CACHE_NEGATIVE_TTL_MS=${CACHE_NEGATIVE_TTL_MS:-0}
 
 passthrough_enabled=false
 if [[ "${AGENTFS_FUSE_PASSTHROUGH:-}" == "1" ]] || [[ "${AGENTFS_FUSE_PASSTHROUGH:-}" == "true" ]] || [[ "${AGENTFS_FUSE_PASSTHROUGH:-}" == "TRUE" ]]; then

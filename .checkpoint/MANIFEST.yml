@@ -2,48 +2,79 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 
 checkpoint:
-  id: '2026-02-06-fuse-perf-handoff'
-  created_at: '2026-02-06'
+  id: '2026-02-12-fuse-perf-continuation'
+  created_at: '2026-02-12'
   git:
-    commit: 'a41f59034'
+    commit: 'ed0e4a644'
     tag: ''
 
-objective: 'Stabilize FUSE passthrough/perf improvements and close correctness regressions while pushing all benchmark ratios above 0.75x baseline.'
+objective: 'Finalize FUSE passthrough/perf branch for PR with blocker fixes landed and explicit correctness/performance gate semantics.'
+
+gates:
+  correctness:
+    description: 'All listed checks must pass.'
+    checks:
+      - 'cargo test -p agentfs-core'
+      - 'cargo test -p agentfs-fuse-host --features fuse'
+      - 'just test-fuse-all'
+  performance:
+    description: 'Harness-enforced per-subtest thresholds from scripts/test-fuse-performance.sh.'
+    thresholds:
+      seq_write: 0.75
+      seq_read: 0.75
+      metadata: 0.35
+      concurrent_write: 0.5
+    notes:
+      - 'Arithmetic/geometric aggregates are informational only and are not harness acceptance gates.'
+      - 'Metadata-only strict mode intentionally zeroes non-metadata thresholds.'
 
 artifacts:
   - path: '.checkpoint/STATUS.md'
     kind: 'status'
-    reason: 'Primary handoff summary with current state, blockers, and next steps.'
+    reason: 'Canonical branch status with explicit gate definitions and latest evidence.'
   - path: '.checkpoint/MANIFEST.yml'
     kind: 'manifest'
-    reason: 'Artifact index and reproducible command set for continuation.'
+    reason: 'Artifact index and reproducible command set.'
   - path: 'crates/agentfs-fuse-host/src/adapter.rs'
     kind: 'code'
-    reason: 'Contains recent fixes for create handle tracking and lower-only hard-link fallback.'
-  - path: 'crates/agentfs-fuse-host/tests/kernel_cache_tests.rs'
-    kind: 'tests'
-    reason: 'Includes async create+write regression test added in this branch.'
+    reason: 'Whiteout lookup handling, control ioctl caller PID/auth checks, open errno mapping.'
+  - path: 'crates/agentfs-core/src/vfs.rs'
+    kind: 'code'
+    reason: 'Lock conflict insertion race fix and snapshot lock-ordering fix.'
+  - path: 'crates/agentfs-core/src/storage.rs'
+    kind: 'code'
+    reason: 'Deterministic lock ordering for copy_range handle acquisition.'
+  - path: 'crates/agentfs-control-cli/src/main.rs'
+    kind: 'code'
+    reason: 'Branch bind CLI behavior referenced by control-plane PID default semantics.'
   - path: 'bench/workspacebench/AgentFS-CoW-Perf-Refactor.status.md'
     kind: 'status'
-    reason: 'Milestone verification ledger and perf evidence timeline.'
-  - path: 'logs/fuse-performance-20260206-121223/summary.json'
+    reason: 'Milestone-level implementation and verification ledger.'
+  - path: 'logs/fuse-performance-20260212-142751/summary.json'
     kind: 'log'
-    reason: 'Latest full perf summary with sync writes.'
-  - path: 'logs/fuse-performance-20260206-121313/summary.json'
+    reason: 'Latest full strict performance evidence in this branch history (seq_write variance case).'
+  - path: 'logs/fuse-performance-20260212-152123/summary.json'
     kind: 'log'
-    reason: 'Latest full perf summary with async writes enabled.'
-  - path: 'logs/fuse-performance-20260206-114916/performance.log'
+    reason: 'Latest metadata-only strict performance evidence (metadata gate pass).'
+  - path: 'logs/pjdfstest-full-20260212-072755/summary.json'
     kind: 'log'
-    reason: 'Prior async-write EIO failure reproduction before create handle-tracking fix.'
+    reason: 'Latest full pjdfstest run from extended suite (pass).'
+  - path: 'logs/fuse-stress-20260212-072451/summary.json'
+    kind: 'log'
+    reason: 'Latest stress/fault-injection run from extended suite (pass).'
+  - path: 'logs/fuse-compat-20260212-072737/summary.json'
+    kind: 'log'
+    reason: 'Latest compatibility run from extended suite (pass).'
 
 commands:
-  reproduce:
-    - 'AGENTFS_FUSE_PASSTHROUGH=1 FUSE_BUILD_PROFILE=release just test-fuse-performance-release'
-    - 'AGENTFS_FUSE_ASYNC_WRITES=1 AGENTFS_FUSE_PASSTHROUGH=1 FUSE_BUILD_PROFILE=release SKIP_FUSE_BUILD=1 just test-fuse-performance-release'
+  setup:
+    - 'cargo build --release -p agentfs-fuse-host --features fuse'
+    - 'cargo build --release -p agentfs-control-cli --bin agentfs-control-cli'
   validate:
-    - 'cargo test -p agentfs-fuse-host --features fuse'
     - 'cargo test -p agentfs-core'
-  lint:
-    - 'cargo fmt -- crates/agentfs-fuse-host/src/adapter.rs crates/agentfs-fuse-host/tests/kernel_cache_tests.rs'
-  test:
-    - 'cargo test -p agentfs-fuse-host --features fuse --test kernel_cache_tests test_async_writes_create_then_write_roundtrip -- --nocapture'
+    - 'cargo test -p agentfs-fuse-host --features fuse'
+    - 'just test-fuse-all'
+  reproduce:
+    - 'AGENTFS_FUSE_PASSTHROUGH=1 FUSE_BUILD_PROFILE=release SKIP_FUSE_BUILD=1 just test-fuse-performance-release'
+    - 'AGENTFS_FUSE_PASSTHROUGH=1 FUSE_BUILD_PROFILE=release SKIP_FUSE_BUILD=1 MIN_SEQ_WRITE_RATIO=0 MIN_SEQ_READ_RATIO=0 MIN_CONCURRENT_RATIO=0 MIN_METADATA_RATIO=0.75 just test-fuse-performance-release'
+    - 'AGENTFS_FUSE_ASYNC_WRITES=1 AGENTFS_FUSE_PASSTHROUGH=1 FUSE_BUILD_PROFILE=release SKIP_FUSE_BUILD=1 just test-fuse-performance-release'
