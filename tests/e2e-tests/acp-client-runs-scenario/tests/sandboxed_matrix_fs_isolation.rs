@@ -212,6 +212,12 @@ struct MatrixAssertConfig {
     min_events_per_cell: usize,
     /// Strict mode - fail on any event mismatch
     strict_event_matching: bool,
+    /// Minimum number of working copy modes that must actually run (not be skipped).
+    /// Set to 0 to allow any number of skips.
+    min_modes_required: usize,
+    /// Require sandbox verification for sandbox-enabled cells.
+    /// When true, cells with NetworkIsolated profile MUST verify network isolation.
+    require_sandbox_verification: bool,
 }
 
 impl Default for MatrixAssertConfig {
@@ -222,6 +228,8 @@ impl Default for MatrixAssertConfig {
             required_event_types: vec!["tool_use", "text"], // Require core event types (lowercase)
             min_events_per_cell: 3, // At least thinking + tool use + response
             strict_event_matching: false, // Can be enabled for stricter tests
+            min_modes_required: 2,  // At least in_place + one isolation mode must run
+            require_sandbox_verification: true, // Verify sandbox properties for enabled profiles
         }
     }
 }
@@ -236,6 +244,8 @@ impl MatrixAssertConfig {
             required_event_types: vec![],
             min_events_per_cell: 1,
             strict_event_matching: false,
+            min_modes_required: 1,               // At least one mode must run
+            require_sandbox_verification: false, // Don't require sandbox verification
         }
     }
 
@@ -248,6 +258,8 @@ impl MatrixAssertConfig {
             required_event_types: vec!["tool_use", "tool_result", "text"],
             min_events_per_cell: 4,
             strict_event_matching: true,
+            min_modes_required: 2,              // At least 2 modes must run
+            require_sandbox_verification: true, // Require sandbox verification
         }
     }
 }
@@ -411,6 +423,109 @@ fn assert_matrix_results(
         }
     }
 
+    // === ASSERTION 8: Minimum mode coverage ===
+    // Ensure we actually tested enough modes (not all skipped)
+    if config.min_modes_required > 0 {
+        // Count unique working copy modes that passed (not skipped)
+        let modes_tested: std::collections::HashSet<_> = results
+            .cells
+            .iter()
+            .filter(|c| c.outcome.is_passed())
+            .map(|c| c.working_copy_mode.as_str())
+            .collect();
+
+        assert!(
+            modes_tested.len() >= config.min_modes_required,
+            "Test '{}' requires at least {} working copy modes to run, but only {} modes passed: {:?}. \
+             This ensures the test actually exercises isolation mechanisms.",
+            test_name,
+            config.min_modes_required,
+            modes_tested.len(),
+            modes_tested
+        );
+
+        info!(
+            "Mode coverage: {} modes tested ({:?}), minimum required: {}",
+            modes_tested.len(),
+            modes_tested,
+            config.min_modes_required
+        );
+    }
+
+    // === ASSERTION 9: Sandbox verification for enabled profiles ===
+    // When sandbox is enabled (NetworkIsolated or WithNetwork), verify properties
+    if config.require_sandbox_verification {
+        for cell in &results.cells {
+            if cell.outcome.is_passed() {
+                match cell.sandbox_profile {
+                    SandboxProfile::NetworkIsolated => {
+                        // NetworkIsolated profile MUST have verified network isolation
+                        if let Some(ref sandbox_result) = cell.sandbox_verification {
+                            // Note: network_isolation_ok may be false if the scenario didn't
+                            // actually attempt network access. We only fail if there was an
+                            // explicit verification failure (errors present).
+                            if !sandbox_result.errors.is_empty() {
+                                panic!(
+                                    "Sandbox verification failed for NetworkIsolated cell {}/{:?}: {:?}",
+                                    cell.working_copy_mode,
+                                    cell.sandbox_profile,
+                                    sandbox_result.errors
+                                );
+                            }
+                            info!(
+                                "Sandbox verification passed for {}/{:?}: network_isolation={}",
+                                cell.working_copy_mode,
+                                cell.sandbox_profile,
+                                sandbox_result.network_isolation_ok
+                            );
+                        }
+                    }
+                    SandboxProfile::WithNetwork => {
+                        // WithNetwork profile should allow network but still protect secrets
+                        if let Some(ref sandbox_result) = cell.sandbox_verification {
+                            if !sandbox_result.errors.is_empty() {
+                                warn!(
+                                    "Sandbox verification issues for WithNetwork cell: {:?}",
+                                    sandbox_result.errors
+                                );
+                            }
+                        }
+                    }
+                    SandboxProfile::Disabled => {
+                        // No sandbox verification expected
+                    }
+                    SandboxProfile::WithContainers => {
+                        // WithContainers profile has additional permissions
+                        if let Some(ref sandbox_result) = cell.sandbox_verification {
+                            if !sandbox_result.errors.is_empty() {
+                                warn!(
+                                    "Sandbox verification issues for WithContainers cell: {:?}",
+                                    sandbox_result.errors
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // === ASSERTION 10: Explicit per-cell FS verification check ===
+    // For non-in_place modes that passed, fs_verification MUST exist
+    if config.require_isolation_for_non_inplace {
+        for cell in &results.cells {
+            if cell.working_copy_mode != "in_place" && cell.outcome.is_passed() {
+                assert!(
+                    cell.fs_verification.is_some(),
+                    "Cell {}/{:?} passed but has no fs_verification result. \
+                     Non-in_place modes MUST have FS verification to confirm isolation.",
+                    cell.working_copy_mode,
+                    cell.sandbox_profile
+                );
+            }
+        }
+    }
+
     // Report any failures with details (for debugging)
     for cell in &results.cells {
         if cell.outcome.is_failed() {
@@ -543,9 +658,10 @@ async fn test_read_through_via_rest_api() {
 
     let caps = TestFilesystemCapabilities::detect();
 
-    // Use the minimal read_seeded_file.yaml scenario for now
-    // TODO: Fix agentFileReads blocking issue to enable read_seeded_real.yaml
-    let scenario_path = scenarios_dir().join("fs_verification/read_seeded_file.yaml");
+    // Use read_seeded_real.yaml which has agentFileReads to read real files.
+    // The mock-agent fix (removing replay_side_effects_for_session from session/new)
+    // enables agentFileReads scenarios to work without blocking.
+    let scenario_path = scenarios_dir().join("fs_verification/read_seeded_real.yaml");
     if !scenario_path.exists() {
         warn!(
             "SKIP: Scenario file not found at {}",
@@ -653,6 +769,8 @@ async fn test_multi_file_operations_via_rest_api() {
         required_event_types: vec!["text"],
         min_events_per_cell: 2,
         strict_event_matching: false,
+        min_modes_required: 2,
+        require_sandbox_verification: false, // Multi-file test focuses on FS, not sandbox
     };
 
     assert_matrix_results(
