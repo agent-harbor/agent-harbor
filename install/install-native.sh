@@ -389,16 +389,21 @@ run_native_install_internal() {
   platform=$(detect_platform)
   distro=$(detect_os)
 
+  debug "Detected platform: $platform"
+  debug "Detected distribution: $distro"
+
   info "Platform: $platform"
   info "Distribution: $distro"
   info "Package variant: $PACKAGE_VARIANT"
 
   # macOS doesn't need sudo for brew
   if [[ "$distro" != "darwin" && "$distro" != "macos" ]]; then
+    debug "Ensuring root privileges for non-macOS system..."
     ensure_privileges
   fi
 
   # Install
+  debug "Starting native package installation..."
   if ! install_native; then
     error "Native installation failed"
     return 1
