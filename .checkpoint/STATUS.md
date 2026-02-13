@@ -8,53 +8,62 @@
 ## Current Branch / Commit
 
 - Branch: `tui-linux-dashboard-optimization`
-- Latest perf commit: `9a31464de` (`perf(tui): remove draft-card Paragraph allocations via direct Buffer writes`)
+- Latest perf commit: `bf9ec8d98` (`perf(tui): direct-draw filter bar/footer and avoid key-display allocs`)
 
 ## Findings (Biggest Bottlenecks)
 
-- After the task-card direct-draw work, the next dominant per-frame allocator was the draft card:
-  - `build_control_box` built `String` borders via `.repeat(...)` and allocated padded button labels via `format!(...)`.
-  - The bottom control-box stack used `Paragraph::new(Text::from(Vec<Line/Span>))` every frame.
-  - Wide-grapheme rendering (emoji) is error-prone; using Ratatui `Buffer::set_stringn` correctly resets continuation cells.
+- After the task-card + draft-card direct-draw work, the remaining large per-frame allocators were:
+  - Filter bar rendering (`Paragraph`/`Text`/`Span` construction + border strings).
+  - Footer shortcut rendering (`Vec<Span>` construction + key formatting via `Vec/join/to_string`).
+- For full-suite stability, tmux-backed tests can fail intermittently when many test binaries
+  share a single nextest tmux socket (server-start races).
 
 ## Changes Implemented
 
-- Rewrite draft-card control-box rendering to draw directly into the Ratatui buffer:
-  - Remove per-frame `Paragraph`/`Text`/`Line`/`Span` construction for the button stack.
-  - Remove per-frame `" ".repeat(...)` / `"─".repeat(...)` churn in the draft-card border regions.
+- Render the dashboard filter bar + footer directly into the Ratatui buffer:
+  - Remove per-frame `Paragraph`/`Text`/`Line`/`Span` construction in these single-line regions.
   - Use `Buffer::set_stringn` for text writes to preserve wide-grapheme continuation correctness.
+- Make key-display formatting allocation-free:
+  - `KeyMatcher` / `KeyBinding` `Display` impls write directly to the formatter (no `Vec/join`).
+  - Footer rendering uses `ViewCache::scratch_line` to format the first binding per shortcut.
+- Fix nextest tmux flake:
+  - Use a per-process `ah-test-guard-<pid>` socket when `TMUX_TEST_SOCKET` is unset under nextest.
 
 Key files:
 
+- `crates/ah-tui/src/view/dashboard_view.rs`
+- `crates/ah-tui/src/settings.rs`
+- `crates/ah-mux/src/tmux.rs`
 - `crates/ah-tui/src/view/draft_card.rs`
-- (previous) `crates/ah-tui/src/view/dashboard_view.rs`
-- (previous) `crates/ah-tui/src/view_model/task_execution.rs`
-- (previous) `crates/ah-tui/tests/dashboard_grid_render.rs`
+- `crates/ah-tui/src/view_model/agents_selector_model.rs`
 
 ## Performance Results (Reprofile)
 
-Source of truth: `docs/TUI-Profiling-Results.md` ("Reprofile (Direct-Draw Draft Card Controls)").
+Source of truth: `docs/TUI-Profiling-Results.md` ("Reprofile (Direct-Draw Filter Bar + Footer)").
 
-- `just profile-tui-alloc` steady-state diff (160x40, 4 cards): **134 allocs / 38,249 bytes**
-  - Previous baseline (direct-draw task cards): 210 allocs / 62,249 bytes
-- `just profile-tui-alloc` steady-state diff (160x40, empty): **124 allocs / 34,889 bytes**
-  - Previous baseline (direct-draw task cards): 200 allocs / 58,889 bytes
-- `just bench-tui -- multi_frame_diff` (160x40): ~155 µs median (previous ~160 µs)
-- `just bench-tui -- event_to_render` char input: ~255 µs median (previous ~263 µs)
-- `just profile-tui-heap` DHAT total: 6,613,617 bytes / 16,950 blocks
-  - Previous baseline (direct-draw task cards): 9,016,761 bytes / 24,559 blocks
+- `just profile-tui-alloc` steady-state diff (160x40, 4 cards): **62 allocs / 9,796 bytes**
+  - Previous baseline (draft-card direct draw): 134 allocs / 38,249 bytes
+- `just profile-tui-alloc` steady-state diff (160x40, empty): **52 allocs / 6,436 bytes**
+  - Previous baseline (draft-card direct draw): 124 allocs / 34,889 bytes
+- `just bench-tui -- multi_frame_diff` (160x40): ~151 µs median (previous ~155 µs)
+- `just bench-tui -- event_to_render` char input: ~253 µs median (previous ~255 µs)
+- `just profile-tui-heap` DHAT total: 3,768,875 bytes / 9,746 blocks
+  - Previous baseline (draft-card direct draw): 6,613,617 bytes / 16,950 blocks
 
 ## Validation
 
-- Targeted tests:
+- Commands run:
+  - `just lint-rust`
   - `just test-rust-single -p ah-tui -E '\"test(/dashboard_grid/)\"'`
   - `just test-rust-single -p ah-tui -E '\"test(/dashboard_logs_view_preserves_wide_char_continuations/)\"'`
+  - `just test-rust`
+  - `prek run`
 
 ## Next Steps
 
-1. Run the full suite: `just test-rust`, then `prek run`.
-2. Continue reducing the base "empty" diff allocations (currently ~124 allocs/frame): likely filter
-   bar + footer + `tui_textarea` render path (use DHAT call tree to pick targets).
+1. Continue reducing the base "empty" diff allocations (currently ~52 allocs/frame): likely `tui_textarea`
+   and any remaining `Paragraph` render paths (use DHAT call tree to pick targets).
+2. Update plan targets to reflect the new alloc baseline (previous targets assumed ~134 allocs/frame).
 3. Implement the macro baseline harness for tmux/terminal latency + process metrics to compare vs
    Codex CLI / Claude Code (see `docs/dashboard-performance-codex-plan.md` and
    `docs/TUI-Competitor-Baselines.md`).

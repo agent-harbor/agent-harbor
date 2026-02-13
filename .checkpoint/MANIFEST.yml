@@ -5,8 +5,8 @@ checkpoint:
   date: '2026-02-13'
   repo: 'agent-harbor-4'
   branch: 'tui-linux-dashboard-optimization'
-  focus: 'tui-dashboard-performance-baselines-draft-card-direct-draw'
-  commit: '9a31464de'
+  focus: 'tui-dashboard-performance-baselines-filter-footer-direct-draw'
+  commit: 'bf9ec8d98'
 
 commands:
   reproduce:
@@ -17,6 +17,7 @@ commands:
   validate:
     - 'just lint-rust'
     - 'just test-rust-single -p ah-tui -E "test(/dashboard_grid/)"'
+    - 'just test-rust-single -p ah-tui -E "test(/dashboard_logs_view_preserves_wide_char_continuations/)"'
     - 'just test-rust'
     - 'prek run'
 
@@ -29,10 +30,16 @@ artifacts:
     why: 'Perf plan including macro baselines + competitor comparison approach (Codex CLI / Claude Code).'
   - path: 'crates/ah-tui/src/view/draft_card.rs'
     why: 'Draft-card rendering: switched control-box/button stack from Paragraph + format!/repeat churn to direct Buffer writes.'
+  - path: 'crates/ah-tui/src/settings.rs'
+    why: 'Allocation-free key-display formatting (KeyMatcher/KeyBinding Display impls).'
   - path: 'crates/ah-tui/src/view/dashboard_view.rs'
-    why: 'Task-card rendering: switched single-line text from Paragraph + format! churn to direct Buffer writes and scratch.'
+    why: 'Dashboard rendering: direct buffer writes for filter bar/footer and other single-line text to cut per-frame allocations.'
   - path: 'crates/ah-tui/src/view/mod.rs'
     why: 'ViewCache scratch buffer used to avoid per-frame heap allocations during rendering.'
+  - path: 'crates/ah-tui/src/view_model/agents_selector_model.rs'
+    why: 'Regression test: tmux commands under nextest must never target the production tmux socket.'
+  - path: 'crates/ah-mux/src/tmux.rs'
+    why: 'Tmux socket resolution: per-process nextest guard socket avoids parallel test flake while protecting production sessions.'
   - path: 'crates/ah-tui/src/view_model/task_execution.rs'
     why: 'format_elapsed_into / format_tokens_into to reuse String buffers for metrics lines.'
   - path: 'crates/ah-tui/tests/dashboard_grid_render.rs'
