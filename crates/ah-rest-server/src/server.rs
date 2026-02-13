@@ -251,6 +251,15 @@ impl Server {
             .route("/agents", get(handlers::capabilities::list_agents))
             .route("/runtimes", get(handlers::capabilities::list_runtimes))
             .route("/executors", get(handlers::capabilities::list_executors))
+            // Fleet availability (M12.3)
+            .route(
+                "/executors/fleet-availability",
+                get(handlers::executors::get_fleet_availability),
+            )
+            .route(
+                "/executors/fleet-availability/check",
+                post(handlers::executors::check_fleet_availability),
+            )
             // Projects and repositories
             .route("/projects", get(handlers::projects::list_projects))
             .route("/repos", get(handlers::projects::list_repositories))

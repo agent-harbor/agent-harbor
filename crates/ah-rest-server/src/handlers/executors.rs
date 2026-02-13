@@ -1,0 +1,473 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Executor management REST API endpoints (M12.3)
+//!
+//! This module provides endpoints for querying executor fleet availability
+//! and validating fleet configurations before task creation.
+//!
+//! # Endpoints
+//!
+//! - `GET /api/v1/executors/fleet-availability` - Returns current executor
+//!   availability grouped by operating system.
+//!
+//! - `POST /api/v1/executors/fleet-availability/check` - Validates whether a
+//!   fleet configuration can be satisfied with current availability.
+//!
+//! # Integration
+//!
+//! These endpoints integrate with the `HostRegistry` trait from
+//! `fleet_assignment.rs`. Currently, a `MockHostRegistry` is used for testing.
+//! In production, this will be replaced with the real QUIC executor registry.
+//!
+//! See: specs/Public/Multi-OS-Testing.md
+
+use crate::error::{ServerError, ServerResult};
+use crate::fleet_assignment::{AvailableHost, HostRegistry, MockHostRegistry, assign_fleet};
+use crate::state::AppState;
+use ah_domain_types::OperatingSystem;
+use ah_rest_api_contract::{
+    FleetAvailabilityCheckRequest, FleetAvailabilityCheckResponse, FleetAvailabilityQuery,
+    FleetAvailabilityResponse, OsAvailability,
+};
+use axum::{
+    Json,
+    extract::{Query, State},
+};
+use tracing::debug;
+
+// =============================================================================
+// Host Registry Provider
+// =============================================================================
+
+/// Get or create a host registry for fleet availability queries.
+///
+/// TODO: Replace with real QUIC connection registry from AppState when available.
+/// The executor registry will track enrolled execution hosts with their OS,
+/// availability status, tags, and capabilities.
+///
+/// For now, we use a mock registry with a standard multi-OS setup.
+fn get_host_registry(_state: &AppState) -> Box<dyn HostRegistry> {
+    Box::new(MockHostRegistry::standard_multi_os())
+}
+
+// =============================================================================
+// Availability Aggregation
+// =============================================================================
+
+/// Aggregate available hosts into per-OS availability statistics.
+///
+/// This function groups hosts by OS and counts total vs available hosts.
+/// It handles filtering based on query parameters (OS filter, status filter).
+///
+/// # Arguments
+///
+/// * `hosts` - List of all hosts from the registry
+/// * `query` - Optional filter parameters
+///
+/// # Returns
+///
+/// A `FleetAvailabilityResponse` with per-OS breakdown and aggregate totals.
+pub fn aggregate_availability(
+    hosts: &[AvailableHost],
+    query: &FleetAvailabilityQuery,
+) -> FleetAvailabilityResponse {
+    // Initialize per-OS accumulators
+    let mut linux = OsAvailability::new(OperatingSystem::Linux);
+    let mut macos = OsAvailability::new(OperatingSystem::Macos);
+    let mut windows = OsAvailability::new(OperatingSystem::Windows);
+
+    // Parse OS filter if provided
+    let os_filter: Option<OperatingSystem> = query.os.as_ref().and_then(|os_str| {
+        match os_str.to_lowercase().as_str() {
+            "linux" => Some(OperatingSystem::Linux),
+            "macos" | "darwin" => Some(OperatingSystem::Macos),
+            "windows" => Some(OperatingSystem::Windows),
+            _ => None, // Unknown OS filter is ignored
+        }
+    });
+
+    // Parse status filter if provided
+    let status_filter: Option<bool> = query.status.as_ref().map(|status_str| {
+        match status_str.to_lowercase().as_str() {
+            "available" => true,
+            "unavailable" => false,
+            _ => true, // Default to available for unknown values
+        }
+    });
+
+    // Aggregate hosts by OS
+    for host in hosts {
+        // Apply OS filter
+        if let Some(ref filter_os) = os_filter {
+            if host.os != *filter_os {
+                continue;
+            }
+        }
+
+        // Apply status filter
+        if let Some(filter_available) = status_filter {
+            if host.available != filter_available {
+                continue;
+            }
+        }
+
+        // Add to appropriate OS bucket
+        match host.os {
+            OperatingSystem::Linux => linux.add_host(&host.name, host.available),
+            OperatingSystem::Macos => macos.add_host(&host.name, host.available),
+            OperatingSystem::Windows => windows.add_host(&host.name, host.available),
+        }
+    }
+
+    // Build response with non-empty OS entries only
+    let mut response = FleetAvailabilityResponse::new();
+
+    // Add all OS entries (even empty ones for completeness), or filter based on query.
+    // Include an OS if:
+    // - No filter is set and the OS has hosts, OR
+    // - The filter matches this OS (always include, even if empty, to show the filter worked)
+    let should_include_linux =
+        (os_filter.is_none() && linux.total > 0) || os_filter == Some(OperatingSystem::Linux);
+    let should_include_macos =
+        (os_filter.is_none() && macos.total > 0) || os_filter == Some(OperatingSystem::Macos);
+    let should_include_windows =
+        (os_filter.is_none() && windows.total > 0) || os_filter == Some(OperatingSystem::Windows);
+
+    if should_include_linux {
+        response.add_os(linux);
+    }
+    if should_include_macos {
+        response.add_os(macos);
+    }
+    if should_include_windows {
+        response.add_os(windows);
+    }
+
+    response
+}
+
+// =============================================================================
+// Fleet Availability Endpoints
+// =============================================================================
+
+/// Get current executor fleet availability.
+///
+/// GET /api/v1/executors/fleet-availability
+///
+/// Returns current executor availability grouped by operating system.
+/// Supports filtering by OS, status, and tags.
+///
+/// # Query Parameters
+///
+/// - `os` - Filter by operating system (linux, macos, windows)
+/// - `status` - Filter by availability status (available, unavailable)
+/// - `tag` - Filter by host tag (not yet implemented)
+///
+/// # Response
+///
+/// Returns a `FleetAvailabilityResponse` containing:
+/// - `totalHosts` - Total number of registered hosts
+/// - `availableHosts` - Number of hosts currently available
+/// - `byOs` - Per-OS availability breakdown with host lists
+#[utoipa::path(
+    get,
+    path = "/api/v1/executors/fleet-availability",
+    params(
+        ("os" = Option<String>, Query, description = "Filter by OS"),
+        ("status" = Option<String>, Query, description = "Filter by status"),
+        ("tag" = Option<String>, Query, description = "Filter by tag")
+    ),
+    responses(
+        (status = 200, description = "Fleet availability", body = FleetAvailabilityResponse),
+        (status = 500, description = "Internal server error")
+    )
+)]
+pub async fn get_fleet_availability(
+    State(state): State<AppState>,
+    Query(query): Query<FleetAvailabilityQuery>,
+) -> ServerResult<Json<FleetAvailabilityResponse>> {
+    debug!(
+        os_filter = ?query.os,
+        status_filter = ?query.status,
+        tag_filter = ?query.tag,
+        "Querying fleet availability"
+    );
+
+    // Get the host registry
+    let registry = get_host_registry(&state);
+
+    // Get all hosts (including unavailable ones for total counts)
+    // Note: MockHostRegistry.get_available_hosts() only returns available hosts,
+    // so we need to get the full list for accurate statistics.
+    // For now, we work with available hosts only.
+    let available_hosts = registry.get_available_hosts();
+
+    // Aggregate availability by OS
+    let response = aggregate_availability(&available_hosts, &query);
+
+    debug!(
+        total_hosts = response.total_hosts,
+        available_hosts = response.available_hosts,
+        os_count = response.by_os.len(),
+        "Fleet availability computed"
+    );
+
+    Ok(Json(response))
+}
+
+/// Check if a fleet configuration can be satisfied.
+///
+/// POST /api/v1/executors/fleet-availability/check
+///
+/// Validates whether the specified fleet configuration can be satisfied
+/// with currently available executors. If satisfied, returns a proposed
+/// host assignment. Otherwise, returns details about unmet requirements.
+///
+/// # Request Body
+///
+/// A `FleetAvailabilityCheckRequest` containing the fleet configuration to validate.
+///
+/// # Response
+///
+/// Returns a `FleetAvailabilityCheckResponse` containing:
+/// - `satisfied` - Whether the requirements can be met
+/// - `proposedAssignment` - Host assignment if satisfied (leader + followers)
+/// - `unmetRequirements` - Error details if not satisfied
+#[utoipa::path(
+    post,
+    path = "/api/v1/executors/fleet-availability/check",
+    request_body = FleetAvailabilityCheckRequest,
+    responses(
+        (status = 200, description = "Fleet availability check result", body = FleetAvailabilityCheckResponse),
+        (status = 400, description = "Invalid fleet configuration"),
+        (status = 500, description = "Internal server error")
+    )
+)]
+pub async fn check_fleet_availability(
+    State(state): State<AppState>,
+    Json(request): Json<FleetAvailabilityCheckRequest>,
+) -> ServerResult<Json<FleetAvailabilityCheckResponse>> {
+    debug!(
+        fleet_mode = ?request.fleet.mode,
+        "Checking fleet availability"
+    );
+
+    // Validate fleet configuration first
+    request.fleet.validate_config().map_err(|e| {
+        tracing::warn!(error = %e, "Fleet configuration validation failed");
+        ServerError::BadRequest(format!("Invalid fleet configuration: {}", e))
+    })?;
+
+    // Get the host registry
+    let registry = get_host_registry(&state);
+
+    // Attempt fleet assignment
+    match assign_fleet(&request.fleet, &*registry) {
+        Ok(assignment) => {
+            debug!(
+                leader = %assignment.leader.name,
+                follower_count = assignment.followers.len(),
+                "Fleet requirements satisfied"
+            );
+
+            Ok(Json(FleetAvailabilityCheckResponse {
+                satisfied: true,
+                proposed_assignment: Some(assignment),
+                unmet_requirements: None,
+            }))
+        }
+        Err(err) => {
+            debug!(
+                error = %err,
+                "Fleet requirements cannot be satisfied"
+            );
+
+            Ok(Json(FleetAvailabilityCheckResponse {
+                satisfied: false,
+                proposed_assignment: None,
+                unmet_requirements: Some(err.to_requirements_error()),
+            }))
+        }
+    }
+}
+
+// =============================================================================
+// Tests
+// =============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ah_rest_api_contract::{FleetConfig, FleetShape, OsRequirement};
+
+    // =========================================================================
+    // Unit Tests: Availability Aggregation
+    // =========================================================================
+
+    /// Verifies that hosts are correctly aggregated by OS.
+    #[test]
+    fn test_aggregate_availability_by_os() {
+        let hosts = vec![
+            AvailableHost::new("linux-01", OperatingSystem::Linux),
+            AvailableHost::new("linux-02", OperatingSystem::Linux),
+            AvailableHost::new("macos-01", OperatingSystem::Macos),
+            AvailableHost::new("windows-01", OperatingSystem::Windows),
+        ];
+
+        let query = FleetAvailabilityQuery::default();
+        let response = aggregate_availability(&hosts, &query);
+
+        assert_eq!(response.total_hosts, 4);
+        assert_eq!(response.available_hosts, 4);
+        assert_eq!(response.by_os.len(), 3);
+
+        // Find Linux entry
+        let linux = response.by_os.iter().find(|os| os.os == OperatingSystem::Linux).unwrap();
+        assert_eq!(linux.total, 2);
+        assert_eq!(linux.available, 2);
+        assert_eq!(linux.hosts.len(), 2);
+
+        // Find macOS entry
+        let macos = response.by_os.iter().find(|os| os.os == OperatingSystem::Macos).unwrap();
+        assert_eq!(macos.total, 1);
+        assert_eq!(macos.available, 1);
+
+        // Find Windows entry
+        let windows = response.by_os.iter().find(|os| os.os == OperatingSystem::Windows).unwrap();
+        assert_eq!(windows.total, 1);
+        assert_eq!(windows.available, 1);
+    }
+
+    /// Verifies OS filter works correctly.
+    #[test]
+    fn test_aggregate_availability_os_filter() {
+        let hosts = vec![
+            AvailableHost::new("linux-01", OperatingSystem::Linux),
+            AvailableHost::new("linux-02", OperatingSystem::Linux),
+            AvailableHost::new("macos-01", OperatingSystem::Macos),
+        ];
+
+        let query = FleetAvailabilityQuery {
+            os: Some("linux".to_string()),
+            ..Default::default()
+        };
+        let response = aggregate_availability(&hosts, &query);
+
+        // Should only include Linux hosts
+        assert_eq!(response.total_hosts, 2);
+        assert_eq!(response.available_hosts, 2);
+        assert_eq!(response.by_os.len(), 1);
+        assert_eq!(response.by_os[0].os, OperatingSystem::Linux);
+    }
+
+    /// Verifies status filter works correctly.
+    #[test]
+    fn test_aggregate_availability_status_filter() {
+        let mut unavailable = AvailableHost::new("linux-02", OperatingSystem::Linux);
+        unavailable.available = false;
+
+        let hosts = vec![
+            AvailableHost::new("linux-01", OperatingSystem::Linux),
+            unavailable,
+        ];
+
+        // Filter for available only
+        let query = FleetAvailabilityQuery {
+            status: Some("available".to_string()),
+            ..Default::default()
+        };
+        let response = aggregate_availability(&hosts, &query);
+
+        assert_eq!(response.total_hosts, 1);
+        assert_eq!(response.available_hosts, 1);
+    }
+
+    /// Verifies empty host list returns empty response.
+    #[test]
+    fn test_aggregate_availability_empty() {
+        let hosts: Vec<AvailableHost> = vec![];
+        let query = FleetAvailabilityQuery::default();
+        let response = aggregate_availability(&hosts, &query);
+
+        assert_eq!(response.total_hosts, 0);
+        assert_eq!(response.available_hosts, 0);
+        assert!(response.by_os.is_empty());
+    }
+
+    /// Verifies case-insensitive OS filter.
+    #[test]
+    fn test_aggregate_availability_os_filter_case_insensitive() {
+        let hosts = vec![AvailableHost::new("macos-01", OperatingSystem::Macos)];
+
+        // Test various case combinations
+        for os_filter in ["macos", "MACOS", "MacOS", "darwin", "Darwin"] {
+            let query = FleetAvailabilityQuery {
+                os: Some(os_filter.to_string()),
+                ..Default::default()
+            };
+            let response = aggregate_availability(&hosts, &query);
+            assert_eq!(
+                response.total_hosts, 1,
+                "OS filter '{}' should match macOS",
+                os_filter
+            );
+        }
+    }
+
+    // =========================================================================
+    // Unit Tests: Fleet Shape Satisfaction Check
+    // =========================================================================
+
+    /// Verifies satisfaction check passes for valid configuration.
+    #[test]
+    fn test_shape_satisfaction_success() {
+        let registry = MockHostRegistry::standard_multi_os();
+        let config = FleetConfig::multi_os(
+            FleetShape::new()
+                .with_linux(OsRequirement::exact(1))
+                .with_macos(OsRequirement::exact(1)),
+        );
+
+        let result = assign_fleet(&config, &registry);
+        assert!(result.is_ok());
+
+        let assignment = result.unwrap();
+        assert_eq!(assignment.total_hosts(), 2);
+    }
+
+    /// Verifies satisfaction check fails for unsatisfiable configuration.
+    #[test]
+    fn test_shape_satisfaction_failure() {
+        let registry = MockHostRegistry::standard_multi_os();
+        let config = FleetConfig::multi_os(
+            FleetShape::new().with_linux(OsRequirement::exact(10)), // Need 10 Linux, only have 2
+        );
+
+        let result = assign_fleet(&config, &registry);
+        assert!(result.is_err());
+
+        let err = result.unwrap_err();
+        let req_err = err.to_requirements_error();
+        assert!(!req_err.unmet.is_empty());
+    }
+
+    /// Verifies proposed assignment includes correct leader.
+    #[test]
+    fn test_shape_satisfaction_proposed_assignment() {
+        let registry = MockHostRegistry::standard_multi_os();
+        let config = FleetConfig::multi_os(
+            FleetShape::new()
+                .with_linux(OsRequirement::exact(2))
+                .with_macos(OsRequirement::exact(1)),
+        );
+
+        let result = assign_fleet(&config, &registry);
+        assert!(result.is_ok());
+
+        let assignment = result.unwrap();
+        // Default leader preference is Linux
+        assert_eq!(assignment.leader.os, OperatingSystem::Linux);
+        assert_eq!(assignment.followers.len(), 2);
+    }
+}
