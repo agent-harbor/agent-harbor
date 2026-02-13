@@ -78,12 +78,19 @@
 #![deny(clippy::unwrap_used, clippy::expect_used)]
 
 mod decision;
+mod monitor;
+mod real_sampler;
 mod sample;
 mod sampler;
 mod scoring;
 mod window;
 
 pub use decision::{TimeoutDecision, should_timeout};
+pub use monitor::{
+    DEFAULT_MAX_EXTENSIONS, DEFAULT_SAMPLING_INTERVAL_MS, DEFAULT_WINDOW_SIZE, MonitorConfig,
+    MonitorError, ProgressMonitor,
+};
+pub use real_sampler::RealSampler;
 pub use sample::ProgressSample;
 pub use sampler::{MockSampler, ProgressSampler, SamplerError};
 pub use scoring::{ProgressScore, ScoringConfig};
