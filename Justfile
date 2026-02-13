@@ -679,6 +679,11 @@ test-rust-shard shard total *args: build-rust-test-binaries
 test-acp-client:
     cargo nextest run -p ah-agents -E 'test(acp_client)'
 
+# Run anti-halting v1 acceptance tests (M37)
+# This is the final gate for enabling anti-halting by default.
+test-anti-halting-v1-acceptance:
+    cargo nextest run -p anti-halting-v1-acceptance --verbose
+
 # Run LLM API Proxy E2E integration tests (M21-M26)
 # These tests verify OpenCode (ACP agent) works correctly with the LLM API Proxy
 test-llm-proxy-e2e:

@@ -2253,6 +2253,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "anti-halting-v1-acceptance"
+version = "0.1.0"
+dependencies = [
+ "acp-client-runs-scenario",
+ "agent-matrix-stuck-commands",
+ "ah-hang-diag",
+ "ah-hang-diag-fixtures",
+ "ah-proc-contain",
+ "ah-proc-inspect",
+ "ah-scenario-format",
+ "anyhow",
+ "async-trait",
+ "cfg-if",
+ "chrono",
+ "rand 0.8.5",
+ "regex",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "stuck-binaries",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "anyhow"
 version = "1.0.102"
 source = "registry+https://github.com/rust-lang/crates.io-index"

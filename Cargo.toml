@@ -139,6 +139,8 @@ members = [
   # Agent matrix tests for anti-halting stuck-command scenarios (M34)
   "tests/agent-matrix/stuck-commands",
   "tests/agentfs-daemon-backstore-integration",
+  # Anti-halting v1 acceptance validation (M37)
+  "tests/anti-halting-v1-acceptance",
   "tests/cgroup-enforcement",
   "tests/container-enforcement",
   "tests/debugging-enforcement",
@@ -274,6 +276,8 @@ ah-vm = { path = "./crates/ah-vm" }
 ah-vm-provision = { path = "./crates/ah-vm-provision" }
 ah-workflows = { path = "./crates/ah-workflows" }
 ah-workspace-delta = { path = "./crates/ah-workspace-delta" }
+# Anti-halting v1 acceptance validation (M37)
+anti-halting-v1-acceptance = { path = "./tests/anti-halting-v1-acceptance" }
 ask-expert-integration = { path = "./tests/e2e-tests/ask-expert-integration" }
 cgroup-enforcement = { path = "./tests/cgroup-enforcement" }
 cloud-automation-core = { path = "./crates/cloud-automation-core" }
