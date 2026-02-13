@@ -323,6 +323,7 @@ mod keyboard {
                 estimated_input_tokens: 0,
                 estimated_output_tokens: 0,
                 collapsed_winner_session_id: None,
+                last_tool_use_event: None,
             },
         )));
 
@@ -405,6 +406,7 @@ mod keyboard {
                 estimated_input_tokens: 0,
                 estimated_output_tokens: 0,
                 collapsed_winner_session_id: None,
+                last_tool_use_event: None,
             },
         )));
 
@@ -1019,6 +1021,7 @@ mod keyboard {
                 estimated_input_tokens: 0,
                 estimated_output_tokens: 0,
                 collapsed_winner_session_id: None,
+                last_tool_use_event: None,
             },
         )));
 
@@ -1247,6 +1250,7 @@ mod keyboard {
                 estimated_input_tokens: 0,
                 estimated_output_tokens: 0,
                 collapsed_winner_session_id: None,
+                last_tool_use_event: None,
             },
         )));
 
@@ -2137,6 +2141,7 @@ mod mouse {
                 estimated_input_tokens: 0,
                 estimated_output_tokens: 0,
                 collapsed_winner_session_id: None,
+                last_tool_use_event: None,
             },
         )));
 
@@ -2357,10 +2362,11 @@ mod mouse {
         // Open model selection modal
         vm.open_modal(ModalState::ModelSearch);
 
-        // Initially, selection should be on the first selectable option
-        // (tree headers are non-selectable and skipped).
+        // The modal opens with the cursor on the first model that has count > 0
+        // (the default draft agent). Collect the option indices and record the
+        // initial position so the scroll assertions are relative to it.
         assert!(vm.active_modal.is_some(), "Modal should be open");
-        let (option_indices, first_option_index) = if let Some(modal) = &vm.active_modal {
+        let (option_indices, initial_pos) = if let Some(modal) = &vm.active_modal {
             match &modal.modal_type {
                 ModalType::AgentSelection { options, .. } => {
                     assert!(
@@ -2383,15 +2389,12 @@ mod mouse {
                         "Need at least two selectable option rows",
                     );
 
-                    let first_option_index =
-                        *option_indices.first().expect("There should be at least one option row");
+                    let initial_pos = option_indices
+                        .iter()
+                        .position(|&idx| idx == modal.selected_index)
+                        .expect("Initial selection should correspond to a selectable option row");
 
-                    assert_eq!(
-                        modal.selected_index, first_option_index,
-                        "Initial selection should be on the first selectable option",
-                    );
-
-                    (option_indices, first_option_index)
+                    (option_indices, initial_pos)
                 }
                 _ => panic!("Expected AgentSelection modal"),
             }
@@ -2399,25 +2402,40 @@ mod mouse {
             panic!("Modal should be open");
         };
 
+        let initial_selected = option_indices[initial_pos];
+
         // Scroll down should move to the next option row (by ordinal)
         vm.update(Msg::MouseScrollDown { column: 0, row: 0 }).unwrap();
         assert_eq!(
             vm.active_modal.as_ref().unwrap().selected_index,
-            option_indices[1],
+            option_indices[initial_pos + 1],
+            "Scroll down should advance to the next selectable option",
         );
 
-        // Scroll up should move back to the first option
+        // Scroll up should move back to the original position
+        vm.update(Msg::MouseScrollUp { column: 0, row: 0 }).unwrap();
+        assert_eq!(
+            vm.active_modal.as_ref().unwrap().selected_index,
+            initial_selected,
+            "Scroll up should return to the original position",
+        );
+
+        // Scroll up repeatedly to reach the very first option, then verify
+        // that an additional scroll up clamps there (no underflow).
+        for _ in 0..initial_pos {
+            vm.update(Msg::MouseScrollUp { column: 0, row: 0 }).unwrap();
+        }
+        let first_option_index = option_indices[0];
+        assert_eq!(
+            vm.active_modal.as_ref().unwrap().selected_index,
+            first_option_index,
+            "Should have reached the first selectable option",
+        );
         vm.update(Msg::MouseScrollUp { column: 0, row: 0 }).unwrap();
         assert_eq!(
             vm.active_modal.as_ref().unwrap().selected_index,
             first_option_index,
-        );
-
-        // Scroll up from the first option should keep the selection there
-        vm.update(Msg::MouseScrollUp { column: 0, row: 0 }).unwrap();
-        assert_eq!(
-            vm.active_modal.as_ref().unwrap().selected_index,
-            first_option_index,
+            "Scroll up from the first option should clamp there",
         );
     }
 
@@ -2430,17 +2448,8 @@ mod mouse {
         // Check for loaded agents
         vm.check_background_loading();
 
-        // Ensure default draft task matches the catalog model for "Claude Code"
-        if let Some(card) = vm.draft_cards.first_mut() {
-            if let Some(agent) = card.selected_agents.first_mut() {
-                if agent.agent.software == AgentSoftware::Claude {
-                    // Use "sonnet" which is the default model ID in the catalog
-                    agent.model = "sonnet".to_string();
-                }
-            }
-        }
-
-        // Open model selection modal
+        // Default draft agent is Codex. Open the model selection modal and
+        // find the first catalog option to test increment/decrement behavior.
         vm.open_modal(ModalState::ModelSearch);
 
         // Check that modal is open and has options, and find the filtered
@@ -2449,7 +2458,7 @@ mod mouse {
         let target_filtered_index = if let Some(modal) = &vm.active_modal {
             if let ModalType::AgentSelection { options, .. } = &modal.modal_type {
                 assert!(!options.is_empty(), "Options should not be empty");
-                // Default draft selection is Codex. The first catalog option ("Claude Code")
+                // Default draft selection is Codex. The first catalog option ("Claude Opus 4.6")
                 // starts at count 0 in this test harness.
                 assert_eq!(options[0].count, 0);
 
@@ -2618,6 +2627,7 @@ mod mouse {
                 estimated_input_tokens: 0,
                 estimated_output_tokens: 0,
                 collapsed_winner_session_id: None,
+                last_tool_use_event: None,
             },
         )));
 
@@ -2709,6 +2719,7 @@ mod mouse {
                 estimated_input_tokens: 0,
                 estimated_output_tokens: 0,
                 collapsed_winner_session_id: None,
+                last_tool_use_event: None,
             },
         )));
         vm.update(Msg::TaskSessionsUpdated {
@@ -2908,6 +2919,7 @@ esac
                 estimated_input_tokens: 0,
                 estimated_output_tokens: 0,
                 collapsed_winner_session_id: None,
+                last_tool_use_event: None,
             },
         )));
 
@@ -4156,6 +4168,7 @@ esac
                 estimated_input_tokens: 0,
                 estimated_output_tokens: 0,
                 collapsed_winner_session_id: None,
+                last_tool_use_event: None,
             },
         )));
     }
@@ -5168,7 +5181,7 @@ fi
         if let Some(modal) = &vm.active_modal {
             match &modal.modal_type {
                 ModalType::AgentSelection { options, .. } => {
-                    let first_model = options.iter().find(|opt| opt.name == "Claude Code").unwrap();
+                    let first_model = options.iter().find(|opt| opt.name == "Claude Opus 4.6").unwrap();
                     assert_eq!(first_model.count, 1);
                     assert!(first_model.is_selected);
                 }
@@ -5188,7 +5201,7 @@ fi
         if let Some(modal) = &vm.active_modal {
             match &modal.modal_type {
                 ModalType::AgentSelection { options, .. } => {
-                    let first_model = options.iter().find(|opt| opt.name == "Claude Code").unwrap();
+                    let first_model = options.iter().find(|opt| opt.name == "Claude Opus 4.6").unwrap();
                     assert_eq!(first_model.count, 2);
                     assert!(first_model.is_selected);
                 }
@@ -5204,7 +5217,7 @@ fi
         if let Some(modal) = &vm.active_modal {
             match &modal.modal_type {
                 ModalType::AgentSelection { options, .. } => {
-                    let first_model = options.iter().find(|opt| opt.name == "Claude Code").unwrap();
+                    let first_model = options.iter().find(|opt| opt.name == "Claude Opus 4.6").unwrap();
                     assert_eq!(first_model.count, 1);
                     assert!(first_model.is_selected);
                 }
@@ -5224,7 +5237,7 @@ fi
         if let Some(modal) = &vm.active_modal {
             match &modal.modal_type {
                 ModalType::AgentSelection { options, .. } => {
-                    let first_model = options.iter().find(|opt| opt.name == "Claude Code").unwrap();
+                    let first_model = options.iter().find(|opt| opt.name == "Claude Opus 4.6").unwrap();
                     assert_eq!(first_model.count, 0);
                     assert!(!first_model.is_selected);
                 }
@@ -5351,7 +5364,7 @@ fi
         if let Some(modal) = &vm.active_modal {
             match &modal.modal_type {
                 ModalType::AgentSelection { options, .. } => {
-                    let first_model = options.iter().find(|opt| opt.name == "Claude Code").unwrap();
+                    let first_model = options.iter().find(|opt| opt.name == "Claude Opus 4.6").unwrap();
                     assert_eq!(first_model.count, 1);
                     assert!(first_model.is_selected);
                 }
@@ -5367,7 +5380,7 @@ fi
         if let Some(modal) = &vm.active_modal {
             match &modal.modal_type {
                 ModalType::AgentSelection { options, .. } => {
-                    let first_model = options.iter().find(|opt| opt.name == "Claude Code").unwrap();
+                    let first_model = options.iter().find(|opt| opt.name == "Claude Opus 4.6").unwrap();
                     assert_eq!(first_model.count, 2);
                     assert!(first_model.is_selected);
                 }
@@ -5383,7 +5396,7 @@ fi
         if let Some(modal) = &vm.active_modal {
             match &modal.modal_type {
                 ModalType::AgentSelection { options, .. } => {
-                    let first_model = options.iter().find(|opt| opt.name == "Claude Code").unwrap();
+                    let first_model = options.iter().find(|opt| opt.name == "Claude Opus 4.6").unwrap();
                     assert_eq!(first_model.count, 1);
                     assert!(first_model.is_selected);
                 }
@@ -5403,7 +5416,7 @@ fi
         if let Some(modal) = &vm.active_modal {
             match &modal.modal_type {
                 ModalType::AgentSelection { options, .. } => {
-                    let first_model = options.iter().find(|opt| opt.name == "Claude Code").unwrap();
+                    let first_model = options.iter().find(|opt| opt.name == "Claude Opus 4.6").unwrap();
                     assert_eq!(first_model.count, 0);
                     assert!(!first_model.is_selected);
                 }
@@ -5420,17 +5433,8 @@ fi
         // Check for loaded agents
         vm.check_background_loading();
 
-        // Ensure default draft task matches the catalog model for "Claude Code"
-        if let Some(card) = vm.draft_cards.first_mut() {
-            if let Some(agent) = card.selected_agents.first_mut() {
-                if agent.agent.software == AgentSoftware::Claude {
-                    // Use "sonnet" which is the default model ID in the catalog
-                    agent.model = "sonnet".to_string();
-                }
-            }
-        }
-
-        // Open model selection modal
+        // Default draft agent is Codex. Open the model selection modal and
+        // filter for Claude to test count changes on filtered results.
         vm.open_modal(ModalState::ModelSearch);
         assert!(vm.active_modal.is_some());
 
@@ -5525,19 +5529,27 @@ fi
         if let Some(modal) = &vm.active_modal {
             assert_eq!(modal.input_value, "claude"); // Filter should still be active
 
-            // Verify that the underlying model for "Claude Code" has count 1
+            // The increment applies to whichever Claude model the cursor
+            // landed on. Verify that exactly one Claude model was incremented.
             if let ModalType::AgentSelection { options, .. } = &modal.modal_type {
-                let claude_code_model = options
+                let incremented_claude: Vec<_> = options
                     .iter()
-                    .find(|opt| opt.name == "Claude Code")
-                    .expect("Claude Code should be present in options");
+                    .filter(|opt| {
+                        opt.name.to_lowercase().contains("claude") && opt.count > 0
+                    })
+                    .collect();
                 assert_eq!(
-                    claude_code_model.count, 1,
-                    "Claude Code model should have count 1 after increment",
+                    incremented_claude.len(),
+                    1,
+                    "Exactly one Claude model should have been incremented",
+                );
+                assert_eq!(
+                    incremented_claude[0].count, 1,
+                    "Incremented Claude model should have count 1",
                 );
                 assert!(
-                    claude_code_model.is_selected,
-                    "Claude Code model should be marked as selected",
+                    incremented_claude[0].is_selected,
+                    "Incremented Claude model should be marked as selected",
                 );
             } else {
                 panic!("Expected AgentSelection modal");
@@ -5760,8 +5772,10 @@ fi
             }
         }
 
-        // Test Shift+Tab wraparound from first to last option
-        expect_screen_redraw(&mut vm, "pressing Shift+Tab from first option", |vm| {
+        // Test Shift+Tab wraparound: from the current position (initial_option_pos
+        // after a full Tab cycle), Shift+Tab should go to the previous option,
+        // wrapping to the last option if we're at position 0.
+        expect_screen_redraw(&mut vm, "pressing Shift+Tab from current option", |vm| {
             let shift_tab_event = KeyEvent::new(KeyCode::Tab, KeyModifiers::SHIFT);
             assert!(
                 vm.handle_key_event(shift_tab_event),
@@ -5769,7 +5783,7 @@ fi
             );
         });
 
-        // Verify we're at the last option (by option ordinal)
+        // Verify we moved to the previous option (wrapping if at position 0)
         if let Some(modal) = &vm.active_modal {
             match &modal.modal_type {
                 ModalType::AgentSelection { .. } => {
@@ -5777,10 +5791,14 @@ fi
                         .iter()
                         .position(|&idx| idx == modal.selected_index)
                         .expect("Selected index should correspond to an option row");
+                    let expected_pos = if initial_option_pos == 0 {
+                        option_indices.len() - 1
+                    } else {
+                        initial_option_pos - 1
+                    };
                     assert_eq!(
-                        new_pos,
-                        option_indices.len() - 1,
-                        "Shift+Tab from first option should wrap to last option",
+                        new_pos, expected_pos,
+                        "Shift+Tab should move to the previous option (wrapping at boundary)",
                     );
                 }
                 _ => panic!("Expected AgentSelection modal"),

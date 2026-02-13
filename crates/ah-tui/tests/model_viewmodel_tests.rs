@@ -1265,7 +1265,7 @@ mod viewmodel_tests {
                 model: "opus".to_string(),
                 count: 1,
                 settings: std::collections::HashMap::new(),
-                display_name: Some("Claude Code".to_string()),
+                display_name: Some("Claude Opus 4.6".to_string()),
                 acp_stdio_launch_command: None,
             }];
         }
@@ -1284,12 +1284,12 @@ mod viewmodel_tests {
             match &modal.modal_type {
                 ModalType::AgentSelection { options, .. } => {
                     // Should have all available agents from the catalog.
-                    // Note: Claude and Codex are single entries (not separate ACP variants).
-                    // The count depends on the default catalog which includes:
-                    // Claude, Codex, Copilot, Gemini, OpenCode, Cursor CLI, Goose = 7 agents
-                    assert_eq!(options.len(), 7);
-                    // Find the "Claude Code" that was selected
-                    let test_model = options.iter().find(|opt| opt.name == "Claude Code").unwrap();
+                    // Each model variant is a separate entry:
+                    // Claude (Opus, Sonnet, Haiku) + Codex (5.2, 5.1, 5.1 Mini, 5.1) +
+                    // Copilot + Gemini + OpenCode + Cursor CLI + Goose = 12 agents
+                    assert_eq!(options.len(), 12);
+                    // Find the "Claude Opus 4.6" that was selected
+                    let test_model = options.iter().find(|opt| opt.name == "Claude Opus 4.6").unwrap();
                     assert_eq!(test_model.count, 1);
                     assert!(test_model.is_selected);
                 }

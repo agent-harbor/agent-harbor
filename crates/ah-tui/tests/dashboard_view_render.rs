@@ -172,6 +172,7 @@ fn create_test_active_card() -> TaskExecutionViewModel {
         estimated_input_tokens: 0,
         estimated_output_tokens: 0,
         collapsed_winner_session_id: None,
+        last_tool_use_event: None,
     }
 }
 
@@ -231,6 +232,7 @@ fn create_test_completed_card() -> TaskExecutionViewModel {
         estimated_input_tokens: 0,
         estimated_output_tokens: 0,
         collapsed_winner_session_id: None,
+        last_tool_use_event: None,
     }
 }
 

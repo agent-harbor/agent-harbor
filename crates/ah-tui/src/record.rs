@@ -190,92 +190,6 @@ async fn send_sse_event(sender: &mut Option<OwnedWriteHalf>, event: SessionEvent
     Ok(())
 }
 
-/// Detect agent activity patterns in PTY output and send corresponding events
-/// This is a basic heuristic implementation that can be enhanced with more sophisticated detection
-async fn detect_and_send_agent_events(events_sender: &mut Option<OwnedWriteHalf>, buffer: &str) {
-    use ah_rest_api_contract::types::SessionEvent;
-
-    // Look for tool usage patterns (very basic heuristics)
-    // This would be enhanced with actual agent protocol integration
-
-    // Check for error patterns
-    if buffer.contains("error") || buffer.contains("Error") || buffer.contains("ERROR") {
-        // Extract error message (basic heuristic)
-        let error_message = buffer.trim().to_string();
-        let event = SessionEvent::error(error_message, chrono::Utc::now().timestamp() as u64);
-        trace!("Sending error event via task manager socket: {:?}", event);
-        if let Err(e) = send_sse_event(events_sender, event).await {
-            warn!("Failed to send error event: {}", e);
-        }
-    }
-
-    // Check for file operation patterns
-    if buffer.contains("writing to")
-        || buffer.contains("created file")
-        || buffer.contains("modified")
-    {
-        // Extract file path if possible (basic regex)
-        if let Some(file_match) = buffer.rfind('/') {
-            let start = &buffer[file_match..];
-            if let Some(end) = start.find('\n').or_else(|| start.find(' ')) {
-                let file_path = &start[..end];
-                let event = SessionEvent::file_edit(
-                    file_path.trim().to_string(),
-                    0, // Would need more sophisticated parsing
-                    0,
-                    None,
-                    chrono::Utc::now().timestamp() as u64,
-                );
-                trace!(
-                    "Sending file edit event via task manager socket: {:?}",
-                    event
-                );
-                if let Err(e) = send_sse_event(events_sender, event).await {
-                    warn!("Failed to send file edit event: {}", e);
-                }
-            }
-        }
-    }
-
-    // Check for tool execution patterns
-    if buffer.contains("running") || buffer.contains("executing") || buffer.contains("tool:") {
-        // Extract tool name (basic heuristic)
-        let tool_name = if buffer.contains("grep") {
-            "grep"
-        } else if buffer.contains("sed") {
-            "sed"
-        } else if buffer.contains("find") {
-            "find"
-        } else {
-            "unknown_tool"
-        };
-
-        let session_status = match ah_domain_types::ToolStatus::Started {
-            ah_domain_types::ToolStatus::Started => {
-                ah_rest_api_contract::SessionToolStatus::Started
-            }
-            ah_domain_types::ToolStatus::Completed => {
-                ah_rest_api_contract::SessionToolStatus::Completed
-            }
-            ah_domain_types::ToolStatus::Failed => ah_rest_api_contract::SessionToolStatus::Failed,
-        };
-        let event = SessionEvent::tool_use(
-            tool_name.to_string(),
-            "[]".to_string(), // Would need more sophisticated parsing - store as JSON string
-            format!("tool_{}", chrono::Utc::now().timestamp()),
-            session_status,
-            chrono::Utc::now().timestamp() as u64,
-        );
-        debug!(
-            "Sending tool use event via task manager socket: {:?}",
-            event
-        );
-        if let Err(e) = send_sse_event(events_sender, event).await {
-            warn!("Failed to send tool use event: {}", e);
-        }
-    }
-}
-
 /// Build the byte payload to forward pasted text to an agent's PTY.
 ///
 /// If the agent has enabled bracketed paste mode (`ESC[?2004h`), the text is
@@ -1083,9 +997,6 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
     let mut exited = false;
     let mut exit_confirmation_armed = false;
 
-    // Buffer for accumulating PTY data to detect agent activity patterns
-    let mut pty_data_buffer = String::new();
-
     // Main event loop - handle PTY events, IPC events, user input, and always re-render
     loop {
         trace!("Main loop tick start");
@@ -1413,29 +1324,11 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                             error!(error = %e, "Failed to process PTY event");
                         }
 
-                        // Extract data for activity detection if SSE streaming is enabled
+                        // Forward PTY data over task manager socket for followers
                         if let Some(sender) = events_sender.as_mut() {
                             match &pty_event {
                                 PtyEvent::Data(data) => {
-                                    // forward raw PTY bytes over task manager socket for followers
                                     let _ = TaskManagerMessage::PtyData(data.clone()).write_to(sender).await;
-
-                                    // Try to decode as UTF-8 and accumulate for heuristics
-                                    if let Ok(text) = std::str::from_utf8(data) {
-                                        pty_data_buffer.push_str(text);
-
-                                        // Look for agent activity patterns (basic heuristics)
-                                        detect_and_send_agent_events(&mut events_sender, &pty_data_buffer).await;
-
-                                        // Limit buffer size to prevent unbounded growth
-                                        if pty_data_buffer.len() > 10000 {
-                                            // Keep only the last 5000 characters
-                                            let keep_len = 5000;
-                                            if pty_data_buffer.len() > keep_len {
-                                                pty_data_buffer = pty_data_buffer.chars().rev().take(keep_len).collect::<String>().chars().rev().collect();
-                                            }
-                                        }
-                                    }
                                 }
                                 PtyEvent::Resize { cols, rows } => {
                                     let resize = TaskManagerMessage::PtyResize((*cols, *rows));

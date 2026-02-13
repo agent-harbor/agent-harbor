@@ -1,5 +1,6 @@
 ---
 source: crates/ah-tui/tests/dashboard_grid_render.rs
+assertion_line: 170
 expression: ascii
 ---
 ╔════════════════════════════════════════════════════════════════════════════════╗
@@ -26,5 +27,5 @@ expression: ascii
 ║                                                                                ║
 ║                                                                                ║
 ║                                                                                ║
-║  Down Move cursor to next line • Up Move cursor to previous line • Tab Move to ║
+║  F1 Dashboard • Down Move cursor to next line • Up Move cursor to previous line║
 ╚════════════════════════════════════════════════════════════════════════════════╝
