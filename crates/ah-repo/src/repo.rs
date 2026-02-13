@@ -472,6 +472,62 @@ impl VcsRepo {
             || path_str.contains("/ah_")
     }
 
+    /// Check if this repository is a git worktree (not the main repository).
+    ///
+    /// Uses `git rev-parse --git-common-dir` to determine if the current
+    /// repository is a worktree. For the main repository, this returns `.git`,
+    /// while for worktrees it returns the full path to the main repo's `.git`
+    /// directory.
+    ///
+    /// # Returns
+    ///
+    /// - `Ok(Some(path))` - This is a worktree, and `path` is the main repo's root
+    /// - `Ok(None)` - This is the main repository (not a worktree)
+    /// - `Err(_)` - Non-Git repository or command failed
+    ///
+    /// See: <https://git-scm.com/docs/git-rev-parse#Documentation/git-rev-parse.txt---git-common-dir>
+    pub fn get_main_repo_path(&self) -> VcsResult<Option<PathBuf>> {
+        if self.vcs_type != VcsType::Git {
+            return Err(VcsError::Other(format!(
+                "Worktree detection is only supported for Git repositories, not {:?}",
+                self.vcs_type
+            )));
+        }
+
+        let cmd = vec![
+            "git".to_string(),
+            "rev-parse".to_string(),
+            "--git-common-dir".to_string(),
+        ];
+
+        let output = self.run_command(&cmd)?;
+        let common_dir = output.trim();
+
+        // If the common dir is ".git", this is the main repository
+        if common_dir == ".git" {
+            return Ok(None);
+        }
+
+        // For worktrees, common_dir is the full path to the main repo's .git directory
+        // e.g., "/home/user/code/repos/agent-harbor/.git"
+        // We need to get the parent of that .git directory
+        let common_path = PathBuf::from(common_dir);
+        if let Some(main_repo_root) = common_path.parent() {
+            Ok(Some(main_repo_root.to_path_buf()))
+        } else {
+            // Edge case: couldn't determine parent, treat as main repo
+            Ok(None)
+        }
+    }
+
+    /// Check if this repository is a worktree (not the main repository).
+    ///
+    /// This is a convenience method that returns `true` if `get_main_repo_path()`
+    /// returns `Some(_)`.
+    pub fn is_worktree(&self) -> bool {
+        self.get_main_repo_path().ok().flatten().is_some()
+    }
+
     // =========================================================================
     // Branch Metadata Methods
     // =========================================================================

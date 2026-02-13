@@ -13,7 +13,7 @@ use ah_config_types::repositories::{LocalProviderConfig, RepositoriesConfig};
 use ah_core::repository::{RepositoryRegistry, RepositoryRegistryConfig};
 use ah_core::{RepositoryInfo, RepositoryProvider, RepositoryState};
 use ah_local_db::connection::Database;
-use ah_repo::VcsRepo;
+use ah_repo::{VcsRepo, WorktreeInfo};
 use ah_repo_providers::LocalProvider;
 use anyhow::{Context, Result};
 use clap::{Args, Subcommand};
@@ -82,6 +82,10 @@ pub struct ListArgs {
     /// Sort by field (name, path, last-accessed)
     #[arg(long, default_value = "last-accessed")]
     pub sort: String,
+
+    /// Show worktrees grouped under each repository
+    #[arg(long)]
+    pub show_worktrees: bool,
 }
 
 /// Arguments for `ah repo scan`
@@ -173,9 +177,11 @@ impl RepoArgs {
             RepoCommands::List(args) => {
                 let repos = list_repositories(&registry, &args).await?;
                 if self.json {
-                    print_repositories_json(&repos)?;
+                    print_repositories_json(&repos, &registry, args.show_worktrees)?;
+                } else if args.show_worktrees {
+                    print_repositories_with_worktrees(&repos, &registry, self.compact)?;
                 } else {
-                    print_repositories_table(&repos, self.compact)?;
+                    print_repositories_table(&repos, &registry, self.compact)?;
                 }
             }
             RepoCommands::Scan(args) => {
@@ -255,6 +261,16 @@ async fn list_repositories(
         registry.list_all().await?
     };
 
+    // Filter out worktrees - only show main repositories
+    // Worktrees will be displayed under their parent repo with --show-worktrees
+    repos.retain(|repo| {
+        registry
+            .get_vcs_repo(&repo.path)
+            .ok()
+            .map(|vcs| !vcs.is_worktree())
+            .unwrap_or(true) // Keep non-Git repos or if detection fails
+    });
+
     // Filter by provider if specified
     if let Some(_provider_name) = &args.provider {
         repos.retain(|_repo| {
@@ -281,10 +297,70 @@ async fn list_repositories(
     Ok(repos)
 }
 
+/// Get worktree count for a repository.
+fn get_worktree_count(registry: &RepositoryRegistry, repo: &RepositoryInfo) -> usize {
+    registry
+        .get_vcs_repo(&repo.path)
+        .ok()
+        .and_then(|vcs| vcs.list_worktrees().ok())
+        .map(|wts| wts.len())
+        .unwrap_or(0)
+}
+
+/// Get worktrees for a repository.
+fn get_worktrees(registry: &RepositoryRegistry, repo: &RepositoryInfo) -> Vec<WorktreeInfo> {
+    registry
+        .get_vcs_repo(&repo.path)
+        .ok()
+        .and_then(|vcs| vcs.list_worktrees().ok())
+        .unwrap_or_default()
+}
+
 /// Print repositories in JSON format.
-fn print_repositories_json(repos: &[RepositoryInfo]) -> Result<()> {
+fn print_repositories_json(
+    repos: &[RepositoryInfo],
+    registry: &RepositoryRegistry,
+    include_worktrees: bool,
+) -> Result<()> {
+    let repos_with_worktrees: Vec<_> = repos
+        .iter()
+        .map(|repo| {
+            let worktrees = get_worktrees(registry, repo);
+            let ah_managed = worktrees.iter().filter(|w| w.is_ah_managed).count();
+            let unmanaged = worktrees.iter().filter(|w| !w.is_ah_managed).count();
+
+            let mut repo_json = json!({
+                "id": repo.id,
+                "name": repo.name,
+                "path": repo.path,
+                "remote_url": repo.remote_url,
+                "current_branch": repo.current_branch,
+                "vcs_type": format!("{:?}", repo.vcs_type),
+                "state": format!("{}", repo.state),
+                "worktree_count": worktrees.len(),
+                "worktrees_ah_managed": ah_managed,
+                "worktrees_unmanaged": unmanaged,
+            });
+
+            if include_worktrees {
+                repo_json["worktrees"] = json!(
+                    worktrees
+                        .iter()
+                        .map(|w| json!({
+                            "path": w.path,
+                            "branch": w.branch,
+                            "is_ah_managed": w.is_ah_managed,
+                        }))
+                        .collect::<Vec<_>>()
+                );
+            }
+
+            repo_json
+        })
+        .collect();
+
     let json = json!({
-        "repositories": repos,
+        "repositories": repos_with_worktrees,
         "count": repos.len()
     });
     println!("{}", serde_json::to_string_pretty(&json)?);
@@ -297,7 +373,11 @@ fn print_repositories_json(repos: &[RepositoryInfo]) -> Result<()> {
 /// that adapts to the current terminal width, ensuring columns are never truncated
 /// in the middle of content. The table uses percentage-based column widths to
 /// distribute space appropriately.
-fn print_repositories_table(repos: &[RepositoryInfo], compact: bool) -> Result<()> {
+fn print_repositories_table(
+    repos: &[RepositoryInfo],
+    registry: &RepositoryRegistry,
+    compact: bool,
+) -> Result<()> {
     if repos.is_empty() {
         println!("No repositories found.");
         return Ok(());
@@ -305,11 +385,16 @@ fn print_repositories_table(repos: &[RepositoryInfo], compact: bool) -> Result<(
 
     // Build the grid table with headers
     let mut table = if compact {
-        GridTable::new().compact(true).headers(vec!["Name", "Path", "Branch"])
+        GridTable::new().compact(true).headers(vec!["Name", "Path", "Branch", "WT"])
     } else {
-        GridTable::new()
-            .title("Repositories")
-            .headers(vec!["Name", "Path", "Branch", "State", "VCS"])
+        GridTable::new().title("Repositories").headers(vec![
+            "Name",
+            "Path",
+            "Branch",
+            "State",
+            "VCS",
+            "Worktrees",
+        ])
     };
 
     // Build data rows
@@ -317,12 +402,15 @@ fn print_repositories_table(repos: &[RepositoryInfo], compact: bool) -> Result<(
         let icon = get_repo_icon(repo);
         let branch = repo.current_branch.as_deref().unwrap_or("-");
         let path_str = abbreviate_home_dir(&repo.path);
+        let worktree_count = get_worktree_count(registry, repo);
+        let wt_str = worktree_count.to_string();
 
         if compact {
             table = table.row(vec![
                 StyledCell::new(&repo.name),
                 StyledCell::new(&path_str),
                 StyledCell::new(branch),
+                StyledCell::new(&wt_str),
             ]);
         } else {
             let state_style = get_state_style(&repo.state);
@@ -336,12 +424,102 @@ fn print_repositories_table(repos: &[RepositoryInfo], compact: bool) -> Result<(
                 StyledCell::new(branch),
                 StyledCell::styled(state_with_icon, state_style),
                 StyledCell::new(format!("{:?}", repo.vcs_type)),
+                StyledCell::new(&wt_str),
             ]);
         }
     }
 
     print!("{}", table.render());
     println!("Total: {} repositories", repos.len());
+
+    Ok(())
+}
+
+/// Print repositories with their worktrees grouped together.
+///
+/// Each repository is displayed in its own table section with its worktrees
+/// listed underneath, allowing users to see the relationship between
+/// main repositories and their associated worktrees.
+fn print_repositories_with_worktrees(
+    repos: &[RepositoryInfo],
+    registry: &RepositoryRegistry,
+    compact: bool,
+) -> Result<()> {
+    if repos.is_empty() {
+        println!("No repositories found.");
+        return Ok(());
+    }
+
+    let mut total_worktrees = 0;
+
+    for repo in repos {
+        let worktrees = get_worktrees(registry, repo);
+        total_worktrees += worktrees.len();
+
+        // Print repository header
+        let icon = get_repo_icon(repo);
+        println!(
+            "\n{} {} ({})",
+            icon,
+            repo.name.clone().bold(),
+            abbreviate_home_dir(&repo.path)
+        );
+
+        if worktrees.is_empty() {
+            println!("  No worktrees");
+            continue;
+        }
+
+        // Build worktree table
+        let mut table = if compact {
+            GridTable::new().compact(true).headers(vec!["Path", "Branch", "Type"])
+        } else {
+            GridTable::new().headers(vec!["Path", "Branch", "Type"])
+        };
+
+        for wt in &worktrees {
+            let wt_path = abbreviate_home_dir(&wt.path);
+            let branch = if wt.branch.is_empty() {
+                "(no branch)".to_string()
+            } else {
+                wt.branch.clone()
+            };
+            let wt_type = if wt.is_ah_managed {
+                "AH-managed"
+            } else {
+                "Manual"
+            };
+
+            // Highlight main worktree (same path as repo)
+            let is_main = wt.path == repo.path;
+            if is_main {
+                table = table.row(vec![
+                    StyledCell::styled(&wt_path, Style::default().add_modifier(Modifier::BOLD)),
+                    StyledCell::styled(&branch, Style::default().add_modifier(Modifier::BOLD)),
+                    StyledCell::styled("Main", Style::default().fg(Color::Cyan)),
+                ]);
+            } else {
+                let type_style = if wt.is_ah_managed {
+                    Style::default().fg(Color::Green)
+                } else {
+                    Style::default().fg(Color::Yellow)
+                };
+                table = table.row(vec![
+                    StyledCell::new(&wt_path),
+                    StyledCell::new(&branch),
+                    StyledCell::styled(wt_type, type_style),
+                ]);
+            }
+        }
+
+        print!("{}", table.render());
+    }
+
+    println!(
+        "\nTotal: {} repositories, {} worktrees",
+        repos.len(),
+        total_worktrees
+    );
 
     Ok(())
 }

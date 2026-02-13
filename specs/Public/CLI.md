@@ -718,19 +718,22 @@ ah repo list [OPTIONS]
 
 DESCRIPTION
   List repositories from the local catalog. Shows repository name, path, current branch,
-  state (dirty/clean), and VCS type in a formatted table.
+  state (dirty/clean), VCS type, and worktree count in a formatted table. Worktrees
+  managed by Agent Harbor are not shown as separate rows.
 
 OPTIONS
   --local               Only show repositories discovered via local filesystem scanning
   --provider <NAME>     Filter by provider name (e.g., 'local')
   --search <QUERY>      Filter by repository name or path (case-insensitive substring match)
   --sort <FIELD>        Sort by: name, path, or last-accessed (default: name)
+  --show-worktrees      Display repositories grouped with their worktrees in separate tables
   --compact             Compact output format (no borders, minimal columns)
   --json                Output as JSON for automation
 
 EXAMPLES
   ah repo list
   ah repo list --search harbor --sort last-accessed
+  ah repo list --show-worktrees
   ah repo list --json | jq '.repositories[].name'
 ```
 

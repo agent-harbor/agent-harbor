@@ -38,13 +38,13 @@ ah repo list
 Output example:
 
 ```
-┌──────┬─────────────────────┬──────────────────────────────┬────────┬─────────┬──────┐
-│ Icon │ Name                │ Path                         │ Branch │ State   │ VCS  │
-├──────┼─────────────────────┼──────────────────────────────┼────────┼─────────┼──────┤
-│ 📁   │ agent-harbor        │ /home/user/code/ah-tmp       │ main   │ healthy │ Git  │
-│ 📁   │ my-project          │ /home/user/projects/app      │ dev    │ healthy │ Git  │
-│ 🌐   │ remote-repo         │ /home/user/code/remote       │ main   │ healthy │ Git  │
-└──────┴─────────────────────┴──────────────────────────────┴────────┴─────────┴──────┘
+┌──────┬─────────────────────┬──────────────────────────────┬────────┬─────────┬──────┬───────────┐
+│ Icon │ Name                │ Path                         │ Branch │ State   │ VCS  │ Worktrees │
+├──────┼─────────────────────┼──────────────────────────────┼────────┼─────────┼──────┼───────────┤
+│ 📁   │ agent-harbor        │ /home/user/code/ah-tmp       │ main   │ healthy │ Git  │ 5         │
+│ 📁   │ my-project          │ /home/user/projects/app      │ dev    │ healthy │ Git  │ 1         │
+│ 🌐   │ remote-repo         │ /home/user/code/remote       │ main   │ healthy │ Git  │ 2         │
+└──────┴─────────────────────┴──────────────────────────────┴────────┴─────────┴──────┴───────────┘
 
 Total: 3 repositories
 ```
@@ -55,6 +55,20 @@ Icons indicate:
 - 🌐 = Repository with remote URL
 - ⚠️ = Inaccessible repository
 - 🔄 = Repository with uncommitted changes
+
+### Viewing Worktrees
+
+To see all repositories grouped with their worktrees:
+
+```bash
+ah repo list --show-worktrees
+```
+
+This displays each repository with its worktrees in separate tables, showing:
+
+- Path to the worktree
+- Current branch
+- Type: Main, AH-managed, or Manual
 
 ## Common Use Cases
 
@@ -83,6 +97,9 @@ ah repo list --local
 
 # Compact output
 ah repo list --compact
+
+# Show worktrees grouped by repository
+ah repo list --show-worktrees
 ```
 
 ### Working with Specific Repositories
