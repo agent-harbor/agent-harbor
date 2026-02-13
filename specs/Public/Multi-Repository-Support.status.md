@@ -315,7 +315,7 @@ This status document tracks the implementation of multi-repository support in Ag
 - [x] Implement `ah repo scan` command
   - [x] Add `--path` flag for custom scan root
   - [x] Add `--refresh` flag to clear cache
-  - [x] Add `--max-depth` and `--exclude` flags
+  - [x] Add `--depth` and `--exclude` flags
   - [x] Show progress and summary
   - [x] Display summary of found repositories
 - [x] Implement `ah repo show` command

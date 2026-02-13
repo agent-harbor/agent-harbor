@@ -62,7 +62,7 @@ Icons indicate:
 
 ```bash
 # Scan your entire home directory (with depth limit)
-ah repo scan --path ~ --max-depth 3
+ah repo scan --path ~ --depth 3
 
 # Scan multiple directories (run multiple times)
 ah repo scan --path ~/work
@@ -150,7 +150,7 @@ max-cached-repos = 10000
 [repositories.local]
 enabled = true
 scan-paths = ["~/code", "~/work", "~/projects"]
-max-depth = 3
+depth = 3
 exclude-patterns = ["node_modules", "target", "build", ".git"]
 follow-symlinks = false
 scan-on-startup = true
@@ -211,7 +211,7 @@ ah repo remove ~/code/old-prototype --yes
 
 ```bash
 # Initial setup on new machine
-ah repo scan --path ~/workspace --max-depth 2
+ah repo scan --path ~/workspace --depth 2
 
 # Verify all team repositories found
 ah repo list --json | jq -r '.repositories[].name'

@@ -753,13 +753,13 @@ DESCRIPTION
 OPTIONS
   --path <PATH>         Directory path to scan (required)
   --refresh             Re-scan even if repositories are already in catalog
-  --max-depth <N>       Maximum directory depth to scan (default: no limit)
+  --depth <N>           Directory depth to scan (default: 1)
   --exclude <PATTERN>   Glob pattern to exclude (can be specified multiple times)
   --json                Output as JSON for automation
 
 EXAMPLES
   ah repo scan --path ~/code
-  ah repo scan --path ~/projects --max-depth 3
+  ah repo scan --path ~/projects --depth 3
   ah repo scan --path ~/work --exclude '**/archive/*' --refresh
 ```
 

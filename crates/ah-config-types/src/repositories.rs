@@ -24,7 +24,7 @@ use std::time::Duration;
 /// [repositories.local]
 /// enabled = true
 /// scan-paths = ["~/code", "~/projects"]
-/// max-depth = 3
+/// depth = 3
 /// exclude-patterns = ["node_modules", "target", ".git"]
 ///
 /// [repositories.github]

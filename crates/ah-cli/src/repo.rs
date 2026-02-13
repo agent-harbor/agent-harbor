@@ -95,9 +95,9 @@ pub struct ScanArgs {
     #[arg(long)]
     pub refresh: bool,
 
-    /// Maximum directory depth to scan
-    #[arg(long)]
-    pub max_depth: Option<usize>,
+    /// Directory depth to scan (default: 1)
+    #[arg(long, default_value = "1")]
+    pub depth: usize,
 
     /// Exclude patterns (glob syntax)
     #[arg(long)]
@@ -417,8 +417,7 @@ async fn scan_repositories(
 
     let mut provider = LocalProvider::new(scan_paths.clone());
 
-    let max_depth = args.max_depth.unwrap_or(local_config.max_depth);
-    provider = provider.with_max_depth(max_depth);
+    provider = provider.with_max_depth(args.depth);
 
     let mut exclude_patterns = local_config.exclude_patterns.clone();
     exclude_patterns.extend(args.exclude.clone());
