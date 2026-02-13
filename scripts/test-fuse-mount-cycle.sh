@@ -51,7 +51,21 @@ if [[ -z "$SKIP_BUILD" ]]; then
 fi
 
 agentfs_pids() {
-  pgrep -f agentfs-fuse-host || true
+  while read -r pid; do
+    [[ -z "$pid" ]] && continue
+    # Ignore zombies; they have no executable and cannot interfere with mounts.
+    if ps -o stat= -p "$pid" 2>/dev/null | grep -q '^Z'; then
+      continue
+    fi
+    local exe_path
+    exe_path="$(readlink -f "/proc/$pid/exe" 2>/dev/null || true)"
+    if [[ "$(basename "$exe_path")" == "agentfs-fuse-host" ]]; then
+      echo "$pid"
+    fi
+  done < <(
+    # Linux task names are limited to 15 bytes in /proc/<pid>/comm.
+    pgrep -x agentfs-fuse-ho || true
+  )
 }
 
 ensure_no_agentfs_processes() {

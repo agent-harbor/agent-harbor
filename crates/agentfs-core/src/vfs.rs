@@ -10,7 +10,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -267,6 +267,7 @@ pub(crate) enum PathCategory {
 pub struct FsCore {
     config: FsConfig,
     storage: Arc<dyn StorageBackend>,
+    empty_content_id: ContentId,
     backstore: Option<Box<dyn Backstore>>, // Backstore for overlay operations
     lower_fs: Option<Box<dyn LowerFs>>,    // Lower filesystem provider for overlay
     overlay_visible_subdir: Option<PathBuf>,
@@ -284,6 +285,7 @@ pub struct FsCore {
     process_parents: Mutex<HashMap<u32, u32>>,                  // Child PID -> parent PID
     process_dirfd_mappings: Mutex<HashMap<u32, DirfdMapping>>, // Process ID -> directory fd mappings
     locks: Mutex<LockManager>,                                 // Byte-range lock manager
+    has_active_locks: AtomicBool,
     #[cfg(feature = "events")]
     event_subscriptions: Mutex<HashMap<SubscriptionId, Arc<dyn EventSink>>>,
     permissions_tracing_enabled: bool,
@@ -305,6 +307,7 @@ impl FsCore {
                 Arc::new(crate::storage::InMemoryBackend::new())
             }
         };
+        let empty_content_id = storage.allocate(&[])?;
 
         // Initialize backstore for overlay operations or standalone backstore modes
         let backstore = if config.overlay.enabled
@@ -332,26 +335,29 @@ impl FsCore {
         let mut core = Self {
             config,
             storage,
+            empty_content_id,
             backstore,
             lower_fs,
-            nodes: Mutex::new(HashMap::new()),
-            snapshots: Mutex::new(HashMap::new()),
-            branches: Mutex::new(HashMap::new()),
-            handles: Mutex::new(HashMap::new()),
+            // Reserve upfront for metadata-heavy runs to reduce map growth/rehash churn.
+            nodes: Mutex::new(HashMap::with_capacity(131_072)),
+            snapshots: Mutex::new(HashMap::with_capacity(128)),
+            branches: Mutex::new(HashMap::with_capacity(256)),
+            handles: Mutex::new(HashMap::with_capacity(8_192)),
             next_node_id: AtomicU64::new(1),
             next_handle_id: AtomicU64::new(1),
             #[cfg(feature = "events")]
             next_subscription_id: Mutex::new(1),
-            process_branches: Mutex::new(HashMap::new()), // No processes initially bound
-            process_identities: Mutex::new(HashMap::new()), // No processes initially registered
-            process_children: Mutex::new(HashMap::new()), // No process hierarchy initially
-            process_parents: Mutex::new(HashMap::new()),  // No process hierarchy initially
-            process_dirfd_mappings: Mutex::new(HashMap::new()), // No dirfd mappings initially
+            process_branches: Mutex::new(HashMap::with_capacity(1_024)), // No processes initially bound
+            process_identities: Mutex::new(HashMap::with_capacity(1_024)), // No processes initially registered
+            process_children: Mutex::new(HashMap::with_capacity(1_024)), // No process hierarchy initially
+            process_parents: Mutex::new(HashMap::with_capacity(1_024)), // No process hierarchy initially
+            process_dirfd_mappings: Mutex::new(HashMap::with_capacity(128)), // No dirfd mappings initially
             locks: Mutex::new(LockManager {
-                locks: HashMap::new(),
+                locks: HashMap::with_capacity(1_024),
             }),
+            has_active_locks: AtomicBool::new(false),
             #[cfg(feature = "events")]
-            event_subscriptions: Mutex::new(HashMap::new()),
+            event_subscriptions: Mutex::new(HashMap::with_capacity(128)),
             permissions_tracing_enabled: std::env::var("AGENTFS_TRACE_PERMISSIONS")
                 .map(|value| value == "1" || value.eq_ignore_ascii_case("true"))
                 .unwrap_or(false),
@@ -389,6 +395,7 @@ impl FsCore {
     /// ```
     #[cfg(test)]
     pub fn new_with_storage(config: FsConfig, storage: Arc<dyn StorageBackend>) -> FsResult<Self> {
+        let empty_content_id = storage.allocate(&[])?;
         // Initialize backstore for overlay operations or standalone backstore modes
         let backstore = if config.overlay.enabled
             || matches!(
@@ -415,26 +422,28 @@ impl FsCore {
         let mut core = Self {
             config,
             storage,
+            empty_content_id,
             backstore,
             lower_fs,
-            nodes: Mutex::new(HashMap::new()),
-            snapshots: Mutex::new(HashMap::new()),
-            branches: Mutex::new(HashMap::new()),
-            handles: Mutex::new(HashMap::new()),
+            nodes: Mutex::new(HashMap::with_capacity(131_072)),
+            snapshots: Mutex::new(HashMap::with_capacity(128)),
+            branches: Mutex::new(HashMap::with_capacity(256)),
+            handles: Mutex::new(HashMap::with_capacity(8_192)),
             next_node_id: AtomicU64::new(1),
             next_handle_id: AtomicU64::new(1),
             #[cfg(feature = "events")]
             next_subscription_id: Mutex::new(1),
-            process_branches: Mutex::new(HashMap::new()),
-            process_identities: Mutex::new(HashMap::new()),
-            process_children: Mutex::new(HashMap::new()),
-            process_parents: Mutex::new(HashMap::new()),
-            process_dirfd_mappings: Mutex::new(HashMap::new()),
+            process_branches: Mutex::new(HashMap::with_capacity(1_024)),
+            process_identities: Mutex::new(HashMap::with_capacity(1_024)),
+            process_children: Mutex::new(HashMap::with_capacity(1_024)),
+            process_parents: Mutex::new(HashMap::with_capacity(1_024)),
+            process_dirfd_mappings: Mutex::new(HashMap::with_capacity(128)),
             locks: Mutex::new(LockManager {
-                locks: HashMap::new(),
+                locks: HashMap::with_capacity(1_024),
             }),
+            has_active_locks: AtomicBool::new(false),
             #[cfg(feature = "events")]
-            event_subscriptions: Mutex::new(HashMap::new()),
+            event_subscriptions: Mutex::new(HashMap::with_capacity(128)),
             permissions_tracing_enabled: std::env::var("AGENTFS_TRACE_PERMISSIONS")
                 .map(|value| value == "1" || value.eq_ignore_ascii_case("true"))
                 .unwrap_or(false),
@@ -559,6 +568,18 @@ impl FsCore {
     }
 
     fn current_time_components() -> (i64, u32) {
+        #[cfg(target_os = "linux")]
+        {
+            let mut ts = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            // SAFETY: `ts` is a valid, writable pointer and libc fills it on success.
+            if unsafe { libc::clock_gettime(libc::CLOCK_REALTIME_COARSE, &mut ts) } == 0 {
+                return (ts.tv_sec, ts.tv_nsec as u32);
+            }
+        }
+
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_else(|_| std::time::Duration::from_secs(0));
@@ -1350,7 +1371,11 @@ impl FsCore {
     /// In overlay mode, this will fall back to lower filesystem if no upper entry exists
     fn resolve_path(&self, pid: &PID, path: &Path) -> FsResult<(NodeId, Option<(NodeId, String)>)> {
         let current_branch = self.branch_for_process(pid);
-        let user_opt = self.user_for_process(pid);
+        let user_opt = if self.core_enforces_posix_permissions() {
+            self.user_for_process(pid)
+        } else {
+            None
+        };
         self.resolve_path_impl(current_branch, path, user_opt)
     }
 
@@ -1375,6 +1400,32 @@ impl FsCore {
             }
         }
         Ok(())
+    }
+
+    #[inline]
+    fn default_empty_stream_state(&self) -> StreamState {
+        StreamState::new(self.empty_content_id, 0)
+    }
+
+    #[inline]
+    fn write_stream_bytes(
+        &self,
+        stream: &mut StreamState,
+        offset: u64,
+        data: &[u8],
+    ) -> FsResult<usize> {
+        if self.is_content_shared(stream) {
+            if stream.size == 0 && offset == 0 && !data.is_empty() {
+                let new_content_id = self.storage.allocate(data)?;
+                stream.content_id = new_content_id;
+                stream.mark_dirty();
+                return Ok(data.len());
+            }
+            let new_content_id = self.storage.clone_cow(stream.content_id)?;
+            stream.content_id = new_content_id;
+        }
+        stream.mark_dirty();
+        self.storage.write(stream.content_id, offset, data)
     }
 
     /// Create a new file node
@@ -1629,8 +1680,7 @@ impl FsCore {
         let new_node_id = match item_type {
             0 => {
                 // file
-                let content_id = self.storage.allocate(&[])?;
-                self.create_file_node(content_id)?
+                self.create_file_node(self.empty_content_id)?
             }
             1 => {
                 // directory
@@ -1742,105 +1792,38 @@ impl FsCore {
         mode: u32,
         path: &Path,
     ) -> FsResult<(HandleId, u64, Attributes)> {
-        let parent_id = NodeId(parent_id_u64);
+        self.create_file_child_by_id_name_with_owner(
+            pid,
+            parent_id_u64,
+            name_bytes,
+            opts,
+            mode,
+            (path, None),
+        )
+    }
 
-        let (internal_name, rawname) = match std::str::from_utf8(name_bytes) {
-            Ok(s) => (s.to_string(), None),
-            Err(_) => (
-                Self::percent_encode_name(name_bytes),
-                Some(name_bytes.to_vec()),
-            ),
-        };
-
-        let user = self.user_for_process(pid);
-
-        // Avoid allocating storage when the child already exists.
-        {
-            let nodes = self.nodes.lock().unwrap();
-            let parent_node = nodes.get(&parent_id).ok_or(FsError::NotFound)?;
-            if let Some(user_ref) = user.as_ref() {
-                if !self.allowed_for_user(parent_node, user_ref, false, true, true) {
-                    return Err(FsError::AccessDenied);
-                }
-            }
-            match &parent_node.kind {
-                NodeKind::Directory { children } => {
-                    if children.contains_key(internal_name.as_str()) {
-                        return Err(FsError::AlreadyExists);
-                    }
-                }
-                _ => return Err(FsError::NotADirectory),
-            }
-        }
-
-        let content_id = self.storage.allocate(&[])?;
-        let (now_sec, now_nsec) = Self::current_time_components();
-        let file_node_id = self.allocate_node_id();
-
-        let mut streams = HashMap::new();
-        streams.insert("".to_string(), StreamState::new(content_id, 0)); // Default unnamed stream
-
-        let mut node = Node {
-            id: file_node_id,
-            kind: NodeKind::File { streams },
-            times: FileTimes {
-                atime: now_sec,
-                atime_nsec: now_nsec,
-                mtime: now_sec,
-                mtime_nsec: now_nsec,
-                ctime: now_sec,
-                ctime_nsec: now_nsec,
-                birthtime: now_sec,
-                birthtime_nsec: now_nsec,
-            },
-            mode: 0o644,
-            uid: self.config.security.default_uid,
-            gid: self.config.security.default_gid,
-            special_kind: None,
-            xattrs: HashMap::new(),
-            acls: HashMap::new(),
-            flags: 0,
-            nlink: 1,
-        };
-
-        if let Some(user_ref) = user.as_ref() {
-            node.uid = user_ref.uid;
-            node.gid = user_ref.gid;
-        }
-        if let Some(rawname) = rawname {
-            node.xattrs.insert("user.agentfs.rawname".to_string(), rawname);
-        }
-        let requested = mode & 0o7777;
-        if requested != node.mode {
-            node.mode = self.sanitize_mode_change_for_user(user.as_ref(), &node, requested)?;
-        }
-        let attr = Self::attributes_from_node(&node);
-
-        {
-            let mut nodes = self.nodes.lock().unwrap();
-            {
-                let parent_node = nodes.get_mut(&parent_id).ok_or(FsError::NotFound)?;
-                match &mut parent_node.kind {
-                    NodeKind::Directory { children } => {
-                        if children.contains_key(internal_name.as_str()) {
-                            return Err(FsError::AlreadyExists);
-                        }
-                        children.insert(internal_name, file_node_id);
-                        parent_node.times.mtime = now_sec;
-                        parent_node.times.mtime_nsec = now_nsec;
-                        parent_node.times.ctime = now_sec;
-                        parent_node.times.ctime_nsec = now_nsec;
-                    }
-                    _ => return Err(FsError::NotADirectory),
-                }
-            }
-            nodes.insert(file_node_id, node);
-        }
+    pub fn create_file_child_by_id_name_with_owner(
+        &self,
+        pid: &PID,
+        parent_id_u64: u64,
+        name_bytes: &[u8],
+        opts: &OpenOptions,
+        mode: u32,
+        path_and_owner: (&Path, Option<(u32, u32)>),
+    ) -> FsResult<(HandleId, u64, Attributes)> {
+        let (path, owner) = path_and_owner;
+        let (node_id, attr) = self.create_file_child_by_id_name_with_owner_impl(
+            pid,
+            parent_id_u64,
+            name_bytes,
+            mode,
+            owner,
+        )?;
 
         let handle_id = self.allocate_handle_id();
         let handle = Handle {
             id: handle_id,
-            node_id: file_node_id,
+            node_id: NodeId(node_id),
             path: self.handle_path_for_events(path),
             kind: HandleType::File {
                 options: opts.clone(),
@@ -1854,7 +1837,133 @@ impl FsCore {
             path: path.to_string_lossy().to_string(),
         });
 
-        Ok((handle_id, file_node_id.0, attr))
+        Ok((handle_id, node_id, attr))
+    }
+
+    /// Create a file child without allocating a core file handle.
+    ///
+    /// This is used by FUSE fast paths that can service data writes by inode and
+    /// therefore avoid handle-table churn on metadata-heavy create/write workloads.
+    pub fn create_file_child_by_id_name_with_owner_no_handle(
+        &self,
+        pid: &PID,
+        parent_id_u64: u64,
+        name_bytes: &[u8],
+        mode: u32,
+        path: &Path,
+        owner: Option<(u32, u32)>,
+    ) -> FsResult<(u64, Attributes)> {
+        let (node_id, attr) = self.create_file_child_by_id_name_with_owner_impl(
+            pid,
+            parent_id_u64,
+            name_bytes,
+            mode,
+            owner,
+        )?;
+
+        #[cfg(feature = "events")]
+        self.emit_event_lazy(|| EventKind::Created {
+            path: path.to_string_lossy().to_string(),
+        });
+
+        Ok((node_id, attr))
+    }
+
+    fn create_file_child_by_id_name_with_owner_impl(
+        &self,
+        pid: &PID,
+        parent_id_u64: u64,
+        name_bytes: &[u8],
+        mode: u32,
+        owner: Option<(u32, u32)>,
+    ) -> FsResult<(u64, Attributes)> {
+        let parent_id = NodeId(parent_id_u64);
+
+        let (internal_name, rawname) = match std::str::from_utf8(name_bytes) {
+            Ok(s) => (s.to_string(), None),
+            Err(_) => (
+                Self::percent_encode_name(name_bytes),
+                Some(name_bytes.to_vec()),
+            ),
+        };
+
+        let user = if self.core_enforces_posix_permissions() {
+            self.user_for_process(pid)
+        } else {
+            None
+        };
+        let (now_sec, now_nsec) = Self::current_time_components();
+        let file_node_id = self.allocate_node_id();
+        let attr = {
+            let mut nodes = self.nodes.lock().unwrap();
+            let parent_node = nodes.get_mut(&parent_id).ok_or(FsError::NotFound)?;
+            if let Some(user_ref) = user.as_ref() {
+                if !self.allowed_for_user(parent_node, user_ref, false, true, true) {
+                    return Err(FsError::AccessDenied);
+                }
+            }
+            let children = match &mut parent_node.kind {
+                NodeKind::Directory { children } => children,
+                _ => return Err(FsError::NotADirectory),
+            };
+
+            let mut streams = HashMap::with_capacity(1);
+            streams.insert("".to_string(), self.default_empty_stream_state()); // Default unnamed stream
+
+            let mut node = Node {
+                id: file_node_id,
+                kind: NodeKind::File { streams },
+                times: FileTimes {
+                    atime: now_sec,
+                    atime_nsec: now_nsec,
+                    mtime: now_sec,
+                    mtime_nsec: now_nsec,
+                    ctime: now_sec,
+                    ctime_nsec: now_nsec,
+                    birthtime: now_sec,
+                    birthtime_nsec: now_nsec,
+                },
+                mode: 0o644,
+                uid: self.config.security.default_uid,
+                gid: self.config.security.default_gid,
+                special_kind: None,
+                xattrs: HashMap::new(),
+                acls: HashMap::new(),
+                flags: 0,
+                nlink: 1,
+            };
+
+            if let Some((owner_uid, owner_gid)) =
+                owner.or_else(|| user.as_ref().map(|u| (u.uid, u.gid)))
+            {
+                node.uid = owner_uid;
+                node.gid = owner_gid;
+            }
+            if let Some(rawname) = rawname {
+                node.xattrs.insert("user.agentfs.rawname".to_string(), rawname);
+            }
+            let requested = mode & 0o7777;
+            if requested != node.mode {
+                node.mode = self.sanitize_mode_change_for_user(user.as_ref(), &node, requested)?;
+            }
+            let attr = Self::attributes_from_node(&node);
+
+            use std::collections::hash_map::Entry;
+            match children.entry(internal_name) {
+                Entry::Occupied(_) => return Err(FsError::AlreadyExists),
+                Entry::Vacant(entry) => {
+                    entry.insert(file_node_id);
+                }
+            }
+            parent_node.times.mtime = now_sec;
+            parent_node.times.mtime_nsec = now_nsec;
+            parent_node.times.ctime = now_sec;
+            parent_node.times.ctime_nsec = now_nsec;
+
+            nodes.insert(file_node_id, node);
+            attr
+        };
+        Ok((file_node_id.0, attr))
     }
 
     /// Create a directory under a parent directory by parent node id and raw name bytes.
@@ -1867,6 +1976,18 @@ impl FsCore {
         mode: u32,
         path: &Path,
     ) -> FsResult<(u64, Attributes)> {
+        self.mkdir_child_by_id_name_with_owner(pid, parent_id_u64, name_bytes, mode, path, None)
+    }
+
+    pub fn mkdir_child_by_id_name_with_owner(
+        &self,
+        pid: &PID,
+        parent_id_u64: u64,
+        name_bytes: &[u8],
+        mode: u32,
+        path: &Path,
+        owner: Option<(u32, u32)>,
+    ) -> FsResult<(u64, Attributes)> {
         let parent_id = NodeId(parent_id_u64);
 
         let (internal_name, rawname) = match std::str::from_utf8(name_bytes) {
@@ -1877,7 +1998,11 @@ impl FsCore {
             ),
         };
 
-        let user = self.user_for_process(pid);
+        let user = if self.core_enforces_posix_permissions() {
+            self.user_for_process(pid)
+        } else {
+            None
+        };
 
         let dir_node_id = self.allocate_node_id();
         let (now_sec, now_nsec) = Self::current_time_components();
@@ -1907,9 +2032,11 @@ impl FsCore {
             nlink: 2, // '.' and '..'
         };
 
-        if let Some(user_ref) = user.as_ref() {
-            node.uid = user_ref.uid;
-            node.gid = user_ref.gid;
+        if let Some((owner_uid, owner_gid)) =
+            owner.or_else(|| user.as_ref().map(|u| (u.uid, u.gid)))
+        {
+            node.uid = owner_uid;
+            node.gid = owner_gid;
         }
         if let Some(rawname) = rawname {
             node.xattrs.insert("user.agentfs.rawname".to_string(), rawname);
@@ -1921,17 +2048,15 @@ impl FsCore {
             let mut nodes = self.nodes.lock().unwrap();
             {
                 let parent_node = nodes.get_mut(&parent_id).ok_or(FsError::NotFound)?;
-                if let Some(user_ref) = user.as_ref() {
-                    if !self.allowed_for_user(parent_node, user_ref, false, true, true) {
-                        return Err(FsError::AccessDenied);
-                    }
-                }
                 match &mut parent_node.kind {
                     NodeKind::Directory { children } => {
-                        if children.contains_key(internal_name.as_str()) {
-                            return Err(FsError::AlreadyExists);
+                        use std::collections::hash_map::Entry;
+                        match children.entry(internal_name) {
+                            Entry::Occupied(_) => return Err(FsError::AlreadyExists),
+                            Entry::Vacant(entry) => {
+                                entry.insert(dir_node_id);
+                            }
                         }
-                        children.insert(internal_name, dir_node_id);
                         parent_node.times.mtime = now_sec;
                         parent_node.times.mtime_nsec = now_nsec;
                         parent_node.times.ctime = now_sec;
@@ -2516,7 +2641,6 @@ impl FsCore {
     }
 
     pub fn snapshot_delete(&self, snapshot_id: SnapshotId) -> FsResult<()> {
-        let mut snapshots = self.snapshots.lock().unwrap();
         let branches = self.branches.lock().unwrap();
 
         // Check if any branches depend on this snapshot
@@ -2526,6 +2650,8 @@ impl FsCore {
             return Err(FsError::Busy); // Cannot delete snapshot with dependent branches
         }
 
+        // Keep branch and snapshot state synchronized under one lock scope.
+        let mut snapshots = self.snapshots.lock().unwrap();
         snapshots.remove(&snapshot_id);
         Ok(())
     }
@@ -2575,7 +2701,14 @@ impl FsCore {
             sealed_from_lower,
         };
 
-        self.branches.lock().unwrap().insert(branch_id, branch);
+        {
+            let mut branches = self.branches.lock().unwrap();
+            let snapshots = self.snapshots.lock().unwrap();
+            if !snapshots.contains_key(&snapshot_id) {
+                return Err(FsError::NotFound);
+            }
+            branches.insert(branch_id, branch);
+        }
 
         // Emit event
         #[cfg(feature = "events")]
@@ -3593,9 +3726,7 @@ impl FsCore {
         }
         drop(nodes);
 
-        // Allocate content for the file
-        let content_id = self.storage.allocate(&[])?;
-        let file_node_id = self.create_file_node(content_id)?;
+        let file_node_id = self.create_file_node(self.empty_content_id)?;
 
         self.link_child_into_parent(parent_id, parent_name, file_node_id)?;
 
@@ -3667,9 +3798,7 @@ impl FsCore {
         }
         drop(nodes);
 
-        // Allocate content for the file
-        let content_id = self.storage.allocate(&[])?;
-        let file_node_id = self.create_file_node(content_id)?;
+        let file_node_id = self.create_file_node(self.empty_content_id)?;
 
         self.link_child_into_parent(parent_id, parent_name, file_node_id)?;
 
@@ -3728,55 +3857,73 @@ impl FsCore {
         }
     }
 
+    fn open_node_with_options(
+        &self,
+        pid: &PID,
+        node_id: NodeId,
+        path: &Path,
+        opts: &OpenOptions,
+    ) -> FsResult<HandleId> {
+        // Permission check
+        if self.core_enforces_posix_permissions() {
+            let Some(user) = self.user_for_process(pid) else {
+                return Err(FsError::AccessDenied);
+            };
+            let nodes = self.nodes.lock().unwrap();
+            let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
+            let allow = self.allowed_for_user(node, &user, opts.read, opts.write, false);
+            self.log_permission_event(
+                "open",
+                Some(path),
+                node,
+                &user,
+                opts.read,
+                opts.write,
+                false,
+                None,
+                None,
+                None,
+                allow,
+            );
+            if !allow {
+                return Err(FsError::AccessDenied);
+            }
+        }
+
+        // Check share mode conflicts with existing handles
+        if self.share_mode_conflicts(node_id, opts) {
+            return Err(FsError::AccessDenied);
+        }
+
+        // Create handle
+        let handle_id = self.allocate_handle_id();
+        let handle = Handle {
+            id: handle_id,
+            node_id,
+            path: self.handle_path_for_events(path),
+            kind: HandleType::File {
+                options: opts.clone(),
+                deleted: false,
+            },
+        };
+
+        self.handles.lock().unwrap().insert(handle_id, handle);
+        Ok(handle_id)
+    }
+
+    pub fn open_by_node_id(
+        &self,
+        pid: &PID,
+        node_id_u64: u64,
+        path: &Path,
+        opts: &OpenOptions,
+    ) -> FsResult<HandleId> {
+        self.open_node_with_options(pid, NodeId(node_id_u64), path, opts)
+    }
+
     pub fn open(&self, pid: &PID, path: &Path, opts: &OpenOptions) -> FsResult<HandleId> {
         match self.resolve_path(pid, path) {
-            Ok((node_id, _)) => {
-                // Permission check
-                if self.core_enforces_posix_permissions() {
-                    let Some(user) = self.user_for_process(pid) else {
-                        return Err(FsError::AccessDenied);
-                    };
-                    let nodes = self.nodes.lock().unwrap();
-                    let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
-                    let allow = self.allowed_for_user(node, &user, opts.read, opts.write, false);
-                    self.log_permission_event(
-                        "open",
-                        Some(path),
-                        node,
-                        &user,
-                        opts.read,
-                        opts.write,
-                        false,
-                        None,
-                        None,
-                        None,
-                        allow,
-                    );
-                    if !allow {
-                        return Err(FsError::AccessDenied);
-                    }
-                }
-
-                // Check share mode conflicts with existing handles
-                if self.share_mode_conflicts(node_id, opts) {
-                    return Err(FsError::AccessDenied);
-                }
-
-                // Create handle
-                let handle_id = self.allocate_handle_id();
-                let handle = Handle {
-                    id: handle_id,
-                    node_id,
-                    path: self.handle_path_for_events(path),
-                    kind: HandleType::File {
-                        options: opts.clone(),
-                        deleted: false,
-                    },
-                };
-
-                self.handles.lock().unwrap().insert(handle_id, handle);
-                Ok(handle_id)
-            }
+            Ok((node_id, _)) => self.open_node_with_options(pid, node_id, path, opts),
             Err(FsError::NotFound) => {
                 // No upper entry, check if we can open from lower filesystem in overlay mode.
                 // This is only allowed if the branch is not sealed (Lazy mode).
@@ -4342,6 +4489,7 @@ impl FsCore {
         offset: u64,
         buf: &mut [u8],
     ) -> FsResult<usize> {
+        let _ = pid;
         let handles = self.handles.lock().unwrap();
         let handle = handles.get(&handle_id).ok_or(FsError::InvalidArgument)?;
 
@@ -4350,17 +4498,6 @@ impl FsCore {
             HandleType::File { options, .. } => options,
             HandleType::Directory { .. } => return Err(FsError::InvalidArgument),
         };
-
-        // Permission check for read
-        if self.core_enforces_posix_permissions() {
-            if let Some(user) = self.user_for_process(pid) {
-                let nodes = self.nodes.lock().unwrap();
-                let node = nodes.get(&handle.node_id).ok_or(FsError::NotFound)?;
-                if !self.allowed_for_user(node, &user, true, false, false) {
-                    return Err(FsError::AccessDenied);
-                }
-            }
-        }
 
         if !options.read {
             return Err(FsError::AccessDenied);
@@ -4390,6 +4527,7 @@ impl FsCore {
         offset: u64,
         data: &[u8],
     ) -> FsResult<usize> {
+        #[cfg(feature = "events")]
         let (node_id, stream_name, handle_path) = {
             let handles = self.handles.lock().unwrap();
             let handle = handles.get(&handle_id).ok_or(FsError::InvalidArgument)?;
@@ -4404,72 +4542,63 @@ impl FsCore {
                 HandleType::Directory { .. } => return Err(FsError::InvalidArgument),
             }
         };
+        #[cfg(not(feature = "events"))]
+        let (node_id, stream_name) = {
+            let handles = self.handles.lock().unwrap();
+            let handle = handles.get(&handle_id).ok_or(FsError::InvalidArgument)?;
 
-        let user = if self.config.security.enforce_posix_permissions {
-            self.user_for_process(pid)
-        } else {
-            None
+            match &handle.kind {
+                HandleType::File { options, .. } => {
+                    if !options.write {
+                        return Err(FsError::AccessDenied);
+                    }
+                    (handle.node_id, options.stream.clone())
+                }
+                HandleType::Directory { .. } => return Err(FsError::InvalidArgument),
+            }
         };
 
-        let content_to_write = {
-            let stream_key = stream_name.as_deref().unwrap_or("");
+        // Open-time permission checks gate access for file handles.
+        // Keep lazy user lookup only for setid-bit clearing rules below.
+        let mut user = None;
+        let stream_key = stream_name.as_deref().unwrap_or("");
+        let written = {
             let mut nodes = self.nodes.lock().unwrap();
             let node = nodes.get_mut(&node_id).ok_or(FsError::NotFound)?;
 
-            if let Some(user_ref) = user.as_ref() {
-                if !self.allowed_for_user(node, user_ref, false, true, false) {
-                    return Err(FsError::AccessDenied);
-                }
-            }
-
             match &mut node.kind {
                 NodeKind::File { streams } => {
-                    if let Some(entry) = streams.get_mut(stream_key) {
-                        if self.is_content_shared(entry) {
-                            let new_content_id = self.storage.clone_cow(entry.content_id).unwrap();
-                            entry.content_id = new_content_id;
-                        }
-                        entry.mark_dirty();
-                        entry.content_id
+                    let stream = if let Some(entry) = streams.get_mut(stream_key) {
+                        entry
                     } else {
-                        let new_content_id = self.storage.allocate(&[])?;
                         streams.insert(
                             stream_name.clone().unwrap_or_default(),
-                            StreamState::new(new_content_id, 0),
+                            self.default_empty_stream_state(),
                         );
-                        new_content_id
-                    }
-                }
-                NodeKind::Directory { .. } => return Err(FsError::IsADirectory),
-                NodeKind::Symlink { .. } => return Err(FsError::InvalidArgument),
-            }
-        };
+                        streams.get_mut(stream_key).expect("stream must exist after insertion")
+                    };
+                    let written = self.write_stream_bytes(stream, offset, data)?;
+                    stream.size = std::cmp::max(stream.size, offset + written as u64);
 
-        let written = self.storage.write(content_to_write, offset, data)?;
-
-        {
-            let stream_key = stream_name.as_deref().unwrap_or("");
-            let mut nodes = self.nodes.lock().unwrap();
-            let node = nodes.get_mut(&node_id).ok_or(FsError::NotFound)?;
-
-            match &mut node.kind {
-                NodeKind::File { streams } => {
-                    if let Some(stream) = streams.get_mut(stream_key) {
-                        let new_size = std::cmp::max(stream.size, offset + written as u64);
-                        stream.size = new_size;
-                    }
                     let (sec, nsec) = Self::current_time_components();
                     node.times.mtime = sec;
                     node.times.mtime_nsec = nsec;
                     node.times.ctime = sec;
                     node.times.ctime_nsec = nsec;
-                    if let Some(user_ref) = user.as_ref() {
-                        Self::clear_setid_bits_after_unprivileged_write(node, user_ref);
+                    if (node.mode & (platform::S_ISUID | platform::S_ISGID)) != 0 {
+                        if user.is_none() {
+                            user = self.user_for_process(pid);
+                        }
+                        if let Some(user_ref) = user.as_ref() {
+                            Self::clear_setid_bits_after_unprivileged_write(node, user_ref);
+                        }
                     }
+                    written
                 }
-                _ => return Err(FsError::InvalidArgument),
+                NodeKind::Directory { .. } => return Err(FsError::IsADirectory),
+                NodeKind::Symlink { .. } => return Err(FsError::InvalidArgument),
             }
-        }
+        };
 
         #[cfg(feature = "events")]
         if written > 0 {
@@ -4477,8 +4606,64 @@ impl FsCore {
                 path: handle_path.to_string_lossy().to_string(),
             });
         }
-        #[cfg(not(feature = "events"))]
-        let _ = &handle_path;
+
+        Ok(written)
+    }
+
+    /// Fast-path write for the unnamed/default stream when caller already resolved `node_id`.
+    ///
+    /// This avoids handle-table lookups on metadata-heavy create/write workloads where the
+    /// adapter already tracks the handle->inode association.
+    pub fn write_default_stream_by_node_id(
+        &self,
+        pid: &PID,
+        node_id_u64: u64,
+        offset: u64,
+        data: &[u8],
+    ) -> FsResult<usize> {
+        let node_id = NodeId(node_id_u64);
+        let mut user = None;
+        let written = {
+            let mut nodes = self.nodes.lock().unwrap();
+            let node = nodes.get_mut(&node_id).ok_or(FsError::NotFound)?;
+            match &mut node.kind {
+                NodeKind::File { streams } => {
+                    let stream = if let Some(entry) = streams.get_mut("") {
+                        entry
+                    } else {
+                        streams.insert("".to_string(), self.default_empty_stream_state());
+                        streams.get_mut("").expect("default stream must exist after insertion")
+                    };
+                    let written = self.write_stream_bytes(stream, offset, data)?;
+                    stream.size = std::cmp::max(stream.size, offset + written as u64);
+                    let (sec, nsec) = Self::current_time_components();
+                    node.times.mtime = sec;
+                    node.times.mtime_nsec = nsec;
+                    node.times.ctime = sec;
+                    node.times.ctime_nsec = nsec;
+                    if (node.mode & (platform::S_ISUID | platform::S_ISGID)) != 0 {
+                        if user.is_none() {
+                            user = self.user_for_process(pid);
+                        }
+                        if let Some(user_ref) = user.as_ref() {
+                            Self::clear_setid_bits_after_unprivileged_write(node, user_ref);
+                        }
+                    }
+                    written
+                }
+                NodeKind::Directory { .. } => return Err(FsError::IsADirectory),
+                NodeKind::Symlink { .. } => return Err(FsError::InvalidArgument),
+            }
+        };
+
+        #[cfg(feature = "events")]
+        if written > 0 && self.config.track_events {
+            if let Some(path) = self.path_for_node(pid, node_id) {
+                self.emit_event_lazy(|| EventKind::Modified {
+                    path: path.to_string_lossy().to_string(),
+                });
+            }
+        }
 
         Ok(written)
     }
@@ -4512,7 +4697,7 @@ impl FsCore {
             }
         };
 
-        let user = if self.config.security.enforce_posix_permissions {
+        let mut user = if self.core_enforces_posix_permissions() {
             self.user_for_process(pid)
         } else {
             None
@@ -4531,12 +4716,11 @@ impl FsCore {
             let node = nodes.get_mut(&node_id).ok_or(FsError::NotFound)?;
             match &mut node.kind {
                 NodeKind::File { streams } => {
-                    let entry = streams.entry(stream_name.clone()).or_insert_with(|| {
-                        let new_content_id = self.storage.allocate(&[]).unwrap();
-                        StreamState::new(new_content_id, 0)
-                    });
+                    let entry = streams
+                        .entry(stream_name.clone())
+                        .or_insert_with(|| self.default_empty_stream_state());
                     if self.is_content_shared(entry) {
-                        let new_content_id = self.storage.clone_cow(entry.content_id).unwrap();
+                        let new_content_id = self.storage.clone_cow(entry.content_id)?;
                         entry.content_id = new_content_id;
                     }
                     entry.mark_dirty();
@@ -4565,8 +4749,13 @@ impl FsCore {
                         node.times.mtime_nsec = nsec;
                         node.times.ctime = sec;
                         node.times.ctime_nsec = nsec;
-                        if let Some(user_ref) = user.as_ref() {
-                            Self::clear_setid_bits_after_unprivileged_write(node, user_ref);
+                        if (node.mode & (platform::S_ISUID | platform::S_ISGID)) != 0 {
+                            if user.is_none() {
+                                user = self.user_for_process(pid);
+                            }
+                            if let Some(user_ref) = user.as_ref() {
+                                Self::clear_setid_bits_after_unprivileged_write(node, user_ref);
+                            }
                         }
                     }
                 }
@@ -4745,7 +4934,7 @@ impl FsCore {
             }
         };
 
-        let user = if self.config.security.enforce_posix_permissions {
+        let user = if self.core_enforces_posix_permissions() {
             self.user_for_process(pid)
         } else {
             None
@@ -4773,9 +4962,44 @@ impl FsCore {
         self.storage.sync(content_id, data_only)
     }
 
+    /// Sync the default stream for a file when caller already resolved `node_id`.
+    pub fn fsync_default_stream_by_node_id(
+        &self,
+        pid: &PID,
+        node_id_u64: u64,
+        data_only: bool,
+    ) -> FsResult<()> {
+        let node_id = NodeId(node_id_u64);
+        let user = if self.core_enforces_posix_permissions() {
+            self.user_for_process(pid)
+        } else {
+            None
+        };
+
+        let content_id = {
+            let nodes = self.nodes.lock().unwrap();
+            let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
+
+            if let Some(user_ref) = &user {
+                if !self.allowed_for_user(node, user_ref, false, true, false) {
+                    return Err(FsError::AccessDenied);
+                }
+            }
+
+            match &node.kind {
+                NodeKind::File { streams } => {
+                    streams.get("").map(|stream| stream.content_id).ok_or(FsError::NotFound)?
+                }
+                _ => return Err(FsError::InvalidArgument),
+            }
+        };
+
+        self.storage.sync(content_id, data_only)
+    }
+
     /// Check if a stream is currently shared (clean) and requires CoW before writing.
     fn is_content_shared(&self, stream: &StreamState) -> bool {
-        stream.is_clean()
+        stream.is_clean() || (stream.content_id == self.empty_content_id && stream.size == 0)
     }
 
     /// Check if two lock ranges overlap
@@ -4783,35 +5007,36 @@ impl FsCore {
         r1.offset < (r2.offset + r2.len) && r2.offset < (r1.offset + r1.len)
     }
 
-    /// Check if a lock conflicts with existing locks
-    fn lock_conflicts(&self, node_id: NodeId, new_lock: &LockRange, handle_id: HandleId) -> bool {
-        let locks = self.locks.lock().unwrap();
-        if let Some(node_locks) = locks.locks.get(&node_id) {
-            for existing_lock in node_locks {
-                // For POSIX semantics, same handle cannot have conflicting locks
-                if existing_lock.handle_id == handle_id
-                    && Self::ranges_overlap(&existing_lock.range, new_lock)
+    /// Check if a lock conflicts with existing locks for the same node.
+    fn lock_conflicts(
+        node_locks: &[ActiveLock],
+        new_lock: &LockRange,
+        handle_id: HandleId,
+    ) -> bool {
+        for existing_lock in node_locks {
+            // For POSIX semantics, same handle cannot have conflicting locks
+            if existing_lock.handle_id == handle_id
+                && Self::ranges_overlap(&existing_lock.range, new_lock)
+            {
+                // Same handle: exclusive locks cannot overlap with anything
+                // Shared locks cannot overlap with exclusive locks from same handle
+                if existing_lock.range.kind == LockKind::Exclusive
+                    || new_lock.kind == LockKind::Exclusive
                 {
-                    // Same handle: exclusive locks cannot overlap with anything
-                    // Shared locks cannot overlap with exclusive locks from same handle
-                    if existing_lock.range.kind == LockKind::Exclusive
-                        || new_lock.kind == LockKind::Exclusive
-                    {
-                        return true;
-                    }
+                    return true;
                 }
+            }
 
-                // Different handles: check standard conflict rules
-                if existing_lock.handle_id != handle_id
-                    && Self::ranges_overlap(&existing_lock.range, new_lock)
+            // Different handles: check standard conflict rules
+            if existing_lock.handle_id != handle_id
+                && Self::ranges_overlap(&existing_lock.range, new_lock)
+            {
+                // Exclusive locks conflict with any overlapping lock
+                // Shared locks only conflict with exclusive locks
+                if existing_lock.range.kind == LockKind::Exclusive
+                    || new_lock.kind == LockKind::Exclusive
                 {
-                    // Exclusive locks conflict with any overlapping lock
-                    // Shared locks only conflict with exclusive locks
-                    if existing_lock.range.kind == LockKind::Exclusive
-                        || new_lock.kind == LockKind::Exclusive
-                    {
-                        return true;
-                    }
+                    return true;
                 }
             }
         }
@@ -4983,21 +5208,24 @@ impl FsCore {
 
     pub fn close(&self, _pid: &PID, handle_id: HandleId) -> FsResult<()> {
         let mut handles = self.handles.lock().unwrap();
-        let handle = handles.get(&handle_id).ok_or(FsError::InvalidArgument)?;
+        let handle = handles.remove(&handle_id).ok_or(FsError::InvalidArgument)?;
         let node_id = handle.node_id;
         let was_deleted = matches!(handle.kind, HandleType::File { deleted: true, .. });
 
-        handles.remove(&handle_id);
-
-        // Clean up any locks held by this handle
-        let mut locks = self.locks.lock().unwrap();
-        if let Some(node_locks) = locks.locks.get_mut(&node_id) {
-            node_locks.retain(|lock| lock.handle_id != handle_id);
-            if node_locks.is_empty() {
-                locks.locks.remove(&node_id);
+        // Fast path: avoid lock-manager mutex traffic when no byte-range locks exist.
+        if self.has_active_locks.load(Ordering::Relaxed) {
+            let mut locks = self.locks.lock().unwrap();
+            if let Some(node_locks) = locks.locks.get_mut(&node_id) {
+                node_locks.retain(|lock| lock.handle_id != handle_id);
+                if node_locks.is_empty() {
+                    locks.locks.remove(&node_id);
+                }
             }
+            if locks.locks.is_empty() {
+                self.has_active_locks.store(false, Ordering::Relaxed);
+            }
+            drop(locks);
         }
-        drop(locks);
 
         // If this was the last handle to a deleted file with no remaining links, remove the node
         if was_deleted {
@@ -5018,15 +5246,14 @@ impl FsCore {
         let node_id = handle.node_id;
         drop(handles);
 
-        // Check for conflicts
-        if self.lock_conflicts(node_id, &range, handle_id) {
-            return Err(FsError::Busy); // Lock conflict
-        }
-
-        // Add the lock
+        // Atomically check for conflicts and add the lock under a single mutex.
         let mut locks = self.locks.lock().unwrap();
         let node_locks = locks.locks.entry(node_id).or_default();
+        if Self::lock_conflicts(node_locks, &range, handle_id) {
+            return Err(FsError::Busy); // Lock conflict
+        }
         node_locks.push(ActiveLock { handle_id, range });
+        self.has_active_locks.store(true, Ordering::Relaxed);
 
         Ok(())
     }
@@ -5052,6 +5279,9 @@ impl FsCore {
             if node_locks.is_empty() {
                 locks.locks.remove(&node_id);
             }
+        }
+        if locks.locks.is_empty() {
+            self.has_active_locks.store(false, Ordering::Relaxed);
         }
 
         Ok(())
@@ -6896,9 +7126,7 @@ impl FsCore {
                         let content_id = self.storage.allocate(&content)?;
                         streams.insert("".to_string(), StreamState::new(content_id, length));
                     } else {
-                        // Empty file
-                        let content_id = self.storage.allocate(&[])?;
-                        streams.insert("".to_string(), StreamState::new(content_id, 0));
+                        streams.insert("".to_string(), self.default_empty_stream_state());
                     }
                 }
             }

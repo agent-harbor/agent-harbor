@@ -38,7 +38,8 @@ use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{
     Arc, Condvar, Mutex, Weak,
-    atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    mpsc,
 };
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -87,6 +88,11 @@ const DEFAULT_SHARED_TTL_MS: u64 = 50;
 
 /// Default TTL (ms) for caching process identities loaded from `/proc/<pid>/status`.
 const DEFAULT_IDENTITY_CACHE_TTL_MS: u64 = 10_000;
+
+/// Small writes at or below this size are applied inline when async mode is enabled.
+const DEFAULT_ASYNC_INLINE_MAX_WRITE_BYTES: usize = 4 * 1024;
+/// Large writes at or above this size are applied inline when async mode is enabled.
+const DEFAULT_ASYNC_DIRECT_MIN_WRITE_BYTES: usize = 256 * 1024;
 
 /// File-handle space reserved for lower pass-through handles
 const LOWER_HANDLE_BASE: u64 = 1u64 << 60;
@@ -515,6 +521,10 @@ impl WriteHandleState {
         self.inflight.fetch_add(1, Ordering::SeqCst);
     }
 
+    fn has_inflight(&self) -> bool {
+        self.inflight.load(Ordering::Acquire) > 0
+    }
+
     fn finish_write(&self) {
         if self.inflight.fetch_sub(1, Ordering::SeqCst) == 1 {
             let (lock, cvar) = &self.waiter;
@@ -545,7 +555,7 @@ impl WriteHandleState {
 
 struct WriteDispatcher {
     queue: Arc<SegQueue<WriteJob>>,
-    signal: Arc<(Mutex<bool>, Condvar)>,
+    signal: Arc<(Mutex<()>, Condvar)>,
     shutdown: Arc<AtomicBool>,
     handles: Vec<JoinHandle<()>>,
 }
@@ -553,7 +563,7 @@ struct WriteDispatcher {
 impl WriteDispatcher {
     fn new(core: Arc<FsCore>, thread_count: usize) -> Self {
         let queue = Arc::new(SegQueue::<WriteJob>::new());
-        let signal = Arc::new((Mutex::new(false), Condvar::new()));
+        let signal = Arc::new((Mutex::new(()), Condvar::new()));
         let shutdown = Arc::new(AtomicBool::new(false));
         let mut handles = Vec::with_capacity(thread_count);
 
@@ -583,8 +593,11 @@ impl WriteDispatcher {
                         }
                         None => {
                             let (lock, cvar) = &*signal_clone;
-                            let guard = lock.lock().unwrap();
-                            let _ = cvar.wait_timeout(guard, Duration::from_millis(5)).unwrap();
+                            let mut guard = lock.lock().unwrap();
+                            while queue_clone.is_empty() && !shutdown_clone.load(Ordering::Acquire)
+                            {
+                                guard = cvar.wait(guard).unwrap();
+                            }
                         }
                     }
                 }
@@ -602,8 +615,7 @@ impl WriteDispatcher {
     fn submit(&self, job: WriteJob) {
         self.queue.push(job);
         let (lock, cvar) = &*self.signal;
-        if let Ok(mut pending) = lock.lock() {
-            *pending = true;
+        if let Ok(_guard) = lock.lock() {
             cvar.notify_one();
         }
     }
@@ -613,11 +625,75 @@ impl Drop for WriteDispatcher {
     fn drop(&mut self) {
         self.shutdown.store(true, Ordering::Release);
         let (lock, cvar) = &*self.signal;
-        if let Ok(mut pending) = lock.lock() {
-            *pending = true;
+        if let Ok(_guard) = lock.lock() {
             cvar.notify_all();
         }
         for handle in self.handles.drain(..) {
+            let _ = handle.join();
+        }
+    }
+}
+
+type NotifierTask = Box<dyn FnOnce(Notifier) + Send + 'static>;
+
+/// Reuses a single worker thread for kernel cache invalidations.
+///
+/// Spawning a thread per invalidation is extremely expensive under metadata-heavy workloads.
+/// A persistent worker preserves async invalidation behavior while avoiding `clone3` churn.
+struct NotifierDispatcher {
+    sender: Option<mpsc::Sender<(Notifier, NotifierTask)>>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl NotifierDispatcher {
+    fn new() -> Self {
+        let (sender, receiver) = mpsc::channel::<(Notifier, NotifierTask)>();
+        let handle =
+            match thread::Builder::new().name("agentfs-fuse-notify".into()).spawn(move || {
+                while let Ok((notifier, task)) = receiver.recv() {
+                    task(notifier);
+                }
+            }) {
+                Ok(handle) => Some(handle),
+                Err(err) => {
+                    warn!(
+                        target: "agentfs::fuse",
+                        ?err,
+                        "failed to spawn notifier worker"
+                    );
+                    None
+                }
+            };
+
+        let sender = if handle.is_some() { Some(sender) } else { None };
+
+        Self { sender, handle }
+    }
+
+    fn submit(&self, notifier: Notifier, task: NotifierTask) {
+        if let Some(sender) = self.sender.as_ref() {
+            match sender.send((notifier, task)) {
+                Ok(()) => return,
+                Err(err) => {
+                    warn!(
+                        target: "agentfs::fuse",
+                        "failed to enqueue notifier task; executing inline"
+                    );
+                    let (notifier, task) = err.0;
+                    task(notifier);
+                    return;
+                }
+            }
+        }
+
+        task(notifier);
+    }
+}
+
+impl Drop for NotifierDispatcher {
+    fn drop(&mut self) {
+        self.sender.take();
+        if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
     }
@@ -627,6 +703,19 @@ struct RemovalOutcome {
     node_id: u64,
     has_other_bindings: bool,
 }
+
+struct HandleInfo {
+    ino: u64,
+    pid: u32,
+    /// Whether this handle has an entry in FsCore's handle table.
+    core_handle: bool,
+    /// Canonical `target/` path for this handle (if applicable).
+    target_path: Option<Arc<[u8]>>,
+    /// `target/` paths only need dirty marking once per handle lifecycle.
+    target_marked_dirty: bool,
+}
+
+type StrictParentCache = HashMap<(BranchId, u64), (Arc<[u8]>, u64)>;
 
 fn errno_from_fs_error(err: &FsError) -> i32 {
     match err {
@@ -669,10 +758,14 @@ pub struct AgentFsFuse {
     /// TTL for negative lookups (future use)
     #[allow(dead_code)]
     negative_ttl: Duration,
-    /// Cache of inode to path mappings for control operations
-    inodes: HashMap<u64, Vec<u8>>, // inode -> canonical path
-    /// Reverse mapping from path to inode
-    paths: HashMap<Vec<u8>, u64>, // path -> inode
+    /// Cache of inode to path mappings for control operations.
+    ///
+    /// `Arc<[u8]>` avoids duplicating path allocations between `inodes` and `paths`.
+    inodes: HashMap<u64, Arc<[u8]>>, // inode -> canonical path
+    /// Reverse mapping from path to inode.
+    ///
+    /// Keys share the same `Arc<[u8]>` allocations as `inodes`.
+    paths: HashMap<Arc<[u8]>, u64>, // path -> inode
     /// Branch-scoped inode mappings for dirty Cargo build artifacts under `target/`.
     ///
     /// AgentFS uses per-process branch bindings, but Linux VFS caches are global per inode. If
@@ -681,10 +774,13 @@ pub struct AgentFsFuse {
     branch_paths: HashMap<(BranchId, Vec<u8>), u64>,
     /// Tracks `target/` paths that have diverged within a branch.
     dirty_target_paths: HashMap<BranchId, HashSet<Vec<u8>>>,
-    /// Open handles tracked per inode for fh-less operations
-    inode_handles: HashMap<u64, HashSet<u64>>,
-    /// Map handle IDs to (inode, owning pid)
-    handle_index: HashMap<u64, (u64, u32)>,
+    /// Map handle IDs to owning inode, pid, and write-side metadata.
+    handle_index: HashMap<u64, HandleInfo>,
+    /// Inodes that may currently have multiple path mappings (hard links).
+    ///
+    /// Most inodes are single-path; tracking known hardlink inodes avoids expensive
+    /// full-map scans during unlink/rmdir canonical-path removal.
+    multi_path_inodes: HashSet<u64>,
     /// Per-handle writeback state (used only when async writes are enabled).
     handle_write_states: HashMap<u64, Arc<WriteHandleState>>,
     /// Cache of special node kinds keyed by canonical path
@@ -699,6 +795,11 @@ pub struct AgentFsFuse {
     /// This is only safe when the backing stream is already branch-local (not clean/shared),
     /// because the kernel will bypass AgentFS for the data path.
     enable_passthrough_writable: bool,
+    /// Whether to allow passthrough setup on `create` requests.
+    ///
+    /// Metadata-heavy workloads create many tiny files, where create-path passthrough setup
+    /// costs more than the data path savings. Keep this disabled by default.
+    enable_passthrough_create: bool,
     /// True when kernel accepted the passthrough capability
     passthrough_ready: bool,
     /// Active passthrough handles, keyed by FUSE file handle (Linux only)
@@ -724,8 +825,14 @@ pub struct AgentFsFuse {
     max_write_depth: Arc<AtomicU64>,
     /// Whether async write dispatch is enabled.
     async_writes_enabled: bool,
+    /// Small writes at or below this threshold bypass the async queue and execute inline.
+    async_inline_max_write_bytes: usize,
+    /// Large writes at or above this threshold bypass the async queue and execute inline.
+    async_direct_min_write_bytes: usize,
     /// Worker dispatcher for offloading writes
     write_dispatcher: WriteDispatcher,
+    /// Worker dispatcher for async kernel cache invalidation notifications.
+    notifier_dispatcher: NotifierDispatcher,
     /// Optional kernel notifier for cache invalidation
     notifier_slot: Arc<Mutex<Option<Notifier>>>,
     /// Outstanding lookup refcounts per inode
@@ -735,15 +842,34 @@ pub struct AgentFsFuse {
     /// Global mutex to serialize metadata mutations (chmod/chown/utimens)
     metadata_lock: Arc<Mutex<()>>,
     /// Counter for assigning unique synthetic PIDs when the kernel reports pid=0
-    pseudo_pid_counter: AtomicU32,
+    pseudo_pid_counter: u32,
     /// Cached synthetic PID per (uid, gid, groups_hash) tuple for pid=0 requests
-    pseudo_pid_map: Mutex<HashMap<(u32, u32, u64), u32>>,
+    pseudo_pid_map: HashMap<(u32, u32, u64), u32>,
+    /// Last seen request identity fast-path (avoids mutex cache lookups on repeated requests).
+    last_identity_fuse_pid: u32,
+    /// Effective PID corresponding to `last_identity_fuse_pid`.
+    last_identity_effective_pid: u32,
+    /// UID corresponding to `last_identity_fuse_pid`.
+    last_identity_uid: u32,
+    /// GID corresponding to `last_identity_fuse_pid`.
+    last_identity_gid: u32,
+    /// Cached branch binding lookups keyed by effective PID.
+    pid_branch_cache: HashMap<u32, BranchId>,
+    /// Strict parent-id cache used by mkdir/create slow paths.
+    ///
+    /// Keyed by `(branch_id, parent_ino)` and validated by cached path bytes to keep lookups
+    /// correct even if inode numbers become stale during branch transitions.
+    strict_parent_cache: StrictParentCache,
+    /// Last branch lookup fast-path keyed by effective PID.
+    last_branch_pid: u32,
+    /// Cached branch id corresponding to `last_branch_pid`.
+    last_branch_id: BranchId,
     /// TTL for cached process identity lookups loaded from `/proc/<pid>/status`.
     process_identity_cache_ttl: Duration,
     /// Cache of `/proc/<pid>/status` parsed identities (FUSE pid -> identity).
-    process_identity_cache: Mutex<HashMap<u32, CachedProcessIdentity>>,
+    process_identity_cache: HashMap<u32, CachedProcessIdentity>,
     /// Cache of registered process identities (effective pid -> identity hash).
-    process_registration_cache: Mutex<HashMap<u32, CachedProcessRegistration>>,
+    process_registration_cache: HashMap<u32, CachedProcessRegistration>,
 }
 
 impl AgentFsFuse {
@@ -786,17 +912,19 @@ impl AgentFsFuse {
                 "root owner after init"
             );
         }
-        let mut inodes = HashMap::new();
-        let mut paths = HashMap::new();
-        let branch_paths = HashMap::new();
+        // Metadata-heavy workloads create tens of thousands of short-lived entries.
+        // Pre-sizing the hot inode/path maps avoids repeated rehash churn in that path.
+        let mut inodes = HashMap::with_capacity(65_536);
+        let mut paths = HashMap::with_capacity(65_536);
+        let branch_paths = HashMap::with_capacity(4_096);
 
-        // Pre-populate special inodes
-        inodes.insert(FUSE_ROOT_ID, b"/".to_vec());
-        paths.insert(b"/".to_vec(), FUSE_ROOT_ID);
-        inodes.insert(AGENTFS_DIR_INO, b"/.agentfs".to_vec());
-        paths.insert(b"/.agentfs".to_vec(), AGENTFS_DIR_INO);
-        inodes.insert(CONTROL_FILE_INO, b"/.agentfs/control".to_vec());
-        paths.insert(b"/.agentfs/control".to_vec(), CONTROL_FILE_INO);
+        // Pre-populate special inodes.
+        inodes.insert(FUSE_ROOT_ID, b"/".to_vec().into());
+        paths.insert(b"/".to_vec().into(), FUSE_ROOT_ID);
+        inodes.insert(AGENTFS_DIR_INO, b"/.agentfs".to_vec().into());
+        paths.insert(b"/.agentfs".to_vec().into(), AGENTFS_DIR_INO);
+        inodes.insert(CONTROL_FILE_INO, b"/.agentfs/control".to_vec().into());
+        paths.insert(b"/.agentfs/control".to_vec().into(), CONTROL_FILE_INO);
 
         let shared_ttl_ms = std::env::var("AGENTFS_FUSE_SHARED_TTL_MS")
             .ok()
@@ -826,11 +954,24 @@ impl AgentFsFuse {
         let async_writes_enabled = std::env::var("AGENTFS_FUSE_ASYNC_WRITES")
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
             .unwrap_or(false);
+        let async_inline_max_write_bytes =
+            std::env::var("AGENTFS_FUSE_ASYNC_INLINE_MAX_WRITE_BYTES")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(DEFAULT_ASYNC_INLINE_MAX_WRITE_BYTES);
+        let async_direct_min_write_bytes =
+            std::env::var("AGENTFS_FUSE_ASYNC_DIRECT_MIN_WRITE_BYTES")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(DEFAULT_ASYNC_DIRECT_MIN_WRITE_BYTES);
         #[cfg(target_os = "linux")]
         let enable_passthrough = std::env::var("AGENTFS_FUSE_PASSTHROUGH")
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
             .unwrap_or(false);
         let enable_passthrough_writable = std::env::var("AGENTFS_FUSE_PASSTHROUGH_WRITABLE")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        let enable_passthrough_create = std::env::var("AGENTFS_FUSE_PASSTHROUGH_CREATE")
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
             .unwrap_or(false);
 
@@ -844,6 +985,7 @@ impl AgentFsFuse {
                 0
             },
         );
+        let notifier_dispatcher = NotifierDispatcher::new();
         let notifier_slot = Arc::new(Mutex::new(None));
 
         // Get the process UID/GID to use for control file ownership.
@@ -872,39 +1014,51 @@ impl AgentFsFuse {
             inodes,
             paths,
             branch_paths,
-            dirty_target_paths: HashMap::new(),
-            inode_handles: HashMap::new(),
-            handle_index: HashMap::new(),
-            handle_write_states: HashMap::new(),
-            path_special_kinds: HashMap::new(),
+            dirty_target_paths: HashMap::with_capacity(64),
+            handle_index: HashMap::with_capacity(8_192),
+            multi_path_inodes: HashSet::with_capacity(1_024),
+            handle_write_states: HashMap::with_capacity(4_096),
+            path_special_kinds: HashMap::with_capacity(4_096),
             force_direct_io,
             #[cfg(target_os = "linux")]
             enable_passthrough,
             enable_passthrough_writable,
+            enable_passthrough_create,
             passthrough_ready: false,
             #[cfg(target_os = "linux")]
-            passthrough_handles: HashMap::new(),
+            passthrough_handles: HashMap::with_capacity(4_096),
             #[cfg(target_os = "linux")]
             passthrough_metrics: PassthroughMetrics::default(),
-            lower_handles: HashMap::new(),
+            lower_handles: HashMap::with_capacity(1_024),
             next_lower_fh: LOWER_HANDLE_BASE,
-            lower_only_inodes: HashSet::new(),
+            lower_only_inodes: HashSet::with_capacity(256),
             next_lower_inode: LOWER_INODE_BASE,
-            whiteouts: HashSet::new(),
+            whiteouts: HashSet::with_capacity(256),
             trace_writes,
             inflight_writes,
             max_write_depth,
             async_writes_enabled,
+            async_inline_max_write_bytes,
+            async_direct_min_write_bytes,
             write_dispatcher,
+            notifier_dispatcher,
             notifier_slot,
-            lookup_refcounts: HashMap::new(),
-            tombstoned_inodes: HashSet::new(),
+            lookup_refcounts: HashMap::with_capacity(8_192),
+            tombstoned_inodes: HashSet::with_capacity(1_024),
             metadata_lock: Arc::new(Mutex::new(())),
-            pseudo_pid_counter: AtomicU32::new(0),
-            pseudo_pid_map: Mutex::new(HashMap::new()),
+            pseudo_pid_counter: 0,
+            pseudo_pid_map: HashMap::with_capacity(128),
+            last_identity_fuse_pid: 0,
+            last_identity_effective_pid: 0,
+            last_identity_uid: 0,
+            last_identity_gid: 0,
+            pid_branch_cache: HashMap::with_capacity(1_024),
+            strict_parent_cache: HashMap::with_capacity(4_096),
+            last_branch_pid: 0,
+            last_branch_id: BranchId::DEFAULT,
             process_identity_cache_ttl,
-            process_identity_cache: Mutex::new(HashMap::new()),
-            process_registration_cache: Mutex::new(HashMap::new()),
+            process_identity_cache: HashMap::with_capacity(1_024),
+            process_registration_cache: HashMap::with_capacity(1_024),
         })
     }
 
@@ -944,34 +1098,38 @@ impl AgentFsFuse {
         F: FnOnce(Notifier) + Send + 'static,
     {
         if let Some(notifier) = self.notifier() {
-            if let Err(err) = thread::Builder::new()
-                .name("agentfs-fuse-inval".into())
-                .spawn(move || task(notifier))
-            {
-                warn!(
-                    target: "agentfs::fuse",
-                    ?err,
-                    "failed to spawn notifier task"
-                );
-            }
+            self.notifier_dispatcher.submit(notifier, Box::new(task));
         }
     }
 
     /// Get the path for a given inode
     fn inode_to_path(&self, ino: u64) -> Option<&[u8]> {
-        self.inodes.get(&ino).map(|p| p.as_slice())
+        self.inodes.get(&ino).map(|p| p.as_ref())
+    }
+
+    /// Get a shared owned path for a given inode without cloning path bytes.
+    fn inode_to_path_arc(&self, ino: u64) -> Option<Arc<[u8]>> {
+        self.inodes.get(&ino).cloned()
     }
 
     fn inode_is_tombstoned(&self, ino: u64) -> bool {
+        if !self.config.overlay.enabled {
+            return false;
+        }
         self.tombstoned_inodes.contains(&ino)
     }
 
     fn clear_tombstone(&mut self, ino: u64) {
+        if !self.config.overlay.enabled {
+            return;
+        }
         self.tombstoned_inodes.remove(&ino);
     }
 
     fn bump_lookup(&mut self, ino: u64, delta: u64) {
-        if delta == 0 || !Self::track_lookups_for(ino) {
+        // Non-overlay mode uses stable inode numbering (node_id -> inode) without inode reuse.
+        // Skip refcount bookkeeping there to reduce metadata hot-path hashmap churn.
+        if delta == 0 || !Self::track_lookups_for(ino) || !self.config.overlay.enabled {
             return;
         }
         let counter = self.lookup_refcounts.entry(ino).or_insert(0);
@@ -1028,7 +1186,7 @@ impl AgentFsFuse {
                 let branch_id = self.branch_id_for_pid(pid);
                 self.branch_paths.get(&(branch_id, parent_bytes)).copied()
             } else {
-                self.paths.get(&parent_bytes).copied()
+                self.paths.get(parent_bytes.as_slice()).copied()
             }
         }?;
 
@@ -1078,15 +1236,22 @@ impl AgentFsFuse {
 
     /// Gets the AgentFS PID for the client process making the request.
     /// This registers the process with its correct UID/GID if not seen before.
-    fn get_client_pid(&self, req: &Request) -> PID {
+    fn get_client_pid(&mut self, req: &Request) -> PID {
         let client_pid = req.pid();
         let client_uid = req.uid();
         let client_gid = req.gid();
+
+        if let Some(effective_pid) =
+            self.last_identity_cache_hit(client_pid, client_uid, client_gid)
+        {
+            return PID::new(effective_pid);
+        }
 
         if client_pid != 0 {
             if let Some(effective_pid) =
                 self.registered_pid_from_identity_cache(client_pid, client_uid, client_gid)
             {
+                self.remember_last_identity(client_pid, client_uid, client_gid, effective_pid);
                 return PID::new(effective_pid);
             }
         }
@@ -1102,24 +1267,22 @@ impl AgentFsFuse {
             (effective_pid, parent_pid, groups, false, hash)
         };
 
-        {
-            let cache = self.process_registration_cache.lock().unwrap();
-            if let Some(entry) = cache.get(&effective_pid) {
-                if entry.uid == client_uid
-                    && entry.gid == client_gid
-                    && entry.parent_pid == parent_pid
-                    && entry.groups_hash == groups_hash
-                {
-                    self.mark_process_identity_registration_confirmed(
-                        client_pid,
-                        client_uid,
-                        client_gid,
-                        effective_pid,
-                        parent_pid,
-                        groups_hash,
-                    );
-                    return PID::new(effective_pid);
-                }
+        if let Some(entry) = self.process_registration_cache.get(&effective_pid) {
+            if entry.uid == client_uid
+                && entry.gid == client_gid
+                && entry.parent_pid == parent_pid
+                && entry.groups_hash == groups_hash
+            {
+                self.mark_process_identity_registration_confirmed(
+                    client_pid,
+                    client_uid,
+                    client_gid,
+                    effective_pid,
+                    parent_pid,
+                    groups_hash,
+                );
+                self.remember_last_identity(client_pid, client_uid, client_gid, effective_pid);
+                return PID::new(effective_pid);
             }
         }
 
@@ -1143,8 +1306,7 @@ impl AgentFsFuse {
             client_gid,
             groups.as_slice(),
         );
-        let mut cache = self.process_registration_cache.lock().unwrap();
-        cache.insert(
+        self.process_registration_cache.insert(
             effective_pid,
             CachedProcessRegistration {
                 uid: client_uid,
@@ -1161,7 +1323,39 @@ impl AgentFsFuse {
             parent_pid,
             groups_hash,
         );
+        self.remember_last_identity(client_pid, client_uid, client_gid, effective_pid);
         pid_token
+    }
+
+    #[inline]
+    fn request_pid_for_non_overlay_fast_path(&mut self, req: &Request) -> PID {
+        self.get_client_pid(req)
+    }
+
+    #[inline]
+    fn last_identity_cache_hit(&self, fuse_pid: u32, uid: u32, gid: u32) -> Option<u32> {
+        if self.last_identity_fuse_pid != fuse_pid {
+            return None;
+        }
+        if self.last_identity_uid != uid {
+            return None;
+        }
+        if self.last_identity_gid != gid {
+            return None;
+        }
+        let effective_pid = self.last_identity_effective_pid;
+        (effective_pid != 0).then_some(effective_pid)
+    }
+
+    #[inline]
+    fn remember_last_identity(&mut self, fuse_pid: u32, uid: u32, gid: u32, effective_pid: u32) {
+        if effective_pid == 0 {
+            return;
+        }
+        self.last_identity_uid = uid;
+        self.last_identity_gid = gid;
+        self.last_identity_effective_pid = effective_pid;
+        self.last_identity_fuse_pid = fuse_pid;
     }
 
     fn registered_pid_from_identity_cache(
@@ -1175,8 +1369,7 @@ impl AgentFsFuse {
         }
 
         let now = Instant::now();
-        let cache = self.process_identity_cache.lock().unwrap();
-        let entry = cache.get(&fuse_pid)?;
+        let entry = self.process_identity_cache.get(&fuse_pid)?;
         if entry.uid != client_uid
             || entry.gid != client_gid
             || !entry.registration_confirmed
@@ -1189,7 +1382,7 @@ impl AgentFsFuse {
     }
 
     fn mark_process_identity_registration_confirmed(
-        &self,
+        &mut self,
         fuse_pid: u32,
         client_uid: u32,
         client_gid: u32,
@@ -1201,8 +1394,7 @@ impl AgentFsFuse {
             return;
         }
 
-        let mut cache = self.process_identity_cache.lock().unwrap();
-        let Some(entry) = cache.get_mut(&fuse_pid) else {
+        let Some(entry) = self.process_identity_cache.get_mut(&fuse_pid) else {
             return;
         };
         if entry.uid != client_uid
@@ -1217,12 +1409,12 @@ impl AgentFsFuse {
         entry.registration_confirmed = true;
     }
 
-    fn synthetic_pid_for_identity(&self, uid: u32, gid: u32, groups_hash: u64) -> u32 {
-        let mut map = self.pseudo_pid_map.lock().unwrap();
-        if let Some(pid) = map.get(&(uid, gid, groups_hash)) {
+    fn synthetic_pid_for_identity(&mut self, uid: u32, gid: u32, groups_hash: u64) -> u32 {
+        if let Some(pid) = self.pseudo_pid_map.get(&(uid, gid, groups_hash)) {
             return *pid;
         }
-        if let Some(((existing_uid, existing_gid, seen_hash), seen_pid)) = map
+        if let Some(((existing_uid, existing_gid, seen_hash), seen_pid)) = self
+            .pseudo_pid_map
             .iter()
             .find(|((seen_uid, seen_gid, _), _)| *seen_uid == uid && *seen_gid == gid)
             .map(|(key, pid)| (*key, *pid))
@@ -1237,9 +1429,9 @@ impl AgentFsFuse {
                 previous_pid = seen_pid
             );
         }
-        let next = self.pseudo_pid_counter.fetch_add(1, Ordering::Relaxed) + 1;
-        let pid = PSEUDO_PID_BASE.saturating_add(next);
-        map.insert((uid, gid, groups_hash), pid);
+        self.pseudo_pid_counter = self.pseudo_pid_counter.saturating_add(1);
+        let pid = PSEUDO_PID_BASE.saturating_add(self.pseudo_pid_counter);
+        self.pseudo_pid_map.insert((uid, gid, groups_hash), pid);
         pid
     }
 
@@ -1253,7 +1445,7 @@ impl AgentFsFuse {
     }
 
     fn load_process_identity_cached(
-        &self,
+        &mut self,
         fuse_pid: u32,
         client_uid: u32,
         client_gid: u32,
@@ -1266,20 +1458,17 @@ impl AgentFsFuse {
         }
 
         let now = Instant::now();
-        {
-            let cache = self.process_identity_cache.lock().unwrap();
-            if let Some(entry) = cache.get(&fuse_pid) {
-                if entry.uid == client_uid
-                    && entry.gid == client_gid
-                    && now.duration_since(entry.refreshed_at) <= self.process_identity_cache_ttl
-                {
-                    return (
-                        entry.effective_pid,
-                        entry.parent_pid,
-                        Arc::clone(&entry.groups),
-                        entry.groups_hash,
-                    );
-                }
+        if let Some(entry) = self.process_identity_cache.get(&fuse_pid) {
+            if entry.uid == client_uid
+                && entry.gid == client_gid
+                && now.duration_since(entry.refreshed_at) <= self.process_identity_cache_ttl
+            {
+                return (
+                    entry.effective_pid,
+                    entry.parent_pid,
+                    Arc::clone(&entry.groups),
+                    entry.groups_hash,
+                );
             }
         }
 
@@ -1298,8 +1487,7 @@ impl AgentFsFuse {
             refreshed_at,
             registration_confirmed: false,
         };
-        let mut cache = self.process_identity_cache.lock().unwrap();
-        cache.insert(fuse_pid, entry);
+        self.process_identity_cache.insert(fuse_pid, entry);
         (effective_pid, parent_pid, groups, hash)
     }
 
@@ -1363,7 +1551,9 @@ impl AgentFsFuse {
     }
 
     fn node_id_from_inode(&self, ino: u64) -> Option<u64> {
-        if self.lower_only_inodes.contains(&ino) {
+        // Lower-only inodes are allocated from a reserved high range. Skip the hash-set probe
+        // for normal dynamic inodes because this runs on nearly every metadata operation.
+        if ino >= LOWER_INODE_BASE && self.lower_only_inodes.contains(&ino) {
             return None;
         }
         if ino >= FIRST_DYNAMIC_INO {
@@ -1373,16 +1563,42 @@ impl AgentFsFuse {
         }
     }
 
-    fn branch_id_for_pid(&self, pid: &PID) -> BranchId {
-        self.core.get_process_branch_binding(pid.as_u32()).unwrap_or(BranchId::DEFAULT)
+    fn branch_id_for_pid(&mut self, pid: &PID) -> BranchId {
+        let raw_pid = pid.as_u32();
+        if self.last_branch_pid == raw_pid {
+            return self.last_branch_id;
+        }
+        if let Some(branch_id) = self.pid_branch_cache.get(&raw_pid) {
+            self.last_branch_id = *branch_id;
+            self.last_branch_pid = raw_pid;
+            return *branch_id;
+        }
+        let branch_id = self.core.get_process_branch_binding(raw_pid).unwrap_or(BranchId::DEFAULT);
+        self.pid_branch_cache.insert(raw_pid, branch_id);
+        self.last_branch_id = branch_id;
+        self.last_branch_pid = raw_pid;
+        branch_id
     }
 
     #[inline]
     fn is_branch_scoped_path_bytes(path: &[u8]) -> bool {
-        path == b"/target"
-            || path.starts_with(b"/target/")
-            || path.ends_with(b"/target")
-            || path.windows(b"/target/".len()).any(|window| window == b"/target/")
+        if path.first().copied() != Some(b'/') {
+            return false;
+        }
+
+        let mut segment_start = 1usize;
+        let mut i = 1usize;
+        while i <= path.len() {
+            if i == path.len() || path[i] == b'/' {
+                if path[segment_start..i] == *b"target" {
+                    return true;
+                }
+                segment_start = i.saturating_add(1);
+            }
+            i += 1;
+        }
+
+        false
     }
 
     #[inline]
@@ -1417,6 +1633,9 @@ impl AgentFsFuse {
         canonical_path: &[u8],
         _logical_path: &Path,
     ) -> bool {
+        if !self.config.overlay.enabled {
+            return false;
+        }
         if !Self::is_branch_scoped_path_bytes(canonical_path) {
             return false;
         }
@@ -1453,10 +1672,21 @@ impl AgentFsFuse {
         canonical_path: &[u8],
         logical_path: &Path,
     ) -> bool {
+        // Branch-scoped target inode remapping exists to protect shared lower-layer artifacts.
+        // Non-overlay mode has no lower-layer sharing, so keep the hot path global.
+        if !self.config.overlay.enabled {
+            return false;
+        }
+        // Any non-default bound process must use branch-local inode/path caches.
+        // Keeping these entries in the global cache lets branch-specific node IDs
+        // leak into the default view, which breaks subsequent by-id operations.
+        let branch_id = self.branch_id_for_pid(pid);
+        if branch_id != BranchId::DEFAULT {
+            return true;
+        }
         if !Self::is_branch_scoped_path_bytes(canonical_path) {
             return false;
         }
-        let branch_id = self.branch_id_for_pid(pid);
         if self.target_path_is_dirty(branch_id, canonical_path) {
             return true;
         }
@@ -1561,7 +1791,7 @@ impl AgentFsFuse {
             };
         }
         if let Some(&inode) = self.paths.get(canonical_path) {
-            self.inodes.entry(inode).or_insert_with(|| canonical_path.to_vec());
+            self.inodes.entry(inode).or_insert_with(|| Arc::<[u8]>::from(canonical_path));
             return Ok(inode);
         }
         match self.core.resolve_path_public(pid, logical_path) {
@@ -1582,24 +1812,143 @@ impl AgentFsFuse {
     /// Associate a path with a node, preserving canonical mapping.
     fn record_path_for_node(&mut self, pid: &PID, path: Vec<u8>, node_id: u64) -> u64 {
         let inode = self.fuse_ino_from_node(node_id);
-        self.whiteouts.remove(&path);
-        let logical_path = self.path_from_bytes(&path);
-        if self.should_branch_scope_target_path(pid, &path, logical_path) {
-            let branch_id = self.branch_id_for_pid(pid);
-            if let Some(old) = self.branch_paths.insert((branch_id, path.clone()), inode) {
-                if self.lower_only_inodes.remove(&old) {
+        if self.overlay_enabled() {
+            self.whiteouts.remove(path.as_slice());
+        }
+        if self.paths.get(path.as_slice()).copied() == Some(inode)
+            && self.inodes.contains_key(&inode)
+        {
+            if inode >= LOWER_INODE_BASE {
+                self.lower_only_inodes.remove(&inode);
+            }
+            self.clear_tombstone(inode);
+            return inode;
+        }
+
+        if !self.config.overlay.enabled {
+            let path_key: Arc<[u8]> = path.into();
+            self.paths.insert(path_key.clone(), inode);
+            self.inodes.insert(inode, path_key);
+            return inode;
+        }
+        let path_key: Arc<[u8]> = path.into();
+
+        let branch_id = self.branch_id_for_pid(pid);
+
+        // Fast path: default-branch, non-`target/` entries are always globally shared.
+        // Avoid branch-scope probing and extra path reconstruction on metadata hot paths.
+        if branch_id == BranchId::DEFAULT && !Self::is_branch_scoped_path_bytes(path_key.as_ref()) {
+            if let Some(old) = self.paths.insert(path_key.clone(), inode) {
+                if old >= LOWER_INODE_BASE && self.lower_only_inodes.remove(&old) {
                     self.inodes.remove(&old);
                 }
             }
-        } else if let Some(old) = self.paths.insert(path.clone(), inode) {
-            if self.lower_only_inodes.remove(&old) {
-                self.inodes.remove(&old);
+            self.inodes.insert(inode, path_key);
+            if inode >= LOWER_INODE_BASE {
+                self.lower_only_inodes.remove(&inode);
             }
+            self.clear_tombstone(inode);
+            return inode;
         }
-        self.inodes.insert(inode, path);
-        self.lower_only_inodes.remove(&inode);
+
+        let branch_scoped = if branch_id != BranchId::DEFAULT {
+            true
+        } else {
+            let logical_path = self.path_from_bytes(path_key.as_ref());
+            self.should_branch_scope_target_path(pid, path_key.as_ref(), logical_path)
+        };
+        if branch_scoped {
+            if let Some(old) =
+                self.branch_paths.insert((branch_id, path_key.as_ref().to_vec()), inode)
+            {
+                if old >= LOWER_INODE_BASE && self.lower_only_inodes.remove(&old) {
+                    self.inodes.remove(&old);
+                }
+            }
+            self.inodes.insert(inode, path_key);
+        } else {
+            if let Some(old) = self.paths.insert(path_key.clone(), inode) {
+                if old >= LOWER_INODE_BASE && self.lower_only_inodes.remove(&old) {
+                    self.inodes.remove(&old);
+                }
+            }
+            self.inodes.insert(inode, path_key);
+        }
+        if inode >= LOWER_INODE_BASE {
+            self.lower_only_inodes.remove(&inode);
+        }
         self.clear_tombstone(inode);
         inode
+    }
+
+    #[inline]
+    fn record_new_path_for_node_non_overlay(&mut self, path: Vec<u8>, node_id: u64) -> u64 {
+        let inode = self.fuse_ino_from_node(node_id);
+        let path_key: Arc<[u8]> = path.into();
+        self.paths.insert(path_key.clone(), inode);
+        self.inodes.insert(inode, path_key);
+        inode
+    }
+
+    /// Fast parent resolution for read/lookup-heavy paths.
+    fn resolve_parent_node_id_fast(
+        &mut self,
+        pid: &PID,
+        parent_ino: u64,
+        parent_path: &[u8],
+    ) -> Option<u64> {
+        if !self.config.overlay.enabled {
+            return self.node_id_from_inode(parent_ino);
+        }
+        let inode_node_id = self.node_id_from_inode(parent_ino);
+        let branch_id = self.branch_id_for_pid(pid);
+        if branch_id != BranchId::DEFAULT || Self::is_branch_scoped_path_bytes(parent_path) {
+            if let Ok((node_id, _)) =
+                self.core.resolve_path_public(pid, self.path_from_bytes(parent_path))
+            {
+                return Some(node_id);
+            }
+            return inode_node_id;
+        }
+
+        inode_node_id.or_else(|| {
+            self.core
+                .resolve_path_public(pid, self.path_from_bytes(parent_path))
+                .ok()
+                .map(|(node_id, _)| node_id)
+        })
+    }
+
+    fn resolve_parent_node_id_strict(
+        &mut self,
+        pid: &PID,
+        parent_ino: u64,
+        parent_path: &[u8],
+    ) -> Option<u64> {
+        if !self.config.overlay.enabled {
+            return self.node_id_from_inode(parent_ino);
+        }
+        let branch_id = self.branch_id_for_pid(pid);
+        let cache_key = (branch_id, parent_ino);
+        if let Some((cached_path, node_id)) = self.strict_parent_cache.get(&cache_key) {
+            if cached_path.as_ref() == parent_path {
+                return Some(*node_id);
+            }
+        }
+
+        if let Ok((node_id, _)) =
+            self.core.resolve_path_public(pid, self.path_from_bytes(parent_path))
+        {
+            // Bound growth: keep this cache tiny and focused on hot parent paths.
+            if self.strict_parent_cache.len() >= 4096 {
+                self.strict_parent_cache.clear();
+            }
+            self.strict_parent_cache
+                .insert(cache_key, (Arc::<[u8]>::from(parent_path), node_id));
+            return Some(node_id);
+        }
+
+        self.node_id_from_inode(parent_ino)
     }
 
     /// Record a hard link path without overwriting the inode's canonical path.
@@ -1613,30 +1962,37 @@ impl AgentFsFuse {
     /// causing subsequent operations on the original path to fail with truncated
     /// filenames (see macFUSE issues #409 and #466).
     fn record_hardlink_path(&mut self, path: Vec<u8>, inode: u64) {
-        self.whiteouts.remove(&path);
+        if self.overlay_enabled() {
+            self.whiteouts.remove(path.as_slice());
+        }
+        let path_key: Arc<[u8]> = path.into();
         // Only update paths map, do NOT update inodes map
-        if let Some(old) = self.paths.insert(path, inode) {
-            if self.lower_only_inodes.remove(&old) {
+        if let Some(old) = self.paths.insert(path_key, inode) {
+            if old >= LOWER_INODE_BASE && self.lower_only_inodes.remove(&old) {
                 self.inodes.remove(&old);
             }
         }
-        self.lower_only_inodes.remove(&inode);
+        if inode >= LOWER_INODE_BASE {
+            self.lower_only_inodes.remove(&inode);
+        }
+        self.multi_path_inodes.insert(inode);
         self.clear_tombstone(inode);
     }
 
     fn record_lower_inode(&mut self, path: Vec<u8>) -> u64 {
         let inode = self.next_lower_inode;
         self.next_lower_inode = self.next_lower_inode.wrapping_add(1);
-        self.whiteouts.remove(&path);
-        self.paths.insert(path.clone(), inode);
-        self.inodes.insert(inode, path);
+        self.whiteouts.remove(path.as_slice());
+        let path_key: Arc<[u8]> = path.into();
+        self.paths.insert(path_key.clone(), inode);
+        self.inodes.insert(inode, path_key);
         self.lower_only_inodes.insert(inode);
         inode
     }
 
     fn cache_special_kind_for_inode(&mut self, inode: u64, special: Option<&SpecialNodeKind>) {
         if let (Some(kind), Some(path_bytes)) = (special, self.inodes.get(&inode)) {
-            let path = path_bytes.clone();
+            let path = path_bytes.to_vec();
             debug!(
                 target: "agentfs::fuse",
                 event = "cache_special_kind",
@@ -1745,6 +2101,30 @@ impl AgentFsFuse {
         fh
     }
 
+    #[inline]
+    fn alloc_untracked_ephemeral_handle(&mut self) -> u64 {
+        let fh = self.next_lower_fh;
+        self.next_lower_fh = self.next_lower_fh.saturating_add(1);
+        fh
+    }
+
+    fn alloc_ephemeral_handle(&mut self, ino: u64, pid: &PID, canonical_path: &[u8]) -> u64 {
+        let fh = self.alloc_untracked_ephemeral_handle();
+        // Hot metadata path: in non-overlay sync mode we can service writes/fsync by inode and
+        // avoid per-file handle-index churn for create+write+close workloads.
+        if self.config.overlay.enabled || self.async_writes_enabled {
+            self.track_ephemeral_handle(ino, fh, pid, canonical_path);
+        }
+        fh
+    }
+
+    #[inline]
+    fn is_untracked_ephemeral_handle(&self, fh: u64) -> bool {
+        fh >= LOWER_HANDLE_BASE
+            && !self.lower_handles.contains_key(&fh)
+            && !self.handle_index.contains_key(&fh)
+    }
+
     fn ensure_upper_parent_dirs(&mut self, pid: &PID, path: &Path) -> FsResult<()> {
         if !self.config.overlay.enabled {
             return Ok(());
@@ -1827,6 +2207,7 @@ impl AgentFsFuse {
         };
         if self.lower_only_inodes.remove(&inode) {
             self.inodes.remove(&inode);
+            self.multi_path_inodes.remove(&inode);
             return None;
         }
         let node_id = match self.node_id_from_inode(inode) {
@@ -1837,26 +2218,32 @@ impl AgentFsFuse {
             }
         };
         let removed_was_canonical =
-            self.inodes.get(&inode).map(|p| p.as_slice() == path).unwrap_or(false);
+            self.inodes.get(&inode).map(|p| p.as_ref() == path).unwrap_or(false);
         let mut has_other_bindings = false;
 
         if removed_was_canonical {
-            let replacement = if let Some(branch_id) = branch_id {
-                self.branch_paths
-                    .iter()
-                    .find(|((bid, _), &ino)| *bid == branch_id && ino == inode)
-                    .map(|((_, replacement), _)| replacement)
-            } else {
-                self.paths
-                    .iter()
-                    .find(|(_, &ino)| ino == inode)
-                    .map(|(replacement, _)| replacement)
-            };
-            if let Some(replacement) = replacement {
+            let replacement_path =
+                if branch_id.is_none() && !self.multi_path_inodes.contains(&inode) {
+                    None
+                } else if let Some(branch_id) = branch_id {
+                    self.branch_paths
+                        .iter()
+                        .find(|((bid, _), &ino)| *bid == branch_id && ino == inode)
+                        .map(|((_, replacement), _)| Arc::<[u8]>::from(replacement.as_slice()))
+                } else {
+                    self.paths
+                        .iter()
+                        .find(|(_, &ino)| ino == inode)
+                        .map(|(replacement, _)| replacement.clone())
+                };
+            if let Some(replacement_path) = replacement_path {
                 has_other_bindings = true;
-                self.inodes.insert(inode, replacement.clone());
+                self.inodes.insert(inode, replacement_path);
             } else {
                 self.inodes.remove(&inode);
+                if branch_id.is_none() {
+                    self.multi_path_inodes.remove(&inode);
+                }
             }
         } else if self.inodes.contains_key(&inode) {
             has_other_bindings = true;
@@ -1898,7 +2285,7 @@ impl AgentFsFuse {
                     }
                     let mut new_path = new_prefix.to_vec();
                     new_path.extend_from_slice(&path[old_prefix.len()..]);
-                    Some((path.clone(), new_path, *inode))
+                    Some((path.as_ref().to_vec(), new_path, *inode))
                 })
                 .collect::<Vec<_>>()
         };
@@ -1910,8 +2297,8 @@ impl AgentFsFuse {
                 if self.branch_paths.get(&old_key).copied() == Some(inode) {
                     self.branch_paths.remove(&old_key);
                 }
-            } else if self.paths.get(&old_path).copied() == Some(inode) {
-                self.paths.remove(&old_path);
+            } else if self.paths.get(old_path.as_slice()).copied() == Some(inode) {
+                self.paths.remove(old_path.as_slice());
             }
 
             // If the new key is currently mapped to a different inode, it's stale.
@@ -1924,23 +2311,29 @@ impl AgentFsFuse {
                 }
                 self.branch_paths.insert(new_key, inode);
             } else {
-                if let Some(existing) = self.paths.get(&new_path).copied() {
+                if let Some(existing) = self.paths.get(new_path.as_slice()).copied() {
                     if existing != inode {
-                        self.paths.remove(&new_path);
+                        self.paths.remove(new_path.as_slice());
                     }
                 }
-                self.paths.insert(new_path.clone(), inode);
+                let new_key: Arc<[u8]> = new_path.clone().into();
+                self.paths.insert(new_key.clone(), inode);
+                if self.inodes.get(&inode).is_some_and(|p| p.as_ref() == old_path.as_slice()) {
+                    self.inodes.insert(inode, new_key);
+                }
             }
 
-            if self.inodes.get(&inode).is_some_and(|p| p.as_slice() == old_path.as_slice()) {
-                self.inodes.insert(inode, new_path.clone());
+            if branch_id.is_some()
+                && self.inodes.get(&inode).is_some_and(|p| p.as_ref() == old_path.as_slice())
+            {
+                self.inodes.insert(inode, new_path.clone().into());
             }
 
-            if let Some(kind) = self.path_special_kinds.remove(&old_path) {
+            if let Some(kind) = self.path_special_kinds.remove(old_path.as_slice()) {
                 self.path_special_kinds.insert(new_path.clone(), kind);
             }
 
-            if self.whiteouts.remove(&old_path) {
+            if self.whiteouts.remove(old_path.as_slice()) {
                 self.whiteouts.insert(new_path);
             }
         }
@@ -1956,7 +2349,7 @@ impl AgentFsFuse {
         let removal = self.remove_path_mapping(pid, canonical_path)?;
         self.clear_cached_special_kind(canonical_path);
 
-        if !removal.has_other_bindings {
+        if !removal.has_other_bindings && self.overlay_enabled() {
             let inode = self.fuse_ino_from_node(removal.node_id);
             self.tombstoned_inodes.insert(inode);
             debug!(
@@ -1999,46 +2392,128 @@ impl AgentFsFuse {
         Some(removal)
     }
 
-    fn track_handle(&mut self, ino: u64, fh: u64, pid: &PID) {
-        self.inode_handles.entry(ino).or_default().insert(fh);
-        self.handle_index.insert(fh, (ino, pid.as_u32()));
-        if self.async_writes_enabled {
-            self.handle_write_states
-                .entry(fh)
-                .or_insert_with(|| Arc::new(WriteHandleState::new()));
-        }
+    fn track_handle_with_mode(
+        &mut self,
+        ino: u64,
+        fh: u64,
+        pid: &PID,
+        canonical_path: &[u8],
+        core_handle: bool,
+    ) {
+        let target_path = (self.config.overlay.enabled
+            && Self::is_branch_scoped_path_bytes(canonical_path))
+        .then(|| Arc::<[u8]>::from(canonical_path));
+        self.handle_index.insert(
+            fh,
+            HandleInfo {
+                ino,
+                pid: pid.as_u32(),
+                core_handle,
+                // Non-`target/` paths never need dirty-path invalidation tracking.
+                target_marked_dirty: target_path.is_none(),
+                target_path,
+            },
+        );
     }
 
-    fn untrack_handle(&mut self, ino: u64, fh: u64) {
-        if let Some(handles) = self.inode_handles.get_mut(&ino) {
-            handles.remove(&fh);
-            if handles.is_empty() {
-                self.inode_handles.remove(&ino);
-            }
-        }
+    fn track_handle(&mut self, ino: u64, fh: u64, pid: &PID, canonical_path: &[u8]) {
+        self.track_handle_with_mode(ino, fh, pid, canonical_path, true);
+    }
+
+    fn track_ephemeral_handle(&mut self, ino: u64, fh: u64, pid: &PID, canonical_path: &[u8]) {
+        self.track_handle_with_mode(ino, fh, pid, canonical_path, false);
+    }
+
+    fn untrack_handle(&mut self, _ino: u64, fh: u64) {
         self.handle_index.remove(&fh);
         self.handle_write_states.remove(&fh);
     }
 
     fn handle_for_inode(&self, ino: u64) -> Option<(u64, PID)> {
-        self.inode_handles
-            .get(&ino)
-            .and_then(|handles| handles.iter().next())
-            .and_then(|fh| self.handle_index.get(fh).map(|(_, pid)| (*fh, PID::new(*pid))))
+        self.handle_index.iter().find_map(|(fh, info)| {
+            if info.ino == ino {
+                Some((*fh, PID::new(info.pid)))
+            } else {
+                None
+            }
+        })
     }
 
-    fn pid_for_handle_or_request(&self, fh: u64, req: &Request) -> PID {
-        self.handle_index
-            .get(&fh)
-            .map(|(_, pid)| PID::new(*pid))
-            .unwrap_or_else(|| self.get_client_pid(req))
+    fn pid_for_handle_or_request(&mut self, fh: u64, req: &Request) -> PID {
+        if let Some(info) = self.handle_index.get(&fh) {
+            PID::new(info.pid)
+        } else {
+            self.get_client_pid(req)
+        }
+    }
+
+    fn write_context_for_handle_or_request(
+        &mut self,
+        fh: u64,
+        ino: u64,
+        req: &Request,
+    ) -> (PID, Option<Arc<[u8]>>) {
+        if let Some(info) = self.handle_index.get_mut(&fh) {
+            let pid = PID::new(info.pid);
+            let target_path = if info.target_marked_dirty {
+                None
+            } else if let Some(path) = info.target_path.as_ref() {
+                info.target_marked_dirty = true;
+                Some(path.clone())
+            } else {
+                None
+            };
+            return (pid, target_path);
+        }
+
+        // Fallback for unexpected handle/index divergence.
+        let pid = self.get_client_pid(req);
+        if !self.async_writes_enabled {
+            return (pid, None);
+        }
+        let target_path = self
+            .inode_to_path(ino)
+            .filter(|path| Self::is_branch_scoped_path_bytes(path))
+            .map(|path| Arc::<[u8]>::from(path.to_vec()));
+        (pid, target_path)
+    }
+
+    #[inline]
+    fn core_write_with_fast_path(
+        &self,
+        pid: &PID,
+        ino: u64,
+        fh: u64,
+        handle_id: HandleId,
+        offset: u64,
+        data: &[u8],
+    ) -> FsResult<usize> {
+        // Preserve event fidelity and fallback semantics for non-default streams.
+        if !self.config.track_events
+            && self.handle_index.get(&fh).is_none_or(|info| info.ino == ino)
+        {
+            if let Some(node_id) = self.node_id_from_inode(ino) {
+                return self.core.write_default_stream_by_node_id(pid, node_id, offset, data);
+            }
+        }
+        self.core.write(pid, handle_id, offset, data)
     }
 
     fn handle_write_state(&self, fh: u64) -> Option<Arc<WriteHandleState>> {
         self.handle_write_states.get(&fh).cloned()
     }
 
+    fn ensure_handle_write_state(&mut self, fh: u64) -> Arc<WriteHandleState> {
+        self.handle_write_states
+            .entry(fh)
+            .or_insert_with(|| Arc::new(WriteHandleState::new()))
+            .clone()
+    }
+
     fn wait_for_handle_writes(&self, fh: u64) -> Result<(), i32> {
+        if self.handle_write_states.is_empty() {
+            return Ok(());
+        }
         if let Some(state) = self.handle_write_state(fh) {
             state.wait_for_all();
             if let Some(errno) = state.current_error() {
@@ -2059,7 +2534,7 @@ impl AgentFsFuse {
         if self.lower_only_inodes.remove(&inode) {
             self.inodes.remove(&inode);
             self.paths.retain(|_, &mut ino| ino != inode);
-            self.branch_paths.retain(|_, ino| *ino != inode);
+            self.branch_paths.retain(|_, mapped_ino| *mapped_ino != inode);
         }
 
         // Keep inode/path mappings even after FORGET.
@@ -2073,6 +2548,19 @@ impl AgentFsFuse {
     /// Convert a path slice to a Path
     fn path_from_bytes<'a>(&self, path: &'a [u8]) -> &'a Path {
         Path::new(OsStr::from_bytes(path))
+    }
+
+    #[inline]
+    fn build_child_path(parent: &[u8], name: &[u8]) -> Vec<u8> {
+        let needs_slash = !parent.ends_with(b"/");
+        let mut full_path =
+            Vec::with_capacity(parent.len() + usize::from(needs_slash) + name.len());
+        full_path.extend_from_slice(parent);
+        if needs_slash {
+            full_path.push(b'/');
+        }
+        full_path.extend_from_slice(name);
+        full_path
     }
 
     /// M4: Create synthetic directory attributes for virtual directories
@@ -2475,17 +2963,142 @@ impl AgentFsFuse {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    fn try_passthrough_create(
+        &mut self,
+        req: PassthroughOpenRequest<'_>,
+        reply: ReplyCreate,
+        ttl: &Duration,
+        attr: &FileAttr,
+        generation: u64,
+    ) -> Result<(), ReplyCreate> {
+        let PassthroughOpenRequest {
+            ino,
+            user_path,
+            handle_id,
+            options,
+            open_flags,
+        } = req;
+
+        self.passthrough_metrics.record_attempt();
+        if !self.passthrough_active() {
+            self.passthrough_metrics.record_not_ready();
+            return Err(reply);
+        }
+
+        let write_intent = options.write || options.append || options.truncate;
+        if write_intent && !self.enable_passthrough_writable {
+            return Err(reply);
+        }
+
+        match self.core.is_handle_clean(handle_id) {
+            Ok(is_clean) => {
+                if write_intent {
+                    if is_clean {
+                        return Err(reply);
+                    }
+                } else if !is_clean {
+                    return Err(reply);
+                }
+            }
+            Err(_) => return Err(reply),
+        }
+
+        let requires_data_path = options.read || options.write || options.append;
+        if !requires_data_path {
+            return Err(reply);
+        }
+
+        let file = match self.core.open_passthrough_backing_file(handle_id, options) {
+            Ok(file) => file,
+            Err(err) => {
+                let Some(path) = self.core.handle_backing_path(handle_id) else {
+                    self.passthrough_metrics.record_missing_path();
+                    return Err(reply);
+                };
+
+                debug!(
+                    target: "agentfs::fuse",
+                    ino,
+                    fh = handle_id.0,
+                    path = %user_path.display(),
+                    backing = %path.display(),
+                    %err,
+                    reason = "open_failed",
+                    "passthrough backing open failed"
+                );
+                self.passthrough_metrics.record_open_failed();
+                return Err(reply);
+            }
+        };
+
+        let backing_id = match reply.open_backing(&file) {
+            Ok(id) => id,
+            Err(err) => {
+                let backing = self.core.handle_backing_path(handle_id);
+                debug!(
+                    target: "agentfs::fuse",
+                    ino,
+                    fh = handle_id.0,
+                    path = %user_path.display(),
+                    backing = ?backing,
+                    %err,
+                    reason = "ioctl_failed",
+                    "open_backing ioctl failed"
+                );
+                self.passthrough_metrics.record_ioctl_failed();
+                if matches!(err.raw_os_error(), Some(libc::EPERM) | Some(libc::EACCES)) {
+                    self.passthrough_ready = false;
+                    warn!(
+                        target: "agentfs::fuse",
+                        "Passthrough disabled after permission error (requires CAP_SYS_ADMIN on /dev/fuse connection)"
+                    );
+                    self.log_passthrough_stats();
+                }
+                return Err(reply);
+            }
+        };
+
+        let fh = handle_id.0;
+        let backing_file = if write_intent { Some(file) } else { None };
+        self.passthrough_handles.insert(
+            fh,
+            PassthroughHandle {
+                backing: backing_id,
+                backing_file,
+                writable: write_intent,
+            },
+        );
+
+        if let Some(state) = self.passthrough_handles.get(&fh) {
+            self.passthrough_metrics.record_success();
+            reply.created_passthrough(ttl, attr, generation, fh, open_flags, &state.backing);
+            Ok(())
+        } else {
+            Err(reply)
+        }
+    }
+
     /// macOS stub for try_passthrough_open - passthrough not supported on macOS
     #[cfg(not(target_os = "linux"))]
     fn try_passthrough_open(
         &mut self,
-        _ino: u64,
-        _user_path: &Path,
-        _handle_id: HandleId,
-        _options: &OpenOptions,
+        _req: PassthroughOpenRequest<'_>,
         reply: ReplyOpen,
     ) -> Result<(), ReplyOpen> {
         Err(reply) // Passthrough not supported on macOS
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn try_passthrough_create(
+        &mut self,
+        _req: PassthroughOpenRequest<'_>,
+        reply: ReplyCreate,
+        _ttl: &Duration,
+        _attr: &FileAttr,
+        _generation: u64,
+    ) -> Result<(), ReplyCreate> {
+        Err(reply)
     }
 
     /// Convert FUSE flags to OpenOptions
@@ -2523,8 +3136,31 @@ impl AgentFsFuse {
         options
     }
 
-    /// Handle control plane operations via ioctl
+    fn process_owner_uid(pid: u32) -> Option<u32> {
+        let proc_path = format!("/proc/{pid}");
+        std::fs::metadata(proc_path).ok().map(|meta| meta.uid())
+    }
+
+    fn caller_can_target_pid(caller_uid: u32, caller_pid: u32, target_pid: u32) -> bool {
+        if caller_uid == 0 || caller_pid == target_pid {
+            return true;
+        }
+        Self::process_owner_uid(target_pid)
+            .map(|target_uid| target_uid == caller_uid)
+            .unwrap_or(false)
+    }
+
+    #[cfg(test)]
     fn handle_control_ioctl(&mut self, data: &[u8]) -> Result<Vec<u8>, c_int> {
+        self.handle_control_ioctl_with_caller(data, 0, 0)
+    }
+
+    fn handle_control_ioctl_with_caller(
+        &mut self,
+        data: &[u8],
+        caller_uid: u32,
+        caller_pid: u32,
+    ) -> Result<Vec<u8>, c_int> {
         use agentfs_proto::*;
 
         let request: Request = <Request as Decode>::from_ssz_bytes(data).map_err(|e| {
@@ -2626,12 +3262,25 @@ impl AgentFsFuse {
                 }
             }
             Request::BranchBind((_, req)) => {
-                let pid = req.pid.unwrap_or_else(std::process::id);
+                let default_pid = if caller_pid == 0 {
+                    std::process::id()
+                } else {
+                    caller_pid
+                };
+                let pid = req.pid.unwrap_or(default_pid);
+                if !Self::caller_can_target_pid(caller_uid, default_pid, pid) {
+                    let response =
+                        Response::error("Operation not permitted".to_string(), Some(EPERM as u32));
+                    return Ok(<Response as Encode>::as_ssz_bytes(&response));
+                }
                 let branch_str = String::from_utf8_lossy(&req.branch).to_string();
                 let branch_id = branch_str.parse().map_err(|_| EINVAL)?;
 
                 match self.core.bind_process_to_branch_for_interpose_with_pid(branch_id, pid) {
                     Ok(()) => {
+                        self.pid_branch_cache.insert(pid, branch_id);
+                        self.last_branch_id = branch_id;
+                        self.last_branch_pid = pid;
                         let response = Response::branch_bind(req.branch.clone(), pid);
                         Ok(<Response as Encode>::as_ssz_bytes(&response))
                     }
@@ -2680,7 +3329,17 @@ impl AgentFsFuse {
             // F18: BranchUnbind - Unbind a process from its current branch.
             // Note: The protocol unbinds by PID, returning the previous branch binding.
             Request::BranchUnbind((_, req)) => {
-                let pid = req.pid.unwrap_or_else(std::process::id);
+                let default_pid = if caller_pid == 0 {
+                    std::process::id()
+                } else {
+                    caller_pid
+                };
+                let pid = req.pid.unwrap_or(default_pid);
+                if !Self::caller_can_target_pid(caller_uid, default_pid, pid) {
+                    let response =
+                        Response::error("Operation not permitted".to_string(), Some(EPERM as u32));
+                    return Ok(<Response as Encode>::as_ssz_bytes(&response));
+                }
 
                 // Get the current branch binding for this PID before unbinding
                 let previous_branch = self
@@ -2691,6 +3350,9 @@ impl AgentFsFuse {
 
                 match self.core.unbind_process_for_interpose_with_pid(pid) {
                     Ok(()) => {
+                        self.pid_branch_cache.remove(&pid);
+                        self.last_branch_pid = 0;
+                        self.last_branch_id = BranchId::DEFAULT;
                         let response = Response::branch_unbind(pid, previous_branch);
                         Ok(<Response as Encode>::as_ssz_bytes(&response))
                     }
@@ -3042,6 +3704,9 @@ impl fuser::Filesystem for AgentFsFuse {
     }
 
     fn forget(&mut self, _req: &Request, ino: u64, nlookup: u64) {
+        if !self.overlay_enabled() {
+            return;
+        }
         if !Self::track_lookups_for(ino) {
             return;
         }
@@ -3051,6 +3716,9 @@ impl fuser::Filesystem for AgentFsFuse {
     }
 
     fn batch_forget(&mut self, _req: &Request, nodes: &[fuse_forget_one]) {
+        if !self.overlay_enabled() {
+            return;
+        }
         for node in nodes {
             let ino = node.nodeid;
             if !Self::track_lookups_for(ino) {
@@ -3133,34 +3801,33 @@ impl fuser::Filesystem for AgentFsFuse {
             return;
         }
 
-        // All other lookups: resolve parent to (branch_id, parent_path) and construct child path
-        // We need to reverse-engineer which branch this inode belongs to
-        // For now, we'll use the inode_to_path mapping if it exists (old path)
-        // but we need a better approach for branch paths
+        // For non-virtual paths we need the caller PID.
+        let client_pid = self.request_pid_for_non_overlay_fast_path(req);
+        let parent_path = self.inode_to_path_arc(parent);
+
+        let parent_path = match parent_path {
+            Some(p) => p,
+            None => {
+                reply.error(ENOENT);
+                return;
+            }
+        };
+        let parent_path_bytes = parent_path.as_ref();
+
         if !self.overlay_enabled() {
-            if let Some(parent_node_id) = self.node_id_from_inode(parent) {
-                let client_pid = self.get_client_pid(req);
+            if let Some(parent_node_id) =
+                self.resolve_parent_node_id_fast(&client_pid, parent, parent_path_bytes)
+            {
                 match self.core.lookup_child_by_id_name(&client_pid, parent_node_id, name_bytes) {
                     Ok((node_id, attr)) => {
-                        let parent_path = match self.inode_to_path(parent) {
-                            Some(p) => p,
-                            None => {
-                                reply.error(ENOENT);
-                                return;
-                            }
-                        };
-
-                        let mut full_path = parent_path.to_vec();
-                        if !full_path.ends_with(b"/") {
-                            full_path.push(b'/');
+                        let ino = self.fuse_ino_from_node(node_id);
+                        if !self.inodes.contains_key(&ino) || self.multi_path_inodes.contains(&ino)
+                        {
+                            let full_path = Self::build_child_path(parent_path_bytes, name_bytes);
+                            self.record_path_for_node(&client_pid, full_path, node_id);
                         }
-                        full_path.extend_from_slice(name_bytes);
-
-                        let path = self.path_from_bytes(&full_path);
-                        let entry_ttl = self.entry_ttl_for_path(&client_pid, &full_path, path);
-                        let ino = self.record_path_for_node(&client_pid, full_path, node_id);
                         let fuse_attr = self.attr_to_fuse(&attr, ino);
-                        reply.entry(&entry_ttl, &fuse_attr, 0);
+                        reply.entry(&self.entry_ttl, &fuse_attr, 0);
                         self.bump_lookup(ino, 1);
                         return;
                     }
@@ -3176,26 +3843,12 @@ impl fuser::Filesystem for AgentFsFuse {
             }
         }
 
-        // For other paths, construct the full path
-        let parent_path = match self.inode_to_path(parent) {
-            Some(p) => p,
-            None => {
-                // Parent inode not found - might be a branch root or branch path
-                // Try to extract branch from inode
-                // For now, return ENOENT as we need more context
-                reply.error(ENOENT);
-                return;
-            }
-        };
-
-        let client_pid = self.get_client_pid(req);
-
         // Build full path
-        let mut full_path = parent_path.to_vec();
-        if !full_path.ends_with(b"/") {
-            full_path.push(b'/');
+        let full_path = Self::build_child_path(parent_path_bytes, name_bytes);
+        if self.is_whiteouted(&full_path) {
+            self.reply_negative_entry(reply);
+            return;
         }
-        full_path.extend_from_slice(name_bytes);
 
         // Resolve the path
         let path = self.path_from_bytes(&full_path);
@@ -3210,8 +3863,9 @@ impl fuser::Filesystem for AgentFsFuse {
                         let entry_ttl = self.entry_ttl_for_path(&client_pid, &full_path, path);
 
                         // Cache the path mapping
-                        self.inodes.insert(ino, full_path.clone());
-                        self.paths.insert(full_path, ino);
+                        let path_key: Arc<[u8]> = full_path.into();
+                        self.inodes.insert(ino, path_key.clone());
+                        self.paths.insert(path_key, ino);
 
                         let fuse_attr = self.attr_to_fuse(&attr, ino);
                         reply.entry(&entry_ttl, &fuse_attr, 0);
@@ -3252,14 +3906,14 @@ impl fuser::Filesystem for AgentFsFuse {
 
     fn access(&mut self, req: &Request, ino: u64, mask: i32, reply: ReplyEmpty) {
         let path_bytes = match self.inode_to_path(ino) {
-            Some(p) => p,
+            Some(p) => p.to_vec(),
             None => {
                 reply.error(ENOENT);
                 return;
             }
         };
 
-        if self.is_whiteouted(path_bytes) {
+        if self.is_whiteouted(&path_bytes) {
             reply.error(ENOENT);
             return;
         }
@@ -3268,8 +3922,8 @@ impl fuser::Filesystem for AgentFsFuse {
         let want_write = (mask & libc::W_OK) != 0;
         let want_exec = (mask & libc::X_OK) != 0;
 
-        let path = self.path_from_bytes(path_bytes);
-        let client_pid = self.get_client_pid(req);
+        let client_pid = self.request_pid_for_non_overlay_fast_path(req);
+        let path = self.path_from_bytes(&path_bytes);
         match self.core.check_path_access(&client_pid, path, want_read, want_write, want_exec) {
             Ok(()) => reply.ok(),
             Err(FsError::NotFound) => reply.error(ENOENT),
@@ -3285,7 +3939,7 @@ impl fuser::Filesystem for AgentFsFuse {
             }
         }
 
-        let client_pid = self.get_client_pid(req);
+        let client_pid = self.request_pid_for_non_overlay_fast_path(req);
 
         let mut fh_candidate = fh.map(|fh_raw| (fh_raw, client_pid));
         if fh_candidate.is_none() {
@@ -3400,11 +4054,11 @@ impl fuser::Filesystem for AgentFsFuse {
     }
 
     fn statfs(&mut self, req: &Request, ino: u64, reply: ReplyStatfs) {
-        let path = if ino == FUSE_ROOT_ID {
-            self.path_from_bytes(b"/")
+        let path_bytes = if ino == FUSE_ROOT_ID {
+            b"/".to_vec()
         } else {
             match self.inode_to_path(ino) {
-                Some(bytes) => self.path_from_bytes(bytes),
+                Some(bytes) => bytes.to_vec(),
                 None => {
                     reply.error(ENOENT);
                     return;
@@ -3412,7 +4066,8 @@ impl fuser::Filesystem for AgentFsFuse {
             }
         };
 
-        let client_pid = self.get_client_pid(req);
+        let client_pid = self.request_pid_for_non_overlay_fast_path(req);
+        let path = self.path_from_bytes(&path_bytes);
         match self.core.statfs(&client_pid, path) {
             Ok(stats) => {
                 reply.statfs(
@@ -3465,52 +4120,35 @@ impl fuser::Filesystem for AgentFsFuse {
         let requested_read = access_mode == libc::O_RDONLY || access_mode == libc::O_RDWR;
         let requested_write = access_mode == libc::O_WRONLY || access_mode == libc::O_RDWR;
         let write_intent = options.write || options.create || options.truncate || options.append;
-        let client_pid = self.get_client_pid(req);
+        let client_pid = self.request_pid_for_non_overlay_fast_path(req);
         let req_uid = req.uid();
         let req_gid = req.gid();
+        let node_id_hint = self.node_id_from_inode(ino);
+        let branch_scoped_path = Self::is_branch_scoped_path_bytes(&canonical_path);
 
         let cached_special = self.path_special_kinds.get(&canonical_path).cloned();
         let mut is_fifo = matches!(cached_special, Some(SpecialNodeKind::Fifo));
-        if !is_fifo {
-            if let Some(node_id_u64) = self.node_id_from_inode(ino) {
-                if matches!(
-                    self.core.node_special_kind(node_id_u64),
-                    Some(SpecialNodeKind::Fifo)
-                ) {
-                    is_fifo = true;
+        if !is_fifo && node_id_hint.is_none() && cached_special.is_none() {
+            match self.core.getattr(&client_pid, path) {
+                Ok(attrs) => {
+                    if let Some(kind) = attrs.special_kind.as_ref() {
+                        self.cache_special_kind_for_inode(ino, Some(kind));
+                        is_fifo = matches!(kind, SpecialNodeKind::Fifo);
+                    }
                 }
-            }
-        }
-        match self.core.getattr(&client_pid, path) {
-            Ok(attrs) => {
-                if let Some(kind) = attrs.special_kind.as_ref() {
-                    self.cache_special_kind_for_inode(ino, Some(kind));
-                    is_fifo = matches!(kind, SpecialNodeKind::Fifo);
+                Err(err) => {
+                    debug!(
+                        target: "agentfs::fuse",
+                        event = "open_meta_failed",
+                        ino,
+                        path = %user_path.display(),
+                        uid = req_uid,
+                        gid = req_gid,
+                        cached_special = ?cached_special,
+                        fifo = is_fifo,
+                        ?err
+                    );
                 }
-                debug!(
-                    target: "agentfs::fuse",
-                    event = "open_metadata",
-                    ino,
-                    path = %user_path.display(),
-                    uid = req_uid,
-                    gid = req_gid,
-                    special = ?attrs.special_kind,
-                    cached_special = ?cached_special,
-                    fifo = is_fifo
-                );
-            }
-            Err(err) => {
-                debug!(
-                    target: "agentfs::fuse",
-                    event = "open_meta_failed",
-                    ino,
-                    path = %user_path.display(),
-                    uid = req_uid,
-                    gid = req_gid,
-                    cached_special = ?cached_special,
-                    fifo = is_fifo,
-                    ?err
-                );
             }
         }
 
@@ -3540,12 +4178,17 @@ impl fuser::Filesystem for AgentFsFuse {
             }
         }
 
-        if let Some(parent_path) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            if let Err(err) =
-                self.core.check_path_access(&client_pid, parent_path, false, false, true)
-            {
-                reply.error(errno_from_fs_error(&err));
-                return;
+        // inode-resolved opens already passed lookup-time directory traversal checks, so avoid
+        // an extra resolve-by-path permission walk on the hot regular-file path.
+        let needs_parent_search_check = branch_scoped_path || node_id_hint.is_none();
+        if needs_parent_search_check {
+            if let Some(parent_path) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                if let Err(err) =
+                    self.core.check_path_access(&client_pid, parent_path, false, false, true)
+                {
+                    reply.error(errno_from_fs_error(&err));
+                    return;
+                }
             }
         }
 
@@ -3564,7 +4207,17 @@ impl fuser::Filesystem for AgentFsFuse {
             }
         }
 
-        match self.core.open(&client_pid, path, &options) {
+        let open_result = if !branch_scoped_path {
+            if let Some(node_id_u64) = node_id_hint {
+                self.core.open_by_node_id(&client_pid, node_id_u64, path, &options)
+            } else {
+                self.core.open(&client_pid, path, &options)
+            }
+        } else {
+            self.core.open(&client_pid, path, &options)
+        };
+
+        match open_result {
             Ok(handle_id) => {
                 let direct_io_override = if write_intent {
                     self.handle_target_write_intent(&client_pid, ino, &canonical_path, path)
@@ -3583,7 +4236,7 @@ impl fuser::Filesystem for AgentFsFuse {
                     write = options.write,
                     fifo = is_fifo
                 );
-                self.track_handle(ino, handle_id.0, &client_pid);
+                self.track_handle(ino, handle_id.0, &client_pid, &canonical_path);
                 let reply = if self.passthrough_active() {
                     match self.try_passthrough_open(
                         PassthroughOpenRequest {
@@ -3644,7 +4297,7 @@ impl fuser::Filesystem for AgentFsFuse {
                                 false
                             };
                             let open_flags = self.open_flags(direct_io_override);
-                            self.track_handle(ino, handle_id.0, &client_pid);
+                            self.track_handle(ino, handle_id.0, &client_pid, &canonical_path);
                             reply.opened(handle_id.0, open_flags);
                         }
                         Err(FsError::AccessDenied) => {
@@ -3690,7 +4343,7 @@ impl fuser::Filesystem for AgentFsFuse {
                     ?err,
                     "open failed"
                 );
-                reply.error(EIO);
+                reply.error(errno_from_fs_error(&err));
             }
         }
     }
@@ -3705,7 +4358,7 @@ impl fuser::Filesystem for AgentFsFuse {
         }
 
         let path_bytes = match self.inode_to_path(ino) {
-            Some(p) => p,
+            Some(p) => p.to_vec(),
             None => {
                 // Inode not in static map - likely a branch directory inode
                 // (generated dynamically by generate_inode). Allow opendir;
@@ -3715,13 +4368,13 @@ impl fuser::Filesystem for AgentFsFuse {
             }
         };
 
-        if self.is_whiteouted(path_bytes) {
+        if self.is_whiteouted(&path_bytes) {
             reply.error(ENOENT);
             return;
         }
 
-        let path = self.path_from_bytes(path_bytes);
-        let client_pid = self.get_client_pid(req);
+        let client_pid = self.request_pid_for_non_overlay_fast_path(req);
+        let path = self.path_from_bytes(&path_bytes);
         if let Err(err) = self.core.check_path_access(&client_pid, path, true, false, false) {
             reply.error(errno_from_fs_error(&err));
             return;
@@ -3733,15 +4386,15 @@ impl fuser::Filesystem for AgentFsFuse {
     fn readlink(&mut self, req: &Request, ino: u64, reply: ReplyData) {
         // Only valid for symlinks
         let path_bytes = match self.inode_to_path(ino) {
-            Some(p) => p,
+            Some(p) => p.to_vec(),
             None => {
                 reply.error(ENOENT);
                 return;
             }
         };
 
-        let path = self.path_from_bytes(path_bytes);
         let client_pid = self.get_client_pid(req);
+        let path = self.path_from_bytes(&path_bytes);
         match self.core.readlink(&client_pid, path) {
             Ok(target) => reply.data(target.as_bytes()),
             Err(FsError::NotFound) => reply.error(ENOENT),
@@ -3770,7 +4423,7 @@ impl fuser::Filesystem for AgentFsFuse {
         }
 
         let parent_path = match self.inode_to_path(parent) {
-            Some(p) => p,
+            Some(p) => p.to_vec(),
             None => {
                 reply.error(ENOENT);
                 return;
@@ -3781,7 +4434,7 @@ impl fuser::Filesystem for AgentFsFuse {
         let needs_slash = !parent_path.ends_with(b"/");
         let mut full_path =
             Vec::with_capacity(parent_path.len() + usize::from(needs_slash) + name_bytes.len());
-        full_path.extend_from_slice(parent_path);
+        full_path.extend_from_slice(&parent_path);
         if needs_slash {
             full_path.push(b'/');
         }
@@ -3906,21 +4559,65 @@ impl fuser::Filesystem for AgentFsFuse {
         }
 
         let handle_id = HandleId(fh);
-        let client_pid = self.pid_for_handle_or_request(fh, req);
-        if let Some(path_bytes) = self.inode_to_path(ino) {
-            if Self::is_branch_scoped_path_bytes(path_bytes) {
-                let canonical_path = path_bytes.to_vec();
-                let logical_path = self.path_from_bytes(&canonical_path);
-                self.mark_target_path_dirty(&client_pid, &canonical_path, logical_path);
-            }
-        }
         let trace = self.start_write_trace(req, ino, fh, offset, data.len());
 
         if !self.async_writes_enabled {
+            if !self.config.overlay.enabled
+                && !self.config.track_events
+                && self.is_untracked_ephemeral_handle(fh)
+            {
+                let client_pid = self.request_pid_for_non_overlay_fast_path(req);
+                let Some(node_id) = self.node_id_from_inode(ino) else {
+                    if let Some(trace) = trace {
+                        trace.finish();
+                    }
+                    reply.error(ENOENT);
+                    return;
+                };
+                match self.core.write_default_stream_by_node_id(
+                    &client_pid,
+                    node_id,
+                    offset as u64,
+                    data,
+                ) {
+                    Ok(written) => {
+                        if let Some(trace) = trace {
+                            trace.finish();
+                        }
+                        reply.written(written as u32);
+                    }
+                    Err(err) => {
+                        if let Some(trace) = trace {
+                            trace.finish();
+                        }
+                        reply.error(errno_from_fs_error(&err));
+                    }
+                }
+                return;
+            }
+
+            let client_pid = self.pid_for_handle_or_request(fh, req);
+            if self.config.overlay.enabled {
+                if let Some(canonical_path) = self
+                    .inode_to_path(ino)
+                    .filter(|path| Self::is_branch_scoped_path_bytes(path))
+                    .map(|path| path.to_vec())
+                {
+                    let logical_path = self.path_from_bytes(&canonical_path);
+                    self.mark_target_path_dirty(&client_pid, &canonical_path, logical_path);
+                }
+            }
             // Writes must be applied before we reply to preserve POSIX write ordering semantics.
             // Some toolchains (e.g., linkers/archivers) may read output files before close/fsync,
             // and asynchronous writeback can produce corrupted binaries or missing objects.
-            match self.core.write(&client_pid, handle_id, offset as u64, data) {
+            match self.core_write_with_fast_path(
+                &client_pid,
+                ino,
+                fh,
+                handle_id,
+                offset as u64,
+                data,
+            ) {
                 Ok(written) => {
                     if let Some(trace) = trace {
                         trace.finish();
@@ -3937,16 +4634,94 @@ impl fuser::Filesystem for AgentFsFuse {
             return;
         }
 
-        let state = match self.handle_write_state(fh) {
-            Some(state) => state,
-            None => {
-                if let Some(trace) = trace {
-                    trace.finish();
+        let (client_pid, target_path) = self.write_context_for_handle_or_request(fh, ino, req);
+        if let Some(canonical_path) = target_path.as_deref() {
+            let logical_path = self.path_from_bytes(canonical_path);
+            self.mark_target_path_dirty(&client_pid, canonical_path, logical_path);
+        }
+
+        let inline_candidate = data.len() <= self.async_inline_max_write_bytes
+            || data.len() >= self.async_direct_min_write_bytes;
+        if inline_candidate {
+            if self.handle_write_states.is_empty() {
+                match self.core.write(&client_pid, handle_id, offset as u64, data) {
+                    Ok(written) => {
+                        if let Some(trace) = trace {
+                            trace.finish();
+                        }
+                        reply.written(written as u32);
+                    }
+                    Err(err) => {
+                        if let Some(trace) = trace {
+                            trace.finish();
+                        }
+                        reply.error(errno_from_fs_error(&err));
+                    }
                 }
-                reply.error(EIO);
                 return;
             }
-        };
+
+            if let Some(state) = self.handle_write_state(fh) {
+                if let Some(errno) = state.current_error() {
+                    if let Some(trace) = trace {
+                        trace.finish();
+                    }
+                    reply.error(errno);
+                    return;
+                }
+                // Avoid reordering writes relative to queued async jobs.
+                if !state.has_inflight() {
+                    // Inline writes avoid queue + heap overhead while preserving per-handle ordering.
+                    state.begin_write();
+                    let write_result = self.core_write_with_fast_path(
+                        &client_pid,
+                        ino,
+                        fh,
+                        handle_id,
+                        offset as u64,
+                        data,
+                    );
+                    if let Err(err) = &write_result {
+                        state.record_error(errno_from_fs_error(err));
+                    }
+                    state.finish_write();
+                    if let Some(trace) = trace {
+                        trace.finish();
+                    }
+                    match write_result {
+                        Ok(written) => reply.written(written as u32),
+                        Err(err) => reply.error(errno_from_fs_error(&err)),
+                    }
+                    return;
+                }
+            } else {
+                // No queued async work for this handle: execute inline without allocating state.
+                match self.core_write_with_fast_path(
+                    &client_pid,
+                    ino,
+                    fh,
+                    handle_id,
+                    offset as u64,
+                    data,
+                ) {
+                    Ok(written) => {
+                        if let Some(trace) = trace {
+                            trace.finish();
+                        }
+                        reply.written(written as u32);
+                    }
+                    Err(err) => {
+                        if let Some(trace) = trace {
+                            trace.finish();
+                        }
+                        reply.error(errno_from_fs_error(&err));
+                    }
+                }
+                return;
+            }
+        }
+
+        let state = self.ensure_handle_write_state(fh);
 
         if let Some(errno) = state.current_error() {
             if let Some(trace) = trace {
@@ -3973,7 +4748,7 @@ impl fuser::Filesystem for AgentFsFuse {
 
     fn release(
         &mut self,
-        req: &Request,
+        _req: &Request,
         ino: u64,
         fh: u64,
         _flags: i32,
@@ -3984,6 +4759,30 @@ impl fuser::Filesystem for AgentFsFuse {
         // Control file has no handle to release
         if ino == CONTROL_FILE_INO {
             reply.ok();
+            return;
+        }
+
+        if self.is_untracked_ephemeral_handle(fh) {
+            reply.ok();
+            return;
+        }
+
+        #[cfg(target_os = "linux")]
+        let has_aux_release_state = !self.handle_write_states.is_empty()
+            || !self.lower_handles.is_empty()
+            || !self.passthrough_handles.is_empty()
+            || !self.handle_index.is_empty();
+        #[cfg(not(target_os = "linux"))]
+        let has_aux_release_state = !self.handle_write_states.is_empty()
+            || !self.lower_handles.is_empty()
+            || !self.handle_index.is_empty();
+
+        if !has_aux_release_state {
+            let handle_id = HandleId(fh);
+            match self.core.close(&self.internal_pid, handle_id) {
+                Ok(()) => reply.ok(),
+                Err(_) => reply.error(EIO),
+            }
             return;
         }
 
@@ -4002,12 +4801,16 @@ impl fuser::Filesystem for AgentFsFuse {
             return;
         }
 
-        let handle_id = HandleId(fh);
-        let client_pid = self.pid_for_handle_or_request(fh, req);
-
-        match self.core.close(&client_pid, handle_id) {
-            Ok(()) => reply.ok(),
-            Err(_) => reply.error(EIO),
+        let core_handle = self.handle_index.get(&fh).is_none_or(|info| info.core_handle);
+        if core_handle {
+            let handle_id = HandleId(fh);
+            // Core close path does not inspect PID, so avoid per-release identity resolution.
+            match self.core.close(&self.internal_pid, handle_id) {
+                Ok(()) => reply.ok(),
+                Err(_) => reply.error(EIO),
+            }
+        } else {
+            reply.ok();
         }
         #[cfg(target_os = "linux")]
         self.passthrough_handles.remove(&fh);
@@ -4024,21 +4827,93 @@ impl fuser::Filesystem for AgentFsFuse {
     ) {
         // M4: Handle virtual directory listings
 
-        // Root directory: list "branches" and ".agentfs"
+        // Root directory: list virtual entries plus actual filesystem contents.
         if ino == ROOT_INO {
-            let entries = [
+            let client_pid = self.get_client_pid(req);
+            let path = self.path_from_bytes(b"/");
+            let virtual_entries = [
                 (BRANCHES_INO, FileType::Directory, "branches"),
                 (AGENTFS_DIR_INO, FileType::Directory, ".agentfs"),
             ];
-            for (i, (entry_ino, file_type, name)) in
-                entries.iter().enumerate().skip(offset as usize)
-            {
+
+            for (i, (entry_ino, file_type, name)) in virtual_entries.iter().enumerate() {
+                if i < offset as usize {
+                    continue;
+                }
                 if reply.add(*entry_ino, (i + 1) as i64, *file_type, name) {
                     reply.ok();
                     return;
                 }
             }
-            reply.ok();
+
+            match self.core.readdir_plus(&client_pid, path) {
+                Ok(entries) => {
+                    let base = virtual_entries.len();
+                    let root_path_bytes = b"/".to_vec();
+                    for (i, (entry, _attr)) in entries.iter().enumerate() {
+                        // Skip entries already represented as virtual nodes.
+                        if entry.name == "branches" || entry.name == ".agentfs" {
+                            continue;
+                        }
+
+                        let combined_index = base + i;
+                        if combined_index < offset as usize {
+                            continue;
+                        }
+
+                        let mut entry_path = root_path_bytes.clone();
+                        if !entry_path.ends_with(b"/") {
+                            entry_path.push(b'/');
+                        }
+                        entry_path.extend_from_slice(entry.name.as_bytes());
+
+                        if self.is_whiteouted(&entry_path) {
+                            continue;
+                        }
+
+                        let entry_path_buf = self.path_from_bytes(&entry_path);
+                        let entry_ino = match self.ensure_inode_for_path(
+                            &client_pid,
+                            &entry_path,
+                            entry_path_buf,
+                        ) {
+                            Ok(ino) => ino,
+                            Err(err) => {
+                                debug!(
+                                    target: "agentfs::fuse",
+                                    event = "readdir_lookup_failed",
+                                    path = %entry_path_buf.display(),
+                                    errno = errno_from_fs_error(&err),
+                                    ?err
+                                );
+                                continue;
+                            }
+                        };
+
+                        let file_type = if entry.is_dir {
+                            FileType::Directory
+                        } else if entry.is_symlink {
+                            FileType::Symlink
+                        } else {
+                            FileType::RegularFile
+                        };
+
+                        if reply.add(
+                            entry_ino,
+                            (combined_index + 1) as i64,
+                            file_type,
+                            &entry.name,
+                        ) {
+                            reply.ok();
+                            return;
+                        }
+                    }
+                    reply.ok();
+                }
+                Err(FsError::NotFound) => reply.error(ENOENT),
+                Err(FsError::NotADirectory) => reply.error(ENOTDIR),
+                Err(err) => reply.error(errno_from_fs_error(&err)),
+            }
             return;
         }
 
@@ -4150,8 +5025,9 @@ impl fuser::Filesystem for AgentFsFuse {
                                 Ok(_attr) => {
                                     let ino = generate_inode(branch_id, &entry_branch_path);
                                     // Cache the path mapping
-                                    self.inodes.insert(ino, entry_path.clone());
-                                    self.paths.insert(entry_path, ino);
+                                    let path_key: Arc<[u8]> = entry_path.into();
+                                    self.inodes.insert(ino, path_key.clone());
+                                    self.paths.insert(path_key, ino);
                                     ino
                                 }
                                 Err(err) => {
@@ -4240,8 +5116,9 @@ impl fuser::Filesystem for AgentFsFuse {
                                 Ok(_attr) => {
                                     let ino = generate_inode(branch_id, &entry_branch_path);
                                     // Cache the path mapping
-                                    self.inodes.insert(ino, entry_path.clone());
-                                    self.paths.insert(entry_path, ino);
+                                    let path_key: Arc<[u8]> = entry_path.into();
+                                    self.inodes.insert(ino, path_key.clone());
+                                    self.paths.insert(path_key, ino);
                                     ino
                                 }
                                 Err(err) => {
@@ -4356,28 +5233,168 @@ impl fuser::Filesystem for AgentFsFuse {
             reply.error(EILSEQ);
             return;
         }
-        let parent_path = match self.inode_to_path(parent) {
+        let name_bytes = name.as_bytes();
+        let options = self.fuse_flags_to_options(flags);
+        let client_pid = self.request_pid_for_non_overlay_fast_path(req);
+        let entry_ttl = self.entry_ttl;
+        let track_create_handle = self.async_writes_enabled || self.config.overlay.enabled;
+        #[cfg(target_os = "linux")]
+        let passthrough_create_active = self.enable_passthrough_create && self.passthrough_active();
+        #[cfg(not(target_os = "linux"))]
+        let passthrough_create_active = false;
+        let use_ephemeral_create_handle = !track_create_handle
+            && options.write
+            && !options.read
+            && !self.config.cache.writeback_cache
+            && !passthrough_create_active;
+
+        let perm_bits = mode & 0o7777;
+        let masked_perm = perm_bits & (!umask & 0o7777);
+
+        // Fast path for non-overlay write-only creates: avoid path assembly and map churn.
+        //
+        // Metadata-heavy workloads create many short-lived files where a core handle is not
+        // required (writes/fsync are serviced by inode). When event tracking is disabled we can
+        // use the by-id create path directly with a placeholder path.
+        if !self.overlay_enabled() && use_ephemeral_create_handle && !self.config.track_events {
+            if let Some(parent_node_id) = self.node_id_from_inode(parent) {
+                match self.core.create_file_child_by_id_name_with_owner_no_handle(
+                    &client_pid,
+                    parent_node_id,
+                    name.as_bytes(),
+                    masked_perm,
+                    Path::new(""),
+                    Some((req.uid(), req.gid())),
+                ) {
+                    Ok((node_id, attr)) => {
+                        let ino = self.fuse_ino_from_node(node_id);
+                        let fuse_attr = self.attr_to_fuse(&attr, ino);
+                        if let Some(parent_path) = self.inode_to_path_arc(parent) {
+                            let full_path =
+                                Self::build_child_path(parent_path.as_ref(), name_bytes);
+                            self.record_new_path_for_node_non_overlay(full_path, node_id);
+                        }
+                        let fh = self.alloc_untracked_ephemeral_handle();
+                        let open_flags = self.open_flags(false);
+                        reply.created(&entry_ttl, &fuse_attr, 0, fh, open_flags);
+                        return;
+                    }
+                    Err(FsError::AlreadyExists) => {
+                        reply.error(EEXIST);
+                        return;
+                    }
+                    Err(FsError::NotFound) => {
+                        reply.error(ENOENT);
+                        return;
+                    }
+                    Err(FsError::AccessDenied) => {
+                        reply.error(EACCES);
+                        return;
+                    }
+                    Err(FsError::OperationNotPermitted) => {
+                        reply.error(EPERM);
+                        return;
+                    }
+                    Err(FsError::NotADirectory) => {
+                        reply.error(ENOTDIR);
+                        return;
+                    }
+                    Err(FsError::InvalidArgument) => {
+                        reply.error(EINVAL);
+                        return;
+                    }
+                    Err(_) => {
+                        reply.error(EIO);
+                        return;
+                    }
+                }
+            }
+        }
+
+        let parent_path = self.inode_to_path_arc(parent);
+        if parent_path.is_none() && !self.overlay_enabled() && !self.config.track_events {
+            if let Some(parent_node_id) = self.node_id_from_inode(parent) {
+                let create_result = if use_ephemeral_create_handle {
+                    self.core
+                        .create_file_child_by_id_name_with_owner_no_handle(
+                            &client_pid,
+                            parent_node_id,
+                            name.as_bytes(),
+                            masked_perm,
+                            Path::new(""),
+                            Some((req.uid(), req.gid())),
+                        )
+                        .map(|(node_id, attr)| (None, node_id, attr))
+                } else {
+                    self.core
+                        .create_file_child_by_id_name_with_owner(
+                            &client_pid,
+                            parent_node_id,
+                            name.as_bytes(),
+                            &options,
+                            masked_perm,
+                            (Path::new(""), Some((req.uid(), req.gid()))),
+                        )
+                        .map(|(handle_id, node_id, attr)| (Some(handle_id), node_id, attr))
+                };
+
+                match create_result {
+                    Ok((handle_id, node_id, attr)) => {
+                        let ino = self.fuse_ino_from_node(node_id);
+                        let fuse_attr = self.attr_to_fuse(&attr, ino);
+                        let fh = handle_id
+                            .map(|handle_id| handle_id.0)
+                            .unwrap_or_else(|| self.alloc_untracked_ephemeral_handle());
+                        self.bump_lookup(ino, 1);
+                        let open_flags = self.open_flags(false);
+                        reply.created(&entry_ttl, &fuse_attr, 0, fh, open_flags);
+                        return;
+                    }
+                    Err(FsError::AlreadyExists) => {
+                        reply.error(EEXIST);
+                        return;
+                    }
+                    Err(FsError::NotFound) => {
+                        reply.error(ENOENT);
+                        return;
+                    }
+                    Err(FsError::AccessDenied) => {
+                        reply.error(EACCES);
+                        return;
+                    }
+                    Err(FsError::OperationNotPermitted) => {
+                        reply.error(EPERM);
+                        return;
+                    }
+                    Err(FsError::NotADirectory) => {
+                        reply.error(ENOTDIR);
+                        return;
+                    }
+                    Err(FsError::InvalidArgument) => {
+                        reply.error(EINVAL);
+                        return;
+                    }
+                    Err(_) => {
+                        reply.error(EIO);
+                        return;
+                    }
+                }
+            }
+        }
+
+        let parent_path = match parent_path {
             Some(p) => p,
             None => {
                 reply.error(ENOENT);
                 return;
             }
         };
+        let parent_path_bytes = parent_path.as_ref();
 
-        let name_bytes = name.as_bytes();
-        let needs_slash = !parent_path.ends_with(b"/");
-        let mut full_path =
-            Vec::with_capacity(parent_path.len() + usize::from(needs_slash) + name_bytes.len());
-        full_path.extend_from_slice(parent_path);
-        if needs_slash {
-            full_path.push(b'/');
-        }
-        full_path.extend_from_slice(name_bytes);
-
+        let full_path = Self::build_child_path(parent_path_bytes, name_bytes);
         let path = self.path_from_bytes(&full_path);
-        let options = self.fuse_flags_to_options(flags);
-        let client_pid = self.get_client_pid(req);
-        let entry_ttl = self.entry_ttl;
+        let branch_scoped_create_path =
+            self.config.overlay.enabled && Self::is_branch_scoped_path_bytes(&full_path);
 
         if let Err(err) = self.ensure_upper_parent_dirs(&client_pid, path) {
             reply.error(match err {
@@ -4390,29 +5407,87 @@ impl fuser::Filesystem for AgentFsFuse {
             return;
         }
 
-        let perm_bits = mode & 0o7777;
-        let masked_perm = perm_bits & (!umask & 0o7777);
-
         if !self.overlay_enabled() {
-            if let Some(parent_node_id) = self.node_id_from_inode(parent) {
-                match self.core.create_file_child_by_id_name(
-                    &client_pid,
-                    parent_node_id,
-                    name.as_bytes(),
-                    &options,
-                    masked_perm,
-                    path,
-                ) {
+            if let Some(parent_node_id) =
+                self.resolve_parent_node_id_fast(&client_pid, parent, parent_path_bytes)
+            {
+                let create_result = if use_ephemeral_create_handle {
+                    self.core
+                        .create_file_child_by_id_name_with_owner_no_handle(
+                            &client_pid,
+                            parent_node_id,
+                            name.as_bytes(),
+                            masked_perm,
+                            path,
+                            Some((req.uid(), req.gid())),
+                        )
+                        .map(|(node_id, attr)| (None, node_id, attr))
+                } else {
+                    self.core
+                        .create_file_child_by_id_name_with_owner(
+                            &client_pid,
+                            parent_node_id,
+                            name.as_bytes(),
+                            &options,
+                            masked_perm,
+                            (path, Some((req.uid(), req.gid()))),
+                        )
+                        .map(|(handle_id, node_id, attr)| (Some(handle_id), node_id, attr))
+                };
+
+                match create_result {
                     Ok((handle_id, node_id, attr)) => {
-                        self.note_target_path_dirty(&client_pid, &full_path, path);
+                        if branch_scoped_create_path {
+                            self.note_target_path_dirty(&client_pid, &full_path, path);
+                        }
                         let ino = self.fuse_ino_from_node(node_id);
                         let fuse_attr = self.attr_to_fuse(&attr, ino);
-                        self.track_handle(ino, handle_id.0, &client_pid);
+                        let fh = if let Some(handle_id) = handle_id {
+                            if track_create_handle {
+                                self.track_handle(ino, handle_id.0, &client_pid, &full_path);
+                            }
+                            handle_id.0
+                        } else {
+                            self.alloc_ephemeral_handle(ino, &client_pid, &full_path)
+                        };
                         self.bump_lookup(ino, 1);
                         let open_flags = self.open_flags(false);
 
-                        self.record_path_for_node(&client_pid, full_path, node_id);
-                        reply.created(&entry_ttl, &fuse_attr, 0, handle_id.0, open_flags);
+                        #[cfg(target_os = "linux")]
+                        if self.enable_passthrough_create && self.passthrough_active() {
+                            if let Some(handle_id) = handle_id {
+                                match self.try_passthrough_create(
+                                    PassthroughOpenRequest {
+                                        ino,
+                                        user_path: path,
+                                        handle_id,
+                                        options: &options,
+                                        open_flags,
+                                    },
+                                    reply,
+                                    &entry_ttl,
+                                    &fuse_attr,
+                                    0,
+                                ) {
+                                    Ok(()) => {
+                                        self.record_new_path_for_node_non_overlay(
+                                            full_path, node_id,
+                                        );
+                                        return;
+                                    }
+                                    Err(reply) => {
+                                        self.record_new_path_for_node_non_overlay(
+                                            full_path, node_id,
+                                        );
+                                        reply.created(&entry_ttl, &fuse_attr, 0, fh, open_flags);
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+
+                        self.record_new_path_for_node_non_overlay(full_path, node_id);
+                        reply.created(&entry_ttl, &fuse_attr, 0, fh, open_flags);
                         return;
                     }
                     Err(FsError::AlreadyExists) => {
@@ -4462,18 +5537,57 @@ impl fuser::Filesystem for AgentFsFuse {
                     }
                 }
 
-                self.note_target_path_dirty(&client_pid, &full_path, path);
+                if branch_scoped_create_path {
+                    self.note_target_path_dirty(&client_pid, &full_path, path);
+                }
 
-                if let Some(parent_node_id) = self.node_id_from_inode(parent) {
+                if let Some(parent_node_id) =
+                    self.resolve_parent_node_id_fast(&client_pid, parent, parent_path_bytes)
+                {
                     if let (Ok(attr), Ok(node_id)) = (
                         self.core.getattr_child_by_id_name(parent_node_id, name.as_bytes()),
                         self.core.resolve_child_id_by_id_name(parent_node_id, name.as_bytes()),
                     ) {
                         let ino = self.fuse_ino_from_node(node_id);
                         let fuse_attr = self.attr_to_fuse(&attr, ino);
-                        self.track_handle(ino, handle_id.0, &client_pid);
+                        if track_create_handle {
+                            self.track_handle(ino, handle_id.0, &client_pid, &full_path);
+                        }
                         self.bump_lookup(ino, 1);
                         let open_flags = self.open_flags(false);
+
+                        #[cfg(target_os = "linux")]
+                        if self.enable_passthrough_create && self.passthrough_active() {
+                            match self.try_passthrough_create(
+                                PassthroughOpenRequest {
+                                    ino,
+                                    user_path: path,
+                                    handle_id,
+                                    options: &options,
+                                    open_flags,
+                                },
+                                reply,
+                                &entry_ttl,
+                                &fuse_attr,
+                                0,
+                            ) {
+                                Ok(()) => {
+                                    self.record_path_for_node(&client_pid, full_path, node_id);
+                                    return;
+                                }
+                                Err(reply) => {
+                                    self.record_path_for_node(&client_pid, full_path, node_id);
+                                    reply.created(
+                                        &entry_ttl,
+                                        &fuse_attr,
+                                        0,
+                                        handle_id.0,
+                                        open_flags,
+                                    );
+                                    return;
+                                }
+                            }
+                        }
 
                         self.record_path_for_node(&client_pid, full_path, node_id);
                         reply.created(&entry_ttl, &fuse_attr, 0, handle_id.0, open_flags);
@@ -4485,9 +5599,40 @@ impl fuser::Filesystem for AgentFsFuse {
                     Ok(attr) => match self.ensure_inode_for_path(&client_pid, &full_path, path) {
                         Ok(ino) => {
                             let fuse_attr = self.attr_to_fuse(&attr, ino);
-                            self.track_handle(ino, handle_id.0, &client_pid);
+                            if track_create_handle {
+                                self.track_handle(ino, handle_id.0, &client_pid, &full_path);
+                            }
                             self.bump_lookup(ino, 1);
                             let open_flags = self.open_flags(false);
+
+                            #[cfg(target_os = "linux")]
+                            if self.enable_passthrough_create && self.passthrough_active() {
+                                match self.try_passthrough_create(
+                                    PassthroughOpenRequest {
+                                        ino,
+                                        user_path: path,
+                                        handle_id,
+                                        options: &options,
+                                        open_flags,
+                                    },
+                                    reply,
+                                    &entry_ttl,
+                                    &fuse_attr,
+                                    0,
+                                ) {
+                                    Ok(()) => return,
+                                    Err(reply) => {
+                                        reply.created(
+                                            &entry_ttl,
+                                            &fuse_attr,
+                                            0,
+                                            handle_id.0,
+                                            open_flags,
+                                        );
+                                        return;
+                                    }
+                                }
+                            }
 
                             reply.created(&entry_ttl, &fuse_attr, 0, handle_id.0, open_flags);
                         }
@@ -4521,53 +5666,36 @@ impl fuser::Filesystem for AgentFsFuse {
             reply.error(EILSEQ);
             return;
         }
-        let parent_path = match self.inode_to_path(parent) {
+        let client_pid = self.request_pid_for_non_overlay_fast_path(req);
+        let perm_bits = mode & 0o7777;
+        let masked_mode = perm_bits & (!umask & 0o7777);
+
+        let parent_path = match self.inode_to_path_arc(parent) {
             Some(p) => p,
             None => {
                 reply.error(ENOENT);
                 return;
             }
         };
+        let parent_path_bytes = parent_path.as_ref();
 
         let name_bytes = name.as_bytes();
-        let needs_slash = !parent_path.ends_with(b"/");
-        let mut full_path =
-            Vec::with_capacity(parent_path.len() + usize::from(needs_slash) + name_bytes.len());
-        full_path.extend_from_slice(parent_path);
-        if needs_slash {
-            full_path.push(b'/');
-        }
-        full_path.extend_from_slice(name_bytes);
-
-        let path = self.path_from_bytes(&full_path);
-        let client_pid = self.get_client_pid(req);
-
-        if let Err(err) = self.ensure_upper_parent_dirs(&client_pid, path) {
-            reply.error(match err {
-                FsError::AccessDenied => EACCES,
-
-                FsError::OperationNotPermitted => EPERM,
-                FsError::NotFound => ENOENT,
-                _ => EIO,
-            });
-            return;
-        }
-
-        let perm_bits = mode & 0o7777;
-        let masked_mode = perm_bits & (!umask & 0o7777);
 
         if !self.overlay_enabled() {
-            if let Some(parent_node_id) = self.node_id_from_inode(parent) {
-                match self.core.mkdir_child_by_id_name(
+            if let Some(parent_node_id) =
+                self.resolve_parent_node_id_strict(&client_pid, parent, parent_path_bytes)
+            {
+                match self.core.mkdir_child_by_id_name_with_owner(
                     &client_pid,
                     parent_node_id,
                     name.as_bytes(),
                     masked_mode,
-                    path,
+                    Path::new(""),
+                    Some((req.uid(), req.gid())),
                 ) {
                     Ok((node_id, attr)) => {
-                        self.note_target_path_dirty(&client_pid, &full_path, path);
-                        let ino = self.record_path_for_node(&client_pid, full_path, node_id);
+                        let full_path = Self::build_child_path(parent_path_bytes, name_bytes);
+                        let ino = self.record_new_path_for_node_non_overlay(full_path, node_id);
                         let fuse_attr = self.attr_to_fuse(&attr, ino);
                         reply.entry(&self.entry_ttl, &fuse_attr, 0);
                         self.bump_lookup(ino, 1);
@@ -4605,11 +5733,30 @@ impl fuser::Filesystem for AgentFsFuse {
             }
         }
 
+        let full_path = Self::build_child_path(parent_path_bytes, name_bytes);
+        let path = self.path_from_bytes(&full_path);
+        let branch_scoped_mkdir_path = Self::is_branch_scoped_path_bytes(&full_path);
+
+        if let Err(err) = self.ensure_upper_parent_dirs(&client_pid, path) {
+            reply.error(match err {
+                FsError::AccessDenied => EACCES,
+
+                FsError::OperationNotPermitted => EPERM,
+                FsError::NotFound => ENOENT,
+                _ => EIO,
+            });
+            return;
+        }
+
         match self.core.mkdir(&client_pid, path, masked_mode) {
             Ok(()) => {
-                self.note_target_path_dirty(&client_pid, &full_path, path);
+                if branch_scoped_mkdir_path {
+                    self.note_target_path_dirty(&client_pid, &full_path, path);
+                }
 
-                if let Some(parent_node_id) = self.node_id_from_inode(parent) {
+                if let Some(parent_node_id) =
+                    self.resolve_parent_node_id_strict(&client_pid, parent, parent_path_bytes)
+                {
                     if let (Ok(attr), Ok(node_id)) = (
                         self.core.getattr_child_by_id_name(parent_node_id, name.as_bytes()),
                         self.core.resolve_child_id_by_id_name(parent_node_id, name.as_bytes()),
@@ -4791,31 +5938,6 @@ impl fuser::Filesystem for AgentFsFuse {
         let old_name_bytes = name.as_bytes();
         let new_name_bytes = newname.as_bytes();
 
-        {
-            use std::io::Write;
-            if let Ok(mut f) = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open("/tmp/fuse-debug.log")
-            {
-                let _ = writeln!(
-                    f,
-                    "[FUSE rename] parent={} name={:?} (bytes: {:?}) -> newparent={} newname={:?}",
-                    parent,
-                    name,
-                    name.as_bytes(),
-                    newparent,
-                    newname
-                );
-                let _ = writeln!(
-                    f,
-                    "[FUSE rename] old_path={:?} new_path={:?}",
-                    String::from_utf8_lossy(&old_path),
-                    String::from_utf8_lossy(&new_path)
-                );
-            }
-        }
-
         match self.core.rename(&client_pid, old_path_obj, new_path_obj) {
             Ok(()) => {
                 self.purge_by_canonical_path(
@@ -4857,23 +5979,7 @@ impl fuser::Filesystem for AgentFsFuse {
                 self.invalidate_entry(newparent, new_name_bytes);
                 reply.ok();
             }
-            Err(FsError::NotFound) => {
-                {
-                    use std::io::Write;
-                    if let Ok(mut f) = std::fs::OpenOptions::new()
-                        .create(true)
-                        .append(true)
-                        .open("/tmp/fuse-debug.log")
-                    {
-                        let _ = writeln!(
-                            f,
-                            "[FUSE rename] FAILED with NotFound for old_path={:?}",
-                            String::from_utf8_lossy(&old_path)
-                        );
-                    }
-                }
-                reply.error(ENOENT);
-            }
+            Err(FsError::NotFound) => reply.error(ENOENT),
             Err(FsError::AlreadyExists) => reply.error(EEXIST),
             Err(FsError::AccessDenied) => reply.error(EACCES),
             Err(FsError::NotADirectory) => reply.error(ENOTDIR),
@@ -4953,14 +6059,14 @@ impl fuser::Filesystem for AgentFsFuse {
         }
 
         let old_path_bytes = match self.inode_to_path(ino) {
-            Some(p) => p,
+            Some(p) => p.to_vec(),
             None => {
                 reply.error(ENOENT);
                 return;
             }
         };
         let newparent_path = match self.inode_to_path(newparent) {
-            Some(p) => p,
+            Some(p) => p.to_vec(),
             None => {
                 reply.error(ENOENT);
                 return;
@@ -4974,7 +6080,7 @@ impl fuser::Filesystem for AgentFsFuse {
         new_path.extend_from_slice(newname.as_bytes());
 
         let client_pid = self.get_client_pid(req);
-        let old_path = self.path_from_bytes(old_path_bytes);
+        let old_path = self.path_from_bytes(&old_path_bytes);
         let new_path_obj = self.path_from_bytes(&new_path);
 
         let result = match self.node_id_from_inode(ino) {
@@ -5034,7 +6140,8 @@ impl fuser::Filesystem for AgentFsFuse {
             }
         };
 
-        match self.handle_control_ioctl(request_payload) {
+        let caller_pid = self.get_client_pid(_req).as_u32();
+        match self.handle_control_ioctl_with_caller(request_payload, _req.uid(), caller_pid) {
             Ok(response_payload) => {
                 let response_data = Self::frame_response_bytes(response_payload);
                 if response_data.len() > out_size as usize {
@@ -5081,6 +6188,38 @@ impl fuser::Filesystem for AgentFsFuse {
             return;
         }
 
+        if let Some(info) = self.handle_index.get(&fh) {
+            if !info.core_handle {
+                let Some(node_id) = self.node_id_from_inode(ino) else {
+                    reply.error(ENOENT);
+                    return;
+                };
+                match self.core.fsync_default_stream_by_node_id(&client_pid, node_id, datasync) {
+                    Ok(()) => reply.ok(),
+                    Err(FsError::AccessDenied) => reply.error(EACCES),
+                    Err(FsError::InvalidArgument) => reply.error(EINVAL),
+                    Err(FsError::NotFound) => reply.error(ENOENT),
+                    Err(_) => reply.error(EIO),
+                }
+                return;
+            }
+        }
+
+        if self.is_untracked_ephemeral_handle(fh) {
+            let Some(node_id) = self.node_id_from_inode(ino) else {
+                reply.error(ENOENT);
+                return;
+            };
+            match self.core.fsync_default_stream_by_node_id(&client_pid, node_id, datasync) {
+                Ok(()) => reply.ok(),
+                Err(FsError::AccessDenied) => reply.error(EACCES),
+                Err(FsError::InvalidArgument) => reply.error(EINVAL),
+                Err(FsError::NotFound) => reply.error(ENOENT),
+                Err(_) => reply.error(EIO),
+            }
+            return;
+        }
+
         #[cfg(target_os = "linux")]
         if self.passthrough_handles.contains_key(&fh) {
             self.maybe_refresh_passthrough_metadata(fh);
@@ -5115,16 +6254,16 @@ impl fuser::Filesystem for AgentFsFuse {
         }
 
         let path_bytes = match self.inode_to_path(ino) {
-            Some(p) => p,
+            Some(p) => p.to_vec(),
             None => {
                 reply.error(ENOENT);
                 return;
             }
         };
 
-        let path = self.path_from_bytes(path_bytes);
         let name_str = name.to_str().unwrap_or("");
         let client_pid = self.get_client_pid(req);
+        let path = self.path_from_bytes(&path_bytes);
 
         match self.core.xattr_get(&client_pid, path, name_str) {
             Ok(value) => {
@@ -5157,16 +6296,16 @@ impl fuser::Filesystem for AgentFsFuse {
         }
 
         let path_bytes = match self.inode_to_path(ino) {
-            Some(p) => p,
+            Some(p) => p.to_vec(),
             None => {
                 reply.error(ENOENT);
                 return;
             }
         };
 
-        let path = self.path_from_bytes(path_bytes);
         let name_str = name.to_str().unwrap_or("");
         let client_pid = self.get_client_pid(req);
+        let path = self.path_from_bytes(&path_bytes);
 
         // Handle flags (XATTR_CREATE, XATTR_REPLACE) with proper check-then-act logic
         let create = flags == libc::XATTR_CREATE;
@@ -5201,15 +6340,15 @@ impl fuser::Filesystem for AgentFsFuse {
         }
 
         let path_bytes = match self.inode_to_path(ino) {
-            Some(p) => p,
+            Some(p) => p.to_vec(),
             None => {
                 reply.error(ENOENT);
                 return;
             }
         };
 
-        let path = self.path_from_bytes(path_bytes);
         let client_pid = self.get_client_pid(req);
+        let path = self.path_from_bytes(&path_bytes);
 
         match self.core.xattr_list(&client_pid, path) {
             Ok(names) => {
@@ -5239,16 +6378,16 @@ impl fuser::Filesystem for AgentFsFuse {
         }
 
         let path_bytes = match self.inode_to_path(ino) {
-            Some(p) => p,
+            Some(p) => p.to_vec(),
             None => {
                 reply.error(ENOENT);
                 return;
             }
         };
 
-        let path = self.path_from_bytes(path_bytes);
         let name_str = name.to_str().unwrap_or("");
         let client_pid = self.get_client_pid(req);
+        let path = self.path_from_bytes(&path_bytes);
 
         match self.core.xattr_remove(&client_pid, path, name_str) {
             Ok(()) => reply.ok(),

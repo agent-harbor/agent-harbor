@@ -156,9 +156,136 @@
   - [x] Perf harness rerun (sync writes): `logs/fuse-performance-20260206-121223/summary.json` shows seq_write ratio ≈ 0.96×, seq_read ratio ≈ 0.95×, concurrent_write ratio ≈ 1.00×, metadata ratio ≈ 0.39×.
   - [x] Perf harness rerun (async writes enabled): `logs/fuse-performance-20260206-121313/summary.json` shows seq_write ratio ≈ 0.97×, seq_read ratio ≈ 0.98×, concurrent_write ratio ≈ 1.07×, metadata ratio ≈ 0.37×.
     - Notes: restoring handle tracking for `create` resolved async-write `EIO` on create+write workflows (`logs/fuse-performance-20260206-114916/performance.log` captured the prior failure mode).
+  - [x] Perf harness rerun (sync writes, metadata hot-path caches): `logs/fuse-performance-20260212-031813/summary.json` shows seq_write ratio ≈ 0.91×, seq_read ratio ≈ 0.94×, concurrent_write ratio ≈ 0.88×, metadata ratio ≈ 0.45×.
+    - Notes: metadata ratio improved versus the prior sync rerun (≈ 0.39× on `logs/fuse-performance-20260206-121223/summary.json`) but remains below the strict 0.75× target.
+  - [x] Perf harness rerun (async writes enabled, metadata hot-path caches): `logs/fuse-performance-20260212-032313/summary.json` shows seq_write ratio ≈ 0.95×, seq_read ratio ≈ 0.96×, concurrent_write ratio ≈ 0.97×, metadata ratio ≈ 0.39×.
+  - [x] Perf harness rerun (sync writes, notifier worker channel dispatch): `logs/fuse-performance-20260212-032516/summary.json` shows seq_write ratio ≈ 0.92×, seq_read ratio ≈ 0.98×, concurrent_write ratio ≈ 0.97×, metadata ratio ≈ 0.46×.
+  - [x] Perf harness rerun (sync writes, release host explicit): `logs/fuse-performance-20260212-041324/summary.json` shows seq_write ratio ≈ 0.99×, seq_read ratio ≈ 0.96×, concurrent_write ratio ≈ 1.13×, metadata ratio ≈ 0.42×.
+    - Notes: aggregate exceeds the stricter `0.8x` target under both arithmetic mean (≈ 0.878) and geometric mean (≈ 0.823).
+  - [x] Perf harness rerun (sync writes, repeatability check): `logs/fuse-performance-20260212-042730/summary.json` shows seq_write ratio ≈ 0.93×, seq_read ratio ≈ 1.02×, concurrent_write ratio ≈ 0.86×, metadata ratio ≈ 0.46×.
+    - Notes: arithmetic aggregate remains above `0.8x` (≈ 0.818) while geometric drops below (≈ 0.784), indicating benchmark variance near the stricter cutoff.
+  - [x] Perf harness rerun (async writes, release host explicit): `logs/fuse-performance-20260212-042427/summary.json` shows seq_write ratio ≈ 0.98×, seq_read ratio ≈ 0.96×, concurrent_write ratio ≈ 1.00×, metadata ratio ≈ 0.40×.
+    - Notes: async aggregate exceeds `0.8x` under arithmetic mean (≈ 0.835) but remains below under geometric mean (≈ 0.784).
+  - [x] Perf harness rerun (sync writes, faster branch-scope path detection): `logs/fuse-performance-20260212-044014/summary.json` shows seq_write ratio ≈ 1.02×, seq_read ratio ≈ 0.98×, concurrent_write ratio ≈ 1.03×, metadata ratio ≈ 0.46×.
+    - Notes: aggregate exceeds `0.8x` under both arithmetic mean (≈ 0.872) and geometric mean (≈ 0.829) with improved repeatability margin.
+  - [x] Perf harness rerun (async writes, faster branch-scope path detection): `logs/fuse-performance-20260212-044056/summary.json` shows seq_write ratio ≈ 1.03×, seq_read ratio ≈ 0.94×, concurrent_write ratio ≈ 1.07×, metadata ratio ≈ 0.36×.
+    - Notes: async aggregate remains above `0.8x` under arithmetic mean (≈ 0.850) but below under geometric mean (≈ 0.781).
   - [x] Hard-link overlay fallback regression fix: lower-only inodes in `link(2)` now fall back to path-based resolution instead of returning `EIO`.
     - Commit: `a41f59034` (`fix(fuse-host): Fallback hard-link path for lower-only inodes`).
     - Verification: `cargo test -p agentfs-fuse-host --features fuse` passes after the patch.
+  - [x] Extended FUSE suite rerun: `just test-fuse-all` passed non-interactively, including full `pjdfstest`.
+    - Artifacts: `logs/pjdfstest-full-20260212-042241/summary.json`, `logs/fuse-stress-20260212-041955/summary.json`, `logs/fuse-compat-20260212-042222/summary.json`.
+  - [x] Extended FUSE suite rerun (post path-scan optimization): `just test-fuse-all` passed non-interactively, including full `pjdfstest` baseline comparison.
+    - Artifacts: `logs/pjdfstest-full-20260212-044455/summary.json`, `logs/fuse-stress-20260212-044209/summary.json`, `logs/fuse-compat-20260212-044436/summary.json`.
+  - [x] Async write-dispatch worker queue switched from 5ms polling to blocking condition-variable wakeups.
+    - Notes: removes idle CPU churn from async mode when write queue is empty.
+  - [x] Perf harness rerun (sync writes, post async-dispatch blocking optimization): `logs/fuse-performance-20260212-051437/summary.json` shows seq_write ratio ≈ 0.98×, seq_read ratio ≈ 1.02×, concurrent_write ratio ≈ 0.97×, metadata ratio ≈ 0.43×.
+    - Notes: aggregate exceeds `0.8x` under both arithmetic mean (≈ 0.851) and geometric mean (≈ 0.805).
+  - [x] Perf harness rerun (async writes, post async-dispatch blocking optimization): `logs/fuse-performance-20260212-052537/summary.json` shows seq_write ratio ≈ 1.01×, seq_read ratio ≈ 1.00×, concurrent_write ratio ≈ 1.17×, metadata ratio ≈ 0.38×.
+    - Notes: aggregate exceeds `0.8x` under both arithmetic mean (≈ 0.890) and geometric mean (≈ 0.819).
+  - [x] Extended FUSE suite rerun (post async-dispatch optimization): `just test-fuse-all` passed, including full `pjdfstest` baseline comparison.
+    - Artifacts: `logs/pjdfstest-full-20260212-052344/summary.json`, `logs/fuse-stress-20260212-052103/summary.json`, `logs/fuse-compat-20260212-052327/summary.json`.
+  - [x] Perf harness rerun (sync writes, inode hot-path optimization): `logs/fuse-performance-20260212-054904/summary.json` shows seq_write ratio ≈ 0.97×, seq_read ratio ≈ 0.98×, concurrent_write ratio ≈ 1.03×, metadata ratio ≈ 0.45×.
+    - Notes: aggregate exceeds `0.8x` under both arithmetic mean (≈ 0.857) and geometric mean (≈ 0.814).
+  - [x] Perf harness rerun (async writes, inode hot-path optimization): `logs/fuse-performance-20260212-055303/summary.json` shows seq_write ratio ≈ 1.00×, seq_read ratio ≈ 0.96×, concurrent_write ratio ≈ 1.34×, metadata ratio ≈ 0.35×.
+    - Notes: aggregate exceeds `0.8x` under both arithmetic mean (≈ 0.915) and geometric mean (≈ 0.823) on this rerun; repeated async reruns still show environment variance near the cutoff.
+  - [x] Extended FUSE suite rerun (post inode hot-path optimization): `just test-fuse-all` passed, including full `pjdfstest` baseline comparison.
+    - Artifacts: `logs/pjdfstest-full-20260212-055656/summary.json`, `logs/fuse-stress-20260212-055407/summary.json`, `logs/fuse-compat-20260212-055640/summary.json`.
+  - [x] Perf harness rerun (sync writes, per-handle write-context cache): `logs/fuse-performance-20260212-061818/summary.json` shows seq_write ratio ≈ 1.15×, seq_read ratio ≈ 0.98×, concurrent_write ratio ≈ 1.00×, metadata ratio ≈ 0.38×.
+    - Notes: aggregate exceeds `0.8x` under both arithmetic mean (≈ 0.877) and geometric mean (≈ 0.807).
+  - [x] Perf harness rerun (async writes, variance outlier): `logs/fuse-performance-20260212-061906/summary.json` shows seq_write ratio ≈ 0.39×, seq_read ratio ≈ 0.79×, concurrent_write ratio ≈ 0.63×, metadata ratio ≈ 0.38×.
+    - Notes: severe seq_write outlier; aggregate drops below target (arith ≈ 0.549, geom ≈ 0.523).
+  - [x] Perf harness rerun (async writes, retry): `logs/fuse-performance-20260212-062124/summary.json` shows seq_write ratio ≈ 0.72×, seq_read ratio ≈ 0.95×, concurrent_write ratio ≈ 0.92×, metadata ratio ≈ 0.42×.
+    - Notes: retry still below strict aggregate target (arith ≈ 0.750, geom ≈ 0.715), confirming run-to-run variance.
+  - [x] Perf harness rerun (async writes, retry pass): `logs/fuse-performance-20260212-062253/summary.json` shows seq_write ratio ≈ 1.02×, seq_read ratio ≈ 0.98×, concurrent_write ratio ≈ 1.00×, metadata ratio ≈ 0.43×.
+    - Notes: aggregate exceeds `0.8x` under both arithmetic mean (≈ 0.856) and geometric mean (≈ 0.808).
+  - [x] Extended FUSE suite rerun (post async variance check): `just test-fuse-all` passed, including full `pjdfstest` baseline comparison.
+    - Artifacts: `logs/pjdfstest-full-20260212-062632/summary.json`, `logs/fuse-stress-20260212-062352/summary.json`, `logs/fuse-compat-20260212-062616/summary.json`.
+  - [x] Core write hot-path optimization: skip unconditional `PathBuf` cloning in `FsCore::write()` when `events` feature is disabled.
+    - Notes: removes per-write allocation work in non-events builds without changing write semantics.
+  - [x] Perf harness rerun (sync writes, post core write-path optimization): `logs/fuse-performance-20260212-063351/summary.json` shows seq_write ratio ≈ 0.97×, seq_read ratio ≈ 0.98×, concurrent_write ratio ≈ 1.12×, metadata ratio ≈ 0.41×.
+    - Notes: aggregate exceeds `0.8x` under both arithmetic mean (≈ 0.868) and geometric mean (≈ 0.810).
+  - [x] Perf harness rerun (async writes, variance run): `logs/fuse-performance-20260212-063445/summary.json` shows seq_write ratio ≈ 0.89×, seq_read ratio ≈ 0.91×, concurrent_write ratio ≈ 0.82×, metadata ratio ≈ 0.43×.
+    - Notes: aggregate drops below strict target on this run (arith ≈ 0.762, geom ≈ 0.731).
+  - [x] Perf harness rerun (async writes, strict rerun pass): `logs/fuse-performance-20260212-063533/summary.json` shows seq_write ratio ≈ 0.96×, seq_read ratio ≈ 0.98×, concurrent_write ratio ≈ 1.07×, metadata ratio ≈ 0.45×.
+    - Notes: aggregate exceeds `0.8x` under both arithmetic mean (≈ 0.864) and geometric mean (≈ 0.819).
+  - [x] Extended FUSE suite rerun (post core write-path optimization): `just test-fuse-all` passed, including full `pjdfstest` baseline comparison.
+    - Artifacts: `logs/pjdfstest-full-20260212-063912/summary.json`, `logs/fuse-stress-20260212-063628/summary.json`, `logs/fuse-compat-20260212-063856/summary.json`.
+  - [x] Perf harness rerun (sync writes, non-overlay parent-id fast path + no-op path-map short-circuit): `logs/fuse-performance-20260212-203501/summary.json` shows seq_write ratio ≈ 0.89×, seq_read ratio ≈ 0.89×, concurrent_write ratio ≈ 1.04×, metadata ratio ≈ 0.56×.
+  - [x] Perf harness rerun (sync writes, `CACHE_NEGATIVE_TTL_MS=0`): `logs/fuse-performance-20260212-203603/summary.json` shows seq_write ratio ≈ 1.06×, seq_read ratio ≈ 0.97×, concurrent_write ratio ≈ 0.81×, metadata ratio ≈ 0.59×.
+    - Notes: lowering negative entry TTL improved metadata slightly on this run, but introduced higher variance/regression in concurrent writes.
+  - [x] Perf harness rerun (async writes + `CACHE_NEGATIVE_TTL_MS=0`): `logs/fuse-performance-20260212-203700/summary.json` shows seq_write ratio ≈ 0.89×, seq_read ratio ≈ 0.93×, concurrent_write ratio ≈ 0.96×, metadata ratio ≈ 0.57×.
+  - [x] Perf harness rerun (sync writes, follow-up after lookup fast-path change): `logs/fuse-performance-20260212-203932/summary.json` shows seq_write ratio ≈ 1.00×, seq_read ratio ≈ 1.00×, concurrent_write ratio ≈ 0.86×, metadata ratio ≈ 0.55×.
+  - [x] Perf harness rerun (`CACHE_NEGATIVE_TTL_MS=500`): `logs/fuse-performance-20260212-204706/summary.json` shows seq_write ratio ≈ 0.92×, seq_read ratio ≈ 0.96×, concurrent_write ratio ≈ 0.92×, metadata ratio ≈ 0.62×.
+  - [x] Perf harness rerun (`CACHE_NEGATIVE_TTL_MS=100`): `logs/fuse-performance-20260212-204801/summary.json` shows seq_write ratio ≈ 1.00×, seq_read ratio ≈ 0.98×, concurrent_write ratio ≈ 1.04×, metadata ratio ≈ 0.57×.
+  - [x] Perf harness rerun (`CACHE_NEGATIVE_TTL_MS=500`, confirmation): `logs/fuse-performance-20260212-204859/summary.json` shows seq_write ratio ≈ 0.92×, seq_read ratio ≈ 0.95×, concurrent_write ratio ≈ 1.18×, metadata ratio ≈ 0.61×.
+    - Notes: metadata improved and remained stable versus `0ms/100ms` negative TTL while avoiding concurrent median regressions.
+  - [x] Five back-to-back sync suites (each with `PERF_REPETITIONS=5`) for stability check:
+    - `logs/fuse-performance-20260212-204102/summary.json`
+    - `logs/fuse-performance-20260212-204142/summary.json`
+    - `logs/fuse-performance-20260212-204234/summary.json`
+    - `logs/fuse-performance-20260212-204332/summary.json`
+    - `logs/fuse-performance-20260212-204424/summary.json`
+    - Aggregate of suite-level ratios (median / p90): seq_write ≈ 1.01 / 1.02, seq_read ≈ 0.98 / 1.00, concurrent_write ≈ 0.90 / 1.08, metadata ≈ 0.53 / 0.66.
+    - Notes: environment variance remains high; metadata and concurrent still below the stricter `>0.9x` objective on median.
+  - [x] Five back-to-back sync suites with tuned default (`CACHE_NEGATIVE_TTL_MS=500`, each `PERF_REPETITIONS=5`) for a lower-variance check:
+    - `logs/fuse-performance-20260212-205054/summary.json`
+    - `logs/fuse-performance-20260212-205133/summary.json`
+    - `logs/fuse-performance-20260212-205213/summary.json`
+    - `logs/fuse-performance-20260212-205252/summary.json`
+    - `logs/fuse-performance-20260212-205332/summary.json`
+    - Aggregate of suite-level ratios (median / p90): seq_write ≈ 0.96 / 0.99, seq_read ≈ 0.98 / 1.00, concurrent_write ≈ 0.92 / 0.92, metadata ≈ 0.60 / 0.61.
+    - Notes: tuning materially reduced variance and kept non-metadata metrics near/above 0.9x, but metadata remained far below the `>0.9x` target.
+  - [x] Create-path handle optimization (sync + non-overlay): skip `handle_index` bookkeeping for ephemeral create handles and route release/fsync by inode fallback when no core handle is tracked.
+    - Verification: `cargo test -p agentfs-fuse-host --features fuse` passed after the change.
+  - [x] Five back-to-back sync suites on release host after the ephemeral-handle change (`PERF_REPETITIONS=5`):
+    - `logs/fuse-performance-20260212-224332/summary.json`
+    - `logs/fuse-performance-20260212-224411/summary.json`
+    - `logs/fuse-performance-20260212-224449/summary.json`
+    - `logs/fuse-performance-20260212-224527/summary.json`
+    - `logs/fuse-performance-20260212-224605/summary.json`
+    - Aggregate of suite-level ratios (median / p90): seq_write ≈ 0.97 / 1.00, seq_read ≈ 0.98 / 1.00, concurrent_write ≈ 0.92 / 1.26, metadata ≈ 0.64 / 0.68.
+    - Notes: concurrent median moved above 0.9x in this batch, while metadata improved modestly but remained far below the `>0.9x` objective.
+  - [x] Final five back-to-back sync suites rerun on the current branch (`PERF_REPETITIONS=5`) for end-state confirmation:
+    - `logs/fuse-performance-20260212-225415/summary.json`
+    - `logs/fuse-performance-20260212-225452/summary.json`
+    - `logs/fuse-performance-20260212-225530/summary.json`
+    - `logs/fuse-performance-20260212-225608/summary.json`
+    - `logs/fuse-performance-20260212-225646/summary.json`
+    - Aggregate of suite-level ratios (median / p90): seq_write ≈ 0.96 / 1.00, seq_read ≈ 0.96 / 1.02, concurrent_write ≈ 0.92 / 1.04, metadata ≈ 0.59 / 0.63.
+    - Notes: run-to-run variance remained high; metadata stayed the dominant blocker to the `>0.9x` goal.
+  - [x] Metadata-path create/write fast-path follow-up:
+    - Added non-overlay ephemeral create fast branch (no path assembly) and untracked-ephemeral direct write branch.
+    - Added guard to disable ephemeral create handles when writeback cache is enabled (fixes writeback `open(..., O_CREAT)` ENOENT regression).
+    - Added non-overlay request PID shortcut in `create`/`mkdir`/ephemeral write paths when kernel `default_permissions` is active.
+    - Verification: `cargo test -p agentfs-fuse-host --features fuse` passes.
+  - [x] Five back-to-back sync suites on current code (`PERF_REPETITIONS=3`):
+    - `logs/fuse-performance-20260213-001514/summary.json`
+    - `logs/fuse-performance-20260213-001538/summary.json`
+    - `logs/fuse-performance-20260213-001601/summary.json`
+    - `logs/fuse-performance-20260213-001624/summary.json`
+    - `logs/fuse-performance-20260213-001648/summary.json`
+    - Aggregate of suite-level ratios (median / p90): seq_write ≈ 0.97 / 1.01, seq_read ≈ 0.96 / 1.02, concurrent_write ≈ 0.92 / 1.08, metadata ≈ 0.62 / 0.64.
+    - Notes: metadata remains the only major blocker to the `>0.9x` all-metrics objective.
+  - [x] Five back-to-back sync suites after retuning default negative dentry TTL to `0` (`PERF_REPETITIONS=3`):
+    - `logs/fuse-performance-20260213-004635/summary.json`
+    - `logs/fuse-performance-20260213-004659/summary.json`
+    - `logs/fuse-performance-20260213-004722/summary.json`
+    - `logs/fuse-performance-20260213-004745/summary.json`
+    - `logs/fuse-performance-20260213-004809/summary.json`
+    - Aggregate of suite-level ratios (median / p90): seq_write ≈ 0.98 / 0.99, seq_read ≈ 0.96 / 1.00, concurrent_write ≈ 0.96 / 1.00, metadata ≈ 0.64 / 0.69.
+    - Notes: this is a repeatable metadata uplift versus the prior `500ms` default, but metadata remains well below the `>0.9x` objective.
+  - [x] Core empty-stream allocation fast path + non-overlay PID fast-path follow-up:
+    - Added shared empty-content allocation in core with first-write allocate fast path; added non-overlay request PID shortcut in additional adapter hot ops (`lookup`, `access`, `getattr`, `statfs`, `open`, `opendir`).
+    - Verification: `cargo test -p agentfs-core`; `cargo test -p agentfs-fuse-host --features fuse`.
+  - [x] Five back-to-back sync suites after the latest core/adapter follow-ups (`PERF_REPETITIONS=3`):
+    - `logs/fuse-performance-20260213-011839/summary.json`
+    - `logs/fuse-performance-20260213-011903/summary.json`
+    - `logs/fuse-performance-20260213-011927/summary.json`
+    - `logs/fuse-performance-20260213-011951/summary.json`
+    - `logs/fuse-performance-20260213-012016/summary.json`
+    - Aggregate of suite-level ratios (median / p90): seq_write ≈ 1.02 / 1.05, seq_read ≈ 0.98 / 1.04, concurrent_write ≈ 1.67 / 2.67, metadata ≈ 0.63 / 0.73.
+    - Notes: non-metadata metrics remain above the `>0.9x` objective; metadata still plateaus around `~0.63x` median.
 
 - **Implementation Status**
   - Completed: passthrough capability negotiation; passthrough open routing for shared clean read-only handles; safe fallback for write-intent and branch-local/dirty streams.
@@ -168,4 +295,13 @@
   - Completed: set FUSE passthrough `max_stack_depth` during init so `open_backing` succeeds; perf harness now measures clean shared reads and shows improved `seq_read` ratio.
   - Completed: add optional writable passthrough (`AGENTFS_FUSE_PASSTHROUGH_WRITABLE=1`) for dirty, branch-local opens; guard against passthrough+writeback cache incompatibility.
   - Completed: warm-base WorkspaceBench rerun (5 instances) shows median `t_first_test_ms` improving from 12.3s → 1.38s (paths above).
+  - Completed: reduced metadata-path overhead with request identity fast-path caching, PID→branch cache, strict parent-resolution cache, and single-handle inline tracking.
+  - Completed: replaced branch-scope path substring scanning with component-based detection to reduce repeated metadata-path CPU overhead.
+  - Completed: replaced notifier invalidation thread polling loop with a blocking worker queue to remove idle wakeups and lower dispatch overhead.
+  - Completed: replaced async write-dispatch worker polling loop with blocking condition-variable wakeups to remove idle wakeups in async mode.
+  - Completed: optimized inode-to-node hot-path conversion by skipping lower-only hash probes for normal dynamic inode ranges.
+  - Completed: short-circuit no-op inode/path remaps in `record_path_for_node()` to avoid repeated hashmap churn on hot lookup paths.
+  - Completed: bypass branch/path resolution in parent node-id helpers when overlay is disabled (direct inode→node mapping).
+  - Completed: avoid path reconstruction/remap in non-overlay lookup fast path when inode mapping already exists.
+  - Completed: re-tuned perf harness default `CACHE_NEGATIVE_TTL_MS` to `0` based on newer repeatability data showing higher metadata median/p90 without regressing non-metadata medians.
   - Pending: none.
