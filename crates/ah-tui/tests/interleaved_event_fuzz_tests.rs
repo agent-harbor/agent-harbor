@@ -698,6 +698,8 @@ proptest! {
                                 },
                                 &settings,
                             );
+                            // Arena no longer auto-collapses; try explicitly.
+                            let _ = card.try_collapse_arena_to_winner();
                         }
                     }
                 }
@@ -925,13 +927,15 @@ proptest! {
                 &settings,
             );
 
-            // Mark left as winner, cancel right → collapse.
+            // Mark left as winner, cancel right, then explicitly collapse.
+            // (Arena no longer auto-collapses from status events.)
             card.mark_arena_winner(ArenaSide::Left);
             card.process_task_event_for_session(
                 "session-right-001",
                 SessionEvent::Status { status: TaskState::Cancelled, ts: chrono::Utc::now() },
                 &settings,
             );
+            let _ = card.try_collapse_arena_to_winner();
             assert!(card.arena.is_none(), "arena should be collapsed before fuzz phase");
             assert_eq!(
                 card.collapsed_winner_session_id.as_deref(),

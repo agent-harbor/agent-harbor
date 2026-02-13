@@ -395,9 +395,11 @@ fn task_kill_success_message_marks_task_completed() {
     );
 }
 
+/// Arena keep marks the winner/loser but does NOT stop the losing session.
+/// Both agents persist after winner selection (non-interactive arena mode).
 #[tokio::test]
-async fn arena_keep_stops_losing_session_only() {
-    let (mut log, log_path) = common::create_test_log("arena_keep_stops_losing_session_only");
+async fn arena_keep_does_not_stop_loser() {
+    let (mut log, log_path) = common::create_test_log("arena_keep_does_not_stop_loser");
     let (stop_tx, mut stop_rx) = mpsc::unbounded_channel();
     let (clear_tx, mut clear_rx) = mpsc::unbounded_channel();
     let task_manager: Arc<dyn TaskManager> =
@@ -418,31 +420,23 @@ async fn arena_keep_stops_losing_session_only() {
 
     vm.perform_mouse_action(MouseAction::ArenaKeepLeft(0));
 
-    let stopped = timeout(Duration::from_secs(1), clear_rx.recv())
-        .await
-        .expect("clear request timed out")
-        .expect("clear channel closed");
-
-    writeln!(log, "stop requested for session_id={}", stopped).expect("write log");
+    writeln!(log, "arena keep performed, checking no stop/clear sent").expect("write log");
     let log_hint = common::format_log_hint(&log_path, &mut log);
 
-    assert_eq!(
-        stopped, "session-right",
-        "keep should stop the losing session only (log: {log_hint})"
-    );
-
-    // Ensure we didn't request a second clear in this flow.
+    // No clear request should be sent (loser is NOT killed).
     assert!(
         timeout(Duration::from_millis(200), clear_rx.recv()).await.is_err(),
-        "expected only one clear request (log: {log_hint})"
+        "arena keep must NOT send a clear request (log: {log_hint})"
     );
+    // No stop request should be sent either.
     assert!(
         timeout(Duration::from_millis(200), stop_rx.recv()).await.is_err(),
-        "arena keep should not trigger stop-only interrupts (log: {log_hint})"
+        "arena keep must NOT send a stop request (log: {log_hint})"
     );
 
+    // Arena should still be present with winner/loser marked.
     let card = vm.task_cards[0].lock().expect("task card lock");
-    let arena = card.arena.as_ref().expect("arena state");
+    let arena = card.arena.as_ref().expect("arena must still be present");
     assert_eq!(arena.left.outcome, ArenaOutcome::Winner);
     assert_eq!(arena.right.outcome, ArenaOutcome::Loser);
 }

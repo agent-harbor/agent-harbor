@@ -61,7 +61,6 @@ use crate::view_model::input::{InputMinorMode, minor_modes};
 use crate::view_model::task_entry::{
     CardFocusElement, DRAFT_TEXT_EDITING_MODE, KeyboardOperationResult,
 };
-use crate::view_model::task_execution::ArenaOutcome;
 use crate::view_model::{
     AgentActivityRow, ButtonStyle, ButtonViewModel, DraftSaveState, FilterControl, ModalState,
     SearchMode, TaskCardType, TaskEntryControlsViewModel, TaskEntryViewModel,
@@ -2222,6 +2221,9 @@ impl ViewModel {
         self.delete_task_card(task_index)
     }
 
+    /// Mark the chosen arena side as the winner. Both agents persist visually
+    /// after selection — the loser is NOT killed and the arena does NOT collapse
+    /// to a single-agent view.
     fn keep_arena_side(
         &mut self,
         task_index: usize,
@@ -2232,9 +2234,7 @@ impl ViewModel {
             return;
         };
 
-        let (task_id, loser_session_id, message) = if let Ok(mut card) = task_card.lock() {
-            let task_id = card.id.clone();
-
+        let message = if let Ok(mut card) = task_card.lock() {
             let Some(arena) = card.arena.as_ref() else {
                 self.status_bar.status_message = None;
                 self.status_bar.error_message =
@@ -2250,42 +2250,20 @@ impl ViewModel {
                 return;
             }
 
-            let mapped_sessions = self.task_session_ids.get(&card.id).cloned().unwrap_or_default();
-
-            let left_session =
-                arena.left.session_id.clone().or_else(|| mapped_sessions.first().cloned());
-            let right_session =
-                arena.right.session_id.clone().or_else(|| mapped_sessions.get(1).cloned());
-
-            let (Some(left_session), Some(right_session)) = (left_session, right_session) else {
-                self.status_bar.status_message = None;
-                self.status_bar.error_message =
-                    Some("Arena sessions not ready yet; try again in a moment".to_string());
-                self.needs_redraw = true;
-                return;
+            let winner_label = match side {
+                crate::view_model::task_execution::ArenaSide::Left => {
+                    arena.left.agent.display_name()
+                }
+                crate::view_model::task_execution::ArenaSide::Right => {
+                    arena.right.agent.display_name()
+                }
             };
 
-            let (winner_label, loser_label, loser_session_id) = match side {
-                crate::view_model::task_execution::ArenaSide::Left => (
-                    arena.left.agent.display_name(),
-                    arena.right.agent.display_name(),
-                    right_session,
-                ),
-                crate::view_model::task_execution::ArenaSide::Right => (
-                    arena.right.agent.display_name(),
-                    arena.left.agent.display_name(),
-                    left_session,
-                ),
-            };
-
-            let message = Some(format!("Kept {}; stopping {}", winner_label, loser_label));
+            let message = Some(format!("Chose {} as winner", winner_label));
 
             card.mark_arena_winner(side);
 
-            // Attempt immediate collapse (handles case where loser already stopped).
-            let _ = card.try_collapse_arena_to_winner();
-
-            (task_id, loser_session_id, message)
+            message
         } else {
             tracing::warn!(task_index, "Arena keep requested for locked task card");
             return;
@@ -2295,39 +2273,6 @@ impl ViewModel {
         self.status_bar.status_message = message;
         self.status_bar.error_message = None;
         self.needs_redraw = true;
-
-        let task_manager = Arc::clone(&self.task_manager);
-        let ui_tx = self.ui_tx.clone();
-        tokio::spawn(async move {
-            match task_manager.clear_task(&loser_session_id).await {
-                TaskStopResult::Success => {
-                    tracing::info!(
-                        task_id = %task_id,
-                        session_id = %loser_session_id,
-                        "Arena keep: clear requested for losing session"
-                    );
-                    // Notify the UI to attempt collapse + cleanup now that the
-                    // loser is cleared.
-                    let _ = ui_tx.send(Msg::ArenaLoserClearedUp {
-                        task_id,
-                        loser_session_id,
-                    });
-                }
-                TaskStopResult::Failure { error } => {
-                    tracing::warn!(
-                        task_id = %task_id,
-                        session_id = %loser_session_id,
-                        error = %error,
-                        "Arena keep: clear request failed"
-                    );
-                    let _ = ui_tx.send(Msg::TaskStopFailed {
-                        task_id,
-                        session_id: loser_session_id,
-                        error,
-                    });
-                }
-            }
-        });
     }
 
     fn focus_task_window(&mut self, task_id: &str) -> bool {
@@ -4449,69 +4394,15 @@ impl ViewModel {
                 task_id,
                 loser_session_id,
             } => {
-                // Attempt to collapse the arena card to a single-agent view now
-                // that the loser session has been cleared. The collapse may have
-                // already happened event-driven (in process_task_event_arena)
-                // — try_collapse_arena_to_winner is idempotent.
-                for task_card in &self.task_cards {
-                    let Ok(mut card) = task_card.lock() else {
-                        continue;
-                    };
-                    if card.id == task_id {
-                        let collapsed_session = card.try_collapse_arena_to_winner();
-                        if collapsed_session.is_some() {
-                            tracing::info!(
-                                task_id = %task_id,
-                                loser_session_id = %loser_session_id,
-                                "Arena collapsed to single-agent view after loser cleared"
-                            );
-                            self.needs_redraw = true;
-                        } else if let Some(arena) = card.arena.as_mut() {
-                            // The loser's terminal status event hasn't arrived yet,
-                            // but the clear request already succeeded — the loser IS
-                            // being stopped. Force the loser side to Stopped so that
-                            // the collapse can proceed immediately.
-                            let forced = match (arena.left.outcome, arena.right.outcome) {
-                                (ArenaOutcome::Loser, _) => {
-                                    arena.left.state = TaskState::Stopped;
-                                    true
-                                }
-                                (_, ArenaOutcome::Loser) => {
-                                    arena.right.state = TaskState::Stopped;
-                                    true
-                                }
-                                _ => false,
-                            };
-                            if forced {
-                                let collapsed_session = card.try_collapse_arena_to_winner();
-                                if collapsed_session.is_some() {
-                                    tracing::info!(
-                                        task_id = %task_id,
-                                        loser_session_id = %loser_session_id,
-                                        "Arena collapsed after forcing loser to Stopped"
-                                    );
-                                    self.needs_redraw = true;
-                                } else {
-                                    // Last resort: the loser was forced to Stopped but
-                                    // try_collapse still failed (e.g. due to state
-                                    // inconsistency). Force-collapse unconditionally.
-                                    let force_result = card.force_collapse_arena();
-                                    if force_result.is_some() {
-                                        tracing::warn!(
-                                            task_id = %task_id,
-                                            loser_session_id = %loser_session_id,
-                                            "Arena force-collapsed after regular collapse failed"
-                                        );
-                                        self.needs_redraw = true;
-                                    }
-                                }
-                            }
-                        }
-                        // Future: call task_manager.cleanup_arena_workspace(&loser_session_id)
-                        // here once COW workspace isolation is wired up.
-                        break;
-                    }
-                }
+                // Arena no longer collapses or kills the loser — both sides
+                // persist after winner selection. This message variant is
+                // retained to avoid removing the Msg enum arm, but the sender
+                // has been removed so it should never arrive.
+                tracing::debug!(
+                    task_id = %task_id,
+                    loser_session_id = %loser_session_id,
+                    "ArenaLoserClearedUp received (no-op: arena no longer collapses)"
+                );
             }
             Msg::Paste(text) => {
                 // Route pasted text to the focused draft card's textarea, if any.
