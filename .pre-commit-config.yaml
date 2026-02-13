@@ -49,7 +49,7 @@ repos:
       - id: check-added-large-files
         name: check added large files (>1MB)
         entry: |
-          bash -lc 'set -e; limit="$LIMIT"; [ -z "$limit" ] && limit=1048576; rc=0; for f in "$@"; do [ -f "$f" ] || continue; sz=$(stat -c %s "$f" 2>/dev/null || stat -f %z "$f"); if [ "$sz" -gt "$limit" ]; then echo "File too large: $f ($sz bytes)"; rc=1; fi; done; exit $rc' --
+          bash -c 'set -e; limit="$LIMIT"; [ -z "$limit" ] && limit=1048576; rc=0; for f in "$@"; do [ -f "$f" ] || continue; sz=$(stat -c %s "$f" 2>/dev/null || stat -f %z "$f"); if [ "$sz" -gt "$limit" ]; then echo "File too large: $f ($sz bytes)"; rc=1; fi; done; exit $rc' --
         language: system
         # Exclude vendored third-party files that exceed the size limit
         exclude: ^third_party/detours-rs/
@@ -59,7 +59,7 @@ repos:
       - id: check-merge-conflict
         name: check merge conflict markers
         entry: |
-          bash -lc 'set -e; rc=0; for f in "$@"; do [ -f "$f" ] || continue; if rg -n "^(<<<<<<<|=======|>>>>>>>)" --color never --hidden --glob "!*.rej" --no-ignore-vcs -- "$f" >/dev/null; then echo "Merge conflict markers in $f"; rc=1; fi; done; exit $rc' --
+          bash -c 'set -e; rc=0; for f in "$@"; do [ -f "$f" ] || continue; if rg -n "^(<<<<<<<|=======|>>>>>>>)" --color never --hidden --glob "!*.rej" --no-ignore-vcs -- "$f" >/dev/null; then echo "Merge conflict markers in $f"; rc=1; fi; done; exit $rc' --
         language: system
         types: [text]
         # Exclude third-party files with header underlines that look like merge conflict markers
@@ -71,7 +71,7 @@ repos:
       - id: clippy
         name: clippy
         entry: |
-          bash -lc '
+          bash -c '
           # Skip in nix build environment
           if [ -n "${NIX_BUILD_TOP:-}" ]; then
             echo "Skipping clippy in nix build." >&2
@@ -91,7 +91,7 @@ repos:
       - id: commitlint
         name: commitlint
         entry: |
-          bash -lc '
+          bash -c '
           # Skip in nix build environment
           if [ -n "${NIX_BUILD_TOP:-}" ]; then
             echo "Skipping commitlint in nix build." >&2
@@ -119,7 +119,7 @@ repos:
       - id: eslint
         name: eslint
         entry: |
-          bash -lc '
+          bash -c '
           # Skip in nix build environment
           if [ -n "${NIX_BUILD_TOP:-}" ]; then
             echo "Skipping eslint in nix build." >&2
@@ -207,7 +207,7 @@ repos:
       - id: spdx-addlicense
         name: SPDX headers (addlicense, fix then fail-on-change)
         entry: |
-          bash -lc '
+          bash -c '
           set -euo pipefail
           # Run addlicense in-place on the files given by prek
           addlicense -l AGPL-3.0-only -s=only -c "Schelling Point Labs Inc" "$@"
@@ -256,7 +256,7 @@ repos:
       - id: webui-type-check
         name: webui type-check
         entry: |
-          bash -lc '
+          bash -c '
           # Skip in nix build environment
           if [ -n "${NIX_BUILD_TOP:-}" ]; then
             echo "Skipping webui-type-check in nix build." >&2
