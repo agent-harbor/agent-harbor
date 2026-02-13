@@ -19,6 +19,7 @@
 //! - [`error`]: The `DiagError` type for error handling.
 //! - [`budget`]: Time budget management for diagnostic operations.
 //! - [`interactive`]: Pattern matching for interactive prompt detection.
+//! - [`runtime`]: Runtime-aware hang probes for Python, Node.js, and JVM.
 //!
 //! # Diagnostic Levels
 //!
@@ -108,6 +109,7 @@ pub mod linux;
 pub mod network;
 pub mod progress;
 pub mod remediation;
+pub mod runtime;
 pub mod traits;
 
 // Re-export commonly used types for convenience
@@ -126,6 +128,10 @@ pub use interactive::InteractivePatternMatcher;
 #[cfg(target_os = "linux")]
 pub use linux::LinuxClassifier;
 pub use remediation::{RemediationAction, RemediationActionType, get_remediation_actions};
+pub use runtime::{
+    DiagnosticType, JvmProbe, NodeJsProbe, ProbeError, PythonProbe, RuntimeDiagnostic,
+    RuntimeProbe, RuntimeProbeRegistry,
+};
 pub use traits::{Classifier, ClassifierExt};
 
 #[cfg(test)]
@@ -228,6 +234,14 @@ mod tests {
 
         // InteractivePatternMatcher
         let _ = InteractivePatternMatcher::new();
+
+        // Runtime probes
+        let _ = RuntimeProbeRegistry::with_defaults();
+        let _ = PythonProbe::new();
+        let _ = NodeJsProbe::new();
+        let _ = JvmProbe::new();
+        let _ = DiagnosticType::Traceback;
+        let _ = ProbeError::Timeout;
     }
 
     /// Test serialization round-trip for key types.
