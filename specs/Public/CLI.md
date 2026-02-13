@@ -817,16 +817,17 @@ EXAMPLES
 
 Generates a unique ID from the repository's path hash and adds metadata to the catalog.
 
-#### ah repo remove
+#### ah repo forget
 
 ```text
-ah repo remove [PATH] [OPTIONS]
+ah repo forget [PATH] [OPTIONS]
 
 DESCRIPTION
-  Remove one or all repositories from the catalog. Requires confirmation unless --yes is specified.
+  Forget one or all repositories from the catalog. This removes the catalog entry
+  but does not delete the repository from disk. Requires confirmation unless --yes is specified.
 
 OPTIONS
-  --all                 Remove all repositories from the catalog
+  --all                 Forget all repositories from the catalog
   --yes                 Skip confirmation prompt
   --json                Output as JSON for automation
 
@@ -834,10 +835,10 @@ ARGUMENTS
   PATH                  Repository path (absolute or relative, not required if --all is used)
 
 EXAMPLES
-  ah repo remove ~/code/oldproject
-  ah repo remove /path/to/repo --yes
-  ah repo remove --all
-  ah repo remove --all --yes
+  ah repo forget ~/code/oldproject
+  ah repo forget /path/to/repo --yes
+  ah repo forget --all
+  ah repo forget --all --yes
 ```
 
 Only removes the catalog entry; does not delete the repository from disk.

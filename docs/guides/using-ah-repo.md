@@ -127,11 +127,11 @@ ah repo show --repo-name my-project --json
 # Add a repository manually
 ah repo add ~/new-project --name "New Project"
 
-# Remove a repository from catalog (doesn't delete files)
-ah repo remove ~/old-project
+# Forget a repository from catalog (doesn't delete files)
+ah repo forget ~/old-project
 
-# Force remove without confirmation
-ah repo remove ~/old-project --yes
+# Force forget without confirmation
+ah repo forget ~/old-project --yes
 
 # Refresh catalog - remove entries for deleted repos
 ah repo refresh
@@ -236,7 +236,7 @@ ah repo list --search backend
 ah repo show ~/code/backend-service --branches
 
 # End of day: clean up old projects
-ah repo remove ~/code/old-prototype --yes
+ah repo forget ~/code/old-prototype --yes
 ```
 
 ### Team Setup

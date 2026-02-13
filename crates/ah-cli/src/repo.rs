@@ -57,8 +57,8 @@ pub enum RepoCommands {
     /// Add a repository to the catalog
     Add(AddArgs),
 
-    /// Remove a repository from the catalog
-    Remove(RemoveArgs),
+    /// Forget a repository (remove from catalog without deleting files)
+    Forget(ForgetArgs),
 
     /// Refresh the catalog by removing deleted repositories
     Refresh(RefreshArgs),
@@ -154,14 +154,14 @@ pub struct RefreshArgs {
     pub yes: bool,
 }
 
-/// Arguments for `ah repo remove`
+/// Arguments for `ah repo forget`
 #[derive(Debug, Clone, Args)]
-pub struct RemoveArgs {
+pub struct ForgetArgs {
     /// Repository path or ID (not required if --all is used)
     #[arg(required_unless_present = "all")]
     pub repository: Option<String>,
 
-    /// Remove all repositories from the catalog
+    /// Forget all repositories from the catalog
     #[arg(long, conflicts_with = "repository")]
     pub all: bool,
 
@@ -208,8 +208,8 @@ impl RepoArgs {
             RepoCommands::Add(args) => {
                 add_repository(&registry, &args, self.json).await?;
             }
-            RepoCommands::Remove(args) => {
-                remove_repository(&registry, &args, self.json).await?;
+            RepoCommands::Forget(args) => {
+                forget_repository(&registry, &args, self.json).await?;
             }
             RepoCommands::Refresh(args) => {
                 refresh_catalog(&registry, &args, self.json).await?;
@@ -912,14 +912,14 @@ async fn add_repository(
     Ok(())
 }
 
-/// Remove a repository from the catalog.
-async fn remove_repository(
+/// Forget a repository (remove from catalog without deleting files).
+async fn forget_repository(
     registry: &RepositoryRegistry,
-    args: &RemoveArgs,
+    args: &ForgetArgs,
     json_output: bool,
 ) -> Result<()> {
     if args.all {
-        // Remove all repositories
+        // Forget all repositories
         let repos = registry.list_all().await?;
 
         if repos.is_empty() {

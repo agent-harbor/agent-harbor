@@ -308,7 +308,7 @@ This status document tracks the implementation of multi-repository support in Ag
   - [x] Support remote URLs (validation via VcsRepo)
   - [x] Add `--name` flag for custom naming
   - [x] Validate repository before adding
-- [x] Implement `ah repo remove` command
+- [x] Implement `ah repo forget` command (renamed from `ah repo remove`)
   - [x] Support by path or ID
   - [x] Add confirmation prompt (--yes to skip)
   - [x] Clean up metadata (CASCADE DELETE)
