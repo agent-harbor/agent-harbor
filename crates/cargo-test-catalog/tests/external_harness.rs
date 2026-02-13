@@ -82,6 +82,65 @@ use cargo_test_catalog::yaml::discovery::{DiscoveryConfig, discover_yaml_tests};
 /// easy filtering with nextest expressions like `test(ext::)`.
 const EXTERNAL_TEST_PREFIX: &str = "ext::";
 
+fn command_exists(binary: &str) -> bool {
+    std::process::Command::new(binary)
+        .arg("--version")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+fn agentfs_daemon_socket_exists() -> bool {
+    let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR") else {
+        return false;
+    };
+
+    // Daemon started by `just start-ah-fs-snapshots-daemon`.
+    std::path::Path::new(&runtime_dir)
+        .join("agentfsd")
+        .join("ah-fs-snapshots-daemon")
+        .exists()
+}
+
+fn missing_requirements(test: &ExternalTestDefinition) -> Vec<String> {
+    let mut missing = Vec::new();
+
+    for req in &test.requires {
+        match req.as_str() {
+            "agentfs-daemon" => {
+                if !agentfs_daemon_socket_exists() {
+                    missing.push(format!(
+                        "{req} (socket missing; start with: just start-ah-fs-snapshots-daemon)"
+                    ));
+                }
+            }
+            "git" => {
+                if !command_exists("git") {
+                    missing.push(format!("{req} (git not found in PATH)"));
+                }
+            }
+            "zfs" => {
+                if !command_exists("zfs") {
+                    missing.push(format!("{req} (zfs not found in PATH)"));
+                } else if !agentfs_daemon_socket_exists() {
+                    missing.push(format!(
+                        "{req} (daemon socket missing; start with: just start-ah-fs-snapshots-daemon)"
+                    ));
+                }
+            }
+            other => {
+                // Safer default: unknown requirements are treated as missing so they don't
+                // fail unexpectedly on developer machines until the runner supports them.
+                missing.push(format!("{other} (unsupported requirement)"));
+            }
+        }
+    }
+
+    missing
+}
+
 /// Create a libtest-mimic Trial from an external test definition.
 ///
 /// This function converts a YAML test definition into a Trial that can be run by
@@ -103,11 +162,22 @@ fn create_trial(test: ExternalTestDefinition, cwd_override: Option<PathBuf>) -> 
     // Use ext:: prefix for consistent naming and filtering
     let test_name = format!("{}{}", EXTERNAL_TEST_PREFIX, test.id);
 
+    let missing_reqs = missing_requirements(&test);
+    let should_ignore = !missing_reqs.is_empty();
+
     // Clone the test for use in the closure
     let test_clone = test;
     let test_name_for_closure = test_name.clone();
 
-    Trial::test(test_name, move || {
+    let trial = Trial::test(test_name, move || {
+        let missing_reqs = missing_requirements(&test_clone);
+        if !missing_reqs.is_empty() {
+            return Err(Failed::from(format!(
+                "Missing requirements: {}",
+                missing_reqs.join(", ")
+            )));
+        }
+
         // Check if this test should be skipped in CI.
         //
         // When `skip_in_ci` is set and the CI environment variable is present,
@@ -159,6 +229,9 @@ fn create_trial(test: ExternalTestDefinition, cwd_override: Option<PathBuf>) -> 
         }
         // _locks dropped here, releasing all concurrency locks
     })
+    .with_ignored_flag(should_ignore);
+
+    trial
 }
 
 /// Find the workspace root by walking up from a directory looking for Cargo.toml with [workspace].

@@ -549,6 +549,17 @@ fn agentfs_provider_matrix_runs_successfully() -> anyhow::Result<()> {
 fn agentfs_provider_matrix_reports_unsupported() -> anyhow::Result<()> {
     skip_in_ci_result!("AgentFS FUSE daemon not available in CI");
 
+    // On Linux, the AgentFS provider requires a running daemon. Skip locally when
+    // it's not available so `just test-rust` remains runnable on developer machines.
+    use ah_fs_snapshots_daemon::client::DaemonClient;
+    let client = DaemonClient::new();
+    if !client.socket_exists() {
+        info!(
+            "Skipping AgentFS provider matrix smoke test: daemon socket not available. Start daemon with: just start-ah-fs-snapshots-daemon"
+        );
+        return Ok(());
+    }
+
     let driver = assert_driver_exists()?;
     let output = StdCommand::new(driver)
         .arg("provider-matrix")

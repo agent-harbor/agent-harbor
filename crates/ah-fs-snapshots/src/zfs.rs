@@ -561,12 +561,29 @@ impl FsSnapshotProvider for ZfsProvider {
 
         match Self::fs_type(repo) {
             Ok(fs_type) if fs_type == "zfs" => match self.get_dataset_for_path(repo) {
-                Ok(dataset) => ProviderCapabilities {
-                    kind: self.kind(),
-                    score: 90,
-                    supports_cow_overlay: true,
-                    notes: vec![format!("Using ZFS dataset: {}", dataset)],
-                },
+                Ok(dataset) => {
+                    if !self.daemon_available() {
+                        // Snapshot creation requires privileged operations performed by the
+                        // user-space daemon. Without it, selecting ZFS would cause runtime
+                        // failures (e.g. `snapshot_now` errors).
+                        return ProviderCapabilities {
+                            kind: self.kind(),
+                            score: 0,
+                            supports_cow_overlay: false,
+                            notes: vec![
+                                format!("Detected ZFS dataset: {}", dataset),
+                                "ZFS snapshot daemon not available (start with: just start-ah-fs-snapshots-daemon)".to_string(),
+                            ],
+                        };
+                    }
+
+                    ProviderCapabilities {
+                        kind: self.kind(),
+                        score: 90,
+                        supports_cow_overlay: true,
+                        notes: vec![format!("Using ZFS dataset: {}", dataset)],
+                    }
+                }
                 Err(_) => ProviderCapabilities {
                     kind: self.kind(),
                     score: 0,
