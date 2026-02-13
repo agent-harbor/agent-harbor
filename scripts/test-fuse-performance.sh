@@ -97,7 +97,12 @@ drop_caches() {
     log "sudo unavailable; cannot drop caches (${reason})"
     return
   fi
-  if sudo sh -c 'sync' >>"$RUN_DIR/performance.log" 2>&1 && echo 3 | sudo tee /proc/sys/vm/drop_caches >/dev/null; then
+  if ! sudo -n true >/dev/null 2>&1; then
+    log "sudo requires interactive auth; skipping cache drop (${reason})"
+    return
+  fi
+  if sudo -n sh -c 'sync' >>"$RUN_DIR/performance.log" 2>&1 &&
+    echo 3 | sudo -n tee /proc/sys/vm/drop_caches >/dev/null; then
     log "Dropped host page cache (${reason})"
   else
     log "Failed to drop host page cache (${reason}); continuing"
