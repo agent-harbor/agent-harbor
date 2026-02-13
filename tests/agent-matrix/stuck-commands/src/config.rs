@@ -172,6 +172,22 @@ impl AntiHaltingTestConfig {
         Self::new(AgentType::ClaudeCode, scenario_path)
     }
 
+    /// Creates a configuration for Codex with default settings for a scenario.
+    ///
+    /// This is a convenience method that sets up appropriate defaults for
+    /// Codex agent testing. Codex uses the OpenAI API format and requires
+    /// authentication.
+    ///
+    /// # Codex-Specific Notes
+    ///
+    /// - Uses OpenAI Chat Completions API format (not Anthropic Messages)
+    /// - Requires authentication via `authenticate` method before sessions
+    /// - No thinking blocks support (OpenAI API limitation)
+    /// - Tool calls use `tool_calls` array instead of `tool_use` content blocks
+    pub fn codex(scenario_path: PathBuf) -> Self {
+        Self::new(AgentType::Codex, scenario_path)
+    }
+
     /// Creates a configuration from a scenario name.
     ///
     /// The scenario path is constructed from the standard location:
