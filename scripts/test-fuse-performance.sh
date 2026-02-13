@@ -92,14 +92,29 @@ fi
 drop_caches() {
   local reason="$1"
   if [[ "${SKIP_DROP_CACHES:-}" == "1" ]]; then
+    if [[ -z "$SKIP_THRESHOLD_CHECK" ]]; then
+      log "SKIP_DROP_CACHES=1 is incompatible with enforced threshold checks (${reason})"
+      log "Set SKIP_THRESHOLD_CHECK=1 for exploratory runs without cache drops"
+      exit 1
+    fi
     log "Skipping cache drop (${reason})"
     return
   fi
   if ! command -v sudo >/dev/null 2>&1; then
-    log "sudo unavailable; cannot drop caches (${reason})"
+    if [[ -z "$SKIP_THRESHOLD_CHECK" ]]; then
+      log "sudo unavailable; cannot drop caches (${reason})"
+      log "Aborting because threshold checks are enabled and cold-cache read tests are required"
+      exit 1
+    fi
+    log "sudo unavailable; cannot drop caches (${reason}); continuing exploratory run"
     return
   fi
   if ! sudo -n true >/dev/null 2>&1; then
+    if [[ -z "$SKIP_THRESHOLD_CHECK" ]]; then
+      log "sudo requires interactive auth; cannot drop caches (${reason})"
+      log "Aborting because threshold checks are enabled and cold-cache read tests are required"
+      exit 1
+    fi
     log "sudo requires interactive auth; skipping cache drop (${reason})"
     return
   fi
@@ -107,7 +122,12 @@ drop_caches() {
     echo 3 | sudo -n tee /proc/sys/vm/drop_caches >/dev/null; then
     log "Dropped host page cache (${reason})"
   else
-    log "Failed to drop host page cache (${reason}); continuing"
+    if [[ -z "$SKIP_THRESHOLD_CHECK" ]]; then
+      log "Failed to drop host page cache (${reason})"
+      log "Aborting because threshold checks are enabled and cold-cache read tests are required"
+      exit 1
+    fi
+    log "Failed to drop host page cache (${reason}); continuing exploratory run"
   fi
 }
 
