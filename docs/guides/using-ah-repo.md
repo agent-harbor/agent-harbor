@@ -132,6 +132,15 @@ ah repo remove ~/old-project
 
 # Force remove without confirmation
 ah repo remove ~/old-project --yes
+
+# Refresh catalog - remove entries for deleted repos
+ah repo refresh
+
+# Dry run - see what would be removed
+ah repo refresh --dry-run
+
+# Auto-confirm removal of stale entries
+ah repo refresh --yes
 ```
 
 ## Advanced Usage

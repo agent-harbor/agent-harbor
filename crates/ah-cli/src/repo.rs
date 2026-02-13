@@ -60,6 +60,9 @@ pub enum RepoCommands {
     /// Remove a repository from the catalog
     Remove(RemoveArgs),
 
+    /// Refresh the catalog by removing deleted repositories
+    Refresh(RefreshArgs),
+
     /// Branch management commands
     Branch(BranchArgs),
 }
@@ -139,6 +142,18 @@ pub struct AddArgs {
     pub name: Option<String>,
 }
 
+/// Arguments for `ah repo refresh`
+#[derive(Debug, Clone, Args)]
+pub struct RefreshArgs {
+    /// Perform a dry run (show what would be removed without removing)
+    #[arg(long)]
+    pub dry_run: bool,
+
+    /// Skip confirmation prompt
+    #[arg(short = 'y', long)]
+    pub yes: bool,
+}
+
 /// Arguments for `ah repo remove`
 #[derive(Debug, Clone, Args)]
 pub struct RemoveArgs {
@@ -195,6 +210,9 @@ impl RepoArgs {
             }
             RepoCommands::Remove(args) => {
                 remove_repository(&registry, &args, self.json).await?;
+            }
+            RepoCommands::Refresh(args) => {
+                refresh_catalog(&registry, &args, self.json).await?;
             }
             RepoCommands::Branch(mut args) => {
                 // Propagate global --json flag to branch subcommand
@@ -1013,6 +1031,147 @@ async fn remove_repository(
             );
         } else {
             println!("✓ Removed repository: {}", repo.name);
+        }
+    }
+
+    Ok(())
+}
+
+/// Refresh the repository catalog by removing entries for deleted repositories.
+///
+/// This function checks all repositories in the catalog and removes those
+/// whose filesystem paths no longer exist.
+async fn refresh_catalog(
+    registry: &RepositoryRegistry,
+    args: &RefreshArgs,
+    json_output: bool,
+) -> Result<()> {
+    let repos = registry.list_all().await?;
+
+    // Find repositories that no longer exist on the filesystem
+    let mut missing_repos = Vec::new();
+    for repo in &repos {
+        if !repo.path.exists() {
+            missing_repos.push(repo.clone());
+        }
+    }
+
+    if missing_repos.is_empty() {
+        if json_output {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "removed": 0,
+                    "checked": repos.len(),
+                    "message": "All repositories are accessible"
+                }))?
+            );
+        } else {
+            println!(
+                "✔ All {} repositories are accessible. Nothing to remove.",
+                repos.len()
+            );
+        }
+        return Ok(());
+    }
+
+    // Show what will be removed
+    if !json_output {
+        println!(
+            "Found {} repositories that no longer exist:",
+            missing_repos.len()
+        );
+        for repo in &missing_repos {
+            println!("  {} {}", "✗".red(), repo.path.display());
+        }
+        println!();
+    }
+
+    // Dry run - just show what would be removed
+    if args.dry_run {
+        if json_output {
+            let paths: Vec<_> = missing_repos
+                .iter()
+                .map(|r| {
+                    json!({
+                        "id": r.id,
+                        "name": r.name,
+                        "path": r.path.display().to_string()
+                    })
+                })
+                .collect();
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "dry_run": true,
+                    "would_remove": paths.len(),
+                    "checked": repos.len(),
+                    "repositories": paths
+                }))?
+            );
+        } else {
+            println!(
+                "Dry run: would remove {} repositories. Use without --dry-run to apply.",
+                missing_repos.len()
+            );
+        }
+        return Ok(());
+    }
+
+    // Confirm deletion unless --yes flag is set
+    if !args.yes && !json_output {
+        print!(
+            "Remove {} missing repositories from catalog? [y/N] ",
+            missing_repos.len()
+        );
+        io::stdout().flush()?;
+
+        let mut response = String::new();
+        io::stdin().read_line(&mut response)?;
+
+        if !response.trim().eq_ignore_ascii_case("y") {
+            println!("Cancelled.");
+            return Ok(());
+        }
+    }
+
+    // Remove missing repositories
+    let mut removed_count = 0;
+    let mut errors = Vec::new();
+
+    for repo in &missing_repos {
+        match registry.remove(&repo.id).await {
+            Ok(()) => {
+                removed_count += 1;
+                if !json_output {
+                    println!("  ✓ Removed: {} ({})", repo.name, repo.path.display());
+                }
+            }
+            Err(e) => {
+                errors.push((repo.name.clone(), e.to_string()));
+                if !json_output {
+                    eprintln!("  ✗ Failed to remove {}: {}", repo.name, e);
+                }
+            }
+        }
+    }
+
+    if json_output {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "removed": removed_count,
+                "checked": repos.len(),
+                "errors": errors
+            }))?
+        );
+    } else {
+        println!(
+            "\n✓ Removed {} missing repositories from catalog",
+            removed_count
+        );
+        if !errors.is_empty() {
+            println!("  Errors: {}", errors.len());
         }
     }
 

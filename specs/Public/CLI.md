@@ -842,6 +842,31 @@ EXAMPLES
 
 Only removes the catalog entry; does not delete the repository from disk.
 
+#### ah repo refresh
+
+```text
+ah repo refresh [OPTIONS]
+
+DESCRIPTION
+  Refresh the repository catalog by checking all registered repositories and removing
+  entries for those that no longer exist on the filesystem. This is useful for cleaning
+  up stale entries after repositories have been moved or deleted.
+
+OPTIONS
+  --dry-run             Show what would be removed without actually removing
+  --yes                 Skip confirmation prompt
+  --json                Output as JSON for automation
+
+EXAMPLES
+  ah repo refresh
+  ah repo refresh --dry-run
+  ah repo refresh --yes
+  ah repo refresh --json
+```
+
+Checks all repositories in the catalog and removes entries for paths that no longer exist.
+Does not discover new repositories (use `ah repo scan` for that).
+
 #### ah repo branch
 
 The `ah repo branch` command group provides comprehensive branch management capabilities for repositories in the catalog. All subcommands support the `-C/--directory` option to specify a repository by path, name, or ID from the catalog.
