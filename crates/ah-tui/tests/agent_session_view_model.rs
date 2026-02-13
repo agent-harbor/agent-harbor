@@ -925,3 +925,142 @@ fn test_search_highlight_helpers() {
     assert!(!vm.is_current_search_match(0));
     assert!(vm.is_current_search_match(2));
 }
+
+/// Regression: move_selection_down can push `self.scroll` past the maximum valid
+/// position when activity entries are subsequently trimmed.  After trimming, the
+/// stale scroll value caused `visible_indices()` to return an empty or incorrect
+/// range.  The fix adds `clamp_scroll()` inside `move_selection_down` so scroll
+/// is always bounded.
+#[test]
+fn test_overscroll_after_move_selection_down_with_shrunk_activity() {
+    let settings = {
+        let mut s = test_settings();
+        // Limit activity rows so trimming kicks in fast.
+        s.active_sessions_activity_rows = Some(6);
+        s
+    };
+    let mut vm = AgentSessionViewModel::new(
+        "sel-down-overscroll".to_string(),
+        Vec::new(),
+        3, // viewport = 3 rows
+        settings,
+        None,
+        Theme::default(),
+    );
+
+    // Push 6 events (fills to max_rows).
+    for i in 0..6 {
+        vm.handle_session_event(&SessionEvent::Thought {
+            thought: format!("row-{i}"),
+            reasoning: None,
+            ts: chrono::Utc::now(),
+        });
+    }
+    assert_eq!(vm.activity().len(), 6);
+
+    // Enter Timeline focus and navigate selection to the bottom.
+    vm.handle_key_with_minor_modes(mk_key(KeyCode::Tab)); // Instructions -> Timeline
+    vm.handle_key_with_minor_modes(mk_key(KeyCode::End)); // scroll + select to end
+    for _ in 0..6 {
+        vm.handle_key_with_minor_modes(mk_key(KeyCode::Down)); // ensure selection at max
+    }
+    // scroll should be near the bottom
+    let scroll_before_trim = vm.scroll();
+
+    // Push 6 more events — the oldest 6 are trimmed.  Without the fix,
+    // `self.scroll` from `move_selection_down` would remain stale.
+    for i in 6..12 {
+        vm.handle_session_event(&SessionEvent::Thought {
+            thought: format!("row-{i}"),
+            reasoning: None,
+            ts: chrono::Utc::now(),
+        });
+    }
+    assert_eq!(vm.activity().len(), 6);
+
+    // scroll must have been clamped by the navigation call, and visible_indices
+    // must be non-empty after the trim.
+    let visible = vm.visible_indices();
+    assert!(
+        !visible.is_empty(),
+        "visible_indices() must not be empty after move_selection_down + trim; \
+         scroll_before_trim={scroll_before_trim}, scroll_after={}, activity_len={}",
+        vm.scroll(),
+        vm.activity().len()
+    );
+    assert!(
+        vm.scroll() <= vm.activity().len().saturating_sub(3),
+        "scroll must not exceed max_scroll; scroll={}, max_scroll={}",
+        vm.scroll(),
+        vm.activity().len().saturating_sub(3)
+    );
+}
+
+/// Regression: search centering (`activate_search` / `advance_search`) computes
+/// `scroll = idx.saturating_sub(viewport_rows / 2)` which can overshoot when
+/// activity subsequently shrinks.  The fix adds `clamp_scroll()` after the
+/// centering assignment.
+#[test]
+fn test_overscroll_after_search_with_shrunk_activity() {
+    let settings = {
+        let mut s = test_settings();
+        s.active_sessions_activity_rows = Some(8);
+        s
+    };
+    let mut vm = AgentSessionViewModel::new(
+        "search-overscroll".to_string(),
+        Vec::new(),
+        3, // viewport = 3 rows
+        settings,
+        None,
+        Theme::default(),
+    );
+
+    // Push 8 events with a keyword in the last one.
+    for i in 0..7 {
+        vm.handle_session_event(&SessionEvent::Thought {
+            thought: format!("filler-{i}"),
+            reasoning: None,
+            ts: chrono::Utc::now(),
+        });
+    }
+    vm.handle_session_event(&SessionEvent::Thought {
+        thought: "searchable-keyword".into(),
+        reasoning: None,
+        ts: chrono::Utc::now(),
+    });
+    assert_eq!(vm.activity().len(), 8);
+
+    // Enter Timeline, set search query, and activate search.
+    vm.handle_key_with_minor_modes(mk_key(KeyCode::Tab)); // Instructions -> Timeline
+    vm.set_search_query("searchable");
+    vm.handle_key_with_minor_modes(mk_key(KeyCode::Char('/')));
+
+    // The match is at index 7 (last row). Search centering sets scroll = 7 - 1 = 6.
+    // That's valid for 8 items (max_scroll = 8-3 = 5). clamp_scroll brings it to 5.
+    assert!(
+        vm.scroll() <= vm.activity().len().saturating_sub(3),
+        "scroll must be clamped after search centering; scroll={}, max={}",
+        vm.scroll(),
+        vm.activity().len().saturating_sub(3)
+    );
+
+    // Now trim by pushing 8 more events (evicts oldest 8).
+    for i in 8..16 {
+        vm.handle_session_event(&SessionEvent::Thought {
+            thought: format!("new-{i}"),
+            reasoning: None,
+            ts: chrono::Utc::now(),
+        });
+    }
+    assert_eq!(vm.activity().len(), 8);
+
+    // visible_indices must be non-empty despite the scroll having been set by search.
+    let visible = vm.visible_indices();
+    assert!(
+        !visible.is_empty(),
+        "visible_indices() must not be empty after search + trim; scroll={}, len={}",
+        vm.scroll(),
+        vm.activity().len()
+    );
+}
