@@ -2119,12 +2119,12 @@ impl Settings {
         self.record_output.unwrap_or(DEFAULT_RECORD_OUTPUT)
     }
 
-    /// Whether arena mode is non-interactive (defaults to false — interactive).
+    /// Whether arena mode is non-interactive (defaults to true — non-interactive).
     ///
     /// When true, arena agents run to completion without reprompting, and
     /// picking a winner does not kill the loser or collapse the arena.
     pub fn arena_non_interactive(&self) -> bool {
-        self.agent_arena_non_interactive.unwrap_or(false)
+        self.agent_arena_non_interactive.unwrap_or(true)
     }
 }
 

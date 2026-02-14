@@ -2204,6 +2204,17 @@ mod tests {
         SessionEvent::Status { status: state, ts }
     }
 
+    /// Settings with `arena_non_interactive = false` (interactive arena mode).
+    ///
+    /// The production default is non-interactive (`true`), but most existing
+    /// arena tests exercise the interactive code-path (reprompt, pause, etc.)
+    /// and need the explicit override.
+    fn interactive_arena_settings() -> Settings {
+        let mut s = Settings::default();
+        s.agent_arena_non_interactive = Some(false);
+        s
+    }
+
     fn tool_result_event(output: &str) -> SessionEvent {
         SessionEvent::ToolResult {
             tool_name: "bash".to_string(),
@@ -2722,7 +2733,7 @@ mod tests {
     #[test]
     fn arena_timing_reprompt_clears_stopped_at() {
         let mut card = make_test_arena_card();
-        let settings = Settings::default();
+        let settings = interactive_arena_settings();
         let t0 = Utc::now();
         let t1 = t0 + chrono::Duration::seconds(10);
         let t2 = t1 + chrono::Duration::seconds(5);
@@ -2839,7 +2850,7 @@ mod tests {
     #[test]
     fn arena_reprompt_on_user_input_resumes_paused_side() {
         let mut card = make_test_arena_card();
-        let settings = Settings::default();
+        let settings = interactive_arena_settings();
 
         // Pause the left side.
         card.process_task_event_for_session(
@@ -3558,7 +3569,7 @@ mod tests {
     #[test]
     fn arena_keep_both_paused_no_immediate_collapse() {
         let mut card = make_test_arena_card();
-        let settings = Settings::default();
+        let settings = interactive_arena_settings();
 
         card.process_task_event_for_session(
             "session-left",
@@ -4196,7 +4207,7 @@ mod tests {
     #[test]
     fn arena_reprompt_before_finalization_clears_stopped_at() {
         let mut card = make_test_arena_card();
-        let settings = Settings::default();
+        let settings = interactive_arena_settings();
         let t0 = Utc::now();
         let t1 = t0 + chrono::Duration::seconds(10);
         let t2 = t0 + chrono::Duration::seconds(20);
@@ -4449,7 +4460,7 @@ mod tests {
     #[test]
     fn arena_rapid_interleaved_events_no_finalization() {
         let mut card = make_test_arena_card();
-        let settings = Settings::default();
+        let settings = interactive_arena_settings();
 
         // Alternate events on both sides rapidly.
         let events = vec![
@@ -5286,7 +5297,7 @@ mod tests {
     #[test]
     fn interactive_arena_paused_stays_paused() {
         let mut card = make_test_arena_card();
-        let settings = Settings::default();
+        let settings = interactive_arena_settings();
 
         card.process_task_event_for_session(
             "session-left",
@@ -5700,7 +5711,7 @@ mod tests {
     #[test]
     fn battle_complete_not_set_in_interactive_mode() {
         let mut card = make_test_arena_card();
-        let settings = Settings::default(); // interactive (default)
+        let settings = interactive_arena_settings();
 
         card.process_task_event_for_session(
             "session-left",
