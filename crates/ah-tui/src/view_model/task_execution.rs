@@ -1251,13 +1251,7 @@ impl TaskExecutionViewModel {
                 self.apply_status_update(derived);
             }
 
-            // In interactive mode, attempt arena collapse when a side reaches a
-            // terminal state after a winner has been marked.
-            // In non-interactive mode, both sides persist — no collapse.
-            if !settings.arena_non_interactive() {
-                let _ = self.try_collapse_arena_to_winner();
-            }
-
+            // Both modes now persist both sides — no arena collapse.
             return;
         }
 
@@ -2013,48 +2007,36 @@ fn combined_arena_state(left: TaskState, right: TaskState) -> TaskState {
     TaskState::Queued
 }
 
-/// Derive the overall arena card state, accounting for the arena mode setting.
+/// Derive the overall arena card state after finalization.
 ///
-/// In interactive mode (the default), the card state after finalization reflects
-/// the winner's state directly — the loser is killed and its state is irrelevant.
-///
-/// In non-interactive mode, both sides persist after finalization. The card
-/// stays Running while the loser is still working, and uses the winner's state
-/// once the loser reaches a terminal state (so a loser failure doesn't poison
-/// the card).
-fn derive_arena_card_state(arena: &ArenaTaskViewModel, settings: &Settings) -> TaskState {
+/// Both interactive and non-interactive modes persist both sides after the
+/// winner is selected. The card stays Running while the loser is still active,
+/// and uses the winner's state once the loser reaches a terminal state (so a
+/// loser failure doesn't poison the card).
+fn derive_arena_card_state(arena: &ArenaTaskViewModel, _settings: &Settings) -> TaskState {
     if !arena.is_finalized() {
         return combined_arena_state(arena.left.state, arena.right.state);
     }
 
-    if settings.arena_non_interactive() {
-        // Non-interactive: both sides persist. Derive state from the winner,
-        // but keep the card Running while the loser is still active.
-        let (winner, loser) = match (arena.left.outcome, arena.right.outcome) {
-            (ArenaOutcome::Winner, _) => (&arena.left, &arena.right),
-            (_, ArenaOutcome::Winner) => (&arena.right, &arena.left),
-            _ => return combined_arena_state(arena.left.state, arena.right.state),
-        };
-        let loser_terminal = matches!(
-            loser.state,
-            TaskState::Completed
-                | TaskState::Failed
-                | TaskState::Cancelled
-                | TaskState::Stopped
-                | TaskState::Merged
-        );
-        if loser_terminal {
-            winner.state
-        } else {
-            TaskState::Running
-        }
+    // Both sides persist. Derive state from the winner, but keep the card
+    // Running while the loser is still active.
+    let (winner, loser) = match (arena.left.outcome, arena.right.outcome) {
+        (ArenaOutcome::Winner, _) => (&arena.left, &arena.right),
+        (_, ArenaOutcome::Winner) => (&arena.right, &arena.left),
+        _ => return combined_arena_state(arena.left.state, arena.right.state),
+    };
+    let loser_terminal = matches!(
+        loser.state,
+        TaskState::Completed
+            | TaskState::Failed
+            | TaskState::Cancelled
+            | TaskState::Stopped
+            | TaskState::Merged
+    );
+    if loser_terminal {
+        winner.state
     } else {
-        // Interactive: the card state is the winner's state.
-        match (arena.left.outcome, arena.right.outcome) {
-            (ArenaOutcome::Winner, _) => arena.left.state,
-            (_, ArenaOutcome::Winner) => arena.right.state,
-            _ => combined_arena_state(arena.left.state, arena.right.state),
-        }
+        TaskState::Running
     }
 }
 
@@ -2433,6 +2415,10 @@ mod tests {
             &settings,
         );
 
+        // Explicitly call try_collapse_arena_to_winner to test the utility
+        // function (no longer triggered automatically by events).
+        let _ = card.try_collapse_arena_to_winner();
+
         // Arena should be collapsed.
         assert!(card.arena.is_none());
         // Winner's recent output should be preserved on the main card.
@@ -2455,7 +2441,11 @@ mod tests {
             &settings,
         );
 
-        // First collapse happened in process_task_event_arena.
+        // Explicitly call try_collapse_arena_to_winner to test the utility
+        // function (no longer triggered automatically by events).
+        let _ = card.try_collapse_arena_to_winner();
+
+        // First collapse should have happened above.
         assert!(card.arena.is_none());
 
         // Second call should return None (already collapsed).
@@ -2488,6 +2478,10 @@ mod tests {
 
             // Move left (loser) to terminal state.
             card.process_task_event_for_session("session-left", status_event(terminal), &settings);
+
+            // Explicitly call try_collapse_arena_to_winner to test the utility
+            // function (no longer triggered automatically by events).
+            let _ = card.try_collapse_arena_to_winner();
 
             assert!(
                 card.arena.is_none(),
@@ -3194,8 +3188,9 @@ mod tests {
             &settings,
         );
 
-        // Arena should have collapsed (try_collapse_arena_to_winner is
-        // called inside process_task_event_arena on status events).
+        // Explicitly call try_collapse_arena_to_winner to test the utility
+        // function (no longer triggered automatically by events).
+        let _ = card.try_collapse_arena_to_winner();
         assert!(
             card.arena.is_none(),
             "arena should collapse after loser reaches terminal state"
@@ -3240,13 +3235,16 @@ mod tests {
         // Keep left → right is loser.
         card.mark_arena_winner(ArenaSide::Left);
 
-        // Loser reaches terminal → collapse.
+        // Loser reaches terminal state.
         card.process_task_event_for_session(
             "session-right",
             status_event(TaskState::Stopped),
             &settings,
         );
 
+        // Explicitly call try_collapse_arena_to_winner to test the utility
+        // function (no longer triggered automatically by events).
+        let _ = card.try_collapse_arena_to_winner();
         assert!(card.arena.is_none(), "should have collapsed");
         // Winner (left) had: SandboxCompleted(500) → input, ToolResult(400 bytes / 4 = 100) → input.
         // No output-classified events were sent for the left side.
@@ -3274,13 +3272,16 @@ mod tests {
 
         card.mark_arena_winner(ArenaSide::Left);
 
-        // Loser stopped → collapse.
+        // Loser stopped.
         card.process_task_event_for_session(
             "session-right",
             status_event(TaskState::Stopped),
             &settings,
         );
 
+        // Explicitly call try_collapse_arena_to_winner to test the utility
+        // function (no longer triggered automatically by events).
+        let _ = card.try_collapse_arena_to_winner();
         assert!(card.arena.is_none());
         assert_eq!(card.task.state, TaskState::Running);
         assert!(
@@ -3325,6 +3326,9 @@ mod tests {
             &settings,
         );
 
+        // Explicitly call try_collapse_arena_to_winner to test the utility
+        // function (no longer triggered automatically by events).
+        let _ = card.try_collapse_arena_to_winner();
         assert!(card.arena.is_none(), "should collapse");
         assert_eq!(card.task.state, TaskState::Completed);
     }
@@ -3699,12 +3703,17 @@ mod tests {
         // Keep left (winner), right becomes loser.
         card.mark_arena_winner(ArenaSide::Left);
 
-        // Loser gets Cancelled → triggers collapse.
+        // Loser gets Cancelled.
         card.process_task_event_for_session(
             "session-right",
             status_event(TaskState::Cancelled),
             &settings,
         );
+
+        // Explicitly call try_collapse_arena_to_winner to test the utility
+        // function (no longer triggered automatically by events).
+        let _ = card.try_collapse_arena_to_winner();
+
         assert!(card.arena.is_none(), "arena should be collapsed");
         assert_eq!(card.task.state, TaskState::Running, "winner still running");
         assert_eq!(
@@ -3753,6 +3762,11 @@ mod tests {
             status_event(TaskState::Cancelled),
             &settings,
         );
+
+        // Explicitly call try_collapse_arena_to_winner to test the utility
+        // function (no longer triggered automatically by events).
+        let _ = card.try_collapse_arena_to_winner();
+
         assert!(card.arena.is_none());
 
         let tokens_before = card.estimated_output_tokens;
@@ -3803,6 +3817,11 @@ mod tests {
             status_event(TaskState::Cancelled),
             &settings,
         );
+
+        // Explicitly call try_collapse_arena_to_winner to test the utility
+        // function (no longer triggered automatically by events).
+        let _ = card.try_collapse_arena_to_winner();
+
         assert!(card.arena.is_none());
 
         // Winner log event — must be processed normally.
@@ -3865,6 +3884,10 @@ mod tests {
             status_event(TaskState::Cancelled),
             &settings,
         );
+
+        // Explicitly call try_collapse_arena_to_winner to test the utility
+        // function (no longer triggered automatically by events).
+        let _ = card.try_collapse_arena_to_winner();
 
         // Arena should collapse, winner state preserved.
         assert!(card.arena.is_none(), "arena should collapse");
@@ -3989,6 +4012,11 @@ mod tests {
             status_event(TaskState::Stopped),
             &settings,
         );
+
+        // Explicitly call try_collapse_arena_to_winner to test the utility
+        // function (no longer triggered automatically by events).
+        let _ = card.try_collapse_arena_to_winner();
+
         assert!(
             card.arena.is_none(),
             "Stopped is terminal, should collapse now"
@@ -4018,6 +4046,11 @@ mod tests {
             status_event(TaskState::Stopped),
             &settings,
         );
+
+        // Explicitly call try_collapse_arena_to_winner to test the utility
+        // function (no longer triggered automatically by events).
+        let _ = card.try_collapse_arena_to_winner();
+
         assert!(card.arena.is_none());
 
         // Late loser Failed event — must be ignored.
@@ -4055,6 +4088,11 @@ mod tests {
             status_event(TaskState::Cancelled),
             &settings,
         );
+
+        // Explicitly call try_collapse_arena_to_winner to test the utility
+        // function (no longer triggered automatically by events).
+        let _ = card.try_collapse_arena_to_winner();
+
         assert!(card.arena.is_none());
 
         let tokens_before = card.estimated_output_tokens;
@@ -4093,6 +4131,11 @@ mod tests {
             status_event(TaskState::Cancelled),
             &settings,
         );
+
+        // Explicitly call try_collapse_arena_to_winner to test the utility
+        // function (no longer triggered automatically by events).
+        let _ = card.try_collapse_arena_to_winner();
+
         assert!(card.arena.is_none());
 
         let tokens_before = card.estimated_input_tokens;
@@ -4179,6 +4222,11 @@ mod tests {
             status_event(TaskState::Cancelled),
             &settings,
         );
+
+        // Explicitly call try_collapse_arena_to_winner to test the utility
+        // function (no longer triggered automatically by events).
+        let _ = card.try_collapse_arena_to_winner();
+
         assert!(card.arena.is_none());
 
         // Winner pauses.
@@ -4247,6 +4295,9 @@ mod tests {
             &settings,
         );
 
+        // Explicitly call try_collapse_arena_to_winner to test the utility
+        // function (no longer triggered automatically by events).
+        let _ = card.try_collapse_arena_to_winner();
         assert!(card.arena.is_none());
         assert_eq!(card.started_at, Some(t1), "right's start time preserved");
         // Right had 200 bytes / 4 = 50 output tokens.
@@ -4310,6 +4361,9 @@ mod tests {
             &settings,
         );
 
+        // Explicitly call try_collapse_arena_to_winner to test the utility
+        // function (no longer triggered automatically by events).
+        let _ = card.try_collapse_arena_to_winner();
         assert!(card.arena.is_none(), "Failed is terminal, should collapse");
         assert_eq!(card.task.state, TaskState::Running, "winner still running");
     }
@@ -4340,6 +4394,9 @@ mod tests {
             &settings,
         );
 
+        // Explicitly call try_collapse_arena_to_winner to test the utility
+        // function (no longer triggered automatically by events).
+        let _ = card.try_collapse_arena_to_winner();
         assert!(
             card.arena.is_none(),
             "Completed is terminal, should collapse"
@@ -4457,12 +4514,16 @@ mod tests {
         // Keep RIGHT (the Codex side) as winner.
         card.mark_arena_winner(ArenaSide::Right);
 
-        // Loser (left) stops → collapse.
+        // Loser (left) stops.
         card.process_task_event_for_session(
             "session-left",
             status_event(TaskState::Stopped),
             &settings,
         );
+
+        // Explicitly call try_collapse_arena_to_winner to test the utility
+        // function (no longer triggered automatically by events).
+        let _ = card.try_collapse_arena_to_winner();
 
         assert!(card.arena.is_none(), "arena should be collapsed");
 
@@ -4502,12 +4563,16 @@ mod tests {
         // Keep LEFT (Claude Opus) as winner.
         card.mark_arena_winner(ArenaSide::Left);
 
-        // Loser (right) stops → collapse.
+        // Loser (right) stops.
         card.process_task_event_for_session(
             "session-right",
             status_event(TaskState::Stopped),
             &settings,
         );
+
+        // Explicitly call try_collapse_arena_to_winner to test the utility
+        // function (no longer triggered automatically by events).
+        let _ = card.try_collapse_arena_to_winner();
 
         assert!(card.arena.is_none());
         assert_eq!(card.title, "Claude Opus");
@@ -4871,6 +4936,10 @@ mod tests {
             &settings,
         );
 
+        // Explicitly call try_collapse_arena_to_winner to test the utility
+        // function (no longer triggered automatically by events).
+        let _ = card.try_collapse_arena_to_winner();
+
         assert!(card.arena.is_none(), "arena should be collapsed");
         assert!(
             card.arena_originated,
@@ -5198,9 +5267,10 @@ mod tests {
         );
     }
 
-    /// Interactive mode: collapse still works after picking a winner.
+    /// Interactive mode: picking a winner does not collapse the arena.
+    /// Both sides persist after winner selection.
     #[test]
-    fn interactive_arena_winner_triggers_collapse() {
+    fn interactive_arena_winner_does_not_collapse() {
         let mut card = make_test_arena_card();
         let settings = Settings::default();
 
@@ -5217,7 +5287,7 @@ mod tests {
 
         card.mark_arena_winner(ArenaSide::Left);
 
-        // Loser reaches terminal state — should trigger collapse.
+        // Loser reaches terminal state — arena should still persist (no collapse).
         card.process_task_event_for_session(
             "session-right",
             status_event(TaskState::Cancelled),
@@ -5225,8 +5295,147 @@ mod tests {
         );
 
         assert!(
-            card.arena.is_none(),
-            "Arena should collapse after loser terminates in interactive mode"
+            card.arena.is_some(),
+            "Arena should persist after loser terminates — no collapse in either mode"
         );
+
+        // The card state should use the winner's state since the loser is terminal.
+        assert_eq!(card.task.state, TaskState::Running);
+    }
+
+    // -----------------------------------------------------------------------
+    // Arena persistence after winner selection
+    // -----------------------------------------------------------------------
+
+    /// Both arena sides persist after winner selection in interactive mode.
+    /// Verifies that the arena is still present, both sides have the correct
+    /// outcomes, and both session IDs remain accessible.
+    #[test]
+    fn interactive_arena_both_persist_after_winner_selection() {
+        let mut card = make_test_arena_card();
+        let settings = Settings::default();
+
+        card.process_task_event_for_session(
+            "session-left",
+            status_event(TaskState::Running),
+            &settings,
+        );
+        card.process_task_event_for_session(
+            "session-right",
+            status_event(TaskState::Running),
+            &settings,
+        );
+
+        card.mark_arena_winner(ArenaSide::Left);
+
+        let arena = card.arena.as_ref().expect("arena should persist after winner selection");
+        assert_eq!(arena.left.outcome, ArenaOutcome::Winner);
+        assert_eq!(arena.right.outcome, ArenaOutcome::Loser);
+        assert_eq!(arena.left.session_id.as_deref(), Some("session-left"));
+        assert_eq!(arena.right.session_id.as_deref(), Some("session-right"));
+        assert!(arena.is_finalized(), "arena should be finalized after winner selection");
+    }
+
+    /// After marking a winner in interactive mode, the loser's state continues
+    /// to update when events arrive — it keeps running and is not killed.
+    #[test]
+    fn interactive_arena_loser_keeps_running_after_winner_selection() {
+        let mut card = make_test_arena_card();
+        let settings = Settings::default();
+
+        card.process_task_event_for_session(
+            "session-left",
+            status_event(TaskState::Running),
+            &settings,
+        );
+        card.process_task_event_for_session(
+            "session-right",
+            status_event(TaskState::Running),
+            &settings,
+        );
+
+        card.mark_arena_winner(ArenaSide::Left);
+
+        // Loser receives ToolUse event — should still process it.
+        card.process_task_event_for_session(
+            "session-right",
+            SessionEvent::ToolUse {
+                tool_name: "bash".to_string(),
+                tool_args: serde_json::json!({"command": "ls"}),
+                tool_execution_id: "exec-1".to_string(),
+                status: ToolStatus::Started,
+                ts: Utc::now(),
+            },
+            &settings,
+        );
+
+        let arena = card.arena.as_ref().unwrap();
+        // The loser side should still be Running (not killed/stopped).
+        assert_eq!(
+            arena.right.state,
+            TaskState::Running,
+            "Loser should still be Running after receiving events"
+        );
+        assert_eq!(arena.right.outcome, ArenaOutcome::Loser);
+
+        // Verify the card state reflects that the loser is still active.
+        assert_eq!(
+            card.metadata.state,
+            TaskState::Running,
+            "Card state should be Running while loser is still active"
+        );
+    }
+
+    /// After finalization, the derived card state is Running while the loser is
+    /// still active, and switches to the winner's state once the loser completes.
+    /// This now applies to both interactive and non-interactive modes.
+    #[test]
+    fn interactive_arena_derive_state_uses_both_sides_after_finalization() {
+        let mut card = make_test_arena_card();
+        let settings = Settings::default();
+
+        card.process_task_event_for_session(
+            "session-left",
+            status_event(TaskState::Running),
+            &settings,
+        );
+        card.process_task_event_for_session(
+            "session-right",
+            status_event(TaskState::Running),
+            &settings,
+        );
+
+        // Winner completes, loser still running.
+        card.process_task_event_for_session(
+            "session-left",
+            status_event(TaskState::Completed),
+            &settings,
+        );
+
+        card.mark_arena_winner(ArenaSide::Left);
+
+        // Card should be Running while loser (right) is still active.
+        assert_eq!(
+            card.metadata.state,
+            TaskState::Running,
+            "Card should be Running while loser is still active after finalization"
+        );
+
+        // Now the loser completes.
+        card.process_task_event_for_session(
+            "session-right",
+            status_event(TaskState::Completed),
+            &settings,
+        );
+
+        // Card should now reflect the winner's state (Completed).
+        assert_eq!(
+            card.metadata.state,
+            TaskState::Completed,
+            "Card should use winner's state once loser reaches terminal state"
+        );
+
+        // Arena still persists.
+        assert!(card.arena.is_some(), "Arena should persist even after both sides complete");
     }
 }

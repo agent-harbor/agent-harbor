@@ -1494,3 +1494,109 @@ async fn session_complete_update_event_stream_renders_stop_to_clear_visual() {
         panic!("dashboard snapshot mismatch (log: {})", log_hint);
     }
 }
+
+/// When `arena_non_interactive` is true for an arena launch, both agents
+/// should be launched with `output_config.non_interactive = true` so they
+/// exit after their first turn (no reprompting).
+#[tokio::test]
+#[allow(clippy::disallowed_methods)]
+async fn non_interactive_arena_launch_sets_non_interactive_output_config() {
+    let (mut log, log_path) =
+        common::create_test_log("non_interactive_arena_launch_sets_non_interactive_output_config");
+
+    let (launch_tx, mut launch_rx) = mpsc::unbounded_channel::<TaskLaunchParams>();
+    let task_manager: Arc<dyn TaskManager> = Arc::new(CapturingLaunchTaskManager::new(launch_tx));
+    let mut vm = build_view_model_with_task_manager(task_manager);
+
+    let repo = std::env::current_dir()
+        .expect("current_dir")
+        .to_string_lossy()
+        .to_string();
+
+    // Two agents from different providers (required for arena mode).
+    let primary = AgentChoice {
+        agent: AgentSoftwareBuild {
+            software: AgentSoftware::Claude,
+            version: "latest".to_string(),
+        },
+        model: "opus".to_string(),
+        count: 1,
+        settings: HashMap::new(),
+        display_name: Some("Claude Opus".to_string()),
+        acp_stdio_launch_command: None,
+    };
+    let opponent = AgentChoice {
+        agent: AgentSoftwareBuild {
+            software: AgentSoftware::Codex,
+            version: "latest".to_string(),
+        },
+        model: "gpt-5".to_string(),
+        count: 1,
+        settings: HashMap::new(),
+        display_name: Some("GPT-5".to_string()),
+        acp_stdio_launch_command: None,
+    };
+
+    let card = vm.draft_cards.get_mut(0).expect("draft card exists");
+    card.repository = repo;
+    card.branch = "main".to_string();
+    card.selected_agents = vec![primary, opponent];
+    card.description.insert_str("Arena non-interactive test");
+    card.arena_mode_enabled = true;
+
+    // Build launch options with arena_non_interactive enabled.
+    let mut options =
+        ah_tui::view_model::agents_selector_model::AdvancedLaunchOptions::from_settings(
+            &vm.settings,
+        );
+    options.arena_non_interactive = true;
+
+    writeln!(
+        log,
+        "Launch options: interactive_mode={}, non_interactive={}, arena_non_interactive={}",
+        options.interactive_mode, options.non_interactive, options.arena_non_interactive
+    )
+    .expect("write log");
+
+    let launched = vm.launch_task(
+        0,
+        ah_core::SplitMode::None,
+        false,
+        None,
+        None,
+        Some(options),
+    );
+    assert!(
+        launched,
+        "expected launch to validate (log: {})",
+        common::format_log_hint(&log_path, &mut log)
+    );
+
+    let captured = timeout(Duration::from_secs(2), launch_rx.recv())
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "timeout waiting for TaskLaunchParams (log: {})",
+                common::format_log_hint(&log_path, &mut log)
+            )
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "TaskLaunchParams channel closed unexpectedly (log: {})",
+                common::format_log_hint(&log_path, &mut log)
+            )
+        });
+
+    writeln!(
+        log,
+        "Captured launch params: output_config.non_interactive={}",
+        captured.output_config().non_interactive
+    )
+    .expect("write log");
+
+    assert!(
+        captured.output_config().non_interactive,
+        "expected output_config.non_interactive=true when arena_non_interactive is set (log: {})",
+        common::format_log_hint(&log_path, &mut log)
+    );
+}

@@ -620,15 +620,14 @@ proptest! {
         ..ProptestConfig::default()
     })]
 
-    /// Fuzz: exercise the arena → single-agent collapse transition.
+    /// Fuzz: exercise the arena winner marking flow.
     ///
     /// This test creates an arena card, interleaves events, then triggers
-    /// the "keep" flow (mark winner + stop loser). After collapse, it
-    /// continues to send events and render, verifying that:
+    /// the "keep" flow (mark winner). Arena persists (no collapse), and the
+    /// test continues to send events and render, verifying that:
     ///
     /// 1. The card is always renderable (no panic in render_arena_side).
-    /// 2. After collapse, `card.arena` is None and events route to the
-    ///    non-arena `process_task_event` path.
+    /// 2. Arena persists after winner is marked — `card.arena` is always Some.
     /// 3. Focus invariants hold throughout the entire sequence.
     #[test]
     fn fuzz_arena_collapse_events_and_keys(
@@ -674,8 +673,7 @@ proptest! {
                                 };
                                 card.mark_arena_winner(side);
                                 winner_side = Some(side);
-                                // Attempt immediate collapse (loser may already be stopped).
-                                let _ = card.try_collapse_arena_to_winner();
+                                // Arena no longer collapses — both sides persist.
                             }
                         }
                     }
@@ -721,18 +719,15 @@ proptest! {
             assert_focus_valid(&vm);
             assert_draft_focus_valid(&vm);
 
-            // Consistency: if arena is None, the card should still be renderable.
+            // Arena no longer collapses — it should always be Some if the card
+            // exists and wasn't deleted by a key event.
             if let Some(card_arc) = vm.task_cards.first() {
                 let card = card_arc.lock().unwrap();
-                if card.arena.is_none() && winner_side.is_some() {
-                    // Card successfully collapsed — verify it's in a valid state.
-                    // The card should be accessible (not poisoned) and have no arena.
-                    assert!(
-                        card.arena.is_none(),
-                        "arena should remain None once collapsed at step {}",
-                        step,
-                    );
-                }
+                assert!(
+                    card.arena.is_some(),
+                    "arena should persist (no collapse) at step {}",
+                    step,
+                );
             }
         }
 
@@ -740,12 +735,10 @@ proptest! {
         let buffer = render_dashboard_buffer(&mut vm, 160, 40, &theme);
         assert_buffer_invariants(&buffer, "arena-collapse final render");
 
-        // Verify consistency: either arena is present (no collapse happened)
-        // or it's None (collapse succeeded). Both are valid end states.
+        // Arena should always persist — no collapse.
         if let Some(card_arc) = vm.task_cards.first() {
             let card = card_arc.lock().expect("card not poisoned after collapse fuzz");
-            // No panic = success; the card is accessible.
-            let _state = card.task.state;
+            assert!(card.arena.is_some(), "arena should persist after fuzz");
         }
     }
 }
@@ -892,8 +885,10 @@ proptest! {
     /// Fuzz: exercise the post-collapse phase where the loser's broadcast
     /// channel may still deliver stale events.
     ///
-    /// Sets up an arena, marks a winner, collapses it, then sends a random
-    /// mix of winner and loser events. Verifies that:
+    /// This tests the `try_collapse_arena_to_winner()` utility function path,
+    /// not the normal flow (which no longer collapses). Sets up an arena,
+    /// marks a winner, forces collapse via the utility function, then sends a
+    /// random mix of winner and loser events. Verifies that:
     ///
     /// 1. Winner events are processed normally (tokens accumulate, state changes).
     /// 2. Loser events are silently dropped (no state corruption, no panic).
@@ -925,13 +920,15 @@ proptest! {
                 &settings,
             );
 
-            // Mark left as winner, cancel right → collapse.
+            // Mark left as winner, cancel right, then force collapse via the
+            // utility function (normal flow no longer collapses).
             card.mark_arena_winner(ArenaSide::Left);
             card.process_task_event_for_session(
                 "session-right-001",
                 SessionEvent::Status { status: TaskState::Cancelled, ts: chrono::Utc::now() },
                 &settings,
             );
+            let _ = card.try_collapse_arena_to_winner();
             assert!(card.arena.is_none(), "arena should be collapsed before fuzz phase");
             assert_eq!(
                 card.collapsed_winner_session_id.as_deref(),
