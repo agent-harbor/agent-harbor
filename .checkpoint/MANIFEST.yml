@@ -6,7 +6,7 @@ checkpoint:
   repo: 'agent-harbor-4'
   branch: 'tui-linux-dashboard-optimization'
   focus: 'tui-dashboard-performance-baselines-stable-profiling-direct-title-draw'
-  commit: '34c2afc3b'
+  commit: 'ad7b271b8'
 
 commands:
   reproduce:

@@ -7,9 +7,10 @@
 
 ## Current Branch / Commit
 
-- Branch: `tui-linux-dashboard-optimization`
-- Branch HEAD: `34c2afc3b` (merge latest `origin/tui-linux-dashboard@6c4a2d78c`)
-- Latest perf commit on this branch (pre-merge): `0a71bf6a7` (`perf(tui): draw task-card title into border without Block title allocs`)
+- Branch (local): `tui-linux-dashboard-optimization`
+- Branch HEAD (reprofile baseline): `ad7b271b8` (based on `origin/tui-linux-dashboard@6c4a2d78c`)
+- Remote rebased branch: `origin/tui-linux-dashboard-optimization-rebased`
+  - Note: force-push is blocked, so `origin/tui-linux-dashboard-optimization` remains at the pre-rebase history.
 
 ## Findings (Biggest Bottlenecks)
 
@@ -30,6 +31,10 @@
   - Avoid `Layout::split` Vec allocations in hot layout paths via manual `Rect` math.
   - Draw compact task-card titles directly into the top border (avoid `Block::title` allocations) while preserving
     card background styling.
+- Post-rebase fixups:
+  - Fix arena-side recent-output rendering to use `ViewCache` scratch buffers (no missing `truncate_to_width` helper).
+  - Update profiling bins/benches for `TaskExecutionViewModel::battle_complete`.
+  - Isolate settings-save integration test to a temp Project scope (avoid writing to real user config under nextest).
 - Prior work on this branch (see commit history + `docs/TUI-Profiling-Results.md`):
   - Extensive direct-buffer rendering of filter/footer/title/draft/task regions and ViewCache reuse to eliminate
     per-frame String/Vec churn.
@@ -52,11 +57,11 @@ Source of truth: `docs/TUI-Profiling-Results.md` (latest "Reprofile" section).
 - `just profile-tui-alloc` steady-state diff (160x40, 4 cards): **13 allocs / 727 bytes**
   - Note: includes a profiling-harness fix (hit-testing registry reuse across frames), so older `profile-tui-alloc`
     numbers from before that change are not directly comparable.
-- `just bench-tui -- multi_frame_diff` (160x40): ~141 µs median
+- `just bench-tui -- multi_frame_diff` (160x40): ~149 µs median
 - `just bench-tui -- event_to_render` (160x40, 4 cards):
   - Character input: ~251 µs median
-  - Tab focus cycling: ~228 µs median
-  - Scroll with 8 cards: ~248 µs median
+  - Tab focus cycling: ~230 µs median
+  - Scroll with 8 cards: ~246 µs median
 - `just profile-tui-heap` DHAT total: 2,782,056 bytes / 4,382 blocks
   - Peak live: 1,240,298 bytes / 702 blocks
   - End residual: 23,040 bytes / 65 blocks
