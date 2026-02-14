@@ -1491,9 +1491,35 @@ fn render_arena_side(
         );
     }
 
-    // Arena sides only show the metrics row (above). Activity logs are available
-    // via the session viewer when the user focuses the task. This keeps the arena
-    // card compact and consistent with the default metrics-first view of normal cards.
+    // Render recent output lines below the metrics row so the user can see
+    // agent responses in the arena panes (especially important in non-interactive mode).
+    if inner.height >= 3 {
+        let output_start_y = inner.y.saturating_add(2);
+        let max_output_lines = (inner.height.saturating_sub(2)) as usize;
+        // Take the most recent lines, preserving chronological order.
+        let output_lines: Vec<&str> = side
+            .recent_output
+            .iter()
+            .rev()
+            .take(max_output_lines)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .map(|s| s.as_str())
+            .collect();
+        for (idx, line) in output_lines.into_iter().enumerate() {
+            frame.render_widget(
+                Paragraph::new(truncate_to_width(line, inner.width as usize))
+                    .style(Style::default().fg(theme.muted)),
+                Rect {
+                    x: inner.x,
+                    y: output_start_y + idx as u16,
+                    width: inner.width,
+                    height: 1,
+                },
+            );
+        }
+    }
 
     keep_rect
 }

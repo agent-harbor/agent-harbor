@@ -1184,7 +1184,9 @@ impl TaskExecutionViewModel {
                         ArenaSide::Left => &mut arena.left.recent_output,
                         ArenaSide::Right => &mut arena.right.recent_output,
                     };
-                    push_trimmed(target, line, max_rows);
+                    // Strip ANSI escape sequences before storing: raw codes
+                    // appear as garbled text in ratatui Paragraph widgets.
+                    push_trimmed(target, sanitize_display_text(&line, None), max_rows);
                     self.needs_redraw = true;
                 }
             }
@@ -1244,6 +1246,21 @@ impl TaskExecutionViewModel {
                         && side_vm.stopped_at.is_some()
                     {
                         side_vm.stopped_at = None;
+                    }
+
+                    // Detect silent failure: agent reached Completed without
+                    // ever starting or producing output. This typically means
+                    // it failed during launch (e.g., missing credentials,
+                    // auth error). Remap to Failed so the user sees the problem.
+                    if side_vm.state == TaskState::Completed
+                        && side_vm.started_at.is_none()
+                        && side_vm.recent_output.is_empty()
+                    {
+                        side_vm.state = TaskState::Failed;
+                        side_vm.recent_output.push(format!(
+                            "Agent {} never responded — check credentials or configuration",
+                            side_vm.agent.display_name()
+                        ));
                     }
                 }
 
@@ -5333,7 +5350,10 @@ mod tests {
         assert_eq!(arena.right.outcome, ArenaOutcome::Loser);
         assert_eq!(arena.left.session_id.as_deref(), Some("session-left"));
         assert_eq!(arena.right.session_id.as_deref(), Some("session-right"));
-        assert!(arena.is_finalized(), "arena should be finalized after winner selection");
+        assert!(
+            arena.is_finalized(),
+            "arena should be finalized after winner selection"
+        );
     }
 
     /// After marking a winner in interactive mode, the loser's state continues
@@ -5436,6 +5456,198 @@ mod tests {
         );
 
         // Arena still persists.
-        assert!(card.arena.is_some(), "Arena should persist even after both sides complete");
+        assert!(
+            card.arena.is_some(),
+            "Arena should persist even after both sides complete"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Arena recent_output population & sanitization tests
+    // -----------------------------------------------------------------------
+
+    /// Log events should populate the correct arena side's `recent_output`
+    /// via `summarize_event_for_dashboard`.
+    #[test]
+    fn arena_recent_output_populated_from_log_events() {
+        let mut card = make_test_arena_card();
+        let settings = Settings::default();
+
+        card.process_task_event_for_session(
+            "session-left",
+            log_event("left side output"),
+            &settings,
+        );
+        card.process_task_event_for_session(
+            "session-right",
+            log_event("right side output"),
+            &settings,
+        );
+
+        let arena = card.arena.as_ref().unwrap();
+        assert!(
+            arena.left.recent_output.iter().any(|l| l.contains("left side output")),
+            "Left side should contain 'left side output', got: {:?}",
+            arena.left.recent_output,
+        );
+        assert!(
+            arena.right.recent_output.iter().any(|l| l.contains("right side output")),
+            "Right side should contain 'right side output', got: {:?}",
+            arena.right.recent_output,
+        );
+        // Cross-contamination check: left should NOT have right's output.
+        assert!(
+            !arena.left.recent_output.iter().any(|l| l.contains("right side output")),
+            "Left side should not contain right side output",
+        );
+    }
+
+    /// ANSI escape sequences should be stripped from arena `recent_output`
+    /// at storage time (via `sanitize_display_text`).
+    #[test]
+    fn arena_recent_output_is_sanitized() {
+        let mut card = make_test_arena_card();
+        let settings = Settings::default();
+
+        // Send a log event with ANSI color codes.
+        card.process_task_event_for_session(
+            "session-left",
+            SessionEvent::Log {
+                level: LogLevel::Info,
+                message: "\x1b[31mred text\x1b[0m normal".to_string(),
+                tool_execution_id: None,
+                ts: Utc::now(),
+            },
+            &settings,
+        );
+
+        let arena = card.arena.as_ref().unwrap();
+        for line in &arena.left.recent_output {
+            assert!(
+                !line.contains("\x1b["),
+                "Arena recent_output should not contain ANSI escapes, got: {:?}",
+                line,
+            );
+        }
+        // The text content should still be present.
+        assert!(
+            arena.left.recent_output.iter().any(|l| l.contains("red text")),
+            "Sanitized output should still contain the text content",
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Silent arena failure detection tests
+    // -----------------------------------------------------------------------
+
+    /// When a side goes directly to Completed without ever reaching Running
+    /// (started_at is None) and has no output, it should be remapped to Failed
+    /// with an explanatory message.
+    #[test]
+    fn arena_completed_remapped_to_failed_when_never_started() {
+        let mut card = make_test_arena_card();
+        let settings = Settings::default();
+
+        // Send Completed directly — no Running event first.
+        card.process_task_event_for_session(
+            "session-left",
+            status_event(TaskState::Completed),
+            &settings,
+        );
+
+        let arena = card.arena.as_ref().unwrap();
+        assert_eq!(
+            arena.left.state,
+            TaskState::Failed,
+            "Side that completed without starting should be remapped to Failed"
+        );
+        assert!(
+            arena.left.recent_output.iter().any(|l| l.contains("never responded")),
+            "Failed side should have an explanatory error message, got: {:?}",
+            arena.left.recent_output,
+        );
+    }
+
+    /// Normal completion (side reached Running first, so started_at is set)
+    /// should NOT be remapped to Failed.
+    #[test]
+    fn arena_completed_not_remapped_when_started() {
+        let mut card = make_test_arena_card();
+        let settings = Settings::default();
+
+        // Start normally, then complete.
+        card.process_task_event_for_session(
+            "session-left",
+            status_event(TaskState::Running),
+            &settings,
+        );
+        card.process_task_event_for_session(
+            "session-left",
+            status_event(TaskState::Completed),
+            &settings,
+        );
+
+        let arena = card.arena.as_ref().unwrap();
+        assert_eq!(
+            arena.left.state,
+            TaskState::Completed,
+            "Side that ran normally should stay Completed"
+        );
+    }
+
+    /// If a side has output but never reached Running (started_at is None),
+    /// it should stay Completed — the agent was working (maybe output arrived
+    /// before the Running status event).
+    #[test]
+    fn arena_completed_not_remapped_when_has_output() {
+        let mut card = make_test_arena_card();
+        let settings = Settings::default();
+
+        // Send some output before the Completed status.
+        card.process_task_event_for_session(
+            "session-left",
+            log_event("some agent output"),
+            &settings,
+        );
+        card.process_task_event_for_session(
+            "session-left",
+            status_event(TaskState::Completed),
+            &settings,
+        );
+
+        let arena = card.arena.as_ref().unwrap();
+        assert_eq!(
+            arena.left.state,
+            TaskState::Completed,
+            "Side with output should stay Completed even without started_at"
+        );
+    }
+
+    /// Same silent-failure detection should work in non-interactive arena mode:
+    /// Paused → Completed remap followed by never-started/no-output check → Failed.
+    #[test]
+    fn non_interactive_arena_completed_remapped_to_failed_when_never_started() {
+        let mut card = make_test_arena_card();
+        let settings = non_interactive_settings();
+
+        // In non-interactive mode, Paused is remapped to Completed. If the agent
+        // never actually started, this should further remap to Failed.
+        card.process_task_event_for_session(
+            "session-left",
+            status_event(TaskState::Paused),
+            &settings,
+        );
+
+        let arena = card.arena.as_ref().unwrap();
+        assert_eq!(
+            arena.left.state,
+            TaskState::Failed,
+            "Non-interactive Paused (→Completed) without start should become Failed"
+        );
+        assert!(
+            arena.left.recent_output.iter().any(|l| l.contains("never responded")),
+            "Failed side should have an error message, got: {:?}",
+            arena.left.recent_output,
+        );
     }
 }

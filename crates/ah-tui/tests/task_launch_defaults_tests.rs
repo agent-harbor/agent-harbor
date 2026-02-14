@@ -1508,10 +1508,7 @@ async fn non_interactive_arena_launch_sets_non_interactive_output_config() {
     let task_manager: Arc<dyn TaskManager> = Arc::new(CapturingLaunchTaskManager::new(launch_tx));
     let mut vm = build_view_model_with_task_manager(task_manager);
 
-    let repo = std::env::current_dir()
-        .expect("current_dir")
-        .to_string_lossy()
-        .to_string();
+    let repo = std::env::current_dir().expect("current_dir").to_string_lossy().to_string();
 
     // Two agents from different providers (required for arena mode).
     let primary = AgentChoice {
