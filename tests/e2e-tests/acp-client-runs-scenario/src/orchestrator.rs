@@ -50,6 +50,32 @@ use tokio::process::Command;
 use tokio::time::timeout;
 use tracing::{debug, info, warn};
 
+fn resolve_llm_api_proxy_bin() -> PathBuf {
+    if let Ok(bin) = std::env::var("LLM_API_PROXY_BIN") {
+        return PathBuf::from(bin);
+    }
+
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    if let Some(repo_root) = manifest_dir
+        .ancestors()
+        .find(|p| p.join("Justfile").exists())
+    {
+        // Prefer the workspace-built binary over whatever happens to be on PATH
+        // (other checkouts may have a different `target/debug/llm-api-proxy` earlier on PATH).
+        let debug_bin = repo_root.join("target").join("debug").join("llm-api-proxy");
+        if debug_bin.exists() {
+            return debug_bin;
+        }
+
+        let release_bin = repo_root.join("target").join("release").join("llm-api-proxy");
+        if release_bin.exists() {
+            return release_bin;
+        }
+    }
+
+    PathBuf::from("llm-api-proxy")
+}
+
 /// Default timeout for spawning processes (30 seconds)
 const DEFAULT_SPAWN_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -284,7 +310,9 @@ impl TestOrchestrator {
         }
 
         // Build the command
-        let mut cmd = Command::new("llm-api-proxy");
+        let llm_api_proxy_bin = resolve_llm_api_proxy_bin();
+        debug!("Using llm-api-proxy binary: {}", llm_api_proxy_bin.display());
+        let mut cmd = Command::new(llm_api_proxy_bin);
         cmd.arg("test-server")
             .arg("--port")
             .arg(port.to_string())
@@ -292,6 +320,20 @@ impl TestOrchestrator {
             .arg(scenario_file)
             .arg("--agent-type")
             .arg(agent_type_str);
+
+        // Avoid writing git-tracked fixtures during test runs. Developers can override this to
+        // a stable, checked-in path (or any other location) by setting LLM_API_PROXY_AGENT_REQUESTS_DIR.
+        if std::env::var_os("LLM_API_PROXY_AGENT_REQUESTS_DIR").is_none() {
+            let agent_requests_dir = self.working_dir.join(format!(
+                "llm-api-proxy-agent-requests-{}",
+                uuid::Uuid::new_v4()
+            ));
+            debug!(
+                "Setting LLM_API_PROXY_AGENT_REQUESTS_DIR={}",
+                agent_requests_dir.display()
+            );
+            cmd.env("LLM_API_PROXY_AGENT_REQUESTS_DIR", agent_requests_dir);
+        }
 
         // Add backend style if specified
         if let Some(style) = backend_style {

@@ -21,8 +21,8 @@ use crate::viewer::{
 use ah_core::task_manager_ipc::{BoxedIpcStream, IpcListener, connect as ipc_connect};
 use ah_core::task_manager_wire::TaskManagerMessage;
 use ah_recorder::{
-    AhrWriter, PtyEvent, PtyRecorder, PtyRecorderConfig, RecordingSession, TerminalState,
-    WriterConfig,
+    AhrWriter, InMemoryLineIndex, PtyEvent, PtyRecorder, PtyRecorderConfig, RecordingSession,
+    TerminalState, WriterConfig,
 };
 use ah_rest_api_contract::types::SessionEvent;
 use anyhow::{Context, Result};
@@ -736,10 +736,20 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
         display_cols, display_rows, outer_cols, outer_rows
     );
 
-    // Create PTY recorder configuration (PTY uses display area dimensions)
+    // In headless mode the agent's native TUI renders directly in the tmux pane,
+    // so the PTY and virtual terminal should match the full pane dimensions.
+    // In non-headless mode the session viewer wraps the output, so we subtract
+    // space for gutter and status bar (display_cols/display_rows).
+    let (pty_cols, pty_rows) = if args.headless {
+        (outer_cols, outer_rows)
+    } else {
+        (display_cols, display_rows)
+    };
+
+    // Create PTY recorder configuration
     let mut pty_config = PtyRecorderConfig {
-        cols: display_cols,
-        rows: display_rows,
+        cols: pty_cols,
+        rows: pty_rows,
         env_vars,
         ..Default::default()
     };
@@ -762,10 +772,11 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
 
     info!(
         path = ?out_file,
-        pty_cols = display_cols,
-        pty_rows = display_rows,
+        pty_cols,
+        pty_rows,
         terminal_cols = outer_cols,
         terminal_rows = outer_rows,
+        headless = args.headless,
         "Output configuration"
     );
 
@@ -927,15 +938,12 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
         }
     }
 
-    // Create recording terminal state for accurate snapshot positioning (if not headless)
-    // Use the display area dimensions (display_cols/display_rows account for gutter and UI elements)
-    let recording_terminal_state = if !args.headless {
-        Some(std::rc::Rc::new(std::cell::RefCell::new(
-            TerminalState::new_with_scrollback(display_rows, display_cols, 1_000_000),
-        )))
-    } else {
-        None
-    };
+    // Create recording terminal state for accurate snapshot positioning and frame capture.
+    // Always created (even in headless mode) so that TUI frame scrollback is captured
+    // and can be dumped to stdout on exit for scrollable dead panes.
+    let recording_terminal_state = std::rc::Rc::new(std::cell::RefCell::new(
+        TerminalState::new_with_scrollback(pty_rows, pty_cols, 1_000_000),
+    ));
     let mut activity_viewer_config: Option<ViewerConfig> = None;
 
     // Extract the PTY writer for direct use
@@ -951,21 +959,23 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
         child_killer,
         rx,
         writer,
-        recording_terminal_state.clone(),
+        Some(recording_terminal_state.clone()),
     );
     debug!("RecordingSession created");
 
     // Set up write_reply callback on TerminalState for DSR responses
-    if let Some(ref rts) = recording_terminal_state {
+    {
         let pty_writer_clone = session.pty_writer.clone();
-        rts.borrow_mut().set_write_reply(std::sync::Arc::new(move |bytes: &[u8]| {
-            if let Ok(mut writer_opt) = pty_writer_clone.lock() {
-                if let Some(ref mut writer) = *writer_opt {
-                    let _ = writer.write_all(bytes);
-                    let _ = writer.flush();
+        recording_terminal_state.borrow_mut().set_write_reply(std::sync::Arc::new(
+            move |bytes: &[u8]| {
+                if let Ok(mut writer_opt) = pty_writer_clone.lock() {
+                    if let Some(ref mut writer) = *writer_opt {
+                        let _ = writer.write_all(bytes);
+                        let _ = writer.flush();
+                    }
                 }
-            }
-        }));
+            },
+        ));
     }
 
     // Create local task manager only when a viewer will be rendered. Headless recordings
@@ -996,7 +1006,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
         activity_viewer_config = Some(viewer_config.clone());
 
         let view_model = build_session_viewer_view_model(
-            recording_terminal_state.clone().unwrap(),
+            recording_terminal_state.clone(),
             &viewer_config,
             Some(autocomplete_dependencies.clone()),
             &theme,
@@ -1611,17 +1621,35 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
         // the empty primary screen that LeaveAlternateScreen would restore.
         terminal::preserve_alternate_screen_on_cleanup();
         terminal::cleanup_terminal();
+    } else {
+        // In headless mode, the agent's native TUI rendered directly in the tmux
+        // pane. When the agent exits it sends LeaveAlternateScreen, restoring the
+        // (empty) primary screen. Dump captured TUI frames to stdout so the dead
+        // pane's primary screen fills with scrollable content.
+        //
+        // Only dump when frame_scrollback_line_count > 0 — line-oriented agents
+        // never trigger frame boundaries, so their output is already in tmux's
+        // native scrollback and doesn't need re-dumping.
+        let ts = recording_terminal_state.borrow();
+        let fs_count = ts.frame_scrollback_line_count();
+        if fs_count > 0 {
+            let total = ts.total_output_lines_in_memory();
+            let stdout = std::io::stdout();
+            let mut out = std::io::BufWriter::new(stdout.lock());
+            for i in 0..total {
+                let _ = writeln!(out, "{}", ts.line_content(InMemoryLineIndex(i)));
+            }
+            info!(
+                frame_scrollback_lines = fs_count,
+                total_lines = total,
+                "Dumped frame scrollback to stdout for scrollable dead pane"
+            );
+        }
     }
 
     // Optional Agent Activity UI playback after recording completes
     if args.agent_activity_ui && !args.headless {
-        let terminal_state = recording_terminal_state.unwrap_or_else(|| {
-            std::rc::Rc::new(std::cell::RefCell::new(TerminalState::new_with_scrollback(
-                display_rows,
-                display_cols,
-                1_000_000,
-            )))
-        });
+        let terminal_state = recording_terminal_state.clone();
         let viewer_config = activity_viewer_config.unwrap_or(ViewerConfig {
             terminal_cols: outer_cols,
             terminal_rows: outer_rows,
