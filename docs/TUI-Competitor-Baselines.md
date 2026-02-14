@@ -155,6 +155,7 @@ Harbor row from the same run setup**, not deltas vs `bench-tui`.
 | Date       | Tool         | Version                     | Duration (s) | RSS mean/max (MB) | CPU mean/max (%) | FDs max | Ctx switches/s | Notes                                                                        |
 | ---------- | ------------ | --------------------------- | -----------: | ----------------: | ---------------: | ------: | -------------: | ---------------------------------------------------------------------------- |
 | 2026-02-14 | Agent Harbor | git:9d3c37142               |           20 |       21.3 / 21.3 |          3.3 / 5 |      24 |             64 | tmux 160x40; `target/release/ah agent record --cols 160 --rows 40 sleep 600` |
+| 2026-02-14 | Agent Harbor | git:0cb187db9               |           20 |       29.1 / 29.1 |          0.3 / 1 |      24 |             59 | tmux 160x40; same scenario, with record-viewer redraw gating                 |
 | 2026-02-14 | Codex CLI    | codex-cli 0.64.0-alpha.5-ah |           20 |       21.7 / 21.7 |          0.0 / 0 |     N/A |              0 | tmux 160x40; `codex` launched idle (no input)                                |
 | 2026-02-14 | Claude Code  | 2.1.15                      |           20 |     262.0 / 309.6 |         1.1 / 21 |      26 |              3 | tmux 160x40; `claude` launched idle (no input)                               |
 

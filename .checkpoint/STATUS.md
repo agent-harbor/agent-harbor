@@ -65,15 +65,17 @@ Source of truth: `docs/TUI-Profiling-Results.md` (latest "Reprofile" section).
 
 Using `/proc` sampling for 20s @ 1Hz in a tmux pane at 160x40:
 
-- Agent Harbor (record viewer, release): RSS ~21.3 MB, CPU ~3.3% avg (5% max)
+- Agent Harbor (record viewer, release):
+  - Before redraw gating (git:9d3c37142): RSS ~21.3 MB, CPU ~3.3% avg (5% max)
+  - After redraw gating (git:0cb187db9): RSS ~29.1 MB, CPU ~0.3% avg (1% max)
 - Codex CLI (idle UI): RSS ~21.7 MB, CPU ~0.0% avg
 - Claude Code (idle UI): RSS ~262 MB mean (309.6 MB max), CPU ~1.1% avg (21% max)
 
 Notes:
 
 - Debug builds materially distort idle CPU. `target/debug/ah agent record ...` measured ~23.7% avg CPU idle.
-- Record mode currently redraws on a 16ms tick and always renders after select-loop wakeups
-  (`crates/ah-tui/src/record.rs`), which likely explains the idle CPU floor.
+- Record mode previously redrew on a 16ms tick and always rendered after select-loop wakeups
+  (`crates/ah-tui/src/record.rs`), which explained the idle CPU floor. Redraw gating now skips tick-only renders.
 
 ## Validation
 
@@ -92,10 +94,9 @@ Notes:
    - Implement tmux keypress->visible latency harness (p50/p95/p99) + idle-resume scenario (DS-147).
    - Run the same harness for Codex CLI + Claude Code; store deltas vs Agent Harbor.
    - Process metrics table now has initial idle CPU/RSS numbers; keypress->visible + idle-resume still pending.
-2. Reduce idle CPU in `ah agent record`:
-   - Avoid unconditional 60fps redraw in `crates/ah-tui/src/record.rs`; render only when dirty and/or on real
-     viewer animations.
-   - Re-measure `/proc` CPU/RSS and update `docs/TUI-Competitor-Baselines.md` deltas.
+2. Extend macro profiling to interaction cases:
+   - Measure keypress->visible latency in tmux (p50/p95/p99) for Agent Harbor, Codex CLI, and Claude Code.
+   - Measure idle-resume latency (DS-147 class) using the same harness and store deltas.
 3. If we still need micro improvements:
    - Use DHAT call stacks + targeted flame graphs to see if `ratatui::Buffer::diff` or text sanitization dominates.
 4. Add lightweight perf guardrails (non-flaky) once macro baselines exist:
