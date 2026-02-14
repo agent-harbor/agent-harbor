@@ -87,7 +87,7 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
-use tracing::{debug, trace};
+use tracing::{debug, trace, warn};
 use uuid;
 
 /// Type alias for repository data returned from async loading:
@@ -1824,56 +1824,57 @@ impl ViewModel {
                 .focus(focus)
                 .record(true); // Enable recording by default
 
-            // Add advanced launch options if provided
-            if let Some(options) = &advanced_options {
-                tracing::debug!(
-                    "TUI launch_task: Applying advanced options to builder: {:?}",
-                    options
-                );
-                // Convert string options to AgentOutputConfig
-                let is_non_interactive_arena =
-                    card_arena_mode_enabled && options.arena_non_interactive;
-                let output_config = ah_domain_types::AgentOutputConfig {
-                    output_format: options.output_format.parse().unwrap_or_default(),
-                    // Force native UI for non-interactive arena so agents produce visible
-                    // terminal output. ACP mode's JSON-RPC protocol handler generates no
-                    // display output, making agent panes invisible.
-                    agent_ui_style: if is_non_interactive_arena {
-                        ah_domain_types::AgentUiStyle::Native
-                    } else {
-                        options.agent_ui_style.parse().unwrap_or_default()
-                    },
-                    // Non-interactive if explicitly set, or if interactive mode is off,
-                    // or if arena non-interactive mode is active for an arena launch.
-                    non_interactive: options.non_interactive
-                        || !options.interactive_mode
-                        || is_non_interactive_arena,
-                };
+            // Always apply advanced launch options. Fall back to settings-derived
+            // defaults when the user never opened the settings modal (advanced_options
+            // is None). This ensures non-interactive arena config (Native UI, headless,
+            // non-interactive flag) is applied even without explicit user configuration.
+            let options = advanced_options
+                .unwrap_or_else(|| AdvancedLaunchOptions::from_settings(&self.settings));
+            tracing::debug!(
+                "TUI launch_task: Applying advanced options to builder: {:?}",
+                options
+            );
+            // Convert string options to AgentOutputConfig
+            let is_non_interactive_arena =
+                card_arena_mode_enabled && options.arena_non_interactive;
+            let output_config = ah_domain_types::AgentOutputConfig {
+                output_format: options.output_format.parse().unwrap_or_default(),
+                // Force native UI for non-interactive arena so agents produce visible
+                // terminal output. ACP mode's JSON-RPC protocol handler generates no
+                // display output, making agent panes invisible.
+                agent_ui_style: if is_non_interactive_arena {
+                    ah_domain_types::AgentUiStyle::Native
+                } else {
+                    options.agent_ui_style.parse().unwrap_or_default()
+                },
+                // Non-interactive if explicitly set, or if interactive mode is off,
+                // or if arena non-interactive mode is active for an arena launch.
+                non_interactive: options.non_interactive
+                    || !options.interactive_mode
+                    || is_non_interactive_arena,
+            };
 
-                builder = builder
-                    .sandbox_profile(options.sandbox_profile.clone())
-                    .fs_snapshots(options.fs_snapshots.clone())
-                    .devcontainer_path(options.devcontainer_path.clone())
-                    .allow_egress(options.allow_egress)
-                    .allow_containers(options.allow_containers)
-                    .allow_vms(options.allow_vms)
-                    .allow_web_search(options.allow_web_search)
-                    .interactive_mode(options.interactive_mode)
-                    .output_config(output_config)
-                    .record_output(options.record_output)
-                    .timeout(options.timeout.clone())
-                    .llm_provider(options.llm_provider.clone())
-                    .environment_variables(options.environment_variables.clone())
-                    .delivery_method(options.delivery_method.clone())
-                    .target_branch(options.target_branch.clone())
-                    .create_task_files(options.create_task_files)
-                    .create_metadata_commits(options.create_metadata_commits)
-                    .notifications(options.notifications)
-                    .labels(options.labels.clone())
-                    .fleet(options.fleet.clone());
-            } else {
-                tracing::debug!("TUI launch_task: No advanced options to apply");
-            }
+            builder = builder
+                .sandbox_profile(options.sandbox_profile.clone())
+                .fs_snapshots(options.fs_snapshots.clone())
+                .devcontainer_path(options.devcontainer_path.clone())
+                .allow_egress(options.allow_egress)
+                .allow_containers(options.allow_containers)
+                .allow_vms(options.allow_vms)
+                .allow_web_search(options.allow_web_search)
+                .interactive_mode(options.interactive_mode)
+                .output_config(output_config)
+                .record_output(options.record_output)
+                .timeout(options.timeout.clone())
+                .llm_provider(options.llm_provider.clone())
+                .environment_variables(options.environment_variables.clone())
+                .delivery_method(options.delivery_method.clone())
+                .target_branch(options.target_branch.clone())
+                .create_task_files(options.create_task_files)
+                .create_metadata_commits(options.create_metadata_commits)
+                .notifications(options.notifications)
+                .labels(options.labels.clone())
+                .fleet(options.fleet.clone());
 
             builder = builder.task_id(card.id.clone()); // Use the draft card's stable ID
 
@@ -1882,8 +1883,8 @@ impl ViewModel {
             // in the advanced options. Parse the string from AdvancedLaunchOptions into
             // the ah_fs_snapshots_traits::WorkingCopyMode enum.
             if card_arena_mode_enabled {
-                let user_ws_mode = advanced_options.as_ref().and_then(|opts| {
-                    let s = opts.working_copy_mode.trim().to_lowercase();
+                let user_ws_mode = {
+                    let s = options.working_copy_mode.trim().to_lowercase();
                     match s.as_str() {
                         "cowoverlay" | "cow_overlay" | "cow" => {
                             Some(ah_fs_snapshots_traits::WorkingCopyMode::CowOverlay)
@@ -1895,7 +1896,7 @@ impl ViewModel {
                         // "auto" or empty/default → None (use CowOverlay default)
                         _ => None,
                     }
-                });
+                };
                 let arena_ws_mode =
                     user_ws_mode.unwrap_or(ah_fs_snapshots_traits::WorkingCopyMode::CowOverlay);
                 builder = builder.arena_workspace_mode(arena_ws_mode);
@@ -1907,6 +1908,14 @@ impl ViewModel {
             if let Some(title) = crate::view_model::task_title::summarize_description(&description)
             {
                 builder = builder.title(title);
+            }
+
+            // Non-interactive arena agents run in headless mode so their native TUI
+            // (Claude Code spinner, Codex streaming text) renders directly in the tmux
+            // pane. Without headless, `record.rs` wraps output in a session viewer that
+            // hides live content behind a terminal widget indirection layer.
+            if is_non_interactive_arena {
+                builder = builder.headless(true);
             }
 
             let params = match builder.build() {
@@ -2481,6 +2490,12 @@ impl ViewModel {
     }
 
     fn focus_task_window(&mut self, task_id: &str) -> bool {
+        debug!(
+            task_id = %task_id,
+            session_ids = ?self.task_session_ids.get(task_id),
+            "focus_task_window: starting focus resolution"
+        );
+
         if std::env::var_os("TMUX").is_none() {
             self.status_bar.status_message = None;
             self.status_bar.error_message = Some(
@@ -2518,6 +2533,14 @@ impl ViewModel {
             *cursor = cursor.saturating_add(1);
             session_ids.get(idx).cloned()
         };
+
+        debug!(
+            task_id = %task_id,
+            ?focused_session_id,
+            should_zoom = %should_zoom,
+            session_count = session_ids.len(),
+            "focus_task_window: resolved focus parameters"
+        );
 
         let tmux_stdout = |args: &[&str]| -> Result<String, String> {
             let output = Self::tmux_command()
@@ -2687,6 +2710,12 @@ impl ViewModel {
         }
 
         if let Some((target_session, target_window)) = target {
+            debug!(
+                task_id = %task_id,
+                target_session = %target_session,
+                target_window = %target_window,
+                "focus_task_window: Tier 1 — found dedicated task window by name"
+            );
             if let Err(error) = switch_client_to_session(&target_session) {
                 self.status_bar.status_message = None;
                 self.status_bar.error_message = Some(format!(
@@ -2714,6 +2743,12 @@ impl ViewModel {
                     if let Some(desired_session_id) = focused_session_id.as_deref() {
                         match find_pane_for_session_in_window(&target_window, desired_session_id) {
                             Ok(Some(pane_id)) => {
+                                debug!(
+                                    task_id = %task_id,
+                                    pane_id = %pane_id,
+                                    desired_session_id = %desired_session_id,
+                                    "focus_task_window: Tier 1 — found specific pane in window"
+                                );
                                 let args = ["select-pane", "-t", pane_id.as_str()];
                                 if let Err(error) = tmux_ok(&args) {
                                     self.status_bar.error_message =
@@ -2722,7 +2757,14 @@ impl ViewModel {
                                     focused_pane = true;
                                 }
                             }
-                            Ok(None) => {}
+                            Ok(None) => {
+                                debug!(
+                                    task_id = %task_id,
+                                    desired_session_id = %desired_session_id,
+                                    target_window = %target_window,
+                                    "focus_task_window: Tier 1 — no pane matched desired session in window"
+                                );
+                            }
                             Err(error) => {
                                 self.status_bar.error_message =
                                     Some(format!("Failed to locate task panes in tmux: {}", error));
@@ -2780,6 +2822,12 @@ impl ViewModel {
                 }
             }
         }
+
+        debug!(
+            task_id = %task_id,
+            "focus_task_window: Tier 1 miss — no window named '{}', falling back to Tier 2 pane scan",
+            window_prefix
+        );
 
         let mut match_terms = Vec::new();
         match_terms.push(task_id.to_string());
@@ -2865,8 +2913,14 @@ impl ViewModel {
             }
         }
 
+        let is_preferred = preferred_target.is_some();
         let pane_target = preferred_target.or(fallback_target);
         let Some((window_target, pane_id)) = pane_target else {
+            warn!(
+                task_id = %task_id,
+                ?match_terms,
+                "focus_task_window: Tier 2 — no pane found matching task in any tmux session"
+            );
             self.status_bar.status_message = None;
             self.status_bar.error_message = Some(
                 "Task window/pane not found; if launched in split view, use tmux pane navigation"
@@ -2875,6 +2929,14 @@ impl ViewModel {
             self.needs_redraw = true;
             return true;
         };
+
+        debug!(
+            task_id = %task_id,
+            window_target = %window_target,
+            pane_id = %pane_id,
+            is_preferred = %is_preferred,
+            "focus_task_window: Tier 2 — found pane via tag/text scan"
+        );
 
         let target_session = window_target.split(':').next().unwrap_or("").trim().to_string();
         if let Err(error) = switch_client_to_session(&target_session) {
@@ -3823,7 +3885,7 @@ impl Default for AdvancedLaunchOptions {
             // Default to auto-detect for Node.js interpreter
             nodejs_interpreter: ah_domain_types::NodejsInterpreter::Auto,
             record_output: DEFAULT_RECORD_OUTPUT,
-            arena_non_interactive: false,
+            arena_non_interactive: true,
             timeout: "".to_string(),
             llm_provider: "".to_string(),
             environment_variables: vec![],
@@ -9742,13 +9804,15 @@ impl ViewModel {
         trace!("current modal_state: {:?}", self.modal_state);
         trace!("active_modal is_some: {}", self.active_modal.is_some());
 
-        // Load existing advanced options from the draft card, or use defaults
+        // Load existing advanced options from the draft card, or derive from
+        // settings. Using from_settings() ensures the modal reflects the actual
+        // defaults (e.g. arena_non_interactive: true) rather than the struct Default.
         let config = self
             .draft_cards
             .iter()
             .find(|card| card.id == draft_id)
             .and_then(|card| card.advanced_options.clone())
-            .unwrap_or_default();
+            .unwrap_or_else(|| AdvancedLaunchOptions::from_settings(&self.settings));
 
         let modal = ModalViewModel {
             title: "Advanced Launch Options".to_string(),
