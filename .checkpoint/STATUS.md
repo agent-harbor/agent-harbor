@@ -3,95 +3,80 @@
 ## Goal
 
 - Improve TUI dashboard performance baselines (allocs/bytes per diff frame, render timing, event-to-render latency).
-- Keep baselines reproducible and comparable; plan includes macro baseline harness and competitor comparisons (Codex CLI / Claude Code).
+- Add macro baselines for later comparisons vs Codex CLI / Claude Code (tmux capture-pane + /proc sampler).
 
 ## Current Branch / Commit
 
 - Branch: `tui-linux-dashboard-optimization`
-- Latest perf commit: `3a63d3c2b` (`perf(tui): remove title-box and draft-control alloc churn`)
+- Latest perf commit: `531c3ce84` (`perf(tui): draw task-card title into border without Block title allocs`)
 
 ## Findings (Biggest Bottlenecks)
 
-- Title-box and draft-card control rendering were still doing per-frame string construction
-  (`"─".repeat(..)` and control segment `String`s), contributing to the steady-state alloc baseline.
-- Remaining steady-state allocations (~30 allocs/frame at 160x40, 4 cards) are now likely dominated by
-  `tui_textarea` (non-empty draft rendering) and other ratatui widget construction; use DHAT call stacks
-  to attribute before further refactors.
-- For full-suite stability, tmux-backed tests can fail intermittently when many test binaries share a
-  single nextest tmux socket (handled earlier via per-process sockets).
+- Steady-state dashboard diff frames are now **13 allocs / 727 bytes** across all card-count and viewport configs
+  (0/1/4/8 cards, 4K, minimal).
+- Remaining steady-state allocations are no longer per-card; they are likely dominated by ratatui diff/terminal
+  plumbing. Use DHAT call stacks for attribution if we want to push toward 0 allocs/frame.
+- Microbenchmark responsiveness is now ~0.22-0.24 ms per key for `event_to_render`; next perf work should prioritize
+  macro baselines (tmux keypress->visible, idle-resume DS-147) and then CPU flame graphs if macro latency is still
+  high.
 
 ## Changes Implemented
 
-- Title boxes:
-  - Replace `"─".repeat(..)` with direct buffer writes (`draw_repeat_at`) to avoid per-frame allocations.
-- Draft-card control boxes:
-  - Render segment contents into `ViewCache::scratch_line_mut()` and write directly into the buffer.
-  - Keep widths/styles in fixed-size arrays to avoid per-frame Vec/String churn.
-  - Introduce `DraftCardVisibility` to keep call sites clean.
-- ViewCache plumbing:
-  - Thread `&mut ViewCache` through dashboard/session viewer/agent-session rendering loops so more render
-    paths can be allocation-free.
-- Render the dashboard filter bar + footer directly into the Ratatui buffer:
-  - Remove per-frame `Paragraph`/`Text`/`Line`/`Span` construction in these single-line regions.
-  - Use `Buffer::set_stringn` for text writes to preserve wide-grapheme continuation correctness.
-- Make key-display formatting allocation-free:
-  - `KeyMatcher` / `KeyBinding` `Display` impls write directly to the formatter (no `Vec/join`).
-  - Footer rendering uses `ViewCache::scratch_line` to format the first binding per shortcut.
-- Fix nextest tmux flake:
-  - Use a per-process `ah-test-guard-<pid>` socket when `TMUX_TEST_SOCKET` is unset under nextest.
-- Avoid `tui_textarea` render allocations for the empty draft placeholder state:
-  - If the textarea is empty and only the placeholder is visible, write the leading cursor-space and
-    placeholder text directly into the ratatui buffer (single-line fast path).
-- Cut draft-card control segment churn:
-  - Store static control segment labels without per-frame String allocations.
-  - Build repository/branch/model labels without `join` or `AgentChoice::display_name()` clones.
-- Remove per-frame truncation allocations in task cards (and arena panes):
-  - Truncate in the `ViewCache::scratch_line` buffer in-place (no `Cow::Owned` allocations).
-  - Render arena header/metrics via direct buffer writes and avoid `AgentChoice::display_name()` clones.
+- Profiling harness correctness:
+  - Reuse `HitTestRegistry` across frames in `alloc_count` + `dhat_profile` so "steady-state diff" matches the real
+    dashboard event loop.
+- Dashboard rendering:
+  - Avoid `Layout::split` Vec allocations in hot layout paths via manual `Rect` math.
+  - Draw compact task-card titles directly into the top border (avoid `Block::title` allocations) while preserving
+    card background styling.
+- Prior work on this branch (see commit history + `docs/TUI-Profiling-Results.md`):
+  - Extensive direct-buffer rendering of filter/footer/title/draft/task regions and ViewCache reuse to eliminate
+    per-frame String/Vec churn.
 
 Key files:
 
-- `crates/ah-tui/src/view/title_box.rs`
 - `crates/ah-tui/src/view/dashboard_view.rs`
-- `crates/ah-tui/src/view/draft_card.rs`
-- `crates/ah-tui/src/view/session_viewer.rs`
-- `crates/ah-tui/src/view/agent_session_view.rs`
-- `crates/ah-tui/src/viewer.rs`
-- `crates/ah-tui/src/record.rs`
+- `crates/ah-tui/src/bin/alloc_count.rs`
+- `crates/ah-tui/src/bin/dhat_profile.rs`
+- `docs/TUI-Profiling-Results.md`
+- `docs/TUI-Competitor-Baselines.md`
+- `docs/dashboard-performance-codex-plan.md`
+- `.checkpoint/STATUS.md`
+- `.checkpoint/MANIFEST.yml`
 
 ## Performance Results (Reprofile)
 
-Source of truth: `docs/TUI-Profiling-Results.md` ("Reprofile (ViewCache Control Boxes + Title Box)").
+Source of truth: `docs/TUI-Profiling-Results.md` ("Reprofile (Stable Profiling + Manual Layout + Direct Title Draw)").
 
-- `just profile-tui-alloc` steady-state diff (160x40, 4 cards): **30 allocs / 4,903 bytes**
-  - Previous baseline (in-place truncation): 43 allocs / 5,546 bytes
-- `just profile-tui-alloc` steady-state diff (160x40, empty): **20 allocs / 1,543 bytes**
-  - Previous baseline (in-place truncation): 33 allocs / 2,186 bytes
-- `just profile-tui-alloc` steady-state diff (80x24, 4 cards): **30 allocs / 4,903 bytes**
-  - Previous baseline (in-place truncation): 43 allocs / 5,546 bytes
-- `just bench-tui -- multi_frame_diff` (160x40): ~138 µs median (previous ~147 µs)
-- `just bench-tui -- event_to_render` char input: ~242 µs median (previous ~250 µs)
-- `just profile-tui-heap` DHAT total: 3,280,781 bytes / 6,545 blocks
-  - Previous baseline (in-place truncation): 3,341,379 bytes / 7,840 blocks
+- `just profile-tui-alloc` steady-state diff (160x40, 4 cards): **13 allocs / 727 bytes**
+  - Note: includes a profiling-harness fix (hit-testing registry reuse across frames), so older `profile-tui-alloc`
+    numbers from before that change are not directly comparable.
+- `just bench-tui -- multi_frame_diff` (160x40): ~136 µs median (previous ~138 µs)
+- `just bench-tui -- event_to_render` (160x40, 4 cards):
+  - Character input: ~241 µs median
+  - Tab focus cycling: ~220 µs median
+  - Scroll with 8 cards: ~235 µs median
+- `just profile-tui-heap` DHAT total: 2,782,056 bytes / 4,382 blocks
+  - Peak live: 1,240,298 bytes / 702 blocks
+  - End residual: 23,040 bytes / 65 blocks
 
 ## Validation
 
-- Commands run:
+- Commands run (post-rebase onto latest `origin/tui-linux-dashboard`):
   - `just lint-rust`
   - `just test-rust -E "package\\(ah-tui\\)"`
-  - `just test-rust`
-  - `prek run`
   - `just profile-tui-alloc`
   - `just bench-tui -- multi_frame_diff`
   - `just bench-tui -- event_to_render`
   - `just profile-tui-heap`
+  - `prek run`
 
 ## Next Steps
 
-1. Attribute the remaining ~30 allocs/frame in steady-state diff frames:
-   - Use `just profile-tui-heap` call stacks to identify the top allocating render paths.
-2. Add macro baseline harness runs and fill the committed tables; then capture competitor numbers:
-   Codex CLI / Claude Code (see `docs/dashboard-performance-codex-plan.md` and
-   `docs/TUI-Competitor-Baselines.md`).
-3. Investigate the `tui_textarea` render path when the draft is non-empty (still uses Paragraph/Text/Span).
-4. Generate a targeted flamegraph for `event_to_render/char_input` and optimize remaining CPU hotspots.
+1. Fill macro baseline tables and capture competitor numbers:
+   - Implement tmux keypress->visible latency harness (p50/p95/p99) + idle-resume scenario (DS-147).
+   - Run the same harness for Codex CLI + Claude Code; store deltas vs Agent Harbor.
+2. If we still need micro improvements:
+   - Use DHAT call stacks + targeted flame graphs to see if `ratatui::Buffer::diff` or text sanitization dominates.
+3. Add lightweight perf guardrails (non-flaky) once macro baselines exist:
+   - Fail only on significant regressions in allocs/bytes per diff frame and event-to-render medians.

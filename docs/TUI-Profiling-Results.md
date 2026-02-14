@@ -11,9 +11,63 @@ For methodology and how to reproduce, see [TUI-Profiling-Guide.md](TUI-Profiling
 For the research that motivated this work, see
 [TUI-Rendering-Optimization-Research.md](TUI-Rendering-Optimization-Research.md).
 
+## Reprofile (Stable Profiling + Manual Layout + Direct Title Draw) — 2026-02-14
+
+Rebased branch commit: `531c3ce84` (draw task-card title into border without Block title allocs).
+
+Note: this reprofile includes a profiling-harness fix (hit-testing registry reuse across frames), so
+`profile-tui-alloc` steady-state diff-frame numbers are **not directly comparable** to older sections
+from before that harness change.
+
+### Per-Frame Allocation Counts (Steady-State Diff Frames)
+
+From `just profile-tui-alloc`:
+
+<!-- markdownlint-disable MD060 -->
+
+| Config                   | Allocs |  Bytes |
+| ------------------------ | -----: | -----: |
+| Empty (0 cards), 160x40  |     13 | 0.7 KB |
+| 1 card, 160x40           |     13 | 0.7 KB |
+| 4 cards, 160x40          |     13 | 0.7 KB |
+| 8 cards, 160x40          |     13 | 0.7 KB |
+| 4 cards, 188x45 (4K)     |     13 | 0.7 KB |
+| 4 cards, 80x24 (minimal) |     13 | 0.7 KB |
+
+<!-- markdownlint-enable MD060 -->
+
+### Responsiveness (Event-to-Render Latency)
+
+From `just bench-tui -- event_to_render` at 160x40 with 4 cards:
+
+| Action              |             Median |
+| ------------------- | -----------------: |
+| Character input     | 241.0 µs (0.24 ms) |
+| Tab focus cycling   | 219.7 µs (0.22 ms) |
+| Scroll with 8 cards | 235.2 µs (0.24 ms) |
+
+### DHAT Summary (100 Frames, 160x40, 4 Cards)
+
+From `just profile-tui-heap`:
+
+- Total: 2,782,056 bytes in 4,382 blocks
+- Peak live: 1,240,298 bytes in 702 blocks
+- End residual: 23,040 bytes in 65 blocks
+
+### Differential Rendering (Frame 2+)
+
+From `just bench-tui -- multi_frame_diff` with 4 cards and 3 activity entries:
+
+| Viewport | Diff Frame (Median) |
+| -------- | ------------------: |
+| 80x24    |               52 µs |
+| 120x32   |               88 µs |
+| 160x40   |              136 µs |
+| 188x45   |              170 µs |
+
 ## Reprofile (ViewCache Control Boxes + Title Box) — 2026-02-14
 
-Rebased branch commit: `3a63d3c2b` (remove title-box and draft-control alloc churn).
+Rebased branch commit: `a91d1b805` (remove title-box and draft-control alloc churn).
 
 ### Per-Frame Allocation Counts (Steady-State Diff Frames)
 

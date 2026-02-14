@@ -5,8 +5,8 @@ checkpoint:
   date: '2026-02-14'
   repo: 'agent-harbor-4'
   branch: 'tui-linux-dashboard-optimization'
-  focus: 'tui-dashboard-performance-baselines-viewcache-control-boxes'
-  commit: '3a63d3c2b'
+  focus: 'tui-dashboard-performance-baselines-stable-profiling-direct-title-draw'
+  commit: '531c3ce84'
 
 commands:
   reproduce:
@@ -27,6 +27,10 @@ artifacts:
     why: 'Macro + competitor baseline definitions for Codex CLI / Claude Code comparisons (tmux/terminal IO + /proc metrics).'
   - path: 'docs/dashboard-performance-codex-plan.md'
     why: 'Perf plan including macro baselines + competitor comparison approach (Codex CLI / Claude Code).'
+  - path: 'crates/ah-tui/src/bin/alloc_count.rs'
+    why: 'Allocation counter harness: reuse HitTestRegistry across frames so steady-state diff numbers match the real dashboard loop.'
+  - path: 'crates/ah-tui/src/bin/dhat_profile.rs'
+    why: 'DHAT harness: reuse HitTestRegistry across frames for accurate allocation attribution on steady-state diffs.'
   - path: 'crates/ah-tui/src/view/title_box.rs'
     why: 'Title box rendering: avoid per-frame allocations by direct buffer writes for border repeats.'
   - path: 'crates/ah-tui/src/view/draft_card.rs'
@@ -42,7 +46,7 @@ artifacts:
   - path: 'crates/ah-tui/src/settings.rs'
     why: 'Allocation-free key-display formatting (KeyMatcher/KeyBinding Display impls).'
   - path: 'crates/ah-tui/src/view/dashboard_view.rs'
-    why: 'Dashboard rendering: allocation-free truncation (no per-frame `Cow::Owned` ellipsis strings) + other direct buffer writes.'
+    why: 'Dashboard rendering: manual layout (no `Layout::split` Vec churn) + allocation-free truncation + direct title draw + other direct buffer writes.'
   - path: 'crates/ah-tui/src/view/mod.rs'
     why: 'ViewCache scratch buffer used to avoid per-frame heap allocations during rendering.'
   - path: 'crates/ah-tui/src/view_model/agents_selector_model.rs'
@@ -60,3 +64,5 @@ artifacts:
 
 known_caveats:
   - 'alloc_count cold-start (frame 0) numbers are not comparable across configs because scenarios run sequentially in-process.'
+  - 'profile-tui-alloc steady-state diff frames (frame 1+) are the KPI; cold-start numbers are noisy and should not be used for goals/comparisons.'
+  - 'The profiling harness reuses the hit-testing registry across frames; older results from before this harness change are not directly comparable.'
