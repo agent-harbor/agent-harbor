@@ -302,7 +302,7 @@ impl Default for AgentSettingsTabState {
             agent_ui_style: DEFAULT_AGENT_UI_STYLE_STR.to_string(),
             allow_network: DEFAULT_ALLOW_NETWORK,
             record_sessions: DEFAULT_RECORD_OUTPUT,
-            arena_non_interactive: false,
+            arena_non_interactive: true,
             mcp_config_path: None,
             mcp_config_path_editing: false,
             mcp_config_path_buffer: String::new(),
