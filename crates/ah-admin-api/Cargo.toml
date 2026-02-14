@@ -1,0 +1,92 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-admin-api"
+description = "Agent Harbor Admin Dashboard Backend API"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "ah-admin-api"
+path = "src/main.rs"
+
+[lib]
+name = "ah_admin_api"
+path = "src/lib.rs"
+
+[dependencies]
+# Axum web framework
+axum = { version = "0.7", features = [
+  "macros",
+  "tokio",
+  "http2",
+  "matched-path",
+] }
+tower = "0.5"
+
+# Async runtime
+tokio = { workspace = true }
+
+# Serialization
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+# Error handling
+anyhow = { workspace = true }
+thiserror = { workspace = true }
+
+# Logging and tracing
+tracing = { workspace = true }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# CLI argument parsing
+clap = { version = "4", features = ["derive", "env"] }
+
+# Database
+ah-local-db = { workspace = true }
+
+# API contracts
+ah-domain-types = { workspace = true }
+
+# OpenAPI
+utoipa = { version = "4.2", features = ["axum_extras", "chrono", "uuid"] }
+utoipa-swagger-ui = { version = "7.1", features = ["axum"] }
+
+# Password hashing (argon2 for API key storage)
+argon2 = { version = "0.5", features = ["std"] }
+
+# Secure random number generation (for API key generation)
+rand = "0.8"
+
+# UUID generation
+uuid = { workspace = true }
+
+# Time handling
+chrono = { workspace = true }
+
+# Validation
+validator = { workspace = true }
+
+# HTTP status codes
+http = "1.1"
+
+# Hex encoding for API keys
+hex = "0.4"
+
+# Regex for validation
+lazy_static = "1.5"
+regex = "1.10"
+
+# SQL database
+sqlx = { version = "0.8", features = ["runtime-tokio", "sqlite", "postgres"] }
+
+[dev-dependencies]
+http-body-util = "0.1"
+hyper = "1.5"
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
+tower = { version = "0.5", features = ["util"] }

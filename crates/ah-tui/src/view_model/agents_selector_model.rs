@@ -59,7 +59,7 @@ use crate::settings::{KeyboardOperation, KeyboardShortcut};
 use crate::view_model::autocomplete::{AutocompleteAcceptance, InlineAutocomplete};
 use crate::view_model::input::{InputMinorMode, minor_modes};
 use crate::view_model::task_entry::{
-    CardFocusElement, DRAFT_TEXT_EDITING_MODE, KeyboardOperationResult,
+    CardFocusElement, DRAFT_TEXT_EDITING_MODE, KeyboardOperationResult, SubmissionState,
 };
 use crate::view_model::{
     AgentActivityRow, ButtonStyle, ButtonViewModel, DraftSaveState, FilterControl, ModalState,
@@ -91,6 +91,16 @@ use tokio::sync::oneshot;
 use tracing::{debug, trace, warn};
 use uuid;
 
+/// Type alias for repository data returned from async loading:
+/// A tuple of (display names, display-to-info mapping where info = (actual_name, id), raw repos).
+/// The display string is used in the modal, while actual_name is the real repo path/name.
+/// The raw repositories are used for the specialized RepositorySelectorViewModel.
+type RepositoryLoadResult = (
+    Vec<String>,
+    std::collections::HashMap<String, (String, String)>,
+    Vec<ah_domain_types::Repository>,
+);
+
 const ESC_CONFIRMATION_MESSAGE: &str = "Press Esc again to quit";
 const REPOSITORY_PATH_HINT_MESSAGE: &str = "Tip: type any directory path and press Enter to use it";
 const AUTO_SAVE_DEBOUNCE: Duration = Duration::from_millis(500);
@@ -99,6 +109,7 @@ const TMUX_SHARED_TASKS_WINDOW_TITLE: &str = "ah-tasks";
 const TMUX_TASK_WINDOW_PREFIX: &str = "ah-task-";
 // Column width for labels in the Task Info modal so that values line up
 // in a visually distinct value column.
+#[allow(dead_code)] // Reserved for upcoming Task Info modal rendering
 const TASK_INFO_LABEL_WIDTH: usize = 18;
 const BRANCH_MODAL_TEMPORARILY_DISABLED: bool = false;
 const ADVANCED_OPTIONS_MODAL_TEMPORARILY_DISABLED: bool = false;
@@ -223,6 +234,9 @@ static SETTINGS_FIELD_EDITING_MODE: InputMinorMode = InputMinorMode::new(&[
 
 // Minor mode for general dashboard navigation (global navigation between cards and UI elements)
 static DASHBOARD_NAVIGATION_MODE: InputMinorMode = InputMinorMode::new(&[
+    // Global shortcuts
+    KeyboardOperation::OpenRepositorySwitcher,
+    KeyboardOperation::OpenBranchSwitcher,
     KeyboardOperation::MoveToNextLine,
     KeyboardOperation::MoveToPreviousLine,
     KeyboardOperation::MoveToNextField,
@@ -551,7 +565,13 @@ impl ViewModel {
     fn update_search_modal_filtered_options(&mut self, modal: &mut ModalViewModel) {
         let all_options: &[String] = match self.modal_state {
             ModalState::RepositorySearch => &self.available_repositories,
-            ModalState::BranchSearch => &self.available_branches,
+            ModalState::BranchSearch => {
+                // Extract branch names from rich branch data for legacy modal interface
+                self.branch_names_cache.get_or_insert_with(|| {
+                    self.available_branches.iter().map(|b| b.name.clone()).collect()
+                });
+                self.branch_names_cache.as_ref().unwrap()
+            }
             ModalState::ModelSearch => {
                 // For model search, we need to convert ModelInfo to display names
                 self.model_display_names_cache.get_or_insert_with(|| {
@@ -614,11 +634,16 @@ impl ViewModel {
             return false;
         }
 
+        // Extract branch names from rich branch data for the legacy modal interface
+        let branch_names = self.branch_names_cache.get_or_insert_with(|| {
+            self.available_branches.iter().map(|b| b.name.clone()).collect()
+        });
+
         refresh_search_modal_filtered_options(
             self.modal_state,
             modal,
             &self.available_repositories,
-            &self.available_branches,
+            branch_names,
             selected_repository.as_deref(),
             selected_branch.as_deref(),
         );
@@ -738,6 +763,73 @@ impl ViewModel {
     fn handle_modal_navigation(&mut self, direction: NavigationDirection) -> bool {
         if self.modal_state == ModalState::None {
             return false;
+        }
+
+        // Handle navigation for the specialized RepositorySelectorViewModel
+        if self.modal_state == ModalState::RepositorySearch {
+            if let Some(repo_selector) = self.repository_selector.as_mut() {
+                let count = repo_selector.filtered_repositories.len();
+                if count == 0 {
+                    return false;
+                }
+                match direction {
+                    NavigationDirection::Next => {
+                        repo_selector.selected_index = (repo_selector.selected_index + 1) % count;
+                    }
+                    NavigationDirection::Previous => {
+                        if repo_selector.selected_index == 0 {
+                            repo_selector.selected_index = count - 1;
+                        } else {
+                            repo_selector.selected_index -= 1;
+                        }
+                    }
+                }
+                // Update is_selected flag on display items
+                for (idx, item) in repo_selector.filtered_repositories.iter_mut().enumerate() {
+                    item.is_selected = idx == repo_selector.selected_index;
+                }
+
+                // Sync the selected_index to active_modal for backwards compatibility
+                // with tests and other code that checks active_modal.selected_index
+                if let Some(modal) = self.active_modal.as_mut() {
+                    modal.selected_index = repo_selector.selected_index;
+                }
+
+                self.needs_redraw = true;
+                return true;
+            }
+        }
+
+        // Handle navigation for the specialized BranchSelectorViewModel
+        if self.modal_state == ModalState::BranchSearch {
+            if let Some(branch_selector) = self.branch_selector.as_mut() {
+                let count = branch_selector.filtered_branches.len();
+                if count == 0 {
+                    return false;
+                }
+                match direction {
+                    NavigationDirection::Next => {
+                        branch_selector.selected_index =
+                            (branch_selector.selected_index + 1) % count;
+                    }
+                    NavigationDirection::Previous => {
+                        if branch_selector.selected_index == 0 {
+                            branch_selector.selected_index = count - 1;
+                        } else {
+                            branch_selector.selected_index -= 1;
+                        }
+                    }
+                }
+
+                // Sync the selected_index to active_modal for backwards compatibility
+                // with tests and other code that checks active_modal.selected_index
+                if let Some(modal) = self.active_modal.as_mut() {
+                    modal.selected_index = branch_selector.selected_index;
+                }
+
+                self.needs_redraw = true;
+                return true;
+            }
         }
 
         let Some(modal) = self.active_modal.as_mut() else {
@@ -1037,7 +1129,13 @@ impl ViewModel {
                 // Get all available options based on modal state
                 let all_options: &[String] = match self.modal_state {
                     ModalState::RepositorySearch => &self.available_repositories,
-                    ModalState::BranchSearch => &self.available_branches,
+                    ModalState::BranchSearch => {
+                        // Extract branch names from rich branch data for legacy modal interface
+                        self.branch_names_cache.get_or_insert_with(|| {
+                            self.available_branches.iter().map(|b| b.name.clone()).collect()
+                        });
+                        self.branch_names_cache.as_ref().unwrap()
+                    }
                     ModalState::ModelSearch => {
                         // For model search, we need to convert ModelInfo to display names
                         // This is a temporary allocation - in the future we might want to cache this
@@ -1196,6 +1294,42 @@ impl ViewModel {
 
     /// Handle character input in focused text areas
     pub fn handle_char_input(&mut self, ch: char) -> bool {
+        // Handle specialized RepositorySelectorViewModel input
+        if self.modal_state == ModalState::RepositorySearch {
+            if let Some(repo_selector) = self.repository_selector.as_mut() {
+                // Build new query with the typed character
+                let new_query = format!("{}{}", repo_selector.search_query, ch);
+                repo_selector.set_search_query(&new_query);
+
+                // Sync the search query to active_modal.input_value for backwards compatibility
+                // with tests and other code that checks active_modal.input_value
+                if let Some(modal) = self.active_modal.as_mut() {
+                    modal.input_value = new_query;
+                }
+
+                self.needs_redraw = true;
+                return true;
+            }
+        }
+
+        // Handle specialized BranchSelectorViewModel input
+        if self.modal_state == ModalState::BranchSearch {
+            if let Some(branch_selector) = self.branch_selector.as_mut() {
+                // Build new query with the typed character
+                let new_query = format!("{}{}", branch_selector.search_query, ch);
+                branch_selector.set_search_query(&new_query);
+
+                // Sync the search query to active_modal.input_value for backwards compatibility
+                // with tests and other code that checks active_modal.input_value
+                if let Some(modal) = self.active_modal.as_mut() {
+                    modal.input_value = new_query;
+                }
+
+                self.needs_redraw = true;
+                return true;
+            }
+        }
+
         // Handle modal input when a modal is active
         if let Some(ref mut modal) = self.active_modal.as_mut() {
             match &modal.modal_type {
@@ -1340,6 +1474,48 @@ impl ViewModel {
 
     /// Handle backspace in focused text areas and modals
     pub fn handle_backspace(&mut self) -> bool {
+        // Handle backspace for the specialized RepositorySelectorViewModel
+        if self.modal_state == ModalState::RepositorySearch {
+            if let Some(repo_selector) = self.repository_selector.as_mut() {
+                if !repo_selector.search_query.is_empty() {
+                    // Remove the last character from the search query
+                    let mut new_query = repo_selector.search_query.clone();
+                    new_query.pop();
+                    repo_selector.set_search_query(&new_query);
+
+                    // Sync the search query to active_modal.input_value for backwards compatibility
+                    // with tests and other code that checks active_modal.input_value
+                    if let Some(modal) = self.active_modal.as_mut() {
+                        modal.input_value = new_query;
+                    }
+
+                    self.needs_redraw = true;
+                    return true;
+                }
+            }
+        }
+
+        // Handle backspace for the specialized BranchSelectorViewModel
+        if self.modal_state == ModalState::BranchSearch {
+            if let Some(branch_selector) = self.branch_selector.as_mut() {
+                if !branch_selector.search_query.is_empty() {
+                    // Remove the last character from the search query
+                    let mut new_query = branch_selector.search_query.clone();
+                    new_query.pop();
+                    branch_selector.set_search_query(&new_query);
+
+                    // Sync the search query to active_modal.input_value for backwards compatibility
+                    // with tests and other code that checks active_modal.input_value
+                    if let Some(modal) = self.active_modal.as_mut() {
+                        modal.input_value = new_query;
+                    }
+
+                    self.needs_redraw = true;
+                    return true;
+                }
+            }
+        }
+
         // Handle modal backspace when a modal is active
         if let Some(ref mut modal) = self.active_modal {
             match &modal.modal_type {
@@ -1487,6 +1663,7 @@ impl ViewModel {
                         );
                     }
                     CardFocusElement::RepositorySelector => {
+                        self.refresh_repositories();
                         self.open_modal(ModalState::RepositorySearch);
                         return true;
                     }
@@ -1631,7 +1808,19 @@ impl ViewModel {
                     branch: card_branch.clone(),
                 }
             });
-            let working_copy_mode = working_copy_mode.unwrap_or(ah_core::WorkingCopyMode::InPlace);
+
+            // Parse working_copy_mode from advanced options or use safe default
+            let working_copy_mode = if let Some(options) = &advanced_options {
+                match options.working_copy_mode.as_str() {
+                    "in-place" => ah_core::WorkingCopyMode::InPlace,
+                    "cow-overlay" => ah_core::WorkingCopyMode::CowOverlay,
+                    "worktree" => ah_core::WorkingCopyMode::Worktree,
+                    _ => ah_core::WorkingCopyMode::Auto, // Default to auto for unknown values
+                }
+            } else {
+                working_copy_mode.unwrap_or(ah_core::WorkingCopyMode::Auto) // Safe default
+            };
+
             let mut builder = ah_core::task_manager::TaskLaunchParams::builder()
                 .starting_point(starting_point)
                 .working_copy_mode(working_copy_mode)
@@ -1758,6 +1947,7 @@ impl ViewModel {
                 timestamp: chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string(),
                 activity: vec![],
                 delivery_status: vec![],
+                working_dir: None, // Will be set when workspace is prepared
             };
 
             // Default mapping: assume `task_id == session_id` until launch completes.
@@ -1825,7 +2015,9 @@ impl ViewModel {
 
                 tokio::spawn(async move {
                     match task_manager_for_events.launch_task(params).await {
-                        ah_core::task_manager::TaskLaunchResult::Success { session_ids } => {
+                        ah_core::task_manager::TaskLaunchResult::Success {
+                            session_ids, ..
+                        } => {
                             debug!("Task launched successfully: {:?}", session_ids);
                             if let Ok(mut task_card) = task_card_for_events.lock() {
                                 task_card.set_arena_session_ids(&session_ids);
@@ -2005,6 +2197,7 @@ impl ViewModel {
                     branch: card_branch,
                     selected_agents: card_agents_for_draft, // Keep the same user-selected models
                     created_at: chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+                    repository_id: None, // Will be set when a repository is selected from catalog
                 };
                 let mut new_card = create_draft_card_from_task(
                     empty_draft_task,
@@ -3203,31 +3396,95 @@ impl ViewModel {
             ModalType::Search { .. } => match self.modal_state {
                 ModalState::RepositorySearch => {
                     // Apply selected repository to the current draft card
+                    // Track if we need to load branches for a new repo (determined inside card borrow)
+                    let mut new_repo_for_branch_load: Option<String> = None;
+
                     if let DashboardFocusState::DraftTask(idx) = self.focus_element {
                         let mut repo_changed = false;
-                        let selected_repo = selected_option;
+                        let selected_repo = selected_option.clone();
                         if let Some(card) = self.draft_cards.get_mut(idx) {
-                            if card.repository != selected_repo {
-                                card.repository = selected_repo.clone();
-                                repo_changed = true;
-                            }
+                            // Look up the repository info from our mapping
+                            // The mapping stores (path, id) for each display string
+                            // We use the path (not display name) because task manager requires a valid filesystem path
+                            let new_repo_path = if let Some((path, id)) =
+                                self.repository_display_to_info.get(&selected_option)
+                            {
+                                if card.repository != *path {
+                                    repo_changed = true;
+                                }
+                                card.repository = path.clone();
+                                card.repository_id = Some(id.clone());
+                                Some(path.clone())
+                            } else {
+                                // Fallback: use display string as-is (shouldn't happen normally)
+                                if card.repository != selected_option {
+                                    repo_changed = true;
+                                }
+                                card.repository = selected_option.clone();
+                                card.repository_id = None;
+                                Some(selected_option)
+                            };
+                            // Clear the missing flag since user just selected a valid repo
+                            card.repository_catalog_missing = false;
+
+                            // Reset branch to placeholder - branch loading will be triggered after
+                            // the card borrow is dropped to satisfy the borrow checker.
+                            card.branch = "-".to_string();
+                            card.branch_icon = crate::view_model::BranchIcon::default();
+                            card.branch_state = crate::view_model::BranchState::default();
+                            card.branch_ahead_behind = None;
+                            card.branch_missing = false;
+
                             card.focus_element = CardFocusElement::TaskDescription;
+
+                            // Store the repo path for branch loading after we drop the card borrow
+                            new_repo_for_branch_load = new_repo_path;
                         }
                         if repo_changed {
                             self.mark_draft_dirty(idx);
                             self.request_branches_for_repository(selected_repo);
                         }
                     }
+
+                    // Trigger branch loading for the new repository (outside the card borrow scope)
+                    if let Some(repo_path) = new_repo_for_branch_load {
+                        self.request_branch_loading(&repo_path);
+                    }
                 }
                 ModalState::BranchSearch => {
                     // Apply selected branch to the current draft card
+                    // Phase 4.5.7: Also update branch metadata (icon, state, ahead/behind)
                     if let DashboardFocusState::DraftTask(idx) = self.focus_element {
                         let mut branch_changed = false;
                         if let Some(card) = self.draft_cards.get_mut(idx) {
                             if card.branch != selected_option {
-                                card.branch = selected_option;
                                 branch_changed = true;
                             }
+                            card.branch = selected_option.clone();
+
+                            // Update branch metadata from the branch selector if available
+                            if let Some(ref branch_selector) = self.branch_selector {
+                                if let Some(branch_item) = branch_selector
+                                    .filtered_branches
+                                    .iter()
+                                    .find(|b| b.name == selected_option)
+                                {
+                                    // Copy metadata from the selected branch item
+                                    card.branch_icon = branch_item.icon;
+                                    card.branch_state = branch_item.state;
+                                    card.branch_ahead_behind = branch_item.ahead_behind.clone();
+                                    card.branch_missing = false;
+                                    // Note: working_tree_dirty is not part of branch info,
+                                    // it would need to be fetched separately from repo status
+                                }
+                            } else {
+                                // Reset to defaults if no branch selector available
+                                card.branch_icon = crate::view_model::BranchIcon::default();
+                                card.branch_state = crate::view_model::BranchState::default();
+                                card.branch_ahead_behind = None;
+                                card.branch_missing = false;
+                            }
+
                             card.focus_element = CardFocusElement::TaskDescription;
                         }
                         if branch_changed {
@@ -3483,6 +3740,7 @@ impl ViewModel {
             branch,
             selected_agents: models,
             created_at: chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+            repository_id: None, // Will be set when a repository is selected from catalog
         };
 
         create_draft_card_from_task(
@@ -3545,6 +3803,8 @@ pub enum MouseAction {
     ModalApplyChanges,
     ModalCancelChanges,
     LaunchOptionsSelectAction(usize),
+    /// Open the branch creation dialog from the branch selector modal
+    CreateNewBranch,
     // Settings Dialog actions
     SettingsSelectTab(usize),
     SettingsSelectField(usize),
@@ -3686,6 +3946,8 @@ pub enum LaunchOptionsColumn {
 pub struct AdvancedLaunchOptions {
     // Sandbox & Environment
     pub sandbox_profile: String,
+    /// Working copy mode: "auto" (isolated workspace), "worktree" (git worktree),
+    /// "cow-overlay" (copy-on-write), "in-place" (⚠️ NOT isolated - modifies current workspace)
     pub working_copy_mode: String,
     pub fs_snapshots: String,
     pub devcontainer_path: String,
@@ -3702,6 +3964,12 @@ pub struct AdvancedLaunchOptions {
     pub output_format: String,
     /// Agent UI style: "native" or "ah"
     pub agent_ui_style: String,
+    /// Task executor engine: "native" or "agent-harbor"
+    /// Controls whether the agent runs directly or through Agent Harbor's orchestrated loop driver
+    pub task_executor: ah_domain_types::TaskExecutorEngine,
+    /// Node.js interpreter for the loop driver (only relevant when task_executor is "agent-harbor")
+    /// Values: "auto", "electron", or a custom path
+    pub nodejs_interpreter: ah_domain_types::NodejsInterpreter,
     pub record_output: bool,
     /// Non-interactive arena mode: both sides run to completion, no reprompting,
     /// picking a winner does not kill the loser or collapse the arena.
@@ -3724,8 +3992,8 @@ impl Default for AdvancedLaunchOptions {
     fn default() -> Self {
         Self {
             sandbox_profile: "disabled".to_string(),
-            working_copy_mode: "auto".to_string(),
-            fs_snapshots: "auto".to_string(),
+            working_copy_mode: "in-place".to_string(), // In-place mode modifies current workspace directly
+            fs_snapshots: "disable".to_string(),
             devcontainer_path: "".to_string(),
             allow_egress: DEFAULT_ALLOW_NETWORK,
             allow_containers: false,
@@ -3738,6 +4006,10 @@ impl Default for AdvancedLaunchOptions {
             // Default to native agent UI style (agents run with their native TUI)
             output_format: DEFAULT_OUTPUT_FORMAT_STR.to_string(),
             agent_ui_style: DEFAULT_AGENT_UI_STYLE_STR.to_string(),
+            // Default to native task executor for TUI (direct agent execution)
+            task_executor: ah_domain_types::TaskExecutorEngine::Native,
+            // Default to auto-detect for Node.js interpreter
+            nodejs_interpreter: ah_domain_types::NodejsInterpreter::Auto,
             record_output: DEFAULT_RECORD_OUTPUT,
             arena_non_interactive: true,
             timeout: "".to_string(),
@@ -3874,6 +4146,18 @@ pub struct ViewModel {
     // Modals
     pub active_modal: Option<ModalViewModel>,
 
+    /// Repository selector view model - used for the specialized repository selector UI.
+    /// This is populated when the RepositorySearch modal is opened.
+    pub repository_selector: Option<crate::view_model::RepositorySelectorViewModel>,
+
+    /// Branch selector view model - used for the specialized branch selector UI.
+    /// This is populated when the BranchSearch modal is opened.
+    pub branch_selector: Option<crate::view_model::BranchSelectorViewModel>,
+
+    /// Branch creation view model - used for the branch creation dialog.
+    /// This is populated when the BranchCreation modal is opened from the branch selector.
+    pub branch_creation: Option<crate::view_model::BranchCreationViewModel>,
+
     // Settings Dialog State
     pub settings_dialog: Option<crate::view_model::settings_dialog::SettingsDialogState>,
 
@@ -3948,7 +4232,15 @@ pub struct ViewModel {
 
     // Domain state - available options
     pub available_repositories: Vec<String>,
-    pub available_branches: Vec<String>,
+    /// Raw repository data loaded from the enumerator.
+    /// Used to populate the RepositorySelectorViewModel with full repository metadata.
+    pub raw_repositories: Vec<ah_domain_types::Repository>,
+    /// Maps repository display string to (actual_name, id) for setting repository fields on draft cards.
+    /// The display string may include icons and formatting, while actual_name is the real repo path.
+    pub repository_display_to_info: std::collections::HashMap<String, (String, String)>,
+    /// Rich branch data including is_current, ahead/behind, state, timestamps.
+    /// Used to populate the BranchSelectorViewModel with full metadata.
+    pub available_branches: Vec<ah_domain_types::Branch>,
     /// Repository identifier/path used to populate `available_branches`.
     ///
     /// In local mode this is typically a filesystem path; in remote mode it may be a
@@ -3958,6 +4250,9 @@ pub struct ViewModel {
 
     // Cache for model display names (to avoid repeated allocations)
     model_display_names_cache: Option<Vec<String>>,
+
+    // Cache for branch names (extracted from available_branches for legacy modal interfaces)
+    branch_names_cache: Option<Vec<String>>,
 
     // Preloaded autocomplete data
     pub preloaded_files: Vec<String>,
@@ -3969,16 +4264,20 @@ pub struct ViewModel {
     pub files_loaded: bool,
     pub workflows_loaded: bool,
 
+    /// Current repository path for initial branch loading.
+    /// Set during initialization and used to load branches for the correct repository.
+    pub current_repository_path: Option<String>,
+
     // Background loading communication channels
     pub files_sender: Option<oneshot::Sender<Vec<String>>>,
     pub workflows_sender: Option<oneshot::Sender<Vec<String>>>,
-    pub repositories_sender: Option<oneshot::Sender<Vec<String>>>,
-    pub branches_sender: Option<oneshot::Sender<Vec<String>>>,
+    pub repositories_sender: Option<oneshot::Sender<RepositoryLoadResult>>,
+    pub branches_sender: Option<oneshot::Sender<Vec<ah_domain_types::Branch>>>,
     pub agents_sender: Option<oneshot::Sender<Vec<AgentChoice>>>,
     pub files_receiver: Option<oneshot::Receiver<Vec<String>>>,
     pub workflows_receiver: Option<oneshot::Receiver<Vec<String>>>,
-    pub repositories_receiver: Option<oneshot::Receiver<Vec<String>>>,
-    pub branches_receiver: Option<oneshot::Receiver<Vec<String>>>,
+    pub repositories_receiver: Option<oneshot::Receiver<RepositoryLoadResult>>,
+    pub branches_receiver: Option<oneshot::Receiver<Vec<ah_domain_types::Branch>>>,
     pub agents_receiver: Option<oneshot::Receiver<Vec<AgentChoice>>>,
     save_request_counter: u64,
     ui_tx: UiSender<Msg>,
@@ -4137,7 +4436,8 @@ impl ViewModel {
     ) -> Self {
         // Initialize available options (will be populated asynchronously)
         let available_repositories = vec![];
-        let available_branches = vec![];
+        let repository_display_to_info = std::collections::HashMap::new();
+        let available_branches: Vec<ah_domain_types::Branch> = vec![];
         let available_models = vec![]; // Start empty, will be populated from enumerator
 
         // Initialize preloaded data and loading state
@@ -4207,8 +4507,10 @@ impl ViewModel {
             Arc::clone(&workspace_workflows),
             Arc::clone(&workspace_terms),
             String::new(), // empty description
-            current_repository.unwrap_or_else(|| "blocksense/agent-harbor".to_string()),
-            "main".to_string(),
+            current_repository
+                .clone()
+                .unwrap_or_else(|| "blocksense/agent-harbor".to_string()),
+            "-".to_string(), // Placeholder until branches load asynchronously
             default_agents,
             initial_card_focus,
             Some(Arc::clone(&repositories_enumerator)),
@@ -4226,11 +4528,16 @@ impl ViewModel {
             branch: draft_cards[0].branch.clone(),
             selected_agents: draft_cards[0].selected_agents.clone(),
             created_at: draft_cards[0].created_at.clone(),
+            repository_id: draft_cards[0].repository_id.clone(),
         };
+
+        // Extract branch names for legacy modal interface
+        let branch_names: Vec<String> = available_branches.iter().map(|b| b.name.clone()).collect();
+
         let active_modal = create_modal_view_model(
             ModalState::None,
             &available_repositories,
-            &available_branches,
+            &branch_names,
             &available_models,
             &settings.default_agents,
             &Some(initial_draft_task.clone()),
@@ -4261,10 +4568,13 @@ impl ViewModel {
 
             // Domain state
             available_repositories: available_repositories.clone(),
+            raw_repositories: Vec::new(),
+            repository_display_to_info: repository_display_to_info.clone(),
             available_branches: available_branches.clone(),
             branches_repository: None,
             available_models: available_models.clone(),
             model_display_names_cache: None,
+            branch_names_cache: None,
 
             // Preloaded autocomplete data
             preloaded_files: preloaded_files.clone(),
@@ -4275,6 +4585,7 @@ impl ViewModel {
             loading_workflows,
             files_loaded,
             workflows_loaded,
+            current_repository_path: current_repository.clone(),
 
             // Background loading communication channels
             files_sender,
@@ -4299,6 +4610,9 @@ impl ViewModel {
             last_rendered_task_card_areas: Vec::new(),
             dashboard_mouse_handoff_suspended: false,
             active_modal: active_modal.clone(),
+            repository_selector: None,
+            branch_selector: None,
+            branch_creation: None,
             settings_dialog: None,
             footer: footer.clone(),
             status_bar: status_bar.clone(),
@@ -4671,6 +4985,7 @@ impl ViewModel {
                                 KeyboardOperationResult::Handled
                             }
                             CardFocusElement::RepositorySelector => {
+                                self.refresh_repositories();
                                 self.open_modal(ModalState::RepositorySearch);
                                 KeyboardOperationResult::Handled
                             }
@@ -4762,6 +5077,12 @@ impl ViewModel {
                                     KeyboardOperationResult::Handled
                                 } else {
                                     KeyboardOperationResult::NotHandled
+                                }
+                            }
+                            KeyboardOperation::OpenRepositorySwitcher => {
+                                // Global shortcut - bubble up to dashboard level
+                                KeyboardOperationResult::Bubble {
+                                    operation: KeyboardOperation::OpenRepositorySwitcher,
                                 }
                             }
                             _ => KeyboardOperationResult::NotHandled,
@@ -4967,6 +5288,61 @@ impl ViewModel {
                 false
             }
             KeyboardOperation::ActivateCurrentItem => {
+                // Handle Enter key for specialized RepositorySelectorViewModel
+                // This must be checked BEFORE the active_modal check below,
+                // because repository_selector uses its own filtered_repositories and selected_index
+                // while active_modal uses filtered_options which are NOT updated by navigation
+                if self.modal_state == ModalState::RepositorySearch {
+                    if let Some(repo_selector) = &self.repository_selector {
+                        if let Some(selected_item) =
+                            repo_selector.filtered_repositories.get(repo_selector.selected_index)
+                        {
+                            // Get the corresponding display string from repository_display_to_info
+                            // The display string is formatted with emoji, name, and branch
+                            let display_string = self
+                                .repository_display_to_info
+                                .iter()
+                                .find(|(_, (path, id))| {
+                                    *id == selected_item.id || *path == selected_item.full_path
+                                })
+                                .map(|(display, _)| display.clone())
+                                .unwrap_or_else(|| selected_item.full_path.clone());
+
+                            // Apply the selection and close the modal
+                            self.apply_modal_selection(
+                                ModalType::Search {
+                                    placeholder: String::new(),
+                                },
+                                display_string,
+                            );
+                            return true;
+                        }
+                    }
+                }
+
+                // Handle Enter key for specialized BranchSelectorViewModel
+                // This must be checked BEFORE the active_modal check below,
+                // because branch_selector uses its own filtered_branches and selected_index
+                // while active_modal uses filtered_options which are NOT updated by navigation
+                if self.modal_state == ModalState::BranchSearch {
+                    if let Some(branch_selector) = &self.branch_selector {
+                        if let Some(selected_item) =
+                            branch_selector.filtered_branches.get(branch_selector.selected_index)
+                        {
+                            let branch_name = selected_item.name.clone();
+
+                            // Apply the selection and close the modal
+                            self.apply_modal_selection(
+                                ModalType::Search {
+                                    placeholder: String::new(),
+                                },
+                                branch_name,
+                            );
+                            return true;
+                        }
+                    }
+                }
+
                 if let Some(modal) = self.active_modal.as_mut() {
                     match &mut modal.modal_type {
                         ModalType::LaunchOptions { view_model } => {
@@ -4994,7 +5370,7 @@ impl ViewModel {
                                             view_model.config.output_format = selected_value.clone()
                                         }
                                         12 => {
-                                            // Convert display name to internal value
+                                            // Convert display name to internal value for Agent UI Style
                                             view_model.config.agent_ui_style =
                                                 match selected_value.as_str() {
                                                     "Native" => "native".to_string(),
@@ -5002,11 +5378,40 @@ impl ViewModel {
                                                     _ => selected_value.clone(),
                                                 }
                                         }
-                                        18 => {
+                                        13 => {
+                                            // Convert display name to TaskExecutorEngine
+                                            view_model.config.task_executor = match selected_value
+                                                .as_str()
+                                            {
+                                                "Native" => {
+                                                    ah_domain_types::TaskExecutorEngine::Native
+                                                }
+                                                "Agent Harbor" => {
+                                                    ah_domain_types::TaskExecutorEngine::AgentHarbor
+                                                }
+                                                _ => ah_domain_types::TaskExecutorEngine::Native,
+                                            }
+                                        }
+                                        14 => {
+                                            // Convert display name to NodejsInterpreter
+                                            view_model.config.nodejs_interpreter =
+                                                match selected_value.as_str() {
+                                                    "Auto" => {
+                                                        ah_domain_types::NodejsInterpreter::Auto
+                                                    }
+                                                    "Electron" => {
+                                                        ah_domain_types::NodejsInterpreter::Electron
+                                                    }
+                                                    _ => ah_domain_types::NodejsInterpreter::Auto,
+                                                }
+                                        }
+                                        // Index 21 is "Delivery Method"
+                                        21 => {
                                             view_model.config.delivery_method =
                                                 selected_value.clone()
                                         }
-                                        24 => view_model.config.fleet = selected_value.clone(),
+                                        // Index 27 is "Fleet"
+                                        27 => view_model.config.fleet = selected_value.clone(),
                                         _ => {}
                                     }
                                     // Close the popup
@@ -5019,6 +5424,35 @@ impl ViewModel {
                                 // Handle options editing.
                                 // Indices map to the flat list returned by
                                 // `get_renderable_options()` (including headers).
+                                // Option indices (from get_renderable_options):
+                                // 0: Sandbox & Environment header
+                                // 1: Sandbox Profile (enum)
+                                // 2: Working Copy Mode (enum)
+                                // 3: FS Snapshots (enum)
+                                // 4: Devcontainer Path/Tag
+                                // 5: Allow Egress (bool)
+                                // 6: Allow Containers (bool)
+                                // 7: Allow VMs (bool)
+                                // 8: Allow Web Search (bool)
+                                // 9: Agent Configuration header
+                                // 10: Interactive Mode (bool)
+                                // 11: Output Format (enum)
+                                // 12: Agent UI Style (enum)
+                                // 13: Task Executor (enum)
+                                // 14: Node.js Interpreter (enum)
+                                // 15: Record Session (bool)
+                                // 16: Arena Mode (bool)
+                                // 17: Timeout
+                                // 18: LLM Provider
+                                // 19: Environment Variables
+                                // 20: Task Management header
+                                // 21: Delivery Method (enum)
+                                // 22: Target Branch
+                                // 23: Create Task Files (bool)
+                                // 24: Create Metadata Commits (bool)
+                                // 25: Notifications (bool)
+                                // 26: Labels
+                                // 27: Fleet (enum)
                                 match view_model.selected_option_index {
                                     // Boolean toggles
                                     5 => {
@@ -5040,26 +5474,29 @@ impl ViewModel {
                                         view_model.config.non_interactive =
                                             !view_model.config.interactive_mode;
                                     }
-                                    // Index 12 is "Agent UI Style" - handled below as enum popup
-                                    13 => {
+                                    // Index 15 is "Record Session" (was 13)
+                                    15 => {
                                         view_model.config.record_output =
                                             !view_model.config.record_output
                                     }
-                                    // Index 14 is "Arena Mode" — toggles between
+                                    // Index 16 is "Arena Mode" — toggles between
                                     // Interactive and Non-Interactive
-                                    14 => {
+                                    16 => {
                                         view_model.config.arena_non_interactive =
                                             !view_model.config.arena_non_interactive
                                     }
-                                    20 => {
+                                    // Index 23 is "Create Task Files"
+                                    23 => {
                                         view_model.config.create_task_files =
                                             !view_model.config.create_task_files
                                     }
-                                    21 => {
+                                    // Index 24 is "Create Metadata Commits"
+                                    24 => {
                                         view_model.config.create_metadata_commits =
                                             !view_model.config.create_metadata_commits
                                     }
-                                    22 => {
+                                    // Index 25 is "Notifications"
+                                    25 => {
                                         view_model.config.notifications =
                                             !view_model.config.notifications
                                     }
@@ -5129,7 +5566,43 @@ impl ViewModel {
                                         });
                                         self.exit_confirmation_armed = false;
                                     }
-                                    18 => {
+                                    13 => {
+                                        // Task Executor enum popup (display names)
+                                        view_model.inline_enum_popup = Some(InlineEnumPopup {
+                                            options: vec![
+                                                "Native".to_string(),
+                                                "Agent Harbor".to_string(),
+                                            ],
+                                            selected_index: match view_model.config.task_executor {
+                                                ah_domain_types::TaskExecutorEngine::Native => 0,
+                                                ah_domain_types::TaskExecutorEngine::AgentHarbor => 1,
+                                            },
+                                            option_index: view_model.selected_option_index,
+                                        });
+                                        self.exit_confirmation_armed = false;
+                                    }
+                                    14 => {
+                                        // Node.js Interpreter enum popup (display names)
+                                        // Only show standard options; custom path requires text input
+                                        view_model.inline_enum_popup = Some(InlineEnumPopup {
+                                            options: vec![
+                                                "Auto".to_string(),
+                                                "Electron".to_string(),
+                                            ],
+                                            selected_index: match &view_model
+                                                .config
+                                                .nodejs_interpreter
+                                            {
+                                                ah_domain_types::NodejsInterpreter::Auto => 0,
+                                                ah_domain_types::NodejsInterpreter::Electron => 1,
+                                                ah_domain_types::NodejsInterpreter::Path(_) => 0, // Default to Auto for custom paths
+                                            },
+                                            option_index: view_model.selected_option_index,
+                                        });
+                                        self.exit_confirmation_armed = false;
+                                    }
+                                    // Index 21 is "Delivery Method"
+                                    21 => {
                                         view_model.inline_enum_popup = Some(InlineEnumPopup {
                                             options: vec![
                                                 "pr".to_string(),
@@ -5141,7 +5614,8 @@ impl ViewModel {
                                         });
                                         self.exit_confirmation_armed = false;
                                     }
-                                    24 => {
+                                    // Index 27 is "Fleet"
+                                    27 => {
                                         view_model.inline_enum_popup = Some(InlineEnumPopup {
                                             options: vec!["default".to_string()], // TODO: add actual fleet options
                                             selected_index: 0,
@@ -5208,6 +5682,7 @@ impl ViewModel {
                             ..
                         } => {
                             // Apply the selected enum value and return to launch options modal
+                            // Option indices updated after adding Task Executor (13) and Node.js Interpreter (14)
                             if let Some(selected_value) = options.get(*selected_index) {
                                 if let Some(mut launch_vm) = self.temp_launch_options.take() {
                                     // Update the config in the stored launch options
@@ -5224,11 +5699,40 @@ impl ViewModel {
                                         11 => {
                                             launch_vm.config.output_format = selected_value.clone()
                                         }
-                                        17 => {
+                                        13 => {
+                                            // Task Executor
+                                            launch_vm.config.task_executor = match selected_value
+                                                .as_str()
+                                            {
+                                                "Native" => {
+                                                    ah_domain_types::TaskExecutorEngine::Native
+                                                }
+                                                "Agent Harbor" => {
+                                                    ah_domain_types::TaskExecutorEngine::AgentHarbor
+                                                }
+                                                _ => ah_domain_types::TaskExecutorEngine::Native,
+                                            }
+                                        }
+                                        14 => {
+                                            // Node.js Interpreter
+                                            launch_vm.config.nodejs_interpreter =
+                                                match selected_value.as_str() {
+                                                    "Auto" => {
+                                                        ah_domain_types::NodejsInterpreter::Auto
+                                                    }
+                                                    "Electron" => {
+                                                        ah_domain_types::NodejsInterpreter::Electron
+                                                    }
+                                                    _ => ah_domain_types::NodejsInterpreter::Auto,
+                                                }
+                                        }
+                                        // Index 20 is "Delivery Method" (was 17)
+                                        20 => {
                                             launch_vm.config.delivery_method =
                                                 selected_value.clone()
                                         }
-                                        23 => launch_vm.config.fleet = selected_value.clone(),
+                                        // Index 26 is "Fleet" (was 23)
+                                        26 => launch_vm.config.fleet = selected_value.clone(),
                                         _ => {}
                                     }
 
@@ -5462,8 +5966,38 @@ impl ViewModel {
             KeyboardOperation::IncrementValue => self.handle_increment_decrement_value(true),
             KeyboardOperation::DecrementValue => self.handle_increment_decrement_value(false),
             // Text editing operations for modal input
-            KeyboardOperation::DeleteCharacterBackward => self.handle_delete(),
+            KeyboardOperation::DeleteCharacterBackward => {
+                // Backspace: delegate to handle_backspace which has specialized handling
+                // for RepositorySearch and other modal types
+                self.handle_backspace()
+            }
             KeyboardOperation::DeleteToEndOfLine => {
+                // Handle specialized RepositorySelectorViewModel input clearing
+                if self.modal_state == ModalState::RepositorySearch {
+                    if let Some(repo_selector) = self.repository_selector.as_mut() {
+                        repo_selector.set_search_query("");
+                        // Sync to active_modal.input_value for backwards compatibility
+                        if let Some(modal) = self.active_modal.as_mut() {
+                            modal.input_value.clear();
+                        }
+                        self.needs_redraw = true;
+                        return true;
+                    }
+                }
+
+                // Handle specialized BranchSelectorViewModel input clearing
+                if self.modal_state == ModalState::BranchSearch {
+                    if let Some(branch_selector) = self.branch_selector.as_mut() {
+                        branch_selector.set_search_query("");
+                        // Sync to active_modal.input_value for backwards compatibility
+                        if let Some(modal) = self.active_modal.as_mut() {
+                            modal.input_value.clear();
+                        }
+                        self.needs_redraw = true;
+                        return true;
+                    }
+                }
+
                 if let Some(modal) = self.active_modal.as_mut() {
                     modal.input_value.clear();
                     // Inline update logic for AgentSelection: rebuild tree view
@@ -5483,6 +6017,10 @@ impl ViewModel {
             KeyboardOperation::MoveToEndOfLine => {
                 // For simple string input, end is already the end
                 true
+            }
+            KeyboardOperation::DeleteCharacterForward => {
+                // Delete key: delegate to handle_delete
+                self.handle_delete()
             }
             _ => false,
         }
@@ -5914,6 +6452,200 @@ impl ViewModel {
                 }
             }
 
+            // Branch creation dialog has its own input handling
+            if self.modal_state == ModalState::BranchCreation {
+                if let Some(branch_creation) = self.branch_creation.as_mut() {
+                    // Handle Escape - close the dialog
+                    if key.code == KeyCode::Esc && key.modifiers.is_empty() {
+                        trace!("handle_key_event: Esc in BranchCreation → closing modal");
+                        self.close_modal(false);
+                        // Return to branch search modal
+                        self.open_modal(ModalState::BranchSearch);
+                        self.needs_redraw = true;
+                        return true;
+                    }
+
+                    // Handle Enter - create the branch if valid
+                    if key.code == KeyCode::Enter && key.modifiers.is_empty() {
+                        if let Some(params) = branch_creation.get_creation_params() {
+                            trace!(
+                                "handle_key_event: Enter in BranchCreation → creating branch '{}'",
+                                params.branch_name
+                            );
+                            // Call the branch creation logic
+                            if self.create_branch_from_dialog(&params) {
+                                self.close_modal(false);
+                                self.needs_redraw = true;
+                                return true;
+                            }
+                        }
+                        // If creation failed or not valid, stay in the dialog
+                        self.needs_redraw = true;
+                        return true;
+                    }
+
+                    // Handle Tab / Shift+Tab - change focus
+                    if key.code == KeyCode::Tab {
+                        if key.modifiers.contains(KeyModifiers::SHIFT) {
+                            branch_creation.focus_prev();
+                        } else {
+                            branch_creation.focus_next();
+                        }
+                        self.needs_redraw = true;
+                        return true;
+                    }
+
+                    // Handle Up/Down for base branch selector navigation
+                    if branch_creation.focus == crate::view_model::BranchCreationFocus::BaseBranch {
+                        match key.code {
+                            KeyCode::Up => {
+                                branch_creation.select_prev_base_branch();
+                                self.needs_redraw = true;
+                                return true;
+                            }
+                            KeyCode::Down => {
+                                branch_creation.select_next_base_branch();
+                                self.needs_redraw = true;
+                                return true;
+                            }
+                            _ => {}
+                        }
+                    }
+
+                    // Handle Up/Down for CheckoutToggle
+                    if branch_creation.focus
+                        == crate::view_model::BranchCreationFocus::CheckoutToggle
+                        && matches!(key.code, KeyCode::Up | KeyCode::Down)
+                    {
+                        branch_creation.toggle_checkout();
+                        self.needs_redraw = true;
+                        return true;
+                    }
+
+                    // Handle Space for CheckoutToggle
+                    if branch_creation.focus
+                        == crate::view_model::BranchCreationFocus::CheckoutToggle
+                        && key.code == KeyCode::Char(' ')
+                        && key.modifiers.is_empty()
+                    {
+                        branch_creation.toggle_checkout();
+                        self.needs_redraw = true;
+                        return true;
+                    }
+
+                    // Handle Space for CreateButton - trigger branch creation
+                    if branch_creation.focus == crate::view_model::BranchCreationFocus::CreateButton
+                        && key.code == KeyCode::Char(' ')
+                        && key.modifiers.is_empty()
+                    {
+                        if let Some(params) = branch_creation.get_creation_params() {
+                            trace!(
+                                "handle_key_event: Space on CreateButton → creating branch '{}'",
+                                params.branch_name
+                            );
+                            if self.create_branch_from_dialog(&params) {
+                                self.close_modal(false);
+                                self.needs_redraw = true;
+                                return true;
+                            }
+                        }
+                        self.needs_redraw = true;
+                        return true;
+                    }
+
+                    // Handle Space for CancelButton - close dialog
+                    if branch_creation.focus == crate::view_model::BranchCreationFocus::CancelButton
+                        && key.code == KeyCode::Char(' ')
+                        && key.modifiers.is_empty()
+                    {
+                        trace!("handle_key_event: Space on CancelButton → closing modal");
+                        self.close_modal(false);
+                        self.open_modal(ModalState::BranchSearch);
+                        self.needs_redraw = true;
+                        return true;
+                    }
+
+                    // Handle character input for branch name when focused on name input
+                    if branch_creation.focus == crate::view_model::BranchCreationFocus::BranchName {
+                        // Handle text editing keys
+                        match key.code {
+                            KeyCode::Char(c) if key.modifiers.is_empty() => {
+                                branch_creation.insert_char(c);
+                                self.needs_redraw = true;
+                                return true;
+                            }
+                            KeyCode::Backspace if key.modifiers.is_empty() => {
+                                branch_creation.delete_char_backward();
+                                self.needs_redraw = true;
+                                return true;
+                            }
+                            KeyCode::Delete if key.modifiers.is_empty() => {
+                                branch_creation.delete_char_forward();
+                                self.needs_redraw = true;
+                                return true;
+                            }
+                            KeyCode::Left if key.modifiers.is_empty() => {
+                                branch_creation.move_cursor_backward();
+                                self.needs_redraw = true;
+                                return true;
+                            }
+                            KeyCode::Right if key.modifiers.is_empty() => {
+                                branch_creation.move_cursor_forward();
+                                self.needs_redraw = true;
+                                return true;
+                            }
+                            KeyCode::Home if key.modifiers.is_empty() => {
+                                branch_creation.move_cursor_to_start();
+                                self.needs_redraw = true;
+                                return true;
+                            }
+                            KeyCode::End if key.modifiers.is_empty() => {
+                                branch_creation.move_cursor_to_end();
+                                self.needs_redraw = true;
+                                return true;
+                            }
+                            // Ctrl+A - select all / move to start
+                            KeyCode::Char('a') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                                branch_creation.move_cursor_to_start();
+                                self.needs_redraw = true;
+                                return true;
+                            }
+                            // Ctrl+E - move to end
+                            KeyCode::Char('e') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                                branch_creation.move_cursor_to_end();
+                                self.needs_redraw = true;
+                                return true;
+                            }
+                            // Ctrl+U - clear line
+                            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                                branch_creation.clear_branch_name();
+                                self.needs_redraw = true;
+                                return true;
+                            }
+                            // Ctrl+W - delete word backward
+                            KeyCode::Char('w') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                                branch_creation.delete_word_backward();
+                                self.needs_redraw = true;
+                                return true;
+                            }
+                            // Alt+B / Ctrl+Left - move backward one word
+                            KeyCode::Left if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                                branch_creation.move_cursor_backward_word();
+                                self.needs_redraw = true;
+                                return true;
+                            }
+                            // Alt+F / Ctrl+Right - move forward one word
+                            KeyCode::Right if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                                branch_creation.move_cursor_forward_word();
+                                self.needs_redraw = true;
+                                return true;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+
             // Choose the appropriate input mode based on modal type
             let mode = if let Some(modal) = self.active_modal.as_ref() {
                 match modal.modal_type {
@@ -5935,6 +6667,60 @@ impl ViewModel {
                     self.clear_exit_confirmation();
                 }
                 return handled;
+            }
+
+            // Handle character input for specialized RepositorySelectorViewModel
+            // This must be checked BEFORE the generic modal character input handling
+            // because repository_selector uses its own search_query and filtered_repositories
+            if self.modal_state == ModalState::RepositorySearch {
+                if let KeyCode::Char(c) = key.code {
+                    if let Some(repo_selector) = self.repository_selector.as_mut() {
+                        // Build new query with the typed character
+                        let new_query = format!("{}{}", repo_selector.search_query, c);
+                        repo_selector.set_search_query(&new_query);
+
+                        // Sync the search query to active_modal.input_value for backwards compatibility
+                        if let Some(modal) = self.active_modal.as_mut() {
+                            modal.input_value = new_query;
+                        }
+
+                        self.needs_redraw = true;
+                        return true;
+                    }
+                }
+            }
+
+            // Handle character input for specialized BranchSelectorViewModel
+            // This must be checked BEFORE the generic modal character input handling
+            // because branch_selector uses its own search_query and filtered_branches
+            if self.modal_state == ModalState::BranchSearch {
+                // Ctrl+N: Open branch creation dialog from the branch search modal
+                if matches!(key.code, KeyCode::Char('n'))
+                    && key.modifiers.contains(KeyModifiers::CONTROL)
+                {
+                    trace!(
+                        "handle_key_event: Ctrl+N in BranchSearch → opening BranchCreation modal"
+                    );
+                    self.open_modal(ModalState::BranchCreation);
+                    self.needs_redraw = true;
+                    return true;
+                }
+
+                if let KeyCode::Char(c) = key.code {
+                    if let Some(branch_selector) = self.branch_selector.as_mut() {
+                        // Build new query with the typed character
+                        let new_query = format!("{}{}", branch_selector.search_query, c);
+                        branch_selector.set_search_query(&new_query);
+
+                        // Sync the search query to active_modal.input_value for backwards compatibility
+                        if let Some(modal) = self.active_modal.as_mut() {
+                            modal.input_value = new_query;
+                        }
+
+                        self.needs_redraw = true;
+                        return true;
+                    }
+                }
             }
 
             // Handle character input for modal input fields
@@ -6150,30 +6936,6 @@ impl ViewModel {
             }
         }
 
-        // Handle modal selection with Enter when a modal is active
-        if let Some(modal) = self.active_modal.as_ref() {
-            if operation == KeyboardOperation::ActivateCurrentItem {
-                // Select the currently highlighted option in the modal
-                // Get the selected option first to avoid borrowing issues
-                let selected_option = modal
-                    .filtered_options
-                    .iter()
-                    .find(|opt| matches!(opt, FilteredOption::Option { selected: true, .. }))
-                    .and_then(|opt| {
-                        if let FilteredOption::Option { text, .. } = opt {
-                            Some(text.clone())
-                        } else {
-                            None
-                        }
-                    });
-
-                if let Some(selected_option) = selected_option {
-                    self.apply_modal_selection(modal.modal_type.clone(), selected_option);
-                }
-                return true;
-            }
-        }
-
         match operation {
             KeyboardOperation::MoveToNextField => {
                 if self.handle_overlay_navigation(NavigationDirection::Next) {
@@ -6200,6 +6962,7 @@ impl ViewModel {
                                 return !matches!(result, KeyboardOperationResult::NotHandled);
                             }
                             CardFocusElement::RepositorySelector => {
+                                self.refresh_repositories();
                                 self.open_modal(ModalState::RepositorySearch);
                                 return true;
                             }
@@ -7445,6 +8208,20 @@ impl ViewModel {
                 }
                 false
             }
+            KeyboardOperation::OpenRepositorySwitcher => {
+                // Open the repository selector modal from any context (Ctrl+R)
+                // This is a global shortcut that works regardless of current focus
+                // Trigger a refresh to pick up any newly scanned repositories
+                self.refresh_repositories();
+                self.open_modal(ModalState::RepositorySearch);
+                true
+            }
+            KeyboardOperation::OpenBranchSwitcher => {
+                // Open the branch selector modal from any context (Ctrl+Shift+B
+                // This is a global shortcut that works regardless of current focus
+                self.open_modal(ModalState::BranchSearch);
+                true
+            }
             _ => false, // Other operations not implemented yet
         }
     }
@@ -7811,9 +8588,7 @@ impl ViewModel {
 
         handle.spawn(async move {
             let branches = branches_enumerator.list_branches(&repository).await;
-            let branch_names: Vec<String> =
-                branches.into_iter().map(|branch| branch.name).collect();
-            let _ = sender.send(branch_names);
+            let _ = sender.send(branches);
         });
 
         self.needs_redraw = true;
@@ -7883,10 +8658,55 @@ impl ViewModel {
             if let Some(sender) = self.repositories_sender.take() {
                 tokio::spawn(async move {
                     let repositories = repositories_enumerator.list_repositories().await;
-                    let repository_names: Vec<String> =
-                        repositories.into_iter().map(|repo| repo.name).collect();
-                    // Send the loaded repositories back via the channel
-                    let _ = sender.send(repository_names);
+                    // Build both the formatted display names and the display-to-info mapping
+                    // Format repository display strings with emoji, name and branch for better context
+                    // Icons: 📁 = local repo, 🌐 = has remote URL
+                    // Format: "📁  repo-name                    [branch-name]"
+                    let mut repository_names = Vec::with_capacity(repositories.len());
+                    let mut display_to_info: std::collections::HashMap<String, (String, String)> =
+                        std::collections::HashMap::with_capacity(repositories.len());
+
+                    for repo in &repositories {
+                        // Choose icon based on whether repo has a remote URL
+                        let icon = if repo.url.is_empty() { "📁" } else { "🌐" };
+
+                        // Format branch, truncate if too long
+                        let branch = if repo.default_branch.is_empty() {
+                            String::new()
+                        } else {
+                            let branch_display = if repo.default_branch.len() > 25 {
+                                format!("{}…", &repo.default_branch[..24])
+                            } else {
+                                repo.default_branch.clone()
+                            };
+                            format!("[{}]", branch_display)
+                        };
+
+                        // Pad name for alignment (max 30 chars for name)
+                        let name_display = if repo.name.len() > 30 {
+                            format!("{}…", &repo.name[..29])
+                        } else {
+                            repo.name.clone()
+                        };
+
+                        // Format with fixed-width spacing for alignment
+                        let display = if branch.is_empty() {
+                            format!("{}  {}", icon, name_display)
+                        } else {
+                            // Pad to align branches
+                            format!("{}  {:<32} {}", icon, name_display, branch)
+                        };
+
+                        // Store the mapping from display string to (path, id)
+                        // This is important because selected_option in apply_modal_selection
+                        // is the display string, but we need the actual repo path for task launching
+                        // (not the display name which cannot be canonicalized)
+                        display_to_info
+                            .insert(display.clone(), (repo.path.clone(), repo.id.clone()));
+                        repository_names.push(display);
+                    }
+                    // Send the loaded repositories, mapping, and raw repos back via the channel
+                    let _ = sender.send((repository_names, display_to_info, repositories));
                 });
             }
         }
@@ -7928,8 +8748,10 @@ impl ViewModel {
 
         // Check if repositories have been loaded
         if let Some(receiver) = self.repositories_receiver.as_mut() {
-            if let Ok(repositories) = receiver.try_recv() {
+            if let Ok((repositories, display_to_info, raw_repos)) = receiver.try_recv() {
                 self.available_repositories = sanitize_repository_options(repositories);
+                self.repository_display_to_info = display_to_info;
+                self.raw_repositories = raw_repos;
                 self.loading_repositories = false;
                 self.repositories_receiver = None;
                 self.needs_redraw = true; // Trigger redraw to update UI
@@ -7949,6 +8771,43 @@ impl ViewModel {
                 self.loading_branches = false;
                 self.branches_receiver = None;
                 self.needs_redraw = true; // Trigger redraw to update UI
+
+                // Update draft card's branch to the actual current branch if it was showing
+                // the placeholder "-". This ensures the TUI displays the actual checked-out
+                // branch rather than a hardcoded default.
+                if let Some(current_branch) = self.available_branches.iter().find(|b| b.is_current)
+                {
+                    for card in &mut self.draft_cards {
+                        // Only update if the branch is still the placeholder "-"
+                        // Don't override if user has explicitly selected a different branch
+                        if card.branch == "-" {
+                            tracing::debug!(
+                                "Updating draft card branch from '-' placeholder to current branch: {}",
+                                current_branch.name
+                            );
+                            card.branch = current_branch.name.clone();
+
+                            // Also update branch metadata
+                            card.branch_icon = crate::view_model::BranchSelectorViewModel::determine_icon_for_branch(current_branch);
+                            // SAFETY: BranchState::from_str is infallible (uses Infallible error type)
+                            card.branch_state = current_branch.state.parse().unwrap();
+                            card.branch_ahead_behind = if current_branch.ahead_count.is_some()
+                                || current_branch.behind_count.is_some()
+                            {
+                                let ahead = current_branch.ahead_count.unwrap_or(0);
+                                let behind = current_branch.behind_count.unwrap_or(0);
+                                if ahead > 0 || behind > 0 {
+                                    Some(format!("+{} -{}", ahead, behind))
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            };
+                            card.branch_missing = false;
+                        }
+                    }
+                }
 
                 // If the branch modal is currently open, refresh its filtered options
                 // without clobbering the user's input.
@@ -8480,6 +9339,7 @@ impl ViewModel {
                 if let Some(card) = self.draft_cards.first_mut() {
                     card.focus_element = CardFocusElement::RepositorySelector;
                 }
+                self.refresh_repositories();
                 self.open_modal(ModalState::RepositorySearch);
             }
             MouseAction::ActivateBranchModal => {
@@ -8853,6 +9713,11 @@ impl ViewModel {
                 self.close_autocomplete_if_leaving_textarea(new_focus);
                 self.change_focus(new_focus);
             }
+            MouseAction::CreateNewBranch => {
+                // Open the branch creation modal from the branch selector
+                tracing::debug!("Opening branch creation dialog via mouse click");
+                self.open_modal(ModalState::BranchCreation);
+            }
             _ => {
                 // TODO: Handle other mouse actions like ActivateGoButton, StopTask, Footer
             }
@@ -9011,13 +9876,145 @@ impl ViewModel {
                 branch: card.branch.clone(),
                 selected_agents,
                 created_at: card.created_at.clone(),
+                repository_id: card.repository_id.clone(),
             }
         });
+
+        // Initialize repository selector if opening RepositorySearch modal
+        if matches!(modal_state, ModalState::RepositorySearch) {
+            // Get current repository ID from the focused draft card (if any)
+            let current_repo_id =
+                self.get_focused_draft_card().and_then(|card| card.repository_id.clone());
+
+            // Create the specialized RepositorySelectorViewModel from raw repositories
+            self.repository_selector = Some(
+                crate::view_model::RepositorySelectorViewModel::from_simple_repositories(
+                    self.raw_repositories.clone(),
+                    current_repo_id.as_deref(),
+                ),
+            );
+        } else {
+            // Clear repository selector for other modals
+            self.repository_selector = None;
+        }
+
+        // Initialize branch selector if opening BranchSearch modal
+        if matches!(modal_state, ModalState::BranchSearch) {
+            // Get repository info from the focused draft card (if any)
+            let repo_path = self
+                .get_focused_draft_card()
+                .map(|card| card.repository.clone())
+                .unwrap_or_default();
+
+            // Get the currently selected branch from the draft card
+            let current_branch = self
+                .get_focused_draft_card()
+                .map(|card| card.branch.clone())
+                .unwrap_or_default();
+
+            // Get working copy mode from draft card's advanced options (or defaults).
+            // If the card has no advanced_options, we use AdvancedLaunchOptions::default()
+            // to stay consistent with what the user would see in the Launch Options modal.
+            // The default is "in-place" mode.
+            let working_copy_mode: String = self
+                .get_focused_draft_card()
+                .map(|card| {
+                    card.advanced_options
+                        .as_ref()
+                        .map(|opts| opts.working_copy_mode.clone())
+                        .unwrap_or_else(|| AdvancedLaunchOptions::default().working_copy_mode)
+                })
+                .unwrap_or_else(|| AdvancedLaunchOptions::default().working_copy_mode);
+            tracing::debug!(
+                "BranchSearch modal: working_copy_mode={}",
+                working_copy_mode
+            );
+
+            // Trigger branch loading for the selected repository using the filesystem path
+            // The LocalBranchesEnumerator accepts paths directly to discover branches
+            if !repo_path.is_empty() {
+                self.request_branch_loading(&repo_path);
+            }
+
+            // Create the specialized BranchSelectorViewModel from rich branch data
+            // The is_current flag in the branch data will show ✓ on the correct branch
+            let mut branch_selector =
+                crate::view_model::BranchSelectorViewModel::from_domain_branches(
+                    self.available_branches.clone(),
+                    None, // repo_id not needed for display
+                    if repo_path.is_empty() {
+                        None
+                    } else {
+                        Some(repo_path.as_str())
+                    },
+                );
+
+            // Check if working copy mode is set to "in-place"
+            // In-place mode works directly on the repository without isolation,
+            // so the user can only work on the currently checked-out branch.
+            let is_in_place_mode = working_copy_mode == "in-place";
+
+            if is_in_place_mode {
+                let current_branch_ref = if current_branch.is_empty() {
+                    None
+                } else {
+                    Some(current_branch.as_str())
+                };
+                branch_selector.set_in_place_restricted(current_branch_ref);
+            }
+
+            self.branch_selector = Some(branch_selector);
+        } else {
+            // Clear branch selector for other modals
+            self.branch_selector = None;
+        }
+
+        // Initialize branch creation dialog if opening BranchCreation modal
+        if matches!(modal_state, ModalState::BranchCreation) {
+            // Get repository info from the focused draft card (if any)
+            let repo_path = self
+                .get_focused_draft_card()
+                .map(|card| card.repository.clone())
+                .unwrap_or_default();
+
+            let repo_id = self.get_focused_draft_card().and_then(|card| card.repository_id.clone());
+
+            // Get the currently selected branch from the draft card
+            let current_branch = self
+                .get_focused_draft_card()
+                .map(|card| card.branch.clone())
+                .filter(|b| !b.is_empty() && b != "-");
+
+            // Convert available branches to display items for the creation dialog
+            let branch_display_items: Vec<crate::view_model::BranchDisplayItem> = self
+                .available_branches
+                .iter()
+                .map(|b| {
+                    crate::view_model::BranchSelectorViewModel::domain_branch_to_display_item_public(
+                        b,
+                    )
+                })
+                .collect();
+
+            self.branch_creation = Some(crate::view_model::BranchCreationViewModel::new(
+                branch_display_items,
+                repo_path,
+                repo_id,
+                current_branch,
+            ));
+        } else {
+            // Clear branch creation for other modals
+            self.branch_creation = None;
+        }
+
+        // Get branch names for the legacy modal interface
+        let branch_names: Vec<String> =
+            self.available_branches.iter().map(|b| b.name.clone()).collect();
 
         self.active_modal = create_modal_view_model(
             modal_state,
             &self.available_repositories,
-            &self.available_branches,
+            &branch_names,
             &self.available_models,
             &self.settings.default_agents,
             &current_draft,
@@ -9040,59 +10037,65 @@ impl ViewModel {
             Err(_) => return false,
         };
 
-        // Prepare user-facing values with sensible fallbacks so that the
-        // modal always shows the full info list, even when some fields are
-        // missing for older tasks.
-        let working_dir_value = card.info.working_dir.as_deref().unwrap_or("<not available>");
-        let workspace_value = card.info.project_workspace.as_deref().unwrap_or("<not available>");
-        let target_branch_value = card.info.target_branch.as_deref().unwrap_or("<not available>");
-        let source_branch_value = card.info.source_branch.as_deref().unwrap_or("<not available>");
+        // Prepare user-facing values with sensible fallbacks
         let working_copy_mode_value =
             card.info.working_copy_mode.as_deref().unwrap_or("<not available>");
         let fs_snapshot_mode_value =
             card.info.fs_snapshot_mode.as_deref().unwrap_or("<not available>");
+        let agent_value = card.info.agent.as_deref();
+        let model_value = card.info.model.as_deref();
+        // Use actual task working_dir if available, otherwise fall back to card.info.working_dir
+        let working_dir_raw = card
+            .task
+            .working_dir
+            .as_ref()
+            .and_then(|p| p.to_str())
+            .or(card.info.working_dir.as_deref())
+            .unwrap_or("<not available>");
+        // Replace home directory with ~ for display
+        let working_dir_value = if let Ok(home) = std::env::var("HOME") {
+            working_dir_raw.replace(&home, "~")
+        } else {
+            working_dir_raw.to_string()
+        };
+        let repo_value = card.info.project_workspace.as_deref().unwrap_or("<not available>");
+        // Use task ID for Working Branch (the unique branch created for this task)
+        let working_branch_value = &card.id;
+        let base_branch_value = card.info.source_branch.as_deref().unwrap_or("<not available>");
 
         let mut lines: Vec<String> = Vec::new();
 
-        // Render a compact two-column layout where field labels are
-        // padded to TASK_INFO_LABEL_WIDTH so values line up, making the
-        // distinction between field and value immediately clear.
+        // Group 1: Sandbox Configuration (two-column: labels on top, values below)
+        lines.push("⚙️ Working Copy Mode:              💾 FS Snapshot Mode:".to_string());
         lines.push(format!(
-            "{:<width$}: {}",
-            "Working Dir",
-            working_dir_value,
-            width = TASK_INFO_LABEL_WIDTH
+            "\t{:<35}\t{}",
+            working_copy_mode_value, fs_snapshot_mode_value
         ));
-        lines.push(format!(
-            "{:<width$}: {}",
-            "Project / Workspace",
-            workspace_value,
-            width = TASK_INFO_LABEL_WIDTH
-        ));
-        lines.push(format!(
-            "{:<width$}: {}",
-            "Target branch",
-            target_branch_value,
-            width = TASK_INFO_LABEL_WIDTH
-        ));
-        lines.push(format!(
-            "{:<width$}: {}",
-            "Source branch",
-            source_branch_value,
-            width = TASK_INFO_LABEL_WIDTH
-        ));
-        lines.push(format!(
-            "{:<width$}: {}",
-            "WorkingCopyMode",
-            working_copy_mode_value,
-            width = TASK_INFO_LABEL_WIDTH
-        ));
-        lines.push(format!(
-            "{:<width$}: {}",
-            "FS Snapshot mode",
-            fs_snapshot_mode_value,
-            width = TASK_INFO_LABEL_WIDTH
-        ));
+
+        // Group 2: Execution Configuration (two-column: labels on top, values below)
+        if agent_value.is_some() || model_value.is_some() {
+            lines.push(String::new()); // spacing
+            lines.push("🤖 Agent:                          🧠 Model:".to_string());
+            let agent_display = agent_value.unwrap_or("<not available>");
+            let model_display = model_value.unwrap_or("<not available>");
+            lines.push(format!("\t{:<35}\t{}", agent_display, model_display));
+        }
+
+        // Group 3: Working Directory (single column: label on top, value below)
+        lines.push(String::new()); // spacing
+        lines.push("📁 Working Directory:".to_string());
+        lines.push(format!("\t{}", working_dir_value));
+
+        // Group 4: Repository Information (single column: label on top, value below each)
+        lines.push(String::new()); // spacing
+        lines.push("📦 Repo:".to_string());
+        lines.push(format!("\t{}", repo_value));
+        lines.push(String::new()); // spacing
+        lines.push("[wrk] Working Branch:".to_string());
+        lines.push(format!("\t{}", working_branch_value));
+        lines.push(String::new()); // spacing
+        lines.push("* Base Branch:".to_string());
+        lines.push(format!("\t{}{{ESC_HINT}}", base_branch_value));
 
         let filtered_options: Vec<FilteredOption> = lines
             .into_iter()
@@ -9105,12 +10108,8 @@ impl ViewModel {
 
         self.modal_state = ModalState::TaskInfo;
         self.active_modal = Some(ModalViewModel {
-            title: format!("Task Info - {}", card.title),
-            // Stash the raw working directory path (if any) so the
-            // TaskInfo modal can offer a one-key copy-to-clipboard
-            // action without having to re-derive it from formatted
-            // display strings.
-            input_value: card.info.working_dir.clone().unwrap_or_default(),
+            title: "Task Information".to_string(),
+            input_value: working_dir_raw.to_string(),
             filtered_options,
             selected_index: 0,
             modal_type: ModalType::TaskInfo,
@@ -9119,6 +10118,88 @@ impl ViewModel {
         self.needs_full_clear = true;
         self.needs_redraw = true;
         true
+    }
+
+    /// Trigger a refresh of the repository list from the database.
+    ///
+    /// This is useful when repositories have been added or removed externally
+    /// (e.g., via `ah repo scan`) and the TUI needs to pick up the changes.
+    /// The refresh happens asynchronously - the UI will update once the
+    /// repositories are loaded.
+    ///
+    /// Note: This requires a Tokio runtime to be running. If called outside
+    /// of a runtime context (e.g., in unit tests), it will log a warning
+    /// and return without refreshing.
+    pub fn refresh_repositories(&mut self) {
+        // Only start refresh if not already loading
+        if self.loading_repositories {
+            tracing::debug!("Repository refresh already in progress, skipping");
+            return;
+        }
+
+        // Check if we have a Tokio runtime available
+        // This gracefully handles the case where we're called from a non-async context (e.g., tests)
+        let handle = match tokio::runtime::Handle::try_current() {
+            Ok(h) => h,
+            Err(_) => {
+                tracing::debug!("No Tokio runtime available for repository refresh, skipping");
+                return;
+            }
+        };
+
+        tracing::info!("Triggering repository list refresh");
+        self.loading_repositories = true;
+
+        // Create new sender/receiver pair for this refresh
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        self.repositories_receiver = Some(receiver);
+
+        let repositories_enumerator = Arc::clone(&self.repositories_enumerator);
+
+        // Spawn async task to load repositories using the runtime handle
+        handle.spawn(async move {
+            let repositories = repositories_enumerator.list_repositories().await;
+            // Build both the formatted display names and the display-to-info mapping
+            let mut repository_names = Vec::with_capacity(repositories.len());
+            let mut display_to_info: std::collections::HashMap<String, (String, String)> =
+                std::collections::HashMap::with_capacity(repositories.len());
+
+            for repo in &repositories {
+                // Format repository display strings with emoji, name and branch
+                let icon = if repo.url.is_empty() { "📁" } else { "🌐" };
+                let branch = if repo.default_branch.is_empty() {
+                    String::new()
+                } else {
+                    let branch_display = if repo.default_branch.len() > 25 {
+                        format!("{}…", &repo.default_branch[..24])
+                    } else {
+                        repo.default_branch.clone()
+                    };
+                    format!("[{}]", branch_display)
+                };
+                let name_display = if repo.name.len() > 30 {
+                    format!("{}…", &repo.name[..29])
+                } else {
+                    repo.name.clone()
+                };
+                let display = if branch.is_empty() {
+                    format!("{}  {}", icon, name_display)
+                } else {
+                    format!("{}  {:<32} {}", icon, name_display, branch)
+                };
+
+                // Store the mapping from display string to (path, id)
+                // This is important because selected_option in apply_modal_selection
+                // is the display string, but we need the actual repo path for task launching
+                // (not the display name which cannot be canonicalized)
+                display_to_info.insert(display.clone(), (repo.path.clone(), repo.id.clone()));
+                repository_names.push(display);
+            }
+            // Send the loaded repositories, mapping, and raw repos back via the channel
+            let _ = sender.send((repository_names, display_to_info, repositories));
+        });
+
+        self.needs_redraw = true;
     }
 
     /// Open the advanced launch options modal for a draft task
@@ -9200,6 +10281,8 @@ impl ViewModel {
 
         self.modal_state = ModalState::None;
         self.active_modal = None;
+        self.repository_selector = None;
+        self.branch_selector = None;
         self.settings_dialog = None;
         self.exit_confirmation_armed = false;
         self.needs_redraw = true; // Force redraw to clear settings dialog artifacts
@@ -9211,8 +10294,23 @@ impl ViewModel {
         let mut update_footer_needed = false;
         if let DashboardFocusState::DraftTask(idx) = self.focus_element {
             if let Some(draft_card) = self.draft_cards.get_mut(idx) {
-                if draft_card.repository != repo {
+                // Look up the repository info from our mapping
+                // The mapping stores (path, id) for each display string
+                // We use the path (not display name) because task manager requires a valid filesystem path
+                if let Some((path, id)) = self.repository_display_to_info.get(&repo) {
+                    if draft_card.repository != *path {
+                        draft_card.repository = path.clone();
+                        draft_card.repository_id = Some(id.clone());
+                        // Clear the missing flag since user just selected a valid repo
+                        draft_card.repository_catalog_missing = false;
+                        draft_card.on_content_changed();
+                        update_footer_needed = true;
+                    }
+                } else if draft_card.repository != repo {
+                    // Fallback: use display string as-is (shouldn't happen normally)
                     draft_card.repository = repo;
+                    draft_card.repository_id = None;
+                    draft_card.repository_catalog_missing = false;
                     draft_card.on_content_changed();
                     update_footer_needed = true;
                 }
@@ -9242,6 +10340,94 @@ impl ViewModel {
         if update_footer_needed {
             self.update_footer();
         }
+    }
+
+    /// Create a new branch from the branch creation dialog
+    ///
+    /// This method is called when the user confirms branch creation in the
+    /// BranchCreation modal. It:
+    /// 1. Opens the VcsRepo for the current repository
+    /// 2. Creates the branch from the specified base ref
+    /// 3. Optionally checks out the new branch
+    /// 4. Refreshes the branch list
+    /// 5. Selects the new branch in the current draft card
+    ///
+    /// Returns true if the branch was created successfully, false otherwise.
+    fn create_branch_from_dialog(
+        &mut self,
+        params: &crate::view_model::BranchCreationParams,
+    ) -> bool {
+        let Some(repo_path) = self.current_repository_path.clone() else {
+            tracing::warn!("Cannot create branch: no repository path set");
+            if let Some(branch_creation) = self.branch_creation.as_mut() {
+                branch_creation.set_error("No repository selected".to_string());
+            }
+            return false;
+        };
+
+        // Open the VCS repository
+        let repo = match ah_repo::VcsRepo::new(&repo_path) {
+            Ok(repo) => repo,
+            Err(e) => {
+                tracing::error!("Failed to open repository at {}: {}", &repo_path, e);
+                if let Some(branch_creation) = self.branch_creation.as_mut() {
+                    branch_creation.set_error(format!("Failed to open repository: {}", e));
+                }
+                return false;
+            }
+        };
+
+        // Determine the base ref to create from (default to HEAD if not specified)
+        let from_ref = params.base_branch.as_deref().unwrap_or("HEAD");
+
+        // Create the branch
+        if let Err(e) = repo.create_branch_from(&params.branch_name, from_ref) {
+            tracing::error!(
+                "Failed to create branch '{}' from '{}': {}",
+                params.branch_name,
+                from_ref,
+                e
+            );
+            if let Some(branch_creation) = self.branch_creation.as_mut() {
+                branch_creation.set_error(format!("Failed to create branch: {}", e));
+            }
+            return false;
+        }
+
+        tracing::info!(
+            "Successfully created branch '{}' from '{}'",
+            params.branch_name,
+            from_ref
+        );
+
+        // Optionally checkout the new branch
+        if params.checkout {
+            if let Err(e) = repo.checkout_branch(&params.branch_name) {
+                tracing::warn!(
+                    "Failed to checkout new branch '{}': {}",
+                    params.branch_name,
+                    e
+                );
+                // Don't fail the whole operation - branch was created successfully
+            } else {
+                tracing::info!("Checked out new branch '{}'", params.branch_name);
+            }
+        }
+
+        // Refresh the branch list
+        self.request_branch_loading(&repo_path);
+
+        // Select the new branch in the current draft card
+        let new_branch_name = params.branch_name.clone();
+        if let DashboardFocusState::DraftTask(idx) = self.focus_element {
+            if let Some(draft_card) = self.draft_cards.get_mut(idx) {
+                draft_card.branch = new_branch_name;
+                draft_card.on_content_changed();
+            }
+        }
+
+        self.update_footer();
+        true
     }
 
     /// Select model names from modal
@@ -9388,10 +10574,25 @@ impl ViewModel {
     pub async fn load_initial_tasks(&mut self) -> Result<(), String> {
         let (draft_infos, task_executions) = self.task_manager.get_initial_tasks().await;
 
+        // Get set of known repository IDs from catalog for missing repo detection
+        let catalog_repo_ids: std::collections::HashSet<String> = self
+            .repositories_enumerator
+            .list_repositories()
+            .await
+            .into_iter()
+            .map(|repo| repo.id)
+            .collect();
+
         // Only add draft cards from TaskManager if we don't already have any draft cards
         if self.draft_cards.is_empty() {
             // Convert draft TaskInfo to draft cards with embedded tasks
             for draft_info in draft_infos {
+                // Check if repository_id references a deleted catalog entry
+                let repository_catalog_missing = draft_info
+                    .repository_id
+                    .as_ref()
+                    .is_some_and(|id| !catalog_repo_ids.contains(id));
+
                 let draft = DraftTask {
                     id: draft_info.id,
                     description: draft_info.title, // Use title as initial description
@@ -9413,8 +10614,9 @@ impl ViewModel {
                         draft_info.models.clone()
                     },
                     created_at: draft_info.created_at,
+                    repository_id: draft_info.repository_id, // Link to catalog if available
                 };
-                let draft_card = create_draft_card_from_task(
+                let mut draft_card = create_draft_card_from_task(
                     draft,
                     CardFocusElement::TaskDescription,
                     Some(self.repositories_enumerator.clone()),
@@ -9423,6 +10625,8 @@ impl ViewModel {
                     Arc::clone(&self.workspace_workflows),
                     Arc::clone(&self.workspace_terms),
                 );
+                // Set the missing flag if repository was deleted from catalog
+                draft_card.repository_catalog_missing = repository_catalog_missing;
                 self.draft_cards.push(draft_card);
             }
         }
@@ -9569,8 +10773,22 @@ impl ViewModel {
     /// Set draft repository
     pub fn set_draft_repository(&mut self, repo: &str, draft_id: &str) {
         if let Some(card) = self.draft_cards.iter_mut().find(|c| c.id == draft_id) {
-            if card.repository != repo {
+            // Look up the repository info from our mapping
+            // The mapping stores (path, id) for each display string
+            // We use the path (not display name) because task manager requires a valid filesystem path
+            if let Some((path, id)) = self.repository_display_to_info.get(repo) {
+                if card.repository != *path {
+                    card.repository = path.clone();
+                    card.repository_id = Some(id.clone());
+                    // Clear the missing flag since user just selected a valid repo
+                    card.repository_catalog_missing = false;
+                    card.on_content_changed();
+                }
+            } else if card.repository != repo {
+                // Fallback: use the input directly (e.g., if it's already an actual path)
                 card.repository = repo.to_string();
+                card.repository_id = None;
+                card.repository_catalog_missing = false;
                 card.on_content_changed();
             }
         }
@@ -9646,9 +10864,52 @@ impl ViewModel {
         self.loading_repositories = false;
     }
 
-    pub fn handle_branches_loaded(&mut self, branches: Vec<String>) {
+    pub fn handle_branches_loaded(&mut self, branches: Vec<ah_domain_types::Branch>) {
         self.available_branches = branches;
         self.loading_branches = false;
+        // Clear cache since branches changed
+        self.branch_names_cache = None;
+    }
+
+    /// Get branch names as a slice of strings (for legacy modal interfaces).
+    /// This caches the result for efficiency.
+    pub fn get_branch_names(&mut self) -> &[String] {
+        if self.branch_names_cache.is_none() {
+            self.branch_names_cache =
+                Some(self.available_branches.iter().map(|b| b.name.clone()).collect());
+        }
+        self.branch_names_cache.as_ref().unwrap()
+    }
+
+    /// Request branch loading for a specific repository.
+    ///
+    /// This spawns an async task to load branches from the repository
+    /// and stores them in `available_branches` when complete.
+    /// The `check_background_loading` method will pick up the results.
+    ///
+    /// Note: If called outside a Tokio runtime (e.g., in tests), the request
+    /// is silently skipped.
+    pub fn request_branch_loading(&mut self, repository_id: &str) {
+        // Check if we're in a Tokio runtime context before spawning
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            // Not in a runtime (e.g., in tests), skip the async request
+            return;
+        };
+
+        // Create a new channel for this branch loading request
+        let (sender, receiver) = oneshot::channel();
+        self.branches_receiver = Some(receiver);
+        self.loading_branches = true;
+
+        let branches_enumerator = Arc::clone(&self.branches_enumerator);
+        let repo_id = repository_id.to_string();
+
+        handle.spawn(async move {
+            // Get rich branch data from the enumerator (includes is_current, ahead/behind, etc.)
+            let branches = branches_enumerator.list_branches(&repo_id).await;
+            // Send the full branch objects back via the channel
+            let _ = sender.send(branches);
+        });
     }
 
     pub fn handle_models_loaded(&mut self, models: Vec<String>) {
@@ -9964,6 +11225,16 @@ pub fn create_draft_card_from_task(
         repositories_enumerator,
         branches_enumerator,
         autocomplete,
+        submission_state: SubmissionState::Idle,
+        is_agent_processing: false,
+        repository_id: task.repository_id, // Link to catalog if available
+        repository_catalog_missing: false, // Will be set true if catalog entry was deleted
+        // Branch enhancement metadata (Phase 4.5.7)
+        branch_icon: crate::view_model::BranchIcon::default(),
+        branch_state: crate::view_model::BranchState::default(),
+        branch_ahead_behind: None,
+        working_tree_dirty: false,
+        branch_missing: false,
     }
 }
 
@@ -10014,10 +11285,25 @@ fn create_task_card_from_execution(
     // - source_branch: task.branch
     // - target_branch / working_copy_mode / fs_snapshot_mode: filled from
     //   Settings when available by higher-level helpers.
+    // - agent / model: extracted from task.agents
+
+    // Extract agent and model info from the first agent in the task
+    let (agent_name, model_name) = task
+        .agents
+        .first()
+        .map(|agent_choice| {
+            let agent = agent_choice.agent.software.cli_arg().to_string();
+            let model = agent_choice.model.clone();
+            (Some(agent), Some(model))
+        })
+        .unwrap_or((None, None));
+
     let mut info = TaskExecutionInfoViewModel {
         working_dir: Some(task.repository.clone()),
         project_workspace: Some(task.repository.clone()),
         source_branch: Some(task.branch.clone()),
+        agent: agent_name,
+        model: model_name,
         ..Default::default()
     };
 
@@ -10089,6 +11375,7 @@ fn create_task_card_from_execution(
         estimated_output_tokens: 0,
         collapsed_winner_session_id: None,
         last_tool_use_event: None,
+        token_usage: crate::view_model::token_usage::TokenUsageVM::default(),
     }
 }
 
@@ -10164,6 +11451,16 @@ fn create_draft_card_view_models(
                 repositories_enumerator: None,
                 branches_enumerator: None,
                 autocomplete: panic!("This function should not be used"),
+                submission_state: SubmissionState::Idle,
+                is_agent_processing: false,
+                repository_id: draft.repository_id.clone(), // Link to catalog if available
+                repository_catalog_missing: false, // Will be set true if catalog entry was deleted
+                // Branch enhancement metadata (Phase 4.5.7)
+                branch_icon: crate::view_model::BranchIcon::default(),
+                branch_state: crate::view_model::BranchState::default(),
+                branch_ahead_behind: None,
+                working_tree_dirty: false,
+                branch_missing: false,
             }
         })
         .collect()
@@ -10240,10 +11537,23 @@ fn create_task_card_view_models(
                     };
 
                     // Populate best-effort execution info for the task info modal.
+                    // Extract agent and model info from the first agent in the task
+                    let (agent_name, model_name) = task_execution
+                        .agents
+                        .first()
+                        .map(|agent_choice| {
+                            let agent = agent_choice.agent.software.cli_arg().to_string();
+                            let model = agent_choice.model.clone();
+                            (Some(agent), Some(model))
+                        })
+                        .unwrap_or((None, None));
+
                     let info = TaskExecutionInfoViewModel {
                         working_dir: Some(task_execution.repository.clone()),
                         project_workspace: Some(task_execution.repository.clone()),
                         source_branch: Some(task_execution.branch.clone()),
+                        agent: agent_name,
+                        model: model_name,
                         ..Default::default()
                     };
                     let arena =
@@ -10281,6 +11591,7 @@ fn create_task_card_view_models(
                         estimated_output_tokens: 0,
                         collapsed_winner_session_id: None,
                         last_tool_use_event: None,
+                        token_usage: crate::view_model::token_usage::TokenUsageVM::default(),
                     }
                 }
                 TaskItem::Draft(_) => {
@@ -10499,6 +11810,9 @@ fn create_modal_view_model(
             })
         }
         ModalState::TaskInfo => None,
+        // BranchCreation uses its own dedicated BranchCreationViewModel, not the generic
+        // ModalViewModel pattern, so we return None here.
+        ModalState::BranchCreation => None,
     }
 }
 
@@ -10859,17 +12173,26 @@ fn home_dir() -> Option<std::path::PathBuf> {
 /// Copy a string to the system clipboard on platforms where this is
 /// supported without introducing additional dependencies.
 ///
-/// On macOS we shell out to `pbcopy`. On other platforms this is a
-/// no-op to avoid imposing clipboard tooling requirements.
+/// Behavior by platform:
+/// - **macOS**: shell out to `pbcopy`.
+/// - **Linux**: best-effort attempts in order:
+///   - `wl-copy` (Wayland)
+///   - `xclip -selection clipboard` (X11)
+///   - `xsel --clipboard --input` (X11)
+/// - **Windows**: use the built-in `clip` command.
+/// - **Other platforms**: no-op.
+///
+/// All failures are silent and do not affect TUI behavior; the
+/// clipboard copy is strictly a convenience feature.
 fn copy_to_system_clipboard(text: &str) {
+    if text.is_empty() {
+        return;
+    }
+
     #[cfg(target_os = "macos")]
     {
         use std::io::Write;
         use std::process::{Command, Stdio};
-
-        if text.is_empty() {
-            return;
-        }
 
         if let Ok(mut child) = Command::new("pbcopy").stdin(Stdio::piped()).spawn() {
             if let Some(stdin) = child.stdin.as_mut() {
@@ -10879,7 +12202,60 @@ fn copy_to_system_clipboard(text: &str) {
         }
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
+        fn try_command(cmd: &str, args: &[&str], text: &str) -> bool {
+            let mut command = Command::new(cmd);
+            if !args.is_empty() {
+                command.args(args);
+            }
+            match command.stdin(Stdio::piped()).spawn() {
+                Ok(mut child) => {
+                    if let Some(stdin) = child.stdin.as_mut() {
+                        let _ = stdin.write_all(text.as_bytes());
+                    }
+                    let _ = child.wait();
+                    true
+                }
+                Err(_) => false,
+            }
+        }
+
+        // Prefer Wayland clipboard if available
+        if std::env::var_os("WAYLAND_DISPLAY").is_some() && try_command("wl-copy", &[], text) {
+            return;
+        }
+
+        // Fallback to common X11 utilities
+        if std::env::var_os("DISPLAY").is_some() {
+            if try_command("xclip", &["-selection", "clipboard"], text) {
+                return;
+            }
+            let _ = try_command("xsel", &["--clipboard", "--input"], text);
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
+        if let Ok(mut child) = Command::new("clip").stdin(Stdio::piped()).spawn() {
+            if let Some(stdin) = child.stdin.as_mut() {
+                let _ = stdin.write_all(text.as_bytes());
+            }
+            let _ = child.wait();
+        }
+    }
+
+    #[cfg(all(
+        not(target_os = "macos"),
+        not(target_os = "linux"),
+        not(target_os = "windows"),
+    ))]
     {
         let _ = text;
     }
@@ -11108,6 +12484,77 @@ fn create_footer_view_model(
     }
 
     FooterViewModel { shortcuts }
+}
+
+impl ViewModel {
+    /// Test helper method to add a task card for testing purposes
+    ///
+    /// This method is only available in test builds and allows tests to directly
+    /// add task execution view models to the task_cards collection.
+    #[cfg(test)]
+    pub fn add_task_card_for_testing(&mut self, task: TaskExecution) {
+        let metadata = TaskMetadataViewModel {
+            repository: task.repository.clone(),
+            branch: task.branch.clone(),
+            models: task.agents.clone(),
+            state: task.state,
+            timestamp: task.timestamp.clone(),
+            delivery_indicators: String::new(),
+        };
+
+        let card_type = match task.state {
+            TaskState::Completed | TaskState::Failed | TaskState::Cancelled => {
+                TaskCardType::Completed {
+                    delivery_indicators: String::new(),
+                }
+            }
+            TaskState::Merged => TaskCardType::Merged {
+                delivery_indicators: String::new(),
+            },
+            _ => TaskCardType::Active {
+                activity_entries: vec![],
+                pause_delete_buttons: String::new(),
+            },
+        };
+
+        let info = TaskExecutionInfoViewModel {
+            working_dir: task.working_dir.clone().map(|p| p.display().to_string()),
+            project_workspace: Some(task.repository.clone()),
+            target_branch: None,
+            source_branch: Some(task.branch.clone()),
+            working_copy_mode: None,
+            fs_snapshot_mode: None,
+            agent: None,
+            model: None,
+        };
+
+        let card = TaskExecutionViewModel {
+            id: task.id.clone(),
+            task,
+            title: String::new(),
+            metadata,
+            info,
+            height: 10,
+            card_type,
+            recent_output: vec![],
+            arena: None,
+            launch_command: None,
+            focus_element: TaskExecutionFocusState::None,
+            needs_redraw: false,
+            show_logs: false,
+            arena_originated: false,
+            battle_complete: false,
+            started_at: None,
+            stopped_at: None,
+            estimated_input_tokens: 0,
+            estimated_output_tokens: 0,
+            collapsed_winner_session_id: None,
+            last_tool_use_event: None,
+            token_usage: crate::view_model::token_usage::TokenUsageVM::default(),
+        };
+
+        self.task_cards.push(Arc::new(Mutex::new(card)));
+    }
 }
 
 fn create_status_bar_view_model(

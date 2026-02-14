@@ -124,6 +124,37 @@ pub trait Multiplexer {
         let _ = self;
         Ok(None)
     }
+
+    /// Start a new multiplexer session or attach to an existing one.
+    ///
+    /// For session-based multiplexers (tmux, screen, zellij), this creates a
+    /// named session if one doesn't already exist, optionally runs `command`
+    /// inside it, and then **attaches** the current terminal to the session.
+    /// The call blocks until the user detaches from the session.
+    ///
+    /// For terminal emulators (iTerm2, kitty, etc.), this opens a new
+    /// window/tab with the given command and returns immediately.
+    ///
+    /// # Arguments
+    /// * `session_name` – Name for the multiplexer session
+    /// * `command` – Optional command to run when creating a **new** session.
+    ///   Ignored when re-attaching to an existing session.
+    /// * `opts` – Window/session options (working directory, title, etc.)
+    ///
+    /// # Returns
+    /// `Ok(())` when the user detaches from the session or the session ends.
+    ///
+    /// The default implementation returns [`MuxError::NotAvailable`] for
+    /// multiplexers that do not support session management.
+    fn start_session(
+        &self,
+        session_name: &str,
+        command: Option<&str>,
+        opts: &WindowOptions,
+    ) -> Result<(), MuxError> {
+        let _ = (session_name, command, opts);
+        Err(MuxError::NotAvailable(self.id()))
+    }
 }
 
 /// Test lifecycle trait for multiplexer implementations
@@ -193,5 +224,95 @@ mod tests {
 
         let err = MuxError::CommandFailed("command failed".to_string());
         assert_eq!(err.to_string(), "command failed: command failed");
+    }
+
+    // -- start_session default implementation tests --------------------------
+
+    /// Minimal mock multiplexer that does NOT override `start_session`.
+    /// Used to verify that the default trait implementation returns
+    /// `MuxError::NotAvailable` with the correct multiplexer id.
+    struct StubMultiplexer;
+
+    impl Multiplexer for StubMultiplexer {
+        fn id(&self) -> &'static str {
+            "stub"
+        }
+        fn is_available(&self) -> bool {
+            true
+        }
+        fn version(&self) -> Option<String> {
+            None
+        }
+        fn open_window(&self, _opts: &WindowOptions) -> Result<WindowId, MuxError> {
+            Ok("stub-window-0".into())
+        }
+        fn split_pane(
+            &self,
+            _window: Option<&WindowId>,
+            _target: Option<&PaneId>,
+            _dir: SplitDirection,
+            _percent: Option<u8>,
+            _opts: &CommandOptions,
+            _initial_cmd: Option<&str>,
+        ) -> Result<PaneId, MuxError> {
+            Ok("stub-pane-0".into())
+        }
+        fn run_command(
+            &self,
+            _pane: &PaneId,
+            _cmd: &str,
+            _opts: &CommandOptions,
+        ) -> Result<(), MuxError> {
+            Ok(())
+        }
+        fn focus_window(&self, _window: &WindowId) -> Result<(), MuxError> {
+            Ok(())
+        }
+        fn focus_pane(&self, _pane: &PaneId) -> Result<(), MuxError> {
+            Ok(())
+        }
+        fn list_windows(&self, _title: Option<&str>) -> Result<Vec<WindowId>, MuxError> {
+            Ok(vec![])
+        }
+        fn list_panes(&self, _window: &WindowId) -> Result<Vec<PaneId>, MuxError> {
+            Ok(vec![])
+        }
+    }
+
+    /// Verifies that a multiplexer that does not override `start_session`
+    /// returns `MuxError::NotAvailable` containing its id.
+    #[test]
+    fn test_default_start_session_returns_not_available() {
+        let mux = StubMultiplexer;
+        let result = mux.start_session("test-session", None, &WindowOptions::default());
+
+        assert!(result.is_err(), "default start_session must return Err");
+        match result.unwrap_err() {
+            MuxError::NotAvailable(id) => {
+                assert_eq!(id, "stub", "error must carry the multiplexer id");
+            }
+            other => panic!("expected NotAvailable, got: {other}"),
+        }
+    }
+
+    /// Verifies that the default `start_session` does not panic when all
+    /// optional parameters (command, cwd, title) are provided.
+    #[test]
+    fn test_default_start_session_with_all_options() {
+        let mux = StubMultiplexer;
+        let opts = WindowOptions {
+            title: Some("my-title"),
+            cwd: Some(std::path::Path::new("/tmp")),
+            profile: None,
+            init_command: None,
+            focus: true,
+            env: None,
+        };
+        let result = mux.start_session("session-name", Some("echo hello"), &opts);
+
+        assert!(
+            matches!(result, Err(MuxError::NotAvailable("stub"))),
+            "default start_session must return NotAvailable regardless of arguments"
+        );
     }
 }

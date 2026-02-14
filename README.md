@@ -57,15 +57,15 @@ Here is the fastest way to get an agent working on your project.
 > [!IMPORTANT]
 > More (classic `Linux` / `MacOS` / `Windows`) packages are to come soon :tm:
 
-<!-- TODO: bring back when we have stable packages -->
-<!--
 #### macOS
 
 ```bash
 # Via Homebrew
-brew install blocksense/tap/agent-harbor
+brew install blocksense-network/tap/agent-harbor
 ```
 
+<!-- TODO: bring back when we have stable packages -->
+<!--
 #### Linux
 
 ```bash
@@ -88,6 +88,23 @@ nix profile install github:blocksense-network/agent-harbor
 
 > [!NOTE]
 > Make sure you've enabled [flake support](https://wiki.nixos.org/wiki/Flakes#Setup)
+
+#### Docker
+
+Agent Harbor is available as a Docker image for server deployments and CI/CD pipelines. The image supports both amd64 and arm64 architectures.
+
+```bash
+# Pull the image
+docker pull ghcr.io/blocksense-network/agent-harbor:latest
+
+# Run ah --version
+docker run --rm ghcr.io/blocksense-network/agent-harbor --version
+
+# Start the WebUI on port 3000
+docker run -d -p 3000:3000 ghcr.io/blocksense-network/agent-harbor webui --host 0.0.0.0
+```
+
+For more advanced usage with docker-compose, see [packaging/docker/docker-compose.yml](./packaging/docker/docker-compose.yml).
 
 ### 2\. Launch the TUI Dashboard
 

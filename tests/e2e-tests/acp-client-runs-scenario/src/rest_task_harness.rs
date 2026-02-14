@@ -477,6 +477,7 @@ impl RestTaskHarness {
             agents: vec![agent_choice],
             delivery: None,
             output: OutputConfig::default(),
+            task_executor: None, // Uses default (native for API)
             labels: std::collections::HashMap::new(),
             webhooks: vec![],
         };
@@ -657,10 +658,29 @@ impl RestTaskHarness {
             SessionEvent::SandboxCommandStarted { .. } => None,
             SessionEvent::SandboxCommandCompleted { .. } => None,
             SessionEvent::RawAcpMessage { .. } => None,
+            SessionEvent::WorkspacePrepared { .. } => None,
             // Fine-grained command trace events
             SessionEvent::CommandStart { .. } => None,
             SessionEvent::CommandChunk { .. } => None,
             SessionEvent::CommandEnd { .. } => None,
+            SessionEvent::FileWrite { .. } => None,
+            // Agent messages from PTY stream processing
+            SessionEvent::AgentMessage {
+                content,
+                is_thinking,
+                ts,
+                ..
+            } => {
+                // Map AgentMessage to Thinking events in test harness
+                if is_thinking {
+                    Some(TestEvent::Thinking { content, ts })
+                } else {
+                    Some(TestEvent::Text { content, ts })
+                }
+            }
+            // Plan and turn complete events
+            SessionEvent::Plan { .. } => None,
+            SessionEvent::TurnComplete { .. } => None,
         }
     }
 }

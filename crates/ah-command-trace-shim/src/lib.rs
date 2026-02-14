@@ -17,13 +17,19 @@ pub mod platform;
 #[cfg(target_os = "linux")]
 pub mod platform;
 
+#[cfg(target_os = "windows")]
+pub mod platform;
+
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub use platform::*;
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(target_os = "windows")]
+pub use platform::*;
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 mod unsupported;
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 pub use unsupported::*;
 
 /// Hook-safe I/O implementation
@@ -33,6 +39,7 @@ pub mod hook_safe_io;
 /// Passthrough recorder rewrite helpers (shim-side).
 pub mod passthrough;
 /// Shared POSIX functionality
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod posix;
 
 /// Core types and logic shared across platforms

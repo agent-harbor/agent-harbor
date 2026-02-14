@@ -172,6 +172,7 @@ fn make_task_card(task_id: &str, state: TaskState) -> TaskExecutionViewModel {
         timestamp: "2025-01-01T00:00:00Z".to_string(),
         activity: Vec::new(),
         delivery_status: Vec::new(),
+        working_dir: None,
     };
 
     TaskExecutionViewModel {
@@ -213,6 +214,7 @@ fn make_task_card(task_id: &str, state: TaskState) -> TaskExecutionViewModel {
         estimated_output_tokens: 0,
         collapsed_winner_session_id: None,
         last_tool_use_event: None,
+        token_usage: Default::default(),
     }
 }
 
@@ -249,6 +251,7 @@ fn make_arena_task_card(task_id: &str, state: TaskState) -> TaskExecutionViewMod
         timestamp: "2025-01-01T00:00:00Z".to_string(),
         activity: Vec::new(),
         delivery_status: Vec::new(),
+        working_dir: None,
     };
 
     TaskExecutionViewModel {
@@ -283,6 +286,7 @@ fn make_arena_task_card(task_id: &str, state: TaskState) -> TaskExecutionViewMod
         estimated_output_tokens: 0,
         collapsed_winner_session_id: None,
         last_tool_use_event: None,
+        token_usage: Default::default(),
     }
 }
 

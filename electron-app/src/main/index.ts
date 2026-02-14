@@ -4,12 +4,41 @@
  */
 
 import { app, BrowserWindow, ipcMain } from 'electron';
-import { join, dirname } from 'path';
+import { join, dirname, resolve } from 'path';
 import { fileURLToPath } from 'url';
 import Store from 'electron-store';
 import guiCore from '@agent-harbor/gui-core';
 import { automationShell } from './browser-automation/automation-shell';
 import { startAutomationRpcServer } from './automation-rpc';
+import {
+  startAhWebui,
+  stopAhWebui,
+  onStatusUpdate,
+  getWebuiStatus,
+  requestRestartAhWebui,
+} from './ah-webui-subprocess';
+import { createTray, updateTrayStatus, destroyTray } from './tray';
+import {
+  getWebuiConfig,
+  getWebuiConfigValue,
+  setWebuiConfigValue,
+  resetWebuiConfig,
+  getShortcutsConfig,
+  type WebuiConfig,
+} from './config';
+import { registerGlobalShortcuts, unregisterGlobalShortcuts } from './shortcuts';
+import {
+  parseAgentHarborUrl,
+  getWebuiRoute,
+  PROTOCOL_SCHEME,
+  type TaskUrlAction,
+} from './protocol-handler';
+import {
+  showWebuiCrashNotification,
+  showWebuiRestartNotification,
+  showWebuiErrorNotification,
+  setupNotificationIpcHandlers,
+} from './notifications';
 const { helloFromRust, getPlatform } = guiCore;
 
 // Expose automation shell for Playwright-driven automation (used by JS driver)
@@ -22,6 +51,94 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 // When --automation-mode is present, the app runs as an RPC server over stdio
 // and does not create the normal GUI window.
 const isAutomationMode = process.argv.includes('--automation-mode');
+
+// ============================================================================
+// Protocol Handler Registration (M4)
+// ============================================================================
+// Register the app as the default handler for agent-harbor:// URLs.
+// This must be done early, before the app is ready, and is skipped in automation mode.
+// @see https://www.electronjs.org/docs/latest/tutorial/launch-app-from-url-in-another-app
+
+if (!isAutomationMode) {
+  // In development mode (process.defaultApp is true), we need to pass the script path
+  // to Electron so that when the protocol is invoked, it runs the correct entry point.
+  // In production (packaged app), we can register without extra arguments.
+  if (process.defaultApp) {
+    // Dev mode on Windows requires passing the script path as an argument
+    if (process.argv.length >= 2) {
+      app.setAsDefaultProtocolClient(PROTOCOL_SCHEME, process.execPath, [resolve(process.argv[1])]);
+    }
+  } else {
+    // Production: simple registration
+    app.setAsDefaultProtocolClient(PROTOCOL_SCHEME);
+  }
+
+  console.log(`[main] Registered as default protocol handler for ${PROTOCOL_SCHEME}://`);
+}
+
+// ============================================================================
+// Single Instance Lock (M4)
+// ============================================================================
+// Request single instance lock to ensure only one instance of the app runs.
+// When a second instance is launched (e.g., via protocol URL), we receive
+// the 'second-instance' event and can handle the deep link in the existing instance.
+// This is required for proper protocol handling on Windows and Linux.
+
+if (!isAutomationMode) {
+  const gotLock = app.requestSingleInstanceLock();
+
+  if (!gotLock) {
+    // Another instance is already running; it will handle the deep link.
+    // Exit this instance gracefully.
+    console.log('[main] Another instance is running, quitting...');
+    app.quit();
+  } else {
+    // We got the lock, so set up the second-instance handler for Windows/Linux deep links.
+    // On these platforms, when a second instance is launched with a protocol URL,
+    // the existing instance receives this event with the command line arguments.
+    app.on('second-instance', (_event, argv) => {
+      console.log('[main] Second instance detected, argv:', argv);
+
+      // Find the agent-harbor:// URL in the command line arguments
+      const urlArg = argv.find(arg => arg.startsWith(`${PROTOCOL_SCHEME}://`));
+
+      if (urlArg) {
+        // Note: handleDeepLink is defined later in the file but will be available
+        // at runtime since this callback is only invoked after the app is ready
+        handleDeepLink(urlArg);
+      }
+
+      // Restore and focus the main window if it exists
+      if (mainWindow) {
+        if (mainWindow.isMinimized()) {
+          mainWindow.restore();
+        }
+        mainWindow.focus();
+      }
+    });
+  }
+}
+
+// ============================================================================
+// macOS Deep Link Handler (M4)
+// ============================================================================
+// On macOS, protocol URLs are delivered via the 'open-url' event.
+// This must be registered before app.whenReady() to catch URLs that launch the app.
+// Note: handleDeepLink is defined later but will be available at runtime.
+
+if (!isAutomationMode) {
+  app.on('open-url', (event, url) => {
+    // Prevent default handling
+    event.preventDefault();
+
+    console.log(`[main] Received open-url event: ${url}`);
+
+    // Handle the deep link
+    // Note: If the app was just launched, the window may not exist yet.
+    // handleDeepLink will queue the navigation in that case.
+    handleDeepLink(url);
+  });
+}
 
 // Parse profile path from command line for automation mode
 // Format: --profile-path=/path/to/profile
@@ -103,28 +220,99 @@ function createMainWindow(): void {
     mainWindow.maximize();
   }
 
-  // Load the WebUI from localhost
-  // In development: loads from mock server (localhost:3001)
-  // In production: will load from `ah webui` subprocess (M0.4)
-  const webuiUrl = process.env.WEBUI_URL || 'http://localhost:3001';
+  // Load the WebUI
+  // Priority: WEBUI_URL env var > ah webui subprocess (if autoStart enabled) > waiting page
+  const loadWebUI = async () => {
+    let webuiUrl: string | null = null;
 
-  mainWindow.loadURL(webuiUrl).catch(err => {
-    console.error('Failed to load WebUI:', err);
-    // Show error page if WebUI fails to load
-    if (mainWindow) {
-      mainWindow.loadURL(`data:text/html,
-        <html>
-          <head><title>${APP_NAME} - Error</title></head>
-          <body style="font-family: system-ui; padding: 40px; text-align: center;">
-            <h1>🚢 ${APP_NAME}</h1>
-            <p style="color: red;">Failed to load WebUI from ${webuiUrl}</p>
-            <p><em>Make sure the WebUI server is running</em></p>
-            <pre style="text-align: left; background: #f5f5f5; padding: 10px;">${err}</pre>
-          </body>
-        </html>
-      `);
+    if (process.env.WEBUI_URL) {
+      // Development override: use provided URL (e.g., mock server)
+      webuiUrl = process.env.WEBUI_URL;
+      console.log(`[main] Using WEBUI_URL override: ${webuiUrl}`);
+    } else {
+      // Check if autoStart is enabled in config
+      const autoStart = getWebuiConfigValue('autoStart');
+
+      if (!autoStart) {
+        // AutoStart disabled - show waiting page with manual start option
+        console.log('[main] WebUI autoStart is disabled, showing waiting page');
+        if (mainWindow) {
+          mainWindow.loadURL(`data:text/html,
+            <html>
+              <head><title>${APP_NAME}</title></head>
+              <body style="font-family: system-ui; padding: 40px; text-align: center;">
+                <h1>${APP_NAME}</h1>
+                <p>WebUI auto-start is disabled.</p>
+                <p>Use the menu or IPC to start the WebUI manually.</p>
+                <p style="margin-top: 20px; color: #666;">
+                  <em>To enable auto-start, set <code>webui.autoStart: true</code> in config.</em>
+                </p>
+              </body>
+            </html>
+          `);
+        }
+        return;
+      }
+
+      // Production: start ah webui subprocess
+      try {
+        console.log('[main] Starting ah webui subprocess...');
+        webuiUrl = await startAhWebui();
+        console.log(`[main] WebUI ready at: ${webuiUrl}`);
+      } catch (error) {
+        console.error('[main] Failed to start ah webui:', error);
+        // Show error page
+        if (mainWindow) {
+          mainWindow.loadURL(`data:text/html,
+            <html>
+              <head><title>${APP_NAME} - Error</title></head>
+              <body style="font-family: system-ui; padding: 40px; text-align: center;">
+                <h1>${APP_NAME}</h1>
+                <p style="color: red;">Failed to start the WebUI server</p>
+                <p><em>The bundled 'ah' binary could not be started.</em></p>
+                <pre style="text-align: left; background: #f5f5f5; padding: 10px; max-width: 600px; margin: 20px auto; overflow-x: auto;">${error}</pre>
+                <p style="margin-top: 20px;">
+                  <strong>Troubleshooting:</strong><br>
+                  - Ensure the app is properly installed<br>
+                  - Check Console.app for detailed error logs<br>
+                  - Try running 'ah webui' from Terminal
+                </p>
+              </body>
+            </html>
+          `);
+        }
+        return;
+      }
     }
-  });
+
+    // Load the WebUI URL
+    if (webuiUrl) {
+      mainWindow
+        ?.loadURL(webuiUrl)
+        .then(() => {
+          // WebUI loaded successfully, process any pending deep links
+          processPendingDeepLink();
+        })
+        .catch(err => {
+          console.error('Failed to load WebUI:', err);
+          if (mainWindow) {
+            mainWindow.loadURL(`data:text/html,
+            <html>
+              <head><title>${APP_NAME} - Error</title></head>
+              <body style="font-family: system-ui; padding: 40px; text-align: center;">
+                <h1>${APP_NAME}</h1>
+                <p style="color: red;">Failed to load WebUI from ${webuiUrl}</p>
+                <p><em>The server started but the page could not be loaded.</em></p>
+                <pre style="text-align: left; background: #f5f5f5; padding: 10px;">${err}</pre>
+              </body>
+            </html>
+          `);
+          }
+        });
+    }
+  };
+
+  loadWebUI();
 
   // Show window when ready to prevent visual flash
   mainWindow.once('ready-to-show', () => {
@@ -166,6 +354,123 @@ function createMainWindow(): void {
   // Open DevTools in development
   if (process.env.NODE_ENV === 'development') {
     mainWindow.webContents.openDevTools();
+  }
+}
+
+// ============================================================================
+// Deep Link Handling (M4)
+// ============================================================================
+
+/**
+ * Pending deep link URL that was received before the window was ready.
+ * This can happen when the app is launched via a protocol URL.
+ */
+let pendingDeepLinkUrl: string | null = null;
+
+/**
+ * Navigate the main window to a specific WebUI route.
+ *
+ * This function constructs the full URL by combining the current WebUI base URL
+ * with the route path. If the window is not ready yet, the navigation is deferred.
+ *
+ * @param route - The route path to navigate to (e.g., '/tasks/abc123')
+ */
+function navigateToRoute(route: string): void {
+  if (!mainWindow) {
+    console.log(`[main] Window not ready, cannot navigate to route: ${route}`);
+    return;
+  }
+
+  // Get the current URL of the window to determine the WebUI base URL
+  const currentUrl = mainWindow.webContents.getURL();
+
+  let baseUrl: string;
+
+  if (process.env.WEBUI_URL) {
+    // Development override
+    baseUrl = process.env.WEBUI_URL.replace(/\/$/, '');
+  } else if (currentUrl && currentUrl.startsWith('http')) {
+    // Extract base URL from current page (e.g., http://127.0.0.1:8080/some/page -> http://127.0.0.1:8080)
+    try {
+      const url = new URL(currentUrl);
+      baseUrl = `${url.protocol}//${url.host}`;
+    } catch {
+      console.error('[main] Failed to parse current URL:', currentUrl);
+      return;
+    }
+  } else {
+    // Fallback: WebUI might not be loaded yet, use default
+    console.log('[main] WebUI not loaded yet, deferring navigation');
+    // Store as pending and navigate when window is ready
+    pendingDeepLinkUrl = route;
+    return;
+  }
+
+  const fullUrl = `${baseUrl}${route}`;
+  console.log(`[main] Navigating to: ${fullUrl}`);
+
+  mainWindow.loadURL(fullUrl).catch(err => {
+    console.error('[main] Failed to navigate to route:', err);
+  });
+}
+
+/**
+ * Handle an incoming deep link URL.
+ *
+ * This function parses the agent-harbor:// URL, validates it, and navigates
+ * the main window to the appropriate WebUI route.
+ *
+ * @param url - The full deep link URL (e.g., 'agent-harbor://task/abc123')
+ */
+function handleDeepLink(url: string): void {
+  console.log(`[main] Handling deep link: ${url}`);
+
+  const result = parseAgentHarborUrl(url);
+
+  if (!result.success) {
+    console.error(`[main] Invalid deep link URL: ${result.error}`);
+    // TODO: Consider showing a notification to the user about the invalid URL
+    return;
+  }
+
+  const route = getWebuiRoute(result.action);
+  console.log(`[main] Parsed deep link -> route: ${route}`);
+
+  // Log TUI flag for future implementation
+  if (result.action.type === 'task' && (result.action as TaskUrlAction).launchTui) {
+    console.log('[main] TUI launch requested (not yet implemented)');
+  }
+
+  // Ensure window exists and is visible
+  if (!mainWindow) {
+    // Store the route and let it be handled when the window is created
+    pendingDeepLinkUrl = route;
+    console.log('[main] Window not created yet, storing pending deep link');
+    return;
+  }
+
+  // Restore and focus the window
+  if (mainWindow.isMinimized()) {
+    mainWindow.restore();
+  }
+  mainWindow.focus();
+
+  // Navigate to the route
+  navigateToRoute(route);
+}
+
+/**
+ * Process any pending deep link that was received before the window was ready.
+ * This should be called after the window has loaded its initial content.
+ */
+function processPendingDeepLink(): void {
+  if (pendingDeepLinkUrl) {
+    console.log(`[main] Processing pending deep link: ${pendingDeepLinkUrl}`);
+    const route = pendingDeepLinkUrl;
+    pendingDeepLinkUrl = null;
+
+    // Navigate to the pending route
+    navigateToRoute(route);
   }
 }
 
@@ -251,6 +556,168 @@ ipcMain.handle('automation-load', async (_evt, url: string) => {
 
 ipcMain.handle('automation-id', () => automationShell.id());
 
+// ============================================================================
+// WebUI Configuration IPC Handlers (M3)
+// ============================================================================
+
+/**
+ * Handle renderer request for complete webui configuration.
+ * Returns all webui settings with defaults applied.
+ */
+ipcMain.handle('webui-config-get', () => {
+  try {
+    return { success: true, config: getWebuiConfig() };
+  } catch (error) {
+    console.error('[main] Failed to get webui config:', error);
+    return {
+      success: false,
+      error: error instanceof Error ? error.message : String(error),
+    };
+  }
+});
+
+/**
+ * Handle renderer request to get a single webui config value.
+ * @param key - The config key to retrieve
+ */
+ipcMain.handle('webui-config-get-value', (_evt, key: keyof WebuiConfig) => {
+  try {
+    return { success: true, value: getWebuiConfigValue(key) };
+  } catch (error) {
+    console.error(`[main] Failed to get webui config value '${key}':`, error);
+    return {
+      success: false,
+      error: error instanceof Error ? error.message : String(error),
+    };
+  }
+});
+
+/**
+ * Handle renderer request to set a single webui config value.
+ * @param key - The config key to update
+ * @param value - The new value
+ */
+ipcMain.handle(
+  'webui-config-set-value',
+  <K extends keyof WebuiConfig>(_evt: unknown, key: K, value: WebuiConfig[K]) => {
+    try {
+      setWebuiConfigValue(key, value);
+      console.log(`[main] WebUI config '${key}' set to:`, value);
+      return { success: true };
+    } catch (error) {
+      console.error(`[main] Failed to set webui config value '${key}':`, error);
+      return {
+        success: false,
+        error: error instanceof Error ? error.message : String(error),
+      };
+    }
+  },
+);
+
+/**
+ * Handle renderer request to reset webui config to defaults.
+ */
+ipcMain.handle('webui-config-reset', () => {
+  try {
+    resetWebuiConfig();
+    console.log('[main] WebUI config reset to defaults');
+    return { success: true, config: getWebuiConfig() };
+  } catch (error) {
+    console.error('[main] Failed to reset webui config:', error);
+    return {
+      success: false,
+      error: error instanceof Error ? error.message : String(error),
+    };
+  }
+});
+
+// ============================================================================
+// WebUI Status IPC Handlers (M2)
+// ============================================================================
+
+/**
+ * Handle renderer request for current webui status.
+ * Returns the current status from the subprocess manager.
+ */
+ipcMain.handle('webui-status-request', () => {
+  return getWebuiStatus();
+});
+
+/**
+ * Handle renderer request to restart the webui subprocess.
+ * Returns the new URL on success, or throws on error.
+ */
+ipcMain.handle('webui-restart', async () => {
+  try {
+    const url = await requestRestartAhWebui();
+    return { success: true, url };
+  } catch (error) {
+    console.error('[main] WebUI restart failed:', error);
+    return {
+      success: false,
+      error: error instanceof Error ? error.message : String(error),
+    };
+  }
+});
+
+// ============================================================================
+// Notification IPC Handlers (M6)
+// ============================================================================
+
+/**
+ * Set up IPC handlers for native OS notifications.
+ * This allows the renderer (WebUI) to trigger notifications for task completion, etc.
+ */
+setupNotificationIpcHandlers(ipcMain);
+
+/**
+ * Subscribe to webui status updates and forward them to all renderer windows.
+ * Also updates the system tray icon based on status and shows OS notifications.
+ * This is set up once at module load time (skip in automation mode).
+ */
+let previousWebuiStatus: string | null = null;
+
+if (!isAutomationMode) {
+  onStatusUpdate(update => {
+    // Forward status updates to all open BrowserWindows
+    for (const window of BrowserWindow.getAllWindows()) {
+      if (!window.isDestroyed()) {
+        window.webContents.send('webui-status-update', update);
+      }
+    }
+
+    // Update system tray icon based on status
+    updateTrayStatus(update.status);
+
+    // Show OS notifications for significant status changes (M6)
+    // Only notify when transitioning to certain states (not on every update)
+    if (update.status !== previousWebuiStatus) {
+      switch (update.status) {
+        case 'restarting':
+          // WebUI crashed and is attempting to restart
+          showWebuiCrashNotification(update.restartAttempt, update.maxRestartAttempts);
+          break;
+
+        case 'ready':
+          // WebUI is back online - only notify if we were previously in error/restarting state
+          if (previousWebuiStatus === 'restarting' || previousWebuiStatus === 'error') {
+            showWebuiRestartNotification();
+          }
+          break;
+
+        case 'error':
+          // Persistent error (e.g., max restart attempts reached)
+          if (update.error) {
+            showWebuiErrorNotification(update.error);
+          }
+          break;
+      }
+
+      previousWebuiStatus = update.status;
+    }
+  });
+}
+
 // App event handlers
 app.whenReady().then(async () => {
   if (isAutomationMode) {
@@ -274,6 +741,86 @@ app.whenReady().then(async () => {
     // Normal mode: create the main window
     createMainWindow();
 
+    // Initialize system tray (M5)
+    // The tray provides quick access to show window, start/stop WebUI, and quit
+    const initialStatus = getWebuiStatus();
+    createTray(
+      {
+        onStartWebui: async () => {
+          console.log('[main] Tray: Start WebUI requested');
+          await requestRestartAhWebui();
+        },
+        onStopWebui: () => {
+          console.log('[main] Tray: Stop WebUI requested');
+          stopAhWebui();
+        },
+        onShowWindow: () => {
+          console.log('[main] Tray: Show window requested');
+          if (mainWindow) {
+            if (mainWindow.isMinimized()) {
+              mainWindow.restore();
+            }
+            mainWindow.show();
+            mainWindow.focus();
+          } else {
+            // Window was closed, recreate it
+            createMainWindow();
+          }
+        },
+        onQuitApp: () => {
+          console.log('[main] Tray: Quit requested');
+          app.quit();
+        },
+      },
+      initialStatus.status,
+    );
+    console.log('[main] System tray initialized');
+
+    // Initialize global keyboard shortcuts (M7)
+    // These work even when the app is not focused
+    const shortcutsConfig = getShortcutsConfig();
+    const shortcutsResult = registerGlobalShortcuts(
+      {
+        onToggleWindow: () => {
+          console.log('[main] Shortcut: Toggle window');
+          if (mainWindow) {
+            if (mainWindow.isVisible()) {
+              mainWindow.hide();
+            } else {
+              mainWindow.show();
+              mainWindow.focus();
+            }
+          } else {
+            // Window was closed, recreate it
+            createMainWindow();
+          }
+        },
+        onRestartWebui: () => {
+          console.log('[main] Shortcut: Restart WebUI');
+          requestRestartAhWebui().catch(error => {
+            console.error('[main] Failed to restart WebUI via shortcut:', error);
+          });
+        },
+      },
+      shortcutsConfig,
+    );
+    if (shortcutsResult.allSuccessful) {
+      console.log('[main] Global keyboard shortcuts initialized');
+    } else {
+      console.warn('[main] Some global shortcuts failed to register:', shortcutsResult.results);
+    }
+
+    // Check for deep link URL in command line arguments (Windows/Linux)
+    // When the app is launched fresh via a protocol URL, the URL is passed as an argument.
+    // On macOS, protocol URLs are handled via the 'open-url' event instead.
+    if (process.platform !== 'darwin') {
+      const urlArg = process.argv.find(arg => arg.startsWith(`${PROTOCOL_SCHEME}://`));
+      if (urlArg) {
+        console.log(`[main] Found deep link URL in command line: ${urlArg}`);
+        handleDeepLink(urlArg);
+      }
+    }
+
     app.on('activate', () => {
       // On macOS it's common to re-create a window in the app when the
       // dock icon is clicked and there are no other windows open
@@ -290,6 +837,22 @@ app.on('window-all-closed', () => {
   if (!isAutomationMode && process.platform !== 'darwin') {
     app.quit();
   }
+});
+
+// Clean up resources before quitting
+app.on('before-quit', () => {
+  console.log('[main] App quitting, cleaning up resources...');
+  // Destroy system tray
+  destroyTray();
+  // Stop ah webui subprocess
+  stopAhWebui();
+});
+
+// Also handle will-quit for extra safety
+app.on('will-quit', () => {
+  // Unregister global shortcuts to avoid orphaned shortcut registrations
+  unregisterGlobalShortcuts();
+  stopAhWebui();
 });
 
 // Security: Prevent new window creation

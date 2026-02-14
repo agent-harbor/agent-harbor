@@ -34,6 +34,8 @@ function createFileEntry(
   return {
     path,
     sizeBytes,
+    lineCount: undefined,
+    content: undefined,
     ...overrides,
   };
 }
@@ -87,7 +89,7 @@ describe('M17: File Context Selector ViewModel Tests', () => {
       // Assert: Should match Button.tsx (case-insensitive)
       const filtered = selector.filteredFiles;
       expect(filtered).toHaveLength(1);
-      expect(filtered[0].path).toBe('src/components/Button.tsx');
+      expect(filtered[0]!.path).toBe('src/components/Button.tsx');
     });
 
     it('test_file_context_fuzzy_search_partial_match: verifies partial path matching', () => {
@@ -571,7 +573,7 @@ describe('M17: File Context Selector ViewModel Tests', () => {
 
       // Assert: Should match correctly
       expect(selector.filteredFiles).toHaveLength(1);
-      expect(selector.filteredFiles[0].path).toBe('src/file-with-dashes.ts');
+      expect(selector.filteredFiles[0]!.path).toBe('src/file-with-dashes.ts');
     });
 
     it('test_file_context_zero_byte_files: verifies handling zero-byte files', () => {
@@ -643,7 +645,7 @@ describe('M17: File Context Selector ViewModel Tests', () => {
 
       // Assert: Original file list should not be mutated
       expect(config.availableFiles).toHaveLength(2);
-      expect(config.availableFiles[0].path).toBe('src/main.ts');
+      expect(config.availableFiles[0]!.path).toBe('src/main.ts');
     });
   });
 });

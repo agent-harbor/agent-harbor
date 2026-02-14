@@ -634,17 +634,15 @@ fn test_border_dimmed_when_scrolled_up() {
             let cell = buffer.cell((x, y)).unwrap();
             let symbol = cell.symbol();
             // Rounded corners use characters like \u{256d} or similar
-            if symbol.starts_with('\u{256d}')
+            if (symbol.starts_with('\u{256d}')
                 || symbol.starts_with('\u{256e}')
                 || symbol.starts_with('\u{256f}')
                 || symbol.starts_with('\u{2570}')
-                || symbol.starts_with('\u{2502}')
+                || symbol.starts_with('\u{2502}'))
+                && cell.style().fg == Some(theme.dim_border)
             {
-                let fg = cell.style().fg;
-                if fg == Some(theme.dim_border) {
-                    found_dim_border = true;
-                    break;
-                }
+                found_dim_border = true;
+                break;
             }
         }
         if found_dim_border {
@@ -1055,4 +1053,374 @@ fn test_dimmed_different_card_types_snapshot() {
     vm.set_fork_tooltip(true);
 
     assert_snapshots_all_sizes_and_themes("dimmed_different_card_types", &vm);
+}
+
+// --------------------------------------------------------------------------
+// Milestone M8 verification tests
+// --------------------------------------------------------------------------
+
+/// Verify Ctrl+Up/Down repositions the fork point (Instructions Card movement).
+///
+/// This test verifies that keyboard navigation with Ctrl+Up and Ctrl+Down moves
+/// the fork point up and down the timeline. When the fork point moves, events
+/// below it become dimmed, simulating the effect of "repositioning the Instructions Card."
+///
+/// Verification requirement: test_fork_keyboard_moves_instructions
+#[test]
+fn test_fork_keyboard_moves_instructions() {
+    let events = create_timeline_for_dimming(8);
+    let mut vm = vm_with_events("fork-keyboard-moves", events, 4);
+
+    // Initially no fork point is set
+    assert_eq!(
+        vm.fork_point_index(),
+        None,
+        "No fork point should be set initially"
+    );
+
+    // Ctrl+Shift+Down sets the initial fork point
+    // (Using MoveToNextSnapshot which is bound to Ctrl+Shift+Down)
+    vm.handle_key_with_minor_modes(KeyEvent::new(
+        KeyCode::Down,
+        KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+    ));
+
+    // Fork point should now be set
+    let initial_fork = vm.fork_point_index();
+    assert!(
+        initial_fork.is_some(),
+        "Fork point should be set after Ctrl+Shift+Down"
+    );
+    let initial_fork_idx = initial_fork.unwrap();
+
+    // Auto-follow should be disabled when fork point is set
+    assert!(
+        !vm.auto_follow(),
+        "Auto-follow should be disabled when fork point is set"
+    );
+
+    // Ctrl+Shift+Down should move the fork point down
+    vm.handle_key_with_minor_modes(KeyEvent::new(
+        KeyCode::Down,
+        KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+    ));
+    let after_down = vm.fork_point_index();
+    assert!(
+        after_down.is_some() && after_down.unwrap() > initial_fork_idx,
+        "Fork point should move down after Ctrl+Shift+Down. Before: {}, After: {:?}",
+        initial_fork_idx,
+        after_down
+    );
+
+    // Ctrl+Shift+Up should move the fork point up
+    let before_up = vm.fork_point_index().unwrap();
+    vm.handle_key_with_minor_modes(KeyEvent::new(
+        KeyCode::Up,
+        KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+    ));
+    let after_up = vm.fork_point_index();
+    assert!(
+        after_up.is_some() && after_up.unwrap() < before_up,
+        "Fork point should move up after Ctrl+Shift+Up. Before: {}, After: {:?}",
+        before_up,
+        after_up
+    );
+
+    // The fork tooltip should be visible during fork navigation
+    assert!(
+        vm.show_fork_tooltip(),
+        "Fork tooltip should be visible during fork point navigation"
+    );
+
+    // Verify is_event_dimmed method works correctly with the fork point
+    let fork_idx = vm.fork_point_index().unwrap();
+
+    // Events at or after the fork point should be dimmed
+    assert!(
+        vm.is_event_dimmed(fork_idx),
+        "Event at fork point index should be dimmed"
+    );
+    assert!(
+        vm.is_event_dimmed(fork_idx + 1),
+        "Event after fork point index should be dimmed"
+    );
+}
+
+/// Verify that forked (dimmed) events use theme.dim_border and theme.dim_text colors.
+///
+/// This test verifies that events at or below the fork point are rendered
+/// with the dim color variants instead of the normal colors:
+/// - Border uses theme.dim_border instead of theme.border
+/// - Text uses theme.dim_text instead of theme.text
+///
+/// Verification requirement: test_dimmed_events_use_dim_colors
+#[test]
+fn test_dimmed_events_use_dim_colors() {
+    let events = create_timeline_for_dimming(8);
+    let mut vm = vm_with_events("dimmed-colors-verify", events, 4);
+
+    // Set fork point to dim some events
+    let fork_point = 3;
+    vm.set_fork_index(Some(fork_point));
+    vm.set_fork_tooltip(true);
+
+    let theme = Theme::default();
+    let buffer = render_buffer(&vm, 100, 28, &theme);
+
+    // Verify dim_text color is used for text in dimmed cards
+    // Find a thought text that should be dimmed (index >= fork_point)
+    let thought_pos = find_text(&buffer, "Analyzing step 6"); // This is at index 7
+    if let Some((x, y)) = thought_pos {
+        let fg_color = get_fg_color_at(&buffer, x, y);
+        assert_eq!(
+            fg_color,
+            Some(theme.dim_text),
+            "Dimmed event text should use theme.dim_text color"
+        );
+    }
+
+    // Verify dim_border color is used for borders in dimmed cards
+    // Look for box-drawing characters with dim_border color
+    let mut found_dim_border = false;
+    for y in 0..buffer.area().height {
+        for x in 0..buffer.area().width {
+            let cell = buffer.cell((x, y)).unwrap();
+            let symbol = cell.symbol();
+            // Check for rounded corners and vertical bars (card borders)
+            if (symbol.starts_with('\u{256d}')     // ╭
+                || symbol.starts_with('\u{256e}') // ╮
+                || symbol.starts_with('\u{256f}') // ╯
+                || symbol.starts_with('\u{2570}') // ╰
+                || symbol.starts_with('\u{2502}')) // │
+                && cell.style().fg == Some(theme.dim_border)
+            {
+                found_dim_border = true;
+                break;
+            }
+        }
+        if found_dim_border {
+            break;
+        }
+    }
+
+    assert!(
+        found_dim_border,
+        "Dimmed event borders should use theme.dim_border color"
+    );
+
+    // Verify that theme.dim_border matches the PRD specification
+    // Catppuccin Mocha dim_border: Color::Rgb(45, 47, 60)
+    assert_eq!(
+        theme.dim_border,
+        Color::Rgb(45, 47, 60),
+        "dim_border should match PRD specification: RGB(45, 47, 60)"
+    );
+
+    // Verify that theme.dim_text matches the PRD specification
+    // Catppuccin Mocha dim_text: Color::Rgb(90, 95, 110)
+    assert_eq!(
+        theme.dim_text,
+        Color::Rgb(90, 95, 110),
+        "dim_text should match PRD specification: RGB(90, 95, 110)"
+    );
+}
+
+/// Golden file test for timeline with fork point.
+///
+/// This test captures a complete visual representation of a timeline
+/// with a fork point set, showing both normal (above fork) and dimmed
+/// (at/below fork) cards. It serves as a regression test to ensure
+/// the visual appearance remains consistent across code changes.
+///
+/// Verification requirement: e2e_forking_golden
+#[test]
+fn e2e_forking_golden() {
+    let _guard = make_settings().bind_to_scope();
+
+    // Create a realistic timeline with various event types
+    let events = vec![
+        ah_core::SessionEvent::UserInput {
+            author: "you".into(),
+            content: "Please fix the authentication bug in login.rs".into(),
+            ts: chrono::Utc::now(),
+        },
+        ah_core::SessionEvent::Thought {
+            thought: "I'll start by examining the login function".into(),
+            reasoning: None,
+            ts: chrono::Utc::now(),
+        },
+        ah_core::SessionEvent::ToolUse {
+            tool_name: "cat src/login.rs".into(),
+            tool_execution_id: "read-1".into(),
+            tool_args: "{}".into(),
+            status: ah_domain_types::task::ToolStatus::Completed,
+            ts: chrono::Utc::now(),
+        },
+        ah_core::SessionEvent::Thought {
+            thought: "I found the bug. The token validation is missing".into(),
+            reasoning: None,
+            ts: chrono::Utc::now(),
+        },
+        // Fork point will be set here (index 4) - events below this line are dimmed
+        ah_core::SessionEvent::ToolUse {
+            tool_name: "patch src/login.rs".into(),
+            tool_execution_id: "edit-1".into(),
+            tool_args: "{}".into(),
+            status: ah_domain_types::task::ToolStatus::Completed,
+            ts: chrono::Utc::now(),
+        },
+        ah_core::SessionEvent::Thought {
+            thought: "Running tests to verify the fix".into(),
+            reasoning: None,
+            ts: chrono::Utc::now(),
+        },
+        ah_core::SessionEvent::ToolUse {
+            tool_name: "cargo test auth::".into(),
+            tool_execution_id: "test-1".into(),
+            tool_args: "{}".into(),
+            status: ah_domain_types::task::ToolStatus::Started,
+            ts: chrono::Utc::now(),
+        },
+    ];
+
+    let mut vm = vm_with_events("e2e-forking", events, 6);
+
+    // Set fork point at index 4 to create a mix of normal and dimmed cards
+    vm.set_fork_index(Some(4));
+    vm.set_fork_tooltip(true);
+
+    // Verify the fork state before capturing golden
+    assert_eq!(
+        vm.fork_point_index(),
+        Some(4),
+        "Fork point should be at index 4"
+    );
+    assert!(vm.show_fork_tooltip(), "Fork tooltip should be visible");
+
+    // Verify dimming logic
+    assert!(
+        !vm.is_event_dimmed(0),
+        "Event 0 (above fork) should not be dimmed"
+    );
+    assert!(
+        !vm.is_event_dimmed(3),
+        "Event 3 (above fork) should not be dimmed"
+    );
+    assert!(vm.is_event_dimmed(4), "Event 4 (at fork) should be dimmed");
+    assert!(
+        vm.is_event_dimmed(5),
+        "Event 5 (below fork) should be dimmed"
+    );
+    assert!(
+        vm.is_event_dimmed(6),
+        "Event 6 (below fork) should be dimmed"
+    );
+
+    // Capture golden snapshots across all standard sizes and themes
+    assert_snapshots_all_sizes_and_themes("e2e_forking_golden", &vm);
+}
+
+/// Test the is_event_dimmed method directly.
+///
+/// This test verifies the is_event_dimmed API works correctly in isolation,
+/// testing both fork-based dimming and auto-follow-based dimming.
+#[test]
+fn test_is_event_dimmed_method() {
+    let events = create_timeline_for_dimming(8);
+    let mut vm = vm_with_events("is-event-dimmed", events, 4);
+
+    // Initially, no events should be dimmed (auto_follow=true, fork_index=None)
+    assert!(vm.auto_follow(), "Initially auto_follow should be true");
+    assert_eq!(vm.fork_index(), None, "Initially no fork should be set");
+
+    for i in 0..8 {
+        assert!(
+            !vm.is_event_dimmed(i),
+            "Event {} should NOT be dimmed initially",
+            i
+        );
+    }
+
+    // Test fork-based dimming
+    vm.set_fork_index(Some(4));
+
+    // Events below fork point (index >= 4) should be dimmed
+    assert!(
+        !vm.is_event_dimmed(0),
+        "Event 0 should NOT be dimmed (< fork)"
+    );
+    assert!(
+        !vm.is_event_dimmed(3),
+        "Event 3 should NOT be dimmed (< fork)"
+    );
+    assert!(vm.is_event_dimmed(4), "Event 4 should be dimmed (= fork)");
+    assert!(vm.is_event_dimmed(5), "Event 5 should be dimmed (> fork)");
+    assert!(vm.is_event_dimmed(7), "Event 7 should be dimmed (> fork)");
+
+    // Clear fork and test scroll-based dimming
+    vm.set_fork_index(None);
+
+    // Scroll up to disable auto_follow
+    vm.set_focus_area(FocusArea::Timeline);
+    apply_keys(&mut vm, &[key(KeyCode::Up), key(KeyCode::Up)]);
+
+    assert!(
+        !vm.auto_follow(),
+        "Auto-follow should be disabled after scrolling up"
+    );
+
+    // All events should be dimmed when auto_follow is false
+    for i in 0..8 {
+        assert!(
+            vm.is_event_dimmed(i),
+            "Event {} should be dimmed when auto_follow=false",
+            i
+        );
+    }
+
+    // Scroll back to bottom
+    vm.scroll_to_end();
+    assert!(vm.auto_follow(), "Auto-follow should be enabled at bottom");
+
+    // Events should no longer be dimmed
+    for i in 0..8 {
+        assert!(
+            !vm.is_event_dimmed(i),
+            "Event {} should NOT be dimmed at bottom",
+            i
+        );
+    }
+}
+
+/// Test fork_point_index and set_fork_point alias methods.
+///
+/// Verifies the API alias methods work correctly.
+#[test]
+fn test_fork_point_api_aliases() {
+    let events = create_timeline_for_dimming(5);
+    let mut vm = vm_with_events("fork-api-aliases", events, 4);
+
+    // Initially no fork point
+    assert_eq!(vm.fork_point_index(), None, "No fork point initially");
+    assert_eq!(
+        vm.fork_index(),
+        None,
+        "fork_index alias should also be None"
+    );
+
+    // Set fork point using the alias
+    vm.set_fork_point(Some(2));
+
+    // Both should return the same value
+    assert_eq!(
+        vm.fork_point_index(),
+        Some(2),
+        "fork_point_index should be 2"
+    );
+    assert_eq!(vm.fork_index(), Some(2), "fork_index should also be 2");
+
+    // Clear using alias
+    vm.set_fork_point(None);
+    assert_eq!(vm.fork_point_index(), None, "Fork point should be cleared");
+    assert_eq!(vm.fork_index(), None, "fork_index should also be cleared");
 }

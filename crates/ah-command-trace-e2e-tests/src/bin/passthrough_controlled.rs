@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! Helper binary for passthrough recorder tests.
-//! Listens on a Unix control socket (path from CONTROL_SOCKET env).
+//! Listens on a cross-platform control socket (path from CONTROL_SOCKET env).
 //! Commands (newline-delimited) supported:
 //! - OUT <text>
 //! - ERR <text>
@@ -11,21 +11,23 @@
 //! - PRINT_SIZE (PTY only: prints current winsize as `SIZE <cols> <rows>`)
 //! - EXIT
 
+use ah_ipc::IpcListener;
 use std::{
-    io::{BufRead, Read, Write},
-    os::unix::net::UnixListener,
+    io::{BufRead, Write},
     time::Duration,
 };
+use tokio::io::AsyncReadExt;
 
-fn main() -> std::io::Result<()> {
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> std::io::Result<()> {
     let control_path =
         std::env::var("CONTROL_SOCKET").expect("CONTROL_SOCKET must be set by the test harness");
 
-    let listener = UnixListener::bind(control_path)?;
-    for stream in listener.incoming() {
-        let mut ctrl = stream?;
+    let mut listener = IpcListener::bind(std::path::Path::new(&control_path))?;
+    loop {
+        let mut ctrl = listener.accept().await?;
         let mut line = String::new();
-        ctrl.read_to_string(&mut line)?;
+        ctrl.read_to_string(&mut line).await?;
         for raw in line.split('\n') {
             if raw.is_empty() {
                 continue;
@@ -69,8 +71,6 @@ fn main() -> std::io::Result<()> {
             }
         }
     }
-
-    Ok(())
 }
 
 #[cfg(unix)]
@@ -89,4 +89,9 @@ fn current_winsize() -> Option<(u16, u16)> {
     } else {
         None
     }
+}
+
+#[cfg(not(unix))]
+fn current_winsize() -> Option<(u16, u16)> {
+    None
 }

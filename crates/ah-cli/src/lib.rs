@@ -8,17 +8,22 @@ use serde_json::{Map, Value};
 
 pub mod acp;
 pub mod agent;
+pub mod branch;
 pub mod cloud_coding;
+pub mod completions;
 pub mod config;
 pub mod config_commands;
 pub mod credentials;
 pub mod health;
+pub mod repo;
 pub mod sandbox;
 pub mod show_execution;
+pub mod table_utils;
 pub mod task;
 pub mod test_config;
 pub mod transport;
 pub mod tui;
+pub mod webui;
 
 pub trait SubcommandOverrides {
     fn config_path(&self) -> &'static str;
@@ -85,6 +90,12 @@ pub enum Commands {
     Health(health::HealthArgs),
     /// Credential management commands
     Credentials(credentials::CredentialsArgs),
+    /// Start the Agent Harbor WebUI server
+    Webui(webui::WebuiArgs),
+    /// Generate shell completions for the ah CLI
+    Completions(completions::CompletionsArgs),
+    /// Repository management commands
+    Repo(repo::RepoArgs),
 }
 
 #[derive(Subcommand)]
@@ -93,7 +104,9 @@ pub enum AgentCommands {
         #[command(subcommand)]
         subcommand: agent::fs::AgentFsCommands,
     },
+    Workspace(agent::workspace::WorkspaceArgs),
     Sandbox(sandbox::SandboxRunArgs),
+    #[cfg(unix)]
     AccessPoint(agent::access_point::AccessPointArgs),
     Start(agent::start::AgentStartArgs),
     /// List available models for an agent
@@ -103,7 +116,39 @@ pub enum AgentCommands {
     BranchPoints(ah_tui::record::BranchPointsArgs),
     /// Follow and monitor a cloud coding task
     FollowCloudTask(cloud_coding::FollowCloudTaskArgs),
-    /// Submit research brief to AI chat service and get expert feedback
+    /// Submit research brief to AI chat service and get expert feedback.
+    ///
+    /// Reads a research question from stdin and submits it to a cloud AI chat
+    /// service (ChatGPT, Claude, Gemini, or Grok) via browser automation. The
+    /// response is written to stdout.
+    ///
+    /// Requires an authenticated browser profile. Create one with:
+    ///   ah agent setup-browser-profile
+    #[command(after_help = r#"EXAMPLES:
+    # Ask Claude about a topic with streaming output
+    echo "Explain how async/await works in Rust" | ah agent ask-expert --service claude --stream
+
+    # Use a specific browser profile with longer timeout
+    echo "Research the latest AI safety papers" | ah agent ask-expert --browser-profile research --timeout 600
+
+    # Use default settings from config file
+    cat research-brief.md | ah agent ask-expert
+
+CONFIGURATION:
+    Settings can be configured in ~/.config/agent-harbor/config.toml:
+
+    [research]
+    service = "claude"        # Default: chatgpt
+    browser-profile = "work"  # Default: "default" profile
+    timeout = 600             # Default: 300 seconds
+    stream = true             # Default: false
+
+    Environment variables (override config file):
+    - AGENT_RESEARCH_SERVICE: Default chat service
+    - AGENT_RESEARCH_PROFILE: Browser profile name
+    - AGENT_RESEARCH_TIMEOUT: Request timeout in seconds
+    - AGENT_RESEARCH_STREAM: Enable streaming ("true" or "false")
+"#)]
     AskExpert(cloud_coding::AskExpertArgs),
     /// Query sandbox filesystem access audit logs
     Audit(agent::audit::AuditArgs),
@@ -146,6 +191,9 @@ impl Cli {
             Commands::ShowSandboxExecution(_) => {}
             Commands::Config { .. } => {}
             Commands::Credentials(_) => {}
+            Commands::Webui(_) => {}
+            Commands::Completions(_) => {}
+            Commands::Repo(_) => {}
         }
     }
 

@@ -42,7 +42,7 @@ async fn spawn_test_server(controller: TestTaskController) -> (String, JoinHandl
         ..ServerConfig::default()
     };
 
-    let db = ah_local_db::Database::open_in_memory().expect("db");
+    let db = ah_local_db::Database::open_in_memory().await.expect("db");
     let session_store = Arc::new(InMemorySessionStore::new());
     let app_state = AppState {
         db: Arc::new(db),

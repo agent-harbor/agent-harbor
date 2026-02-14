@@ -831,7 +831,7 @@ describe('Feedback Panel ViewModel Tests', () => {
       vm.selectOption('oauth');
       const selected = vm.selectedOptions;
       expect(selected).toHaveLength(2);
-      expect(selected[0].id).toBe('jwt');
+      expect(selected[0]!.id).toBe('jwt');
     });
 
     it('test_get_option_by_id: gets option by ID', () => {
@@ -2022,7 +2022,7 @@ describe('Feedback Panel ViewModel Tests', () => {
       vm.confirmSubmission();
 
       // Check response
-      const call = config.onSubmit?.mock.calls[0][0];
+      const call = (config.onSubmit as ReturnType<typeof vi.fn>).mock.calls[0]![0];
       expect(call.confirmed).toBe(true);
     });
 

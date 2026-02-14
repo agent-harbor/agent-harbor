@@ -11,7 +11,15 @@ authors.workspace = true
 repository.workspace = true
 
 [features]
-default = ["claude", "codex", "cursor-cli", "copilot-cli", "gemini", "acp"]
+default = [
+  "claude",
+  "codex",
+  "cursor-cli",
+  "copilot-cli",
+  "gemini",
+  "acp",
+  "opencode",
+]
 # Feature gates for each agent backend
 claude = []
 codex = []
@@ -34,11 +42,12 @@ ah-domain-types = { workspace = true }
 anyhow = { workspace = true }
 async-trait = "0.1"
 chrono = "0.4"
+dirs = "5.0"
 flate2 = "1.0"
 futures = { workspace = true }
 regex = "1.10"
 reqwest = { workspace = true, features = ["json"] }
-rusqlite = { version = "0.37", features = ["bundled"] }
+rusqlite = { workspace = true }
 # Workspace dependencies
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
@@ -73,7 +82,10 @@ path = "../ah-config-types"
 [dev-dependencies]
 ah-repo = { workspace = true }
 llm-api-proxy = { workspace = true }
-reqwest = { version = "0.12", features = ["json"] }
+reqwest = { version = "0.12", default-features = false, features = [
+  "json",
+  "rustls-tls",
+] }
 serial_test = "3"
 tempfile = "3.8"
 tokio-util = { version = "0.7", features = ["compat"] }

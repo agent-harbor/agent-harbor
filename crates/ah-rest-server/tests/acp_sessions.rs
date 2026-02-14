@@ -178,6 +178,8 @@ async fn acp_session_new_infers_tenant_from_jwt() {
     let claims = Claims {
         sub: "user-1".into(),
         exp: (chrono::Utc::now().timestamp() + 300) as usize,
+        iss: None,
+        aud: None,
         tenant_id: Some("tenant-xyz".into()),
         project_id: Some("proj-99".into()),
         roles: vec!["dev".into()],

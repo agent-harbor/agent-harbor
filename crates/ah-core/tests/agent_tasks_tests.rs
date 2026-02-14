@@ -247,8 +247,9 @@ async fn test_agent_task_file_in_current_branch() {
         .expect("Failed to get task file path");
 
     assert!(task_file_path.exists(), "Task file should exist");
+    let normalized = task_file_path.to_string_lossy().replace('\\', "/");
     assert!(
-        task_file_path.to_str().unwrap().contains(".agents/tasks/"),
+        normalized.contains(".agents/tasks/"),
         "Task file should be in .agents/tasks/"
     );
 

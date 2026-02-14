@@ -15,3 +15,9 @@ node_modules
 
 # Config files (keep original formatting)
 *.json
+
+# Helm templates (Go templates, not valid YAML)
+deploy/helm/*/templates/*.yaml
+deploy/helm/*/templates/*.yml
+deploy/helm/*/templates/*.txt
+deploy/helm/*/templates/*.tpl

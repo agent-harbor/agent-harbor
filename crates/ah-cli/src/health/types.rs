@@ -169,6 +169,14 @@ impl FsSnapshotHealthStatus {
         self
     }
 
+    /// Set provider-specific metadata (e.g., git version, shadow repo path).
+    ///
+    /// This data is surfaced in both human-readable and JSON health output.
+    pub fn with_provider_data(mut self, provider_data: HashMap<String, String>) -> Self {
+        self.provider_data = provider_data;
+        self
+    }
+
     /// Get health status level
     #[allow(dead_code)]
     pub fn status_level(&self) -> HealthStatusLevel {

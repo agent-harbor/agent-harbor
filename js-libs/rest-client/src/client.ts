@@ -44,7 +44,114 @@ import type {
   Session,
   SessionEventHandler,
   SessionsListResponse,
+  TaskExecutorRequest,
 } from './types.js';
+
+// =============================================================================
+// Environment Detection & Task Executor Helpers
+// =============================================================================
+// These utilities help detect the execution context (browser, Electron, etc.)
+// and provide appropriate default settings for task execution.
+
+/**
+ * Checks if the code is running in an Electron renderer process.
+ *
+ * This detects the presence of the `electronAPI` object that is typically
+ * exposed via Electron's contextBridge preload script.
+ *
+ * @returns `true` if running in an Electron renderer context
+ *
+ * @example
+ * ```typescript
+ * if (isElectronContext()) {
+ *   console.log('Running in Agent Harbor GUI');
+ * } else {
+ *   console.log('Running in browser or Node.js');
+ * }
+ * ```
+ *
+ * TODO: When the Electron wrapper is created, this function may need to be
+ * updated to check for additional Electron-specific APIs or IPC channels.
+ * The `electronAPI` interface should be defined in the Electron preload script
+ * and may include methods for:
+ * - Getting the bundled Node.js/Electron path
+ * - Accessing native file system dialogs
+ * - IPC communication with the main process
+ */
+export function isElectronContext(): boolean {
+  return typeof window !== 'undefined' && 'electronAPI' in window;
+}
+
+/**
+ * Returns the default task executor configuration based on the current context.
+ *
+ * - In Electron (GUI): Returns `agent-harbor` engine with `electron` interpreter
+ * - In browser/Node.js: Returns `native` engine
+ *
+ * The GUI uses the orchestrated `agent-harbor` executor by default because it
+ * leverages the long-horizon loop driver for complex, multi-step tasks that
+ * benefit from the Start-Up Agent's planning and coordination.
+ *
+ * @returns Default task executor configuration for the current environment
+ *
+ * @example
+ * ```typescript
+ * // In a browser or Node.js environment
+ * const executor = getDefaultTaskExecutor();
+ * // => { engine: 'native' }
+ *
+ * // In Electron GUI
+ * const executor = getDefaultTaskExecutor();
+ * // => { engine: 'agent-harbor', nodejsInterpreter: 'electron' }
+ * ```
+ *
+ * TODO: When the Electron wrapper is implemented, consider:
+ * - Allowing user preference override via Electron's settings storage
+ * - Dynamically detecting the Electron binary path for nodejsInterpreter
+ * - Supporting IPC-based configuration from the main process
+ */
+export function getDefaultTaskExecutor(): TaskExecutorRequest {
+  if (isElectronContext()) {
+    return { engine: 'agent-harbor', nodejsInterpreter: 'electron' };
+  }
+  return { engine: 'native' };
+}
+
+/**
+ * Creates a task executor configuration for native (direct) execution.
+ *
+ * Use this when you want the agent to execute directly without orchestration.
+ *
+ * @returns Task executor configured for native execution
+ */
+export function createNativeExecutor(): TaskExecutorRequest {
+  return { engine: 'native' };
+}
+
+/**
+ * Creates a task executor configuration for Agent Harbor orchestrated execution.
+ *
+ * @param nodejsInterpreter - Optional Node.js interpreter setting.
+ *   Defaults to 'auto' which will detect the best available interpreter.
+ * @returns Task executor configured for Agent Harbor orchestration
+ *
+ * @example
+ * ```typescript
+ * // Use auto-detection for Node.js interpreter
+ * const executor = createAgentHarborExecutor();
+ *
+ * // Use Electron's bundled Node.js
+ * const executor = createAgentHarborExecutor('electron');
+ *
+ * // Use a specific Node.js path
+ * const executor = createAgentHarborExecutor('/usr/local/bin/node');
+ * ```
+ */
+export function createAgentHarborExecutor(
+  nodejsInterpreter: 'auto' | 'electron' | string = 'auto',
+): TaskExecutorRequest {
+  return { engine: 'agent-harbor', nodejsInterpreter };
+}
 
 // =============================================================================
 // Client Options
@@ -99,11 +206,15 @@ export class ApiClient {
       // Legacy constructor: just baseUrl
       this.baseUrl = options.replace(/\/$/, '');
       this.headers = {};
-      this.fetchFn = fetch;
+      // Use arrow function wrapper to avoid "Illegal invocation" errors
+      // that occur when fetch loses its window context
+      this.fetchFn = (...args: Parameters<typeof fetch>) => fetch(...args);
     } else {
       this.baseUrl = options.baseUrl.replace(/\/$/, '');
       this.headers = options.headers ?? {};
-      this.fetchFn = options.fetch ?? fetch;
+      // Wrap custom fetch or default fetch to preserve context
+      const baseFetch = options.fetch ?? fetch;
+      this.fetchFn = (...args: Parameters<typeof fetch>) => baseFetch(...args);
     }
   }
 
@@ -334,31 +445,29 @@ export class ApiClient {
 
     const eventSource = new EventSource(`${this.baseUrl}/sessions/${id}/events`);
 
-    // Handle all event types sent by the server
-    const handleEvent = (event: MessageEvent<string>) => {
+    // The Rust REST server sends all SessionEvent variants as SSE events with
+    // event type "session" (see crates/ah-rest-server/src/handlers/sessions.rs).
+    // The JSON payload contains a "type" discriminator field produced by
+    // serde's `#[serde(tag = "type", rename_all = "snake_case")]` on the
+    // SessionEvent enum. We parse that JSON and forward it directly -- the
+    // `type` field inside the JSON IS the discriminator, so we must NOT
+    // overwrite it with the SSE event name.
+    const handleSessionEvent = (event: MessageEvent<string>) => {
       try {
-        const parsedData = JSON.parse(event.data) as Record<string, unknown>;
-        // Add type field based on SSE event type for discriminated union
-        const data = {
-          ...parsedData,
-          type: event.type,
-        } as Parameters<SessionEventHandler>[0];
+        const data = JSON.parse(event.data) as Parameters<SessionEventHandler>[0];
         onEvent(data);
       } catch (error) {
         console.error('Failed to parse SSE event:', error);
       }
     };
 
-    // Listen for specific event types
-    eventSource.addEventListener('status', handleEvent);
-    eventSource.addEventListener('thinking', handleEvent);
-    eventSource.addEventListener('tool_execution', handleEvent);
-    eventSource.addEventListener('file_edit', handleEvent);
-    eventSource.addEventListener('progress', handleEvent);
-    eventSource.addEventListener('log', handleEvent);
+    // Primary listener: the Rust server emits all session events with
+    // SSE event type "session".
+    eventSource.addEventListener('session', handleSessionEvent);
 
-    // Fallback for generic messages
-    eventSource.onmessage = handleEvent;
+    // Fallback: also handle unnamed messages (for mock servers or future
+    // SSE implementations that send events without a named event type).
+    eventSource.onmessage = handleSessionEvent;
 
     eventSource.onerror = error => {
       console.error('SSE connection error:', error);

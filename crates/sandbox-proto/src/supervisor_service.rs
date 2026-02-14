@@ -59,7 +59,7 @@
 use crate::policy::{OperationType, PolicyDecision, PolicyScope};
 use crate::policy_manager::PolicyManager;
 use crate::supervisor::{SupervisorError, SupervisorServer};
-use crate::{AuditEntry, FilesystemRequest, FilesystemResponse};
+use crate::{AuditEntry, EscapeRequest, EscapeResponse, FilesystemRequest, FilesystemResponse};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
@@ -171,6 +171,15 @@ pub struct SupervisorService {
     /// When `record_approvals` is true, this scope determines where
     /// the approval will be persisted when `save_approvals` is called.
     approval_target_scope: PolicyScope,
+
+    /// Whether the supervisor allows escape requests from the sandbox (M22).
+    ///
+    /// When `false`, all escape requests are denied immediately without
+    /// interactive authentication. When `true`, escape requests may be
+    /// processed (subject to future PAM authentication).
+    ///
+    /// Default: `false` (non-interactive mode denies all escapes for safety)
+    allow_escape: bool,
 }
 
 impl SupervisorService {
@@ -192,6 +201,7 @@ impl SupervisorService {
             approval_mode: ApprovalMode::default(),
             record_approvals: false,
             approval_target_scope: PolicyScope::Session,
+            allow_escape: false,
         }
     }
 
@@ -246,40 +256,86 @@ impl SupervisorService {
     /// Returns `Ok(())` when the client disconnects normally, or an error if
     /// a protocol error occurs.
     pub async fn run(mut self, server: SupervisorServer) -> Result<()> {
-        info!("Supervisor service started");
+        info!(
+            allow_escape = self.allow_escape,
+            "Supervisor service started"
+        );
 
         loop {
-            match server.recv_request().await {
-                Ok(supervisor_request) => {
-                    let request_id = supervisor_request.request_id;
-                    let request = supervisor_request.payload;
+            // Use tokio::select! to concurrently listen for filesystem requests
+            // and escape requests on their independent channels.
+            tokio::select! {
+                fs_result = server.recv_request() => {
+                    match fs_result {
+                        Ok(supervisor_request) => {
+                            let request_id = supervisor_request.request_id;
+                            let request = supervisor_request.payload;
 
-                    debug!(
-                        "Received request {}: path={}, operation={}, pid={}",
-                        request_id, request.path, request.operation, request.pid
-                    );
+                            debug!(
+                                "Received request {}: path={}, operation={}, pid={}",
+                                request_id, request.path, request.operation, request.pid
+                            );
 
-                    // Evaluate the request and generate response
-                    let response = self.handle_request(&request).await;
+                            // Evaluate the request and generate response
+                            let response = self.handle_request(&request).await;
 
-                    // Emit audit entry
-                    self.emit_audit(&request, &response);
+                            // Emit audit entry
+                            self.emit_audit(&request, &response);
 
-                    // Send response
-                    if let Err(e) = server.send_response(request_id, response).await {
-                        warn!("Failed to send response for request {}: {}", request_id, e);
-                        // Continue processing - the client may have disconnected for this
-                        // request but might reconnect or have other pending requests
+                            // Send response
+                            if let Err(e) = server.send_response(request_id, response).await {
+                                warn!("Failed to send response for request {}: {}", request_id, e);
+                            }
+                        }
+                        Err(SupervisorError::RequestChannelClosed) => {
+                            // Client disconnected - normal shutdown
+                            info!("Client disconnected, supervisor service stopping");
+                            return Ok(());
+                        }
+                        Err(e) => {
+                            warn!("Error receiving request: {}", e);
+                            return Err(e.into());
+                        }
                     }
                 }
-                Err(SupervisorError::RequestChannelClosed) => {
-                    // Client disconnected - normal shutdown
-                    info!("Client disconnected, supervisor service stopping");
-                    return Ok(());
-                }
-                Err(e) => {
-                    warn!("Error receiving request: {}", e);
-                    return Err(e.into());
+                escape_result = server.recv_escape_request() => {
+                    match escape_result {
+                        Ok(escape_request) => {
+                            let request_id = escape_request.request_id;
+                            let payload = &escape_request.payload;
+
+                            info!(
+                                request_id = request_id,
+                                session_id = %payload.session_id,
+                                requesting_pid = payload.requesting_pid,
+                                command = ?payload.command,
+                                "Received escape request"
+                            );
+
+                            // Evaluate the escape request and generate response
+                            let response = self.handle_escape_request(payload);
+
+                            // Emit audit entry for the escape attempt
+                            self.emit_escape_audit(payload, &response);
+
+                            // Send response
+                            if let Err(e) = server.send_escape_response(request_id, response).await {
+                                warn!(
+                                    "Failed to send escape response for request {}: {}",
+                                    request_id, e
+                                );
+                            }
+                        }
+                        Err(SupervisorError::RequestChannelClosed) => {
+                            // Escape channel closed - treat same as client disconnect
+                            info!("Escape channel closed, supervisor service stopping");
+                            return Ok(());
+                        }
+                        Err(e) => {
+                            warn!("Error receiving escape request: {}", e);
+                            return Err(e.into());
+                        }
+                    }
                 }
             }
         }
@@ -372,6 +428,86 @@ impl SupervisorService {
         }
     }
 
+    // =========================================================================
+    // Escape hatch handling (M22)
+    // =========================================================================
+
+    /// Evaluates an escape request against the current configuration.
+    ///
+    /// Currently, escape requests are either:
+    /// - Denied immediately if `allow_escape` is false (default for non-interactive mode)
+    /// - Denied with a "TODO: PAM authentication" message if `allow_escape` is true
+    ///
+    /// ## Future Work
+    ///
+    /// When PAM authentication is implemented, this method will:
+    /// 1. Prompt the user for credentials via the interactive terminal
+    /// 2. Validate credentials against the system's PAM stack
+    /// 3. Only then allow the escape and spawn the host shell/command
+    ///
+    /// See: https://man7.org/linux/man-pages/man3/pam.3.html
+    fn handle_escape_request(&self, request: &EscapeRequest) -> EscapeResponse {
+        if !self.allow_escape {
+            info!(
+                session_id = %request.session_id,
+                "Escape request denied: escape is disabled by configuration"
+            );
+            return EscapeResponse {
+                allowed: false,
+                reason: Some(
+                    "Escape disabled by configuration (set allow_escape=true to enable)"
+                        .to_string(),
+                ),
+            };
+        }
+
+        // TODO(M22): Implement PAM authentication and host shell spawning.
+        // For now, even when allow_escape is true, we deny with a clear message
+        // explaining that the feature is not yet fully implemented. This ensures
+        // the protocol and audit plumbing are in place without granting actual
+        // escalation capability.
+        info!(
+            session_id = %request.session_id,
+            command = ?request.command,
+            "Escape request denied: PAM authentication not yet implemented"
+        );
+        EscapeResponse {
+            allowed: false,
+            reason: Some(
+                "Escape authentication not yet implemented (M22 TODO: PAM integration)".to_string(),
+            ),
+        }
+    }
+
+    /// Emits an audit entry for an escape attempt (M22).
+    ///
+    /// Every escape attempt is audited regardless of outcome, including:
+    /// - Session ID and requesting PID for correlation
+    /// - The command that was requested
+    /// - Whether the request was allowed or denied
+    /// - The reason for the decision
+    fn emit_escape_audit(&self, request: &EscapeRequest, response: &EscapeResponse) {
+        let timestamp =
+            SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+
+        let audit_entry = AuditEntry {
+            timestamp,
+            event: "escape_request".to_string(),
+            details: serde_json::json!({
+                "session_id": request.session_id,
+                "requesting_pid": request.requesting_pid,
+                "command": request.command,
+                "request_timestamp": request.timestamp,
+                "allowed": response.allowed,
+                "reason": response.reason,
+            }),
+        };
+
+        if let Err(e) = self.audit_tx.send(audit_entry) {
+            warn!("Failed to send escape audit entry: {}", e);
+        }
+    }
+
     /// Emits an audit entry for a processed request.
     fn emit_audit(&self, request: &FilesystemRequest, response: &FilesystemResponse) {
         let timestamp =
@@ -405,6 +541,7 @@ pub struct SupervisorServiceBuilder {
     approval_mode: ApprovalMode,
     record_approvals: bool,
     approval_target_scope: PolicyScope,
+    allow_escape: bool,
 }
 
 impl SupervisorServiceBuilder {
@@ -416,6 +553,7 @@ impl SupervisorServiceBuilder {
             approval_mode: ApprovalMode::default(),
             record_approvals: false,
             approval_target_scope: PolicyScope::Session,
+            allow_escape: false,
         }
     }
 
@@ -443,6 +581,16 @@ impl SupervisorServiceBuilder {
         self
     }
 
+    /// Enables or disables the escape hatch (M22).
+    ///
+    /// When enabled, escape requests from the sandbox may be processed
+    /// (subject to authentication). When disabled (default), all escape
+    /// requests are immediately denied.
+    pub fn allow_escape(mut self, enabled: bool) -> Self {
+        self.allow_escape = enabled;
+        self
+    }
+
     /// Builds the configured supervisor service.
     pub fn build(self) -> SupervisorService {
         SupervisorService {
@@ -451,6 +599,7 @@ impl SupervisorServiceBuilder {
             approval_mode: self.approval_mode,
             record_approvals: self.record_approvals,
             approval_target_scope: self.approval_target_scope,
+            allow_escape: self.allow_escape,
         }
     }
 }
@@ -923,5 +1072,208 @@ mod tests {
     #[test]
     fn test_approval_mode_variants() {
         assert_ne!(ApprovalMode::DefaultDeny, ApprovalMode::DefaultAllow);
+    }
+
+    // =========================================================================
+    // Escape Hatch Tests (M22)
+    // =========================================================================
+
+    /// Verifies that escape requests are denied when allow_escape is false
+    /// (the default non-interactive mode).
+    #[tokio::test]
+    async fn test_escape_denied_in_default_deny_mode() {
+        let (client, server) = SupervisorChannel::new();
+        let (audit_tx, _audit_rx) = mpsc::unbounded_channel();
+
+        let manager = PolicyManager::new();
+
+        // Default service has allow_escape=false
+        let service = SupervisorService::new(manager, audit_tx);
+        assert!(!service.allow_escape, "Default should deny escape");
+
+        let service_handle = tokio::spawn(service.run(server));
+
+        // Send an escape request
+        let escape_request = crate::EscapeRequest {
+            session_id: "test-session".to_string(),
+            requesting_pid: 42,
+            command: vec!["sudo".to_string(), "apt".to_string(), "install".to_string()],
+            timestamp: 1700000000,
+        };
+
+        let response = client.request_escape(escape_request, Duration::from_secs(5)).await.unwrap();
+
+        assert!(
+            !response.allowed,
+            "Escape should be denied in default deny mode"
+        );
+        assert!(
+            response.reason.as_ref().unwrap().contains("disabled by configuration"),
+            "Reason should mention configuration: {:?}",
+            response.reason
+        );
+
+        // Disconnect and verify clean shutdown
+        drop(client);
+        let result = service_handle.await.unwrap();
+        assert!(result.is_ok(), "Service should exit normally");
+    }
+
+    /// Verifies that escape requests emit audit events with correct details.
+    #[tokio::test]
+    async fn test_escape_audit_event_emitted() {
+        let (client, server) = SupervisorChannel::new();
+        let (audit_tx, mut audit_rx) = mpsc::unbounded_channel();
+
+        let manager = PolicyManager::new();
+
+        // Use allow_escape=true so we get the "not yet implemented" denial
+        // (different code path from the configuration denial)
+        let service = SupervisorService::builder(manager, audit_tx).allow_escape(true).build();
+
+        let service_handle = tokio::spawn(service.run(server));
+
+        // Send an escape request
+        let escape_request = crate::EscapeRequest {
+            session_id: "audit-test-session".to_string(),
+            requesting_pid: 123,
+            command: vec!["whoami".to_string()],
+            timestamp: 1700000001,
+        };
+
+        let response = client.request_escape(escape_request, Duration::from_secs(5)).await.unwrap();
+
+        // Even with allow_escape=true, should be denied (PAM not implemented)
+        assert!(
+            !response.allowed,
+            "Escape should be denied (PAM not implemented)"
+        );
+        assert!(
+            response.reason.as_ref().unwrap().contains("PAM"),
+            "Reason should mention PAM: {:?}",
+            response.reason
+        );
+
+        // Verify the audit entry was emitted
+        let audit = audit_rx.recv().await;
+        assert!(audit.is_some(), "Audit entry should be emitted");
+
+        let entry = audit.unwrap();
+        assert_eq!(
+            entry.event, "escape_request",
+            "Audit event type should be escape_request"
+        );
+        assert!(entry.timestamp > 0, "Audit timestamp should be set");
+        assert_eq!(
+            entry.details["session_id"], "audit-test-session",
+            "Audit should contain session_id"
+        );
+        assert_eq!(
+            entry.details["requesting_pid"], 123,
+            "Audit should contain requesting_pid"
+        );
+        assert_eq!(
+            entry.details["command"],
+            serde_json::json!(["whoami"]),
+            "Audit should contain command"
+        );
+        assert_eq!(
+            entry.details["allowed"], false,
+            "Audit should record denial"
+        );
+        assert!(
+            entry.details["reason"].as_str().unwrap().contains("PAM"),
+            "Audit reason should mention PAM"
+        );
+
+        drop(client);
+        service_handle.await.unwrap().unwrap();
+    }
+
+    /// Verifies that the builder correctly sets allow_escape.
+    #[test]
+    fn test_supervisor_service_builder_allow_escape() {
+        // Default builder should have allow_escape=false
+        {
+            let (audit_tx, _audit_rx) = mpsc::unbounded_channel();
+            let service = SupervisorService::builder(PolicyManager::new(), audit_tx).build();
+            assert!(!service.allow_escape);
+        }
+
+        // Explicitly enable
+        {
+            let (audit_tx, _audit_rx) = mpsc::unbounded_channel();
+            let service = SupervisorService::builder(PolicyManager::new(), audit_tx)
+                .allow_escape(true)
+                .build();
+            assert!(service.allow_escape);
+        }
+
+        // Explicitly disable
+        {
+            let (audit_tx, _audit_rx) = mpsc::unbounded_channel();
+            let service = SupervisorService::builder(PolicyManager::new(), audit_tx)
+                .allow_escape(false)
+                .build();
+            assert!(!service.allow_escape);
+        }
+    }
+
+    /// Verifies that escape and filesystem requests are handled independently
+    /// within the same service run loop.
+    #[tokio::test]
+    async fn test_escape_and_filesystem_concurrent() {
+        let (client, server) = SupervisorChannel::new();
+        let (audit_tx, mut audit_rx) = mpsc::unbounded_channel();
+
+        let mut manager = PolicyManager::new();
+        let policy = PolicyBuilder::new().allow_read_prefix(PathBuf::from("/allowed")).build();
+        manager.add_policy(PolicyScope::User, policy);
+
+        let service = SupervisorService::new(manager, audit_tx);
+        let service_handle = tokio::spawn(service.run(server));
+
+        // Send a filesystem request
+        let fs_request = FilesystemRequest {
+            path: "/allowed/test.txt".to_string(),
+            operation: "read".to_string(),
+            pid: 100,
+        };
+        let fs_response = client.request_access(fs_request, Duration::from_secs(5)).await.unwrap();
+        assert!(fs_response.allow, "Filesystem request should be allowed");
+
+        // Send an escape request (should be denied - default mode)
+        let escape_request = crate::EscapeRequest {
+            session_id: "concurrent-test".to_string(),
+            requesting_pid: 100,
+            command: vec!["ls".to_string()],
+            timestamp: 0,
+        };
+        let escape_response =
+            client.request_escape(escape_request, Duration::from_secs(5)).await.unwrap();
+        assert!(
+            !escape_response.allowed,
+            "Escape should be denied in default mode"
+        );
+
+        // Verify we got two audit entries (one fs, one escape)
+        let audit1 = audit_rx.recv().await.unwrap();
+        let audit2 = audit_rx.recv().await.unwrap();
+
+        // The order may vary due to select!, so check both
+        let events: Vec<String> = vec![audit1.event, audit2.event];
+        assert!(
+            events.contains(&"fs_access_decision".to_string()),
+            "Should have fs audit event: {:?}",
+            events
+        );
+        assert!(
+            events.contains(&"escape_request".to_string()),
+            "Should have escape audit event: {:?}",
+            events
+        );
+
+        drop(client);
+        service_handle.await.unwrap().unwrap();
     }
 }

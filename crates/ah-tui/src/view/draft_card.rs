@@ -168,6 +168,49 @@ fn build_models_label(card: &TaskEntryViewModel) -> String {
     }
 }
 
+/// Build the branch label for display in the draft card.
+///
+/// Phase 4.5.7: Draft Card Branch Enhancements
+///
+/// The label includes:
+/// - State icon (* current, ○ active, ✓ merged, ! stale, ◈ protected)
+/// - Branch name
+/// - Ahead/behind counts (e.g., "+3 -2")
+/// - Warning icon (!) if branch is missing
+/// - Dirty indicator (*) if working tree has uncommitted changes
+fn build_branch_label(card: &TaskEntryViewModel) -> String {
+    if card.branch.is_empty() {
+        // No branch selected - show placeholder with default icon
+        "* Branch".to_string()
+    } else {
+        let mut parts = Vec::new();
+
+        // Branch state icon
+        let icon = card.branch_icon.as_char();
+        parts.push(format!("{}", icon));
+
+        // Branch missing warning prefix
+        if card.branch_missing {
+            parts.push("[!]".to_string());
+        }
+
+        // Branch name
+        parts.push(card.branch.clone());
+
+        // Dirty working tree indicator
+        if card.working_tree_dirty {
+            parts.push("*".to_string());
+        }
+
+        // Ahead/behind counts
+        if let Some(ref ahead_behind) = card.branch_ahead_behind {
+            parts.push(ahead_behind.clone());
+        }
+
+        parts.join(" ")
+    }
+}
+
 fn build_left_segments(
     card: &TaskEntryViewModel,
     theme: &Theme,
@@ -212,14 +255,21 @@ fn build_left_segments(
     segments.push(ControlSegment::new(" ⚔ ARENA ", arena_style));
 
     if has_enumerators {
+        // Build repository label
+        // Show warning icon ([!]) if repository_catalog_missing is true
+        let warning_prefix = if card.repository_catalog_missing {
+            "[!] "
+        } else {
+            ""
+        };
         let repo_label = if card.repository.is_empty() {
-            "📁 Repository".to_string()
+            format!("{}📁 Repository", warning_prefix)
         } else {
             let repo_name = std::path::Path::new(&card.repository)
                 .file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or(&card.repository);
-            format!("📁 {}", repo_name)
+            format!("{}📁 {}", warning_prefix, repo_name)
         };
         repo_idx = Some(segments.len());
         let repo_style =
@@ -237,11 +287,9 @@ fn build_left_segments(
         segments.push(ControlSegment::new(format!(" {} ", repo_label), repo_style));
 
         if show_branch_selector {
-            let branch_label = if card.branch.is_empty() {
-                "🌿 Branch".to_string()
-            } else {
-                format!("🌿 {}", card.branch)
-            };
+            // Build branch label with state icon, ahead/behind counts, and indicators
+            // Phase 4.5.7: Draft Card Branch Enhancements
+            let branch_label = build_branch_label(card);
             branch_idx = Some(segments.len());
             let branch_style =
                 if is_selected && matches!(card.focus_element, CardFocusElement::BranchSelector) {
@@ -334,24 +382,83 @@ fn build_left_segments(
     )
 }
 
+/// Spinner frames for animated spinner indicator during submission.
+/// These are Unicode characters that create a spinning animation when cycled.
+const SPINNER_FRAMES: &[char] = &['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+
+/// Get the current spinner frame based on time.
+/// Returns a single character that changes every 100ms to create animation effect.
+fn get_spinner_frame() -> char {
+    // Use current time to select a spinner frame
+    // This creates a smooth animation at ~10 FPS
+    let frame_index = (std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        / 100) as usize
+        % SPINNER_FRAMES.len();
+    SPINNER_FRAMES[frame_index]
+}
+
 fn build_right_segments(
     card: &TaskEntryViewModel,
     theme: &Theme,
     is_selected: bool,
-    show_advanced_options_button: bool,
+    _show_advanced_options_button: bool,
 ) -> Vec<ControlSegment> {
-    let go_style = if is_selected && matches!(card.focus_element, CardFocusElement::GoButton) {
-        // Use brightened version of accent color when selected (no underline)
-        Style::default().fg(brighten_color(theme.accent)).add_modifier(Modifier::BOLD)
-    } else {
-        // Non-selected state: optionally bold based on constant
-        let mut style = Style::default().fg(theme.accent);
-        if BOLD_UNSELECTED_BUTTONS {
-            style = style.add_modifier(Modifier::BOLD);
-        }
-        style
-    };
+    let mut segments = Vec::new();
 
+    // Determine whether to show GO or STOP button based on agent processing state
+    if card.is_agent_processing {
+        // Agent is processing - show STOP button with error color
+        let stop_style = if is_selected && matches!(card.focus_element, CardFocusElement::GoButton)
+        {
+            // Use brightened error color when selected (STOP is red/error colored)
+            Style::default().fg(brighten_color(theme.error)).add_modifier(Modifier::BOLD)
+        } else {
+            // Non-selected state: use error color for STOP button
+            let mut style = Style::default().fg(theme.error);
+            if BOLD_UNSELECTED_BUTTONS {
+                style = style.add_modifier(Modifier::BOLD);
+            }
+            style
+        };
+        // Use black square (■) as STOP indicator, matching the running tool card pattern
+        segments.push(ControlSegment::new(" ■ STOP ", stop_style));
+    } else if card.should_show_spinner() {
+        // Submission in progress - show spinner with GO text (spinner replaces return symbol)
+        let spinner_style =
+            if is_selected && matches!(card.focus_element, CardFocusElement::GoButton) {
+                Style::default().fg(brighten_color(theme.accent)).add_modifier(Modifier::BOLD)
+            } else {
+                let mut style = Style::default().fg(theme.accent);
+                if BOLD_UNSELECTED_BUTTONS {
+                    style = style.add_modifier(Modifier::BOLD);
+                }
+                style
+            };
+        let spinner_char = get_spinner_frame();
+        segments.push(ControlSegment::new(
+            format!(" {} GO ", spinner_char),
+            spinner_style,
+        ));
+    } else {
+        // Normal state - show GO button with accent color
+        let go_style = if is_selected && matches!(card.focus_element, CardFocusElement::GoButton) {
+            // Use brightened version of accent color when selected (no underline)
+            Style::default().fg(brighten_color(theme.accent)).add_modifier(Modifier::BOLD)
+        } else {
+            // Non-selected state: optionally bold based on constant
+            let mut style = Style::default().fg(theme.accent);
+            if BOLD_UNSELECTED_BUTTONS {
+                style = style.add_modifier(Modifier::BOLD);
+            }
+            style
+        };
+        segments.push(ControlSegment::new(" ⏎ GO ", go_style));
+    }
+
+    // OPTIONS button (always shown)
     let options_style =
         if is_selected && matches!(card.focus_element, CardFocusElement::AdvancedOptionsButton) {
             // Use brightened version of primary color when selected
@@ -364,11 +471,8 @@ fn build_right_segments(
             }
             style
         };
+    segments.push(ControlSegment::new(" ≡ OPTIONS ", options_style));
 
-    let mut segments = vec![ControlSegment::new(" ⏎ GO ", go_style)];
-    if show_advanced_options_button {
-        segments.push(ControlSegment::new(" ≡ OPTIONS ", options_style));
-    }
     segments
 }
 

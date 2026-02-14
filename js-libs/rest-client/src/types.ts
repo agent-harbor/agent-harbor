@@ -11,6 +11,70 @@
  */
 
 // =============================================================================
+// Task Executor Types
+// =============================================================================
+// These types support the --task-executor integration for selecting between
+// native (direct agent execution) and agent-harbor (orchestrated) execution.
+// See: specs/Public/Task-Executor-Integration.status.org M1
+
+/**
+ * Task executor engine selection.
+ *
+ * Controls how agent tasks are executed:
+ * - `native`: Direct agent execution (default for REST API clients)
+ * - `agent-harbor`: Orchestrated execution via Start-Up Agent and loop driver (default for GUI)
+ */
+export type TaskExecutorEngine = 'native' | 'agent-harbor';
+
+/**
+ * Node.js interpreter selection.
+ *
+ * When using the `agent-harbor` task executor, a Node.js runtime is required
+ * to execute the TypeScript loop driver.
+ *
+ * - `auto`: Automatically detect the best available interpreter (Electron > node)
+ * - `electron`: Use the Electron binary bundled with the GUI application
+ * - Custom path: Use a specific Node.js executable at the given path (any other string value)
+ */
+export type NodejsInterpreter = 'auto' | 'electron' | string;
+
+/**
+ * Task executor configuration for API requests.
+ *
+ * Combines the executor engine selection with Node.js interpreter settings.
+ * The `nodejsInterpreter` setting is only relevant when `engine` is set to
+ * `agent-harbor`.
+ *
+ * Default Values:
+ * - For REST API requests: `engine` defaults to `native`
+ * - For GUI requests: `engine` defaults to `agent-harbor`
+ *
+ * @example
+ * ```typescript
+ * // Native execution (direct agent)
+ * const native: TaskExecutorRequest = { engine: 'native' };
+ *
+ * // Agent Harbor orchestrated execution with Electron
+ * const guiDefault: TaskExecutorRequest = {
+ *   engine: 'agent-harbor',
+ *   nodejsInterpreter: 'electron'
+ * };
+ *
+ * // Agent Harbor with custom Node.js path
+ * const customNode: TaskExecutorRequest = {
+ *   engine: 'agent-harbor',
+ *   nodejsInterpreter: '/usr/local/bin/node'
+ * };
+ * ```
+ */
+export interface TaskExecutorRequest {
+  /** The execution engine: "native" or "agent-harbor" */
+  engine?: TaskExecutorEngine;
+  /** Node.js interpreter for agent-harbor executor: "auto", "electron", or a path */
+  nodejsInterpreter?: NodejsInterpreter;
+}
+
+// =============================================================================
 // Configuration Types
 // =============================================================================
 
@@ -128,6 +192,15 @@ export interface CreateTaskRequest {
     /** Webhook URL */
     url: string;
   }>;
+  /**
+   * Task executor configuration for selecting execution mode.
+   *
+   * Controls whether the task is executed directly (native) or via the
+   * Agent Harbor long-horizon loop driver (agent-harbor).
+   *
+   * Defaults to `native` for REST API clients.
+   */
+  taskExecutor?: TaskExecutorRequest;
 }
 
 /**
@@ -247,14 +320,94 @@ export interface SessionsListResponse {
   };
 }
 
+/**
+ * Request body for creating a new session.
+ *
+ * A session represents a single agent execution instance. Sessions can be
+ * standalone or belong to a task (for long-horizon workflows).
+ */
+export interface CreateSessionRequest {
+  /**
+   * Optional task ID that this session belongs to.
+   * If not provided, creates a standalone session.
+   */
+  taskId?: string;
+  /** The prompt/instruction for this session */
+  prompt: string;
+  /**
+   * Role of this session in the loop (implementation, coordinator, reviewer, supervisor).
+   * Only meaningful when taskId is provided.
+   */
+  role?: string;
+  /**
+   * Path to the workspace directory for this session.
+   * Inherits from task if not specified and taskId is provided.
+   */
+  workspacePath?: string;
+  /** Agent configuration for this session */
+  agent?: Agent;
+  /** Output configuration for the session execution */
+  output?: OutputConfig;
+  /**
+   * Task executor configuration for selecting execution mode.
+   *
+   * Controls whether the session is executed directly (native) or via the
+   * Agent Harbor long-horizon loop driver (agent-harbor).
+   *
+   * Defaults to `native` for REST API clients.
+   */
+  taskExecutor?: TaskExecutorRequest;
+  /** Labels for session categorization and filtering */
+  labels?: Record<string, string>;
+}
+
+/**
+ * Response from session creation.
+ *
+ * Contains information about the created session.
+ */
+export interface CreateSessionResponse {
+  /** Unique session identifier */
+  sessionId: string;
+  /** Current session status */
+  status: SessionStatus;
+  /** HATEOAS links for related resources */
+  links: {
+    /** Link to this session */
+    self: string;
+    /** Link to event stream */
+    events: string;
+    /** Link to logs */
+    logs: string;
+  };
+}
+
 // =============================================================================
 // Session Event Types
 // =============================================================================
 
 /**
+ * Agent error event.
+ *
+ * Emitted when the agent encounters an error during execution.
+ * Matches Rust `SessionErrorEvent` (type tag: `"error"`).
+ */
+export interface SessionErrorEvent {
+  type: 'error';
+  /** Session ID this event belongs to */
+  sessionId: string;
+  /** Error message */
+  message: string;
+  /** ISO 8601 timestamp */
+  ts: string;
+}
+
+/**
  * Discriminated union for all session event types.
  *
  * Events are emitted via SSE as the session progresses.
+ * The `type` field is the discriminator, matching the Rust `SessionEvent` enum
+ * which uses `#[serde(tag = "type", rename_all = "snake_case")]`.
  */
 export type SessionEvent =
   | StatusEvent
@@ -262,7 +415,13 @@ export type SessionEvent =
   | ProgressEvent
   | ThinkingEvent
   | ToolExecutionEvent
-  | FileEditEvent;
+  | FileEditEvent
+  | SessionFileReadEvent
+  | SessionUserInputEvent
+  | SessionPlanEvent
+  | SessionTurnCompleteEvent
+  | SessionDiffEvent
+  | SessionErrorEvent;
 
 /**
  * Event indicating a session status change.
@@ -339,6 +498,12 @@ export interface ToolExecutionEvent {
   tool_status?: string;
   /** Last line of output (for streaming) */
   last_line?: string;
+  /** Exit code (for shell commands, typically 0-255) */
+  exit_code?: number;
+  /** Output metrics (bytes, lines, tokens, stderr_bytes) */
+  output_metrics?: OutputMetrics;
+  /** Pipeline stages for shell command pipelines */
+  pipeline_stages?: PipelineStage[];
   /** ISO 8601 timestamp */
   ts: string;
 }
@@ -365,9 +530,245 @@ export interface FileEditEvent {
 }
 
 /**
+ * File read event.
+ *
+ * Emitted when the agent reads a file.
+ */
+export interface SessionFileReadEvent {
+  type: 'file_read';
+  /** Session ID this event belongs to */
+  sessionId: string;
+  /** Path to the file being read */
+  file_path: string;
+  /** Starting line number (1-indexed, optional) */
+  start_line?: number;
+  /** Ending line number (1-indexed, optional) */
+  end_line?: number;
+  /** ISO 8601 timestamp */
+  ts: string;
+}
+
+/**
+ * User input event.
+ *
+ * Emitted when a user provides input during a session ("YOU WROTE" / "YOU SAID" cards).
+ */
+export interface SessionUserInputEvent {
+  type: 'user_input';
+  /** Session ID this event belongs to */
+  sessionId: string;
+  /** User input content */
+  content: string;
+  /** Input type: 'text' or 'audio' */
+  input_type: 'text' | 'audio';
+  /** User identifier (for collaborative sessions) */
+  user_id?: string;
+  /** User display name (for collaborative sessions) */
+  user_name?: string;
+  /** ISO 8601 timestamp */
+  ts: string;
+}
+
+/**
+ * Priority level for plan entries.
+ */
+export type PlanPriority = 'high' | 'medium' | 'low';
+
+/**
+ * Status for plan entries.
+ */
+export type PlanStatus = 'pending' | 'in_progress' | 'completed';
+
+/**
+ * A single entry in an agent plan.
+ */
+export interface SessionPlanEntry {
+  /** Entry content/description */
+  content: string;
+  /** Priority: 'high', 'medium', 'low' */
+  priority: PlanPriority;
+  /** Status: 'pending', 'in_progress', 'completed' */
+  status: PlanStatus;
+}
+
+/**
+ * Agent plan update event.
+ *
+ * Emitted when the agent creates or updates a plan.
+ */
+export interface SessionPlanEvent {
+  type: 'plan';
+  /** Session ID this event belongs to */
+  sessionId: string;
+  /** Plan entries */
+  entries: SessionPlanEntry[];
+  /** Whether this is an update to an existing plan (vs initial plan) */
+  is_update: boolean;
+  /** ISO 8601 timestamp */
+  ts: string;
+}
+
+/**
+ * LLM turn completion event.
+ *
+ * Emitted when the LLM finishes responding to a prompt. Carries the stop reason
+ * and token usage metrics from the LLM API response.
+ */
+export interface SessionTurnCompleteEvent {
+  type: 'turn_complete';
+  /** Session ID this event belongs to */
+  sessionId: string;
+  /**
+   * Why the LLM stopped generating.
+   * Common values: 'end_turn', 'tool_use', 'max_tokens', 'stop_sequence'
+   */
+  stop_reason: string;
+  /** Input tokens consumed for this turn (from LLM API response) */
+  input_tokens: number;
+  /** Output tokens generated for this turn (from LLM API response) */
+  output_tokens: number;
+  /** ISO 8601 timestamp */
+  ts: string;
+}
+
+/**
+ * Diff event emitted after automatic snapshotting.
+ *
+ * Contains the old and new text of a file that was modified.
+ * Large diffs may be truncated with head/tail fragments.
+ */
+export interface SessionDiffEvent {
+  type: 'diff';
+  /** Session ID this event belongs to */
+  sessionId: string;
+  /** Absolute or workspace-relative path to the file */
+  path: string;
+  /** Optional tool execution identifier associated with the diff */
+  tool_execution_id?: string;
+  /** Full previous text when payload is small enough */
+  old_text?: string;
+  /** Full new text when payload is small enough */
+  new_text?: string;
+  /** Leading context when diff is truncated */
+  old_text_head?: string;
+  /** Trailing context when diff is truncated */
+  old_text_tail?: string;
+  /** Leading context for new text when truncated */
+  new_text_head?: string;
+  /** Trailing context for new text when truncated */
+  new_text_tail?: string;
+  /** Whether the diff payload was truncated */
+  truncated?: boolean;
+  /** URL where the complete diff can be fetched */
+  full_diff_url?: string;
+  /** ISO 8601 timestamp */
+  ts: string;
+}
+
+/**
+ * Output metrics for tool results.
+ *
+ * Contains metrics about the output produced by a tool execution.
+ */
+export interface OutputMetrics {
+  /** Output size in bytes */
+  bytes: number;
+  /** Number of lines in output */
+  lines: number;
+  /** Token count (for LLM context tracking, 0 if not tracked) */
+  tokens: number;
+  /** Stderr bytes (subset of total bytes, 0 if not tracked) */
+  stderr_bytes: number;
+}
+
+/**
+ * Pipeline stage information for shell command pipelines.
+ *
+ * Each stage represents a command in a piped shell command (e.g., grep | awk | sort).
+ */
+export interface PipelineStage {
+  /** Command name (e.g., 'grep', 'awk', 'sort') */
+  command: string;
+  /** Exit code for this stage (null if skipped) */
+  exit_code: number | null;
+  /** Output bytes from this stage */
+  output_bytes: number;
+  /** Whether this stage was skipped (previous stage failed) */
+  skipped: boolean;
+}
+
+/**
  * Handler function for session events.
  */
 export type SessionEventHandler = (event: SessionEvent) => void;
+
+// =============================================================================
+// Session Event Type Guards
+// =============================================================================
+
+/**
+ * Type guard for StatusEvent.
+ */
+export const isStatusEvent = (e: SessionEvent): e is StatusEvent => e.type === 'status';
+
+/**
+ * Type guard for LogEvent.
+ */
+export const isLogEvent = (e: SessionEvent): e is LogEvent => e.type === 'log';
+
+/**
+ * Type guard for ProgressEvent.
+ */
+export const isProgressEvent = (e: SessionEvent): e is ProgressEvent => e.type === 'progress';
+
+/**
+ * Type guard for ThinkingEvent.
+ */
+export const isThinkingEvent = (e: SessionEvent): e is ThinkingEvent => e.type === 'thinking';
+
+/**
+ * Type guard for ToolExecutionEvent.
+ */
+export const isToolExecutionEvent = (e: SessionEvent): e is ToolExecutionEvent =>
+  e.type === 'tool_execution';
+
+/**
+ * Type guard for FileEditEvent.
+ */
+export const isFileEditEvent = (e: SessionEvent): e is FileEditEvent => e.type === 'file_edit';
+
+/**
+ * Type guard for SessionFileReadEvent.
+ */
+export const isFileReadEvent = (e: SessionEvent): e is SessionFileReadEvent =>
+  e.type === 'file_read';
+
+/**
+ * Type guard for SessionUserInputEvent.
+ */
+export const isUserInputEvent = (e: SessionEvent): e is SessionUserInputEvent =>
+  e.type === 'user_input';
+
+/**
+ * Type guard for SessionPlanEvent.
+ */
+export const isPlanEvent = (e: SessionEvent): e is SessionPlanEvent => e.type === 'plan';
+
+/**
+ * Type guard for SessionTurnCompleteEvent.
+ */
+export const isTurnCompleteEvent = (e: SessionEvent): e is SessionTurnCompleteEvent =>
+  e.type === 'turn_complete';
+
+/**
+ * Type guard for SessionDiffEvent.
+ */
+export const isDiffEvent = (e: SessionEvent): e is SessionDiffEvent => e.type === 'diff';
+
+/**
+ * Type guard for SessionErrorEvent.
+ */
+export const isErrorEvent = (e: SessionEvent): e is SessionErrorEvent => e.type === 'error';
 
 // =============================================================================
 // Log Types

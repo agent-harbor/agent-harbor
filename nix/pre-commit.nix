@@ -27,6 +27,10 @@
         exec ${self'.legacyPackages.rustToolchain}/bin/cargo clippy \
           --workspace --exclude agent-client-protocol --tests --all-targets --all-features --no-deps -- -D warnings
       '';
+      webuiTypeCheckBin = pkgs.writeShellScript "webui-type-check-bin" ''
+        ${skipInNixBuild "webui-type-check"}
+        exec just webui-type-check
+      '';
     in
     {
       pre-commit = {
@@ -41,7 +45,10 @@
 
             prettier = {
               enable = true;
-              excludes = [ "\\.yarn" ];
+              excludes = [
+                "\\.yarn"
+                "^third_party/"
+              ];
               settings = {
                 check = true;
                 write = true;
@@ -57,11 +64,21 @@
                 ".obsidian"
                 ".yarn"
                 "electron-app"
+                "^third_party/"
               ];
               settings = {
                 binPath = eslintBin;
                 extensions = "\\.[jt]s(x?)$";
               };
+            };
+
+            webui-type-check = {
+              enable = true;
+              name = "webui type-check";
+              entry = "${webuiTypeCheckBin}";
+              language = "system";
+              pass_filenames = false;
+              files = "^webui/.*\\.[jt]sx?$";
             };
 
             # Fast auto-fixers and sanity checks
@@ -75,6 +92,8 @@
               language = "system";
               pass_filenames = true;
               types = [ "text" ];
+              # Exclude third-party files with header underlines that look like merge conflict markers
+              excludes = [ "^third_party/detours-rs/" ];
             };
 
             check-added-large-files = {
@@ -85,6 +104,8 @@
               '';
               language = "system";
               pass_filenames = true;
+              # Exclude vendored third-party files that exceed the size limit
+              excludes = [ "^third_party/detours-rs/" ];
             };
 
             # Markdown: fix then lint
@@ -95,6 +116,7 @@
               language = "system";
               pass_filenames = true;
               files = "\\.md$";
+              excludes = [ "^third_party/" ];
             };
 
             lint-specs = {
@@ -109,6 +131,7 @@
               language = "system";
               pass_filenames = true;
               files = "\\.md$";
+              excludes = [ "^third_party/" ];
             };
 
             # Spelling
@@ -128,6 +151,7 @@
               language = "system";
               pass_filenames = true;
               files = "\\.(sh|bash)$";
+              excludes = [ "^third_party/" ];
             };
 
             # TOML formatting
@@ -138,6 +162,7 @@
               language = "system";
               pass_filenames = true;
               files = "\\.toml$";
+              excludes = [ "^third_party/" ];
             };
 
             # Rust formatting
@@ -152,6 +177,7 @@
               language = "system";
               pass_filenames = true;
               files = "\\.rs$";
+              excludes = [ "^third_party/" ];
             };
 
             clippy = {
@@ -160,7 +186,10 @@
                 cargo = self'.legacyPackages.rustToolchain;
                 clippy = self'.legacyPackages.rustToolchain;
               };
-              excludes = [ "^vendor/" ];
+              excludes = [
+                "^vendor/"
+                "^third_party/"
+              ];
               settings = {
                 allFeatures = true;
                 denyWarnings = true;
@@ -180,6 +209,7 @@
               excludes = [
                 ".yarn"
                 "next-env.d.ts"
+                "^third_party/"
               ];
 
               # Use bash -lc so we can run a small script

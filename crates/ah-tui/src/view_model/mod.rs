@@ -59,13 +59,17 @@ pub mod agent_session_model;
 pub mod agents_selector_model;
 pub mod arena;
 pub mod autocomplete;
+pub mod branch_creation_model;
+pub mod branch_selector_model;
 pub mod dashboard_model;
 pub mod input;
+pub mod repository_selector_model;
 pub mod session_viewer_model;
 pub mod settings_dialog;
 pub mod task_entry;
 pub mod task_execution;
 pub mod task_title;
+pub mod token_usage;
 
 // Re-export the main types
 pub use agent_session_model::{AgentSessionMsg, AgentSessionViewModel};
@@ -75,6 +79,15 @@ pub use agents_selector_model::{
     TaskCardTypeEnum, TaskItem, ViewModel, create_draft_card_from_task,
 };
 pub use autocomplete::{AutocompleteKeyResult, InlineAutocomplete, Item, MenuContext, Trigger};
+pub use branch_creation_model::{
+    BranchCreationFocus, BranchCreationParams, BranchCreationViewModel, BranchNameValidation,
+};
+pub use branch_selector_model::{
+    BranchDisplayItem, BranchIcon, BranchSelectorViewModel, BranchSortOrder, BranchState,
+};
+pub use repository_selector_model::{
+    RepositoryDisplayItem, RepositoryIcon, RepositorySelectorViewModel, RepositorySortOrder,
+};
 pub use session_viewer_model::{
     DisplayItem, GutterConfig, GutterPosition, SessionViewerFocusState as RecorderFocusState,
     SessionViewerMode, SessionViewerMouseAction, SessionViewerMsg as RecorderMsg,
@@ -84,11 +97,12 @@ pub use settings_dialog::{
     ActiveAgentsTabState, AgentSettingsTabState, ConfigurationScope, GeneralTabState,
     KeyboardShortcutsTabState, SettingsDialogState, SettingsTab, ShortcutEditingState,
 };
-pub use task_entry::{TaskEntryControlsViewModel, TaskEntryViewModel};
+pub use task_entry::{SubmissionState, TaskEntryControlsViewModel, TaskEntryViewModel};
 pub use task_execution::{
     AgentActivityRow, TaskCardType, TaskExecutionFocusState, TaskExecutionInfoViewModel,
     TaskExecutionViewModel, TaskMetadataViewModel,
 };
+pub use token_usage::TokenUsageVM;
 
 // Filter bar types are defined in this module, no need to re-export them
 
@@ -100,6 +114,7 @@ pub enum ModalState {
     None,
     RepositorySearch,
     BranchSearch,
+    BranchCreation,
     ModelSearch,
     Settings,
     LaunchOptions,

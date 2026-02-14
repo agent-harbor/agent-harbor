@@ -86,13 +86,22 @@
 //! ah agent start --agent mock --agent-flags="--tui-testing-uri=tcp://127.0.0.1:5555"
 //! ```
 
+#[cfg(unix)]
 pub mod client;
+#[cfg(not(unix))]
+#[path = "client_stub.rs"]
+pub mod client;
+
+#[cfg(unix)]
+pub mod runner;
+#[cfg(not(unix))]
+#[path = "runner_stub.rs"]
 pub mod runner;
 
 pub use runner::{TestedTerminalProgram, TuiTestRunner};
 pub mod protocol;
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod integration_tests;
 
 pub use client::TuiTestClient;

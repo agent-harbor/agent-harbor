@@ -4,7 +4,8 @@
 //! Command Trace Server — Tokio-based server for command trace protocol
 //!
 //! This crate provides a simple, high-level API for running a command trace server
-//! that communicates with command trace shims over Unix domain sockets using the
+//! that communicates with command trace shims over platform IPC (Unix sockets on Unix,
+//! named pipes on Windows) using the
 //! SSZ-based protocol defined in `ah-command-trace-proto`.
 //!
 //! # Example
@@ -12,6 +13,7 @@
 //! ```no_run
 //! use ah_command_trace_server::CommandTraceServer;
 //! use tempfile::TempDir;
+//! use tokio::sync::oneshot;
 //!
 //! #[tokio::main]
 //! async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -19,6 +21,7 @@
 //!     let socket_path = temp_dir.path().join("trace.sock");
 //!
 //!     let mut server = CommandTraceServer::new(socket_path);
+//!     let (_shutdown_tx, shutdown_rx) = oneshot::channel();
 //!
 //!     // Start the server and handle messages
 //!     server.run(|request| async move {
@@ -32,20 +35,21 @@
 //!                     }
 //!                 ))
 //!             }
+//!             _ => None,
 //!         }
-//!     }).await?;
+//!     }, shutdown_rx).await?;
 //!
 //!     Ok(())
 //! }
 //! ```
 
 use ah_command_trace_proto::{Request, Response, decode_ssz, encode_ssz};
+use ah_ipc::{BoxedIpcStream, IpcListener as PlatformListener};
 use futures::future::Future;
 use std::path::Path;
 use std::pin::Pin;
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::oneshot;
 use tracing::{debug, error, info};
 
@@ -73,7 +77,7 @@ pub type RequestHandler = Box<
         + 'static,
 >;
 
-/// Command Trace Server for handling shim connections over Unix sockets
+/// Command Trace Server for handling shim connections over platform IPC
 pub struct CommandTraceServer {
     socket_path: std::path::PathBuf,
 }
@@ -101,21 +105,26 @@ impl CommandTraceServer {
         F: Fn(Request) -> Fut + Send + Sync + Clone + 'static,
         Fut: Future<Output = Option<Response>> + Send + 'static,
     {
-        // Remove existing socket if it exists
+        // Remove existing socket if it exists (Unix only)
+        #[cfg(unix)]
         if self.socket_path.exists() {
             std::fs::remove_file(&self.socket_path)?;
         }
 
-        let listener = UnixListener::bind(&self.socket_path)?;
+        let mut listener = PlatformListener::bind(&self.socket_path)?;
+
+        #[cfg(unix)]
         info!(?self.socket_path, "Command trace server listening");
+        #[cfg(windows)]
+        info!(path = %self.socket_path.display(), "Command trace server listening");
 
         loop {
             // Use timeout to make the server cancellable
             match tokio::time::timeout(std::time::Duration::from_millis(100), listener.accept())
                 .await
             {
-                Ok(Ok((stream, addr))) => {
-                    debug!(?addr, "Accepted connection");
+                Ok(Ok(stream)) => {
+                    debug!("Accepted connection");
                     let handler = handler.clone();
                     tokio::spawn(async move {
                         if let Err(e) = Self::handle_connection(stream, handler).await {
@@ -148,7 +157,7 @@ impl CommandTraceServer {
 
     /// Handle a single client connection
     async fn handle_connection<F, Fut>(
-        mut stream: UnixStream,
+        mut stream: BoxedIpcStream,
         handler: F,
     ) -> Result<(), ServerError>
     where
@@ -195,6 +204,7 @@ impl CommandTraceServer {
 impl Drop for CommandTraceServer {
     fn drop(&mut self) {
         // Clean up the socket file when the server is dropped
+        #[cfg(unix)]
         if self.socket_path.exists() {
             let _ = std::fs::remove_file(&self.socket_path);
         }
@@ -241,7 +251,7 @@ pub mod test_utils {
                 async move {
                     requests.lock().await.push(request.clone());
 
-                    // Auto-respond to handshake requests (CommandStart requests are one-way)
+                    // Auto-respond to handshake requests (other requests are one-way notifications)
                     match request {
                         Request::Handshake(_) => Some(Response::Handshake(
                             ah_command_trace_proto::HandshakeResponse {
@@ -249,14 +259,11 @@ pub mod test_utils {
                                 error_message: None,
                             },
                         )),
-                        Request::CommandStart(_) => {
-                            // CommandStart is a notification, no response needed
-                            None
-                        }
-                        Request::CommandChunk(_) => {
-                            // CommandChunk is a notification, no response needed
-                            None
-                        }
+                        // All other message types are notifications (no response needed)
+                        Request::CommandStart(_)
+                        | Request::CommandChunk(_)
+                        | Request::CommandEnd(_)
+                        | Request::FileWrite(_) => None,
                     }
                 }
             };

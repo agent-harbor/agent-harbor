@@ -12,7 +12,10 @@ pub mod platform;
 #[cfg(target_os = "linux")]
 pub mod platform;
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(target_os = "windows")]
+pub mod platform;
+
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 pub use platform::*;
 
 use std::ffi::OsStr;
@@ -49,11 +52,15 @@ fn locate_shim_artifact(profile: &str) -> PathBuf {
     const DYLIB_EXT: &str = "dylib";
     #[cfg(target_os = "linux")]
     const DYLIB_EXT: &str = "so";
+    #[cfg(target_os = "windows")]
+    const DYLIB_EXT: &str = "dll";
 
     #[cfg(target_os = "macos")]
     const SHIM_PREFIX: &str = "libah_command_trace_shim";
     #[cfg(target_os = "linux")]
     const SHIM_PREFIX: &str = "libah_command_trace_shim";
+    #[cfg(target_os = "windows")]
+    const SHIM_PREFIX: &str = "ah_command_trace_shim";
 
     let read_dir = std::fs::read_dir(&root)
         .unwrap_or_else(|e| panic!("failed to read shim directory {:?}: {e}", root));

@@ -9,7 +9,6 @@
 use crate::error::FsResult;
 use crate::storage::StorageBackend;
 use crate::{ContentId, FallocateMode, FsError};
-use libc::EIO;
 use std::collections::HashMap;
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -237,9 +236,10 @@ impl StorageBackend for MockStorageBackend {
     }
 }
 
-/// Helper function to create a simple EIO error for testing
+/// Helper function to create a simple I/O error for testing.
+/// Uses the standard I/O error kind rather than platform-specific errno.
 pub fn eio_error() -> FsError {
-    FsError::Io(io::Error::from_raw_os_error(EIO))
+    FsError::Io(io::Error::other("I/O error (simulated)"))
 }
 
 /// Helper function to create an ENOSPC error for testing

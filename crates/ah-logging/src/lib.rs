@@ -454,7 +454,7 @@ pub fn init_to_file(
     default_level: Level,
     format: LogFormat,
     log_path: &std::path::Path,
-    mode: Option<u32>,
+    _mode: Option<u32>,
 ) -> anyhow::Result<()> {
     use std::fs;
 
@@ -480,7 +480,7 @@ pub fn init_to_file(
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        if let Some(m) = mode {
+        if let Some(m) = _mode {
             opts.mode(m);
         }
     }
@@ -532,7 +532,13 @@ where
     W: for<'writer> tracing_subscriber::fmt::MakeWriter<'writer> + Send + Sync + 'static,
 {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| {
-        EnvFilter::new(format!("{},{}={}", default_level, component, default_level))
+        // Suppress noisy debug logs from third-party crates.
+        // sqlx emits very verbose query logs at DEBUG level that clutter CLI output.
+        // globset can be noisy during file matching operations.
+        EnvFilter::new(format!(
+            "{},{}={},globset=info,sqlx=info",
+            default_level, component, default_level
+        ))
     });
 
     match format {

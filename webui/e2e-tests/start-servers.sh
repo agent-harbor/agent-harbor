@@ -14,15 +14,22 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# Create timestamp for this test run
+# Create timestamp for this test run.
+# Keep server logs outside Playwright's test-results tree because Playwright
+# may delete that directory at startup.
 export TEST_RUN_TIMESTAMP=$(date +"%Y-%m-%dT%H-%M-%S")
-export TEST_RUN_DIR="$(pwd)/test-results/logs/test-run-${TEST_RUN_TIMESTAMP}"
+export TEST_RUN_DIR="$(pwd)/.tmp/e2e-server-logs/test-run-${TEST_RUN_TIMESTAMP}"
 mkdir -p "$TEST_RUN_DIR"
+echo "DEBUG: Directory created, exists=$(test -d "$TEST_RUN_DIR" && echo yes || echo no)"
 
 # Kill any existing server processes
 echo "Killing any existing server processes..."
-pkill -f "yarn.*dev" || true
-pkill -f "mock_server.*3001" || true
+if command -v pkill >/dev/null 2>&1; then
+  pkill -f "yarn.*dev" || true
+  pkill -f "mock_server.*3001" || true
+else
+  echo "pkill not found; skipping pre-test process cleanup"
+fi
 sleep 2
 
 # Start Rust mock server (port 3001)
@@ -39,6 +46,7 @@ target/debug/mock_server \
 MOCK_API_PID=$!
 cd webui/e2e-tests
 echo "Started mock REST API server (PID: $MOCK_API_PID)"
+echo "DEBUG: Mock log file exists=$(test -f "$TEST_RUN_DIR/mock-api-server.log" && echo yes || echo no)"
 
 # Wait for mock API server to be ready
 for i in {1..10}; do
@@ -60,11 +68,25 @@ done
 SSR_PID=$!
 echo "Started SSR server (PID: $SSR_PID)"
 
-# Wait for SSR server to be ready with HTTP check
-# Dev server build + startup takes ~15-30s, so allow 60s total
-echo "Waiting for SSR server to be ready..."
+# Detect the actual SSR URL from vinxi output. On Windows, a pre-existing
+# process may occupy 3002 and vinxi can auto-select a different port.
+SSR_BASE_URL=""
 for i in {1..60}; do
-  if curl -s -o /dev/null -w "%{http_code}" http://localhost:3002/ | grep -q "200\|301\|302"; then
+  SSR_BASE_URL="$(sed -nE 's@.*(http://localhost:[0-9]+/).*@\1@p' "$TEST_RUN_DIR/ssr-server.log" | tail -1 || true)"
+  if [ -n "$SSR_BASE_URL" ]; then
+    break
+  fi
+  sleep 1
+done
+if [ -z "$SSR_BASE_URL" ]; then
+  SSR_BASE_URL="http://localhost:3002/"
+fi
+
+# Wait for SSR server to be ready with HTTP check.
+# Dev server build + startup takes ~15-30s, so allow 60s total.
+echo "Waiting for SSR server to be ready at $SSR_BASE_URL..."
+for i in {1..60}; do
+  if curl -s -o /dev/null -w "%{http_code}" "$SSR_BASE_URL" | grep -q "200\|301\|302"; then
     echo "SSR server ready!"
     break
   fi
@@ -72,15 +94,17 @@ for i in {1..60}; do
 done
 
 # Verify server is actually responding to HTTP requests
-if ! curl -s -o /dev/null -w "%{http_code}" http://localhost:3002/ | grep -q "200\|301\|302"; then
+if ! curl -s -o /dev/null -w "%{http_code}" "$SSR_BASE_URL" | grep -q "200\|301\|302"; then
   echo "Timeout: SSR server not ready"
   echo "SSR server logs:"
   tail -100 "$TEST_RUN_DIR/ssr-server.log" || echo "No SSR server logs available"
   exit 1
 fi
 
-# Run tests (back in e2e-tests dir)
-cd ../e2e-tests
+export BASE_URL="${SSR_BASE_URL%/}"
+echo "Using BASE_URL=$BASE_URL"
+
+# Run tests (we're already in webui/e2e-tests after line 40)
 
 # Ensure test results directories exist for reporters
 echo "Creating test-results/logs directory..."
@@ -110,7 +134,12 @@ fi
 # The Nix devshell should set PLAYWRIGHT_CHROMIUM_EXECUTABLE, but if it points to
 # a stale revision or wrong directory structure, auto-detect from PLAYWRIGHT_BROWSERS_PATH
 if [ -n "${PLAYWRIGHT_BROWSERS_PATH:-}" ] && { [ -z "${PLAYWRIGHT_CHROMIUM_EXECUTABLE:-}" ] || [ ! -x "${PLAYWRIGHT_CHROMIUM_EXECUTABLE:-}" ]; }; then
-  CHROMIUM_DIR=$(ls -d "${PLAYWRIGHT_BROWSERS_PATH}"/chromium-* 2>/dev/null | grep -v headless | head -1)
+  CHROMIUM_DIR="$(ls -d "${PLAYWRIGHT_BROWSERS_PATH}"/chromium-* 2>/dev/null | grep -v headless | head -1 || true)"
+  if [ -z "$CHROMIUM_DIR" ]; then
+    echo "ℹ️  No local Playwright Chromium found. Installing Chromium..."
+    yarn playwright install chromium
+    CHROMIUM_DIR="$(ls -d "${PLAYWRIGHT_BROWSERS_PATH}"/chromium-* 2>/dev/null | grep -v headless | head -1 || true)"
+  fi
   if [ -n "$CHROMIUM_DIR" ]; then
     # Linux: chrome-linux64/chrome, macOS: chrome-mac*/Google Chrome for Testing
     if [ -x "$CHROMIUM_DIR/chrome-linux64/chrome" ]; then
@@ -118,6 +147,12 @@ if [ -n "${PLAYWRIGHT_BROWSERS_PATH:-}" ] && { [ -z "${PLAYWRIGHT_CHROMIUM_EXECU
       echo "ℹ️  Auto-detected PLAYWRIGHT_CHROMIUM_EXECUTABLE: $PLAYWRIGHT_CHROMIUM_EXECUTABLE"
     elif [ -x "$CHROMIUM_DIR/chrome-linux/chrome" ]; then
       export PLAYWRIGHT_CHROMIUM_EXECUTABLE="$CHROMIUM_DIR/chrome-linux/chrome"
+      echo "ℹ️  Auto-detected PLAYWRIGHT_CHROMIUM_EXECUTABLE: $PLAYWRIGHT_CHROMIUM_EXECUTABLE"
+    elif [ -x "$CHROMIUM_DIR/chrome-win/chrome.exe" ]; then
+      export PLAYWRIGHT_CHROMIUM_EXECUTABLE="$CHROMIUM_DIR/chrome-win/chrome.exe"
+      echo "ℹ️  Auto-detected PLAYWRIGHT_CHROMIUM_EXECUTABLE: $PLAYWRIGHT_CHROMIUM_EXECUTABLE"
+    elif [ -x "$CHROMIUM_DIR/chrome-win64/chrome.exe" ]; then
+      export PLAYWRIGHT_CHROMIUM_EXECUTABLE="$CHROMIUM_DIR/chrome-win64/chrome.exe"
       echo "ℹ️  Auto-detected PLAYWRIGHT_CHROMIUM_EXECUTABLE: $PLAYWRIGHT_CHROMIUM_EXECUTABLE"
     fi
   fi
@@ -127,6 +162,17 @@ echo "🧪 Running tests... (server logs captured to $TEST_RUN_DIR)"
 echo "   📄 View server logs: cat $TEST_RUN_DIR/*.log"
 echo ""
 
+# Run tests and capture exit code
+# Note: We disable set -e temporarily to capture the exit code
+set +e
 yarn test "$@"
+TEST_EXIT_CODE=$?
+set -e
 
-# Cleanup happens via trap
+if [ $TEST_EXIT_CODE -ne 0 ]; then
+  echo ""
+  echo "⚠️  yarn test exited with code $TEST_EXIT_CODE"
+fi
+
+# Exit with the test exit code (cleanup happens via trap)
+exit $TEST_EXIT_CODE

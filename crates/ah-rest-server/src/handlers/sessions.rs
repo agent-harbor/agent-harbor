@@ -16,9 +16,10 @@ use crate::error::ServerError;
 use crate::handlers::tasks::validate_workspace_path;
 use crate::state::AppState;
 use ah_core::task_manager_wire::TaskManagerMessage;
+use ah_local_db::TenantContext;
 use ah_rest_api_contract::*;
 use axum::{
-    Json,
+    Extension, Json,
     extract::{Path, Query, State},
     response::sse::{Event, KeepAlive, Sse},
 };
@@ -47,6 +48,12 @@ const MAX_CONTEXT_CHARS: usize = 16_000;
 /// When task_id is provided, the session inherits workspace settings from the task
 /// unless explicitly overridden. The role field identifies the session's function
 /// in the loop (implementation, coordinator, reviewer, supervisor).
+///
+/// # Tenant Isolation
+///
+/// The TenantContext is extracted from request extensions (injected by the tenant
+/// middleware). In single-user mode, this is always the default tenant. In multi-tenant
+/// mode, it's extracted from the JWT claims.
 #[utoipa::path(
     post,
     path = "/api/v1/sessions",
@@ -59,6 +66,7 @@ const MAX_CONTEXT_CHARS: usize = 16_000;
     )
 )]
 pub async fn create_session(
+    Extension(tenant_ctx): Extension<TenantContext>,
     State(state): State<AppState>,
     Json(request): Json<CreateSessionRequest>,
 ) -> ServerResult<Json<CreateSessionResponse>> {
@@ -89,13 +97,8 @@ pub async fn create_session(
     // Generate a session ID
     let session_id = uuid::Uuid::new_v4().to_string();
 
-    // Create the session record
-    let conn =
-        state.db.connection().lock().map_err(|e| {
-            ServerError::Internal(format!("Failed to get database connection: {}", e))
-        })?;
-
-    let session_store = DbSessionStore::new(&conn);
+    // Create the session record using the tenant context from the request
+    let session_store = DbSessionStore::new(state.db.pool(), &tenant_ctx);
 
     let session_record = SessionRecord {
         id: session_id.clone(),
@@ -119,7 +122,7 @@ pub async fn create_session(
         runtime_config: None,
     };
 
-    session_store.insert(&session_record).map_err(|e| {
+    session_store.insert(&session_record).await.map_err(|e| {
         tracing::error!(error = %e, session_id = %session_id, "Failed to create session");
         ServerError::Internal(format!("Failed to create session: {}", e))
     })?;

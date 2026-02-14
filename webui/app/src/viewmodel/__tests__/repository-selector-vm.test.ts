@@ -162,10 +162,8 @@ describe('Repository Selector ViewModel Tests', () => {
     });
 
     it('test_matches_without_optional_fields: works without keywords/description', () => {
-      const simpleRepo = createTestRepository({
-        keywords: undefined,
-        description: undefined,
-      });
+      const { keywords: _, description: _d, ...repoWithoutOptionals } = createTestRepository();
+      const simpleRepo = { ...repoWithoutOptionals };
       expect(matchesSearchQuery(simpleRepo, 'test')).toBe(true);
       expect(matchesSearchQuery(simpleRepo, 'random')).toBe(false);
     });
@@ -877,11 +875,8 @@ describe('Repository Selector ViewModel Tests', () => {
     });
 
     it('test_null_validation_callback: works without validation callback', () => {
-      const vm = new RepositorySelectorVM(
-        createTestConfig({
-          onValidationRequest: undefined,
-        }),
-      );
+      const { onValidationRequest: _, ...configWithoutValidation } = createTestConfig();
+      const vm = new RepositorySelectorVM(configWithoutValidation);
 
       // Should not throw
       expect(() => vm.selectRepository(createTestRepository())).not.toThrow();

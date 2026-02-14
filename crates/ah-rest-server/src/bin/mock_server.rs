@@ -7,6 +7,7 @@ use ah_domain_types::LogLevel;
 use ah_logging::{Level, LogFormat, init};
 use ah_rest_server::{
     Server, ServerConfig,
+    config::RateLimitConfig,
     mock_dependencies::{MockServerDependencies, ScenarioPlaybackOptions},
 };
 use ah_scenario_format::SymbolTable;
@@ -24,6 +25,10 @@ struct Args {
     /// Enable CORS for development
     #[arg(long)]
     cors: bool,
+
+    /// Enable serving WebUI static assets (from embedded assets or AH_WEBUI_DIR)
+    #[arg(long)]
+    webui: bool,
 
     /// Log level
     #[arg(short, long, default_value = "info")]
@@ -60,6 +65,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let config = ServerConfig {
         bind_addr: args.bind,
         enable_cors: args.cors,
+        enable_webui: args.webui,
+        // Disable rate limiting for the mock server - tests run many parallel requests
+        rate_limit: RateLimitConfig {
+            requests_per_minute: 100_000,
+            burst_size: 10_000,
+        },
         ..Default::default()
     };
 

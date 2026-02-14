@@ -389,7 +389,7 @@ impl TaskLaunchParamsBuilder {
     pub fn new() -> Self {
         Self {
             starting_point: None,
-            working_copy_mode: Some(crate::WorkingCopyMode::InPlace), // Default working copy mode
+            working_copy_mode: Some(crate::WorkingCopyMode::Auto), // Default to isolated execution
             description: None,
             models: None,
             agent_type: Some(AgentSoftware::Codex), // Default agent type
@@ -824,8 +824,11 @@ impl Default for TaskLaunchParamsBuilder {
 /// Result of a task launch operation
 #[derive(Debug, Clone, PartialEq)]
 pub enum TaskLaunchResult {
-    /// Task launched successfully with the assigned session ID(s)
-    Success { session_ids: Vec<String> },
+    /// Task launched successfully with the assigned session ID(s) and their working directories
+    Success {
+        session_ids: Vec<String>,
+        working_dirs: Vec<std::path::PathBuf>,
+    },
     /// Task launch failed with an error message
     Failure { error: String },
 }
@@ -857,7 +860,7 @@ impl TaskLaunchResult {
     /// Get all session IDs if successful
     pub fn session_ids(&self) -> Option<&[String]> {
         match self {
-            TaskLaunchResult::Success { session_ids } => Some(session_ids),
+            TaskLaunchResult::Success { session_ids, .. } => Some(session_ids),
             TaskLaunchResult::Failure { .. } => None,
         }
     }
@@ -874,7 +877,7 @@ impl TaskLaunchResult {
 impl fmt::Display for TaskLaunchResult {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            TaskLaunchResult::Success { session_ids } => {
+            TaskLaunchResult::Success { session_ids, .. } => {
                 if session_ids.len() == 1 {
                     write!(f, "Session launched successfully: {}", session_ids[0])
                 } else {
@@ -890,6 +893,26 @@ impl fmt::Display for TaskLaunchResult {
             }
         }
     }
+}
+
+/// A single entry in an agent's plan/todo list
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PlanEntry {
+    /// Description of the task
+    pub content: String,
+    /// Priority level (1 = highest)
+    pub priority: Option<u32>,
+    /// Current status of the entry
+    pub status: PlanEntryStatus,
+}
+
+/// Status of a plan entry
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanEntryStatus {
+    Pending,
+    InProgress,
+    Completed,
 }
 
 /// Statistics about command output for tracking context budget and resource usage
@@ -979,6 +1002,26 @@ pub enum SessionEvent {
         content: String,
         ts: DateTime<Utc>,
     },
+    /// Agent plan update event with todo items
+    Plan {
+        entries: Vec<PlanEntry>,
+        is_update: bool,
+        ts: DateTime<Utc>,
+    },
+    /// LLM turn completion event with stop reason and token usage.
+    ///
+    /// Emitted when the LLM finishes responding to a prompt. The stop_reason
+    /// indicates why the model stopped generating (e.g., "end_turn", "tool_use",
+    /// "max_tokens"), and the token counts come from the LLM API response.
+    TurnComplete {
+        /// Why the LLM stopped generating
+        stop_reason: String,
+        /// Input tokens consumed for this turn
+        input_tokens: u64,
+        /// Output tokens generated for this turn
+        output_tokens: u64,
+        ts: DateTime<Utc>,
+    },
     /// A command or pipeline was started in the sandbox
     ///
     /// This is an abstract event emitted when the ACP client executes a command
@@ -994,6 +1037,10 @@ pub enum SessionEvent {
         /// Session socket path for followers to connect in access point mode
         /// Only populated when the consumer needs to provide follower access
         session_socket_path: Option<PathBuf>,
+        /// Shell process ID for correlating child process events from command-trace shim.
+        /// When available, this enables linking `CommandStart` events (which include
+        /// `parent_pid`) back to the shell execution that spawned them.
+        shell_pid: Option<u32>,
         ts: DateTime<Utc>,
     },
     /// A sandbox command completed execution
@@ -1074,6 +1121,58 @@ pub enum SessionEvent {
         exit_code: Option<i32>,
         /// Signal number if terminated by signal
         signal: Option<i32>,
+        ts: DateTime<Utc>,
+    },
+    /// Workspace prepared for task execution
+    ///
+    /// Emitted after workspace preparation completes successfully, providing
+    /// the working directory path where the agent will execute.
+    WorkspacePrepared {
+        /// The working directory where the agent executes
+        working_dir: PathBuf,
+        /// The working copy mode used (e.g., "worktree", "cow_overlay", "in_place")
+        working_copy: String,
+        /// The snapshot provider used (e.g., "git", "zfs", "btrfs", "none")
+        provider: String,
+        ts: DateTime<Utc>,
+    },
+    /// File write event detected by the command trace shim
+    ///
+    /// This event is emitted when the shim intercepts a file write operation,
+    /// allowing the recorder to track file modifications made by commands.
+    /// Unlike `FileEdit` which captures structured diff information, this event
+    /// captures raw write operations at the syscall level.
+    FileWrite {
+        /// Command execution ID that performed the write (if attributable)
+        /// "0" indicates the write could not be attributed to a specific command
+        execution_id: String,
+        /// Full path to the file that was written
+        file_path: String,
+        /// Number of bytes written in this operation
+        bytes_written: u64,
+        /// Whether this was a file creation (true) or modification of existing file (false)
+        is_create: bool,
+        ts: DateTime<Utc>,
+    },
+    /// Agent message detected from PTY output
+    ///
+    /// This event is emitted when the AgentMessageDetector identifies an agent
+    /// message in the terminal output. Agent messages are the text the agent
+    /// displays to explain its reasoning (e.g., "I'll create a file for you").
+    ///
+    /// These events are used to:
+    /// - Populate the ObservedEventTimeline for session forking
+    /// - Provide real-time visibility into agent thinking
+    /// - Enable message replay in forked sessions
+    AgentMessage {
+        /// Unique identifier for this message
+        message_id: String,
+        /// The clean text content of the message (ANSI codes stripped)
+        content: String,
+        /// Whether this is a "thinking" message (internal reasoning) vs user-facing
+        is_thinking: bool,
+        /// PTY byte offset where this message was detected
+        pty_byte_offset: u64,
         ts: DateTime<Utc>,
     },
 }

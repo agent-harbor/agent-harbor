@@ -5,13 +5,20 @@
 //! These spawn the controlled helper under direct execution and emulate the
 //! session/follower sockets to validate backlog + live streaming behavior.
 
-use std::{io::Read, path::PathBuf, process::Stdio, sync::Arc, sync::Once, time::Duration};
+use std::{
+    io::Read,
+    path::{Path, PathBuf},
+    process::Stdio,
+    sync::Arc,
+    sync::Once,
+    time::Duration,
+};
 
+use ah_ipc::connect as ipc_connect;
 use anyhow::Result;
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::UnixStream,
     process::{ChildStdin, Command},
     sync::{Mutex, broadcast, watch},
     time::timeout,
@@ -157,7 +164,8 @@ fn assert_helper_bin(name: &str) -> PathBuf {
 
     let profile = std::env::var("PROFILE").unwrap_or_else(|_| "debug".into());
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let bin = manifest_dir.join("..").join("..").join("target").join(&profile).join(name);
+    #[cfg_attr(not(windows), allow(unused_mut))]
+    let mut bin = manifest_dir.join("..").join("..").join("target").join(&profile).join(name);
     #[cfg(windows)]
     {
         bin.set_extension("exe");
@@ -283,11 +291,11 @@ async fn launch_pty(control_path: PathBuf) -> Result<PtyProc> {
     })
 }
 
-async fn send_control(path: &PathBuf, lines: &[&str]) -> Result<()> {
+async fn send_control(path: &Path, lines: &[&str]) -> Result<()> {
     // helper may still be binding; retry briefly
     let mut attempts = 0;
     let mut stream = loop {
-        match UnixStream::connect(path).await {
+        match ipc_connect(path).await {
             Ok(s) => break s,
             Err(_e) if attempts < 100 => {
                 attempts += 1;

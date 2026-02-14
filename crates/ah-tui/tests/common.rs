@@ -255,10 +255,90 @@ pub fn build_view_model_with_repos() -> ViewModel {
         "myapp/mobile".to_string(),
     ];
     vm.available_branches = vec![
-        "main".to_string(),
-        "develop".to_string(),
-        "feature/auth".to_string(),
+        ah_domain_types::Branch {
+            name: "main".to_string(),
+            is_default: true,
+            is_current: true, // main is the current branch
+            is_protected: true,
+            state: "active".to_string(),
+            ahead_count: Some(0),
+            behind_count: Some(0),
+            tip_commit_time: None,
+            tip_commit_message: None,
+            last_commit: None,
+        },
+        ah_domain_types::Branch {
+            name: "develop".to_string(),
+            is_default: false,
+            is_current: false,
+            is_protected: false,
+            state: "active".to_string(),
+            ahead_count: Some(2),
+            behind_count: Some(1),
+            tip_commit_time: None,
+            tip_commit_message: None,
+            last_commit: None,
+        },
+        ah_domain_types::Branch {
+            name: "feature/auth".to_string(),
+            is_default: false,
+            is_current: false,
+            is_protected: false,
+            state: "active".to_string(),
+            ahead_count: Some(5),
+            behind_count: Some(0),
+            tip_commit_time: None,
+            tip_commit_message: None,
+            last_commit: None,
+        },
     ];
+
+    // Also populate raw_repositories for the specialized RepositorySelectorViewModel
+    // used when opening RepositorySearch modal
+    vm.raw_repositories = vec![
+        ah_domain_types::Repository {
+            id: "repo-1".to_string(),
+            name: "myapp/backend".to_string(),
+            path: "/home/test/repos/myapp/backend".to_string(),
+            url: "https://github.com/myapp/backend".to_string(),
+            default_branch: "main".to_string(),
+            last_accessed: 1000,
+        },
+        ah_domain_types::Repository {
+            id: "repo-2".to_string(),
+            name: "myapp/frontend".to_string(),
+            path: "/home/test/repos/myapp/frontend".to_string(),
+            url: "https://github.com/myapp/frontend".to_string(),
+            default_branch: "main".to_string(),
+            last_accessed: 900,
+        },
+        ah_domain_types::Repository {
+            id: "repo-3".to_string(),
+            name: "myapp/mobile".to_string(),
+            path: "/home/test/repos/myapp/mobile".to_string(),
+            url: "https://github.com/myapp/mobile".to_string(),
+            default_branch: "develop".to_string(),
+            last_accessed: 800,
+        },
+    ];
+
+    // Populate repository_display_to_info mapping used by apply_modal_selection
+    // This maps display strings to (path, id) tuples
+    for repo in &vm.raw_repositories {
+        let icon = if repo.url.is_empty() { "📁" } else { "🌐" };
+        let branch = if repo.default_branch.is_empty() {
+            String::new()
+        } else {
+            format!("[{}]", repo.default_branch)
+        };
+        let display = if branch.is_empty() {
+            format!("{}  {}", icon, repo.name)
+        } else {
+            format!("{}  {:<32} {}", icon, repo.name, branch)
+        };
+        vm.repository_display_to_info
+            .insert(display, (repo.path.clone(), repo.id.clone()));
+    }
 
     vm
 }
@@ -294,6 +374,7 @@ pub fn make_minimal_task_cards(count: usize) -> Vec<Arc<Mutex<TaskExecutionViewM
                 timestamp: "2026-01-01T00:00:00Z".to_string(),
                 activity: vec![],
                 delivery_status: vec![],
+                working_dir: None,
             };
 
             let metadata = TaskMetadataViewModel {
@@ -330,6 +411,7 @@ pub fn make_minimal_task_cards(count: usize) -> Vec<Arc<Mutex<TaskExecutionViewM
                 estimated_output_tokens: 0,
                 collapsed_winner_session_id: None,
                 last_tool_use_event: None,
+                token_usage: Default::default(),
             }))
         })
         .collect()
@@ -380,6 +462,12 @@ pub fn make_task_cards_with_activity(
                             ToolStatus::Started
                         },
                         pipeline: None,
+                        start_time: std::time::Instant::now(),
+                        end_time: if j % 2 == 0 {
+                            Some(std::time::Instant::now())
+                        } else {
+                            None
+                        },
                     },
                     2 => AgentActivityRow::AgentEdit {
                         file_path: format!("src/module_{j}.rs"),
@@ -401,6 +489,7 @@ pub fn make_task_cards_with_activity(
                 timestamp: "2026-01-01T00:00:00Z".to_string(),
                 activity: vec![],
                 delivery_status: vec![],
+                working_dir: None,
             };
 
             let metadata = TaskMetadataViewModel {
@@ -440,6 +529,7 @@ pub fn make_task_cards_with_activity(
                 estimated_output_tokens: 0,
                 collapsed_winner_session_id: None,
                 last_tool_use_event: None,
+                token_usage: Default::default(),
             }))
         })
         .collect()

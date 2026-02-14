@@ -1,0 +1,88 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Google Repo Manifest for Agent Harbor Vendored Dependencies
+
+  This manifest recreates the historical git submodules that were removed
+  from the repository. Use `just sync-vendor-deps` to clone all dependencies
+  to their correct paths and revisions.
+
+  Manifest history: These submodules were originally tracked via .gitmodules
+  and were purged in commit 717d09a2 (Feb 6, 2026).
+
+  Reference: https://gerrit.googlesource.com/git-repo/+/master/docs/manifest-format.md
+-->
+<manifest>
+  <!-- Remote definitions for all hosting providers -->
+  <remote name="github" fetch="https://github.com/" />
+
+  <!-- Default settings: use github remote, no shallow cloning (needed for pinned revisions) -->
+  <default remote="github" sync-j="4" clone-depth="0" />
+
+  <!--
+    Vendored AI coding agents and their forks
+  -->
+  <project name="blocksense-network/codex"
+           path="vendor/codex"
+           revision="bd9b20980b125df9ff005c9aa5b19861f0c3d83f" />
+
+  <project name="blocksense-network/goose"
+           path="vendor/goose"
+           revision="e1753de240ca6a1eba3abe058afcc041bebc7d75" />
+
+  <project name="anomalyco/opencode"
+           path="vendor/opencode"
+           revision="6ddced4c35f2692055eab051f1b2f9b9dfb78d2e" />
+
+  <project name="zed-industries/codex-acp"
+           path="vendor/codex-acp"
+           revision="e77edf64a40dbff1544f94fa442ec30f708382db" />
+
+  <!--
+    Vendored TUI libraries (Blocksense forks)
+  -->
+  <project name="blocksense-network/tui-textarea"
+           path="vendor/tui-textarea"
+           revision="26b6dfdd733e7e585513a908cd7e1c5261da95fc" />
+
+  <project name="blocksense-network/vt100-rust"
+           path="vendor/vt100"
+           revision="2a2fc6a79f70900e9d2e3e2c2fee44cdf008b1ae" />
+
+  <!--
+    Vendored FUSE library (Blocksense fork)
+  -->
+  <project name="blocksense-network/fuser"
+           path="vendor/fuser"
+           revision="53a2d7db5e52a998aff25d94b0955d7ec3bd4adb" />
+
+  <!--
+    ACP (Agent Client Protocol) specifications
+  -->
+  <project name="agentclientprotocol/agent-client-protocol"
+           path="resources/acp-specs"
+           revision="21a8206c1304b602c50c32a75a33afd7462c2853" />
+
+  <!--
+    Evaluation benchmarks for AI agent testing
+  -->
+  <project name="SWE-bench/SWE-bench"
+           path="vendor/evals/swe-bench"
+           revision="737efd9ba02b7016feaf25660b5b14d46c0eb592" />
+
+  <project name="laude-institute/terminal-bench"
+           path="vendor/evals/terminal-bench"
+           revision="1b025c4c8177e59ee7b9a6f5938fd8adae5ec1c0" />
+
+  <project name="commit-0/commit0"
+           path="vendor/evals/commit0"
+           revision="4bbfa8667d6662daf16b519c1343d51ccd7455f1" />
+
+  <project name="scaleapi/SWE-bench_Pro-os"
+           path="vendor/evals/swe-bench-pro"
+           revision="2d71624f1908af6122871a9eb679c148b9ba97f0" />
+
+  <project name="laude-institute/harbor"
+           path="vendor/evals/harbor"
+           revision="4c1c0978033183ef2aed90605567ff87c252053d" />
+
+</manifest>

@@ -4,8 +4,11 @@
 
 set -euo pipefail
 
-# If direnv or an existing dev-shell already exported the marker, skip re-entering
+# If direnv or an existing dev-shell already exported the marker, skip re-entering.
+# Ensure AH_DEV_MODE is set for worktree-isolated daemon paths (may not be set if
+# the direnv cache predates the shellHook that exports it).
 if [[ -n "${IN_NIX_SHELL:-}" ]]; then
+  export AH_DEV_MODE=1
   exec bash -euo pipefail "$@"
 fi
 

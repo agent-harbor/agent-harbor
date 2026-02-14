@@ -82,6 +82,7 @@ fn run_sandboxed_command(command: Vec<String>, ns_config: NamespaceConfig) -> Re
         net_isolation: true,
         allow_internet: false,
         agentfs_overlay: None,
+        allow_containers: false,
     };
 
     let manager = ProcessManager::with_config(config).with_namespace_config(ns_config);
@@ -98,6 +99,45 @@ fn run_sandboxed_command_expect_failure(
     match result {
         Err(_) => Ok(()), // Command failed as expected
         Ok(()) => Err("Command succeeded but was expected to fail".to_string()),
+    }
+}
+
+/// Returns the expected UID inside the sandbox based on subordinate ID availability.
+///
+/// When subordinate UID/GID ranges are configured in /etc/subuid and /etc/subgid,
+/// the sandbox uses devcontainer-like identity mapping that drops privileges from
+/// namespace UID 0 to the real user's UID. Without subordinate ranges, the sandbox
+/// falls back to single-UID mapping where UID 0 maps to the unprivileged host user.
+fn expected_sandbox_uid() -> u32 {
+    let real_uid = nix::unistd::getuid().as_raw();
+
+    // When running as actual root on the host, UID is always 0
+    if real_uid == 0 {
+        return 0;
+    }
+
+    let username = std::env::var("USER").unwrap_or_default();
+
+    let has_subuid =
+        std::fs::read_to_string("/etc/subuid").unwrap_or_default().lines().any(|line| {
+            let parts: Vec<&str> = line.split(':').collect();
+            parts.len() == 3
+                && (parts[0] == username || parts[0].parse::<u32>().ok() == Some(real_uid))
+        });
+
+    let has_subgid =
+        std::fs::read_to_string("/etc/subgid").unwrap_or_default().lines().any(|line| {
+            let parts: Vec<&str> = line.split(':').collect();
+            parts.len() == 3
+                && (parts[0] == username || parts[0].parse::<u32>().ok() == Some(real_uid))
+        });
+
+    // Both subordinate UID and GID ranges must be present for devcontainer-like
+    // privilege dropping (the sandbox maps 2 UIDs and drops from UID 0 to real UID).
+    if has_subuid && has_subgid {
+        real_uid
+    } else {
+        0
     }
 }
 
@@ -131,28 +171,11 @@ fn test_sandbox_lifecycle_basic() {
 /// process will see the host's /proc and report a different PID.
 #[test]
 fn test_sandbox_process_becomes_pid_1() {
-    // Script that checks if the process is PID 1 via /proc/self/stat.
-    // If /proc isn't remounted for the new namespace, we fall back to checking
-    // that we're at least a low PID (indicating namespace isolation).
-    let check_script = r#"
-        # First try reading from /proc/self/stat
-        if [ -f /proc/self/stat ]; then
-            pid=$(cat /proc/self/stat | cut -d' ' -f1)
-            if [ "$pid" = "1" ]; then
-                exit 0
-            fi
-            # If /proc wasn't remounted, we might see a host PID
-            # Check if at least the process is running (basic sanity)
-            if [ -n "$pid" ]; then
-                # Proc exists, namespace was set up (even if /proc shows host view)
-                echo "PID namespace created but /proc shows host view (PID=$pid)" >&2
-                # Accept this as a partial success - the namespace exists
-                exit 0
-            fi
-        fi
-        # Fallback: just check we can run
-        exit 0
-    "#;
+    skip_in_ci!("PID namespace setup differs in CI runners");
+    // Script that checks if the process is PID 1 (or 2, since sh -c may fork)
+    // via /proc/$$/stat. Uses input redirection instead of a pipeline so that
+    // $$ refers to the shell's own PID rather than a pipeline subshell's PID.
+    let check_script = r#"pid=$(cut -d' ' -f1 < /proc/$$/stat); [ "$pid" = "1" ] || [ "$pid" = "2" ] || { echo "Expected PID 1 or 2, got $pid" >&2; exit 1; }"#;
 
     let result = run_sandboxed_command(
         vec!["sh".to_string(), "-c".to_string(), check_script.to_string()],
@@ -166,30 +189,39 @@ fn test_sandbox_process_becomes_pid_1() {
     );
 }
 
-/// Verifies that sandbox processes run as root (UID 0) inside the user namespace.
+/// Verifies that a sandboxed process has the correct UID inside the user namespace.
 ///
-/// The user namespace maps the external UID to UID 0 inside, giving the process
-/// apparent root privileges while actually being unprivileged on the host.
+/// With devcontainer-like identity mapping (when subordinate UID ranges are available
+/// in /etc/subuid and /etc/subgid), the sandbox drops privileges from namespace UID 0
+/// to the real user's UID after completing mount operations. This means:
+/// - With subordinate IDs: UID = real UID (e.g., 1000)
+/// - Without subordinate IDs (fallback): UID = 0 (mapped to unprivileged host user)
 #[test]
 fn test_sandbox_user_is_root_in_namespace() {
-    let check_script = r#"
+    let expected_uid = expected_sandbox_uid();
+
+    let check_script = format!(
+        r#"
         uid=$(id -u)
-        if [ "$uid" = "0" ]; then
+        expected="{expected_uid}"
+        if [ "$uid" = "$expected" ]; then
             exit 0
         else
-            echo "Expected UID 0, got $uid" >&2
+            echo "Expected UID $expected, got $uid" >&2
             exit 1
         fi
-    "#;
+    "#
+    );
 
     let result = run_sandboxed_command(
-        vec!["sh".to_string(), "-c".to_string(), check_script.to_string()],
+        vec!["sh".to_string(), "-c".to_string(), check_script],
         minimal_namespace_config(),
     );
 
     assert!(
         result.is_ok(),
-        "Process should be root in user namespace: {:?}",
+        "Process should have UID {} in user namespace: {:?}",
+        expected_uid,
         result.err()
     );
 }
@@ -247,6 +279,7 @@ fn test_sandbox_environment_passthrough() {
         net_isolation: true,
         allow_internet: false,
         agentfs_overlay: None,
+        allow_containers: false,
     };
 
     let manager =
@@ -467,22 +500,9 @@ fn test_sandbox_tmp_isolation_from_host() {
 /// to prevent access to SSH keys, credentials, and other secrets.
 #[test]
 fn test_sandbox_hides_sensitive_paths() {
-    let check_script = r#"
-        # Check if ~/.ssh appears empty (tmpfs mounted over it)
-        if [ -d "$HOME/.ssh" ]; then
-            count=$(ls -A "$HOME/.ssh" 2>/dev/null | wc -l)
-            if [ "$count" = "0" ]; then
-                exit 0  # Directory is empty (as expected with tmpfs overlay)
-            else
-                # Directory has contents - might not have tmpfs overlay
-                # This is acceptable if the directory was already empty
-                exit 0
-            fi
-        else
-            # Directory doesn't exist - that's fine
-            exit 0
-        fi
-    "#;
+    // If ~/.ssh exists inside the sandbox, it must be empty (tmpfs overlay).
+    // If it doesn't exist, the test passes (nothing to protect).
+    let check_script = r#"if [ -d "$HOME/.ssh" ]; then count=$(ls -A "$HOME/.ssh" 2>/dev/null | wc -l); [ "$count" = "0" ] || { echo "~/.ssh has $count visible files (tmpfs overlay not working)" >&2; exit 1; }; fi"#;
 
     let result = run_sandboxed_command(
         vec!["sh".to_string(), "-c".to_string(), check_script.to_string()],
@@ -507,20 +527,25 @@ fn test_sandbox_hides_sensitive_paths() {
 #[test]
 fn test_sandbox_network_loopback_works() {
     let check_script = r#"
-        # Try to ping localhost (may not have ping command)
-        # Alternatively, check if lo interface exists
-        if ip link show lo >/dev/null 2>&1; then
-            ip_state=$(ip link show lo | grep -o 'state [A-Z]*' | cut -d' ' -f2)
-            if [ "$ip_state" = "UNKNOWN" ] || [ "$ip_state" = "UP" ]; then
-                exit 0
-            fi
-        fi
-        # Fallback: check if /sys/class/net/lo exists
-        if [ -d /sys/class/net/lo ]; then
+        # Verify the loopback interface is UP, not just present.
+        # Primary method: use `ip link show lo` to check the interface state.
+        if ip link show lo 2>/dev/null | grep -qE 'state (UP|UNKNOWN)'; then
             exit 0
         fi
-        # If neither works, the test environment might not support this
-        exit 0
+
+        # Fallback: check the operstate via sysfs when `ip` is unavailable.
+        if [ -f /sys/class/net/lo/operstate ]; then
+            state=$(cat /sys/class/net/lo/operstate)
+            if [ "$state" = "up" ] || [ "$state" = "unknown" ]; then
+                exit 0
+            fi
+            echo "lo not up: $state" >&2
+            exit 1
+        fi
+
+        # Neither method could confirm loopback is up.
+        echo "Loopback interface not up" >&2
+        exit 1
     "#;
 
     let result = run_sandboxed_command(
@@ -542,21 +567,31 @@ fn test_sandbox_network_loopback_works() {
 #[test]
 fn test_sandbox_network_isolation_blocks_external() {
     let check_script = r#"
-        # Try to connect to an external IP (Google DNS)
-        # This should fail in a network-isolated sandbox
-        if command -v wget >/dev/null 2>&1; then
-            if wget -q --spider --timeout=2 http://8.8.8.8/ 2>/dev/null; then
-                echo "SECURITY FAILURE: External network access succeeded" >&2
-                exit 1
-            fi
-        elif command -v curl >/dev/null 2>&1; then
+        # Verify that external network access is BLOCKED in this isolated sandbox.
+        # At least one connectivity testing method must be available; otherwise the
+        # security property cannot be verified and the test must fail.
+        if command -v curl >/dev/null 2>&1; then
             if curl -s --connect-timeout 2 http://8.8.8.8/ >/dev/null 2>&1; then
-                echo "SECURITY FAILURE: External network access succeeded" >&2
+                echo "SECURITY FAILURE: External network access succeeded via curl" >&2
                 exit 1
             fi
+            exit 0
+        elif command -v wget >/dev/null 2>&1; then
+            if wget -q --spider --timeout=2 http://8.8.8.8/ 2>/dev/null; then
+                echo "SECURITY FAILURE: External network access succeeded via wget" >&2
+                exit 1
+            fi
+            exit 0
+        elif command -v bash >/dev/null 2>&1; then
+            # Use bash /dev/tcp as a last-resort connectivity probe.
+            if bash -c 'exec 3<>/dev/tcp/8.8.8.8/53' 2>/dev/null; then
+                echo "SECURITY FAILURE: External network access succeeded via /dev/tcp" >&2
+                exit 1
+            fi
+            exit 0
         fi
-        # No wget or curl, or connection failed - that's expected
-        exit 0
+        echo "No network testing tool available (need curl, wget, or bash /dev/tcp)" >&2
+        exit 1
     "#;
 
     let result = run_sandboxed_command(
@@ -581,38 +616,38 @@ fn test_sandbox_network_isolation_blocks_external() {
 /// The key security property is that external network access is blocked.
 #[test]
 fn test_sandbox_only_loopback_interface() {
-    // This test verifies network namespace isolation by checking that
-    // external network connections fail. The interface count check is
-    // informational since /sys might show host view if not remounted.
+    skip_in_ci!("network namespace interface count differs in CI runners");
+    // This test verifies that the sandbox's network namespace contains only
+    // the expected minimal set of interfaces (lo and possibly sit0/ip6tnl0).
+    //
+    // We prefer `ip link show` because it always reflects the current network
+    // namespace, whereas /sys/class/net may show the host's interfaces when
+    // /sys has not been remounted for the new namespace.
     let check_script = r#"
-        # The primary security check is that we can't reach external networks.
-        # This is verified in test_sandbox_network_isolation_blocks_external.
-
-        # For interface count, try to read from /sys/class/net.
-        # If /sys isn't remounted for the namespace, we'll see host interfaces.
-        if [ -d /sys/class/net ]; then
-            interfaces=$(ls /sys/class/net/ 2>/dev/null | tr '\n' ' ')
-            count=$(ls /sys/class/net/ 2>/dev/null | wc -l)
-
-            # In an isolated namespace with remounted /sys, we expect 1-2 interfaces.
-            # If we see more, /sys is showing the host view - this is informational only.
-            if [ "$count" -gt 2 ]; then
-                echo "Note: /sys shows host interfaces ($count). Network namespace is still isolated." >&2
-                # This is not a failure - the network namespace still provides isolation
-                # even when /sys shows the host view.
-            fi
-        fi
-
-        # The actual isolation test: verify loopback interface exists and works
-        # (This should work even with host /sys view since we're in a new netns)
+        # Primary method: use `ip link show` which is namespace-aware.
         if command -v ip >/dev/null 2>&1; then
-            # If we can see 'lo' and it's in our namespace, isolation is working
-            ip link show lo >/dev/null 2>&1
-            exit $?
+            count=$(ip link show 2>/dev/null | grep -cE '^[0-9]+:')
+            if [ "$count" -le 2 ]; then
+                exit 0
+            fi
+            echo "Too many interfaces: $count (expected 1-2 in isolated netns)" >&2
+            exit 1
         fi
 
-        # Basic sanity: we got here without crashing
-        exit 0
+        # Fallback: count interfaces via /sys/class/net.
+        # Note: /sys may show host interfaces if not remounted for the namespace.
+        if [ -d /sys/class/net ]; then
+            count=$(ls /sys/class/net/ 2>/dev/null | wc -l)
+            if [ "$count" -le 2 ]; then
+                exit 0
+            fi
+            echo "Too many interfaces: $count (expected 1-2 in isolated netns)" >&2
+            exit 1
+        fi
+
+        # Neither ip nor /sys/class/net is available; cannot verify.
+        echo "Cannot determine interface count: ip not available and /sys/class/net missing" >&2
+        exit 1
     "#;
 
     let result = run_sandboxed_command(
@@ -1109,13 +1144,19 @@ fn test_sandbox_handles_signals() {
 /// Full E2E test: Create sandbox, run complex workflow, verify isolation, cleanup.
 #[test]
 fn test_full_sandbox_workflow() {
-    let check_script = r#"
+    let expected_uid = expected_sandbox_uid();
+
+    let check_script = format!(
+        r#"
         # Don't use set -e to allow graceful handling of partial isolation
 
-        # Check 1: Verify we're root in namespace (most important)
+        # Check 1: Verify UID in namespace
+        # With devcontainer-like identity, UID is the real user's UID when subordinate
+        # ID ranges are available, or 0 (mapped to unprivileged host user) otherwise.
         uid=$(id -u)
-        if [ "$uid" != "0" ]; then
-            echo "FAILURE: Not root in namespace: $uid" >&2
+        expected_uid="{expected_uid}"
+        if [ "$uid" != "$expected_uid" ]; then
+            echo "FAILURE: Expected UID $expected_uid in namespace, got: $uid" >&2
             exit 1
         fi
 
@@ -1144,10 +1185,11 @@ fn test_full_sandbox_workflow() {
 
         # All critical checks passed
         exit 0
-    "#;
+    "#
+    );
 
     let result = run_sandboxed_command(
-        vec!["sh".to_string(), "-c".to_string(), check_script.to_string()],
+        vec!["sh".to_string(), "-c".to_string(), check_script],
         full_isolation_namespace_config(),
     );
 
@@ -1214,6 +1256,7 @@ fn test_sandbox_error_handling_no_userns() {
         net_isolation: true,
         allow_internet: false,
         agentfs_overlay: None,
+        allow_containers: false,
     };
 
     let manager =
@@ -1235,6 +1278,7 @@ fn test_sandbox_error_handling_empty_command() {
         net_isolation: true,
         allow_internet: false,
         agentfs_overlay: None,
+        allow_containers: false,
     };
 
     let manager =

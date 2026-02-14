@@ -7,10 +7,12 @@
 //! to verify that VM workloads function correctly with KVM access.
 
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
 use tracing::{error, info};
 
+#[cfg(unix)]
 fn main() -> anyhow::Result<()> {
     // Initialize tracing
     tracing_subscriber::fmt::init();
@@ -81,4 +83,11 @@ fn main() -> anyhow::Result<()> {
             std::process::exit(1);
         }
     }
+}
+
+#[cfg(not(unix))]
+fn main() -> anyhow::Result<()> {
+    tracing_subscriber::fmt::init();
+    info!("qemu_vm_tester is only supported on Unix platforms; skipping on this platform");
+    Ok(())
 }

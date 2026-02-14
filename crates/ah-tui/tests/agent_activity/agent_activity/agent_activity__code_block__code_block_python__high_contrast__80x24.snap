@@ -15,16 +15,16 @@ expression: snapshot
 ║   │ ╰─────────╯                                          ╰───┴───┴───────╯ │   ║
 ║   │ Here's the Python version:                                             │   ║
 ║   │                                                                        │   ║
-║   │ ```python                                                              │   ║
-║   │ def greet(name):                                                       │   ║
-║   │     return f"Hello, {name}!"                                           │   ║
+║   │   python                                               ❐               │   ║
+║   │   def greet(name):                                                     │   ║
+║   │       return f"Hello, {name}!"                                         │   ║
 ║   │                                                                        │   ║
-║   │ print(greet("World"))                                                  │   ║
-║   │ ```                                                                    │   ║
+║   │   print(greet("World"))                                                │   ║
 ║   │                                                                        │   ║
+║   │ Simple and elegant.                                                    │   ║
 ║   ╰────────────────────────────────────────────────────────────────────────╯   ║
 ║                                                                                ║
 ║                                                                                ║
 ║                                                                                ║
-║  F1 Dashboard   Alt+↑↓ Select Card   Ctrl+↑↓ Fork  Target: main   Context: 45% ║
+║  Alt+↑↓ Select Card   Ctrl+↑↓ Fork                 Target: main   Context: 45% ║
 ╚════════════════════════════════════════════════════════════════════════════════╝

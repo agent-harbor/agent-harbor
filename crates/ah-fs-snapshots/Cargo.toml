@@ -11,11 +11,16 @@ authors.workspace = true
 repository.workspace = true
 
 [features]
-default = ["git", "zfs", "btrfs", "agentfs"]
-zfs = []
+default = ["git"]
+zfs = ["dep:ah-fs-snapshots-daemon"]
 btrfs = []
 git = []
-agentfs = ["dep:agentfs-daemon", "dep:agentfs-proto", "dep:agentfs-e2e-tests"]
+agentfs = [
+  "dep:ah-fs-snapshots-daemon",
+  "dep:agentfs-daemon",
+  "dep:agentfs-proto",
+  "dep:agentfs-e2e-tests",
+]
 
 [dependencies]
 anyhow = { workspace = true }
@@ -32,7 +37,6 @@ tracing = { workspace = true }
 agentfs-daemon = { workspace = true, optional = true }
 agentfs-e2e-tests = { workspace = true, optional = true }
 agentfs-proto = { workspace = true, optional = true }
-ah-fs-snapshots-daemon = { workspace = true }
 chrono = { workspace = true, features = ["serde"] }
 dirs = { workspace = true }
 
@@ -45,17 +49,32 @@ path = "../ah-fs-snapshots-traits"
 [dev-dependencies]
 ah-logging = { workspace = true, features = ["test-utils"] }
 ah-repo = { workspace = true }
+libc = "0.2"
+regex = "1.10"
+serial_test = { version = "3", features = ["file_locks"] }
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dev-dependencies]
 fs-snapshots-test-harness = { workspace = true, features = [
   "git",
   "zfs",
   "btrfs",
   "agentfs",
 ] }
-libc = "0.2"
-regex = "1.10"
-serial_test = { version = "3", features = ["file_locks"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 agentfs = { workspace = true }
 agentfs-client = { workspace = true }
 agentfs-e2e-tests = { workspace = true }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.59", features = [
+  "Win32_Foundation",
+  "Win32_Storage_FileSystem",
+  "Win32_System_IO",
+] }
+
+[target.'cfg(target_os = "windows")'.dev-dependencies]
+fs-snapshots-test-harness = { workspace = true, features = ["git", "agentfs"] }
+
+[target.'cfg(unix)'.dependencies]
+ah-fs-snapshots-daemon = { workspace = true, optional = true }

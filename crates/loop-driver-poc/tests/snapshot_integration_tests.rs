@@ -656,14 +656,30 @@ async fn e2e_snapshot_restore_after_failure() {
 
     match restore_result {
         Ok(restored_path) => {
-            // Read the restored file
-            let restored_file_path = restored_path.join("original.txt");
-            let restored = std::fs::read_to_string(&restored_file_path).unwrap_or_else(|err| {
-                panic!(
-                    "Failed to read restored file {}: {}",
-                    restored_file_path.display(),
-                    err
-                )
+            // For ZFS, the restored path is the root of the dataset (e.g., the entire
+            // root filesystem), not just the workspace directory. We need to find our
+            // workspace files relative to the dataset root.
+            //
+            // The workspace is at something like /tmp/.tmpXXXXX, and the restored path
+            // is the dataset root mounted at ~/.cache/ah/zfs/ah_zfs_mount_XXX.
+            // So the actual restored files are at restored_path/tmp/.tmpXXXXX/
+
+            // Try to find files either directly in restored_path (for per-workspace providers)
+            // or at the relative path within the dataset (for ZFS root dataset)
+            let file_path = if restored_path.join("original.txt").exists() {
+                // Provider returned workspace-level path (e.g., Btrfs subvolume)
+                restored_path.join("original.txt")
+            } else {
+                // Provider returned dataset root (e.g., ZFS root dataset)
+                // The workspace is at an absolute path like /tmp/.tmpXXXX, so strip
+                // the leading / to make it relative to the restored dataset root
+                let relative_workspace = workspace.strip_prefix("/").unwrap_or(&workspace);
+                let workspace_in_restored = restored_path.join(relative_workspace);
+                workspace_in_restored.join("original.txt")
+            };
+
+            let restored = std::fs::read_to_string(&file_path).unwrap_or_else(|e| {
+                panic!("Failed to read restored file at {:?}: {}", file_path, e)
             });
 
             assert_eq!(
@@ -671,9 +687,15 @@ async fn e2e_snapshot_restore_after_failure() {
                 "File should be restored to original content"
             );
 
-            // Extra file should not exist in restored workspace
+            // Check extra file doesn't exist - use same path logic
+            let extra_file_path = if restored_path.join("extra_file.txt").exists() {
+                restored_path.join("extra_file.txt")
+            } else {
+                let relative_workspace = workspace.strip_prefix("/").unwrap_or(&workspace);
+                restored_path.join(relative_workspace).join("extra_file.txt")
+            };
             assert!(
-                !restored_path.join("extra_file.txt").exists(),
+                !extra_file_path.exists(),
                 "Extra file should not exist in restored workspace"
             );
         }

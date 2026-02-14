@@ -241,8 +241,8 @@ See [M4-Deliverables-Summary.md](M4-Deliverables-Summary.md) for complete M4 tes
 
 **Mock Implementations (for manual/integration testing):**
 
-- `webui/mock-server/` – TypeScript/Express mock that powers `just manual-test-tui-remote-typescript-mock` plus the WebUI API contract tests.
-- `crates/ah-rest-server/src/bin/mock_server.rs` – Rust binary that wires the REST stack to the scenario-driven mock backend (see `mock_dependencies.rs`). It is launched via `just manual-test-tui-remote-rust-mock`, accepts `--scenario`/`--scenario-speed`, and is exercised by the new protocol-level regression tests.
+- `crates/ah-rest-server/src/bin/mock_server.rs` – Rust binary that wires the REST stack to the scenario-driven mock backend (see `mock_dependencies.rs`). Provides full REST API with scenario playback. Launched via `just manual-test-tui-remote-rust-mock` and `just manual-test-electron`. Accepts `--scenario`/`--scenario-speed` flags for controlled playback.
+- `webui/mock-server/` – Minimal Node.js server for Electron integration tests. Just serves static HTML files and a `/health` endpoint for fast CI testing without needing the full REST API. Used by `just electron-test-integration`.
 - `crates/ah-scenario-format/` – Shared Scenario-Format parser + playback crate consumed by the TUI mock dashboard, the Rust mock server, and the LLM API proxy for deterministic scenario selection (Levenshtein matching on `initialPrompt`) and speed-controlled playback.
 - `crates/ah-rest-server/tests/mock_server.rs` – Runs end-to-end checks by spinning up the Rust mock server and driving it through `ah-rest-client` and `GenericRestTaskManager`.
 
@@ -293,23 +293,46 @@ See [M4-Deliverables-Summary.md](M4-Deliverables-Summary.md) for complete M4 tes
 **Key Implementation Files:**
 
 - `electron-app/` - Electron application with Node.js build system
-- `apps/macos/AgentHarbor/` - macOS-specific native components
+- `electron-app/src/main/index.ts` - Main process (window management, IPC)
+- `electron-app/src/main/browser-automation/` - Browser automation adapters
+- `apps/macos/AgentHarbor/` - macOS-specific native components (SwiftUI host app)
 
 **Automated Testing (for agents):**
 
-- `just electron-test` - Run Electron tests
-- `just electron-test-headed` - Run Electron tests with headed browser
+- `just electron-test` - Run all Electron tests (unit + integration, requires WebUI build)
+- `just electron-test-unit` - Run unit tests only (fast, no WebUI build needed)
+- `just electron-test-mock` - Run integration tests with mock server (fast, for development)
+- `just electron-test-production` - Run integration tests with bundled `ah` binary (production-like)
+- `just electron-test-integration` - Run integration tests only (launches Electron with mock server)
+- `just electron-test-headed` - Run integration tests with visible browser window
 
 **Manual Testing (for humans):**
 
-- `just manual-test-electron` - Manual testing of Electron GUI functionality
+- `just manual-test-electron-production` - **Production-like**: Launch Electron with `ah webui` (real REST API + embedded webui)
+- `just manual-test-electron` - Launch Electron with Rust mock server (scenario playback for testing)
+- `just electron-dev` - Development mode (requires external WebUI server on localhost:3001)
+
+**Backend Architecture:**
+
+The Electron app can be paired with different backends depending on the use case:
+
+| Target                            | Backend                                               | Purpose                                                   |
+| --------------------------------- | ----------------------------------------------------- | --------------------------------------------------------- |
+| `manual-test-electron-production` | `ah webui` (real REST API + embedded webui)           | Production-like testing with full stack                   |
+| `manual-test-electron`            | Rust mock server (`ah-rest-server --bin mock_server`) | Testing with scenario playback for deterministic behavior |
+| `electron-test-integration`       | Minimal mock server (`webui/mock-server/`)            | Fast CI; just serves HTML + `/health` endpoint            |
+| `electron-dev`                    | External server                                       | Development with hot-reload WebUI                         |
 
 **Log Files:** See the [Log Files and Debugging](#log-files-and-debugging) section above for comprehensive logging information.
 
 **Communication:**
 
-- **WebUI Process:** Launches and monitors `ah webui` subprocess
-- **CLI Tools:** Bundles complete AH CLI toolchain
+- **WebUI Process:** Launches and monitors `ah webui` subprocess using PID file mechanism for process sharing
+- **PID File Coordination:** The `ah webui` subprocess writes a PID file (`~/Library/Application Support/agent-harbor/webui.pid` on macOS) containing its PID and port. This enables:
+  - Process reuse: Electron checks for existing `ah webui` instances before spawning a new one
+  - Dynamic port discovery: The port is discovered from the PID file, not hardcoded
+  - Shared access: Multiple clients (Electron, CLI, browser) can share the same `ah webui` process
+- **CLI Tools:** Bundles complete AH CLI toolchain (in production, the `ah` binary is in `Contents/Resources/cli/ah-<arch>`)
 - **URL Scheme Handler:** Registers `agent-harbor://` protocol and routes to WebUI
 - **System Integration:** Provides native notifications and system tray
 

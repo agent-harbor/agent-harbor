@@ -961,6 +961,7 @@ mod tests {
 
     /// Attempt to ensure a minimum RLIMIT_NOFILE for wezterm-heavy tests.
     fn ensure_fd_limit(min: u64) -> bool {
+        #[cfg(unix)]
         unsafe {
             let mut limits = std::mem::zeroed::<libc::rlimit>();
             if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limits) != 0 {
@@ -986,6 +987,12 @@ mod tests {
             }
 
             limits.rlim_cur >= min
+        }
+
+        #[cfg(not(unix))]
+        {
+            let _ = min;
+            true
         }
     }
 

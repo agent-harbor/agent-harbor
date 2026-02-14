@@ -3,7 +3,48 @@
 
 //! Task Entry ViewModel - for draft/editable task cards
 
-use super::{ButtonViewModel, DraftSaveState};
+use super::{BranchIcon, BranchState, ButtonViewModel, DraftSaveState};
+
+/// Submission state for the instructions card.
+///
+/// This state machine tracks the lifecycle of a task submission:
+/// 1. **Idle**: Normal input state - user can type instructions
+/// 2. **Submitting**: Spinner shown, input disabled while waiting for server
+/// 3. **Unconfirmed**: Optimistic UI - submission sent but not yet acknowledged
+/// 4. **Confirmed**: Server has acknowledged the submission
+///
+/// The state transitions are:
+/// - Idle -> Submitting (user presses Enter/GO)
+/// - Submitting -> Unconfirmed (optimistic card created)
+/// - Unconfirmed -> Confirmed (server sends UserInput event)
+/// - Confirmed -> Idle (ready for next instruction)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SubmissionState {
+    /// Normal input state - user can type instructions
+    #[default]
+    Idle,
+    /// Spinner shown, input disabled while waiting for server acknowledgment
+    Submitting,
+    /// Optimistic UI - submission sent but not yet acknowledged by server
+    Unconfirmed,
+    /// Server has acknowledged the submission
+    Confirmed,
+}
+
+impl SubmissionState {
+    /// Returns true if the input should be disabled in this state
+    pub fn is_input_disabled(&self) -> bool {
+        matches!(self, SubmissionState::Submitting)
+    }
+
+    /// Returns true if a spinner should be shown in this state
+    pub fn should_show_spinner(&self) -> bool {
+        matches!(
+            self,
+            SubmissionState::Submitting | SubmissionState::Unconfirmed
+        )
+    }
+}
 
 /// Result of handling a keyboard operation in TaskEntryViewModel
 #[derive(Debug, PartialEq, Eq)]
@@ -43,8 +84,13 @@ pub const TASK_ENTRY_TOP_BORDER_HEIGHT: u16 = 3;
 pub const TASK_ENTRY_BOTTOM_STACK_HEIGHT: u16 = 3;
 
 // Minor mode for draft task text area editing (full text editing capabilities)
+// Note: OpenRepositorySwitcher and OpenBranchSwitcher are included here to allow Ctrl+R
+// and Ctrl+Shift+B to work from text editing context.
 pub static DRAFT_TEXT_EDITING_MODE: crate::view_model::input::InputMinorMode =
     crate::view_model::input::InputMinorMode::new(&[
+        // Global shortcuts must be included to work from text editing context
+        KeyboardOperation::OpenRepositorySwitcher,
+        KeyboardOperation::OpenBranchSwitcher,
         KeyboardOperation::MoveToBeginningOfLine,
         KeyboardOperation::MoveToEndOfLine,
         KeyboardOperation::MoveForwardOneCharacter,
@@ -149,7 +195,7 @@ pub struct TaskEntryControlsViewModel {
 #[derive(Clone)] // Debug and PartialEq removed due to TextArea
 pub struct TaskEntryViewModel {
     pub id: String,                        // Unique identifier for the task entry
-    pub repository: String,                // Repository name
+    pub repository: String,                // Repository name/path (display text)
     pub branch: String,                    // Branch name
     pub selected_agents: Vec<AgentChoice>, // Selected agents
     /// When enabled, launching this draft runs in "arena mode" (two agents side-by-side).
@@ -181,6 +227,42 @@ pub struct TaskEntryViewModel {
 
     // Autocomplete system
     pub autocomplete: crate::view_model::autocomplete::InlineAutocomplete,
+
+    // Submission state for optimistic UI updates
+    // Tracks the lifecycle: Idle -> Submitting -> Unconfirmed -> Confirmed -> Idle
+    pub submission_state: SubmissionState,
+
+    // Whether an agent is currently processing (running tools, generating response, etc.)
+    // When true, the GO button should be replaced with STOP button
+    pub is_agent_processing: bool,
+    /// Repository ID linking to the repository catalog.
+    /// This enables proper tracking of which cataloged repository a draft belongs to.
+    /// If None, the draft was created before multi-repository support or the repository
+    /// was removed from the catalog.
+    pub repository_id: Option<String>,
+
+    /// True if `repository_id` references a catalog entry that no longer exists.
+    /// The UI should show a warning indicator when this is true to inform the user
+    /// that the linked repository has been deleted from the catalog.
+    pub repository_catalog_missing: bool,
+
+    // Branch enhancement metadata for display (Phase 4.5.7)
+    /// Icon indicating the state of the current branch (* current, ○ active, etc.)
+    pub branch_icon: BranchIcon,
+
+    /// Current lifecycle state of the branch (Active, Merged, Stale, Unknown)
+    pub branch_state: BranchState,
+
+    /// Ahead/behind counts relative to upstream (e.g., "+3 -2" or "+5" or "-1")
+    /// None if no upstream is configured or tracking info unavailable
+    pub branch_ahead_behind: Option<String>,
+
+    /// True if the working tree has uncommitted changes
+    pub working_tree_dirty: bool,
+
+    /// True if the branch no longer exists in the repository
+    /// (e.g., was deleted externally after being selected for this draft)
+    pub branch_missing: bool,
 }
 
 impl TaskEntryViewModel {
@@ -209,6 +291,70 @@ impl TaskEntryViewModel {
         self.on_content_changed();
     }
 
+    /// Begin submitting the current instructions.
+    ///
+    /// Transitions from Idle to Submitting state, disabling input and showing spinner.
+    pub fn begin_submission(&mut self) {
+        self.submission_state = SubmissionState::Submitting;
+    }
+
+    /// Mark the submission as sent but not yet confirmed by server.
+    ///
+    /// Transitions from Submitting to Unconfirmed state.
+    /// The spinner continues to show while waiting for server acknowledgment.
+    pub fn mark_unconfirmed(&mut self) {
+        self.submission_state = SubmissionState::Unconfirmed;
+    }
+
+    /// Mark the submission as confirmed by server.
+    ///
+    /// Transitions from Unconfirmed to Confirmed state.
+    /// The spinner is removed and the card shows confirmed state.
+    pub fn mark_confirmed(&mut self) {
+        self.submission_state = SubmissionState::Confirmed;
+    }
+
+    /// Reset the submission state to idle, ready for next instruction.
+    ///
+    /// Called when the turn is complete and user can submit new instructions.
+    pub fn reset_submission_state(&mut self) {
+        self.submission_state = SubmissionState::Idle;
+    }
+
+    /// Set whether an agent is currently processing.
+    ///
+    /// When true, the GO button is replaced with STOP button.
+    /// When false, the GO button is shown.
+    pub fn set_agent_processing(&mut self, processing: bool) {
+        self.is_agent_processing = processing;
+    }
+
+    /// Returns whether the GO button should be shown (vs STOP button).
+    ///
+    /// GO is shown when agent is not processing.
+    /// STOP is shown when agent is processing.
+    pub fn should_show_go_button(&self) -> bool {
+        !self.is_agent_processing
+    }
+
+    /// Returns whether the STOP button should be shown (vs GO button).
+    ///
+    /// STOP is shown when agent is processing.
+    /// GO is shown when agent is not processing.
+    pub fn should_show_stop_button(&self) -> bool {
+        self.is_agent_processing
+    }
+
+    /// Returns whether input should be disabled based on current submission state.
+    pub fn is_input_disabled(&self) -> bool {
+        self.submission_state.is_input_disabled()
+    }
+
+    /// Returns whether a spinner should be shown based on current submission state.
+    pub fn should_show_spinner(&self) -> bool {
+        self.submission_state.should_show_spinner()
+    }
+
     /// Compute the height of the input textarea area
     pub fn input_height(&self) -> u16 {
         self.description.lines().len().max(MIN_TEXTAREA_VISIBLE_LINES) as u16
@@ -223,6 +369,19 @@ impl TaskEntryViewModel {
     pub fn full_height_for_lines(line_count: usize) -> u16 {
         let input_height = (line_count.max(MIN_TEXTAREA_VISIBLE_LINES)) as u16;
         TASK_ENTRY_TOP_BORDER_HEIGHT + input_height + TASK_ENTRY_BOTTOM_STACK_HEIGHT
+    }
+
+    /// Parse the working copy mode from advanced options
+    fn parse_working_copy_mode(&self) -> Option<ah_core::WorkingCopyMode> {
+        self.advanced_options.as_ref().and_then(|opts| {
+            match opts.working_copy_mode.as_str() {
+                "auto" => Some(ah_core::WorkingCopyMode::Auto),
+                "cow-overlay" => Some(ah_core::WorkingCopyMode::CowOverlay),
+                "worktree" => Some(ah_core::WorkingCopyMode::Worktree),
+                "in-place" => Some(ah_core::WorkingCopyMode::InPlace),
+                _ => None, // Default to None if unrecognized
+            }
+        })
     }
 
     /// Handle a keyboard operation on the task entry's description textarea
@@ -1255,7 +1414,7 @@ impl TaskEntryViewModel {
                     split_mode: SplitMode::None,
                     focus: false,
                     starting_point: None,
-                    working_copy_mode: None,
+                    working_copy_mode: self.parse_working_copy_mode(),
                 }
             }
             KeyboardOperation::LaunchAndFocus => {
@@ -1264,7 +1423,7 @@ impl TaskEntryViewModel {
                     split_mode: SplitMode::None,
                     focus: true,
                     starting_point: None,
-                    working_copy_mode: None,
+                    working_copy_mode: self.parse_working_copy_mode(),
                 }
             }
             KeyboardOperation::LaunchInSplitView => {
@@ -1273,7 +1432,7 @@ impl TaskEntryViewModel {
                     split_mode: SplitMode::Auto,
                     focus: false,
                     starting_point: None,
-                    working_copy_mode: None,
+                    working_copy_mode: self.parse_working_copy_mode(),
                 }
             }
             KeyboardOperation::LaunchInSplitViewAndFocus => {
@@ -1282,7 +1441,7 @@ impl TaskEntryViewModel {
                     split_mode: SplitMode::Auto,
                     focus: true,
                     starting_point: None,
-                    working_copy_mode: None,
+                    working_copy_mode: self.parse_working_copy_mode(),
                 }
             }
             KeyboardOperation::LaunchInHorizontalSplit => {
@@ -1291,7 +1450,7 @@ impl TaskEntryViewModel {
                     split_mode: SplitMode::Horizontal,
                     focus: false,
                     starting_point: None,
-                    working_copy_mode: None,
+                    working_copy_mode: self.parse_working_copy_mode(),
                 }
             }
             KeyboardOperation::LaunchInVerticalSplit => {
@@ -1300,7 +1459,7 @@ impl TaskEntryViewModel {
                     split_mode: SplitMode::Vertical,
                     focus: false,
                     starting_point: None,
-                    working_copy_mode: None,
+                    working_copy_mode: self.parse_working_copy_mode(),
                 }
             }
             // Operations that don't apply to text editing

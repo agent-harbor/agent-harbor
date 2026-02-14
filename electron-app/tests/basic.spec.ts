@@ -37,9 +37,10 @@ const warnings: string[] = [];
 
 test.beforeAll(async () => {
   console.log('Starting mock server...');
-  // Start mock server
+  // Start mock server using node directly (avoids yarn workspace issues)
   const mockServerPath = join(__dirname, '../../webui/mock-server');
-  mockServer = spawn('yarn', ['node', 'dist/index.js'], {
+  const mockServerScript = join(mockServerPath, 'dist/index.js');
+  mockServer = spawn('node', [mockServerScript], {
     cwd: mockServerPath,
     stdio: 'inherit',
     env: { ...process.env, QUIET_MODE: 'true' },
@@ -79,6 +80,8 @@ test.beforeAll(async () => {
     env: {
       ...process.env,
       NODE_ENV: 'test',
+      // Point Electron to the mock server instead of trying to start ah webui subprocess
+      WEBUI_URL: 'http://localhost:3001',
     },
   });
 

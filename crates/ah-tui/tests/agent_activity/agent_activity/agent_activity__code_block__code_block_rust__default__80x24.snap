@@ -15,16 +15,16 @@ expression: snapshot
 ║   │ ╰─────────╯                                          ╰───┴───┴───────╯ │   ║
 ║   │ Here's the Rust implementation:                                        │   ║
 ║   │                                                                        │   ║
-║   │ ```rust                                                                │   ║
-║   │ fn main() {                                                            │   ║
-║   │     let x = 42;                                                        │   ║
-║   │     println!("The answer is {}", x);                                   │   ║
-║   │ }                                                                      │   ║
-║   │ ```                                                                    │   ║
+║   │   rust                                               ❐                 │   ║
+║   │   fn main() {                                                          │   ║
+║   │       let x = 42;                                                      │   ║
+║   │       println!("The answer is {}", x);                                 │   ║
+║   │   }                                                                    │   ║
 ║   │                                                                        │   ║
+║   │ This demonstrates basic variable binding.                              │   ║
 ║   ╰────────────────────────────────────────────────────────────────────────╯   ║
 ║                                                                                ║
 ║                                                                                ║
 ║                                                                                ║
-║  F1 Dashboard   Alt+↑↓ Select Card   Ctrl+↑↓ Fork  Target: main   Context: 45% ║
+║  Alt+↑↓ Select Card   Ctrl+↑↓ Fork                 Target: main   Context: 45% ║
 ╚════════════════════════════════════════════════════════════════════════════════╝

@@ -15,8 +15,10 @@ pub mod fs_snapshots_config;
 #[cfg(feature = "agentfs")]
 mod agentfs;
 
-#[cfg(feature = "zfs")]
+#[cfg(all(feature = "zfs", unix))]
 mod zfs;
+#[cfg(all(feature = "zfs", not(unix)))]
+mod zfs_stub;
 
 #[cfg(feature = "btrfs")]
 mod btrfs;
@@ -27,8 +29,10 @@ mod git;
 #[cfg(feature = "agentfs")]
 pub use agentfs::{AgentFsMode, AgentFsProvider};
 
-#[cfg(feature = "zfs")]
+#[cfg(all(feature = "zfs", unix))]
 pub use zfs::ZfsProvider;
+#[cfg(all(feature = "zfs", not(unix)))]
+pub use zfs_stub::ZfsProvider;
 
 #[cfg(feature = "btrfs")]
 pub use btrfs::BtrfsProvider;

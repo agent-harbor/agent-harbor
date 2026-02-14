@@ -7,6 +7,7 @@
 //! configurations using Serde flattening. Configuration is loaded once at
 //! application startup and distributed to subsystems as typed objects.
 
+use ah_config_types::research::ResearchConfig;
 use ah_config_types::sandbox::SandboxConfig;
 use ah_core::task_config::TaskConfig;
 use ah_fs_snapshots::fs_snapshots_config::FsSnapshotsConfig;
@@ -56,6 +57,10 @@ pub struct Config {
     /// Sandbox configuration for Linux local sandboxing.
     /// See specs/Public/Sandboxing/Local-Sandboxing-on-Linux.md
     pub sandbox: Option<SandboxConfig>,
+
+    /// Research/ask-expert configuration.
+    /// See `ah agent ask-expert --help` for usage details.
+    pub research: Option<ResearchConfig>,
 }
 
 /// Startup configuration - decisions made before UI initialization
@@ -197,6 +202,11 @@ impl Config {
     pub fn sandbox(&self) -> Option<&SandboxConfig> {
         self.sandbox.as_ref()
     }
+
+    /// Get research/ask-expert configuration
+    pub fn research(&self) -> Option<&ResearchConfig> {
+        self.research.as_ref()
+    }
 }
 
 /// Derive the base configuration directory used for credentials and other
@@ -311,12 +321,22 @@ mod tests {
                 output_format: Some("text".to_string()),
                 agent_ui_style: Some("native".to_string()),
                 record_output: Some(false),
+                task_executor: None,
+                nodejs_interpreter: None,
             },
             logging: LoggingConfig {
                 level: Some(CliLogLevel::Debug),
                 ..LoggingConfig::default()
             },
             sandbox: None,
+            research: Some(ResearchConfig {
+                service: Some(ah_config_types::research::ResearchService::Claude),
+                browser_profile: Some("research-profile".to_string()),
+                timeout: Some(600),
+                stream: Some(true),
+                browser_executable: None,
+                deep_research: None,
+            }),
         };
 
         // Test subsystem access methods
@@ -338,6 +358,18 @@ mod tests {
         );
         assert_eq!(config.task().notifications, Some(true));
         assert_eq!(config.logging().level, Some(CliLogLevel::Debug));
+        // Test research accessor
+        let research = config.research().unwrap();
+        assert_eq!(
+            research.service,
+            Some(ah_config_types::research::ResearchService::Claude)
+        );
+        assert_eq!(
+            research.browser_profile.as_deref(),
+            Some("research-profile")
+        );
+        assert_eq!(research.timeout, Some(600));
+        assert_eq!(research.stream, Some(true));
     }
 
     /// Tests TOML config loading with system/user/repo precedence order.
@@ -1064,7 +1096,7 @@ editor = "vim"
     #[test]
     #[serial]
     fn test_tui_subcommand_overrides() {
-        use crate::tui::{CliMultiplexerArg, TuiArgs};
+        use crate::tui::{TerminalMultiplexer, TuiArgs};
         use crate::{Cli, Commands};
 
         // Test TUI subcommand with configuration options
@@ -1072,7 +1104,7 @@ editor = "vim"
             remote_server: Some("https://ah.example.com".to_string()),
             api_key: Some("test-key".to_string()),
             bearer_token: None,
-            multiplexer: Some(CliMultiplexerArg::Tmux),
+            multiplexer: Some(TerminalMultiplexer::Tmux),
             subcommand: None,
         };
 
@@ -1111,6 +1143,7 @@ editor = "vim"
 
         // Test Health subcommand with supported_agents option
         let health_args = HealthArgs {
+            self_test: false,
             supported_agents: Some(vec!["codex".to_string(), "claude".to_string()]),
             json: false,
             check_agent_credentials: crate::health::AgentCredentialCheck::Check,

@@ -294,6 +294,7 @@ mod keyboard {
             timestamp: "2025-01-01".to_string(),
             activity: vec![],
             delivery_status: vec![DeliveryStatus::BranchCreated],
+            working_dir: None,
         };
 
         vm.task_cards.push(std::sync::Arc::new(std::sync::Mutex::new(
@@ -326,6 +327,7 @@ mod keyboard {
                 stopped_at: None,
                 estimated_input_tokens: 0,
                 estimated_output_tokens: 0,
+                token_usage: ah_tui::view_model::token_usage::TokenUsageVM::default(),
                 collapsed_winner_session_id: None,
                 last_tool_use_event: None,
             },
@@ -377,6 +379,7 @@ mod keyboard {
             timestamp: "2025-01-02".to_string(),
             activity: vec![],
             delivery_status: vec![],
+            working_dir: None,
         };
 
         vm.task_cards.push(std::sync::Arc::new(std::sync::Mutex::new(
@@ -410,6 +413,7 @@ mod keyboard {
                 stopped_at: None,
                 estimated_input_tokens: 0,
                 estimated_output_tokens: 0,
+                token_usage: ah_tui::view_model::token_usage::TokenUsageVM::default(),
                 collapsed_winner_session_id: None,
                 last_tool_use_event: None,
             },
@@ -994,6 +998,7 @@ mod keyboard {
             timestamp: "2025-01-01".to_string(),
             activity: vec![],
             delivery_status: vec![DeliveryStatus::BranchCreated],
+            working_dir: None,
         };
 
         vm.task_cards.push(std::sync::Arc::new(std::sync::Mutex::new(
@@ -1026,6 +1031,7 @@ mod keyboard {
                 stopped_at: None,
                 estimated_input_tokens: 0,
                 estimated_output_tokens: 0,
+                token_usage: ah_tui::view_model::token_usage::TokenUsageVM::default(),
                 collapsed_winner_session_id: None,
                 last_tool_use_event: None,
             },
@@ -1223,6 +1229,7 @@ mod keyboard {
             timestamp: "2025-01-02".to_string(),
             activity: vec![],
             delivery_status: vec![],
+            working_dir: None,
         };
 
         vm.task_cards.push(std::sync::Arc::new(std::sync::Mutex::new(
@@ -1256,6 +1263,7 @@ mod keyboard {
                 stopped_at: None,
                 estimated_input_tokens: 0,
                 estimated_output_tokens: 0,
+                token_usage: ah_tui::view_model::token_usage::TokenUsageVM::default(),
                 collapsed_winner_session_id: None,
                 last_tool_use_event: None,
             },
@@ -2117,6 +2125,7 @@ mod mouse {
             timestamp: "2025-01-01".to_string(),
             activity: vec![],
             delivery_status: vec![DeliveryStatus::BranchCreated],
+            working_dir: None,
         };
         vm.task_cards.push(std::sync::Arc::new(std::sync::Mutex::new(
             TaskExecutionViewModel {
@@ -2148,6 +2157,7 @@ mod mouse {
                 stopped_at: None,
                 estimated_input_tokens: 0,
                 estimated_output_tokens: 0,
+                token_usage: ah_tui::view_model::token_usage::TokenUsageVM::default(),
                 collapsed_winner_session_id: None,
                 last_tool_use_event: None,
             },
@@ -2604,6 +2614,7 @@ mod mouse {
             timestamp: "2025-01-01".to_string(),
             activity: vec![],
             delivery_status: vec![DeliveryStatus::BranchCreated],
+            working_dir: None,
         };
         vm.task_cards.push(std::sync::Arc::new(std::sync::Mutex::new(
             TaskExecutionViewModel {
@@ -2635,6 +2646,7 @@ mod mouse {
                 stopped_at: None,
                 estimated_input_tokens: 0,
                 estimated_output_tokens: 0,
+                token_usage: ah_tui::view_model::token_usage::TokenUsageVM::default(),
                 collapsed_winner_session_id: None,
                 last_tool_use_event: None,
             },
@@ -2692,6 +2704,7 @@ mod mouse {
             timestamp: "2026-02-06".to_string(),
             activity: vec![],
             delivery_status: vec![],
+            working_dir: None,
         };
 
         vm.task_cards.push(std::sync::Arc::new(std::sync::Mutex::new(
@@ -2730,6 +2743,7 @@ mod mouse {
                 estimated_output_tokens: 0,
                 collapsed_winner_session_id: None,
                 last_tool_use_event: None,
+                token_usage: Default::default(),
             },
         )));
         vm.update(Msg::TaskSessionsUpdated {
@@ -2897,6 +2911,7 @@ esac
             timestamp: "2026-02-06".to_string(),
             activity: vec![],
             delivery_status: vec![],
+            working_dir: None,
         };
         vm.task_cards.push(std::sync::Arc::new(std::sync::Mutex::new(
             TaskExecutionViewModel {
@@ -2931,6 +2946,7 @@ esac
                 estimated_output_tokens: 0,
                 collapsed_winner_session_id: None,
                 last_tool_use_event: None,
+                token_usage: Default::default(),
             },
         )));
 
@@ -4148,6 +4164,7 @@ esac
             timestamp: "2025-01-01".to_string(),
             activity: vec![],
             delivery_status: vec![DeliveryStatus::BranchCreated],
+            working_dir: None,
         };
         vm.task_cards.push(std::sync::Arc::new(std::sync::Mutex::new(
             TaskExecutionViewModel {
@@ -4181,6 +4198,7 @@ esac
                 estimated_output_tokens: 0,
                 collapsed_winner_session_id: None,
                 last_tool_use_event: None,
+                token_usage: Default::default(),
             },
         )));
     }

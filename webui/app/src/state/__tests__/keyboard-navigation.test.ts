@@ -162,18 +162,18 @@ describe('M5: Keyboard Navigation & Focus Tests', () => {
         prompt: 'First draft',
         createdAt: '2024-01-01T00:00:00Z',
         updatedAt: '2024-01-01T00:00:00Z',
-        agents: [{ id: 'agent-1', name: 'Agent 1' }],
-      } as DraftTask,
+        agents: [{ type: 'claude-code', version: 'latest', instances: 1 }],
+      } as unknown as DraftTask,
       {
         id: 'draft-2',
         prompt: 'Second draft',
         createdAt: '2024-01-02T00:00:00Z',
         updatedAt: '2024-01-02T00:00:00Z',
         agents: [
-          { id: 'agent-1', name: 'Agent 1' },
-          { id: 'agent-2', name: 'Agent 2' },
+          { type: 'claude-code', version: 'latest', instances: 1 },
+          { type: 'claude-code', version: 'latest', instances: 1 },
         ],
-      } as DraftTask,
+      } as unknown as DraftTask,
     ];
 
     sessions = [
@@ -182,19 +182,19 @@ describe('M5: Keyboard Navigation & Focus Tests', () => {
         status: 'completed',
         createdAt: '2024-01-03T00:00:00Z', // Newest
         recent_events: [],
-      } as Session,
+      } as unknown as Session,
       {
         id: 'session-2',
         status: 'running',
         createdAt: '2024-01-02T00:00:00Z', // Middle
         recent_events: [],
-      } as Session,
+      } as unknown as Session,
       {
         id: 'session-3',
         status: 'completed',
         createdAt: '2024-01-01T00:00:00Z', // Oldest
         recent_events: [],
-      } as Session,
+      } as unknown as Session,
     ];
 
     store.initialize({ sessions, drafts });
@@ -688,8 +688,8 @@ describe('M5: Keyboard Navigation & Focus Tests', () => {
             prompt: 'Only draft',
             createdAt: '2024-01-01T00:00:00Z',
             updatedAt: '2024-01-01T00:00:00Z',
-            agents: [{ id: 'agent-1', name: 'Agent 1' }],
-          } as DraftTask,
+            agents: [{ type: 'claude-code', version: 'latest', instances: 1 }],
+          } as unknown as DraftTask,
         ],
       });
 
@@ -1083,8 +1083,8 @@ describe('M5: Keyboard Navigation & Focus Tests', () => {
           prompt: 'Test task with agents',
           repo: { mode: 'git', url: 'https://github.com/test/repo', branch: 'main' },
           agents: [
-            { id: 'agent-1', name: 'Agent 1' },
-            { id: 'agent-2', name: 'Agent 2' },
+            { type: 'claude-code', version: 'latest', instances: 1 },
+            { type: 'claude-code', version: 'latest', instances: 1 },
           ],
           runtime: { type: 'devcontainer' },
           delivery: { mode: 'pr' },

@@ -4,6 +4,7 @@
 //! Data models and business logic
 
 use crate::auto_snapshot;
+use ah_core::observed_events::ObservedEventTimeline;
 use ah_domain_types::{AgentSoftware, AgentSoftwareBuild, LogLevel};
 use ah_local_db::{
     Database, SessionRecord, SessionStore as DbSessionStore, TaskLaunchParamsRecord,
@@ -25,6 +26,17 @@ pub struct InternalSession {
     pub updated_at: DateTime<Utc>,
     pub logs: Vec<LogEntry>,
     pub events: Vec<SessionEvent>,
+    /// Observed event timeline for session forking support.
+    ///
+    /// This timeline accumulates events captured by the ShimEventAdapter when
+    /// command tracing is enabled. It records tool executions and file modifications
+    /// in a format suitable for session replay and forking.
+    ///
+    /// The timeline is populated by the TaskExecutor when command trace events
+    /// are received from the CommandTraceBridge. It will be None if command tracing
+    /// is not enabled for this session.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub observed_timeline: Option<ObservedEventTimeline>,
 }
 
 /// Session store interface
@@ -54,6 +66,35 @@ pub trait SessionStore: Send + Sync {
         _session_id: &str,
     ) -> Option<broadcast::Receiver<SessionEvent>> {
         None
+    }
+
+    /// Get the observed event timeline for a session (for session forking support).
+    ///
+    /// Returns the ObservedEventTimeline if command tracing is enabled and events
+    /// have been recorded, otherwise returns None.
+    async fn get_observed_timeline(
+        &self,
+        session_id: &str,
+    ) -> anyhow::Result<Option<ObservedEventTimeline>> {
+        // Default implementation returns None - stores that support timeline
+        // tracking should override this
+        let _ = session_id;
+        Ok(None)
+    }
+
+    /// Update the observed event timeline for a session.
+    ///
+    /// Replaces the current timeline with the provided one. This is called by
+    /// the TaskExecutor when processing events through the ShimEventAdapter.
+    async fn set_observed_timeline(
+        &self,
+        session_id: &str,
+        timeline: ObservedEventTimeline,
+    ) -> anyhow::Result<()> {
+        // Default implementation does nothing - stores that support timeline
+        // tracking should override this
+        let _ = (session_id, timeline);
+        Ok(())
     }
 }
 
@@ -141,6 +182,7 @@ impl SessionStore for InMemorySessionStore {
                     updated_at: now,
                     logs: vec![],
                     events: vec![SessionEvent::status(SessionStatus::Queued, now_ms)],
+                    observed_timeline: None, // Timeline is populated when command tracing is enabled
                 };
 
                 let mut sessions = self.sessions.write().await;
@@ -293,6 +335,31 @@ impl SessionStore for InMemorySessionStore {
             .ok()
             .and_then(|map| map.get(session_id).map(|tx| tx.subscribe()))
     }
+
+    async fn get_observed_timeline(
+        &self,
+        session_id: &str,
+    ) -> anyhow::Result<Option<ObservedEventTimeline>> {
+        let sessions = self.sessions.read().await;
+        if let Some(session) = sessions.get(session_id) {
+            Ok(session.observed_timeline.clone())
+        } else {
+            Ok(None)
+        }
+    }
+
+    async fn set_observed_timeline(
+        &self,
+        session_id: &str,
+        timeline: ObservedEventTimeline,
+    ) -> anyhow::Result<()> {
+        let mut sessions = self.sessions.write().await;
+        if let Some(session) = sessions.get_mut(session_id) {
+            session.observed_timeline = Some(timeline);
+            session.updated_at = Utc::now();
+        }
+        Ok(())
+    }
 }
 
 impl InMemorySessionStore {
@@ -327,6 +394,10 @@ pub struct DatabaseSessionStore {
     db: Arc<Database>,
     events: tokio::sync::RwLock<HashMap<String, Vec<SessionEvent>>>,
     broadcasters: tokio::sync::RwLock<HashMap<String, broadcast::Sender<SessionEvent>>>,
+    /// In-memory storage for observed event timelines (for session forking support).
+    ///
+    /// Note: Currently stored in-memory; future iterations may persist to database.
+    observed_timelines: tokio::sync::RwLock<HashMap<String, ObservedEventTimeline>>,
 }
 
 impl DatabaseSessionStore {
@@ -335,6 +406,7 @@ impl DatabaseSessionStore {
             db,
             events: tokio::sync::RwLock::new(HashMap::new()),
             broadcasters: tokio::sync::RwLock::new(HashMap::new()),
+            observed_timelines: tokio::sync::RwLock::new(HashMap::new()),
         }
     }
 
@@ -495,8 +567,9 @@ impl DatabaseSessionStore {
             },
             created_at: Utc::now(), // TODO: Track creation time
             updated_at: Utc::now(),
-            logs: vec![],   // TODO: Implement log storage
-            events: vec![], // TODO: Implement event storage
+            logs: vec![],            // TODO: Implement log storage
+            events: vec![],          // TODO: Implement event storage
+            observed_timeline: None, // Timeline is populated when command tracing is enabled
         }
     }
 }
@@ -522,12 +595,9 @@ impl SessionStore for DatabaseSessionStore {
 
                 {
                     // DB writes scoped to avoid holding the connection across awaits
-                    let conn =
-                        self.db.connection().lock().map_err(|e| {
-                            anyhow::anyhow!("Failed to get database connection: {}", e)
-                        })?;
-                    let session_store = DbSessionStore::new(&conn);
-                    let task_store = DbTaskStore::new(&conn);
+                    let tenant = ah_local_db::TenantContext::default();
+                    let session_store = DbSessionStore::new(self.db.pool(), &tenant);
+                    let task_store = DbTaskStore::new(self.db.pool(), &tenant);
 
                     let session_record = SessionRecord {
                         id: session_id.clone(),
@@ -554,7 +624,7 @@ impl SessionStore for DatabaseSessionStore {
                             serde_json::to_string(&request.runtime).unwrap_or("{}".to_string()),
                         ),
                     };
-                    session_store.insert(&session_record)?;
+                    session_store.insert(&session_record).await?;
 
                     let task_launch_params = TaskLaunchParamsRecord {
                         id: 0, // Will be set by database
@@ -578,7 +648,7 @@ impl SessionStore for DatabaseSessionStore {
                         chatgpt_username: None,
                         codex_workspace: None,
                     };
-                    task_store.insert(&task_launch_params)?;
+                    task_store.insert(&task_launch_params).await?;
                 }
 
                 session_ids.push(session_id.clone());
@@ -604,16 +674,13 @@ impl SessionStore for DatabaseSessionStore {
     }
 
     async fn get_session(&self, session_id: &str) -> anyhow::Result<Option<InternalSession>> {
-        let conn = self
-            .db
-            .connection()
-            .lock()
-            .map_err(|e| anyhow::anyhow!("Failed to get database connection: {}", e))?;
-        let session_store = DbSessionStore::new(&conn);
-        let task_store = DbTaskStore::new(&conn);
+        let tenant = ah_local_db::TenantContext::default();
+        let session_store = DbSessionStore::new(self.db.pool(), &tenant);
+        let tenant = ah_local_db::TenantContext::default();
+        let task_store = DbTaskStore::new(self.db.pool(), &tenant);
 
-        if let Some(session_record) = session_store.get(session_id)? {
-            let task_record = task_store.get_by_session(session_id)?;
+        if let Some(session_record) = session_store.get(session_id).await? {
+            let task_record = task_store.get_by_session(session_id).await?;
             let internal_session = Self::record_to_internal_session(session_record, task_record);
             Ok(Some(internal_session))
         } else {
@@ -628,13 +695,9 @@ impl SessionStore for DatabaseSessionStore {
     ) -> anyhow::Result<()> {
         let record = Self::internal_session_to_record(session);
         {
-            let conn = self
-                .db
-                .connection()
-                .lock()
-                .map_err(|e| anyhow::anyhow!("Failed to get database connection: {}", e))?;
-            let session_store = DbSessionStore::new(&conn);
-            session_store.update(&record)?;
+            let tenant = ah_local_db::TenantContext::default();
+            let session_store = DbSessionStore::new(self.db.pool(), &tenant);
+            session_store.update(&record).await?;
         }
 
         // If status changed, emit event
@@ -658,30 +721,23 @@ impl SessionStore for DatabaseSessionStore {
     }
 
     async fn delete_session(&self, session_id: &str) -> anyhow::Result<()> {
-        let conn = self
-            .db
-            .connection()
-            .lock()
-            .map_err(|e| anyhow::anyhow!("Failed to get database connection: {}", e))?;
-        let session_store = DbSessionStore::new(&conn);
-        session_store.delete(session_id)?;
+        let tenant = ah_local_db::TenantContext::default();
+        let session_store = DbSessionStore::new(self.db.pool(), &tenant);
+        session_store.delete(session_id).await?;
         Ok(())
     }
 
     async fn list_sessions(&self, filters: &FilterQuery) -> anyhow::Result<Vec<Session>> {
-        let conn = self
-            .db
-            .connection()
-            .lock()
-            .map_err(|e| anyhow::anyhow!("Failed to get database connection: {}", e))?;
-        let session_store = DbSessionStore::new(&conn);
-        let task_store = DbTaskStore::new(&conn);
+        let tenant = ah_local_db::TenantContext::default();
+        let session_store = DbSessionStore::new(self.db.pool(), &tenant);
+        let tenant = ah_local_db::TenantContext::default();
+        let task_store = DbTaskStore::new(self.db.pool(), &tenant);
 
-        let session_records = session_store.list()?;
+        let session_records = session_store.list().await?;
         let mut sessions = Vec::new();
 
         for record in session_records {
-            let task_record = task_store.get_by_session(&record.id)?;
+            let task_record = task_store.get_by_session(&record.id).await?;
             let internal_session = Self::record_to_internal_session(record, task_record);
             sessions.push(internal_session.session);
         }
@@ -756,5 +812,23 @@ impl SessionStore for DatabaseSessionStore {
             .try_read()
             .ok()
             .and_then(|map| map.get(session_id).map(|tx| tx.subscribe()))
+    }
+
+    async fn get_observed_timeline(
+        &self,
+        session_id: &str,
+    ) -> anyhow::Result<Option<ObservedEventTimeline>> {
+        let timelines = self.observed_timelines.read().await;
+        Ok(timelines.get(session_id).cloned())
+    }
+
+    async fn set_observed_timeline(
+        &self,
+        session_id: &str,
+        timeline: ObservedEventTimeline,
+    ) -> anyhow::Result<()> {
+        let mut timelines = self.observed_timelines.write().await;
+        timelines.insert(session_id.to_string(), timeline);
+        Ok(())
     }
 }

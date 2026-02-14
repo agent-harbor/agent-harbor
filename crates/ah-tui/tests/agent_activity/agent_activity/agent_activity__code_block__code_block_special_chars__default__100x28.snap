@@ -15,13 +15,12 @@ expression: snapshot
 ║   │ ╰─────────╯                                                              ╰───┴───┴───────╯ │   ║
 ║   │ Code with special chars:                                                                   │   ║
 ║   │                                                                                            │   ║
-║   │ ```rust                                                                                    │   ║
-║   │ fn special() {                                                                             │   ║
-║   │     let s = "<>&\"'";                                                                      │   ║
-║   │     let n = 42 < 100 && 50 > 10;                                                           │   ║
-║   │     println!("{}", s);                                                                     │   ║
-║   │ }                                                                                          │   ║
-║   │ ```                                                                                        │   ║
+║   │   rust                                               ❐                                     │   ║
+║   │   fn special() {                                                                           │   ║
+║   │       let s = "<>&\"'";                                                                    │   ║
+║   │       let n = 42 < 100 && 50 > 10;                                                         │   ║
+║   │       println!("{}", s);                                                                   │   ║
+║   │   }                                                                                        │   ║
 ║   │                                                                                            │   ║
 ║   │ Handles HTML entities.                                                                     │   ║
 ║   ╰────────────────────────────────────────────────────────────────────────────────────────────╯   ║
@@ -30,5 +29,6 @@ expression: snapshot
 ║                                                                                                    ║
 ║                                                                                                    ║
 ║                                                                                                    ║
-║  F1 Dashboard   Alt+↑↓ Select Card   Ctrl+↑↓ Fork                      Target: main   Context: 45% ║
+║                                                                                                    ║
+║  Alt+↑↓ Select Card   Ctrl+↑↓ Fork                                     Target: main   Context: 45% ║
 ╚════════════════════════════════════════════════════════════════════════════════════════════════════╝

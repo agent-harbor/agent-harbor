@@ -14,6 +14,7 @@
 //! - `e2e_orchestrator_cleanup`: Verifies process cleanup works correctly
 
 use acp_client_runs_scenario::{orchestrator::TestOrchestrator, port_allocator::allocate_port};
+use ci_skip_tracker::skip_if_binary_unavailable;
 use std::path::PathBuf;
 use std::time::Duration;
 use tempfile::TempDir;
@@ -49,8 +50,12 @@ fn scenarios_dir() -> PathBuf {
 /// - Test name: e2e_orchestrator_spawn_proxy
 /// - Description: Orchestrator can spawn LLM API Proxy in test-server mode
 #[tokio::test(flavor = "multi_thread")]
-async fn e2e_orchestrator_spawn_proxy() {
+async fn e2e_orchestrator_spawn_proxy() -> anyhow::Result<()> {
     init_logging();
+    skip_if_binary_unavailable!(
+        "llm-api-proxy",
+        "Live orchestrator tests require llm-api-proxy"
+    );
     info!("Testing proxy spawning");
 
     // Create orchestrator with working directory
@@ -73,76 +78,35 @@ async fn e2e_orchestrator_spawn_proxy() {
     info!("Allocated port: {}", port);
 
     // Spawn the proxy
-    let result = orchestrator.spawn_proxy(&scenario_file, port).await;
+    let proxy = orchestrator.spawn_proxy(&scenario_file, port).await?;
+    info!("Proxy spawned successfully");
 
-    match result {
-        Ok(proxy) => {
-            info!("Proxy spawned successfully");
+    // Verify proxy properties
+    assert!(proxy.pid() > 0, "Proxy PID should be positive");
+    assert_eq!(proxy.port(), port, "Proxy port should match");
+    assert_eq!(
+        proxy.scenario_file(),
+        &scenario_file,
+        "Scenario file should match"
+    );
 
-            // Verify proxy properties
-            assert!(proxy.pid() > 0, "Proxy PID should be positive");
-            assert_eq!(proxy.port(), port, "Proxy port should match");
-            assert_eq!(
-                proxy.scenario_file(),
-                &scenario_file,
-                "Scenario file should match"
-            );
+    // Verify proxy is running
+    assert!(proxy.is_running().await, "Proxy should be running");
 
-            // Verify proxy is running
-            assert!(proxy.is_running().await, "Proxy should be running");
+    // Verify health check URL
+    assert_eq!(
+        proxy.health_url(),
+        format!("http://localhost:{}/health", port),
+        "Health URL should be correct"
+    );
 
-            // Verify health check URL
-            assert_eq!(
-                proxy.health_url(),
-                format!("http://localhost:{}/health", port),
-                "Health URL should be correct"
-            );
+    info!("Proxy verification passed");
 
-            info!("Proxy verification passed");
+    // Cleanup
+    orchestrator.cleanup().await?;
+    info!("Proxy cleaned up successfully");
 
-            // Cleanup
-            orchestrator.cleanup().await.expect("Cleanup failed");
-            info!("Proxy cleaned up successfully");
-        }
-        Err(e) => {
-            // Cleanup on failure
-            let _ = orchestrator.cleanup().await;
-
-            // Check if this is an expected failure (e.g., binary not available)
-            // Use Debug formatting to see the full error chain including IO errors
-            let full_error_chain = format!("{:?}", e);
-            if full_error_chain.contains("llm-api-proxy")
-                && (full_error_chain.contains("not found")
-                    || full_error_chain.contains("No such file")
-                    || full_error_chain.contains("NotFound"))
-            {
-                info!(
-                    "llm-api-proxy binary not available in test environment - this is expected in some contexts"
-                );
-                info!("Test would pass if the binary were available");
-                // Don't fail the test - this is an environmental issue, not a code issue
-                return;
-            }
-
-            // Also check if this is just a generic spawn failure (binary not in PATH)
-            let err_str = e.to_string();
-            if err_str.contains("Failed to spawn") {
-                // Check the error chain for IO errors
-                let mut current = e.source();
-                while let Some(source) = current {
-                    let source_str = source.to_string();
-                    if source_str.contains("No such file") || source_str.contains("not found") {
-                        info!("Binary not available in test environment - this is expected");
-                        info!("Test would pass if the binary were available");
-                        return;
-                    }
-                    current = source.source();
-                }
-            }
-
-            panic!("Failed to spawn proxy: {}", e);
-        }
-    }
+    Ok(())
 }
 
 /// Test that the orchestrator can spawn OpenCode with custom configuration
@@ -151,8 +115,12 @@ async fn e2e_orchestrator_spawn_proxy() {
 /// - Test name: e2e_orchestrator_spawn_agent
 /// - Description: Orchestrator can spawn OpenCode with custom config
 #[tokio::test(flavor = "multi_thread")]
-async fn e2e_orchestrator_spawn_agent() {
+async fn e2e_orchestrator_spawn_agent() -> anyhow::Result<()> {
     init_logging();
+    skip_if_binary_unavailable!(
+        "opencode-local",
+        "Live orchestrator tests require opencode-local"
+    );
     info!("Testing agent spawning");
 
     // Create orchestrator with working directory
@@ -166,81 +134,39 @@ async fn e2e_orchestrator_spawn_agent() {
     info!("Allocated port: {}", port);
 
     // Spawn the agent
-    let result = orchestrator.spawn_agent(port).await;
+    let agent = orchestrator.spawn_agent(port).await?;
+    info!("Agent spawned successfully");
 
-    match result {
-        Ok(agent) => {
-            info!("Agent spawned successfully");
+    // Verify agent properties
+    assert!(agent.pid() > 0, "Agent PID should be positive");
+    assert!(
+        agent.config_path().exists(),
+        "Config file should exist: {}",
+        agent.config_path().display()
+    );
 
-            // Verify agent properties
-            assert!(agent.pid() > 0, "Agent PID should be positive");
-            assert!(
-                agent.config_path().exists(),
-                "Config file should exist: {}",
-                agent.config_path().display()
-            );
+    // Verify config file contains expected content
+    let config_content = std::fs::read_to_string(agent.config_path())?;
+    assert!(
+        config_content.contains("test-proxy"),
+        "Config should contain test-proxy provider"
+    );
+    assert!(
+        config_content.contains(&format!("localhost:{}", port)),
+        "Config should point to localhost:{}",
+        port
+    );
 
-            // Verify config file contains expected content
-            let config_content =
-                std::fs::read_to_string(agent.config_path()).expect("Failed to read config file");
-            assert!(
-                config_content.contains("test-proxy"),
-                "Config should contain test-proxy provider"
-            );
-            assert!(
-                config_content.contains(&format!("localhost:{}", port)),
-                "Config should point to localhost:{}",
-                port
-            );
+    // Verify agent is running
+    assert!(agent.is_running().await, "Agent should be running");
 
-            // Verify agent is running
-            assert!(agent.is_running().await, "Agent should be running");
+    info!("Agent verification passed");
 
-            info!("Agent verification passed");
+    // Cleanup
+    orchestrator.cleanup().await?;
+    info!("Agent cleaned up successfully");
 
-            // Cleanup
-            orchestrator.cleanup().await.expect("Cleanup failed");
-            info!("Agent cleaned up successfully");
-        }
-        Err(e) => {
-            // Cleanup on failure
-            let _ = orchestrator.cleanup().await;
-
-            // Check if this is an expected failure (e.g., binary not available)
-            // Use Debug formatting to see the full error chain including IO errors
-            let full_error_chain = format!("{:?}", e);
-            if full_error_chain.contains("opencode-local")
-                && (full_error_chain.contains("not found")
-                    || full_error_chain.contains("No such file")
-                    || full_error_chain.contains("NotFound"))
-            {
-                info!(
-                    "opencode-local binary not available in test environment - this is expected in some contexts"
-                );
-                info!("Test would pass if the binary were available");
-                // Don't fail the test - this is an environmental issue, not a code issue
-                return;
-            }
-
-            // Also check if this is just a generic spawn failure (binary not in PATH)
-            let err_str = e.to_string();
-            if err_str.contains("Failed to spawn") {
-                // Check the error chain for IO errors
-                let mut current = e.source();
-                while let Some(source) = current {
-                    let source_str = source.to_string();
-                    if source_str.contains("No such file") || source_str.contains("not found") {
-                        info!("Binary not available in test environment - this is expected");
-                        info!("Test would pass if the binary were available");
-                        return;
-                    }
-                    current = source.source();
-                }
-            }
-
-            panic!("Failed to spawn agent: {}", e);
-        }
-    }
+    Ok(())
 }
 
 /// Test that the orchestrator can establish an ACP connection to a spawned agent
@@ -249,90 +175,55 @@ async fn e2e_orchestrator_spawn_agent() {
 /// - Test name: e2e_orchestrator_connect_acp
 /// - Description: Orchestrator establishes ACP connection to spawned agent
 #[tokio::test(flavor = "multi_thread")]
-async fn e2e_orchestrator_connect_acp() {
+async fn e2e_orchestrator_connect_acp() -> anyhow::Result<()> {
     init_logging();
+    skip_if_binary_unavailable!(
+        "opencode-local",
+        "Live orchestrator tests require opencode-local"
+    );
     info!("Testing ACP connection establishment");
 
     // Create orchestrator with working directory
-    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let temp_dir = TempDir::new()?;
     let mut orchestrator = TestOrchestrator::new()
         .with_working_dir(temp_dir.path())
         .with_spawn_timeout(Duration::from_secs(30));
 
     // Allocate port dynamically
-    let port = allocate_port().await.expect("Failed to allocate port");
+    let port = allocate_port().await?;
     info!("Allocated port: {}", port);
 
     // Spawn the agent
-    let agent_result = orchestrator.spawn_agent(port).await;
+    let agent = orchestrator.spawn_agent(port).await?;
+    info!("Agent spawned, attempting ACP connection");
 
-    match agent_result {
-        Ok(agent) => {
-            info!("Agent spawned, attempting ACP connection");
+    // Try to establish ACP connection
+    let connection_result = orchestrator.connect_acp(&agent).await;
 
-            // Try to establish ACP connection
-            let connection_result = orchestrator.connect_acp(&agent).await;
+    match connection_result {
+        Ok(_connection) => {
+            info!("ACP connection established successfully");
 
-            match connection_result {
-                Ok(_connection) => {
-                    info!("ACP connection established successfully");
+            // Verify we can communicate with the agent
+            // TODO: In future milestones (M22+), we'll actually send ACP requests
+            // For now, just verify the connection was created
 
-                    // Verify we can communicate with the agent
-                    // TODO: In future milestones (M22+), we'll actually send ACP requests
-                    // For now, just verify the connection was created
-
-                    info!("ACP connection verification passed");
-                }
-                Err(e) => {
-                    info!(
-                        "ACP connection failed (expected if stdin/stdout already taken): {}",
-                        e
-                    );
-                    // This is OK - we may have already taken stdin/stdout
-                }
-            }
-
-            // Cleanup
-            orchestrator.cleanup().await.expect("Cleanup failed");
-            info!("Test completed with cleanup");
+            info!("ACP connection verification passed");
         }
         Err(e) => {
-            // Cleanup on failure
-            let _ = orchestrator.cleanup().await;
-
-            // Check if this is an expected failure (e.g., binary not available)
-            // Use Debug formatting to see the full error chain including IO errors
-            let full_error_chain = format!("{:?}", e);
-            if full_error_chain.contains("opencode-local")
-                && (full_error_chain.contains("not found")
-                    || full_error_chain.contains("No such file")
-                    || full_error_chain.contains("NotFound"))
-            {
-                info!(
-                    "opencode-local binary not available - test would pass if binary were available"
-                );
-                return;
-            }
-
-            // Also check if this is just a generic spawn failure (binary not in PATH)
-            let err_str = e.to_string();
-            if err_str.contains("Failed to spawn") {
-                // Check the error chain for IO errors
-                let mut current = e.source();
-                while let Some(source) = current {
-                    let source_str = source.to_string();
-                    if source_str.contains("No such file") || source_str.contains("not found") {
-                        info!("Binary not available in test environment - this is expected");
-                        info!("Test would pass if the binary were available");
-                        return;
-                    }
-                    current = source.source();
-                }
-            }
-
-            panic!("Failed to spawn agent: {}", e);
+            info!(
+                "ACP connection failed (expected if stdin/stdout already taken): {}",
+                e
+            );
+            // This is OK - we may have already taken stdin/stdout
         }
     }
+
+    // Cleanup
+    orchestrator.cleanup().await?;
+    info!("Test completed with cleanup");
+
+    Ok(())
 }
 
 /// Test that the orchestrator properly cleans up processes

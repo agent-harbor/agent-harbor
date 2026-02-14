@@ -1,23 +1,49 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! OpenCode agent credential and configuration management.
+//! OpenCode agent implementation.
 //!
-//! OpenCode stores credentials in `~/.local/share/opencode/auth.json` following the XDG
-//! Base Directory Specification. When `$HOME` is overridden (as Agent Harbor does for
-//! session isolation), OpenCode will use `$HOME/.local/share/opencode/` automatically.
+//! OpenCode is an open-source AI coding assistant CLI tool with TUI and headless server
+//! capabilities, supporting multiple AI providers and custom agents.
 //!
-//! This module provides helpers for preparing the OpenCode data directory in session
-//! home directories, enabling credential reuse from the user's system home.
+//! - **Website**: <https://opencode.dev/>
+//! - **Documentation**: <https://docs.opencode.dev/>
+//! - **GitHub**: <https://github.com/opencode-ai/opencode>
 //!
-//! References:
-//! - OpenCode documentation: <https://opencode.ai/docs/config/>
-//! - XDG Base Directory Spec: <https://specifications.freedesktop.org/basedir-spec/latest/>
+//! ## ACP Mode
+//!
+//! OpenCode supports the Agent Client Protocol (ACP) for programmatic agent-client communication
+//! via `opencode acp`. This is the recommended mode for automated integration testing.
+//!
+//! ## Configuration
+//!
+//! OpenCode follows XDG Base Directory Specification:
+//! - Data: `$XDG_DATA_HOME/opencode/` (defaults to `~/.local/share/opencode/`)
+//! - Config: `$XDG_CONFIG_HOME/opencode/` (defaults to `~/.config/opencode/`)
+//!
+//! Configuration precedence (later overrides earlier):
+//! 1. Remote well-known configs (lowest priority)
+//! 2. Global user config (`~/.opencode/opencode.jsonc`)
+//! 3. Custom config via `--config` flag
+//! 4. Project config (`./opencode.jsonc` in working directory)
+//! 5. Inline config via `OPENCODE_CONFIG_CONTENT` env var (highest priority)
+//!
+//! ## References
+//!
+//! - OpenCode ACP implementation: `vendor/opencode/packages/opencode/src/acp/agent.ts`
+//! - Provider configuration: `vendor/opencode/packages/opencode/src/provider/provider.ts`
+//! - Config loading: `vendor/opencode/packages/opencode/src/config/config.ts`
 
-use crate::traits::{AgentError, AgentResult};
+use crate::session::{export_directory, import_directory};
+use crate::traits::{
+    AgentError, AgentEvent, AgentExecutor, AgentLaunchConfig, AgentResult, AgentVersion,
+};
+use async_trait::async_trait;
+use regex::Regex;
 use std::path::{Path, PathBuf};
 use tokio::fs;
-use tracing::debug;
+use tokio::process::Command;
+use tracing::{debug, info};
 
 /// Credential paths for OpenCode.
 /// These paths are relative to the HOME directory.
@@ -111,6 +137,331 @@ pub async fn prepare_session_opencode_home(
     Ok(())
 }
 
+/// OpenCode agent executor.
+///
+/// This executor manages the lifecycle of the OpenCode CLI, supporting both native TUI mode
+/// and ACP (Agent Client Protocol) mode for programmatic interaction.
+///
+/// ## ACP Mode
+///
+/// OpenCode's ACP mode (`opencode acp`) provides structured protocol messages via JSON-RPC 2.0
+/// over stdin/stdout, which is the recommended mode for automated testing and integration.
+///
+/// ## Environment Variables
+///
+/// - `OPENCODE_API_KEY` - API key for authentication
+/// - `OPENCODE_MODEL` - Model to use (e.g., "anthropic/claude-3-5-sonnet")
+/// - `OPENCODE_CONFIG_CONTENT` - Inline JSON config (highest priority)
+pub struct OpenCode {
+    binary_path: String,
+}
+
+impl OpenCode {
+    /// Create a new OpenCode agent executor.
+    ///
+    /// Attempts to find the `opencode` binary in PATH, falling back to `opencode-local`
+    /// (the local build from the nix dev shell).
+    pub fn new() -> Self {
+        // Try opencode first, then opencode-local (nix dev shell build)
+        let binary_path = which::which("opencode")
+            .or_else(|_| which::which("opencode-local"))
+            .ok()
+            .and_then(|p| p.to_str().map(|s| s.to_string()))
+            .unwrap_or_else(|| "opencode".to_string());
+
+        Self { binary_path }
+    }
+
+    /// Parse version from `opencode --version` output.
+    ///
+    /// Expected formats:
+    /// - "opencode X.Y.Z"
+    /// - "X.Y.Z"
+    /// - "vX.Y.Z"
+    fn parse_version(output: &str) -> AgentResult<AgentVersion> {
+        // Match version patterns like "0.6.3", "v0.6.3", "opencode 0.6.3"
+        let version_regex = Regex::new(r"v?(\d+\.\d+\.\d+)").map_err(|e| {
+            AgentError::VersionDetectionFailed(format!("Regex compilation failed: {}", e))
+        })?;
+
+        if let Some(caps) = version_regex.captures(output) {
+            let version = caps[1].to_string();
+            Ok(AgentVersion {
+                version,
+                commit: None,
+                release_date: None,
+            })
+        } else {
+            Err(AgentError::VersionDetectionFailed(format!(
+                "Could not parse version from output: {}",
+                output
+            )))
+        }
+    }
+
+    /// Read auth.json from the specified home directory.
+    ///
+    /// OpenCode stores credentials at `~/.local/share/opencode/auth.json`.
+    async fn read_auth_from_home(home_dir: &Path) -> AgentResult<String> {
+        let auth_path = home_dir.join(".local/share/opencode/auth.json");
+        tokio::fs::read_to_string(&auth_path).await.map_err(|e| {
+            AgentError::CredentialCopyFailed(format!(
+                "Failed to read OpenCode auth file {}: {}",
+                auth_path.display(),
+                e
+            ))
+        })
+    }
+
+    /// Extract API key from auth.json content.
+    ///
+    /// The auth.json format may contain different authentication schemes:
+    /// - Direct API key: `{"api_key": "..."}`
+    /// - Provider tokens: `{"anthropic": {"api_key": "..."}}`
+    fn extract_api_key_from_auth(auth_json: &str) -> AgentResult<Option<String>> {
+        let json: serde_json::Value = serde_json::from_str(auth_json).map_err(|e| {
+            AgentError::CredentialCopyFailed(format!("Failed to parse auth.json: {}", e))
+        })?;
+
+        // Try direct api_key first
+        if let Some(api_key) = json.get("api_key").and_then(|v| v.as_str()) {
+            return Ok(Some(api_key.to_string()));
+        }
+
+        // Try provider-specific keys (anthropic, openai, etc.)
+        for provider in ["anthropic", "openai", "google"] {
+            if let Some(provider_config) = json.get(provider) {
+                if let Some(api_key) = provider_config.get("api_key").and_then(|v| v.as_str()) {
+                    return Ok(Some(api_key.to_string()));
+                }
+            }
+        }
+
+        Ok(None)
+    }
+}
+
+impl Default for OpenCode {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[async_trait]
+impl AgentExecutor for OpenCode {
+    fn name(&self) -> &'static str {
+        "opencode"
+    }
+
+    async fn detect_version(&self) -> AgentResult<AgentVersion> {
+        debug!("Detecting OpenCode version");
+
+        let output =
+            Command::new(&self.binary_path).arg("--version").output().await.map_err(|e| {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    AgentError::AgentNotFound(self.binary_path.clone())
+                } else {
+                    AgentError::VersionDetectionFailed(format!(
+                        "Failed to execute version command: {}",
+                        e
+                    ))
+                }
+            })?;
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+
+        // Try stdout first, then stderr
+        let version_output = if !stdout.trim().is_empty() {
+            stdout.to_string()
+        } else {
+            stderr.to_string()
+        };
+
+        Self::parse_version(&version_output)
+    }
+
+    async fn prepare_launch(
+        &self,
+        config: AgentLaunchConfig,
+    ) -> AgentResult<tokio::process::Command> {
+        info!(
+            "Preparing OpenCode launch with prompt: {:?}",
+            config
+                .prompt
+                .as_ref()
+                .map(|p| p.chars().take(50).collect::<String>())
+                .unwrap_or_else(|| "None".to_string())
+        );
+
+        // Prepare session directory and copy credentials
+        prepare_session_opencode_home(&config.home_dir, config.copy_credentials).await?;
+
+        let mut cmd = tokio::process::Command::new(&self.binary_path);
+
+        // OpenCode ACP mode uses "acp" subcommand for programmatic interaction
+        // This provides JSON-RPC 2.0 over stdin/stdout
+        cmd.arg("acp");
+
+        // Set custom HOME directory
+        cmd.env("HOME", &config.home_dir);
+
+        // Set current directory
+        cmd.current_dir(&config.working_dir);
+
+        // Pass working directory explicitly to acp command
+        cmd.arg("--cwd");
+        cmd.arg(&config.working_dir);
+
+        // Add custom API server if specified
+        // OpenCode uses base URL configuration through provider settings
+        if let Some(api_server) = &config.api_server {
+            // OpenCode expects the base URL to be set via config or environment
+            // For OpenAI-compatible APIs:
+            cmd.env("OPENAI_BASE_URL", api_server);
+            // For Anthropic APIs:
+            cmd.env("ANTHROPIC_BASE_URL", api_server);
+        }
+
+        // Add API key if specified
+        if let Some(api_key) = &config.api_key {
+            // OpenCode uses standard environment variables for API keys
+            cmd.env("OPENCODE_API_KEY", api_key);
+            cmd.env("OPENAI_API_KEY", api_key);
+            cmd.env("ANTHROPIC_API_KEY", api_key);
+        }
+
+        // Add model specification if provided
+        if let Some(model) = &config.model {
+            cmd.env("OPENCODE_MODEL", model);
+        }
+
+        // Add additional environment variables
+        for (key, value) in &config.env_vars {
+            cmd.env(key, value);
+        }
+
+        // Configure stdio for piped I/O (ACP mode requires this)
+        use std::process::Stdio;
+        cmd.stdin(Stdio::piped());
+        cmd.stdout(Stdio::piped());
+        cmd.stderr(Stdio::piped());
+
+        debug!("OpenCode command prepared successfully");
+        Ok(cmd)
+    }
+
+    /// Platform-specific credential paths for OpenCode
+    fn credential_paths(&self) -> Vec<PathBuf> {
+        credential_paths()
+    }
+
+    async fn get_user_api_key(&self) -> AgentResult<Option<String>> {
+        // 1. Check direct environment variable (OpenCode-specific)
+        if let Ok(api_key) = std::env::var("OPENCODE_API_KEY") {
+            if !api_key.trim().is_empty() {
+                debug!("Found OpenCode API key in environment variable");
+                return Ok(Some(api_key));
+            }
+        }
+
+        // 2. Check OpenAI API key (fallback since OpenCode supports OpenAI providers)
+        if let Ok(api_key) = std::env::var("OPENAI_API_KEY") {
+            if !api_key.trim().is_empty() {
+                debug!("Found OpenAI API key in environment variable");
+                return Ok(Some(api_key));
+            }
+        }
+
+        // 3. Check Anthropic API key (fallback since OpenCode supports Anthropic)
+        if let Ok(api_key) = std::env::var("ANTHROPIC_API_KEY") {
+            if !api_key.trim().is_empty() {
+                debug!("Found Anthropic API key in environment variable");
+                return Ok(Some(api_key));
+            }
+        }
+
+        // 4. Try to extract API key from auth.json in user's home directory
+        if let Some(home_dir) = dirs::home_dir() {
+            match Self::read_auth_from_home(&home_dir).await {
+                Ok(auth_json) => match Self::extract_api_key_from_auth(&auth_json) {
+                    Ok(Some(api_key)) => {
+                        debug!("Found API key in OpenCode auth.json");
+                        return Ok(Some(api_key));
+                    }
+                    Ok(None) => {
+                        debug!("No API key found in OpenCode auth.json");
+                    }
+                    Err(e) => {
+                        debug!("Failed to extract API key from auth.json: {}", e);
+                    }
+                },
+                Err(e) => {
+                    debug!("Failed to read OpenCode auth.json: {}", e);
+                }
+            }
+        }
+
+        Ok(None)
+    }
+
+    async fn export_session(&self, home_dir: &Path) -> AgentResult<PathBuf> {
+        let data_dir = self.state_dir(home_dir);
+        let archive_path = home_dir.join("opencode-session.tar.gz");
+
+        export_directory(&data_dir, &archive_path).await?;
+        Ok(archive_path)
+    }
+
+    async fn import_session(&self, session_archive: &Path, home_dir: &Path) -> AgentResult<()> {
+        let data_dir = self.state_dir(home_dir);
+        import_directory(session_archive, &data_dir).await
+    }
+
+    fn parse_output(&self, raw_output: &[u8]) -> AgentResult<Vec<AgentEvent>> {
+        // Parse OpenCode output into normalized events
+        // In ACP mode, OpenCode outputs JSON-RPC 2.0 messages, but for native TUI mode
+        // we need to parse the terminal output
+        let output = String::from_utf8_lossy(raw_output);
+        let mut events = Vec::new();
+
+        // Basic line-by-line parsing for native mode
+        for line in output.lines() {
+            if line.contains("thinking") || line.contains("Thinking") {
+                events.push(AgentEvent::Thinking {
+                    content: line.to_string(),
+                });
+            } else if line.contains("tool") || line.contains("Tool") {
+                events.push(AgentEvent::ToolUse {
+                    tool_name: "unknown".to_string(),
+                    arguments: serde_json::json!({}),
+                });
+            } else if line.contains("error") || line.contains("Error") {
+                events.push(AgentEvent::Error {
+                    message: line.to_string(),
+                });
+            } else if !line.trim().is_empty() {
+                events.push(AgentEvent::Output {
+                    content: line.to_string(),
+                });
+            }
+        }
+
+        Ok(events)
+    }
+
+    fn config_dir(&self, home: &Path) -> PathBuf {
+        // OpenCode config directory follows XDG specification
+        home.join(".config/opencode")
+    }
+
+    fn state_dir(&self, home: &Path) -> PathBuf {
+        // OpenCode data/state directory follows XDG specification
+        // This is where sessions and auth are stored
+        home.join(".local/share/opencode")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -144,5 +495,111 @@ mod tests {
         // Verify directory was created
         let opencode_dir = session_home.join(".local/share/opencode");
         assert!(opencode_dir.exists());
+    }
+
+    /// Verifies agent name returns "opencode".
+    #[test]
+    fn test_opencode_name() {
+        let agent = OpenCode::new();
+        assert_eq!(agent.name(), "opencode");
+    }
+
+    /// Verifies config directory is ~/.config/opencode under home.
+    #[test]
+    fn test_opencode_config_dir() {
+        let agent = OpenCode::new();
+        let home = PathBuf::from("/home/user");
+        let config = agent.config_dir(&home);
+        assert_eq!(config, PathBuf::from("/home/user/.config/opencode"));
+    }
+
+    /// Verifies state directory is ~/.local/share/opencode under home.
+    #[test]
+    fn test_opencode_state_dir() {
+        let agent = OpenCode::new();
+        let home = PathBuf::from("/home/user");
+        let state = agent.state_dir(&home);
+        assert_eq!(state, PathBuf::from("/home/user/.local/share/opencode"));
+    }
+
+    /// Verifies version parsing from "opencode X.Y.Z" format.
+    #[test]
+    fn test_opencode_parse_version() {
+        let output = "opencode 0.6.3";
+        let result = OpenCode::parse_version(output);
+        assert!(result.is_ok());
+        let version = result.unwrap();
+        assert_eq!(version.version, "0.6.3");
+    }
+
+    /// Verifies version parsing from bare version number string.
+    #[test]
+    fn test_opencode_parse_version_simple() {
+        let output = "0.6.3";
+        let result = OpenCode::parse_version(output);
+        assert!(result.is_ok());
+        let version = result.unwrap();
+        assert_eq!(version.version, "0.6.3");
+    }
+
+    /// Verifies version parsing from "vX.Y.Z" format.
+    #[test]
+    fn test_opencode_parse_version_with_v_prefix() {
+        let output = "v0.6.3";
+        let result = OpenCode::parse_version(output);
+        assert!(result.is_ok());
+        let version = result.unwrap();
+        assert_eq!(version.version, "0.6.3");
+    }
+
+    /// Verifies version parsing fails gracefully on invalid output.
+    #[test]
+    fn test_opencode_parse_version_invalid() {
+        let output = "invalid version output";
+        let result = OpenCode::parse_version(output);
+        assert!(result.is_err());
+    }
+
+    /// Verifies credential_paths returns expected paths via trait method.
+    #[test]
+    fn test_opencode_credential_paths_trait() {
+        let agent = OpenCode::new();
+        let paths = agent.credential_paths();
+        assert!(paths.contains(&PathBuf::from(".local/share/opencode/auth.json")));
+    }
+
+    /// Verifies API key extraction from auth.json with direct api_key.
+    #[test]
+    fn test_extract_api_key_direct() {
+        let auth_json = r#"{"api_key": "test-api-key-12345"}"#;
+        let result = OpenCode::extract_api_key_from_auth(auth_json);
+        assert!(result.is_ok());
+        assert_eq!(result.unwrap(), Some("test-api-key-12345".to_string()));
+    }
+
+    /// Verifies API key extraction from auth.json with provider-specific key.
+    #[test]
+    fn test_extract_api_key_provider_specific() {
+        let auth_json = r#"{"anthropic": {"api_key": "sk-ant-test-key"}}"#;
+        let result = OpenCode::extract_api_key_from_auth(auth_json);
+        assert!(result.is_ok());
+        assert_eq!(result.unwrap(), Some("sk-ant-test-key".to_string()));
+    }
+
+    /// Verifies None returned when no API key found in auth.json.
+    #[test]
+    fn test_extract_api_key_missing() {
+        let auth_json = r#"{"some_other_field": "value"}"#;
+        let result = OpenCode::extract_api_key_from_auth(auth_json);
+        assert!(result.is_ok());
+        assert_eq!(result.unwrap(), None);
+    }
+
+    /// Verifies error returned for invalid JSON.
+    #[test]
+    fn test_extract_api_key_invalid_json() {
+        let auth_json = "not valid json";
+        let result = OpenCode::extract_api_key_from_auth(auth_json);
+        assert!(result.is_err());
     }
 }

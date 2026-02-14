@@ -54,6 +54,7 @@
         versionControlSystems
         markdownTools
         formattingTools
+        copyPasteDetectors
         cargoTools
         autotoolsBuildDeps
         playwrightTools
@@ -73,6 +74,7 @@
         ++ versionControlSystems
         ++ markdownTools
         ++ formattingTools
+        ++ copyPasteDetectors
         ++ cargoTools
         ++ autotoolsBuildDeps
         ++ playwrightTools
@@ -94,11 +96,19 @@
           pkgs.procps # For process management (pgrep, kill, etc.)
           pkgs.which # For command lookup (cargo-test-catalog Y004 rule)
           pkgs.process-compose # Process orchestration for API testing
+          pkgs.gawk # For awk in CI scripts (collect-size-metrics.sh)
 
           # Terminal recording and sharing
           pkgs.asciinema # Terminal session recorder
           pkgs.fzf
           pkgs.sqlite # For examining the databases of Cursor and VS Code
+
+          # Google Repo tool for managing vendored dependencies
+          # Used by `just sync-vendor-deps` to clone repos from .repo-manifest.xml
+          pkgs.git-repo
+
+          # PostgreSQL for multi-tenant development mode
+          pkgs.postgresql_16 # PostgreSQL server and client tools
 
           # ASCII art tools for logo conversion
           pkgs.chafa
@@ -134,6 +144,16 @@
           pkgs.pkg-config # Required for libseccomp-sys to find libseccomp
           # User-mode networking for sandboxed processes
           pkgs.slirp4netns # Required for --allow-network in sandbox
+          # Linux package repository tools (for build-*-repo.sh scripts)
+          pkgs.reprepro # APT repository management
+          pkgs.createrepo_c # YUM/DNF repository management
+          pkgs.apk-tools # Alpine APK repository management (apk index command)
+          pkgs.pacman # Arch Linux repository management (repo-add command)
+          pkgs.rclone # Cloud storage sync (for Cloudflare R2 uploads)
+          # M17: nfpm for lightweight deb/rpm packaging from portable binaries
+          pkgs.nfpm # Packaging tool for creating .deb/.rpm from config files
+          # dpkg for post-processing bundled .deb packages (adding symlinks)
+          pkgs.dpkg # Provides dpkg-deb for extracting/repacking .deb files
         ]
       );
 
@@ -200,6 +220,14 @@
         export PLAYWRIGHT_CHROMIUM_REVISION="$CHROMIUM_REV"
       '';
 
+      # Minimal shell for hook config generation/installation only.
+      # This intentionally avoids heavy platform-specific runtime deps from the default shell.
+      hooksPackages = [
+        pkgs.git
+        pkgs.pre-commit
+      ]
+      ++ config.pre-commit.settings.enabledPackages;
+
       # Platform-specific shell hook additions
       exportLinuxEnvVars =
         if isLinux then
@@ -264,6 +292,11 @@
         shellHook = ''
           export PATH="$PATH:$PWD/target/debug"
 
+          # Enable dev mode for worktree-isolated daemon and database paths.
+          # This prevents conflicts when multiple git worktrees have different daemon instances.
+          # In production, AH_DEV_MODE is not set, so a single well-known path is used.
+          export AH_DEV_MODE=1
+
           # Make GCC runtime libraries available for pip-installed packages with native extensions
           # (e.g., numpy, pyarrow). These packages have pre-compiled binaries that expect libstdc++.so.6
           # to be available in standard FHS paths, but NixOS doesn't use FHS.
@@ -286,6 +319,18 @@
             else
               ""
           }"
+
+          # Spell config
+          just setup-git-spell
+
+          # Seed lychee link checker cache with known-good URLs.
+          # The .lycheecache file cannot be committed to git because:
+          # 1. The pre-commit hook runs lychee with --cache, which updates the cache file
+          # 2. Pre-commit detects this modification and fails with "files were modified by this hook"
+          # 3. Cache entries include timestamps that change on every run, causing constant diffs
+          # Instead, we maintain .lychee-known-good-urls (committed) and seed the local cache on setup.
+          # Run `just md-links` after this to fully populate the cache (~20s).
+          just lychee-seed-cache
 
           # Playwright setup (use Nix-provided browsers, skip runtime downloads)
           export PLAYWRIGHT_BROWSERS_PATH="${pkgs.playwright-driver.browsers}"
@@ -360,6 +405,16 @@
           echo "Tip: run: docson -d ./specs/schemas  # then open http://localhost:3000"
           echo "🧪 Use: just mitm <program> [args...]  # to run programs behind mitmproxy with full HTTP(S) dumps"
           echo "📊 AI Agent Benchmarks: just evals-install-deps && just evals-list"
+        '';
+      };
+
+      devShells.hooks = pkgs.mkShell {
+        buildInputs = hooksPackages;
+
+        shellHook = ''
+          # Install git pre-commit hook invoking our Nix-defined hooks.
+          ${config.pre-commit.settings.installationScript}
+          echo "Agent harbor hooks shell loaded."
         '';
       };
     };

@@ -10,7 +10,7 @@ expression: screenshot.normalized_content.clone()
              test-interleaved --pattern oeoeo                     │
              stdout line 1                                        │
      ╭───────! stderr line 2                                      │───────╮
-   ╭─┤ RAN cmstdout line 3                                        │ [ELAPSED] ├─╮
+   ╭─┤ RUNNINstdout line 3                                        │ [ELAPSED] ├─╮
    │ ╰───────! stderr line 4                                      │───────╯ │
    │ $ cmd[70stdout line 5                                        │         │
    │ test-int│                                                    │         │

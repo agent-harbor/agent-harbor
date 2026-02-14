@@ -25,6 +25,14 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         registerExtensions()
         observeActivationRequests()
         submitSystemExtensionActivationRequest(reason: "app launch")
+
+        // Check for CLI symlink creation on first launch
+        // This prompts the user to create /usr/local/bin/ah symlink
+        // See: specs/Public/Packaging.status.org (M7: macOS DMG Assembly)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
+            CLISymlinkHelper.checkAndPromptForSymlink()
+        }
+
         print("AgentHarbor application started successfully")
     }
 

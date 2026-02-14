@@ -45,6 +45,7 @@
 //! ```
 
 use crate::acp_session::{AcpAgentSession, AcpSessionConfig};
+use crate::paths::default_session_socket_dir;
 use ah_core::task_manager::SessionEvent;
 use ah_domain_types::{AcpLaunchCommand, AgentActivitySource, SessionState};
 use anyhow::{Context, Result};
@@ -71,14 +72,14 @@ pub struct TuiSessionConfig {
     /// PTY rows for terminal commands (default: 40)
     pub pty_rows: u16,
 
-    /// Directory for session socket files (default: /tmp/ah-sessions)
+    /// Directory for session socket files (default: platform runtime IPC dir)
     pub session_socket_dir: PathBuf,
 
     /// ACP protocol version (default: 1)
     pub protocol_version: u64,
 
-    /// Optional environment variables to pass to the agent subprocess
-    /// Used for command tracing (LD_PRELOAD, AH_CMDTRACE_SOCKET) and other integrations
+    /// Optional environment variables to pass to the agent subprocess.
+    /// Used for command tracing and other platform integrations.
     pub agent_env_vars: Vec<(String, String)>,
 }
 
@@ -91,7 +92,7 @@ impl Default for TuiSessionConfig {
             initial_prompt: None,
             pty_cols: 120,
             pty_rows: 40,
-            session_socket_dir: PathBuf::from("/tmp/ah-sessions"),
+            session_socket_dir: default_session_socket_dir(),
             protocol_version: 1,
             agent_env_vars: Vec::new(),
         }

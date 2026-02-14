@@ -667,6 +667,7 @@ mod tests {
                 score: 100,
                 supports_cow_overlay: true,
                 notes: vec!["Mock provider".to_string()],
+                metadata: std::collections::HashMap::new(),
             }
         }
 
@@ -1075,13 +1076,14 @@ mod tests {
         let workspace = create_test_workspace();
         let provider = Arc::new(MockSnapshotProvider::new(workspace.clone()));
         let forker = SessionForker::new(provider);
+        let normalize = |path: &std::path::Path| path.to_string_lossy().replace('\\', "/");
 
         // Test Claude Code path
         let claude_path = forker
             .compute_session_path(&workspace, &AgentType::ClaudeCode)
             .expect("Should compute Claude path");
         assert!(
-            claude_path.to_string_lossy().contains(".claude/projects/forked-session.jsonl"),
+            normalize(&claude_path).contains(".claude/projects/forked-session.jsonl"),
             "Claude path should be under .claude/projects: {}",
             claude_path.display()
         );
@@ -1091,7 +1093,7 @@ mod tests {
             .compute_session_path(&workspace, &AgentType::Codex)
             .expect("Should compute Codex path");
         assert!(
-            codex_path.to_string_lossy().contains(".codex/sessions/forked.rollout.jsonl"),
+            normalize(&codex_path).contains(".codex/sessions/forked.rollout.jsonl"),
             "Codex path should be under .codex/sessions: {}",
             codex_path.display()
         );
@@ -1101,9 +1103,7 @@ mod tests {
             .compute_session_path(&workspace, &AgentType::Goose)
             .expect("Should compute Goose path");
         assert!(
-            goose_path
-                .to_string_lossy()
-                .contains(".local/share/goose/sessions/forked.jsonl"),
+            normalize(&goose_path).contains(".local/share/goose/sessions/forked.jsonl"),
             "Goose path should be under .local/share/goose: {}",
             goose_path.display()
         );
@@ -1113,9 +1113,7 @@ mod tests {
             .compute_session_path(&workspace, &AgentType::OpenCode)
             .expect("Should compute OpenCode path");
         assert!(
-            opencode_path
-                .to_string_lossy()
-                .contains(".local/share/opencode/sessions/forked.json"),
+            normalize(&opencode_path).contains(".local/share/opencode/sessions/forked.json"),
             "OpenCode path should be under .local/share/opencode: {}",
             opencode_path.display()
         );
@@ -1125,7 +1123,7 @@ mod tests {
             .compute_session_path(&workspace, &AgentType::MockAgent)
             .expect("Should compute MockAgent path");
         assert!(
-            mock_path.to_string_lossy().contains(".mock-agent/sessions/forked.jsonl"),
+            normalize(&mock_path).contains(".mock-agent/sessions/forked.jsonl"),
             "MockAgent path should be under .mock-agent/sessions: {}",
             mock_path.display()
         );
@@ -1135,7 +1133,7 @@ mod tests {
             .compute_session_path(&workspace, &AgentType::Unknown("custom-agent".to_string()))
             .expect("Should compute Unknown agent path");
         assert!(
-            unknown_path.to_string_lossy().contains(".custom-agent/sessions/forked.jsonl"),
+            normalize(&unknown_path).contains(".custom-agent/sessions/forked.jsonl"),
             "Unknown agent path should use agent name: {}",
             unknown_path.display()
         );

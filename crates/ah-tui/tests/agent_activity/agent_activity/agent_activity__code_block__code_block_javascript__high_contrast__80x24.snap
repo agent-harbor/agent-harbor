@@ -15,10 +15,9 @@ expression: snapshot
 ║   │ ╰─────────╯                                          ╰───┴───┴───────╯ │   ║
 ║   │ The JavaScript implementation:                                         │   ║
 ║   │                                                                        │   ║
-║   │ ```javascript                                                          │   ║
-║   │ const add = (a, b) => a + b;                                           │   ║
-║   │ console.log(add(2, 3)); // 5                                           │   ║
-║   │ ```                                                                    │   ║
+║   │   javascript                                               ❐           │   ║
+║   │   const add = (a, b) => a + b;                                         │   ║
+║   │   console.log(add(2, 3)); // 5                                         │   ║
 ║   │                                                                        │   ║
 ║   │ Using arrow function syntax.                                           │   ║
 ║   ╰────────────────────────────────────────────────────────────────────────╯   ║
@@ -26,5 +25,6 @@ expression: snapshot
 ║                                                                                ║
 ║                                                                                ║
 ║                                                                                ║
-║  F1 Dashboard   Alt+↑↓ Select Card   Ctrl+↑↓ Fork  Target: main   Context: 45% ║
+║                                                                                ║
+║  Alt+↑↓ Select Card   Ctrl+↑↓ Fork                 Target: main   Context: 45% ║
 ╚════════════════════════════════════════════════════════════════════════════════╝

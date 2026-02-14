@@ -8,6 +8,7 @@
 
 pub mod config;
 pub mod error;
+pub mod platform;
 pub mod types;
 
 // Re-export key types for convenience
@@ -2177,7 +2178,9 @@ mod tests {
                     assert_eq!(content, "small content");
 
                     // Close the file descriptor
-                    unsafe { libc::close(fd) };
+                    // Convert i64 from platform-agnostic core back to i32 for Unix libc syscalls
+                    let raw_fd = fd as libc::c_int;
+                    unsafe { libc::close(raw_fd) };
                 }
                 Err(e) => panic!("fd_open should succeed for small file: {}", e),
             }
@@ -2375,7 +2378,9 @@ mod tests {
                         "File should be copied to backstore for write"
                     );
                     // Close the file descriptor
-                    unsafe { libc::close(fd) };
+                    // Convert i64 from platform-agnostic core back to i32 for Unix libc syscalls
+                    let raw_fd = fd as libc::c_int;
+                    unsafe { libc::close(raw_fd) };
                 }
                 Err(e) => panic!("fd_open should succeed for write operations: {}", e),
             }
@@ -2441,16 +2446,18 @@ mod tests {
             .expect("fd_open with O_CREAT should succeed");
 
         // Write initial content
+        // Convert i64 from platform-agnostic core back to i32 for Unix libc syscalls
+        let raw_fd = fd as libc::c_int;
         let initial_content = b"original content that should be truncated";
         let bytes_written = unsafe {
             libc::write(
-                fd,
+                raw_fd,
                 initial_content.as_ptr() as *const _,
                 initial_content.len(),
             )
         };
         assert_eq!(bytes_written as usize, initial_content.len());
-        unsafe { libc::close(fd) };
+        unsafe { libc::close(raw_fd) };
 
         // Verify initial content was written
         let content = std::fs::read(&upper_file).unwrap();
@@ -2467,11 +2474,13 @@ mod tests {
             .expect("fd_open with truncate should succeed");
 
         // Write new content
+        // Convert i64 from platform-agnostic core back to i32 for Unix libc syscalls
+        let raw_fd = fd as libc::c_int;
         let new_content = b"new short";
         let bytes_written =
-            unsafe { libc::write(fd, new_content.as_ptr() as *const _, new_content.len()) };
+            unsafe { libc::write(raw_fd, new_content.as_ptr() as *const _, new_content.len()) };
         assert_eq!(bytes_written as usize, new_content.len());
-        unsafe { libc::close(fd) };
+        unsafe { libc::close(raw_fd) };
 
         // Verify the file was truncated and contains only new content
         let content = std::fs::read(&upper_file).unwrap();
@@ -2540,16 +2549,18 @@ mod tests {
             .expect("fd_open with O_CREAT should succeed");
 
         // Write initial content
+        // Convert i64 from platform-agnostic core back to i32 for Unix libc syscalls
+        let raw_fd = fd as libc::c_int;
         let initial_content = b"initial";
         let bytes_written = unsafe {
             libc::write(
-                fd,
+                raw_fd,
                 initial_content.as_ptr() as *const _,
                 initial_content.len(),
             )
         };
         assert_eq!(bytes_written as usize, initial_content.len());
-        unsafe { libc::close(fd) };
+        unsafe { libc::close(raw_fd) };
 
         // Verify initial content was written
         let content = std::fs::read(&upper_file).unwrap();
@@ -2566,16 +2577,18 @@ mod tests {
             .expect("fd_open with append should succeed");
 
         // Write appended content
+        // Convert i64 from platform-agnostic core back to i32 for Unix libc syscalls
+        let raw_fd = fd as libc::c_int;
         let append_content = b"_appended";
         let bytes_written = unsafe {
             libc::write(
-                fd,
+                raw_fd,
                 append_content.as_ptr() as *const _,
                 append_content.len(),
             )
         };
         assert_eq!(bytes_written as usize, append_content.len());
-        unsafe { libc::close(fd) };
+        unsafe { libc::close(raw_fd) };
 
         // Verify the file contains both initial and appended content
         let content = std::fs::read(&upper_file).unwrap();
@@ -2662,11 +2675,13 @@ mod tests {
         );
 
         // Write to the file
+        // Convert i64 from platform-agnostic core back to i32 for Unix libc syscalls
+        let raw_fd = fd as libc::c_int;
         let new_content = b"modified in upper";
         unsafe {
-            libc::lseek(fd, 0, libc::SEEK_SET);
-            libc::write(fd, new_content.as_ptr() as *const _, new_content.len());
-            libc::close(fd);
+            libc::lseek(raw_fd, 0, libc::SEEK_SET);
+            libc::write(raw_fd, new_content.as_ptr() as *const _, new_content.len());
+            libc::close(raw_fd);
         }
 
         // Verify upper layer was modified
@@ -2742,10 +2757,13 @@ mod tests {
             .expect("fd_open with O_CREAT should create new file");
 
         // Write content
+        // Convert i64 from platform-agnostic core back to i32 for Unix libc syscalls
+        let raw_fd = fd as libc::c_int;
         let content = b"brand new file content";
-        let bytes_written = unsafe { libc::write(fd, content.as_ptr() as *const _, content.len()) };
+        let bytes_written =
+            unsafe { libc::write(raw_fd, content.as_ptr() as *const _, content.len()) };
         assert_eq!(bytes_written as usize, content.len());
-        unsafe { libc::close(fd) };
+        unsafe { libc::close(raw_fd) };
 
         // Verify file was created in backstore
         let backstore_file = backstore_dir.join("brand_new.txt");

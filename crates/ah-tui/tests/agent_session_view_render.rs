@@ -309,6 +309,7 @@ fn test_render_output_size_indicator() {
     let mut vm = support::vm_with_events("output-size-session", vec![], 4);
 
     // Manually push row with pipeline since SessionEvent doesn't support it yet
+    let now = std::time::Instant::now();
     vm.push_row(AgentActivityRow::ToolUse {
         tool_name: "cat large_file.txt".into(),
         tool_execution_id: "cat1".into(),
@@ -316,6 +317,8 @@ fn test_render_output_size_indicator() {
         completed: true,
         status: ah_domain_types::task::ToolStatus::Completed,
         pipeline: Some(pipeline),
+        start_time: now,
+        end_time: Some(now),
     });
 
     assert_snapshots_all_sizes_and_themes("agent_activity_view_output_size_indicator", &vm);
@@ -478,6 +481,7 @@ fn test_render_pipeline_success() {
 
     let mut vm = support::vm_with_events("pipeline-session", events, 4);
 
+    let now = std::time::Instant::now();
     vm.push_row(AgentActivityRow::ToolUse {
         tool_name: "cat data.txt | grep important | sort".into(),
         tool_execution_id: "pipe1".into(),
@@ -485,6 +489,8 @@ fn test_render_pipeline_success() {
         completed: true,
         status: ah_domain_types::task::ToolStatus::Completed,
         pipeline: Some(pipeline),
+        start_time: now,
+        end_time: Some(now),
     });
 
     assert_snapshots_all_sizes_and_themes("agent_activity_view_pipeline_success", &vm);
@@ -506,6 +512,7 @@ fn test_render_pipeline_partial_failure() {
 
     let mut vm = support::vm_with_events("pipeline-partial-session", vec![], 4);
 
+    let now = std::time::Instant::now();
     vm.push_row(AgentActivityRow::ToolUse {
         tool_name: "cat data.txt | grep foo | sort".into(),
         tool_execution_id: "pipe2".into(),
@@ -513,6 +520,8 @@ fn test_render_pipeline_partial_failure() {
         completed: true,
         status: ah_domain_types::task::ToolStatus::Failed,
         pipeline: Some(pipeline),
+        start_time: now,
+        end_time: Some(now),
     });
 
     assert_snapshots_all_sizes_and_themes("agent_activity_view_pipeline_partial_failure", &vm);

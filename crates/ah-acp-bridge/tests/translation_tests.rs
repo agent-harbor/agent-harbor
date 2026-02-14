@@ -137,6 +137,7 @@ fn test_sandbox_command_started_translation() {
         command: "ls -la".to_string(),
         cwd: Some(PathBuf::from("/tmp")),
         session_socket_path: Some(PathBuf::from("/tmp/socket")),
+        shell_pid: Some(1234), // Shell PID for correlation testing
         ts: Utc::now(),
     };
 
@@ -184,6 +185,7 @@ fn test_sandbox_command_started_without_optional_fields() {
         command: "pwd".to_string(),
         cwd: None,
         session_socket_path: None,
+        shell_pid: None, // No shell PID for this test case
         ts: Utc::now(),
     };
 

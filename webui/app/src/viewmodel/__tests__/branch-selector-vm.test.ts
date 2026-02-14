@@ -1119,11 +1119,8 @@ describe('Branch Selector ViewModel Tests', () => {
     });
 
     it('test_null_validation_callback: works without validation callback', () => {
-      const vm = new BranchSelectorVM(
-        createTestConfig({
-          onValidationRequest: undefined,
-        }),
-      );
+      const { onValidationRequest: _, ...configWithoutValidation } = createTestConfig();
+      const vm = new BranchSelectorVM(configWithoutValidation);
       vm.setBranches(createTestBranchList());
 
       // Should not throw
@@ -1131,11 +1128,8 @@ describe('Branch Selector ViewModel Tests', () => {
     });
 
     it('test_null_branches_callback: works without branches callback', () => {
-      const vm = new BranchSelectorVM(
-        createTestConfig({
-          onBranchesRequest: undefined,
-        }),
-      );
+      const { onBranchesRequest: _, ...configWithoutBranches } = createTestConfig();
+      const vm = new BranchSelectorVM(configWithoutBranches);
 
       // Should not throw
       expect(() => vm.setRepositoryUrl('https://github.com/org/repo.git')).not.toThrow();

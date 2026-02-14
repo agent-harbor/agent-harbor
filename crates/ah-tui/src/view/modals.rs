@@ -13,12 +13,33 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Padding, Paragraph};
 
 use super::Theme;
+use super::branch_selector::render_branch_selector;
 use super::dialogs::{
     FuzzySearchModal, render_fuzzy_modal, render_model_selection_modal_with_hit_regions,
     render_settings_dialog,
 };
+use super::repository_selector::render_repository_selector;
 use crate::view_model::agents_selector_model::FilteredOption;
 use crate::view_model::{ModalState, ViewModel};
+
+// Icons for Task Info modal fields - referenced in formatted strings, not as constants
+// Using #[allow(dead_code)] since they're embedded directly in format! macros
+#[allow(dead_code)]
+const ICON_WORKING_COPY_MODE: &str = "⚙️";
+#[allow(dead_code)]
+const ICON_FS_SNAPSHOT_MODE: &str = "💾";
+#[allow(dead_code)]
+const ICON_AGENT: &str = "🤖";
+#[allow(dead_code)]
+const ICON_MODEL: &str = "🧠";
+#[allow(dead_code)]
+const ICON_WORKING_DIR: &str = "[dir]";
+#[allow(dead_code)]
+const ICON_REPO: &str = "[repo]";
+#[allow(dead_code)]
+const ICON_WORKING_BRANCH: &str = "*";
+#[allow(dead_code)]
+const ICON_BASE_BRANCH: &str = "○";
 
 /// Render active modal dialogs
 pub fn render_modals(
@@ -33,15 +54,49 @@ pub fn render_modals(
             // No modal to render
         }
         ModalState::RepositorySearch => {
-            // Render repository search modal with mouse click support
-            if let Some(modal) = &view_model.active_modal {
-                render_fuzzy_modal_with_mouse_support(frame, modal, area, theme, hit_registry, 3);
+            // Render repository selector using the specialized view that matches the spec design
+            if let Some(repo_selector) = &view_model.repository_selector {
+                render_repository_selector(frame, repo_selector, area, theme, hit_registry);
+            } else if let Some(modal) = &view_model.active_modal {
+                // Fallback to generic fuzzy modal if repository_selector is not initialized
+                render_fuzzy_modal_with_mouse_support(
+                    frame,
+                    modal,
+                    area,
+                    theme,
+                    hit_registry,
+                    3,
+                    "Select Repository",
+                );
             }
         }
         ModalState::BranchSearch => {
-            // Render branch search modal with mouse click support
-            if let Some(modal) = &view_model.active_modal {
-                render_fuzzy_modal_with_mouse_support(frame, modal, area, theme, hit_registry, 3);
+            // Render branch selector using the specialized view that matches the spec design
+            if let Some(branch_selector) = &view_model.branch_selector {
+                render_branch_selector(frame, branch_selector, area, theme, hit_registry);
+            } else if let Some(modal) = &view_model.active_modal {
+                // Fallback to generic fuzzy modal if branch_selector is not initialized
+                render_fuzzy_modal_with_mouse_support(
+                    frame,
+                    modal,
+                    area,
+                    theme,
+                    hit_registry,
+                    3,
+                    "Select Branch",
+                );
+            }
+        }
+        ModalState::BranchCreation => {
+            // Render branch creation dialog
+            if let Some(branch_creation) = &view_model.branch_creation {
+                super::branch_creation::render_branch_creation_dialog(
+                    frame,
+                    branch_creation,
+                    area,
+                    theme,
+                    hit_registry,
+                );
             }
         }
         ModalState::ModelSearch => {
@@ -135,17 +190,98 @@ pub fn render_modals(
     }
 }
 
-/// Render a read-only task info modal with scrollable content
+/// Render a read-only task info modal with structured field groups
 fn render_task_info_modal(
     frame: &mut Frame,
     modal: &crate::view_model::ModalViewModel,
     area: Rect,
     theme: &Theme,
-    _hit_registry: &mut crate::view::HitTestRegistry<crate::view_model::MouseAction>,
+    hit_registry: &mut crate::view::HitTestRegistry<crate::view_model::MouseAction>,
 ) {
-    // Calculate modal dimensions
-    let modal_width = 70.min(area.width.saturating_sub(4));
-    let modal_height = 18.min(area.height.saturating_sub(4));
+    // Parse the filtered_options to extract field values
+    let mut working_copy_mode = String::new();
+    let mut fs_snapshot_mode = String::new();
+    let mut agent = String::new();
+    let mut model = String::new();
+    let mut working_dir = String::new();
+    let mut repo = String::new();
+    let mut working_branch = String::new();
+    let mut base_branch = String::new();
+
+    let mut lines_iter = modal.filtered_options.iter();
+    let mut has_agent_model = false;
+
+    // Parse the structured lines
+    while let Some(option) = lines_iter.next() {
+        if let FilteredOption::Option { text, .. } = option {
+            if text.starts_with("⚙️") {
+                // Working Copy Mode label line
+                if let Some(FilteredOption::Option {
+                    text: value_text, ..
+                }) = lines_iter.next()
+                {
+                    // Format: \tValue1<spaces>\tValue2
+                    // Skip leading tab and split by remaining tabs
+                    let trimmed = value_text.trim_start_matches('\t');
+                    if let Some(second_tab_pos) = trimmed.find('\t') {
+                        working_copy_mode = trimmed[..second_tab_pos].trim().to_string();
+                        fs_snapshot_mode = trimmed[second_tab_pos + 1..].trim().to_string();
+                    }
+                }
+            } else if text.starts_with('🤖') {
+                has_agent_model = true;
+                // Agent label line
+                if let Some(FilteredOption::Option {
+                    text: value_text, ..
+                }) = lines_iter.next()
+                {
+                    // Format: \tValue1<spaces>\tValue2
+                    let trimmed = value_text.trim_start_matches('\t');
+                    if let Some(second_tab_pos) = trimmed.find('\t') {
+                        agent = trimmed[..second_tab_pos].trim().to_string();
+                        model = trimmed[second_tab_pos + 1..].trim().to_string();
+                    }
+                }
+            } else if text.starts_with('📁') {
+                // Working Directory label
+                if let Some(FilteredOption::Option {
+                    text: value_text, ..
+                }) = lines_iter.next()
+                {
+                    working_dir = value_text.trim_start_matches('\t').to_string();
+                }
+            } else if text.starts_with('📦') {
+                // Repo label
+                if let Some(FilteredOption::Option {
+                    text: value_text, ..
+                }) = lines_iter.next()
+                {
+                    repo = value_text.trim_start_matches('\t').to_string();
+                }
+            } else if text.starts_with('🛠') {
+                // Working Branch label
+                if let Some(FilteredOption::Option {
+                    text: value_text, ..
+                }) = lines_iter.next()
+                {
+                    working_branch = value_text.trim_start_matches('\t').to_string();
+                }
+            } else if text.starts_with('*') && text.contains("Base Branch") {
+                // Base Branch label
+                if let Some(FilteredOption::Option {
+                    text: value_text, ..
+                }) = lines_iter.next()
+                {
+                    // Remove {ESC_HINT} placeholder if present
+                    base_branch = value_text.trim_start_matches('\t').replace("{ESC_HINT}", "");
+                }
+            }
+        }
+    }
+
+    // Modal dimensions - increased height to accommodate wrapping and spacing
+    let modal_width = 78.min(area.width.saturating_sub(4));
+    let modal_height = 26.min(area.height.saturating_sub(4));
 
     let modal_area = Rect {
         x: (area.width.saturating_sub(modal_width)) / 2,
@@ -162,117 +298,286 @@ fn render_task_info_modal(
     frame.render_widget(Clear, shadow_area);
     frame.render_widget(shadow, shadow_area);
 
-    // Main modal block with Charm-style title similar to advanced settings
-    let title_line = Line::from(vec![
-        Span::raw("┤").fg(theme.primary),
-        Span::raw(format!(" {} ", modal.title))
-            .style(Style::default().fg(theme.text).add_modifier(Modifier::BOLD)),
-        Span::raw("├").fg(theme.primary),
-    ]);
+    // Main modal block with centered title
+    let title_line = Line::from(vec![Span::styled(
+        "Task Information",
+        Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
+    )]);
 
     let modal_block = Block::default()
         .title(title_line)
-        .title_alignment(Alignment::Left)
+        .title_alignment(Alignment::Center)
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(theme.border_focused))
-        .padding(Padding::new(1, 1, 1, 1))
+        .padding(Padding::new(3, 3, 1, 1))
         .style(Style::default().bg(theme.surface));
 
     frame.render_widget(Clear, modal_area);
     let inner_area = modal_block.inner(modal_area);
     frame.render_widget(modal_block, modal_area);
 
-    // Split into scrollable content and a fixed hint line at the bottom,
-    // mirroring the advanced launch options modal layout.
-    let main_chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Min(0),    // Content area
-            Constraint::Length(1), // Hint line
-        ])
-        .split(inner_area);
+    let mut current_y = inner_area.y;
 
-    let content_area = main_chunks[0];
-    let hint_area = main_chunks[1];
+    // Helper closure for rendering a section with icon, label, and indented value
+    // Supports line wrapping for long values
+    let render_section = |frame: &mut Frame, y: &mut u16, icon: &str, label: &str, value: &str| {
+        // Label line with icon
+        let label_line = Line::from(vec![
+            Span::styled(format!("{} ", icon), Style::default().fg(theme.muted)),
+            Span::styled(label, Style::default().fg(theme.text)),
+        ]);
+        frame.render_widget(
+            Paragraph::new(label_line),
+            Rect {
+                x: inner_area.x,
+                y: *y,
+                width: inner_area.width,
+                height: 1,
+            },
+        );
+        *y += 1;
 
-    // Render scrollable lines from filtered_options with a viewport that
-    // keeps earlier rows visible as you move down, only scrolling once
-    // the selection would move past the bottom of the content area.
-    let max_lines = content_area.height as usize;
-    if max_lines == 0 {
-        return;
-    }
+        // Value line(s) (indented with 3 spaces) - wrap long values to multiple lines
+        let indent = "   ";
+        let available_width = inner_area.width.saturating_sub(indent.len() as u16) as usize;
 
-    let total_items = modal.filtered_options.len();
-    if total_items == 0 {
-        return;
-    }
+        if available_width == 0 || value.is_empty() {
+            // No space or empty value - render single line
+            let value_line = Line::from(vec![Span::styled(
+                format!("{}{}", indent, value),
+                Style::default().fg(theme.muted),
+            )]);
+            frame.render_widget(
+                Paragraph::new(value_line),
+                Rect {
+                    x: inner_area.x,
+                    y: *y,
+                    width: inner_area.width,
+                    height: 1,
+                },
+            );
+            *y += 2; // Add blank line after section
+        } else {
+            // Split value into chunks that fit the available width
+            let mut remaining = value;
+            while !remaining.is_empty() {
+                let chunk_len = remaining.len().min(available_width);
+                let chunk = &remaining[..chunk_len];
+                remaining = &remaining[chunk_len..];
 
-    let selected = modal.selected_index.min(total_items.saturating_sub(1));
+                let line_text = format!("{}{}", indent, chunk);
 
-    // If everything fits or the selection is within the initial
-    // viewport, pin the viewport to the top. Only once the selection
-    // would move past the bottom edge do we scroll.
-    let start_index = if total_items <= max_lines || selected < max_lines {
-        0
-    } else {
-        selected + 1 - max_lines
+                let value_line = Line::from(vec![Span::styled(
+                    line_text,
+                    Style::default().fg(theme.muted),
+                )]);
+                frame.render_widget(
+                    Paragraph::new(value_line),
+                    Rect {
+                        x: inner_area.x,
+                        y: *y,
+                        width: inner_area.width,
+                        height: 1,
+                    },
+                );
+                *y += 1;
+            }
+            *y += 1; // Add blank line after section
+        }
     };
 
-    let visible = modal
-        .filtered_options
-        .iter()
-        .enumerate()
-        .skip(start_index)
-        .take(max_lines)
-        .collect::<Vec<_>>();
+    // First line: Working Copy Mode and FS Snapshot Mode side by side
+    let half_width = inner_area.width / 2;
 
-    for (row, (global_idx, option)) in visible.iter().enumerate() {
-        if let FilteredOption::Option { text, .. } = option {
-            let is_selected = *global_idx == modal.selected_index;
-            let style = if is_selected {
-                Style::default().fg(theme.bg).bg(theme.primary).add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(theme.text)
-            };
+    // Working Copy Mode (left side)
+    let wcm_label = Line::from(vec![
+        Span::styled("⚙️ ", Style::default().fg(theme.muted)),
+        Span::styled("Working Copy Mode:", Style::default().fg(theme.text)),
+    ]);
+    frame.render_widget(
+        Paragraph::new(wcm_label),
+        Rect {
+            x: inner_area.x,
+            y: current_y,
+            width: half_width,
+            height: 1,
+        },
+    );
 
-            let line = Line::from(Span::styled(text.clone(), style));
-            let rect = Rect {
-                x: content_area.x,
-                y: content_area.y + row as u16,
-                width: content_area.width,
+    // FS Snapshot Mode (right side)
+    let fsm_label = Line::from(vec![
+        Span::styled("💾 ", Style::default().fg(theme.muted)),
+        Span::styled("FS Snapshot Mode:", Style::default().fg(theme.text)),
+    ]);
+    frame.render_widget(
+        Paragraph::new(fsm_label),
+        Rect {
+            x: inner_area.x + half_width,
+            y: current_y,
+            width: half_width,
+            height: 1,
+        },
+    );
+    current_y += 1;
+
+    // Values on second line side by side
+    let wcm_value = Line::from(vec![Span::styled(
+        format!("   {}", working_copy_mode),
+        Style::default().fg(theme.muted),
+    )]);
+    frame.render_widget(
+        Paragraph::new(wcm_value),
+        Rect {
+            x: inner_area.x,
+            y: current_y,
+            width: half_width,
+            height: 1,
+        },
+    );
+
+    let fsm_value = Line::from(vec![Span::styled(
+        format!("   {}", fs_snapshot_mode),
+        Style::default().fg(theme.muted),
+    )]);
+    frame.render_widget(
+        Paragraph::new(fsm_value),
+        Rect {
+            x: inner_area.x + half_width,
+            y: current_y,
+            width: half_width,
+            height: 1,
+        },
+    );
+    current_y += 2; // Blank line after
+
+    // Agent and Model (if available) side by side
+    if has_agent_model {
+        // Agent (left side)
+        let agent_label = Line::from(vec![
+            Span::styled("🤖 ", Style::default().fg(theme.muted)),
+            Span::styled("Agent:", Style::default().fg(theme.text)),
+        ]);
+        frame.render_widget(
+            Paragraph::new(agent_label),
+            Rect {
+                x: inner_area.x,
+                y: current_y,
+                width: half_width,
                 height: 1,
-            };
-            frame.render_widget(Paragraph::new(line), rect);
-        }
+            },
+        );
+
+        // Model (right side)
+        let model_label = Line::from(vec![
+            Span::styled("🧠 ", Style::default().fg(theme.muted)),
+            Span::styled("Model:", Style::default().fg(theme.text)),
+        ]);
+        frame.render_widget(
+            Paragraph::new(model_label),
+            Rect {
+                x: inner_area.x + half_width,
+                y: current_y,
+                width: half_width,
+                height: 1,
+            },
+        );
+        current_y += 1;
+
+        // Values on next line side by side
+        let agent_value = Line::from(vec![Span::styled(
+            format!("   {}", agent),
+            Style::default().fg(theme.muted),
+        )]);
+        frame.render_widget(
+            Paragraph::new(agent_value),
+            Rect {
+                x: inner_area.x,
+                y: current_y,
+                width: half_width,
+                height: 1,
+            },
+        );
+
+        let model_value = Line::from(vec![Span::styled(
+            format!("   {}", model),
+            Style::default().fg(theme.muted),
+        )]);
+        frame.render_widget(
+            Paragraph::new(model_value),
+            Rect {
+                x: inner_area.x + half_width,
+                y: current_y,
+                width: half_width,
+                height: 1,
+            },
+        );
+        current_y += 2; // Blank line after
     }
 
-    // Render a dedicated hint bar at the bottom with styled key labels.
-    let spans = vec![
-        Span::styled(
-            "↑/↓",
-            Style::default().fg(theme.primary).add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(" scroll ", Style::default().fg(theme.text)),
-        Span::styled("• ", Style::default().fg(theme.muted)),
+    // Working Directory
+    render_section(
+        frame,
+        &mut current_y,
+        "📁",
+        "Working Directory:",
+        &working_dir,
+    );
+
+    // Repo
+    render_section(frame, &mut current_y, "📦", "Repo:", &repo);
+
+    // Working Branch
+    render_section(
+        frame,
+        &mut current_y,
+        "🛠️",
+        "Working Branch:",
+        &working_branch,
+    );
+
+    // Base Branch
+    render_section(frame, &mut current_y, "*", "Base Branch:", &base_branch);
+
+    // Hint bar at the bottom (fixed position) - make "Esc" clickable
+    let hint_y = inner_area.y + inner_area.height.saturating_sub(1);
+    let hint_spans = vec![
+        // Close modal
         Span::styled(
             "Esc",
             Style::default().fg(theme.primary).add_modifier(Modifier::BOLD),
         ),
-        Span::styled(" close ", Style::default().fg(theme.text)),
-        Span::styled("• ", Style::default().fg(theme.muted)),
+        Span::styled(" close  ", Style::default().fg(theme.text)),
+        // Copy working directory shortcut
         Span::styled(
-            "'c'",
+            "c",
             Style::default().fg(theme.primary).add_modifier(Modifier::BOLD),
         ),
-        Span::styled(" copy Working Dir", Style::default().fg(theme.text)),
+        Span::styled(" copy working dir", Style::default().fg(theme.text)),
     ];
 
-    let hint_line = Line::from(spans);
+    let hint_line = Line::from(hint_spans);
+    let hint_rect = Rect {
+        x: inner_area.x,
+        y: hint_y,
+        width: inner_area.width,
+        height: 1,
+    };
     frame.render_widget(
         Paragraph::new(hint_line).alignment(Alignment::Left),
-        hint_area,
+        hint_rect,
+    );
+
+    // Register "Esc" button as clickable (first 3 characters)
+    let esc_button_rect = Rect {
+        x: inner_area.x,
+        y: hint_y,
+        width: 3, // "Esc" length
+        height: 1,
+    };
+    hit_registry.register(
+        esc_button_rect,
+        crate::view_model::MouseAction::ModalCancelChanges,
     );
 }
 
@@ -284,14 +589,22 @@ fn render_fuzzy_modal_with_mouse_support(
     theme: &Theme,
     hit_registry: &mut crate::view::HitTestRegistry<crate::view_model::MouseAction>,
     input_height: u16,
+    title: &str,
 ) {
-    // Calculate modal dimensions
-    let modal_width = 60.min(area.width - 4);
-    let modal_height = 15.min(area.height - 4);
+    // Calculate modal dimensions - larger for better visibility
+    // Width: 80% of screen, min 50, max 100 columns
+    let modal_width = ((area.width as f32 * 0.8) as u16).clamp(50, 100).min(area.width - 4);
+    // Height: 70% of screen, min 15, max 30 rows
+    let modal_height = ((area.height as f32 * 0.7) as u16).clamp(15, 30).min(area.height - 4);
+
+    // Position modal slightly below center to align with agent selection modal
+    // The offset pushes it down by ~15% of screen height for visual consistency
+    let vertical_offset = (area.height as f32 * 0.08) as u16;
+    let modal_y = ((area.height - modal_height) / 2).saturating_add(vertical_offset);
 
     let modal_area = Rect {
         x: (area.width - modal_width) / 2,
-        y: (area.height - modal_height) / 2,
+        y: modal_y.min(area.height.saturating_sub(modal_height + 1)),
         width: modal_width,
         height: modal_height,
     };
@@ -304,10 +617,12 @@ fn render_fuzzy_modal_with_mouse_support(
     frame.render_widget(Clear, shadow_area);
     frame.render_widget(shadow, shadow_area);
 
-    // Main modal with Charm styling
+    // Main modal with Charm styling - use provided title
+    let title_with_spaces = format!(" {} ", title);
     let title_line = Line::from(vec![
         Span::raw("┤").fg(theme.primary),
-        Span::raw(" Select ").style(Style::default().fg(theme.text).add_modifier(Modifier::BOLD)),
+        Span::raw(title_with_spaces)
+            .style(Style::default().fg(theme.text).add_modifier(Modifier::BOLD)),
         Span::raw("├").fg(theme.primary),
     ]);
 
@@ -374,7 +689,9 @@ fn render_fuzzy_modal_with_mouse_support(
 
         match option {
             FilteredOption::Option { text, .. } => {
-                let line = Line::from(vec![Span::styled(text.clone(), style)]);
+                // Add padding for better alignment
+                let padded_text = format!("  {}", text);
+                let line = Line::from(vec![Span::styled(padded_text, style)]);
                 let rect = Rect {
                     x: options_area.x,
                     y,

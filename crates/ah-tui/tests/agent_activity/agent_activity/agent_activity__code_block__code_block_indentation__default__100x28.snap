@@ -15,14 +15,13 @@ expression: snapshot
 ║   │ ╰─────────╯                                                              ╰───┴───┴───────╯ │   ║
 ║   │ Nested code:                                                                               │   ║
 ║   │                                                                                            │   ║
-║   │ ```rust                                                                                    │   ║
-║   │ fn outer() {                                                                               │   ║
-║   │     fn inner() {                                                                           │   ║
-║   │         println!("deeply nested");                                                         │   ║
-║   │     }                                                                                      │   ║
-║   │     inner();                                                                               │   ║
-║   │ }                                                                                          │   ║
-║   │ ```                                                                                        │   ║
+║   │   rust                                               ❐                                     │   ║
+║   │   fn outer() {                                                                             │   ║
+║   │       fn inner() {                                                                         │   ║
+║   │           println!("deeply nested");                                                       │   ║
+║   │       }                                                                                    │   ║
+║   │       inner();                                                                             │   ║
+║   │   }                                                                                        │   ║
 ║   │                                                                                            │   ║
 ║   │ Preserves indentation.                                                                     │   ║
 ║   ╰────────────────────────────────────────────────────────────────────────────────────────────╯   ║
@@ -30,5 +29,6 @@ expression: snapshot
 ║                                                                                                    ║
 ║                                                                                                    ║
 ║                                                                                                    ║
-║  F1 Dashboard   Alt+↑↓ Select Card   Ctrl+↑↓ Fork                      Target: main   Context: 45% ║
+║                                                                                                    ║
+║  Alt+↑↓ Select Card   Ctrl+↑↓ Fork                                     Target: main   Context: 45% ║
 ╚════════════════════════════════════════════════════════════════════════════════════════════════════╝

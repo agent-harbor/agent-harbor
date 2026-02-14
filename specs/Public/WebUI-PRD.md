@@ -251,11 +251,23 @@ Clicking on any task card navigates to a task-specific details page (route-linke
         - **Activity Card Types**:
           - **THOUGHT Card**: "THOUGHT" label header, markdown-rendered agent thoughts, neutral border
           - **RAN Card (Tool Execution)**: "RAN" + command name header, colored by exit status (green for success, red for failure), command line with `$` prefix, truncated/expandable output, output size indicator (bytes/tokens count)
+            - **Pipeline Display**: For multi-stage pipelines (e.g., `cat file | grep pattern | head -10`), show each stage with individual status indicators
+            - **Per-Stage Status**: Green checkmark for success, red X for failure, gray dash for skipped (pipe broken)
+            - **Output Metrics**: Display bytes/lines/tokens for each stage and total output
+            - **Stderr Differentiation**: Show stderr output with distinct styling (e.g., red prefix or separate section)
+            - **Exit Code Display**: Show exit code prominently when non-zero (e.g., "exit 1" badge)
           - **EDITED Card (File Modifications)**: "EDITED" label in green, list of modified files with git-style summary (+A -D), click file to scroll to diff in right panel
-          - **READ Card**: "READ" label header, filenames with line ranges, subtle informational style
+          - **READ Card**: "READ" label header, filenames with line ranges (e.g., "lines 50-100"), subtle informational style
           - **DELETED Card**: "DELETED" label header, deleted filenames with removal summary, red accent
           - **TASK COMPLETED Card**: "TASK COMPLETED" label, summary of accomplishments with markdown and code blocks, prominent success accent
           - **User Instructions Card (YOU WROTE)**: "YOU WROTE" or user name in collaborative mode, user's input message, primary accent color, optimistic state spinner while awaiting server confirmation
+            - **Optimistic Display**: Card appears immediately when user submits, with spinner until server confirmation
+            - **Confirmed State**: Spinner replaced with checkmark once server acknowledges the message
+          - **PLAN Card (Todo List)**: "PLAN" label header, displays agent's current task plan
+            - **Entry List**: Numbered or bulleted list of planned tasks
+            - **Status Indicators**: Pending (○), In Progress (●), Completed (✓) for each entry
+            - **Priority Display**: High priority items may have visual emphasis
+            - **Update Mode**: When `is_update=true`, shows as incremental update rather than full replacement
         - **Hero Card (Active State)**: The currently executing action displayed prominently
           - **Position**: Chronologically in timeline; docks to bottom when scrolled out of view
           - **Style**: Bold border, accent color, prominent
@@ -282,6 +294,11 @@ Clicking on any task card navigates to a task-specific details page (route-linke
         - **Position**: Below the Hero Card, or movable for forking
         - **Components**: Text area for instructions, Agents selector (inherited from task, can override), Send button, Options button
         - **Forking behavior**: Dragging/positioning the card between events sets the fork point; events below fork point become "dimmed" (discarded timeline)
+        - **CONTEXT indicator displayed within the instructions card**: Displays context window usage metrics
+          - **Visual Progress**: Circular progress indicator showing percentage used
+          - **Token Breakdown**: Shows input tokens, output tokens, and total used vs limit
+          - **Warning States**: Yellow at 60-80% usage, red at 80%+ usage
+          - **Hover Detail**: Tooltip with full breakdown and cost estimates
       - **Chat box** (bottom 20% of panel): Chat box for sending agent instructions/prompts
         - **Context Window Indicator** (upper right corner): Advanced token usage tracking
           - **Visual Indicator**: Circular progress indicator with percentage display
@@ -622,9 +639,39 @@ Active task cards display the **most recent 3 activity rows** in a fixed-height 
    - Behavior: Scrolls existing rows up, appears as new bottom row
    - Example: `{sessionId: "...", file_path: "src/main.rs", lines_added: 5, lines_removed: 2, ts: "..."}`
 
-6. **Status Update** (`status` property):
+6. **File Read Event** (`file_path` + optional `start_line`/`end_line` properties):
+   - Format: `"Read: {file_path}"` or `"Read: {file_path} (lines {start}-{end})"`
+   - Behavior: Scrolls existing rows up, appears as new bottom row
+   - Example: `{sessionId: "...", file_path: "src/main.rs", start_line: 50, end_line: 100, ts: "..."}`
+
+7. **Status Update** (`status` property):
    - Updates card header status (not shown in activity rows)
    - Example: `{sessionId: "...", status: "running", ts: "..."}`
+
+8. **User Input Event** (`content` + `input_type` properties):
+   - Format: `"YOU: {content}"` or `"{user_name}: {content}"`
+   - Behavior: Scrolls existing rows up, appears as new bottom row with primary accent
+   - Example: `{sessionId: "...", content: "Please add error handling", input_type: "text", user_name: "Alice", ts: "..."}`
+
+9. **Plan Update Event** (`entries` + `is_update` properties):
+   - Format: `"Plan: {n} items"` or compact list of entries
+   - Behavior: Scrolls existing rows up, shows plan status with entry count
+   - Example: `{sessionId: "...", entries: [{content: "Implement login", status: "in_progress"}, ...], is_update: true, ts: "..."}`
+
+10. **Turn Complete Event** (`stop_reason` + `input_tokens` + `output_tokens` properties):
+    - Emitted when the LLM finishes responding to a prompt
+    - `stop_reason`: Why the LLM stopped generating (e.g., "end_turn", "tool_use", "max_tokens")
+    - `input_tokens`, `output_tokens`: Token counts from the LLM API response for this turn
+    - Format: `"Turn complete: {stop_reason} ({input_tokens}/{output_tokens} tokens)"`
+    - Behavior: Updates turn metrics tracking, optionally shows as status indicator
+    - Example: `{sessionId: "...", stop_reason: "end_turn", input_tokens: 1200, output_tokens: 450, ts: "..."}`
+
+11. **Tool Result with Pipeline Details** (`exit_code` + `output_metrics` + `pipeline_stages` properties):
+    - Enhanced tool result event with detailed execution metrics
+    - `exit_code`: Primary exit code (0 for success, non-zero for failure)
+    - `output_metrics`: `{bytes, lines, tokens, stderr_bytes}` - detailed output size tracking
+    - `pipeline_stages`: Array of `{command, exit_code, output_bytes, skipped}` for multi-stage pipelines
+    - Example: `{sessionId: "...", tool_name: "Bash", exit_code: 0, output_metrics: {bytes: 1024, lines: 50, tokens: 200, stderr_bytes: 0}, pipeline_stages: [{command: "cat file.txt", exit_code: 0, output_bytes: 500, skipped: false}, {command: "grep pattern", exit_code: 0, output_bytes: 1024, skipped: false}], ts: "..."}`
 
 **Visual Behavior Example:**
 

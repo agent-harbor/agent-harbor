@@ -44,6 +44,7 @@
 use ah_core::observed_events::AgentType;
 use ah_recorder::{LineIndex, TerminalState};
 
+use super::text_utils::strip_ansi_codes;
 use super::{AgentOutputMatcher, find_indicator_line_default};
 
 /// Unicode symbols used by Claude Code in terminal output.
@@ -153,6 +154,82 @@ impl ClaudeCodeOutputMatcher {
             || trimmed.starts_with(symbols::SUCCESS)
             || trimmed.starts_with(symbols::FAILURE)
     }
+
+    /// Check if a line is an agent message (starts with activity indicator ⏺).
+    ///
+    /// In Claude Code, agent messages are preceded by the activity indicator (⏺).
+    /// This distinguishes them from:
+    /// - Tool invocations (✦)
+    /// - Success indicators (✓)
+    /// - Failure indicators (✗)
+    /// - Tool output (indented text)
+    ///
+    /// # Arguments
+    ///
+    /// * `line` - The line content to check
+    ///
+    /// # Returns
+    ///
+    /// `true` if this is an agent message, `false` otherwise.
+    pub fn is_activity_message(line: &str) -> bool {
+        let clean = strip_ansi_codes(line);
+        let trimmed = clean.trim();
+        trimmed.starts_with(symbols::ACTIVITY)
+    }
+
+    /// Extract message content from an activity line.
+    ///
+    /// Removes the activity indicator (⏺) and any ANSI codes to get clean text.
+    ///
+    /// # Arguments
+    ///
+    /// * `line` - The line content to parse
+    ///
+    /// # Returns
+    ///
+    /// The message content without the activity indicator, or `None` if not an activity line.
+    pub fn extract_activity_content(line: &str) -> Option<String> {
+        let clean = strip_ansi_codes(line);
+        let trimmed = clean.trim();
+
+        if !trimmed.starts_with(symbols::ACTIVITY) {
+            return None;
+        }
+
+        // Skip the activity symbol and any following whitespace
+        let after_symbol = trimmed[symbols::ACTIVITY.len_utf8()..].trim_start();
+        if after_symbol.is_empty() {
+            // Activity indicator with no content (just a visual marker)
+            return None;
+        }
+
+        Some(after_symbol.to_string())
+    }
+
+    /// Check if a line appears to be tool output (indented content).
+    ///
+    /// Claude Code typically indents tool output with 2+ spaces. This helps
+    /// distinguish tool output from agent messages.
+    ///
+    /// # Arguments
+    ///
+    /// * `line` - The line content to check
+    ///
+    /// # Returns
+    ///
+    /// `true` if this appears to be tool output, `false` otherwise.
+    pub fn is_indented_output(line: &str) -> bool {
+        let clean = strip_ansi_codes(line);
+
+        // Empty lines are not tool output
+        if clean.trim().is_empty() {
+            return false;
+        }
+
+        // Check if line starts with at least 2 spaces
+        let leading_spaces = clean.chars().take_while(|c| *c == ' ').count();
+        leading_spaces >= 2
+    }
 }
 
 impl AgentOutputMatcher for ClaudeCodeOutputMatcher {
@@ -178,6 +255,80 @@ impl AgentOutputMatcher for ClaudeCodeOutputMatcher {
         snapshot_line: LineIndex,
     ) -> LineIndex {
         find_indicator_line_default(terminal, snapshot_line, self.max_search_lines)
+    }
+
+    fn is_agent_message(&self, line_content: &str) -> bool {
+        // Strip ANSI codes for clean analysis
+        let clean = strip_ansi_codes(line_content);
+        let trimmed = clean.trim();
+
+        // Empty lines are not messages
+        if trimmed.is_empty() {
+            return false;
+        }
+
+        // Activity indicator (⏺) marks agent messages
+        if trimmed.starts_with(symbols::ACTIVITY) {
+            // Make sure there's actual content after the indicator
+            let after_symbol = trimmed[symbols::ACTIVITY.len_utf8()..].trim();
+            return !after_symbol.is_empty();
+        }
+
+        // Tool-related lines are NOT agent messages
+        if trimmed.starts_with(symbols::TOOL_START) {
+            return false;
+        }
+        if trimmed.starts_with(symbols::SUCCESS) {
+            return false;
+        }
+        if trimmed.starts_with(symbols::FAILURE) {
+            return false;
+        }
+
+        // Indented lines (tool output) are NOT agent messages
+        if Self::is_indented_output(line_content) {
+            return false;
+        }
+
+        // Plain text without any prefix could be a continuation of an agent message
+        // but we're conservative here - only ⏺ prefixed lines are definite messages
+        false
+    }
+
+    fn extract_message_content(&self, line_content: &str) -> Option<String> {
+        if !self.is_agent_message(line_content) {
+            return None;
+        }
+
+        Self::extract_activity_content(line_content)
+    }
+
+    fn is_tool_output(&self, line_content: &str) -> bool {
+        let clean = strip_ansi_codes(line_content);
+        let trimmed = clean.trim();
+
+        // Empty lines are not tool output
+        if trimmed.is_empty() {
+            return false;
+        }
+
+        // Success/failure indicators are tool completion, not output
+        if trimmed.starts_with(symbols::SUCCESS) || trimmed.starts_with(symbols::FAILURE) {
+            return false;
+        }
+
+        // Tool start is not output
+        if trimmed.starts_with(symbols::TOOL_START) {
+            return false;
+        }
+
+        // Activity messages are not tool output
+        if trimmed.starts_with(symbols::ACTIVITY) {
+            return false;
+        }
+
+        // Indented content is typically tool output
+        Self::is_indented_output(line_content)
     }
 }
 
@@ -342,5 +493,177 @@ mod tests {
     fn test_claude_code_output_matcher_agent_type() {
         let matcher = ClaudeCodeOutputMatcher::new();
         assert_eq!(matcher.agent_type(), AgentType::ClaudeCode);
+    }
+
+    // ========================================================================
+    // Agent Message Detection Tests
+    // ========================================================================
+
+    /// Verifies agent message detection with activity indicator.
+    #[test]
+    fn test_claude_code_is_agent_message() {
+        let matcher = ClaudeCodeOutputMatcher::new();
+
+        // Activity messages should be detected
+        assert!(matcher.is_agent_message("⏺ I'll create the file for you."));
+        assert!(matcher.is_agent_message("⏺ Let me search for that function."));
+        assert!(matcher.is_agent_message("  ⏺ With leading whitespace"));
+
+        // Tool lines should NOT be detected as messages
+        assert!(!matcher.is_agent_message("✦ Write(file.txt)"));
+        assert!(!matcher.is_agent_message("✓ Created file.txt"));
+        assert!(!matcher.is_agent_message("✗ Error occurred"));
+
+        // Empty and whitespace lines should NOT be messages
+        assert!(!matcher.is_agent_message(""));
+        assert!(!matcher.is_agent_message("   "));
+
+        // Indented tool output should NOT be messages
+        assert!(!matcher.is_agent_message("  Creating file..."));
+        assert!(!matcher.is_agent_message("    File content here"));
+
+        // Activity indicator with no content is NOT a message
+        assert!(!matcher.is_agent_message("⏺ "));
+        assert!(!matcher.is_agent_message("⏺"));
+    }
+
+    /// Verifies agent message detection with ANSI codes.
+    #[test]
+    fn test_claude_code_is_agent_message_with_ansi() {
+        let matcher = ClaudeCodeOutputMatcher::new();
+
+        // Activity message with color codes
+        assert!(matcher.is_agent_message("\x1b[34m⏺\x1b[0m I'll help you"));
+
+        // Tool line with color codes should NOT be a message
+        assert!(!matcher.is_agent_message("\x1b[33m✦\x1b[0m Write(file.txt)"));
+    }
+
+    /// Verifies message content extraction.
+    #[test]
+    fn test_claude_code_extract_message_content() {
+        let matcher = ClaudeCodeOutputMatcher::new();
+
+        // Basic extraction
+        assert_eq!(
+            matcher.extract_message_content("⏺ I'll create the file for you."),
+            Some("I'll create the file for you.".to_string())
+        );
+
+        // With ANSI codes
+        assert_eq!(
+            matcher.extract_message_content("\x1b[34m⏺\x1b[0m Hello world"),
+            Some("Hello world".to_string())
+        );
+
+        // Non-message lines should return None
+        assert_eq!(matcher.extract_message_content("✦ Write(file.txt)"), None);
+        assert_eq!(matcher.extract_message_content("  Tool output"), None);
+        assert_eq!(matcher.extract_message_content(""), None);
+    }
+
+    /// Verifies tool output detection.
+    #[test]
+    fn test_claude_code_is_tool_output() {
+        let matcher = ClaudeCodeOutputMatcher::new();
+
+        // Indented lines are tool output
+        assert!(matcher.is_tool_output("  Creating file..."));
+        assert!(matcher.is_tool_output("    File content here"));
+        assert!(matcher.is_tool_output("   Output with 3 spaces"));
+
+        // Non-indented lines are NOT tool output
+        assert!(!matcher.is_tool_output("⏺ Agent message"));
+        assert!(!matcher.is_tool_output("✦ Tool invocation"));
+        assert!(!matcher.is_tool_output("✓ Success"));
+        assert!(!matcher.is_tool_output("✗ Failure"));
+
+        // Empty lines are NOT tool output
+        assert!(!matcher.is_tool_output(""));
+        assert!(!matcher.is_tool_output("   ")); // whitespace-only is not tool output
+    }
+
+    /// Verifies activity message detection helper.
+    #[test]
+    fn test_claude_code_is_activity_message() {
+        assert!(ClaudeCodeOutputMatcher::is_activity_message("⏺ Processing"));
+        assert!(ClaudeCodeOutputMatcher::is_activity_message(
+            "  ⏺ With indent"
+        ));
+
+        // With ANSI
+        assert!(ClaudeCodeOutputMatcher::is_activity_message(
+            "\x1b[34m⏺\x1b[0m Colored"
+        ));
+
+        // Not activity messages
+        assert!(!ClaudeCodeOutputMatcher::is_activity_message("✦ Tool"));
+        assert!(!ClaudeCodeOutputMatcher::is_activity_message("Plain text"));
+    }
+
+    /// Verifies activity content extraction helper.
+    #[test]
+    fn test_claude_code_extract_activity_content() {
+        assert_eq!(
+            ClaudeCodeOutputMatcher::extract_activity_content("⏺ Hello world"),
+            Some("Hello world".to_string())
+        );
+
+        // With leading whitespace
+        assert_eq!(
+            ClaudeCodeOutputMatcher::extract_activity_content("  ⏺ Indented"),
+            Some("Indented".to_string())
+        );
+
+        // Empty content
+        assert_eq!(
+            ClaudeCodeOutputMatcher::extract_activity_content("⏺ "),
+            None
+        );
+        assert_eq!(ClaudeCodeOutputMatcher::extract_activity_content("⏺"), None);
+
+        // Not an activity line
+        assert_eq!(
+            ClaudeCodeOutputMatcher::extract_activity_content("Not activity"),
+            None
+        );
+    }
+
+    /// Verifies indented output detection helper.
+    #[test]
+    fn test_claude_code_is_indented_output() {
+        // 2+ spaces counts as indented
+        assert!(ClaudeCodeOutputMatcher::is_indented_output("  Two spaces"));
+        assert!(ClaudeCodeOutputMatcher::is_indented_output(
+            "    Four spaces"
+        ));
+
+        // Less than 2 spaces is NOT indented
+        assert!(!ClaudeCodeOutputMatcher::is_indented_output(" One space"));
+        assert!(!ClaudeCodeOutputMatcher::is_indented_output("No spaces"));
+
+        // Empty or whitespace-only is NOT indented output
+        assert!(!ClaudeCodeOutputMatcher::is_indented_output(""));
+        assert!(!ClaudeCodeOutputMatcher::is_indented_output("  "));
+    }
+
+    /// Test message detection with unicode content.
+    #[test]
+    fn test_claude_code_message_detection_unicode() {
+        let matcher = ClaudeCodeOutputMatcher::new();
+
+        // Unicode in message content
+        assert!(matcher.is_agent_message("⏺ Creating file: \u{4e2d}\u{6587}.txt"));
+        assert_eq!(
+            matcher.extract_message_content("⏺ Creating file: \u{4e2d}\u{6587}.txt"),
+            Some("Creating file: \u{4e2d}\u{6587}.txt".to_string())
+        );
+
+        // Emoji in message
+        assert!(matcher.is_agent_message("⏺ Done! \u{2728}"));
+        assert_eq!(
+            matcher.extract_message_content("⏺ Done! \u{2728}"),
+            Some("Done! \u{2728}".to_string())
+        );
     }
 }

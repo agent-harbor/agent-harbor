@@ -95,7 +95,6 @@ describe('M6: SSR Content Validation', () => {
     prompt: 'Implement user authentication with OAuth2',
     status: 'running',
     createdAt: '2025-01-26T10:00:00Z',
-    updatedAt: '2025-01-26T10:05:00Z',
     vcs: {
       repo_url: 'https://github.com/test/repo.git',
       branch: 'main',
@@ -104,6 +103,8 @@ describe('M6: SSR Content Validation', () => {
       type: 'claude-sonnet-4-5',
       version: '1.0.0',
     },
+    runtime: { type: 'local' },
+    links: { self: '', events: '', logs: '' },
     recent_events: [
       { type: 'thinking', thought: 'Analyzing authentication requirements' },
       { type: 'tool_execution', tool_name: 'Read', tool_output: 'src/auth.ts' },
@@ -118,14 +119,13 @@ describe('M6: SSR Content Validation', () => {
     createdAt: '2025-01-26T09:00:00Z',
     updatedAt: '2025-01-26T09:30:00Z',
     repo: {
+      mode: 'git',
       url: 'https://github.com/test/repo.git',
       branch: 'feature/dark-mode',
     },
-    agent: {
-      type: 'claude-opus-4-5',
-      version: '2.0.0',
-    },
-    saveStatus: 'saved',
+    agents: [{ type: 'claude-opus-4-5', version: '2.0.0', instances: 1 }],
+    runtime: { type: 'local' },
+    delivery: { mode: 'branch' },
     ...overrides,
   });
 
@@ -350,7 +350,7 @@ describe('M6: SSR Content Validation', () => {
       const sessions = [createSession({ id: 'session-1' }), createSession({ id: 'session-2' })];
 
       // Test with 'none' focus state
-      setupMocks({ sessions, selectedSessionId: undefined });
+      setupMocks({ sessions });
 
       render(() => (
         <TaskFeed initialSessions={createSessionsResponse(sessions)} initialDrafts={[]} />

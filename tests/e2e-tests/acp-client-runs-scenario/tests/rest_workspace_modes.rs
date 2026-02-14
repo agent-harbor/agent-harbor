@@ -54,6 +54,7 @@
 
 use acp_client_runs_scenario::RestTaskHarnessBuilder;
 use anyhow::{Context, Result};
+use ci_skip_tracker::skip;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -101,6 +102,13 @@ fn init_git_repo(path: &Path) -> Result<()> {
         .current_dir(path)
         .output()
         .context("Failed to configure git name")?;
+
+    // Disable GPG signing to avoid failures when global config has commit.gpgsign=true
+    Command::new("git")
+        .args(["config", "commit.gpgsign", "false"])
+        .current_dir(path)
+        .output()
+        .context("Failed to disable GPG signing")?;
 
     // Create initial commit
     std::fs::write(path.join("README.md"), "# Test Repository\n")?;
@@ -465,8 +473,7 @@ async fn test_workspace_overlay() -> Result<()> {
     init_tracing();
 
     if !is_overlayfs_available() {
-        info!("SKIP: OverlayFS not available on this system");
-        return Ok(());
+        skip!("OverlayFS not available on this system");
     }
 
     let temp_dir = TempDir::new()?;
@@ -565,8 +572,7 @@ async fn test_workspace_zfs_snapshot() -> Result<()> {
     init_tracing();
 
     if !is_zfs_available() {
-        info!("SKIP: ZFS not available on this system");
-        return Ok(());
+        skip!("ZFS not available on this system");
     }
 
     let pool = zfs_test_pool();
@@ -576,8 +582,7 @@ async fn test_workspace_zfs_snapshot() -> Result<()> {
     let pool_check = Command::new("zfs").args(["list", "-H", &pool]).output()?;
 
     if !pool_check.status.success() {
-        info!("SKIP: ZFS test pool '{}' not found", pool);
-        return Ok(());
+        skip!(&format!("ZFS test pool '{}' not found", pool));
     }
 
     // Create test dataset
@@ -591,11 +596,10 @@ async fn test_workspace_zfs_snapshot() -> Result<()> {
     let create_result = Command::new("zfs").args(["create", &dataset]).output()?;
 
     if !create_result.status.success() {
-        info!(
-            "SKIP: Could not create test dataset: {}",
+        skip!(&format!(
+            "Could not create test dataset: {}",
             String::from_utf8_lossy(&create_result.stderr)
-        );
-        return Ok(());
+        ));
     }
 
     // Get mount point
@@ -681,8 +685,7 @@ async fn test_workspace_btrfs_snapshot() -> Result<()> {
         .map(|o| o.status.success())
         .unwrap_or(false)
     {
-        info!("SKIP: btrfs command not available");
-        return Ok(());
+        skip!("btrfs command not available");
     }
 
     // Check if there's a Btrfs path available for testing
@@ -692,17 +695,15 @@ async fn test_workspace_btrfs_snapshot() -> Result<()> {
         Some(path) => PathBuf::from(path),
         None => {
             // Try to find a Btrfs mount
-            info!("SKIP: No Btrfs test path configured (set AH_TEST_BTRFS_PATH)");
-            return Ok(());
+            skip!("No Btrfs test path configured (set AH_TEST_BTRFS_PATH)");
         }
     };
 
     if !is_btrfs_path(&btrfs_base) {
-        info!(
-            "SKIP: {} is not on a Btrfs filesystem",
+        skip!(&format!(
+            "{} is not on a Btrfs filesystem",
             btrfs_base.display()
-        );
-        return Ok(());
+        ));
     }
 
     info!("Using Btrfs path: {:?}", btrfs_base);
@@ -722,11 +723,10 @@ async fn test_workspace_btrfs_snapshot() -> Result<()> {
         .output()?;
 
     if !create_result.status.success() {
-        info!(
-            "SKIP: Could not create Btrfs subvolume: {}",
+        skip!(&format!(
+            "Could not create Btrfs subvolume: {}",
             String::from_utf8_lossy(&create_result.stderr)
-        );
-        return Ok(());
+        ));
     }
 
     // Create content in subvolume
@@ -792,8 +792,7 @@ async fn test_workspace_sandbox_firejail() -> Result<()> {
     init_tracing();
 
     if !is_firejail_available() {
-        info!("SKIP: firejail not installed");
-        return Ok(());
+        skip!("firejail not installed");
     }
 
     let temp_dir = TempDir::new()?;
@@ -870,8 +869,7 @@ async fn test_workspace_sandbox_bubblewrap() -> Result<()> {
     init_tracing();
 
     if !is_bubblewrap_available() {
-        info!("SKIP: bubblewrap (bwrap) not installed");
-        return Ok(());
+        skip!("bubblewrap (bwrap) not installed");
     }
 
     let temp_dir = TempDir::new()?;
@@ -945,8 +943,7 @@ async fn test_workspace_devcontainer() -> Result<()> {
     init_tracing();
 
     if !is_container_runtime_available() {
-        info!("SKIP: No container runtime (Docker/Podman) available");
-        return Ok(());
+        skip!("No container runtime (Docker/Podman) available");
     }
 
     let temp_dir = TempDir::new()?;

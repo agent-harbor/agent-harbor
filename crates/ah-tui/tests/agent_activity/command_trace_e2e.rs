@@ -1004,6 +1004,7 @@ fn test_pipeline_partial_failure() {
     let mut vm = vm_with_events("pipeline-partial-fail", events, 6);
 
     // Manually push a ToolUse row with pipeline metadata
+    let now = std::time::Instant::now();
     vm.push_row(AgentActivityRow::ToolUse {
         tool_name: "cat file.txt | grep nonexistent".into(),
         tool_execution_id: "exec-pipeline-partial".into(),
@@ -1011,6 +1012,8 @@ fn test_pipeline_partial_failure() {
         completed: true,
         status: ToolStatus::Failed,
         pipeline: Some(pipeline.clone()),
+        start_time: now,
+        end_time: Some(now),
     });
 
     // Verify pipeline metadata
@@ -1050,6 +1053,7 @@ fn test_pipeline_first_fails_rest_skipped() {
 
     let mut vm = vm_with_events("pipeline-first-fail", events, 6);
 
+    let now = std::time::Instant::now();
     vm.push_row(AgentActivityRow::ToolUse {
         tool_name: "cat missing.txt | sort | uniq".into(),
         tool_execution_id: "exec-pipeline-first-fail".into(),
@@ -1057,6 +1061,8 @@ fn test_pipeline_first_fails_rest_skipped() {
         completed: true,
         status: ToolStatus::Failed,
         pipeline: Some(pipeline.clone()),
+        start_time: now,
+        end_time: Some(now),
     });
 
     // Verify pipeline segment states
@@ -1089,6 +1095,7 @@ fn test_pipeline_all_succeed() {
 
     let mut vm = vm_with_events("pipeline-all-succeed", events, 6);
 
+    let now = std::time::Instant::now();
     vm.push_row(AgentActivityRow::ToolUse {
         tool_name: "cat server.log | grep ERROR | wc -l".into(),
         tool_execution_id: "exec-pipeline-success".into(),
@@ -1096,6 +1103,8 @@ fn test_pipeline_all_succeed() {
         completed: true,
         status: ToolStatus::Completed,
         pipeline: Some(pipeline.clone()),
+        start_time: now,
+        end_time: Some(now),
     });
 
     // Verify all segments succeeded
@@ -1193,10 +1202,21 @@ fn test_long_running_command_status() {
         "Running indicator should be visible for long-running command"
     );
 
-    // Verify elapsed time format (00:45 pattern for running)
-    let elapsed_time = find_text(&buffer, "00:45");
+    // Verify elapsed time format (MM:SS pattern for running)
+    // Note: Since we use real wall-clock time for elapsed display, the test runs
+    // nearly instantly so we expect "00:00" or a very small elapsed time.
+    // We use a regex pattern to match any MM:SS format.
+    let has_elapsed_time = (0..buffer.area().height).any(|y| {
+        let mut line = String::new();
+        for x in 0..buffer.area().width {
+            let symbol = buffer.cell((x, y)).unwrap().symbol();
+            line.push(symbol.chars().next().unwrap_or(' '));
+        }
+        // Match patterns like "00:00", "00:01", etc. (MM:SS format)
+        line.contains("00:0") || line.contains("00:1") || line.contains(":00")
+    });
     assert!(
-        elapsed_time.is_some(),
+        has_elapsed_time,
         "Elapsed time should be displayed for running command"
     );
 }

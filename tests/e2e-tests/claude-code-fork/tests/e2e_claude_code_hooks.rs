@@ -244,6 +244,7 @@ impl FsSnapshotProvider for SnapshotTrackingProvider {
             score: 100,
             supports_cow_overlay: true,
             notes: vec!["Snapshot tracking provider for testing".to_string()],
+            metadata: HashMap::new(),
         }
     }
 

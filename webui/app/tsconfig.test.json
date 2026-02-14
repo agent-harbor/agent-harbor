@@ -1,0 +1,46 @@
+{
+  "compilerOptions": {
+    "target": "ESNext",
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "allowSyntheticDefaultImports": true,
+    "esModuleInterop": true,
+    "jsx": "preserve",
+    "jsxImportSource": "solid-js",
+    "allowJs": true,
+    "noEmit": true,
+    "strict": true,
+    "noUncheckedIndexedAccess": true,
+    "exactOptionalPropertyTypes": true,
+    "noImplicitOverride": true,
+    "noPropertyAccessFromIndexSignature": true,
+    "useUnknownInCatchVariables": true,
+    "skipLibCheck": true,
+    "types": [
+      "vite-plugin-solid-svg/types",
+      "vite/client",
+      "vinxi/types/client",
+      "@types/node",
+      "@testing-library/jest-dom/vitest"
+    ],
+    "isolatedModules": true,
+    "paths": {
+      "~/*": ["./src/*"],
+      "@agent-harbor/rest-client": ["../../js-libs/rest-client/src/index.ts"]
+    }
+  },
+  "include": [
+    "src/**/*.test.ts",
+    "src/**/*.test.tsx",
+    "src/**/*.spec.ts",
+    "src/**/*.spec.tsx",
+    "src/test/**/*",
+    "src/**/__tests__/**/*"
+  ],
+  "exclude": [
+    "dist/**",
+    ".vinxi/**",
+    "storybook-static/**",
+    "node_modules/**"
+  ]
+}

@@ -3,18 +3,61 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-import { For, Show } from 'solid-js';
+import { For, Show, createMemo } from 'solid-js';
+import type { Session } from '../../../lib/api.js';
+import type { SessionsResponse } from '../../../lib/server-data.js';
 
 import { SessionCard } from './SessionCard';
 import { useDrafts } from '../../../contexts/DraftContext';
 import { useSession } from '../../../contexts/SessionContext';
 
-export const TaskFeedSessionsSection = () => {
+interface TaskFeedSessionsSectionProps {
+  /** Initial sessions for SSR rendering - bypasses context for immediate availability */
+  initialSessions?: SessionsResponse | undefined;
+}
+
+export const TaskFeedSessionsSection = (props: TaskFeedSessionsSectionProps) => {
   const { drafts } = useDrafts();
-  const { filteredSessions, sessionsData } = useSession();
+  const {
+    filteredSessions: contextFilteredSessions,
+    sessionsData: contextSessionsData,
+    statusFilter,
+  } = useSession();
 
   const draftsCount = () => drafts().length;
-  const sessionsInfo = () => sessionsData();
+
+  // During SSR, use initialSessions prop directly if available.
+  // This avoids the reactive signal update timing issue where the context
+  // memos are evaluated before setInitialSessions() is called.
+  const filteredSessions = createMemo<Session[]>(() => {
+    // Prefer prop sessions for SSR (they're available synchronously)
+    const propSessions = props.initialSessions?.items ?? [];
+    const contextSessions = contextFilteredSessions();
+
+    // Use prop sessions if available and context is empty
+    // This handles the SSR case where context hasn't been updated yet
+    if (propSessions.length > 0 && contextSessions.length === 0) {
+      const filter = statusFilter();
+      if (!filter) {
+        return propSessions;
+      }
+      return propSessions.filter(session => session.status === filter);
+    }
+
+    // Otherwise use context (client-side with reactive updates)
+    return contextSessions;
+  });
+
+  const sessionsInfo = createMemo<SessionsResponse>(() => {
+    const propData = props.initialSessions;
+    const contextData = contextSessionsData();
+
+    // Use prop data if available and context is empty
+    if (propData && propData.items.length > 0 && (contextData.items?.length ?? 0) === 0) {
+      return propData;
+    }
+    return contextData;
+  });
 
   return (
     <>

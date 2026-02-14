@@ -22,9 +22,29 @@ pub use dyld_insert_libraries::{
     HookGuard, disable_hooks, enable_hooks, hooks_allowed, with_reentrancy,
 };
 
+#[cfg(windows)]
+pub mod detours_windows;
+
+#[cfg(windows)]
+pub use detours_windows::{HookGuard, disable_hooks, enable_hooks, hooks_allowed, with_reentrancy};
+
 // Auto-propagation module for automatic shim injection into child processes
+#[cfg(any(target_env = "gnu", any(target_os = "macos", target_os = "ios")))]
 pub mod auto_propagation;
+#[cfg(any(target_env = "gnu", any(target_os = "macos", target_os = "ios")))]
 pub use auto_propagation::{disable_auto_propagation, enable_auto_propagation};
+#[cfg(windows)]
+pub mod auto_propagation_windows;
+#[cfg(windows)]
+pub use auto_propagation_windows::{
+    disable_auto_propagation, enable_auto_propagation, libraries_to_inject,
+};
+#[cfg(not(any(target_env = "gnu", any(target_os = "macos", target_os = "ios"))))]
+#[cfg(not(windows))]
+pub fn enable_auto_propagation() {}
+#[cfg(not(any(target_env = "gnu", any(target_os = "macos", target_os = "ios"))))]
+#[cfg(not(windows))]
+pub fn disable_auto_propagation() {}
 
 // SIP binary rewriting module for macOS
 // Rewrites paths like /bin/bash to sandbox-tools equivalents when available
@@ -36,4 +56,5 @@ pub mod sip_rewrite;
 // `propagation-hooks-env-control` feature gates runtime environment variable
 // checks for deployments that need to disable propagation dynamically.
 #[cfg(feature = "propagation-hooks")]
+#[cfg(any(target_env = "gnu", any(target_os = "macos", target_os = "ios")))]
 mod propagation_hooks;

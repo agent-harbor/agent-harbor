@@ -26,8 +26,6 @@ jobs:
 
     steps:
       - uses: actions/checkout@v5
-        with:
-          submodules: 'recursive'
 
       - name: Setup Nix
         uses: metacraft-labs/nixos-modules/.github/setup-nix@main
@@ -93,8 +91,6 @@ jobs:
         run: sudo true
 
       - uses: actions/checkout@v5
-        with:
-          submodules: 'recursive'
 
       - name: Setup Nix
         uses: metacraft-labs/nixos-modules/.github/setup-nix@main

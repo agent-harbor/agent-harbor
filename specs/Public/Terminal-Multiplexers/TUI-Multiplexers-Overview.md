@@ -115,6 +115,18 @@ Scope includes classic multiplexers and terminal apps with comparable capabiliti
   - Vim (terminal buffers) / Neovim
   - Emacs (vterm/ansi-term/shell)
 
+Future candidates (not committed yet):
+
+- Tabby (Windows/macOS/Linux):
+  - Promising because Tabby documents an internal plugin API surface (`tabby-core`, `tabby-terminal`) with tab/session concepts.
+  - Risk: this appears primarily as an in-process extension API rather than a stable external CLI contract for cross-process pane/tab orchestration.
+  - Before committing to backend work, confirm a stable automation boundary we can rely on from `ah-mux` without shipping a custom Tabby plugin as a hard dependency.
+  - References: [Tabby developer docs](https://docs.tabby.sh/community/development), [Tabby API package docs](https://tabby.sh/api/modules/tabby_core.html)
+- Warp (Windows/macOS/Linux):
+  - Promising because Warp documents split panes and launch configurations (including YAML with windows/tabs/panes/commands), plus a URI scheme for opening windows/tabs/launch configs.
+  - Risk: available docs emphasize UX actions and launch config workflows; we still need to validate whether Warp exposes enough low-level programmatic control to match the `Multiplexer` trait semantics (targeted split/focus/list/send operations) without brittle UI automation.
+  - References: [Warp launch configurations](https://docs.warp.dev/knowledge-and-collaboration/launch-configurations), [Warp URI scheme](https://docs.warp.dev/developer-tools/uri-scheme), [Warp panes](https://docs.warp.dev/terminal/panes)
+
 Each individual doc should answer all template questions and provide copy‑pasteable commands for:
 
 - Creating a new tab with a split layout suited for an agent coding session (as per TUI PRD).

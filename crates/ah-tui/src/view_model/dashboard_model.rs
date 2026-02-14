@@ -89,6 +89,10 @@ use tokio::sync::oneshot;
 use tracing::{debug, error, trace};
 use uuid;
 
+/// Type alias for repository data returned from async loading:
+/// A tuple of (repository names, path-to-id mapping).
+type RepositoryLoadResult = (Vec<String>, std::collections::HashMap<String, String>);
+
 const ESC_CONFIRMATION_MESSAGE: &str = "Press Esc again to quit";
 const AUTO_SAVE_DEBOUNCE: Duration = Duration::from_millis(500);
 
@@ -154,6 +158,9 @@ static DRAFT_BUTTON_NAVIGATION_MODE: InputMinorMode = InputMinorMode::new(&[
 
 // Minor mode for general dashboard navigation (global navigation between cards and UI elements)
 static DASHBOARD_NAVIGATION_MODE: InputMinorMode = InputMinorMode::new(&[
+    // Global shortcuts
+    KeyboardOperation::OpenRepositorySwitcher,
+    KeyboardOperation::OpenBranchSwitcher,
     KeyboardOperation::MoveToNextLine,
     KeyboardOperation::MoveToPreviousLine,
     KeyboardOperation::MoveToNextField,
@@ -1365,6 +1372,7 @@ impl ViewModel {
                         timestamp: chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string(),
                         activity: vec![],
                         delivery_status: vec![],
+                        working_dir: None, // Will be set when workspace is prepared
                     };
 
                     // Create and add a task card for this agent instance
@@ -1526,10 +1534,24 @@ impl ViewModel {
 
                         // Launch synchronously (await) to ensure each task gets its own tab
                         match task_manager_clone.launch_task(agent_params).await {
-                            ah_core::task_manager::TaskLaunchResult::Success { session_ids } => {
+                            ah_core::task_manager::TaskLaunchResult::Success {
+                                session_ids,
+                                working_dirs,
+                            } => {
                                 debug!("Agent task launched successfully: {:?}", session_ids);
                                 // Each launch should return exactly one session_id since we're launching one agent
                                 if let Some(session_id) = session_ids.first() {
+                                    // Set the working directory on the task card immediately
+                                    if let Some(working_dir) = working_dirs.first() {
+                                        if let Ok(mut task_card) = task_card_arc.lock() {
+                                            task_card.task.working_dir = Some(working_dir.clone());
+                                            debug!(
+                                                "Set working directory for task {}: {:?}",
+                                                session_id, working_dir
+                                            );
+                                        }
+                                    }
+
                                     let task_manager_for_session = Arc::clone(&task_manager_clone);
                                     let task_card_for_session = Arc::clone(&task_card_arc);
                                     let settings_for_session = settings_clone.clone();
@@ -1681,6 +1703,7 @@ impl ViewModel {
                     branch: card_branch,
                     selected_agents: card_agents_for_draft, // Keep the same user-selected models
                     created_at: chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+                    repository_id: None, // Will be set when a repository is selected from catalog
                 };
                 let mut new_card = create_draft_card_from_task(
                     empty_draft_task,
@@ -1718,16 +1741,32 @@ impl ViewModel {
                     // Apply selected repository to the current draft card
                     if let DashboardFocusState::DraftTask(idx) = self.focus_element {
                         if let Some(card) = self.draft_cards.get_mut(idx) {
+                            // Look up the repository ID from our mapping
+                            card.repository_id =
+                                self.repository_path_to_id.get(&selected_option).cloned();
                             card.repository = selected_option;
+                            // Clear the missing flag since user just selected a valid repo
+                            card.repository_catalog_missing = false;
                             card.focus_element = CardFocusElement::TaskDescription;
                         }
                     }
                 }
                 ModalState::BranchSearch => {
                     // Apply selected branch to the current draft card
+                    // Phase 4.5.7: Also update branch metadata (icon, state, ahead/behind)
                     if let DashboardFocusState::DraftTask(idx) = self.focus_element {
                         if let Some(card) = self.draft_cards.get_mut(idx) {
                             card.branch = selected_option;
+
+                            // Reset branch metadata to defaults when selecting a new branch
+                            // Note: dashboard_model doesn't have the specialized branch_selector,
+                            // so we can't copy detailed metadata here. The full agents_selector_model
+                            // implementation has access to the branch_selector for metadata.
+                            card.branch_icon = crate::view_model::BranchIcon::default();
+                            card.branch_state = crate::view_model::BranchState::default();
+                            card.branch_ahead_behind = None;
+                            card.branch_missing = false;
+
                             card.focus_element = CardFocusElement::TaskDescription;
                         }
                     }
@@ -1877,6 +1916,7 @@ impl ViewModel {
             branch,
             selected_agents: models,
             created_at: chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+            repository_id: None, // Will be set when a repository is selected from catalog
         };
 
         create_draft_card_from_task(
@@ -2181,6 +2221,8 @@ pub struct ViewModel {
 
     // Domain state - available options
     pub available_repositories: Vec<String>,
+    /// Maps repository path/name to its catalog ID for setting repository_id on draft cards
+    pub repository_path_to_id: std::collections::HashMap<String, String>,
     pub available_branches: Vec<String>,
     pub available_models: Vec<AgentChoice>,
 
@@ -2200,11 +2242,11 @@ pub struct ViewModel {
     // Background loading communication channels
     pub files_sender: Option<oneshot::Sender<Vec<String>>>,
     pub workflows_sender: Option<oneshot::Sender<Vec<String>>>,
-    pub repositories_sender: Option<oneshot::Sender<Vec<String>>>,
+    pub repositories_sender: Option<oneshot::Sender<RepositoryLoadResult>>,
     pub branches_sender: Option<oneshot::Sender<Vec<String>>>,
     pub files_receiver: Option<oneshot::Receiver<Vec<String>>>,
     pub workflows_receiver: Option<oneshot::Receiver<Vec<String>>>,
-    pub repositories_receiver: Option<oneshot::Receiver<Vec<String>>>,
+    pub repositories_receiver: Option<oneshot::Receiver<RepositoryLoadResult>>,
     pub branches_receiver: Option<oneshot::Receiver<Vec<String>>>,
     pub agents_sender: Option<oneshot::Sender<Vec<AgentChoice>>>, // For loading agents
     pub agents_receiver: Option<oneshot::Receiver<Vec<AgentChoice>>>,
@@ -2359,6 +2401,7 @@ impl ViewModel {
     ) -> Self {
         // Initialize available options (will be populated asynchronously)
         let available_repositories = vec![];
+        let repository_path_to_id = std::collections::HashMap::new();
         let available_branches = vec![];
         // Hardcoded initial models shown before async catalog load completes.
         // Must stay in sync with RemoteAgentCatalog::default_catalog() in
@@ -2527,6 +2570,7 @@ impl ViewModel {
             branch: draft_cards[0].branch.clone(),
             selected_agents: draft_cards[0].selected_agents.clone(),
             created_at: draft_cards[0].created_at.clone(),
+            repository_id: draft_cards[0].repository_id.clone(),
         };
         let active_modal = create_modal_view_model(
             ModalState::None,
@@ -2561,6 +2605,7 @@ impl ViewModel {
 
             // Domain state
             available_repositories: available_repositories.clone(),
+            repository_path_to_id: repository_path_to_id.clone(),
             available_branches: available_branches.clone(),
             available_models: available_models.clone(),
             model_display_names_cache: None,
@@ -2912,6 +2957,12 @@ impl ViewModel {
                                     KeyboardOperationResult::Handled
                                 } else {
                                     KeyboardOperationResult::NotHandled
+                                }
+                            }
+                            KeyboardOperation::OpenRepositorySwitcher => {
+                                // Global shortcut - bubble up to dashboard level
+                                KeyboardOperationResult::Bubble {
+                                    operation: KeyboardOperation::OpenRepositorySwitcher,
                                 }
                             }
                             _ => KeyboardOperationResult::NotHandled,
@@ -4767,6 +4818,18 @@ impl ViewModel {
                 }
                 false
             }
+            KeyboardOperation::OpenRepositorySwitcher => {
+                // Open the repository selector modal from any context (Ctrl+R)
+                // This is a global shortcut that works regardless of current focus
+                self.open_modal(ModalState::RepositorySearch);
+                true
+            }
+            KeyboardOperation::OpenBranchSwitcher => {
+                // Open the branch selector modal from any context (Ctrl+B)
+                // This is a global shortcut that works regardless of current focus
+                self.open_modal(ModalState::BranchSearch);
+                true
+            }
             _ => false, // Other operations not implemented yet
         }
     }
@@ -5050,10 +5113,17 @@ impl ViewModel {
             if let Some(sender) = self.repositories_sender.take() {
                 tokio::spawn(async move {
                     let repositories = repositories_enumerator.list_repositories().await;
-                    let repository_names: Vec<String> =
-                        repositories.into_iter().map(|repo| repo.name).collect();
-                    // Send the loaded repositories back via the channel
-                    let _ = sender.send(repository_names);
+                    // Build both the paths list and the path-to-id mapping
+                    // We use path (not name) because task manager requires a valid filesystem path
+                    let mut repository_paths = Vec::with_capacity(repositories.len());
+                    let mut path_to_id =
+                        std::collections::HashMap::with_capacity(repositories.len());
+                    for repo in repositories {
+                        path_to_id.insert(repo.path.clone(), repo.id.clone());
+                        repository_paths.push(repo.path);
+                    }
+                    // Send the loaded repositories and mapping back via the channel
+                    let _ = sender.send((repository_paths, path_to_id));
                 });
             }
         }
@@ -5139,8 +5209,9 @@ impl ViewModel {
 
         // Check if repositories have been loaded
         if let Some(receiver) = self.repositories_receiver.as_mut() {
-            if let Ok(repositories) = receiver.try_recv() {
+            if let Ok((repositories, path_to_id)) = receiver.try_recv() {
                 self.available_repositories = repositories;
+                self.repository_path_to_id = path_to_id;
                 self.loading_repositories = false;
                 self.repositories_receiver = None;
                 self.needs_redraw = true; // Trigger redraw to update UI
@@ -5698,11 +5769,12 @@ impl ViewModel {
         modes.push(&minor_modes::STANDARD_NAVIGATION_MODE);
 
         match (self.focus_element, self.modal_state) {
-            // Modal contexts
+            // Modal contexts - no footer hints shown
             (_, ModalState::RepositorySearch)
             | (_, ModalState::BranchSearch)
             | (_, ModalState::ModelSearch)
-            | (_, ModalState::Settings) => {
+            | (_, ModalState::Settings)
+            | (_, ModalState::LaunchOptions) => {
                 modes.push(&minor_modes::SELECTION_PROMINENT_MODE);
             }
 
@@ -5786,12 +5858,15 @@ impl ViewModel {
                 branch: card.branch.clone(),
                 selected_agents: card.selected_agents.clone(),
                 created_at: card.created_at.clone(),
+                repository_id: card.repository_id.clone(),
             }),
             self.settings.activity_rows(),
             self.word_wrap_enabled,
             self.show_autocomplete_border,
         );
         self.exit_confirmation_armed = false;
+        self.update_footer();
+        self.needs_redraw = true;
     }
 
     /// Open a read-only task info modal for the given existing task index.
@@ -5806,61 +5881,65 @@ impl ViewModel {
             Err(_) => return false,
         };
 
-        // Prepare user-facing values with sensible fallbacks so that the
-        // modal always shows the full info list, even when some fields are
-        // missing for older tasks.
-        let working_dir_value = card.info.working_dir.as_deref().unwrap_or("<not available>");
-        let workspace_value = card.info.project_workspace.as_deref().unwrap_or("<not available>");
-        let target_branch_value = card.info.target_branch.as_deref().unwrap_or("<not available>");
-        let source_branch_value = card.info.source_branch.as_deref().unwrap_or("<not available>");
+        // Prepare user-facing values with sensible fallbacks
         let working_copy_mode_value =
             card.info.working_copy_mode.as_deref().unwrap_or("<not available>");
         let fs_snapshot_mode_value =
             card.info.fs_snapshot_mode.as_deref().unwrap_or("<not available>");
+        let agent_value = card.info.agent.as_deref();
+        let model_value = card.info.model.as_deref();
+        // Use actual task working_dir if available, otherwise fall back to card.info.working_dir
+        let working_dir_raw = card
+            .task
+            .working_dir
+            .as_ref()
+            .and_then(|p| p.to_str())
+            .or(card.info.working_dir.as_deref())
+            .unwrap_or("<not available>");
+        // Replace home directory with ~ for display
+        let working_dir_value = if let Ok(home) = std::env::var("HOME") {
+            working_dir_raw.replace(&home, "~")
+        } else {
+            working_dir_raw.to_string()
+        };
+        let repo_value = card.info.project_workspace.as_deref().unwrap_or("<not available>");
+        // Use task ID for Working Branch (the unique branch created for this task)
+        let working_branch_value = &card.id;
+        let base_branch_value = card.info.source_branch.as_deref().unwrap_or("<not available>");
 
         let mut lines: Vec<String> = Vec::new();
 
-        // Use a two-column layout where field labels are padded to keep
-        // the value column aligned, mirroring the main ViewModel's
-        // TaskInfo presentation.
-        const TASK_INFO_LABEL_WIDTH: usize = 18;
+        // Group 1: Sandbox Configuration (two-column: labels on top, values below)
+        lines.push("⚙️ Working Copy Mode:              💾 FS Snapshot Mode:".to_string());
+        lines.push(format!(
+            "\t{:<35}\t{}",
+            working_copy_mode_value, fs_snapshot_mode_value
+        ));
 
-        lines.push(format!(
-            "{:<width$}: {}",
-            "Working Dir",
-            working_dir_value,
-            width = TASK_INFO_LABEL_WIDTH
-        ));
-        lines.push(format!(
-            "{:<width$}: {}",
-            "Project / Workspace",
-            workspace_value,
-            width = TASK_INFO_LABEL_WIDTH
-        ));
-        lines.push(format!(
-            "{:<width$}: {}",
-            "Target branch",
-            target_branch_value,
-            width = TASK_INFO_LABEL_WIDTH
-        ));
-        lines.push(format!(
-            "{:<width$}: {}",
-            "Source branch",
-            source_branch_value,
-            width = TASK_INFO_LABEL_WIDTH
-        ));
-        lines.push(format!(
-            "{:<width$}: {}",
-            "WorkingCopyMode",
-            working_copy_mode_value,
-            width = TASK_INFO_LABEL_WIDTH
-        ));
-        lines.push(format!(
-            "{:<width$}: {}",
-            "FS Snapshot mode",
-            fs_snapshot_mode_value,
-            width = TASK_INFO_LABEL_WIDTH
-        ));
+        // Group 2: Execution Configuration (two-column: labels on top, values below)
+        if agent_value.is_some() || model_value.is_some() {
+            lines.push(String::new()); // spacing
+            lines.push("🤖 Agent:                          🧠 Model:".to_string());
+            let agent_display = agent_value.unwrap_or("<not available>");
+            let model_display = model_value.unwrap_or("<not available>");
+            lines.push(format!("\t{:<35}\t{}", agent_display, model_display));
+        }
+
+        // Group 3: Working Directory (single column: label on top, value below)
+        lines.push(String::new()); // spacing
+        lines.push("📁 Working Directory:".to_string());
+        lines.push(format!("\t{}", working_dir_value));
+
+        // Group 4: Repository Information (single column: label on top, value below each)
+        lines.push(String::new()); // spacing
+        lines.push("📦 Repo:".to_string());
+        lines.push(format!("\t{}", repo_value));
+        lines.push(String::new()); // spacing
+        lines.push("🛠️ Working Branch:".to_string());
+        lines.push(format!("\t{}", working_branch_value));
+        lines.push(String::new()); // spacing
+        lines.push("🌿 Base Branch:".to_string());
+        lines.push(format!("\t{}{{ESC_HINT}}", base_branch_value));
 
         let filtered_options: Vec<FilteredOption> = lines
             .into_iter()
@@ -5873,12 +5952,11 @@ impl ViewModel {
 
         self.modal_state = ModalState::TaskInfo;
         self.active_modal = Some(ModalViewModel {
-            title: format!("Task Info - {}", card.title),
-            // Stash the raw working directory path (if any) so the
-            // TaskInfo modal can offer a one-key copy-to-clipboard
-            // action without having to re-derive it from formatted
-            // display strings.
-            input_value: card.info.working_dir.clone().unwrap_or_default(),
+            title: "Task Information".to_string(),
+            // Use the raw working directory value for copy operations so
+            // the clipboard receives the actual path instead of the
+            // display-friendly version with home replacement.
+            input_value: working_dir_raw.to_string(),
             filtered_options,
             selected_index: 0,
             modal_type: ModalType::TaskInfo,
@@ -5896,6 +5974,7 @@ impl ViewModel {
         self.settings_dialog = None;
         self.exit_confirmation_armed = false;
         self.needs_full_clear = true; // Force full terminal clear to remove modal artifacts
+        self.update_footer();
     }
 
     /// Select a repository from modal
@@ -5904,7 +5983,11 @@ impl ViewModel {
         if let DashboardFocusState::DraftTask(idx) = self.focus_element {
             if let Some(draft_card) = self.draft_cards.get_mut(idx) {
                 if draft_card.repository != repo {
+                    // Look up the repository ID from our mapping
+                    draft_card.repository_id = self.repository_path_to_id.get(&repo).cloned();
                     draft_card.repository = repo;
+                    // Clear the missing flag since user just selected a valid repo
+                    draft_card.repository_catalog_missing = false;
                     draft_card.on_content_changed();
                     update_footer_needed = true;
                 }
@@ -6084,10 +6167,25 @@ impl ViewModel {
     pub async fn load_initial_tasks(&mut self) -> Result<(), String> {
         let (draft_infos, task_executions) = self.task_manager.get_initial_tasks().await;
 
+        // Get set of known repository IDs from catalog for missing repo detection
+        let catalog_repo_ids: std::collections::HashSet<String> = self
+            .repositories_enumerator
+            .list_repositories()
+            .await
+            .into_iter()
+            .map(|repo| repo.id)
+            .collect();
+
         // Only add draft cards from TaskManager if we don't already have any draft cards
         if self.draft_cards.is_empty() {
             // Convert draft TaskInfo to draft cards with embedded tasks
             for draft_info in draft_infos {
+                // Check if repository_id references a deleted catalog entry
+                let repository_catalog_missing = draft_info
+                    .repository_id
+                    .as_ref()
+                    .is_some_and(|id| !catalog_repo_ids.contains(id));
+
                 let draft = DraftTask {
                     id: draft_info.id,
                     description: draft_info.title, // Use title as initial description
@@ -6109,8 +6207,9 @@ impl ViewModel {
                         draft_info.models.clone()
                     },
                     created_at: draft_info.created_at,
+                    repository_id: draft_info.repository_id, // Link to catalog if available
                 };
-                let draft_card = create_draft_card_from_task(
+                let mut draft_card = create_draft_card_from_task(
                     draft,
                     CardFocusElement::TaskDescription,
                     Some(self.repositories_enumerator.clone()),
@@ -6119,6 +6218,8 @@ impl ViewModel {
                     Arc::clone(&self.workspace_workflows),
                     Arc::clone(&self.workspace_terms),
                 );
+                // Set the missing flag if repository was deleted from catalog
+                draft_card.repository_catalog_missing = repository_catalog_missing;
                 self.draft_cards.push(draft_card);
             }
         }
@@ -6262,7 +6363,11 @@ impl ViewModel {
     pub fn set_draft_repository(&mut self, repo: &str, draft_id: &str) {
         if let Some(card) = self.draft_cards.iter_mut().find(|c| c.id == draft_id) {
             if card.repository != repo {
+                // Look up the repository ID from our mapping
+                card.repository_id = self.repository_path_to_id.get(repo).cloned();
                 card.repository = repo.to_string();
+                // Clear the missing flag since user just selected a valid repo
+                card.repository_catalog_missing = false;
                 card.on_content_changed();
             }
         }
@@ -6702,6 +6807,16 @@ pub fn create_draft_card_from_task(
         repositories_enumerator,
         branches_enumerator,
         autocomplete,
+        submission_state: crate::view_model::task_entry::SubmissionState::Idle,
+        is_agent_processing: false,
+        repository_id: task.repository_id, // Link to catalog if available
+        repository_catalog_missing: false, // Will be set true if catalog entry was deleted
+        // Branch enhancement metadata (Phase 4.5.7)
+        branch_icon: crate::view_model::BranchIcon::default(),
+        branch_state: crate::view_model::BranchState::default(),
+        branch_ahead_behind: None,
+        working_tree_dirty: false,
+        branch_missing: false,
     }
 }
 
@@ -6752,10 +6867,25 @@ fn create_task_card_from_execution(
     // - source_branch: task.branch
     // - target_branch / working_copy_mode / fs_snapshot_mode: filled from
     //   Settings when available by higher-level helpers.
+    // - agent / model: extracted from task.agents
+
+    // Extract agent and model info from the first agent in the task
+    let (agent_name, model_name) = task
+        .agents
+        .first()
+        .map(|agent_choice| {
+            let agent = agent_choice.agent.software.cli_arg().to_string();
+            let model = agent_choice.model.clone();
+            (Some(agent), Some(model))
+        })
+        .unwrap_or((None, None));
+
     let mut info = TaskExecutionInfoViewModel {
         working_dir: Some(task.repository.clone()),
         project_workspace: Some(task.repository.clone()),
         source_branch: Some(task.branch.clone()),
+        agent: agent_name,
+        model: model_name,
         ..Default::default()
     };
 
@@ -6827,6 +6957,7 @@ fn create_task_card_from_execution(
         estimated_output_tokens: 0,
         collapsed_winner_session_id: None,
         last_tool_use_event: None,
+        token_usage: crate::view_model::token_usage::TokenUsageVM::default(),
     }
 }
 
@@ -6901,6 +7032,16 @@ fn create_draft_card_view_models(
                 repositories_enumerator: None,
                 branches_enumerator: None,
                 autocomplete: panic!("This function should not be used"),
+                submission_state: crate::view_model::task_entry::SubmissionState::Idle,
+                is_agent_processing: false,
+                repository_id: draft.repository_id.clone(),
+                repository_catalog_missing: false, // Will be set true if catalog entry was deleted
+                // Branch enhancement metadata (Phase 4.5.7)
+                branch_icon: crate::view_model::BranchIcon::default(),
+                branch_state: crate::view_model::BranchState::default(),
+                branch_ahead_behind: None,
+                working_tree_dirty: false,
+                branch_missing: false,
             }
         })
         .collect()
@@ -6977,10 +7118,23 @@ fn create_task_card_view_models(
                     };
 
                     // Populate best-effort execution info for the task info modal.
-                    let info = TaskExecutionInfoViewModel {
+                    // Extract agent and model info from the first agent in the task
+                    let (agent_name, model_name) = task_execution
+                        .agents
+                        .first()
+                        .map(|agent_choice| {
+                            let agent = agent_choice.agent.software.cli_arg().to_string();
+                            let model = agent_choice.model.clone();
+                            (Some(agent), Some(model))
+                        })
+                        .unwrap_or((None, None));
+
+                    let mut info = TaskExecutionInfoViewModel {
                         working_dir: Some(task_execution.repository.clone()),
                         project_workspace: Some(task_execution.repository.clone()),
                         source_branch: Some(task_execution.branch.clone()),
+                        agent: agent_name,
+                        model: model_name,
                         ..Default::default()
                     };
                     let recent_output = task_execution
@@ -7020,6 +7174,7 @@ fn create_task_card_view_models(
                         estimated_output_tokens: 0,
                         collapsed_winner_session_id: None,
                         last_tool_use_event: None,
+                        token_usage: crate::view_model::token_usage::TokenUsageVM::default(),
                     }
                 }
                 TaskItem::Draft(_) => {
@@ -7183,6 +7338,9 @@ fn create_modal_view_model(
             })
         }
         ModalState::TaskInfo => None,
+        // BranchCreation uses its own dedicated BranchCreationViewModel, not the generic
+        // ModalViewModel pattern, so we return None here.
+        ModalState::BranchCreation => None,
     }
 }
 

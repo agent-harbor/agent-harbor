@@ -5,6 +5,10 @@
 
 use crate::ServerResult;
 use axum::response::{Html, Json};
+// The json! macro is used in #[schema(example = ...)] attributes below,
+// but the compiler doesn't recognize attribute macro usage.
+#[allow(unused_imports)]
+use serde_json::json;
 use utoipa::OpenApi;
 
 /// Main OpenAPI specification for Agent Harbor REST API
@@ -13,7 +17,42 @@ use utoipa::OpenApi;
     info(
         title = "Agent Harbor REST API",
         version = "0.1.0",
-        description = "REST API for Agent Harbor - AI-powered coding sessions and task orchestration",
+        description = "REST API for Agent Harbor - AI-powered coding sessions and task orchestration\n\n\
+            ## Authentication\n\n\
+            Agent Harbor supports two deployment modes with different authentication requirements:\n\n\
+            ### Single-User Mode (SQLite)\n\n\
+            - **No authentication required** for the default tenant\n\
+            - All requests automatically use the default tenant (00000000-0000-0000-0000-000000000000)\n\
+            - Suitable for local development and personal use\n\
+            - Unauthenticated access is strictly limited to the default tenant\n\n\
+            ### Multi-Tenant Mode (PostgreSQL)\n\n\
+            - **JWT authentication required** for all tenant-scoped endpoints\n\
+            - Tenant ID is extracted from the `tenant_id` claim in the JWT token\n\
+            - Requests without valid JWT receive `401 Unauthorized`\n\
+            - Requests with JWT but missing `tenant_id` claim receive `403 Forbidden`\n\n\
+            #### JWT Token Requirements\n\n\
+            When operating in multi-tenant mode, JWT tokens must:\n\n\
+            - Use HS256 algorithm (tokens with `alg: none` are rejected)\n\
+            - Include a valid `exp` (expiration) claim\n\
+            - Include a `tenant_id` claim with a valid UUID\n\
+            - Be provided in the `Authorization` header as: `Bearer <token>`\n\n\
+            #### JWT Claims\n\n\
+            - `sub`: Subject (user ID) - required\n\
+            - `exp`: Expiration time (Unix timestamp) - required\n\
+            - `tenant_id`: Tenant identifier (UUID string) - required in multi-tenant mode\n\
+            - `iss`: Issuer - optional, validated if configured\n\
+            - `aud`: Audience - optional, validated if configured\n\
+            - `project_id`: Optional project scope within the tenant\n\
+            - `roles`: User roles for authorization (array of strings)\n\n\
+            ## Error Responses\n\n\
+            The API uses standard HTTP status codes and returns detailed error information:\n\n\
+            - `400 Bad Request`: Invalid request parameters or validation failure\n\
+            - `401 Unauthorized`: Missing or invalid JWT token (multi-tenant mode)\n\
+            - `403 Forbidden`: Missing tenant_id claim in JWT or insufficient permissions\n\
+            - `404 Not Found`: Resource not found (includes cross-tenant access attempts)\n\
+            - `429 Too Many Requests`: Rate limit exceeded\n\
+            - `500 Internal Server Error`: Server-side error\n\n\
+            Error responses follow the RFC 7807 Problem Details format.",
         contact(
             name = "Agent Harbor Team"
         ),
@@ -31,14 +70,125 @@ use utoipa::OpenApi;
             crate::handlers::health::HealthResponse,
             crate::handlers::health::VersionResponse,
             crate::handlers::health::BuildInfo,
+            ErrorResponse,
+            UnauthorizedError,
+            ForbiddenError,
         )
     ),
+    modifiers(&SecurityAddon),
     servers(
         (url = "http://localhost:3001", description = "Local development server"),
         (url = "https://api.agent-harbor.dev", description = "Production server")
+    ),
+    tags(
+        (name = "health", description = "Health check and status endpoints (no authentication required)"),
+        (name = "tasks", description = "Task management endpoints"),
+        (name = "sessions", description = "Session management endpoints"),
+        (name = "feedback", description = "Human feedback endpoints"),
+        (name = "capabilities", description = "System capabilities endpoints"),
+        (name = "projects", description = "Project and repository management endpoints"),
+        (name = "workspaces", description = "Workspace management endpoints"),
+        (name = "drafts", description = "Draft management endpoints")
     )
 )]
 pub struct ApiDoc;
+
+/// Security scheme definitions for OpenAPI spec
+struct SecurityAddon;
+
+impl utoipa::Modify for SecurityAddon {
+    fn modify(&self, openapi: &mut utoipa::openapi::OpenApi) {
+        if let Some(components) = openapi.components.as_mut() {
+            components.add_security_scheme(
+                "bearer_jwt",
+                utoipa::openapi::security::SecurityScheme::Http(
+                    utoipa::openapi::security::HttpBuilder::new()
+                        .scheme(utoipa::openapi::security::HttpAuthScheme::Bearer)
+                        .bearer_format("JWT")
+                        .description(Some(
+                            "JWT Bearer authentication for multi-tenant mode.\n\n\
+                            Required claims:\n\
+                            - `sub`: Subject (user ID)\n\
+                            - `exp`: Expiration time (Unix timestamp)\n\
+                            - `tenant_id`: Tenant identifier (UUID)\n\n\
+                            Optional claims:\n\
+                            - `iss`: Issuer (validated if configured)\n\
+                            - `aud`: Audience (validated if configured)\n\
+                            - `project_id`: Project scope\n\
+                            - `roles`: User roles array\n\n\
+                            Note: In single-user mode (SQLite), authentication is not required \
+                            and all requests use the default tenant.",
+                        ))
+                        .build(),
+                ),
+            );
+        }
+    }
+}
+
+/// Standard error response following RFC 7807 Problem Details
+#[derive(serde::Serialize, utoipa::ToSchema)]
+#[schema(example = json!({
+    "type": "https://docs.agent-harbor.dev/errors/validation",
+    "title": "Validation Error",
+    "status": 400,
+    "detail": "Request validation failed",
+    "errors": {}
+}))]
+pub struct ErrorResponse {
+    /// URI reference identifying the problem type
+    #[serde(rename = "type")]
+    pub problem_type: String,
+    /// Short, human-readable summary of the problem
+    pub title: String,
+    /// HTTP status code
+    pub status: u16,
+    /// Human-readable explanation specific to this occurrence
+    pub detail: String,
+    /// Additional error details (field-specific validation errors, etc.)
+    #[serde(skip_serializing_if = "serde_json::Map::is_empty")]
+    pub errors: serde_json::Map<String, serde_json::Value>,
+}
+
+/// Unauthorized error response (401)
+///
+/// Returned when authentication is required but missing or invalid.
+/// In multi-tenant mode, this indicates:
+/// - Missing Authorization header
+/// - Invalid JWT token format
+/// - Expired JWT token
+/// - Invalid JWT signature
+/// - JWT with unsupported algorithm
+#[derive(serde::Serialize, utoipa::ToSchema)]
+#[schema(example = json!({
+    "error": "unauthorized",
+    "message": "Missing or invalid Authorization header. Multi-tenant mode requires Bearer JWT token."
+}))]
+pub struct UnauthorizedError {
+    /// Error type identifier
+    pub error: String,
+    /// Detailed error message
+    pub message: String,
+}
+
+/// Forbidden error response (403)
+///
+/// Returned when authentication succeeded but authorization failed.
+/// In multi-tenant mode, this typically indicates:
+/// - Missing tenant_id claim in JWT
+/// - Invalid tenant_id format (not a valid UUID)
+/// - Insufficient permissions for the requested operation
+#[derive(serde::Serialize, utoipa::ToSchema)]
+#[schema(example = json!({
+    "error": "forbidden",
+    "message": "JWT token is missing tenant_id claim. Multi-tenant access requires tenant binding."
+}))]
+pub struct ForbiddenError {
+    /// Error type identifier
+    pub error: String,
+    /// Detailed error message
+    pub message: String,
+}
 
 /// OpenAPI specification endpoint
 #[utoipa::path(

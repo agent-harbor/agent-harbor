@@ -3,26 +3,28 @@
 
 //! Agent start command implementation
 
-use ah_agents::mcp_config::load_mcp_config_file;
-use ah_agents::{AgentExecutor, AgentLaunchConfig};
-use ah_core::agent_executor::ah_full_path;
-use ah_domain_types::{
-    AcpLaunchCommand, AgentOutputConfig, AgentSoftware, AgentUiStyle, OutputFormat,
-};
-use anyhow::Context;
 use clap::Args;
-use reqwest::Client;
 use serde_json::json;
 use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process as stdprocess;
+use std::process::{Command, Stdio};
 use tracing::info;
 use uuid;
 
+use anyhow::Context;
+use reqwest::Client;
+
 // Import snapshot types from parent and traits
 use crate::tui::FsSnapshotsType;
-use ah_fs_snapshots::WorkingCopyMode;
+use ah_agents::{AgentExecutor, AgentLaunchConfig, mcp_config::load_mcp_config_file};
+use ah_core::agent_executor::ah_full_path;
+use ah_domain_types::AcpLaunchCommand;
+use ah_domain_types::{
+    AgentOutputConfig, AgentSoftware, AgentUiStyle, NodejsInterpreter, OutputFormat,
+    TaskExecutorConfig, TaskExecutorEngine, WorkspacePrepareOutput,
+};
+use ah_fs_snapshots::{PreparedWorkspace, WorkingCopyMode};
 
 /// Agent start command arguments
 #[derive(Args, Clone)]
@@ -190,6 +192,45 @@ pub struct AgentStartArgs {
     /// This can also be set via the AH_SESSION_ID environment variable.
     #[arg(long = "session-id", value_name = "ID", env = "AH_SESSION_ID")]
     pub session_id: Option<String>,
+
+    /// Task execution engine selection
+    ///
+    /// Controls how agent tasks are executed:
+    /// - native: Direct agent execution (default). The agent runs with its native
+    ///   behavior, executing commands and editing files directly.
+    /// - agent-harbor: Orchestrated execution via Agent Harbor's long-horizon loop
+    ///   driver. Uses a Start-Up Agent for planning and coordinates implementation
+    ///   and review cycles.
+    ///
+    /// The agent-harbor executor is designed for complex, multi-step tasks that
+    /// benefit from structured planning and iterative refinement.
+    #[arg(
+        long = "task-executor",
+        value_enum,
+        default_value = "native",
+        value_name = "ENGINE"
+    )]
+    pub task_executor: TaskExecutorEngine,
+
+    /// Node.js interpreter for the TypeScript loop driver
+    ///
+    /// When using the agent-harbor task executor, a Node.js runtime is required
+    /// to execute the TypeScript loop driver. This option controls which
+    /// interpreter is used:
+    /// - auto: Automatically detect the best available interpreter (default).
+    ///   Prefers Electron when available, falls back to system node.
+    /// - electron: Use the Electron binary bundled with the GUI application.
+    ///   Sets ELECTRON_RUN_AS_NODE=1 environment variable.
+    /// - <path>: Use a specific Node.js executable at the given path.
+    ///
+    /// This option is only relevant when --task-executor is set to agent-harbor.
+    /// When using native execution, this option is ignored.
+    #[arg(
+        long = "nodejs-interpreter",
+        default_value = "auto",
+        value_name = "INTERPRETER"
+    )]
+    pub nodejs_interpreter: String,
 }
 
 /// Parse boolean values from command line (true/false, yes/no, 1/0, y/n)
@@ -216,10 +257,10 @@ impl AgentStartArgs {
         }
 
         for candidate in ["python", "python3"] {
-            let ok = stdprocess::Command::new(candidate)
+            let ok = Command::new(candidate)
                 .arg("--version")
-                .stdout(stdprocess::Stdio::null())
-                .stderr(stdprocess::Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
                 .status();
             if let Ok(status) = ok {
                 if status.success() {
@@ -232,13 +273,136 @@ impl AgentStartArgs {
             "No Python interpreter found. Install Python or set $PYTHON"
         ))
     }
-    /// Run the agent start command
-    pub async fn run(self) -> anyhow::Result<()> {
-        // Convert CLI agent type to core agent type
-        let agent_type: AgentSoftware = self.agent;
+
+    /// Prepare an isolated workspace using the configured snapshot provider
+    ///
+    /// If the cwd is already in an isolated workspace (detected by path patterns like
+    /// ~/.cache/ah/git-worktrees/), this function skips preparation and returns None.
+    async fn prepare_isolated_workspace(&self) -> anyhow::Result<Option<PreparedWorkspace>> {
+        let repo_path = if let Some(ref cwd) = self.cwd {
+            cwd.clone()
+        } else {
+            std::env::current_dir().context("Failed to get current directory")?
+        };
+
+        // Check if we're already in an isolated workspace by looking for common patterns
+        let repo_path_str = repo_path.to_string_lossy();
+        let is_already_isolated = repo_path_str.contains("/.cache/ah/git-worktrees/")
+            || repo_path_str.contains("/.cache/ah/agentfs/")
+            || repo_path_str.contains("/.cache/ah/zfs/")
+            || repo_path_str.contains("/.cache/ah/btrfs/");
+
+        if is_already_isolated {
+            tracing::info!(
+                "Already in isolated workspace at {}, skipping workspace preparation",
+                repo_path.display()
+            );
+            return Ok(None);
+        }
+
+        tracing::debug!(
+            "Preparing isolated workspace for {:?} with mode {:?}",
+            repo_path,
+            self.working_copy
+        );
+
+        // Build the workspace prepare command arguments
+        let ah_path =
+            ah_full_path().map_err(|e| anyhow::anyhow!("Failed to get ah binary path: {}", e))?;
+        let mut cmd = Command::new(ah_path);
+        cmd.arg("agent").arg("workspace").arg("prepare").arg("--json");
+
+        // Add working copy mode if not auto
+        if self.working_copy != WorkingCopyMode::Auto {
+            cmd.arg("--working-copy").arg(self.working_copy.as_str());
+        }
+
+        // Add filesystem snapshot provider if not auto
+        if self.fs_snapshots != FsSnapshotsType::Auto {
+            cmd.arg("--fs-snapshots").arg(self.fs_snapshots.as_config_str());
+        }
+
+        // Add working directory if specified
+        if let Some(ref cwd) = self.cwd {
+            cmd.arg("--cwd").arg(cwd);
+        }
+
+        tracing::debug!("Executing workspace prepare command: {:?}", cmd);
+
+        // Execute the command and capture output
+        let output = cmd.output().context("Failed to execute workspace prepare command")?;
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(anyhow::anyhow!(
+                "Workspace prepare command failed: {}",
+                stderr.trim()
+            ));
+        }
+
+        // Parse the JSON output
+        let stdout = String::from_utf8(output.stdout)
+            .context("Failed to parse workspace prepare command output as UTF-8")?;
+
+        let workspace_output: WorkspacePrepareOutput = serde_json::from_str(&stdout)
+            .context("Failed to parse workspace prepare JSON output")?;
 
         tracing::info!(
-            agent = ?agent_type,
+            "Successfully prepared workspace at: {} (mode: {}, provider: {})",
+            workspace_output.exec_path.display(),
+            workspace_output.working_copy,
+            workspace_output.provider
+        );
+
+        // Convert the output back to PreparedWorkspace struct
+        // Note: working_copy field uses kebab-case strings to match WorkingCopyMode::as_str()
+        let working_copy = match workspace_output.working_copy.as_str() {
+            "auto" => WorkingCopyMode::Auto,
+            "cow-overlay" => WorkingCopyMode::CowOverlay,
+            "worktree" => WorkingCopyMode::Worktree,
+            "in-place" => WorkingCopyMode::InPlace,
+            _ => {
+                tracing::warn!(
+                    "Unknown working copy mode '{}', defaulting to Auto",
+                    workspace_output.working_copy
+                );
+                WorkingCopyMode::Auto
+            }
+        };
+
+        let provider = match workspace_output.provider.as_str() {
+            "auto" => ah_fs_snapshots::SnapshotProviderKind::Auto,
+            "git" => ah_fs_snapshots::SnapshotProviderKind::Git,
+            "zfs" => ah_fs_snapshots::SnapshotProviderKind::Zfs,
+            "btrfs" => ah_fs_snapshots::SnapshotProviderKind::Btrfs,
+            "agentfs" => ah_fs_snapshots::SnapshotProviderKind::AgentFs,
+            "disable" => ah_fs_snapshots::SnapshotProviderKind::Disable,
+            _ => {
+                tracing::warn!(
+                    "Unknown provider '{}', defaulting to Auto",
+                    workspace_output.provider
+                );
+                ah_fs_snapshots::SnapshotProviderKind::Auto
+            }
+        };
+
+        let workspace = PreparedWorkspace {
+            exec_path: workspace_output.exec_path,
+            working_copy,
+            provider,
+            cleanup_token: workspace_output.cleanup_token.unwrap_or_default(),
+        };
+
+        Ok(Some(workspace))
+    }
+
+    /// Run the agent start command
+    pub async fn run(self) -> anyhow::Result<()> {
+        // Use agent software type directly
+        let agent_software = self.agent;
+
+        tracing::info!(
+            agent = ?agent_software,
             task_manager_socket = ?self.task_manager_socket,
             "AgentStartArgs::run() called"
         );
@@ -263,7 +427,7 @@ impl AgentStartArgs {
         std::env::remove_var("AH_TMUX_SOCKET");
 
         // Get the agent executor from the abstraction layer
-        let agent: Box<dyn AgentExecutor> = match agent_type {
+        let agent: Box<dyn AgentExecutor> = match agent_software {
             AgentSoftware::Claude => Box::new(ah_agents::claude()),
             AgentSoftware::Codex => Box::new(ah_agents::codex()),
             AgentSoftware::Copilot => Box::new(ah_agents::copilot_cli()),
@@ -278,13 +442,14 @@ impl AgentStartArgs {
                 anyhow::bail!(
                     "Cloud agent {} should be launched via ACP protocol with TypeScript adapters. \
                      Use 'ah task --agent {}' instead of 'ah agent start'.",
-                    agent_type.display_name(),
-                    agent_type.cli_arg()
+                    agent_software.display_name(),
+                    agent_software.cli_arg()
                 );
             }
+            AgentSoftware::Opencode => Box::new(ah_agents::opencode()),
             // For agents not yet implemented in ah-agents, fall back to old logic
-            AgentSoftware::Opencode | AgentSoftware::Qwen | AgentSoftware::Goose => {
-                return self.run_legacy_agent(agent_type).await;
+            AgentSoftware::Qwen | AgentSoftware::Goose => {
+                return self.run_legacy_agent(agent_software).await;
             }
         };
 
@@ -292,18 +457,25 @@ impl AgentStartArgs {
         // When a task manager socket is provided, we cannot use exec() because we need
         // to forward ACP events to the socket. Instead, we spawn an AcpAgentSession.
         let is_acp_with_socket =
-            agent_type == AgentSoftware::Acp && self.task_manager_socket.is_some();
+            agent_software == AgentSoftware::Acp && self.task_manager_socket.is_some();
+
+        // Prepare isolated workspace if not in-place mode
+        let prepared_workspace = if self.working_copy != WorkingCopyMode::InPlace {
+            self.prepare_isolated_workspace().await?
+        } else {
+            None
+        };
 
         // Handle LLM API proxy configuration
-        let config = if let Some(proxy_url) = &self.llm_api_proxy_url {
+        let mut config = if let Some(proxy_url) = &self.llm_api_proxy_url {
             let session_api_key =
-                self.prepare_proxy_session(proxy_url, agent.as_ref(), agent_type).await?;
-            let mut config = self.build_agent_config(agent_type)?;
+                self.prepare_proxy_session(proxy_url, agent.as_ref(), agent_software).await?;
+            let mut config = self.build_agent_config(agent_software)?;
             config = config.api_server(proxy_url.clone());
             config = config.api_key(session_api_key);
             config
         } else {
-            self.build_agent_config(agent_type)?
+            self.build_agent_config(agent_software)?
         };
 
         // If ACP with socket forwarding, use the special path
@@ -317,6 +489,17 @@ impl AgentStartArgs {
         }
 
         tracing::info!("Using standard exec path (no socket forwarding)");
+
+        // Override working directory if we prepared an isolated workspace
+        if let Some(ref workspace) = prepared_workspace {
+            tracing::info!(
+                "Using isolated workspace at: {} (mode: {:?}, provider: {:?})",
+                workspace.exec_path.display(),
+                workspace.working_copy,
+                workspace.provider
+            );
+            config = config.working_dir(workspace.exec_path.clone());
+        }
 
         // Execute the agent (replace current process)
         if self.sandbox {
@@ -419,6 +602,7 @@ impl AgentStartArgs {
                     net_isolation: true, // Network isolation enabled by default
                     allow_internet: allow_network, // Internet access via slirp4netns if requested
                     agentfs_overlay: None, // AgentFS bind-mount not configured for agent start
+                    allow_containers: false, // Container workloads not configured for agent start
                 };
 
                 sandbox = sandbox.with_process_config(process_config);
@@ -456,7 +640,7 @@ impl AgentStartArgs {
         &self,
         proxy_url: &str,
         agent: &dyn AgentExecutor,
-        agent_type: AgentSoftware,
+        agent_software: AgentSoftware,
     ) -> anyhow::Result<String> {
         // Generate or use provided API key for session
         let session_api_key = self.llm_api_key.clone().unwrap_or_else(|| {
@@ -470,12 +654,12 @@ impl AgentStartArgs {
         if api_key.is_empty() {
             return Err(anyhow::anyhow!(
                 "No API credentials found for agent {:?}. Please ensure credentials are available.",
-                agent_type
+                agent_software
             ));
         }
 
         // Determine provider configuration based on agent type
-        let (provider_name, base_url, model_mappings) = match agent_type {
+        let (provider_name, base_url, model_mappings) = match agent_software {
             AgentSoftware::Codex => (
                 "openai",
                 "https://api.openai.com/v1",
@@ -576,12 +760,44 @@ impl AgentStartArgs {
             ));
         }
 
+        // Validate task executor configuration
+        let task_executor_config = self.build_task_executor_config()?;
+        match task_executor_config.validate() {
+            Ok(warnings) => {
+                for warning in warnings {
+                    tracing::warn!("{}", warning);
+                }
+            }
+            Err(e) => {
+                return Err(anyhow::anyhow!("Task executor configuration error: {}", e));
+            }
+        }
+
         Ok(())
     }
 
+    /// Build TaskExecutorConfig from CLI arguments
+    fn build_task_executor_config(&self) -> anyhow::Result<TaskExecutorConfig> {
+        let nodejs_interpreter: NodejsInterpreter =
+            self.nodejs_interpreter.parse().map_err(|e| anyhow::anyhow!("{}", e))?;
+
+        Ok(TaskExecutorConfig {
+            task_executor: self.task_executor,
+            nodejs_interpreter,
+        })
+    }
+
+    /// Get the task executor configuration
+    pub fn task_executor_config(&self) -> anyhow::Result<TaskExecutorConfig> {
+        self.build_task_executor_config()
+    }
+
     /// Build AgentLaunchConfig from command line arguments
-    fn build_agent_config(&self, agent_type: AgentSoftware) -> anyhow::Result<AgentLaunchConfig> {
-        let mut config = AgentLaunchConfig::new(self.build_home_dir(agent_type)?);
+    fn build_agent_config(
+        &self,
+        agent_software: AgentSoftware,
+    ) -> anyhow::Result<AgentLaunchConfig> {
+        let mut config = AgentLaunchConfig::new(self.build_home_dir(agent_software)?);
 
         // Set prompt if provided
         if let Some(prompt) = &self.prompt {
@@ -686,7 +902,7 @@ impl AgentStartArgs {
         }
 
         // Set model based on agent type and precedence rules
-        let model = match agent_type {
+        let model = match agent_software {
             AgentSoftware::Codex => {
                 // codex-model takes precedence over model
                 self.codex_model
@@ -780,18 +996,19 @@ impl AgentStartArgs {
     }
 
     /// Build the home directory path for the agent
-    fn build_home_dir(&self, agent_type: AgentSoftware) -> anyhow::Result<PathBuf> {
+    fn build_home_dir(&self, agent_software: AgentSoftware) -> anyhow::Result<PathBuf> {
         let base_dir = std::env::var("AH_HOME").map(PathBuf::from).unwrap_or_else(|_| {
             dirs::home_dir().unwrap_or_else(|| PathBuf::from("/tmp")).join(".agent-harbor")
         });
 
-        let agent_name = match agent_type {
+        let agent_name = match agent_software {
             AgentSoftware::Claude => "claude",
             AgentSoftware::Codex => "codex",
             AgentSoftware::CursorCli => "cursor-cli",
             AgentSoftware::Copilot => "copilot",
             AgentSoftware::Gemini => "gemini",
             AgentSoftware::Acp => "acp",
+            AgentSoftware::Opencode => "opencode",
             _ => "unknown",
         };
 
@@ -808,9 +1025,9 @@ impl AgentStartArgs {
     ) -> anyhow::Result<()> {
         use ah_agents::AcpSessionConfig;
         use ah_core::task_manager::SessionEvent;
+        use ah_core::task_manager_ipc::connect as ipc_connect;
         use ah_core::task_manager_wire::TaskManagerMessage;
         use ah_domain_types::{AgentActivitySink, AgentActivitySource};
-        use tokio::net::UnixStream;
 
         let socket_path = self.task_manager_socket.as_ref().unwrap();
         // Use the passed session ID, or generate a new one if not provided
@@ -826,7 +1043,7 @@ impl AgentStartArgs {
         );
 
         // Connect to the task manager socket
-        let mut socket = UnixStream::connect(socket_path)
+        let mut socket = ipc_connect(socket_path)
             .await
             .context("Failed to connect to task manager socket")?;
 
@@ -840,7 +1057,7 @@ impl AgentStartArgs {
             .context("Failed to write session ID length")?;
         socket.write_all(session_id_bytes).await.context("Failed to write session ID")?;
 
-        let (_reader, writer) = socket.into_split();
+        let (_reader, writer) = tokio::io::split(socket);
 
         // Get the ACP agent command from config
         let acp_command = config
@@ -921,10 +1138,20 @@ impl AgentStartArgs {
         Ok(())
     }
 
-    /// Run legacy agent implementations (not yet migrated to ah-agents)
-    async fn run_legacy_agent(&self, agent_type: AgentSoftware) -> anyhow::Result<()> {
-        match agent_type {
-            AgentSoftware::Opencode => anyhow::bail!("OpenCode agent is not yet implemented"),
+    /// Run legacy agent implementations (not yet migrated to ah-agents).
+    ///
+    /// This function is intentionally kept and may not have any current call sites.
+    /// It serves as a placeholder for legacy agents that have not yet been
+    /// migrated to the unified `ah-agents` framework. For the migration status
+    /// and implementation plan of these agents, see `AGENTS.md`.
+    ///
+    /// The `#[allow(dead_code)]` attribute is used here to avoid compiler
+    /// warnings while the migration is in progress. Once all legacy agents are
+    /// either fully migrated or definitively dropped, this function should be
+    /// revisited and either implemented or removed.
+    #[allow(dead_code)]
+    async fn run_legacy_agent(&self, agent_software: AgentSoftware) -> anyhow::Result<()> {
+        match agent_software {
             AgentSoftware::Qwen => anyhow::bail!("Qwen agent is not yet implemented"),
             AgentSoftware::Goose => anyhow::bail!("Goose agent is not yet implemented"),
             _ => Ok(()),
@@ -1045,10 +1272,58 @@ fn task_event_to_session_event(
         // status transitions (e.g. marking a session as Failed when a content block merely
         // contains the word "failed" as data).
         CoreSessionEvent::RawAcpMessage { .. } => None,
+        CoreSessionEvent::WorkspacePrepared { .. } => None,
         // Fine-grained command trace events are not forwarded to REST API
         CoreSessionEvent::CommandStart { .. }
         | CoreSessionEvent::CommandChunk { .. }
-        | CoreSessionEvent::CommandEnd { .. } => None,
+        | CoreSessionEvent::CommandEnd { .. }
+        | CoreSessionEvent::FileWrite { .. } => None,
+        // AgentMessage events from PTY stream processing are not forwarded to REST API
+        CoreSessionEvent::AgentMessage { .. } => None,
+        // Plan and context usage events - convert to REST API format
+        CoreSessionEvent::Plan {
+            entries,
+            is_update,
+            ts,
+        } => {
+            let api_entries: Vec<ah_rest_api_contract::types::SessionPlanEntry> = entries
+                .iter()
+                .map(|e| {
+                    let status_str = match e.status {
+                        ah_core::task_manager::PlanEntryStatus::Pending => "pending",
+                        ah_core::task_manager::PlanEntryStatus::InProgress => "in_progress",
+                        ah_core::task_manager::PlanEntryStatus::Completed => "completed",
+                    };
+                    let priority_str = match e.priority {
+                        Some(1) => "high",
+                        Some(2) => "medium",
+                        Some(3) => "low",
+                        _ => "medium",
+                    };
+                    ah_rest_api_contract::types::SessionPlanEntry {
+                        content: e.content.as_bytes().to_vec(),
+                        priority: priority_str.as_bytes().to_vec(),
+                        status: status_str.as_bytes().to_vec(),
+                    }
+                })
+                .collect();
+            Some(ApiSessionEvent::plan(
+                api_entries,
+                *is_update,
+                ts.timestamp_millis() as u64,
+            ))
+        }
+        CoreSessionEvent::TurnComplete {
+            stop_reason,
+            input_tokens,
+            output_tokens,
+            ts,
+        } => Some(ApiSessionEvent::turn_complete(
+            stop_reason,
+            *input_tokens,
+            *output_tokens,
+            ts.timestamp_millis() as u64,
+        )),
     }
 }
 
@@ -1727,6 +2002,8 @@ mod tests {
             mcp_config: Some(PathBuf::from("~/test_mcp_config_tilde.json")),
             task_manager_socket: None,
             session_id: None,
+            task_executor: TaskExecutorEngine::Native,
+            nodejs_interpreter: "auto".to_string(),
         };
 
         let result = args.build_agent_config(AgentSoftware::Claude);
@@ -1808,6 +2085,8 @@ mod tests {
             mcp_config: Some(config_path),
             task_manager_socket: None,
             session_id: None,
+            task_executor: TaskExecutorEngine::Native,
+            nodejs_interpreter: "auto".to_string(),
         };
 
         let result = args.build_agent_config(AgentSoftware::Claude);
@@ -1958,5 +2237,320 @@ mod tests {
             ),
             None,
         );
+    }
+
+    // =========================================================================
+    // Task Executor CLI Parsing Tests
+    // =========================================================================
+
+    /// Tests --task-executor CLI flag parses native value correctly.
+    #[test]
+    fn test_task_executor_cli_parsing_native() {
+        #[derive(Parser)]
+        struct Wrapper {
+            #[command(flatten)]
+            args: AgentStartArgs,
+        }
+
+        let wrapper = Wrapper::parse_from([
+            "cmd",
+            "--agent",
+            "claude",
+            "--task-executor",
+            "native",
+            "--prompt",
+            "test",
+            "--non-interactive",
+        ]);
+
+        assert_eq!(wrapper.args.task_executor, TaskExecutorEngine::Native);
+    }
+
+    /// Tests --task-executor CLI flag parses agent-harbor value correctly.
+    #[test]
+    fn test_task_executor_cli_parsing_agent_harbor() {
+        #[derive(Parser)]
+        struct Wrapper {
+            #[command(flatten)]
+            args: AgentStartArgs,
+        }
+
+        let wrapper = Wrapper::parse_from([
+            "cmd",
+            "--agent",
+            "claude",
+            "--task-executor",
+            "agent-harbor",
+            "--prompt",
+            "test",
+            "--non-interactive",
+        ]);
+
+        assert_eq!(wrapper.args.task_executor, TaskExecutorEngine::AgentHarbor);
+    }
+
+    /// Tests --task-executor defaults to native when not specified.
+    #[test]
+    fn test_task_executor_cli_default() {
+        #[derive(Parser)]
+        struct Wrapper {
+            #[command(flatten)]
+            args: AgentStartArgs,
+        }
+
+        let wrapper = Wrapper::parse_from([
+            "cmd",
+            "--agent",
+            "claude",
+            "--prompt",
+            "test",
+            "--non-interactive",
+        ]);
+
+        assert_eq!(wrapper.args.task_executor, TaskExecutorEngine::Native);
+    }
+
+    /// Tests --nodejs-interpreter CLI flag parses auto value correctly.
+    #[test]
+    fn test_nodejs_interpreter_cli_parsing_auto() {
+        #[derive(Parser)]
+        struct Wrapper {
+            #[command(flatten)]
+            args: AgentStartArgs,
+        }
+
+        let wrapper = Wrapper::parse_from([
+            "cmd",
+            "--agent",
+            "claude",
+            "--nodejs-interpreter",
+            "auto",
+            "--prompt",
+            "test",
+            "--non-interactive",
+        ]);
+
+        assert_eq!(wrapper.args.nodejs_interpreter, "auto");
+        let config = wrapper.args.build_task_executor_config().unwrap();
+        assert_eq!(config.nodejs_interpreter, NodejsInterpreter::Auto);
+    }
+
+    /// Tests --nodejs-interpreter CLI flag parses electron value correctly.
+    #[test]
+    fn test_nodejs_interpreter_cli_parsing_electron() {
+        #[derive(Parser)]
+        struct Wrapper {
+            #[command(flatten)]
+            args: AgentStartArgs,
+        }
+
+        let wrapper = Wrapper::parse_from([
+            "cmd",
+            "--agent",
+            "claude",
+            "--nodejs-interpreter",
+            "electron",
+            "--prompt",
+            "test",
+            "--non-interactive",
+        ]);
+
+        assert_eq!(wrapper.args.nodejs_interpreter, "electron");
+        let config = wrapper.args.build_task_executor_config().unwrap();
+        assert_eq!(config.nodejs_interpreter, NodejsInterpreter::Electron);
+    }
+
+    /// Tests --nodejs-interpreter CLI flag parses custom path correctly.
+    #[test]
+    fn test_nodejs_interpreter_cli_parsing_path() {
+        #[derive(Parser)]
+        struct Wrapper {
+            #[command(flatten)]
+            args: AgentStartArgs,
+        }
+
+        let wrapper = Wrapper::parse_from([
+            "cmd",
+            "--agent",
+            "claude",
+            "--nodejs-interpreter",
+            "/usr/local/bin/node",
+            "--prompt",
+            "test",
+            "--non-interactive",
+        ]);
+
+        assert_eq!(wrapper.args.nodejs_interpreter, "/usr/local/bin/node");
+        let config = wrapper.args.build_task_executor_config().unwrap();
+        assert_eq!(
+            config.nodejs_interpreter,
+            NodejsInterpreter::Path(PathBuf::from("/usr/local/bin/node"))
+        );
+    }
+
+    /// Tests --nodejs-interpreter defaults to auto when not specified.
+    #[test]
+    fn test_nodejs_interpreter_cli_default() {
+        #[derive(Parser)]
+        struct Wrapper {
+            #[command(flatten)]
+            args: AgentStartArgs,
+        }
+
+        let wrapper = Wrapper::parse_from([
+            "cmd",
+            "--agent",
+            "claude",
+            "--prompt",
+            "test",
+            "--non-interactive",
+        ]);
+
+        assert_eq!(wrapper.args.nodejs_interpreter, "auto");
+        let config = wrapper.args.build_task_executor_config().unwrap();
+        assert_eq!(config.nodejs_interpreter, NodejsInterpreter::Auto);
+    }
+
+    // =========================================================================
+    // Task Executor Validation Tests
+    // =========================================================================
+
+    /// Tests validation warns when nodejs-interpreter is set with native executor.
+    #[test]
+    fn test_task_executor_validation_warning_nodejs_with_native() {
+        let config = TaskExecutorConfig {
+            task_executor: TaskExecutorEngine::Native,
+            nodejs_interpreter: NodejsInterpreter::Electron,
+        };
+
+        let result = config.validate();
+        assert!(result.is_ok());
+        let warnings = result.unwrap();
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("ignored when --task-executor is 'native'"));
+    }
+
+    /// Tests validation passes with agent-harbor executor and nodejs-interpreter.
+    #[test]
+    fn test_task_executor_validation_valid_agent_harbor() {
+        let config = TaskExecutorConfig {
+            task_executor: TaskExecutorEngine::AgentHarbor,
+            nodejs_interpreter: NodejsInterpreter::Electron,
+        };
+
+        let result = config.validate();
+        assert!(result.is_ok());
+        let warnings = result.unwrap();
+        assert!(warnings.is_empty());
+    }
+
+    /// Tests validation passes with native executor and auto interpreter (no warning).
+    #[test]
+    fn test_task_executor_validation_native_auto() {
+        let config = TaskExecutorConfig {
+            task_executor: TaskExecutorEngine::Native,
+            nodejs_interpreter: NodejsInterpreter::Auto,
+        };
+
+        let result = config.validate();
+        assert!(result.is_ok());
+        let warnings = result.unwrap();
+        assert!(warnings.is_empty());
+    }
+
+    /// Tests validation fails when custom path does not exist.
+    #[test]
+    fn test_task_executor_validation_invalid_path() {
+        let config = TaskExecutorConfig {
+            task_executor: TaskExecutorEngine::AgentHarbor,
+            nodejs_interpreter: NodejsInterpreter::Path(PathBuf::from("/nonexistent/path/to/node")),
+        };
+
+        let result = config.validate();
+        assert!(result.is_err());
+        let err = result.unwrap_err();
+        assert!(err.contains("does not exist"));
+    }
+
+    // =========================================================================
+    // Task Executor Configuration Building Tests
+    // =========================================================================
+
+    /// Tests task_executor_config() builds correct configuration from CLI args.
+    #[test]
+    fn test_task_executor_config_building() {
+        #[derive(Parser)]
+        struct Wrapper {
+            #[command(flatten)]
+            args: AgentStartArgs,
+        }
+
+        let wrapper = Wrapper::parse_from([
+            "cmd",
+            "--agent",
+            "claude",
+            "--task-executor",
+            "agent-harbor",
+            "--nodejs-interpreter",
+            "electron",
+            "--prompt",
+            "test",
+            "--non-interactive",
+        ]);
+
+        let config = wrapper.args.task_executor_config().unwrap();
+        assert_eq!(config.task_executor, TaskExecutorEngine::AgentHarbor);
+        assert_eq!(config.nodejs_interpreter, NodejsInterpreter::Electron);
+        assert!(config.nodejs_interpreter_is_relevant());
+    }
+
+    /// Tests TaskExecutorEngine display names are correct.
+    #[test]
+    fn test_task_executor_engine_display() {
+        assert_eq!(TaskExecutorEngine::Native.display_name(), "Native");
+        assert_eq!(
+            TaskExecutorEngine::AgentHarbor.display_name(),
+            "Agent Harbor"
+        );
+        assert_eq!(TaskExecutorEngine::Native.to_string(), "native");
+        assert_eq!(TaskExecutorEngine::AgentHarbor.to_string(), "agent-harbor");
+    }
+
+    /// Tests NodejsInterpreter display format is correct.
+    #[test]
+    fn test_nodejs_interpreter_display() {
+        assert_eq!(NodejsInterpreter::Auto.to_string(), "auto");
+        assert_eq!(NodejsInterpreter::Electron.to_string(), "electron");
+        assert_eq!(
+            NodejsInterpreter::Path(PathBuf::from("/usr/bin/node")).to_string(),
+            "/usr/bin/node"
+        );
+    }
+
+    /// Tests TaskExecutorEngine::uses_loop_driver() returns correct values.
+    #[test]
+    fn test_task_executor_uses_loop_driver() {
+        assert!(!TaskExecutorEngine::Native.uses_loop_driver());
+        assert!(TaskExecutorEngine::AgentHarbor.uses_loop_driver());
+    }
+
+    /// Tests NodejsInterpreter helper methods.
+    #[test]
+    fn test_nodejs_interpreter_helpers() {
+        assert!(NodejsInterpreter::Auto.is_auto());
+        assert!(!NodejsInterpreter::Electron.is_auto());
+
+        assert!(NodejsInterpreter::Electron.is_electron());
+        assert!(!NodejsInterpreter::Auto.is_electron());
+
+        let path_interp = NodejsInterpreter::Path(PathBuf::from("/usr/bin/node"));
+        assert!(path_interp.is_path());
+        assert!(!NodejsInterpreter::Auto.is_path());
+
+        assert_eq!(
+            path_interp.as_path(),
+            Some(std::path::Path::new("/usr/bin/node"))
+        );
+        assert_eq!(NodejsInterpreter::Auto.as_path(), None);
     }
 }

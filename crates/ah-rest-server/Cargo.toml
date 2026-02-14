@@ -31,6 +31,7 @@ hyper = "1.5"
 tower = "0.5"
 tower-http = { version = "0.6", features = [
   "cors",
+  "fs",
   "trace",
   "compression-gzip",
   "request-id",
@@ -71,9 +72,17 @@ ah-rest-mock-client = { workspace = true }
 ah-scenario-format = { workspace = true }
 ah-snapshot-service = { workspace = true }
 
+# Embedded static assets for the WebUI
+mime_guess = "2"
+rust-embed = { workspace = true }
+
 # Core functionality
+ah-agents = { workspace = true }
+ah-command-trace-proto = { workspace = true }
 ah-core = { workspace = true }
-ah-fs-snapshots = { workspace = true }
+ah-fs-snapshots = { workspace = true, default-features = false, features = [
+  "git",
+] }
 ah-logging = { workspace = true }
 ah-repo = { workspace = true }
 # Platform-specific dependencies
@@ -106,6 +115,9 @@ validator = { workspace = true }
 # Async traits
 async-trait = { workspace = true }
 
+# Concurrent hash maps with fine-grained locking
+dashmap = { workspace = true }
+
 # CLI parsing
 clap = { workspace = true }
 
@@ -123,6 +135,10 @@ tokio-tungstenite = "0.23"
 tungstenite = "0.23"
 
 [dev-dependencies]
+ah-access-pointd = { workspace = true }
+ah-config-types = { workspace = true }
+ah-domain-types = { workspace = true }
+ah-followerd = { workspace = true }
 ah-rest-client = { workspace = true }
 ci-skip-tracker = { workspace = true }
 mockall = { workspace = true }
@@ -130,3 +146,4 @@ serde_yaml = { workspace = true }
 serial_test = "3"
 tempfile = { workspace = true }
 tracing-test = "0.2"
+urlencoding = "2.1"

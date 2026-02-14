@@ -34,8 +34,9 @@ use tracing::{debug, instrument};
 #[instrument(skip(env))]
 pub fn build_env_wrapped_command(cmd: &str, env: Option<&[(&str, &str)]>) -> String {
     let path = std::env::var("PATH").unwrap_or_default();
-    // Escape spaces with backslash so bash sees a single PATH element
-    let escaped_path = path.replace(' ', "\\s");
+    // Escape spaces with backslash so bash sees a single PATH element.
+    // Using "\\s" is not shell escaping and breaks paths like "Program Files".
+    let escaped_path = path.replace(' ', "\\ ");
     debug!("Wrapping command with PATH environment");
 
     // Build the env command with PATH and any additional environment variables
@@ -145,12 +146,13 @@ mod tests {
     #[test]
     fn test_build_env_wrapped_command_basic() {
         let original_path = std::env::var("PATH").unwrap_or_default();
+        let escaped_path = original_path.replace(' ', "\\ ");
 
         let cmd = "echo hello";
         let wrapped = build_env_wrapped_command(cmd, None);
 
         assert!(
-            wrapped.contains(&original_path),
+            wrapped.contains(&escaped_path),
             "Wrapped command should contain PATH"
         );
         assert!(
@@ -162,7 +164,7 @@ mod tests {
             "Wrapped command should contain original command"
         );
 
-        let expected_format = format!("env PATH={} bash -c '{}'", original_path, cmd);
+        let expected_format = format!("env PATH={} bash -c '{}'", escaped_path, cmd);
         assert_eq!(wrapped, expected_format);
     }
 
@@ -170,13 +172,14 @@ mod tests {
     #[test]
     fn test_build_env_wrapped_command_with_env() {
         let original_path = std::env::var("PATH").unwrap_or_default();
+        let escaped_path = original_path.replace(' ', "\\ ");
 
         let cmd = "echo $MY_VAR";
         let env_vars = [("MY_VAR", "test_value"), ("ANOTHER", "value2")];
         let wrapped = build_env_wrapped_command(cmd, Some(&env_vars));
 
         assert!(
-            wrapped.contains(&original_path),
+            wrapped.contains(&escaped_path),
             "Wrapped command should contain PATH"
         );
         assert!(
@@ -198,7 +201,7 @@ mod tests {
 
         let expected_format = format!(
             "env PATH={} MY_VAR=test_value ANOTHER=value2 bash -c '{}'",
-            original_path, cmd
+            escaped_path, cmd
         );
         assert_eq!(wrapped, expected_format);
     }
@@ -207,12 +210,13 @@ mod tests {
     #[test]
     fn test_build_env_wrapped_command_empty_env() {
         let original_path = std::env::var("PATH").unwrap_or_default();
+        let escaped_path = original_path.replace(' ', "\\ ");
 
         let cmd = "ls -la";
         let wrapped = build_env_wrapped_command(cmd, Some(&[]));
 
         // Should behave the same as None
-        let expected = format!("env PATH={} bash -c '{}'", original_path, cmd);
+        let expected = format!("env PATH={} bash -c '{}'", escaped_path, cmd);
         assert_eq!(wrapped, expected);
     }
 

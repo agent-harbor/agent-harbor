@@ -33,6 +33,7 @@ fn renders_fuzzy_matched_user_input() {
         ah_tui::view_model::task_execution::AgentActivityRow::UserInput {
             author: "You".into(),
             content: client_content.into(),
+            input_type: ah_tui::view_model::task_execution::InputType::Text,
             confirmed: false,
             timestamp: std::time::Instant::now(),
         },

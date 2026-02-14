@@ -1,0 +1,41 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+apiVersion: v2
+name: agent-harbor
+description: |
+  Agent Harbor - Multi-tenant access point for AI coding agents.
+
+  This Helm chart deploys Agent Harbor with:
+  - Access Point REST API server
+  - Admin API for tenant management
+  - WebUI (Admin Dashboard + Tenant Portal)
+  - PostgreSQL database (optional, can use external)
+  - Horizontal Pod Autoscaler for automatic scaling
+  - Prometheus ServiceMonitor for metrics
+
+type: application
+version: 0.1.0
+appVersion: '0.1.0'
+
+keywords:
+  - ai
+  - agents
+  - coding
+  - multi-tenant
+  - access-point
+
+home: https://github.com/blocksense-network/agent-harbor
+sources:
+  - https://github.com/blocksense-network/agent-harbor
+
+maintainers:
+  - name: Blocksense Network
+    url: https://blocksense.network
+
+dependencies:
+  # Optional PostgreSQL dependency (can be disabled to use external database)
+  - name: postgresql
+    version: '15.x.x'
+    repository: https://charts.bitnami.com/bitnami
+    condition: postgresql.enabled

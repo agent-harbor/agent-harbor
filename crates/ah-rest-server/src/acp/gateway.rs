@@ -85,6 +85,8 @@ impl AcpGateway {
         let auth = AuthConfig {
             api_key: self.state.config.api_key.clone(),
             jwt_secret: self.state.config.jwt_secret.clone(),
+            jwt_issuers: None,
+            jwt_audiences: None,
         };
         let permits =
             std::sync::Arc::new(tokio::sync::Semaphore::new(self._config.connection_limit));

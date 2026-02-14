@@ -1,0 +1,367 @@
+/**
+ * Copyright 2026 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ *
+ * Configuration management for the Agent Harbor GUI using electron-store.
+ *
+ * This module provides typed access to WebUI configuration options as specified
+ * in the Agent-Harbor-GUI.md spec:
+ * https://github.com/blocksense/agent-harbor/blob/main/specs/Public/Agent-Harbor-GUI.md
+ *
+ * The configuration is persisted to disk and survives app restarts.
+ */
+
+import Store from 'electron-store';
+
+// ============================================================================
+// Configuration Schema Types
+// ============================================================================
+
+/**
+ * WebUI-specific configuration options.
+ * These control the behavior of the `ah webui` subprocess.
+ *
+ * Note: Port configuration has been removed. Port discovery is now handled
+ * entirely by `ah webui` which writes the chosen port to a PID file.
+ * See Agent-Harbor-GUI.md for the PID file approach details.
+ */
+export interface WebuiConfig {
+  /**
+   * Start webui automatically on app launch.
+   * When false, the user must manually start the webui.
+   * @default true
+   */
+  autoStart: boolean;
+
+  /**
+   * Maximum milliseconds to wait for webui to become ready.
+   * This includes waiting for the PID file to appear and the health check to pass.
+   * @default 10000
+   */
+  startupTimeout: number;
+
+  /**
+   * Auto-restart the webui on unexpected exit (crash).
+   * When false, the user must manually restart after crashes.
+   * Only applies if we spawned the process (not if reusing an existing server).
+   * @default true
+   */
+  restartOnCrash: boolean;
+
+  /**
+   * Maximum restart attempts before giving up.
+   * After this many consecutive crashes, auto-restart is disabled.
+   * @default 3
+   */
+  maxRestartAttempts: number;
+}
+
+/**
+ * Keyboard shortcuts configuration options.
+ * These control global keyboard shortcuts that work even when the app is not focused.
+ */
+export interface ShortcutsConfig {
+  /**
+   * Whether global shortcuts are enabled.
+   * When false, no global shortcuts will be registered.
+   * @default true
+   */
+  enabled: boolean;
+
+  /**
+   * Accelerator for show/hide window toggle.
+   * Uses Electron's accelerator syntax.
+   * @see https://www.electronjs.org/docs/latest/api/accelerator
+   * @default 'CmdOrCtrl+Shift+H'
+   */
+  showHideWindow: string;
+
+  /**
+   * Accelerator for restart WebUI.
+   * Uses Electron's accelerator syntax.
+   * @see https://www.electronjs.org/docs/latest/api/accelerator
+   * @default 'CmdOrCtrl+Shift+R'
+   */
+  restartWebui: string;
+}
+
+/**
+ * Complete application configuration schema.
+ * This extends as new configuration sections are added.
+ */
+export interface AppConfig {
+  webui: WebuiConfig;
+  shortcuts: ShortcutsConfig;
+  // Window state is managed separately in index.ts for historical reasons,
+  // but could be moved here in the future.
+}
+
+// ============================================================================
+// Default Values
+// ============================================================================
+
+/**
+ * Default WebUI configuration values as specified in Agent-Harbor-GUI.md.
+ * These defaults are designed for the common use case:
+ * - Auto-start the webui on app launch
+ * - Auto-restart on crash for reliability
+ *
+ * Note: Port is no longer configurable here. The `ah webui` process handles
+ * port discovery and writes it to a PID file.
+ */
+export const DEFAULT_WEBUI_CONFIG: WebuiConfig = {
+  autoStart: true,
+  startupTimeout: 10000,
+  restartOnCrash: true,
+  maxRestartAttempts: 3,
+};
+
+/**
+ * Default keyboard shortcut configuration values.
+ *
+ * These defaults are chosen to:
+ * - Be unlikely to conflict with common application shortcuts
+ * - Be consistent across platforms (CmdOrCtrl prefix)
+ * - Be memorable and related to their function (H for Hide, R for Restart)
+ *
+ * @see https://www.electronjs.org/docs/latest/api/accelerator
+ */
+export const DEFAULT_SHORTCUTS_CONFIG: ShortcutsConfig = {
+  enabled: true,
+  showHideWindow: 'CmdOrCtrl+Shift+H',
+  restartWebui: 'CmdOrCtrl+Shift+R',
+};
+
+// ============================================================================
+// Store Instance
+// ============================================================================
+
+// Singleton store instance, lazily initialized to support testing
+let storeInstance: Store<AppConfig> | null = null;
+
+/**
+ * Get the electron-store instance, creating it if necessary.
+ * The store is lazily initialized to allow tests to set up mocks.
+ *
+ * Note: In automation mode, index.ts skips store initialization entirely.
+ * This function should not be called in automation mode.
+ */
+function getStore(): Store<AppConfig> {
+  if (!storeInstance) {
+    storeInstance = new Store<AppConfig>({
+      name: 'config',
+      // Schema defaults ensure missing keys are populated
+      defaults: {
+        webui: DEFAULT_WEBUI_CONFIG,
+        shortcuts: DEFAULT_SHORTCUTS_CONFIG,
+      },
+    });
+  }
+  return storeInstance;
+}
+
+// ============================================================================
+// Public API
+// ============================================================================
+
+/**
+ * Get the complete WebUI configuration with defaults applied.
+ * Missing or undefined values are replaced with defaults.
+ *
+ * @returns Complete WebUI configuration object
+ */
+export function getWebuiConfig(): WebuiConfig {
+  const store = getStore();
+  const storedConfig = (store.get('webui') ?? {}) as Partial<WebuiConfig>;
+
+  // Merge with defaults to ensure all fields are present
+  // This handles cases where new config options are added in app updates
+  return {
+    ...DEFAULT_WEBUI_CONFIG,
+    ...storedConfig,
+  };
+}
+
+/**
+ * Get a single WebUI configuration value.
+ *
+ * @param key - The configuration key to retrieve
+ * @returns The configuration value, or the default if not set
+ */
+export function getWebuiConfigValue<K extends keyof WebuiConfig>(key: K): WebuiConfig[K] {
+  const store = getStore();
+  const value = store.get(`webui.${key}`) as WebuiConfig[K] | undefined;
+
+  // Return default if value is undefined
+  if (value === undefined) {
+    return DEFAULT_WEBUI_CONFIG[key];
+  }
+
+  return value;
+}
+
+/**
+ * Update a single WebUI configuration value.
+ *
+ * @param key - The configuration key to update
+ * @param value - The new value
+ */
+export function setWebuiConfigValue<K extends keyof WebuiConfig>(
+  key: K,
+  value: WebuiConfig[K],
+): void {
+  const store = getStore();
+  store.set(`webui.${key}`, value);
+}
+
+/**
+ * Update multiple WebUI configuration values at once.
+ *
+ * @param config - Partial configuration object with values to update
+ */
+export function setWebuiConfig(config: Partial<WebuiConfig>): void {
+  const store = getStore();
+  const currentConfig = getWebuiConfig();
+
+  // Merge with current config and store
+  store.set('webui', {
+    ...currentConfig,
+    ...config,
+  });
+}
+
+/**
+ * Reset WebUI configuration to default values.
+ * Useful for troubleshooting or test cleanup.
+ */
+export function resetWebuiConfig(): void {
+  const store = getStore();
+  store.set('webui', DEFAULT_WEBUI_CONFIG);
+}
+
+// ============================================================================
+// Shortcuts Configuration API
+// ============================================================================
+
+/**
+ * Get the complete shortcuts configuration with defaults applied.
+ * Missing or undefined values are replaced with defaults.
+ *
+ * @returns Complete shortcuts configuration object
+ */
+export function getShortcutsConfig(): ShortcutsConfig {
+  const store = getStore();
+  const storedConfig = (store.get('shortcuts') ?? {}) as Partial<ShortcutsConfig>;
+
+  // Merge with defaults to ensure all fields are present
+  // This handles cases where new config options are added in app updates
+  return {
+    ...DEFAULT_SHORTCUTS_CONFIG,
+    ...storedConfig,
+  };
+}
+
+/**
+ * Get a single shortcuts configuration value.
+ *
+ * @param key - The configuration key to retrieve
+ * @returns The configuration value, or the default if not set
+ */
+export function getShortcutsConfigValue<K extends keyof ShortcutsConfig>(
+  key: K,
+): ShortcutsConfig[K] {
+  const store = getStore();
+  const value = store.get(`shortcuts.${key}`) as ShortcutsConfig[K] | undefined;
+
+  // Return default if value is undefined
+  if (value === undefined) {
+    return DEFAULT_SHORTCUTS_CONFIG[key];
+  }
+
+  return value;
+}
+
+/**
+ * Update a single shortcuts configuration value.
+ *
+ * @param key - The configuration key to update
+ * @param value - The new value
+ */
+export function setShortcutsConfigValue<K extends keyof ShortcutsConfig>(
+  key: K,
+  value: ShortcutsConfig[K],
+): void {
+  const store = getStore();
+  store.set(`shortcuts.${key}`, value);
+}
+
+/**
+ * Update multiple shortcuts configuration values at once.
+ *
+ * @param config - Partial configuration object with values to update
+ */
+export function setShortcutsConfig(config: Partial<ShortcutsConfig>): void {
+  const store = getStore();
+  const currentConfig = getShortcutsConfig();
+
+  // Merge with current config and store
+  store.set('shortcuts', {
+    ...currentConfig,
+    ...config,
+  });
+}
+
+/**
+ * Reset shortcuts configuration to default values.
+ * Useful for troubleshooting or test cleanup.
+ */
+export function resetShortcutsConfig(): void {
+  const store = getStore();
+  store.set('shortcuts', DEFAULT_SHORTCUTS_CONFIG);
+}
+
+/**
+ * Get the path to the configuration file on disk.
+ * Useful for debugging and user documentation.
+ *
+ * @returns Absolute path to the config file
+ */
+export function getConfigPath(): string {
+  const store = getStore();
+  return store.path;
+}
+
+// ============================================================================
+// Test Utilities
+// ============================================================================
+
+/**
+ * Internal test utilities for mocking the store.
+ * DO NOT use in production code.
+ */
+export const __testUtils = {
+  /**
+   * Reset the store instance to allow re-initialization.
+   * Call this in test cleanup to ensure a fresh store for each test.
+   */
+  resetStoreInstance: (): void => {
+    storeInstance = null;
+  },
+
+  /**
+   * Set a custom store instance for testing.
+   * Allows injecting a mock store with controlled behavior.
+   *
+   * @param store - Mock store instance (use null to reset)
+   */
+  setStoreInstance: (store: Store<AppConfig> | null): void => {
+    storeInstance = store;
+  },
+
+  /**
+   * Get the current store instance (for inspection in tests).
+   */
+  getStoreInstance: (): Store<AppConfig> | null => {
+    return storeInstance;
+  },
+};

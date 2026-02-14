@@ -474,6 +474,46 @@ impl Multiplexer for ITerm2Multiplexer {
         debug!("Found {} panes", panes.len());
         Ok(panes)
     }
+
+    /// Start a session in iTerm2.
+    ///
+    /// iTerm2 is a terminal emulator, not a session-based multiplexer, so
+    /// "start session" opens a new tab and runs `command` in it.  The call
+    /// returns immediately after the tab is created (there is no blocking
+    /// attach/detach cycle).
+    #[instrument(skip(self, opts), fields(
+        component = "ah_mux",
+        operation = "iterm2_start_session",
+        session_name = %session_name,
+        has_command = %command.is_some(),
+    ))]
+    fn start_session(
+        &self,
+        session_name: &str,
+        command: Option<&str>,
+        opts: &WindowOptions,
+    ) -> Result<(), MuxError> {
+        info!("Starting iTerm2 session (opening new tab)");
+
+        // Open a new tab for this session.
+        let tab_opts = WindowOptions {
+            title: Some(session_name),
+            cwd: opts.cwd,
+            profile: opts.profile,
+            init_command: opts.init_command,
+            focus: true,
+            env: opts.env,
+        };
+        let window_id = self.open_window(&tab_opts)?;
+
+        // If a command was provided, run it in the newly opened tab.
+        if let Some(cmd) = command {
+            self.run_command(&window_id, cmd, &Default::default())?;
+        }
+
+        info!(window_id = %window_id, "iTerm2 session tab created");
+        Ok(())
+    }
 }
 
 #[cfg(test)]

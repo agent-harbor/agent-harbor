@@ -36,3 +36,6 @@ validator = { version = "0.18", features = ["derive"] }
 [dev-dependencies]
 jsonschema = "0.29"
 tokio = { workspace = true, features = ["full"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }

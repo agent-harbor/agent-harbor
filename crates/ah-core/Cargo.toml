@@ -43,6 +43,7 @@ iterm2 = ["ah-mux/iterm2"]
 ah-command-trace-proto = { workspace = true }
 ah-domain-types = { workspace = true }
 ah-fs-snapshots-traits = { workspace = true }
+ah-ipc = { workspace = true }
 ah-local-db = { workspace = true }
 ah-mux = { workspace = true }
 ah-mux-core = { workspace = true }
@@ -61,10 +62,18 @@ ethereum_ssz_derive = { workspace = true }
 fst = "0.4"
 futures = { workspace = true }
 interprocess = { version = "2.0", features = ["tokio"] }
+libc = { workspace = true }
+log = { workspace = true }
 regex = "1.0"
+reqwest = { workspace = true }
 sandbox-proto = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+sqlx = { version = "0.8", default-features = false, features = [
+  "runtime-tokio",
+  "tls-rustls",
+  "postgres",
+] }
 tempfile = "3.0"
 thiserror = { workspace = true }
 tokio = { workspace = true }

@@ -8,15 +8,52 @@
  * Manages type-specific content, expansion state, hero status, dimming,
  * elapsed time tracking, exit status, output size, and content copying.
  *
- * **Architecture Pattern**: This is a pure ViewModel with no framework dependencies.
+ * ## Canonical Terminology (M0 Foundation)
+ *
+ * This ViewModel uses canonical terminology from specs/Public/Glossary.md:
+ *
+ * - **ActivityCardVM**: Full ViewModel for timeline cards, manages expansion, hero, dimmed state
+ * - **ActivityRow** (in state/activity-rows.ts): Compact 3-line summary for task cards
+ *
+ * The `executionKind` field classifies cards according to canonical execution types:
+ *
+ * - **ToolInvocation**: LLM-initiated tool call (fs/read, fs/write, web.run)
+ *   Maps to: thought, edited, read, deleted cards
+ *   Code: SessionEvent::ToolUse / SessionEvent::ToolResult (core)
+ *
+ * - **ShellExecution**: Shell command via ACP terminal/create (may include pipeline)
+ *   Maps to: ran cards with shell commands (bash, terminal, execute)
+ *   Code: SessionEvent::SandboxCommandStarted / SandboxCommandCompleted (core)
+ *
+ * - **ProcessExecution**: Single OS process from command-trace shim
+ *   Maps to: ran cards from trace events (augments parent ShellExecution)
+ *   Code: SessionEvent::{CommandStart, CommandChunk, CommandEnd} (core)
+ *
+ * ## Bridge to ActivityRow
+ *
+ * Both `ActivityRow` (state/) and `ActivityCardVM` (viewmodel/) represent
+ * session events, but serve different purposes:
+ *
+ * - `ActivityRow`: Compact summary line (3 max) in task card overview
+ * - `ActivityCardVM`: Full card in the activity timeline with all state
+ *
+ * Both use `ToolKind` (ActivityRow) or `ExecutionKind` (ActivityCardVM) for
+ * classification using the same canonical terminology.
+ *
+ * ## Architecture Pattern
+ *
+ * This is a pure ViewModel with no framework dependencies.
  * All logic is synchronous state management. The View layer handles actual
  * rendering, animations, and visual effects.
  *
- * **Key Principle**: ViewModels expose semantic state as enums, not presentation
+ * ## Key Principle
+ *
+ * ViewModels expose semantic state as enums, not presentation
  * values (colors, CSS classes, icons). Display mapping belongs in the View layer
  * for i18n support and proper separation of concerns.
  *
- * **Usage**:
+ * ## Usage
+ *
  * ```typescript
  * const card = new ActivityCardVM({
  *   id: 'card-1',
@@ -28,12 +65,16 @@
  *     exitCode: 0,
  *     duration: 5000,
  *   },
+ *   executionKind: 'ShellExecution',
  * });
  *
  * card.toggleExpanded();
  * card.updateElapsed(10000);
  * const text = card.copyContent();
  * ```
+ *
+ * @see specs/Public/Glossary.md for canonical terminology definitions
+ * @see state/activity-rows.ts for the compact ActivityRow implementation
  */
 
 // =============================================================================
@@ -41,17 +82,44 @@
 // =============================================================================
 
 /**
+ * Distinguishes between different types of tool/command executions.
+ *
+ * This type aligns with the canonical terminology defined in specs/Public/Glossary.md:
+ *
+ * - **ToolInvocation**: An LLM-initiated tool call (e.g., `fs/read`, `fs/write`, `web.run`).
+ *   Code: `SessionEvent::ToolUse` / `SessionEvent::ToolResult` (core).
+ *   UI: Typically READ, EDITED, DELETED, THOUGHT cards depending on tool.
+ *
+ * - **ShellExecution**: A shell command launched via ACP `terminal/create` (may include a pipeline).
+ *   Code: `SessionEvent::SandboxCommandStarted` / `SandboxCommandCompleted` (core).
+ *   UI: RAN card.
+ *
+ * - **ProcessExecution**: A single OS process captured by the command-trace shim.
+ *   Code: `SessionEvent::{CommandStart, CommandChunk, CommandEnd}` (core).
+ *   UI: Typically does not create its own card; it augments the parent Shell Execution.
+ *
+ * This mirrors `ToolKind` in `state/activity-rows.ts` for consistent terminology
+ * across the compact ActivityRow and full ActivityCardVM representations.
+ *
+ * @see specs/Public/Glossary.md for canonical definitions
+ * @see state/activity-rows.ts for the ToolKind type
+ */
+export type ExecutionKind = 'ToolInvocation' | 'ShellExecution' | 'ProcessExecution';
+
+/**
  * Types of activity cards in the timeline.
  *
  * Semantic enum - View layer maps to icons and styling.
  *
- * - thought: Agent thinking/reasoning
- * - ran: Tool/command execution
- * - edited: File modifications
- * - read: File reading
- * - deleted: File deletion
+ * - thought: Agent thinking/reasoning (typically ToolInvocation)
+ * - ran: Tool/command execution (ShellExecution or ProcessExecution)
+ * - edited: File modifications (ToolInvocation)
+ * - read: File reading (ToolInvocation)
+ * - deleted: File deletion (ToolInvocation)
  * - completed: Task completion
  * - user: User instructions/messages
+ *
+ * @see ExecutionKind for the underlying execution classification
  */
 export type ActivityCardType =
   | 'thought'
@@ -60,7 +128,8 @@ export type ActivityCardType =
   | 'read'
   | 'deleted'
   | 'completed'
-  | 'user';
+  | 'user'
+  | 'plan';
 
 /**
  * Exit status for 'ran' type cards.
@@ -200,6 +269,39 @@ export interface UserContent {
 }
 
 /**
+ * Status of a plan entry.
+ *
+ * Uses underscores to match the PlanCard component's expected values.
+ * - pending: Task not yet started
+ * - in_progress: Task currently being worked on
+ * - completed: Task finished
+ */
+export type PlanEntryStatus = 'pending' | 'in_progress' | 'completed';
+
+/** Priority level for a plan entry. */
+export type PlanEntryPriority = 'high' | 'medium' | 'low';
+
+/** A single entry in a plan / todo list. */
+export interface PlanContentEntry {
+  /** Description of the plan step */
+  content: string;
+  /** Current status of this step */
+  status: PlanEntryStatus;
+  /** Optional priority emphasis */
+  priority?: PlanEntryPriority;
+}
+
+/**
+ * Content for plan / todo list cards.
+ */
+export interface PlanContent {
+  /** Ordered list of plan entries */
+  entries: PlanContentEntry[];
+  /** Whether this card represents an update to a previous plan */
+  isUpdate?: boolean;
+}
+
+/**
  * Union type for all card content types.
  */
 export type CardContent =
@@ -209,7 +311,8 @@ export type CardContent =
   | ReadContent
   | DeletedContent
   | CompletedContent
-  | UserContent;
+  | UserContent
+  | PlanContent;
 
 // =============================================================================
 // Configuration
@@ -217,6 +320,9 @@ export type CardContent =
 
 /**
  * Configuration for creating an ActivityCardVM.
+ *
+ * @see ExecutionKind for the executionKind classification
+ * @see specs/Public/Glossary.md for canonical terminology
  */
 export interface ActivityCardConfig {
   /** Unique card identifier */
@@ -227,6 +333,18 @@ export interface ActivityCardConfig {
   timestamp: Date;
   /** Type-specific content */
   content: CardContent;
+  /**
+   * Canonical execution classification.
+   *
+   * Classifies the activity according to canonical terminology:
+   * - ToolInvocation: LLM-initiated tool call (thought, edited, read, deleted)
+   * - ShellExecution: Shell command via terminal/create (ran with bash/shell)
+   * - ProcessExecution: Command-trace shim process (augments parent)
+   *
+   * @see ExecutionKind
+   * @see state/activity-rows.ts ToolKind for the ActivityRow equivalent
+   */
+  executionKind?: ExecutionKind;
   /** Whether the card is initially expanded (default: false) */
   isExpanded?: boolean;
   /** Whether this is the currently active card (default: false) */
@@ -346,6 +464,13 @@ export function isUserContent(content: CardContent): content is UserContent {
   return 'message' in content && 'isConfirmed' in content;
 }
 
+/**
+ * Type guard for PlanContent.
+ */
+export function isPlanContent(content: CardContent): content is PlanContent {
+  return 'entries' in content && Array.isArray((content as PlanContent).entries);
+}
+
 // =============================================================================
 // Pure Helper Functions
 // =============================================================================
@@ -447,6 +572,10 @@ export function extractCopyableText(cardType: ActivityCardType, content: CardCon
       return userContent.message;
     }
 
+    case 'plan': {
+      const planContent = content as PlanContent;
+      return planContent.entries.map(e => `[${e.status}] ${e.content}`).join('\n');
+    }
     default:
       return JSON.stringify(content, null, 2);
   }
@@ -476,7 +605,7 @@ export function calculateOutputSize(output: string): OutputSize {
  * ViewModel for individual Activity Cards.
  *
  * Manages state for a single activity card in the timeline:
- * - Card identity (id, type, timestamp)
+ * - Card identity (id, type, timestamp, executionKind)
  * - Expansion state (collapsed/expanded)
  * - Hero state (currently active card)
  * - Dimmed state (after fork point)
@@ -488,12 +617,16 @@ export function calculateOutputSize(output: string): OutputSize {
  * This ViewModel exposes semantic state (enums, booleans) rather than
  * presentation values (colors, CSS classes). The View layer handles
  * all visual mapping.
+ *
+ * @see ExecutionKind for canonical execution classification
+ * @see specs/Public/Glossary.md for terminology definitions
  */
 export class ActivityCardVM {
   private readonly _id: string;
   private readonly _cardType: ActivityCardType;
   private readonly _timestamp: Date;
   private readonly _content: CardContent;
+  private readonly _executionKind: ExecutionKind | undefined;
 
   private _isExpanded: boolean;
   private _isHero: boolean;
@@ -511,6 +644,7 @@ export class ActivityCardVM {
     this._cardType = config.cardType;
     this._timestamp = config.timestamp;
     this._content = config.content;
+    this._executionKind = config.executionKind;
 
     this._isExpanded = config.isExpanded ?? false;
     this._isHero = config.isHero ?? false;
@@ -554,6 +688,44 @@ export class ActivityCardVM {
    */
   get content(): CardContent {
     return this._content;
+  }
+
+  /**
+   * Gets the execution kind classification.
+   *
+   * This classifies the activity according to canonical terminology:
+   * - ToolInvocation: LLM-initiated tool call (thought, edited, read, deleted)
+   * - ShellExecution: Shell command via terminal/create (ran with bash/shell)
+   * - ProcessExecution: Command-trace shim process (augments parent)
+   *
+   * Returns undefined if not explicitly set (e.g., for user or completed cards).
+   *
+   * @see ExecutionKind
+   * @see specs/Public/Glossary.md for canonical definitions
+   */
+  get executionKind(): ExecutionKind | undefined {
+    return this._executionKind;
+  }
+
+  /**
+   * Returns true if this is a ToolInvocation (LLM-initiated tool call).
+   */
+  get isToolInvocation(): boolean {
+    return this._executionKind === 'ToolInvocation';
+  }
+
+  /**
+   * Returns true if this is a ShellExecution (terminal/create command).
+   */
+  get isShellExecution(): boolean {
+    return this._executionKind === 'ShellExecution';
+  }
+
+  /**
+   * Returns true if this is a ProcessExecution (command-trace shim process).
+   */
+  get isProcessExecution(): boolean {
+    return this._executionKind === 'ProcessExecution';
   }
 
   // ---------------------------------------------------------------------------
@@ -828,6 +1000,16 @@ export class ActivityCardVM {
     return null;
   }
 
+  /**
+   * Gets the content as PlanContent (if applicable).
+   */
+  get planContent(): PlanContent | null {
+    if (this._cardType === 'plan' && isPlanContent(this._content)) {
+      return this._content;
+    }
+    return null;
+  }
+
   // ---------------------------------------------------------------------------
   // Content Copying
   // ---------------------------------------------------------------------------
@@ -969,6 +1151,18 @@ export class ActivityCardVM {
 
       case 'user':
         return 'User message';
+
+      case 'plan': {
+        if (isPlanContent(this._content)) {
+          const count = this._content.entries.length;
+          const isUpdate = this._content.isUpdate ?? false;
+          if (isUpdate) {
+            return `Plan updated (${count} item${count === 1 ? '' : 's'})`;
+          }
+          return `Agent plan (${count} item${count === 1 ? '' : 's'})`;
+        }
+        return 'Agent plan';
+      }
 
       default:
         return 'Activity';

@@ -65,6 +65,7 @@ use tracing::{debug, error, info, warn};
 
 use crate::agent_init::{AgentInitConfig, spawn_and_initialize};
 use crate::message_rewriter::MessageRewriter;
+use crate::paths::default_session_socket_dir;
 use crate::session_entry::UnifiedSessionEntry;
 use crate::shared_process::SharedAgentProcess;
 use crate::terminal_executor::TerminalCommandExecutor;
@@ -113,8 +114,8 @@ pub struct AcpSessionConfig {
     /// integration with LocalTaskManager or RestTaskManager
     pub task_manager_socket: Option<PathBuf>,
 
-    /// Optional environment variables to pass to the agent subprocess
-    /// Used for command tracing (LD_PRELOAD, AH_CMDTRACE_SOCKET) and other integrations
+    /// Optional environment variables to pass to the agent subprocess.
+    /// Used for command tracing and other platform integrations.
     pub agent_env_vars: Vec<(String, String)>,
 }
 
@@ -124,7 +125,7 @@ impl Default for AcpSessionConfig {
             agent_command: AcpLaunchCommand::from_command_string("mock-agent")
                 .expect("default command"),
             workspace_dir: None,
-            session_socket_dir: PathBuf::from("/tmp/ah-sessions"),
+            session_socket_dir: default_session_socket_dir(),
             sandbox_config: None,
             initial_prompt: None,
             protocol_version: 1,
@@ -1188,6 +1189,13 @@ impl AcpAgentSession {
                                 .get("session_socket_path")
                                 .and_then(|s| s.as_str())
                                 .map(PathBuf::from),
+                            // Extract shell PID for correlating child process events from the
+                            // command-trace shim. When child processes report their parent_pid,
+                            // we can match them back to this shell execution.
+                            shell_pid: event_json
+                                .get("shell_pid")
+                                .and_then(|p| p.as_u64())
+                                .map(|p| p as u32),
                             ts: Utc::now(),
                         };
 

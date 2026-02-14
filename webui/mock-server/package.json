@@ -1,0 +1,16 @@
+{
+  "name": "ah-webui-mock-server",
+  "version": "0.1.0",
+  "description": "Mock server for Agent Harbor GUI integration tests",
+  "type": "module",
+  "main": "dist/index.js",
+  "scripts": {
+    "build": "tsc",
+    "start": "node dist/index.js",
+    "dev": "tsc --watch"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^5.0.0"
+  }
+}

@@ -15,10 +15,15 @@ fn find_mixed_output_path() -> PathBuf {
         .join("target")
         .join(&profile);
 
-    let helper_path = root.join("mixed_output");
+    let helper_name = if cfg!(windows) {
+        "mixed_output.exe"
+    } else {
+        "mixed_output"
+    };
+    let helper_path = root.join(helper_name);
 
     if !helper_path.exists() {
-        let deps_path = root.join("deps").join("mixed_output");
+        let deps_path = root.join("deps").join(helper_name);
         if deps_path.exists() {
             return deps_path;
         }
@@ -29,7 +34,10 @@ fn find_mixed_output_path() -> PathBuf {
 }
 
 /// Verifies that shim captures interleaved stdout and stderr.
-#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), ignore)]
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "linux", target_os = "windows")),
+    ignore
+)]
 #[tokio::test]
 #[allow(clippy::print_stdout, clippy::print_stderr, clippy::disallowed_methods)]
 async fn shim_captures_mixed_output() {
@@ -119,16 +127,25 @@ async fn shim_captures_mixed_output() {
             assert!(b_count >= 4096, "Stderr missing 4K 'B's");
 
             // 4. Writev
+            #[cfg(target_os = "windows")]
+            assert!(
+                stdout_str.contains("writev"),
+                "Stdout missing writev output"
+            );
+            #[cfg(not(target_os = "windows"))]
             assert!(
                 stdout_str.contains("writev stdout"),
                 "Stdout missing writev output"
             );
 
-            // 5. FD 7 dup
-            assert!(
-                stdout_str.contains("Writing to FD 7"),
-                "Stdout missing FD 7 output"
-            );
+            #[cfg(not(target_os = "windows"))]
+            {
+                // 5. FD 7 dup
+                assert!(
+                    stdout_str.contains("Writing to FD 7"),
+                    "Stdout missing FD 7 output"
+                );
+            }
 
             // 6. ANSI and binary
             assert!(

@@ -302,6 +302,23 @@ impl AgentType {
         None
     }
 
+    /// Convert to the core AgentType from ah-core crate.
+    ///
+    /// This is used when integrating with components that use the core
+    /// AgentType (like output matchers and session watchers).
+    ///
+    /// # Returns
+    /// The corresponding `ah_core::observed_events::AgentType`
+    pub fn to_ah_core_type(&self) -> ah_core::observed_events::AgentType {
+        match self {
+            AgentType::OpenCode => ah_core::observed_events::AgentType::OpenCode,
+            AgentType::Codex => ah_core::observed_events::AgentType::Codex,
+            AgentType::ClaudeCode => ah_core::observed_events::AgentType::ClaudeCode,
+            AgentType::Goose => ah_core::observed_events::AgentType::Goose,
+            AgentType::MockAgent => ah_core::observed_events::AgentType::MockAgent,
+        }
+    }
+
     /// Get the capabilities for this agent type
     ///
     /// This provides a declarative description of what features and behaviors

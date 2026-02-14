@@ -1,0 +1,115 @@
+{{/*
+Copyright 2025 Schelling Point Labs Inc
+SPDX-License-Identifier: AGPL-3.0-only
+*/}}
+{{- if .Values.adminApi.enabled }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "agent-harbor.fullname" . }}-admin-api
+  labels:
+    {{- include "agent-harbor.adminApi.labels" . | nindent 4 }}
+  {{- with .Values.commonAnnotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  {{- if not .Values.adminApi.autoscaling.enabled }}
+  replicas: {{ .Values.adminApi.replicaCount }}
+  {{- end }}
+  selector:
+    matchLabels:
+      {{- include "agent-harbor.adminApi.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+        checksum/secret: {{ include (print $.Template.BasePath "/secret.yaml") . | sha256sum }}
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      labels:
+        {{- include "agent-harbor.adminApi.selectorLabels" . | nindent 8 }}
+    spec:
+      {{- with .Values.global.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- toYaml .Values.adminApi.podSecurityContext | nindent 8 }}
+      containers:
+        - name: admin-api
+          securityContext:
+            {{- toYaml .Values.adminApi.securityContext | nindent 12 }}
+          image: {{ include "agent-harbor.adminApi.image" . }}
+          imagePullPolicy: {{ .Values.adminApi.image.pullPolicy }}
+          {{- with .Values.adminApi.command }}
+          command:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with .Values.adminApi.args }}
+          args:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          ports:
+            - name: http
+              containerPort: 3001
+              protocol: TCP
+          env:
+            - name: PORT
+              value: "3001"
+            - name: REQUIRE_ADMIN_ROLE
+              value: {{ .Values.adminApi.config.requireAdminRole | quote }}
+            - name: JWT_ISSUER
+              value: {{ .Values.adminApi.config.jwtIssuer | quote }}
+            - name: AUDIT_RETENTION_DAYS
+              value: {{ .Values.adminApi.config.auditRetentionDays | quote }}
+            - name: RUST_LOG
+              value: "info,ah_admin_api=debug"
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "agent-harbor.secretName" . }}
+                  key: DATABASE_URL
+            - name: JWT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "agent-harbor.secretName" . }}
+                  key: ADMIN_JWT_SECRET
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 3
+          resources:
+            {{- toYaml .Values.adminApi.resources | nindent 12 }}
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir: {}
+      {{- with .Values.adminApi.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.adminApi.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.adminApi.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- end }}

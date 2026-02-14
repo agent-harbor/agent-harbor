@@ -12,11 +12,14 @@
 
 use crate::db::DatabaseManager;
 use crate::task_manager::{
-    SaveDraftResult, SessionEvent, TaskLaunchCommand, TaskLaunchParams, TaskLaunchResult,
-    TaskManager, TaskStopResult,
+    PlanEntry, PlanEntryStatus, SaveDraftResult, SessionEvent, TaskLaunchCommand, TaskLaunchParams,
+    TaskLaunchResult, TaskManager, TaskStopResult,
 };
+use crate::task_manager_ipc::{BoxedIpcStream, IpcListener as TaskManagerListener};
 use crate::task_manager_wire::{TaskManagerMessage, socket_dir};
-use ah_domain_types::{AgentChoice, LogLevel, TaskExecution, TaskInfo, TaskState, ToolStatus};
+use ah_domain_types::{
+    AgentChoice, LogLevel, TaskExecution, TaskInfo, TaskState, ToolStatus, WorkspacePrepareOutput,
+};
 use ah_local_db::models::DraftRecord;
 use ah_mux_core::{
     CommandOptions, Multiplexer, SplitDirection, SplitMode, WindowId, WindowOptions,
@@ -28,9 +31,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use tokio::io::AsyncReadExt;
-use tokio::net::UnixListener;
-use tokio::net::UnixStream;
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{Mutex as TokioMutex, broadcast, mpsc};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AnsiParseState {
@@ -1255,7 +1256,7 @@ pub struct GenericLocalTaskManager<M: Multiplexer + Send + Sync + 'static> {
     shared_tasks_window: Arc<Mutex<Option<SharedTasksWindowState>>>,
     task_manager_socket_path: std::path::PathBuf,
     /// Single shared socket listener for all recording tasks
-    shared_listener: Arc<Mutex<Option<Arc<UnixListener>>>>,
+    shared_listener: Arc<TokioMutex<Option<TaskManagerListener>>>,
     /// Broadcast channels for distributing events to task subscribers
     event_senders: Arc<Mutex<HashMap<String, broadcast::Sender<SessionEvent>>>>,
     /// Watch channels for latest-value task status (never lags, unlike broadcast).
@@ -1292,26 +1293,26 @@ where
     /// isolation so each agent gets its own copy-on-write filesystem branch.
     /// If `None`, arena mode still works but both agents share the same directory
     /// (the current behavior).
-    pub fn new(
+    pub async fn new(
         config: crate::AgentExecutionConfig,
         multiplexer: M,
         tui_user_shell: Option<String>,
     ) -> anyhow::Result<Self> {
-        Self::new_with_snapshot_provider(config, multiplexer, tui_user_shell, None)
+        Self::new_with_snapshot_provider(config, multiplexer, tui_user_shell, None).await
     }
 
     /// Create a new local task manager with an optional snapshot provider for COW isolation.
-    pub fn new_with_snapshot_provider(
+    pub async fn new_with_snapshot_provider(
         config: crate::AgentExecutionConfig,
         multiplexer: M,
         tui_user_shell: Option<String>,
         snapshot_provider: Option<Arc<dyn ah_fs_snapshots_traits::FsSnapshotProvider>>,
     ) -> anyhow::Result<Self> {
         let agent_executor = std::sync::Arc::new(crate::AgentExecutor::new(config));
-        let db_manager = DatabaseManager::new()?;
+        let db_manager = DatabaseManager::new().await?;
         let multiplexer = AwMultiplexer::new(multiplexer);
         let task_manager_socket_path = unique_task_manager_socket_path();
-        let shared_listener = Arc::new(Mutex::new(None));
+        let shared_listener = Arc::new(TokioMutex::new(None));
         let event_senders = Arc::new(Mutex::new(HashMap::new()));
         let status_watchers = Arc::new(Mutex::new(HashMap::new()));
         let recorder_senders = Arc::new(Mutex::new(HashMap::new()));
@@ -1345,12 +1346,15 @@ where
     }
 
     /// Ensure the shared listener is created and the accept loop is running
-    fn ensure_shared_listener(&self) -> anyhow::Result<()> {
-        let mut accept_loop_running = self.accept_loop_running.lock().unwrap();
-
-        if *accept_loop_running {
-            // Already running, nothing to do
-            return Ok(());
+    async fn ensure_shared_listener(&self) -> anyhow::Result<()> {
+        {
+            let mut accept_loop_running = self.accept_loop_running.lock().unwrap();
+            if *accept_loop_running {
+                // Already running, nothing to do
+                return Ok(());
+            }
+            // Reserve startup so concurrent callers don't race listener creation.
+            *accept_loop_running = true;
         }
 
         let socket_path = self.task_manager_socket_path.clone();
@@ -1359,11 +1363,15 @@ where
             socket_path.display()
         );
 
-        // Clean up any stale socket file
-        let _ = std::fs::remove_file(&socket_path);
+        #[cfg(unix)]
+        {
+            // Clean up any stale socket file.
+            let _ = std::fs::remove_file(&socket_path);
+        }
 
-        // Create the shared Unix socket listener
-        let listener = UnixListener::bind(&socket_path).map_err(|e| {
+        let listener = TaskManagerListener::bind(&socket_path).map_err(|e| {
+            let mut accept_loop_running = self.accept_loop_running.lock().unwrap();
+            *accept_loop_running = false;
             anyhow::anyhow!(
                 "Failed to bind task manager socket {}: {}",
                 socket_path.display(),
@@ -1373,12 +1381,9 @@ where
 
         // Store the listener
         {
-            let mut shared_listener = self.shared_listener.lock().unwrap();
-            *shared_listener = Some(Arc::new(listener));
+            let mut shared_listener = self.shared_listener.lock().await;
+            *shared_listener = Some(listener);
         }
-
-        // Mark as running and start the accept loop
-        *accept_loop_running = true;
 
         // Clone the necessary Arcs for the accept loop
         let shared_listener = Arc::clone(&self.shared_listener);
@@ -1412,7 +1417,7 @@ where
 
     /// Run the accept loop that handles all incoming recorder connections
     async fn run_accept_loop(
-        shared_listener: Arc<Mutex<Option<Arc<UnixListener>>>>,
+        shared_listener: Arc<TokioMutex<Option<TaskManagerListener>>>,
         event_senders: Arc<Mutex<HashMap<String, broadcast::Sender<SessionEvent>>>>,
         status_watchers: Arc<Mutex<HashMap<String, tokio::sync::watch::Sender<TaskState>>>>,
         recorder_senders: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<TaskManagerMessage>>>>,
@@ -1423,20 +1428,16 @@ where
         // events at the same time.
 
         while *accept_loop_running.lock().unwrap() {
-            // Clone the listener Arc so we can use it without holding the lock
             let listener_opt = {
-                let guard = shared_listener.lock().unwrap();
-                guard.as_ref().map(Arc::clone)
+                let mut guard = shared_listener.lock().await;
+                match guard.as_mut() {
+                    Some(listener) => Some(listener.accept().await),
+                    None => None,
+                }
             };
 
-            let stream_result = if let Some(listener) = listener_opt {
-                Some(listener.accept().await)
-            } else {
-                None
-            };
-
-            match stream_result {
-                Some(Ok((stream, _addr))) => {
+            match listener_opt {
+                Some(Ok(stream)) => {
                     tracing::debug!("Accepted recorder connection");
 
                     // Clone the event_senders for the connection handler
@@ -1499,7 +1500,7 @@ where
 
     /// Handle a single recorder connection
     async fn handle_recorder_connection(
-        mut stream: UnixStream,
+        mut stream: BoxedIpcStream,
         event_senders: Arc<Mutex<HashMap<String, broadcast::Sender<SessionEvent>>>>,
         status_watchers: Arc<Mutex<HashMap<String, tokio::sync::watch::Sender<TaskState>>>>,
         recorder_senders: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<TaskManagerMessage>>>>,
@@ -1517,7 +1518,7 @@ where
         tracing::debug!("Recorder connected for session: {}", session_id);
 
         // Split stream for bidirectional use
-        let (mut reader, mut writer) = stream.into_split();
+        let (mut reader, mut writer) = tokio::io::split(stream);
 
         // Register a sender for control messages back to this recorder
         let (tx, mut rx) = mpsc::unbounded_channel::<TaskManagerMessage>();
@@ -1611,6 +1612,13 @@ where
                             "Thought".to_string()
                         }
                         ah_rest_api_contract::types::SessionEvent::Diff(_) => "Diff".to_string(),
+                        ah_rest_api_contract::types::SessionEvent::UserInput(_) => {
+                            "UserInput".to_string()
+                        }
+                        ah_rest_api_contract::types::SessionEvent::Plan(_) => "Plan".to_string(),
+                        ah_rest_api_contract::types::SessionEvent::TurnComplete(_) => {
+                            "TurnComplete".to_string()
+                        }
                     };
                     tracing::trace!(
                         "Received session event from recorder for session {}: {}",
@@ -2009,7 +2017,7 @@ where
     }
 
     /// Read the session ID from the recorder connection
-    async fn read_session_id(stream: &mut UnixStream) -> anyhow::Result<String> {
+    async fn read_session_id(stream: &mut BoxedIpcStream) -> anyhow::Result<String> {
         // Read length-prefixed session ID
         let mut len_buf = [0u8; 4];
         stream.read_exact(&mut len_buf).await?;
@@ -2052,24 +2060,183 @@ where
 
         let base_task_id = params.task_id().to_string();
 
-        let process_cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-        let current_dir = match params.starting_point() {
-            crate::task_manager::StartingPoint::RepositoryBranch { repository, .. }
-            | crate::task_manager::StartingPoint::RepositoryCommit { repository, .. } => {
-                let repo_dir = std::path::PathBuf::from(repository);
-                if repo_dir.is_dir() {
-                    repo_dir
-                } else {
-                    process_cwd.clone()
+        // Use the repository path from the starting point if available.
+        // This allows tasks to be launched in a different repository than where the TUI was started.
+        // For FilesystemSnapshot or when no repository is specified, fall back to the process cwd.
+        let starting_dir = {
+            let repo_path = params.repository();
+            let process_cwd =
+                std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+
+            if repo_path.is_empty() {
+                tracing::debug!(
+                    "No repository path in starting point, using process cwd: {}",
+                    process_cwd.display()
+                );
+                process_cwd
+            } else {
+                let repo_dir = std::path::PathBuf::from(repo_path);
+                if repo_dir != process_cwd {
+                    tracing::info!(
+                        "Task will execute in selected repository '{}' (different from TUI start directory '{}')",
+                        repo_dir.display(),
+                        process_cwd.display()
+                    );
                 }
+                repo_dir
             }
-            crate::task_manager::StartingPoint::FilesystemSnapshot { .. } => process_cwd.clone(),
         };
+        // Alias for HEAD-originated code paths (arena snapshot, session cwd, etc.)
+        let current_dir = starting_dir.clone();
+
         tracing::info!(
-            "Using base task ID: {}, working directory: {}",
+            "Using base task ID: {}, starting directory: {}",
             base_task_id,
-            current_dir.display()
+            starting_dir.display()
         );
+
+        // Prepare isolated workspace if not in-place mode
+        let (working_dir, workspace_prepare_output) = if *params.working_copy_mode()
+            != crate::WorkingCopyMode::InPlace
+        {
+            tracing::info!("Preparing isolated workspace using ah workspace prepare command");
+
+            // Get the full path to the ah binary
+            let ah_path = match crate::agent_executor::ah_full_path() {
+                Ok(path) => path,
+                Err(e) => {
+                    return TaskLaunchResult::Failure {
+                        error: format!("Failed to get ah path: {}", e),
+                    };
+                }
+            };
+
+            // Construct the workspace prepare command with --json flag for machine-readable output
+            let working_copy_arg = match params.working_copy_mode() {
+                crate::WorkingCopyMode::Auto => "auto",
+                crate::WorkingCopyMode::CowOverlay => "cow-overlay",
+                crate::WorkingCopyMode::Worktree => "worktree",
+                crate::WorkingCopyMode::InPlace => "in-place",
+            };
+
+            let mut cmd_args = vec![
+                ah_path.clone(),
+                "agent".to_string(),
+                "workspace".to_string(),
+                "prepare".to_string(),
+                "--json".to_string(),
+                "--working-copy".to_string(),
+                working_copy_arg.to_string(),
+                "--cwd".to_string(),
+                starting_dir.to_string_lossy().to_string(),
+            ];
+
+            // Add fs-snapshots parameter if specified
+            if let Some(fs_snapshots) = params.fs_snapshots() {
+                cmd_args.push("--fs-snapshots".to_string());
+                cmd_args.push(fs_snapshots.to_string());
+            }
+
+            // Add task-id parameter for branch creation
+            // This ensures the agent works on an isolated branch from the start
+            let task_id = params.task_id();
+            if !task_id.is_empty() {
+                cmd_args.push("--task-id".to_string());
+                cmd_args.push(task_id.to_string());
+                tracing::debug!(
+                    task_id = %task_id,
+                    "Passing task ID for branch creation in prepared workspace"
+                );
+            }
+
+            // Add base-branch parameter if a branch is specified in the starting point
+            // This ensures the task branch is created from the user-selected branch,
+            // not whatever branch happens to be checked out in the repository
+            let branch = params.branch();
+            if !branch.is_empty() {
+                cmd_args.push("--base-branch".to_string());
+                cmd_args.push(branch.to_string());
+                tracing::debug!(
+                    base_branch = %branch,
+                    "Passing base branch for task branch creation"
+                );
+            }
+
+            tracing::debug!("Executing workspace prepare command: {:?}", cmd_args);
+
+            // Execute the workspace prepare command and capture output
+            let output =
+                match std::process::Command::new(&cmd_args[0]).args(&cmd_args[1..]).output() {
+                    Ok(output) => output,
+                    Err(e) => {
+                        return TaskLaunchResult::Failure {
+                            error: format!("Failed to execute workspace prepare command: {}", e),
+                        };
+                    }
+                };
+
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                return TaskLaunchResult::Failure {
+                    error: format!("Workspace preparation failed: {}", stderr),
+                };
+            }
+
+            // Parse the JSON output to extract the workspace path
+            let stdout = match String::from_utf8(output.stdout.clone()) {
+                Ok(s) => s,
+                Err(e) => {
+                    return TaskLaunchResult::Failure {
+                        error: format!("Failed to parse workspace prepare output as UTF-8: {}", e),
+                    };
+                }
+            };
+
+            let workspace_output: WorkspacePrepareOutput = match serde_json::from_str(&stdout) {
+                Ok(output) => output,
+                Err(e) => {
+                    return TaskLaunchResult::Failure {
+                        error: format!(
+                            "Failed to parse workspace prepare JSON output: {}. Output was: {}",
+                            e,
+                            stdout.trim()
+                        ),
+                    };
+                }
+            };
+
+            tracing::info!(
+                "Prepared isolated workspace at: {} (mode: {}, provider: {}{})",
+                workspace_output.exec_path.display(),
+                workspace_output.working_copy,
+                workspace_output.provider,
+                workspace_output
+                    .task_branch
+                    .as_ref()
+                    .map(|b| format!(", task_branch: {}", b))
+                    .unwrap_or_default()
+            );
+            let exec_path = workspace_output.exec_path.clone();
+            (exec_path, Some(workspace_output))
+        } else {
+            tracing::info!("Using in-place mode, no workspace isolation");
+            (starting_dir.clone(), None)
+        };
+
+        // Store the working directory for later use (e.g., copy button in TUI)
+        let working_dir_for_task = working_dir.clone();
+
+        // Determine the working copy mode and provider strings for the event
+        let (working_copy_str, provider_str) =
+            if let Some(ref workspace_out) = workspace_prepare_output {
+                // Values captured during workspace preparation
+                (
+                    workspace_out.working_copy.clone(),
+                    workspace_out.provider.clone(),
+                )
+            } else {
+                ("in_place".to_string(), "none".to_string())
+            };
 
         // Extract working copy mode and snapshot from starting point
         let (_working_copy_mode, snapshot_id) = match params.starting_point() {
@@ -2086,8 +2253,8 @@ where
                 (crate::WorkingCopyMode::InPlace, None)
             }
             crate::task_manager::StartingPoint::FilesystemSnapshot { snapshot_id } => {
-                // For filesystem snapshots, always use snapshots mode
-                (crate::WorkingCopyMode::Snapshots, Some(snapshot_id.clone()))
+                // For filesystem snapshots, always use auto mode
+                (crate::WorkingCopyMode::Auto, Some(snapshot_id.clone()))
             }
         };
 
@@ -2146,6 +2313,7 @@ where
         // Launch a task for each model instance (respecting count).
         // session_plans: Vec<(session_id, command, per_session_cwd)>
         let mut launched_task_ids = Vec::new();
+        let mut launched_working_dirs = Vec::new();
         let mut errors = Vec::new();
         let mut global_instance_index = 0;
         let mut session_plans: Vec<(String, String, std::path::PathBuf)> = Vec::new();
@@ -2182,7 +2350,7 @@ where
                     tracing::debug!("Using task manager socket: {}", name);
 
                     // Ensure the shared listener is created and accept loop is running
-                    if let Err(e) = self.ensure_shared_listener() {
+                    if let Err(e) = self.ensure_shared_listener().await {
                         errors.push(format!(
                             "Failed to setup shared listener for {}: {}",
                             session_id, e
@@ -2758,7 +2926,30 @@ where
                         window_id = Some(layout_handle.window_id);
                         split_source = Some(agent_pane);
                         tracing::info!("Task launched successfully with ID: {}", session_id);
+
+                        // Now emit WorkspacePrepared event after task is created
+                        // This ensures subscribers have a chance to connect before the event is sent
+                        if params.record() {
+                            let event_senders = self.event_senders.lock().unwrap();
+                            if let Some(tx) = event_senders.get(&session_id) {
+                                let workspace_event = SessionEvent::WorkspacePrepared {
+                                    working_dir: working_dir_for_task.clone(),
+                                    working_copy: working_copy_str.clone(),
+                                    provider: provider_str.clone(),
+                                    ts: chrono::Utc::now(),
+                                };
+                                // Send the event - if no subscribers yet, it will be buffered
+                                let _ = tx.send(workspace_event);
+                                tracing::debug!(
+                                    "Emitted WorkspacePrepared event for session {}: {:?}",
+                                    session_id,
+                                    working_dir_for_task
+                                );
+                            }
+                        }
+
                         launched_task_ids.push(session_id);
+                        launched_working_dirs.push(working_dir_for_task.clone());
                     }
                     Err(e) => {
                         // Clean up broadcast channel if it was created
@@ -2863,6 +3054,7 @@ where
             }
             TaskLaunchResult::Success {
                 session_ids: launched_task_ids,
+                working_dirs: launched_working_dirs,
             }
         }
     }
@@ -2891,7 +3083,7 @@ where
                 (crate::WorkingCopyMode::InPlace, None)
             }
             crate::task_manager::StartingPoint::FilesystemSnapshot { snapshot_id } => {
-                (crate::WorkingCopyMode::Snapshots, Some(snapshot_id.clone()))
+                (crate::WorkingCopyMode::Auto, Some(snapshot_id.clone()))
             }
         };
 
@@ -2985,7 +3177,7 @@ where
 
     async fn get_initial_tasks(&self) -> (Vec<TaskInfo>, Vec<TaskExecution>) {
         // Get draft tasks from the database
-        match self.db_manager.list_drafts() {
+        match self.db_manager.list_drafts().await {
             Ok(draft_records) => {
                 let draft_tasks: Vec<TaskInfo> = draft_records
                     .into_iter()
@@ -3004,6 +3196,7 @@ where
                             branch: draft.branch.unwrap_or_default(),
                             created_at: draft.created_at,
                             models,
+                            repository_id: draft.repository_id,
                         }
                     })
                     .collect();
@@ -3045,9 +3238,11 @@ where
             models: models_json,
             created_at: now.clone(),
             updated_at: now,
+            // repository_id is set separately when a repository is selected from the catalog
+            repository_id: None,
         };
 
-        match self.db_manager.save_draft(&draft_record) {
+        match self.db_manager.save_draft(&draft_record).await {
             Ok(()) => SaveDraftResult::Success,
             Err(e) => SaveDraftResult::Failure {
                 error: format!("Failed to save draft: {}", e),
@@ -3296,6 +3491,59 @@ fn convert_api_session_event(
                 ts: datetime_ts,
             })
         }
+        ApiSessionEvent::UserInput(event) => {
+            let content = String::from_utf8_lossy(&event.content).to_string();
+            let author = event
+                .user_name
+                .as_ref()
+                .map(|b| String::from_utf8_lossy(b).to_string())
+                .unwrap_or_else(|| "User".to_string());
+            Some(SessionEvent::UserInput {
+                author,
+                content,
+                ts: datetime_ts,
+            })
+        }
+        ApiSessionEvent::Plan(event) => {
+            let entries = event
+                .entries
+                .iter()
+                .map(|e| {
+                    let content = String::from_utf8_lossy(&e.content).to_string();
+                    // Parse status from bytes - "pending", "in_progress", "completed"
+                    let status_str = String::from_utf8_lossy(&e.status).to_lowercase();
+                    let status = match status_str.as_str() {
+                        "in_progress" => PlanEntryStatus::InProgress,
+                        "completed" => PlanEntryStatus::Completed,
+                        _ => PlanEntryStatus::Pending,
+                    };
+                    // Parse priority from bytes - "high", "medium", "low" -> 1, 2, 3
+                    let priority_str = String::from_utf8_lossy(&e.priority).to_lowercase();
+                    let priority = match priority_str.as_str() {
+                        "high" | "1" => Some(1),
+                        "medium" | "2" => Some(2),
+                        "low" | "3" => Some(3),
+                        _ => None,
+                    };
+                    PlanEntry {
+                        content,
+                        priority,
+                        status,
+                    }
+                })
+                .collect();
+            Some(SessionEvent::Plan {
+                entries,
+                is_update: event.is_update,
+                ts: datetime_ts,
+            })
+        }
+        ApiSessionEvent::TurnComplete(event) => Some(SessionEvent::TurnComplete {
+            stop_reason: String::from_utf8_lossy(&event.stop_reason).to_string(),
+            input_tokens: event.input_tokens,
+            output_tokens: event.output_tokens,
+            ts: datetime_ts,
+        }),
     }
 }
 
@@ -3559,8 +3807,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn launch_commands_render_per_model_agent_and_model() {
+    #[tokio::test]
+    async fn launch_commands_render_per_model_agent_and_model() {
         let mut log = TestLog::new("launch_commands_render_per_model_agent_and_model");
 
         #[derive(Clone)]
@@ -3630,6 +3878,7 @@ mod tests {
             DummyMultiplexer,
             None,
         )
+        .await
         .expect("create local task manager");
 
         let cwd = std::env::current_dir().expect("current_dir");
@@ -3829,6 +4078,7 @@ mod tests {
             mux.clone(),
             None,
         )
+        .await
         .expect("create local task manager");
 
         let cwd = std::env::current_dir().expect("current_dir");
@@ -3879,7 +4129,7 @@ mod tests {
         let _ = writeln!(log.file, "result: {result:?}");
 
         match result {
-            crate::task_manager::TaskLaunchResult::Success { session_ids } => {
+            crate::task_manager::TaskLaunchResult::Success { session_ids, .. } => {
                 assert_eq!(session_ids.len(), 2);
             }
             crate::task_manager::TaskLaunchResult::Failure { error } => {
@@ -4019,6 +4269,7 @@ mod tests {
             mux.clone(),
             None,
         )
+        .await
         .expect("create local task manager");
 
         let cwd = std::env::current_dir().expect("current_dir");
@@ -4054,7 +4305,7 @@ mod tests {
             let result = manager.launch_task(params).await;
             let _ = writeln!(log.file, "task {} result: {result:?}", task_id);
             match result {
-                crate::task_manager::TaskLaunchResult::Success { session_ids } => {
+                crate::task_manager::TaskLaunchResult::Success { session_ids, .. } => {
                     assert_eq!(
                         session_ids.len(),
                         1,
@@ -4182,6 +4433,7 @@ mod tests {
             mux.clone(),
             None,
         )
+        .await
         .expect("create local task manager");
 
         let cwd = std::env::current_dir().expect("current_dir");
@@ -4217,7 +4469,7 @@ mod tests {
             let result = manager.launch_task(params).await;
             let _ = writeln!(log.file, "task {} result: {result:?}", task_id);
             match result {
-                crate::task_manager::TaskLaunchResult::Success { session_ids } => {
+                crate::task_manager::TaskLaunchResult::Success { session_ids, .. } => {
                     assert_eq!(
                         session_ids.len(),
                         1,
@@ -4389,6 +4641,7 @@ mod tests {
             mux.clone(),
             None,
         )
+        .await
         .expect("create local task manager");
 
         let cwd = std::env::current_dir().expect("current_dir");
@@ -4437,7 +4690,7 @@ mod tests {
         let arena_result = manager.launch_task(arena_params).await;
         let _ = writeln!(log.file, "arena_result: {arena_result:?}");
         match arena_result {
-            crate::task_manager::TaskLaunchResult::Success { session_ids } => {
+            crate::task_manager::TaskLaunchResult::Success { session_ids, .. } => {
                 assert_eq!(
                     session_ids.len(),
                     2,
@@ -4476,7 +4729,7 @@ mod tests {
         let single_result = manager.launch_task(single_params).await;
         let _ = writeln!(log.file, "single_result: {single_result:?}");
         match single_result {
-            crate::task_manager::TaskLaunchResult::Success { session_ids } => {
+            crate::task_manager::TaskLaunchResult::Success { session_ids, .. } => {
                 assert_eq!(
                     session_ids.len(),
                     1,
@@ -4670,6 +4923,7 @@ mod tests {
             mux.clone(),
             None,
         )
+        .await
         .expect("create local task manager");
 
         let cwd = std::env::current_dir().expect("current_dir");
@@ -4705,7 +4959,7 @@ mod tests {
             let result = manager.launch_task(params).await;
             let _ = writeln!(log.file, "launch[{index}] -> {result:?}");
             match result {
-                crate::task_manager::TaskLaunchResult::Success { session_ids } => {
+                crate::task_manager::TaskLaunchResult::Success { session_ids, .. } => {
                     assert_eq!(
                         session_ids.len(),
                         1,
@@ -4825,6 +5079,7 @@ mod tests {
             FailingSplitMux,
             None,
         )
+        .await
         .expect("create local task manager");
 
         let cwd = std::env::current_dir().expect("current_dir");
@@ -4873,7 +5128,7 @@ mod tests {
         let _ = writeln!(log.file, "result: {result:?}");
 
         match result {
-            crate::task_manager::TaskLaunchResult::Success { session_ids } => {
+            crate::task_manager::TaskLaunchResult::Success { session_ids, .. } => {
                 panic!("expected failure, got success: {session_ids:?}");
             }
             crate::task_manager::TaskLaunchResult::Failure { error } => {
@@ -4995,6 +5250,7 @@ mod tests {
             mux,
             None,
         )
+        .await
         .expect("create local task manager");
 
         let cwd = std::env::current_dir().expect("current_dir");
@@ -5220,7 +5476,7 @@ mod tests {
 
         let handler = tokio::spawn(
             super::GenericLocalTaskManager::<NoopMux>::handle_recorder_connection(
-                server,
+                Box::new(server),
                 std::sync::Arc::clone(&event_senders),
                 std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
                 std::sync::Arc::clone(&recorder_senders),
@@ -5277,7 +5533,7 @@ mod tests {
 
         let handler = tokio::spawn(
             super::GenericLocalTaskManager::<NoopMux>::handle_recorder_connection(
-                server,
+                Box::new(server),
                 std::sync::Arc::clone(&event_senders),
                 std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
                 std::sync::Arc::clone(&recorder_senders),
@@ -5341,7 +5597,7 @@ mod tests {
 
         let handler = tokio::spawn(
             super::GenericLocalTaskManager::<NoopMux>::handle_recorder_connection(
-                server,
+                Box::new(server),
                 std::sync::Arc::clone(&event_senders),
                 std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
                 std::sync::Arc::clone(&recorder_senders),
@@ -5419,7 +5675,7 @@ mod tests {
 
         let handler = tokio::spawn(
             super::GenericLocalTaskManager::<NoopMux>::handle_recorder_connection(
-                server,
+                Box::new(server),
                 std::sync::Arc::clone(&event_senders),
                 std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
                 std::sync::Arc::clone(&recorder_senders),
@@ -5487,6 +5743,7 @@ mod tests {
             NoopMux,
             None,
         )
+        .await
         .expect("create local task manager");
 
         let session_id = "interrupt-only-session".to_string();
@@ -5535,6 +5792,7 @@ mod tests {
             NoopMux,
             None,
         )
+        .await
         .expect("create local task manager");
 
         let session_id = "clear-session".to_string();
@@ -5653,7 +5911,7 @@ mod tests {
 
         let handler = tokio::spawn(
             super::GenericLocalTaskManager::<NoopMux>::handle_recorder_connection(
-                server,
+                Box::new(server),
                 std::sync::Arc::clone(&event_senders),
                 std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
                 std::sync::Arc::clone(&recorder_senders),

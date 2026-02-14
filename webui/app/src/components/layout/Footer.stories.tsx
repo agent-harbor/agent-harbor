@@ -4,10 +4,11 @@
  *
  * Storybook stories for Footer.
  *
- * The Footer component is tightly coupled to two contexts:
+ * The Footer component is tightly coupled to three contexts:
  * - DraftContext (useDrafts) -- for the createDraft function
  * - FocusContext (useFocus) -- for focusState that determines which
  *   keyboard shortcuts to display
+ * - TokenUsageContext (useTokenUsageContext) -- for token usage display (M5)
  *
  * Both contexts require LiveStore initialization, which makes them
  * non-trivial to mock. We provide lightweight mock context providers
@@ -163,14 +164,18 @@ export const DefaultFooter: Story = {
       const { FocusProvider } = require('../../contexts/FocusContext');
       // eslint-disable-next-line @typescript-eslint/no-require-imports
       const { DraftProvider } = require('../../contexts/DraftContext');
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      const { TokenUsageProvider } = require('../../contexts/TokenUsageContext');
       return (
-        <FocusProvider>
-          <DraftProvider>
-            <div class="fixed bottom-0 left-0 right-0">
-              <Story />
-            </div>
-          </DraftProvider>
-        </FocusProvider>
+        <TokenUsageProvider>
+          <FocusProvider>
+            <DraftProvider>
+              <div class="fixed bottom-0 left-0 right-0">
+                <Story />
+              </div>
+            </DraftProvider>
+          </FocusProvider>
+        </TokenUsageProvider>
       );
     },
   ],

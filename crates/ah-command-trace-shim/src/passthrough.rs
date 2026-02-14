@@ -234,6 +234,9 @@ unsafe fn collect_env(envp: *const *mut c_char) -> Vec<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{LazyLock, Mutex};
+
+    static ENV_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
     /// Verifies that shell_escape_bytes quotes strings with spaces and escapes quotes.
     #[test]
@@ -254,6 +257,7 @@ mod tests {
     /// Verifies that AH_SHIM_SKIP env var disables passthrough config.
     #[test]
     fn skip_guard_short_circuits() {
+        let _guard = ENV_LOCK.lock().expect("env lock");
         std::env::set_var(ENV_SKIP, "1");
         std::env::set_var(ENV_PASSTHROUGH, "1");
         std::env::set_var(ENV_SESSION_SOCKET, "/tmp/sock");
@@ -266,12 +270,18 @@ mod tests {
     /// Verifies that missing AH path falls back to default.
     #[test]
     fn missing_ah_path_fails_open() {
+        let _guard = ENV_LOCK.lock().expect("env lock");
+        std::env::remove_var(ENV_SKIP);
+        std::env::remove_var(ENV_PARENT_SOCKET);
         std::env::set_var(ENV_PASSTHROUGH, "1");
         std::env::set_var(ENV_SESSION_SOCKET, "/tmp/sock");
         // Remove AH path to force default; still should produce config
         std::env::remove_var(ENV_AH_PATH);
         let cfg = PassthroughConfig::from_env().expect("config");
         assert_eq!(cfg.session_socket.to_str().unwrap(), "/tmp/sock");
+        std::env::remove_var(ENV_SKIP);
+        std::env::remove_var(ENV_PARENT_SOCKET);
+        std::env::remove_var(ENV_AH_PATH);
         std::env::remove_var(ENV_SESSION_SOCKET);
         std::env::remove_var(ENV_PASSTHROUGH);
     }
@@ -279,6 +289,7 @@ mod tests {
     /// Verifies that PassthroughConfig parses env vars correctly.
     #[test]
     fn config_parses_truthy() {
+        let _guard = ENV_LOCK.lock().expect("env lock");
         std::env::set_var(ENV_PASSTHROUGH, "1");
         std::env::set_var(ENV_SESSION_SOCKET, "/tmp/sock");
         std::env::set_var(ENV_PARENT_SOCKET, "/tmp/parent");
@@ -288,11 +299,19 @@ mod tests {
         assert!(cfg.parent_socket.is_some());
         // The marker should be cleared so children do not inherit passthrough mode.
         assert!(std::env::var(ENV_PASSTHROUGH).is_err());
+        std::env::remove_var(ENV_SKIP);
+        std::env::remove_var(ENV_AH_PATH);
+        std::env::remove_var(ENV_PARENT_SOCKET);
+        std::env::remove_var(ENV_SESSION_SOCKET);
     }
 
     /// Verifies that config returns None when session socket is missing.
     #[test]
     fn config_fail_open_without_session_socket() {
+        let _guard = ENV_LOCK.lock().expect("env lock");
+        std::env::remove_var(ENV_SKIP);
+        std::env::remove_var(ENV_AH_PATH);
+        std::env::remove_var(ENV_PARENT_SOCKET);
         std::env::set_var(ENV_PASSTHROUGH, "1");
         std::env::remove_var(ENV_SESSION_SOCKET);
         let cfg = PassthroughConfig::from_env();
@@ -300,6 +319,9 @@ mod tests {
             cfg.is_none(),
             "config should fail open when session socket missing"
         );
+        std::env::remove_var(ENV_SKIP);
+        std::env::remove_var(ENV_AH_PATH);
+        std::env::remove_var(ENV_PARENT_SOCKET);
         std::env::remove_var(ENV_PASSTHROUGH);
     }
 

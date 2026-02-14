@@ -4,7 +4,6 @@
 use anyhow::{Context, Result, bail};
 use blake3::Hasher;
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use libc::{self, pid_t};
 use rand::{Rng, RngCore, SeedableRng, rngs::SmallRng, seq::IteratorRandom};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
@@ -16,6 +15,16 @@ use std::thread;
 use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
 use walkdir::WalkDir;
+
+#[cfg(unix)]
+type ProcessId = libc::pid_t;
+#[cfg(windows)]
+type ProcessId = i32;
+
+#[cfg(unix)]
+const DEFAULT_KILL_SIGNAL: i32 = libc::SIGKILL;
+#[cfg(not(unix))]
+const DEFAULT_KILL_SIGNAL: i32 = 9;
 
 fn main() -> Result<()> {
     let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
@@ -164,7 +173,7 @@ struct CrashArgs {
     host_pid: Option<i32>,
 
     /// Signal to use when terminating the host
-    #[arg(long, default_value_t = libc::SIGKILL as i32)]
+    #[arg(long, default_value_t = DEFAULT_KILL_SIGNAL)]
     kill_signal: i32,
 
     /// Timeout in seconds when waiting for the host process to exit
@@ -968,13 +977,13 @@ fn run_crash_workload(args: CrashArgs) -> Result<CrashContext> {
     })
 }
 
-fn detect_host_pid(mount: &Path) -> Result<pid_t> {
+fn detect_host_pid(mount: &Path) -> Result<ProcessId> {
     let mut matches = Vec::new();
     let mount_str = mount.to_string_lossy();
     for entry in fs::read_dir("/proc").context("failed to read /proc")? {
         let entry = entry?;
         let file_name = entry.file_name();
-        let pid: pid_t = match file_name.to_string_lossy().parse() {
+        let pid: ProcessId = match file_name.to_string_lossy().parse() {
             Ok(pid) => pid,
             Err(_) => continue,
         };
@@ -1007,7 +1016,8 @@ fn detect_host_pid(mount: &Path) -> Result<pid_t> {
     }
 }
 
-fn kill_host_process(pid: pid_t, signal: i32, timeout_sec: u64) -> Result<()> {
+#[cfg(unix)]
+fn kill_host_process(pid: ProcessId, signal: i32, timeout_sec: u64) -> Result<()> {
     let res = unsafe { libc::kill(pid, signal) };
     if res != 0 {
         return Err(io::Error::last_os_error())
@@ -1023,7 +1033,12 @@ fn kill_host_process(pid: pid_t, signal: i32, timeout_sec: u64) -> Result<()> {
     Ok(())
 }
 
-fn process_exists(pid: pid_t) -> bool {
+#[cfg(not(unix))]
+fn kill_host_process(_pid: ProcessId, _signal: i32, _timeout_sec: u64) -> Result<()> {
+    bail!("crash workload kill_host is only supported on Unix platforms")
+}
+
+fn process_exists(pid: ProcessId) -> bool {
     Path::new("/proc").join(pid.to_string()).exists()
 }
 

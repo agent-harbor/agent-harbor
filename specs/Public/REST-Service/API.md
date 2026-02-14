@@ -1603,14 +1603,21 @@ Accepted event types (minimum set):
 
 #### Repository Autocomplete
 
-- `GET /api/v1/repositories/{id}/autocomplete?q={query}&types={types}&limit={limit}` → Unified autocomplete for files and workflows.
+- `GET /api/v1/repositories/{id}/autocomplete?q={query}&types={types}&limit={limit}&include_hidden={bool}&current_path={path}` → Unified autocomplete for files, workflows, workspace terms, absolute paths, and commands.
 
-  This endpoint provides fuzzy matching for both file paths and workflow names in a single request. Designed for real-time autocomplete in the WebUI task creation dialog.
+  This endpoint provides context-aware completion for all autocomplete triggers used in the WebUI and TUI interfaces. Designed for real-time autocomplete with sub-50ms latency.
 
   Query parameters:
-  - `q`: Search query string (partial file path or workflow name)
-  - `types`: Comma-separated list of result types to include: `files`, `workflows`, or `files,workflows` (default: `files,workflows`)
+  - `q`: Search query string (partial file path, workflow name, command, or term)
+  - `types`: Comma-separated list of result types to include (default: `files,workflows`)
+    - `files`: Repository files with recursive fuzzy matching (for `@` trigger)
+    - `workflows`: Workflow definitions from `.agents/workflows/`
+    - `workspace-terms`: Indexed dictionary of workspace terms (for free-text completion)
+    - `paths`: OS absolute paths with immediate-children completion (for `/` or `~` trigger)
+    - `commands`: Shell commands and subcommands (for `` ` `` trigger)
   - `limit`: Maximum number of results per type (default: 10, max: 50)
+  - `include_hidden`: Include hidden files/directories (default: `false` for `paths`, `true` for `files`)
+  - `current_path`: Current directory path for resolving relative paths (used with `paths` type)
 
   Response `200 OK`:
 
@@ -1621,10 +1628,14 @@ Accepted event types (minimum set):
     "files": [
       {
         "path": "src/auth/login.ts",
+        "type": "file",
+        "basename": "login.ts",
         "relevanceScore": 0.95
       },
       {
-        "path": "src/auth/logout.ts",
+        "path": "src/auth/",
+        "type": "directory",
+        "basename": "auth",
         "relevanceScore": 0.93
       }
     ],
@@ -1635,28 +1646,96 @@ Accepted event types (minimum set):
         "description": "Configure authentication for the project",
         "relevanceScore": 0.9
       }
+    ],
+    "workspace-terms": [
+      {
+        "term": "authentication",
+        "context": "common workspace term",
+        "relevanceScore": 0.88
+      },
+      {
+        "term": "authorize",
+        "context": "function name",
+        "relevanceScore": 0.85
+      }
+    ],
+    "paths": [
+      {
+        "path": "/usr/local/bin/auth-tool",
+        "type": "file",
+        "basename": "auth-tool",
+        "relevanceScore": 1.0
+      }
+    ],
+    "commands": [
+      {
+        "command": "auth",
+        "subcommands": ["login", "logout", "refresh"],
+        "description": "Authentication CLI tool",
+        "relevanceScore": 1.0
+      },
+      {
+        "command": "authenticate",
+        "subcommands": [],
+        "description": "Authenticate user credentials",
+        "relevanceScore": 0.87
+      }
     ]
   }
   ```
 
-  Response fields:
-  - `files`: Array of matching files (omitted when `types` excludes `files`)
-    - `path`: File path relative to repository root
-    - `relevanceScore`: Match relevance from 0.0 to 1.0
-  - `workflows`: Array of matching workflows (omitted when `types` excludes `workflows`)
-    - `name`: Workflow name derived from filename (without extension)
-    - `path`: Full path to the workflow file
-    - `description`: Description extracted from YAML metadata (if present)
-    - `relevanceScore`: Match relevance from 0.0 to 1.0
+  Response fields by type:
 
-  The server performs fuzzy matching, ranking results by:
+  **`files`** (recursive workspace search):
+  - `path`: File path relative to repository root
+  - `type`: `file` or `directory`
+  - `basename`: Filename or directory name (used for ranking)
+  - `relevanceScore`: Match relevance from 0.0 to 1.0
+
+  **`workflows`**:
+  - `name`: Workflow name derived from filename (without extension)
+  - `path`: Full path to the workflow file
+  - `description`: Description extracted from YAML metadata (if present)
+  - `relevanceScore`: Match relevance from 0.0 to 1.0
+
+  **`workspace-terms`** (indexed dictionary):
+  - `term`: Suggested term (prefix-matched, case-insensitive)
+  - `context`: Source context (e.g., "function name", "variable", "common term")
+  - `relevanceScore`: Match relevance from 0.0 to 1.0
+
+  **`paths`** (OS filesystem, immediate children only):
+  - `path`: Absolute path
+  - `type`: `file` or `directory`
+  - `basename`: Name of file/directory
+  - `relevanceScore`: Match relevance from 0.0 to 1.0
+
+  **`commands`** (shell command palette):
+  - `command`: Canonical command name (no aliases)
+  - `subcommands`: Available subcommands (empty array if none)
+  - `description`: Brief command description
+  - `relevanceScore`: Match relevance from 0.0 to 1.0
+
+  Matching algorithms by type:
+  - **`files`**: Fuzzy matching (Nucleo) against full relative path, basename-focused ranking
+  - **`workflows`**: Fuzzy matching against workflow name and path
+  - **`workspace-terms`**: Prefix-only matching, case-insensitive
+  - **`paths`**: Prefix-based per path segment, case-insensitive, respects segment boundaries
+  - **`commands`**: Prefix-only matching, case-sensitive, command tokens only
+
+  Ranking priorities (all types):
   1. Exact matches (highest score)
   2. Prefix matches
-  3. Substring matches in name/filename
-  4. Substring matches in path
+  3. Substring matches in basename/name
+  4. Substring matches in full path
   5. Fuzzy character sequence matches (lowest score)
 
-  Results within each category are sorted by `relevanceScore` in descending order. This endpoint is optimized for low latency to support real-time autocomplete.
+  Results within each category are sorted by `relevanceScore` in descending order. This endpoint is optimized for low latency (target: sub-50ms response time) to support real-time autocomplete.
+
+  Performance characteristics:
+  - `files`: Incremental refinement with ~30ms debounce, results from cached filesystem scan
+  - `workspace-terms`: Instant (in-memory index lookup)
+  - `paths`: Immediate children only (no recursive scan), results from OS filesystem API
+  - `commands`: Shell-driven completion with caching, ~30ms debounce
 
 #### Draft Task Management
 
@@ -1731,7 +1810,7 @@ Drafts allow users to save incomplete task configurations for later completion a
   - `GET /api/v1/repos?tenantId=<id>&projectId=<id>` → Returns repositories the service has indexed (from historical tasks or explicit imports). Each item includes `id`, `displayName`, `scmProvider`, `remoteUrl`, `defaultBranch`, and `lastUsedAt`, mirroring common REST patterns for repository catalogs.
   - `GET /api/v1/repositories/{id}/branches` → List branches for a specific repository. Returns branch information including names, default branch status, and last commit info.
   - `GET /api/v1/repositories/{id}/files` → List files tracked by VCS for a specific repository. Returns file paths and metadata.
-  - `GET /api/v1/repositories/{id}/autocomplete?q=<query>&types=<types>&limit=<n>` → Unified autocomplete for files and workflows. Returns both file paths and workflow names in a single request.
+  - `GET /api/v1/repositories/{id}/autocomplete?q=<query>&types=<types>&limit=<n>` → Unified autocomplete for files, workflows, workspace terms, absolute paths, and shell commands. Supports all TUI/WebUI autocomplete contexts in a single endpoint.
   - `GET /api/v1/workspaces?status=active` → Lists provisioned workspaces with metadata.
   - `GET /api/v1/workspaces/{id}` → Detailed view including workspace repository URLs, storage usage, task history, etc.
 

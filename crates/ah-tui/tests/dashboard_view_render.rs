@@ -13,7 +13,7 @@ use ah_tui::theme::Theme;
 use ah_tui::view::draft_card;
 use ah_tui::view_model::autocomplete::InlineAutocomplete;
 use ah_tui::view_model::task_entry::{
-    CardFocusElement, TaskEntryControlsViewModel, TaskEntryViewModel,
+    CardFocusElement, SubmissionState, TaskEntryControlsViewModel, TaskEntryViewModel,
 };
 use ah_tui::view_model::task_execution::{
     AgentActivityRow, TaskCardType, TaskExecutionInfoViewModel, TaskExecutionViewModel,
@@ -92,6 +92,16 @@ fn create_test_draft_card() -> TaskEntryViewModel {
         repositories_enumerator: None,
         branches_enumerator: None,
         autocomplete: InlineAutocomplete::new_for_test(),
+        submission_state: SubmissionState::Idle,
+        is_agent_processing: false,
+        repository_id: None,
+        repository_catalog_missing: false,
+        // Branch enhancement metadata (Phase 4.5.7)
+        branch_icon: ah_tui::view_model::BranchIcon::default(),
+        branch_state: ah_tui::view_model::BranchState::default(),
+        branch_ahead_behind: None,
+        working_tree_dirty: false,
+        branch_missing: false,
     }
 }
 
@@ -118,6 +128,7 @@ fn create_test_active_card() -> TaskExecutionViewModel {
         timestamp: "2025-01-15T14:22:00Z".to_string(),
         activity: vec![],
         delivery_status: vec![],
+        working_dir: None,
     };
 
     let metadata = TaskMetadataViewModel {
@@ -140,6 +151,8 @@ fn create_test_active_card() -> TaskExecutionViewModel {
             completed: false,
             status: ah_domain_types::task::ToolStatus::Started,
             pipeline: None,
+            start_time: std::time::Instant::now(),
+            end_time: None,
         },
         AgentActivityRow::AgentEdit {
             file_path: "src/auth/mod.rs".to_string(),
@@ -172,6 +185,7 @@ fn create_test_active_card() -> TaskExecutionViewModel {
         stopped_at: None,
         estimated_input_tokens: 0,
         estimated_output_tokens: 0,
+        token_usage: ah_tui::view_model::token_usage::TokenUsageVM::default(),
         collapsed_winner_session_id: None,
         last_tool_use_event: None,
     }
@@ -200,6 +214,7 @@ fn create_test_completed_card() -> TaskExecutionViewModel {
         timestamp: "2025-01-15T12:15:00Z".to_string(),
         activity: vec!["edit1".to_string(), "edit2".to_string()],
         delivery_status: vec![],
+        working_dir: None,
     };
 
     let metadata = TaskMetadataViewModel {
@@ -233,6 +248,7 @@ fn create_test_completed_card() -> TaskExecutionViewModel {
         stopped_at: None,
         estimated_input_tokens: 0,
         estimated_output_tokens: 0,
+        token_usage: ah_tui::view_model::token_usage::TokenUsageVM::default(),
         collapsed_winner_session_id: None,
         last_tool_use_event: None,
     }

@@ -13,11 +13,13 @@
 pub mod agent;
 pub mod cli;
 pub mod experimental_features;
+pub mod fs_snapshots;
 pub mod mcp;
 pub mod multi_os;
 pub mod repository;
 pub mod session;
 pub mod task;
+pub mod workspace;
 
 // Re-export commonly used types
 pub use agent::{
@@ -25,6 +27,7 @@ pub use agent::{
     AgentSoftware, AgentSoftwareBuild, AgentSoftwareParseError, ModelInfo,
 };
 pub use experimental_features::ExperimentalFeature;
+pub use fs_snapshots::{SnapshotProviderKind, WorkingCopyMode, WorkspacePrepareOutput};
 pub use mcp::{McpServerConfig, McpServerConfigEntry, McpServersConfig, McpTransportType};
 pub use multi_os::*;
 pub use repository::*;
@@ -33,6 +36,13 @@ pub use task::*;
 
 // Re-export shared enums and constants
 pub use task::{
-    AgentOutputConfig, AgentUiStyle, DEFAULT_AGENT_UI_STYLE_STR, MultiplexerType, OutputFormat,
-    TaskState, TaskStatus, ToolStatus,
+    AgentOutputConfig, AgentUiStyle, DEFAULT_AGENT_UI_STYLE_STR, DEFAULT_NODEJS_INTERPRETER_STR,
+    DEFAULT_TASK_EXECUTOR_STR, MultiplexerType, NodejsInterpreter, OutputFormat,
+    TaskExecutorConfig, TaskExecutorEngine, TaskState, TaskStatus, ToolStatus,
+};
+
+// Re-export workspace utilities
+pub use workspace::{
+    DaemonPaths, detect_workspace_root, get_default_mount_point, get_default_socket_path,
+    get_worktree_suffix, is_dev_mode, path_hash, workspace_identifier,
 };

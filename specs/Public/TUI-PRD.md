@@ -586,7 +586,7 @@ The left column contains grouped configuration options organized by category and
 ###### Sandbox & Environment
 
 - **Sandbox Profile**: `local` (default), `devcontainer`, `vm`, `disabled` - Controls isolation level
-- **Working Copy Mode**: `auto` (default), `cow-overlay`, `worktree`, `in-place` - Filesystem isolation strategy
+- **Working Copy Mode**: `auto` (default), `cow-overlay`, `worktree`, `in-place` - Filesystem isolation strategy. When using isolated modes (cow-overlay, worktree), the task branch is created from the branch selected in the draft card, not from the repository's current HEAD. **Note**: When `in-place` mode is active, the branch selector modal restricts selection to the currently checked-out branch only, since in-place mode works directly on the repository without creating an isolated copy.
 - **FS Snapshots**: `auto` (default), `zfs`, `btrfs`, `agentfs`, `git`, `disable` - Snapshot provider selection
 - **Devcontainer Path/Tag**: Path to devcontainer configuration or image tag
 - **Allow Egress**: `yes`/`no` - Permit network access from sandbox (default: `no`)
@@ -714,6 +714,41 @@ The advanced launch options modal uses a two-column navigation system:
 - **Shortcut Keys**: Single letters (t/s/h/v) or capitals (T/S/H/V) directly select launch options and immediately launch the task
 - **Focus Behavior**: Modal opens with focus in left column; maintains focus position when switching columns; returns focus to task description textarea after closing
 - **Visual Hints**: Single-line hint display at bottom: "ENTER Apply • Esc Cancel • SPACE Edit Value" with semantic color coding (success/error/primary colors for keys, bold styling for emphasis)
+
+#### Task Information Modal
+
+The Task Information modal displays read-only execution metadata for active and completed tasks:
+
+**Access**:
+
+- Keyboard: Press `i` when an active/completed task card is focused
+- Mouse: Click the Info button (`╭──────╮` / `┤ Info ├` / `╰──────╯`) in the task card header
+
+**Display Layout**:
+
+- **Title**: "Task Information" (centered)
+- **Field Groups** (structured with labels and two-line format: label on top, value below with indentation):
+  - Sandbox Configuration (two-column): Working Copy Mode, FS Snapshot Mode
+  - Execution Configuration (two-column, conditional): Agent, Model
+  - Working Directory (single-column, with line wrapping for long paths and ~ replacement for home directory)
+  - Repo (single-column)
+  - Working Branch (single-column, displays task ID)
+  - `*` Base Branch (single-column, displays source branch)
+
+**Navigation**:
+
+- **`keys:dismiss-overlay`** or click "Esc": Close modal
+- **Mouse**: The "Esc" text at the bottom is clickable
+- Non-scrollable fixed layout showing all fields
+
+**Visual Design**:
+
+- Bordered modal with rounded corners (charm-style)
+- Labels in default text color
+- Values in muted color with 3-space indentation
+- Icon + label format for each field
+- Proper spacing between field groups (blank lines)
+- Fixed "Esc close" hint at bottom (left-aligned, with "Esc" in primary bold)
 
 ### Real-Time Behavior
 

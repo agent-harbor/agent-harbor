@@ -1,528 +1,575 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::env;
-use std::io::{self, Write};
-use std::path::PathBuf;
+#[cfg(unix)]
+mod unix_only {
 
-use ah_fs_snapshots_daemon::client::{
-    AgentfsFuseBackstore, AgentfsFuseMountRequest, AgentfsFuseState, AgentfsFuseStatusData,
-    AgentfsHostFsBackstore, AgentfsInterposeMountHints, AgentfsInterposeMountRequest,
-    AgentfsInterposeStatusData, AgentfsMaterializationMode, AgentfsRamDiskBackstore,
-    DEFAULT_SOCKET_PATH, DaemonClient,
-};
-use anyhow::Result;
-use clap::{Parser, Subcommand, ValueEnum};
-use serde::Serialize;
+    use std::env;
+    use std::io::{self, Write};
+    use std::path::PathBuf;
 
-#[derive(Parser, Debug)]
-#[command(
-    name = "ah-fs-snapshots-daemonctl",
-    about = "Control utility for ah-fs-snapshots-daemon"
-)]
-struct Cli {
-    /// Path to the daemon Unix socket
-    #[arg(long, default_value = DEFAULT_SOCKET_PATH)]
-    socket_path: PathBuf,
+    use ah_fs_snapshots_daemon::client::{
+        AgentfsFuseBackstore, AgentfsFuseMountRequest, AgentfsFuseState, AgentfsFuseStatusData,
+        AgentfsHostFsBackstore, AgentfsInterposeMountHints, AgentfsInterposeMountRequest,
+        AgentfsInterposeStatusData, AgentfsMaterializationMode, AgentfsRamDiskBackstore,
+        DaemonClient, get_default_mount_point, get_default_socket_path,
+    };
+    use anyhow::Result;
+    use clap::{Parser, Subcommand, ValueEnum};
+    use serde::Serialize;
 
-    #[command(subcommand)]
-    command: Command,
-}
+    #[derive(Parser, Debug)]
+    #[command(
+        name = "ah-fs-snapshots-daemonctl",
+        about = "Control utility for ah-fs-snapshots-daemon"
+    )]
+    struct Cli {
+        /// Path to the daemon Unix socket.
+        ///
+        /// When running inside a git worktree, defaults to a worktree-specific path
+        /// to prevent socket conflicts between multiple worktrees.
+        #[arg(long)]
+        socket_path: Option<PathBuf>,
 
-#[derive(Subcommand, Debug)]
-enum Command {
-    /// Manage the AgentFS FUSE mount lifecycle
-    #[command(subcommand)]
-    Fuse(FuseCommand),
-    /// Manage the AgentFS macOS interpose daemon lifecycle
-    #[command(subcommand)]
-    Interpose(InterposeCommand),
-}
+        #[command(subcommand)]
+        command: Option<Command>,
+    }
 
-#[derive(Subcommand, Debug)]
-enum FuseCommand {
-    /// Mount the AgentFS FUSE filesystem via the daemon
-    Mount(MountArgs),
-    /// Unmount the AgentFS FUSE filesystem
-    Unmount,
-    /// Show the current mount status
-    Status(StatusArgs),
-}
+    #[derive(Subcommand, Debug)]
+    enum Command {
+        /// Ping the daemon to check if it's alive and responsive
+        Ping,
+        /// Print the default socket path and exit (useful for scripts)
+        PrintSocketPath,
+        /// Print the default mount point and exit (useful for scripts)
+        PrintMountPoint,
+        /// Manage the AgentFS FUSE mount lifecycle
+        #[command(subcommand)]
+        Fuse(FuseCommand),
+        /// Manage the AgentFS macOS interpose daemon lifecycle
+        #[command(subcommand)]
+        Interpose(InterposeCommand),
+    }
 
-#[derive(Subcommand, Debug)]
-enum InterposeCommand {
-    /// Mount the AgentFS interpose daemon via the supervisor
-    Mount(InterposeMountArgs),
-    /// Stop the AgentFS interpose daemon
-    Unmount,
-    /// Show the current interpose daemon status
-    Status(InterposeStatusArgs),
-}
+    #[derive(Subcommand, Debug)]
+    enum FuseCommand {
+        /// Mount the AgentFS FUSE filesystem via the daemon
+        Mount(MountArgs),
+        /// Unmount the AgentFS FUSE filesystem
+        Unmount,
+        /// Show the current mount status
+        Status(StatusArgs),
+    }
 
-#[derive(Parser, Debug)]
-struct MountArgs {
-    /// Target mount point
-    #[arg(long, default_value = "/tmp/agentfs")]
-    mount_point: PathBuf,
+    #[derive(Subcommand, Debug)]
+    enum InterposeCommand {
+        /// Mount the AgentFS interpose daemon via the supervisor
+        Mount(InterposeMountArgs),
+        /// Stop the AgentFS interpose daemon
+        Unmount,
+        /// Show the current interpose daemon status
+        Status(InterposeStatusArgs),
+    }
 
-    /// UID that should own the mount point
-    #[arg(long)]
-    uid: Option<u32>,
+    #[derive(Parser, Debug)]
+    struct MountArgs {
+        /// Target mount point
+        #[arg(long, default_value = "/tmp/agentfs")]
+        mount_point: PathBuf,
 
-    /// GID that should own the mount point
-    #[arg(long)]
-    gid: Option<u32>,
+        /// UID that should own the mount point
+        #[arg(long)]
+        uid: Option<u32>,
 
-    /// Allow other users to access the mount
-    #[arg(long)]
-    allow_other: bool,
+        /// GID that should own the mount point
+        #[arg(long)]
+        gid: Option<u32>,
 
-    /// Allow root to access the mount
-    #[arg(long)]
-    allow_root: bool,
+        /// Allow other users to access the mount
+        #[arg(long)]
+        allow_other: bool,
 
-    /// Ask the FUSE host to auto-unmount when it exits
-    #[arg(long)]
-    auto_unmount: bool,
+        /// Allow root to access the mount
+        #[arg(long)]
+        allow_root: bool,
 
-    /// Enable kernel writeback cache
-    #[arg(long)]
-    writeback_cache: bool,
+        /// Ask the FUSE host to auto-unmount when it exits
+        #[arg(long)]
+        auto_unmount: bool,
 
-    /// Timeout (milliseconds) to wait for .agentfs/control
-    #[arg(long, default_value_t = 15_000)]
-    mount_timeout_ms: u32,
+        /// Enable kernel writeback cache
+        #[arg(long)]
+        writeback_cache: bool,
 
-    /// Which backstore implementation to use
-    #[arg(long, value_enum, default_value_t = BackstoreKind::InMemory)]
-    backstore: BackstoreKind,
+        /// Timeout (milliseconds) to wait for .agentfs/control
+        #[arg(long, default_value_t = 15_000)]
+        mount_timeout_ms: u32,
 
-    /// Root directory for HostFs backstore
-    #[arg(long)]
-    hostfs_root: Option<PathBuf>,
+        /// Which backstore implementation to use
+        #[arg(long, value_enum, default_value_t = BackstoreKind::InMemory)]
+        backstore: BackstoreKind,
 
-    /// Prefer native snapshots when using HostFs
-    #[arg(long)]
-    hostfs_prefer_native_snapshots: bool,
+        /// Root directory for HostFs backstore
+        #[arg(long)]
+        hostfs_root: Option<PathBuf>,
 
-    /// Size of the RAM disk backstore (MiB)
-    #[arg(long, default_value_t = 1024)]
-    ramdisk_size_mb: u32,
+        /// Prefer native snapshots when using HostFs
+        #[arg(long)]
+        hostfs_prefer_native_snapshots: bool,
 
-    /// Overlay materialization mode for branch creation.
-    /// Controls whether files are copied to upper layer at branch creation time.
-    #[arg(long, value_enum, default_value_t = MaterializationModeKind::Lazy)]
-    materialization: MaterializationModeKind,
+        /// Size of the RAM disk backstore (MiB)
+        #[arg(long, default_value_t = 1024)]
+        ramdisk_size_mb: u32,
 
-    /// Print JSON status output
-    #[arg(long)]
-    json: bool,
-}
+        /// Overlay materialization mode for branch creation.
+        /// Controls whether files are copied to upper layer at branch creation time.
+        #[arg(long, value_enum, default_value_t = MaterializationModeKind::Lazy)]
+        materialization: MaterializationModeKind,
 
-/// Overlay materialization mode for branch creation
-#[derive(ValueEnum, Clone, Debug, Default, PartialEq, Eq)]
-enum MaterializationModeKind {
-    /// Files remain in lower layer until first write. O(1) branch creation.
-    #[default]
-    #[value(name = "lazy")]
-    Lazy,
-    /// Copy all files to upper layer at branch creation. ZFS-like isolation.
-    #[value(name = "eager")]
-    Eager,
-    /// Use reflink to materialize. Falls back to eager if unsupported.
-    #[value(name = "clone-eager")]
-    CloneEager,
-}
+        /// Print JSON status output
+        #[arg(long)]
+        json: bool,
+    }
 
-impl MaterializationModeKind {
-    fn as_proto(&self) -> AgentfsMaterializationMode {
-        match self {
-            Self::Lazy => AgentfsMaterializationMode::lazy(),
-            Self::Eager => AgentfsMaterializationMode::eager(),
-            Self::CloneEager => AgentfsMaterializationMode::clone_eager(),
+    /// Overlay materialization mode for branch creation
+    #[derive(ValueEnum, Clone, Debug, Default, PartialEq, Eq)]
+    enum MaterializationModeKind {
+        /// Files remain in lower layer until first write. O(1) branch creation.
+        #[default]
+        #[value(name = "lazy")]
+        Lazy,
+        /// Copy all files to upper layer at branch creation. ZFS-like isolation.
+        #[value(name = "eager")]
+        Eager,
+        /// Use reflink to materialize. Falls back to eager if unsupported.
+        #[value(name = "clone-eager")]
+        CloneEager,
+    }
+
+    impl MaterializationModeKind {
+        fn as_proto(&self) -> AgentfsMaterializationMode {
+            match self {
+                Self::Lazy => AgentfsMaterializationMode::lazy(),
+                Self::Eager => AgentfsMaterializationMode::eager(),
+                Self::CloneEager => AgentfsMaterializationMode::clone_eager(),
+            }
         }
     }
-}
 
-#[derive(Parser, Debug)]
-struct StatusArgs {
-    /// Print JSON status output
-    #[arg(long)]
-    json: bool,
+    #[derive(Parser, Debug)]
+    struct StatusArgs {
+        /// Print JSON status output
+        #[arg(long)]
+        json: bool,
 
-    /// Do not exit with an error when the mount is not running
-    #[arg(long)]
-    allow_not_ready: bool,
-}
-
-#[derive(Parser, Debug)]
-struct InterposeMountArgs {
-    /// Repository root exposed through AgentFS
-    #[arg(long, default_value = ".")]
-    repo_root: PathBuf,
-
-    /// Optional fully-qualified socket path for daemon-managed sessions
-    #[arg(long)]
-    socket_path: Option<PathBuf>,
-
-    /// Runtime directory for pid/log/status metadata
-    #[arg(long)]
-    runtime_dir: Option<PathBuf>,
-
-    /// Timeout (milliseconds) to wait for the daemon socket
-    #[arg(long, default_value_t = 5_000)]
-    mount_timeout_ms: u32,
-
-    /// Print JSON status output
-    #[arg(long)]
-    json: bool,
-}
-
-#[derive(Parser, Debug)]
-struct InterposeStatusArgs {
-    /// Print JSON status output
-    #[arg(long)]
-    json: bool,
-
-    /// Do not exit with an error when the daemon is not running
-    #[arg(long)]
-    allow_not_ready: bool,
-}
-
-#[derive(Copy, Clone, Debug, ValueEnum, Eq, PartialEq)]
-enum BackstoreKind {
-    #[value(name = "in-memory")]
-    InMemory,
-    #[value(name = "hostfs")]
-    Hostfs,
-    #[value(name = "ramdisk")]
-    Ramdisk,
-}
-
-#[derive(Serialize)]
-struct StatusPrint<'a> {
-    state: &'a str,
-    healthy: bool,
-    mount_point: String,
-    pid: u64,
-    restart_count: u32,
-    log_path: String,
-    runtime_dir: String,
-    backstore: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    last_error: Option<String>,
-}
-
-#[derive(Serialize)]
-struct InterposeStatusPrint {
-    state: &'static str,
-    healthy: bool,
-    socket_path: String,
-    pid: u64,
-    restart_count: u32,
-    log_path: String,
-    runtime_dir: String,
-    repo_root: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    last_error: Option<String>,
-}
-
-fn main() {
-    if let Err(err) = run() {
-        let _ = writeln!(io::stderr(), "{err}");
-        std::process::exit(1);
+        /// Do not exit with an error when the mount is not running
+        #[arg(long)]
+        allow_not_ready: bool,
     }
-}
 
-fn run() -> Result<()> {
-    let cli = Cli::parse();
-    let client = DaemonClient::with_socket_path(&cli.socket_path);
+    #[derive(Parser, Debug)]
+    struct InterposeMountArgs {
+        /// Repository root exposed through AgentFS
+        #[arg(long, default_value = ".")]
+        repo_root: PathBuf,
 
-    match cli.command {
-        Command::Fuse(cmd) => match cmd {
-            FuseCommand::Mount(args) => do_mount(&client, args)?,
-            FuseCommand::Unmount => do_unmount(&client)?,
-            FuseCommand::Status(args) => do_status(&client, args.json, args.allow_not_ready)?,
-        },
-        Command::Interpose(cmd) => match cmd {
-            InterposeCommand::Mount(args) => do_interpose_mount(&client, args)?,
-            InterposeCommand::Unmount => do_interpose_unmount(&client)?,
-            InterposeCommand::Status(args) => {
-                do_interpose_status(&client, args.json, args.allow_not_ready)?
+        /// Optional fully-qualified socket path for daemon-managed sessions
+        #[arg(long)]
+        socket_path: Option<PathBuf>,
+
+        /// Runtime directory for pid/log/status metadata
+        #[arg(long)]
+        runtime_dir: Option<PathBuf>,
+
+        /// Timeout (milliseconds) to wait for the daemon socket
+        #[arg(long, default_value_t = 5_000)]
+        mount_timeout_ms: u32,
+
+        /// Print JSON status output
+        #[arg(long)]
+        json: bool,
+    }
+
+    #[derive(Parser, Debug)]
+    struct InterposeStatusArgs {
+        /// Print JSON status output
+        #[arg(long)]
+        json: bool,
+
+        /// Do not exit with an error when the daemon is not running
+        #[arg(long)]
+        allow_not_ready: bool,
+    }
+
+    #[derive(Copy, Clone, Debug, ValueEnum, Eq, PartialEq)]
+    enum BackstoreKind {
+        #[value(name = "in-memory")]
+        InMemory,
+        #[value(name = "hostfs")]
+        Hostfs,
+        #[value(name = "ramdisk")]
+        Ramdisk,
+    }
+
+    #[derive(Serialize)]
+    struct StatusPrint<'a> {
+        state: &'a str,
+        healthy: bool,
+        mount_point: String,
+        pid: u64,
+        restart_count: u32,
+        log_path: String,
+        runtime_dir: String,
+        backstore: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        last_error: Option<String>,
+    }
+
+    #[derive(Serialize)]
+    struct InterposeStatusPrint {
+        state: &'static str,
+        healthy: bool,
+        socket_path: String,
+        pid: u64,
+        restart_count: u32,
+        log_path: String,
+        runtime_dir: String,
+        repo_root: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        last_error: Option<String>,
+    }
+
+    pub fn main_impl() {
+        if let Err(err) = run() {
+            let _ = writeln!(io::stderr(), "{err}");
+            std::process::exit(1);
+        }
+    }
+
+    fn run() -> Result<()> {
+        let cli = Cli::parse();
+
+        // Use provided socket path or compute the default (which includes worktree isolation)
+        let socket_path =
+            cli.socket_path.unwrap_or_else(|| PathBuf::from(get_default_socket_path()));
+        let client = DaemonClient::with_socket_path(&socket_path);
+
+        // If no command is given, default to ping
+        let command = cli.command.unwrap_or(Command::Ping);
+
+        match command {
+            Command::Ping => {
+                client.ping().map_err(|e| anyhow::anyhow!("ping failed: {e}"))?;
+                writeln!(io::stdout(), "pong")?;
             }
-        },
+            Command::PrintSocketPath => {
+                // Print the computed socket path and exit (useful for scripts that need
+                // to pass the path to sudo, where git worktree detection won't work)
+                writeln!(io::stdout(), "{}", socket_path.display())?;
+            }
+            Command::PrintMountPoint => {
+                // Print the computed mount point and exit (useful for scripts that need
+                // to pass the path to sudo, where git worktree detection won't work)
+                writeln!(io::stdout(), "{}", get_default_mount_point())?;
+            }
+            Command::Fuse(cmd) => match cmd {
+                FuseCommand::Mount(args) => do_mount(&client, args)?,
+                FuseCommand::Unmount => do_unmount(&client)?,
+                FuseCommand::Status(args) => do_status(&client, args.json, args.allow_not_ready)?,
+            },
+            Command::Interpose(cmd) => match cmd {
+                InterposeCommand::Mount(args) => do_interpose_mount(&client, args)?,
+                InterposeCommand::Unmount => do_interpose_unmount(&client)?,
+                InterposeCommand::Status(args) => {
+                    do_interpose_status(&client, args.json, args.allow_not_ready)?
+                }
+            },
+        }
+
+        Ok(())
     }
 
-    Ok(())
-}
-
-fn do_mount(client: &DaemonClient, args: MountArgs) -> Result<()> {
-    let request = to_mount_request(&args)?;
-    let status = client
-        .mount_agentfs_fuse(request)
-        .map_err(|e| anyhow::anyhow!("daemon mount failed: {e}"))?;
-    print_fuse_status(&status, args.json)?;
-    Ok(())
-}
-
-fn do_unmount(client: &DaemonClient) -> Result<()> {
-    client
-        .unmount_agentfs_fuse()
-        .map_err(|e| anyhow::anyhow!("daemon unmount failed: {e}"))?;
-    writeln!(io::stdout(), "AgentFS FUSE mount unmounted")?;
-    Ok(())
-}
-
-fn do_status(client: &DaemonClient, json: bool, allow_not_ready: bool) -> Result<()> {
-    let status = client
-        .status_agentfs_fuse()
-        .map_err(|e| anyhow::anyhow!("daemon status failed: {e}"))?;
-    let state = print_fuse_status(&status, json)?;
-    if state != AgentfsFuseState::Running && !allow_not_ready {
-        anyhow::bail!(
-            "AgentFS FUSE mount is not running (state: {})",
-            state_name(state)
-        );
+    fn do_mount(client: &DaemonClient, args: MountArgs) -> Result<()> {
+        let request = to_mount_request(&args)?;
+        let status = client
+            .mount_agentfs_fuse(request)
+            .map_err(|e| anyhow::anyhow!("daemon mount failed: {e}"))?;
+        print_fuse_status(&status, args.json)?;
+        Ok(())
     }
-    Ok(())
-}
 
-fn do_interpose_mount(client: &DaemonClient, args: InterposeMountArgs) -> Result<()> {
-    let request = to_interpose_request(&args)?;
-    let hints = to_interpose_hints(&args);
-    let status = match hints {
-        Some(hints) => client
-            .mount_agentfs_interpose_with_hints(request, hints)
-            .map_err(|e| anyhow::anyhow!("daemon interpose mount failed: {e}"))?,
-        None => client
-            .mount_agentfs_interpose(request)
-            .map_err(|e| anyhow::anyhow!("daemon interpose mount failed: {e}"))?,
-    };
-    print_interpose_status(&status, args.json)?;
-    Ok(())
-}
-
-fn do_interpose_unmount(client: &DaemonClient) -> Result<()> {
-    client
-        .unmount_agentfs_interpose()
-        .map_err(|e| anyhow::anyhow!("daemon interpose unmount failed: {e}"))?;
-    writeln!(io::stdout(), "AgentFS interpose daemon stopped")?;
-    Ok(())
-}
-
-fn do_interpose_status(client: &DaemonClient, json: bool, allow_not_ready: bool) -> Result<()> {
-    let status = client
-        .status_agentfs_interpose()
-        .map_err(|e| anyhow::anyhow!("daemon interpose status failed: {e}"))?;
-    let state = print_interpose_status(&status, json)?;
-    if state != AgentfsFuseState::Running && !allow_not_ready {
-        anyhow::bail!(
-            "AgentFS interpose daemon is not running (state: {})",
-            state_name(state)
-        );
+    fn do_unmount(client: &DaemonClient) -> Result<()> {
+        client
+            .unmount_agentfs_fuse()
+            .map_err(|e| anyhow::anyhow!("daemon unmount failed: {e}"))?;
+        writeln!(io::stdout(), "AgentFS FUSE mount unmounted")?;
+        Ok(())
     }
-    Ok(())
-}
 
-fn to_mount_request(args: &MountArgs) -> Result<AgentfsFuseMountRequest> {
-    let mount_point = args.mount_point.to_string_lossy().into_owned().into_bytes();
-    let uid = args.uid.unwrap_or_else(default_uid);
-    let gid = args.gid.unwrap_or_else(default_gid);
-    let backstore = build_backstore(args)?;
+    fn do_status(client: &DaemonClient, json: bool, allow_not_ready: bool) -> Result<()> {
+        let status = client
+            .status_agentfs_fuse()
+            .map_err(|e| anyhow::anyhow!("daemon status failed: {e}"))?;
+        let state = print_fuse_status(&status, json)?;
+        if state != AgentfsFuseState::Running && !allow_not_ready {
+            anyhow::bail!(
+                "AgentFS FUSE mount is not running (state: {})",
+                state_name(state)
+            );
+        }
+        Ok(())
+    }
 
-    Ok(AgentfsFuseMountRequest {
-        mount_point,
-        uid,
-        gid,
-        allow_other: args.allow_other,
-        allow_root: args.allow_root,
-        auto_unmount: args.auto_unmount,
-        writeback_cache: args.writeback_cache,
-        mount_timeout_ms: args.mount_timeout_ms,
-        backstore,
-        materialization_mode: args.materialization.as_proto(),
-    })
-}
+    fn do_interpose_mount(client: &DaemonClient, args: InterposeMountArgs) -> Result<()> {
+        let request = to_interpose_request(&args)?;
+        let hints = to_interpose_hints(&args);
+        let status = match hints {
+            Some(hints) => client
+                .mount_agentfs_interpose_with_hints(request, hints)
+                .map_err(|e| anyhow::anyhow!("daemon interpose mount failed: {e}"))?,
+            None => client
+                .mount_agentfs_interpose(request)
+                .map_err(|e| anyhow::anyhow!("daemon interpose mount failed: {e}"))?,
+        };
+        print_interpose_status(&status, args.json)?;
+        Ok(())
+    }
 
-fn to_interpose_request(args: &InterposeMountArgs) -> Result<AgentfsInterposeMountRequest> {
-    Ok(AgentfsInterposeMountRequest {
-        repo_root: args.repo_root.to_string_lossy().into_owned().into_bytes(),
-        uid: current_uid(),
-        gid: current_gid(),
-        mount_timeout_ms: args.mount_timeout_ms,
-    })
-}
+    fn do_interpose_unmount(client: &DaemonClient) -> Result<()> {
+        client
+            .unmount_agentfs_interpose()
+            .map_err(|e| anyhow::anyhow!("daemon interpose unmount failed: {e}"))?;
+        writeln!(io::stdout(), "AgentFS interpose daemon stopped")?;
+        Ok(())
+    }
 
-fn to_interpose_hints(args: &InterposeMountArgs) -> Option<AgentfsInterposeMountHints> {
-    let socket_path = args
-        .socket_path
-        .as_ref()
-        .map(|p| p.to_string_lossy().into_owned().into_bytes())
-        .unwrap_or_default();
-    let runtime_dir = args
-        .runtime_dir
-        .as_ref()
-        .map(|p| p.to_string_lossy().into_owned().into_bytes())
-        .unwrap_or_default();
+    fn do_interpose_status(client: &DaemonClient, json: bool, allow_not_ready: bool) -> Result<()> {
+        let status = client
+            .status_agentfs_interpose()
+            .map_err(|e| anyhow::anyhow!("daemon interpose status failed: {e}"))?;
+        let state = print_interpose_status(&status, json)?;
+        if state != AgentfsFuseState::Running && !allow_not_ready {
+            anyhow::bail!(
+                "AgentFS interpose daemon is not running (state: {})",
+                state_name(state)
+            );
+        }
+        Ok(())
+    }
 
-    if socket_path.is_empty() && runtime_dir.is_empty() {
-        None
-    } else {
-        Some(AgentfsInterposeMountHints {
-            socket_path,
-            runtime_dir,
+    fn to_mount_request(args: &MountArgs) -> Result<AgentfsFuseMountRequest> {
+        let mount_point = args.mount_point.to_string_lossy().into_owned().into_bytes();
+        let uid = args.uid.unwrap_or_else(default_uid);
+        let gid = args.gid.unwrap_or_else(default_gid);
+        let backstore = build_backstore(args)?;
+
+        Ok(AgentfsFuseMountRequest {
+            mount_point,
+            uid,
+            gid,
+            allow_other: args.allow_other,
+            allow_root: args.allow_root,
+            auto_unmount: args.auto_unmount,
+            writeback_cache: args.writeback_cache,
+            mount_timeout_ms: args.mount_timeout_ms,
+            backstore,
+            materialization_mode: args.materialization.as_proto(),
         })
     }
-}
 
-fn build_backstore(args: &MountArgs) -> Result<AgentfsFuseBackstore> {
-    let backstore = match args.backstore {
-        BackstoreKind::InMemory => AgentfsFuseBackstore::InMemory(Vec::new()),
-        BackstoreKind::Hostfs => {
-            let root = args
-                .hostfs_root
-                .as_ref()
-                .ok_or_else(|| anyhow::anyhow!("--hostfs-root is required for hostfs backstore"))?
-                .to_string_lossy()
-                .into_owned()
-                .into_bytes();
-            AgentfsFuseBackstore::HostFs(AgentfsHostFsBackstore {
-                root,
-                prefer_native_snapshots: args.hostfs_prefer_native_snapshots,
+    fn to_interpose_request(args: &InterposeMountArgs) -> Result<AgentfsInterposeMountRequest> {
+        Ok(AgentfsInterposeMountRequest {
+            repo_root: args.repo_root.to_string_lossy().into_owned().into_bytes(),
+            uid: current_uid(),
+            gid: current_gid(),
+            mount_timeout_ms: args.mount_timeout_ms,
+        })
+    }
+
+    fn to_interpose_hints(args: &InterposeMountArgs) -> Option<AgentfsInterposeMountHints> {
+        let socket_path = args
+            .socket_path
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned().into_bytes())
+            .unwrap_or_default();
+        let runtime_dir = args
+            .runtime_dir
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned().into_bytes())
+            .unwrap_or_default();
+
+        if socket_path.is_empty() && runtime_dir.is_empty() {
+            None
+        } else {
+            Some(AgentfsInterposeMountHints {
+                socket_path,
+                runtime_dir,
             })
         }
-        BackstoreKind::Ramdisk => AgentfsFuseBackstore::RamDisk(AgentfsRamDiskBackstore {
-            size_mb: args.ramdisk_size_mb,
-        }),
-    };
+    }
 
-    Ok(backstore)
-}
+    fn build_backstore(args: &MountArgs) -> Result<AgentfsFuseBackstore> {
+        let backstore = match args.backstore {
+            BackstoreKind::InMemory => AgentfsFuseBackstore::InMemory(Vec::new()),
+            BackstoreKind::Hostfs => {
+                let root = args
+                    .hostfs_root
+                    .as_ref()
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("--hostfs-root is required for hostfs backstore")
+                    })?
+                    .to_string_lossy()
+                    .into_owned()
+                    .into_bytes();
+                AgentfsFuseBackstore::HostFs(AgentfsHostFsBackstore {
+                    root,
+                    prefer_native_snapshots: args.hostfs_prefer_native_snapshots,
+                })
+            }
+            BackstoreKind::Ramdisk => AgentfsFuseBackstore::RamDisk(AgentfsRamDiskBackstore {
+                size_mb: args.ramdisk_size_mb,
+            }),
+        };
 
-fn default_uid() -> u32 {
-    sudo_override("SUDO_UID").unwrap_or_else(|| unsafe { libc::geteuid() })
-}
+        Ok(backstore)
+    }
 
-fn default_gid() -> u32 {
-    sudo_override("SUDO_GID").unwrap_or_else(|| unsafe { libc::getegid() })
-}
+    fn default_uid() -> u32 {
+        sudo_override("SUDO_UID").unwrap_or_else(|| unsafe { libc::geteuid() })
+    }
 
-fn current_uid() -> u32 {
-    unsafe { libc::geteuid() }
-}
+    fn default_gid() -> u32 {
+        sudo_override("SUDO_GID").unwrap_or_else(|| unsafe { libc::getegid() })
+    }
 
-fn current_gid() -> u32 {
-    unsafe { libc::getegid() }
-}
+    fn current_uid() -> u32 {
+        unsafe { libc::geteuid() }
+    }
 
-fn sudo_override(var: &str) -> Option<u32> {
-    env::var(var).ok().and_then(|value| value.parse::<u32>().ok())
-}
+    fn current_gid() -> u32 {
+        unsafe { libc::getegid() }
+    }
 
-fn print_fuse_status(
-    status: &AgentfsFuseStatusData,
-    json: bool,
-) -> anyhow::Result<AgentfsFuseState> {
-    let state = AgentfsFuseState::from_code(status.state);
-    let output = StatusPrint {
-        state: state_name(state),
-        healthy: state == AgentfsFuseState::Running,
-        mount_point: String::from_utf8_lossy(&status.mount_point).into_owned(),
-        pid: status.pid,
-        restart_count: status.restart_count,
-        log_path: String::from_utf8_lossy(&status.log_path).into_owned(),
-        runtime_dir: String::from_utf8_lossy(&status.runtime_dir).into_owned(),
-        backstore: describe_backstore(&status.backstore),
-        last_error: if status.last_error.is_empty() {
-            None
+    fn sudo_override(var: &str) -> Option<u32> {
+        env::var(var).ok().and_then(|value| value.parse::<u32>().ok())
+    }
+
+    fn print_fuse_status(
+        status: &AgentfsFuseStatusData,
+        json: bool,
+    ) -> anyhow::Result<AgentfsFuseState> {
+        let state = AgentfsFuseState::from_code(status.state);
+        let output = StatusPrint {
+            state: state_name(state),
+            healthy: state == AgentfsFuseState::Running,
+            mount_point: String::from_utf8_lossy(&status.mount_point).into_owned(),
+            pid: status.pid,
+            restart_count: status.restart_count,
+            log_path: String::from_utf8_lossy(&status.log_path).into_owned(),
+            runtime_dir: String::from_utf8_lossy(&status.runtime_dir).into_owned(),
+            backstore: describe_backstore(&status.backstore),
+            last_error: if status.last_error.is_empty() {
+                None
+            } else {
+                Some(String::from_utf8_lossy(&status.last_error).into_owned())
+            },
+        };
+
+        if json {
+            writeln!(
+                io::stdout(),
+                "{}",
+                serde_json::to_string_pretty(&output).unwrap()
+            )?;
         } else {
-            Some(String::from_utf8_lossy(&status.last_error).into_owned())
-        },
-    };
+            let mut stdout = io::stdout();
+            writeln!(stdout, "state: {}", output.state)?;
+            writeln!(stdout, "healthy: {}", output.healthy)?;
+            writeln!(stdout, "mount_point: {}", output.mount_point)?;
+            writeln!(stdout, "pid: {}", output.pid)?;
+            writeln!(stdout, "restart_count: {}", output.restart_count)?;
+            writeln!(stdout, "log_path: {}", output.log_path)?;
+            writeln!(stdout, "runtime_dir: {}", output.runtime_dir)?;
+            writeln!(stdout, "backstore: {}", output.backstore)?;
+            if let Some(err) = output.last_error.as_deref() {
+                writeln!(stdout, "last_error: {}", err)?;
+            }
+        }
 
-    if json {
-        writeln!(
-            io::stdout(),
-            "{}",
-            serde_json::to_string_pretty(&output).unwrap()
-        )?;
-    } else {
-        let mut stdout = io::stdout();
-        writeln!(stdout, "state: {}", output.state)?;
-        writeln!(stdout, "healthy: {}", output.healthy)?;
-        writeln!(stdout, "mount_point: {}", output.mount_point)?;
-        writeln!(stdout, "pid: {}", output.pid)?;
-        writeln!(stdout, "restart_count: {}", output.restart_count)?;
-        writeln!(stdout, "log_path: {}", output.log_path)?;
-        writeln!(stdout, "runtime_dir: {}", output.runtime_dir)?;
-        writeln!(stdout, "backstore: {}", output.backstore)?;
-        if let Some(err) = output.last_error.as_deref() {
-            writeln!(stdout, "last_error: {}", err)?;
+        Ok(state)
+    }
+
+    fn print_interpose_status(
+        status: &AgentfsInterposeStatusData,
+        json: bool,
+    ) -> anyhow::Result<AgentfsFuseState> {
+        let state = AgentfsFuseState::from_code(status.state);
+        let output = InterposeStatusPrint {
+            state: state_name(state),
+            healthy: state == AgentfsFuseState::Running,
+            socket_path: String::from_utf8_lossy(&status.socket_path).into_owned(),
+            pid: status.pid,
+            restart_count: status.restart_count,
+            log_path: String::from_utf8_lossy(&status.log_path).into_owned(),
+            runtime_dir: String::from_utf8_lossy(&status.runtime_dir).into_owned(),
+            repo_root: String::from_utf8_lossy(&status.repo_root).into_owned(),
+            last_error: if status.last_error.is_empty() {
+                None
+            } else {
+                Some(String::from_utf8_lossy(&status.last_error).into_owned())
+            },
+        };
+
+        if json {
+            writeln!(io::stdout(), "{}", serde_json::to_string_pretty(&output)?)?;
+        } else {
+            writeln!(io::stdout(), "AgentFS interpose daemon status:")?;
+            writeln!(io::stdout(), "  state       : {}", output.state)?;
+            writeln!(io::stdout(), "  socket_path : {}", output.socket_path)?;
+            writeln!(io::stdout(), "  pid         : {}", output.pid)?;
+            writeln!(io::stdout(), "  restart_cnt : {}", output.restart_count)?;
+            writeln!(io::stdout(), "  log_path    : {}", output.log_path)?;
+            writeln!(io::stdout(), "  runtime_dir : {}", output.runtime_dir)?;
+            writeln!(io::stdout(), "  repo_root   : {}", output.repo_root)?;
+            if let Some(err) = &output.last_error {
+                writeln!(io::stdout(), "  last_error  : {}", err)?;
+            }
+        }
+
+        Ok(state)
+    }
+
+    fn state_name(state: AgentfsFuseState) -> &'static str {
+        match state {
+            AgentfsFuseState::Unknown => "unknown",
+            AgentfsFuseState::Starting => "starting",
+            AgentfsFuseState::Running => "running",
+            AgentfsFuseState::BackingOff => "backing_off",
+            AgentfsFuseState::Unmounted => "unmounted",
+            AgentfsFuseState::Failed => "failed",
         }
     }
 
-    Ok(state)
-}
-
-fn print_interpose_status(
-    status: &AgentfsInterposeStatusData,
-    json: bool,
-) -> anyhow::Result<AgentfsFuseState> {
-    let state = AgentfsFuseState::from_code(status.state);
-    let output = InterposeStatusPrint {
-        state: state_name(state),
-        healthy: state == AgentfsFuseState::Running,
-        socket_path: String::from_utf8_lossy(&status.socket_path).into_owned(),
-        pid: status.pid,
-        restart_count: status.restart_count,
-        log_path: String::from_utf8_lossy(&status.log_path).into_owned(),
-        runtime_dir: String::from_utf8_lossy(&status.runtime_dir).into_owned(),
-        repo_root: String::from_utf8_lossy(&status.repo_root).into_owned(),
-        last_error: if status.last_error.is_empty() {
-            None
-        } else {
-            Some(String::from_utf8_lossy(&status.last_error).into_owned())
-        },
-    };
-
-    if json {
-        writeln!(io::stdout(), "{}", serde_json::to_string_pretty(&output)?)?;
-    } else {
-        writeln!(io::stdout(), "AgentFS interpose daemon status:")?;
-        writeln!(io::stdout(), "  state       : {}", output.state)?;
-        writeln!(io::stdout(), "  socket_path : {}", output.socket_path)?;
-        writeln!(io::stdout(), "  pid         : {}", output.pid)?;
-        writeln!(io::stdout(), "  restart_cnt : {}", output.restart_count)?;
-        writeln!(io::stdout(), "  log_path    : {}", output.log_path)?;
-        writeln!(io::stdout(), "  runtime_dir : {}", output.runtime_dir)?;
-        writeln!(io::stdout(), "  repo_root   : {}", output.repo_root)?;
-        if let Some(err) = &output.last_error {
-            writeln!(io::stdout(), "  last_error  : {}", err)?;
+    fn describe_backstore(backstore: &AgentfsFuseBackstore) -> String {
+        match backstore {
+            AgentfsFuseBackstore::InMemory(_) => "InMemory".to_string(),
+            AgentfsFuseBackstore::HostFs(opts) => format!(
+                "HostFs(root={}, prefer_native_snapshots={})",
+                String::from_utf8_lossy(&opts.root),
+                opts.prefer_native_snapshots
+            ),
+            AgentfsFuseBackstore::RamDisk(opts) => format!("RamDisk({}MiB)", opts.size_mb),
         }
     }
+} // mod unix_only
 
-    Ok(state)
+#[cfg(unix)]
+fn main() {
+    unix_only::main_impl();
 }
 
-fn state_name(state: AgentfsFuseState) -> &'static str {
-    match state {
-        AgentfsFuseState::Unknown => "unknown",
-        AgentfsFuseState::Starting => "starting",
-        AgentfsFuseState::Running => "running",
-        AgentfsFuseState::BackingOff => "backing_off",
-        AgentfsFuseState::Unmounted => "unmounted",
-        AgentfsFuseState::Failed => "failed",
-    }
-}
-
-fn describe_backstore(backstore: &AgentfsFuseBackstore) -> String {
-    match backstore {
-        AgentfsFuseBackstore::InMemory(_) => "InMemory".to_string(),
-        AgentfsFuseBackstore::HostFs(opts) => format!(
-            "HostFs(root={}, prefer_native_snapshots={})",
-            String::from_utf8_lossy(&opts.root),
-            opts.prefer_native_snapshots
-        ),
-        AgentfsFuseBackstore::RamDisk(opts) => format!("RamDisk({}MiB)", opts.size_mb),
-    }
+#[cfg(not(unix))]
+fn main() {
+    eprintln!("ah-fs-snapshots-daemonctl is supported only on Unix platforms");
+    std::process::exit(1);
 }

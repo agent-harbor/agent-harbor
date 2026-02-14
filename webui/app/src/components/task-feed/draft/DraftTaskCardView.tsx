@@ -2,21 +2,23 @@
  * Copyright 2025 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  *
- * DraftTaskCardView -- Pure presentational component for a draft task card.
+ * DraftTaskCardView — Pure presentational component for a draft task card.
  *
- * This component accepts pre-computed props (from DraftCardVM) and renders
- * the card UI without any context reads, SSE subscriptions, or side effects.
- * It is fully testable via Storybook with hardcoded props.
- *
- * The rendered structure matches the original DraftTaskCard + DraftPromptEditor
- * + DraftExecutionControls components exactly, preserving all data-testid
- * attributes, CSS classes, and ARIA attributes.
+ * Design matches the NewTaskForm demo from agent-harbor.com:
+ * - Floating label title (positioned on border like a fieldset legend)
+ * - Cyan/brand colored border
+ * - Monospace font with small text
+ * - Badge-style selectors with icons
+ * - Styled "Go" button
  */
+
+import { Show } from 'solid-js';
 
 import type { DraftCardViewProps } from '../../../viewmodel/draft-card-vm';
 import { SaveStatus } from './SaveStatus';
 import { ModelMultiSelect } from './ModelMultiSelect';
 import { TomSelectComponent } from '../../common/TomSelect';
+import { Icon } from '../../common/Icon';
 import type { DraftRepository } from './draftCardUtils';
 import {
   DEFAULT_DRAFT_REPOSITORIES,
@@ -26,10 +28,7 @@ import {
 
 /**
  * Pure presentational view for a draft task card.
- *
- * Renders the exact same HTML structure, CSS classes, and data-testid
- * attributes as the original DraftTaskCard component tree, but derives all
- * display values from the provided props rather than from contexts or hooks.
+ * Matches the visual style of the NewTaskForm demo on agent-harbor.com.
  */
 export const DraftTaskCardView = (props: DraftCardViewProps) => {
   return (
@@ -37,31 +36,47 @@ export const DraftTaskCardView = (props: DraftCardViewProps) => {
       id={`draft-task-${props.draftId}`}
       data-testid="draft-task-card"
       aria-selected={props.isSelected}
-      class="relative rounded-lg p-4"
+      class={`
+        relative rounded-lg p-3 pt-4
+        bg-[#0d1117] font-mono text-[10px] leading-relaxed
+        transition-all duration-200
+        group
+      `}
       classList={{
-        'bg-blue-50 border-2 border-blue-500': props.isSelected,
-        'bg-white border border-slate-200': !props.isSelected,
+        'border-2 border-brand/50 ring-2 ring-cyan-400/20': props.isSelected,
+        'border border-brand/50 hover:border-brand/70': !props.isSelected,
       }}
     >
+      {/* Floating label title - positioned on border like fieldset legend */}
+      <div
+        class={`
+          absolute -top-2 left-2
+          bg-[#0d1117] px-1
+          text-brand text-[10px] font-bold tracking-wide
+        `}
+      >
+        New Task
+      </div>
+
       {/* Remove draft button */}
       <button
         onClick={() => {
           props.onRemove();
         }}
         class={`
-          absolute top-2 right-2 flex h-6 w-6 cursor-pointer items-center
-          justify-center rounded text-slate-400 transition-colors
-          hover:bg-red-50 hover:text-red-600
-          focus-visible:ring-2 focus-visible:ring-blue-500
-          focus-visible:ring-offset-2
+          absolute top-1 right-1 flex h-5 w-5 cursor-pointer items-center
+          justify-center rounded text-gray-500 text-[10px] transition-colors
+          hover:bg-red-900/50 hover:text-red-400
+          focus-visible:ring-2 focus-visible:ring-cyan-400
+          focus-visible:ring-offset-1 focus-visible:ring-offset-[#0d1117]
         `}
         aria-label="Remove draft"
         title="Remove draft task"
       >
-        ✕
+        <Icon variant="close" size="xs" />
       </button>
 
-      {/* Prompt editor section (inline, replaces DraftPromptEditor) */}
+      {/* Prompt area - matches website's text input style */}
       <div class="relative mb-3">
         <textarea
           ref={props.registerPromptTextarea}
@@ -74,97 +89,111 @@ export const DraftTaskCardView = (props: DraftCardViewProps) => {
           onFocus={props.onPromptFocus}
           placeholder={props.promptPlaceholder}
           class={`
-            w-full resize-none rounded-md border border-slate-200 p-3 pr-20
-            text-sm
-            focus:border-transparent focus:ring-2 focus:ring-blue-500
-            focus:outline-none
+            w-full resize-none rounded-md border-0 bg-transparent p-2 pr-16
+            text-[11px] text-gray-300 font-mono
+            placeholder:text-gray-500
+            focus:ring-0 focus:outline-none
           `}
           rows="2"
           aria-label="Task description"
         />
 
-        <div class="absolute right-2 bottom-2">
+        <div class="absolute right-1 bottom-1">
           <SaveStatus status={props.saveStatus} />
         </div>
       </div>
 
-      {/* Execution controls section (inline, replaces DraftExecutionControls) */}
-      <div class="flex flex-wrap items-center gap-3">
-        <div class="flex flex-col">
-          <label for="repo-select" class="sr-only">
-            Repository
-          </label>
-          <TomSelectComponent<DraftRepository>
-            id="repo-select"
-            items={DEFAULT_DRAFT_REPOSITORIES}
-            selectedItem={props.selectedRepository}
-            onSelect={props.onRepositoryChange}
-            getDisplayText={(repository: DraftRepository) => repository.name}
-            getKey={(repository: DraftRepository) => repository.id}
-            getSearchTokens={(repository: DraftRepository) => {
-              const base = repository.name.replace(/[^a-z0-9]/gi, '');
-              return [base, ...(repository.keywords ?? [])];
-            }}
-            placeholder="Repository"
-            class="w-48"
-            testId="repo-selector"
-          />
+      {/* Execution controls - badge-style layout */}
+      <div class="flex flex-wrap items-center gap-2 text-[10px]">
+        {/* Repository badge-style selector */}
+        <div class="flex items-center">
+          <div class="bg-gray-800/80 rounded border border-gray-700 flex items-center">
+            <span class="px-2 py-1 flex items-center gap-1 text-gray-500 border-r border-gray-700">
+              <Icon variant="folder" size="xs" />
+            </span>
+            <TomSelectComponent<DraftRepository>
+              id="repo-select"
+              items={DEFAULT_DRAFT_REPOSITORIES}
+              selectedItem={props.selectedRepository}
+              onSelect={props.onRepositoryChange}
+              getDisplayText={(repository: DraftRepository) => repository.name}
+              getKey={(repository: DraftRepository) => repository.id}
+              getSearchTokens={(repository: DraftRepository) => {
+                const base = repository.name.replace(/[^a-z0-9]/gi, '');
+                return [base, ...(repository.keywords ?? [])];
+              }}
+              placeholder="Repository"
+              class="w-36 border-0 bg-transparent text-[10px]"
+              testId="repo-selector"
+            />
+          </div>
         </div>
 
-        <div class="flex flex-col">
-          <label for="branch-select" class="sr-only">
-            Branch
-          </label>
-          <TomSelectComponent
-            id="branch-select"
-            items={DEFAULT_BRANCH_OPTIONS}
-            selectedItem={props.selectedBranch}
-            onSelect={props.onBranchChange}
-            getDisplayText={(branch: string) => branch}
-            getKey={(branch: string) => branch}
-            getSearchTokens={(branch: string) => [branch.replace(/[^a-z0-9]/gi, '')]}
-            placeholder="Branch"
-            class="w-32"
-            testId="branch-selector"
-          />
+        {/* Branch badge-style selector */}
+        <div class="flex items-center">
+          <div class="bg-gray-800/80 rounded border border-gray-700 flex items-center">
+            <span class="px-2 py-1 flex items-center gap-1 text-brand border-r border-gray-700">
+              <Icon variant="book" size="xs" />
+            </span>
+            <TomSelectComponent
+              id="branch-select"
+              items={DEFAULT_BRANCH_OPTIONS}
+              selectedItem={props.selectedBranch}
+              onSelect={props.onBranchChange}
+              getDisplayText={(branch: string) => branch}
+              getKey={(branch: string) => branch}
+              getSearchTokens={(branch: string) => [branch.replace(/[^a-z0-9]/gi, '')]}
+              placeholder="Branch"
+              class="w-24 border-0 bg-transparent text-[10px]"
+              testId="branch-selector"
+            />
+          </div>
         </div>
 
-        <div class="flex min-w-48 flex-col">
-          <label for="model-select" class="sr-only">
-            Models
-          </label>
-          <ModelMultiSelect
-            availableModels={DEFAULT_MODEL_OPTIONS}
-            selectedModels={props.agentSelections}
-            onSelectionChange={props.onAgentSelectionsChange}
-            placeholder="Models"
-            testId="model-selector"
-            class="flex-1"
-          />
+        {/* Model badge-style selector */}
+        <div class="flex items-center">
+          <div class="bg-gray-800/80 rounded border border-gray-700 flex items-center">
+            <span class="px-2 py-1 flex items-center gap-1 text-purple-400 border-r border-gray-700">
+              <Icon variant="cpu" size="xs" />
+            </span>
+            <ModelMultiSelect
+              availableModels={DEFAULT_MODEL_OPTIONS}
+              selectedModels={props.agentSelections}
+              onSelectionChange={props.onAgentSelectionsChange}
+              placeholder="Models"
+              testId="model-selector"
+              class="min-w-32 border-0 bg-transparent text-[10px]"
+            />
+          </div>
         </div>
 
-        <div class="flex items-center gap-2">
-          <button
-            onClick={() => {
-              props.onSubmit();
-            }}
-            disabled={Boolean(!props.canSubmit || props.isSubmitting)}
-            class={`
-              rounded-md px-5 py-1.5 text-sm font-medium whitespace-nowrap
-              transition-colors
-            `}
-            classList={{
-              'bg-blue-600 text-white hover:bg-blue-700 focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:ring-blue-500 cursor-pointer':
-                Boolean(props.canSubmit && !props.isSubmitting),
-              'bg-slate-300 text-slate-500 cursor-not-allowed': Boolean(
-                !props.canSubmit || props.isSubmitting,
-              ),
-            }}
-            aria-label="Create task"
-          >
-            {props.submitButtonText}
-          </button>
-        </div>
+        {/* Go button - styled like website */}
+        <button
+          onClick={() => {
+            props.onSubmit();
+          }}
+          disabled={Boolean(!props.canSubmit || props.isSubmitting)}
+          class={`
+            ml-auto text-[9px] flex items-center gap-1
+            border rounded px-2 py-1
+            transition-colors duration-150 cursor-pointer
+            focus-visible:ring-2 focus-visible:ring-cyan-400
+            focus-visible:ring-offset-1 focus-visible:ring-offset-[#0d1117]
+          `}
+          classList={{
+            'text-green-400 border-green-900/50 bg-green-900/10 hover:bg-green-900/20': Boolean(
+              props.canSubmit && !props.isSubmitting,
+            ),
+            'text-gray-600 border-gray-800 bg-transparent cursor-not-allowed': Boolean(
+              !props.canSubmit || props.isSubmitting,
+            ),
+          }}
+          aria-label="Create task"
+        >
+          <Show when={props.isSubmitting} fallback={<>⏎ Go</>}>
+            <span class="animate-pulse">...</span>
+          </Show>
+        </button>
       </div>
     </article>
   );

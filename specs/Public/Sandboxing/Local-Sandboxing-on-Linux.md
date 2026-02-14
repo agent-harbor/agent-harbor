@@ -73,6 +73,10 @@
 
   - Additional team/project‑specific paths as required.
 
+- **Enhanced snapshot provider integration**: Automatically detect and handle filesystem snapshot provider mounts (ZFS, Btrfs, Git, AgentFS) via bind mounts to maintain path consistency. When the snapshot mount differs from the original workspace path, bind mount the snapshot to the original path for seamless developer experience.
+
+- **Smart tmpfs mounting**: Conditional tmpfs mounting on `/tmp` to prevent shadowing of snapshot provider mounts that may exist under `/tmp` (e.g., `/tmp/ah_zfs_mount_*`).
+
 - Optionally use **overlayfs** to make select paths appear writable while persisting to a per‑session upperdir.
 
 ### 5.2 Secrets & sensitive paths
@@ -146,6 +150,10 @@
   - Permit common dev syscalls; **deny/notify** risky ones (e.g., module load, kexec, `bpf`, raw mount APIs, `open_by_handle_at`, namespace creation beyond initial setup, `process_vm_*` except in debug mode).
 
 - **Capabilities:** drop to minimal or empty set for workloads after setup; clear ambient.
+
+- **Devcontainer‑style user identity**: Prefer `newuidmap/newgidmap` with `/etc/subuid` + `/etc/subgid` to map namespace UID 0 → subordinate UID while mapping the **real UID/GID → themselves**. After mount setup, drop from UID 0 to the real UID/GID so `id -u`, `getpwuid(getuid())`, and tools that validate identity all see the host user. If subordinate ranges are unavailable or helper binaries are missing, fall back to single‑UID mapping (process may appear as UID 0 inside but maps to the unprivileged host user).
+
+- **User identity plumbing**: Bind‑mount `/etc/passwd`, `/etc/group`, and `/etc/nsswitch.conf` read‑only into the sandbox so libc name lookups keep working with the mapped UID/GID. Propagate `USER`, `LOGNAME`, and `HOME` from the host; set `container=agent-harbor-sandbox` to signal the contained context. `SUDO_*` indirection is not required when the real UID is mapped directly.
 
 - **/sys** and `/proc/sys`: not mounted or mounted RO; kernel tunables not writable from inside.
 

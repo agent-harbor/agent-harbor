@@ -6,8 +6,10 @@ use regex::Regex;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::{Command, Stdio};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, BufReader};
 
+use crate::branch::{VcsBranchInfo, VcsBranchState};
 use crate::error::{VcsError, VcsResult};
 use crate::vcs_types::VcsType;
 
@@ -127,6 +129,186 @@ impl VcsRepo {
         Ok(())
     }
 
+    /// Create a new branch from a specified base branch or commit.
+    ///
+    /// Unlike `create_local_branch` which creates from the current HEAD,
+    /// this method creates a branch from a specified starting point.
+    ///
+    /// # Arguments
+    ///
+    /// * `branch_name` - The name of the new branch to create
+    /// * `from_ref` - The base branch, tag, or commit to create from
+    ///
+    /// # Errors
+    ///
+    /// Returns `VcsError::InvalidBranchName` if the branch name is invalid.
+    /// Returns `VcsError::BranchExists` if the branch already exists.
+    /// Returns `VcsError::Other` for unsupported VCS types.
+    ///
+    /// # Example
+    ///
+    /// ```ignore
+    /// let repo = VcsRepo::new(".")?;
+    /// repo.create_branch_from("feature/new", "main")?;
+    /// ```
+    pub fn create_branch_from(&self, branch_name: &str, from_ref: &str) -> VcsResult<()> {
+        if !Self::valid_branch_name(branch_name) {
+            return Err(VcsError::InvalidBranchName(branch_name.to_string()));
+        }
+
+        if self.branch_exists(branch_name)? {
+            return Err(VcsError::BranchExists(branch_name.to_string()));
+        }
+
+        match self.vcs_type {
+            VcsType::Git => {
+                let cmd = vec![
+                    "git".to_string(),
+                    "branch".to_string(),
+                    branch_name.to_string(),
+                    from_ref.to_string(),
+                ];
+                self.run_command(&cmd)?;
+            }
+            _ => {
+                return Err(VcsError::Other(format!(
+                    "create_branch_from not implemented for {}",
+                    self.vcs_type
+                )));
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Delete a local branch.
+    ///
+    /// By default, this performs a safe delete which fails if the branch
+    /// has unmerged changes. Use `force=true` to force deletion regardless
+    /// of merge status.
+    ///
+    /// # Arguments
+    ///
+    /// * `branch_name` - The name of the branch to delete
+    /// * `force` - If true, force deletion even if the branch has unmerged changes
+    ///
+    /// # Errors
+    ///
+    /// Returns `VcsError::BranchNotFound` if the branch doesn't exist.
+    /// Returns `VcsError::ProtectedBranch` if trying to delete a protected branch.
+    /// Returns `VcsError::CommandFailed` if the branch has unmerged changes and force=false.
+    ///
+    /// # Example
+    ///
+    /// ```ignore
+    /// let repo = VcsRepo::new(".")?;
+    /// // Safe delete (fails if unmerged)
+    /// repo.delete_branch("feature/old", false)?;
+    /// // Force delete
+    /// repo.delete_branch("feature/abandoned", true)?;
+    /// ```
+    pub fn delete_branch(&self, branch_name: &str, force: bool) -> VcsResult<()> {
+        if !self.branch_exists(branch_name)? {
+            return Err(VcsError::BranchNotFound(branch_name.to_string()));
+        }
+
+        if self.is_protected_branch(branch_name) && !force {
+            return Err(VcsError::ProtectedBranch(branch_name.to_string()));
+        }
+
+        match self.vcs_type {
+            VcsType::Git => {
+                let flag = if force { "-D" } else { "-d" };
+                let cmd = vec![
+                    "git".to_string(),
+                    "branch".to_string(),
+                    flag.to_string(),
+                    branch_name.to_string(),
+                ];
+                self.run_command(&cmd)?;
+            }
+            _ => {
+                return Err(VcsError::Other(format!(
+                    "delete_branch not implemented for {}",
+                    self.vcs_type
+                )));
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Rename a local branch.
+    ///
+    /// # Arguments
+    ///
+    /// * `old_name` - The current name of the branch
+    /// * `new_name` - The new name for the branch
+    ///
+    /// # Errors
+    ///
+    /// Returns `VcsError::BranchNotFound` if the old branch doesn't exist.
+    /// Returns `VcsError::BranchExists` if the new branch name already exists.
+    /// Returns `VcsError::InvalidBranchName` if the new name is invalid.
+    ///
+    /// # Example
+    ///
+    /// ```ignore
+    /// let repo = VcsRepo::new(".")?;
+    /// repo.rename_branch("feature/old-name", "feature/new-name")?;
+    /// ```
+    pub fn rename_branch(&self, old_name: &str, new_name: &str) -> VcsResult<()> {
+        if !Self::valid_branch_name(new_name) {
+            return Err(VcsError::InvalidBranchName(new_name.to_string()));
+        }
+
+        if !self.branch_exists(old_name)? {
+            return Err(VcsError::BranchNotFound(old_name.to_string()));
+        }
+
+        if self.branch_exists(new_name)? {
+            return Err(VcsError::BranchExists(new_name.to_string()));
+        }
+
+        match self.vcs_type {
+            VcsType::Git => {
+                let cmd = vec![
+                    "git".to_string(),
+                    "branch".to_string(),
+                    "-m".to_string(),
+                    old_name.to_string(),
+                    new_name.to_string(),
+                ];
+                self.run_command(&cmd)?;
+            }
+            _ => {
+                return Err(VcsError::Other(format!(
+                    "rename_branch not implemented for {}",
+                    self.vcs_type
+                )));
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Check if the working directory has uncommitted changes.
+    ///
+    /// Returns true if there are staged, unstaged, or untracked changes.
+    ///
+    /// # Example
+    ///
+    /// ```ignore
+    /// let repo = VcsRepo::new(".")?;
+    /// if repo.has_uncommitted_changes()? {
+    ///     println!("Warning: You have uncommitted changes");
+    /// }
+    /// ```
+    pub fn has_uncommitted_changes(&self) -> VcsResult<bool> {
+        let status = self.working_copy_status()?;
+        Ok(!status.is_empty())
+    }
+
     /// Get the default branch name
     pub fn default_branch(&self) -> &'static str {
         self.vcs_type.default_branch()
@@ -179,6 +361,182 @@ impl VcsRepo {
             .filter(|line| !line.is_empty())
             .collect();
         Ok(branches)
+    }
+
+    // =========================================================================
+    // Branch Metadata Methods
+    // =========================================================================
+    //
+    // These methods provide detailed branch information for repository
+    // management and UI display. They are currently implemented for Git only.
+    // Mercurial, Bazaar, and Fossil implementations are planned for future
+    // releases.
+    //
+    // See: https://git-scm.com/docs/git-for-each-ref
+    // See: https://git-scm.com/docs/git-rev-list
+
+    /// Get detailed information about a specific branch.
+    ///
+    /// Returns comprehensive metadata about the named branch including its tip
+    /// commit, tracking information, and ahead/behind counts relative to its
+    /// upstream branch.
+    ///
+    /// # Arguments
+    ///
+    /// * `name` - The branch name to look up (e.g., "main", "feature/new-ui")
+    ///
+    /// # Errors
+    ///
+    /// Returns `VcsError::BranchNotFound` if the branch doesn't exist.
+    /// Returns `VcsError::Other` for unsupported VCS types (Hg, Bzr, Fossil).
+    ///
+    /// # Example
+    ///
+    /// ```ignore
+    /// let repo = VcsRepo::new(".")?;
+    /// let branch_info = repo.get_branch_info("main")?;
+    /// println!("Tip commit: {:?}", branch_info.tip_commit);
+    /// ```
+    pub fn get_branch_info(&self, name: &str) -> VcsResult<VcsBranchInfo> {
+        match self.vcs_type {
+            VcsType::Git => self.git_get_branch_info(name),
+            _ => Err(VcsError::Other(format!(
+                "get_branch_info not implemented for {}",
+                self.vcs_type
+            ))),
+        }
+    }
+
+    /// List all branches with detailed metadata.
+    ///
+    /// Returns a list of all local branches with comprehensive metadata
+    /// including tip commits, tracking information, and ahead/behind counts.
+    /// Remote-tracking branches are not included by default.
+    ///
+    /// # Performance Note
+    ///
+    /// This method makes multiple git commands for each branch to gather
+    /// full metadata. For repositories with many branches, consider using
+    /// the simpler `branches()` method if you only need branch names.
+    ///
+    /// # Errors
+    ///
+    /// Returns `VcsError::Other` for unsupported VCS types (Hg, Bzr, Fossil).
+    ///
+    /// # Example
+    ///
+    /// ```ignore
+    /// let repo = VcsRepo::new(".")?;
+    /// for branch in repo.list_branches_with_info()? {
+    ///     println!("{}: {:?}", branch.name, branch.ahead_behind_display());
+    /// }
+    /// ```
+    pub fn list_branches_with_info(&self) -> VcsResult<Vec<VcsBranchInfo>> {
+        match self.vcs_type {
+            VcsType::Git => self.git_list_branches_with_info(),
+            _ => Err(VcsError::Other(format!(
+                "list_branches_with_info not implemented for {}",
+                self.vcs_type
+            ))),
+        }
+    }
+
+    /// Get the number of commits a branch is ahead and behind relative to a base.
+    ///
+    /// Returns a tuple of (ahead, behind) counts:
+    /// - `ahead`: commits in `branch` that are not in `base`
+    /// - `behind`: commits in `base` that are not in `branch`
+    ///
+    /// # Arguments
+    ///
+    /// * `branch` - The branch to compare
+    /// * `base` - The base branch to compare against (e.g., "main", "origin/main")
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if either branch doesn't exist or is not reachable.
+    ///
+    /// # Example
+    ///
+    /// ```ignore
+    /// let repo = VcsRepo::new(".")?;
+    /// let (ahead, behind) = repo.get_ahead_behind("feature/foo", "main")?;
+    /// println!("Feature is {} commits ahead and {} behind main", ahead, behind);
+    /// ```
+    pub fn get_ahead_behind(&self, branch: &str, base: &str) -> VcsResult<(usize, usize)> {
+        match self.vcs_type {
+            VcsType::Git => self.git_get_ahead_behind(branch, base),
+            _ => Err(VcsError::Other(format!(
+                "get_ahead_behind not implemented for {}",
+                self.vcs_type
+            ))),
+        }
+    }
+
+    /// Get a list of branches that have been merged into the default branch.
+    ///
+    /// Merged branches are typically safe to delete as their commits are
+    /// already part of the main development line.
+    ///
+    /// # Note
+    ///
+    /// This checks which branches are merged into the repository's default
+    /// branch (e.g., "main" for Git). Remote-tracking branches are excluded.
+    ///
+    /// # Errors
+    ///
+    /// Returns `VcsError::Other` for unsupported VCS types (Hg, Bzr, Fossil).
+    ///
+    /// # Example
+    ///
+    /// ```ignore
+    /// let repo = VcsRepo::new(".")?;
+    /// for branch in repo.get_merged_branches()? {
+    ///     println!("Merged branch: {}", branch);
+    /// }
+    /// ```
+    pub fn get_merged_branches(&self) -> VcsResult<Vec<String>> {
+        match self.vcs_type {
+            VcsType::Git => self.git_get_merged_branches(),
+            _ => Err(VcsError::Other(format!(
+                "get_merged_branches not implemented for {}",
+                self.vcs_type
+            ))),
+        }
+    }
+
+    /// Check if a branch is stale (hasn't been updated in the specified number of days).
+    ///
+    /// A stale branch is one whose tip commit is older than the specified threshold.
+    /// This helps identify branches that may have been abandoned and could be
+    /// candidates for cleanup.
+    ///
+    /// # Arguments
+    ///
+    /// * `name` - The branch name to check
+    /// * `days` - Number of days after which a branch is considered stale
+    ///
+    /// # Errors
+    ///
+    /// Returns `VcsError::BranchNotFound` if the branch doesn't exist.
+    /// Returns `VcsError::Other` for unsupported VCS types.
+    ///
+    /// # Example
+    ///
+    /// ```ignore
+    /// let repo = VcsRepo::new(".")?;
+    /// if repo.is_branch_stale("old-feature", 30)? {
+    ///     println!("Branch hasn't been updated in 30 days");
+    /// }
+    /// ```
+    pub fn is_branch_stale(&self, name: &str, days: u32) -> VcsResult<bool> {
+        match self.vcs_type {
+            VcsType::Git => self.git_is_branch_stale(name, days),
+            _ => Err(VcsError::Other(format!(
+                "is_branch_stale not implemented for {}",
+                self.vcs_type
+            ))),
+        }
     }
 
     /// Get commit message for a hash
@@ -985,5 +1343,346 @@ impl VcsRepo {
                 vec!["fossil".to_string(), "set".to_string(), "autosync".to_string(), "on".to_string()],
             ],
         }
+    }
+
+    // =========================================================================
+    // Git-specific Branch Implementations
+    // =========================================================================
+    //
+    // These methods implement the branch metadata APIs for Git repositories.
+    // They use `git for-each-ref` for efficient branch enumeration and
+    // `git rev-list` for ahead/behind calculations.
+
+    /// Git implementation of get_branch_info.
+    ///
+    /// Uses `git for-each-ref` to get branch metadata in a single command,
+    /// then fetches upstream tracking info separately if available.
+    fn git_get_branch_info(&self, name: &str) -> VcsResult<VcsBranchInfo> {
+        // Check if branch exists first
+        if !self.branch_exists(name)? {
+            return Err(VcsError::BranchNotFound(name.to_string()));
+        }
+
+        let current_branch = self.current_branch().ok();
+        let default_branch_name = self.default_branch();
+
+        // Use git for-each-ref to get branch info in one command
+        // Format: commit_hash|commit_time|commit_subject|upstream
+        let cmd = vec![
+            "git".to_string(),
+            "for-each-ref".to_string(),
+            "--format=%(objectname)|%(committerdate:unix)|%(subject)|%(upstream:short)".to_string(),
+            format!("refs/heads/{}", name),
+        ];
+
+        let output = self.run_command(&cmd)?;
+        let output = output.trim();
+
+        if output.is_empty() {
+            return Err(VcsError::BranchNotFound(name.to_string()));
+        }
+
+        let parts: Vec<&str> = output.splitn(4, '|').collect();
+        if parts.len() < 3 {
+            return Err(VcsError::Other(format!(
+                "Unexpected git for-each-ref output: {}",
+                output
+            )));
+        }
+
+        let tip_commit = parts[0].to_string();
+        let commit_time =
+            parts[1].parse::<u64>().ok().map(|secs| UNIX_EPOCH + Duration::from_secs(secs));
+        let commit_message = if parts[2].is_empty() {
+            None
+        } else {
+            Some(parts[2].to_string())
+        };
+        let upstream = if parts.len() > 3 && !parts[3].is_empty() {
+            Some(parts[3].to_string())
+        } else {
+            None
+        };
+
+        let is_current = current_branch.as_deref() == Some(name);
+        let is_default = name == default_branch_name;
+        let is_protected = self.is_protected_branch(name);
+
+        let mut branch_info = VcsBranchInfo::new(name.to_string())
+            .with_tip_commit(tip_commit, commit_message, commit_time)
+            .with_current(is_current)
+            .with_default(is_default)
+            .with_protected(is_protected);
+
+        // If there's an upstream, get ahead/behind counts
+        if let Some(ref upstream_ref) = upstream {
+            // Extract remote name from upstream (e.g., "origin/main" -> "origin")
+            let remote = upstream_ref.split('/').next().map(String::from);
+            branch_info = branch_info.with_upstream(upstream_ref.clone(), remote);
+
+            // Get ahead/behind counts relative to upstream
+            if let Ok((ahead, behind)) = self.git_get_ahead_behind(name, upstream_ref) {
+                branch_info = branch_info.with_ahead_behind(ahead, behind);
+            }
+        }
+
+        // Determine branch state
+        let state = self.determine_git_branch_state(name, commit_time)?;
+        branch_info = branch_info.with_state(state);
+
+        Ok(branch_info)
+    }
+
+    /// Git implementation of list_branches_with_info.
+    ///
+    /// Uses `git for-each-ref` with a custom format to get all branch metadata
+    /// in a single command, minimizing subprocess invocations.
+    fn git_list_branches_with_info(&self) -> VcsResult<Vec<VcsBranchInfo>> {
+        let current_branch = self.current_branch().ok();
+        let default_branch_name = self.default_branch();
+
+        // Use git for-each-ref to get all local branches with metadata
+        // Format: refname:short|commit_hash|commit_time|commit_subject|upstream:short
+        let cmd = vec![
+            "git".to_string(),
+            "for-each-ref".to_string(),
+            "--format=%(refname:short)|%(objectname)|%(committerdate:unix)|%(subject)|%(upstream:short)"
+                .to_string(),
+            "refs/heads".to_string(),
+        ];
+
+        let output = self.run_command(&cmd)?;
+        let mut branches = Vec::new();
+
+        for line in output.lines() {
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+
+            let parts: Vec<&str> = line.splitn(5, '|').collect();
+            if parts.len() < 4 {
+                continue;
+            }
+
+            let name = parts[0].to_string();
+            let tip_commit = parts[1].to_string();
+            let commit_time =
+                parts[2].parse::<u64>().ok().map(|secs| UNIX_EPOCH + Duration::from_secs(secs));
+            let commit_message = if parts[3].is_empty() {
+                None
+            } else {
+                Some(parts[3].to_string())
+            };
+            let upstream = if parts.len() > 4 && !parts[4].is_empty() {
+                Some(parts[4].to_string())
+            } else {
+                None
+            };
+
+            let is_current = current_branch.as_deref() == Some(name.as_str());
+            let is_default = name == default_branch_name;
+            let is_protected = self.is_protected_branch(&name);
+
+            let mut branch_info = VcsBranchInfo::new(name.clone())
+                .with_tip_commit(tip_commit, commit_message, commit_time)
+                .with_current(is_current)
+                .with_default(is_default)
+                .with_protected(is_protected);
+
+            // If there's an upstream, get ahead/behind counts
+            if let Some(ref upstream_ref) = upstream {
+                let remote = upstream_ref.split('/').next().map(String::from);
+                branch_info = branch_info.with_upstream(upstream_ref.clone(), remote);
+
+                // Get ahead/behind counts relative to upstream
+                if let Ok((ahead, behind)) = self.git_get_ahead_behind(&name, upstream_ref) {
+                    branch_info = branch_info.with_ahead_behind(ahead, behind);
+                }
+            }
+
+            // Determine branch state
+            if let Ok(state) = self.determine_git_branch_state(&name, commit_time) {
+                branch_info = branch_info.with_state(state);
+            }
+
+            branches.push(branch_info);
+        }
+
+        Ok(branches)
+    }
+
+    /// Git implementation of get_ahead_behind.
+    ///
+    /// Uses `git rev-list --left-right --count` to efficiently count commits
+    /// in a single command.
+    fn git_get_ahead_behind(&self, branch: &str, base: &str) -> VcsResult<(usize, usize)> {
+        // Use git rev-list --left-right --count to get both counts at once
+        // Output format: "ahead\tbehind"
+        let cmd = vec![
+            "git".to_string(),
+            "rev-list".to_string(),
+            "--left-right".to_string(),
+            "--count".to_string(),
+            format!("{}...{}", base, branch),
+        ];
+
+        match self.run_command(&cmd) {
+            Ok(output) => {
+                let parts: Vec<&str> = output.trim().split('\t').collect();
+                if parts.len() != 2 {
+                    return Err(VcsError::Other(format!(
+                        "Unexpected rev-list output: {}",
+                        output
+                    )));
+                }
+
+                let behind = parts[0]
+                    .parse::<usize>()
+                    .map_err(|_| VcsError::Other("Invalid behind count".to_string()))?;
+                let ahead = parts[1]
+                    .parse::<usize>()
+                    .map_err(|_| VcsError::Other("Invalid ahead count".to_string()))?;
+
+                Ok((ahead, behind))
+            }
+            Err(VcsError::CommandFailed { stderr, .. }) if stderr.contains("unknown revision") => {
+                // One of the refs doesn't exist (e.g., no upstream configured)
+                Err(VcsError::Other(format!(
+                    "Cannot compare {} and {}: one or both refs not found",
+                    branch, base
+                )))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Git implementation of get_merged_branches.
+    ///
+    /// Uses `git branch --merged` to find branches whose tips are reachable
+    /// from the default branch.
+    fn git_get_merged_branches(&self) -> VcsResult<Vec<String>> {
+        let default_branch = self.default_branch();
+
+        // Get branches merged into the default branch
+        let cmd = vec![
+            "git".to_string(),
+            "branch".to_string(),
+            "--merged".to_string(),
+            default_branch.to_string(),
+        ];
+
+        match self.run_command(&cmd) {
+            Ok(output) => {
+                let merged: Vec<String> = output
+                    .lines()
+                    .map(|line| line.trim_start_matches(['*', ' ']).trim().to_string())
+                    .filter(|name| {
+                        !name.is_empty()
+                            && name != default_branch
+                            && !self.is_protected_branch(name)
+                    })
+                    .collect();
+                Ok(merged)
+            }
+            Err(VcsError::CommandFailed { stderr, .. })
+                if stderr.contains("malformed object name") =>
+            {
+                // Default branch doesn't exist yet (new repo)
+                Ok(vec![])
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Git implementation of is_branch_stale.
+    ///
+    /// Checks if the branch's tip commit is older than the specified number
+    /// of days by comparing the commit timestamp to the current time.
+    fn git_is_branch_stale(&self, name: &str, days: u32) -> VcsResult<bool> {
+        // Get the commit timestamp for the branch tip
+        let cmd = vec![
+            "git".to_string(),
+            "log".to_string(),
+            "-1".to_string(),
+            "--format=%ct".to_string(),
+            name.to_string(),
+        ];
+
+        match self.run_command(&cmd) {
+            Ok(output) => {
+                let timestamp = output
+                    .trim()
+                    .parse::<u64>()
+                    .map_err(|_| VcsError::Other("Invalid commit timestamp".to_string()))?;
+
+                let commit_time = UNIX_EPOCH + Duration::from_secs(timestamp);
+                let threshold =
+                    SystemTime::now() - Duration::from_secs(u64::from(days) * 24 * 60 * 60);
+
+                Ok(commit_time < threshold)
+            }
+            Err(VcsError::CommandFailed { stderr, .. }) if stderr.contains("unknown revision") => {
+                Err(VcsError::BranchNotFound(name.to_string()))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Determine the lifecycle state of a Git branch.
+    ///
+    /// Checks if the branch is merged or stale based on its relationship
+    /// to the default branch and its commit timestamp.
+    fn determine_git_branch_state(
+        &self,
+        name: &str,
+        commit_time: Option<SystemTime>,
+    ) -> VcsResult<VcsBranchState> {
+        let default_branch = self.default_branch();
+
+        // Check if it's the default branch itself
+        if name == default_branch {
+            return Ok(VcsBranchState::Active);
+        }
+
+        // Check if the branch is merged into the default branch
+        // Use git merge-base --is-ancestor to check if branch tip is ancestor of default
+        let cmd = vec![
+            "git".to_string(),
+            "merge-base".to_string(),
+            "--is-ancestor".to_string(),
+            name.to_string(),
+            default_branch.to_string(),
+        ];
+
+        match self.run_command(&cmd) {
+            Ok(_) => {
+                // Command succeeded, branch is an ancestor (merged)
+                return Ok(VcsBranchState::Merged);
+            }
+            Err(VcsError::CommandFailed { exit_code: 1, .. }) => {
+                // Exit code 1 means not an ancestor, which is normal
+            }
+            Err(VcsError::CommandFailed { stderr, .. })
+                if stderr.contains("Not a valid commit name") =>
+            {
+                // Default branch doesn't exist (new repo)
+            }
+            Err(_) => {
+                // Other errors, continue to check staleness
+            }
+        }
+
+        // Check if the branch is stale (older than 30 days by default)
+        const DEFAULT_STALE_DAYS: u64 = 30;
+        if let Some(time) = commit_time {
+            let threshold =
+                SystemTime::now() - Duration::from_secs(DEFAULT_STALE_DAYS * 24 * 60 * 60);
+            if time < threshold {
+                return Ok(VcsBranchState::Stale);
+            }
+        }
+
+        Ok(VcsBranchState::Active)
     }
 }

@@ -636,7 +636,7 @@ impl SessionViewerViewModel {
                                             snapshot_id,
                                         },
                                     ),
-                                    Some(ah_core::WorkingCopyMode::Snapshots),
+                                    Some(ah_core::WorkingCopyMode::Auto),
                                 )
                                 } else {
                                     (starting_point, working_copy_mode)
@@ -1487,6 +1487,16 @@ impl SessionViewerViewModel {
             repositories_enumerator: None,
             branches_enumerator: None,
             autocomplete: InlineAutocomplete::with_dependencies(deps.clone()),
+            submission_state: crate::view_model::task_entry::SubmissionState::Idle,
+            is_agent_processing: false,
+            repository_id: None, // Session viewer instructions have no catalog link
+            repository_catalog_missing: false, // N/A for session viewer
+            // Branch enhancement metadata (Phase 4.5.7) - not applicable for session viewer
+            branch_icon: crate::view_model::BranchIcon::default(),
+            branch_state: crate::view_model::BranchState::default(),
+            branch_ahead_behind: None,
+            working_tree_dirty: false,
+            branch_missing: false,
         }
     }
 }

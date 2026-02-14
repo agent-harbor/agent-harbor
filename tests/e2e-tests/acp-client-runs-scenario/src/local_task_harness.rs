@@ -224,6 +224,7 @@ impl LocalTaskHarness {
 
         // Create LocalTaskManager so we can measure setup time separately from launch.
         let task_manager = GenericLocalTaskManager::new(config, multiplexer, None)
+            .await
             .context("Failed to create LocalTaskManager")?;
         info!(
             elapsed_ms = launch_start.elapsed().as_millis(),
@@ -291,7 +292,10 @@ impl LocalTaskHarness {
         let result = task_manager.launch_task(params).await;
 
         match result {
-            TaskLaunchResult::Success { session_ids } => {
+            TaskLaunchResult::Success {
+                session_ids,
+                working_dirs: _,
+            } => {
                 if session_ids.is_empty() {
                     anyhow::bail!("Task launch succeeded but no session IDs returned");
                 }
@@ -521,10 +525,29 @@ impl LocalTaskHarness {
             SessionEvent::SandboxCommandStarted { .. } => None,
             SessionEvent::SandboxCommandCompleted { .. } => None,
             SessionEvent::RawAcpMessage { .. } => None,
+            SessionEvent::WorkspacePrepared { .. } => None,
             // Fine-grained command trace events
             SessionEvent::CommandStart { .. } => None,
             SessionEvent::CommandChunk { .. } => None,
             SessionEvent::CommandEnd { .. } => None,
+            SessionEvent::FileWrite { .. } => None,
+            // Agent messages from PTY stream processing
+            SessionEvent::AgentMessage {
+                content,
+                is_thinking,
+                ts,
+                ..
+            } => {
+                // Map AgentMessage to Thinking events in test harness
+                if is_thinking {
+                    Some(TestEvent::Thinking { content, ts })
+                } else {
+                    Some(TestEvent::Text { content, ts })
+                }
+            }
+            // Plan and turn complete events
+            SessionEvent::Plan { .. } => None,
+            SessionEvent::TurnComplete { .. } => None,
         }
     }
 }
@@ -708,7 +731,7 @@ mod tests {
             config_file: None,
             mcp_config_path: None,
         };
-        let result = GenericLocalTaskManager::new(config, mux, None);
+        let result = GenericLocalTaskManager::new(config, mux, None).await;
 
         assert!(
             result.is_ok(),

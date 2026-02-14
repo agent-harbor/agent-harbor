@@ -17,42 +17,37 @@ pub use crate::types::{
 };
 use tracing::warn;
 
+// Re-export workspace path utilities from the centralized location
+pub use ah_domain_types::workspace::{
+    DaemonPaths, detect_workspace_root, get_worktree_suffix, is_dev_mode, path_hash,
+    workspace_identifier,
+};
+
 /// Default path to the daemon socket on Linux.
 pub const DEFAULT_SOCKET_PATH: &str = "/tmp/agent-harbor/ah-fs-snapshots-daemon";
 
 /// Get the platform-specific default socket path for the daemon.
 ///
-/// On macOS, the socket is located in the user's cache directory to avoid conflicts
-/// with sandboxed processes. On Linux, it uses a traditional /tmp location or XDG runtime dir.
+/// This is a convenience function that delegates to `DaemonPaths::default().socket_path()`.
+///
+/// In production mode, returns a well-known system path shared across all workspaces.
+/// In dev mode (`AH_DEV_MODE=1`), returns a worktree-isolated path to prevent conflicts.
 ///
 /// The path can be overridden via the `AH_FS_SNAPSHOTS_DAEMON_SOCKET` environment variable.
 pub fn get_default_socket_path() -> String {
-    if let Ok(socket_path) = std::env::var("AH_FS_SNAPSHOTS_DAEMON_SOCKET") {
-        return socket_path;
-    }
+    ah_domain_types::get_default_socket_path().to_string_lossy().to_string()
+}
 
-    #[cfg(target_os = "macos")]
-    {
-        // On macOS, use ~/Library/Caches/agent-harbor/run/agentfsd/ah-fs-snapshots-daemon
-        // This matches the path used by scripts/start-ah-fs-snapshots-daemon.sh
-        if let Ok(home) = std::env::var("HOME") {
-            return format!(
-                "{}/Library/Caches/agent-harbor/run/agentfsd/ah-fs-snapshots-daemon",
-                home
-            );
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    {
-        // On Linux, prefer XDG_RUNTIME_DIR if available
-        if let Ok(runtime_dir) = std::env::var("XDG_RUNTIME_DIR") {
-            return format!("{}/agentfsd/ah-fs-snapshots-daemon", runtime_dir);
-        }
-    }
-
-    // Fallback to hardcoded default
-    DEFAULT_SOCKET_PATH.to_string()
+/// Get the platform-specific default mount point for AgentFS FUSE.
+///
+/// This is a convenience function that delegates to `DaemonPaths::default().mount_point()`.
+///
+/// In production mode, returns a well-known system path shared across all workspaces.
+/// In dev mode (`AH_DEV_MODE=1`), returns a worktree-isolated path to prevent conflicts.
+///
+/// The path can be overridden via the `AGENTFS_FUSE_MOUNT_POINT` environment variable.
+pub fn get_default_mount_point() -> String {
+    ah_domain_types::get_default_mount_point().to_string_lossy().to_string()
 }
 
 /// Client for communicating with the filesystem snapshots daemon.
@@ -230,6 +225,54 @@ impl DaemonClient {
             )),
             _ => Err(DaemonError::ProtocolError(
                 "Unexpected response to ZFS delete".to_string(),
+            )),
+        }
+    }
+
+    /// Set the mountpoint on a ZFS dataset and mount it.
+    ///
+    /// This handles the case where a ZFS clone inherits `mountpoint=legacy` from its
+    /// parent dataset. The daemon will:
+    /// 1. Create the mount directory if it doesn't exist
+    /// 2. Set the mountpoint property on the dataset
+    /// 3. Mount the dataset if it's not already mounted
+    ///
+    /// Returns the mountpoint path on success.
+    pub fn set_mountpoint_zfs(
+        &self,
+        dataset: &str,
+        mountpoint: &str,
+    ) -> Result<String, DaemonError> {
+        let response = self.send_request(Request::set_mountpoint_zfs(
+            dataset.to_string(),
+            mountpoint.to_string(),
+        ))?;
+
+        match response {
+            Response::SuccessWithMountpoint(path) => Ok(String::from_utf8_lossy(&path).to_string()),
+            Response::Error(msg) => Err(DaemonError::DaemonError(
+                String::from_utf8_lossy(&msg).to_string(),
+            )),
+            _ => Err(DaemonError::ProtocolError(
+                "Unexpected response to ZFS set_mountpoint".to_string(),
+            )),
+        }
+    }
+
+    /// Unmount a ZFS dataset.
+    ///
+    /// This is used during cleanup to unmount clones before destroying them.
+    /// If the dataset is not mounted, this succeeds silently.
+    pub fn unmount_zfs(&self, dataset: &str) -> Result<(), DaemonError> {
+        let response = self.send_request(Request::unmount_zfs(dataset.to_string()))?;
+
+        match response {
+            Response::Success(_) => Ok(()),
+            Response::Error(msg) => Err(DaemonError::DaemonError(
+                String::from_utf8_lossy(&msg).to_string(),
+            )),
+            _ => Err(DaemonError::ProtocolError(
+                "Unexpected response to ZFS unmount".to_string(),
             )),
         }
     }
@@ -477,13 +520,16 @@ mod tests {
     #[test]
     fn test_client_creation() {
         std::env::remove_var("AH_FS_SNAPSHOTS_DAEMON_SOCKET");
-        std::env::remove_var("XDG_RUNTIME_DIR");
-        std::env::remove_var("HOME");
+        std::env::remove_var("AH_DEV_MODE");
 
+        // In production mode (AH_DEV_MODE not set), the socket path should be a
+        // well-known system path ending with /ah-fs-snapshots-daemon
         let client = DaemonClient::new();
-        // On macOS/Linux with HOME set, it should use platform-specific path
-        // Without HOME set, it falls back to DEFAULT_SOCKET_PATH
-        assert_eq!(client.socket_path, DEFAULT_SOCKET_PATH);
+        assert!(
+            client.socket_path.ends_with("ah-fs-snapshots-daemon"),
+            "socket path should end with ah-fs-snapshots-daemon, got: {}",
+            client.socket_path
+        );
 
         // Test environment variable override
         std::env::set_var("AH_FS_SNAPSHOTS_DAEMON_SOCKET", "/tmp/custom.sock");
@@ -495,6 +541,18 @@ mod tests {
         let custom_path = "/tmp/custom/socket";
         let custom_client = DaemonClient::with_socket_path(custom_path);
         assert_eq!(custom_client.socket_path, custom_path);
+
+        // In dev mode (AH_DEV_MODE=1), the socket path should include workspace identifier
+        std::env::set_var("AH_DEV_MODE", "1");
+        let dev_client = DaemonClient::new();
+        // In dev mode, when in a git worktree, path includes workspace identifier
+        // (e.g., release-management-583df8bb)
+        assert!(
+            dev_client.socket_path.ends_with("ah-fs-snapshots-daemon"),
+            "dev socket path should end with ah-fs-snapshots-daemon, got: {}",
+            dev_client.socket_path
+        );
+        std::env::remove_var("AH_DEV_MODE");
     }
 
     /// Verifies that Request constructors create correct variant types.

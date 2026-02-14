@@ -14,6 +14,7 @@
 //! - **AcpClient**: Direct ACP JSON-RPC communication over stdio
 //! - **LocalTask**: Events via recording socket + Unix domain socket
 //! - **RestTask**: Events via REST API + SSE streams
+//! - **NativeTui**: Agent's native TUI mode with session file watching (M12)
 //!
 //! # Key Concept: Parity Testing
 //!
@@ -52,12 +53,13 @@ use tracing::{debug, info, warn};
 
 use crate::agent_types::AgentType;
 use crate::local_task_harness::LocalTaskHarnessBuilder;
+use crate::native_tui_harness::NativeTuiHarnessBuilder;
 use crate::test_harness::{TestEvent, TestHarness};
 use ah_scenario_format::Scenario;
 
 /// Enumeration of harness types for matrix testing.
 ///
-/// This enum defines the three delivery mechanisms through which scenarios
+/// This enum defines the four delivery mechanisms through which scenarios
 /// can be executed, enabling comprehensive testing of the event data pipeline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum HarnessType {
@@ -67,6 +69,12 @@ pub enum HarnessType {
     LocalTask,
     /// RestTaskManager harness - Events via REST API + SSE
     RestTask,
+    /// Native TUI harness - PTY-based native TUI mode with session file watching
+    ///
+    /// This harness spawns the agent in its native TUI mode (not ACP mode) and
+    /// captures events by monitoring the agent's session file using the
+    /// SessionFileWatcher infrastructure from ah-agents.
+    NativeTui,
 }
 
 impl HarnessType {
@@ -76,12 +84,18 @@ impl HarnessType {
             Self::AcpClient => "AcpClient",
             Self::LocalTask => "LocalTask",
             Self::RestTask => "RestTask",
+            Self::NativeTui => "NativeTui",
         }
     }
 
     /// Get all harness types for comprehensive testing.
     pub fn all() -> Vec<HarnessType> {
-        vec![Self::AcpClient, Self::LocalTask, Self::RestTask]
+        vec![
+            Self::AcpClient,
+            Self::LocalTask,
+            Self::RestTask,
+            Self::NativeTui,
+        ]
     }
 
     /// Check if this harness type is currently available.
@@ -90,6 +104,7 @@ impl HarnessType {
     /// - AcpClient: Always available (just needs agent binary)
     /// - LocalTask: Requires task manager socket infrastructure
     /// - RestTask: Requires REST server infrastructure
+    /// - NativeTui: Requires PTY support (Unix-like systems)
     pub fn is_available(&self) -> bool {
         match self {
             // AcpClient is always available (relies on agent availability check)
@@ -100,6 +115,8 @@ impl HarnessType {
             // RestTask requires REST server infrastructure
             // For now, mark as available (depends on server startup)
             Self::RestTask => true,
+            // NativeTui requires PTY support (Unix-like systems)
+            Self::NativeTui => cfg!(unix),
         }
     }
 }
@@ -638,6 +655,84 @@ async fn run_scenario_with_harness(
 
             Ok(events)
         }
+        HarnessType::NativeTui => {
+            // Implementation of M12: NativeTuiHarness Integration
+            info!(
+                "Running scenario through NativeTuiHarness for agent {:?}: {}",
+                agent_type,
+                scenario_path.display()
+            );
+
+            // MockAgent is not compatible with NativeTuiHarness because:
+            // - NativeTuiHarness is designed for real agents with native TUI modes
+            // - MockAgent is a test-only agent that operates in ACP mode
+            if agent_type == AgentType::MockAgent {
+                anyhow::bail!(
+                    "MockAgent not available for NativeTuiHarness - use LocalTask or RestTask instead"
+                );
+            }
+
+            // Check if agent binary is available before attempting to spawn
+            use crate::agent_launcher::AgentLauncher;
+            let temp_check_dir = tempfile::TempDir::new()?;
+            let launcher = AgentLauncher::new(temp_check_dir.path());
+
+            if !launcher.is_agent_available(agent_type) {
+                anyhow::bail!(
+                    "Agent binary '{}' not available for {:?}",
+                    agent_type.binary_name(),
+                    agent_type
+                );
+            }
+
+            // Load scenario to extract first user message
+            let scenario = Scenario::from_file(scenario_path)?;
+
+            // Extract the first user input from the scenario timeline
+            let first_prompt = scenario
+                .timeline
+                .iter()
+                .find_map(|event| {
+                    if let ah_scenario_format::TimelineEvent::UserInputs { user_inputs } = event {
+                        user_inputs.first().and_then(|input| {
+                            ah_scenario_format::extract_prompt_from_input_content(&input.input)
+                        })
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or_else(|| "Execute scenario".to_string());
+
+            info!("Using prompt from scenario: {}", first_prompt);
+
+            // Create a temporary working directory for this test
+            let temp_dir = tempfile::TempDir::new()?;
+            info!("Created temp directory: {}", temp_dir.path().display());
+
+            // Build the NativeTuiHarness
+            let mut harness = NativeTuiHarnessBuilder::new(scenario_path.to_path_buf())
+                .agent_type(agent_type)
+                .working_dir(temp_dir.path().to_path_buf())
+                .timeout(Duration::from_secs(60))
+                .build()
+                .await?;
+
+            info!("NativeTuiHarness created successfully");
+
+            // Send the prompt and collect events
+            let events = harness.send_prompt(&first_prompt).await?;
+
+            info!("Collected {} events from NativeTuiHarness", events.len());
+
+            // Cleanup the harness
+            harness.cleanup().await?;
+
+            info!("NativeTuiHarness cleanup complete");
+
+            // Note: temp_dir will be automatically cleaned up when dropped
+
+            Ok(events)
+        }
     }
 }
 
@@ -651,16 +746,18 @@ mod tests {
         assert_eq!(HarnessType::AcpClient.name(), "AcpClient");
         assert_eq!(HarnessType::LocalTask.name(), "LocalTask");
         assert_eq!(HarnessType::RestTask.name(), "RestTask");
+        assert_eq!(HarnessType::NativeTui.name(), "NativeTui");
     }
 
-    /// Verifies HarnessType::all() returns all three harness variants.
+    /// Verifies HarnessType::all() returns all four harness variants.
     #[test]
     fn test_harness_type_all() {
         let all = HarnessType::all();
-        assert_eq!(all.len(), 3);
+        assert_eq!(all.len(), 4);
         assert!(all.contains(&HarnessType::AcpClient));
         assert!(all.contains(&HarnessType::LocalTask));
         assert!(all.contains(&HarnessType::RestTask));
+        assert!(all.contains(&HarnessType::NativeTui));
     }
 
     /// Tests Display implementation outputs harness type names correctly.
@@ -669,6 +766,7 @@ mod tests {
         assert_eq!(format!("{}", HarnessType::AcpClient), "AcpClient");
         assert_eq!(format!("{}", HarnessType::LocalTask), "LocalTask");
         assert_eq!(format!("{}", HarnessType::RestTask), "RestTask");
+        assert_eq!(format!("{}", HarnessType::NativeTui), "NativeTui");
     }
 
     /// Tests is_available() returns correct platform-dependent availability.
@@ -686,6 +784,13 @@ mod tests {
 
         // RestTask should be available (depends on server startup)
         assert!(HarnessType::RestTask.is_available());
+
+        // NativeTui availability depends on platform (PTY support)
+        #[cfg(unix)]
+        assert!(HarnessType::NativeTui.is_available());
+
+        #[cfg(not(unix))]
+        assert!(!HarnessType::NativeTui.is_available());
     }
 
     /// Verifies new HarnessMatrixResults initializes with zero counts.

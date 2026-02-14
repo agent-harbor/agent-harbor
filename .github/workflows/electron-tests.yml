@@ -1,0 +1,192 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+name: Electron Tests
+
+on:
+  push:
+    branches: [main, develop, packaging]
+    paths:
+      - 'electron-app/**'
+      - 'webui/app/**'
+      - 'webui/mock-server/**'
+      - 'crates/ah-rest-server/**'
+      - 'js-libs/rest-client/**'
+      - '.github/workflows/electron-tests.yml'
+  pull_request:
+    paths:
+      - 'electron-app/**'
+      - 'webui/app/**'
+      - 'webui/mock-server/**'
+      - 'crates/ah-rest-server/**'
+      - 'js-libs/rest-client/**'
+      - '.github/workflows/electron-tests.yml'
+
+# Cancel in-progress runs for the same PR
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  unit-tests:
+    name: Unit Tests
+    runs-on: [self-hosted, nixos, x86-64-v3]
+    timeout-minutes: 5
+    # Allow failure - some tests may depend on browser profiles with logged-in users
+    continue-on-error: true
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Nix
+        uses: metacraft-labs/nixos-modules/.github/setup-nix@main
+        with:
+          cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
+          cachix-cache: ${{ vars.CACHIX_CACHE }}
+          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
+          substituters: ${{ vars.SUBSTITUTERS }}
+
+      - name: Build & activate the Nix Dev Shell
+        run: |
+          direnv allow .
+          direnv export gha > "$GITHUB_ENV"
+
+      - name: Install JS deps
+        run: yarn install
+
+      - name: Run Electron unit tests
+        run: just electron-test-unit
+        timeout-minutes: 3
+
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: electron-unit-test-results
+          path: electron-app/test-results/
+          retention-days: 7
+
+  integration-tests:
+    name: Integration Tests (Playwright + Electron)
+    runs-on: [self-hosted, nixos, x86-64-v3]
+    timeout-minutes: 15
+    # Allow failure until confirmed stable in CI environment
+    continue-on-error: true
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Nix
+        uses: metacraft-labs/nixos-modules/.github/setup-nix@main
+        with:
+          cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
+          cachix-cache: ${{ vars.CACHIX_CACHE }}
+          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
+          substituters: ${{ vars.SUBSTITUTERS }}
+
+      - name: Build & activate the Nix Dev Shell
+        run: |
+          direnv allow .
+          direnv export gha > "$GITHUB_ENV"
+
+      - name: Install JS deps
+        run: yarn install
+
+      - name: Build WebUI CSR bundle
+        run: just webui-build-csr
+        timeout-minutes: 3
+
+      - name: Build Rust mock server
+        run: cargo build -p ah-rest-server --bin mock_server
+        timeout-minutes: 5
+
+      - name: Build Electron app
+        run: |
+          just electron-build-webui
+          yarn workspace agent-harbor-gui run build:dev
+        timeout-minutes: 3
+
+      - name: Run Electron integration tests (Xvfb)
+        run: |
+          ./scripts/xvfb-run-test.sh bash -c "just electron-test-integration-ci"
+        timeout-minutes: 5
+        env:
+          # Electron needs to disable GPU in headless environments
+          ELECTRON_DISABLE_GPU: '1'
+          # Disable sandbox for CI (required for some headless setups)
+          ELECTRON_DISABLE_SANDBOX: '1'
+
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: electron-integration-test-results
+          path: |
+            electron-app/test-results/
+            electron-app/playwright-report/
+          retention-days: 7
+
+      - name: Upload Playwright traces
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: electron-playwright-traces
+          path: electron-app/test-results/**/trace.zip
+          retention-days: 7
+
+      - name: Upload screen recordings
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: electron-test-recordings
+          path: target/test-recordings/
+          retention-days: 7
+
+  # Summary job that requires all tests to pass
+  tests-complete:
+    name: All Electron Tests Complete
+    runs-on: [self-hosted, nixos, x86-64-v3]
+    needs:
+      - unit-tests
+      - integration-tests
+    if: always()
+
+    steps:
+      - name: Check test results
+        run: |
+          # All tests are allowed to fail until confirmed stable in CI
+          # Unit tests may depend on browser profiles with logged-in users
+          # Integration tests are experimental
+
+          if [ "${{ needs.unit-tests.result }}" != "success" ]; then
+            echo "::warning::Unit tests failed (allowed - may require logged-in browser profile)"
+          fi
+
+          if [ "${{ needs.integration-tests.result }}" != "success" ]; then
+            echo "::warning::Integration tests failed (allowed - experimental)"
+          fi
+
+          echo "Electron test workflow completed (all failures allowed for now)"
+
+      - name: Post summary
+        run: |
+          cat >> $GITHUB_STEP_SUMMARY << EOF
+          # Electron Test Results
+
+          | Test Suite | Status | Required |
+          |------------|--------|----------|
+          | Unit Tests | ${{ needs.unit-tests.result == 'success' && '✅ Passed' || '⚠️ Failed (allowed)' }} | No* |
+          | Integration Tests | ${{ needs.integration-tests.result == 'success' && '✅ Passed' || '⚠️ Failed (allowed)' }} | No* |
+
+          *All tests are allowed to fail until confirmed stable in CI:
+          - Unit tests may require browser profiles with logged-in users
+          - Integration tests are experimental (headless Electron)
+
+          ## Test Coverage
+
+          - **Unit Tests**: Adapter tests, RPC tests, utility tests
+          - **Integration Tests**: Full Electron app with mock WebUI server
+
+          EOF

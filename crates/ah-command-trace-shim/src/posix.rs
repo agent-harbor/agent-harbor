@@ -10,7 +10,8 @@ use crate::core::{self, ShimState};
 use crate::hook_safe_io::HookSafeIO;
 use crate::passthrough::{PassthroughConfig, RewriteBuffers};
 use ah_command_trace_client::{ClientConfig, CommandTraceClient};
-use ah_command_trace_proto::{CommandChunk, CommandStart};
+use ah_command_trace_proto::{CommandChunk, CommandEnd, CommandStart};
+use std::collections::HashMap;
 use std::ffi::{CStr, OsString, c_void};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::Path;
@@ -66,6 +67,40 @@ static CLIENT: Mutex<Option<CommandTraceClient<HookSafeIO>>> = Mutex::new(None);
 #[cfg(not(target_os = "macos"))]
 static CLIENT: Mutex<Option<CommandTraceClient<ah_command_trace_client::io_trait::StandardIO>>> =
     Mutex::new(None);
+
+/// Tracks spawned child processes for CommandEnd event correlation.
+///
+/// Maps child PID to the timestamp (in nanoseconds since Unix epoch) when
+/// the process was spawned. This is used to calculate duration when the
+/// process exits.
+static SPAWNED_CHILDREN: Mutex<Option<HashMap<libc::pid_t, u64>>> = Mutex::new(None);
+
+/// Register a spawned child process for later CommandEnd tracking.
+///
+/// Called from posix_spawn/posix_spawnp hooks after a successful spawn.
+fn register_spawned_child(pid: libc::pid_t) {
+    let start_time_ns = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos() as u64;
+
+    if let Ok(mut guard) = SPAWNED_CHILDREN.lock() {
+        let map = guard.get_or_insert_with(HashMap::new);
+        map.insert(pid, start_time_ns);
+    }
+}
+
+/// Unregister a spawned child and return its start time if it was tracked.
+///
+/// Called from wait/waitpid hooks when a child process exits.
+fn unregister_spawned_child(pid: libc::pid_t) -> Option<u64> {
+    if let Ok(mut guard) = SPAWNED_CHILDREN.lock() {
+        if let Some(map) = guard.as_mut() {
+            return map.remove(&pid);
+        }
+    }
+    None
+}
 
 /// Initialize the client connection to the command trace server
 pub fn initialize_client() -> Result<(), Box<dyn std::error::Error>> {
@@ -277,6 +312,97 @@ pub fn send_command_chunk(fd: i32, data: &[u8]) {
                 unsafe {
                     libc::write(2, msg.as_ptr() as *const libc::c_void, msg.len());
                 }
+            }
+        }
+    }
+}
+
+/// Send a CommandEnd message for a terminated child process.
+///
+/// This is called from wait/waitpid/wait4 hooks when a child process exits.
+/// The function extracts exit code and signal information from the wait status
+/// and sends a CommandEnd event to the server.
+///
+/// # Arguments
+///
+/// * `pid` - The PID of the terminated child process
+/// * `status` - The wait status as returned by wait/waitpid (WIFEXITED, WIFSIGNALED, etc.)
+/// * `start_time_ns` - Optional start time from our tracking; if None, we use current time
+pub fn send_command_end(pid: libc::pid_t, status: libc::c_int, _start_time_ns: Option<u64>) {
+    // Prevent recursion/deadlock
+    let _guard = match TraceGuard::try_enter() {
+        Some(g) => g,
+        None => return,
+    };
+
+    // Check if shim is ready
+    if let Some(ref state_guard) =
+        crate::core::get_or_initialize_shim_state().and_then(|s| s.lock().ok())
+    {
+        if !matches!(**state_guard, crate::core::ShimState::Ready { .. }) {
+            return;
+        }
+    } else {
+        return;
+    }
+
+    // Try to get or establish a client connection
+    let mut client_guard = CLIENT.lock().unwrap();
+    if client_guard.is_none() {
+        drop(client_guard);
+        drop(_guard);
+
+        if initialize_client().is_err() {
+            return;
+        }
+
+        let _guard = match TraceGuard::try_enter() {
+            Some(g) => g,
+            None => return,
+        };
+
+        client_guard = CLIENT.lock().unwrap();
+        if client_guard.is_none() {
+            return;
+        }
+    }
+
+    if let Some(ref mut client) = *client_guard {
+        let end_time_ns = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos() as u64;
+
+        // Extract exit code and signal from wait status using libc macros
+        // WIFEXITED: true if child terminated normally (via exit() or _exit())
+        // WEXITSTATUS: exit code if WIFEXITED is true
+        // WIFSIGNALED: true if child was terminated by a signal
+        // WTERMSIG: signal number if WIFSIGNALED is true
+        // Extract exit code and signal from wait status using libc macros
+        let (exit_code, signal) = if libc::WIFEXITED(status) {
+            (libc::WEXITSTATUS(status) as u32, 0u32)
+        } else if libc::WIFSIGNALED(status) {
+            (0u32, libc::WTERMSIG(status) as u32)
+        } else {
+            // Process was stopped or continued (WIFSTOPPED, WIFCONTINUED)
+            // We don't send CommandEnd for these cases
+            return;
+        };
+
+        let command_end = CommandEnd {
+            command_id: 0, // Server resolves this based on PID
+            exit_code,
+            signal,
+            end_time_ns,
+        };
+
+        if let Err(e) = client.send_command_end(command_end) {
+            let msg = format!(
+                "[ah-command-trace-shim] Failed to send CommandEnd for pid {}: {}\n",
+                pid, e
+            );
+            unsafe {
+                libc::write(2, msg.as_ptr() as *const libc::c_void, msg.len());
             }
         }
     }
@@ -670,6 +796,9 @@ stackable_hooks::hook! {
                 let cwd = get_current_dir();
 
                 send_command_start(child_pid, parent_pid, &executable, args, env, cwd);
+
+                // Register the child PID for CommandEnd tracking
+                register_spawned_child(unsafe { *pid });
             }
         }
 
@@ -756,6 +885,9 @@ stackable_hooks::hook! {
                 let cwd = get_current_dir();
 
                 send_command_start(child_pid, parent_pid, &executable, args, env, cwd);
+
+                // Register the child PID for CommandEnd tracking
+                register_spawned_child(unsafe { *pid });
             }
         }
 
@@ -896,5 +1028,203 @@ stackable_hooks::hook! {
         }
 
         result
+    }
+}
+
+// Process wait hooks for CommandEnd event generation
+//
+// These hooks intercept wait/waitpid/wait4/waitid to detect when child processes
+// exit and send CommandEnd events with exit code and signal information.
+//
+// Notes:
+// - Only processes we explicitly track (via posix_spawn/posix_spawnp) will trigger
+//   CommandEnd events to avoid noise from unrelated wait calls
+// - WNOHANG option is respected - if the call would not block, we still report if
+//   a tracked process exited
+// - Stopped/continued processes (WIFSTOPPED, WIFCONTINUED) are not reported
+
+/// Helper function to process wait result and send CommandEnd if appropriate.
+///
+/// Called from waitpid/wait4 hooks after a successful wait.
+fn process_wait_result(pid: libc::pid_t, status: libc::c_int) {
+    // Only process actual terminations, not stops/continues
+    let is_terminated = libc::WIFEXITED(status) || libc::WIFSIGNALED(status);
+
+    if !is_terminated {
+        return;
+    }
+
+    // Check if this was a process we tracked
+    let start_time = unregister_spawned_child(pid);
+
+    // If we tracked this child, send CommandEnd
+    if start_time.is_some() {
+        send_command_end(pid, status, start_time);
+    }
+}
+
+// Wait hooks for CommandEnd tracking.
+// Note: These hooks interpose the wait family of syscalls to detect when
+// child processes exit and send CommandEnd events. The hooks are defined
+// at module scope (not in a submodule) because stackable_hooks::hook!
+// generates symbols that must be visible to the dynamic linker.
+
+// Hook for waitpid() - the most commonly used wait function.
+// waitpid(pid, status, options) waits for a specific child or any child (pid=-1).
+stackable_hooks::hook! {
+    unsafe fn waitpid(pid: libc::pid_t, status: *mut libc::c_int, options: libc::c_int) -> libc::pid_t => my_waitpid {
+        let result = stackable_hooks::call_next!(pid, status, options);
+
+        // result > 0 means a child process was reaped
+        // result == 0 with WNOHANG means no child was ready
+        // result == -1 means error
+        if result > 0 && !status.is_null() {
+            let status_val = unsafe { *status };
+            process_wait_result(result, status_val);
+        }
+
+        result
+    }
+}
+
+// Hook for wait() - simple wrapper around waitpid(-1, status, 0).
+stackable_hooks::hook! {
+    unsafe fn wait(status: *mut libc::c_int) -> libc::pid_t => my_wait {
+        let result = stackable_hooks::call_next!(status);
+
+        if result > 0 && !status.is_null() {
+            let status_val = unsafe { *status };
+            process_wait_result(result, status_val);
+        }
+
+        result
+    }
+}
+
+// Hook for wait4() - BSD-style wait with rusage, commonly used on Linux.
+// wait4(pid, status, options, rusage) is similar to waitpid but also fills
+// in resource usage information.
+#[cfg(target_os = "linux")]
+stackable_hooks::hook! {
+    unsafe fn wait4(pid: libc::pid_t, status: *mut libc::c_int, options: libc::c_int, rusage: *mut libc::rusage) -> libc::pid_t => my_wait4 {
+        let result = stackable_hooks::call_next!(pid, status, options, rusage);
+
+        if result > 0 && !status.is_null() {
+            let status_val = unsafe { *status };
+            process_wait_result(result, status_val);
+        }
+
+        result
+    }
+}
+
+// Hook for wait4() on macOS.
+#[cfg(target_os = "macos")]
+stackable_hooks::hook! {
+    unsafe fn wait4(pid: libc::pid_t, status: *mut libc::c_int, options: libc::c_int, rusage: *mut libc::rusage) -> libc::pid_t => my_wait4 {
+        let result = stackable_hooks::call_next!(pid, status, options, rusage);
+
+        if result > 0 && !status.is_null() {
+            let status_val = unsafe { *status };
+            process_wait_result(result, status_val);
+        }
+
+        result
+    }
+}
+
+// Hook for waitid() - POSIX extended wait function.
+// waitid(idtype, id, infop, options) provides more flexibility than waitpid.
+// The result is in the siginfo_t structure rather than a simple status integer.
+#[cfg(target_os = "linux")]
+stackable_hooks::hook! {
+    unsafe fn waitid(idtype: libc::idtype_t, id: libc::id_t, infop: *mut libc::siginfo_t, options: libc::c_int) -> libc::c_int => my_waitid {
+        let result = stackable_hooks::call_next!(idtype, id, infop, options);
+
+        // waitid returns 0 on success, -1 on error
+        // The actual information is in infop
+        if result == 0 && !infop.is_null() {
+            let info = unsafe { &*infop };
+
+            // Only process if a child actually terminated
+            // CLD_EXITED (1) = child called _exit()
+            // CLD_KILLED (2) = child killed by signal
+            // CLD_DUMPED (3) = child killed by signal and core dumped
+            // CLD_STOPPED (5) = child stopped
+            // CLD_CONTINUED (6) = child continued
+            let si_code = info.si_code;
+            let is_terminated = si_code == libc::CLD_EXITED
+                || si_code == libc::CLD_KILLED
+                || si_code == libc::CLD_DUMPED;
+
+            if is_terminated {
+                let pid = info.si_pid();
+
+                // For waitid, we need to reconstruct a wait status from siginfo_t
+                // This is a simplified reconstruction
+                let status = if si_code == libc::CLD_EXITED {
+                    // Child exited normally - construct WIFEXITED status
+                    // Exit status is in si_status, shifted left by 8
+                    (info.si_status() << 8) & 0xff00
+                } else {
+                    // Child killed by signal - construct WIFSIGNALED status
+                    // Signal number is in si_status
+                    info.si_status() & 0x7f
+                };
+
+                let start_time = unregister_spawned_child(pid);
+                if start_time.is_some() {
+                    send_command_end(pid, status, start_time);
+                }
+            }
+        }
+
+        result
+    }
+}
+
+// Exit hooks for self-reporting CommandEnd
+//
+// These hooks intercept exit/_exit/_Exit to send a CommandEnd event for the
+// current process before it terminates. This is necessary because:
+// 1. The wait hooks only capture when THIS process waits for its children
+// 2. When THIS process exits, it's the parent that will call wait
+// 3. If the parent doesn't have the shim injected, no CommandEnd would be sent
+//
+// By hooking exit, we can send CommandEnd for ourselves before termination.
+
+/// Send a CommandEnd event for the current process with the given exit code.
+fn send_self_command_end(exit_code: i32) {
+    // Use the current PID as the command_id (will be resolved by the server)
+    let pid = unsafe { libc::getpid() };
+
+    // Construct a wait-style status value where WIFEXITED is true
+    // Status format: (exit_code << 8) | 0 (no signal, normal exit)
+    let status = (exit_code << 8) & 0xff00;
+
+    send_command_end(pid, status, None);
+}
+
+// Hook for exit() - standard library exit function
+// This is the most commonly used exit function in C/C++ programs.
+stackable_hooks::hook! {
+    unsafe fn exit(status: libc::c_int) -> ! => my_exit {
+        // Send CommandEnd for ourselves before exiting
+        send_self_command_end(status);
+
+        // Continue with the real exit
+        stackable_hooks::call_next!(status)
+    }
+}
+
+// Hook for _exit() - direct syscall exit (used by _Exit and some low-level code)
+// This bypasses atexit handlers and is used by _Exit (C11) and _exit (POSIX).
+stackable_hooks::hook! {
+    unsafe fn _exit(status: libc::c_int) -> ! => my_underscore_exit {
+        // Send CommandEnd for ourselves before exiting
+        send_self_command_end(status);
+
+        // Continue with the real _exit
+        stackable_hooks::call_next!(status)
     }
 }

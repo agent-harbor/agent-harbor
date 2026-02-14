@@ -1,62 +1,47 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! I/O abstraction trait for command trace client
+//! I/O abstraction trait for command trace client.
 //!
-//! This module provides a trait-based abstraction for Unix socket I/O operations.
-//! This allows the client to work correctly both in normal contexts and within
-//! interpose hooks where we must use `call_real!` to avoid recursion.
+//! Unix uses Unix domain sockets. Windows uses named pipes.
+//! The trait allows hook-safe implementations to bypass interposed libc calls.
 
 use std::io::{self, Error, ErrorKind};
-use std::os::unix::io::RawFd;
 use std::path::Path;
 
-/// Abstraction for Unix socket I/O operations
-///
-/// Implementations of this trait provide the low-level socket operations
-/// needed by the command trace client. Different implementations can use
-/// different syscall mechanisms (normal vs hook-safe).
-pub trait UnixSocketIO {
-    /// Connect to a Unix domain socket at the given path
-    ///
-    /// Returns a file descriptor for the connected socket.
-    fn connect(&self, path: &Path) -> io::Result<RawFd>;
+#[cfg(unix)]
+pub type SocketHandle = std::os::fd::RawFd;
+#[cfg(windows)]
+pub type SocketHandle = std::os::windows::io::RawHandle;
 
-    /// Write all bytes to the file descriptor
-    ///
-    /// Returns an error if not all bytes could be written.
-    fn write_all(&self, fd: RawFd, buf: &[u8]) -> io::Result<()>;
+/// Abstraction for low-level IPC I/O operations.
+pub trait SocketIO {
+    fn connect(&self, path: &Path) -> io::Result<SocketHandle>;
 
-    /// Read exact number of bytes from the file descriptor
-    ///
-    /// Returns an error if the exact number of bytes couldn't be read.
-    fn read_exact(&self, fd: RawFd, buf: &mut [u8]) -> io::Result<()>;
+    fn write_all(&self, fd: SocketHandle, buf: &[u8]) -> io::Result<()>;
 
-    /// Close the file descriptor
-    fn close(&self, fd: RawFd) -> io::Result<()>;
+    fn read_exact(&self, fd: SocketHandle, buf: &mut [u8]) -> io::Result<()>;
 
-    /// Set read timeout on the socket (optional, returns Ok if not supported)
-    fn set_read_timeout(&self, fd: RawFd, timeout: std::time::Duration) -> io::Result<()>;
+    fn close(&self, fd: SocketHandle) -> io::Result<()>;
 
-    /// Set write timeout on the socket (optional, returns Ok if not supported)
-    fn set_write_timeout(&self, fd: RawFd, timeout: std::time::Duration) -> io::Result<()>;
+    fn set_read_timeout(&self, fd: SocketHandle, timeout: std::time::Duration) -> io::Result<()>;
+
+    fn set_write_timeout(&self, fd: SocketHandle, timeout: std::time::Duration) -> io::Result<()>;
 }
 
-/// Standard I/O implementation using normal syscalls
-///
-/// This implementation uses libc directly for syscalls, which will go through
-/// any installed hooks in the normal way.
+/// Standard I/O implementation using platform-native syscalls.
 pub struct StandardIO;
 
-impl UnixSocketIO for StandardIO {
-    fn connect(&self, path: &Path) -> io::Result<RawFd> {
+#[cfg(unix)]
+impl SocketIO for StandardIO {
+    fn connect(&self, path: &Path) -> io::Result<SocketHandle> {
         use std::os::unix::net::UnixStream;
         let stream = UnixStream::connect(path)?;
         use std::os::unix::io::IntoRawFd;
         Ok(stream.into_raw_fd())
     }
 
-    fn write_all(&self, fd: RawFd, buf: &[u8]) -> io::Result<()> {
+    fn write_all(&self, fd: SocketHandle, buf: &[u8]) -> io::Result<()> {
         let mut written = 0;
         while written < buf.len() {
             let result = unsafe {
@@ -74,7 +59,7 @@ impl UnixSocketIO for StandardIO {
         Ok(())
     }
 
-    fn read_exact(&self, fd: RawFd, buf: &mut [u8]) -> io::Result<()> {
+    fn read_exact(&self, fd: SocketHandle, buf: &mut [u8]) -> io::Result<()> {
         let mut read_bytes = 0;
         while read_bytes < buf.len() {
             let result = unsafe {
@@ -95,7 +80,7 @@ impl UnixSocketIO for StandardIO {
         Ok(())
     }
 
-    fn close(&self, fd: RawFd) -> io::Result<()> {
+    fn close(&self, fd: SocketHandle) -> io::Result<()> {
         let result = unsafe { libc::close(fd) };
         if result < 0 {
             Err(Error::last_os_error())
@@ -104,7 +89,7 @@ impl UnixSocketIO for StandardIO {
         }
     }
 
-    fn set_read_timeout(&self, fd: RawFd, timeout: std::time::Duration) -> io::Result<()> {
+    fn set_read_timeout(&self, fd: SocketHandle, timeout: std::time::Duration) -> io::Result<()> {
         let timeval = libc::timeval {
             tv_sec: timeout.as_secs() as libc::time_t,
             tv_usec: timeout.subsec_micros() as libc::suseconds_t,
@@ -125,7 +110,7 @@ impl UnixSocketIO for StandardIO {
         }
     }
 
-    fn set_write_timeout(&self, fd: RawFd, timeout: std::time::Duration) -> io::Result<()> {
+    fn set_write_timeout(&self, fd: SocketHandle, timeout: std::time::Duration) -> io::Result<()> {
         let timeval = libc::timeval {
             tv_sec: timeout.as_secs() as libc::time_t,
             tv_usec: timeout.subsec_micros() as libc::suseconds_t,
@@ -144,5 +129,112 @@ impl UnixSocketIO for StandardIO {
         } else {
             Ok(())
         }
+    }
+}
+
+#[cfg(windows)]
+impl SocketIO for StandardIO {
+    fn connect(&self, path: &Path) -> io::Result<SocketHandle> {
+        use std::fs::OpenOptions;
+        use std::os::windows::io::IntoRawHandle;
+        use std::thread;
+        use std::time::Duration;
+
+        let pipe_name = ah_ipc::to_pipe_name(path);
+        let mut last_err: Option<io::Error> = None;
+        for _ in 0..100 {
+            match OpenOptions::new().read(true).write(true).open(&pipe_name) {
+                Ok(file) => return Ok(file.into_raw_handle()),
+                Err(err) => {
+                    last_err = Some(err);
+                    thread::sleep(Duration::from_millis(50));
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("Failed to connect to named pipe {}", pipe_name),
+            )
+        }))
+    }
+
+    fn write_all(&self, fd: SocketHandle, buf: &[u8]) -> io::Result<()> {
+        use windows_sys::Win32::Storage::FileSystem::WriteFile;
+
+        let mut written = 0usize;
+        while written < buf.len() {
+            let mut n = 0u32;
+            let chunk = (buf.len() - written).min(u32::MAX as usize);
+            let ok = unsafe {
+                WriteFile(
+                    fd as _,
+                    buf[written..written + chunk].as_ptr() as _,
+                    chunk as u32,
+                    &mut n,
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok == 0 {
+                return Err(Error::last_os_error());
+            }
+            if n == 0 {
+                return Err(Error::new(
+                    ErrorKind::WriteZero,
+                    "named pipe wrote zero bytes",
+                ));
+            }
+            written += n as usize;
+        }
+        Ok(())
+    }
+
+    fn read_exact(&self, fd: SocketHandle, buf: &mut [u8]) -> io::Result<()> {
+        use windows_sys::Win32::Storage::FileSystem::ReadFile;
+
+        let mut read_bytes = 0usize;
+        while read_bytes < buf.len() {
+            let mut n = 0u32;
+            let chunk = (buf.len() - read_bytes).min(u32::MAX as usize);
+            let ok = unsafe {
+                ReadFile(
+                    fd as _,
+                    buf[read_bytes..read_bytes + chunk].as_mut_ptr() as _,
+                    chunk as u32,
+                    &mut n,
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok == 0 {
+                return Err(Error::last_os_error());
+            }
+            if n == 0 {
+                return Err(Error::new(ErrorKind::UnexpectedEof, "unexpected EOF"));
+            }
+            read_bytes += n as usize;
+        }
+        Ok(())
+    }
+
+    fn close(&self, fd: SocketHandle) -> io::Result<()> {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        let ok = unsafe { CloseHandle(fd as _) };
+        if ok == 0 {
+            Err(Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    }
+
+    fn set_read_timeout(&self, _fd: SocketHandle, _timeout: std::time::Duration) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn set_write_timeout(
+        &self,
+        _fd: SocketHandle,
+        _timeout: std::time::Duration,
+    ) -> io::Result<()> {
+        Ok(())
     }
 }

@@ -15,16 +15,23 @@ name = "ah"
 path = "src/main.rs"
 
 [features]
-default = ["git", "agentfs"]
+# All snapshot providers enabled by default. Runtime availability checks
+# determine which providers can actually be used on each platform:
+# - git: all platforms
+# - agentfs: Linux (FUSE), macOS (interpose), Windows (WinFSP)
+# - zfs: Linux, macOS (where ZFS is installed)
+# - btrfs: Linux only (where Btrfs is available)
+default = ["git", "agentfs", "zfs", "btrfs"]
 zfs = ["ah-fs-snapshots/zfs"]
 btrfs = ["ah-fs-snapshots/btrfs"]
 git = ["ah-fs-snapshots/git"]
-agentfs = ["ah-fs-snapshots/agentfs"]
+agentfs = ["ah-fs-snapshots/agentfs", "dep:agentfs-proto"]
 
 [dependencies]
 anyhow = { workspace = true }
 # Workspace dependencies
 clap = { workspace = true, features = ["derive"] }
+clap_complete = { workspace = true }
 ratatui = "0.29"
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -34,6 +41,7 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 
 # AH core dependencies
+agent-browser-profiles = { workspace = true }
 agent-client-protocol = { workspace = true }
 ah-acp-bridge = { workspace = true }
 ah-agents = { workspace = true }
@@ -45,9 +53,11 @@ ah-local-db = { workspace = true }
 ah-logging = { workspace = true }
 ah-recorder = { workspace = true }
 ah-repo = { workspace = true }
+ah-repo-providers = { workspace = true }
 ah-rest-api-contract = { workspace = true }
 ah-snapshot-service = { workspace = true }
 async-trait = "0.1"
+atty = "0.2"
 config-core = { workspace = true }
 crossterm = { workspace = true }
 dirs = { workspace = true }
@@ -58,6 +68,7 @@ tempfile = { workspace = true }
 tokio-stream = "0.1"
 tokio-tungstenite = "0.24"
 tokio-util = { version = "0.7", features = ["compat"] }
+unicode-width = "0.2"
 ureq = "2.9"
 url = { workspace = true }
 vt100 = { workspace = true }
@@ -77,8 +88,8 @@ chrono = { workspace = true }
 uuid = { workspace = true }
 
 # AgentFS dependencies
-agentfs-proto = { workspace = true }
-ah-fs-snapshots = { workspace = true }
+agentfs-proto = { workspace = true, optional = true }
+ah-fs-snapshots = { workspace = true, default-features = false }
 ah-fs-snapshots-traits = { workspace = true, features = ["clap"] }
 
 # UI and TUI dependencies
@@ -88,7 +99,7 @@ ah-rest-client = { workspace = true }
 ah-rest-server = { workspace = true }
 ah-tui = { workspace = true }
 ah-workflows = { workspace = true }
-rusqlite = { version = "0.37", features = ["bundled"] }
+rusqlite = { workspace = true }
 sandbox-core = { workspace = true, features = [
   "cgroups",
   "seccomp",
@@ -96,7 +107,6 @@ sandbox-core = { workspace = true, features = [
   "devices",
 ] }
 sandbox-seccomp = { workspace = true }
-tui-testing = { workspace = true }
 
 # Mock REST client for testing
 ah-rest-mock-client = { workspace = true }
@@ -123,9 +133,6 @@ ah-fs-snapshots-btrfs = { workspace = true }
 ah-fs-snapshots-git = { workspace = true }
 ah-fs-snapshots-zfs = { workspace = true }
 
-[target.'cfg(target_os = "linux")'.features]
-default = ["git", "agentfs", "zfs", "btrfs"]
-
 [target.'cfg(target_os = "macos")'.dependencies]
 ah-fs-snapshots-daemon = { workspace = true }
 ah-macos-launcher = { workspace = true }
@@ -147,4 +154,8 @@ winapi = { version = "0.3", features = [
   "fileapi",
   "winioctl",
   "errhandlingapi",
+] }
+windows-sys = { version = "0.59", features = [
+  "Win32_Foundation",
+  "Win32_System_IO",
 ] }

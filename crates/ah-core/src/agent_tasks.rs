@@ -325,4 +325,50 @@ impl AgentTasks {
     pub fn repo(&self) -> &VcsRepo {
         &self.repo
     }
+
+    /// Create a task branch and optionally record the initial task.
+    ///
+    /// This method creates a new git branch with the given task_id as the name,
+    /// checks it out, and optionally records the initial task content. This ensures
+    /// the agent works on an isolated branch from the start, enabling easier PR
+    /// creation and task tracking.
+    ///
+    /// # Arguments
+    /// * `task_id` - The task ID to use as the branch name
+    /// * `task_content` - Optional task content to record (creates .agents/tasks/... file)
+    /// * `devshell` - Optional devshell name to include in commit message
+    ///
+    /// # Returns
+    /// * `Ok(true)` if a new branch was created
+    /// * `Ok(false)` if an existing branch was checked out
+    /// * `Err` if the operation failed
+    ///
+    /// # Errors
+    /// Returns an error if git operations or file operations fail.
+    pub fn create_task_branch(
+        &self,
+        task_id: &str,
+        task_content: Option<&str>,
+        devshell: Option<&str>,
+    ) -> VcsResult<bool> {
+        // Check if branch already exists
+        let branch_exists = self.repo.branch_exists(task_id)?;
+
+        if branch_exists {
+            // Branch exists, check it out
+            self.repo.checkout_branch(task_id)?;
+            Ok(false)
+        } else {
+            // Create new branch and check it out
+            self.repo.create_local_branch(task_id)?;
+            self.repo.checkout_branch(task_id)?;
+
+            // Record initial task if content is provided
+            if let Some(content) = task_content {
+                self.record_initial_task(content, task_id, devshell)?;
+            }
+
+            Ok(true)
+        }
+    }
 }

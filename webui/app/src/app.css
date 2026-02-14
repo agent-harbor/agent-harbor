@@ -1,13 +1,320 @@
+/**
+ * Copyright 2025 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ */
+
 @import url('https://fonts.googleapis.com/css2?family=Manrope:wght@200..800&display=swap');
+@import url('https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700&display=swap');
 
 @import 'tailwindcss';
 
 @import './styles/tom-select.css';
 
 @theme {
+  /* Font families */
   --font-manrope: Manrope, sans-serif;
+  --font-jetbrains-mono: 'JetBrains Mono', 'Fira Code', ui-monospace, monospace;
+
+  /* Brand colors - Agent Harbor cyan neon aesthetic */
+  --color-brand: #00fff7;
+  --color-brand-hover: #00e0d9;
+  --color-brand-light: rgba(0, 255, 247, 0.1);
+  --color-brand-glow: rgba(0, 255, 247, 0.5);
+
+  /* Extended gray scale for dark theme */
+  --color-gray-850: #1f2937;
+  --color-gray-975: #0a0f1a;
 }
+
+/* =============================================================================
+ * Global Scrollbar Styles
+ * =============================================================================
+ * Custom scrollbars matching the Agent Harbor dark theme aesthetic.
+ */
+
+* {
+  scrollbar-width: thin;
+  scrollbar-color: #374151 #030712;
+}
+
+*::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+
+*::-webkit-scrollbar-track {
+  background: #030712;
+  border-radius: 5px;
+}
+
+*::-webkit-scrollbar-thumb {
+  background: #374151;
+  border-radius: 5px;
+  border: 2px solid #030712;
+}
+
+*::-webkit-scrollbar-thumb:hover {
+  background: #4b5563;
+}
+
+*::-webkit-scrollbar-thumb:active {
+  background: #00fff7;
+}
+
+/* Custom scrollbar for code blocks */
+.code-scroll::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+.code-scroll::-webkit-scrollbar-track {
+  background: #030712;
+}
+
+.code-scroll::-webkit-scrollbar-thumb {
+  background: #374151;
+  border-radius: 4px;
+}
+
+.code-scroll::-webkit-scrollbar-thumb:hover {
+  background: #4b5563;
+}
+
+/* Custom scrollbar for dropdowns and small containers */
+.custom-scrollbar::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+.custom-scrollbar::-webkit-scrollbar-track {
+  background: #111827;
+  border-radius: 3px;
+}
+
+.custom-scrollbar::-webkit-scrollbar-thumb {
+  background: #4b5563;
+  border-radius: 3px;
+}
+
+.custom-scrollbar::-webkit-scrollbar-thumb:hover {
+  background: #6b7280;
+}
+
+.custom-scrollbar::-webkit-scrollbar-thumb:active {
+  background: #00fff7;
+}
+
+/* Firefox scrollbar for custom-scrollbar */
+.custom-scrollbar {
+  scrollbar-width: thin;
+  scrollbar-color: #4b5563 #111827;
+}
+
+/* =============================================================================
+ * Dark Theme Utilities
+ * =============================================================================
+ * Utility classes for the Agent Harbor dark theme aesthetic.
+ */
+
+/* Grid pattern background with cyan dots */
+.bg-grid-pattern {
+  background-image: radial-gradient(#00fff7 1px, transparent 1px);
+  background-size: 30px 30px;
+  opacity: 0.15;
+}
+
+/* Neon text glow effect */
+.neon-text {
+  text-shadow: 0 0 10px rgba(0, 255, 247, 0.5);
+}
+
+/* Brand glow shadow utility */
+.shadow-brand-glow {
+  box-shadow: 0 0 20px rgba(0, 255, 247, 0.3);
+}
+
+.shadow-brand-glow-lg {
+  box-shadow: 0 0 40px rgba(0, 255, 247, 0.4);
+}
+
+/* =============================================================================
+ * Body and Base Styles
+ * =============================================================================
+ * Default styles for the dark theme.
+ */
 
 body {
   font-family: var(--font-manrope);
+  @apply text-gray-200 antialiased bg-gray-950;
+}
+
+.font-mono {
+  font-family: var(--font-jetbrains-mono);
+}
+
+/* =============================================================================
+ * Accessibility Utilities
+ * =============================================================================
+ * These styles support WCAG 2.1 AA compliance for the WebUI.
+ *
+ * References:
+ * - https://www.w3.org/WAI/WCAG21/quickref/
+ * - https://developer.mozilla.org/en-US/docs/Web/CSS/@media/prefers-reduced-motion
+ */
+
+/**
+ * Screen reader only class.
+ * Hides content visually but keeps it accessible to screen readers.
+ * Based on Bootstrap's sr-only pattern.
+ */
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+/**
+ * Focus visible utility for keyboard navigation.
+ * Provides clear visual focus indicators for keyboard users.
+ */
+.focus-visible-ring:focus-visible {
+  outline: 2px solid theme('colors.cyan.400');
+  outline-offset: 2px;
+}
+
+/* =============================================================================
+ * Reduced Motion Support
+ * =============================================================================
+ * Respects user preference for reduced motion as per WCAG 2.3.3.
+ * When the user has enabled "reduce motion" in their system settings,
+ * animations and transitions are disabled or minimized.
+ */
+
+/**
+ * Global reduced motion styles.
+ * Applied when the user's system indicates they prefer reduced motion.
+ */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+/**
+ * Component-level reduced motion class.
+ * Can be applied programmatically via the useReducedMotion hook.
+ */
+.reduce-motion,
+.reduce-motion *,
+.reduce-motion *::before,
+.reduce-motion *::after {
+  animation-duration: 0.01ms !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 0.01ms !important;
+  scroll-behavior: auto !important;
+}
+
+/**
+ * Preserve essential animations even with reduced motion.
+ * Some animations are necessary for understanding the UI state,
+ * so we keep them but make them faster.
+ */
+@media (prefers-reduced-motion: reduce) {
+  .preserve-motion {
+    animation-duration: 0.2s !important;
+    transition-duration: 0.1s !important;
+  }
+}
+
+/* =============================================================================
+ * High Contrast Mode Support (Optional Enhancement)
+ * =============================================================================
+ * Provides enhanced contrast for users who need it.
+ * Can be toggled via a user setting in the WebUI.
+ */
+
+/**
+ * High contrast mode class.
+ * Increases contrast for text and borders.
+ */
+.high-contrast {
+  --border-opacity: 1;
+  --text-opacity: 1;
+}
+
+.high-contrast .border-gray-800 {
+  border-color: theme('colors.gray.600');
+}
+
+.high-contrast .text-gray-400 {
+  color: theme('colors.gray.200');
+}
+
+.high-contrast .text-gray-500 {
+  color: theme('colors.gray.300');
+}
+
+.high-contrast .bg-gray-900 {
+  background-color: theme('colors.gray.800');
+}
+
+/* =============================================================================
+ * Keyboard Navigation Focus Styles
+ * =============================================================================
+ * Enhanced focus indicators for keyboard navigation.
+ */
+
+/**
+ * Focus ring for activity cards.
+ * Provides a visible ring around focused cards.
+ */
+[role='article']:focus {
+  outline: none;
+}
+
+[role='article']:focus-visible {
+  outline: 2px solid theme('colors.cyan.400');
+  outline-offset: 2px;
+  border-radius: theme('borderRadius.lg');
+}
+
+/**
+ * Focus styles for the feed container.
+ */
+[role='feed']:focus {
+  outline: none;
+}
+
+[role='feed']:focus-visible {
+  box-shadow: inset 0 0 0 2px rgb(34 211 238 / 50%);
+}
+
+/**
+ * Skip link for keyboard users.
+ * Hidden by default, visible on focus.
+ */
+.skip-link {
+  position: absolute;
+  top: -40px;
+  left: 0;
+  background: theme('colors.gray.900');
+  color: theme('colors.cyan.400');
+  padding: theme('spacing.2') theme('spacing.4');
+  z-index: 100;
+  transition: top 0.2s;
+}
+
+.skip-link:focus {
+  top: 0;
 }

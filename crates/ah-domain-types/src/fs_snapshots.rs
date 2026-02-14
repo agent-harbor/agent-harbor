@@ -1,0 +1,80 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Filesystem snapshot domain types.
+//!
+//! This module contains types related to filesystem snapshots and workspace isolation
+//! that are shared across different components of the Agent Harbor system.
+
+use serde::{Deserialize, Serialize};
+
+/// Provider kinds for filesystem snapshot operations.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "clap", derive(clap::ValueEnum))]
+#[serde(rename_all = "lowercase")]
+pub enum SnapshotProviderKind {
+    /// Auto-detect the best provider for the given path.
+    Auto,
+    /// ZFS snapshot provider.
+    Zfs,
+    /// Btrfs snapshot provider.
+    Btrfs,
+    /// AgentFS user-space filesystem provider.
+    AgentFs,
+    /// Git-based snapshot provider.
+    Git,
+    /// Disable snapshotting entirely.
+    Disable,
+}
+
+/// Working copy modes for prepared workspaces.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "clap", derive(clap::ValueEnum))]
+#[serde(rename_all = "kebab-case")]
+pub enum WorkingCopyMode {
+    /// Auto-detect the best working copy mode.
+    Auto,
+    /// Use copy-on-write overlay mounting to preserve path stability.
+    CowOverlay,
+    /// Use a separate worktree directory.
+    Worktree,
+    /// Execute directly in the original working copy (no isolation).
+    InPlace,
+}
+
+impl WorkingCopyMode {
+    /// Convert to the kebab-case string representation used by clap and CLI arguments.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            WorkingCopyMode::Auto => "auto",
+            WorkingCopyMode::CowOverlay => "cow-overlay",
+            WorkingCopyMode::Worktree => "worktree",
+            WorkingCopyMode::InPlace => "in-place",
+        }
+    }
+}
+
+/// JSON output structure from the `ah agent workspace prepare --json` command.
+///
+/// This type is used for serializing the result of workspace preparation
+/// and for deserializing the output when invoking the workspace prepare command
+/// as a subprocess.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkspacePrepareOutput {
+    /// The path to the prepared workspace where the agent should execute.
+    pub exec_path: std::path::PathBuf,
+    /// The working copy mode that was used (e.g., "worktree", "cow-overlay", "in-place").
+    pub working_copy: String,
+    /// The snapshot provider that was used (e.g., "git", "zfs", "btrfs", "none").
+    pub provider: String,
+    /// An optional cleanup token that can be used to clean up the workspace later.
+    pub cleanup_token: Option<String>,
+    /// The git branch created for this task (if --task-id was provided).
+    ///
+    /// When a task ID is provided during workspace preparation, a git branch with
+    /// that name is created and checked out in the prepared workspace. This ensures
+    /// the agent works on an isolated branch from the start, enabling easier PR
+    /// creation and task tracking.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub task_branch: Option<String>,
+}

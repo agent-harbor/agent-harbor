@@ -10,11 +10,11 @@
 pub mod io_trait;
 
 use ah_command_trace_proto::{
-    CommandChunk, CommandStart, HandshakeMessage, Request, Response, decode_ssz, encode_ssz,
+    CommandChunk, CommandEnd, CommandStart, FileWrite, HandshakeMessage, Request, Response,
+    decode_ssz, encode_ssz,
 };
 use anyhow::{Context, Result, anyhow};
-use io_trait::UnixSocketIO;
-use std::os::unix::io::RawFd;
+use io_trait::{SocketHandle, SocketIO};
 use std::path::Path;
 use std::time::Duration;
 
@@ -160,9 +160,18 @@ impl ProcessConfig {
 
     pub fn current_process() -> Result<Self> {
         let pid = std::process::id();
+        #[cfg(unix)]
         let ppid = unsafe { libc::getppid() as u32 };
+        #[cfg(not(unix))]
+        let ppid = 0;
+        #[cfg(unix)]
         let uid = unsafe { libc::geteuid() as u32 };
+        #[cfg(not(unix))]
+        let uid = 0;
+        #[cfg(unix)]
         let gid = unsafe { libc::getegid() as u32 };
+        #[cfg(not(unix))]
+        let gid = 0;
 
         let exe_path =
             std::env::current_exe().context("failed to resolve current executable path")?;
@@ -185,12 +194,12 @@ impl ProcessConfig {
 }
 
 /// Handshake connection to the command trace server.
-pub struct CommandTraceClient<IO: UnixSocketIO> {
-    fd: RawFd,
+pub struct CommandTraceClient<IO: SocketIO> {
+    fd: SocketHandle,
     io: IO,
 }
 
-impl<IO: UnixSocketIO> CommandTraceClient<IO> {
+impl<IO: SocketIO> CommandTraceClient<IO> {
     /// Establish a handshake and return a ready-to-use client.
     pub fn connect(socket_path: &Path, config: &ClientConfig, io: IO) -> Result<Self> {
         let socket_display = socket_path.display();
@@ -271,9 +280,25 @@ impl<IO: UnixSocketIO> CommandTraceClient<IO> {
     pub fn send_command_chunk(&mut self, command_chunk: CommandChunk) -> Result<()> {
         self.send_request(Request::CommandChunk(command_chunk))
     }
+
+    /// Send a CommandEnd notification.
+    ///
+    /// This notifies the server that a command has completed execution,
+    /// either with an exit code or due to a signal.
+    pub fn send_command_end(&mut self, command_end: CommandEnd) -> Result<()> {
+        self.send_request(Request::CommandEnd(command_end))
+    }
+
+    /// Send a FileWrite notification.
+    ///
+    /// This notifies the server that a file write operation was intercepted
+    /// by the shim. Used for tracking file modifications made by commands.
+    pub fn send_file_write(&mut self, file_write: FileWrite) -> Result<()> {
+        self.send_request(Request::FileWrite(file_write))
+    }
 }
 
-impl<IO: UnixSocketIO> Drop for CommandTraceClient<IO> {
+impl<IO: SocketIO> Drop for CommandTraceClient<IO> {
     fn drop(&mut self) {
         let _ = self.io.close(self.fd);
     }

@@ -191,8 +191,7 @@ impl WorkflowProcessor {
 
         if wf_dir.exists() {
             // Check for executable script
-            let script_path = wf_dir.join(cmd);
-            if script_path.exists() {
+            if let Some(script_path) = Self::resolve_repo_script_path(&wf_dir, cmd) {
                 return self.execute_script(&script_path, args).await;
             }
 
@@ -215,11 +214,42 @@ impl WorkflowProcessor {
         Err(WorkflowError::CommandNotFoundInPath(cmd.clone()))
     }
 
+    fn resolve_repo_script_path(wf_dir: &Path, cmd: &str) -> Option<PathBuf> {
+        let direct = wf_dir.join(cmd);
+        if direct.is_file() {
+            return Some(direct);
+        }
+
+        #[cfg(windows)]
+        {
+            for ext in ["cmd", "bat", "ps1", "exe"] {
+                let candidate = wf_dir.join(format!("{cmd}.{ext}"));
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+
+        None
+    }
+
     async fn execute_script(
         &self,
         script_path: &Path,
         args: &[String],
     ) -> Result<CommandResult, WorkflowError> {
+        #[cfg(windows)]
+        fn deverb_path(path: &Path) -> PathBuf {
+            let raw = path.to_string_lossy();
+            if let Some(stripped) = raw.strip_prefix(r"\\?\UNC\") {
+                PathBuf::from(format!(r"\\{}", stripped))
+            } else if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+                PathBuf::from(stripped)
+            } else {
+                path.to_path_buf()
+            }
+        }
+
         // Make script executable if needed (Unix only)
         #[cfg(unix)]
         {
@@ -232,12 +262,34 @@ impl WorkflowProcessor {
             }
         }
 
-        let output = Command::new(script_path)
-            .args(args)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .output()
-            .await?;
+        #[cfg(windows)]
+        let mut cmd = {
+            let runnable_path = deverb_path(script_path);
+            let ext =
+                script_path.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase());
+            match ext.as_deref() {
+                Some("cmd") | Some("bat") => {
+                    let mut c = Command::new("cmd.exe");
+                    c.arg("/C").arg(runnable_path);
+                    c
+                }
+                Some("ps1") => {
+                    let mut c = Command::new("powershell.exe");
+                    c.arg("-NoProfile")
+                        .arg("-ExecutionPolicy")
+                        .arg("Bypass")
+                        .arg("-File")
+                        .arg(runnable_path);
+                    c
+                }
+                _ => Command::new(runnable_path),
+            }
+        };
+
+        #[cfg(not(windows))]
+        let mut cmd = Command::new(script_path);
+
+        let output = cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped()).output().await?;
 
         let stdout = String::from_utf8_lossy(&output.stdout).to_string();
         let stderr = String::from_utf8_lossy(&output.stderr).to_string();
@@ -265,6 +317,23 @@ impl WorkflowProcessor {
                 if candidate.is_file() && is_executable(&candidate) {
                     Some(candidate)
                 } else {
+                    #[cfg(windows)]
+                    {
+                        // On Windows, PATH lookups implicitly use PATHEXT.
+                        let pathext =
+                            std::env::var("PATHEXT").unwrap_or(".COM;.EXE;.BAT;.CMD".to_string());
+                        for ext in pathext.split(';') {
+                            let trimmed = ext.trim();
+                            if trimmed.is_empty() {
+                                continue;
+                            }
+                            let ext_no_dot = trimmed.trim_start_matches('.');
+                            let candidate = dir.join(format!("{command}.{ext_no_dot}"));
+                            if candidate.is_file() && is_executable(&candidate) {
+                                return Some(candidate);
+                            }
+                        }
+                    }
                     None
                 }
             })
@@ -278,7 +347,8 @@ impl WorkflowProcessor {
         diagnostics: &mut Vec<String>,
         output_lines: &mut Vec<String>,
     ) {
-        if let Some(rest) = line.strip_prefix("@agents-setup ") {
+        let normalized = line.trim();
+        if let Some(rest) = normalized.strip_prefix("@agents-setup ") {
             for pair in shellwords::split(rest).unwrap_or_default() {
                 let (op, var, val) = if pair.contains("+=") {
                     let parts: Vec<&str> = pair.splitn(2, "+=").collect();
@@ -386,6 +456,15 @@ impl WorkflowProcessor {
     fn extract_command_name(file_name: &str) -> Option<String> {
         if file_name.ends_with(".txt") {
             Some(file_name.trim_end_matches(".txt").to_string())
+        } else if cfg!(windows) {
+            // Normalize script names so `name.cmd` is invoked as `/name`.
+            let lowered = file_name.to_ascii_lowercase();
+            for ext in [".cmd", ".bat", ".ps1", ".exe"] {
+                if lowered.ends_with(ext) {
+                    return Some(file_name[..file_name.len() - ext.len()].to_string());
+                }
+            }
+            Some(file_name.to_string())
         } else {
             Some(file_name.to_string())
         }
@@ -680,7 +759,17 @@ mod tests {
         let wf_dir = repo_dir.join(".agents").join("workflows");
         std::fs::create_dir_all(&wf_dir).unwrap();
 
+        #[cfg(windows)]
+        let hello_script = wf_dir.join("hello.cmd");
+        #[cfg(not(windows))]
         let hello_script = wf_dir.join("hello");
+        #[cfg(windows)]
+        std::fs::write(
+            &hello_script,
+            "@echo off\r\necho hello\r\necho @agents-setup FOO=bar\r\n",
+        )
+        .unwrap();
+        #[cfg(not(windows))]
         std::fs::write(
             &hello_script,
             "#!/bin/sh\necho hello\necho '@agents-setup FOO=bar'\n",
@@ -694,7 +783,13 @@ mod tests {
             std::fs::set_permissions(&hello_script, perms).unwrap();
         }
 
+        #[cfg(windows)]
+        let bye_script = wf_dir.join("bye.cmd");
+        #[cfg(not(windows))]
         let bye_script = wf_dir.join("bye");
+        #[cfg(windows)]
+        std::fs::write(&bye_script, "@echo off\r\necho bye\r\n").unwrap();
+        #[cfg(not(windows))]
         std::fs::write(&bye_script, "#!/bin/sh\necho bye\n").unwrap();
         #[cfg(unix)]
         {
@@ -714,8 +809,18 @@ mod tests {
         let result = processor.process_workflows(input).await.unwrap();
 
         // Should contain output from both scripts
-        assert!(result.processed_text.contains("hello"));
-        assert!(result.processed_text.contains("bye"));
+        assert!(
+            result.processed_text.contains("hello"),
+            "processed_text={:?}, diagnostics={:?}",
+            result.processed_text,
+            result.diagnostics
+        );
+        assert!(
+            result.processed_text.contains("bye"),
+            "processed_text={:?}, diagnostics={:?}",
+            result.processed_text,
+            result.diagnostics
+        );
         assert!(result.processed_text.contains("This task uses two workflows."));
 
         // Should not contain setup directives in processed text
@@ -776,7 +881,13 @@ mod tests {
         let wf_dir = repo_dir.join(".agents").join("workflows");
         std::fs::create_dir_all(&wf_dir).unwrap();
 
+        #[cfg(windows)]
+        let echo_script = wf_dir.join("echo_args.cmd");
+        #[cfg(not(windows))]
         let echo_script = wf_dir.join("echo_args");
+        #[cfg(windows)]
+        std::fs::write(&echo_script, "@echo off\r\necho %1 %2\r\n").unwrap();
+        #[cfg(not(windows))]
         std::fs::write(&echo_script, "#!/bin/sh\necho \"$1 $2\"").unwrap();
         #[cfg(unix)]
         {
@@ -796,7 +907,20 @@ mod tests {
         let result = processor.process_workflows(input).await.unwrap();
 
         assert!(result.processed_text.contains("Before running commands."));
-        assert!(result.processed_text.contains("foo bar baz"));
+        #[cfg(not(windows))]
+        assert!(
+            result.processed_text.contains("foo bar baz"),
+            "processed_text={:?}, diagnostics={:?}",
+            result.processed_text,
+            result.diagnostics
+        );
+        #[cfg(windows)]
+        assert!(
+            result.processed_text.contains("foo \"bar baz\""),
+            "processed_text={:?}, diagnostics={:?}",
+            result.processed_text,
+            result.diagnostics
+        );
         assert!(result.processed_text.contains("qux quux"));
         assert!(result.processed_text.contains("After commands."));
     }
@@ -819,7 +943,17 @@ mod tests {
         let wf_dir = repo_dir.join(".agents").join("workflows");
         std::fs::create_dir_all(&wf_dir).unwrap();
 
+        #[cfg(windows)]
+        let envgen_script = wf_dir.join("envgen.cmd");
+        #[cfg(not(windows))]
         let envgen_script = wf_dir.join("envgen");
+        #[cfg(windows)]
+        std::fs::write(
+            &envgen_script,
+            "@echo off\r\necho @agents-setup FOO=BAR\r\n",
+        )
+        .unwrap();
+        #[cfg(not(windows))]
         std::fs::write(&envgen_script, "#!/bin/sh\necho '@agents-setup FOO=BAR'").unwrap();
         #[cfg(unix)]
         {
@@ -840,7 +974,13 @@ mod tests {
 
         assert!(result.processed_text.contains("Prepare env."));
         assert!(result.processed_text.contains("Done."));
-        assert_eq!(result.environment.get("FOO"), Some(&"BAR".to_string()));
+        assert_eq!(
+            result.environment.get("FOO"),
+            Some(&"BAR".to_string()),
+            "processed_text={:?}, diagnostics={:?}",
+            result.processed_text,
+            result.diagnostics
+        );
     }
 
     /// Verifies that non-whitelisted workflow commands produce diagnostic warnings.
@@ -986,7 +1126,13 @@ mod tests {
         let wf_dir = repo_dir.join(".agents").join("workflows");
         std::fs::create_dir_all(&wf_dir).unwrap();
 
+        #[cfg(windows)]
+        let script_path = wf_dir.join("test-script.cmd");
+        #[cfg(not(windows))]
         let script_path = wf_dir.join("test-script");
+        #[cfg(windows)]
+        std::fs::write(&script_path, "@echo off\r\necho test\r\n").unwrap();
+        #[cfg(not(windows))]
         std::fs::write(&script_path, "#!/bin/sh\necho test").unwrap();
         #[cfg(unix)]
         {

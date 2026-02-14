@@ -7,6 +7,7 @@ use clap::{Parser, Subcommand};
 use ssz::{Decode, Encode};
 use std::fs::OpenOptions;
 use std::io;
+#[cfg(unix)]
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 
@@ -51,6 +52,7 @@ enum Command {
 }
 
 #[allow(clippy::disallowed_methods)]
+#[cfg(unix)]
 fn main() -> Result<()> {
     let cli = Cli::parse();
     let mount = cli.mount.canonicalize().context("invalid mount path")?;
@@ -164,6 +166,14 @@ fn main() -> Result<()> {
     Ok(())
 }
 
+#[cfg(not(unix))]
+fn main() -> Result<()> {
+    Err(anyhow!(
+        "agentfs-control-cli currently supports only Unix platforms"
+    ))
+}
+
+#[cfg(unix)]
 fn send_request(mount: &Path, request: Request) -> Result<Response> {
     let control_path = mount.join(".agentfs").join("control");
     if !control_path.exists() {
@@ -186,10 +196,11 @@ fn send_request(mount: &Path, request: Request) -> Result<Response> {
         .with_context(|| format!("failed to open control file {:?}", control_path))?;
     let fd = file.as_raw_fd();
 
+    // Note: We use `as _` because ioctl request type differs between glibc and musl
     let result = unsafe {
         libc::ioctl(
             fd,
-            AGENTFS_IOCTL_CMD,
+            AGENTFS_IOCTL_CMD as _,
             buffer.as_mut_ptr() as *mut libc::c_void,
         )
     };
@@ -210,4 +221,11 @@ fn send_request(mount: &Path, request: Request) -> Result<Response> {
     }
     Response::from_ssz_bytes(&buffer[4..4 + response_len])
         .map_err(|e| anyhow!("failed to decode SSZ response: {:?}", e))
+}
+
+#[cfg(not(unix))]
+fn send_request(_mount: &Path, _request: Request) -> Result<Response> {
+    Err(anyhow!(
+        "agentfs-control-cli currently supports only Unix platforms"
+    ))
 }

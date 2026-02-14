@@ -18,6 +18,7 @@ files:
 
 # macOS configuration
 mac:
+  icon: assets/icon.icns
   category: public.app-category.developer-tools
   target:
     - target: dmg
@@ -28,10 +29,44 @@ mac:
         - universal
   hardenedRuntime: true
   gatekeeperAssess: false
-  entitlements: build/entitlements.mac.plist
-  entitlementsInherit: build/entitlements.mac.plist
+  entitlements: build-resources/entitlements.mac.plist
+  entitlementsInherit: build-resources/entitlements.mac.plist
+  # For universal builds: pattern for files that are identical in both arch builds.
+  # These files won't be lipo-merged - the x64 version will be used as-is.
+  # This includes:
+  # - Already universal binaries (FSKit extension built by: just build-agentfs-extension-universal)
+  # - Separate arch-specific binaries we want to keep as-is (CLI binaries for arm64/x64)
+  # Pattern uses minimatch syntax with matchBase:true (basename matching for simple patterns)
+  x64ArchFiles: '**/{AgentFSKitExtension,ah-*,ah}'
   # Code signing configuration (uses environment variables)
   # Set APPLE_ID, APPLE_APP_SPECIFIC_PASSWORD, APPLE_TEAM_ID for notarization
+  # Bundle CLI binaries for ah webui subprocess
+  # Built by: just build-cli-darwin-universal (or arch-specific)
+  extraResources:
+    - from: ../target/aarch64-apple-darwin/release/ah
+      to: cli/ah-arm64
+      filter:
+        - '**/*'
+    - from: ../target/x86_64-apple-darwin/release/ah
+      to: cli/ah-x64
+      filter:
+        - '**/*'
+    - from: ../target/aarch64-apple-darwin/release/ah-fs-snapshots-daemon
+      to: cli/ah-fs-snapshots-daemon-arm64
+      filter:
+        - '**/*'
+    - from: ../target/x86_64-apple-darwin/release/ah-fs-snapshots-daemon
+      to: cli/ah-fs-snapshots-daemon-x64
+      filter:
+        - '**/*'
+  # Bundle FSKit extension for macOS 15.4+ AgentFS support
+  # Built by: just build-fskit-extension
+  # Goes into Contents/Extensions/ per Apple requirements
+  extraFiles:
+    - from: ../adapters/macos/xcode/AgentFSKitExtension/AgentFSKitExtension.appex
+      to: Extensions/AgentFSKitExtension.appex
+      filter:
+        - '**/*'
 
 dmg:
   title: Agent Harbor ${version}
@@ -61,6 +96,22 @@ win:
   icon: assets/icon.ico
   # Code signing via environment variables:
   # Set WIN_CSC_LINK (path to .pfx) and WIN_CSC_KEY_PASSWORD
+  # Bundle CLI binaries for ah webui subprocess and AgentFS WinFSP host
+  # Built by: cargo build --release --target x86_64-pc-windows-msvc -p ah-cli -p agentfs-winfsp-host
+  extraResources:
+    - from: ../target/x86_64-pc-windows-msvc/release/ah.exe
+      to: cli/ah.exe
+      filter:
+        - '**/*'
+    # Keep arch-suffixed alias for current runtime resolver in ah-webui-subprocess.ts
+    - from: ../target/x86_64-pc-windows-msvc/release/ah.exe
+      to: cli/ah-x64.exe
+      filter:
+        - '**/*'
+    - from: ../target/x86_64-pc-windows-msvc/release/agentfs-winfsp-host.exe
+      to: cli/agentfs-winfsp-host.exe
+      filter:
+        - '**/*'
 
 nsis:
   oneClick: false
@@ -78,40 +129,97 @@ msi:
   createStartMenuShortcut: true
 
 # Linux configuration
+# Reference: https://www.electron.build/linux
 linux:
   target:
     - target: AppImage
       arch:
         - x64
+        - arm64
     - target: deb
       arch:
         - x64
+        - arm64
     - target: rpm
       arch:
         - x64
-  icon: assets/icon.png
+        - arm64
+  icon: assets/icons
   category: Development
-  maintainer: Agent Harbor Team
-  vendor: Agent Harbor
+  # Bundle CLI binaries for ah webui subprocess
+  # Built by: cargo build --release -p ah-cli
+  extraResources:
+    - from: ../target/x86_64-unknown-linux-gnu/release/ah
+      to: cli/ah-x64
+      filter:
+        - '**/*'
+    - from: ../target/aarch64-unknown-linux-gnu/release/ah
+      to: cli/ah-arm64
+      filter:
+        - '**/*'
+    - from: ../target/x86_64-unknown-linux-gnu/release/ah-fs-snapshots-daemon
+      to: cli/ah-fs-snapshots-daemon-x64
+      filter:
+        - '**/*'
+    - from: ../target/aarch64-unknown-linux-gnu/release/ah-fs-snapshots-daemon
+      to: cli/ah-fs-snapshots-daemon-arm64
+      filter:
+        - '**/*'
+  maintainer: Agent Harbor Team <support@agent-harbor.com>
+  vendor: Schelling Point Labs Inc
+  synopsis: AI Agent Workspace Manager
+  description: |
+    Agent Harbor is a desktop application for managing AI agent workspaces.
+    It provides a graphical interface to the ah CLI tool, enabling you to
+    create, manage, and monitor agent workspaces with a sandboxed filesystem.
+  # Desktop file configuration
+  # See: https://specifications.freedesktop.org/desktop-entry-spec/latest/
+  desktop:
+    # MimeType for handling agent-harbor:// protocol URLs
+    MimeType: x-scheme-handler/agent-harbor
+    # Additional desktop categories
+    Categories: Development;IDE;Utility;
+    # Keywords for desktop search
+    Keywords: agent;harbor;ai;workspace;sandbox;
+    # StartupWMClass helps window managers group windows correctly
+    StartupWMClass: agent-harbor-gui
 
 appImage:
   license: ../LICENSE
+  # Use Type=2 AppImage format (better compatibility)
+  # artifactName: Agent-Harbor-${version}-${arch}.AppImage
 
 deb:
+  # Package name for apt/dpkg
+  packageName: agent-harbor-gui
+  # Priority for Debian package metadata
+  priority: optional
   depends:
     - libgtk-3-0
     - libnotify4
     - libnss3
     - libxtst6
     - xdg-utils
+    - libsecret-1-0
+    - libappindicator3-1
+  # Recommended packages (will be installed by default but can be skipped)
+  recommends:
+    - agent-harbor-cli
 
 rpm:
+  # Package name for yum/dnf
+  packageName: agent-harbor-gui
   depends:
     - gtk3
     - libnotify
     - nss
     - libXtst
     - xdg-utils
+    - libsecret
+    - libappindicator-gtk3
+  # Weak dependencies (recommended packages)
+  # Note: RPM uses "Recommends" or "Suggests" for weak dependencies
+  # electron-builder doesn't support this directly, so we document it here
 
 # Protocol handler registration
 protocols:

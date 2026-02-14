@@ -51,10 +51,16 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, BufReader};
+#[cfg(unix)]
 use tokio::net::UnixStream;
 use tokio::process::{Child, Command};
 use tokio::time::{sleep, timeout};
 use tracing::{debug, info, warn};
+
+#[cfg(unix)]
+pub type AccessPointStream = UnixStream;
+#[cfg(not(unix))]
+pub type AccessPointStream = ah_ipc::BoxedIpcStream;
 
 /// Builder for configuring an access-point process
 #[derive(Debug, Clone)]
@@ -232,7 +238,7 @@ impl AccessPointHandle {
                 // Check if socket exists
                 if self.socket_path.exists() {
                     // Try to connect to verify it's ready
-                    match UnixStream::connect(&self.socket_path).await {
+                    match connect_socket(&self.socket_path).await {
                         Ok(stream) => {
                             drop(stream); // Close the test connection
                             let elapsed = start.elapsed();
@@ -262,8 +268,8 @@ impl AccessPointHandle {
     ///
     /// Returns a connected UnixStream for ACP JSON-RPC communication.
     /// You should call `wait_for_ready()` before this method.
-    pub async fn connect(&self) -> Result<UnixStream> {
-        UnixStream::connect(&self.socket_path)
+    pub async fn connect(&self) -> Result<AccessPointStream> {
+        connect_socket(&self.socket_path)
             .await
             .context("failed to connect to access-point socket")
     }
@@ -355,7 +361,7 @@ pub async fn wait_for_socket(socket_path: &Path, timeout_duration: Duration) -> 
     timeout(timeout_duration, async {
         loop {
             if socket_path.exists() {
-                match UnixStream::connect(socket_path).await {
+                match connect_socket(socket_path).await {
                     Ok(stream) => {
                         drop(stream);
                         let elapsed = start.elapsed();
@@ -378,6 +384,16 @@ pub async fn wait_for_socket(socket_path: &Path, timeout_duration: Duration) -> 
     .context("timeout waiting for socket")??;
 
     Ok(())
+}
+
+#[cfg(unix)]
+async fn connect_socket(path: &Path) -> Result<AccessPointStream> {
+    Ok(UnixStream::connect(path).await?)
+}
+
+#[cfg(not(unix))]
+async fn connect_socket(path: &Path) -> Result<AccessPointStream> {
+    Ok(ah_ipc::connect(path).await?)
 }
 
 #[cfg(test)]

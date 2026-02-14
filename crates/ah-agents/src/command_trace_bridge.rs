@@ -5,7 +5,8 @@
 //!
 //! This module provides the wiring between the command trace infrastructure (shim)
 //! and the TUI's SessionEvent channel. When commands are executed under the shim
-//! (via LD_PRELOAD on Linux or DYLD_INSERT_LIBRARIES on macOS), the shim sends
+//! (via LD_PRELOAD on Linux, DYLD_INSERT_LIBRARIES on macOS, or DLL injection on
+//! Windows), the shim sends
 //! trace events to a CommandTraceServer. This bridge converts those events to
 //! SessionEvents and broadcasts them through the TaskManager channel.
 //!
@@ -21,7 +22,7 @@
 //!                                                  |
 //! +----------+      +-------------------+    +-----+------+
 //! |  Shim    | ---> | CommandTraceServer| -> |   Bridge   |
-//! | (process)|      |  (Unix socket)    |    | (converts) |
+//! | (process)|      | (platform IPC)    |    | (converts) |
 //! +----------+      +-------------------+    +------------+
 //! ```
 //!
@@ -62,7 +63,7 @@
 //! }
 //! ```
 
-use ah_command_trace_proto::{CommandChunk, CommandEnd, CommandStart, Request};
+use ah_command_trace_proto::{CommandChunk, CommandEnd, CommandStart, FileWrite, Request};
 use ah_command_trace_server::CommandTraceServer;
 use ah_core::task_manager::SessionEvent;
 use chrono::{DateTime, TimeZone, Utc};
@@ -74,7 +75,7 @@ use tracing::{debug, error, info};
 /// Configuration for the command trace bridge.
 #[derive(Debug, Clone)]
 pub struct CommandTraceBridgeConfig {
-    /// Path to the Unix socket where the CommandTraceServer will listen.
+    /// Path to the IPC endpoint where the CommandTraceServer will listen.
     /// This path should be passed to commands via the AH_CMDTRACE_SOCKET
     /// environment variable when launching them under the shim.
     pub socket_path: PathBuf,
@@ -102,7 +103,7 @@ pub struct CommandTraceBridge {
 impl CommandTraceBridge {
     /// Start the command trace bridge.
     ///
-    /// This creates a Unix socket at the configured path and starts listening
+    /// This creates a platform IPC endpoint at the configured path and starts listening
     /// for trace events from the shim. Events are converted to SessionEvents
     /// and broadcast through the provided sender.
     ///
@@ -118,7 +119,7 @@ impl CommandTraceBridge {
     ///
     /// # Errors
     ///
-    /// Returns an error if the socket cannot be created (e.g., permission denied,
+    /// Returns an error if the IPC endpoint cannot be created (e.g., permission denied,
     /// path too long, or directory doesn't exist).
     pub async fn start(
         config: CommandTraceBridgeConfig,
@@ -189,6 +190,7 @@ impl CommandTraceBridge {
 
         // Clean up socket file (CommandTraceServer also does this in Drop,
         // but we do it explicitly in case the task was aborted)
+        #[cfg(unix)]
         let _ = std::fs::remove_file(&self.socket_path);
 
         info!(
@@ -228,8 +230,11 @@ impl CommandTraceBridge {
                             error_message: None,
                         },
                     )),
-                    // CommandStart and CommandChunk are notifications (no response)
-                    Request::CommandStart(_) | Request::CommandChunk(_) => None,
+                    // All other message types are notifications (no response expected)
+                    Request::CommandStart(_)
+                    | Request::CommandChunk(_)
+                    | Request::CommandEnd(_)
+                    | Request::FileWrite(_) => None,
                 }
             }
         };
@@ -247,6 +252,7 @@ impl Drop for CommandTraceBridge {
         }
 
         // Clean up socket file
+        #[cfg(unix)]
         let _ = std::fs::remove_file(&self.socket_path);
     }
 }
@@ -272,6 +278,8 @@ pub fn convert_request_to_session_event(request: &Request) -> Option<SessionEven
         }
         Request::CommandStart(start) => Some(convert_command_start(start)),
         Request::CommandChunk(chunk) => Some(convert_command_chunk(chunk)),
+        Request::CommandEnd(end) => Some(convert_command_end(end)),
+        Request::FileWrite(file_write) => Some(convert_file_write(file_write)),
     }
 }
 
@@ -332,9 +340,8 @@ fn convert_command_chunk(chunk: &CommandChunk) -> SessionEvent {
 
 /// Convert a CommandEnd protocol message to a SessionEvent::CommandEnd.
 ///
-/// Note: As of the current protocol version, CommandEnd is not sent through
-/// the Request enum by the shim. This function is provided for future use
-/// when the shim is extended to emit CommandEnd events.
+/// This function converts the protocol-level CommandEnd message to the
+/// SessionEvent variant used by the TUI and other consumers.
 pub fn convert_command_end(end: &CommandEnd) -> SessionEvent {
     // Convert execution ID from command_id
     let execution_id = end.command_id.to_string();
@@ -361,6 +368,33 @@ pub fn convert_command_end(end: &CommandEnd) -> SessionEvent {
         execution_id,
         exit_code,
         signal,
+        ts,
+    }
+}
+
+/// Convert a FileWrite protocol message to a SessionEvent::FileWrite.
+///
+/// This function converts file write events from the command trace shim
+/// to SessionEvents that can be consumed by the TUI and other components.
+/// File write events are captured at the syscall level when the shim
+/// intercepts write operations to file descriptors.
+pub fn convert_file_write(file_write: &FileWrite) -> SessionEvent {
+    // Convert execution ID from command_id
+    // A command_id of 0 indicates the write could not be attributed to a specific command
+    let execution_id = file_write.command_id.to_string();
+
+    // Convert file path from bytes to string
+    // File paths are stored as bytes to handle non-UTF8 paths on Unix systems
+    let file_path = String::from_utf8_lossy(&file_write.path).to_string();
+
+    // Convert timestamp from nanoseconds since Unix epoch
+    let ts = convert_ns_to_datetime(file_write.timestamp_ns);
+
+    SessionEvent::FileWrite {
+        execution_id,
+        file_path,
+        bytes_written: file_write.bytes_written,
+        is_create: file_write.is_create,
         ts,
     }
 }
@@ -416,8 +450,20 @@ pub fn shim_environment_vars(socket_path: &Path, shim_path: &Path) -> Vec<(Strin
     ]
 }
 
+/// Create environment variables needed for command trace shim injection (Windows).
+#[cfg(target_os = "windows")]
+pub fn shim_environment_vars(socket_path: &Path, _shim_path: &Path) -> Vec<(String, String)> {
+    vec![
+        ("AH_CMDTRACE_ENABLED".to_string(), "1".to_string()),
+        (
+            "AH_CMDTRACE_SOCKET".to_string(),
+            socket_path.to_string_lossy().to_string(),
+        ),
+    ]
+}
+
 /// Create environment variables needed for command trace shim injection (fallback).
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
 pub fn shim_environment_vars(socket_path: &Path, _shim_path: &Path) -> Vec<(String, String)> {
     tracing::warn!("Command trace shim not supported on this platform");
     vec![
@@ -625,6 +671,145 @@ mod tests {
             assert_eq!(signal, Some(9));
         } else {
             panic!("Expected CommandEnd event");
+        }
+    }
+
+    /// Verifies FileWrite conversion with file creation.
+    #[test]
+    fn test_convert_file_write_create() {
+        let file_write = ah_command_trace_proto::FileWrite {
+            command_id: 12345,
+            path: b"/home/user/test.txt".to_vec(),
+            bytes_written: 1024,
+            is_create: true,
+            timestamp_ns: 1_700_000_000_000_000_000,
+        };
+
+        let event = convert_file_write(&file_write);
+
+        if let SessionEvent::FileWrite {
+            execution_id,
+            file_path,
+            bytes_written,
+            is_create,
+            ts: _,
+        } = event
+        {
+            assert_eq!(execution_id, "12345");
+            assert_eq!(file_path, "/home/user/test.txt");
+            assert_eq!(bytes_written, 1024);
+            assert!(is_create);
+        } else {
+            panic!("Expected FileWrite event");
+        }
+    }
+
+    /// Verifies FileWrite conversion with file modification.
+    #[test]
+    fn test_convert_file_write_modify() {
+        let file_write = ah_command_trace_proto::FileWrite {
+            command_id: 54321,
+            path: b"/var/log/app.log".to_vec(),
+            bytes_written: 256,
+            is_create: false,
+            timestamp_ns: 1_700_000_000_000_000_000,
+        };
+
+        let event = convert_file_write(&file_write);
+
+        if let SessionEvent::FileWrite {
+            execution_id,
+            file_path,
+            bytes_written,
+            is_create,
+            ts: _,
+        } = event
+        {
+            assert_eq!(execution_id, "54321");
+            assert_eq!(file_path, "/var/log/app.log");
+            assert_eq!(bytes_written, 256);
+            assert!(!is_create);
+        } else {
+            panic!("Expected FileWrite event");
+        }
+    }
+
+    /// Verifies FileWrite conversion with unattributed write (command_id=0).
+    #[test]
+    fn test_convert_file_write_unattributed() {
+        let file_write = ah_command_trace_proto::FileWrite {
+            command_id: 0, // Unattributed write
+            path: b"/tmp/data".to_vec(),
+            bytes_written: 512,
+            is_create: true,
+            timestamp_ns: 1_700_000_000_000_000_000,
+        };
+
+        let event = convert_file_write(&file_write);
+
+        if let SessionEvent::FileWrite {
+            execution_id,
+            file_path,
+            bytes_written,
+            is_create,
+            ts: _,
+        } = event
+        {
+            assert_eq!(execution_id, "0"); // Unattributed
+            assert_eq!(file_path, "/tmp/data");
+            assert_eq!(bytes_written, 512);
+            assert!(is_create);
+        } else {
+            panic!("Expected FileWrite event");
+        }
+    }
+
+    /// Verifies FileWrite request is correctly converted to SessionEvent.
+    #[test]
+    fn test_convert_request_file_write() {
+        let file_write = ah_command_trace_proto::FileWrite {
+            command_id: 99,
+            path: b"/home/test/file.rs".to_vec(),
+            bytes_written: 2048,
+            is_create: false,
+            timestamp_ns: 1_700_000_000_000_000_000,
+        };
+
+        let request = Request::FileWrite(file_write);
+        let event = convert_request_to_session_event(&request);
+
+        assert!(event.is_some());
+        if let Some(SessionEvent::FileWrite { execution_id, .. }) = event {
+            assert_eq!(execution_id, "99");
+        } else {
+            panic!("Expected FileWrite SessionEvent");
+        }
+    }
+
+    /// Verifies CommandEnd request is correctly converted to SessionEvent.
+    #[test]
+    fn test_convert_request_command_end() {
+        let end = CommandEnd {
+            command_id: 100,
+            exit_code: 0,
+            signal: 0,
+            end_time_ns: 1_700_000_000_000_000_000,
+        };
+
+        let request = Request::CommandEnd(end);
+        let event = convert_request_to_session_event(&request);
+
+        assert!(event.is_some());
+        if let Some(SessionEvent::CommandEnd {
+            execution_id,
+            exit_code,
+            ..
+        }) = event
+        {
+            assert_eq!(execution_id, "100");
+            assert_eq!(exit_code, Some(0));
+        } else {
+            panic!("Expected CommandEnd SessionEvent");
         }
     }
 }

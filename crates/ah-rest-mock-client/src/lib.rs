@@ -143,6 +143,7 @@ impl MockRestClient {
             timestamp: task_info.created_at,
             activity: vec![],        // Would be populated from events
             delivery_status: vec![], // Would be populated based on status
+            working_dir: None,
         }
     }
 
@@ -219,12 +220,14 @@ impl TaskManager for MockRestClient {
             branch: params.branch().to_string(),
             created_at: chrono::Utc::now().to_rfc3339(),
             models: params.models().to_vec(),
+            repository_id: None, // Running tasks not linked to catalog in mock
         };
 
         self.tasks.write().await.insert(task_id.clone(), task_info);
 
         TaskLaunchResult::Success {
             session_ids: vec![task_id],
+            working_dirs: vec![], // Mock client doesn't track working dirs
         }
     }
 
@@ -276,6 +279,7 @@ impl TaskManager for MockRestClient {
                     "Examining codebase structure".to_string(),
                 ],
                 delivery_status: vec![],
+                working_dir: None,
             });
 
             tasks.push(TaskExecution {
@@ -290,6 +294,7 @@ impl TaskManager for MockRestClient {
                     .to_rfc3339(),
                 activity: vec!["Reviewing current database schema".to_string()],
                 delivery_status: vec![],
+                working_dir: None,
             });
 
             // Add 1 completed task
@@ -316,6 +321,7 @@ impl TaskManager for MockRestClient {
                         title: "Add error handling to API endpoints".to_string(),
                     },
                 ],
+                working_dir: None,
             });
 
             // Add 1 merged task
@@ -344,6 +350,7 @@ impl TaskManager for MockRestClient {
                     },
                     DeliveryStatus::PullRequestMerged { pr_number: 456 },
                 ],
+                working_dir: None,
             });
         }
 
@@ -380,6 +387,7 @@ impl TaskManager for MockRestClient {
             branch: branch.to_string(),
             created_at: chrono::Utc::now().to_rfc3339(),
             models: models.to_vec(),
+            repository_id: None, // Mock drafts not linked to catalog
         };
 
         self.drafts.write().await.insert(draft_id.to_string(), draft_info);
@@ -433,7 +441,7 @@ impl ah_core::RestApiClient for MockRestClient {
             .map_err(|e| Box::new(std::io::Error::new(std::io::ErrorKind::InvalidInput, e)))?;
 
         match self.launch_task(params).await {
-            ah_core::TaskLaunchResult::Success { session_ids } => {
+            ah_core::TaskLaunchResult::Success { session_ids, .. } => {
                 Ok(ah_rest_api_contract::CreateTaskResponse {
                     session_ids: session_ids.clone(),
                     status: ah_rest_api_contract::SessionStatus::Queued,
@@ -501,6 +509,13 @@ impl ah_core::RestApiClient for MockRestClient {
                         ah_core::SessionEvent::CommandStart { ts, .. } => ts.timestamp() as u64,
                         ah_core::SessionEvent::CommandChunk { ts, .. } => ts.timestamp() as u64,
                         ah_core::SessionEvent::CommandEnd { ts, .. } => ts.timestamp() as u64,
+                        ah_core::SessionEvent::WorkspacePrepared { ts, .. } => {
+                            ts.timestamp() as u64
+                        }
+                        ah_core::SessionEvent::FileWrite { ts, .. } => ts.timestamp() as u64,
+                        ah_core::SessionEvent::AgentMessage { ts, .. } => ts.timestamp() as u64,
+                        ah_core::SessionEvent::Plan { ts, .. } => ts.timestamp() as u64,
+                        ah_core::SessionEvent::TurnComplete { ts, .. } => ts.timestamp() as u64,
                     };
 
                     let session_event = match task_event {
@@ -624,6 +639,9 @@ impl ah_core::RestApiClient for MockRestClient {
                                     tool_output: tool_output.into_bytes(),
                                     tool_execution_id: tool_execution_id.into_bytes(),
                                     status: session_status,
+                                    exit_code: u32::MAX, // Sentinel: not a shell command
+                                    output_metrics_json: None,
+                                    pipeline_stages_json: None,
                                     timestamp,
                                 },
                             )
@@ -648,6 +666,8 @@ impl ah_core::RestApiClient for MockRestClient {
                             ah_rest_api_contract::SessionEvent::FileRead(
                                 ah_rest_api_contract::SessionFileReadEvent {
                                     file_path: file_path.into_bytes(),
+                                    start_line: None,
+                                    end_line: None,
                                     timestamp,
                                 },
                             )
@@ -658,13 +678,12 @@ impl ah_core::RestApiClient for MockRestClient {
                             content,
                             ts: _, // Use the timestamp from the outer scope if needed, or ignore
                             ..
-                        } => ah_rest_api_contract::SessionEvent::Log(
-                            ah_rest_api_contract::SessionLogEvent {
-                                message: format!("{}: {}", author, content).into_bytes(),
-                                level: ah_rest_api_contract::SessionLogLevel::Info,
-                                tool_execution_id: None,
-                                timestamp,
-                            },
+                        } => ah_rest_api_contract::SessionEvent::user_input(
+                            content,
+                            "text",       // Default input type
+                            None,         // user_id
+                            Some(author), // user_name
+                            timestamp,
                         ),
                         ah_core::SessionEvent::SandboxCommandStarted {
                             execution_id,
@@ -712,6 +731,16 @@ impl ah_core::RestApiClient for MockRestClient {
                                 },
                             )
                         }
+                        ah_core::SessionEvent::WorkspacePrepared { .. } => {
+                            ah_rest_api_contract::SessionEvent::Log(
+                                ah_rest_api_contract::SessionLogEvent {
+                                    message: "[workspace] prepared".to_string().into_bytes(),
+                                    level: ah_rest_api_contract::SessionLogLevel::Info,
+                                    tool_execution_id: None,
+                                    timestamp,
+                                },
+                            )
+                        }
                         // Fine-grained command trace events
                         ah_core::SessionEvent::CommandStart {
                             execution_id,
@@ -747,6 +776,87 @@ impl ah_core::RestApiClient for MockRestClient {
                                 tool_execution_id: Some(execution_id.into_bytes()),
                                 timestamp,
                             },
+                        ),
+                        ah_core::SessionEvent::Plan {
+                            entries, is_update, ..
+                        } => {
+                            let api_entries: Vec<ah_rest_api_contract::types::SessionPlanEntry> =
+                                entries
+                                    .iter()
+                                    .map(|e| {
+                                        let status_str = match e.status {
+                                            ah_core::PlanEntryStatus::Pending => "pending",
+                                            ah_core::PlanEntryStatus::InProgress => "in_progress",
+                                            ah_core::PlanEntryStatus::Completed => "completed",
+                                        };
+                                        let priority_str = match e.priority {
+                                            Some(1) => "high",
+                                            Some(2) => "medium",
+                                            Some(3) => "low",
+                                            _ => "medium",
+                                        };
+                                        ah_rest_api_contract::types::SessionPlanEntry {
+                                            content: e.content.as_bytes().to_vec(),
+                                            priority: priority_str.as_bytes().to_vec(),
+                                            status: status_str.as_bytes().to_vec(),
+                                        }
+                                    })
+                                    .collect();
+                            ah_rest_api_contract::SessionEvent::plan(
+                                api_entries,
+                                is_update,
+                                timestamp,
+                            )
+                        }
+                        ah_core::SessionEvent::FileWrite {
+                            execution_id,
+                            file_path,
+                            bytes_written,
+                            is_create,
+                            ..
+                        } => ah_rest_api_contract::SessionEvent::Log(
+                            ah_rest_api_contract::SessionLogEvent {
+                                message: format!(
+                                    "[file_write:{}] {} ({} bytes, create={})",
+                                    execution_id, file_path, bytes_written, is_create
+                                )
+                                .into_bytes(),
+                                level: ah_rest_api_contract::SessionLogLevel::Info,
+                                tool_execution_id: Some(execution_id.into_bytes()),
+                                timestamp,
+                            },
+                        ),
+                        ah_core::SessionEvent::AgentMessage {
+                            message_id,
+                            content,
+                            is_thinking,
+                            ..
+                        } => {
+                            // Convert AgentMessage to a log event for REST API compatibility
+                            let prefix = if is_thinking {
+                                "[thinking] "
+                            } else {
+                                "[agent] "
+                            };
+                            ah_rest_api_contract::SessionEvent::Log(
+                                ah_rest_api_contract::SessionLogEvent {
+                                    message: format!("{}{}", prefix, content).into_bytes(),
+                                    level: ah_rest_api_contract::SessionLogLevel::Info,
+                                    tool_execution_id: Some(message_id.into_bytes()),
+                                    timestamp,
+                                },
+                            )
+                        }
+                        ah_core::SessionEvent::TurnComplete {
+                            stop_reason,
+                            input_tokens,
+                            output_tokens,
+                            ..
+                        } => ah_rest_api_contract::SessionEvent::turn_complete(
+                            &stop_reason,
+                            input_tokens,
+                            output_tokens,
+                            timestamp,
                         ),
                     };
 

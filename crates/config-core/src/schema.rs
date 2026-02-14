@@ -27,6 +27,10 @@ pub struct SchemaRoot {
     /// Keep path-local sections as fields (not flattened):
     pub repo: Option<ah_config_types::repo::RepoSection>,
 
+    /// Research/ask-expert configuration section.
+    /// Configures defaults for the `ah agent ask-expert` command.
+    pub research: Option<ah_config_types::research::ResearchConfig>,
+
     /// Sandbox configuration for Linux local sandboxing.
     /// See `specs/Public/Sandboxing/Local-Sandboxing-on-Linux.md` for details.
     pub sandbox: Option<ah_config_types::sandbox::SandboxConfig>,

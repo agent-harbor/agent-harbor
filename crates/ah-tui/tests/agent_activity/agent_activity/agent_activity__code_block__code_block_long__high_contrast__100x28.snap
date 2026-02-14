@@ -15,20 +15,20 @@ expression: snapshot
 ║   │ ╰─────────╯                                                              ╰───┴───┴───────╯ │   ║
 ║   │ A longer example:                                                                          │   ║
 ║   │                                                                                            │   ║
-║   │ ```rust                                                                                    │   ║
-║   │ use std::collections::HashMap;                                                             │   ║
+║   │   rust                                               ❐                                     │   ║
+║   │   use std::collections::HashMap;                                                           │   ║
 ║   │                                                                                            │   ║
-║   │ fn main() {                                                                                │   ║
-║   │     let mut map = HashMap::new();                                                          │   ║
-║   │     map.insert("key1", "value1");                                                          │   ║
-║   │     map.insert("key2", "value2");                                                          │   ║
+║   │   fn main() {                                                                              │   ║
+║   │       let mut map = HashMap::new();                                                        │   ║
+║   │       map.insert("key1", "value1");                                                        │   ║
+║   │       map.insert("key2", "value2");                                                        │   ║
 ║   │                                                                                            │   ║
-║   │     for (k, v) in &map {                                                                   │   ║
-║   │         println!("{}: {}", k, v);                                                          │   ║
-║   │     }                                                                                      │   ║
+║   │       for (k, v) in &map {                                                                 │   ║
+║   │           println!("{}: {}", k, v);                                                        │   ║
+║   │       }                                                                                    │   ║
 ║   ╰────────────────────────────────────────────────────────────────────────────────────────────╯   ║
 ║                                                                                                    ║
 ║                                                                                                    ║
 ║                                                                                                    ║
-║  F1 Dashboard   Alt+↑↓ Select Card   Ctrl+↑↓ Fork                      Target: main   Context: 45% ║
+║  Alt+↑↓ Select Card   Ctrl+↑↓ Fork                                     Target: main   Context: 45% ║
 ╚════════════════════════════════════════════════════════════════════════════════════════════════════╝

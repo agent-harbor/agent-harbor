@@ -15,16 +15,16 @@ expression: snapshot
 ║   │ ╰─────────╯                                          ╰───┴───┴───────╯ │   ║
 ║   │ **Analysis**: I've identified the issue in the code. The problem is... │   ║
 ║   │                                                                        │   ║
-║   │ - The `user_data` pointer can be NULL                                  │   ║
-║   │ - No null check before dereference                                     │   ║
-║   │ - This causes a segfault when user data is missing                     │   ║
+║   │ • The `user_data` pointer can be NULL                                  │   ║
+║   │ • No null check before dereference                                     │   ║
+║   │ • This causes a segfault when user data is missing                     │   ║
 ║   │                                                                        │   ║
-║   │ ```rust                                                                │   ║
-║   │ if user_data.is_null() {                                               │   ║
-║   │     return Err("No user data");                                        │   ║
+║   │   rust                                               ❐                 │   ║
+║   │   if user_data.is_null() {                                             │   ║
+║   │       return Err("No user data");                                      │   ║
 ║   ╰────────────────────────────────────────────────────────────────────────╯   ║
 ║                                                                                ║
 ║                                                                                ║
 ║                                                                                ║
-║  F1 Dashboard   Alt+↑↓ Select Card   Ctrl+↑↓ Fork  Target: main   Context: 45% ║
+║  Alt+↑↓ Select Card   Ctrl+↑↓ Fork                 Target: main   Context: 45% ║
 ╚════════════════════════════════════════════════════════════════════════════════╝

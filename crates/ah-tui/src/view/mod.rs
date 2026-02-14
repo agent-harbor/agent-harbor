@@ -66,8 +66,12 @@ pub struct TuiDependencies {
     /// Whether experimental features are enabled
     pub experimental_features: Vec<ah_domain_types::ExperimentalFeature>,
 }
+pub mod activity_card; // ActivityCard trait for card type abstraction
 pub mod agent_session_view; // Agent Activity mock mode rendering
 pub mod autocomplete; // Autocomplete rendering components
+pub mod branch_creation; // Branch creation dialog for creating new branches
+pub mod branch_selector; // Branch selector widget for branch management
+pub mod card_rendering; // Specialized card rendering (markdown, code blocks, diff)
 pub mod colors; // Color manipulation utilities
 pub mod dashboard_view; // Dashboard rendering components
 pub mod dialogs;
@@ -77,6 +81,7 @@ pub mod header; // Header rendering components
 pub mod hit_test;
 pub mod launch_options_modal; // Launch options modal rendering components
 pub mod modals; // Modal rendering components
+pub mod repository_selector; // Repository selector widget for multi-repo support
 pub mod session_viewer; // Session viewer rendering components
 pub mod text_utils; // Text sanitization utilities for safe display
 pub mod title_box; // Shared floating title boxes

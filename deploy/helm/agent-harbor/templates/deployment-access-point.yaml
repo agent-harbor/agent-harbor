@@ -1,0 +1,101 @@
+{{/*
+Copyright 2025 Schelling Point Labs Inc
+SPDX-License-Identifier: AGPL-3.0-only
+*/}}
+{{- if .Values.accessPoint.enabled }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "agent-harbor.fullname" . }}-access-point
+  labels:
+    {{- include "agent-harbor.accessPoint.labels" . | nindent 4 }}
+  {{- with .Values.commonAnnotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  {{- if not .Values.accessPoint.autoscaling.enabled }}
+  replicas: {{ .Values.accessPoint.replicaCount }}
+  {{- end }}
+  selector:
+    matchLabels:
+      {{- include "agent-harbor.accessPoint.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+        checksum/secret: {{ include (print $.Template.BasePath "/secret.yaml") . | sha256sum }}
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      labels:
+        {{- include "agent-harbor.accessPoint.selectorLabels" . | nindent 8 }}
+    spec:
+      {{- with .Values.global.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- toYaml .Values.accessPoint.podSecurityContext | nindent 8 }}
+      containers:
+        - name: access-point
+          securityContext:
+            {{- toYaml .Values.accessPoint.securityContext | nindent 12 }}
+          image: {{ include "agent-harbor.accessPoint.image" . }}
+          imagePullPolicy: {{ .Values.accessPoint.image.pullPolicy }}
+          {{- with .Values.accessPoint.command }}
+          command:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with .Values.accessPoint.args }}
+          args:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          ports:
+            - name: http
+              containerPort: 3000
+              protocol: TCP
+          env:
+            - name: RUST_LOG
+              value: {{ .Values.accessPoint.config.logLevel | quote }}
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "agent-harbor.secretName" . }}
+                  key: DATABASE_URL
+            {{- if eq .Values.accessPoint.deploymentMode "multi-tenant" }}
+            - name: JWT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "agent-harbor.secretName" . }}
+                  key: JWT_SECRET
+            {{- end }}
+          livenessProbe:
+            {{- toYaml .Values.accessPoint.livenessProbe | nindent 12 }}
+          readinessProbe:
+            {{- toYaml .Values.accessPoint.readinessProbe | nindent 12 }}
+          resources:
+            {{- toYaml .Values.accessPoint.resources | nindent 12 }}
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - name: data
+              mountPath: /var/lib/agent-harbor
+      volumes:
+        - name: tmp
+          emptyDir: {}
+        - name: data
+          emptyDir: {}
+      {{- with .Values.accessPoint.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.accessPoint.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.accessPoint.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- end }}

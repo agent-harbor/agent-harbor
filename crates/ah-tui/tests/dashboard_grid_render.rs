@@ -58,6 +58,7 @@ fn make_task_vm(index: usize, state: TaskState) -> TaskExecutionViewModel {
         timestamp: "2026-01-07T12:00:00Z".to_string(),
         activity: vec![],
         delivery_status: vec![],
+        working_dir: None,
     };
 
     let metadata = TaskMetadataViewModel {
@@ -80,6 +81,8 @@ fn make_task_vm(index: usize, state: TaskState) -> TaskExecutionViewModel {
             completed: false,
             status: ah_domain_types::task::ToolStatus::Started,
             pipeline: None,
+            start_time: std::time::Instant::now(),
+            end_time: None,
         },
     ];
 
@@ -108,6 +111,7 @@ fn make_task_vm(index: usize, state: TaskState) -> TaskExecutionViewModel {
         estimated_output_tokens: 0,
         collapsed_winner_session_id: None,
         last_tool_use_event: None,
+        token_usage: Default::default(),
     }
 }
 
@@ -1238,6 +1242,7 @@ fn paused_arena_card_paints_background_across_entire_card_area() {
         timestamp: "2026-02-06T12:00:00Z".to_string(),
         activity: vec![],
         delivery_status: vec![],
+        working_dir: None,
     };
 
     vm.task_cards = vec![Arc::new(Mutex::new(TaskExecutionViewModel {
@@ -1275,6 +1280,7 @@ fn paused_arena_card_paints_background_across_entire_card_area() {
         estimated_output_tokens: 0,
         collapsed_winner_session_id: None,
         last_tool_use_event: None,
+        token_usage: Default::default(),
     }))];
     vm.change_focus(DashboardFocusState::ExistingTask(0));
 
@@ -1343,6 +1349,7 @@ fn test_arena_gap_cleared_after_render() {
         timestamp: "2026-01-01T00:00:00Z".to_string(),
         activity: vec![],
         delivery_status: vec![],
+        working_dir: None,
     };
 
     let metadata = ah_tui::view_model::task_execution::TaskMetadataViewModel {
@@ -1383,6 +1390,7 @@ fn test_arena_gap_cleared_after_render() {
             estimated_output_tokens: 0,
             collapsed_winner_session_id: None,
             last_tool_use_event: None,
+            token_usage: Default::default(),
         },
     ))];
     vm.change_focus(DashboardFocusState::ExistingTask(0));

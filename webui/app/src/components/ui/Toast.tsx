@@ -51,14 +51,14 @@ const ToastItem = (props: ToastItemProps) => {
 
     switch (type) {
       case 'success':
-        return `${baseStyles} bg-green-100 text-green-800 border border-green-200`;
+        return `${baseStyles} bg-green-900/50 text-green-300 border border-green-700`;
       case 'error':
-        return `${baseStyles} bg-red-100 text-red-800 border border-red-200`;
+        return `${baseStyles} bg-red-900/50 text-red-300 border border-red-700`;
       case 'warning':
-        return `${baseStyles} bg-yellow-100 text-yellow-800 border border-yellow-200`;
+        return `${baseStyles} bg-yellow-900/50 text-yellow-300 border border-yellow-700`;
       case 'info':
       default:
-        return `${baseStyles} bg-blue-100 text-blue-800 border border-blue-200`;
+        return `${baseStyles} bg-cyan-900/50 text-cyan-300 border border-cyan-700`;
     }
   };
 
@@ -97,11 +97,11 @@ const ToastItem = (props: ToastItemProps) => {
           {action => {
             const variant = action.variant ?? 'primary';
             const baseClasses =
-              'rounded px-3 py-1 text-sm font-medium transition-colors focus-visible:ring-2 focus-visible:ring-blue-500 focus-visible:ring-offset-2';
+              'rounded px-3 py-1 text-sm font-medium transition-colors focus-visible:ring-2 focus-visible:ring-cyan-400 focus-visible:ring-offset-2 focus-visible:ring-offset-gray-900';
             const variantClasses: Record<typeof variant, string> = {
               danger: 'bg-red-600 text-white hover:bg-red-700',
-              secondary: 'bg-gray-600 text-white hover:bg-gray-700',
-              primary: 'bg-blue-600 text-white hover:bg-blue-700',
+              secondary: 'bg-gray-700 text-white hover:bg-gray-600',
+              primary: 'bg-brand text-gray-900 hover:bg-brand-hover',
             };
 
             return (
@@ -125,8 +125,8 @@ const ToastItem = (props: ToastItemProps) => {
           class={`
             flex-shrink-0 rounded p-1 text-current transition-opacity
             hover:opacity-75
-            focus-visible:ring-2 focus-visible:ring-blue-500
-            focus-visible:ring-offset-2
+            focus-visible:ring-2 focus-visible:ring-cyan-400
+            focus-visible:ring-offset-2 focus-visible:ring-offset-gray-900
           `}
           aria-label="Dismiss notification"
         >

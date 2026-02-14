@@ -7,10 +7,9 @@
 //! ensuring that we never trigger installed hooks when communicating with the trace server.
 //! This prevents infinite recursion when the shim itself hooks the same syscalls.
 
-use ah_command_trace_client::io_trait::UnixSocketIO;
+use ah_command_trace_client::io_trait::{SocketHandle, SocketIO};
 use std::ffi::CString;
 use std::io::{self, Error, ErrorKind};
-use std::os::unix::io::RawFd;
 use std::path::Path;
 
 /// Hook-safe I/O implementation using direct libc calls
@@ -18,8 +17,8 @@ use std::path::Path;
 /// All operations use direct `libc::` calls to bypass any installed hooks.
 pub struct HookSafeIO;
 
-impl UnixSocketIO for HookSafeIO {
-    fn connect(&self, path: &Path) -> io::Result<RawFd> {
+impl SocketIO for HookSafeIO {
+    fn connect(&self, path: &Path) -> io::Result<SocketHandle> {
         unsafe {
             // Create socket
             let fd = libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0);
@@ -72,7 +71,7 @@ impl UnixSocketIO for HookSafeIO {
         }
     }
 
-    fn write_all(&self, fd: RawFd, buf: &[u8]) -> io::Result<()> {
+    fn write_all(&self, fd: SocketHandle, buf: &[u8]) -> io::Result<()> {
         let mut written = 0;
         while written < buf.len() {
             let result = unsafe {
@@ -90,7 +89,7 @@ impl UnixSocketIO for HookSafeIO {
         Ok(())
     }
 
-    fn read_exact(&self, fd: RawFd, buf: &mut [u8]) -> io::Result<()> {
+    fn read_exact(&self, fd: SocketHandle, buf: &mut [u8]) -> io::Result<()> {
         let mut read_bytes = 0;
         while read_bytes < buf.len() {
             let result = unsafe {
@@ -111,7 +110,7 @@ impl UnixSocketIO for HookSafeIO {
         Ok(())
     }
 
-    fn close(&self, fd: RawFd) -> io::Result<()> {
+    fn close(&self, fd: SocketHandle) -> io::Result<()> {
         let result = unsafe { libc::close(fd) };
         if result < 0 {
             Err(Error::last_os_error())
@@ -120,7 +119,7 @@ impl UnixSocketIO for HookSafeIO {
         }
     }
 
-    fn set_read_timeout(&self, fd: RawFd, timeout: std::time::Duration) -> io::Result<()> {
+    fn set_read_timeout(&self, fd: SocketHandle, timeout: std::time::Duration) -> io::Result<()> {
         let timeval = libc::timeval {
             tv_sec: timeout.as_secs() as libc::time_t,
             tv_usec: timeout.subsec_micros() as libc::suseconds_t,
@@ -141,7 +140,7 @@ impl UnixSocketIO for HookSafeIO {
         }
     }
 
-    fn set_write_timeout(&self, fd: RawFd, timeout: std::time::Duration) -> io::Result<()> {
+    fn set_write_timeout(&self, fd: SocketHandle, timeout: std::time::Duration) -> io::Result<()> {
         let timeval = libc::timeval {
             tv_sec: timeout.as_secs() as libc::time_t,
             tv_usec: timeout.subsec_micros() as libc::suseconds_t,

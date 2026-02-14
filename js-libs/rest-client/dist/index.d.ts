@@ -31,9 +31,10 @@
  *
  * @packageDocumentation
  */
-export { ApiClient, createApiClient } from './client.js';
+export { ApiClient, createApiClient, isElectronContext, getDefaultTaskExecutor, createNativeExecutor, createAgentHarborExecutor, } from './client.js';
 export type { ApiClientOptions } from './client.js';
 export { ApiClientError, TimeoutError, NetworkError } from './errors.js';
 export type { ApiError } from './errors.js';
-export type { Repository, Runtime, Agent, Delivery, OutputConfig, CreateTaskRequest, CreateTaskResponse, SessionStatus, Session, SessionsListResponse, SessionEvent, StatusEvent, LogEvent, ProgressEvent, ThinkingEvent, ToolExecutionEvent, FileEditEvent, SessionEventHandler, LogEntry, LogsResponse, AgentType, RuntimeType, RepositoryItem, RepositoriesListResponse, DraftCreate, DraftTask, DraftUpdate, FeedbackPriority, FeedbackType, FeedbackOption, FeedbackRequest, FeedbackResponse, } from './types.js';
+export type { TaskExecutorEngine, NodejsInterpreter, TaskExecutorRequest, Repository, Runtime, Agent, Delivery, OutputConfig, CreateTaskRequest, CreateTaskResponse, SessionStatus, Session, SessionsListResponse, VcsConfig, CreateSessionRequest, CreateSessionResponse, SessionEvent, StatusEvent, LogEvent, ProgressEvent, ThinkingEvent, ToolExecutionEvent, FileEditEvent, SessionFileReadEvent, SessionUserInputEvent, SessionPlanEvent, SessionPlanEntry, PlanPriority, PlanStatus, SessionTurnCompleteEvent, SessionDiffEvent, OutputMetrics, PipelineStage, SessionEventHandler, LogEntry, LogsResponse, AgentType, RuntimeType, RepositoryItem, RepositoriesListResponse, DraftCreate, DraftTask, DraftUpdate, FeedbackPriority, FeedbackType, FeedbackOption, FeedbackRequest, FeedbackResponse, } from './types.js';
+export { isStatusEvent, isLogEvent, isProgressEvent, isThinkingEvent, isToolExecutionEvent, isFileEditEvent, isFileReadEvent, isUserInputEvent, isPlanEvent, isTurnCompleteEvent, isDiffEvent, } from './types.js';
 //# sourceMappingURL=index.d.ts.map

@@ -11,6 +11,7 @@ repository.workspace = true
 
 [dependencies]
 ah-command-trace-proto = { workspace = true }
+ah-ipc = { workspace = true }
 # SSZ serialization (matching agentfs-proto)
 ethereum_ssz = "0.8"
 futures = "0.3"
@@ -20,6 +21,7 @@ tokio = { version = "1.0", features = [
   "net",
   "io-util",
   "sync",
+  "time",
   "rt-multi-thread",
   "macros",
 ] }

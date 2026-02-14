@@ -714,28 +714,235 @@ Remote sessions:
 #### ah repo list
 
 ```text
-ah repo list
+ah repo list [OPTIONS]
 
 DESCRIPTION
-  List repositories. Local mode reads recent usage; remote mode returns workspaces from the server.
+  List repositories from the local catalog. Shows repository name, path, current branch,
+  state (dirty/clean), and VCS type in a formatted table.
+
+OPTIONS
+  --local               Only show repositories discovered via local filesystem scanning
+  --provider <NAME>     Filter by provider name (e.g., 'local')
+  --search <QUERY>      Filter by repository name or path (case-insensitive substring match)
+  --sort <FIELD>        Sort by: name, path, or last-accessed (default: name)
+  --compact             Compact output format (no borders, minimal columns)
+  --json                Output as JSON for automation
+
+EXAMPLES
+  ah repo list
+  ah repo list --search harbor --sort last-accessed
+  ah repo list --json | jq '.repositories[].name'
 ```
+
+The list shows repositories with visual indicators:
+
+- `✔` (clean) - Repository has no uncommitted changes (green)
+- `` (dirty) - Repository has uncommitted changes (yellow, Nerd Font sync icon)
+- `!` (inaccessible) - Repository cannot be accessed (red)
+- `?` (unknown) - Repository state cannot be determined (dim)
+
+#### ah repo scan
+
+```text
+ah repo scan --path <PATH> [OPTIONS]
+
+DESCRIPTION
+  Scan a directory tree to discover all VCS repositories and add them to the catalog.
+  Discovers Git, Mercurial, Bazaar, and Fossil repositories automatically.
+
+OPTIONS
+  --path <PATH>         Directory path to scan (required)
+  --refresh             Re-scan even if repositories are already in catalog
+  --max-depth <N>       Maximum directory depth to scan (default: no limit)
+  --exclude <PATTERN>   Glob pattern to exclude (can be specified multiple times)
+  --json                Output as JSON for automation
+
+EXAMPLES
+  ah repo scan --path ~/code
+  ah repo scan --path ~/projects --max-depth 3
+  ah repo scan --path ~/work --exclude '**/archive/*' --refresh
+```
+
+Default exclusions: `node_modules`, `.git`, `target`, `build`, `dist`, `vendor`, `.cache`
+
+#### ah repo show
+
+```text
+ah repo show <PATH> [OPTIONS]
+
+DESCRIPTION
+  Display detailed information about a specific repository.
+
+OPTIONS
+  --branches            Include list of all branches
+  --json                Output as JSON for automation
+
+ARGUMENTS
+  PATH                  Repository path (absolute or relative)
+
+EXAMPLES
+  ah repo show .
+  ah repo show ~/code/myproject --branches
+  ah repo show /home/user/repo --json
+```
+
+Shows: ID, path, VCS type, state, remote URL, current branch, and optionally all branches.
 
 #### ah repo add
 
 ```text
-ah repo add <PATH|URL>
+ah repo add <PATH> [OPTIONS]
 
 DESCRIPTION
-  Add a repository path or URL to the workspace (local only by default).
+  Manually add a repository to the catalog. Validates that the path contains a valid
+  VCS repository before adding.
+
+OPTIONS
+  --json                Output as JSON for automation
+
+ARGUMENTS
+  PATH                  Repository path (absolute or relative)
+
+EXAMPLES
+  ah repo add ~/code/newproject
+  ah repo add /path/to/repo
 ```
+
+Generates a unique ID from the repository's path hash and adds metadata to the catalog.
 
 #### ah repo remove
 
 ```text
-ah repo remove <PATH|URL>
+ah repo remove [PATH] [OPTIONS]
 
 DESCRIPTION
-  Remove a repository path or URL from the workspace (local; prompts for confirmation).
+  Remove one or all repositories from the catalog. Requires confirmation unless --yes is specified.
+
+OPTIONS
+  --all                 Remove all repositories from the catalog
+  --yes                 Skip confirmation prompt
+  --json                Output as JSON for automation
+
+ARGUMENTS
+  PATH                  Repository path (absolute or relative, not required if --all is used)
+
+EXAMPLES
+  ah repo remove ~/code/oldproject
+  ah repo remove /path/to/repo --yes
+  ah repo remove --all
+  ah repo remove --all --yes
+```
+
+Only removes the catalog entry; does not delete the repository from disk.
+
+#### ah repo branch
+
+The `ah repo branch` command group provides comprehensive branch management capabilities for repositories in the catalog. All subcommands support the `-C/--directory` option to specify a repository by path, name, or ID from the catalog.
+
+##### ah repo branch list
+
+```text
+ah repo branch list [OPTIONS]
+
+DESCRIPTION
+  List branches in a repository with filtering and sorting options. Shows branch name,
+  state (active/merged/stale), ahead/behind counts, and last commit timestamp.
+
+OPTIONS
+  -C, --directory <PATH|NAME|ID>  Repository path, catalog name, or ID (default: current directory)
+  -a, --all                       Show all branches (local and remote)
+  -r, --remote                    Show only remote-tracking branches
+  --merged                        Show only branches merged into the default branch
+  --stale [DAYS]                  Show only stale branches (default: 30 days)
+  --sort <FIELD>                  Sort by: name, date, or state (default: name)
+  --compact                       Compact output format (no borders, minimal columns)
+  --json                          Output as JSON for automation
+
+EXAMPLES
+  ah repo branch list
+  ah repo branch list --all
+  ah repo branch list --merged --sort date
+  ah repo branch list --stale 14
+  ah repo branch list -C myproject --json
+```
+
+Branch state icons in the output:
+
+- `*` Current branch (green)
+- `○` Active/default branch (green)
+- `✓` Merged branch (cyan)
+- `!` Stale branch (yellow)
+- `[protected]` Protected branch indicator
+
+##### ah repo branch show
+
+```text
+ah repo branch show [BRANCH] [OPTIONS]
+
+DESCRIPTION
+  Display detailed information about a specific branch including tip commit,
+  ahead/behind counts, upstream tracking, and branch state.
+
+OPTIONS
+  -C, --directory <PATH|NAME|ID>  Repository path, catalog name, or ID (default: current directory)
+  --json                          Output as JSON for automation
+
+ARGUMENTS
+  BRANCH                          Branch name (default: current branch)
+
+EXAMPLES
+  ah repo branch show
+  ah repo branch show main
+  ah repo branch show feature/auth --json
+```
+
+##### ah repo branch create
+
+```text
+ah repo branch create <NAME> [OPTIONS]
+
+DESCRIPTION
+  Create a new branch. Validates the branch name against VCS rules and checks
+  for protected branch patterns.
+
+OPTIONS
+  -C, --directory <PATH|NAME|ID>  Repository path, catalog name, or ID (default: current directory)
+  --from <REF>                    Base branch or commit to create from (default: current branch)
+  -c, --checkout                  Checkout the new branch after creation
+  --json                          Output as JSON for automation
+
+ARGUMENTS
+  NAME                            Name of the new branch
+
+EXAMPLES
+  ah repo branch create feature/new-ui
+  ah repo branch create hotfix/bug-123 --from main --checkout
+  ah repo branch create experiment --from v1.2.0
+```
+
+##### ah repo branch delete
+
+```text
+ah repo branch delete <BRANCH>... [OPTIONS]
+
+DESCRIPTION
+  Delete one or more branches. Prompts for confirmation unless --yes is specified.
+  Protected branches require --force to delete.
+
+OPTIONS
+  -C, --directory <PATH|NAME|ID>  Repository path, catalog name, or ID (default: current directory)
+  -f, --force                     Force deletion even if the branch has unmerged changes
+  --remote                        Also delete the remote branch (requires push access)
+  -y, --yes                       Skip confirmation prompt
+  --json                          Output as JSON for automation
+
+ARGUMENTS
+  BRANCH                          Branch name(s) to delete (can specify multiple)
+
+EXAMPLES
+  ah repo branch delete old-feature
+  ah repo branch delete feature/done bugfix/fixed --yes
+  ah repo branch delete main --force  # Delete protected branch
 ```
 
 #### ah workspace list
@@ -929,6 +1136,7 @@ DESCRIPTION
   Perform diagnostic health checks for configured agent tools, filesystem snapshot providers, and runtime environment.
 
 OPTIONS
+  --self-test                  Run quick installation self-test (verify binaries, Node.js, FUSE, sandbox)
   --supported-agents <all|codex|claude|cursor|windsurf|zed|copilot|...>
                                Supported agent types (default: all)
   --check-agent-credentials <skip|check|debug>
@@ -938,6 +1146,15 @@ OPTIONS
 ```
 
 Behavior:
+
+- **Installation Self-Test** (`--self-test`): Runs quick verification that all installed components work correctly. This is ideal for verifying package installation. Tests include:
+  - Binary execution tests (ah, ah-fs-snapshots-daemon, agentfs-fuse, codex, codex-acp, claude-code-acp)
+  - Node.js availability check for claude-code-acp
+  - FUSE availability check (fusermount3)
+  - Sandbox smoke test (verifies namespace creation and libseccomp work)
+  - Snapshot daemon connectivity check (if daemon is running)
+
+  The self-test completes in under 2 seconds and exits with non-zero code if any critical test fails. Skipped tests (e.g., binaries not in PATH, daemon not running) do not cause failure.
 
 - Performs diagnostic health checks for the presence and login/auth status of configured agentic tools (e.g., Codex, Claude, Cursor, Windsurf, Copilot, OpenHands). For each tool, detect CLI/SDK presence and attempt a lightweight auth status probe (non‑destructive). Honors `supported-agents` from config/flags; default is `all`.
 
@@ -1853,6 +2070,124 @@ ah agent start --agent codex --llm-api-proxy-url http://localhost:18081 --prompt
 ah agent start --agent claude --llm-api-proxy-url http://localhost:18081 --llm-api-key sk-custom-key-123 --prompt "Review the code changes"
 ```
 
+#### ah agent workspace prepare
+
+```text
+ah agent workspace prepare [OPTIONS]
+
+DESCRIPTION
+  Prepare an isolated workspace for agent execution. Creates a copy-on-write
+  clone, worktree, or in-place workspace and outputs the path to stdout.
+  Used by task managers to ensure all agent processes (agent, lazygit, editors)
+  run in the same isolated environment.
+
+  When --task-id is provided, a git branch with that name is created and checked
+  out in the prepared workspace, enabling isolated branches per task for easier
+  PR creation and task tracking.
+
+OPTIONS
+  --working-copy <auto|cow-overlay|worktree|in-place>
+                                 Working copy mode (default: auto)
+                                 auto: Select optimal mode for the chosen provider
+                                 cow-overlay: Copy-on-write overlay preserving original paths
+                                 worktree: Git worktree-based isolation
+                                 in-place: No isolation, work directly on repository
+  --fs-snapshots <auto|git|zfs|btrfs|agentfs|disable>
+                                 Filesystem snapshot provider (default: auto)
+                                 auto: Auto-detect best available provider
+                                 git: Git-based snapshots using worktrees
+                                 zfs: ZFS snapshots and clones
+                                 btrfs: Btrfs subvolume snapshots
+                                 agentfs: AgentFS user-space CoW filesystem
+                                 disable: Disable filesystem snapshots entirely
+  --cwd <PATH>                   Working directory to prepare from (default: current dir)
+  --task-id <ID>                 Create/checkout git branch with this name
+  --json                         Output result as JSON for scripting
+```
+
+BEHAVIOR:
+
+The `ah agent workspace prepare` command creates an isolated workspace and reports
+its location for use by other components. This is a lower-level command designed
+to be called by task managers before launching agents.
+
+**Workspace Preparation Flow:**
+
+1. **Provider Selection**: Based on `--fs-snapshots`, selects the appropriate
+   provider (ZFS, Btrfs, Git, AgentFS) using the standard
+   [FS Snapshot Provider Selection](CLI-FS-Snapshot-Provider-Selection.md) algorithm.
+
+2. **Working Copy Creation**: Creates an isolated workspace according to
+   `--working-copy` mode:
+   - `cow-overlay`: Creates a copy-on-write overlay with original paths preserved
+   - `worktree`: Creates a git worktree for isolation
+   - `in-place`: No isolation; works directly on the repository (with warning)
+   - `auto`: Selects optimal mode for the chosen provider
+
+3. **Task Branch Creation**: When `--task-id` is provided:
+   - Checks if a branch with that name already exists
+   - If it exists: checks out the existing branch
+   - If it doesn't exist: creates and checks out a new branch
+   - In `in-place` mode: emits a warning that this modifies the original repository
+
+**Output Format:**
+
+Plain text output (default):
+
+```
+Prepared workspace at: /path/to/workspace
+Working copy mode: cow_overlay
+Provider: zfs
+Cleanup token: ah_12345_67890
+Task branch: my-task-123
+```
+
+JSON output (`--json`):
+
+```json
+{
+  "exec_path": "/path/to/workspace",
+  "working_copy": "cow_overlay",
+  "provider": "zfs",
+  "cleanup_token": "ah_12345_67890",
+  "task_branch": "my-task-123"
+}
+```
+
+**Integration with Task Managers:**
+
+Task managers call this command before launching agents to obtain the workspace
+path. The `exec_path` is then used to:
+
+- Set the working directory for agent processes
+- Configure git repository location
+- Pass to lazygit, editors, and other tools
+
+The `cleanup_token` should be stored and used later to clean up resources via
+the FS snapshot provider's cleanup mechanism.
+
+EXAMPLES:
+
+```bash
+# Prepare workspace with auto-detection
+ah agent workspace prepare
+
+# Prepare workspace with Git worktree isolation
+ah agent workspace prepare --fs-snapshots git --working-copy worktree
+
+# Prepare workspace and create task branch (JSON output for scripting)
+ah agent workspace prepare --task-id my-feature-123 --json
+
+# Prepare workspace using ZFS for a specific directory
+ah agent workspace prepare --fs-snapshots zfs --cwd /path/to/repo
+
+# In-place mode (no isolation, direct repository access)
+ah agent workspace prepare --working-copy in-place --fs-snapshots disable
+```
+
+See also: [FS-Snapshots-Overview](FS-Snapshots/FS-Snapshots-Overview.md) for
+details on provider directory layouts and cleanup token semantics.
+
 #### ah agent instructions
 
 ```text
@@ -2171,14 +2506,40 @@ DESCRIPTION
   AI service using browser automation, and outputs the response to stdout. This
   enables pipeline integration with other tools.
 
+  Supported chat services:
+  - chatgpt: OpenAI ChatGPT (default)
+  - claude: Anthropic Claude
+  - gemini: Google Gemini
+  - grok: X.AI Grok
+
 OPTIONS
-  --service <NAME>             Chat service to query (chatgpt, gemini, grok, claude)
+  --service <SERVICE>         Chat service to query (chatgpt, claude, gemini, grok)
+                              Overrides AGENT_RESEARCH_SERVICE env var and config file.
                               Default: chatgpt
   --browser-profile <NAME>    Browser profile for authentication
-                              Default: from configuration or 'default'
-  --timeout <SEC>             Response timeout in seconds (default: 120)
+                              Overrides AGENT_RESEARCH_PROFILE/AGENT_BROWSER_PROFILE
+                              env vars and config file.
+  --timeout <SECONDS>         Response timeout in seconds
+                              Overrides AGENT_RESEARCH_TIMEOUT env var and config file.
+                              Default: 300
   --stream                    Stream response tokens as they arrive to stderr
-                              while still outputting complete response to stdout
+                              while still outputting complete response to stdout.
+                              Overrides AGENT_RESEARCH_STREAM env var and config file.
+  --browser-executable <PATH> Path to a browser executable (Chromium, Chrome, or Edge)
+                              to use instead of Electron. When specified, bypasses
+                              Electron and uses Playwright directly with the browser.
+                              Useful for testing without Electron or in CI/CD.
+                              Overrides AGENT_RESEARCH_BROWSER_EXECUTABLE env var
+                              and config file.
+  --deep-research             Enable deep research mode. The chat service performs
+                              more thorough research with multi-step web searches
+                              before responding. Supported by ChatGPT and Gemini.
+                              Note: Takes significantly longer than normal queries.
+                              Overrides AGENT_RESEARCH_DEEP_RESEARCH env var
+                              and config file.
+
+ARGUMENTS
+  None. Research brief is read from stdin.
 
 EXAMPLES
   # Submit research brief and capture response
@@ -2190,20 +2551,52 @@ EXAMPLES
   # Stream progress to stderr while capturing full response
   ah agent ask-expert --service claude --stream < brief.txt > answer.md
 
+  # Use a custom browser executable instead of Electron
+  echo "Research brief..." | ah agent ask-expert --browser-executable /usr/bin/chromium
+
+  # Use deep research mode for thorough multi-step web research
+  echo "What are the latest AI developments?" | ah agent ask-expert --service chatgpt --deep-research
+
+  # Use environment variables for defaults
+  export AGENT_RESEARCH_SERVICE=claude
+  export AGENT_RESEARCH_STREAM=true
+  echo "..." | ah agent ask-expert
+
 CONFIGURATION
-  Default service and browser profile can be configured in ah.toml:
+  Default values can be configured in ah.toml or ~/.config/agent-harbor/config.toml:
 
   [research]
   service = "chatgpt"
-  browser_profile = "research-agent"
-  timeout = "120"
+  browser-profile = "research-agent"
+  timeout = 300
+  stream = false
+  browser-executable = "/usr/bin/chromium"
+  deep-research = false
+
+  Configuration precedence (highest to lowest):
+  1. CLI arguments
+  2. Environment variables
+  3. Configuration file
+  4. Built-in defaults
+
+ENVIRONMENT VARIABLES
+  AGENT_RESEARCH_SERVICE            Default chat service (chatgpt, claude, gemini, grok)
+  AGENT_RESEARCH_PROFILE            Browser profile name for authentication
+  AGENT_BROWSER_PROFILE             Fallback browser profile if AGENT_RESEARCH_PROFILE
+                                    is not set
+  AGENT_RESEARCH_TIMEOUT            Request timeout in seconds
+  AGENT_RESEARCH_STREAM             Enable streaming output ("true" or "false")
+  AGENT_RESEARCH_BROWSER_EXECUTABLE Path to alternative browser executable
+  AGENT_RESEARCH_DEEP_RESEARCH      Enable deep research mode ("true" or "false")
 
 NOTES
-  - Requires browser automation with authenticated profile (see ah profile login)
+  - Requires browser automation with authenticated profile (see browser profiles)
   - Input is read from stdin until EOF
   - Output is written to stdout (use --stream to show progress on stderr)
   - Exit code 0 on success, non-zero on failure
   - Designed for programmatic integration with research workflows
+  - Deep research mode is only supported by ChatGPT and Gemini
+  - Browser executable option supports Chromium-based browsers: Chromium, Chrome, Edge
 ```
 
 - Filesystem (AgentFS) snapshot/branch utilities:

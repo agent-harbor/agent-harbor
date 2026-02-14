@@ -18,6 +18,12 @@
     let
       inherit (pkgs.stdenv.hostPlatform) isLinux;
 
+      # Import AI coding agents musl builds (for cross-distro compatibility)
+      aiMuslBuilds = import ./ai-coding-agents-musl.nix {
+        inherit pkgs;
+        codexInput = inputs'.codex;
+      };
+
       # Rust workspace source files
       fs = pkgs.lib.fileset;
       rustWorkspaceFiles = fs.unions [
@@ -62,7 +68,45 @@
         };
       };
 
-      # Build the ah binary from the workspace
+      # Build the ah binary from the workspace (unwrapped version for portable builds)
+      # This version does not include the wrapper script, making it suitable for
+      # portable distributions where the sandbox-tools path is not known at build time.
+      ah-binary-unwrapped = pkgs.rustPlatform.buildRustPackage rec {
+        pname = "agent-harbor-cli";
+        version = "0.1.0";
+        src = rustWorkspaceSource;
+        cargoLock = {
+          lockFile = ../Cargo.lock;
+          outputHashes = {
+            "fuser-0.16.0" = "sha256-bBfrLExanTcggqipyyY70hEyBroa4gW9y9wWTJAe1M4=";
+            "tui-textarea-0.7.0" = "sha256-2FQHtQ35Mgw8tMTUNq8rEBgPzIUYLhxx6wZGG0zjvdc=";
+            "vt100-0.16.2" = "sha256-BjcSXGw2Xc1QTB1uU9a2IsWdpoQBSjGt2dJLkm4t2ZE=";
+            "agent-client-protocol-0.4.7" = "sha256-KL9+U1xbyfPHu7yrTi5KrCu/dLwZdqg/N27tpeFndVE=";
+          };
+        };
+        nativeBuildInputs = [
+          pkgs.pkg-config
+        ];
+        buildInputs = [
+          pkgs.openssl
+          pkgs.zlib
+        ]
+        ++ pkgs.lib.optionals isLinux [ pkgs.libseccomp ];
+        cargoBuildFlags = [
+          "--bin"
+          "ah"
+        ];
+        doCheck = false; # Skip tests for faster builds
+        meta = with pkgs.lib; {
+          description = "Agent Harbor CLI (unwrapped)";
+          license = licenses.mit;
+          mainProgram = "ah";
+        };
+      };
+
+      # Build the ah binary from the workspace (wrapped with sandbox-tools path)
+      # This version includes a wrapper script that sets AH_SANDBOX_TOOLS_DIR
+      # for the default Nix-based installation.
       ah-binary = pkgs.rustPlatform.buildRustPackage rec {
         pname = "agent-harbor-cli";
         version = "0.1.0";
@@ -135,14 +179,177 @@
         };
       };
 
-      # Combine both binaries into the agent-harbor package
-      agent-harbor = pkgs.symlinkJoin {
-        name = "agent-harbor";
+      # ==========================================================================
+      # M13: Linux Package Split
+      # ==========================================================================
+      # These packages enable modular installation of Agent Harbor components:
+      # - agent-harbor-fs: FUSE filesystem host (agentfs-fuse binary)
+      # - agent-harbor-cli: CLI tools (ah, ah-fs-snapshots-daemon)
+      # - agent-harbor: Meta package combining all components
+      #
+      # Dependency chain:
+      #   agent-harbor -> agent-harbor-cli -> agent-harbor-fs -> fuse3
+      # ==========================================================================
+
+      # Build the agentfs-fuse binary from the workspace (Linux-only)
+      # This is the standalone FUSE filesystem host for mounting agent workspaces.
+      agentfs-fuse-binary = pkgs.rustPlatform.buildRustPackage rec {
+        pname = "agentfs-fuse";
+        version = "0.1.0";
+        src = rustWorkspaceSource;
+        cargoLock = {
+          lockFile = ../Cargo.lock;
+          outputHashes = {
+            "fuser-0.16.0" = "sha256-bBfrLExanTcggqipyyY70hEyBroa4gW9y9wWTJAe1M4=";
+            "tui-textarea-0.7.0" = "sha256-2FQHtQ35Mgw8tMTUNq8rEBgPzIUYLhxx6wZGG0zjvdc=";
+            "vt100-0.16.2" = "sha256-BjcSXGw2Xc1QTB1uU9a2IsWdpoQBSjGt2dJLkm4t2ZE=";
+            "agent-client-protocol-0.4.7" = "sha256-KL9+U1xbyfPHu7yrTi5KrCu/dLwZdqg/N27tpeFndVE=";
+          };
+        };
+        nativeBuildInputs = [ pkgs.pkg-config ];
+        buildInputs = [
+          pkgs.openssl
+          pkgs.zlib
+        ]
+        ++ pkgs.lib.optionals isLinux [ pkgs.libseccomp ];
+        cargoBuildFlags = [
+          "--bin"
+          "agentfs-fuse"
+        ];
+        doCheck = false; # Skip tests for faster builds
+        meta = with pkgs.lib; {
+          description = "AgentFS FUSE filesystem host for mounting agent workspaces";
+          license = licenses.agpl3Only;
+          mainProgram = "agentfs-fuse";
+          # Only available on Linux (FUSE) and potentially macOS (macFUSE)
+          platforms = platforms.linux ++ platforms.darwin;
+        };
+      };
+
+      # agent-harbor-fs: Minimal package containing just the FUSE filesystem host.
+      # This is the base layer that agent-harbor-cli depends on.
+      # Runtime dependency: fuse3 (Linux) or macFUSE (macOS)
+      #
+      # The fuse3 runtime dependency is expressed via propagatedBuildInputs so that:
+      # 1. Nix-based consumers automatically get fuse3 in their environment
+      # 2. The dependency relationship is visible for packaging tools
+      # 3. The .deb/.rpm bundlers can detect and declare the system package dependency
+      agent-harbor-fs = pkgs.symlinkJoin {
+        name = "agent-harbor-fs";
+        paths = [ agentfs-fuse-binary ];
+        # Note: symlinkJoin doesn't natively support propagatedBuildInputs,
+        # but we can add it via passthru for introspection by packaging tools.
+        # The actual fuse3 library is a runtime dependency that must be present
+        # on the system for agentfs-fuse to function.
+        passthru = {
+          # Runtime dependencies that must be present for the package to function.
+          # fuse3 provides libfuse3 and the fusermount3 helper binary.
+          runtimeDependencies = [ pkgs.fuse3 ];
+        };
+        meta = with pkgs.lib; {
+          description = "Agent Harbor FUSE filesystem host";
+          license = licenses.agpl3Only;
+          mainProgram = "agentfs-fuse";
+        };
+      };
+
+      # agent-harbor-cli: Package containing CLI tools (ah, ah-fs-snapshots-daemon).
+      # Depends on agent-harbor-fs for FUSE mount support.
+      #
+      # M16: Now includes AI coding agents (codex, codex-acp, claude-code-acp)
+      # for AI-assisted development workflows.
+      #
+      # Dependency chain: agent-harbor-cli -> agent-harbor-fs -> fuse3
+      # When installing agent-harbor-cli, users also get agent-harbor-fs binaries
+      # and transitively require fuse3 at runtime.
+      # Internal: symlinkJoin with all CLI components
+      agent-harbor-cli-internal = pkgs.symlinkJoin {
+        name = "agent-harbor-cli-internal";
         paths = [
           ah-binary
           ah-fs-snapshot-daemon-binary
           sandbox-tools
+          ai-coding-agents # M16: Include AI coding assistants (codex, codex-acp, claude-code-acp)
         ];
+      };
+
+      # agent-harbor-cli: Package containing CLI tools (ah, ah-fs-snapshots-daemon).
+      # This wrapper creates explicit entry points for all important binaries so that
+      # the NixOS bundler (toDEB/toRPM) can create proper /usr/bin symlinks.
+      #
+      # M16: Now includes AI coding agents (codex, codex-acp, claude-code-acp)
+      # for AI-assisted development workflows.
+      #
+      # Dependency chain: agent-harbor-cli -> agent-harbor-fs -> fuse3
+      agent-harbor-cli =
+        pkgs.runCommand "agent-harbor-cli"
+          {
+            nativeBuildInputs = [ pkgs.makeWrapper ];
+            passthru = {
+              propagatedPackages = [ agent-harbor-fs ];
+              runtimeDependencies = agent-harbor-fs.passthru.runtimeDependencies;
+              # Export the important binaries for bundler detection
+              binaries = [
+                "ah"
+                "ah-fs-snapshots-daemon"
+                "codex"
+                "codex-acp"
+                "claude-code-acp"
+              ];
+            };
+            meta = with pkgs.lib; {
+              description = "Agent Harbor command-line interface with AI coding assistants";
+              license = licenses.agpl3Only;
+              mainProgram = "ah";
+            };
+          }
+          ''
+            mkdir -p $out/bin
+
+            # Create wrapper scripts for each important binary
+            # This ensures the NixOS bundler creates proper /usr/bin entries
+
+            # ah - main CLI (with sandbox tools path)
+            makeWrapper ${agent-harbor-cli-internal}/bin/ah $out/bin/ah \
+              --set AH_SANDBOX_TOOLS_DIR ${agent-harbor-cli-internal}
+
+            # ah-fs-snapshots-daemon - snapshot management daemon
+            ln -s ${agent-harbor-cli-internal}/bin/ah-fs-snapshots-daemon $out/bin/ah-fs-snapshots-daemon
+
+            # AI coding agents (M16)
+            ln -s ${agent-harbor-cli-internal}/bin/codex $out/bin/codex
+            ln -s ${agent-harbor-cli-internal}/bin/codex-acp $out/bin/codex-acp
+            ln -s ${agent-harbor-cli-internal}/bin/claude-code-acp $out/bin/claude-code-acp
+          '';
+
+      # agent-harbor: Meta package that combines all Agent Harbor components.
+      # This is the "full" installation that includes all binaries:
+      # - agentfs-fuse (from agent-harbor-fs)
+      # - ah and ah-fs-snapshots-daemon (from agent-harbor-cli)
+      # - sandbox-tools (bundled toolchain for sandbox environments)
+      #
+      # For modular installations, use agent-harbor-fs or agent-harbor-cli directly.
+      agent-harbor = pkgs.symlinkJoin {
+        name = "agent-harbor";
+        paths = [
+          agent-harbor-fs
+          agent-harbor-cli
+        ];
+        # Aggregate all runtime dependencies from sub-packages
+        passthru = {
+          # All component packages that make up this meta package
+          components = {
+            fs = agent-harbor-fs;
+            cli = agent-harbor-cli;
+          };
+          # Inherit runtime dependencies (fuse3 from agent-harbor-fs)
+          runtimeDependencies = agent-harbor-fs.passthru.runtimeDependencies;
+        };
+        meta = with pkgs.lib; {
+          description = "Agent Harbor - Complete AI agent runtime suite";
+          license = licenses.agpl3Only;
+          mainProgram = "ah";
+        };
       };
 
       # POSIX filesystem test suite
@@ -233,6 +440,471 @@
             chmod -w $out/bin/ah-followerd
           '';
 
+      # Portable agentfs-fuse binary for non-Nix Linux systems
+      # This patches the binary to use the standard system dynamic linker (/lib64/ld-linux-x86-64.so.2)
+      # and removes Nix store rpath references, allowing it to run on any x86_64 Linux distribution
+      # (e.g., Ubuntu, Debian, Fedora) without requiring the Nix store.
+      #
+      # Uses the musl static build for maximum portability - no glibc version dependencies.
+      # Note: FUSE binaries still require libfuse3 to be installed on the target system.
+      agentfs-fuse-portable = pkgs.runCommand "agentfs-fuse-portable" { } ''
+        mkdir -p $out/bin
+        # Use the musl static build - fully self-contained, no glibc dependency
+        cp ${agentfs-fuse-musl}/bin/agentfs-fuse $out/bin/agentfs-fuse
+      '';
+
+      # Portable ah CLI binary for non-Nix Linux systems
+      # Uses the musl static build for maximum portability - no glibc version dependencies.
+      # The binary is fully self-contained with libseccomp statically linked.
+      ah-portable = pkgs.runCommand "ah-portable" { } ''
+        mkdir -p $out/bin
+        # Use the musl static build - fully self-contained, no external dependencies
+        cp ${ah-musl}/bin/ah $out/bin/ah
+      '';
+
+      # Portable ah-fs-snapshots-daemon binary for non-Nix Linux systems
+      # Uses the musl static build for maximum portability - no glibc version dependencies.
+      ah-fs-snapshots-daemon-portable = pkgs.runCommand "ah-fs-snapshots-daemon-portable" { } ''
+        mkdir -p $out/bin
+        # Use the musl static build - fully self-contained, no external dependencies
+        cp ${ah-fs-snapshots-daemon-musl}/bin/ah-fs-snapshots-daemon $out/bin/ah-fs-snapshots-daemon
+      '';
+
+      # ==========================================================================
+      # M16: Third-Party AI Coding Agents for Bundled Packages
+      # ==========================================================================
+      # This package bundles third-party AI coding assistants for inclusion in
+      # agent-harbor-cli and agent-harbor packages. These tools enable AI-assisted
+      # development workflows directly from the Agent Harbor installation.
+      #
+      # Included tools:
+      #   - codex (from codex-rs): OpenAI's Codex CLI for AI-assisted coding
+      #   - codex-acp: Codex with Agent Client Protocol support
+      #   - claude-code-acp: Claude Code with Agent Client Protocol support
+      #
+      # These binaries are sourced from flake inputs:
+      #   - inputs'.codex.packages.codex-rs
+      #   - inputs'.nix-ai-tools.packages.codex-acp
+      #   - inputs'.nix-ai-tools.packages.claude-code-acp
+      # ==========================================================================
+      ai-coding-agents = pkgs.symlinkJoin {
+        name = "ai-coding-agents";
+        paths = [
+          inputs'.codex.packages.codex-rs
+          inputs'.nix-ai-tools.packages.codex-acp
+          inputs'.nix-ai-tools.packages.claude-code-acp
+        ];
+        meta = with pkgs.lib; {
+          description = "AI coding assistants bundled with Agent Harbor (codex, codex-acp, claude-code-acp)";
+          license = licenses.mit;
+        };
+      };
+
+      # ==========================================================================
+      # M17: Portable AI Tool Binaries for Lightweight Packaging
+      # ==========================================================================
+      # These derivations create portable versions of AI coding tools that can run
+      # on standard Linux distributions without requiring the Nix store.
+      #
+      # For codex and codex-acp, we use musl static builds for maximum portability.
+      # These binaries are fully statically linked and work on any Linux distribution
+      # regardless of glibc version (Ubuntu, Debian, Fedora, RockyLinux, AlmaLinux, etc.)
+      # ==========================================================================
+
+      # Portable codex binary (musl static build)
+      # Fully static binary with no glibc dependencies.
+      codex-portable = aiMuslBuilds.codex-portable-musl;
+
+      # Portable codex-acp binary (musl static build)
+      # Fully static binary with no glibc dependencies.
+      codex-acp-portable = aiMuslBuilds.codex-acp-portable-musl;
+
+      # claude-code-acp portable package for lightweight Linux packaging.
+      # Unlike codex and codex-acp (which are ELF binaries), claude-code-acp is a
+      # Node.js application. This package:
+      #   1. Bundles the npm package content (dist/ and node_modules/)
+      #   2. Creates a wrapper script using /usr/bin/env node (system Node.js)
+      #
+      # The nfpm packages should declare nodejs as a dependency.
+      # Total size: ~65MB (mostly npm dependencies)
+      claude-code-acp-portable =
+        let
+          claude-code-acp = inputs'.nix-ai-tools.packages.claude-code-acp;
+        in
+        pkgs.runCommand "claude-code-acp-portable"
+          {
+            nativeBuildInputs = [ ];
+          }
+          ''
+            mkdir -p $out/bin $out/lib/claude-code-acp
+
+            # Copy the npm package contents (without the Nix wrapper)
+            cp -r ${claude-code-acp}/lib/node_modules/@zed-industries/claude-code-acp/* $out/lib/claude-code-acp/
+
+            # Create a wrapper script that uses system Node.js
+            cat > $out/bin/claude-code-acp << 'WRAPPER'
+            #!/usr/bin/env node
+            // claude-code-acp wrapper for system Node.js
+            // This wrapper loads the claude-code-acp npm package from /usr/lib/agent-harbor/claude-code-acp
+
+            const path = require('path');
+            const libPath = '/usr/lib/agent-harbor/claude-code-acp';
+            require(path.join(libPath, 'dist', 'index.js'));
+            WRAPPER
+
+            chmod +x $out/bin/claude-code-acp
+          '';
+
+      # Combined portable AI tools package for lightweight packaging
+      # Includes ELF binaries (patchelf'd) and Node.js packages (wrapper scripts).
+      ai-coding-agents-portable = pkgs.symlinkJoin {
+        name = "ai-coding-agents-portable";
+        paths = [
+          codex-portable
+          codex-acp-portable
+          claude-code-acp-portable
+        ];
+        meta = with pkgs.lib; {
+          description = "Portable AI coding assistants for lightweight Linux packages (codex, codex-acp, claude-code-acp)";
+          license = licenses.mit;
+        };
+      };
+
+      # ==========================================================================
+      # Musl Static Builds (Experimental)
+      # ==========================================================================
+      # Fully static binaries built with musl libc. These have no runtime
+      # dependencies and work on any Linux distribution regardless of glibc version.
+      #
+      # Pros:
+      #   - Works on any Linux distribution (no glibc version requirements)
+      #   - Truly portable - single binary, no dependencies
+      #   - Works in minimal containers (Alpine, scratch)
+      #
+      # Cons:
+      #   - Larger binary sizes (statically linked C library)
+      #   - Some features may not work (e.g., NSS for DNS resolution)
+      #   - Longer build times
+      #
+      # These are built using pkgsCross.musl64 which cross-compiles to the
+      # x86_64-unknown-linux-musl target.
+      # ==========================================================================
+
+      # Musl-based static agentfs-fuse binary
+      # Note: Uses pkgsStatic for static linking but libfuse3 is dynamically linked
+      # because FUSE requires runtime kernel interaction.
+      agentfs-fuse-musl =
+        let
+          # pkgsStatic provides static musl libraries
+          staticPkgs = pkgs.pkgsStatic;
+        in
+        staticPkgs.rustPlatform.buildRustPackage rec {
+          pname = "agentfs-fuse-musl";
+          version = "0.1.0";
+          src = rustWorkspaceSource;
+          cargoLock = {
+            lockFile = ../Cargo.lock;
+            outputHashes = {
+              "fuser-0.16.0" = "sha256-bBfrLExanTcggqipyyY70hEyBroa4gW9y9wWTJAe1M4=";
+              "tui-textarea-0.7.0" = "sha256-2FQHtQ35Mgw8tMTUNq8rEBgPzIUYLhxx6wZGG0zjvdc=";
+              "vt100-0.16.2" = "sha256-BjcSXGw2Xc1QTB1uU9a2IsWdpoQBSjGt2dJLkm4t2ZE=";
+              "agent-client-protocol-0.4.7" = "sha256-KL9+U1xbyfPHu7yrTi5KrCu/dLwZdqg/N27tpeFndVE=";
+            };
+          };
+          cargoBuildFlags = [
+            "-p"
+            "agentfs-fuse"
+          ];
+          doCheck = false;
+
+          # Force static linking where possible
+          CARGO_BUILD_TARGET = "x86_64-unknown-linux-musl";
+          CARGO_BUILD_RUSTFLAGS = "-C target-feature=+crt-static";
+
+          nativeBuildInputs = with staticPkgs; [
+            pkg-config
+          ];
+          buildInputs = with staticPkgs; [
+            fuse3.dev
+            fuse3.out
+          ];
+
+          # Static linking flags (fuse3 may still be dynamic due to kernel interaction)
+          PKG_CONFIG_ALL_STATIC = "1";
+
+          meta = with pkgs.lib; {
+            description = "AgentFS FUSE filesystem host (musl static build)";
+            license = licenses.agpl3Only;
+            platforms = [ "x86_64-linux" ];
+          };
+        };
+
+      # Musl-based static ah CLI binary
+      # Note: Uses pkgsStatic for fully static linking. This produces a single
+      # binary with no external dependencies that works on any Linux system.
+      ah-musl =
+        let
+          # pkgsStatic provides fully static linking with musl
+          staticPkgs = pkgs.pkgsStatic;
+        in
+        staticPkgs.rustPlatform.buildRustPackage rec {
+          pname = "ah-musl";
+          version = "0.1.0";
+          src = rustWorkspaceSource;
+          cargoLock = {
+            lockFile = ../Cargo.lock;
+            outputHashes = {
+              "fuser-0.16.0" = "sha256-bBfrLExanTcggqipyyY70hEyBroa4gW9y9wWTJAe1M4=";
+              "tui-textarea-0.7.0" = "sha256-2FQHtQ35Mgw8tMTUNq8rEBgPzIUYLhxx6wZGG0zjvdc=";
+              "vt100-0.16.2" = "sha256-BjcSXGw2Xc1QTB1uU9a2IsWdpoQBSjGt2dJLkm4t2ZE=";
+              "agent-client-protocol-0.4.7" = "sha256-KL9+U1xbyfPHu7yrTi5KrCu/dLwZdqg/N27tpeFndVE=";
+            };
+          };
+          cargoBuildFlags = [
+            "-p"
+            "ah-cli"
+          ];
+          doCheck = false;
+
+          # Force static linking
+          CARGO_BUILD_TARGET = "x86_64-unknown-linux-musl";
+          # -C target-feature=+crt-static: Link CRT statically
+          # -C link-arg=-static: Tell linker to produce static binary
+          CARGO_BUILD_RUSTFLAGS = "-C target-feature=+crt-static -C link-arg=-static";
+
+          nativeBuildInputs = with staticPkgs; [
+            pkg-config
+          ];
+          buildInputs = with staticPkgs; [
+            # libseccomp for sandbox functionality
+            libseccomp.dev
+            libseccomp.lib
+            # openssl for TLS (if needed)
+            openssl.dev
+            openssl.out
+          ];
+
+          # Static linking flags
+          PKG_CONFIG_ALL_STATIC = "1";
+          OPENSSL_STATIC = "1";
+          LIBSECCOMP_STATIC = "1";
+          OPENSSL_NO_VENDOR = "1";
+
+          # Disable webui assets for smaller binary (can be re-enabled if needed)
+          AH_WEBUI_DIST = "";
+
+          meta = with pkgs.lib; {
+            description = "Agent Harbor CLI (musl static build)";
+            license = licenses.agpl3Only;
+            platforms = [ "x86_64-linux" ];
+          };
+        };
+
+      # Build ah-rest-server binary from the workspace
+      # This is the REST API server for agent-harbor with multi-tenant support
+      ah-rest-server-binary = pkgs.rustPlatform.buildRustPackage rec {
+        pname = "ah-rest-server";
+        version = "0.1.0";
+        src = rustWorkspaceSource;
+        cargoLock = {
+          lockFile = ../Cargo.lock;
+          outputHashes = {
+            "fuser-0.16.0" = "sha256-bBfrLExanTcggqipyyY70hEyBroa4gW9y9wWTJAe1M4=";
+            "tui-textarea-0.7.0" = "sha256-2FQHtQ35Mgw8tMTUNq8rEBgPzIUYLhxx6wZGG0zjvdc=";
+            "vt100-0.16.2" = "sha256-BjcSXGw2Xc1QTB1uU9a2IsWdpoQBSjGt2dJLkm4t2ZE=";
+            "agent-client-protocol-0.4.7" = "sha256-KL9+U1xbyfPHu7yrTi5KrCu/dLwZdqg/N27tpeFndVE=";
+          };
+        };
+        nativeBuildInputs = [ pkgs.pkg-config ];
+        buildInputs = [
+          pkgs.openssl
+          pkgs.zlib
+        ]
+        ++ pkgs.lib.optionals isLinux [ pkgs.libseccomp ];
+        cargoBuildFlags = [
+          "--bin"
+          "ah-rest-server"
+        ];
+        doCheck = false; # Skip tests for faster builds
+        meta = with pkgs.lib; {
+          description = "Agent Harbor REST API server with multi-tenant support";
+          license = licenses.agpl3Only;
+          mainProgram = "ah-rest-server";
+          platforms = platforms.linux;
+        };
+      };
+
+      # ==========================================================================
+      # M14: Admin Dashboard Backend API
+      # ==========================================================================
+      # Build ah-admin-api binary from the workspace.
+      # This is the Admin Dashboard Backend API for managing tenants, quotas,
+      # API keys, usage statistics, and audit logs in multi-tenant deployments.
+      # ==========================================================================
+      ah-admin-api-binary = pkgs.rustPlatform.buildRustPackage rec {
+        pname = "ah-admin-api";
+        version = "0.1.0";
+        src = rustWorkspaceSource;
+        cargoLock = {
+          lockFile = ../Cargo.lock;
+          outputHashes = {
+            "fuser-0.16.0" = "sha256-bBfrLExanTcggqipyyY70hEyBroa4gW9y9wWTJAe1M4=";
+            "tui-textarea-0.7.0" = "sha256-2FQHtQ35Mgw8tMTUNq8rEBgPzIUYLhxx6wZGG0zjvdc=";
+            "vt100-0.16.2" = "sha256-BjcSXGw2Xc1QTB1uU9a2IsWdpoQBSjGt2dJLkm4t2ZE=";
+            "agent-client-protocol-0.4.7" = "sha256-KL9+U1xbyfPHu7yrTi5KrCu/dLwZdqg/N27tpeFndVE=";
+          };
+        };
+        nativeBuildInputs = [ pkgs.pkg-config ];
+        buildInputs = [
+          pkgs.openssl
+          pkgs.zlib
+        ]
+        ++ pkgs.lib.optionals isLinux [ pkgs.libseccomp ];
+        cargoBuildFlags = [
+          "-p"
+          "ah-admin-api"
+        ];
+        doCheck = false; # Skip tests for faster builds
+        meta = with pkgs.lib; {
+          description = "Agent Harbor Admin Dashboard Backend API for tenant management";
+          license = licenses.agpl3Only;
+          mainProgram = "ah-admin-api";
+          platforms = platforms.linux;
+        };
+      };
+
+      # Musl-based static ah-fs-snapshots-daemon binary
+      # Fully static binary with no external dependencies.
+      ah-fs-snapshots-daemon-musl =
+        let
+          staticPkgs = pkgs.pkgsStatic;
+        in
+        staticPkgs.rustPlatform.buildRustPackage rec {
+          pname = "ah-fs-snapshots-daemon-musl";
+          version = "0.1.0";
+          src = rustWorkspaceSource;
+          cargoLock = {
+            lockFile = ../Cargo.lock;
+            outputHashes = {
+              "fuser-0.16.0" = "sha256-bBfrLExanTcggqipyyY70hEyBroa4gW9y9wWTJAe1M4=";
+              "tui-textarea-0.7.0" = "sha256-2FQHtQ35Mgw8tMTUNq8rEBgPzIUYLhxx6wZGG0zjvdc=";
+              "vt100-0.16.2" = "sha256-BjcSXGw2Xc1QTB1uU9a2IsWdpoQBSjGt2dJLkm4t2ZE=";
+              "agent-client-protocol-0.4.7" = "sha256-KL9+U1xbyfPHu7yrTi5KrCu/dLwZdqg/N27tpeFndVE=";
+            };
+          };
+          cargoBuildFlags = [
+            "-p"
+            "ah-fs-snapshots-daemon"
+          ];
+          doCheck = false;
+
+          # Force static linking
+          CARGO_BUILD_TARGET = "x86_64-unknown-linux-musl";
+          CARGO_BUILD_RUSTFLAGS = "-C target-feature=+crt-static -C link-arg=-static";
+
+          nativeBuildInputs = with staticPkgs; [
+            pkg-config
+          ];
+          buildInputs = with staticPkgs; [
+            libseccomp.dev
+            libseccomp.lib
+          ];
+
+          PKG_CONFIG_ALL_STATIC = "1";
+          LIBSECCOMP_STATIC = "1";
+
+          meta = with pkgs.lib; {
+            description = "Agent Harbor filesystem snapshots daemon (musl static build)";
+            license = licenses.agpl3Only;
+            platforms = [ "x86_64-linux" ];
+          };
+        };
+
+      # Docker image for server deployments and CI pipelines.
+      # Contains the `ah` CLI and `ah-fs-snapshots-daemon` binaries.
+      # Built with `dockerTools.buildImage` which produces a tarball that can
+      # be loaded with `docker load`. The image targets Linux regardless of
+      # the build host. Multi-arch support (amd64/arm64) is provided by the
+      # flake's `systems` list — each system produces its own image tarball.
+      #
+      # Note: sandbox-tools are intentionally excluded because they are
+      # macOS-specific; Docker containers run on Linux.
+      #
+      # See: https://nixos.org/manual/nixpkgs/stable/#sec-pkgs-dockerTools
+      docker-image = pkgs.dockerTools.buildImage {
+        name = "ghcr.io/agent-harbor/agent-harbor";
+        tag = "latest";
+
+        copyToRoot = pkgs.buildEnv {
+          name = "image-root";
+          paths = [
+            ah-binary
+            ah-fs-snapshot-daemon-binary
+            # Provide TLS/SSL certificate authority bundle so that outbound
+            # HTTPS connections (e.g. to cloud APIs) work out of the box.
+            pkgs.cacert
+          ];
+          pathsToLink = [
+            "/bin"
+            "/etc"
+          ];
+        };
+
+        config = {
+          Cmd = [ "/bin/ah" ];
+          ExposedPorts = {
+            "3000/tcp" = { };
+          };
+          Env = [
+            "PATH=/bin"
+            # Standard location for the CA bundle provided by pkgs.cacert
+            "SSL_CERT_FILE=/etc/ssl/certs/ca-bundle.crt"
+          ];
+        };
+      };
+
+      # Docker image for the Admin API server.
+      # Contains the ah-admin-api binary for tenant management, quotas, API keys,
+      # usage statistics, and audit logs in multi-tenant deployments.
+      #
+      # This image is typically deployed alongside the main agent-harbor image
+      # but can run on a separate host (doesn't require Kubernetes autoscaling).
+      #
+      # Build: nix build .#docker-image-admin-api
+      # Load: docker load < result-docker-image-admin-api
+      # Run: docker run -e DATABASE_URL=... -p 3001:3001 ghcr.io/blocksense-network/ah-admin-api
+      docker-image-admin-api = pkgs.dockerTools.buildImage {
+        name = "ghcr.io/blocksense-network/ah-admin-api";
+        tag = "latest";
+
+        copyToRoot = pkgs.buildEnv {
+          name = "admin-api-image-root";
+          paths = [
+            ah-admin-api-binary
+            # Provide TLS/SSL certificate authority bundle for outbound HTTPS
+            pkgs.cacert
+          ];
+          pathsToLink = [
+            "/bin"
+            "/etc"
+          ];
+        };
+
+        config = {
+          Cmd = [ "/bin/ah-admin-api" ];
+          ExposedPorts = {
+            "3001/tcp" = { };
+          };
+          Env = [
+            "PATH=/bin"
+            "SSL_CERT_FILE=/etc/ssl/certs/ca-bundle.crt"
+            # Default bind address (can be overridden via CLI args or env vars)
+            "BIND_ADDRESS=0.0.0.0"
+            "PORT=3001"
+          ];
+        };
+      };
+
     in
     {
       # Expose ah-followerd via legacyPackages so it can be consumed by other modules
@@ -242,17 +914,74 @@
       };
 
       packages = {
+        # Cross-platform binaries (available on Linux and macOS)
         ah = ah-binary;
         ah-fs-snapshot-daemon = ah-fs-snapshot-daemon-binary;
         ah-followerd = ah-followerd-binary;
-        agent-harbor = agent-harbor;
+
+        # Supporting packages (cross-platform)
         sandbox-tools = sandbox-tools;
         pjdfstest = pjdfstest;
         sosumi-docs-downloader = inputs'.sosumi-docs-downloader.packages.sosumi-docs-downloader;
         default = ah-binary;
       }
+      # M13: Linux-only split packages for modular installation
+      # Dependency chain: agent-harbor -> agent-harbor-cli -> agent-harbor-fs -> fuse3
+      # On macOS, Agent Harbor uses FSKit in the app bundle instead of FUSE packages.
+      // lib.optionalAttrs isLinux {
+        agentfs-fuse = agentfs-fuse-binary;
+        agentfs-fuse-portable = agentfs-fuse-portable;
+        ah-portable = ah-portable;
+        ah-fs-snapshots-daemon-portable = ah-fs-snapshots-daemon-portable;
+        agent-harbor-fs = agent-harbor-fs;
+        agent-harbor-cli = agent-harbor-cli;
+        agent-harbor = agent-harbor;
+        docker-image = docker-image;
+        # M18: Admin API Docker image for multi-tenant deployments
+        docker-image-admin-api = docker-image-admin-api;
+        # M16: AI coding agents package for bundling (codex, codex-acp, claude-code-acp)
+        ai-coding-agents = ai-coding-agents;
+        # M17: Portable AI tool binaries for lightweight packaging
+        codex-portable = codex-portable;
+        codex-acp-portable = codex-acp-portable;
+        # claude-code-acp-portable bundles the npm package with a system Node.js wrapper
+        claude-code-acp-portable = claude-code-acp-portable;
+        ai-coding-agents-portable = ai-coding-agents-portable;
+        # Musl static builds - fully static, no glibc dependency
+        agentfs-fuse-musl = agentfs-fuse-musl;
+        ah-musl = ah-musl;
+        # M8: REST API server for production deployments
+        ah-rest-server = ah-rest-server-binary;
+        # M14: Admin Dashboard Backend API for tenant management
+        ah-admin-api = ah-admin-api-binary;
+        ah-fs-snapshots-daemon-musl = ah-fs-snapshots-daemon-musl;
+        # AI coding agents musl builds
+        codex-musl = aiMuslBuilds.codex-musl;
+        codex-acp-musl = aiMuslBuilds.codex-acp-musl;
+      }
       // lib.optionalAttrs (isLinux && yaml-automation-runner != null) {
         yaml-automation-runner = yaml-automation-runner;
       };
+
+      # Re-export bundler functions from flake inputs so that
+      #   nix bundle --bundler .#toDEB .#agent-harbor
+      # uses the versions pinned in flake.lock.
+      #
+      # NixOS/bundlers provides: toDEB, toRPM, toArx, toDockerImage, toAppImage, etc.
+      # ralismark/nix-appimage provides a higher-quality AppImage bundler with
+      # User Namespace support; it is re-exported as "toAppImageNS".
+      #
+      # These bundlers only produce Linux artifacts; gating with isLinux avoids
+      # evaluation errors on macOS.
+      # See: https://github.com/NixOS/bundlers
+      # See: https://github.com/ralismark/nix-appimage
+      bundlers = lib.optionalAttrs isLinux (
+        # All bundlers from NixOS/bundlers (toDEB, toRPM, toArx, etc.)
+        (inputs'.bundlers.bundlers or { })
+        // lib.optionalAttrs ((inputs'.nix-appimage.bundlers or { }) ? default) {
+          # ralismark/nix-appimage bundler (User Namespace based)
+          toAppImageNS = inputs'.nix-appimage.bundlers.default;
+        }
+      );
     };
 }

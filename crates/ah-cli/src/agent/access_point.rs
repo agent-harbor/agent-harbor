@@ -11,8 +11,6 @@
 //! Usage example:
 //! `ah agent access-point --acp-uds /tmp/ah-acp.sock --acp-standard-agents false --acp-agent-cmd "mock-agent --scenario /tmp/foo.yaml"`
 
-#![cfg(unix)]
-
 use ah_acp_bridge::parsing::is_terminal_create;
 use ah_acp_bridge::{default_uds_path, ensure_uds_parent};
 use ah_agents::agent_init::{AgentInitConfig, spawn_and_initialize};

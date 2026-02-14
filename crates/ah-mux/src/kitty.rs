@@ -952,9 +952,10 @@ impl TestMultiplexer for KittyMultiplexer {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(windows)))]
 mod tests {
     use super::*;
+    use ci_skip_tracker::skip_void;
     use std::path::Path;
     use std::sync::Mutex;
     use std::thread;
@@ -1127,7 +1128,7 @@ mod tests {
     }
 
     /// Stop the test Kitty instance
-    #[cfg(test)]
+    #[cfg(all(test, not(windows)))]
     fn stop_test_kitty() {
         let mut kitty_guard = TEST_KITTY.lock().unwrap();
         if let Some(mut child) = kitty_guard.take() {
@@ -1151,6 +1152,10 @@ mod tests {
         // Set up a test environment with proper kitty configuration
         let test_config = "# Test kitty configuration\nallow_remote_control yes\nenabled_layouts splits\nlisten_on unix:/tmp/kitty-ah.sock\n";
         let _guard = setup_test_home_with_config(test_config);
+
+        if !KittyMultiplexer::default().is_available() {
+            skip_void!("kitty binary not available");
+        }
 
         {
             let kitty = KittyMultiplexer::new().unwrap();
@@ -1189,6 +1194,9 @@ mod tests {
 
         match result {
             Err(MuxError::ConfigurationError(error_msg)) => {
+                if error_msg.contains("not installed") {
+                    skip_void!("kitty binary not available");
+                }
                 // The error message should contain all the configuration issues
                 assert!(
                     error_msg.contains("Remote control"),
@@ -1268,6 +1276,9 @@ mod tests {
 
         match result {
             Err(MuxError::ConfigurationError(error_msg)) => {
+                if error_msg.contains("not installed") {
+                    skip_void!("kitty binary not available");
+                }
                 // Should mention all missing configuration items
                 assert!(
                     error_msg.contains("Remote control") || error_msg.contains("not installed"),

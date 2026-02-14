@@ -29,6 +29,9 @@ const JsonRpcErrorCode = {
   SessionNotFound: -32000,
   SessionError: -32001,
   InvalidProvider: -32002,
+  AuthenticationFailed: -32003,
+  ResearchTimeout: -32004,
+  StreamingError: -32005,
 } as const;
 
 type JsonRpcErrorCodeValue = (typeof JsonRpcErrorCode)[keyof typeof JsonRpcErrorCode];
@@ -103,6 +106,32 @@ interface SessionStatus {
   error?: string;
   provider: ProviderType;
   visible: boolean;
+}
+
+/**
+ * Request parameters for submitting a research brief.
+ */
+interface SubmitResearchBriefRequest {
+  provider: ProviderType;
+  profilePath: string;
+  researchBrief: string;
+  options?: {
+    timeout?: number;
+    stream?: boolean;
+    model?: string;
+    width?: number;
+    height?: number;
+  };
+}
+
+/**
+ * Response from submitResearchBrief.
+ */
+interface SubmitResearchBriefResponse {
+  sessionId: string;
+  content: string;
+  model?: string;
+  durationMs?: number;
 }
 
 // ============================================================================
@@ -366,6 +395,9 @@ test.describe('JsonRpcErrorCode values', () => {
     expect(JsonRpcErrorCode.SessionNotFound).toBe(-32000);
     expect(JsonRpcErrorCode.SessionError).toBe(-32001);
     expect(JsonRpcErrorCode.InvalidProvider).toBe(-32002);
+    expect(JsonRpcErrorCode.AuthenticationFailed).toBe(-32003);
+    expect(JsonRpcErrorCode.ResearchTimeout).toBe(-32004);
+    expect(JsonRpcErrorCode.StreamingError).toBe(-32005);
   });
 });
 
@@ -559,6 +591,7 @@ test.describe('RPC method names', () => {
       'hideSession',
       'listSessions',
       'shutdown',
+      'submitResearchBrief',
     ];
 
     // Verify they are all strings
@@ -947,5 +980,506 @@ test.describe('UUID format', () => {
     expect('not-a-uuid').not.toMatch(uuidRegex);
     expect('550e8400-e29b-41d4-a716').not.toMatch(uuidRegex);
     expect('550e8400e29b41d4a716446655440000').not.toMatch(uuidRegex);
+  });
+});
+
+// ============================================================================
+// SubmitResearchBrief Request Validation Tests
+// ============================================================================
+
+test.describe('SubmitResearchBriefRequest validation', () => {
+  test('should have required fields', () => {
+    const validRequest: SubmitResearchBriefRequest = {
+      provider: 'chatgpt',
+      profilePath: '/tmp/test-profile',
+      researchBrief: 'What is the capital of France?',
+    };
+
+    expect(validRequest.provider).toBe('chatgpt');
+    expect(validRequest.profilePath).toBe('/tmp/test-profile');
+    expect(validRequest.researchBrief).toBe('What is the capital of France?');
+  });
+
+  test('should accept all valid providers', () => {
+    const providers: ProviderType[] = ['chatgpt', 'claude', 'gemini', 'grok'];
+
+    for (const provider of providers) {
+      const request: SubmitResearchBriefRequest = {
+        provider,
+        profilePath: '/tmp/profile',
+        researchBrief: 'Test question',
+      };
+      expect(request.provider).toBe(provider);
+    }
+  });
+
+  test('should accept optional options', () => {
+    const requestWithOptions: SubmitResearchBriefRequest = {
+      provider: 'claude',
+      profilePath: '/tmp/claude-profile',
+      researchBrief: 'Explain quantum computing',
+      options: {
+        timeout: 600,
+        stream: true,
+        model: 'sonnet',
+        width: 1920,
+        height: 1080,
+      },
+    };
+
+    expect(requestWithOptions.options?.timeout).toBe(600);
+    expect(requestWithOptions.options?.stream).toBe(true);
+    expect(requestWithOptions.options?.model).toBe('sonnet');
+    expect(requestWithOptions.options?.width).toBe(1920);
+    expect(requestWithOptions.options?.height).toBe(1080);
+  });
+
+  test('should allow partial options', () => {
+    const requestWithPartialOptions: SubmitResearchBriefRequest = {
+      provider: 'gemini',
+      profilePath: '/tmp/gemini-profile',
+      researchBrief: 'Summarize recent news',
+      options: {
+        timeout: 120,
+      },
+    };
+
+    expect(requestWithPartialOptions.options?.timeout).toBe(120);
+    expect(requestWithPartialOptions.options?.stream).toBeUndefined();
+    expect(requestWithPartialOptions.options?.model).toBeUndefined();
+  });
+
+  test('should allow streaming to be disabled', () => {
+    const requestNoStream: SubmitResearchBriefRequest = {
+      provider: 'grok',
+      profilePath: '/tmp/grok-profile',
+      researchBrief: 'Analyze this data',
+      options: {
+        stream: false,
+      },
+    };
+
+    expect(requestNoStream.options?.stream).toBe(false);
+  });
+});
+
+test.describe('SubmitResearchBriefRequest parameter validation', () => {
+  /**
+   * Validate SubmitResearchBriefRequest parameters.
+   */
+  function validateSubmitResearchBriefRequest(params: unknown): SubmitResearchBriefRequest | null {
+    if (typeof params !== 'object' || params === null) {
+      return null;
+    }
+
+    const obj = params as Record<string, unknown>;
+
+    if (typeof obj.provider !== 'string') {
+      return null;
+    }
+
+    if (typeof obj.profilePath !== 'string') {
+      return null;
+    }
+
+    if (typeof obj.researchBrief !== 'string') {
+      return null;
+    }
+
+    if (obj.researchBrief.trim() === '') {
+      return null;
+    }
+
+    // Validate provider is a known type that supports research brief
+    const validProviders = ['chatgpt', 'claude', 'gemini', 'grok'];
+    if (!validProviders.includes(obj.provider)) {
+      return null;
+    }
+
+    // Validate options if present
+    if (obj.options !== undefined) {
+      if (typeof obj.options !== 'object' || obj.options === null) {
+        return null;
+      }
+
+      const options = obj.options as Record<string, unknown>;
+
+      if (options.timeout !== undefined && typeof options.timeout !== 'number') {
+        return null;
+      }
+
+      if (options.timeout !== undefined && options.timeout <= 0) {
+        return null;
+      }
+
+      if (options.stream !== undefined && typeof options.stream !== 'boolean') {
+        return null;
+      }
+
+      if (options.model !== undefined && typeof options.model !== 'string') {
+        return null;
+      }
+
+      if (options.width !== undefined && typeof options.width !== 'number') {
+        return null;
+      }
+
+      if (options.height !== undefined && typeof options.height !== 'number') {
+        return null;
+      }
+    }
+
+    return {
+      provider: obj.provider as ProviderType,
+      profilePath: obj.profilePath,
+      researchBrief: obj.researchBrief,
+      options: obj.options as SubmitResearchBriefRequest['options'],
+    };
+  }
+
+  test('should validate valid request', () => {
+    const result = validateSubmitResearchBriefRequest({
+      provider: 'chatgpt',
+      profilePath: '/tmp/profile',
+      researchBrief: 'What is AI?',
+    });
+
+    expect(result).not.toBeNull();
+    expect(result?.provider).toBe('chatgpt');
+    expect(result?.researchBrief).toBe('What is AI?');
+  });
+
+  test('should reject null params', () => {
+    expect(validateSubmitResearchBriefRequest(null)).toBeNull();
+  });
+
+  test('should reject missing provider', () => {
+    expect(
+      validateSubmitResearchBriefRequest({
+        profilePath: '/tmp/profile',
+        researchBrief: 'Test',
+      }),
+    ).toBeNull();
+  });
+
+  test('should reject missing profilePath', () => {
+    expect(
+      validateSubmitResearchBriefRequest({
+        provider: 'chatgpt',
+        researchBrief: 'Test',
+      }),
+    ).toBeNull();
+  });
+
+  test('should reject missing researchBrief', () => {
+    expect(
+      validateSubmitResearchBriefRequest({
+        provider: 'chatgpt',
+        profilePath: '/tmp/profile',
+      }),
+    ).toBeNull();
+  });
+
+  test('should reject empty researchBrief', () => {
+    expect(
+      validateSubmitResearchBriefRequest({
+        provider: 'chatgpt',
+        profilePath: '/tmp/profile',
+        researchBrief: '',
+      }),
+    ).toBeNull();
+
+    expect(
+      validateSubmitResearchBriefRequest({
+        provider: 'chatgpt',
+        profilePath: '/tmp/profile',
+        researchBrief: '   ',
+      }),
+    ).toBeNull();
+  });
+
+  test('should reject invalid provider', () => {
+    expect(
+      validateSubmitResearchBriefRequest({
+        provider: 'invalid-provider',
+        profilePath: '/tmp/profile',
+        researchBrief: 'Test',
+      }),
+    ).toBeNull();
+  });
+
+  test('should reject unsupported providers for research brief', () => {
+    // copilot, cursor, and jules don't have adapters implemented
+    expect(
+      validateSubmitResearchBriefRequest({
+        provider: 'copilot',
+        profilePath: '/tmp/profile',
+        researchBrief: 'Test',
+      }),
+    ).toBeNull();
+  });
+
+  test('should reject invalid timeout', () => {
+    expect(
+      validateSubmitResearchBriefRequest({
+        provider: 'chatgpt',
+        profilePath: '/tmp/profile',
+        researchBrief: 'Test',
+        options: { timeout: 'invalid' },
+      }),
+    ).toBeNull();
+
+    expect(
+      validateSubmitResearchBriefRequest({
+        provider: 'chatgpt',
+        profilePath: '/tmp/profile',
+        researchBrief: 'Test',
+        options: { timeout: -1 },
+      }),
+    ).toBeNull();
+
+    expect(
+      validateSubmitResearchBriefRequest({
+        provider: 'chatgpt',
+        profilePath: '/tmp/profile',
+        researchBrief: 'Test',
+        options: { timeout: 0 },
+      }),
+    ).toBeNull();
+  });
+
+  test('should reject invalid stream option', () => {
+    expect(
+      validateSubmitResearchBriefRequest({
+        provider: 'chatgpt',
+        profilePath: '/tmp/profile',
+        researchBrief: 'Test',
+        options: { stream: 'yes' },
+      }),
+    ).toBeNull();
+  });
+
+  test('should accept valid options', () => {
+    const result = validateSubmitResearchBriefRequest({
+      provider: 'claude',
+      profilePath: '/tmp/profile',
+      researchBrief: 'Complex research question',
+      options: {
+        timeout: 600,
+        stream: false,
+        model: 'opus',
+        width: 1920,
+        height: 1080,
+      },
+    });
+
+    expect(result).not.toBeNull();
+    expect(result?.options?.timeout).toBe(600);
+    expect(result?.options?.stream).toBe(false);
+    expect(result?.options?.model).toBe('opus');
+  });
+});
+
+// ============================================================================
+// SubmitResearchBrief Response Format Tests
+// ============================================================================
+
+test.describe('SubmitResearchBriefResponse format', () => {
+  test('should have correct structure for success response', () => {
+    const successResponse: JsonRpcSuccessResponse = {
+      jsonrpc: '2.0',
+      result: {
+        sessionId: 'abc123-def456-ghi789',
+        content: 'The capital of France is Paris.',
+        model: 'gpt-4',
+        durationMs: 2500,
+      } satisfies SubmitResearchBriefResponse,
+      id: 1,
+    };
+
+    expect(successResponse.result).toHaveProperty('sessionId');
+    expect(successResponse.result).toHaveProperty('content');
+    const result = successResponse.result as SubmitResearchBriefResponse;
+    expect(result.content).toBe('The capital of France is Paris.');
+    expect(result.model).toBe('gpt-4');
+    expect(result.durationMs).toBe(2500);
+  });
+
+  test('should allow optional fields to be undefined', () => {
+    const response: SubmitResearchBriefResponse = {
+      sessionId: 'abc123',
+      content: 'Response content',
+    };
+
+    expect(response.model).toBeUndefined();
+    expect(response.durationMs).toBeUndefined();
+  });
+});
+
+// ============================================================================
+// Research Brief Notification Format Tests
+// ============================================================================
+
+test.describe('Research brief notification format', () => {
+  test('should have correct structure for researchBriefStarting notification', () => {
+    const notification = {
+      jsonrpc: '2.0' as const,
+      method: 'researchBriefStarting',
+      params: {
+        sessionId: 'abc123',
+        provider: 'chatgpt',
+      },
+    };
+
+    expect(notification.method).toBe('researchBriefStarting');
+    expect(notification.params.sessionId).toBe('abc123');
+    expect(notification.params.provider).toBe('chatgpt');
+  });
+
+  test('should have correct structure for researchBriefAuthenticated notification', () => {
+    const notification = {
+      jsonrpc: '2.0' as const,
+      method: 'researchBriefAuthenticated',
+      params: {
+        sessionId: 'abc123',
+        provider: 'claude',
+        username: 'user@example.com',
+      },
+    };
+
+    expect(notification.method).toBe('researchBriefAuthenticated');
+    expect(notification.params.username).toBe('user@example.com');
+  });
+
+  test('should have correct structure for researchBriefEvent notification', () => {
+    const notification = {
+      jsonrpc: '2.0' as const,
+      method: 'researchBriefEvent',
+      params: {
+        sessionId: 'abc123',
+        event: {
+          event: 'text_delta',
+          content: 'The answer is...',
+        },
+      },
+    };
+
+    expect(notification.method).toBe('researchBriefEvent');
+    expect(notification.params.event.event).toBe('text_delta');
+    expect(notification.params.event.content).toBe('The answer is...');
+  });
+
+  test('should have correct structure for researchBriefCompleted notification', () => {
+    const notification = {
+      jsonrpc: '2.0' as const,
+      method: 'researchBriefCompleted',
+      params: {
+        sessionId: 'abc123',
+        durationMs: 5000,
+      },
+    };
+
+    expect(notification.method).toBe('researchBriefCompleted');
+    expect(notification.params.durationMs).toBe(5000);
+  });
+
+  test('should have correct structure for researchBriefError notification', () => {
+    const notification = {
+      jsonrpc: '2.0' as const,
+      method: 'researchBriefError',
+      params: {
+        sessionId: 'abc123',
+        error: 'Connection timeout',
+        code: JsonRpcErrorCode.SessionError,
+      },
+    };
+
+    expect(notification.method).toBe('researchBriefError');
+    expect(notification.params.error).toBe('Connection timeout');
+    expect(notification.params.code).toBe(-32001);
+  });
+
+  test('should have correct structure for researchBriefTimeout notification', () => {
+    const notification = {
+      jsonrpc: '2.0' as const,
+      method: 'researchBriefTimeout',
+      params: {
+        sessionId: 'abc123',
+      },
+    };
+
+    expect(notification.method).toBe('researchBriefTimeout');
+    expect(notification.params.sessionId).toBe('abc123');
+  });
+});
+
+// ============================================================================
+// Research Brief Error Response Tests
+// ============================================================================
+
+test.describe('Research brief error responses', () => {
+  test('should have correct structure for authentication failure', () => {
+    const errorResponse: JsonRpcErrorResponse = {
+      jsonrpc: '2.0',
+      error: {
+        code: JsonRpcErrorCode.AuthenticationFailed,
+        message: 'Not authenticated with claude. Please login first.',
+        data: {
+          provider: 'claude',
+          loginStatus: { status: 'not_authenticated' },
+        },
+      },
+      id: 1,
+    };
+
+    expect(errorResponse.error.code).toBe(-32003);
+    expect(errorResponse.error.message).toContain('Not authenticated');
+    expect((errorResponse.error.data as { provider: string }).provider).toBe('claude');
+  });
+
+  test('should have correct structure for research timeout', () => {
+    const errorResponse: JsonRpcErrorResponse = {
+      jsonrpc: '2.0',
+      error: {
+        code: JsonRpcErrorCode.ResearchTimeout,
+        message: 'Research brief timed out',
+      },
+      id: 1,
+    };
+
+    expect(errorResponse.error.code).toBe(-32004);
+    expect(errorResponse.error.message).toContain('timed out');
+  });
+
+  test('should have correct structure for streaming error', () => {
+    const errorResponse: JsonRpcErrorResponse = {
+      jsonrpc: '2.0',
+      error: {
+        code: JsonRpcErrorCode.StreamingError,
+        message: 'Streaming failed: Connection reset',
+        data: {
+          errorCode: 'connection_reset',
+          recoverable: true,
+        },
+      },
+      id: 1,
+    };
+
+    expect(errorResponse.error.code).toBe(-32005);
+    expect((errorResponse.error.data as { recoverable: boolean }).recoverable).toBe(true);
+  });
+
+  test('should have correct structure for invalid provider error', () => {
+    const errorResponse: JsonRpcErrorResponse = {
+      jsonrpc: '2.0',
+      error: {
+        code: JsonRpcErrorCode.InvalidProvider,
+        message: 'Adapter not available for provider: copilot',
+      },
+      id: 1,
+    };
+
+    expect(errorResponse.error.code).toBe(-32002);
+    expect(errorResponse.error.message).toContain('Adapter not available');
   });
 });

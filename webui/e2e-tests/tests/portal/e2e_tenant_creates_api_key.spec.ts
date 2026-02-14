@@ -1,0 +1,236 @@
+/**
+ * Copyright 2025 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ */
+
+/**
+ * E2E Test: Tenant Creates API Key
+ *
+ * Tests the complete flow of a tenant user creating a new API key:
+ * 1. Navigate to portal dashboard
+ * 2. Go to API keys page
+ * 3. Click "Create Key" button
+ * 4. Fill in key details
+ * 5. Submit the form
+ * 6. Verify key is created and displayed once
+ * 7. Verify key appears in the list after dismissing
+ */
+
+import { test, expect, Page } from '@playwright/test';
+
+// These tests require the Portal API backend to be running.
+// Skip until the backend is integrated.
+test.describe('Tenant Creates API Key', () => {
+  // Use serial mode to avoid test interference
+  test.describe.configure({ mode: 'serial' });
+
+  // Increase timeout for portal UI tests
+  test.setTimeout(60000);
+
+  /**
+   * Helper to navigate to portal dashboard.
+   */
+  async function navigateToPortal(page: Page) {
+    await page.goto('/portal');
+    await page.waitForLoadState('networkidle');
+  }
+
+  /**
+   * Helper to wait for loading indicators to disappear.
+   */
+  async function _waitForLoading(page: Page) {
+    await page.waitForFunction(
+      () => {
+        const spinners = document.querySelectorAll('[class*="animate-spin"]');
+        return spinners.length === 0;
+      },
+      { timeout: 10000 },
+    );
+  }
+
+  test('should display portal dashboard', async ({ page }) => {
+    await navigateToPortal(page);
+
+    // Verify portal dashboard elements are visible
+    await expect(page.locator('text=Dashboard')).toBeVisible();
+    await expect(page.locator('text=Welcome to your Agent Harbor tenant portal')).toBeVisible();
+  });
+
+  test('should navigate to API keys page', async ({ page }) => {
+    await navigateToPortal(page);
+
+    // Click on API Keys in the sidebar
+    await page.click('a[href="/portal/api-keys"]');
+    await page.waitForURL('/portal/api-keys');
+
+    // Verify API keys page is displayed
+    await expect(page.locator('h1:has-text("API Keys")')).toBeVisible();
+    await expect(page.locator('text=Manage your API keys for programmatic access')).toBeVisible();
+  });
+
+  test('should show create key button', async ({ page }) => {
+    await page.goto('/portal/api-keys');
+    await page.waitForLoadState('networkidle');
+
+    // Verify create button is visible
+    await expect(page.locator('button:has-text("Create Key")')).toBeVisible();
+  });
+
+  test('should open create key modal', async ({ page }) => {
+    await page.goto('/portal/api-keys');
+    await page.waitForLoadState('networkidle');
+
+    // Click create button
+    await page.click('button:has-text("Create Key")');
+
+    // Verify modal is displayed
+    await expect(page.locator('h3:has-text("Create New API Key")')).toBeVisible();
+    await expect(page.locator('input[placeholder="e.g., Production API"]')).toBeVisible();
+    await expect(page.locator('input[type="datetime-local"]')).toBeVisible();
+  });
+
+  test('should cancel create key modal', async ({ page }) => {
+    await page.goto('/portal/api-keys');
+    await page.waitForLoadState('networkidle');
+
+    // Open modal
+    await page.click('button:has-text("Create Key")');
+    await expect(page.locator('h3:has-text("Create New API Key")')).toBeVisible();
+
+    // Click cancel
+    await page.click('button:has-text("Cancel")');
+
+    // Verify modal is closed
+    await expect(page.locator('h3:has-text("Create New API Key")')).not.toBeVisible();
+  });
+
+  test('should fill in key description', async ({ page }) => {
+    await page.goto('/portal/api-keys');
+    await page.waitForLoadState('networkidle');
+
+    // Open modal
+    await page.click('button:has-text("Create Key")');
+
+    // Fill in description
+    const descriptionInput = page.locator('input[placeholder="e.g., Production API"]');
+    await descriptionInput.fill('My Test API Key');
+
+    // Verify input value
+    await expect(descriptionInput).toHaveValue('My Test API Key');
+  });
+
+  test.skip('should create API key successfully', async ({ page }) => {
+    // Skip until backend is integrated
+    await page.goto('/portal/api-keys');
+    await page.waitForLoadState('networkidle');
+
+    // Open modal
+    await page.click('button:has-text("Create Key")');
+
+    // Fill in description
+    await page.fill('input[placeholder="e.g., Production API"]', 'Test Key for E2E');
+
+    // Submit the form
+    await page.click('button:has-text("Create Key"):not([type="button"])');
+
+    // Wait for success modal
+    await expect(page.locator('h3:has-text("API Key Created")')).toBeVisible({ timeout: 10000 });
+
+    // Verify key is displayed
+    await expect(page.locator('text=Copy this key now')).toBeVisible();
+
+    // Verify copy button is present
+    await expect(page.locator('button:has-text("Copy")')).toBeVisible();
+  });
+
+  test.skip('should copy API key to clipboard', async ({ page }) => {
+    // Skip until backend is integrated
+    await page.goto('/portal/api-keys');
+    await page.waitForLoadState('networkidle');
+
+    // Open modal and create key
+    await page.click('button:has-text("Create Key")');
+    await page.fill('input[placeholder="e.g., Production API"]', 'Clipboard Test');
+    await page.click('button:has-text("Create Key"):not([type="button"])');
+
+    // Wait for success modal
+    await expect(page.locator('h3:has-text("API Key Created")')).toBeVisible({ timeout: 10000 });
+
+    // Click copy button
+    await page.click('button:has-text("Copy")');
+
+    // Verify copied state
+    await expect(page.locator('button:has-text("Copied!")')).toBeVisible();
+  });
+
+  test.skip('should show warning when dismissing without copying', async ({ page }) => {
+    // Skip until backend is integrated
+    await page.goto('/portal/api-keys');
+    await page.waitForLoadState('networkidle');
+
+    // Create a key
+    await page.click('button:has-text("Create Key")');
+    await page.fill('input[placeholder="e.g., Production API"]', 'Dismiss Test');
+    await page.click('button:has-text("Create Key"):not([type="button"])');
+
+    // Wait for success modal
+    await expect(page.locator('h3:has-text("API Key Created")')).toBeVisible({ timeout: 10000 });
+
+    // Try to dismiss without copying - should show confirm dialog
+    page.on('dialog', dialog => dialog.dismiss());
+    await page.click('button:has-text("Close Anyway")');
+
+    // Modal should still be visible after dismissing the confirm
+    await expect(page.locator('h3:has-text("API Key Created")')).toBeVisible();
+  });
+
+  test.skip('should show key in list after creation', async ({ page }) => {
+    // Skip until backend is integrated
+    await page.goto('/portal/api-keys');
+    await page.waitForLoadState('networkidle');
+
+    const uniqueDesc = `Test Key ${Date.now()}`;
+
+    // Create a key
+    await page.click('button:has-text("Create Key")');
+    await page.fill('input[placeholder="e.g., Production API"]', uniqueDesc);
+    await page.click('button:has-text("Create Key"):not([type="button"])');
+
+    // Wait for success modal and copy
+    await expect(page.locator('h3:has-text("API Key Created")')).toBeVisible({ timeout: 10000 });
+    await page.click('button:has-text("Copy")');
+    await page.click('button:has-text("Done")');
+
+    // Wait for modal to close and list to refresh
+    await expect(page.locator('h3:has-text("API Key Created")')).not.toBeVisible();
+
+    // Verify key appears in the table
+    await expect(page.locator(`text=${uniqueDesc}`)).toBeVisible();
+    await expect(page.locator('text=Active').first()).toBeVisible();
+  });
+
+  test('portal layout should be responsive', async ({ page }) => {
+    await page.goto('/portal');
+    await page.waitForLoadState('networkidle');
+
+    // Test desktop layout
+    await page.setViewportSize({ width: 1200, height: 800 });
+    await expect(page.locator('aside')).toBeVisible();
+
+    // Test mobile layout - sidebar should be hidden
+    await page.setViewportSize({ width: 375, height: 667 });
+    await expect(page.locator('aside')).toBeHidden();
+
+    // Mobile header should be visible
+    await expect(page.locator('header')).toBeVisible();
+  });
+
+  test('should display teal color scheme distinct from admin', async ({ page }) => {
+    await page.goto('/portal');
+    await page.waitForLoadState('networkidle');
+
+    // Portal uses teal colors - verify the logo icon has teal class
+    const logoIcon = page.locator('aside svg.text-teal-600').first();
+    await expect(logoIcon).toBeVisible();
+  });
+});

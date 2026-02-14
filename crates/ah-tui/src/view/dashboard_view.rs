@@ -241,8 +241,8 @@ pub fn render(
     let tasks_area = main_layout[1];
     render_tasks_grid(frame, tasks_area, view_model, cache, hit_registry, theme);
 
-    // Render footer
-    if footer_y < size.height {
+    // Render footer (only when no modal is open)
+    if footer_y < size.height && view_model.modal_state == crate::view_model::ModalState::None {
         let footer_area = Rect {
             x: 0,
             y: footer_y,
@@ -1228,6 +1228,20 @@ fn render_compact_task_card(
                                 AgentActivityRow::ToolUse { tool_name, .. } => {
                                     format!("🔧 {}", tool_name)
                                 }
+                                AgentActivityRow::Plan {
+                                    entries, is_update, ..
+                                } => {
+                                    let done = entries
+                                        .iter()
+                                        .filter(|e| {
+                                            e.status
+                                                == crate::view_model::task_execution::PlanStatusVM::Completed
+                                        })
+                                        .count();
+                                    let total = entries.len();
+                                    let verb = if *is_update { "Updated" } else { "Plan" };
+                                    format!("📋 {} ({}/{})", verb, done, total)
+                                }
                             };
                             lines.push((line, Style::default().fg(theme.text)));
                         }
@@ -1772,7 +1786,8 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, view_model: &ViewModel, them
             crate::settings::KeyboardOperation::MoveToNextLine
             | crate::settings::KeyboardOperation::MoveToPreviousLine => theme.text_style(),
             crate::settings::KeyboardOperation::IndentOrComplete
-            | crate::settings::KeyboardOperation::OpenNewLine => theme.success_style(),
+            | crate::settings::KeyboardOperation::OpenNewLine
+            | crate::settings::KeyboardOperation::ActivateCurrentItem => theme.success_style(),
             crate::settings::KeyboardOperation::DeleteCharacterBackward
             | crate::settings::KeyboardOperation::DeleteToBeginningOfLine => theme.error_style(),
             _ => theme.warning_style(),

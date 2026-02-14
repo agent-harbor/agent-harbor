@@ -37,8 +37,12 @@ impl<C: RestApiClient> super::RepositoriesEnumerator for RemoteRepositoriesEnume
                 .map(|repo| Repository {
                     id: repo.id,
                     name: repo.display_name,
+                    // Remote repositories use the URL as the path since they don't have a local path
+                    path: repo.remote_url.to_string(),
                     url: repo.remote_url.to_string(),
                     default_branch: repo.default_branch,
+                    // Remote repositories don't track local access times
+                    last_accessed: 0,
                 })
                 .collect(),
             Err(e) => {

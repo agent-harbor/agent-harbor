@@ -495,7 +495,8 @@ pub unsafe fn setup_controlling_terminal(slave_fd: RawFd) -> io::Result<()> {
 
     // Set the slave as the controlling terminal
     // TIOCSCTTY with arg 0 means "don't steal if already owned"
-    if libc::ioctl(slave_fd, libc::TIOCSCTTY as libc::c_ulong, 0) == -1 {
+    // Note: We use `as _` because ioctl request type differs between glibc and musl
+    if libc::ioctl(slave_fd, libc::TIOCSCTTY as _, 0) == -1 {
         return Err(io::Error::last_os_error());
     }
 
@@ -601,16 +602,17 @@ pub fn send_fds<S: AsRawFd>(socket: &S, fds: &[RawFd], data: &[u8]) -> io::Resul
     };
 
     // Set up the message header
-    // Note: msg_controllen type varies by platform (u32 on macOS, usize on Linux)
-    let mut msg = libc::msghdr {
-        msg_name: std::ptr::null_mut(),
-        msg_namelen: 0,
-        msg_iov: &mut iov,
-        msg_iovlen: 1,
-        msg_control: cmsg_buf.as_mut_ptr() as *mut libc::c_void,
-        msg_controllen: cmsg_space as _,
-        msg_flags: 0,
-    };
+    // Note: We use mem::zeroed() because musl's msghdr has private padding fields
+    // that cannot be set with struct literal syntax.
+    // msg_controllen type varies by platform (u32 on macOS/musl, usize on glibc)
+    let mut msg: libc::msghdr = unsafe { mem::zeroed() };
+    msg.msg_name = std::ptr::null_mut();
+    msg.msg_namelen = 0;
+    msg.msg_iov = &mut iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = cmsg_buf.as_mut_ptr() as *mut libc::c_void;
+    msg.msg_controllen = cmsg_space as _;
+    msg.msg_flags = 0;
 
     // Fill in the control message header
     // SAFETY: We've allocated enough space and properly initialized the buffer
@@ -716,16 +718,17 @@ pub fn recv_fds<S: AsRawFd>(
     };
 
     // Set up the message header
-    // Note: msg_controllen type varies by platform (u32 on macOS, usize on Linux)
-    let mut msg = libc::msghdr {
-        msg_name: std::ptr::null_mut(),
-        msg_namelen: 0,
-        msg_iov: &mut iov,
-        msg_iovlen: 1,
-        msg_control: cmsg_buf.as_mut_ptr() as *mut libc::c_void,
-        msg_controllen: cmsg_space as _,
-        msg_flags: 0,
-    };
+    // Note: We use mem::zeroed() because musl's msghdr has private padding fields
+    // that cannot be set with struct literal syntax.
+    // msg_controllen type varies by platform (u32 on macOS/musl, usize on glibc)
+    let mut msg: libc::msghdr = unsafe { mem::zeroed() };
+    msg.msg_name = std::ptr::null_mut();
+    msg.msg_namelen = 0;
+    msg.msg_iov = &mut iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = cmsg_buf.as_mut_ptr() as *mut libc::c_void;
+    msg.msg_controllen = cmsg_space as _;
+    msg.msg_flags = 0;
 
     // Receive the message
     let sock_fd = socket.as_raw_fd();

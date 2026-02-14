@@ -1,0 +1,1147 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Release Pipeline
+#
+# Triggered on version tags (v*). Builds and publishes:
+# - Linux: .deb, .rpm, AppImage packages via Nix bundlers
+# - Linux: Portable binaries tarball (ah, agentfs-fuse, ah-fs-snapshots-daemon)
+# - Linux: Docker image via Nix dockerTools
+# - macOS: AgentHarbor.app signed with Developer ID, notarized, packaged as DMG
+#
+# All artifacts are uploaded to GitHub Releases.
+#
+# Prerequisites (GitHub Secrets):
+#   CACHIX_AUTH_TOKEN              - Nix binary cache authentication
+#
+# macOS Code Signing Secrets:
+#   PROD_MACOS_CERTIFICATE         - Base64-encoded Developer ID Application .p12 file
+#                                    containing both the certificate and its private key.
+#                                    Export from Keychain Access, re-encode with modern encryption:
+#                                      openssl pkcs12 -in orig.p12 -out temp.pem -nodes -legacy
+#                                      openssl pkcs12 -in temp.pem -export -out modern.p12 -aes256
+#                                      base64 -i modern.p12 | pbcopy
+#   PROD_MACOS_CERTIFICATE_PWD     - Password for the .p12 file
+#   PROD_MACOS_SIGNING_IDENTITY    - Full signing identity string for codesign.
+#                                    Format: "Developer ID Application: Company Name (TEAMID)"
+#                                    Example: "Developer ID Application: Schelling Point Labs Inc (22N368X833)"
+#                                    This MUST match the certificate's common name exactly.
+#   APPLE_TEAM_ID                  - Apple Developer Team ID (e.g., "22N368X833")
+#
+# Notarization Secrets (App Store Connect API key):
+#   NOTARY_API_KEY                 - Base64-encoded App Store Connect API key (.p8 file)
+#                                    Create at: https://appstoreconnect.apple.com/access/integrations/api
+#   NOTARY_API_KEY_ID              - API key ID shown in App Store Connect
+#   NOTARY_API_ISSUER_ID           - API issuer ID shown in App Store Connect
+#
+# Provisioning Profile Secrets:
+#   PROVISION_PROFILE_APP          - Base64-encoded host app Developer ID provisioning profile
+#                                    Must include com.apple.developer.system-extension.install entitlement
+#   PROVISION_PROFILE_EXTENSION    - Base64-encoded FSKit extension Developer ID provisioning profile
+#                                    Must include com.apple.developer.fskit.fsmodule entitlement
+#
+# Linux Package Repository Secrets (M3):
+#   GPG_SIGNING_KEY                - Base64-encoded GPG private key for package signing
+#   GPG_KEY_ID                     - GPG key fingerprint (40 hex characters)
+#   GPG_PASSPHRASE                 - GPG key passphrase (optional, if key requires it)
+#   CLOUDFLARE_ACCOUNT_ID          - Cloudflare account ID for R2 access
+#   CLOUDFLARE_R2_ACCESS_KEY       - R2 API access key ID
+#   CLOUDFLARE_R2_SECRET_KEY       - R2 API secret access key
+#
+# See docs/contributors/how-to-set-up-production-code-signing.md for setup guide.
+
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Dry run (build artifacts but do not publish)'
+        type: boolean
+        default: true
+
+# Only one release pipeline should run at a time for a given tag.
+# Do not cancel in-progress runs — a half-published release is worse than waiting.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  # --------------------------------------------------------------------------
+  # Linux Packages (.deb, .rpm, AppImage)
+  #
+  # M18: Two package variants are built:
+  #   1. Lightweight packages (~15-20MB): Built with nfpm from portable binaries
+  #      - Named: agent-harbor_*.deb, agent-harbor_*.rpm
+  #      - Use system dynamic linker, declare fuse3 dependency
+  #      - Recommended for standard distribution
+  #
+  #   2. Nix bundler packages (~77MB): Built with NixOS/bundlers
+  #      - Named: agent-harbor-nix_*.deb, agent-harbor-nix_*.rpm
+  #      - Fully self-contained with Nix store closure
+  #      - Use for offline/air-gapped environments
+  #
+  # Lightweight packages output directly to dist/. Nix bundler packages create
+  # symlinks (result-*-nix) that are dereferenced into dist/ for upload.
+  # --------------------------------------------------------------------------
+  build-linux:
+    name: Build Linux packages
+    runs-on: [self-hosted, nixos, x86-64-v3]
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Setup Nix
+        uses: metacraft-labs/nixos-modules/.github/setup-nix@main
+        with:
+          cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
+          cachix-cache: ${{ vars.CACHIX_CACHE }}
+          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
+          substituters: ${{ vars.SUBSTITUTERS }}
+
+      # =======================================================================
+      # Lightweight packages (M17/M18) - Built with nfpm from portable binaries
+      # These are smaller (~15-20MB) and use system dynamic linker.
+      # Dependency chain: agent-harbor -> agent-harbor-cli -> agent-harbor-fs -> fuse3
+      # =======================================================================
+      - name: Build lightweight agent-harbor-fs .deb package
+        run: nix develop -c just bundle-deb-fs
+
+      - name: Build lightweight agent-harbor-fs .rpm package
+        run: nix develop -c just bundle-rpm-fs
+
+      - name: Build lightweight agent-harbor-cli .deb package
+        run: nix develop -c just bundle-deb-cli
+
+      - name: Build lightweight agent-harbor-cli .rpm package
+        run: nix develop -c just bundle-rpm-cli
+
+      - name: Build lightweight agent-harbor .deb package
+        run: nix develop -c just bundle-deb
+
+      - name: Build lightweight agent-harbor .rpm package
+        run: nix develop -c just bundle-rpm
+
+      # =======================================================================
+      # Nix bundler packages (M18) - Fully self-contained (~77MB)
+      # These bundle the entire Nix store closure for offline/air-gapped use.
+      # =======================================================================
+      - name: Build Nix bundler agent-harbor-fs .deb package
+        run: nix develop -c just bundle-deb-fs-nix
+
+      - name: Build Nix bundler agent-harbor-fs .rpm package
+        run: nix develop -c just bundle-rpm-fs-nix
+
+      - name: Build Nix bundler agent-harbor-cli .deb package
+        run: nix develop -c just bundle-deb-cli-nix
+
+      - name: Build Nix bundler agent-harbor-cli .rpm package
+        run: nix develop -c just bundle-rpm-cli-nix
+
+      - name: Build Nix bundler agent-harbor .deb package
+        run: nix develop -c just bundle-deb-nix
+
+      - name: Build Nix bundler agent-harbor .rpm package
+        run: nix develop -c just bundle-rpm-nix
+
+      - name: Build agent-harbor AppImage (Nix bundler)
+        run: nix develop -c just bundle-appimage
+
+      # Build portable binaries for distribution without package managers.
+      # These are self-contained binaries with bundled libseccomp that work
+      # on any x86_64 Linux distribution without requiring Nix or special dependencies.
+      - name: Build portable agentfs-fuse binary
+        run: nix develop -c just build-portable-agentfs-fuse
+
+      - name: Build portable ah CLI binary
+        run: nix develop -c just build-portable-ah
+
+      - name: Build portable ah-fs-snapshots-daemon binary
+        run: nix develop -c just build-portable-ah-fs-snapshots-daemon
+
+      - name: Verify portable binaries
+        run: |
+          nix develop -c just verify-portable-agentfs-fuse
+          nix develop -c just verify-portable-ah
+          nix develop -c just verify-portable-ah-fs-snapshots-daemon
+
+      # Build musl static binaries (M16) for maximum portability.
+      # These work on ANY Linux distribution including Alpine (musl-based),
+      # older glibc systems (Ubuntu 20.04), and modern systems alike.
+      - name: Build musl static ah CLI binary
+        run: nix develop -c just build-musl-ah
+
+      - name: Verify musl static binary on Alpine
+        run: nix develop -c just verify-musl-alpine result-ah-musl
+
+      # Package all portable binaries into a single tarball for easy distribution.
+      # The tarball structure mirrors the individual package layouts:
+      #   agent-harbor-portable-x86_64-linux/
+      #     bin/ah
+      #     bin/agentfs-fuse
+      #     bin/ah-fs-snapshots-daemon
+      #     lib/libseccomp.so.2
+      - name: Create portable binaries tarball
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          TARBALL_DIR="agent-harbor-portable-x86_64-linux"
+
+          mkdir -p "${TARBALL_DIR}/bin"
+          mkdir -p "${TARBALL_DIR}/lib"
+
+          # Copy binaries from each portable package
+          cp -L result-agentfs-fuse-portable/bin/agentfs-fuse "${TARBALL_DIR}/bin/"
+          cp -L result-ah-portable/bin/ah "${TARBALL_DIR}/bin/"
+          cp -L result-ah-fs-snapshots-daemon-portable/bin/ah-fs-snapshots-daemon "${TARBALL_DIR}/bin/"
+
+          # Copy bundled libseccomp (all packages use the same version)
+          cp -L result-ah-portable/lib/libseccomp.so.2 "${TARBALL_DIR}/lib/"
+
+          # Create the tarball
+          tar -czvf "agent-harbor-portable-${VERSION}-x86_64-linux.tar.gz" "${TARBALL_DIR}"
+
+          echo "Created portable tarball:"
+          ls -la "agent-harbor-portable-${VERSION}-x86_64-linux.tar.gz"
+          echo ""
+          echo "Contents:"
+          tar -tvf "agent-harbor-portable-${VERSION}-x86_64-linux.tar.gz"
+
+      # Create a separate tarball for musl static binaries.
+      # These are fully static (no library dependencies) and work on ANY Linux.
+      - name: Create musl static binaries tarball
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          TARBALL_DIR="agent-harbor-static-x86_64-linux"
+
+          mkdir -p "${TARBALL_DIR}/bin"
+
+          # Copy musl static binary
+          cp -L result-ah-musl/bin/ah "${TARBALL_DIR}/bin/"
+
+          # Create the tarball
+          tar -czvf "agent-harbor-static-${VERSION}-x86_64-linux.tar.gz" "${TARBALL_DIR}"
+
+          echo "Created static tarball:"
+          ls -la "agent-harbor-static-${VERSION}-x86_64-linux.tar.gz"
+          echo ""
+          echo "Contents:"
+          tar -tvf "agent-harbor-static-${VERSION}-x86_64-linux.tar.gz"
+          echo ""
+          echo "Binary info:"
+          file "${TARBALL_DIR}/bin/ah"
+
+      - name: Collect artifacts
+        run: |
+          mkdir -p dist
+
+          # Lightweight packages (M17/M18) are already in dist/ from nfpm build.
+          # They're named: agent-harbor_*.deb, agent-harbor-cli_*.deb, etc.
+
+          # Nix bundler packages (M18) are symlinks into the store; dereference them.
+          # They're named with -nix suffix: agent-harbor-nix_*.deb, etc.
+          # Split packages
+          cp -L result-deb-agent-harbor-fs-nix/* dist/ 2>/dev/null || true
+          cp -L result-rpm-agent-harbor-fs-nix/* dist/ 2>/dev/null || true
+          cp -L result-deb-agent-harbor-cli-nix/* dist/ 2>/dev/null || true
+          cp -L result-rpm-agent-harbor-cli-nix/* dist/ 2>/dev/null || true
+          # Combined packages
+          cp -L result-deb-nix/* dist/ 2>/dev/null || true
+          cp -L result-rpm-nix/* dist/ 2>/dev/null || true
+          # AppImage (Nix bundler only, no lightweight variant)
+          cp -L result-appimage/* dist/ 2>/dev/null || true
+
+          echo "Built packages:"
+          ls -la dist/
+          echo ""
+          echo "Lightweight packages (recommended for standard use):"
+          ls dist/*.deb dist/*.rpm 2>/dev/null | grep -v '\-nix' || echo "  (none)"
+          echo ""
+          echo "Nix bundler packages (for offline/air-gapped environments):"
+          ls dist/*-nix*.deb dist/*-nix*.rpm 2>/dev/null || echo "  (none)"
+
+      - name: Upload Linux artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-packages
+          path: dist/*
+          retention-days: 7
+
+      # Upload portable binaries as a separate artifact to keep them distinct
+      # from the distribution packages (.deb, .rpm, AppImage).
+      - name: Upload portable binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: portable-linux-x86_64
+          path: agent-harbor-portable-*.tar.gz
+          retention-days: 7
+
+      # Upload musl static binaries (M16) - fully static, works on ANY Linux.
+      - name: Upload musl static binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: static-linux-x86_64
+          path: agent-harbor-static-*.tar.gz
+          retention-days: 7
+
+  # --------------------------------------------------------------------------
+  # Electron Linux Packages (AppImage, .deb, .rpm)
+  #
+  # Builds cross-platform Electron desktop application for Linux.
+  # Each architecture (x64, arm64) produces:
+  #   - AppImage: Portable application bundle
+  #   - .deb: Debian/Ubuntu package
+  #   - .rpm: Fedora/RHEL package
+  #
+  # Output naming (electron-builder conventions):
+  #   agent-harbor-gui-<version>-<arch>.AppImage
+  #   agent-harbor-gui_<version>_<arch>.deb
+  #   agent-harbor-gui-<version>.<arch>.rpm
+  #
+  # The x64 build runs on x86-64-v3 runner, arm64 on aarch64 runner.
+  # --------------------------------------------------------------------------
+  build-electron-linux-x64:
+    name: Build Electron Linux (x64)
+    runs-on: [self-hosted, nixos, x86-64-v3]
+
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: 'recursive'
+
+      - name: Setup Nix
+        uses: metacraft-labs/nixos-modules/.github/setup-nix@main
+        with:
+          cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
+          cachix-cache: ${{ vars.CACHIX_CACHE }}
+          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
+          substituters: ${{ vars.SUBSTITUTERS }}
+
+      - name: Build Electron Linux x64 packages
+        run: nix develop -c just build-electron-linux-x64
+
+      - name: Collect x64 artifacts
+        run: |
+          mkdir -p dist
+          VERSION=$(node -p "require('./electron-app/package.json').version")
+          echo "Electron app version: ${VERSION}"
+
+          # Find and copy all x64 packages
+          # electron-builder outputs to electron-app/release/<version>/
+          RELEASE_DIR="electron-app/release/${VERSION}"
+
+          if [[ -d "$RELEASE_DIR" ]]; then
+            echo "Found release directory: $RELEASE_DIR"
+            # Copy x64 packages (match x64, amd64, x86_64 naming)
+            find "$RELEASE_DIR" -type f \( \
+              -name "*x64*.AppImage" -o \
+              -name "*amd64*.deb" -o \
+              -name "*x86_64*.rpm" \
+            \) -exec cp {} dist/ \;
+          else
+            echo "Looking for packages in electron-app/release/"
+            # Fallback: search in any subdirectory
+            find electron-app/release -type f \( \
+              -name "*x64*.AppImage" -o \
+              -name "*amd64*.deb" -o \
+              -name "*x86_64*.rpm" \
+            \) -exec cp {} dist/ \;
+          fi
+
+          echo "Collected x64 artifacts:"
+          ls -la dist/
+
+      - name: Upload Electron Linux x64 artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: electron-linux-x64
+          path: dist/*
+          retention-days: 7
+
+  build-electron-linux-arm64:
+    name: Build Electron Linux (arm64)
+    runs-on: [self-hosted, nixos, aarch64]
+
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: 'recursive'
+
+      - name: Setup Nix
+        uses: metacraft-labs/nixos-modules/.github/setup-nix@main
+        with:
+          cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
+          cachix-cache: ${{ vars.CACHIX_CACHE }}
+          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
+          substituters: ${{ vars.SUBSTITUTERS }}
+
+      - name: Build Electron Linux arm64 packages
+        run: nix develop -c just build-electron-linux-arm64
+
+      - name: Collect arm64 artifacts
+        run: |
+          mkdir -p dist
+          VERSION=$(node -p "require('./electron-app/package.json').version")
+          echo "Electron app version: ${VERSION}"
+
+          # Find and copy all arm64 packages
+          RELEASE_DIR="electron-app/release/${VERSION}"
+
+          if [[ -d "$RELEASE_DIR" ]]; then
+            echo "Found release directory: $RELEASE_DIR"
+            # Copy arm64 packages
+            find "$RELEASE_DIR" -type f \( \
+              -name "*arm64*.AppImage" -o \
+              -name "*arm64*.deb" -o \
+              -name "*aarch64*.rpm" \
+            \) -exec cp {} dist/ \;
+          else
+            echo "Looking for packages in electron-app/release/"
+            find electron-app/release -type f \( \
+              -name "*arm64*.AppImage" -o \
+              -name "*arm64*.deb" -o \
+              -name "*aarch64*.rpm" \
+            \) -exec cp {} dist/ \;
+          fi
+
+          echo "Collected arm64 artifacts:"
+          ls -la dist/
+
+      - name: Upload Electron Linux arm64 artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: electron-linux-arm64
+          path: dist/*
+          retention-days: 7
+
+  # --------------------------------------------------------------------------
+  # Verify Electron Linux Packages
+  #
+  # After building both architectures, verify the x64 packages in containers.
+  # This runs the same container-based tests as verify-linux-packages but for
+  # Electron GUI packages.
+  # --------------------------------------------------------------------------
+  verify-electron-linux:
+    name: Verify Electron Linux packages
+    needs: [build-electron-linux-x64]
+    runs-on: [self-hosted, nixos, x86-64-v3]
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Download Electron Linux x64 artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: electron-linux-x64
+          path: dist/
+
+      - name: List artifacts
+        run: ls -la dist/
+
+      - name: Verify Electron packages
+        run: ./scripts/verify-electron-linux.sh --all --skip-launch dist/
+
+  # --------------------------------------------------------------------------
+  # Docker Image (Multi-Architecture)
+  #
+  # Builds Docker images for both amd64 and arm64 architectures via Nix
+  # dockerTools. Each architecture is built separately on its respective
+  # runner, then pushed to GHCR with architecture-specific tags. A final
+  # multi-arch manifest is created to allow `docker pull` to automatically
+  # select the correct architecture.
+  #
+  # Image naming:
+  #   ghcr.io/blocksense-network/agent-harbor:<version>-amd64
+  #   ghcr.io/blocksense-network/agent-harbor:<version>-arm64
+  #   ghcr.io/blocksense-network/agent-harbor:<version>  (multi-arch manifest)
+  #   ghcr.io/blocksense-network/agent-harbor:latest     (multi-arch manifest)
+  # --------------------------------------------------------------------------
+  build-docker-amd64:
+    name: Build Docker image (amd64)
+    runs-on: [self-hosted, nixos, x86-64-v3]
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Setup Nix
+        uses: metacraft-labs/nixos-modules/.github/setup-nix@main
+        with:
+          cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
+          cachix-cache: ${{ vars.CACHIX_CACHE }}
+          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
+          substituters: ${{ vars.SUBSTITUTERS }}
+
+      - name: Build Docker image
+        run: nix build .#packages.x86_64-linux.docker-image -o result-docker
+
+      - name: Load and tag Docker image
+        run: |
+          docker load < result-docker
+          VERSION="${GITHUB_REF_NAME#v}"
+          # Tag with architecture suffix for multi-arch manifest creation
+          docker tag ghcr.io/agent-harbor/agent-harbor:latest "ghcr.io/${{ github.repository_owner }}/agent-harbor:${VERSION}-amd64"
+
+      - name: Push to GHCR
+        if: ${{ !inputs.dry_run }}
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "$GHCR_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          VERSION="${GITHUB_REF_NAME#v}"
+          docker push "ghcr.io/${{ github.repository_owner }}/agent-harbor:${VERSION}-amd64"
+
+      - name: Verify Docker image
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          ./scripts/verify-docker.sh "ghcr.io/${{ github.repository_owner }}/agent-harbor:${VERSION}-amd64" || \
+            ./scripts/verify-docker.sh result-docker
+
+  build-docker-arm64:
+    name: Build Docker image (arm64)
+    runs-on: [self-hosted, nixos, aarch64]
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Setup Nix
+        uses: metacraft-labs/nixos-modules/.github/setup-nix@main
+        with:
+          cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
+          cachix-cache: ${{ vars.CACHIX_CACHE }}
+          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
+          substituters: ${{ vars.SUBSTITUTERS }}
+
+      - name: Build Docker image
+        run: nix build .#packages.aarch64-linux.docker-image -o result-docker
+
+      - name: Load and tag Docker image
+        run: |
+          docker load < result-docker
+          VERSION="${GITHUB_REF_NAME#v}"
+          # Tag with architecture suffix for multi-arch manifest creation
+          docker tag ghcr.io/agent-harbor/agent-harbor:latest "ghcr.io/${{ github.repository_owner }}/agent-harbor:${VERSION}-arm64"
+
+      - name: Push to GHCR
+        if: ${{ !inputs.dry_run }}
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "$GHCR_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          VERSION="${GITHUB_REF_NAME#v}"
+          docker push "ghcr.io/${{ github.repository_owner }}/agent-harbor:${VERSION}-arm64"
+
+      - name: Verify Docker image
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          ./scripts/verify-docker.sh "ghcr.io/${{ github.repository_owner }}/agent-harbor:${VERSION}-arm64" || \
+            ./scripts/verify-docker.sh result-docker
+
+  # --------------------------------------------------------------------------
+  # Create Multi-Architecture Docker Manifest
+  #
+  # After both architecture-specific images are pushed, create a multi-arch
+  # manifest that allows users to pull the image without specifying architecture.
+  # Docker will automatically select the correct variant.
+  # --------------------------------------------------------------------------
+  create-docker-manifest:
+    name: Create Docker multi-arch manifest
+    needs: [build-docker-amd64, build-docker-arm64]
+    if: ${{ !inputs.dry_run }}
+    runs-on: [self-hosted, nixos, x86-64-v3]
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - name: Login to GHCR
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "$GHCR_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+
+      - name: Create and push multi-arch manifest
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          IMAGE_BASE="ghcr.io/${{ github.repository_owner }}/agent-harbor"
+
+          # Create manifest for versioned tag
+          docker manifest create "${IMAGE_BASE}:${VERSION}" \
+            "${IMAGE_BASE}:${VERSION}-amd64" \
+            "${IMAGE_BASE}:${VERSION}-arm64"
+          docker manifest push "${IMAGE_BASE}:${VERSION}"
+
+          # Create manifest for latest tag
+          docker manifest create "${IMAGE_BASE}:latest" \
+            "${IMAGE_BASE}:${VERSION}-amd64" \
+            "${IMAGE_BASE}:${VERSION}-arm64"
+          docker manifest push "${IMAGE_BASE}:latest"
+
+          echo "Multi-arch manifest created for ${IMAGE_BASE}:${VERSION} and ${IMAGE_BASE}:latest"
+
+  # --------------------------------------------------------------------------
+  # macOS App Bundle (AgentHarbor.app)
+  #
+  # Signing follows Apple's inside-out order (TN2206):
+  #   1. Sign AgentFSKitExtension.appex (FSKit extension)
+  #   2. Sign AgentHarbor.app (host app)
+  #   3. Create and sign DMG
+  #   4. Notarize the DMG with Apple
+  #   5. Staple the notarization ticket
+  #
+  # The `build-agent-harbor-release` Justfile target handles steps 1-2.
+  # The CODESIGN_IDENTITY env var is read by the Justfile to select the
+  # Developer ID certificate imported into the ephemeral keychain.
+  #
+  # See docs/contributors/how-to-set-up-production-code-signing.md
+  # --------------------------------------------------------------------------
+  build-macos:
+    name: Build macOS app
+    runs-on: [self-hosted, nix-darwin]
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Setup Nix
+        uses: metacraft-labs/nixos-modules/.github/setup-nix@main
+        with:
+          cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
+          cachix-cache: ${{ vars.CACHIX_CACHE }}
+          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
+          substituters: ${{ vars.SUBSTITUTERS }}
+
+      # Import the Developer ID Application certificate into a temporary
+      # keychain that is destroyed in the cleanup step. The partition list
+      # grants codesign access without an interactive prompt.
+      - name: Import Code Signing Certificate
+        env:
+          CERTIFICATE: ${{ secrets.PROD_MACOS_CERTIFICATE }}
+          CERTIFICATE_PWD: ${{ secrets.PROD_MACOS_CERTIFICATE_PWD }}
+          KEYCHAIN_PASSWORD: ${{ github.run_id }}
+        run: |
+          echo "$CERTIFICATE" | base64 --decode > certificate.p12
+
+          security create-keychain -p "$KEYCHAIN_PASSWORD" build.keychain
+          security default-keychain -s build.keychain
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" build.keychain
+
+          security import certificate.p12 \
+              -k build.keychain \
+              -P "$CERTIFICATE_PWD" \
+              -T /usr/bin/codesign
+
+          # Allow codesign to access the keychain without an interactive prompt.
+          # Reference: https://docs.github.com/en/actions/deployment/deploying-xcode-applications/installing-an-apple-certificate-on-macos-runners-for-xcode-development
+          security set-key-partition-list \
+              -S apple-tool:,apple:,codesign: \
+              -s -k "$KEYCHAIN_PASSWORD" build.keychain
+
+          rm certificate.p12
+
+      # Provisioning profiles must be placed in the standard macOS location so
+      # that codesign and Xcode can discover them during the build.
+      # The profiles are optional - if secrets are not configured, the build
+      # will succeed but without embedded provisioning profiles (development mode).
+      - name: Install Provisioning Profiles
+        env:
+          PROFILE_APP: ${{ secrets.PROVISION_PROFILE_APP }}
+          PROFILE_EXT: ${{ secrets.PROVISION_PROFILE_EXTENSION }}
+        run: |
+          mkdir -p ~/Library/MobileDevice/Provisioning\ Profiles
+
+          # Install host app profile if secret is configured
+          if [[ -n "$PROFILE_APP" ]]; then
+            echo "$PROFILE_APP" | base64 --decode \
+                > ~/Library/MobileDevice/Provisioning\ Profiles/AgentHarbor.provisionprofile
+            echo "Installed host app provisioning profile"
+          else
+            echo "Skipping host app profile (PROVISION_PROFILE_APP secret not configured)"
+          fi
+
+          # Install extension profile if secret is configured
+          if [[ -n "$PROFILE_EXT" ]]; then
+            echo "$PROFILE_EXT" | base64 --decode \
+                > ~/Library/MobileDevice/Provisioning\ Profiles/AgentHarborFS.provisionprofile
+            echo "Installed FSKit extension provisioning profile"
+          else
+            echo "Skipping extension profile (PROVISION_PROFILE_EXTENSION secret not configured)"
+          fi
+
+      # The App Store Connect API key authenticates notarytool without
+      # requiring an Apple ID password or interactive login.
+      - name: Prepare Notarization Key
+        env:
+          API_KEY: ${{ secrets.NOTARY_API_KEY }}
+        run: |
+          mkdir -p ~/private_keys
+          echo "$API_KEY" | base64 --decode > ~/private_keys/AuthKey.p8
+
+      # Set provisioning profile paths for the build script.
+      # The profiles were installed in the "Install Provisioning Profiles" step.
+      # If secrets are not configured, paths will point to non-existent files and
+      # the build script will gracefully skip embedding (for development builds).
+      - name: Build AgentHarbor (Release)
+        env:
+          CODESIGN_IDENTITY: ${{ secrets.PROD_MACOS_SIGNING_IDENTITY }}
+          PROVISION_PROFILE_APP: ~/Library/MobileDevice/Provisioning Profiles/AgentHarbor.provisionprofile
+          PROVISION_PROFILE_EXTENSION: ~/Library/MobileDevice/Provisioning Profiles/AgentHarborFS.provisionprofile
+        run: nix develop -c just build-agent-harbor-release
+
+      # Create a CLI-only tarball for Homebrew and direct downloads.
+      # This packages the ah and ah-fs-snapshots-daemon binaries separately
+      # from the GUI .app bundle.
+      - name: Package CLI tarball
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          ARCH="$(uname -m)"
+          # Map uname -m to our naming convention
+          case "$ARCH" in
+            arm64) ARCH_NAME="arm64" ;;
+            x86_64) ARCH_NAME="x86_64" ;;
+            *) echo "Unsupported architecture: $ARCH"; exit 1 ;;
+          esac
+          BUILD_DIR="apps/macos/AgentHarbor/.build/arm64-apple-macosx/release"
+          mkdir -p "ah-macos-${ARCH_NAME}"
+          cp "${BUILD_DIR}/ah" "ah-macos-${ARCH_NAME}/"
+          cp "${BUILD_DIR}/ah-fs-snapshots-daemon" "ah-macos-${ARCH_NAME}/"
+          tar czf "ah-macos-${ARCH_NAME}.tar.gz" "ah-macos-${ARCH_NAME}/"
+
+      - name: Upload CLI tarball
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-cli-tarball
+          path: ah-macos-*.tar.gz
+          retention-days: 7
+
+      # Create a compressed DMG from the signed .app bundle, then sign the
+      # DMG itself so that Gatekeeper can verify it before mounting.
+      - name: Create DMG
+        env:
+          CODESIGN_IDENTITY: ${{ secrets.PROD_MACOS_SIGNING_IDENTITY }}
+        run: |
+          APP="apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarbor.app"
+          VERSION="${GITHUB_REF_NAME#v}"
+
+          hdiutil create -volname "AgentHarbor" \
+              -srcfolder "$APP" \
+              -ov -format UDZO \
+              "AgentHarbor-${VERSION}.dmg"
+
+          codesign --sign "$CODESIGN_IDENTITY" --timestamp "AgentHarbor-${VERSION}.dmg"
+
+      # Submit the DMG to Apple's notary service and wait for approval.
+      # Notarization is skipped in dry-run mode to avoid consuming Apple
+      # notarization quota during testing.
+      - name: Notarize
+        if: ${{ !inputs.dry_run }}
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          xcrun notarytool submit "AgentHarbor-${VERSION}.dmg" \
+              --key ~/private_keys/AuthKey.p8 \
+              --key-id "${{ secrets.NOTARY_API_KEY_ID }}" \
+              --issuer "${{ secrets.NOTARY_API_ISSUER_ID }}" \
+              --wait
+
+      # Staple the notarization ticket into the DMG so that Gatekeeper can
+      # verify it offline without contacting Apple's servers.
+      - name: Staple Notarization Ticket
+        if: ${{ !inputs.dry_run }}
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          xcrun stapler staple "AgentHarbor-${VERSION}.dmg"
+
+      # Verify the signed and notarized DMG passes Gatekeeper assessment.
+      # This runs comprehensive checks:
+      #   - Code signature validity (codesign --verify)
+      #   - Notarization ticket stapling (stapler validate)
+      #   - Gatekeeper acceptance (spctl --assess)
+      #   - Correct entitlements for FSKit extension
+      #   - CLI binary signatures with hardened runtime
+      #   - Consistent signing identity across all components
+      - name: Verify Signatures
+        if: ${{ !inputs.dry_run }}
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          ./scripts/verify-macos-signing.sh "AgentHarbor-${VERSION}.dmg"
+
+      # For dry-run builds, verify the unsigned/locally-signed artifacts.
+      # This catches signing issues before committing to a full release.
+      - name: Verify Signatures (dry-run, skip notarization)
+        if: ${{ inputs.dry_run }}
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          # Skip Gatekeeper and notarization checks for dry-run (not notarized)
+          ./scripts/verify-macos-signing.sh --skip-notarization --skip-gatekeeper "AgentHarbor-${VERSION}.dmg"
+
+      - name: Upload macOS artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-dmg
+          path: AgentHarbor-*.dmg
+          retention-days: 7
+
+      # Always destroy the ephemeral keychain and remove sensitive files,
+      # even if earlier steps failed. This prevents credentials from
+      # persisting on the self-hosted runner between jobs.
+      - name: Clean Up Keychain and Credentials
+        if: always()
+        run: |
+          security delete-keychain build.keychain || true
+          rm -f ~/private_keys/AuthKey.p8 || true
+          # Remove provisioning profiles (may not exist if secrets weren't configured)
+          rm -f ~/Library/MobileDevice/Provisioning\ Profiles/AgentHarbor.provisionprofile || true
+          rm -f ~/Library/MobileDevice/Provisioning\ Profiles/AgentHarborFS.provisionprofile || true
+
+  # --------------------------------------------------------------------------
+  # Verify Linux Packages in Containers
+  #
+  # After building the Linux packages, run container-based installation tests
+  # to verify each package format works correctly:
+  #   - .deb in Ubuntu 24.04: install, ah --version, ah webui, uninstall
+  #   - .rpm in Fedora 40: install, ah --version, ah webui, uninstall
+  #   - AppImage in Ubuntu 24.04: run, ah --version, ah webui
+  #
+  # These tests catch issues like missing dependencies, broken binaries, or
+  # packaging errors before the release is published.
+  # --------------------------------------------------------------------------
+  verify-linux-packages:
+    name: Verify Linux packages in containers
+    needs: [build-linux]
+    runs-on: [self-hosted, nixos, x86-64-v3]
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Download Linux artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: linux-packages
+          path: dist/
+
+      - name: List artifacts
+        run: ls -la dist/
+
+      - name: Find package files
+        id: find-packages
+        run: |
+          # Find the .deb, .rpm, and AppImage files
+          DEB_FILE=$(find dist/ -name '*.deb' -type f | head -1)
+          RPM_FILE=$(find dist/ -name '*.rpm' -type f | head -1)
+          APPIMAGE_FILE=$(find dist/ -name '*.AppImage' -type f | head -1)
+
+          echo "deb_file=${DEB_FILE}" >> $GITHUB_OUTPUT
+          echo "rpm_file=${RPM_FILE}" >> $GITHUB_OUTPUT
+          echo "appimage_file=${APPIMAGE_FILE}" >> $GITHUB_OUTPUT
+
+          echo "Found packages:"
+          echo "  DEB: ${DEB_FILE:-not found}"
+          echo "  RPM: ${RPM_FILE:-not found}"
+          echo "  AppImage: ${APPIMAGE_FILE:-not found}"
+
+      - name: Verify .deb package (Ubuntu 24.04)
+        if: steps.find-packages.outputs.deb_file != ''
+        run: ./scripts/verify-deb-install.sh "${{ steps.find-packages.outputs.deb_file }}"
+
+      - name: Verify .rpm package (Fedora 40)
+        if: steps.find-packages.outputs.rpm_file != ''
+        run: ./scripts/verify-rpm-install.sh "${{ steps.find-packages.outputs.rpm_file }}"
+
+      - name: Verify AppImage (Ubuntu 24.04)
+        if: steps.find-packages.outputs.appimage_file != ''
+        run: ./scripts/verify-appimage.sh "${{ steps.find-packages.outputs.appimage_file }}"
+
+  # --------------------------------------------------------------------------
+  # Build and Upload APT/YUM Repositories
+  #
+  # After verifying the Linux packages, build the APT and YUM repository
+  # structures and upload them to Cloudflare R2. The repositories are
+  # GPG-signed for package authenticity verification.
+  #
+  # Repository URLs:
+  #   APT: https://apt.agent-harbor.com
+  #   YUM: https://yum.agent-harbor.com
+  #
+  # See docs/Linux-Repository-Setup.md for detailed documentation.
+  # --------------------------------------------------------------------------
+  build-and-upload-repos:
+    name: Build and upload package repositories
+    needs:
+      [
+        build-linux,
+        verify-linux-packages,
+        build-electron-linux-x64,
+        build-electron-linux-arm64,
+        verify-electron-linux,
+      ]
+    if: ${{ !inputs.dry_run }}
+    runs-on: [self-hosted, nixos, x86-64-v3]
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Setup Nix
+        uses: metacraft-labs/nixos-modules/.github/setup-nix@main
+        with:
+          cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
+          cachix-cache: ${{ vars.CACHIX_CACHE }}
+          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
+          substituters: ${{ vars.SUBSTITUTERS }}
+
+      - name: Download Linux CLI packages
+        uses: actions/download-artifact@v4
+        with:
+          name: linux-packages
+          path: dist/packages/
+
+      - name: Download Electron Linux x64 packages
+        uses: actions/download-artifact@v4
+        with:
+          name: electron-linux-x64
+          path: dist/packages/
+
+      - name: Download Electron Linux arm64 packages
+        uses: actions/download-artifact@v4
+        with:
+          name: electron-linux-arm64
+          path: dist/packages/
+
+      - name: List downloaded packages
+        run: ls -la dist/packages/
+
+      - name: Import GPG signing key
+        env:
+          GPG_SIGNING_KEY: ${{ secrets.GPG_SIGNING_KEY }}
+        run: |
+          # Import the GPG private key for repository signing
+          echo "$GPG_SIGNING_KEY" | base64 -d | gpg --batch --import
+
+          # Verify the key was imported
+          gpg --list-secret-keys --keyid-format long
+
+      - name: Build APT repository
+        env:
+          GPG_KEY_ID: ${{ secrets.GPG_KEY_ID }}
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+        run: |
+          # Configure gpg-agent for non-interactive signing
+          mkdir -p ~/.gnupg
+          echo "allow-loopback-pinentry" >> ~/.gnupg/gpg-agent.conf
+          echo "pinentry-mode loopback" >> ~/.gnupg/gpg.conf
+          gpgconf --kill gpg-agent
+
+          # Build the APT repository
+          nix develop -c just build-apt-repo dist/packages dist/apt-repo
+
+      - name: Build YUM repository
+        env:
+          GPG_KEY_ID: ${{ secrets.GPG_KEY_ID }}
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+        run: |
+          # Build the YUM repository
+          nix develop -c just build-yum-repo dist/packages dist/yum-repo
+
+      - name: Verify APT repository installation
+        run: ./scripts/verify-apt-repo.sh dist/apt-repo
+
+      - name: Verify YUM repository installation
+        run: ./scripts/verify-yum-repo.sh dist/yum-repo
+
+      - name: Verify APT repository structure
+        run: |
+          echo "APT repository structure:"
+          find dist/apt-repo -type f | head -30
+
+          # Verify required files exist
+          test -f dist/apt-repo/dists/stable/InRelease || test -f dist/apt-repo/dists/stable/Release
+          test -f dist/apt-repo/gpg-key.asc
+          echo "APT repository structure verified"
+
+      - name: Verify YUM repository structure
+        run: |
+          echo "YUM repository structure:"
+          find dist/yum-repo -type f | head -30
+
+          # Verify required files exist
+          test -f dist/yum-repo/repodata/repomd.xml
+          test -f dist/yum-repo/gpg-key.asc
+          echo "YUM repository structure verified"
+
+      - name: Upload repositories to Cloudflare R2
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_R2_ACCESS_KEY: ${{ secrets.CLOUDFLARE_R2_ACCESS_KEY }}
+          CLOUDFLARE_R2_SECRET_KEY: ${{ secrets.CLOUDFLARE_R2_SECRET_KEY }}
+        run: nix develop -c just upload-repos
+
+      - name: Clean up GPG keys
+        if: always()
+        run: |
+          # Remove imported GPG keys to avoid key accumulation on self-hosted runners
+          gpg --batch --yes --delete-secret-keys "${{ secrets.GPG_KEY_ID }}" 2>/dev/null || true
+          gpg --batch --yes --delete-keys "${{ secrets.GPG_KEY_ID }}" 2>/dev/null || true
+          rm -rf ~/.gnupg/gpg-agent.conf ~/.gnupg/gpg.conf 2>/dev/null || true
+
+  # --------------------------------------------------------------------------
+  # Generate Install Manifest
+  #
+  # Evaluates nix store paths for all supported platforms in one job,
+  # then generates store-paths.json for the install script to use.
+  # This avoids needing to capture outputs from multiple architecture-specific jobs.
+  # --------------------------------------------------------------------------
+  generate-install-manifest:
+    name: Generate install manifest
+    runs-on: [self-hosted, nixos, x86-64-v3]
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Setup Nix
+        uses: metacraft-labs/nixos-modules/.github/setup-nix@main
+        with:
+          cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
+          cachix-cache: ${{ vars.CACHIX_CACHE }}
+          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
+          substituters: ${{ vars.SUBSTITUTERS }}
+
+      - name: Evaluate store paths for all platforms
+        run: |
+          mkdir -p dist
+
+          # Evaluate store paths for all platforms using nix eval
+          X86_64_LINUX_PATH=$(nix eval --json .#packages.x86_64-linux.ah.outPath | jq -r '.')
+          AARCH64_LINUX_PATH=$(nix eval --json .#packages.aarch64-linux.ah.outPath | jq -r '.')
+          AARCH64_DARWIN_PATH=$(nix eval --json .#packages.aarch64-darwin.ah.outPath | jq -r '.')
+
+          CREATED_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+
+          # Generate store-paths.json
+          cat > dist/store-paths.json <<EOF
+          {
+            "version": "${GITHUB_REF_NAME}",
+            "created_at": "${CREATED_AT}",
+            "store_paths": {
+              "x86_64-linux": "${X86_64_LINUX_PATH}",
+              "aarch64-linux": "${AARCH64_LINUX_PATH}",
+              "aarch64-darwin": "${AARCH64_DARWIN_PATH}"
+            }
+          }
+          EOF
+
+          echo "Generated store-paths.json:"
+          cat dist/store-paths.json
+
+      - name: Upload store-paths.json
+        uses: actions/upload-artifact@v4
+        with:
+          name: store-paths-json
+          path: dist/store-paths.json
+          retention-days: 7
+
+  # --------------------------------------------------------------------------
+  # Publish GitHub Release
+  #
+  # Collects all artifacts from the build jobs and publishes them as a GitHub
+  # Release. Pre-release tags (-rc, -beta, -alpha) are marked accordingly.
+  # This job is skipped entirely in dry-run mode.
+  # --------------------------------------------------------------------------
+  publish:
+    name: Publish GitHub Release
+    needs:
+      [
+        build-linux,
+        build-electron-linux-x64,
+        build-electron-linux-arm64,
+        verify-electron-linux,
+        build-docker-amd64,
+        build-docker-arm64,
+        create-docker-manifest,
+        build-macos,
+        verify-linux-packages,
+        build-and-upload-repos,
+        generate-install-manifest,
+      ]
+    if: ${{ !inputs.dry_run && startsWith(github.ref, 'refs/tags/v') }}
+    runs-on: [self-hosted, nixos, x86-64-v3]
+    permissions:
+      contents: write
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Download Linux CLI artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: linux-packages
+          path: dist/
+
+      - name: Download Electron Linux x64 artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: electron-linux-x64
+          path: dist/
+
+      - name: Download Electron Linux arm64 artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: electron-linux-arm64
+          path: dist/
+
+      - name: Download macOS artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: macos-dmg
+          path: dist/
+
+      - name: Download macOS CLI tarball
+        uses: actions/download-artifact@v4
+        with:
+          name: macos-cli-tarball
+          path: dist/
+
+      - name: Download store-paths.json
+        uses: actions/download-artifact@v4
+        with:
+          name: store-paths-json
+          path: dist/
+
+      - name: Download portable Linux binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: portable-linux-x86_64
+          path: dist/
+
+      - name: List release artifacts
+        run: ls -la dist/
+
+      # Track package sizes over time using github-action-benchmark
+      - name: Collect package size metrics
+        run: ./scripts/collect-size-metrics.sh --packages > package-sizes.json
+
+      - name: Store package size benchmark
+        uses: benchmark-action/github-action-benchmark@v1
+        with:
+          name: 'Package Sizes'
+          tool: customSmallerIsBetter
+          output-file-path: package-sizes.json
+          gh-pages-branch: gh-pages
+          benchmark-data-dir-path: dev/bench
+          alert-threshold: '200%'
+          comment-on-alert: false
+          fail-on-alert: false
+          auto-push: true
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true
+          draft: false
+          prerelease: ${{ contains(github.ref_name, '-rc') || contains(github.ref_name, '-beta') || contains(github.ref_name, '-alpha') }}

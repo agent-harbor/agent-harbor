@@ -415,7 +415,7 @@ impl SnapshotManager {
             .await
             .ok_or_else(|| anyhow::anyhow!("Snapshot not found: {}", snapshot_id))?;
 
-        // Create a SnapshotRef from the record
+        // Create a SnapshotRef from the record, preserving the provider-specific metadata
         let snapshot_ref = SnapshotRef {
             id: record.id.clone(),
             label: Some(record.label.clone()),
@@ -472,7 +472,7 @@ impl SnapshotManager {
             .await
             .ok_or_else(|| anyhow::anyhow!("Snapshot not found: {}", snapshot_id))?;
 
-        // Create a SnapshotRef from the record
+        // Create a SnapshotRef from the record, preserving the provider-specific metadata
         let snapshot_ref = SnapshotRef {
             id: record.id.clone(),
             label: Some(record.label.clone()),

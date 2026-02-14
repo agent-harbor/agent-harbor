@@ -1,0 +1,49 @@
+#!/bin/bash
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# Agent wrapper template for E2E testing: claude-code-acp
+#
+# This wrapper intercepts invocations of claude-code-acp and redirects
+# LLM API calls to the test proxy for deterministic scenario playback.
+#
+# Environment variables (set by test orchestrator):
+#   AH_E2E_PROXY_URL     - URL of the LLM API Proxy (default: http://localhost:18080)
+#   AH_E2E_AGENT_ROLE    - Current agent role for multi-role coordination
+#   AH_E2E_API_KEY       - API key to use for test requests
+#   AH_E2E_REAL_CLAUDE_CODE_ACP - Path to real binary (optional)
+#   AH_E2E_DEBUG         - Enable debug output if set
+
+set -euo pipefail
+
+# Test configuration (set by test orchestrator)
+PROXY_URL="${AH_E2E_PROXY_URL:-http://localhost:18080}"
+ROLE="${AH_E2E_AGENT_ROLE:-implementation}"
+REAL_BINARY="${AH_E2E_REAL_CLAUDE_CODE_ACP:-$(which claude-code-acp 2>/dev/null || echo /usr/local/bin/claude-code-acp)}"
+
+# Configure agent to use proxy
+# Claude Code uses Anthropic API, so we set the Anthropic environment variables
+export ANTHROPIC_API_URL="${PROXY_URL}"
+export ANTHROPIC_API_KEY="${AH_E2E_API_KEY:-test-key}"
+
+# Pass role to proxy via custom header (for multi-role coordination)
+# The proxy uses this to route requests to the correct role's scenario
+export AH_E2E_ROLE="${ROLE}"
+
+# Log wrapper invocation for debugging
+if [[ -n "${AH_E2E_DEBUG:-}" ]]; then
+    echo "[wrapper] claude-code-acp" >&2
+    echo "[wrapper]   role: ${ROLE}" >&2
+    echo "[wrapper]   proxy: ${PROXY_URL}" >&2
+    echo "[wrapper]   real_binary: ${REAL_BINARY}" >&2
+    echo "[wrapper]   args: $*" >&2
+fi
+
+# Verify real binary exists
+if [[ ! -x "${REAL_BINARY}" ]]; then
+    echo "[wrapper] ERROR: Real binary not found or not executable: ${REAL_BINARY}" >&2
+    exit 127
+fi
+
+# Execute real agent with modified environment
+exec "${REAL_BINARY}" "$@"

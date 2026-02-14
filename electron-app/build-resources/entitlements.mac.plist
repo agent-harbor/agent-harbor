@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- Hardened Runtime exceptions for Electron -->
+	<!-- Allow JIT for Chromium's V8 JavaScript engine -->
+	<key>com.apple.security.cs.allow-jit</key>
+	<true/>
+
+	<!-- Allow loading unsigned executable memory (required by Electron) -->
+	<key>com.apple.security.cs.allow-unsigned-executable-memory</key>
+	<true/>
+
+	<!-- FSKit filesystem module capability -->
+	<!-- Required to host the AgentFSKitExtension -->
+	<key>com.apple.developer.fskit.fsmodule</key>
+	<true/>
+
+	<!-- System Extension installation permission -->
+	<!-- Allows the app to install/enable the FSKit extension -->
+	<key>com.apple.developer.system-extension.install</key>
+	<true/>
+
+	<!-- App Group for IPC with extension -->
+	<key>com.apple.security.application-groups</key>
+	<array>
+		<string>group.com.agentharbor.AgentHarbor</string>
+	</array>
+</dict>
+</plist>

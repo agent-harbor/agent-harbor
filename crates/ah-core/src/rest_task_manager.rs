@@ -14,7 +14,10 @@ use futures::{Stream, StreamExt};
 use std::pin::Pin;
 use tokio::sync::broadcast;
 
-use crate::{SessionEvent, TaskLaunchParams, TaskLaunchResult, TaskManager, TaskStopResult};
+use crate::{
+    PlanEntry, PlanEntryStatus, SessionEvent, TaskLaunchParams, TaskLaunchResult, TaskManager,
+    TaskStopResult,
+};
 use ah_domain_types::{LogLevel, ToolStatus};
 
 /// Trait for REST API clients that can be used with RestTaskManager
@@ -260,6 +263,59 @@ where
                     ts: datetime_ts,
                 }
             }
+            ah_rest_api_contract::SessionEvent::UserInput(event) => {
+                let content = String::from_utf8_lossy(&event.content).to_string();
+                let author = event
+                    .user_name
+                    .as_ref()
+                    .map(|b| String::from_utf8_lossy(b).to_string())
+                    .unwrap_or_else(|| "User".to_string());
+                SessionEvent::UserInput {
+                    author,
+                    content,
+                    ts: datetime_ts,
+                }
+            }
+            ah_rest_api_contract::SessionEvent::Plan(event) => {
+                let entries = event
+                    .entries
+                    .iter()
+                    .map(|e| {
+                        let content = String::from_utf8_lossy(&e.content).to_string();
+                        // Parse status from bytes - "pending", "in_progress", "completed"
+                        let status_str = String::from_utf8_lossy(&e.status).to_lowercase();
+                        let status = match status_str.as_str() {
+                            "in_progress" => PlanEntryStatus::InProgress,
+                            "completed" => PlanEntryStatus::Completed,
+                            _ => PlanEntryStatus::Pending,
+                        };
+                        // Parse priority from bytes - "high", "medium", "low" -> 1, 2, 3
+                        let priority_str = String::from_utf8_lossy(&e.priority).to_lowercase();
+                        let priority = match priority_str.as_str() {
+                            "high" | "1" => Some(1),
+                            "medium" | "2" => Some(2),
+                            "low" | "3" => Some(3),
+                            _ => None,
+                        };
+                        PlanEntry {
+                            content,
+                            priority,
+                            status,
+                        }
+                    })
+                    .collect();
+                SessionEvent::Plan {
+                    entries,
+                    is_update: event.is_update,
+                    ts: datetime_ts,
+                }
+            }
+            ah_rest_api_contract::SessionEvent::TurnComplete(event) => SessionEvent::TurnComplete {
+                stop_reason: String::from_utf8_lossy(&event.stop_reason).to_string(),
+                input_tokens: event.input_tokens,
+                output_tokens: event.output_tokens,
+                ts: datetime_ts,
+            },
         }
     }
 }
@@ -332,6 +388,7 @@ where
             agents,
             delivery: None,
             output,
+            task_executor: None, // Uses default (native for API)
             labels: std::collections::HashMap::new(),
             webhooks: vec![],
         };
@@ -340,6 +397,7 @@ where
         match self.client.create_task(&request).await {
             Ok(response) => TaskLaunchResult::Success {
                 session_ids: response.session_ids,
+                working_dirs: vec![], // REST API doesn't provide working dirs yet
             },
             Err(e) => TaskLaunchResult::Failure {
                 error: format!("Request failed: {}", e),
@@ -422,6 +480,7 @@ where
                         timestamp: session.started_at.map(|dt| dt.to_rfc3339()).unwrap_or_default(),
                         activity: vec![session.task.prompt.clone()],
                         delivery_status: vec![], // TODO: populate from session data if available
+                        working_dir: None,       // Not available from REST API yet
                     })
                     .collect();
 

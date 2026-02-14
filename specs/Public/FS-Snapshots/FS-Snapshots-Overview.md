@@ -186,6 +186,90 @@ Time‑Travel associates `SessionMoment`s with `SnapshotRef { id, provider }`. S
 - macOS/Windows: prefer AgentFS for cow‑overlay; Git provider is always available as a fallback (worktree).
 - Remote/VM: the same provider selection runs remotely; persistent sync (Mutagen) recommended for host↔VM file transfer.
 
+## Provider Directory Layout
+
+Each provider stores ephemeral workspaces and metadata under user-owned cache directories to persist across boots and avoid `/tmp` cleanup issues.
+
+| Provider | Directory                    | Purpose                                      |
+| -------- | ---------------------------- | -------------------------------------------- |
+| ZFS      | `~/.cache/ah/zfs/`           | Clone mountpoints and session metadata       |
+| Btrfs    | `~/.cache/ah/btrfs/`         | Subvolume snapshots                          |
+| Git      | `~/.cache/ah/git-shadows/`   | Shadow bare repositories with shared objects |
+| Git      | `~/.cache/ah/git-worktrees/` | Worktree materializations                    |
+| AgentFS  | `~/.cache/ah/agentfs/`       | Branch metadata and socket paths             |
+
+Rationale: Using `~/.cache/ah/` rather than `/tmp` ensures:
+
+- Persistence across reboots for session recovery
+- User-owned permissions without privilege escalation
+- Isolation from system tmpfs cleanup policies
+- Consistent location across all providers
+
+On systems where `~/.cache` is unavailable, providers fall back to platform-appropriate alternatives (e.g., `~/Library/Caches/ah/` on macOS).
+
+### Daemon Architecture and Runtime Paths
+
+The `ah-fs-snapshots-daemon` is a privileged helper process that manages filesystem operations requiring elevated permissions (ZFS/Btrfs snapshots, FUSE mounts). The daemon is **required on Linux and macOS** but **not needed on Windows**.
+
+| Platform | Daemon Required | Communication | Purpose                                         |
+| -------- | --------------- | ------------- | ----------------------------------------------- |
+| Linux    | Yes             | Unix socket   | ZFS/Btrfs operations (sudo), AgentFS FUSE mount |
+| macOS    | Yes             | Unix socket   | AgentFS interpose mode, sandbox launch helper   |
+| Windows  | No              | Direct ioctl  | WinFSP handles filesystem directly via ioctl    |
+
+#### Platform-Specific Socket and Mount Paths
+
+The paths below show **production** locations (no `AH_DEV_MODE`). In dev mode, a workspace identifier is inserted into paths for isolation (see Development Mode below).
+
+**Linux:**
+
+- Daemon socket: `/run/user/{uid}/agentfsd/ah-fs-snapshots-daemon`
+  - Or: `$XDG_RUNTIME_DIR/agentfsd/ah-fs-snapshots-daemon`
+- FUSE mount: `/run/user/{uid}/agentfs`
+  - Or: `$XDG_RUNTIME_DIR/agentfs`
+
+**macOS:**
+
+- Daemon socket: `~/Library/Caches/agent-harbor/run/agentfsd/ah-fs-snapshots-daemon`
+- Interpose socket: `$XDG_RUNTIME_DIR/agentfs-interpose/agentfs.sock` (or temp dir)
+- FUSE mount: `/tmp/agentfs-fuse`
+
+**Windows:**
+
+- No daemon socket (uses WinFSP ioctl directly)
+- WinFSP mount: `\\.\AgentFS\branches\{branch-id}`
+- Control path: `\\.\AgentFS\.agentfs\control`
+
+#### Development Mode (Worktree Isolation)
+
+In production, a single daemon instance handles all workspaces on the machine.
+
+During development, different git worktrees may contain incompatible modifications to the daemon. To avoid cross-contamination between test runs, dev mode (`AH_DEV_MODE=1`, automatically enabled in the nix dev shell) isolates each worktree's daemon instance by inserting a workspace identifier into socket and mount paths:
+
+- Workspace ID format: `{dirname}-{hash}` (e.g., `release-management-583df8bb`)
+- Linux socket: `/run/user/{uid}/agentfsd/{workspace-id}/ah-fs-snapshots-daemon`
+- Linux mount: `/run/user/{uid}/agentfs-{workspace-id}`
+- macOS socket: `~/Library/Caches/agent-harbor/run/agentfsd/{workspace-id}/ah-fs-snapshots-daemon`
+- macOS mount: `/tmp/agentfs-fuse-{workspace-id}`
+
+This ensures tests and CLI commands only interact with their worktree's daemon.
+
+#### Environment Variable Overrides
+
+- `AH_FS_SNAPSHOTS_DAEMON_SOCKET`: Override daemon socket path
+- `AGENTFS_FUSE_MOUNT_POINT`: Override FUSE mount point
+- `AGENTFS_INTERPOSE_SOCKET`: Override interpose socket path (macOS)
+
+### ZFS Legacy Mountpoint Support
+
+ZFS datasets may be configured with `mountpoint=legacy`, meaning the mountpoint is managed externally (e.g., by systemd or NixOS). The ZFS provider handles this by:
+
+1. Querying `/proc/mounts` (Linux) or `mount` output to discover actual mount locations
+2. Matching dataset names to their runtime mountpoints
+3. Using the discovered mountpoint for clone operations
+
+This enables Agent Harbor to work correctly on NixOS and other systems that use legacy ZFS mount management.
+
 ## Operational Notes
 
 - Cleanup is explicit via `cleanup(token)`; the CLI ensures cleanup on normal exit and on SIGINT via shutdown hooks.

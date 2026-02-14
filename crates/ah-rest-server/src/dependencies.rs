@@ -110,9 +110,20 @@ impl DefaultServerDependencies {
     /// Build default dependencies (SQLite + TaskExecutor) and start background workers
     pub async fn new(config: ServerConfig) -> Result<Self> {
         let db = if config.database_path == ":memory:" {
-            Arc::new(Database::open_in_memory()?)
+            Arc::new(Database::open_in_memory().await?)
         } else {
-            Arc::new(Database::open(&config.database_path)?)
+            // Ensure the database path has a proper URL scheme prefix.
+            // If a raw path is provided (e.g., "/path/to/db.sqlite"), we add "sqlite:".
+            // If it already has a scheme (e.g., "sqlite:" or "postgres:"), use as-is.
+            let db_url = if config.database_path.starts_with("sqlite:")
+                || config.database_path.starts_with("postgres:")
+                || config.database_path.starts_with("postgresql:")
+            {
+                config.database_path.clone()
+            } else {
+                format!("sqlite:{}", config.database_path)
+            };
+            Arc::new(Database::open(&db_url, &Default::default()).await?)
         };
 
         let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));

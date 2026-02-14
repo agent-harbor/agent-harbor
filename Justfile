@@ -13,9 +13,30 @@
 root-dir := justfile_directory()
 
 set shell := ["./scripts/nix-env.sh", "-c"]
+set windows-shell := ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "./scripts/env.ps1"]
 
 # Define REPOMIX_OUT_DIR with a default value
 REPOMIX_OUT_DIR := env('REPOMIX_OUT_DIR', 'repomix')
+PRECOMMIT_CMD := if os_family() == "windows" { "prek" } else { "pre-commit" }
+PRECOMMIT_CONFIG := if os_family() == "windows" { "-c scripts/windows-devenv/pre-commit-config.yaml" } else { "" }
+
+# macOS Code Signing Variables
+# ----------------------------
+# Sourced from ~/.config/agent-harbor-dev/env or .env (project-local).
+# Run `just user-setup` to auto-detect values. See env.sample for docs.
+
+# SHA-1 fingerprint of the developer's Apple Development certificate.
+# No default — must be set per developer via `just user-setup` or manually.
+CODESIGN_IDENTITY := env('CODESIGN_IDENTITY', '')
+
+# Apple Developer Team ID (shared across team)
+APPLE_DEVELOPMENT_TEAM := env('APPLE_DEVELOPMENT_TEAM', '22N368X833')
+
+# Code sign identity string for xcodebuild (the certificate type name, not the SHA-1)
+APPLE_CODE_SIGN_IDENTITY := env('APPLE_CODE_SIGN_IDENTITY', 'Apple Development')
+
+# Provisioning profile specifier for manual signing
+APPLE_PROVISIONING_PROFILE := env('APPLE_PROVISIONING_PROFILE', 'Agent Harbor Development')
 
 # Cargo Build Variables
 #
@@ -51,6 +72,7 @@ CARGO_BUILD_OVERLAY_ENFORCEMENT_TESTS := "-p overlay-enforcement-tests"
 CARGO_BUILD_AH_FLEETCTL := "-p ah-fleetctl"
 CARGO_BUILD_AH_FOLLOWERD := "-p ah-followerd"
 CARGO_BUILD_AH_ACCESS_POINTD := "-p ah-access-pointd"
+CARGO_BUILD_AH_FS_SNAPSHOTS_DAEMON := "-p ah-fs-snapshots-daemon"
 CARGO_BUILD_FS_SNAPSHOTS_HARNESS := "-p fs-snapshots-test-harness"
 CARGO_BUILD_AGENTFS_FUSE_HOST := "--package agentfs-fuse-host --features fuse"
 CARGO_RELEASE_BUILD_AGENTFS_FUSE_STRESS := "--package agentfs-fuse-stress --release"
@@ -61,6 +83,7 @@ CARGO_BUILD_RUST_TEST_BINARIES := \
   CARGO_BUILD_FS_SNAPSHOTS_HARNESS + " " + \
   CARGO_BUILD_SBX_HELPER + " " + \
   CARGO_BUILD_AGENTFS_DAEMON + " " + \
+  CARGO_BUILD_AH_FS_SNAPSHOTS_DAEMON + " " + \
   CARGO_BUILD_AGENTFS_INTERPOSE_TEST + " " + \
   CARGO_BUILD_DEBUGGING_ENFORCEMENT + " " + \
   CARGO_BUILD_TUI_TESTING + " " + \
@@ -78,6 +101,30 @@ CARGO_BUILD_RUST_TEST_BINARIES := \
   CARGO_BUILD_AH_ACCESS_POINTD + " " + \
   CARGO_BUILD_CGROUP_ENFORCEMENT_TESTS + " " + \
   CARGO_BUILD_OVERLAY_ENFORCEMENT_TESTS
+
+# Windows currently excludes AgentFS/FUSE-oriented packages until AgentFS core
+# platform abstraction is completed.
+CARGO_BUILD_RUST_TEST_BINARIES_WINDOWS := \
+  CARGO_BUILD_FS_SNAPSHOTS_HARNESS + " " + \
+  CARGO_BUILD_SBX_HELPER + " " + \
+  CARGO_BUILD_AGENT_ACTIVITY_INTEGRATION + " " + \
+  CARGO_BUILD_E2E_CALL_REAL_SHIM + " " + \
+  CARGO_BUILD_E2E_SHIM_A + " " + \
+  CARGO_BUILD_E2E_SHIM_B + " " + \
+  CARGO_BUILD_AH_COMMAND_TRACE_SHIM
+
+RUST_TEST_EXCLUDES_WINDOWS := \
+  "--exclude ah-cli " + \
+  "--exclude agentfs --exclude agentfs-backstore-macos --exclude agentfs-concurrency-stress-tests " + \
+  "--exclude agentfs-client --exclude agentfs-core --exclude agentfs-daemon --exclude agentfs-e2e-tests --exclude agentfs-ffi " + \
+  "--exclude agentfs-fskit-bridge --exclude agentfs-fskit-host --exclude agentfs-fuse-host " + \
+  "--exclude agentfs-fuse-stress --exclude agentfs-interpose-shim --exclude agentfs-winfsp-host " + \
+  "--exclude ah-fs-snapshots-daemon --exclude fs-snapshots-test-harness --exclude tests-agentfs-daemon-backstore-integration"
+
+CARGO_BUILD_RUST_TEST_BINARIES_PLATFORM := if os_family() == "windows" { CARGO_BUILD_RUST_TEST_BINARIES_WINDOWS } else { CARGO_BUILD_RUST_TEST_BINARIES }
+RUST_TEST_EXCLUDES_PLATFORM := if os_family() == "windows" { "" } else { "" }
+RUST_TEST_SELECTOR_WINDOWS := "-p ah-command-trace-e2e-tests -p ah-command-trace-server -p ah-command-trace-client -p ah-command-trace-proto -p stackable-hooks -p ah-fs-snapshots"
+RUST_TEST_SELECTOR_PLATFORM := if os_family() == "windows" { RUST_TEST_SELECTOR_WINDOWS } else { "--workspace" }
 
 # IMPORTANT: Never use long scripts in Justfile recipes!
 # Long scripts set a custom shell, overriding our nix-env.sh setting.
@@ -101,7 +148,7 @@ ci-all:
 # Match the lint job in .github/workflows/ci.yml
 ci-lint:
     yarn install
-    prek run --all-files
+    {{PRECOMMIT_CMD}} {{PRECOMMIT_CONFIG}} run --all-files
     # Note: Test catalog linting requires nightly Rust for rustdoc JSON generation.
     # Run `just ci-lint-test-catalog` separately if you have nightly toolchain available.
     # This is intentionally not integrated into the main ci-lint to avoid CI failures
@@ -168,6 +215,88 @@ ci-backstore-macos:
     just check
     cargo nextest run -p agentfs-backstore-macos
 
+# ============================================================================
+# Nix Package Installation Testing
+# ============================================================================
+# Test Nix package installation across multiple Linux distributions
+# See tests/nix-install-test/README.md for details
+
+# Test Nix installation using docker-test.sh with any args
+# Examples:
+#   just test-nix-install all                    # Test all 14 default distros (batch mode)
+#   just test-nix-install --watch                # Watch all distros with live updates
+#   just test-nix-install --watch fedora:41      # Watch specific distro
+#   just test-nix-install --clean --watch fedora:41  # Clean cache, then watch
+#   just test-nix-install --cache-packages all   # Cache packages for faster reruns
+#   just test-nix-install list                   # List available distros
+# Default runs: all (batch mode with all 14 default distros)
+test-nix-install +ARGS="all":
+    {{root-dir}}/tests/nix-install-test/docker-test.sh {{ARGS}}
+
+# List available distros for Nix installation testing
+test-nix-install-list:
+    {{root-dir}}/tests/nix-install-test/docker-test.sh list
+
+# Update install.nix with current store path for the local system
+# This updates the default path for the current architecture (or sets to null if not built)
+test-nix-install-update:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    INSTALL_NIX="{{root-dir}}/tests/nix-install-test/install.nix"
+    echo "Building .#ah and extracting store path..."
+    STORE_PATH=$(nix build .#ah --print-out-paths 2>/dev/null | head -1 || echo "")
+    if [[ -z "$STORE_PATH" ]]; then
+        echo "Warning: No store path available (package not built yet)"
+        STORE_PATH="null"
+    else
+        echo "Found store path: $STORE_PATH"
+        # Escape for sed
+        STORE_PATH="\"${STORE_PATH}\""
+    fi
+
+    # Detect system and determine which param to update
+    SYSTEM=$(nix eval --impure --expr 'builtins.currentSystem' 2>/dev/null || echo "unknown")
+    case "$SYSTEM" in
+        x86_64-linux)
+            PARAM="x86_64_linux_path"
+            ;;
+        aarch64-linux)
+            PARAM="aarch64_linux_path"
+            ;;
+        x86_64-darwin)
+            PARAM="x86_64_darwin_path"
+            ;;
+        aarch64-darwin)
+            PARAM="aarch64_darwin_path"
+            ;;
+        *)
+            echo "Warning: Unknown system '$SYSTEM', updating x86_64_linux_path as default"
+            PARAM="x86_64_linux_path"
+            ;;
+    esac
+
+    # Update the install.nix file - replace the default value (null or previous path)
+    # Pattern: param ? "..." or param ? null
+    sed -i -E "s|, ${PARAM} \? (\"[^\"]*\"|null)|, ${PARAM} ? ${STORE_PATH}|" "$INSTALL_NIX"
+
+    echo "Updated $PARAM in $INSTALL_NIX"
+    echo "New default: ${STORE_PATH}"
+
+    # Show git diff
+    git diff --no-color "$INSTALL_NIX" 2>/dev/null || true
+
+# Reset all store paths to null in install.nix (useful before releases)
+test-nix-install-reset:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    INSTALL_NIX="{{root-dir}}/tests/nix-install-test/install.nix"
+    for param in x86_64_linux_path aarch64_linux_path x86_64_darwin_path aarch64_darwin_path; do
+        sed -i -E "s|, ${param} \? (\"[^\"]*\"|null)|, ${param} ? null|" "$INSTALL_NIX"
+    done
+    echo "Reset all store paths to null in $INSTALL_NIX"
+    git diff --no-color "$INSTALL_NIX" 2>/dev/null || true
+
+
 [doc('Run a command to clean the repository of untracked files')]
 clean:
   git clean -fdx \
@@ -178,16 +307,141 @@ clean:
     -e .pre-commit-config.yaml \
     -- {{root-dir}}
 
+# Generate shell completions for the `ah` CLI.
+# Usage: just generate-completions bash > ah.bash
+generate-completions shell:
+    cargo run --package ah-cli --bin ah -- completions --shell {{ shell }}
+
+# Verify the Homebrew formula is syntactically valid.
+verify-homebrew-formula:
+    ./scripts/verify-homebrew-formula.sh
+
 reinstall-pre-commit-hooks:
-    git config --unset-all core.hooksPath
-    prek install -f --hook-type pre-commit
+    git config --unset-all --local core.hooksPath || true
+    git config --unset-all --global core.hooksPath || true
+    {{PRECOMMIT_CMD}} {{PRECOMMIT_CONFIG}} install -f --hook-type pre-commit
 
 # Configure the custom merge driver for spell-check dictionaries (.cspell.json, .dic files)
 # This enables automatic merging of dictionary files by unioning words from both branches
-setup-git:
+setup-git-spell:
     git config merge.spell-dict.name "Spell dictionary merge driver"
     git config merge.spell-dict.driver "python3 scripts/merge-spell-dicts.py %O %A %B %P"
     @echo "✓ Configured spell-dict merge driver for .cspell.json and .dic files"
+
+# Auto-detect macOS code signing identity and populate user config.
+# Creates ~/.config/agent-harbor-dev/env with CODESIGN_IDENTITY.
+# See env.sample for all configurable variables and
+# docs/contributors/how-to-set-up-code-signing-for-fskit-development.md for the full guide.
+user-setup:
+    #!/usr/bin/env bash
+    set -euo pipefail
+
+    CONFIG_DIR="${HOME}/.config/agent-harbor-dev"
+    CONFIG_FILE="${CONFIG_DIR}/env"
+
+    # Code signing is macOS-only
+    if [ "$(uname -s)" != "Darwin" ]; then
+        echo "ℹ️  Code signing setup is only needed on macOS."
+        echo "   No configuration file created."
+        exit 0
+    fi
+
+    echo "🔍 Detecting macOS code signing identities..."
+    echo ""
+
+    # Query the keychain for valid codesigning certificates.
+    # The -v flag shows only valid (non-expired, trusted) identities.
+    IDENTITIES=$(security find-identity -v -p codesigning 2>/dev/null || true)
+
+    if [ -z "$IDENTITIES" ]; then
+        echo "❌ No valid codesigning identities found in your keychain."
+        echo ""
+        echo "To create one:"
+        echo "  1. Open Xcode > Settings > Accounts"
+        echo "  2. Sign in with your Apple ID (must be a member of team 22N368X833)"
+        echo "  3. Click 'Manage Certificates...' > '+' > 'Apple Development'"
+        echo ""
+        echo "See docs/contributors/how-to-set-up-code-signing-for-fskit-development.md"
+        exit 1
+    fi
+
+    # Filter for "Apple Development" certificates (exclude "Developer ID", etc.).
+    # Each line from security find-identity looks like:
+    #   1) SHA1HASH "Apple Development: name@email.com (TEAMID)"
+    DEV_LINES=$(echo "$IDENTITIES" | grep '"Apple Development' || true)
+
+    if [ -z "$DEV_LINES" ]; then
+        echo "⚠️  Found codesigning identities, but none are 'Apple Development' certificates:"
+        echo "$IDENTITIES"
+        echo ""
+        echo "For FSKit development you need an 'Apple Development' certificate."
+        echo "See docs/contributors/how-to-set-up-code-signing-for-fskit-development.md"
+        exit 1
+    fi
+
+    # Count matching certificates
+    NUM_CERTS=$(echo "$DEV_LINES" | wc -l | tr -d ' ')
+
+    if [ "$NUM_CERTS" -eq 1 ]; then
+        # Exactly one match — use it automatically
+        SHA1=$(echo "$DEV_LINES" | awk '{print $2}')
+        CERT_NAME=$(echo "$DEV_LINES" | sed 's/.*"\(.*\)"/\1/')
+        echo "✅ Found Apple Development certificate:"
+        echo "   $CERT_NAME"
+        echo "   SHA-1: $SHA1"
+    else
+        # Multiple matches — prompt user to select
+        echo "Found $NUM_CERTS Apple Development certificates:"
+        echo ""
+        INDEX=1
+        while IFS= read -r line; do
+            SHA=$(echo "$line" | awk '{print $2}')
+            NAME=$(echo "$line" | sed 's/.*"\(.*\)"/\1/')
+            echo "  $INDEX) $NAME"
+            echo "     SHA-1: $SHA"
+            INDEX=$((INDEX + 1))
+        done <<< "$DEV_LINES"
+        echo ""
+        read -rp "Select certificate number [1-$NUM_CERTS]: " SELECTION
+
+        if ! [[ "$SELECTION" =~ ^[0-9]+$ ]] || [ "$SELECTION" -lt 1 ] || [ "$SELECTION" -gt "$NUM_CERTS" ]; then
+            echo "❌ Invalid selection."
+            exit 1
+        fi
+
+        SELECTED_LINE=$(echo "$DEV_LINES" | sed -n "${SELECTION}p")
+        SHA1=$(echo "$SELECTED_LINE" | awk '{print $2}')
+        CERT_NAME=$(echo "$SELECTED_LINE" | sed 's/.*"\(.*\)"/\1/')
+        echo ""
+        echo "✅ Selected: $CERT_NAME"
+    fi
+
+    # Create config directory
+    mkdir -p "$CONFIG_DIR"
+
+    # Preserve existing non-CODESIGN_IDENTITY settings if the file exists
+    if [ -f "$CONFIG_FILE" ]; then
+        EXISTING=$(grep -v '^CODESIGN_IDENTITY=' "$CONFIG_FILE" | grep -v '^# Auto-detected by' | grep -v '^# Certificate:' || true)
+        if [ -n "$EXISTING" ]; then
+            echo "$EXISTING" > "$CONFIG_FILE"
+        else
+            : > "$CONFIG_FILE"
+        fi
+    fi
+
+    # Append the detected identity
+    {
+        echo "# Auto-detected by 'just user-setup' on $(date -Iseconds)"
+        echo "# Certificate: $CERT_NAME"
+        echo "CODESIGN_IDENTITY=$SHA1"
+    } >> "$CONFIG_FILE"
+
+    echo ""
+    echo "📝 Written to $CONFIG_FILE:"
+    echo "   CODESIGN_IDENTITY=$SHA1"
+    echo ""
+    echo "💡 Run 'direnv reload' or re-enter the directory to pick up the new value."
+    echo "   Then you can build with: just build-agent-harbor"
 
 # Check Rust code for compilation errors
 check:
@@ -195,7 +449,7 @@ check:
 
 # Build all test binaries needed for Rust workspace tests
 build-rust-test-binaries: build-fuse-test-binaries
-    cargo build {{CARGO_BUILD_RUST_TEST_BINARIES}}
+    cargo build {{CARGO_BUILD_RUST_TEST_BINARIES_PLATFORM}}
 
 # Clean up the CI skipped tests directory before running tests
 # This ensures we start with a fresh slate for tracking skipped tests
@@ -216,21 +470,30 @@ report-skipped-tests-github:
 
 # Run Rust tests
 test-rust *args: clean-ci-skipped-tests build-rust-test-binaries
-    CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" cargo nextest run --workspace {{args}}
+    CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" cargo nextest run {{RUST_TEST_SELECTOR_PLATFORM}} {{RUST_TEST_EXCLUDES_PLATFORM}} {{args}}; \
+    status=$?; \
+    "{{root-dir}}/scripts/collect-skipped-tests.sh" --format=text 2>/dev/null || true; \
+    exit $status
 
 test-rust-single *args: clean-ci-skipped-tests build-rust-test-binaries
-    CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" cargo nextest run --workspace --profile single {{args}}
+    CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" cargo nextest run {{RUST_TEST_SELECTOR_PLATFORM}} {{RUST_TEST_EXCLUDES_PLATFORM}} --profile single {{args}}; \
+    status=$?; \
+    "{{root-dir}}/scripts/collect-skipped-tests.sh" --format=text 2>/dev/null || true; \
+    exit $status
 
 # Run Rust tests with verbose output
 test-rust-verbose *args: clean-ci-skipped-tests build-rust-test-binaries
-    CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" cargo nextest run --workspace --verbose {{args}}
+    CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" cargo nextest run {{RUST_TEST_SELECTOR_PLATFORM}} {{RUST_TEST_EXCLUDES_PLATFORM}} --verbose {{args}}; \
+    status=$?; \
+    "{{root-dir}}/scripts/collect-skipped-tests.sh" --format=text 2>/dev/null || true; \
+    exit $status
 
 # Run Rust tests with sharding (for CI parallelization)
 # Usage: just test-rust-shard <shard> <total>
 # Example: just test-rust-shard 1 3  (runs shard 1 of 3)
 # NOTE: For sharded CI, don't clean skipped tests here - clean once at start of CI run
 test-rust-shard shard total *args: build-rust-test-binaries
-    CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" cargo nextest run --workspace --partition hash:{{shard}}/{{total}} {{args}}
+    CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" cargo nextest run {{RUST_TEST_SELECTOR_PLATFORM}} {{RUST_TEST_EXCLUDES_PLATFORM}} --partition hash:{{shard}}/{{total}} {{args}}
 
 # Run ACP client-focused tests (Milestone 1 scaffold)
 test-acp-client:
@@ -496,12 +759,12 @@ insta-check:
 
 # Lint Rust code
 lint-rust:
-    cargo clippy --workspace
+    cargo clippy {{RUST_TEST_SELECTOR_PLATFORM}}
 
 # Format Rust code
 fmt-rust:
     # The - prefix below means that errors from this command are ignored
-    - prek run rustfmt --all-files
+    - {{PRECOMMIT_CMD}} {{PRECOMMIT_CONFIG}} run rustfmt --all-files
 
 # Check Rust code formatting (used by CI)
 fmt-rust-check:
@@ -509,7 +772,7 @@ fmt-rust-check:
 
 # Build release binary for sbx-helper
 build-sbx-helper-release:
-    cargo build --release --bin sbx-helper
+    cargo build --release -p sbx-helper
 
 legacy-test:
     export RUBYLIB=legacy/ruby/lib && ruby -Ilegacy/ruby/test legacy/ruby/test/run_tests_shell.rb
@@ -1138,6 +1401,80 @@ test-cgroups:
     just build-cgroup-tests
     cargo test -p sandbox-integration-tests --verbose
 
+# Install Script Generation
+# ==========================
+
+# Generate the install script for deployment
+# Copies install-agent-harbor.sh to the specified output directory (without SPDX line)
+generate-install-script OUTPUT_DIR="apps/docs.agent-harbor.com/public":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    echo "Generating install script..."
+    mkdir -p "{{OUTPUT_DIR}}"
+    sed '/SPDX-License-Identifier/d' "{{root-dir}}/install/install-agent-harbor.sh" > "{{OUTPUT_DIR}}/install.sh"
+    chmod +x "{{OUTPUT_DIR}}/install.sh"
+    echo "Install script generated at: {{OUTPUT_DIR}}/install.sh"
+
+# Update install-agent-harbor.sh with store paths for all platforms
+# Uses nix eval to get derivation outPath (input-addressed, no build needed)
+update-install-script-paths:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    INSTALL_SH="{{root-dir}}/install/install-agent-harbor.sh"
+    
+    echo "Evaluating store paths for all platforms..."
+    
+    # Get store paths for each platform by evaluating the derivation
+    # Input-addressed derivations have deterministic paths based on inputs
+    PLATFORMS=("x86_64-linux" "aarch64-linux" "aarch64-darwin")
+    
+    for platform in "${PLATFORMS[@]}"; do
+        echo "Getting store path for $platform..."
+        
+        # Evaluate the outPath from the derivation without building
+        # Use --raw to get just the path without quotes
+        STORE_PATH=$(nix eval --raw ".#packages.${platform}.ah.outPath" 2>/dev/null || echo "")
+        
+        if [[ -z "$STORE_PATH" ]]; then
+            echo "Warning: Could not get store path for $platform"
+            continue
+        fi
+        
+        echo "  $platform: $STORE_PATH"
+        
+        # Escape the store path for sed
+        ESCAPED_PATH=$(echo "$STORE_PATH" | sed 's/[\\/&]/\\&/g')
+        
+        # Update the specific platform's store path in the declare -A STORE_PATHS
+        sed -i -E "s|(\[\"${platform}\"\]=\")[^\"]*\"|\1${ESCAPED_PATH}\"|" "$INSTALL_SH"
+        
+        echo "  Updated [\"$platform\"]"
+    done
+    
+    echo ""
+    echo "All store paths updated in $INSTALL_SH"
+    
+    # Show git diff
+    git diff --no-color "$INSTALL_SH" 2>/dev/null || true
+
+# Reset all store paths to empty strings in install-agent-harbor.sh
+# Useful when preparing for a new release with fresh builds
+reset-install-script-paths:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    INSTALL_SH="{{root-dir}}/install/install-agent-harbor.sh"
+    for key in x86_64-linux aarch64-linux aarch64-darwin; do
+        sed -i -E "s|(\[\"${key}\"\]=\")[^\"]*\"|\1\"|" "$INSTALL_SH"
+    done
+    echo "Reset all store paths to empty strings in $INSTALL_SH"
+    git diff --no-color "$INSTALL_SH" 2>/dev/null || true
+
+# Show current store paths from install-agent-harbor.sh
+show-install-script-paths:
+    #!/usr/bin/env bash
+    echo "Current store paths in install/install-agent-harbor.sh:"
+    grep -E '^\s*\[".*-.*"\]=' {{root-dir}}/install/install-agent-harbor.sh || echo "No store paths found"
+
 # Agent Harbor Dev Site Development Targets
 # ==========================================
 
@@ -1482,6 +1819,11 @@ webui-check:
 electron-install:
     yarn workspace agent-harbor-gui install
 
+# Generate Electron app icons from source assets
+electron-generate-icons:
+    @echo "Generating Electron app icons..."
+    nix-shell -p imagemagick librsvg --run "./scripts/generate-electron-icons.sh"
+
 # Build WebUI in static mode and copy to Electron resources
 electron-build-webui:
     @echo "Building WebUI in static mode for Electron..."
@@ -1538,6 +1880,66 @@ electron-test-headed: electron-build-webui
     @echo "Running Playwright tests in headed mode..."
     yarn workspace agent-harbor-gui run test:headed
 
+# Test Electron GUI unit tests only (fast, no WebUI build needed)
+# This runs adapter tests, RPC tests, and other unit tests without launching Electron
+electron-test-unit:
+    @echo "Building Electron app for unit testing..."
+    yarn workspace agent-harbor-gui run build:dev
+    @echo "Running unit tests..."
+    yarn workspace agent-harbor-gui playwright test --project=unit
+
+# Test Electron GUI integration tests only (requires WebUI mock server)
+# This launches the full Electron app with a mock WebUI server
+electron-test-integration: electron-build-webui
+    @echo "Building Electron app for integration testing..."
+    yarn workspace agent-harbor-gui run build:dev
+    @echo "Running integration tests (Electron + mock server)..."
+    yarn workspace agent-harbor-gui playwright test --project=electron
+
+# Run Electron integration tests with mock server (fast, for development)
+# Uses ELECTRON_TEST_MODE=mock which starts the Node.js mock server
+electron-test-mock: electron-build-webui
+    @echo "Building Electron app for mock mode testing..."
+    yarn workspace agent-harbor-gui run build:dev
+    @echo "Running integration tests (Electron + mock server)..."
+    ELECTRON_TEST_MODE=mock yarn workspace agent-harbor-gui playwright test --project=electron-mock
+
+# Run Electron integration tests with bundled ah binary (production-like)
+# This tests the actual app bundle layout where Electron spawns ah webui
+electron-test-production: webui-build-csr
+    @echo "Building ah CLI with embedded webui assets..."
+    @# Force recompilation of ah-rest-server to pick up new CSR assets
+    @# (rust-embed embeds at compile time, but Cargo doesn't track these files)
+    touch crates/ah-rest-server/src/webui_assets.rs
+    cargo build -p ah-cli --release
+    @echo "Building Electron app for production mode testing..."
+    yarn workspace agent-harbor-gui run build:dev
+    @echo "Copying and signing CLI binary to simulate app bundle..."
+    cd electron-app && ./scripts/copy-cli-binary.sh release
+    @# Ad-hoc sign the binary (required on macOS to prevent SIGKILL when spawned from Electron)
+    codesign -s - electron-app/dist-electron/cli/ah-* || true
+    @echo "Running integration tests (Electron + bundled ah binary)..."
+    ELECTRON_TEST_MODE=production yarn workspace agent-harbor-gui playwright test --project=electron-production
+
+# Run all Electron GUI tests (unit + integration)
+# Use this in CI or for complete test coverage
+electron-test-all: electron-build-webui
+    @echo "Building Electron app for testing..."
+    yarn workspace agent-harbor-gui run build:dev
+    @echo "Running all Electron tests (unit + integration)..."
+    yarn workspace agent-harbor-gui playwright test --project=unit --project=electron
+
+# Run Electron integration tests in CI (assumes builds are already done)
+# This is called from within xvfb-run-test.sh in the CI workflow
+electron-test-integration-ci:
+    @echo "Running Electron integration tests (CI mode)..."
+    @# Start mock server with webui serving enabled
+    target/debug/mock_server --bind 127.0.0.1:3001 --cors --webui &
+    @sleep 2
+    @# Run the playwright tests
+    yarn workspace agent-harbor-gui playwright test --project=electron || (pkill -f mock_server; exit 1)
+    @pkill -f mock_server || true
+
 # Run all Electron GUI checks (lint, type-check)
 electron-check:
     just electron-lint
@@ -1562,10 +1964,34 @@ manual-test-electron:
     @echo ""
     @# Start Rust mock server in background, then launch Electron directly
     @# Launch Electron via helper script that resolves binary path through PnP
+    @# --webui enables serving the embedded static assets
+    @# WEBUI_URL tells Electron to use the mock server instead of starting ah webui subprocess
     @trap 'kill %1' EXIT; \
-      target/debug/mock_server --bind 127.0.0.1:3001 --cors & \
+      target/debug/mock_server --bind 127.0.0.1:3001 --cors --webui & \
       sleep 2 && \
-      cd electron-app && yarn node scripts/launch-electron.mjs dist-electron/index.js
+      cd electron-app && WEBUI_URL=http://localhost:3001 yarn node scripts/launch-electron.mjs dist-electron/index.js
+
+# Production-like test: Build full stack and launch Electron with bundled `ah` binary
+# This simulates the actual production app bundle layout:
+#   1. Build WebUI CSR (static files embedded into `ah` binary)
+#   2. Build `ah` CLI with embedded webui assets
+#   3. Build Electron app
+#   4. Copy `ah` binary to dist-electron/cli/ (simulates app bundle resources)
+#   5. Launch Electron - it spawns `ah webui` from the bundled binary
+manual-test-electron-production:
+    @echo "🔨 Building WebUI CSR static files..."
+    just webui-build-csr
+    @echo "🏗️  Building ah CLI with embedded webui..."
+    cargo build -p ah-cli --release
+    @echo "🔨 Building Electron app..."
+    cd electron-app && yarn build:dev
+    @echo "📦 Copying CLI binary to simulate app bundle..."
+    cd electron-app && ./scripts/copy-cli-binary.sh release
+    @echo "🚀 Launching Electron (will spawn ah webui from bundled binary)..."
+    @echo "   This simulates production: Electron spawns ah webui itself"
+    @echo "   Press Ctrl+C to stop"
+    @echo ""
+    cd electron-app && yarn node scripts/launch-electron.mjs dist-electron/index.js
 
 # macOS / Xcode Targets
 # ====================
@@ -1582,6 +2008,11 @@ build-agentfs-extension-debug:
 build-agentfs-extension-release:
     cd adapters/macos/xcode/AgentFSKitExtension && CONFIGURATION=release ./build.sh
 
+# Build the AgentFSKitExtension as universal binary (arm64 + x86_64)
+# Required for macOS Electron universal builds
+build-agentfs-extension-universal:
+    cd adapters/macos/xcode/AgentFSKitExtension && ARCH=universal CONFIGURATION=release ./build.sh
+
 # Build the AgentHarbor Xcode project (includes embedded AgentFSKitExtension)
 build-agent-harbor-xcode:
     @echo "🔨 Building AgentHarbor macOS app with proper code signing..."
@@ -1594,9 +2025,9 @@ build-agent-harbor-xcode:
         -configuration Debug \
         -arch arm64 \
         CODE_SIGN_STYLE=Manual \
-        DEVELOPMENT_TEAM=22N368X833 \
-        CODE_SIGN_IDENTITY="Apple Development" \
-        PROVISIONING_PROFILE_SPECIFIER="Agent Harbor Development"
+        DEVELOPMENT_TEAM={{ APPLE_DEVELOPMENT_TEAM }} \
+        CODE_SIGN_IDENTITY="{{ APPLE_CODE_SIGN_IDENTITY }}" \
+        PROVISIONING_PROFILE_SPECIFIER="{{ APPLE_PROVISIONING_PROFILE }}"
     @echo "✅ AgentHarbor (Xcode build) completed successfully!"
 
 # Set up the Xcode project for AgentHarbor (run once after cloning)
@@ -1628,15 +2059,21 @@ build-agent-harbor:
         -e 's/{{ "$" }}(PRODUCT_NAME)/AgentHarbor/g' \
         -e 's/{{ "$" }}(MACOSX_DEPLOYMENT_TARGET)/15.4/g' \
         "apps/macos/AgentHarbor/AgentHarbor/Info.plist" > "apps/macos/AgentHarbor/.build/arm64-apple-macosx/debug/AgentHarbor.app/Contents/Info.plist"
-    @echo "🔐 Signing extension bundle with provisioning profile..."
-    codesign --force --sign 1B2A590DFCE1E7698D61A98BC1BCCD001C7A0DB9 \
+    @if [ -z "{{ CODESIGN_IDENTITY }}" ]; then \
+        echo "❌ CODESIGN_IDENTITY is not set. Cannot sign the app bundle."; \
+        echo "💡 Run 'just user-setup' to auto-detect your signing certificate,"; \
+        echo "   or set CODESIGN_IDENTITY in ~/.config/agent-harbor-dev/env"; \
+        exit 1; \
+    fi
+    @echo "🔐 Signing extension bundle..."
+    codesign --force --sign {{ CODESIGN_IDENTITY }} \
         --entitlements "adapters/macos/xcode/AgentFSKitExtension/AgentFSKitExtension/AgentFSKitExtension.entitlements" \
         --timestamp \
         --options runtime \
         --deep \
         "apps/macos/AgentHarbor/.build/arm64-apple-macosx/debug/AgentHarbor.app/Contents/Extensions/AgentFSKitExtension.appex"
-    @echo "🔐 Signing app bundle with provisioning profile..."
-    codesign --force --sign 1B2A590DFCE1E7698D61A98BC1BCCD001C7A0DB9 \
+    @echo "🔐 Signing app bundle..."
+    codesign --force --sign {{ CODESIGN_IDENTITY }} \
         --entitlements "apps/macos/AgentHarbor/AgentHarbor/AgentHarbor.entitlements" \
         --timestamp \
         --options runtime \
@@ -1664,15 +2101,21 @@ build-agent-harbor-release:
         -e 's/{{ "$" }}(PRODUCT_NAME)/AgentHarbor/g' \
         -e 's/{{ "$" }}(MACOSX_DEPLOYMENT_TARGET)/15.4/g' \
         "apps/macos/AgentHarbor/AgentHarbor/Info.plist" > "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarbor.app/Contents/Info.plist"
-    @echo "🔐 Signing extension bundle with provisioning profile..."
-    codesign --force --sign 1B2A590DFCE1E7698D61A98BC1BCCD001C7A0DB9 \
+    @if [ -z "{{ CODESIGN_IDENTITY }}" ]; then \
+        echo "❌ CODESIGN_IDENTITY is not set. Cannot sign the app bundle."; \
+        echo "💡 Run 'just user-setup' to auto-detect your signing certificate,"; \
+        echo "   or set CODESIGN_IDENTITY in ~/.config/agent-harbor-dev/env"; \
+        exit 1; \
+    fi
+    @echo "🔐 Signing extension bundle..."
+    codesign --force --sign {{ CODESIGN_IDENTITY }} \
         --entitlements "adapters/macos/xcode/AgentFSKitExtension/AgentFSKitExtension/AgentFSKitExtension.entitlements" \
         --timestamp \
         --options runtime \
         --deep \
         "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarbor.app/Contents/Extensions/AgentFSKitExtension.appex"
-    @echo "🔐 Signing app bundle with provisioning profile..."
-    codesign --force --sign 1B2A590DFCE1E7698D61A98BC1BCCD001C7A0DB9 \
+    @echo "🔐 Signing app bundle..."
+    codesign --force --sign {{ CODESIGN_IDENTITY }} \
         --entitlements "apps/macos/AgentHarbor/AgentHarbor/AgentHarbor.entitlements" \
         --timestamp \
         --options runtime \
@@ -1717,6 +2160,117 @@ install-agent-harbor-release: build-agent-harbor-release
     @echo "✅ AgentHarbor (release) installed to /Applications"
     @echo "🚀 Launching from /Applications..."
     open /Applications/AgentHarbor.app
+
+# Build complete macOS app bundle with all components via orchestration script
+# This is the preferred method for CI and release builds.
+# Options:
+#   ARCH=aarch64|x86_64|universal (default: aarch64)
+#   RELEASE=true for release builds (default: debug)
+# Example: ARCH=universal RELEASE=true just build-macos-bundle
+build-macos-bundle:
+    @if [ "$(uname -s)" != "Darwin" ]; then \
+        echo "Error: build-macos-bundle requires macOS"; \
+        exit 1; \
+    fi
+    ./scripts/build-macos-bundle.sh \
+        --arch ${ARCH:-aarch64} \
+        $(if [ "${RELEASE:-}" = "true" ]; then echo "--release"; fi)
+
+# Build macOS app bundle (release mode, aarch64)
+# Convenience target for release builds on Apple Silicon
+build-macos-bundle-release:
+    RELEASE=true just build-macos-bundle
+
+# Build macOS app bundle (universal binary - both aarch64 and x86_64)
+# Creates a universal app bundle that runs natively on both Intel and Apple Silicon
+build-macos-bundle-universal:
+    ARCH=universal just build-macos-bundle
+
+# Build macOS app bundle (universal release)
+# Full production build for distribution
+build-macos-bundle-universal-release:
+    ARCH=universal RELEASE=true just build-macos-bundle
+
+# Verify macOS app bundle structure and code signing
+# Runs automated checks on a built app bundle
+verify-macos-bundle bundle_path="apps/macos/AgentHarbor/.build/arm64-apple-macosx/debug/AgentHarbor.app":
+    @if [ "$(uname -s)" != "Darwin" ]; then \
+        echo "Error: verify-macos-bundle requires macOS"; \
+        exit 1; \
+    fi
+    ./scripts/verify-macos-bundle.sh "{{ bundle_path }}"
+
+# Build macOS DMG installer from a signed app bundle
+# This creates a compressed DMG with drag-to-Applications layout
+# Options:
+#   APP_PATH: Path to AgentHarbor.app (default: release build output)
+#   OUTPUT_PATH: Output DMG file path (default: AgentHarbor-<version>.dmg)
+#   CODESIGN_IDENTITY: Signing identity for DMG (optional)
+# Example: just build-dmg
+# Example: just build-dmg "apps/macos/AgentHarbor/.build/arm64-apple-macosx/debug/AgentHarbor.app"
+build-dmg app_path="apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarbor.app":
+    @if [ "$(uname -s)" != "Darwin" ]; then \
+        echo "Error: build-dmg requires macOS"; \
+        exit 1; \
+    fi
+    ./scripts/build-dmg.sh \
+        --app "{{ app_path }}" \
+        $(if [ -n "${CODESIGN_IDENTITY:-}" ]; then echo "--sign $CODESIGN_IDENTITY"; fi)
+
+# Build macOS DMG from debug app bundle
+build-dmg-debug:
+    just build-dmg "apps/macos/AgentHarbor/.build/arm64-apple-macosx/debug/AgentHarbor.app"
+
+# Build complete macOS release: app bundle + DMG
+# This is the full release pipeline for local builds
+# Builds the app bundle in release mode, then creates a signed DMG
+build-macos-release:
+    @echo "Building release app bundle..."
+    just build-macos-bundle-release
+    @echo ""
+    @echo "Creating DMG installer..."
+    just build-dmg
+
+# Verify macOS DMG installer
+# Checks that the DMG mounts correctly and contains expected contents
+verify-dmg dmg_path:
+    @if [ "$(uname -s)" != "Darwin" ]; then \
+        echo "Error: verify-dmg requires macOS"; \
+        exit 1; \
+    fi
+    ./scripts/verify-dmg.sh "{{ dmg_path }}"
+
+# Verify macOS code signing and notarization
+# Checks that an app bundle or DMG is properly signed, notarized, and stapled.
+# This validates:
+#   - Code signature validity (codesign --verify)
+#   - Notarization ticket stapling (stapler validate)
+#   - Gatekeeper acceptance (spctl --assess)
+#   - Correct entitlements for FSKit extension
+# Options:
+#   target: Path to .app bundle or .dmg file
+#   --skip-gatekeeper: Skip spctl assessment (for unsigned builds)
+#   --skip-notarization: Skip notarization checks (for local signing)
+#   --verbose: Show detailed output from verification commands
+verify-macos-signing target:
+    @if [ "$(uname -s)" != "Darwin" ]; then \
+        echo "Error: verify-macos-signing requires macOS"; \
+        exit 1; \
+    fi
+    ./scripts/verify-macos-signing.sh "{{ target }}"
+
+# Verify macOS signing (skip notarization checks for local/development builds)
+verify-macos-signing-local target:
+    @if [ "$(uname -s)" != "Darwin" ]; then \
+        echo "Error: verify-macos-signing-local requires macOS"; \
+        exit 1; \
+    fi
+    ./scripts/verify-macos-signing.sh --skip-notarization "{{ target }}"
+
+# Generate DMG background image (requires ImageMagick)
+# Creates a simple drag-to-Applications background image
+generate-dmg-background:
+    ./packaging/dmg/generate-background.sh
 
 # Run basic FSKit extension integration test
 # Tests complete mount/unmount lifecycle with filesystem operations
@@ -2228,7 +2782,7 @@ VENV_HARBOR := EVALS_VENV_DIR / "harbor"
 
 # LD_LIBRARY_PATH setup for pip packages with native extensions (numpy, pyarrow, etc.)
 # This ensures libstdc++.so.6 is available on NixOS even if direnv hasn't been reloaded
-EVALS_LD_LIBRARY_PATH := `c++ --print-file-name=libstdc++.so.6 | xargs dirname`
+EVALS_LD_LIBRARY_PATH := if os_family() == "windows" { "" } else { `c++ --print-file-name=libstdc++.so.6 | xargs dirname` }
 
 # Helper to run Python with proper LD_LIBRARY_PATH for native extensions
 [private]
@@ -2366,6 +2920,35 @@ flake-sync-opencode-rev:
     ./scripts/sync-flake-rev.sh opencode vendor/opencode
 
 # =============================================================================
+# Vendor Dependencies
+# =============================================================================
+#
+# These targets manage vendored dependencies that were previously tracked as
+# git submodules. The submodules were purged in commit 717d09a2, and the
+# repository information is preserved in .repo-manifest.xml.
+#
+# Uses Google's repo tool with --standalone-manifest to sync from the local
+# manifest file without requiring a remote manifest repository.
+
+# Sync all vendored dependencies by cloning from GitHub
+# This clones all repositories to their correct paths at pinned revisions.
+# Note: This will overwrite any local changes in vendor directories.
+sync-vendor-deps:
+    [[ -d .repo ]] || repo init --standalone-manifest --manifest-url="file://$(pwd)/.repo-manifest.xml" --no-repo-verify
+    repo sync -j4 || true
+    repo forall -c 'git fetch github $REPO_RREV 2>/dev/null; git checkout $REPO_RREV 2>/dev/null' || true
+
+# Clean all vendored dependency directories
+# Removes vendor/*, resources/acp-specs, and .repo directories.
+# Run sync-vendor-deps after this to re-clone everything.
+clean-vendor-deps:
+    rm -rf .repo
+    rm -rf vendor/codex vendor/codex-acp vendor/goose vendor/opencode
+    rm -rf vendor/tui-textarea vendor/vt100 vendor/fuser
+    rm -rf vendor/evals
+    rm -rf resources/acp-specs
+
+# =============================================================================
 # Test Catalog (cargo-test-catalog)
 # =============================================================================
 #
@@ -2426,6 +3009,53 @@ stats-test-catalog-json *args:
 start-rest-server-test:
     cargo run -p ah-rest-server --bin ah-rest-server -- --config configs/rest-server-test.toml
 
+# ============================================================================
+# PostgreSQL Development Environment
+# ============================================================================
+# These targets manage a local PostgreSQL instance for multi-tenant development.
+# Each git worktree gets its own isolated database to prevent migration conflicts.
+
+# Start PostgreSQL and other development services
+# The database is isolated per git worktree to prevent schema conflicts.
+dev-services-start:
+    @echo "Setting up PostgreSQL development environment..."
+    @source ./scripts/dev-postgres-setup.sh && \
+        process-compose -f process-compose.dev.yaml up -d
+    @echo "Development services started. Use 'just dev-services-logs' to view logs."
+
+# Stop PostgreSQL and other development services
+dev-services-stop:
+    @source ./scripts/dev-postgres-setup.sh && \
+        process-compose -f process-compose.dev.yaml down
+    @echo "Development services stopped."
+
+# View development services logs
+dev-services-logs:
+    @source ./scripts/dev-postgres-setup.sh && \
+        process-compose -f process-compose.dev.yaml logs -f
+
+# Show development services status
+dev-services-status:
+    @source ./scripts/dev-postgres-setup.sh && \
+        process-compose -f process-compose.dev.yaml ps
+
+# Print the PostgreSQL connection URL for this worktree
+dev-postgres-url:
+    @source ./scripts/dev-postgres-setup.sh && \
+        echo "$AH_DEV_DATABASE_URL"
+
+# Connect to the development PostgreSQL database with psql
+dev-psql:
+    @source ./scripts/dev-postgres-setup.sh && \
+        psql -h "$AH_DEV_PGHOST" -p "$AH_DEV_PGPORT" -d agent_harbor
+
+# Run the REST server in multi-tenant mode with local PostgreSQL
+start-rest-server-multi-tenant:
+    @source ./scripts/dev-postgres-setup.sh && \
+        DATABASE_URL="$AH_DEV_DATABASE_URL" \
+        cargo run -p ah-rest-server --bin ah-rest-server -- \
+            --config configs/rest-server-test.toml
+
 # Run manual test of M12 basic execution environment
 # See scripts/test-m12-basic-execution.sh for details
 test-m12-basic-execution:
@@ -2449,3 +3079,991 @@ test-loop-driver:
 #        just run-loop-driver parse specs/Public/Long-Horizon-Loop-Driver.status.org
 run-loop-driver *args:
     cd packages/loop-driver && node dist/cli.js {{args}}
+
+# ============================================================================
+# Linux Package Bundling
+# ============================================================================
+# Generate distributable Linux packages in two variants:
+#
+# 1. Lightweight packages (default): `bundle-deb`, `bundle-rpm`
+#    - Built with nfpm from portable binaries (~15-20MB)
+#    - Use system dynamic linker (no Nix dependency)
+#    - Declare proper system package dependencies (fuse3)
+#    - Recommended for standard distribution
+#
+# 2. Nix bundler packages: `bundle-deb-nix`, `bundle-rpm-nix`
+#    - Built with NixOS/bundlers (~77MB)
+#    - Fully self-contained with Nix store closure
+#    - No external dependencies required
+#    - Use for offline/air-gapped environments
+#
+# M13/M18: Linux Package Split and Naming
+# ----------------------------------------
+# Packages are split into modular components:
+#   - agent-harbor-fs:  FUSE host binary (agentfs-fuse)
+#   - agent-harbor-cli: ah, ah-fs-snapshots-daemon, AI tools
+#   - agent-harbor:     Meta package with all components
+#
+# Package naming after M18:
+#   - agent-harbor_*.deb     (lightweight, default)
+#   - agent-harbor-nix_*.deb (Nix bundler, self-contained)
+
+# Build lightweight agent-harbor .deb package (default, recommended)
+bundle-deb:
+    ./scripts/build-lightweight-packages.sh deb agent-harbor
+
+# Build lightweight agent-harbor-fs .deb package
+bundle-deb-fs:
+    ./scripts/build-lightweight-packages.sh deb agent-harbor-fs
+
+# Build lightweight agent-harbor-cli .deb package
+bundle-deb-cli:
+    ./scripts/build-lightweight-packages.sh deb agent-harbor-cli
+
+# Build all lightweight .deb packages
+bundle-deb-all:
+    ./scripts/build-lightweight-packages.sh deb all
+
+# Build lightweight agent-harbor .rpm package (default, recommended)
+bundle-rpm:
+    ./scripts/build-lightweight-packages.sh rpm agent-harbor
+
+# Build lightweight agent-harbor-fs .rpm package
+bundle-rpm-fs:
+    ./scripts/build-lightweight-packages.sh rpm agent-harbor-fs
+
+# Build lightweight agent-harbor-cli .rpm package
+bundle-rpm-cli:
+    ./scripts/build-lightweight-packages.sh rpm agent-harbor-cli
+
+# Build all lightweight .rpm packages
+bundle-rpm-all:
+    ./scripts/build-lightweight-packages.sh rpm all
+
+# Build lightweight agent-harbor Arch Linux package (default, recommended)
+bundle-archlinux:
+    ./scripts/build-lightweight-packages.sh archlinux agent-harbor
+
+# Build lightweight agent-harbor-fs Arch Linux package
+bundle-archlinux-fs:
+    ./scripts/build-lightweight-packages.sh archlinux agent-harbor-fs
+
+# Build lightweight agent-harbor-cli Arch Linux package
+bundle-archlinux-cli:
+    ./scripts/build-lightweight-packages.sh archlinux agent-harbor-cli
+
+# Build all lightweight Arch Linux packages
+bundle-archlinux-all:
+    ./scripts/build-lightweight-packages.sh archlinux all
+
+# Build lightweight agent-harbor Alpine package (default, recommended)
+bundle-apk:
+    ./scripts/build-lightweight-packages.sh apk agent-harbor
+
+# Build lightweight agent-harbor-fs Alpine package
+bundle-apk-fs:
+    ./scripts/build-lightweight-packages.sh apk agent-harbor-fs
+
+# Build lightweight agent-harbor-cli Alpine package
+bundle-apk-cli:
+    ./scripts/build-lightweight-packages.sh apk agent-harbor-cli
+
+# Build all lightweight Alpine packages
+bundle-apk-all:
+    ./scripts/build-lightweight-packages.sh apk all
+
+# ============================================================================
+# Nix Bundler Packages (self-contained, ~77MB)
+# ============================================================================
+# These targets produce fully self-contained packages using NixOS/bundlers.
+# The packages include the entire Nix store closure, making them larger but
+# completely dependency-free. Use these for:
+#   - Air-gapped environments
+#   - Systems without fuse3 available
+#   - Complete isolation from system libraries
+#
+# Bundler functions are re-exported in nix/packages.nix.
+
+# Bundle the agent-harbor package as a .deb file (Nix bundler, self-contained)
+bundle-deb-nix:
+    ./scripts/bundle-linux-package.sh deb
+
+# Bundle the agent-harbor-fs package as a .deb file (Nix bundler)
+bundle-deb-fs-nix:
+    ./scripts/bundle-linux-package.sh deb agent-harbor-fs
+
+# Bundle the agent-harbor-cli package as a .deb file (Nix bundler)
+bundle-deb-cli-nix:
+    ./scripts/bundle-linux-package.sh deb agent-harbor-cli
+
+# Bundle all split packages as .deb files (Nix bundler)
+# Produces: agent-harbor-fs-nix.deb, agent-harbor-cli-nix.deb, agent-harbor-nix.deb
+bundle-deb-all-nix:
+    ./scripts/bundle-linux-package.sh deb all
+
+# Bundle the agent-harbor package as an .rpm file (Nix bundler, self-contained)
+bundle-rpm-nix:
+    ./scripts/bundle-linux-package.sh rpm
+
+# Bundle the agent-harbor-fs package as an .rpm file (Nix bundler)
+bundle-rpm-fs-nix:
+    ./scripts/bundle-linux-package.sh rpm agent-harbor-fs
+
+# Bundle the agent-harbor-cli package as an .rpm file (Nix bundler)
+bundle-rpm-cli-nix:
+    ./scripts/bundle-linux-package.sh rpm agent-harbor-cli
+
+# Bundle all split packages as .rpm files (Nix bundler)
+# Produces: agent-harbor-fs-nix.rpm, agent-harbor-cli-nix.rpm, agent-harbor-nix.rpm
+bundle-rpm-all-nix:
+    ./scripts/bundle-linux-package.sh rpm all
+
+# Bundle the agent-harbor package as an AppImage (Linux only)
+bundle-appimage:
+    ./scripts/bundle-linux-package.sh appimage
+
+# Verify a .deb package installs correctly in a Debian-based container
+# Usage: just verify-deb <path-to-deb> [distro]
+# Supported distros: ubuntu:24.04 (default), ubuntu:22.04, debian:12, debian:11
+verify-deb path distro="ubuntu:24.04":
+    ./scripts/verify-deb-install.sh --distro "{{distro}}" "{{path}}"
+
+# Verify an .rpm package installs correctly in an RPM-based container
+# Usage: just verify-rpm <path-to-rpm> [distro]
+# Supported distros: fedora:40 (default), fedora:41, rockylinux:9, almalinux:9
+verify-rpm path distro="fedora:40":
+    ./scripts/verify-rpm-install.sh --distro "{{distro}}" "{{path}}"
+
+# Verify .deb package across all supported distros
+# Usage: just verify-deb-all-distros <path-to-deb>
+verify-deb-all-distros path:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    distros=("ubuntu:24.04" "ubuntu:22.04" "debian:12" "debian:11")
+    for distro in "${distros[@]}"; do
+        echo "=== Testing on $distro ==="
+        ./scripts/verify-deb-install.sh --distro "$distro" "{{path}}"
+    done
+    echo "=== All distros passed ==="
+
+# Verify .rpm package across all supported distros
+# Usage: just verify-rpm-all-distros <path-to-rpm>
+verify-rpm-all-distros path:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    distros=("fedora:40" "fedora:41" "rockylinux:9" "almalinux:9")
+    for distro in "${distros[@]}"; do
+        echo "=== Testing on $distro ==="
+        ./scripts/verify-rpm-install.sh --distro "$distro" "{{path}}"
+    done
+    echo "=== All distros passed ==="
+
+# Verify an AppImage runs correctly in an Ubuntu container
+# Usage: just verify-appimage <path-to-appimage>
+verify-appimage path:
+    ./scripts/verify-appimage.sh "{{path}}"
+
+# Verify an Arch Linux package installs correctly in an Arch container
+# Usage: just verify-arch <path-to-pkg.tar.zst>
+verify-arch path:
+    ./scripts/verify-arch-install.sh "{{path}}"
+
+# Verify an Alpine package installs correctly in an Alpine container
+# Usage: just verify-alpine <path-to-apk>
+verify-alpine path:
+    ./scripts/verify-alpine-install.sh "{{path}}"
+
+# ============================================================================
+# APT/YUM Package Repositories
+# ============================================================================
+#
+# These targets generate static APT, YUM, Alpine APK, and Arch Linux repositories
+# from the .deb, .rpm, .apk, and .pkg.tar.zst packages produced by the bundle-*
+# targets. The repositories can be hosted on any static file server
+# (Cloudflare R2, S3, nginx, etc.).
+#
+# Workflow:
+#   1. Build packages: just bundle-deb && just bundle-rpm && just bundle-apk && just bundle-archlinux
+#   2. Build repos:    just build-apt-repo && just build-yum-repo && just build-alpine-repo && just build-arch-repo
+#   3. Test locally:   just verify-apt-repo && just verify-yum-repo && just verify-alpine-repo && just verify-arch-repo
+#   4. Upload:         just upload-repos
+#
+# Environment variables for production:
+#   GPG_KEY_ID                 - GPG key fingerprint for signing (APT, YUM, Arch)
+#   APK_RSA_KEY                - RSA private key path for Alpine signing
+#   CLOUDFLARE_ACCOUNT_ID      - Cloudflare account ID for R2
+#   CLOUDFLARE_R2_ACCESS_KEY   - R2 access key ID
+#   CLOUDFLARE_R2_SECRET_KEY   - R2 secret access key
+
+# Build APT repository from .deb packages (requires reprepro)
+# Usage: just build-apt-repo [input-dir] [output-dir]
+# Default input: dist/packages, Default output: dist/apt-repo
+# Use --skip-signing for local testing without GPG
+build-apt-repo input="dist/packages" output="dist/apt-repo" *args="":
+    ./scripts/build-apt-repo.sh -i "{{input}}" -o "{{output}}" {{args}}
+
+# Build APT repository without GPG signing (for local testing)
+build-apt-repo-unsigned input="dist/packages" output="dist/apt-repo":
+    ./scripts/build-apt-repo.sh -i "{{input}}" -o "{{output}}" --skip-signing
+
+# Build YUM repository from .rpm packages (requires createrepo_c)
+# Usage: just build-yum-repo [input-dir] [output-dir]
+# Default input: dist/packages, Default output: dist/yum-repo
+# Use --skip-signing for local testing without GPG
+build-yum-repo input="dist/packages" output="dist/yum-repo" *args="":
+    ./scripts/build-yum-repo.sh -i "{{input}}" -o "{{output}}" {{args}}
+
+# Build YUM repository without GPG signing (for local testing)
+build-yum-repo-unsigned input="dist/packages" output="dist/yum-repo":
+    ./scripts/build-yum-repo.sh -i "{{input}}" -o "{{output}}" --skip-signing
+
+# Build Alpine APK repository from .apk packages
+# Usage: just build-alpine-repo [input-dir] [output-dir]
+# Default input: dist/packages, Default output: dist/apk-repo
+# Use --unsigned for local testing without RSA signing
+build-alpine-repo input="dist/packages" output="dist/apk-repo" *args="":
+    ./scripts/build-alpine-repo.sh -i "{{input}}" -o "{{output}}" {{args}}
+
+# Build Alpine APK repository without RSA signing (for local testing)
+build-alpine-repo-unsigned input="dist/packages" output="dist/apk-repo":
+    ./scripts/build-alpine-repo.sh -i "{{input}}" -o "{{output}}" --unsigned
+
+# Build Arch Linux repository from .pkg.tar.zst packages (requires repo-add)
+# Usage: just build-arch-repo [input-dir] [output-dir]
+# Default input: dist/packages, Default output: dist/arch-repo
+# Use --unsigned for local testing without GPG signing
+build-arch-repo input="dist/packages" output="dist/arch-repo" *args="":
+    ./scripts/build-arch-repo.sh -i "{{input}}" -o "{{output}}" {{args}}
+
+# Build Arch Linux repository without GPG signing (for local testing)
+build-arch-repo-unsigned input="dist/packages" output="dist/arch-repo":
+    ./scripts/build-arch-repo.sh -i "{{input}}" -o "{{output}}" --unsigned
+
+# Verify APT repository works correctly in an Ubuntu container
+# Usage: just verify-apt-repo [repo-path-or-url]
+verify-apt-repo repo="dist/apt-repo":
+    ./scripts/verify-apt-repo.sh "{{repo}}"
+
+# Verify YUM repository works correctly in a Fedora container
+# Usage: just verify-yum-repo [repo-path-or-url]
+verify-yum-repo repo="dist/yum-repo":
+    ./scripts/verify-yum-repo.sh "{{repo}}"
+
+# Verify Alpine APK repository works correctly in an Alpine container
+# Usage: just verify-alpine-repo [repo-path-or-url]
+verify-alpine-repo repo="dist/apk-repo":
+    ./scripts/verify-alpine-repo.sh "{{repo}}"
+
+# Verify Arch Linux repository works correctly in an Arch container
+# Usage: just verify-arch-repo [repo-path-or-url]
+verify-arch-repo repo="dist/arch-repo":
+    ./scripts/verify-arch-repo.sh "{{repo}}"
+
+# Upload repositories to Cloudflare R2
+# Requires: CLOUDFLARE_ACCOUNT_ID, CLOUDFLARE_R2_ACCESS_KEY, CLOUDFLARE_R2_SECRET_KEY
+upload-repos *args="":
+    ./scripts/upload-repo-cloudflare.sh {{args}}
+
+# Upload APT repository only
+upload-apt-repo:
+    ./scripts/upload-repo-cloudflare.sh --apt-only
+
+# Upload YUM repository only
+upload-yum-repo:
+    ./scripts/upload-repo-cloudflare.sh --yum-only
+
+# Upload Alpine APK repository only
+upload-alpine-repo:
+    ./scripts/upload-repo-cloudflare.sh --apk-only
+
+# Upload Arch Linux repository only
+upload-arch-repo:
+    ./scripts/upload-repo-cloudflare.sh --arch-only
+
+# Dry run of repository upload (show what would be uploaded)
+upload-repos-dry-run:
+    ./scripts/upload-repo-cloudflare.sh --dry-run
+
+# ============================================================================
+# Install Script (curl | sh installer)
+# ============================================================================
+# The install script provides a one-liner installation experience:
+#   curl -fsSL https://install.agent-harbor.com | sh
+#
+# It detects the OS/distro and configures the appropriate package repository.
+
+# Run install script in dry-run mode to test detection
+test-install-script-dry-run:
+    ./scripts/install.sh --dry-run
+
+# Verify the install script works correctly
+# Runs syntax checks and optional container tests
+verify-install-script *args="":
+    ./scripts/verify-install-script.sh {{args}}
+
+# Verify install script syntax only (no container tests)
+verify-install-script-syntax:
+    ./scripts/verify-install-script.sh --syntax-only
+
+# Verify install script in Ubuntu container only
+verify-install-script-ubuntu *args="":
+    ./scripts/verify-install-script.sh --ubuntu-only {{args}}
+
+# Verify install script in Fedora container only
+verify-install-script-fedora *args="":
+    ./scripts/verify-install-script.sh --fedora-only {{args}}
+
+# Verify install script with local repository
+# Usage: just verify-install-script-local dist/apt-repo  (for APT)
+# Usage: just verify-install-script-local dist/yum-repo  (for YUM)
+verify-install-script-local repo:
+    ./scripts/verify-install-script.sh --local-repo "{{repo}}"
+
+# ============================================================================
+# Install Script E2E Testing (M19)
+# ============================================================================
+# End-to-end testing of install.sh using temporary test repositories.
+# This builds unsigned package repositories, serves them via HTTP, and
+# verifies install.sh works correctly in Docker containers.
+#
+# Workflow:
+#   1. Build packages: just bundle-deb && just bundle-rpm && just bundle-apk && just bundle-archlinux
+#   2. Build test repos: just build-test-repos
+#   3. Serve repos: just serve-test-repos
+#   4. Test install.sh: just verify-install-script-e2e ubuntu:24.04
+#
+# Or use the all-in-one target (requires packages in dist/):
+#   just test-install-script-e2e
+
+# Build test repositories from packages in dist/
+# Creates unsigned repos suitable for testing install.sh
+# Usage: just build-test-repos [input-dir] [output-dir]
+build-test-repos input="dist" output="dist/test-repos":
+    ./scripts/build-test-repos.sh -i "{{input}}" -o "{{output}}"
+
+# Serve test repositories via HTTP
+# Starts a Python HTTP server serving the test repos directory
+# Usage: just serve-test-repos [directory] [port]
+serve-test-repos dir="dist/test-repos" port="8080":
+    ./scripts/serve-test-repos.sh -d "{{dir}}" -p "{{port}}"
+
+# Serve test repositories in background mode
+# Usage: just serve-test-repos-background [directory] [port]
+serve-test-repos-background dir="dist/test-repos" port="8080":
+    ./scripts/serve-test-repos.sh -d "{{dir}}" -p "{{port}}" --background
+
+# Stop background test repository server
+stop-test-repos-server:
+    ./scripts/serve-test-repos.sh --stop
+
+# Check test repository server status
+test-repos-server-status:
+    ./scripts/serve-test-repos.sh --status
+
+# Verify install.sh end-to-end on a specific distro
+# Requires test repository server to be running (use serve-test-repos-background first)
+# Usage: just verify-install-script-e2e ubuntu:24.04
+# Usage: just verify-install-script-e2e fedora:41
+# Usage: just verify-install-script-e2e archlinux:latest
+# Usage: just verify-install-script-e2e alpine:latest
+verify-install-script-e2e distro repo_url="http://host.docker.internal:8080":
+    ./scripts/verify-install-script-e2e.sh --repo-url "{{repo_url}}" "{{distro}}"
+
+# Verify install.sh end-to-end on all supported distros
+# Requires test repository server to be running
+verify-install-script-e2e-all repo_url="http://host.docker.internal:8080":
+    ./scripts/verify-install-script-e2e.sh --test-all --repo-url "{{repo_url}}"
+
+# All-in-one install.sh E2E test
+# Builds test repos, starts server, tests on a single distro, stops server
+# Usage: just test-install-script-e2e ubuntu:24.04
+test-install-script-e2e distro="ubuntu:24.04":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    echo "=== Building test repositories ==="
+    ./scripts/build-test-repos.sh -i dist -o dist/test-repos
+    echo ""
+    echo "=== Starting test repository server ==="
+    ./scripts/serve-test-repos.sh -d dist/test-repos -p 8080 --background
+    sleep 2
+    echo ""
+    echo "=== Testing install.sh on {{distro}} ==="
+    ./scripts/verify-install-script-e2e.sh --repo-url http://host.docker.internal:8080 "{{distro}}" || {
+      ./scripts/serve-test-repos.sh --stop
+      exit 1
+    }
+    echo ""
+    echo "=== Stopping test repository server ==="
+    ./scripts/serve-test-repos.sh --stop
+
+# ============================================================================
+# Docker Image (requires Nix; Linux builder needed for full build)
+# ============================================================================
+# Build a Docker image containing the `ah` CLI and `ah-fs-snapshots-daemon`.
+# The image is built via Nix's dockerTools.buildImage and output as a tarball.
+# On macOS, a remote Linux builder is required to produce the image.
+# Load the resulting tarball with: docker load < result-docker
+
+# Build Docker image via Nix (outputs a tarball)
+build-docker:
+    nix build .#docker-image -o result-docker
+    @echo "Docker image built: result-docker"
+    @echo "Load with: docker load < result-docker"
+
+# Build and load the Docker image into the local Docker daemon
+load-docker: build-docker
+    docker load < result-docker
+    @echo "Docker image loaded. Run with: docker run --rm ghcr.io/agent-harbor/agent-harbor:latest --version"
+
+# Verify Docker image works correctly (requires Docker daemon)
+# Usage: just verify-docker [image-name]
+# If no image is provided, uses result-docker tarball
+verify-docker image="result-docker":
+    ./scripts/verify-docker.sh "{{image}}"
+
+# Push Docker image to GHCR (requires authentication)
+# Usage: just push-docker <version>
+# Example: just push-docker 1.0.0
+# Note: You must be logged in to ghcr.io first:
+#   echo $GITHUB_TOKEN | docker login ghcr.io -u USERNAME --password-stdin
+push-docker version:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [[ ! -f result-docker ]]; then
+        echo "Error: result-docker not found. Run 'just build-docker' first." >&2
+        exit 1
+    fi
+    docker load < result-docker
+    docker tag ghcr.io/agent-harbor/agent-harbor:latest "ghcr.io/blocksense-network/agent-harbor:{{version}}"
+    docker tag ghcr.io/agent-harbor/agent-harbor:latest "ghcr.io/blocksense-network/agent-harbor:latest"
+    docker push "ghcr.io/blocksense-network/agent-harbor:{{version}}"
+    docker push "ghcr.io/blocksense-network/agent-harbor:latest"
+    @echo "Pushed ghcr.io/blocksense-network/agent-harbor:{{version}} and :latest"
+
+# Build Admin API Docker image via Nix (outputs a tarball)
+build-docker-admin-api:
+    nix build .#docker-image-admin-api -o result-docker-admin-api
+    @echo "Admin API Docker image built: result-docker-admin-api"
+    @echo "Load with: docker load < result-docker-admin-api"
+
+# Build and load the Admin API Docker image into the local Docker daemon
+load-docker-admin-api: build-docker-admin-api
+    docker load < result-docker-admin-api
+    @echo "Admin API Docker image loaded. Run with:"
+    @echo "  docker run --rm -e DATABASE_URL=... -p 3001:3001 ghcr.io/blocksense-network/ah-admin-api:latest"
+
+# Push Admin API Docker image to GHCR (requires authentication)
+# Usage: just push-docker-admin-api <version>
+push-docker-admin-api version:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [[ ! -f result-docker-admin-api ]]; then
+        echo "Error: result-docker-admin-api not found. Run 'just build-docker-admin-api' first." >&2
+        exit 1
+    fi
+    docker load < result-docker-admin-api
+    docker tag ghcr.io/blocksense-network/ah-admin-api:latest "ghcr.io/blocksense-network/ah-admin-api:{{version}}"
+    docker push "ghcr.io/blocksense-network/ah-admin-api:{{version}}"
+    docker push "ghcr.io/blocksense-network/ah-admin-api:latest"
+    @echo "Pushed ghcr.io/blocksense-network/ah-admin-api:{{version}} and :latest"
+
+# ============================================================================
+# Binary and Package Size Metrics
+# ============================================================================
+# Collect size metrics for binaries and packages using github-action-benchmark
+# format. These targets are useful for local testing before CI runs.
+#
+# Output is JSON in customSmallerIsBetter format for github-action-benchmark.
+
+# Collect binary size metrics for release binaries
+# Outputs JSON to stdout, redirect to file for github-action-benchmark
+# Usage: just collect-binary-sizes > binary-sizes.json
+collect-binary-sizes:
+    ./scripts/collect-size-metrics.sh --binaries
+
+# Collect package size metrics for distribution packages
+# Outputs JSON to stdout, redirect to file for github-action-benchmark
+# Usage: just collect-package-sizes > package-sizes.json
+collect-package-sizes:
+    ./scripts/collect-size-metrics.sh --packages
+
+# Build release binaries and collect their sizes
+# Combines build and metrics collection for convenience
+build-and-measure-binaries:
+    cargo build --release -p ah-cli -p agentfs-fuse -p ah-fs-snapshots-daemon -p sbx-helper
+    ./scripts/collect-size-metrics.sh --binaries
+
+# ============================================================================
+# Portable agentfs-fuse Binary
+# ============================================================================
+# Build a standalone agentfs-fuse binary that works on any x86_64 Linux system
+# without requiring the Nix store. The binary is patched to use the system
+# dynamic linker (/lib64/ld-linux-x86-64.so.2) and has no Nix store rpath.
+#
+# The binary has minimal runtime dependencies (just glibc and libgcc_s) which
+# are present on all standard Linux distributions.
+#
+# Usage:
+#   just build-portable-agentfs-fuse
+#   ./result/bin/agentfs-fuse --version
+#
+# Verification:
+#   just verify-portable-agentfs-fuse
+#   # Tests the binary in an Ubuntu container without Nix
+
+# Build portable agentfs-fuse binary via Nix (Linux only)
+build-portable-agentfs-fuse:
+    nix build .#agentfs-fuse-portable -o result-agentfs-fuse-portable
+    @echo "Portable agentfs-fuse binary built: result-agentfs-fuse-portable/bin/agentfs-fuse"
+    @echo "Test with: ./result-agentfs-fuse-portable/bin/agentfs-fuse --version"
+
+# Verify portable agentfs-fuse binary works on Ubuntu (without Nix)
+# Runs verification in an Ubuntu 24.04 container to ensure portability
+verify-portable-agentfs-fuse binary_path="result-agentfs-fuse-portable":
+    ./scripts/verify-portable-agentfs-fuse.sh "{{binary_path}}"
+
+# ============================================================================
+# Portable ah CLI Binary
+# ============================================================================
+# Build a standalone ah CLI binary with bundled libseccomp that works on any
+# x86_64 Linux system without requiring the Nix store.
+#
+# The package structure:
+#   ah-portable/
+#     bin/ah              - The CLI binary
+#     lib/libseccomp.so.2 - Bundled library for sandbox functionality
+#
+# The binary is patched to:
+#   - Use the system dynamic linker (/lib64/ld-linux-x86-64.so.2)
+#   - Find bundled libseccomp via $ORIGIN/../lib rpath
+#
+# Runtime dependencies (provided by target system):
+#   - libc.so.6, libm.so.6 (glibc)
+#   - libgcc_s.so.1 (GCC runtime)
+#
+# Usage:
+#   just build-portable-ah
+#   ./result-ah-portable/bin/ah --version
+#
+# Verification:
+#   just verify-portable-ah
+#   # Tests the binary in an Ubuntu container without Nix
+
+# Build portable ah CLI binary with bundled libseccomp via Nix (Linux only)
+build-portable-ah:
+    nix build .#ah-portable -o result-ah-portable
+    @echo "Portable ah binary built: result-ah-portable/bin/ah"
+    @echo "Bundled library: result-ah-portable/lib/libseccomp.so.2"
+    @echo "Test with: ./result-ah-portable/bin/ah --version"
+
+# Verify portable ah binary works on Ubuntu (without Nix)
+# Runs verification in an Ubuntu 24.04 container to ensure portability
+verify-portable-ah binary_path="result-ah-portable":
+    ./scripts/verify-portable-ah.sh "{{binary_path}}"
+
+# ============================================================================
+# Portable ah-fs-snapshots-daemon Binary
+# ============================================================================
+# Build a standalone ah-fs-snapshots-daemon binary with bundled libseccomp that
+# works on any x86_64 Linux system without requiring the Nix store.
+#
+# The package structure:
+#   ah-fs-snapshots-daemon-portable/
+#     bin/ah-fs-snapshots-daemon - The daemon binary
+#     lib/libseccomp.so.2        - Bundled library for sandbox functionality
+#
+# The binary is patched to:
+#   - Use the system dynamic linker (/lib64/ld-linux-x86-64.so.2)
+#   - Find bundled libraries via $ORIGIN/../lib rpath
+#
+# System dependencies (present on all standard Linux distributions):
+#   - libc.so.6, libm.so.6 (glibc)
+#   - libgcc_s.so.1 (GCC runtime)
+#
+# Usage:
+#   just build-portable-ah-fs-snapshots-daemon
+#   ./result-ah-fs-snapshots-daemon-portable/bin/ah-fs-snapshots-daemon --version
+#
+# Verification:
+#   just verify-portable-ah-fs-snapshots-daemon
+#   # Tests the binary in an Ubuntu container without Nix
+
+# Build portable ah-fs-snapshots-daemon binary with bundled libseccomp via Nix (Linux only)
+build-portable-ah-fs-snapshots-daemon:
+    nix build .#ah-fs-snapshots-daemon-portable -o result-ah-fs-snapshots-daemon-portable
+    @echo "Portable ah-fs-snapshots-daemon binary built: result-ah-fs-snapshots-daemon-portable/bin/ah-fs-snapshots-daemon"
+    @echo "Bundled library: result-ah-fs-snapshots-daemon-portable/lib/libseccomp.so.2"
+    @echo "Test with: ./result-ah-fs-snapshots-daemon-portable/bin/ah-fs-snapshots-daemon --version"
+
+# Verify portable ah-fs-snapshots-daemon binary works on Ubuntu (without Nix)
+# Runs verification in an Ubuntu 24.04 container to ensure portability
+verify-portable-ah-fs-snapshots-daemon binary_path="result-ah-fs-snapshots-daemon-portable":
+    ./scripts/verify-portable-ah-fs-snapshots-daemon.sh "{{binary_path}}"
+
+# ============================================================================
+# Portable AI Tools (M16/M17)
+# ============================================================================
+# Verify portable AI tool binaries (codex, codex-acp, claude-code-acp) work
+# on various Linux distributions without Nix.
+#
+# Build:
+#   nix build .#ai-coding-agents-portable -o result-ai-coding-agents-portable
+#
+# Verification:
+#   just verify-portable-ai-tools              # Test on Ubuntu 24.04
+#   just verify-portable-ai-tools-all-distros  # Test on all supported distros
+
+# Build portable AI tools package
+build-portable-ai-tools:
+    nix build .#ai-coding-agents-portable -o result-ai-coding-agents-portable
+
+# Verify portable AI tools work on Ubuntu 24.04 (without Nix)
+verify-portable-ai-tools package_path="result-ai-coding-agents-portable":
+    ./scripts/verify-portable-ai-tools.sh "{{package_path}}"
+
+# Verify portable AI tools work on all supported distributions
+# Tests on: Ubuntu 24.04, 22.04, 20.04, Debian 12, 11, Fedora 40, 39
+verify-portable-ai-tools-all-distros package_path="result-ai-coding-agents-portable":
+    ./scripts/verify-portable-ai-tools.sh --all-distros "{{package_path}}"
+
+# Verify portable AI tools on a specific distribution
+# Usage: just verify-portable-ai-tools-distro ubuntu-20.04
+verify-portable-ai-tools-distro distro package_path="result-ai-coding-agents-portable":
+    ./scripts/verify-portable-ai-tools.sh --distro "{{distro}}" "{{package_path}}"
+
+# Verify all portable binaries on all distributions (comprehensive test)
+verify-portable-all-distros:
+    @echo "Testing all portable binaries on multiple distributions..."
+    @echo ""
+    @echo "=== Agent Harbor Core Binaries ==="
+    ./scripts/verify-portable-agentfs-fuse.sh
+    ./scripts/verify-portable-ah.sh
+    ./scripts/verify-portable-ah-fs-snapshots-daemon.sh
+    @echo ""
+    @echo "=== AI Tools (all distros) ==="
+    ./scripts/verify-portable-ai-tools.sh --all-distros
+    @echo ""
+    @echo "All portable binary verification complete."
+
+# ============================================================================
+# Musl Static Builds (Experimental)
+# ============================================================================
+# Fully static binaries built with musl libc. These have no runtime
+# dependencies and work on any Linux distribution regardless of glibc version.
+#
+# Pros:
+#   - Works on any Linux distribution (no glibc version requirements)
+#   - Truly portable - single binary, no dependencies
+#   - Works in minimal containers (Alpine, scratch)
+#
+# Cons:
+#   - Larger binary sizes (statically linked C library)
+#   - Some features may not work (e.g., NSS for DNS resolution)
+#   - Longer build times
+
+# Build musl-static agentfs-fuse binary
+build-musl-agentfs-fuse:
+    nix build .#agentfs-fuse-musl -o result-agentfs-fuse-musl
+    @echo "Musl static agentfs-fuse built: result-agentfs-fuse-musl/bin/agentfs-fuse"
+    @file result-agentfs-fuse-musl/bin/agentfs-fuse
+    @ls -lh result-agentfs-fuse-musl/bin/agentfs-fuse
+
+# Build musl-static ah CLI binary
+build-musl-ah:
+    nix build .#ah-musl -o result-ah-musl
+    @echo "Musl static ah built: result-ah-musl/bin/ah"
+    @file result-ah-musl/bin/ah
+    @ls -lh result-ah-musl/bin/ah
+
+# Build all musl static binaries
+build-musl-all: build-musl-agentfs-fuse build-musl-ah
+    @echo "All musl static binaries built."
+
+# Verify musl binary works on Alpine (minimal musl-based distro)
+verify-musl-alpine binary_path="result-ah-musl":
+    @echo "Testing musl binary on Alpine Linux..."
+    docker run --rm \
+        -v "$(pwd)/{{binary_path}}:/test/bin:ro" \
+        alpine:latest \
+        sh -c ' \
+            echo "=== Alpine Linux Test ===" && \
+            echo "" && \
+            echo "Testing binary..." && \
+            file /test/bin/bin/* && \
+            echo "" && \
+            echo "Library dependencies:" && \
+            ldd /test/bin/bin/* 2>&1 || echo "(static binary - no dependencies)" && \
+            echo "" && \
+            echo "Executing binary..." && \
+            /test/bin/bin/ah --version 2>&1 || /test/bin/bin/agentfs-fuse --version 2>&1 || echo "Execution test complete" \
+        '
+
+# Compare portable build sizes (glibc patchelf vs musl static)
+compare-portable-sizes:
+    ./scripts/compare-portable-builds.sh --build
+
+# ============================================================================
+# Electron Linux Desktop Application (M14)
+# ============================================================================
+# Build Electron-based desktop application for Linux distributions.
+# Produces AppImage, .deb, and .rpm packages with proper desktop integration.
+#
+# The Electron app launches `ah webui` and displays it in a native window.
+# See electron-app/electron-builder.yml for build configuration.
+#
+# Prerequisites:
+#   - Node.js 18+ and yarn
+#   - On Linux: Build runs natively
+#   - On macOS/Windows: Cross-compilation to Linux (requires Docker for some targets)
+
+# Build Electron app for all Linux targets (AppImage, .deb, .rpm)
+# Includes building CLI binaries for both architectures
+# Output: electron-app/release/<version>/
+build-electron-linux: electron-build-webui build-cli-linux
+    @echo "Building Electron app for Linux (all targets)..."
+    cd electron-app && yarn electron-builder --linux
+    @echo "Linux packages built in electron-app/release/"
+
+# Build Electron .deb package only (includes CLI binary build)
+build-electron-linux-deb: electron-build-webui build-cli-linux
+    @echo "Building Electron .deb package..."
+    cd electron-app && yarn electron-builder --linux deb
+    @echo ".deb package built in electron-app/release/"
+
+# Build Electron .rpm package only (includes CLI binary build)
+build-electron-linux-rpm: electron-build-webui build-cli-linux
+    @echo "Building Electron .rpm package..."
+    cd electron-app && yarn electron-builder --linux rpm
+    @echo ".rpm package built in electron-app/release/"
+
+# Build Electron AppImage only (includes CLI binary build)
+build-electron-linux-appimage: electron-build-webui build-cli-linux
+    @echo "Building Electron AppImage..."
+    cd electron-app && yarn electron-builder --linux AppImage
+    @echo "AppImage built in electron-app/release/"
+
+# Build Electron for Linux x64 only (all formats)
+build-electron-linux-x64: electron-build-webui build-cli-linux-x64
+    @echo "Building Electron app for Linux x64..."
+    cd electron-app && yarn electron-builder --linux --x64
+    @echo "Linux x64 packages built in electron-app/release/"
+
+# Build Electron for Linux arm64 only (all formats)
+build-electron-linux-arm64: electron-build-webui build-cli-linux-arm64
+    @echo "Building Electron app for Linux arm64..."
+    cd electron-app && yarn electron-builder --linux --arm64
+    @echo "Linux arm64 packages built in electron-app/release/"
+
+# Build Electron for Linux without building CLI binaries
+# Use this if you've already built CLI binaries separately
+build-electron-linux-skip-cli: electron-build-webui
+    @echo "Checking for pre-built CLI binaries..."
+    @test -f target/x86_64-unknown-linux-gnu/release/ah || (echo "Missing: target/x86_64-unknown-linux-gnu/release/ah" && exit 1)
+    @test -f target/aarch64-unknown-linux-gnu/release/ah || (echo "Missing: target/aarch64-unknown-linux-gnu/release/ah" && exit 1)
+    @echo "Building Electron app for Linux (all targets)..."
+    cd electron-app && yarn electron-builder --linux
+    @echo "Linux packages built in electron-app/release/"
+
+# Verify Electron Linux packages install and run correctly
+# Usage: just verify-electron-linux [path-to-package]
+# If no path is given, looks in electron-app/release/
+verify-electron-linux path="":
+    ./scripts/verify-electron-linux.sh "{{path}}"
+
+# Verify Electron .deb specifically
+verify-electron-deb path="":
+    ./scripts/verify-electron-linux.sh --deb "{{path}}"
+
+# Verify Electron .rpm specifically
+verify-electron-rpm path="":
+    ./scripts/verify-electron-linux.sh --rpm "{{path}}"
+
+# Verify Electron AppImage specifically
+verify-electron-appimage path="":
+    ./scripts/verify-electron-linux.sh --appimage "{{path}}"
+
+# ============================================================================
+# CLI Binary Build Targets for Electron Packaging
+# ============================================================================
+# These targets build the CLI binaries that are bundled into the Electron app.
+# electron-builder expects these binaries at specific paths (see electron-builder.yml).
+#
+# For macOS: Builds separate binaries for arm64 and x64 (electron-builder handles universal)
+# For Linux: Builds separate binaries for x64 and arm64
+# For Windows: Builds x64 binaries with .exe suffix
+
+# Build CLI binaries for macOS (both architectures for universal Electron app)
+# Output: target/{aarch64,x86_64}-apple-darwin/release/{ah,ah-fs-snapshots-daemon}
+build-cli-darwin-universal:
+    @if [ "$(uname -s)" != "Darwin" ]; then \
+        echo "Error: build-cli-darwin-universal requires macOS"; \
+        exit 1; \
+    fi
+    @echo "Building CLI binaries for macOS arm64..."
+    cargo build --release --target aarch64-apple-darwin --package ah-cli --package ah-fs-snapshots-daemon
+    @echo "Building CLI binaries for macOS x64..."
+    cargo build --release --target x86_64-apple-darwin --package ah-cli --package ah-fs-snapshots-daemon
+    @echo "CLI binaries built:"
+    @echo "  target/aarch64-apple-darwin/release/ah"
+    @echo "  target/aarch64-apple-darwin/release/ah-fs-snapshots-daemon"
+    @echo "  target/x86_64-apple-darwin/release/ah"
+    @echo "  target/x86_64-apple-darwin/release/ah-fs-snapshots-daemon"
+
+# Build CLI binaries for macOS arm64 only
+build-cli-darwin-arm64:
+    @if [ "$(uname -s)" != "Darwin" ]; then \
+        echo "Error: build-cli-darwin-arm64 requires macOS"; \
+        exit 1; \
+    fi
+    cargo build --release --target aarch64-apple-darwin --package ah-cli --package ah-fs-snapshots-daemon
+
+# Build CLI binaries for macOS x64 only
+build-cli-darwin-x64:
+    @if [ "$(uname -s)" != "Darwin" ]; then \
+        echo "Error: build-cli-darwin-x64 requires macOS"; \
+        exit 1; \
+    fi
+    cargo build --release --target x86_64-apple-darwin --package ah-cli --package ah-fs-snapshots-daemon
+
+# Build CLI binaries for Linux (both architectures)
+# Note: Cross-compilation from macOS requires appropriate toolchains
+# Output: target/{x86_64,aarch64}-unknown-linux-gnu/release/{ah,ah-fs-snapshots-daemon}
+build-cli-linux:
+    @echo "Building CLI binaries for Linux x64..."
+    cargo build --release --target x86_64-unknown-linux-gnu --package ah-cli --package ah-fs-snapshots-daemon
+    @echo "Building CLI binaries for Linux arm64..."
+    cargo build --release --target aarch64-unknown-linux-gnu --package ah-cli --package ah-fs-snapshots-daemon
+    @echo "CLI binaries built:"
+    @echo "  target/x86_64-unknown-linux-gnu/release/ah"
+    @echo "  target/x86_64-unknown-linux-gnu/release/ah-fs-snapshots-daemon"
+    @echo "  target/aarch64-unknown-linux-gnu/release/ah"
+    @echo "  target/aarch64-unknown-linux-gnu/release/ah-fs-snapshots-daemon"
+
+# Build CLI binaries for Linux x64 only
+build-cli-linux-x64:
+    cargo build --release --target x86_64-unknown-linux-gnu --package ah-cli --package ah-fs-snapshots-daemon
+
+# Build CLI binaries for Linux arm64 only
+build-cli-linux-arm64:
+    cargo build --release --target aarch64-unknown-linux-gnu --package ah-cli --package ah-fs-snapshots-daemon
+
+# Build CLI binaries for Windows x64
+# Output: target/x86_64-pc-windows-msvc/release/{ah.exe,agentfs-winfsp-host.exe}
+build-cli-windows-x64:
+    env CC_x86_64_pc_windows_msvc=clang-cl CXX_x86_64_pc_windows_msvc=clang-cl CFLAGS_x86_64_pc_windows_msvc=--target=x86_64-pc-windows-msvc CXXFLAGS_x86_64_pc_windows_msvc=--target=x86_64-pc-windows-msvc cargo build --release --target x86_64-pc-windows-msvc --package ah-cli --package agentfs-winfsp-host
+
+# ============================================================================
+# Electron Windows Desktop Application
+# ============================================================================
+# Build Electron-based desktop application for Windows.
+# Produces NSIS (.exe) and MSI installers.
+#
+# The Electron app bundles:
+#   - ah.exe (for spawning `ah webui` subprocess)
+#   - agentfs-winfsp-host.exe (WinFSP host)
+#
+# Prerequisites:
+#   - Build CLI binaries: just build-cli-windows-x64
+
+# Build Electron app for Windows x64 (NSIS + MSI)
+build-electron-windows-x64: electron-build-webui build-cli-windows-x64
+    @echo "Building Electron app for Windows x64..."
+    cd electron-app && yarn build:dev
+    cd electron-app && yarn electron-builder --win --x64
+    @echo "Windows packages built in electron-app/release/"
+
+# Build Electron NSIS installer only for Windows x64
+build-electron-windows-nsis: electron-build-webui build-cli-windows-x64
+    @echo "Building Electron NSIS installer for Windows x64..."
+    cd electron-app && yarn build:dev
+    cd electron-app && yarn electron-builder --win nsis --x64
+    @echo "NSIS installer built in electron-app/release/"
+
+# Build Electron MSI installer only for Windows x64
+build-electron-windows-msi: electron-build-webui build-cli-windows-x64
+    @echo "Building Electron MSI installer for Windows x64..."
+    cd electron-app && yarn build:dev
+    cd electron-app && yarn electron-builder --win msi --x64
+    @echo "MSI installer built in electron-app/release/"
+
+# ============================================================================
+# Electron macOS Desktop Application
+# ============================================================================
+# Build Electron-based desktop application for macOS.
+# Produces DMG and PKG installers with universal binary support.
+#
+# The Electron app bundles:
+#   - The ah CLI binary (for spawning `ah webui` subprocess)
+#   - The ah-fs-snapshots-daemon binary
+#   - The AgentFSKitExtension.appex (FSKit extension for AgentFS)
+#
+# Prerequisites:
+#   - Build CLI binaries: just build-cli-darwin-universal
+#   - Build FSKit extension: just build-agentfs-extension-release
+
+# Build Electron app for macOS (universal binary - DMG and PKG)
+# This is the full build including all prerequisites
+build-electron-macos: electron-build-webui build-cli-darwin-universal
+    @if [ "$(uname -s)" != "Darwin" ]; then \
+        echo "Error: build-electron-macos requires macOS"; \
+        exit 1; \
+    fi
+    @echo "Building FSKit extension (universal)..."
+    just build-agentfs-extension-universal
+    @echo "Building Electron app for macOS (universal)..."
+    cd electron-app && yarn electron-builder --mac
+    @echo "macOS packages built in electron-app/release/"
+
+# Build Electron DMG only for macOS
+build-electron-macos-dmg: electron-build-webui build-cli-darwin-universal
+    @if [ "$(uname -s)" != "Darwin" ]; then \
+        echo "Error: build-electron-macos-dmg requires macOS"; \
+        exit 1; \
+    fi
+    @echo "Building FSKit extension (universal)..."
+    just build-agentfs-extension-universal
+    @echo "Building Electron DMG for macOS..."
+    cd electron-app && yarn electron-builder --mac dmg
+    @echo "DMG built in electron-app/release/"
+
+# Build Electron PKG only for macOS
+build-electron-macos-pkg: electron-build-webui build-cli-darwin-universal
+    @if [ "$(uname -s)" != "Darwin" ]; then \
+        echo "Error: build-electron-macos-pkg requires macOS"; \
+        exit 1; \
+    fi
+    @echo "Building FSKit extension (universal)..."
+    just build-agentfs-extension-universal
+    @echo "Building Electron PKG for macOS..."
+    cd electron-app && yarn electron-builder --mac pkg
+    @echo "PKG built in electron-app/release/"
+
+# Build Electron for macOS without building CLI binaries
+# Use this if you've already built CLI binaries separately
+build-electron-macos-skip-cli: electron-build-webui
+    @if [ "$(uname -s)" != "Darwin" ]; then \
+        echo "Error: build-electron-macos-skip-cli requires macOS"; \
+        exit 1; \
+    fi
+    @echo "Checking for pre-built CLI binaries..."
+    @test -f target/aarch64-apple-darwin/release/ah || (echo "Missing: target/aarch64-apple-darwin/release/ah" && exit 1)
+    @test -f target/x86_64-apple-darwin/release/ah || (echo "Missing: target/x86_64-apple-darwin/release/ah" && exit 1)
+    @echo "Checking for FSKit extension..."
+    @test -d adapters/macos/xcode/AgentFSKitExtension/AgentFSKitExtension.appex || (echo "Missing: AgentFSKitExtension.appex - run 'just build-agentfs-extension-release'" && exit 1)
+    @echo "Building Electron app for macOS (universal)..."
+    cd electron-app && yarn electron-builder --mac
+    @echo "macOS packages built in electron-app/release/"
+
+# Verify Electron macOS packages
+verify-electron-macos path="":
+    @if [ "$(uname -s)" != "Darwin" ]; then \
+        echo "Error: verify-electron-macos requires macOS"; \
+        exit 1; \
+    fi
+    @echo "Verifying Electron macOS package..."
+    @if [ -n "{{path}}" ]; then \
+        ./scripts/verify-macos-signing.sh "{{path}}"; \
+    else \
+        echo "Looking for package in electron-app/release/..."; \
+        find electron-app/release -name "*.dmg" -o -name "*.pkg" | head -1 | xargs -I{} ./scripts/verify-macos-signing.sh {}; \
+    fi

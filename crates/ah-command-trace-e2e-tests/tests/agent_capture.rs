@@ -49,6 +49,8 @@ async fn agent_like_process_captures_all_children() {
         .join("target")
         .join(profile)
         .join("agent_faux");
+    #[cfg(windows)]
+    let agent_bin = agent_bin.with_extension("exe");
     assert!(
         agent_bin.exists(),
         "agent_faux helper is missing at {:?}",
@@ -79,14 +81,21 @@ async fn agent_like_process_captures_all_children() {
 
     // Basic coverage: at least the agent itself + children should be reported.
     let start_count = count_starts(&requests);
+    #[cfg(not(windows))]
+    let min_starts = 5;
+    #[cfg(windows)]
+    let min_starts = 4;
     assert!(
-        start_count >= 5,
-        "expected at least 5 CommandStart events, got {}",
+        start_count >= min_starts,
+        "expected at least {min_starts} CommandStart events, got {}",
         start_count
     );
 
     let execs = executables(&requests);
+    #[cfg(not(windows))]
     let must_match = ["agent_faux", "echo", "sh", "python"];
+    #[cfg(windows)]
+    let must_match = ["cmd", "python"];
     for needle in must_match {
         assert!(
             execs.iter().any(|e| e.contains(needle)),

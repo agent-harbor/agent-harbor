@@ -36,6 +36,48 @@ use crate::Result;
 use crate::error::Error;
 use crate::namespaces::NamespaceConfig;
 
+/// Parsed subordinate UID/GID range from /etc/subuid or /etc/subgid.
+///
+/// Format in those files: `username:start:count` or `uid:start:count`
+/// Example: `alice:100000:65536` means user "alice" can use UIDs 100000-165535
+#[derive(Debug, Clone)]
+struct SubordinateRange {
+    /// Starting UID/GID in the subordinate range
+    start: u32,
+    /// Number of UIDs/GIDs available (currently unused but kept for potential future use)
+    #[allow(dead_code)]
+    count: u32,
+}
+
+/// Parse /etc/subuid or /etc/subgid to find subordinate ranges for a user.
+///
+/// Returns the first matching range if found.
+fn parse_subordinate_ids(path: &str, username: &str, uid: u32) -> Option<SubordinateRange> {
+    let content = std::fs::read_to_string(path).ok()?;
+
+    for line in content.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+
+        let parts: Vec<&str> = line.split(':').collect();
+        if parts.len() != 3 {
+            continue;
+        }
+
+        let name_or_uid = parts[0];
+        let start: u32 = parts[1].parse().ok()?;
+        let count: u32 = parts[2].parse().ok()?;
+
+        // Match by username or numeric UID
+        if name_or_uid == username || name_or_uid.parse::<u32>().ok() == Some(uid) {
+            return Some(SubordinateRange { start, count });
+        }
+    }
+    None
+}
+
 /// Configuration for process execution
 #[derive(Debug, Clone)]
 pub struct ProcessConfig {
@@ -56,26 +98,35 @@ pub struct ProcessConfig {
     /// Only relevant when net_isolation is true.
     /// Default: false
     pub allow_internet: bool,
-    /// AgentFS overlay mount configuration.
-    /// When set, the FUSE mount will be bind-mounted to the working directory
-    /// to provide filesystem isolation through the AgentFS overlay.
+    /// Snapshot overlay mount configuration (for AgentFS, ZFS, Btrfs, Git).
+    /// When set, the snapshot/overlay mount will be bind-mounted to the working directory
+    /// to provide filesystem isolation while maintaining path consistency.
     pub agentfs_overlay: Option<AgentFsOverlayConfig>,
+    /// Whether container workloads (e.g., nested Docker, Podman) are allowed.
+    /// When `false` (default), `/dev/fuse` is hidden in addition to the always-prohibited
+    /// devices (Docker sockets, `/dev/mem`, `/dev/kmem`, `/dev/port`).
+    /// When `true`, `/dev/fuse` remains accessible for overlay filesystem use.
+    pub allow_containers: bool,
 }
 
-/// Configuration for AgentFS overlay bind-mount integration.
+/// Configuration for snapshot overlay bind-mount integration.
 ///
-/// This enables the bind-mount approach for AgentFS isolation as described in
-/// F18 of the FUSE.status.md specification. When the working directory is
-/// outside the FUSE mount, the sandbox creates a bind mount from the FUSE mount
-/// to the working directory in a private mount namespace, providing the same
-/// isolation guarantees as ZFS/Btrfs/Git providers.
+/// This enables the bind-mount approach for filesystem isolation across all snapshot
+/// providers (AgentFS, ZFS, Btrfs, Git). When the working directory is outside the
+/// snapshot mount, the sandbox creates a bind mount from the snapshot to the original
+/// working directory path in a private mount namespace. This ensures path consistency -
+/// users see their original project paths (e.g., /home/user/project) instead of
+/// temporary mount points (e.g., /tmp/ah_zfs_mount_*).
+///
+/// Originally designed for AgentFS (F18 of FUSE.status.md), this approach is now
+/// used universally for all snapshot providers.
 #[derive(Debug, Clone)]
 pub struct AgentFsOverlayConfig {
-    /// Path to the AgentFS FUSE mount (e.g., "/tmp/agentfs")
+    /// Path to the snapshot/overlay mount (e.g., "/tmp/agentfs" or "/tmp/ah_zfs_mount_*")
     pub fuse_mount_path: String,
-    /// Path to the branch view within the FUSE mount (usually same as mount path)
+    /// Path to the branch/snapshot view within the mount (usually same as mount path)
     pub branch_view_path: String,
-    /// Branch ID for logging and troubleshooting
+    /// Branch/snapshot ID for logging and troubleshooting
     pub branch_id: Option<String>,
 }
 
@@ -85,10 +136,11 @@ impl Default for ProcessConfig {
             command: vec!["/bin/sh".to_string()],
             working_dir: None,
             env: Vec::new(),
-            tmpfs_size: None,      // Uses default "256m" when None
-            net_isolation: true,   // Network is isolated by default for security
-            allow_internet: false, // No internet access by default
-            agentfs_overlay: None, // No AgentFS overlay by default
+            tmpfs_size: None,        // Uses default "256m" when None
+            net_isolation: true,     // Network is isolated by default for security
+            allow_internet: false,   // No internet access by default
+            agentfs_overlay: None,   // No AgentFS overlay by default
+            allow_containers: false, // Container workloads disabled by default
         }
     }
 }
@@ -98,6 +150,8 @@ pub struct ProcessManager {
     config: ProcessConfig,
     /// Namespace configuration for sandbox isolation (used in forked child)
     namespace_config: Option<NamespaceConfig>,
+    /// Filesystem configuration for bind mounts and isolation (applied in child after entering mount namespace)
+    filesystem_config: Option<sandbox_fs::FilesystemConfig>,
 }
 
 impl Default for ProcessManager {
@@ -112,6 +166,7 @@ impl ProcessManager {
         Self {
             config: ProcessConfig::default(),
             namespace_config: None,
+            filesystem_config: None,
         }
     }
 
@@ -120,6 +175,7 @@ impl ProcessManager {
         Self {
             config,
             namespace_config: None,
+            filesystem_config: None,
         }
     }
 
@@ -129,6 +185,15 @@ impl ProcessManager {
     /// avoiding the multi-threading restriction of combining CLONE_NEWPID with CLONE_NEWUSER.
     pub fn with_namespace_config(mut self, config: NamespaceConfig) -> Self {
         self.namespace_config = Some(config);
+        self
+    }
+
+    /// Set filesystem configuration for the sandboxed process
+    ///
+    /// When set, bind mounts and filesystem isolation will be applied in the forked child
+    /// after entering the mount namespace. This ensures mounts are visible in the new namespace.
+    pub fn with_filesystem_config(mut self, config: sandbox_fs::FilesystemConfig) -> Self {
+        self.filesystem_config = Some(config);
         self
     }
 
@@ -185,6 +250,19 @@ impl ProcessManager {
         let uid = getuid().as_raw();
         let gid = getgid().as_raw();
 
+        // Store host user identity in environment variables so the child can access them
+        // after entering the user namespace. Inside the namespace, getuid() returns 0 or 1,
+        // so we need to preserve the original user identity for tools that need it.
+        // We use internal _AH_* variables that the child will convert to standard SUDO_*
+        // variables (which is a well-known convention for preserved user identity).
+        std::env::set_var("_AH_HOST_UID", format!("{}", uid));
+        std::env::set_var("_AH_HOST_GID", format!("{}", gid));
+        // Get username - prefer USER env var as it's already available
+        let username = std::env::var("USER").unwrap_or_else(|_| String::new());
+        if !username.is_empty() {
+            std::env::set_var("_AH_HOST_USER", &username);
+        }
+
         // First fork: escape tokio's multi-threaded runtime
         // This is necessary because CLONE_NEWPID + CLONE_NEWUSER cannot be combined
         // in multi-threaded processes.
@@ -211,19 +289,27 @@ impl ProcessManager {
                         debug!("Parent received signal from child, writing uid_map/gid_map");
 
                         // Write UID/GID mappings for the child from the parent namespace
-                        if let Err(e) = self.write_child_mappings(child, ns_config, uid, gid) {
-                            error!("Parent failed to write child mappings: {}", e);
-                            // Signal child that we failed (write 'F')
-                            let _ = nix_write(parent_to_child_write, b"F");
-                            let _ = close(child_to_parent_read);
-                            let _ = close(parent_to_child_write);
-                            // Still wait for child to avoid zombie
-                            let _ = self.wait_for_child(child);
-                            return Err(e);
-                        }
+                        // Returns true if 2+ UIDs were mapped (privilege dropping is possible)
+                        let has_uid_1 = match self.write_child_mappings(child, ns_config, uid, gid)
+                        {
+                            Ok(has_uid_1) => has_uid_1,
+                            Err(e) => {
+                                error!("Parent failed to write child mappings: {}", e);
+                                // Signal child that we failed (write 'F')
+                                let _ = nix_write(parent_to_child_write, b"F");
+                                let _ = close(child_to_parent_read);
+                                let _ = close(parent_to_child_write);
+                                // Still wait for child to avoid zombie
+                                let _ = self.wait_for_child(child);
+                                return Err(e);
+                            }
+                        };
 
-                        // Signal child that mappings are complete (write 'O' for OK)
-                        if let Err(e) = nix_write(parent_to_child_write, b"O") {
+                        // Signal child that mappings are complete:
+                        // - '2' = 2 UIDs mapped, privilege dropping to UID 1 is possible
+                        // - 'O' = single UID mapped, privilege dropping not possible
+                        let sync_byte = if has_uid_1 { b"2" } else { b"O" };
+                        if let Err(e) = nix_write(parent_to_child_write, sync_byte) {
                             let _ = close(child_to_parent_read);
                             let _ = close(parent_to_child_write);
                             return Err(Error::Execution(format!(
@@ -231,7 +317,10 @@ impl ProcessManager {
                                 e
                             )));
                         }
-                        debug!("Parent completed uid_map/gid_map setup for child");
+                        debug!(
+                            "Parent completed uid_map/gid_map setup for child (has_uid_1={})",
+                            has_uid_1
+                        );
                     }
                 }
 
@@ -291,16 +380,22 @@ impl ProcessManager {
                 let has_pid_ns = self.namespace_config.as_ref().map(|c| c.pid_ns).unwrap_or(false);
 
                 // Create namespaces in this child process
-                if let Some(ref ns_config) = self.namespace_config {
-                    if let Err(e) = self.setup_namespaces_in_child_with_sync(
+                // Returns true if 2 UIDs are mapped (privilege dropping to UID 1 is possible)
+                let can_drop_to_uid_1 = if let Some(ref ns_config) = self.namespace_config {
+                    match self.setup_namespaces_in_child_with_sync(
                         ns_config,
                         child_to_parent_write,
                         parent_to_child_read,
                     ) {
-                        error!("Failed to set up namespaces in child: {}", e);
-                        std::process::exit(1);
+                        Ok(can_drop) => can_drop,
+                        Err(e) => {
+                            error!("Failed to set up namespaces in child: {}", e);
+                            std::process::exit(1);
+                        }
                     }
-                }
+                } else {
+                    false
+                };
 
                 // Close sync pipes (no longer needed)
                 let _ = close(child_to_parent_write);
@@ -344,6 +439,8 @@ impl ProcessManager {
 
                             // Mount /proc for the new PID namespace
                             // This will now work because we're actually IN the new PID namespace
+                            // NOTE: mount_proc() now handles bind mount setup internally, BEFORE
+                            // mounting tmpfs on /tmp, to prevent shadowing of mounts under /tmp
                             if let Err(e) = self.mount_proc() {
                                 warn!("Failed to mount /proc in grandchild (PID 1): {}", e);
                                 // Continue execution - some functionality may be limited
@@ -385,9 +482,289 @@ impl ProcessManager {
                     }
                 }
 
-                // Set environment variables
+                // Set environment variables that help tools understand we're in a sandbox.
+                // The "container" variable is a common convention used by systemd, podman,
+                // and other container runtimes to signal a containerized environment.
+                std::env::set_var("container", "agent-harbor-sandbox");
+
+                // Set standard user identity environment variables.
+                // With devcontainer-like UID mapping, the process will run as the real UID
+                // after privilege dropping, so these should match the real user identity.
+                // The _AH_HOST_* variables were set by the parent before fork.
+                if let Ok(host_user) = std::env::var("_AH_HOST_USER") {
+                    // USER and LOGNAME should be set to the real username
+                    std::env::set_var("USER", &host_user);
+                    std::env::set_var("LOGNAME", &host_user);
+                }
+                // HOME is typically inherited from the parent, but ensure it's set
+                // (it should already be set from the host environment)
+
+                // Set user-provided environment variables
                 for (key, value) in &self.config.env {
                     std::env::set_var(key, value);
+                }
+
+                // === Capability hardening (while still namespace root) ===
+                //
+                // These operations require CAP_SETPCAP (available while UID 0 in the
+                // user namespace), so they MUST happen BEFORE the privilege drop below.
+                // After setresuid() to a non-root UID, the effective capability set is
+                // cleared and these prctl calls would fail with EPERM.
+                //
+                // The hardening order is:
+                // 1. Clear ambient capabilities (prevent leaking through execve)
+                // 2. Drop bounding set (prevent acquiring new capabilities)
+                // 3. Set securebits (lock down capability behavior permanently)
+                // 4. Then: privilege drop, env cleanup, NO_NEW_PRIVS, execvp
+
+                // Clear ambient capabilities to prevent any inherited ambient caps
+                // from being passed to the executed program. Ambient capabilities are
+                // automatically added to the permitted and effective sets on execve(),
+                // so clearing them is essential for a minimal-privilege sandbox.
+                // See: https://man7.org/linux/man-pages/man7/capabilities.7.html
+                let amb_result = unsafe {
+                    nix::libc::prctl(
+                        nix::libc::PR_CAP_AMBIENT,
+                        nix::libc::PR_CAP_AMBIENT_CLEAR_ALL,
+                        0,
+                        0,
+                        0,
+                    )
+                };
+                if amb_result != 0 {
+                    warn!(
+                        "prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL) returned {} (errno: {}). \
+                         Continuing without ambient capability clearing.",
+                        amb_result,
+                        std::io::Error::last_os_error()
+                    );
+                } else {
+                    debug!("Ambient capabilities cleared successfully");
+                }
+
+                // Drop every capability from the bounding set.
+                // The bounding set limits which capabilities a process can ever acquire
+                // (via execve of a file with capability bits, or via PR_CAP_AMBIENT_RAISE).
+                // By dropping all capabilities from the bounding set, we ensure the
+                // sandboxed process and its descendants can never gain any capabilities,
+                // even if they exec a setcap binary.
+                // CAP_LAST_CAP is currently 40 on Linux 6.x.
+                // See: https://man7.org/linux/man-pages/man7/capabilities.7.html
+                const CAP_LAST_CAP: i32 = 40;
+                let mut capbnd_drop_failures = 0;
+                for cap in 0..=CAP_LAST_CAP {
+                    let drop_result =
+                        unsafe { nix::libc::prctl(nix::libc::PR_CAPBSET_DROP, cap, 0, 0, 0) };
+                    if drop_result != 0 {
+                        capbnd_drop_failures += 1;
+                        // Log at debug level per-cap to avoid log spam; summarize below.
+                        debug!(
+                            "prctl(PR_CAPBSET_DROP, {}) returned {} (errno: {})",
+                            cap,
+                            drop_result,
+                            std::io::Error::last_os_error()
+                        );
+                    }
+                }
+                if capbnd_drop_failures > 0 {
+                    warn!(
+                        "Failed to drop {}/{} capabilities from bounding set. \
+                         Continuing with partially restricted bounding set.",
+                        capbnd_drop_failures,
+                        CAP_LAST_CAP + 1
+                    );
+                } else {
+                    debug!(
+                        "All {} capabilities dropped from bounding set",
+                        CAP_LAST_CAP + 1
+                    );
+                }
+
+                // Set securebits to lock down capability behavior permanently.
+                // These flags prevent the kernel from granting capabilities based on
+                // UID transitions (setuid) or the "root is special" logic:
+                //
+                // - SECBIT_NOROOT: Disable the rule that UID 0 (root) automatically
+                //   gets all capabilities on execve(). Without this, namespace-root
+                //   could regain capabilities by exec'ing any binary.
+                // - SECBIT_NOROOT_LOCKED: Prevent clearing SECBIT_NOROOT.
+                // - SECBIT_NO_SETUID_FIXUP: Disable automatic capability adjustments
+                //   when switching between UID 0 and non-zero UIDs.
+                // - SECBIT_NO_SETUID_FIXUP_LOCKED: Prevent clearing NO_SETUID_FIXUP.
+                // - SECBIT_KEEP_CAPS_LOCKED: Prevent setting SECBIT_KEEP_CAPS (which
+                //   would allow retaining capabilities across setuid transitions).
+                //
+                // Values from <linux/securebits.h>:
+                // Each SECURE_*_LOCKED bit is one above its corresponding flag bit,
+                // i.e. issecure_mask(X) = 1 << X where the enum values are:
+                //   SECURE_NOROOT=0, SECURE_NOROOT_LOCKED=1,
+                //   SECURE_NO_SETUID_FIXUP=2, SECURE_NO_SETUID_FIXUP_LOCKED=3,
+                //   SECURE_KEEP_CAPS=4, SECURE_KEEP_CAPS_LOCKED=5,
+                //   SECURE_NO_CAP_AMBIENT_RAISE=6, SECURE_NO_CAP_AMBIENT_RAISE_LOCKED=7
+                // See: https://man7.org/linux/man-pages/man7/capabilities.7.html#Securebits
+                // See: https://github.com/torvalds/linux/blob/master/include/uapi/linux/securebits.h
+                const SECBIT_NOROOT: u64 = 1; // bit 0
+                const SECBIT_NOROOT_LOCKED: u64 = 2; // bit 1
+                const SECBIT_NO_SETUID_FIXUP: u64 = 4; // bit 2
+                const SECBIT_NO_SETUID_FIXUP_LOCKED: u64 = 8; // bit 3
+                // Note: SECBIT_KEEP_CAPS (bit 4 = 16) is intentionally NOT set —
+                // it would allow retaining capabilities across UID transitions.
+                // We only set the LOCKED variant to prevent it from being enabled.
+                const SECBIT_KEEP_CAPS_LOCKED: u64 = 32; // bit 5
+                const SECBIT_NO_CAP_AMBIENT_RAISE: u64 = 64; // bit 6
+                const SECBIT_NO_CAP_AMBIENT_RAISE_LOCKED: u64 = 128; // bit 7
+
+                let securebits_value = SECBIT_KEEP_CAPS_LOCKED
+                    | SECBIT_NO_SETUID_FIXUP
+                    | SECBIT_NO_SETUID_FIXUP_LOCKED
+                    | SECBIT_NOROOT
+                    | SECBIT_NOROOT_LOCKED
+                    | SECBIT_NO_CAP_AMBIENT_RAISE
+                    | SECBIT_NO_CAP_AMBIENT_RAISE_LOCKED;
+
+                let secbits_result = unsafe {
+                    nix::libc::prctl(nix::libc::PR_SET_SECUREBITS, securebits_value, 0, 0, 0)
+                };
+                if secbits_result != 0 {
+                    // PR_SET_SECUREBITS may fail if capabilities have already been
+                    // fully dropped (CAP_SETPCAP is needed). This is expected in some
+                    // configurations — the bounding set drop above already provides
+                    // strong protection. Log and continue.
+                    warn!(
+                        "prctl(PR_SET_SECUREBITS, 0x{:x}) returned {} (errno: {}). \
+                         Continuing without securebit hardening — bounding set \
+                         restrictions are still in effect.",
+                        securebits_value,
+                        secbits_result,
+                        std::io::Error::last_os_error()
+                    );
+                } else {
+                    debug!(
+                        "Securebits set successfully (value=0x{:x}): NOROOT, \
+                         NO_SETUID_FIXUP, KEEP_CAPS_LOCKED — all locked",
+                        securebits_value
+                    );
+                }
+
+                // Drop privileges from UID 0 (root) to the real user's UID inside the namespace.
+                // This implements devcontainer-like behavior where the user sees their actual
+                // UID/GID (e.g., 1000:1000), not root or some arbitrary UID.
+                //
+                // This must happen AFTER all mount operations complete (which require UID 0),
+                // but BEFORE executing the user's command. The real UID is obtained from
+                // _AH_HOST_UID which was set by the parent before forking.
+                //
+                // Only attempt this if the parent successfully mapped 2 UIDs.
+                // With single-UID mapping, privilege dropping is not possible.
+                //
+                // IMPORTANT: The order of operations for privilege dropping is critical:
+                // 1. First setgroups() - drop supplementary groups
+                // 2. Then setresgid() - set primary GID
+                // 3. Finally setresuid() - drop UID (point of no return)
+                // Once setresuid drops from UID 0, we lose CAP_SETGID and can't change GID.
+                // See: https://man7.org/linux/man-pages/man2/setuid.2.html
+                if can_drop_to_uid_1 {
+                    if let Some(ref ns_config) = self.namespace_config {
+                        if ns_config.user_ns {
+                            use nix::unistd::{Gid, Uid, setgroups, setresgid, setresuid};
+
+                            // Get the real UID/GID from environment (set by parent before fork)
+                            let real_uid: u32 = std::env::var("_AH_HOST_UID")
+                                .ok()
+                                .and_then(|s| s.parse().ok())
+                                .unwrap_or(1); // Fallback to UID 1 if not set
+                            let real_gid: u32 = std::env::var("_AH_HOST_GID")
+                                .ok()
+                                .and_then(|s| s.parse().ok())
+                                .unwrap_or(1); // Fallback to GID 1 if not set
+
+                            debug!(
+                                "Dropping privileges from UID 0 to real UID {}, GID {} inside namespace",
+                                real_uid, real_gid
+                            );
+
+                            // Step 1: Drop supplementary groups (set to just our primary GID)
+                            // This must be done before dropping UID, while we still have CAP_SETGID.
+                            // In a user namespace, only groups that are mapped in gid_map can be used.
+                            if let Err(e) = setgroups(&[Gid::from_raw(real_gid)]) {
+                                // If setgroups fails, try with empty groups list
+                                debug!(
+                                    "setgroups([{}]) failed: {}, trying empty groups",
+                                    real_gid, e
+                                );
+                                if let Err(e2) = setgroups(&[]) {
+                                    warn!("Failed to setgroups (continuing): {}", e2);
+                                }
+                            }
+
+                            // Step 2: Set primary GID (must be done before dropping UID)
+                            if let Err(e) = setresgid(
+                                Gid::from_raw(real_gid),
+                                Gid::from_raw(real_gid),
+                                Gid::from_raw(real_gid),
+                            ) {
+                                warn!(
+                                    "Failed to setresgid to GID {} (continuing with GID 0): {}",
+                                    real_gid, e
+                                );
+                            }
+
+                            // Step 3: Drop UID (point of no return - lose CAP_SETGID after this)
+                            match setresuid(
+                                Uid::from_raw(real_uid),
+                                Uid::from_raw(real_uid),
+                                Uid::from_raw(real_uid),
+                            ) {
+                                Ok(_) => {
+                                    debug!(
+                                        "Successfully dropped to UID {}, GID {} in namespace",
+                                        real_uid, real_gid
+                                    );
+                                }
+                                Err(e) => {
+                                    // This shouldn't happen if mapping succeeded, but handle gracefully
+                                    warn!(
+                                        "Failed to setresuid to UID {} (continuing as UID 0): {}",
+                                        real_uid, e
+                                    );
+                                }
+                            }
+                        }
+                    }
+                } else if let Some(ref ns_config) = self.namespace_config {
+                    if ns_config.user_ns {
+                        debug!(
+                            "Skipping privilege drop: only single UID is mapped in namespace. \
+                             Process will run as UID 0 (mapped to unprivileged host user)."
+                        );
+                    }
+                }
+
+                // Clean up internal environment variables (no longer needed after privilege drop)
+                std::env::remove_var("_AH_HOST_UID");
+                std::env::remove_var("_AH_HOST_GID");
+                std::env::remove_var("_AH_HOST_USER");
+
+                // Set NO_NEW_PRIVS to prevent setuid/setgid binaries (e.g., sudo) from
+                // gaining elevated privileges inside the user namespace. Without this flag,
+                // a setuid binary could regain UID 0 within the namespace and re-mount
+                // over the protective tmpfs overlays that hide sensitive paths like ~/.ssh.
+                // This is applied AFTER privilege dropping and env cleanup, but BEFORE
+                // execvp, so the executed program and all its descendants inherit the bit.
+                // See: https://www.kernel.org/doc/html/latest/userspace-api/no_new_privs.html
+                let nnp_result =
+                    unsafe { nix::libc::prctl(nix::libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) };
+                if nnp_result != 0 {
+                    // This should never fail in practice (prctl with PR_SET_NO_NEW_PRIVS
+                    // is always permitted), but log a warning for defense-in-depth.
+                    warn!(
+                        "prctl(PR_SET_NO_NEW_PRIVS) returned {} (errno: {}). \
+                         Continuing without NO_NEW_PRIVS protection.",
+                        nnp_result,
+                        std::io::Error::last_os_error()
+                    );
+                } else {
+                    debug!("NO_NEW_PRIVS set successfully — setuid escalation blocked");
                 }
 
                 // Execute the command
@@ -410,40 +787,176 @@ impl ProcessManager {
     ///
     /// This must be called from the parent process (in the parent user namespace)
     /// after the child has created its user namespace via unshare().
+    ///
+    /// Returns `true` if 2+ UIDs were mapped (enabling privilege dropping to UID 1),
+    /// or `false` if only a single UID was mapped (privilege dropping not possible).
     fn write_child_mappings(
         &self,
         child_pid: Pid,
         config: &NamespaceConfig,
         parent_uid: u32,
         parent_gid: u32,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let proc_path = format!("/proc/{}", child_pid);
+        let username = std::env::var("USER").unwrap_or_else(|_| "nobody".to_string());
 
-        // First, deny setgroups (required since Linux 3.19 for unprivileged user namespaces)
+        // Check if user-provided custom mappings are configured
+        if config.uid_map.is_some() || config.gid_map.is_some() {
+            // For direct writes, we must deny setgroups first (required since Linux 3.19)
+            let setgroups_path = format!("{}/setgroups", proc_path);
+            if let Err(e) = self.write_mapping_file(&setgroups_path, "deny") {
+                if !format!("{}", e).contains("No such file") {
+                    warn!("Failed to write setgroups deny: {}", e);
+                }
+            }
+
+            // Use custom mappings directly
+            let uid_map_path = format!("{}/uid_map", proc_path);
+            let uid_map = config.uid_map.clone().unwrap_or_else(|| format!("0 {} 1", parent_uid));
+            self.write_mapping_file(&uid_map_path, &uid_map)?;
+
+            let gid_map_path = format!("{}/gid_map", proc_path);
+            let gid_map = config.gid_map.clone().unwrap_or_else(|| format!("0 {} 1", parent_gid));
+            self.write_mapping_file(&gid_map_path, &gid_map)?;
+
+            debug!(
+                "Parent wrote custom uid_map='{}', gid_map='{}' for child {}",
+                uid_map, gid_map, child_pid
+            );
+
+            // Check if the custom mapping includes UID 1
+            // Format: "ns_uid host_uid count" - if count >= 2, UID 1 is mapped
+            let has_uid_1 = uid_map
+                .split_whitespace()
+                .nth(2)
+                .is_some_and(|count| count.parse::<u32>().is_ok_and(|c| c >= 2));
+            return Ok(has_uid_1);
+        }
+
+        // Try to use newuidmap/newgidmap with subordinate ID ranges for devcontainer-like behavior.
+        // This creates a mapping where:
+        // - namespace UID 0 → subordinate UID (for mount operations requiring root)
+        // - namespace UID <real> → host UID <real> (user's actual identity, e.g., 1000 → 1000)
+        //
+        // This allows the sandbox to behave like `docker run --user $(id -u):$(id -g)` where
+        // the user sees their real UID/GID inside the container, and `getpwuid(getuid())`
+        // works correctly because the UID matches entries in /etc/passwd.
+        //
+        // See: https://man7.org/linux/man-pages/man1/newuidmap.1.html
+        let subuid_range = parse_subordinate_ids("/etc/subuid", &username, parent_uid);
+        let subgid_range = parse_subordinate_ids("/etc/subgid", &username, parent_gid);
+
+        if let (Some(subuid), Some(subgid)) = (&subuid_range, &subgid_range) {
+            // We have subordinate ranges. Try newuidmap/newgidmap for devcontainer-like mapping:
+            // - namespace UID 0 → subordinate UID (for root operations)
+            // - namespace UID <parent_uid> → host UID <parent_uid> (real user identity)
+            debug!(
+                "Attempting devcontainer-like UID mapping: ns_uid 0 → subuid {}, ns_uid {} → host {}",
+                subuid.start, parent_uid, parent_uid
+            );
+
+            // newuidmap format: newuidmap <pid> <ns_uid> <host_uid> <count> [<ns_uid> <host_uid> <count>]...
+            // We need two mappings:
+            // - 0 → subuid.start (1 UID) for root operations
+            // - parent_uid → parent_uid (1 UID) for real user identity
+            let newuidmap_result = StdCommand::new("newuidmap")
+                .arg(child_pid.to_string())
+                .arg("0")
+                .arg(subuid.start.to_string())
+                .arg("1")
+                .arg(parent_uid.to_string())
+                .arg(parent_uid.to_string())
+                .arg("1")
+                .output();
+
+            let newgidmap_result = StdCommand::new("newgidmap")
+                .arg(child_pid.to_string())
+                .arg("0")
+                .arg(subgid.start.to_string())
+                .arg("1")
+                .arg(parent_gid.to_string())
+                .arg(parent_gid.to_string())
+                .arg("1")
+                .output();
+
+            match (newuidmap_result, newgidmap_result) {
+                (Ok(uid_out), Ok(gid_out))
+                    if uid_out.status.success() && gid_out.status.success() =>
+                {
+                    info!(
+                        "Successfully set up devcontainer-like UID mapping for child {} \
+                         (UID 0→{}, UID {}→{}, GID 0→{}, GID {}→{})",
+                        child_pid,
+                        subuid.start,
+                        parent_uid,
+                        parent_uid,
+                        subgid.start,
+                        parent_gid,
+                        parent_gid
+                    );
+                    return Ok(true);
+                }
+                (Ok(uid_out), Ok(gid_out)) => {
+                    // One or both commands failed
+                    let uid_stderr = String::from_utf8_lossy(&uid_out.stderr);
+                    let gid_stderr = String::from_utf8_lossy(&gid_out.stderr);
+                    debug!(
+                        "newuidmap/newgidmap failed (uid status: {}, gid status: {}): uid_stderr='{}', gid_stderr='{}'. \
+                         Falling back to single-UID mapping.",
+                        uid_out.status,
+                        gid_out.status,
+                        uid_stderr.trim(),
+                        gid_stderr.trim()
+                    );
+                }
+                (Err(e), _) | (_, Err(e)) => {
+                    debug!(
+                        "newuidmap/newgidmap not available or failed: {}. Falling back to single-UID mapping.",
+                        e
+                    );
+                }
+            }
+        } else {
+            debug!(
+                "No subordinate UID/GID ranges found in /etc/subuid or /etc/subgid for user '{}' (uid {}). \
+                 Using single-UID mapping.",
+                username, parent_uid
+            );
+        }
+
+        // Fallback: Simple single-UID mapping
+        // namespace UID 0 → host UID parent_uid
+        //
+        // Without CAP_SETUID or proper subuid allocation, we can only map our own UID.
+        // This means inside the namespace, UID 0 (root) will actually be the unprivileged user.
+        // The EUID inside will be 0, but it's mapped to the real user outside.
+        // Privilege dropping will NOT work with this mapping.
+        debug!(
+            "UID mapping preparation: username={} parent_uid={} (single UID mapping, privilege drop disabled)",
+            username, parent_uid
+        );
+
+        // For direct writes, we must deny setgroups first (required since Linux 3.19)
         let setgroups_path = format!("{}/setgroups", proc_path);
         if let Err(e) = self.write_mapping_file(&setgroups_path, "deny") {
-            // Ignore "No such file" for older kernels
             if !format!("{}", e).contains("No such file") {
                 warn!("Failed to write setgroups deny: {}", e);
-                // Continue anyway - some kernels don't require this
             }
         }
 
-        // Write UID mapping: UID 0 inside maps to parent UID outside
         let uid_map_path = format!("{}/uid_map", proc_path);
-        let uid_map = config.uid_map.clone().unwrap_or_else(|| format!("0 {} 1", parent_uid));
+        let uid_map = format!("0 {} 1", parent_uid);
         self.write_mapping_file(&uid_map_path, &uid_map)?;
 
-        // Write GID mapping: GID 0 inside maps to parent GID outside
         let gid_map_path = format!("{}/gid_map", proc_path);
-        let gid_map = config.gid_map.clone().unwrap_or_else(|| format!("0 {} 1", parent_gid));
+        let gid_map = format!("0 {} 1", parent_gid);
         self.write_mapping_file(&gid_map_path, &gid_map)?;
 
         debug!(
-            "Parent wrote uid_map='{}', gid_map='{}' for child {}",
+            "Parent wrote uid_map='{}', gid_map='{}' for child {} (single-UID, no privilege drop)",
             uid_map, gid_map, child_pid
         );
-        Ok(())
+        Ok(false)
     }
 
     /// Write content to a file (used for /proc/.../uid_map, gid_map, setgroups)
@@ -467,12 +980,14 @@ impl ProcessManager {
     ///
     /// For user namespaces, after calling `unshare(CLONE_NEWUSER)`, the child
     /// signals the parent to write uid_map/gid_map, then waits for confirmation.
+    ///
+    /// Returns `true` if 2 UIDs were mapped (privilege dropping to UID 1 is possible).
     fn setup_namespaces_in_child_with_sync(
         &self,
         config: &NamespaceConfig,
         child_to_parent_write: i32,
         parent_to_child_read: i32,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         info!("Setting up namespaces in forked child process");
 
         let mut flags = CloneFlags::empty();
@@ -504,6 +1019,9 @@ impl ProcessManager {
             debug!("Successfully created namespaces: {:?}", flags);
         }
 
+        // Track whether 2 UIDs are mapped (privilege dropping is possible)
+        let mut can_drop_to_uid_1 = false;
+
         // If user namespace is enabled, synchronize with parent for uid_map/gid_map
         if config.user_ns {
             // Signal parent that unshare() is complete
@@ -517,10 +1035,25 @@ impl ProcessManager {
             read(parent_to_child_read, &mut buf)
                 .map_err(|e| Error::Namespace(format!("Failed to read parent sync: {}", e)))?;
 
-            if buf[0] != b'O' {
-                return Err(Error::Namespace(
-                    "Parent failed to set up uid_map/gid_map".to_string(),
-                ));
+            // Sync byte meanings:
+            // - '2' = 2 UIDs mapped, privilege dropping to UID 1 is possible
+            // - 'O' = single UID mapped, privilege dropping not possible
+            // - 'F' = mapping failed
+            match buf[0] {
+                b'2' => {
+                    debug!("Child received '2': 2 UIDs mapped, privilege dropping possible");
+                    can_drop_to_uid_1 = true;
+                }
+                b'O' => {
+                    debug!(
+                        "Child received 'O': single UID mapped, privilege dropping not available"
+                    );
+                }
+                _ => {
+                    return Err(Error::Namespace(
+                        "Parent failed to set up uid_map/gid_map".to_string(),
+                    ));
+                }
             }
 
             debug!("Child received confirmation, switching to root in namespace");
@@ -535,8 +1068,11 @@ impl ProcessManager {
             debug!("Child is now root in user namespace");
         }
 
-        info!("Namespace setup complete in child process");
-        Ok(())
+        info!(
+            "Namespace setup complete in child process (can_drop_to_uid_1={})",
+            can_drop_to_uid_1
+        );
+        Ok(can_drop_to_uid_1)
     }
 
     /// Mount /proc filesystem correctly for PID namespace
@@ -564,6 +1100,15 @@ impl ProcessManager {
         })?;
         debug!("Made root mount tree private");
 
+        // Set up filesystem bind mounts BEFORE mounting tmpfs on /tmp.
+        // This is critical because many filesystem providers (ZFS, Btrfs, Git) create
+        // mounts under /tmp. If we mount tmpfs first, it will shadow those mounts
+        // and make them inaccessible.
+        // We do this here (after making root private, before tmpfs) to ensure:
+        // 1. The bind mounts don't propagate to parent namespace (root is private)
+        // 2. The bind mounts aren't shadowed by tmpfs on /tmp
+        self.setup_filesystem_bind_mounts()?;
+
         // Unmount any existing /proc mount
         let _ = nix::mount::umount("/proc");
 
@@ -582,16 +1127,65 @@ impl ProcessManager {
         debug!("Successfully mounted /proc");
 
         // Mount a fresh tmpfs over /tmp to isolate temporary files from the host.
-        // This ensures that files created in /tmp inside the sandbox don't leak to
-        // the host's /tmp and vice versa.
-        // NOTE: AgentFS FUSE mount should be at $XDG_RUNTIME_DIR/agentfs (not /tmp)
-        // so this tmpfs mount doesn't hide it.
-        self.mount_isolated_tmp()?;
+        // CRITICAL: Skip this if any bind mount targets are under /tmp, because
+        // the tmpfs would shadow them. This commonly happens with ZFS/Btrfs/Git
+        // providers that create snapshots at /tmp/ah_*_mount_* paths.
+        let has_tmp_bind_mounts = self
+            .filesystem_config
+            .as_ref()
+            .map(|fs| fs.bind_mounts.iter().any(|(_, target)| target.starts_with("/tmp/")))
+            .unwrap_or(false);
+
+        // Also check if AgentFS overlay uses a path under /tmp
+        // The agentfs_overlay config specifies a FUSE/ZFS mount path that would be
+        // shadowed if we mount tmpfs on /tmp.
+        let has_tmp_agentfs = self
+            .config
+            .agentfs_overlay
+            .as_ref()
+            .map(|overlay| overlay.fuse_mount_path.starts_with("/tmp/"))
+            .unwrap_or(false);
+
+        if has_tmp_bind_mounts || has_tmp_agentfs {
+            if has_tmp_agentfs {
+                debug!(
+                    "Skipping tmpfs mount on /tmp because AgentFS overlay path is under /tmp: {}",
+                    self.config.agentfs_overlay.as_ref().unwrap().fuse_mount_path
+                );
+            } else {
+                debug!("Skipping tmpfs mount on /tmp because bind mount targets exist under /tmp");
+            }
+        } else {
+            // Normal case: mount tmpfs to isolate /tmp
+            self.mount_isolated_tmp()?;
+        }
 
         // Hide sensitive directories (SSH keys, credentials, etc.) by mounting
         // empty tmpfs filesystems over them. This prevents processes inside the
         // sandbox from accessing secrets that might exist on the host.
         self.hide_sensitive_paths()?;
+
+        // Hide prohibited device paths (Docker sockets, /dev/mem, /dev/kmem, etc.)
+        // by mounting empty tmpfs filesystems over them. When `allow_containers` is
+        // false, /dev/fuse is also hidden.
+        self.hide_prohibited_devices()?;
+
+        // Bind-mount user identity files from the host into the sandbox.
+        // This implements devcontainer-like behavior similar to:
+        // ```bash
+        // docker run -v /etc/passwd:/etc/passwd:ro -v /etc/group:/etc/group:ro ...
+        // ```
+        //
+        // These bind mounts ensure that `getpwuid(getuid())` and `getgrgid(getgid())`
+        // work correctly inside the sandbox, returning the real user's name and group.
+        // This is essential for many tools that look up user identity, including:
+        // - Python's `pwd.getpwuid(os.getuid())`
+        // - Shell's `id` command
+        // - Git (for commit author information)
+        // - Many build tools that check user ownership
+        //
+        // The files are mounted read-only for security.
+        self.mount_user_identity_files()?;
 
         // Set up AgentFS overlay bind mount if configured.
         // This bind-mounts the AgentFS FUSE mount to the working directory,
@@ -610,7 +1204,7 @@ impl ProcessManager {
     /// The tmpfs size is configurable via `ProcessConfig::tmpfs_size`. The default
     /// is "256m" (256 megabytes). Set to "0" to disable /tmp isolation entirely.
     ///
-    /// Note: The AgentFS FUSE mount should be placed outside `/tmp` (e.g., at
+    /// Note: The AgentFS FUSE mount should be placed outside `/tmp` (e.g.,
     /// `$XDG_RUNTIME_DIR/agentfs`) so that this tmpfs mount doesn't hide it.
     /// The bind-mount overlay (`mount_agentfs_overlay`) is applied after this,
     /// so it can still access the FUSE mount from its original location.
@@ -754,6 +1348,199 @@ impl ProcessManager {
         Ok(())
     }
 
+    /// Hide prohibited device paths by mounting empty tmpfs filesystems over them.
+    ///
+    /// This prevents processes inside the sandbox from accessing security-critical
+    /// device files. The following device paths are always prohibited:
+    /// - `/var/run/docker.sock` and `/run/docker.sock` -- host Docker daemon socket
+    /// - `/dev/mem` -- physical memory access
+    /// - `/dev/kmem` -- kernel virtual memory access
+    /// - `/dev/port` -- direct I/O port access
+    ///
+    /// Additionally, when `allow_containers` is `false`:
+    /// - `/dev/fuse` -- FUSE device (needed only for overlay filesystems in containers)
+    ///
+    /// For each path, we resolve symlinks with `std::fs::canonicalize()` because on
+    /// many Linux systems `/var/run` is a symlink to `/run`. Both the declared path
+    /// and the resolved real path are hidden to prevent bypasses through either route.
+    ///
+    /// If a device path does not exist on this system, it is silently skipped.
+    fn hide_prohibited_devices(&self) -> Result<()> {
+        use std::path::PathBuf;
+
+        // Devices that are ALWAYS prohibited (security-critical, never needed in sandbox)
+        let always_prohibited = [
+            "/var/run/docker.sock",
+            "/run/docker.sock",
+            "/dev/mem",
+            "/dev/kmem",
+            "/dev/port",
+        ];
+
+        // Devices prohibited only when container workloads are NOT allowed.
+        // /dev/fuse is needed for overlay filesystems used by nested containers.
+        let container_only_devices = ["/dev/fuse"];
+
+        let allow_containers = self.config.allow_containers;
+
+        let prohibited_iter = always_prohibited.iter().chain(if !allow_containers {
+            container_only_devices.iter()
+        } else {
+            [].iter()
+        });
+
+        let mut hidden_count = 0;
+        for path_str in prohibited_iter {
+            // Resolve symlinks to find the real path (e.g., /var/run -> /run)
+            let real_path =
+                std::fs::canonicalize(path_str).unwrap_or_else(|_| PathBuf::from(path_str));
+
+            // Try to hide both the declared path and the resolved path to prevent
+            // bypasses through either the symlink or the real path.
+            for target in &[PathBuf::from(path_str), real_path.clone()] {
+                if !target.exists() {
+                    continue;
+                }
+
+                // Use different mount strategies depending on the path type:
+                // - Directories: mount an empty tmpfs (same pattern as hide_sensitive_paths)
+                // - Files/sockets/devices: bind-mount /dev/null over them
+                //
+                // tmpfs can only be mounted over directories. For individual files like
+                // socket files (/var/run/docker.sock) or character devices (/dev/mem),
+                // we bind-mount /dev/null which replaces the file content with the null
+                // device, making it inaccessible. This is the standard technique used
+                // by Docker and Podman for masking paths.
+                // See: https://github.com/opencontainers/runtime-spec/blob/main/config-linux.md#masked-paths
+                let mount_result = if target.is_dir() {
+                    mount(
+                        Some("tmpfs"),
+                        target.as_path(),
+                        Some("tmpfs"),
+                        MsFlags::MS_NOSUID | MsFlags::MS_NODEV | MsFlags::MS_NOEXEC,
+                        Some("size=0,mode=0000"),
+                    )
+                } else {
+                    // Bind-mount /dev/null over the file/socket/device
+                    mount(
+                        Some("/dev/null"),
+                        target.as_path(),
+                        None::<&str>,
+                        MsFlags::MS_BIND,
+                        None::<&str>,
+                    )
+                };
+
+                match mount_result {
+                    Ok(()) => {
+                        debug!("Hidden prohibited device: {}", target.display());
+                        hidden_count += 1;
+                    }
+                    Err(e) => {
+                        // Non-fatal: the device might have unusual permissions or mount state
+                        debug!("Could not hide {}: {} (non-fatal)", target.display(), e);
+                    }
+                }
+            }
+        }
+
+        if hidden_count > 0 {
+            debug!(
+                "Hidden {} prohibited device path(s) (allow_containers={})",
+                hidden_count, allow_containers
+            );
+        }
+
+        Ok(())
+    }
+
+    /// Bind-mount user identity files from the host into the sandbox.
+    ///
+    /// This implements devcontainer-like behavior similar to:
+    /// ```bash
+    /// docker run -v /etc/passwd:/etc/passwd:ro -v /etc/group:/etc/group:ro ...
+    /// ```
+    ///
+    /// These bind mounts ensure that `getpwuid(getuid())` and `getgrgid(getgid())`
+    /// work correctly inside the sandbox, returning the real user's name and group.
+    /// This is essential for many tools that look up user identity, including:
+    /// - Python's `pwd.getpwuid(os.getuid())`
+    /// - Shell's `id` command
+    /// - Git (for commit author information)
+    /// - Many build tools that check user ownership
+    ///
+    /// The files are mounted read-only for security.
+    fn mount_user_identity_files(&self) -> Result<()> {
+        use std::path::Path;
+
+        // List of identity files to bind-mount from host
+        // These are essential for user/group name resolution
+        let identity_files = [
+            "/etc/passwd",        // User database - maps UID to username
+            "/etc/group",         // Group database - maps GID to group name
+            "/etc/nsswitch.conf", // Name service switch config - tells libc how to resolve names
+        ];
+
+        let mut mounted_count = 0;
+        for file_path in &identity_files {
+            let path = Path::new(file_path);
+
+            // Skip if the file doesn't exist on the host
+            if !path.exists() {
+                debug!(
+                    "Identity file {} does not exist on host, skipping",
+                    file_path
+                );
+                continue;
+            }
+
+            // Bind-mount the file read-only
+            // First, we need to do a regular bind mount, then remount with MS_RDONLY
+            match mount(
+                Some(*file_path),
+                *file_path,
+                None::<&str>,
+                MsFlags::MS_BIND,
+                None::<&str>,
+            ) {
+                Ok(()) => {
+                    // Now remount as read-only
+                    if let Err(e) = mount(
+                        None::<&str>,
+                        *file_path,
+                        None::<&str>,
+                        MsFlags::MS_BIND | MsFlags::MS_REMOUNT | MsFlags::MS_RDONLY,
+                        None::<&str>,
+                    ) {
+                        // Non-fatal: the mount succeeded, just not read-only
+                        debug!(
+                            "Could not remount {} as read-only (non-fatal): {}",
+                            file_path, e
+                        );
+                    }
+                    debug!("Bind-mounted identity file: {}", file_path);
+                    mounted_count += 1;
+                }
+                Err(e) => {
+                    // Non-fatal: some systems might have unusual configurations
+                    debug!(
+                        "Could not bind-mount identity file {} (non-fatal): {}",
+                        file_path, e
+                    );
+                }
+            }
+        }
+
+        if mounted_count > 0 {
+            debug!(
+                "Bind-mounted {} identity files for user resolution",
+                mounted_count
+            );
+        }
+
+        Ok(())
+    }
+
     /// Mount AgentFS overlay via bind mount if configured.
     ///
     /// This implements the "bind-mount approach" for AgentFS isolation as described
@@ -873,6 +1660,88 @@ impl ProcessManager {
             "Successfully bind-mounted AgentFS overlay at {}",
             working_dir
         );
+        Ok(())
+    }
+
+    /// Setup filesystem bind mounts in the mount namespace.
+    ///
+    /// This method must be called after entering the mount namespace (CLONE_NEWNS)
+    /// and making the root mount private. It creates bind mounts as specified in
+    /// the FilesystemConfig, making host directories accessible in the sandbox.
+    ///
+    /// This is crucial for environments like NixOS where binaries live in /nix/store.
+    /// Without this, executables won't be accessible in the isolated mount namespace.
+    fn setup_filesystem_bind_mounts(&self) -> Result<()> {
+        use std::path::Path;
+
+        let fs_config = match &self.filesystem_config {
+            Some(cfg) => cfg,
+            None => {
+                debug!("No filesystem config, skipping bind mount setup");
+                return Ok(());
+            }
+        };
+
+        info!(
+            "Setting up filesystem bind mounts ({} mounts configured)",
+            fs_config.bind_mounts.len()
+        );
+
+        // Create bind mounts
+        for (source, target) in &fs_config.bind_mounts {
+            let source_path = Path::new(source);
+            let target_path = Path::new(target);
+
+            if !source_path.exists() {
+                warn!("Bind mount source {} does not exist, skipping", source);
+                continue;
+            }
+
+            // Ensure target directory exists
+            if let Some(parent) = target_path.parent() {
+                if let Err(e) = std::fs::create_dir_all(parent) {
+                    warn!(
+                        "Failed to create target directory {}: {}",
+                        parent.display(),
+                        e
+                    );
+                    continue;
+                }
+            }
+
+            // If target doesn't exist, create it
+            if !target_path.exists() {
+                if source_path.is_dir() {
+                    if let Err(e) = std::fs::create_dir_all(target_path) {
+                        warn!("Failed to create target directory {}: {}", target, e);
+                        continue;
+                    }
+                } else if let Err(e) = std::fs::File::create(target_path) {
+                    warn!("Failed to create target file {}: {}", target, e);
+                    continue;
+                }
+            }
+
+            info!("Creating bind mount: {} -> {}", source, target);
+
+            match mount(
+                Some(source.as_str()),
+                target.as_str(),
+                None::<&str>,
+                MsFlags::MS_BIND | MsFlags::MS_REC,
+                None::<&str>,
+            ) {
+                Ok(()) => {
+                    debug!("Successfully created bind mount: {} -> {}", source, target);
+                }
+                Err(e) => {
+                    warn!("Failed to bind mount {} to {}: {}", source, target, e);
+                    // Continue with other mounts even if one fails
+                }
+            }
+        }
+
+        debug!("Filesystem bind mount setup complete");
         Ok(())
     }
 
@@ -1088,6 +1957,7 @@ mod tests {
             net_isolation: true,                  // Test network isolation enabled
             allow_internet: false,                // Test no internet access
             agentfs_overlay: None,                // Test no AgentFS overlay
+            allow_containers: false,              // Test containers disabled
         };
         let manager = ProcessManager::with_config(config.clone());
         assert_eq!(manager.config().command, config.command);
@@ -1109,6 +1979,7 @@ mod tests {
             tmpfs_size: None,
             net_isolation: true,
             allow_internet: false,
+            allow_containers: false,
             agentfs_overlay: Some(AgentFsOverlayConfig {
                 fuse_mount_path: "/tmp/agentfs".to_string(),
                 branch_view_path: "/tmp/agentfs".to_string(),

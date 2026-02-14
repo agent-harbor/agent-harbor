@@ -4,6 +4,7 @@
 //! TUI command handling for the CLI
 
 use crate::SubcommandOverrides;
+use crate::repo::resolve_repository_path;
 use ah_core::{
     DefaultWorkspaceTermsEnumerator, MultiplexerChoice, RemoteWorkspaceFilesEnumerator,
     WorkspaceFilesEnumerator, WorkspaceTermsEnumerator, determine_multiplexer_choice,
@@ -22,43 +23,51 @@ use ah_workflows::{WorkflowConfig, WorkflowProcessor, WorkspaceWorkflowsEnumerat
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use clap::{Args, Subcommand, ValueEnum};
-use std::fs::{File, OpenOptions};
-use std::io::IsTerminal;
-#[cfg(unix)]
-use std::os::unix::process::CommandExt;
-use std::path::PathBuf;
-use std::process::Stdio;
 use std::sync::Arc;
 use tokio::sync::broadcast;
 
-/// Multiplexer types supported by the CLI (wrapper around core type with Auto variant)
+/// Terminal multiplexer types accepted by the `--multiplexer` CLI flag.
+///
+/// When the flag is omitted **or** set to `Auto`, the CLI auto-detects the
+/// best available multiplexer at runtime.
 #[derive(Clone, Debug, PartialEq, ValueEnum)]
-pub enum CliMultiplexerArg {
+pub enum TerminalMultiplexer {
     /// Auto-detect the best available multiplexer
     Auto,
     /// tmux terminal multiplexer
     Tmux,
-    /// kitty terminal emulator
-    Kitty,
-    /// iTerm2 terminal emulator (macOS)
-    ITerm2,
-    /// WezTerm terminal emulator
-    Wezterm,
     /// zellij terminal multiplexer
     Zellij,
     /// GNU screen
     Screen,
+}
+
+/// Terminal emulators and editors with embedded terminal support.
+///
+/// These are detected at runtime but are **not** valid values for
+/// `--multiplexer`; they are used internally when auto-detection determines
+/// the current environment.
+#[derive(Clone, Debug, PartialEq, ValueEnum)]
+pub enum TerminalEmulator {
+    /// kitty terminal emulator
+    Kitty,
+    /// iTerm2 terminal emulator (macOS)
+    #[value(name = "iterm2")]
+    ITerm2,
+    /// WezTerm terminal emulator
+    Wezterm,
     /// Tilix terminal emulator (Linux only)
     Tilix,
     /// Windows Terminal (Windows only)
+    #[value(name = "windows-terminal")]
     WindowsTerminal,
     /// Ghostty terminal emulator
     Ghostty,
-    /// Neovim
+    /// Neovim editor
     Neovim,
-    /// Vim
+    /// Vim editor
     Vim,
-    /// Emacs
+    /// Emacs editor
     Emacs,
 }
 
@@ -125,45 +134,65 @@ impl FsSnapshotsType {
     }
 }
 
-impl CliMultiplexerArg {
+impl TerminalMultiplexer {
     /// Get a human-readable display name for the multiplexer type
     pub fn display_name(&self) -> &'static str {
         match self {
-            CliMultiplexerArg::Auto => "auto-detected",
-            CliMultiplexerArg::Tmux => "Tmux",
-            CliMultiplexerArg::Kitty => "Kitty",
-            CliMultiplexerArg::ITerm2 => "iTerm2",
-            CliMultiplexerArg::Wezterm => "WezTerm",
-            CliMultiplexerArg::Zellij => "Zellij",
-            CliMultiplexerArg::Screen => "GNU Screen",
-            CliMultiplexerArg::Tilix => "Tilix",
-            CliMultiplexerArg::WindowsTerminal => "Windows Terminal",
-            CliMultiplexerArg::Ghostty => "Ghostty",
-            CliMultiplexerArg::Neovim => "Neovim",
-            CliMultiplexerArg::Vim => "Vim",
-            CliMultiplexerArg::Emacs => "Emacs",
+            TerminalMultiplexer::Auto => "auto-detected",
+            TerminalMultiplexer::Tmux => "Tmux",
+            TerminalMultiplexer::Zellij => "Zellij",
+            TerminalMultiplexer::Screen => "GNU Screen",
         }
     }
 
-    /// Convert CLI argument to core multiplexer type
-    /// Returns None for Auto variant as it needs runtime detection
+    /// Returns `true` when this variant represents auto-detection rather than
+    /// an explicit multiplexer choice.
+    pub fn is_auto(&self) -> bool {
+        matches!(self, TerminalMultiplexer::Auto)
+    }
+
+    /// Convert CLI multiplexer argument to the core domain `MultiplexerType`.
+    ///
+    /// Returns `None` for `Auto` because the concrete type is determined at
+    /// runtime via environment detection.
     pub fn to_core_type(&self) -> Option<ah_domain_types::MultiplexerType> {
         match self {
-            CliMultiplexerArg::Auto => None,
-            CliMultiplexerArg::Tmux => Some(ah_domain_types::MultiplexerType::Tmux),
-            CliMultiplexerArg::Kitty => Some(ah_domain_types::MultiplexerType::Kitty),
-            CliMultiplexerArg::ITerm2 => Some(ah_domain_types::MultiplexerType::ITerm2),
-            CliMultiplexerArg::Wezterm => Some(ah_domain_types::MultiplexerType::WezTerm),
-            CliMultiplexerArg::Zellij => Some(ah_domain_types::MultiplexerType::Zellij),
-            CliMultiplexerArg::Screen => Some(ah_domain_types::MultiplexerType::Screen),
-            CliMultiplexerArg::Tilix => Some(ah_domain_types::MultiplexerType::Tilix),
-            CliMultiplexerArg::WindowsTerminal => {
-                Some(ah_domain_types::MultiplexerType::WindowsTerminal)
-            }
-            CliMultiplexerArg::Ghostty => Some(ah_domain_types::MultiplexerType::Ghostty),
-            CliMultiplexerArg::Neovim => Some(ah_domain_types::MultiplexerType::Neovim),
-            CliMultiplexerArg::Vim => Some(ah_domain_types::MultiplexerType::Vim),
-            CliMultiplexerArg::Emacs => Some(ah_domain_types::MultiplexerType::Emacs),
+            TerminalMultiplexer::Auto => None,
+            TerminalMultiplexer::Tmux => Some(ah_domain_types::MultiplexerType::Tmux),
+            TerminalMultiplexer::Zellij => Some(ah_domain_types::MultiplexerType::Zellij),
+            TerminalMultiplexer::Screen => Some(ah_domain_types::MultiplexerType::Screen),
+        }
+    }
+}
+
+impl TerminalEmulator {
+    /// Get a human-readable display name for the terminal emulator
+    pub fn display_name(&self) -> &'static str {
+        match self {
+            TerminalEmulator::Kitty => "Kitty",
+            TerminalEmulator::ITerm2 => "iTerm2",
+            TerminalEmulator::Wezterm => "WezTerm",
+            TerminalEmulator::Tilix => "Tilix",
+            TerminalEmulator::WindowsTerminal => "Windows Terminal",
+            TerminalEmulator::Ghostty => "Ghostty",
+            TerminalEmulator::Neovim => "Neovim",
+            TerminalEmulator::Vim => "Vim",
+            TerminalEmulator::Emacs => "Emacs",
+        }
+    }
+
+    /// Convert CLI emulator argument to the core domain `MultiplexerType`
+    pub fn to_core_type(&self) -> ah_domain_types::MultiplexerType {
+        match self {
+            TerminalEmulator::Kitty => ah_domain_types::MultiplexerType::Kitty,
+            TerminalEmulator::ITerm2 => ah_domain_types::MultiplexerType::ITerm2,
+            TerminalEmulator::Wezterm => ah_domain_types::MultiplexerType::WezTerm,
+            TerminalEmulator::Tilix => ah_domain_types::MultiplexerType::Tilix,
+            TerminalEmulator::WindowsTerminal => ah_domain_types::MultiplexerType::WindowsTerminal,
+            TerminalEmulator::Ghostty => ah_domain_types::MultiplexerType::Ghostty,
+            TerminalEmulator::Neovim => ah_domain_types::MultiplexerType::Neovim,
+            TerminalEmulator::Vim => ah_domain_types::MultiplexerType::Vim,
+            TerminalEmulator::Emacs => ah_domain_types::MultiplexerType::Emacs,
         }
     }
 }
@@ -192,9 +221,12 @@ pub struct TuiArgs {
     )]
     pub(crate) bearer_token: Option<String>,
 
-    /// Which multiplexer to use
-    #[arg(long, help = "Multiplexer to use for session management")]
-    pub(crate) multiplexer: Option<CliMultiplexerArg>,
+    /// Which multiplexer to use (omit for auto-detection)
+    #[arg(
+        long,
+        help = "Multiplexer to use for session management (omit for auto-detection)"
+    )]
+    pub(crate) multiplexer: Option<TerminalMultiplexer>,
 
     #[command(subcommand)]
     pub subcommand: Option<TuiSubcommands>,
@@ -289,21 +321,11 @@ impl SubcommandOverrides for TuiArgs {
         }
 
         if let Some(ref multiplexer) = self.multiplexer {
-            // Convert CliMultiplexerArg to string
             let multiplexer_str = match multiplexer {
-                CliMultiplexerArg::Auto => "auto",
-                CliMultiplexerArg::Tmux => "tmux",
-                CliMultiplexerArg::Kitty => "kitty",
-                CliMultiplexerArg::ITerm2 => "iterm2",
-                CliMultiplexerArg::Wezterm => "wezterm",
-                CliMultiplexerArg::Zellij => "zellij",
-                CliMultiplexerArg::Screen => "screen",
-                CliMultiplexerArg::Tilix => "tilix",
-                CliMultiplexerArg::WindowsTerminal => "windows-terminal",
-                CliMultiplexerArg::Ghostty => "ghostty",
-                CliMultiplexerArg::Neovim => "neovim",
-                CliMultiplexerArg::Vim => "vim",
-                CliMultiplexerArg::Emacs => "emacs",
+                TerminalMultiplexer::Auto => "auto",
+                TerminalMultiplexer::Tmux => "tmux",
+                TerminalMultiplexer::Zellij => "zellij",
+                TerminalMultiplexer::Screen => "screen",
             };
             config.insert(
                 "multiplexer".to_string(),
@@ -354,6 +376,7 @@ impl TuiArgs {
     /// Run the TUI command
     pub async fn run(
         self,
+        repo: Option<String>,
         fs_snapshots: Option<FsSnapshotsType>,
         experimental_features: Option<Vec<ExperimentalFeature>>,
         config: &crate::config::Config,
@@ -367,6 +390,7 @@ impl TuiArgs {
             }) => {
                 // Run dashboard directly
                 let deps = Self::create_dashboard_dependencies(
+                    repo,
                     remote_server.clone(),
                     api_key.clone(),
                     bearer_token.clone(),
@@ -374,7 +398,8 @@ impl TuiArgs {
                     fs_snapshots,
                     experimental_features,
                     tui_config,
-                )?;
+                )
+                .await?;
                 Self::run_dashboard_with_tmux_runtime_bindings(deps).await
             }
             Some(TuiSubcommands::AcpClient {
@@ -403,7 +428,8 @@ impl TuiArgs {
             }
             None => {
                 // Main TUI command - handle multiplexer session management
-                self.run_with_multiplexer(fs_snapshots, experimental_features, tui_config).await
+                self.run_with_multiplexer(repo, fs_snapshots, experimental_features, tui_config)
+                    .await
             }
         }
     }
@@ -411,6 +437,7 @@ impl TuiArgs {
     /// Run the main TUI command with multiplexer session management
     async fn run_with_multiplexer(
         &self,
+        repo: Option<String>,
         fs_snapshots: Option<FsSnapshotsType>,
         experimental_features: Option<Vec<ExperimentalFeature>>,
         tui_config: TuiConfig,
@@ -424,13 +451,13 @@ impl TuiArgs {
         // Determine which multiplexer to use based on terminal environment detection
         let multiplexer_choice = determine_multiplexer_choice(&terminal_envs);
 
-        match (&self.multiplexer, multiplexer_choice) {
+        // Treat both `None` (flag omitted) and `Some(Auto)` (explicit --multiplexer auto)
+        // as auto-detection mode.
+        let is_auto = self.multiplexer.as_ref().is_none_or(|m| m.is_auto());
+
+        match (is_auto, multiplexer_choice) {
             // Auto mode: detect terminal environment and choose appropriate action
-            (
-                Some(CliMultiplexerArg::Auto),
-                MultiplexerChoice::InSupportedMultiplexer(multiplexer_type),
-            )
-            | (None, MultiplexerChoice::InSupportedMultiplexer(multiplexer_type)) => {
+            (true, MultiplexerChoice::InSupportedMultiplexer(multiplexer_type)) => {
                 tracing::info!(
                    multiplexer_type = ?multiplexer_type,
                    "Detected multiplexer environment, launching dashboard directly"
@@ -438,6 +465,7 @@ impl TuiArgs {
                 // Use the detected multiplexer for task management
                 let multiplexer_type = Some(multiplexer_type.clone());
                 let deps = Self::create_dashboard_dependencies(
+                    repo.clone(),
                     self.remote_server.clone(),
                     self.api_key.clone(),
                     self.bearer_token.clone(),
@@ -445,30 +473,32 @@ impl TuiArgs {
                     Some(fs_snapshots),
                     Some(experimental_features),
                     tui_config,
-                )?;
+                )
+                .await?;
                 Self::run_dashboard_with_tmux_runtime_bindings(deps).await
             }
-            (Some(CliMultiplexerArg::Auto), MultiplexerChoice::InSupportedTerminal)
-            | (None, MultiplexerChoice::InSupportedTerminal) => {
+            (true, MultiplexerChoice::InSupportedTerminal) => {
                 tracing::info!(
                     "Detected supported terminal environment, launching dashboard directly"
                 );
                 let deps = Self::create_dashboard_dependencies(
+                    repo.clone(),
                     self.remote_server.clone(),
                     self.api_key.clone(),
                     self.bearer_token.clone(),
-                    self.multiplexer.as_ref().and_then(|m| m.to_core_type()),
+                    None,
                     Some(fs_snapshots),
                     Some(experimental_features),
                     tui_config,
-                )?;
+                )
+                .await?;
                 Self::run_dashboard_with_tmux_runtime_bindings(deps).await
             }
-            (Some(CliMultiplexerArg::Auto), MultiplexerChoice::UnsupportedEnvironment)
-            | (None, MultiplexerChoice::UnsupportedEnvironment) => {
+            (true, MultiplexerChoice::UnsupportedEnvironment) => {
                 // Not in a supported environment, create a multiplexer session
                 let multiplexer = self.create_multiplexer(&tui_config)?;
                 self.create_and_enter_multiplexer_session(
+                    repo,
                     &*multiplexer,
                     fs_snapshots,
                     tui_config.clone(),
@@ -476,9 +506,10 @@ impl TuiArgs {
                 .await
             }
             // Explicit multiplexer type specified - always create/manage session
-            (Some(_multiplexer_type), _) => {
+            (false, _) => {
                 let multiplexer = self.create_multiplexer(&tui_config)?;
                 self.create_and_enter_multiplexer_session(
+                    repo,
                     &*multiplexer,
                     fs_snapshots,
                     tui_config.clone(),
@@ -488,91 +519,51 @@ impl TuiArgs {
         }
     }
 
-    /// Create the appropriate multiplexer instance based on configuration
+    /// Create the appropriate multiplexer instance based on configuration.
+    ///
+    /// Resolution order:
+    /// 1. Explicit `--multiplexer` CLI flag (if not `Auto`).
+    /// 2. `multiplexer` key in the TUI config file.
+    /// 3. Auto-detection fallback (defaults to tmux).
     fn create_multiplexer(&self, config: &TuiConfig) -> Result<Box<dyn Multiplexer>> {
-        let selection = match &self.multiplexer {
-            Some(arg) => arg.clone(),
-            None => {
-                if let Some(mux_name) = &config.multiplexer {
+        // Resolve the effective multiplexer: skip Auto (treat like absent) and
+        // fall back to config file, then finally to auto-detection.
+        let selection: Option<TerminalMultiplexer> =
+            self.multiplexer.clone().filter(|m| !m.is_auto()).or_else(|| {
+                config.multiplexer.as_ref().and_then(|mux_name| {
                     match mux_name.to_lowercase().as_str() {
-                        "tmux" => CliMultiplexerArg::Tmux,
-                        "zellij" => CliMultiplexerArg::Zellij,
-                        "screen" => CliMultiplexerArg::Screen,
-                        "iterm2" => CliMultiplexerArg::ITerm2,
-                        "kitty" => CliMultiplexerArg::Kitty,
-                        "wezterm" => CliMultiplexerArg::Wezterm,
-                        "tilix" => CliMultiplexerArg::Tilix,
-                        "windows-terminal" | "windowsterminal" => {
-                            CliMultiplexerArg::WindowsTerminal
-                        }
-                        "ghostty" => CliMultiplexerArg::Ghostty,
-                        "neovim" => CliMultiplexerArg::Neovim,
-                        "vim" => CliMultiplexerArg::Vim,
-                        "emacs" => CliMultiplexerArg::Emacs,
-                        _ => CliMultiplexerArg::Auto,
+                        "tmux" => Some(TerminalMultiplexer::Tmux),
+                        "zellij" => Some(TerminalMultiplexer::Zellij),
+                        "screen" => Some(TerminalMultiplexer::Screen),
+                        // "auto" and unrecognized values fall through to auto-detection
+                        _ => None,
                     }
-                } else {
-                    CliMultiplexerArg::Auto
-                }
-            }
-        };
+                })
+            });
 
         match selection {
-            CliMultiplexerArg::Auto => {
-                // For auto, use the default multiplexer (which prioritizes tmux)
+            None | Some(TerminalMultiplexer::Auto) => {
+                // Auto-detection: default to tmux (highest priority)
                 Ok(Box::new(ah_mux::TmuxMultiplexer::default()))
             }
-            CliMultiplexerArg::Tmux => Ok(Box::new(ah_mux::TmuxMultiplexer::default())),
-            CliMultiplexerArg::Kitty => {
-                // TODO: Implement KittyMultiplexer
-                anyhow::bail!("Kitty multiplexer is not yet supported");
-            }
-            CliMultiplexerArg::ITerm2 => Ok(Box::new(ah_mux::ITerm2Multiplexer::new()?)),
-            CliMultiplexerArg::Wezterm => {
-                // TODO: Implement WezTermMultiplexer
-                anyhow::bail!("WezTerm multiplexer is not yet supported");
-            }
-            CliMultiplexerArg::Zellij => {
-                // TODO: Implement ZellijMultiplexer
-                anyhow::bail!("Zellij multiplexer is not yet supported");
-            }
-            CliMultiplexerArg::Screen => {
-                // TODO: Implement ScreenMultiplexer
-                anyhow::bail!("Screen multiplexer is not yet supported");
-            }
-            CliMultiplexerArg::Tilix => {
-                // TODO: Implement TilixMultiplexer
-                anyhow::bail!("Tilix multiplexer is not yet supported");
-            }
-            CliMultiplexerArg::WindowsTerminal => {
-                // TODO: Implement WindowsTerminalMultiplexer
-                anyhow::bail!("Windows Terminal multiplexer is not yet supported");
-            }
-            CliMultiplexerArg::Ghostty => {
-                // TODO: Implement GhosttyMultiplexer
-                anyhow::bail!("Ghostty multiplexer is not yet supported");
-            }
-            CliMultiplexerArg::Neovim => {
-                // TODO: Implement NeovimMultiplexer
-                anyhow::bail!("Neovim multiplexer is not yet supported");
-            }
-            CliMultiplexerArg::Vim => {
-                // TODO: Implement VimMultiplexer
-                anyhow::bail!("Vim multiplexer is not yet supported");
-            }
-            CliMultiplexerArg::Emacs => {
-                // TODO: Implement EmacsMultiplexer
-                anyhow::bail!("Emacs multiplexer is not yet supported");
-            }
+            Some(TerminalMultiplexer::Tmux) => Ok(Box::new(ah_mux::TmuxMultiplexer::default())),
+            Some(TerminalMultiplexer::Zellij) => Ok(Box::new(ah_mux::ZellijMultiplexer::new()?)),
+            Some(TerminalMultiplexer::Screen) => Ok(Box::new(ah_mux::ScreenMultiplexer::new()?)),
         }
     }
 
-    /// Create a new multiplexer session and enter it
+    /// Create a new multiplexer session and enter it.
+    ///
+    /// Delegates to [`Multiplexer::start_session`] which:
+    /// - For session-based multiplexers (tmux, screen, zellij): creates a
+    ///   named session, runs the dashboard command inside it, and attaches
+    ///   the current terminal. The call blocks until the user detaches.
     async fn create_and_enter_multiplexer_session(
         &self,
+        _repo: Option<String>,
         multiplexer: &dyn Multiplexer,
         fs_snapshots: FsSnapshotsType,
-        tui_config: TuiConfig,
+        _tui_config: TuiConfig,
     ) -> Result<()> {
         if !multiplexer.is_available() {
             anyhow::bail!(
@@ -583,11 +574,12 @@ impl TuiArgs {
 
         tracing::info!(
             multiplexer_id = %multiplexer.id(),
-            "Creating new multiplexer session for agent-harbor"
+            "Starting multiplexer session for agent-harbor"
         );
 
         let dashboard_cmd = self.build_dashboard_command_with_globals(&fs_snapshots);
         let is_tmux = multiplexer.id() == "tmux";
+        let cwd = std::env::current_dir()?;
 
         // Capture selected env vars to inject into the multiplexer session.
         //
@@ -683,8 +675,8 @@ impl TuiArgs {
 
         // Create a new window with the dashboard command
         let window_opts = WindowOptions {
-            title: Some("agent-harbor"),
-            cwd: Some(&std::env::current_dir()?),
+            title: Some("ah-dashboard"),
+            cwd: Some(&cwd),
             profile: None,
             init_command: if is_tmux {
                 Some(dashboard_cmd.as_str())
@@ -699,322 +691,33 @@ impl TuiArgs {
             },
         };
 
-        let window_id = multiplexer.open_window(&window_opts)?;
+        // Start (or attach to) the multiplexer session with the dashboard
+        // command.  For session-based multiplexers this blocks until the
+        // user detaches; for terminal emulators it returns immediately.
+        multiplexer
+            .start_session("agent-harbor", Some(&dashboard_cmd), &window_opts)
+            .map_err(|e| anyhow::anyhow!("Failed to start multiplexer session: {}", e))?;
 
-        // Run the dashboard command in the new window (non-tmux)
-        if !is_tmux {
-            multiplexer.run_command(&window_id, &dashboard_cmd, &Default::default())?;
-        }
+        tracing::info!(
+            multiplexer_id = %multiplexer.id(),
+            "Multiplexer session ended"
+        );
 
-        // For tmux, auto-attach/switch to the session so the user immediately lands inside the
-        // multiplexer environment. This is required for split-view workflows to work since
-        // they depend on `current_pane()` and `current_window()`.
-        if is_tmux {
-            let session_name = window_id.split(':').next().unwrap_or("ah");
-            if let Err(err) = Self::install_tmux_truecolor_support(session_name) {
-                tracing::warn!(error = %err, "Failed to enable tmux truecolor support");
-            }
-            if let Err(err) = Self::install_tmux_dashboard_shortcut(session_name, &window_id) {
-                tracing::warn!(error = %err, "Failed to install tmux dashboard shortcut");
-            }
-            if let Err(err) = Self::install_tmux_mouse_pane_navigation_bindings(session_name) {
-                tracing::warn!(error = %err, "Failed to install tmux mouse navigation bindings");
-            }
-            let tmux_target = if window_id.contains(':') {
-                window_id.clone()
-            } else {
-                session_name.to_string()
-            };
-            tracing::info!(
-                multiplexer_id = %multiplexer.id(),
-                session_name,
-                tmux_target = %tmux_target,
-                "Attaching to tmux session"
-            );
-
-            let stdin_tty = std::io::stdin().is_terminal();
-            let stdout_tty = std::io::stdout().is_terminal();
-            let tty_path = std::env::var("SSH_TTY").ok().filter(|val| !val.is_empty());
-            let tty = OpenOptions::new().read(true).write(true).open("/dev/tty").ok();
-            let tty_available = tty.as_ref().is_some_and(|tty| tty.is_terminal());
-            let has_any_tty = stdin_tty || stdout_tty || tty_available || tty_path.is_some();
-            if !has_any_tty {
-                tracing::warn!(
-                    multiplexer_id = %multiplexer.id(),
-                    session_name,
-                    manual_attach_cmd = %format!("tmux -L {} attach-session -t {}", tmux_socket, tmux_target),
-                    "Skipping tmux attach: no usable TTY available"
-                );
-                #[allow(clippy::disallowed_methods)]
-                {
-                    eprintln!("tmux auto-attach skipped: no usable TTY available");
-                    eprintln!(
-                        "Run: tmux -L {} attach-session -t {}",
-                        tmux_socket, tmux_target
-                    );
-                }
-                return Ok(());
-            }
-
-            #[derive(Clone, Debug)]
-            enum TtyTarget {
-                Inherit,
-                DevTty,
-                Path(String),
-            }
-
-            let open_tty = |path: &str| -> Result<File> {
-                OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .open(path)
-                    .with_context(|| format!("Failed to open tty {}", path))
-            };
-
-            let inside_tmux = std::env::var_os("TMUX").is_some();
-            let tmux_action = if inside_tmux {
-                "switch-client"
-            } else {
-                "attach-session"
-            };
-            let run_tmux_with_bin = |tmux_bin: &std::ffi::OsStr,
-                                     target: TtyTarget,
-                                     set_ctty: bool|
-             -> Result<std::process::Output> {
-                let mut cmd = std::process::Command::new(tmux_bin);
-                cmd.args([
-                    "-L",
-                    tmux_socket.as_str(),
-                    tmux_action,
-                    "-t",
-                    tmux_target.as_str(),
-                ]);
-                match target {
-                    TtyTarget::Inherit => {
-                        cmd.stdin(Stdio::inherit()).stdout(Stdio::inherit());
-                    }
-                    TtyTarget::DevTty => {
-                        let tty = open_tty("/dev/tty")?;
-                        let stdin = tty.try_clone().context("Failed to clone /dev/tty")?;
-                        let stdout = tty.try_clone().context("Failed to clone /dev/tty")?;
-                        cmd.stdin(Stdio::from(stdin)).stdout(Stdio::from(stdout));
-                    }
-                    TtyTarget::Path(path) => {
-                        let tty = open_tty(&path)?;
-                        let stdin = tty.try_clone().context("Failed to clone tty")?;
-                        let stdout = tty.try_clone().context("Failed to clone tty")?;
-                        cmd.stdin(Stdio::from(stdin)).stdout(Stdio::from(stdout));
-                    }
-                }
-                if set_ctty {
-                    #[cfg(unix)]
-                    unsafe {
-                        cmd.pre_exec(|| {
-                            let sid = libc::setsid();
-                            if sid == -1 {
-                                let err = std::io::Error::last_os_error();
-                                if err.raw_os_error() != Some(libc::EPERM) {
-                                    return Err(err);
-                                }
-                            }
-                            if libc::ioctl(libc::STDIN_FILENO, libc::TIOCSCTTY as _, 0) == -1 {
-                                let err = std::io::Error::last_os_error();
-                                // EPERM means we already have a controlling terminal; keep going.
-                                if err.raw_os_error() != Some(libc::EPERM) {
-                                    return Err(err);
-                                }
-                            }
-                            Ok(())
-                        });
-                    }
-                }
-                cmd.stderr(Stdio::piped())
-                    .spawn()
-                    .with_context(|| {
-                        if inside_tmux {
-                            "Failed to switch tmux client"
-                        } else {
-                            "Failed to attach to tmux session"
-                        }
-                    })?
-                    .wait_with_output()
-                    .with_context(|| {
-                        if inside_tmux {
-                            "Failed to wait for tmux switch"
-                        } else {
-                            "Failed to wait for tmux attach"
-                        }
-                    })
-            };
-            let run_tmux = |target: TtyTarget, set_ctty: bool| -> Result<std::process::Output> {
-                run_tmux_with_bin(std::ffi::OsStr::new("tmux"), target, set_ctty)
-            };
-            let is_terminal_permission_error = |err: &anyhow::Error| {
-                err.chain()
-                    .find_map(|cause| {
-                        cause.downcast_ref::<std::io::Error>().filter(|io_err| {
-                            io_err.kind() == std::io::ErrorKind::PermissionDenied
-                                || io_err.raw_os_error() == Some(libc::EPERM)
-                                || io_err.raw_os_error() == Some(libc::ENOTTY)
-                        })
-                    })
-                    .is_some()
-            };
-
-            let (primary_tty_target, primary_set_ctty) = if stdin_tty && stdout_tty {
-                (TtyTarget::Inherit, false)
-            } else if tty_available {
-                (TtyTarget::DevTty, false)
-            } else if let Some(path) = tty_path.as_ref() {
-                (TtyTarget::Path(path.clone()), true)
-            } else {
-                (TtyTarget::Inherit, false)
-            };
-
-            let output = run_tmux(primary_tty_target.clone(), primary_set_ctty);
-
-            let output = match output {
-                Ok(output) => output,
-                Err(err) if is_terminal_permission_error(&err) => {
-                    tracing::warn!(
-                        multiplexer_id = %multiplexer.id(),
-                        session_name,
-                        error = %err,
-                        "Skipping tmux attach: terminal unavailable"
-                    );
-                    #[allow(clippy::disallowed_methods)]
-                    {
-                        eprintln!("tmux auto-attach skipped: {err}");
-                        eprintln!("Run: tmux attach-session -t {}", tmux_target);
-                    }
-                    return Ok(());
-                }
-                Err(err) => return Err(err),
-            };
-
-            if !output.status.success() {
-                let mut stderr = String::from_utf8_lossy(&output.stderr).to_string();
-                let mut terminal_error = stderr.contains("not a terminal")
-                    || stderr.contains("open terminal failed")
-                    || stderr.contains("missing or unsuitable terminal");
-                if terminal_error {
-                    if let Some(path) = tty_path.as_ref() {
-                        let fallback = run_tmux(TtyTarget::Path(path.clone()), true)?;
-                        if fallback.status.success() {
-                            return Ok(());
-                        }
-                        stderr = String::from_utf8_lossy(&fallback.stderr).to_string();
-                        terminal_error = stderr.contains("not a terminal")
-                            || stderr.contains("open terminal failed")
-                            || stderr.contains("missing or unsuitable terminal");
-                    } else if (stdin_tty && stdout_tty) && tty_available {
-                        let fallback = run_tmux(TtyTarget::DevTty, false)?;
-                        if fallback.status.success() {
-                            return Ok(());
-                        }
-                        stderr = String::from_utf8_lossy(&fallback.stderr).to_string();
-                        terminal_error = stderr.contains("not a terminal")
-                            || stderr.contains("open terminal failed")
-                            || stderr.contains("missing or unsuitable terminal");
-                    }
-                }
-
-                // tmux client/server version mismatch can manifest as `open terminal failed: not a terminal`
-                // when attaching to an old tmux server after upgrading tmux. Detect this case and
-                // retry using the tmux binary that is currently running the server (when available).
-                let mut tmux_mismatch_hint: Option<String> = None;
-                let mut tmux_mismatch_attach_cmd: Option<String> = None;
-                if terminal_error && stderr.contains("not a terminal") {
-                    let client_version = Self::tmux_client_version();
-                    let server_version = Self::tmux_server_version(&tmux_target);
-                    if let (Some(client_version), Some(server_version)) =
-                        (client_version.as_ref(), server_version.as_ref())
-                    {
-                        if client_version != server_version {
-                            tmux_mismatch_hint = Some(format!(
-                                "Hint: tmux client/server versions differ (client {client_version}, server {server_version}). \
-This often happens after upgrading tmux without restarting the long-running tmux server. \
-Either restart the tmux server (`tmux kill-server`) or attach using the server's tmux binary."
-                            ));
-                            if let Some(server_tmux) = Self::tmux_server_executable(&tmux_target) {
-                                let fallback = run_tmux_with_bin(
-                                    server_tmux.as_os_str(),
-                                    primary_tty_target.clone(),
-                                    primary_set_ctty,
-                                )?;
-                                if fallback.status.success() {
-                                    return Ok(());
-                                }
-                                stderr = String::from_utf8_lossy(&fallback.stderr).to_string();
-                                terminal_error = stderr.contains("not a terminal")
-                                    || stderr.contains("open terminal failed")
-                                    || stderr.contains("missing or unsuitable terminal");
-                                tmux_mismatch_attach_cmd = Some(format!(
-                                    "{} {} -t {}",
-                                    server_tmux.display(),
-                                    tmux_action,
-                                    tmux_target
-                                ));
-                            }
-                        }
-                    }
-                }
-                if terminal_error {
-                    let hint = if stderr.contains("not a terminal") {
-                        tmux_mismatch_hint.as_deref().unwrap_or(
-                            "Hint: reconnect with `ssh -tt -o RequestTTY=force` to ensure a \
-controlling TTY is available for tmux.",
-                        )
-                    } else if stderr.contains("missing or unsuitable terminal") {
-                        "Hint: install terminfo for your terminal (e.g. Ghostty), or attach with \
-`TERM=xterm-256color tmux attach-session -t <target>`."
-                    } else {
-                        ""
-                    };
-                    tracing::warn!(
-                        multiplexer_id = %multiplexer.id(),
-                        session_name,
-                        stderr = %stderr.trim(),
-                        "Skipping tmux attach: terminal unavailable"
-                    );
-                    #[allow(clippy::disallowed_methods)]
-                    {
-                        eprintln!("tmux auto-attach skipped: {}", stderr.trim());
-                        if !hint.is_empty() {
-                            eprintln!("{hint}");
-                        }
-                        if let Some(cmd) = tmux_mismatch_attach_cmd.as_deref() {
-                            eprintln!("Run: {cmd}");
-                        } else {
-                            eprintln!("Run: tmux attach-session -t {}", tmux_target);
-                        }
-                    }
-                    return Ok(());
-                }
-                anyhow::bail!(
-                    "tmux attach failed with status: {} ({})",
-                    output.status,
-                    stderr.trim()
-                );
-            }
-
-            return Ok(());
-        }
-
-        // For development, just run the dashboard directly
-        let deps = Self::create_dashboard_dependencies(
-            self.remote_server.clone(),
-            self.api_key.clone(),
-            self.bearer_token.clone(),
-            self.multiplexer.as_ref().and_then(|m| m.to_core_type()),
-            Some(fs_snapshots),
-            Some(vec![]), // Default to no experimental features for development mode
-            tui_config.clone(),
-        )?;
-        Self::run_dashboard_with_tmux_runtime_bindings(deps).await
+        Ok(())
     }
 
-    /// Build the command to run the dashboard
+    /// Build the command to run the dashboard inside a multiplexer session.
+    ///
+    /// The returned command uses the `tui dashboard` subcommand which
+    /// launches the TUI directly without multiplexer session management.
+    /// The multiplexer flag is intentionally **not** included because:
+    ///
+    /// 1. The `dashboard` subcommand does not accept `--multiplexer`.
+    /// 2. The dashboard running inside the session auto-detects the
+    ///    multiplexer environment (e.g. `$TMUX`, `$ZELLIJ_SESSION_NAME`).
+    /// 3. Including `--multiplexer` would trigger another
+    ///    `create_and_enter_multiplexer_session` call, creating an
+    ///    infinite nesting loop.
     fn build_dashboard_command_with_globals(&self, fs_snapshots: &FsSnapshotsType) -> String {
         let mut cmd = format!(
             "{} --fs-snapshots {} tui dashboard",
@@ -1226,71 +929,6 @@ controlling TTY is available for tmux.",
             None
         } else {
             Some(termname)
-        }
-    }
-
-    fn tmux_client_version() -> Option<String> {
-        let output = std::process::Command::new("tmux").arg("-V").output().ok()?;
-        if !output.status.success() {
-            return None;
-        }
-        let rendered = String::from_utf8_lossy(&output.stdout);
-        let version = rendered.split_whitespace().nth(1)?.trim();
-        if version.is_empty() {
-            None
-        } else {
-            Some(version.to_string())
-        }
-    }
-
-    fn tmux_server_version(target: &str) -> Option<String> {
-        let output = ah_mux::tmux::tmux_command()
-            .args(["display-message", "-p", "-t", target, "#{version}"])
-            .output()
-            .ok()?;
-        if !output.status.success() {
-            return None;
-        }
-        let version = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        if version.is_empty() {
-            None
-        } else {
-            Some(version)
-        }
-    }
-
-    fn tmux_server_pid(target: &str) -> Option<u32> {
-        let output = ah_mux::tmux::tmux_command()
-            .args(["display-message", "-p", "-t", target, "#{pid}"])
-            .output()
-            .ok()?;
-        if !output.status.success() {
-            return None;
-        }
-        let pid = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        pid.parse::<u32>().ok()
-    }
-
-    fn tmux_server_executable(target: &str) -> Option<PathBuf> {
-        #[cfg(target_os = "linux")]
-        {
-            let pid = Self::tmux_server_pid(target)?;
-            let exe_link = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
-            // When the executable has been removed on disk, Linux appends " (deleted)".
-            // Strip it so we can best-effort re-run the server binary if it still exists.
-            let exe_rendered = exe_link.to_string_lossy();
-            let cleaned = exe_rendered.strip_suffix(" (deleted)").unwrap_or(&exe_rendered);
-            let cleaned = cleaned.trim();
-            if cleaned.is_empty() {
-                None
-            } else {
-                Some(PathBuf::from(cleaned))
-            }
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = target;
-            None
         }
     }
 
@@ -1516,7 +1154,7 @@ controlling TTY is available for tmux.",
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn get_tui_dependencies(
+    pub async fn get_tui_dependencies(
         repo: Option<String>,
         remote_server: Option<String>,
         api_key: Option<String>,
@@ -1538,12 +1176,16 @@ controlling TTY is available for tmux.",
             anyhow::bail!("--remote-server is required when using authentication");
         }
 
-        // Get workspace directory for repository detection
-        let workspace_dir = if let Some(repo_path) = repo {
-            std::path::PathBuf::from(repo_path)
-        } else {
-            std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."))
-        };
+        // Resolve repository path via registry with filesystem fallback
+        // Note: Registry-based resolution is now handled through DatabaseManager,
+        // so we pass None here and fall back to filesystem resolution
+        let workspace_dir =
+            resolve_repository_path(None, repo.as_deref()).await.unwrap_or_else(|_| {
+                // Fallback to filesystem path if resolution fails
+                repo.as_ref().map(std::path::PathBuf::from).unwrap_or_else(|| {
+                    std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."))
+                })
+            });
 
         // Create VcsRepo instance for repository detection
         let vcs_repo = VcsRepo::new(&workspace_dir).unwrap();
@@ -1552,12 +1194,13 @@ controlling TTY is available for tmux.",
         let current_repository = Some(vcs_repo.root().to_string_lossy().to_string());
 
         // Create database manager for enumerators
-        let db_manager =
-            ah_core::DatabaseManager::new().expect("Failed to create database manager");
+        let db_manager = ah_core::DatabaseManager::new()
+            .await
+            .expect("Failed to create database manager");
 
         // Register the detected repository in the database
         // Ignore errors - repository might already be registered
-        let _ = db_manager.get_or_create_repo(&vcs_repo);
+        let _ = db_manager.get_or_create_repo(&vcs_repo).await;
 
         // Create agent catalogs
         let remote_catalog = if let Some(server_url) = remote_server.clone() {
@@ -1681,11 +1324,13 @@ controlling TTY is available for tmux.",
             let multiplexer_preference = match multiplexer {
                 Some(multiplexer_type) => multiplexer_type,
                 None => {
-                    // Check TUI config for preferred multiplexer
+                    // Check TUI config for preferred multiplexer.
+                    // `to_core_type()` returns None for Auto, so flatten with
+                    // `and_then` to fall through to auto-detection in that case.
                     let configured_mux = tui_config
                         .multiplexer
                         .as_ref()
-                        .and_then(|s| CliMultiplexerArg::from_str(s, true).ok())
+                        .and_then(|s| TerminalMultiplexer::from_str(s, true).ok())
                         .and_then(|arg| arg.to_core_type());
 
                     if let Some(mux) = configured_mux {
@@ -1733,6 +1378,7 @@ controlling TTY is available for tmux.",
                 },
                 multiplexer_preference,
             )
+            .await
             .unwrap_or_else(|e| {
                 // Handle multi-line error messages properly by printing each line
                 eprintln!("Failed to create local task manager:");
@@ -1744,7 +1390,8 @@ controlling TTY is available for tmux.",
 
             // Create local enumerators for local mode
             let repositories_enumerator: Arc<dyn ah_core::RepositoriesEnumerator> = Arc::new(
-                ah_core::LocalRepositoriesEnumerator::new(db_manager.clone()),
+                ah_core::LocalRepositoriesEnumerator::from_db_manager(&db_manager)
+                    .expect("Failed to create local repositories enumerator"),
             );
             let branches_enumerator: Arc<dyn ah_core::BranchesEnumerator> =
                 Arc::new(ah_core::LocalBranchesEnumerator::new(db_manager.clone()));
@@ -1768,7 +1415,7 @@ controlling TTY is available for tmux.",
 
     /// Lightweight dependency builder for headless recordings where no TUI viewer is rendered.
     /// Avoids multiplexer/LocalTaskManager initialization that requires terminal remote control.
-    pub fn get_headless_record_dependencies(
+    pub async fn get_headless_record_dependencies(
         repo: Option<String>,
         experimental_features: Option<Vec<ExperimentalFeature>>,
         tui_config: ah_tui::tui_config::TuiConfig,
@@ -1787,9 +1434,10 @@ controlling TTY is available for tmux.",
         let current_repository = Some(vcs_repo.root().to_string_lossy().to_string());
 
         // Create database manager for enumerators and register repo
-        let db_manager =
-            ah_core::DatabaseManager::new().expect("Failed to create database manager");
-        let _ = db_manager.get_or_create_repo(&vcs_repo);
+        let db_manager = ah_core::DatabaseManager::new()
+            .await
+            .expect("Failed to create database manager");
+        let _ = db_manager.get_or_create_repo(&vcs_repo).await;
 
         // Local agent catalog (matches behaviour of normal local mode, but without mux)
         let local_config = ah_core::LocalAgentCatalogConfig {
@@ -1812,7 +1460,8 @@ controlling TTY is available for tmux.",
         );
 
         let repositories_enumerator: Arc<dyn ah_core::RepositoriesEnumerator> = Arc::new(
-            ah_core::LocalRepositoriesEnumerator::new(db_manager.clone()),
+            ah_core::LocalRepositoriesEnumerator::from_db_manager(&db_manager)
+                .expect("Failed to create local repositories enumerator"),
         );
         let branches_enumerator: Arc<dyn ah_core::BranchesEnumerator> =
             Arc::new(ah_core::LocalBranchesEnumerator::new(db_manager.clone()));
@@ -1835,7 +1484,9 @@ controlling TTY is available for tmux.",
     }
 
     /// Create TUI dependencies for the dashboard
-    fn create_dashboard_dependencies(
+    #[allow(clippy::too_many_arguments)]
+    async fn create_dashboard_dependencies(
+        repo: Option<String>,
         remote_server: Option<String>,
         api_key: Option<String>,
         bearer_token: Option<String>,
@@ -1845,7 +1496,7 @@ controlling TTY is available for tmux.",
         tui_config: ah_tui::tui_config::TuiConfig,
     ) -> Result<TuiDependencies> {
         Self::get_tui_dependencies(
-            None,
+            repo,
             remote_server,
             api_key,
             bearer_token,
@@ -1854,6 +1505,7 @@ controlling TTY is available for tmux.",
             experimental_features,
             tui_config,
         )
+        .await
     }
 }
 
@@ -2067,6 +1719,127 @@ printf '%s\n' "$*" >> "$FAKE_TMUX_LOG_FILE"
         );
 
         let _ = std::fs::remove_dir_all(&fake_tmux_dir);
+    }
+
+    // -- build_dashboard_command_with_globals tests ----------------------------
+
+    /// Helper to create a minimal `TuiArgs` with the given overrides.
+    fn make_tui_args(
+        remote_server: Option<&str>,
+        api_key: Option<&str>,
+        bearer_token: Option<&str>,
+        multiplexer: Option<TerminalMultiplexer>,
+    ) -> TuiArgs {
+        TuiArgs {
+            remote_server: remote_server.map(|s| s.to_string()),
+            api_key: api_key.map(|s| s.to_string()),
+            bearer_token: bearer_token.map(|s| s.to_string()),
+            multiplexer,
+            subcommand: None,
+        }
+    }
+
+    /// Verifies that the dashboard command always starts with the `tui dashboard`
+    /// subcommand and never includes `--multiplexer`.
+    #[test]
+    fn test_build_dashboard_command_omits_multiplexer_flag() {
+        let args = make_tui_args(None, None, None, Some(TerminalMultiplexer::Tmux));
+        let cmd = args.build_dashboard_command_with_globals(&FsSnapshotsType::Auto);
+
+        assert!(
+            cmd.contains("tui dashboard"),
+            "command must use the `tui dashboard` subcommand"
+        );
+        assert!(
+            !cmd.contains("--multiplexer"),
+            "command must NOT include --multiplexer (would cause clap error or infinite loop)"
+        );
+    }
+
+    /// Verifies that `--multiplexer` is omitted when auto-detection is used (None).
+    #[test]
+    fn test_build_dashboard_command_omits_multiplexer_none() {
+        // None represents auto-detection (no --multiplexer flag)
+        let args = make_tui_args(None, None, None, None);
+        let cmd = args.build_dashboard_command_with_globals(&FsSnapshotsType::Auto);
+
+        assert!(!cmd.contains("--multiplexer"));
+    }
+
+    /// Verifies that `--multiplexer` is omitted when the explicit Auto variant is used.
+    #[test]
+    fn test_build_dashboard_command_omits_multiplexer_auto() {
+        let args = make_tui_args(None, None, None, Some(TerminalMultiplexer::Auto));
+        let cmd = args.build_dashboard_command_with_globals(&FsSnapshotsType::Auto);
+
+        assert!(!cmd.contains("--multiplexer"));
+    }
+
+    /// Verifies that `--multiplexer` is omitted when no multiplexer is set.
+    #[test]
+    fn test_build_dashboard_command_no_multiplexer_set() {
+        let args = make_tui_args(None, None, None, None);
+        let cmd = args.build_dashboard_command_with_globals(&FsSnapshotsType::Auto);
+
+        assert!(cmd.contains("tui dashboard"));
+        assert!(!cmd.contains("--multiplexer"));
+    }
+
+    /// Verifies that `--remote-server` is forwarded to the dashboard command.
+    #[test]
+    fn test_build_dashboard_command_includes_remote_server() {
+        let args = make_tui_args(Some("https://example.com"), None, None, None);
+        let cmd = args.build_dashboard_command_with_globals(&FsSnapshotsType::Auto);
+
+        assert!(
+            cmd.contains("--remote-server https://example.com"),
+            "command must forward --remote-server"
+        );
+    }
+
+    /// Verifies that `--api-key` is forwarded to the dashboard command.
+    #[test]
+    fn test_build_dashboard_command_includes_api_key() {
+        let args = make_tui_args(None, Some("secret-key-123"), None, None);
+        let cmd = args.build_dashboard_command_with_globals(&FsSnapshotsType::Auto);
+
+        assert!(
+            cmd.contains("--api-key secret-key-123"),
+            "command must forward --api-key"
+        );
+    }
+
+    /// Verifies that `--bearer-token` is forwarded to the dashboard command.
+    #[test]
+    fn test_build_dashboard_command_includes_bearer_token() {
+        let args = make_tui_args(None, None, Some("tok_abc"), None);
+        let cmd = args.build_dashboard_command_with_globals(&FsSnapshotsType::Auto);
+
+        assert!(
+            cmd.contains("--bearer-token tok_abc"),
+            "command must forward --bearer-token"
+        );
+    }
+
+    /// Verifies that all dashboard-specific flags are forwarded while
+    /// `--multiplexer` is still excluded.
+    #[test]
+    fn test_build_dashboard_command_all_flags_combined() {
+        let args = make_tui_args(
+            Some("https://srv.io"),
+            Some("key-xyz"),
+            None,
+            Some(TerminalMultiplexer::Zellij),
+        );
+        let cmd = args.build_dashboard_command_with_globals(&FsSnapshotsType::Auto);
+
+        assert!(cmd.contains("tui dashboard"));
+        assert!(cmd.contains("--remote-server https://srv.io"));
+        assert!(cmd.contains("--api-key key-xyz"));
+        assert!(
+            !cmd.contains("--multiplexer"),
+            "multiplexer must never appear in the dashboard command"
+        );
     }
 }
 

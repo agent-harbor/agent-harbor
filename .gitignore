@@ -112,6 +112,7 @@ Thumbs.db
 *.swp
 *.swo
 *.log
+test_output*.txt
 
 # Backup files
 *.bak
@@ -121,6 +122,13 @@ Thumbs.db
 # Rust coverage and profiling
 *.profraw
 coverage/
+
+# Local Windows DIY toolchain caches
+.tools/
+cargo/
+
+# Local Spack environment state
+spack/.spack-env/
 
 # Python
 __pycache__/
@@ -136,6 +144,22 @@ repomix/
 # Downloaded resources
 reference_projects/
 resources/
+
+# Google Repo tool workspace state
+# The .repo directory is created by `repo init` and contains repo's internal
+# state and cached manifest files. Actual vendored repos live in vendor/.
+.repo/
+
+# Vendored dependencies managed by Google Repo tool
+# These directories are cloned via `just sync-vendor-deps` using .repo-manifest.xml
+vendor/codex/
+vendor/codex-acp/
+vendor/goose/
+vendor/opencode/
+vendor/tui-textarea/
+vendor/vt100/
+vendor/fuser/
+vendor/evals/
 
 test-results/
 
@@ -205,3 +229,6 @@ chat-exports/
 
 # Compiled TypeScript files in scripts directory
 scripts/*.js
+
+# Build output
+dist/

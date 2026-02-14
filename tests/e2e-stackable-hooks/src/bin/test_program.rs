@@ -7,6 +7,26 @@ use std::env;
 use std::ffi::CString;
 use std::io::{self, Write};
 
+#[cfg(windows)]
+const STDIN_FD: libc::c_int = 0;
+#[cfg(not(windows))]
+const STDIN_FD: libc::c_int = libc::STDIN_FILENO;
+
+#[cfg(windows)]
+const STDOUT_FD: libc::c_int = 1;
+#[cfg(not(windows))]
+const STDOUT_FD: libc::c_int = libc::STDOUT_FILENO;
+
+#[cfg(windows)]
+fn write_len(len: usize) -> u32 {
+    len as u32
+}
+
+#[cfg(not(windows))]
+fn write_len(len: usize) -> usize {
+    len
+}
+
 #[allow(clippy::print_stdout, clippy::print_stderr, clippy::disallowed_methods)]
 fn main() {
     // Initialize tracing to stderr for shim library logging
@@ -46,9 +66,9 @@ fn perform_basic_operations() {
 
     unsafe {
         libc::write(
-            libc::STDOUT_FILENO,
+            STDOUT_FD,
             c_message.as_ptr() as *const libc::c_void,
-            message.len(),
+            write_len(message.len()),
         );
     }
 
@@ -58,9 +78,9 @@ fn perform_basic_operations() {
 
     unsafe {
         libc::write(
-            libc::STDOUT_FILENO,
+            STDOUT_FD,
             c_second_message.as_ptr() as *const libc::c_void,
-            second_message.len(),
+            write_len(second_message.len()),
         );
     }
 
@@ -76,9 +96,9 @@ fn perform_priority_test_operations() {
 
     unsafe {
         libc::write(
-            libc::STDOUT_FILENO,
+            STDOUT_FD,
             c_message.as_ptr() as *const libc::c_void,
-            message.len(),
+            write_len(message.len()),
         );
     }
 
@@ -86,13 +106,16 @@ fn perform_priority_test_operations() {
     let mut buffer = [0u8; 10];
     unsafe {
         libc::read(
-            libc::STDIN_FILENO,
+            STDIN_FD,
             buffer.as_mut_ptr() as *mut libc::c_void,
             0, // Read 0 bytes to avoid blocking
         );
     }
 
     // Perform open operation (hooked only by SHIM_B)
+    #[cfg(windows)]
+    let path = CString::new("NUL").expect("CString::new failed");
+    #[cfg(not(windows))]
     let path = CString::new("/dev/null").expect("CString::new failed");
     unsafe {
         let fd = libc::open(path.as_ptr(), libc::O_RDONLY, 0);

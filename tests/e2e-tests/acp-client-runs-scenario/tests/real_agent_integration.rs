@@ -39,6 +39,7 @@ use ah_agents::goose::GooseSessionWriter;
 use ah_agents::opencode_session::OpenCodeSessionWriter;
 use ah_core::AgentSessionWriter;
 use anyhow::Result;
+use ci_skip_tracker::{skip_if_binary_unavailable, skip_if_path_missing};
 use std::path::PathBuf;
 use std::time::Duration;
 use tracing_subscriber::{EnvFilter, fmt::Subscriber as FmtSubscriber};
@@ -83,24 +84,15 @@ async fn e2e_m4_claude_code_real_agent_structural_match() -> Result<()> {
     init();
     tracing::info!("Test: e2e_m4_claude_code_real_agent_structural_match");
 
+    // Check if Claude Code is available
+    skip_if_binary_unavailable!("claude", "M4 test requires Claude Code binary");
+
     let temp_dir = tempfile::tempdir()?;
     let launcher = AgentLauncher::new(temp_dir.path());
 
-    // Check if Claude Code is available
-    if !launcher.is_agent_available(AgentType::ClaudeCode) {
-        tracing::warn!("Skipping M4 test: claude binary not available");
-        return Ok(());
-    }
-
     // Use a simple scenario for structural comparison
     let scenario_path = scenarios_dir().join("basic/multi_tool_sequential.yaml");
-    if !scenario_path.exists() {
-        tracing::warn!(
-            "Skipping M4 test: scenario file not found at {:?}",
-            scenario_path
-        );
-        return Ok(());
-    }
+    skip_if_path_missing!(&scenario_path, "M4 test scenario file not found");
 
     let port = allocate_port().await?;
     tracing::info!("Allocated port {} for proxy", port);
@@ -186,20 +178,14 @@ async fn e2e_m6_codex_real_agent_structural_match() -> Result<()> {
     init();
     tracing::info!("Test: e2e_m6_codex_real_agent_structural_match");
 
+    // Check if Codex is available
+    skip_if_binary_unavailable!("codex-acp", "M6 test requires Codex binary");
+
     let temp_dir = tempfile::tempdir()?;
     let launcher = AgentLauncher::new(temp_dir.path());
 
-    // Check if Codex is available
-    if !launcher.is_agent_available(AgentType::Codex) {
-        tracing::warn!("Skipping M6 test: codex-acp binary not available");
-        return Ok(());
-    }
-
     let scenario_path = scenarios_dir().join("basic/multi_tool_sequential.yaml");
-    if !scenario_path.exists() {
-        tracing::warn!("Skipping M6 test: scenario file not found");
-        return Ok(());
-    }
+    skip_if_path_missing!(&scenario_path, "M6 test scenario file not found");
 
     let port = allocate_port().await?;
     tracing::info!("Allocated port {} for proxy", port);
@@ -279,20 +265,14 @@ async fn e2e_m7_codex_acp_real_agent_event_capture() -> Result<()> {
     init();
     tracing::info!("Test: e2e_m7_codex_acp_real_agent_event_capture");
 
+    // Check if codex-acp is available
+    skip_if_binary_unavailable!("codex-acp", "M7 test requires codex-acp binary");
+
     let temp_dir = tempfile::tempdir()?;
     let launcher = AgentLauncher::new(temp_dir.path());
 
-    // Check if codex-acp is available
-    if !launcher.is_agent_available(AgentType::Codex) {
-        tracing::warn!("Skipping M7 test: codex-acp binary not available");
-        return Ok(());
-    }
-
     let scenario_path = scenarios_dir().join("basic/multi_tool_sequential.yaml");
-    if !scenario_path.exists() {
-        tracing::warn!("Skipping M7 test: scenario file not found");
-        return Ok(());
-    }
+    skip_if_path_missing!(&scenario_path, "M7 test scenario file not found");
 
     let port = allocate_port().await?;
     tracing::info!("Allocated port {} for proxy", port);
@@ -365,20 +345,14 @@ async fn e2e_m8_goose_real_agent_structural_match() -> Result<()> {
     init();
     tracing::info!("Test: e2e_m8_goose_real_agent_structural_match");
 
+    // Check if Goose is available
+    skip_if_binary_unavailable!("goose", "M8 Goose test requires goose binary");
+
     let temp_dir = tempfile::tempdir()?;
     let launcher = AgentLauncher::new(temp_dir.path());
 
-    // Check if Goose is available
-    if !launcher.is_agent_available(AgentType::Goose) {
-        tracing::warn!("Skipping M8 Goose test: goose binary not available");
-        return Ok(());
-    }
-
     let scenario_path = scenarios_dir().join("basic/multi_tool_sequential.yaml");
-    if !scenario_path.exists() {
-        tracing::warn!("Skipping M8 Goose test: scenario file not found");
-        return Ok(());
-    }
+    skip_if_path_missing!(&scenario_path, "M8 Goose test scenario file not found");
 
     let port = allocate_port().await?;
     tracing::info!("Allocated port {} for proxy", port);
@@ -458,20 +432,17 @@ async fn e2e_m8_opencode_real_agent_structural_match() -> Result<()> {
     init();
     tracing::info!("Test: e2e_m8_opencode_real_agent_structural_match");
 
+    // Check if OpenCode is available
+    skip_if_binary_unavailable!(
+        "opencode-local",
+        "M8 OpenCode test requires opencode binary"
+    );
+
     let temp_dir = tempfile::tempdir()?;
     let launcher = AgentLauncher::new(temp_dir.path());
 
-    // Check if OpenCode is available
-    if !launcher.is_agent_available(AgentType::OpenCode) {
-        tracing::warn!("Skipping M8 OpenCode test: opencode binary not available");
-        return Ok(());
-    }
-
     let scenario_path = scenarios_dir().join("basic/multi_tool_sequential.yaml");
-    if !scenario_path.exists() {
-        tracing::warn!("Skipping M8 OpenCode test: scenario file not found");
-        return Ok(());
-    }
+    skip_if_path_missing!(&scenario_path, "M8 OpenCode test scenario file not found");
 
     let port = allocate_port().await?;
     tracing::info!("Allocated port {} for proxy", port);
@@ -560,10 +531,7 @@ async fn e2e_all_agents_real_integration() -> Result<()> {
     ];
 
     let scenario_path = scenarios_dir().join("basic/multi_tool_sequential.yaml");
-    if !scenario_path.exists() {
-        tracing::warn!("Skipping all-agents test: scenario file not found");
-        return Ok(());
-    }
+    skip_if_path_missing!(&scenario_path, "All-agents test scenario file not found");
 
     let mut passed = 0;
     let mut skipped = 0;

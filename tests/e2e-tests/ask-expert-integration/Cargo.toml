@@ -1,0 +1,63 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ask-expert-integration"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+publish = false
+description = "E2E testing infrastructure for ask-expert command integration"
+
+[lib]
+name = "ask_expert_integration"
+path = "src/lib.rs"
+
+[[test]]
+name = "mock_server_tests"
+path = "tests/mock_server_tests.rs"
+harness = true
+
+[[test]]
+name = "e2e_scenarios"
+path = "tests/e2e_scenarios.rs"
+harness = true
+
+[[test]]
+name = "browser_executable_tests"
+path = "tests/browser_executable_tests.rs"
+harness = true
+
+[dependencies]
+# Agent Harbor CLI (for types and utilities)
+ah-cli = { workspace = true }
+
+# Browser profiles
+agent-browser-profiles = { workspace = true }
+
+# Core dependencies
+anyhow = "1.0"
+async-trait = "0.1"
+thiserror = "1.0"
+tokio = { version = "1", features = ["full", "process", "io-util"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# Serialization
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+# Testing utilities
+tempfile = "3.8"
+
+# UUID generation
+uuid = { version = "1.0", features = ["v4"] }
+
+# Time handling
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+
+# Unix signal handling (for process management)
+nix = { version = "0.29", features = ["signal"] }
+
+[dev-dependencies]
+serial_test = { workspace = true }

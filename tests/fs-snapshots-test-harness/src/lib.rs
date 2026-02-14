@@ -59,7 +59,11 @@ pub mod paths {
         if let Ok(path) = env::var("CARGO_BIN_EXE_fs-snapshots-harness-driver") {
             return PathBuf::from(path);
         }
-        workspace_target_dir().join("fs-snapshots-harness-driver")
+        let mut path = workspace_target_dir().join("fs-snapshots-harness-driver");
+        if cfg!(windows) {
+            path.set_extension("exe");
+        }
+        path
     }
 }
 

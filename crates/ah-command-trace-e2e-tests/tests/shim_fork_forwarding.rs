@@ -17,12 +17,18 @@ fn find_helper(name: &str) -> PathBuf {
         .join("target")
         .join(&profile);
 
-    let direct = root.join(name);
+    let helper_name = if cfg!(windows) {
+        format!("{}.exe", name)
+    } else {
+        name.to_string()
+    };
+
+    let direct = root.join(&helper_name);
     if direct.exists() {
         return direct;
     }
 
-    let deps = root.join("deps").join(name);
+    let deps = root.join("deps").join(&helper_name);
     if deps.exists() {
         return deps;
     }
@@ -33,8 +39,26 @@ fn find_helper(name: &str) -> PathBuf {
     );
 }
 
+#[cfg(windows)]
+fn count_command_starts_for(requests: &[Request], needle: &str) -> usize {
+    requests
+        .iter()
+        .filter_map(|req| {
+            if let Request::CommandStart(start) = req {
+                Some(String::from_utf8_lossy(&start.executable).to_lowercase())
+            } else {
+                None
+            }
+        })
+        .filter(|exe| exe.contains(needle))
+        .count()
+}
+
 /// Verifies that shim forwards forked child output to server.
-#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), ignore)]
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "linux", target_os = "windows")),
+    ignore
+)]
 #[allow(clippy::disallowed_methods)] // println! used for explicit skip messaging
 #[tokio::test]
 async fn shim_forwards_indirect_child_output() {
@@ -74,7 +98,7 @@ async fn shim_forwards_indirect_child_output() {
             // Capture stdout/stderr payloads from all chunks.
             let mut stdout = Vec::new();
             let mut stderr = Vec::new();
-            for req in requests {
+            for req in &requests {
                 if let Request::CommandChunk(chunk) = req {
                     if chunk.stream_type == 0 {
                         stdout.extend_from_slice(&chunk.data);
@@ -85,18 +109,39 @@ async fn shim_forwards_indirect_child_output() {
             }
 
             let out = String::from_utf8_lossy(&stdout);
+            #[cfg(not(windows))]
             let err = String::from_utf8_lossy(&stderr);
 
-            assert!(
-                out.contains("child:direct-stdout") && out.contains("grandchild:stdout"),
-                "stdout should include child and grandchild output, got: {}",
-                out
-            );
-            assert!(
-                err.contains("child:direct-stderr") && err.contains("grandchild:stderr"),
-                "stderr should include child and grandchild output, got: {}",
-                err
-            );
+            #[cfg(not(windows))]
+            {
+                assert!(
+                    out.contains("child:direct-stdout") && out.contains("grandchild:stdout"),
+                    "stdout should include child and grandchild output, got: {}",
+                    out
+                );
+                assert!(
+                    err.contains("child:direct-stderr") && err.contains("grandchild:stderr"),
+                    "stderr should include child and grandchild output, got: {}",
+                    err
+                );
+            }
+
+            #[cfg(windows)]
+            {
+                // Verify propagation by observing parent output and child/grandchild starts.
+                assert!(
+                    out.contains("parent:before-fork") && out.contains("parent:after-wait"),
+                    "expected parent stdout markers, got: {}",
+                    out
+                );
+                let starts = count_command_starts_for(&requests, "fork_writer");
+                assert!(
+                    starts >= 3,
+                    "expected at least parent/child/grandchild CommandStart events, got {} from {:?}",
+                    starts,
+                    requests
+                );
+            }
         }
         Err(_) => panic!("fork forwarding test timed out"),
     }

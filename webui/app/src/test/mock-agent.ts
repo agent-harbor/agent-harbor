@@ -188,7 +188,7 @@ export async function spawnMockAgent(options: MockAgentOptions): Promise<MockAge
   } = options;
 
   // Find binary
-  const binary = findMockAgentBinary({ binaryPath });
+  const binary = findMockAgentBinary(binaryPath !== undefined ? { binaryPath } : undefined);
 
   // Allocate port if not provided
   const port = providedPort ?? (await allocatePort());

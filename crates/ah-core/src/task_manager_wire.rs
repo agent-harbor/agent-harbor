@@ -3,7 +3,7 @@
 
 //! Shared wire protocol between the task manager and recorder.
 //!
-//! The task manager socket is a bidirectional Unix domain socket used by
+//! The task manager IPC endpoint is a bidirectional stream used by
 //! `ah agent record` to stream live session events back to the task manager
 //! and to receive interactive control messages (e.g. injected user input)
 //! while the agent is running. Messages are length‑prefixed SSZ payloads
@@ -85,8 +85,6 @@ impl TaskManagerMessage {
 
 /// Get the base directory for AH sockets following OS conventions
 pub fn socket_dir() -> std::path::PathBuf {
-    use std::os::unix::fs::PermissionsExt;
-
     // Prefer explicit override for tests or custom deployments
     let base_dir = if let Ok(dir) = std::env::var("AH_SOCKET_DIR") {
         std::path::PathBuf::from(dir)
@@ -102,6 +100,9 @@ pub fn socket_dir() -> std::path::PathBuf {
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|_| std::path::PathBuf::from("/tmp"))
             .join("ah")
+    } else if cfg!(windows) {
+        // Windows: keep a temp base for generated IPC identifiers.
+        std::env::temp_dir().join("ah")
     } else {
         // Other Unix-like systems: /tmp
         std::path::PathBuf::from("/tmp").join("ah")
@@ -115,11 +116,15 @@ pub fn socket_dir() -> std::path::PathBuf {
                 base_dir.display(),
                 e
             );
-        } else if let Ok(metadata) = std::fs::metadata(&base_dir) {
-            // Set permissions to 0700 (owner read/write/execute only)
-            let mut perms = metadata.permissions();
-            perms.set_mode(0o700);
-            let _ = std::fs::set_permissions(&base_dir, perms);
+        } else {
+            #[cfg(unix)]
+            if let Ok(metadata) = std::fs::metadata(&base_dir) {
+                use std::os::unix::fs::PermissionsExt;
+                // Set permissions to 0700 (owner read/write/execute only).
+                let mut perms = metadata.permissions();
+                perms.set_mode(0o700);
+                let _ = std::fs::set_permissions(&base_dir, perms);
+            }
         }
     }
 
@@ -128,12 +133,27 @@ pub fn socket_dir() -> std::path::PathBuf {
 
 /// Path for the shared task manager socket used by recorder ↔ task manager IPC
 pub fn task_manager_socket_path() -> std::path::PathBuf {
-    socket_dir().join("task-manager.sock")
+    #[cfg(windows)]
+    {
+        // Windows: use named pipes instead of Unix sockets.
+        let endpoint = std::env::var("AH_TASK_MANAGER_PIPE")
+            .unwrap_or_else(|_| r"\\.\pipe\agent-harbor-task-manager".into());
+        std::path::PathBuf::from(endpoint)
+    }
+    #[cfg(not(windows))]
+    {
+        socket_dir().join("task-manager.sock")
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
+    use std::sync::{LazyLock, Mutex};
+
+    #[cfg(windows)]
+    static ENV_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
     /// Verifies all TaskManagerMessage variants serialize and deserialize correctly.
     #[tokio::test]
@@ -189,5 +209,27 @@ mod tests {
         status.write_to(&mut a).await.expect("write status");
         let decoded = TaskManagerMessage::read_from(&mut b).await.expect("read status");
         assert_eq!(decoded, status);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn task_manager_socket_path_uses_windows_default_pipe() {
+        let _guard = ENV_LOCK.lock().expect("env lock");
+        std::env::remove_var("AH_TASK_MANAGER_PIPE");
+        let path = task_manager_socket_path();
+        assert_eq!(
+            path.to_string_lossy(),
+            r"\\.\pipe\agent-harbor-task-manager"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn task_manager_socket_path_honors_windows_override() {
+        let _guard = ENV_LOCK.lock().expect("env lock");
+        std::env::set_var("AH_TASK_MANAGER_PIPE", r"\\.\pipe\ah-custom-pipe");
+        let path = task_manager_socket_path();
+        std::env::remove_var("AH_TASK_MANAGER_PIPE");
+        assert_eq!(path.to_string_lossy(), r"\\.\pipe\ah-custom-pipe");
     }
 }

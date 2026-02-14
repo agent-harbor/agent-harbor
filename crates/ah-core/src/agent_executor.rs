@@ -6,6 +6,7 @@
 //! This module provides the core functionality for spawning agent processes.
 //! It is used by both REST server and local task managers for basic agent execution.
 
+use ah_domain_types::WorkingCopyMode;
 use ah_local_db::Database;
 use anyhow::Result;
 use chrono::{Datelike, Utc};
@@ -14,15 +15,6 @@ use std::path::PathBuf;
 use std::process::Command;
 use tokio::task::JoinHandle;
 use tracing::{error, info};
-
-/// Working copy mode for agent execution
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WorkingCopyMode {
-    /// Use snapshots for efficient workspace management
-    Snapshots,
-    /// Work directly in place without snapshots
-    InPlace,
-}
 
 /// Configuration for agent execution
 #[derive(Debug, Clone)]
@@ -268,9 +260,18 @@ impl AgentExecutor {
 
         // Add working copy mode
         match working_copy_mode {
-            WorkingCopyMode::Snapshots => {
+            WorkingCopyMode::Auto => {
                 agent_args.push("--working-copy".to_string());
-                // Codex CLI expects the worktree label for snapshot-backed working copies
+                // Use "auto" to let the agent CLI select the best available snapshot provider
+                // (AgentFS, ZFS, Btrfs, or Git worktree as fallback)
+                agent_args.push("auto".to_string());
+            }
+            WorkingCopyMode::CowOverlay => {
+                agent_args.push("--working-copy".to_string());
+                agent_args.push("cow-overlay".to_string());
+            }
+            WorkingCopyMode::Worktree => {
+                agent_args.push("--working-copy".to_string());
                 agent_args.push("worktree".to_string());
             }
             WorkingCopyMode::InPlace => {
@@ -348,15 +349,15 @@ impl AgentExecutor {
                 cmd_parts.push("--headless".to_string());
             }
 
-            if let Some(socket_name) = task_manager_socket_path {
-                cmd_parts.push("--task-manager-socket".to_string());
-                cmd_parts.push(socket_name.to_string());
-            }
+            // if let Some(socket_name) = task_manager_socket_path {
+            //     cmd_parts.push("--task-manager-socket".to_string());
+            //     cmd_parts.push(socket_name.to_string());
+            // }
 
-            if let Some(session_sock) = session_socket_path {
-                cmd_parts.push("--session-socket".to_string());
-                cmd_parts.push(session_sock.to_string_lossy().to_string());
-            }
+            // if let Some(session_sock) = session_socket_path {
+            //     cmd_parts.push("--session-socket".to_string());
+            //     cmd_parts.push(session_sock.to_string_lossy().to_string());
+            // }
 
             // Add --out-file parameter with the default recordings path only when persistence is requested
             if persist_recording {
@@ -643,6 +644,47 @@ impl AgentExecutor {
         task_manager_socket_path: Option<std::path::PathBuf>,
         session_socket_path: Option<std::path::PathBuf>,
     ) -> Result<JoinHandle<()>> {
+        // Delegate to the new method with empty environment variables
+        self.spawn_agent_process_with_env(
+            session_id,
+            agent_type,
+            model,
+            prompt,
+            working_copy_mode,
+            cwd,
+            snapshot_id,
+            task_manager_socket_path,
+            session_socket_path,
+            Vec::new(),
+        )
+        .await
+    }
+
+    /// Spawn the agent process with additional environment variables.
+    ///
+    /// This extends `spawn_agent_process` to allow callers to pass custom environment
+    /// variables to the spawned agent process. This is useful for features like
+    /// command tracing where the `AH_CMDTRACE_SOCKET` environment variable needs
+    /// to be set for the shim to communicate with the trace server.
+    ///
+    /// # Arguments
+    ///
+    /// * `env_vars` - Additional environment variables to set for the spawned process.
+    ///   Each entry is a (key, value) tuple.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn spawn_agent_process_with_env(
+        &self,
+        session_id: &str,
+        agent_type: &str,
+        model: &str,
+        prompt: &str,
+        working_copy_mode: WorkingCopyMode,
+        cwd: Option<&Path>,
+        snapshot_id: Option<String>,
+        task_manager_socket_path: Option<std::path::PathBuf>,
+        session_socket_path: Option<std::path::PathBuf>,
+        env_vars: Vec<(String, String)>,
+    ) -> Result<JoinHandle<()>> {
         let session_id = session_id.to_string();
         let agent_type = agent_type.to_string();
         let model = model.to_string();
@@ -700,6 +742,11 @@ impl AgentExecutor {
 
             let mut cmd = Command::new(&command_args[0]);
             cmd.args(&command_args[1..]);
+
+            // Set additional environment variables for the spawned process
+            for (key, value) in env_vars {
+                cmd.env(key, value);
+            }
 
             match cmd.status() {
                 Ok(status) => {

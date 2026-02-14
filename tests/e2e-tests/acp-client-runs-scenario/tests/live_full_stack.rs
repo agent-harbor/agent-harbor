@@ -19,6 +19,7 @@
 use acp_client_runs_scenario::full_stack_orchestrator::FullStackOrchestrator;
 use acp_client_runs_scenario::short_tmpdir;
 use anyhow::{Context, Result, bail};
+use ci_skip_tracker::{skip, skip_if_path_missing};
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -116,13 +117,7 @@ async fn e2e_full_stack_simple_response() -> Result<()> {
     let scenario_path = scenarios_dir().join("basic/simple_text_short.yaml");
 
     // Verify scenario exists
-    if !scenario_path.exists() {
-        info!(
-            "Scenario file not found: {} - skipping test",
-            scenario_path.display()
-        );
-        return Ok(());
-    }
+    skip_if_path_missing!(&scenario_path, "Scenario file not found");
 
     info!(
         "Starting full stack with scenario: {}",
@@ -141,8 +136,7 @@ async fn e2e_full_stack_simple_response() -> Result<()> {
             // Check if this is a binary not found error
             let err_str = format!("{:?}", e);
             if err_str.contains("llm-api-proxy") || err_str.contains("mock-agent") {
-                info!("Binary not available - test would pass if binaries were available");
-                return Ok(());
+                skip!("Binary not available - test would pass if binaries were available");
             }
             return Err(e);
         }
@@ -297,13 +291,7 @@ async fn e2e_full_stack_tool_calls() -> Result<()> {
     let scenario_path = scenarios_dir().join("basic/multi_tool_sequential.yaml");
 
     // Verify scenario exists
-    if !scenario_path.exists() {
-        info!(
-            "Scenario file not found: {} - skipping test",
-            scenario_path.display()
-        );
-        return Ok(());
-    }
+    skip_if_path_missing!(&scenario_path, "Scenario file not found");
 
     info!("Starting full stack with tool call scenario");
 
@@ -318,8 +306,7 @@ async fn e2e_full_stack_tool_calls() -> Result<()> {
         Err(e) => {
             let err_str = format!("{:?}", e);
             if err_str.contains("llm-api-proxy") || err_str.contains("mock-agent") {
-                info!("Binary not available - test would pass if binaries were available");
-                return Ok(());
+                skip!("Binary not available - test would pass if binaries were available");
             }
             return Err(e);
         }
@@ -464,13 +451,7 @@ async fn e2e_full_stack_cross_style() -> Result<()> {
     let scenario_path = scenarios_dir().join("basic/simple_text_short.yaml");
 
     // Verify scenario exists
-    if !scenario_path.exists() {
-        info!(
-            "Scenario file not found: {} - skipping test",
-            scenario_path.display()
-        );
-        return Ok(());
-    }
+    skip_if_path_missing!(&scenario_path, "Scenario file not found");
 
     info!("Starting full stack with cross-style translation (backend: anthropic)");
 
@@ -487,8 +468,7 @@ async fn e2e_full_stack_cross_style() -> Result<()> {
         Err(e) => {
             let err_str = format!("{:?}", e);
             if err_str.contains("llm-api-proxy") || err_str.contains("mock-agent") {
-                info!("Binary not available - test would pass if binaries were available");
-                return Ok(());
+                skip!("Binary not available - test would pass if binaries were available");
             }
             return Err(e);
         }
@@ -613,13 +593,7 @@ async fn e2e_full_stack_error_propagation() -> Result<()> {
     let scenario_path = scenarios_dir().join("basic/simple_text_short.yaml");
 
     // Verify scenario exists
-    if !scenario_path.exists() {
-        info!(
-            "Scenario file not found: {} - skipping test",
-            scenario_path.display()
-        );
-        return Ok(());
-    }
+    skip_if_path_missing!(&scenario_path, "Scenario file not found");
 
     info!("Starting full stack for error propagation test");
 
@@ -634,8 +608,7 @@ async fn e2e_full_stack_error_propagation() -> Result<()> {
         Err(e) => {
             let err_str = format!("{:?}", e);
             if err_str.contains("llm-api-proxy") || err_str.contains("mock-agent") {
-                info!("Binary not available - test would pass if binaries were available");
-                return Ok(());
+                skip!("Binary not available - test would pass if binaries were available");
             }
             return Err(e);
         }

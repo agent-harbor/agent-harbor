@@ -1,0 +1,817 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! CLI commands for repository management.
+//!
+//! This module implements the `ah repo` subcommands for managing the repository catalog.
+//! It integrates with the RepositoryRegistry from ah-core to provide CLI access to
+//! repository discovery, listing, and metadata management.
+
+#![allow(clippy::disallowed_methods)] // CLI commands intentionally print to stdout/stderr
+
+use ah_config_types::repositories::{LocalProviderConfig, RepositoriesConfig};
+use ah_core::repository::{RepositoryRegistry, RepositoryRegistryConfig};
+use ah_core::{RepositoryInfo, RepositoryProvider, RepositoryState};
+use ah_local_db::connection::Database;
+use ah_repo::VcsRepo;
+use ah_repo_providers::LocalProvider;
+use anyhow::{Context, Result};
+use clap::{Args, Subcommand};
+use crossterm::style::Stylize;
+use ratatui::style::{Color, Modifier, Style};
+use serde_json::json;
+use std::io::{self, Write};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use crate::branch::BranchArgs;
+use crate::table_utils::{GridTable, StyledCell};
+
+/// Repository management commands.
+#[derive(Debug, Clone, Args)]
+pub struct RepoArgs {
+    /// Output format for repository information
+    #[arg(long, global = true)]
+    pub json: bool,
+
+    /// Compact output (less verbose)
+    #[arg(long, global = true)]
+    pub compact: bool,
+
+    #[command(subcommand)]
+    pub command: RepoCommands,
+}
+
+/// Available repository subcommands.
+#[derive(Debug, Clone, Subcommand)]
+pub enum RepoCommands {
+    /// List all known repositories
+    List(ListArgs),
+
+    /// Scan filesystem for repositories
+    Scan(ScanArgs),
+
+    /// Show detailed information about a repository
+    Show(ShowArgs),
+
+    /// Add a repository to the catalog
+    Add(AddArgs),
+
+    /// Remove a repository from the catalog
+    Remove(RemoveArgs),
+
+    /// Branch management commands
+    Branch(BranchArgs),
+}
+
+/// Arguments for `ah repo list`
+#[derive(Debug, Clone, Args)]
+pub struct ListArgs {
+    /// Only show local repositories
+    #[arg(long)]
+    pub local: bool,
+
+    /// Only show repositories from a specific provider
+    #[arg(long)]
+    pub provider: Option<String>,
+
+    /// Search query to filter repositories
+    #[arg(short, long)]
+    pub search: Option<String>,
+
+    /// Sort by field (name, path, last-accessed)
+    #[arg(long, default_value = "last-accessed")]
+    pub sort: String,
+}
+
+/// Arguments for `ah repo scan`
+#[derive(Debug, Clone, Args)]
+pub struct ScanArgs {
+    /// Path to scan for repositories (defaults to configured scan paths)
+    #[arg(long)]
+    pub path: Option<PathBuf>,
+
+    /// Clear cache before scanning
+    #[arg(long)]
+    pub refresh: bool,
+
+    /// Maximum directory depth to scan
+    #[arg(long)]
+    pub max_depth: Option<usize>,
+
+    /// Exclude patterns (glob syntax)
+    #[arg(long)]
+    pub exclude: Vec<String>,
+}
+
+/// Arguments for `ah repo show`
+#[derive(Debug, Clone, Args)]
+pub struct ShowArgs {
+    /// Repository path or ID
+    pub repository: String,
+
+    /// Show branches
+    #[arg(long)]
+    pub branches: bool,
+
+    /// Show commit history (last N commits)
+    #[arg(long)]
+    pub commits: Option<usize>,
+}
+
+/// Arguments for `ah repo add`
+#[derive(Debug, Clone, Args)]
+pub struct AddArgs {
+    /// Repository path or URL
+    pub path: PathBuf,
+
+    /// Custom name for the repository
+    #[arg(long)]
+    pub name: Option<String>,
+}
+
+/// Arguments for `ah repo remove`
+#[derive(Debug, Clone, Args)]
+pub struct RemoveArgs {
+    /// Repository path or ID (not required if --all is used)
+    #[arg(required_unless_present = "all")]
+    pub repository: Option<String>,
+
+    /// Remove all repositories from the catalog
+    #[arg(long, conflicts_with = "repository")]
+    pub all: bool,
+
+    /// Skip confirmation prompt
+    #[arg(short = 'y', long)]
+    pub yes: bool,
+}
+
+impl RepoArgs {
+    /// Execute the repository command.
+    pub async fn run(self, config_path: Option<&str>) -> Result<()> {
+        // Load configuration
+        let config_result = crate::config::load_config(None, config_path, None)?;
+        let repo_config = config_result
+            .resolved_json
+            .get("repositories")
+            .and_then(|v| serde_json::from_value::<RepositoriesConfig>(v.clone()).ok())
+            .unwrap_or_default();
+
+        // Initialize database using the default agent-harbor database location
+        let db = Database::open_default().await?;
+
+        // Create registry
+        let registry = create_registry(&db, &repo_config).await?;
+
+        // Execute subcommand
+        match self.command {
+            RepoCommands::List(args) => {
+                let repos = list_repositories(&registry, &args).await?;
+                if self.json {
+                    print_repositories_json(&repos)?;
+                } else {
+                    print_repositories_table(&repos, self.compact)?;
+                }
+            }
+            RepoCommands::Scan(args) => {
+                scan_repositories(&registry, &repo_config, &args, self.json).await?;
+            }
+            RepoCommands::Show(args) => {
+                show_repository(&registry, &args, self.json).await?;
+            }
+            RepoCommands::Add(args) => {
+                add_repository(&registry, &args, self.json).await?;
+            }
+            RepoCommands::Remove(args) => {
+                remove_repository(&registry, &args, self.json).await?;
+            }
+            RepoCommands::Branch(mut args) => {
+                // Propagate global --json flag to branch subcommand
+                if self.json {
+                    args.json = true;
+                }
+                // Pass registry to enable repository name resolution
+                args.run(&registry).await?;
+            }
+        }
+
+        Ok(())
+    }
+}
+
+/// Create and configure a repository registry.
+async fn create_registry(db: &Database, config: &RepositoriesConfig) -> Result<RepositoryRegistry> {
+    let registry_config = RepositoryRegistryConfig {
+        cache_ttl: config.cache_ttl(),
+        max_cached_repos: config.max_cached_repos,
+        max_cached_vcs_repos: config.max_cached_vcs_repos,
+    };
+
+    let registry = RepositoryRegistry::new(db.clone(), registry_config)?;
+
+    // Register local provider if enabled
+    if config.local.enabled {
+        let provider = create_local_provider(&config.local);
+        registry.register_provider(Arc::new(provider));
+    }
+
+    Ok(registry)
+}
+
+/// Create a local filesystem provider from configuration.
+fn create_local_provider(config: &LocalProviderConfig) -> LocalProvider {
+    let scan_paths = if config.scan_paths.is_empty() {
+        // Default scan paths
+        vec![
+            dirs::home_dir().unwrap_or_else(|| PathBuf::from("~")).join("code"),
+            dirs::home_dir().unwrap_or_else(|| PathBuf::from("~")).join("projects"),
+        ]
+    } else {
+        config.scan_paths.iter().map(PathBuf::from).collect()
+    };
+
+    let mut provider = LocalProvider::new(scan_paths);
+
+    provider = provider.with_max_depth(config.max_depth);
+    provider = provider.with_exclude_patterns(config.exclude_patterns.clone());
+    provider = provider.with_follow_symlinks(config.follow_symlinks);
+
+    provider
+}
+
+/// List repositories based on filter criteria.
+async fn list_repositories(
+    registry: &RepositoryRegistry,
+    args: &ListArgs,
+) -> Result<Vec<RepositoryInfo>> {
+    let mut repos = if let Some(query) = &args.search {
+        registry.search(query).await?
+    } else {
+        registry.list_all().await?
+    };
+
+    // Filter by provider if specified
+    if let Some(_provider_name) = &args.provider {
+        repos.retain(|_repo| {
+            // Check if the repository was discovered by this provider
+            // For now, we consider all local repos as "local" provider
+            // TODO: Implement provider tracking in RepositoryInfo metadata
+            true
+        });
+    }
+
+    // Filter local-only if requested
+    if args.local {
+        repos.retain(|repo| repo.remote_url.is_none());
+    }
+
+    // Sort repositories
+    match args.sort.as_str() {
+        "name" => repos.sort_by(|a, b| a.name.cmp(&b.name)),
+        "path" => repos.sort_by(|a, b| a.path.cmp(&b.path)),
+        "last-accessed" => repos.sort_by(|a, b| b.last_accessed.cmp(&a.last_accessed)),
+        _ => {} // Keep default order
+    }
+
+    Ok(repos)
+}
+
+/// Print repositories in JSON format.
+fn print_repositories_json(repos: &[RepositoryInfo]) -> Result<()> {
+    let json = json!({
+        "repositories": repos,
+        "count": repos.len()
+    });
+    println!("{}", serde_json::to_string_pretty(&json)?);
+    Ok(())
+}
+
+/// Print repositories in a formatted table using ratatui.
+///
+/// This function uses ratatui's Table widget to render a properly formatted table
+/// that adapts to the current terminal width, ensuring columns are never truncated
+/// in the middle of content. The table uses percentage-based column widths to
+/// distribute space appropriately.
+fn print_repositories_table(repos: &[RepositoryInfo], compact: bool) -> Result<()> {
+    if repos.is_empty() {
+        println!("No repositories found.");
+        return Ok(());
+    }
+
+    // Build the grid table with headers
+    let mut table = if compact {
+        GridTable::new().compact(true).headers(vec!["Name", "Path", "Branch"])
+    } else {
+        GridTable::new()
+            .title("Repositories")
+            .headers(vec!["Name", "Path", "Branch", "State", "VCS"])
+    };
+
+    // Build data rows
+    for repo in repos {
+        let icon = get_repo_icon(repo);
+        let branch = repo.current_branch.as_deref().unwrap_or("-");
+        let path_str = abbreviate_home_dir(&repo.path);
+
+        if compact {
+            table = table.row(vec![
+                StyledCell::new(&repo.name),
+                StyledCell::new(&path_str),
+                StyledCell::new(branch),
+            ]);
+        } else {
+            let state_style = get_state_style(&repo.state);
+            let state_str = format_state_plain(&repo.state);
+            // Combine icon with state
+            let state_with_icon = format!("{} {}", icon, state_str);
+
+            table = table.row(vec![
+                StyledCell::new(&repo.name),
+                StyledCell::new(&path_str),
+                StyledCell::new(branch),
+                StyledCell::styled(state_with_icon, state_style),
+                StyledCell::new(format!("{:?}", repo.vcs_type)),
+            ]);
+        }
+    }
+
+    print!("{}", table.render());
+    println!("Total: {} repositories", repos.len());
+
+    Ok(())
+}
+
+/// Get an icon representing the repository type/state.
+fn get_repo_icon(repo: &RepositoryInfo) -> &'static str {
+    match repo.state {
+        RepositoryState::Healthy => "✔",
+        RepositoryState::Inaccessible => "!",
+        RepositoryState::Dirty => "\u{F448}", // Nerd Font sync icon `nf-oct-pencil`
+        RepositoryState::Unknown => "?",
+    }
+}
+
+/// Get ratatui Style for a repository state.
+fn get_state_style(state: &RepositoryState) -> Style {
+    match state {
+        RepositoryState::Healthy => Style::default().fg(Color::Green),
+        RepositoryState::Inaccessible => Style::default().fg(Color::Red),
+        RepositoryState::Dirty => Style::default().fg(Color::Yellow),
+        RepositoryState::Unknown => Style::default().add_modifier(Modifier::DIM),
+    }
+}
+
+/// Format repository state as plain text (without ANSI codes).
+fn format_state_plain(state: &RepositoryState) -> &'static str {
+    match state {
+        RepositoryState::Healthy => "clean",
+        RepositoryState::Inaccessible => "inaccessible",
+        RepositoryState::Dirty => "dirty",
+        RepositoryState::Unknown => "unknown",
+    }
+}
+
+/// Format repository state with color (for non-table output).
+fn format_state(state: &RepositoryState) -> String {
+    match state {
+        RepositoryState::Healthy => "clean".green().to_string(),
+        RepositoryState::Inaccessible => "inaccessible".red().to_string(),
+        RepositoryState::Dirty => "dirty".yellow().to_string(),
+        RepositoryState::Unknown => "unknown".dim().to_string(),
+    }
+}
+
+/// Abbreviate the home directory in a path with `~`.
+///
+/// This makes paths more readable in terminal output by replacing
+/// the user's home directory prefix with the conventional `~` shorthand.
+fn abbreviate_home_dir(path: &std::path::Path) -> String {
+    if let Some(home) = dirs::home_dir() {
+        if let Ok(suffix) = path.strip_prefix(&home) {
+            return format!("~/{}", suffix.display());
+        }
+    }
+    path.to_string_lossy().into_owned()
+}
+
+/// Scan filesystem for repositories and add them to the catalog.
+async fn scan_repositories(
+    registry: &RepositoryRegistry,
+    config: &RepositoriesConfig,
+    args: &ScanArgs,
+    json_output: bool,
+) -> Result<()> {
+    // Create a temporary local provider for scanning
+    let local_config = &config.local;
+
+    let scan_paths = if let Some(path) = &args.path {
+        vec![path.clone()]
+    } else if !local_config.scan_paths.is_empty() {
+        local_config.scan_paths.iter().map(PathBuf::from).collect()
+    } else {
+        vec![
+            dirs::home_dir().unwrap_or_else(|| PathBuf::from("~")).join("code"),
+            dirs::home_dir().unwrap_or_else(|| PathBuf::from("~")).join("projects"),
+        ]
+    };
+
+    let mut provider = LocalProvider::new(scan_paths.clone());
+
+    let max_depth = args.max_depth.unwrap_or(local_config.max_depth);
+    provider = provider.with_max_depth(max_depth);
+
+    let mut exclude_patterns = local_config.exclude_patterns.clone();
+    exclude_patterns.extend(args.exclude.clone());
+    provider = provider.with_exclude_patterns(exclude_patterns);
+
+    // Clear cache if requested
+    if args.refresh {
+        provider.clear_cache().await;
+    }
+
+    if !json_output {
+        println!(
+            "Scanning directories: {}",
+            scan_paths
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
+
+    // Discover repositories
+    let discovered_repos = provider.list_repositories().await?;
+
+    if !json_output {
+        println!("Found {} repositories", discovered_repos.len());
+    }
+
+    // Add to registry
+    let mut added_count = 0;
+    let mut skipped_count = 0;
+    let mut error_count = 0;
+    let total_found = discovered_repos.len();
+
+    for repo in discovered_repos {
+        match registry.get_by_id(&repo.id).await? {
+            Some(_) => {
+                skipped_count += 1;
+            }
+            None => match registry.add(repo.clone()).await {
+                Ok(()) => {
+                    added_count += 1;
+                    if !json_output {
+                        println!("  ✓ Added: {}", repo.name);
+                    }
+                }
+                Err(e) => {
+                    error_count += 1;
+                    if !json_output {
+                        eprintln!("  ✗ Failed to add {}: {}", repo.name, e);
+                    }
+                }
+            },
+        }
+    }
+
+    if json_output {
+        let result = json!({
+            "total_found": total_found,
+            "added": added_count,
+            "skipped": skipped_count,
+            "errors": error_count
+        });
+        println!("{}", serde_json::to_string_pretty(&result)?);
+    } else {
+        println!("\nScan complete:");
+        println!("  Added: {}", added_count);
+        println!("  Already in catalog: {}", skipped_count);
+        if error_count > 0 {
+            println!("  Errors: {}", error_count);
+        }
+    }
+
+    Ok(())
+}
+
+/// Show detailed information about a repository.
+async fn show_repository(
+    registry: &RepositoryRegistry,
+    args: &ShowArgs,
+    json_output: bool,
+) -> Result<()> {
+    // Try to find repository by ID or path
+    let repo = match registry.get_by_id(&args.repository).await? {
+        Some(r) => r,
+        None => {
+            let path = PathBuf::from(&args.repository);
+            registry.get_by_path(&path).await?.context("Repository not found")?
+        }
+    };
+
+    if json_output {
+        let mut data = json!({
+            "id": repo.id,
+            "name": repo.name,
+            "path": repo.path,
+            "remote_url": repo.remote_url,
+            "current_branch": repo.current_branch,
+            "vcs_type": format!("{:?}", repo.vcs_type),
+            "state": format!("{}", repo.state),
+            "metadata": repo.metadata,
+        });
+
+        // Add branches if requested
+        if args.branches {
+            if let Ok(vcs_repo) = registry.get_vcs_repo(&repo.path) {
+                if let Ok(branches) = vcs_repo.branches() {
+                    data["branches"] = json!(branches);
+                }
+            }
+        }
+
+        println!("{}", serde_json::to_string_pretty(&data)?);
+    } else {
+        println!("{} {}", get_repo_icon(&repo), repo.name.bold());
+        println!();
+        println!("  ID:           {}", repo.id);
+        println!("  Path:         {}", repo.path.display());
+        println!("  VCS Type:     {:?}", repo.vcs_type);
+        println!("  State:        {}", format_state(&repo.state));
+
+        if let Some(remote) = &repo.remote_url {
+            println!("  Remote URL:   {}", remote);
+        }
+
+        if let Some(branch) = &repo.current_branch {
+            println!("  Branch:       {}", branch);
+        }
+
+        // Show metadata if any
+        if !repo.metadata.is_empty() {
+            println!("\n  Metadata:");
+            for (key, value) in &repo.metadata {
+                println!("    {}: {}", key, value);
+            }
+        }
+
+        // Show branches if requested
+        if args.branches {
+            if let Ok(vcs_repo) = registry.get_vcs_repo(&repo.path) {
+                if let Ok(branches) = vcs_repo.branches() {
+                    println!("\n  Branches:");
+                    for branch in branches {
+                        println!("    {}", branch);
+                    }
+                }
+            }
+        }
+
+        // Show commits if requested
+        if let Some(count) = args.commits {
+            println!("\n  Recent commits:");
+            println!("    (Not yet implemented - showing last {} commits)", count);
+        }
+    }
+
+    Ok(())
+}
+
+/// Add a repository to the catalog.
+async fn add_repository(
+    registry: &RepositoryRegistry,
+    args: &AddArgs,
+    json_output: bool,
+) -> Result<()> {
+    // Validate path exists
+    if !args.path.exists() {
+        anyhow::bail!("Path does not exist: {}", args.path.display());
+    }
+
+    // Try to create a VcsRepo to validate it's a repository
+    let vcs_repo = VcsRepo::new(&args.path)
+        .with_context(|| format!("Not a valid repository: {}", args.path.display()))?;
+
+    // Create RepositoryInfo
+    let canonical_path = args.path.canonicalize()?;
+    let name = args.name.clone().unwrap_or_else(|| {
+        canonical_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("unknown")
+            .to_string()
+    });
+
+    let remote_url = vcs_repo.default_remote_http_url().ok().flatten();
+    let current_branch = vcs_repo.current_branch().ok();
+
+    // Generate ID from canonical path
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    let mut hasher = DefaultHasher::new();
+    canonical_path.hash(&mut hasher);
+    let id = format!("{:x}", hasher.finish());
+
+    let mut repo = ah_core::RepositoryInfo::new(
+        id,
+        name.clone(),
+        canonical_path.clone(),
+        vcs_repo.vcs_type(),
+    );
+    repo.remote_url = remote_url;
+    repo.current_branch = current_branch;
+    repo.state = RepositoryState::Healthy;
+
+    // Add to registry
+    registry.add(repo.clone()).await?;
+
+    if json_output {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "added": true,
+                "repository": repo
+            }))?
+        );
+    } else {
+        println!("✓ Added repository: {}", name);
+        println!("  ID:   {}", repo.id);
+        println!("  Path: {}", repo.path.display());
+    }
+
+    Ok(())
+}
+
+/// Remove a repository from the catalog.
+async fn remove_repository(
+    registry: &RepositoryRegistry,
+    args: &RemoveArgs,
+    json_output: bool,
+) -> Result<()> {
+    if args.all {
+        // Remove all repositories
+        let repos = registry.list_all().await?;
+
+        if repos.is_empty() {
+            if json_output {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "removed": 0,
+                        "message": "No repositories to remove"
+                    }))?
+                );
+            } else {
+                println!("No repositories to remove.");
+            }
+            return Ok(());
+        }
+
+        // Confirm deletion unless --yes flag is set
+        if !args.yes && !json_output {
+            println!("Found {} repositories:", repos.len());
+            for repo in &repos {
+                println!("  - {} ({})", repo.name, repo.path.display());
+            }
+            print!("\nRemove all {} repositories? [y/N] ", repos.len());
+            io::stdout().flush()?;
+
+            let mut response = String::new();
+            io::stdin().read_line(&mut response)?;
+
+            if !response.trim().eq_ignore_ascii_case("y") {
+                println!("Cancelled.");
+                return Ok(());
+            }
+        }
+
+        // Remove all repositories
+        let mut removed_count = 0;
+        let mut errors = Vec::new();
+
+        for repo in &repos {
+            match registry.remove(&repo.id).await {
+                Ok(()) => {
+                    removed_count += 1;
+                    if !json_output {
+                        println!("  ✓ Removed: {}", repo.name);
+                    }
+                }
+                Err(e) => {
+                    errors.push((repo.name.clone(), e.to_string()));
+                    if !json_output {
+                        eprintln!("  ✗ Failed to remove {}: {}", repo.name, e);
+                    }
+                }
+            }
+        }
+
+        if json_output {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "removed": removed_count,
+                    "total": repos.len(),
+                    "errors": errors
+                }))?
+            );
+        } else {
+            println!("\n✓ Removed {} repositories", removed_count);
+            if !errors.is_empty() {
+                println!("  Errors: {}", errors.len());
+            }
+        }
+    } else {
+        // Remove single repository
+        let repository = args.repository.as_ref().unwrap();
+
+        // Try to find repository by ID or path
+        let repo = match registry.get_by_id(repository).await? {
+            Some(r) => r,
+            None => {
+                let path = PathBuf::from(repository);
+                registry.get_by_path(&path).await?.context("Repository not found")?
+            }
+        };
+
+        // Confirm deletion unless --yes flag is set
+        if !args.yes && !json_output {
+            print!("Remove repository '{}' ({})? [y/N] ", repo.name, repo.id);
+            io::stdout().flush()?;
+
+            let mut response = String::new();
+            io::stdin().read_line(&mut response)?;
+
+            if !response.trim().eq_ignore_ascii_case("y") {
+                println!("Cancelled.");
+                return Ok(());
+            }
+        }
+
+        // Remove from registry
+        registry.remove(&repo.id).await?;
+
+        if json_output {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "removed": true,
+                    "repository_id": repo.id
+                }))?
+            );
+        } else {
+            println!("✓ Removed repository: {}", repo.name);
+        }
+    }
+
+    Ok(())
+}
+
+/// Resolve a repository specification to a filesystem path.
+///
+/// This function provides a unified repository resolution strategy:
+/// 1. If `repo_spec` is None, returns current directory
+/// 2. Try to resolve via registry (by ID, name, or path)
+/// 3. Fall back to filesystem resolution (treat as direct path)
+///
+/// This maintains backward compatibility while adding registry support.
+pub async fn resolve_repository_path(
+    registry: Option<&RepositoryRegistry>,
+    repo_spec: Option<&str>,
+) -> Result<PathBuf> {
+    // If no spec provided, use current directory
+    let Some(spec) = repo_spec else {
+        return std::env::current_dir().context("Failed to get current directory");
+    };
+
+    // Try registry lookup first (if registry is available)
+    if let Some(reg) = registry {
+        // Try by ID first
+        if let Ok(Some(repo)) = reg.get_by_id(spec).await {
+            return Ok(repo.path);
+        }
+
+        // Try by path
+        let spec_path = PathBuf::from(spec);
+        if let Ok(Some(repo)) = reg.get_by_path(&spec_path).await {
+            return Ok(repo.path);
+        }
+
+        // Try by search (name match)
+        if let Ok(results) = reg.search(spec).await {
+            if let Some(repo) = results.first() {
+                return Ok(repo.path.clone());
+            }
+        }
+    }
+
+    // Fall back to filesystem resolution - treat spec as a path
+    let path = PathBuf::from(spec);
+    if path.exists() {
+        Ok(path.canonicalize().context("Failed to canonicalize path")?)
+    } else {
+        // Return as-is if it doesn't exist yet (might be used for creation)
+        Ok(path)
+    }
+}

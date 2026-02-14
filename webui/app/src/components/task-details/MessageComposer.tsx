@@ -145,21 +145,21 @@ export const MessageComposer = (props: MessageComposerProps) => {
           <div class="mb-1 flex items-center justify-between px-1">
             <div class="flex items-center space-x-1">
               <button
-                class="rounded p-1 text-sm text-gray-500 hover:bg-gray-100 hover:text-gray-700"
+                class="rounded p-1 text-sm text-gray-500 hover:bg-gray-800 hover:text-gray-200"
                 title="Add file context"
                 type="button"
               >
                 📁
               </button>
               <button
-                class="rounded p-1 text-sm text-gray-500 hover:bg-gray-100 hover:text-gray-700"
+                class="rounded p-1 text-sm text-gray-500 hover:bg-gray-800 hover:text-gray-200"
                 title="Configure tools"
                 type="button"
               >
                 🔧
               </button>
               <button
-                class="rounded p-1 text-sm text-gray-500 hover:bg-gray-100 hover:text-gray-700"
+                class="rounded p-1 text-sm text-gray-500 hover:bg-gray-800 hover:text-gray-200"
                 title="Add attachments"
                 onClick={handleAddAttachment}
                 type="button"
@@ -177,7 +177,7 @@ export const MessageComposer = (props: MessageComposerProps) => {
                 <span class="hidden sm:inline">2.3K</span>
               </div>
 
-              <select class="border-0 bg-transparent text-xs text-gray-500 focus:text-gray-700 focus:outline-none">
+              <select class="border-0 bg-transparent text-xs text-gray-500 focus:text-gray-200 focus:outline-none">
                 <option>GPT-4</option>
                 <option>Claude-3</option>
                 <option>Gemini Pro</option>
@@ -190,11 +190,11 @@ export const MessageComposer = (props: MessageComposerProps) => {
             <div class="mb-2 flex flex-wrap gap-2 px-1">
               <For each={attachments()}>
                 {attachment => (
-                  <div class="flex items-center space-x-1 rounded bg-gray-100 px-2 py-1 text-xs">
+                  <div class="flex items-center space-x-1 rounded bg-gray-800 px-2 py-1 text-xs">
                     <span>{attachment.name}</span>
                     <button
                       onClick={() => handleRemoveAttachment(attachment.id)}
-                      class="text-gray-500 hover:text-red-600"
+                      class="text-gray-500 hover:text-red-400"
                       title="Remove attachment"
                       type="button"
                     >
@@ -211,7 +211,7 @@ export const MessageComposer = (props: MessageComposerProps) => {
             <div class="relative flex-1">
               <textarea
                 ref={textareaRef}
-                class="flex-1 resize-none rounded-l border border-gray-300 px-3 py-2 text-sm focus:border-transparent focus:outline-none focus:ring-2 focus:ring-blue-500"
+                class="flex-1 resize-none rounded-l border border-gray-700 bg-[#0d1117] px-3 py-2 text-sm focus:border-transparent focus:outline-none focus:ring-2 focus:ring-blue-500"
                 placeholder="Type your message... (Enter to send, Shift+Enter for new line)"
                 rows="2"
                 value={content()}
@@ -221,14 +221,14 @@ export const MessageComposer = (props: MessageComposerProps) => {
 
               {/* Autocomplete dropdown (basic implementation) */}
               <Show when={autocompleteState().isVisible}>
-                <div class="absolute bottom-full left-0 mb-1 max-h-48 w-full overflow-auto rounded border border-gray-300 bg-white shadow-lg">
+                <div class="absolute bottom-full left-0 mb-1 max-h-48 w-full overflow-auto rounded border border-gray-700 bg-[#0d1117] shadow-lg">
                   <For each={autocompleteState().suggestions}>
                     {(suggestion, index) => (
                       <div
                         class={`cursor-pointer px-3 py-1 text-sm ${
                           index() === autocompleteState().selectedIndex
-                            ? 'bg-blue-500 text-white'
-                            : 'hover:bg-gray-100'
+                            ? 'bg-cyan-500 text-white'
+                            : 'hover:bg-gray-800'
                         }`}
                         onClick={() => {
                           vm.selectAutocompleteSuggestion(index());

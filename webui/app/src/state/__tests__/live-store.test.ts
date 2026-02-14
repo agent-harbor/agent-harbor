@@ -47,7 +47,7 @@ describe('LiveStore', () => {
           status: 'running',
           createdAt: '2024-01-01T00:00:00Z',
           recent_events: [],
-        } as Session,
+        } as unknown as Session,
       ];
 
       const drafts: DraftTask[] = [
@@ -82,19 +82,19 @@ describe('LiveStore', () => {
           status: 'completed',
           createdAt: '2024-01-01T00:00:00Z',
           recent_events: [],
-        } as Session,
+        } as unknown as Session,
         {
           id: 'session-2',
           status: 'running',
           createdAt: '2024-01-03T00:00:00Z',
           recent_events: [],
-        } as Session,
+        } as unknown as Session,
         {
           id: 'session-3',
           status: 'completed',
           createdAt: '2024-01-02T00:00:00Z',
           recent_events: [],
-        } as Session,
+        } as unknown as Session,
       ];
 
       store.initialize({ sessions });
@@ -119,7 +119,7 @@ describe('LiveStore', () => {
           status: 'running',
           createdAt: '2024-01-01T00:00:00Z',
           recent_events: [],
-        } as Session,
+        } as unknown as Session,
       ];
 
       const inactiveSessions: Session[] = [
@@ -128,7 +128,7 @@ describe('LiveStore', () => {
           status: 'completed',
           createdAt: '2024-01-01T00:00:00Z',
           recent_events: [],
-        } as Session,
+        } as unknown as Session,
       ];
 
       store.initialize({ sessions: [...activeSessions, ...inactiveSessions] });
@@ -157,7 +157,7 @@ describe('LiveStore', () => {
         status: 'running',
         createdAt: '2024-01-01T00:00:00Z',
         recent_events: [],
-      } as Session;
+      } as unknown as Session;
 
       store.initialize({ sessions: [session] });
 
@@ -195,7 +195,7 @@ describe('LiveStore', () => {
         status: 'running',
         createdAt: '2024-01-01T00:00:00Z',
         recent_events: [],
-      } as Session;
+      } as unknown as Session;
 
       store.initialize({ sessions: [session] });
 
@@ -229,7 +229,7 @@ describe('LiveStore', () => {
         status: 'running',
         createdAt: '2024-01-01T00:00:00Z',
         recent_events: [],
-      } as Session;
+      } as unknown as Session;
 
       store.initialize({ sessions: [session] });
       const unsubscribe = store.subscribeSessionLive('session-1');
@@ -273,7 +273,7 @@ describe('LiveStore', () => {
         status: 'running',
         createdAt: '2024-01-01T00:00:00Z',
         recent_events: [],
-      } as Session;
+      } as unknown as Session;
 
       store.initialize({ sessions: [session] });
       const unsubscribe = store.subscribeSessionLive('session-1');
@@ -310,7 +310,7 @@ describe('LiveStore', () => {
         status: 'running',
         createdAt: '2024-01-01T00:00:00Z',
         recent_events: [],
-      } as Session;
+      } as unknown as Session;
 
       store.initialize({ sessions: [session] });
       const unsubscribe = store.subscribeSessionLive('session-1');
@@ -343,7 +343,7 @@ describe('LiveStore', () => {
         status: 'running',
         createdAt: '2024-01-01T00:00:00Z',
         recent_events: [],
-      } as Session;
+      } as unknown as Session;
 
       store.initialize({ sessions: [session] });
       const unsubscribe = store.subscribeSessionLive('session-1');

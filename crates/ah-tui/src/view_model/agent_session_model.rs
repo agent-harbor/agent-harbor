@@ -90,10 +90,25 @@ pub struct AgentSessionViewModel {
     search_query: Option<String>,
     search_matches: Vec<usize>,
     search_cursor: Option<usize>,
+    /// Whether search mode is active (search overlay is visible).
+    /// When active, the footer is replaced with the search input box.
+    search_active: bool,
+    /// Scroll position saved when entering search mode.
+    /// Used to restore the original position when search is cancelled with Esc.
+    pre_search_scroll: Option<usize>,
+    /// Selection position saved when entering search mode.
+    /// Used to restore the original selection when search is cancelled with Esc.
+    pre_search_selected: Option<usize>,
     output_modal: Option<OutputModal>,
     /// Whether to show the task entry card. When false (non-interactive mode),
     /// the task entry is hidden and only agent activity rows are displayed.
     show_task_entry: bool,
+    /// Whether the hero card is "docked" at the bottom of the viewport.
+    ///
+    /// When the user scrolls up and the hero card goes out of view, it becomes
+    /// "docked" and is rendered in a fixed position immediately above the
+    /// Instructions Card. The user can "undock" to return to normal view.
+    is_hero_docked: bool,
 }
 
 /// Mouse actions produced by hit testing in the Agent Activity view.
@@ -156,8 +171,12 @@ impl AgentSessionViewModel {
             search_query: None,
             search_matches: Vec::new(),
             search_cursor: None,
+            search_active: false,
+            pre_search_scroll: None,
+            pre_search_selected: None,
             output_modal: None,
             show_task_entry: true, // Default to showing task entry
+            is_hero_docked: false, // Hero card starts undocked
         }
     }
 
@@ -173,6 +192,24 @@ impl AgentSessionViewModel {
     /// Returns whether the task entry card should be shown.
     pub fn show_task_entry(&self) -> bool {
         self.show_task_entry
+    }
+
+    /// Returns whether the hero card is docked at the bottom of the viewport.
+    ///
+    /// When the hero card is docked, it appears in a fixed position above the
+    /// Instructions Card, allowing the user to see other cards while the
+    /// currently running command remains visible.
+    pub fn is_hero_docked(&self) -> bool {
+        self.is_hero_docked
+    }
+
+    /// Sets the hero card docking state.
+    ///
+    /// Call this when:
+    /// - User scrolls up and hero would go out of view: set to true (dock)
+    /// - User activates "undock" action or scrolls to end: set to false (undock)
+    pub fn set_hero_docked(&mut self, docked: bool) {
+        self.is_hero_docked = docked;
     }
 
     /// Append a new activity row, respecting auto-follow state.
@@ -210,6 +247,10 @@ impl AgentSessionViewModel {
 
     pub fn scroll_up(&mut self, delta: usize) {
         self.scroll = self.scroll.saturating_sub(delta);
+        // Dock the hero card when scrolling up and it goes out of view.
+        // The hero card is always the last activity row, so when scroll moves
+        // such that it's no longer visible in the viewport, dock it.
+        self.update_hero_dock_state();
     }
 
     pub fn scroll_down(&mut self, delta: usize) {
@@ -219,11 +260,37 @@ impl AgentSessionViewModel {
         if self.scroll == max_scroll {
             self.auto_follow = true;
         }
+        // Update dock state when scrolling down
+        self.update_hero_dock_state();
     }
 
     pub fn scroll_to_end(&mut self) {
         self.scroll = self.activity.len().saturating_sub(self.viewport_rows);
         self.auto_follow = true;
+        // Undock hero when at end of document
+        self.is_hero_docked = false;
+    }
+
+    /// Update the hero card docking state based on current scroll position.
+    ///
+    /// The hero card (last activity row) should be docked when:
+    /// 1. There is at least one activity row
+    /// 2. The hero card is not visible in the current viewport
+    /// 3. Auto-follow is disabled (user has scrolled away)
+    fn update_hero_dock_state(&mut self) {
+        if self.activity.is_empty() {
+            self.is_hero_docked = false;
+            return;
+        }
+
+        let hero_idx = self.activity.len().saturating_sub(1);
+        let viewport_end = self.scroll + self.viewport_rows;
+
+        // Hero is out of view if its index is beyond the viewport
+        let hero_out_of_view = hero_idx >= viewport_end;
+
+        // Dock the hero when it's out of view and auto-follow is off
+        self.is_hero_docked = hero_out_of_view && !self.auto_follow;
     }
 
     /// Clamp the scroll offset so it never exceeds the maximum valid position.
@@ -318,6 +385,48 @@ impl AgentSessionViewModel {
         self.fork_index
     }
 
+    /// Returns the fork point index (alias for fork_index for API consistency).
+    ///
+    /// This is an alias for `fork_index()` that matches the spec naming convention.
+    pub fn fork_point_index(&self) -> Option<usize> {
+        self.fork_index
+    }
+
+    /// Set the fork point index (alias for set_fork_index for API consistency).
+    ///
+    /// This is an alias for `set_fork_index()` that matches the spec naming convention.
+    pub fn set_fork_point(&mut self, index: Option<usize>) {
+        self.set_fork_index(index);
+    }
+
+    /// Check if an event at the given index should be rendered dimmed.
+    ///
+    /// An event is dimmed in two scenarios:
+    /// 1. **Fork-point dimming**: When a fork_index is set, events at index >= fork_index are dimmed
+    /// 2. **Scroll-up dimming**: When auto_follow is false (user scrolled up), all timeline events are dimmed
+    ///
+    /// This method provides a single source of truth for dimming logic, used by both
+    /// the view layer for rendering and tests for verification.
+    ///
+    /// # Arguments
+    ///
+    /// * `index` - The index of the event in the activity list
+    ///
+    /// # Returns
+    ///
+    /// `true` if the event should be rendered with dim colors (dim_text, dim_border)
+    pub fn is_event_dimmed(&self, index: usize) -> bool {
+        // Dimmed if user has scrolled up (not auto-following)
+        if !self.auto_follow {
+            return true;
+        }
+        // Dimmed if event is at or below the fork point
+        if let Some(fork) = self.fork_index {
+            return index >= fork;
+        }
+        false
+    }
+
     pub fn show_fork_tooltip(&self) -> bool {
         self.show_fork_tooltip
     }
@@ -339,13 +448,157 @@ impl AgentSessionViewModel {
     }
 
     pub fn set_search_query<S: Into<String>>(&mut self, query: S) {
-        self.search_query = Some(query.into());
-        self.search_matches.clear();
-        self.search_cursor = None;
+        let query_str = query.into();
+        self.search_query = if query_str.is_empty() {
+            None
+        } else {
+            Some(query_str)
+        };
+        // Recompute matches when query changes
+        self.search_matches = self.compute_matches();
+        // Reset cursor to first match if there are any
+        self.search_cursor = if self.search_matches.is_empty() {
+            None
+        } else {
+            Some(0)
+        };
+        // Navigate to first match if found
+        if let Some(cursor) = self.search_cursor {
+            if let Some(&idx) = self.search_matches.get(cursor) {
+                self.selected = Some(idx);
+                self.scroll = idx.saturating_sub(self.viewport_rows / 2);
+                self.auto_follow = false;
+            }
+        }
+    }
+
+    /// Returns the current search query, if any.
+    pub fn search_query(&self) -> Option<&str> {
+        self.search_query.as_deref()
     }
 
     pub fn search_matches(&self) -> &[usize] {
         &self.search_matches
+    }
+
+    /// Returns the current search cursor position (index into search_matches).
+    pub fn search_cursor(&self) -> Option<usize> {
+        self.search_cursor
+    }
+
+    /// Returns whether search mode is active.
+    ///
+    /// When search is active, the footer is replaced with a search input box
+    /// showing the current query and match navigation hints.
+    pub fn search_active(&self) -> bool {
+        self.search_active
+    }
+
+    /// Activates search mode, saving the current scroll and selection position.
+    ///
+    /// Per the PRD (lines 317-324):
+    /// - Temporarily replaces the status bar (footer) content with the search input box
+    /// - When cancelled with Esc, restores the original viewport position
+    pub fn enter_search_mode(&mut self) {
+        if self.search_active {
+            return; // Already in search mode
+        }
+        self.search_active = true;
+        self.pre_search_scroll = Some(self.scroll);
+        self.pre_search_selected = self.selected;
+        // Initialize with empty query
+        self.search_query = None;
+        self.search_matches.clear();
+        self.search_cursor = None;
+    }
+
+    /// Exits search mode and restores the original scroll/selection position.
+    ///
+    /// Called when the user presses Esc (dismiss-overlay) during search.
+    /// Per the PRD: "exits incremental search mode and returns to viewport
+    /// position before starting the search."
+    pub fn cancel_search_mode(&mut self) {
+        if !self.search_active {
+            return;
+        }
+        self.search_active = false;
+        // Restore scroll position
+        if let Some(scroll) = self.pre_search_scroll.take() {
+            self.scroll = scroll;
+        }
+        // Restore selection
+        self.selected = self.pre_search_selected.take();
+        // Clear search state
+        self.search_query = None;
+        self.search_matches.clear();
+        self.search_cursor = None;
+    }
+
+    /// Exits search mode and keeps the current selection.
+    ///
+    /// Called when the user presses Enter (activate-current-item) during search.
+    /// Per the PRD: "selects the current match and exits incremental search mode.
+    /// The viewport stays at the selected match."
+    pub fn confirm_search_mode(&mut self) {
+        if !self.search_active {
+            return;
+        }
+        self.search_active = false;
+        // Don't restore position - keep the current selection and scroll
+        self.pre_search_scroll = None;
+        self.pre_search_selected = None;
+        // Clear search state but keep selection
+        self.search_query = None;
+        self.search_matches.clear();
+        self.search_cursor = None;
+    }
+
+    /// Appends a character to the search query.
+    /// Used when typing in search mode.
+    pub fn append_search_char(&mut self, ch: char) {
+        let new_query = match &self.search_query {
+            Some(q) => format!("{}{}", q, ch),
+            None => ch.to_string(),
+        };
+        self.set_search_query(new_query);
+    }
+
+    /// Removes the last character from the search query (backspace).
+    pub fn backspace_search(&mut self) {
+        if let Some(ref q) = self.search_query {
+            let mut chars: Vec<char> = q.chars().collect();
+            chars.pop();
+            if chars.is_empty() {
+                self.search_query = None;
+                self.search_matches.clear();
+                self.search_cursor = None;
+            } else {
+                let new_query: String = chars.into_iter().collect();
+                self.set_search_query(new_query);
+            }
+        }
+    }
+
+    /// Returns whether the given activity index is a search match.
+    ///
+    /// Used by the view layer to determine if a card should be highlighted.
+    pub fn is_search_match(&self, index: usize) -> bool {
+        self.search_active && self.search_matches.contains(&index)
+    }
+
+    /// Returns whether the given activity index is the current (focused) search match.
+    ///
+    /// The current match gets a brighter highlight to distinguish it from other matches.
+    pub fn is_current_search_match(&self, index: usize) -> bool {
+        if !self.search_active {
+            return false;
+        }
+        if let Some(cursor) = self.search_cursor {
+            if let Some(&match_idx) = self.search_matches.get(cursor) {
+                return match_idx == index;
+            }
+        }
+        false
     }
 
     pub fn output_modal(&self) -> Option<&OutputModal> {
@@ -448,6 +701,8 @@ impl AgentSessionViewModel {
             self.clamp_scroll();
         }
         self.auto_follow = false;
+        // Update docking state when selection changes scroll position
+        self.update_hero_dock_state();
     }
 
     /// Move selection down by delta positions.
@@ -487,6 +742,8 @@ impl AgentSessionViewModel {
         if new == max_idx {
             self.auto_follow = true;
         }
+        // Update docking state when selection changes scroll position
+        self.update_hero_dock_state();
     }
 
     /// Move fork index by delta positions.
@@ -535,6 +792,28 @@ impl AgentSessionViewModel {
         key: ratatui::crossterm::event::KeyEvent,
     ) -> Option<AgentSessionMsg> {
         use ratatui::crossterm::event::KeyCode;
+
+        // Handle search mode character input first
+        // When search is active, typing adds characters to the search query
+        // Exception: '/' and '?' are used for forward/backward navigation
+        if self.search_active {
+            match key.code {
+                KeyCode::Char('/') | KeyCode::Char('?') => {
+                    // Fall through to normal key handling for search navigation
+                }
+                KeyCode::Char(ch) => {
+                    self.append_search_char(ch);
+                    return Some(AgentSessionMsg::RedrawRequested);
+                }
+                KeyCode::Backspace => {
+                    self.backspace_search();
+                    return Some(AgentSessionMsg::RedrawRequested);
+                }
+                _ => {
+                    // Fall through to normal key handling for special keys
+                }
+            }
+        }
 
         // Resolve via minor modes
         if let Some(operation) = self.resolve_operation(key) {
@@ -675,35 +954,53 @@ impl AgentSessionViewModel {
                 self.move_fork_index(-1);
                 Some(AgentSessionMsg::RedrawRequested)
             }
-            KeyboardOperation::ActivateCurrentItem => match self.focus {
-                FocusArea::Control(focus) => self.build_control_activation(focus),
-                FocusArea::Timeline => {
-                    self.focus = FocusArea::Control(ControlFocus::Copy);
-                    Some(AgentSessionMsg::RedrawRequested)
+            KeyboardOperation::ActivateCurrentItem => {
+                // When search is active, Enter confirms the search and keeps the selection
+                if self.search_active {
+                    self.confirm_search_mode();
+                    return Some(AgentSessionMsg::RedrawRequested);
                 }
-                FocusArea::Instructions => Some(AgentSessionMsg::TaskEntry(
-                    KeyboardOperation::ActivateCurrentItem,
-                )),
-            },
+                match self.focus {
+                    FocusArea::Control(focus) => self.build_control_activation(focus),
+                    FocusArea::Timeline => {
+                        self.focus = FocusArea::Control(ControlFocus::Copy);
+                        Some(AgentSessionMsg::RedrawRequested)
+                    }
+                    FocusArea::Instructions => Some(AgentSessionMsg::TaskEntry(
+                        KeyboardOperation::ActivateCurrentItem,
+                    )),
+                }
+            }
             KeyboardOperation::DismissOverlay => {
                 if self.output_modal.is_some() {
                     self.close_modal();
                     return Some(AgentSessionMsg::RedrawRequested);
                 }
-                if self.search_query.is_some() {
-                    self.search_query = None;
-                    self.search_matches.clear();
-                    self.search_cursor = None;
+                // When search is active, Esc cancels and restores original position
+                if self.search_active {
+                    self.cancel_search_mode();
                     return Some(AgentSessionMsg::RedrawRequested);
                 }
                 Some(AgentSessionMsg::QuitRequested)
             }
             KeyboardOperation::IncrementalSearchForward => {
-                self.activate_search(SearchDirection::Forward);
+                // If already in search mode, navigate to next match
+                if self.search_active {
+                    self.advance_search(SearchDirection::Forward);
+                } else {
+                    // Enter search mode
+                    self.enter_search_mode();
+                }
                 Some(AgentSessionMsg::RedrawRequested)
             }
             KeyboardOperation::IncrementalSearchBackward => {
-                self.activate_search(SearchDirection::Backward);
+                // If already in search mode, navigate to previous match
+                if self.search_active {
+                    self.advance_search(SearchDirection::Backward);
+                } else {
+                    // Enter search mode
+                    self.enter_search_mode();
+                }
                 Some(AgentSessionMsg::RedrawRequested)
             }
             KeyboardOperation::FindNext => {
@@ -749,6 +1046,14 @@ impl AgentSessionViewModel {
             AgentActivityRow::UserInput {
                 author, content, ..
             } => format!("{author}: {content}"),
+            AgentActivityRow::Plan {
+                entries, is_update, ..
+            } => {
+                let status_text = if *is_update { "Plan updated" } else { "Plan" };
+                let entries_summary: String =
+                    entries.iter().map(|e| e.content.as_str()).collect::<Vec<_>>().join(", ");
+                format!("{status_text}: {entries_summary}")
+            }
         }
     }
 
@@ -769,25 +1074,6 @@ impl AgentSessionViewModel {
                 }
             })
             .collect()
-    }
-
-    fn activate_search(&mut self, direction: SearchDirection) {
-        self.search_matches = self.compute_matches();
-        if self.search_matches.is_empty() {
-            self.search_cursor = None;
-            return;
-        }
-
-        let start_idx = match direction {
-            SearchDirection::Forward => 0,
-            SearchDirection::Backward => self.search_matches.len().saturating_sub(1),
-        };
-        self.search_cursor = Some(start_idx);
-        let idx = self.search_matches[start_idx];
-        self.selected = Some(idx);
-        self.scroll = idx.saturating_sub(self.viewport_rows / 2);
-        self.clamp_scroll();
-        self.auto_follow = false;
     }
 
     fn advance_search(&mut self, direction: SearchDirection) {

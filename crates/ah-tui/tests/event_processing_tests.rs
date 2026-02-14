@@ -93,6 +93,7 @@ mod event_processing_tests {
             timestamp: "2024-01-01T12:00:00Z".to_string(),
             activity: vec![],
             delivery_status: vec![],
+            working_dir: None,
         };
 
         use ah_tui::view_model::{
@@ -138,6 +139,7 @@ mod event_processing_tests {
             stopped_at: None,
             estimated_input_tokens: 0,
             estimated_output_tokens: 0,
+            token_usage: ah_tui::view_model::token_usage::TokenUsageVM::default(),
             collapsed_winner_session_id: None,
             last_tool_use_event: None,
         };
@@ -253,7 +255,7 @@ mod event_processing_tests {
                     last_line,
                     completed,
                     status,
-                    pipeline: _,
+                    ..
                 } => {
                     assert_eq!(tool_name, "run_terminal_cmd");
                     assert_eq!(tool_execution_id, "tool_exec_123");
@@ -307,7 +309,7 @@ mod event_processing_tests {
                     last_line,
                     completed,
                     status,
-                    pipeline: _,
+                    ..
                 } => {
                     assert_eq!(tool_name, "run_terminal_cmd");
                     assert_eq!(tool_execution_id, "tool_exec_123");
@@ -370,7 +372,7 @@ mod event_processing_tests {
                     last_line,
                     completed,
                     status,
-                    pipeline: _,
+                    ..
                 } => {
                     assert_eq!(tool_name, "run_terminal_cmd");
                     assert_eq!(tool_execution_id, "tool_exec_123");

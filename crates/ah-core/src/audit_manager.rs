@@ -49,7 +49,7 @@
 
 use ah_local_db::{
     AuditEventFilter, AuditEventRecord, AuditEventStats, AuditEventStore, AuditEventType,
-    CreateAuditEventParams, Database, FsOperation,
+    CreateAuditEventParams, Database, FsOperation, TenantContext,
 };
 use sandbox_proto::AuditEntry;
 use std::sync::Arc;
@@ -340,20 +340,13 @@ impl AuditManager {
 
         let events_to_flush: Vec<_> = std::mem::take(batch);
 
-        // Use blocking task for database access
-        let db = self.db.clone();
-        let result = tokio::task::spawn_blocking(move || {
-            let conn = db.connection().lock().map_err(|e| {
-                crate::Error::generic(format!("Failed to acquire database lock: {}", e))
-            })?;
-
-            let store = AuditEventStore::new(&conn);
-            store
-                .create_batch(&events_to_flush)
-                .map_err(|e| crate::Error::generic(format!("Failed to insert audit events: {}", e)))
-        })
-        .await
-        .map_err(|e| crate::Error::generic(format!("Task join error: {}", e)))??;
+        // Use the async database API directly
+        let tenant = TenantContext::default();
+        let store = AuditEventStore::new(self.db.pool(), &tenant);
+        let result = store
+            .create_batch(&events_to_flush)
+            .await
+            .map_err(|e| crate::Error::generic(format!("Failed to insert audit events: {}", e)))?;
 
         debug!(count = result, "Flushed audit events to database");
         Ok(())
@@ -374,64 +367,56 @@ impl AuditQuery {
     }
 
     /// List audit events with optional filtering.
-    pub fn list(&self, filter: &AuditEventFilter) -> crate::Result<Vec<AuditEventRecord>> {
-        let conn = self.db.connection().lock().map_err(|e| {
-            crate::Error::generic(format!("Failed to acquire database lock: {}", e))
-        })?;
-
-        let store = AuditEventStore::new(&conn);
+    pub async fn list(&self, filter: &AuditEventFilter) -> crate::Result<Vec<AuditEventRecord>> {
+        let tenant = TenantContext::default();
+        let store = AuditEventStore::new(self.db.pool(), &tenant);
         store
             .list(filter)
+            .await
             .map_err(|e| crate::Error::generic(format!("Failed to list audit events: {}", e)))
     }
 
     /// List audit events for a specific session.
-    pub fn list_by_session(&self, session_id: &str) -> crate::Result<Vec<AuditEventRecord>> {
-        let conn = self.db.connection().lock().map_err(|e| {
-            crate::Error::generic(format!("Failed to acquire database lock: {}", e))
-        })?;
-
-        let store = AuditEventStore::new(&conn);
-        store.list_by_session(session_id).map_err(|e| {
+    pub async fn list_by_session(&self, session_id: &str) -> crate::Result<Vec<AuditEventRecord>> {
+        let tenant = TenantContext::default();
+        let store = AuditEventStore::new(self.db.pool(), &tenant);
+        store.list_by_session(session_id).await.map_err(|e| {
             crate::Error::generic(format!("Failed to list session audit events: {}", e))
         })
     }
 
     /// Get statistics for a session's audit events.
-    pub fn stats_by_session(&self, session_id: &str) -> crate::Result<AuditEventStats> {
-        let conn = self.db.connection().lock().map_err(|e| {
-            crate::Error::generic(format!("Failed to acquire database lock: {}", e))
-        })?;
-
-        let store = AuditEventStore::new(&conn);
+    pub async fn stats_by_session(&self, session_id: &str) -> crate::Result<AuditEventStats> {
+        let tenant = TenantContext::default();
+        let store = AuditEventStore::new(self.db.pool(), &tenant);
         store
             .stats_by_session(session_id)
+            .await
             .map_err(|e| crate::Error::generic(format!("Failed to get audit stats: {}", e)))
     }
 
     /// Get global audit statistics.
-    pub fn stats(&self) -> crate::Result<AuditEventStats> {
-        let conn = self.db.connection().lock().map_err(|e| {
-            crate::Error::generic(format!("Failed to acquire database lock: {}", e))
-        })?;
-
-        let store = AuditEventStore::new(&conn);
+    pub async fn stats(&self) -> crate::Result<AuditEventStats> {
+        let tenant = TenantContext::default();
+        let store = AuditEventStore::new(self.db.pool(), &tenant);
         store
             .stats()
+            .await
             .map_err(|e| crate::Error::generic(format!("Failed to get global audit stats: {}", e)))
     }
 
     /// List denied events (useful for security analysis).
-    pub fn list_denied(&self, limit: Option<i64>) -> crate::Result<Vec<AuditEventRecord>> {
+    pub async fn list_denied(&self, limit: Option<i64>) -> crate::Result<Vec<AuditEventRecord>> {
         self.list(&AuditEventFilter {
             denied_only: true,
             limit,
             ..Default::default()
         })
+        .await
     }
 
     /// List events for a specific path prefix.
-    pub fn list_by_path_prefix(
+    pub async fn list_by_path_prefix(
         &self,
         path_prefix: &str,
         limit: Option<i64>,
@@ -441,19 +426,18 @@ impl AuditQuery {
             limit,
             ..Default::default()
         })
+        .await
     }
 
     /// Delete audit events older than a given timestamp.
     ///
     /// This is useful for implementing retention policies.
-    pub fn delete_older_than(&self, timestamp: i64) -> crate::Result<usize> {
-        let conn = self.db.connection().lock().map_err(|e| {
-            crate::Error::generic(format!("Failed to acquire database lock: {}", e))
-        })?;
-
-        let store = AuditEventStore::new(&conn);
+    pub async fn delete_older_than(&self, timestamp: i64) -> crate::Result<usize> {
+        let tenant = TenantContext::default();
+        let store = AuditEventStore::new(self.db.pool(), &tenant);
         store
             .delete_older_than(timestamp)
+            .await
             .map_err(|e| crate::Error::generic(format!("Failed to delete old audit events: {}", e)))
     }
 }
@@ -464,8 +448,8 @@ mod tests {
     use sandbox_proto::AuditEntry;
     use serde_json::json;
 
-    fn setup_test_db() -> Database {
-        Database::open_in_memory().expect("Failed to create in-memory database")
+    async fn setup_test_db() -> Database {
+        Database::open_in_memory().await.expect("Failed to create in-memory database")
     }
 
     #[test]
@@ -496,9 +480,9 @@ mod tests {
         assert!(!config.enable_streaming);
     }
 
-    #[test]
-    fn test_convert_audit_entry_fs_access() {
-        let db = setup_test_db();
+    #[tokio::test]
+    async fn test_convert_audit_entry_fs_access() {
+        let db = setup_test_db().await;
         let config = AuditManagerConfig::for_session("session-1");
         let manager = AuditManager::new(db, config);
 
@@ -526,9 +510,9 @@ mod tests {
         assert_eq!(params.reason, Some("Blacklisted path".to_string()));
     }
 
-    #[test]
-    fn test_convert_audit_entry_allowed() {
-        let db = setup_test_db();
+    #[tokio::test]
+    async fn test_convert_audit_entry_allowed() {
+        let db = setup_test_db().await;
         let config = AuditManagerConfig::for_session("session-2");
         let manager = AuditManager::new(db, config);
 
@@ -550,9 +534,9 @@ mod tests {
         assert_eq!(params.operation, FsOperation::Write);
     }
 
-    #[test]
-    fn test_convert_audit_entry_unknown_event_type() {
-        let db = setup_test_db();
+    #[tokio::test]
+    async fn test_convert_audit_entry_unknown_event_type() {
+        let db = setup_test_db().await;
         let config = AuditManagerConfig::default();
         let manager = AuditManager::new(db, config);
 
@@ -579,9 +563,9 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_convert_audit_entry_missing_fields() {
-        let db = setup_test_db();
+    #[tokio::test]
+    async fn test_convert_audit_entry_missing_fields() {
+        let db = setup_test_db().await;
         let config = AuditManagerConfig::default();
         let manager = AuditManager::new(db, config);
 
@@ -600,9 +584,9 @@ mod tests {
         assert!(params.reason.is_none());
     }
 
-    #[test]
-    fn test_audit_manager_subscribe() {
-        let db = setup_test_db();
+    #[tokio::test]
+    async fn test_audit_manager_subscribe() {
+        let db = setup_test_db().await;
         let config = AuditManagerConfig::default();
         let manager = AuditManager::new(db, config);
 
@@ -611,9 +595,9 @@ mod tests {
         assert!(receiver.is_some());
     }
 
-    #[test]
-    fn test_audit_manager_subscribe_disabled() {
-        let db = setup_test_db();
+    #[tokio::test]
+    async fn test_audit_manager_subscribe_disabled() {
+        let db = setup_test_db().await;
         let config = AuditManagerConfig::default().with_streaming(false);
         let manager = AuditManager::new(db, config);
 
@@ -624,7 +608,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_audit_manager_run_and_flush() {
-        let db = setup_test_db();
+        let db = setup_test_db().await;
         let config = AuditManagerConfig::for_session("test-session")
             .with_batch_size(2) // Small batch for testing
             .with_flush_interval_ms(100);
@@ -672,18 +656,18 @@ mod tests {
 
         // Verify events were persisted
         let query = AuditQuery::new(db);
-        let events = query.list_by_session("test-session").unwrap();
+        let events = query.list_by_session("test-session").await.unwrap();
         assert_eq!(events.len(), 2);
     }
 
-    #[test]
-    fn test_audit_query_list_denied() {
-        let db = setup_test_db();
+    #[tokio::test]
+    async fn test_audit_query_list_denied() {
+        let db = setup_test_db().await;
 
         // Insert some test events directly
         {
-            let conn = db.connection().lock().unwrap();
-            let store = AuditEventStore::new(&conn);
+            let tenant_ctx = TenantContext::default();
+            let store = AuditEventStore::new(db.pool(), &tenant_ctx);
 
             store
                 .create(&CreateAuditEventParams {
@@ -697,6 +681,7 @@ mod tests {
                     reason: None,
                     details: None,
                 })
+                .await
                 .unwrap();
 
             store
@@ -711,25 +696,26 @@ mod tests {
                     reason: Some("Blacklisted".to_string()),
                     details: None,
                 })
+                .await
                 .unwrap();
         }
 
         let query = AuditQuery::new(db);
-        let denied = query.list_denied(None).unwrap();
+        let denied = query.list_denied(None).await.unwrap();
 
         assert_eq!(denied.len(), 1);
         assert_eq!(denied[0].path, "/denied/file");
         assert!(!denied[0].allowed);
     }
 
-    #[test]
-    fn test_audit_query_stats() {
-        let db = setup_test_db();
+    #[tokio::test]
+    async fn test_audit_query_stats() {
+        let db = setup_test_db().await;
 
         // Insert test events
         {
-            let conn = db.connection().lock().unwrap();
-            let store = AuditEventStore::new(&conn);
+            let tenant_ctx = TenantContext::default();
+            let store = AuditEventStore::new(db.pool(), &tenant_ctx);
 
             for i in 0..5 {
                 store
@@ -748,12 +734,13 @@ mod tests {
                         },
                         details: None,
                     })
+                    .await
                     .unwrap();
             }
         }
 
         let query = AuditQuery::new(db);
-        let stats = query.stats_by_session("session-1").unwrap();
+        let stats = query.stats_by_session("session-1").await.unwrap();
 
         assert_eq!(stats.total_events, 5);
         assert_eq!(stats.allowed_events, 3);

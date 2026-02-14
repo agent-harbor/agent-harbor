@@ -725,6 +725,7 @@ impl AgentFsCommands {
                     net_isolation: true,             // Enable network isolation
                     allow_internet: false,           // No internet by default
                     agentfs_overlay: None,           // Branch path is already the AgentFS mount
+                    allow_containers: false,         // Container workloads disabled by default
                 };
 
                 // Create and execute the sandbox

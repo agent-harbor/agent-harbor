@@ -313,6 +313,7 @@ mod tests {
             timestamp: "2026-01-07T12:00:00Z".to_string(),
             activity: vec![],
             delivery_status: vec![],
+            working_dir: None,
         };
 
         let metadata = TaskMetadataViewModel {
@@ -349,6 +350,7 @@ mod tests {
             estimated_output_tokens: 0,
             collapsed_winner_session_id: None,
             last_tool_use_event: None,
+            token_usage: Default::default(),
         };
 
         vm.task_cards = vec![Arc::new(Mutex::new(task_vm))];

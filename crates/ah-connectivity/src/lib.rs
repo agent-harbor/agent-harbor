@@ -6,6 +6,15 @@
 //! it sequences transport methods (direct → connect → relay), records
 //! RTTs from the SSH bridge, and emits structured path events that
 //! downstream components (REST/TUI) can consume.
+//!
+//! # M5: Tenant Context in QUIC Control Connections
+//!
+//! This module implements tenant context propagation over QUIC control
+//! connections for executor<->access point communication. All control
+//! messages include an `AuthzContext` that binds the executor to a specific
+//! tenant, preventing cross-tenant task assignment and data leakage.
+
+pub mod control_messages;
 
 use ah_domain_types::TransportMethod;
 use ah_logging::CliLoggingArgs;
@@ -506,12 +515,19 @@ impl SshBridge for RealQuicBridge {
             probe_timeout: self.connect_timeout,
             relay,
             tunnel_authority: format!("{}:{}", target.host, target.port),
+            tenant_id: None, // TODO: Extract from connection metadata or parameters
         }))
     }
 }
 
 /// QUIC session wrapping a `quinn::Connection` and implementing probe-based RTT
 /// measurement used by the path selector.
+///
+/// # M5: Tenant Context
+///
+/// Each session can optionally carry a tenant_id that will be validated on
+/// every control message exchange. This ensures that executors can only
+/// communicate with the access point for their assigned tenant.
 pub struct QuicSession {
     connection: quinn::Connection,
     runtime: Handle,
@@ -519,6 +535,123 @@ pub struct QuicSession {
     probe_timeout: Duration,
     relay: Option<String>,
     tunnel_authority: String,
+    /// Optional tenant_id for this session.
+    ///
+    /// When set, this is validated against control messages to prevent
+    /// cross-tenant communication. See M5 milestone in Multi-Tenant-Access-Point.status.org
+    pub tenant_id: Option<String>,
+}
+
+impl QuicSession {
+    /// Set the tenant_id for this session.
+    ///
+    /// This should be called immediately after session creation with the
+    /// tenant_id extracted from the enrollment token or SPIFFE certificate.
+    ///
+    /// # Security
+    ///
+    /// The tenant_id MUST come from a validated source. Once set, it cannot
+    /// be changed for the lifetime of the session.
+    pub fn with_tenant_id(mut self, tenant_id: impl Into<String>) -> Self {
+        self.tenant_id = Some(tenant_id.into());
+        self
+    }
+
+    /// Get the tenant_id for this session, if set.
+    pub fn tenant_id(&self) -> Option<&str> {
+        self.tenant_id.as_deref()
+    }
+
+    /// Validate that a control message matches this session's tenant.
+    ///
+    /// # Security
+    ///
+    /// This MUST be called on every received control message to prevent
+    /// tenant spoofing. Returns an error if:
+    /// - The session has no tenant_id set
+    /// - The message's tenant_id doesn't match the session's tenant_id
+    pub fn validate_control_message(
+        &self,
+        message: &control_messages::ControlMessage,
+    ) -> Result<(), control_messages::TenantValidationError> {
+        let session_tenant = self
+            .tenant_id
+            .as_ref()
+            .ok_or(control_messages::TenantValidationError::Missing)?;
+
+        message.validate_tenant(session_tenant)
+    }
+
+    /// Send a control message over a new QUIC stream.
+    ///
+    /// Opens a fresh bidirectional stream and sends the control message
+    /// serialized as JSON. This is used for Hello, Heartbeat, and Goodbye
+    /// messages.
+    ///
+    /// # Security
+    ///
+    /// Before calling this, ensure the message's tenant_id matches the
+    /// session's tenant_id by calling validate_control_message.
+    pub async fn send_control_message(
+        &self,
+        message: &control_messages::ControlMessage,
+    ) -> Result<(), SshError> {
+        let json = serde_json::to_vec(message)
+            .map_err(|e| SshError::new(SshErrorKind::Protocol, format!("serialize: {e}")))?;
+
+        let (mut send, _recv) = self
+            .connection
+            .open_bi()
+            .await
+            .map_err(|e| SshError::new(SshErrorKind::Disconnected, format!("open_bi: {e}")))?;
+
+        send.write_all(&json)
+            .await
+            .map_err(|e| SshError::new(SshErrorKind::Disconnected, format!("send: {e}")))?;
+
+        send.finish()
+            .map_err(|e| SshError::new(SshErrorKind::Disconnected, format!("finish: {e}")))?;
+
+        Ok(())
+    }
+
+    /// Receive a control message from a QUIC stream.
+    ///
+    /// Reads JSON from the provided stream and deserializes it as a control
+    /// message. The caller is responsible for validating the message's
+    /// tenant_id using validate_control_message.
+    pub async fn receive_control_message(
+        recv: &mut quinn::RecvStream,
+    ) -> Result<control_messages::ControlMessage, SshError> {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+
+        loop {
+            let n = recv
+                .read(&mut chunk)
+                .await
+                .map_err(|e| SshError::new(SshErrorKind::Disconnected, format!("recv: {e}")))?;
+
+            let n = n.ok_or_else(|| SshError::new(SshErrorKind::Protocol, "stream closed"))?;
+
+            if n == 0 {
+                break;
+            }
+
+            buf.extend_from_slice(&chunk[..n]);
+
+            // Limit message size to prevent DoS
+            if buf.len() > 1024 * 1024 {
+                return Err(SshError::new(
+                    SshErrorKind::Protocol,
+                    "control message too large",
+                ));
+            }
+        }
+
+        serde_json::from_slice(&buf)
+            .map_err(|e| SshError::new(SshErrorKind::Protocol, format!("deserialize: {e}")))
+    }
 }
 
 impl ah_ssh_bridge::SshSession for QuicSession {

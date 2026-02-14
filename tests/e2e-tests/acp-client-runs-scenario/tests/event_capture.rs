@@ -822,6 +822,7 @@ mod e2e_tests {
     use super::*;
     use acp_client_runs_scenario::local_task_harness::LocalTaskHarnessBuilder;
     use acp_client_runs_scenario::test_harness::{TestEvent, TestHarness};
+    use ci_skip_tracker::skip_if_path_missing;
     use serial_test::serial;
     use std::time::Duration;
     use tempfile::TempDir;
@@ -874,10 +875,7 @@ mod e2e_tests {
         // Use the tool_terminal scenario which has tool_use blocks
         let scenario_path = scenarios_dir().join("e2e").join("tool_terminal.yaml");
 
-        if !scenario_path.exists() {
-            tracing::info!("SKIP: Scenario file not found: {}", scenario_path.display());
-            return Ok(());
-        }
+        skip_if_path_missing!(&scenario_path, "Scenario file");
 
         tracing::info!("Using scenario: {}", scenario_path.display());
 
@@ -1169,10 +1167,7 @@ mod e2e_tests {
         let temp_dir = TempDir::new()?;
         let scenario_path = scenarios_dir().join("e2e").join("tool_execution_file_write.yaml");
 
-        if !scenario_path.exists() {
-            tracing::info!("SKIP: Scenario file not found: {}", scenario_path.display());
-            return Ok(());
-        }
+        skip_if_path_missing!(&scenario_path, "Scenario file");
 
         let mut harness = LocalTaskHarnessBuilder::new(scenario_path)
             .working_dir(temp_dir.path().to_path_buf())
@@ -1241,18 +1236,16 @@ mod e2e_tests {
         let temp_dir = TempDir::new()?;
 
         // Try multi-tool scenario first, fall back to tool_terminal
-        let scenario_path = scenarios_dir().join("basic").join("multi_tool_sequential.yaml");
+        let mut scenario_path = scenarios_dir().join("basic").join("multi_tool_sequential.yaml");
 
-        let scenario_path = if scenario_path.exists() {
-            scenario_path
-        } else {
-            let fallback = scenarios_dir().join("e2e").join("tool_terminal.yaml");
-            if !fallback.exists() {
-                tracing::info!("SKIP: No suitable scenario file found");
-                return Ok(());
-            }
-            fallback
-        };
+        if !scenario_path.exists() {
+            scenario_path = scenarios_dir().join("e2e").join("tool_terminal.yaml");
+        }
+
+        skip_if_path_missing!(
+            &scenario_path,
+            "Scenario file (multi_tool_sequential or tool_terminal)"
+        );
 
         tracing::info!("Using scenario: {}", scenario_path.display());
 

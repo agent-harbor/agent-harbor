@@ -16,7 +16,43 @@
 import { app, BrowserWindow } from 'electron';
 import { createInterface, Interface } from 'readline';
 import { randomUUID } from 'crypto';
+import { chromium, type BrowserContext, type Frame, type Page } from 'playwright';
 import { AutomationShell, AutomationShellOptions } from './browser-automation/automation-shell';
+import { PlaywrightManager } from './browser-automation/playwright-manager';
+import {
+  ChatServiceAdapter,
+  ChatGptAdapter,
+  ClaudeAdapter,
+  GeminiAdapter,
+  GrokAdapter,
+  chatStreamEventToJson,
+} from './browser-automation/adapters';
+
+// ============================================================================
+// Standalone Browser Configuration
+// ============================================================================
+
+/**
+ * Anti-detection arguments for standalone Chromium browser.
+ * These flags help bypass Cloudflare bot detection when using browserExecutable.
+ *
+ * @see https://github.com/nickvdyck/playwright-extra/issues/68
+ */
+const ANTI_DETECTION_ARGS = [
+  // Disable automation-related Blink features
+  '--disable-blink-features=AutomationControlled',
+  // Disable automation-related Chrome features
+  '--disable-features=AutomationControlled',
+  // Skip first-run dialogs
+  '--no-first-run',
+  // Hide "Chrome is being controlled by automated test software" infobar
+  '--disable-infobars',
+];
+
+/**
+ * Default arguments that Playwright adds which should be removed for anti-detection.
+ */
+const IGNORED_DEFAULT_ARGS = ['--enable-automation'];
 
 // ============================================================================
 // JSON-RPC 2.0 Types
@@ -64,6 +100,12 @@ export enum JsonRpcErrorCode {
   SessionError = -32001,
   /** Reserved for implementation-defined server-errors: Invalid provider. */
   InvalidProvider = -32002,
+  /** Reserved for implementation-defined server-errors: Authentication failed. */
+  AuthenticationFailed = -32003,
+  /** Reserved for implementation-defined server-errors: Research timeout. */
+  ResearchTimeout = -32004,
+  /** Reserved for implementation-defined server-errors: Streaming error. */
+  StreamingError = -32005,
 }
 
 /**
@@ -158,6 +200,60 @@ export interface SessionStatus {
 }
 
 /**
+ * Request parameters for submitting a research brief.
+ * This method creates a session, submits a prompt to the specified provider,
+ * and streams the response events back to the caller.
+ */
+export interface SubmitResearchBriefRequest {
+  /** Cloud provider identifier. */
+  provider: ProviderType;
+  /** Path to the browser profile directory for session isolation. */
+  profilePath: string;
+  /** The research question or prompt to submit. */
+  researchBrief: string;
+  /** Additional options for the research brief. */
+  options?: {
+    /** Timeout in seconds (default: 300). */
+    timeout?: number;
+    /** Whether to stream events (default: true). */
+    stream?: boolean;
+    /** Optional model selection (provider-specific). */
+    model?: string;
+    /** Window width. Default: 1280 */
+    width?: number;
+    /** Window height. Default: 900 */
+    height?: number;
+    /**
+     * Path to alternative browser executable (Chromium, Chrome, or Edge).
+     * When specified, bypasses Electron and uses Playwright directly with
+     * the specified browser. This is useful for testing without Electron
+     * or in CI/CD environments with headless browsers.
+     */
+    browserExecutable?: string;
+    /**
+     * Enable deep research mode for more thorough research with multi-step
+     * web searches. Supported by ChatGPT and Gemini.
+     * Note: Deep research takes significantly longer than normal queries.
+     */
+    deepResearch?: boolean;
+  };
+}
+
+/**
+ * Response from submitResearchBrief when streaming is disabled.
+ */
+export interface SubmitResearchBriefResponse {
+  /** Unique session identifier used for this research brief. */
+  sessionId: string;
+  /** The complete response text. */
+  content: string;
+  /** Model that generated the response (if available). */
+  model?: string;
+  /** Duration of the response in milliseconds. */
+  durationMs?: number;
+}
+
+/**
  * Internal representation of an automation session.
  */
 interface AutomationSession {
@@ -166,11 +262,21 @@ interface AutomationSession {
   profilePath: string;
   state: SessionState;
   error?: string;
-  shell: AutomationShell;
+  shell: AutomationShell | null;
   window: BrowserWindow | null;
   startedAt: Date;
   timeout: number;
   timeoutHandle?: ReturnType<typeof setTimeout>;
+  /** Chat adapter instance for this session (set when using submitResearchBrief). */
+  adapter?: ChatServiceAdapter;
+  /** Playwright Frame for adapter operations. */
+  frame?: Frame;
+  /** Playwright manager instance. */
+  playwrightManager?: PlaywrightManager;
+  /** Standalone browser context (used when browserExecutable is specified). */
+  standaloneBrowserContext?: BrowserContext;
+  /** Standalone browser page (used when browserExecutable is specified). */
+  standalonePage?: Page;
 }
 
 // ============================================================================
@@ -217,6 +323,7 @@ export class AutomationRpcServer {
       ['hideSession', this.handleHideSession.bind(this)],
       ['listSessions', this.handleListSessions.bind(this)],
       ['shutdown', this.handleShutdown.bind(this)],
+      ['submitResearchBrief', this.handleSubmitResearchBrief.bind(this)],
     ]);
   }
 
@@ -739,6 +846,439 @@ export class AutomationRpcServer {
   }
 
   // ==========================================================================
+  // Research Brief Handler
+  // ==========================================================================
+
+  /**
+   * Submit a research brief to a chat provider.
+   *
+   * This method orchestrates the full lifecycle of a research query:
+   * 1. Creates a new automation session with the specified provider
+   * 2. Waits for the session to be ready
+   * 3. Verifies authentication with the provider
+   * 4. Submits the research prompt via the chat adapter
+   * 5. Streams response events as JSON-RPC notifications
+   * 6. Returns the complete response and cleans up the session
+   *
+   * @param params - SubmitResearchBriefRequest parameters
+   * @returns SubmitResearchBriefResponse with the complete response
+   */
+  private async handleSubmitResearchBrief(params: unknown): Promise<SubmitResearchBriefResponse> {
+    const request = this.validateSubmitResearchBriefRequest(params);
+
+    // Validate provider
+    if (!isValidProvider(request.provider)) {
+      throw new RpcError(
+        JsonRpcErrorCode.InvalidProvider,
+        `Invalid provider: ${request.provider}. Valid providers: ${Object.keys(PROVIDER_URLS).join(', ')}`,
+      );
+    }
+
+    // Generate session ID
+    const sessionId = randomUUID();
+
+    // Calculate timeout in milliseconds (default: 300 seconds = 5 minutes)
+    const timeoutMs = (request.options?.timeout ?? 300) * 1000;
+    const shouldStream = request.options?.stream !== false;
+    const browserExecutable = request.options?.browserExecutable;
+
+    // Determine if we should use standalone browser mode (bypass Electron)
+    const useStandaloneBrowser = !!browserExecutable;
+
+    // Create PlaywrightManager for Electron mode (null for standalone mode)
+    const playwrightManager = useStandaloneBrowser ? null : new PlaywrightManager();
+
+    // Create automation shell for Electron mode (null for standalone mode)
+    const shell = useStandaloneBrowser ? null : new AutomationShell();
+
+    // Create adapter based on provider (playwrightManager can be null for standalone)
+    const adapter = this.createAdapter(request.provider, playwrightManager as PlaywrightManager);
+
+    // Create session record
+    const session: AutomationSession = {
+      id: sessionId,
+      provider: request.provider,
+      profilePath: request.profilePath,
+      state: 'starting',
+      shell,
+      window: null,
+      startedAt: new Date(),
+      timeout: timeoutMs,
+      adapter,
+      playwrightManager: playwrightManager ?? undefined,
+    };
+
+    this.sessions.set(sessionId, session);
+
+    // Set up session timeout
+    session.timeoutHandle = setTimeout(() => {
+      this.handleResearchTimeout(sessionId);
+    }, timeoutMs);
+
+    try {
+      // Notify that session is starting
+      if (shouldStream) {
+        this.sendNotification('researchBriefStarting', {
+          sessionId,
+          provider: request.provider,
+          browserExecutable: browserExecutable ?? undefined,
+        });
+      }
+
+      // Determine start URL
+      const startUrl = PROVIDER_URLS[request.provider];
+
+      // Frame/Page reference for the adapter (either from Electron webview or standalone browser)
+      let frame: Frame | Page;
+
+      if (useStandaloneBrowser) {
+        // ============================================================
+        // Standalone Browser Mode (using browserExecutable)
+        // ============================================================
+        // This mode bypasses Electron entirely and uses Playwright directly
+        // with the specified browser executable (Chromium, Chrome, or Edge).
+        // Useful for testing without Electron or in CI/CD environments.
+        // ============================================================
+
+        console.log(`[AutomationRpcServer] Using standalone browser: ${browserExecutable}`);
+
+        // Construct the chromium profile path from the agent browser profile
+        // The profile structure is: <profilePath>/browsers/chromium/
+        const chromiumProfilePath = `${request.profilePath}/browsers/chromium`;
+
+        // Launch persistent browser context with anti-detection flags
+        const browserContext = await chromium.launchPersistentContext(chromiumProfilePath, {
+          headless: true, // Always headless for research briefs via CLI
+          executablePath: browserExecutable,
+          timeout: timeoutMs,
+          args: ANTI_DETECTION_ARGS,
+          ignoreDefaultArgs: IGNORED_DEFAULT_ARGS,
+          viewport: {
+            width: request.options?.width ?? 1280,
+            height: request.options?.height ?? 900,
+          },
+          locale: 'en-US',
+        });
+
+        session.standaloneBrowserContext = browserContext;
+
+        // Get or create the first page
+        const pages = browserContext.pages();
+        const page = pages.length > 0 ? pages[0] : await browserContext.newPage();
+        session.standalonePage = page;
+
+        // Navigate to the provider URL
+        await page.goto(startUrl, { waitUntil: 'domcontentloaded', timeout: timeoutMs });
+
+        // Use the page directly as the frame interface
+        // The adapters use Page-compatible Frame interface
+        frame = page.mainFrame();
+      } else {
+        // ============================================================
+        // Electron Mode (default)
+        // ============================================================
+
+        // Create the window
+        const windowOpts: AutomationShellOptions = {
+          show: false, // Always start hidden for research briefs
+          width: request.options?.width ?? 1280,
+          height: request.options?.height ?? 900,
+        };
+
+        const window = await shell!.ensureWindow(windowOpts);
+        session.window = window;
+
+        // Load the target URL
+        await shell!.loadTarget(startUrl);
+
+        // Create automation context to get the Frame
+        const { webview } = await playwrightManager!.createAutomationContext(startUrl, false);
+        frame = webview;
+      }
+
+      session.frame = frame;
+
+      // Update session state
+      session.state = 'ready';
+
+      // Verify authentication
+      const loginStatus = await adapter.verifyLogin(frame);
+
+      if (loginStatus.status !== 'authenticated') {
+        throw new RpcError(
+          JsonRpcErrorCode.AuthenticationFailed,
+          `Not authenticated with ${request.provider}. Please login first.`,
+          { provider: request.provider, loginStatus },
+        );
+      }
+
+      if (shouldStream) {
+        this.sendNotification('researchBriefAuthenticated', {
+          sessionId,
+          provider: request.provider,
+          username: loginStatus.username,
+        });
+      }
+
+      // Select model if specified
+      if (request.options?.model) {
+        try {
+          await adapter.selectModel(frame, request.options.model);
+        } catch (error) {
+          // Model selection might not be supported or the model might not exist
+          console.warn(
+            `[AutomationRpcServer] Failed to select model ${request.options.model}:`,
+            error,
+          );
+        }
+      }
+
+      // Mark session as busy during prompt submission
+      session.state = 'busy';
+
+      // Submit the prompt and stream events
+      let content = '';
+      let model: string | undefined;
+      let durationMs: number | undefined;
+      const startTime = Date.now();
+
+      // Determine whether to use deep research mode
+      const useDeepResearch = request.options?.deepResearch === true;
+
+      // Get the appropriate event generator based on mode
+      const eventGenerator = useDeepResearch
+        ? adapter.startDeepResearch(frame, request.researchBrief)
+        : adapter.submitPrompt(frame, request.researchBrief);
+
+      for await (const event of eventGenerator) {
+        // Stream event to client if streaming is enabled
+        if (shouldStream) {
+          this.sendNotification('researchBriefEvent', {
+            sessionId,
+            event: chatStreamEventToJson(event),
+          });
+        }
+
+        // Collect response data
+        switch (event.event) {
+          case 'started':
+            model = event.model;
+            break;
+          case 'text_delta':
+            content += event.content;
+            break;
+          case 'completed':
+            durationMs = event.durationMs;
+            break;
+          case 'failed':
+            throw new RpcError(
+              JsonRpcErrorCode.StreamingError,
+              `Streaming failed: ${event.error}`,
+              { errorCode: event.errorCode, recoverable: event.recoverable },
+            );
+        }
+      }
+
+      // Calculate duration if not provided
+      if (durationMs === undefined) {
+        durationMs = Date.now() - startTime;
+      }
+
+      // Session completed successfully
+      session.state = 'ready';
+
+      // Clear timeout
+      if (session.timeoutHandle) {
+        clearTimeout(session.timeoutHandle);
+        session.timeoutHandle = undefined;
+      }
+
+      // Send completion notification
+      if (shouldStream) {
+        this.sendNotification('researchBriefCompleted', {
+          sessionId,
+          durationMs,
+        });
+      }
+
+      // Clean up the session
+      await this.closeSessionById(sessionId);
+
+      return {
+        sessionId,
+        content,
+        model,
+        durationMs,
+      };
+    } catch (error) {
+      // Handle errors during research brief submission
+      session.state = 'error';
+      session.error =
+        error instanceof Error ? error.message : 'Unknown error during research brief';
+
+      // Clear timeout
+      if (session.timeoutHandle) {
+        clearTimeout(session.timeoutHandle);
+        session.timeoutHandle = undefined;
+      }
+
+      // Send error notification if streaming
+      if (shouldStream) {
+        this.sendNotification('researchBriefError', {
+          sessionId,
+          error: session.error,
+          code: error instanceof RpcError ? error.code : JsonRpcErrorCode.InternalError,
+        });
+      }
+
+      // Clean up the session
+      try {
+        await this.closeSessionById(sessionId);
+      } catch (cleanupError) {
+        console.error('[AutomationRpcServer] Error during session cleanup:', cleanupError);
+      }
+
+      // Re-throw RpcErrors, wrap other errors
+      if (error instanceof RpcError) {
+        throw error;
+      }
+
+      throw new RpcError(JsonRpcErrorCode.SessionError, session.error);
+    }
+  }
+
+  /**
+   * Create a chat adapter for the specified provider.
+   *
+   * @param provider - The provider type
+   * @param playwrightManager - PlaywrightManager instance for the adapter
+   * @returns ChatServiceAdapter instance
+   */
+  private createAdapter(
+    provider: ProviderType,
+    playwrightManager: PlaywrightManager,
+  ): ChatServiceAdapter {
+    switch (provider) {
+      case 'chatgpt':
+        return new ChatGptAdapter(playwrightManager);
+      case 'claude':
+        return new ClaudeAdapter(playwrightManager);
+      case 'gemini':
+        return new GeminiAdapter(playwrightManager);
+      case 'grok':
+        return new GrokAdapter(playwrightManager);
+      default:
+        throw new RpcError(
+          JsonRpcErrorCode.InvalidProvider,
+          `Adapter not available for provider: ${provider}`,
+        );
+    }
+  }
+
+  /**
+   * Validate SubmitResearchBriefRequest parameters.
+   */
+  private validateSubmitResearchBriefRequest(params: unknown): SubmitResearchBriefRequest {
+    if (typeof params !== 'object' || params === null) {
+      throw new RpcError(JsonRpcErrorCode.InvalidParams, 'params must be an object');
+    }
+
+    const obj = params as Record<string, unknown>;
+
+    if (typeof obj.provider !== 'string') {
+      throw new RpcError(JsonRpcErrorCode.InvalidParams, 'provider must be a string');
+    }
+
+    if (typeof obj.profilePath !== 'string') {
+      throw new RpcError(JsonRpcErrorCode.InvalidParams, 'profilePath must be a string');
+    }
+
+    if (typeof obj.researchBrief !== 'string') {
+      throw new RpcError(JsonRpcErrorCode.InvalidParams, 'researchBrief must be a string');
+    }
+
+    if (obj.researchBrief.trim() === '') {
+      throw new RpcError(JsonRpcErrorCode.InvalidParams, 'researchBrief cannot be empty');
+    }
+
+    // Validate options if present
+    if (obj.options !== undefined) {
+      if (typeof obj.options !== 'object' || obj.options === null) {
+        throw new RpcError(JsonRpcErrorCode.InvalidParams, 'options must be an object');
+      }
+
+      const options = obj.options as Record<string, unknown>;
+
+      if (options.timeout !== undefined && typeof options.timeout !== 'number') {
+        throw new RpcError(JsonRpcErrorCode.InvalidParams, 'options.timeout must be a number');
+      }
+
+      if (options.timeout !== undefined && options.timeout <= 0) {
+        throw new RpcError(JsonRpcErrorCode.InvalidParams, 'options.timeout must be positive');
+      }
+
+      if (options.stream !== undefined && typeof options.stream !== 'boolean') {
+        throw new RpcError(JsonRpcErrorCode.InvalidParams, 'options.stream must be a boolean');
+      }
+
+      if (options.model !== undefined && typeof options.model !== 'string') {
+        throw new RpcError(JsonRpcErrorCode.InvalidParams, 'options.model must be a string');
+      }
+
+      if (options.width !== undefined && typeof options.width !== 'number') {
+        throw new RpcError(JsonRpcErrorCode.InvalidParams, 'options.width must be a number');
+      }
+
+      if (options.height !== undefined && typeof options.height !== 'number') {
+        throw new RpcError(JsonRpcErrorCode.InvalidParams, 'options.height must be a number');
+      }
+
+      if (
+        options.browserExecutable !== undefined &&
+        typeof options.browserExecutable !== 'string'
+      ) {
+        throw new RpcError(
+          JsonRpcErrorCode.InvalidParams,
+          'options.browserExecutable must be a string',
+        );
+      }
+
+      if (options.deepResearch !== undefined && typeof options.deepResearch !== 'boolean') {
+        throw new RpcError(
+          JsonRpcErrorCode.InvalidParams,
+          'options.deepResearch must be a boolean',
+        );
+      }
+    }
+
+    return params as SubmitResearchBriefRequest;
+  }
+
+  /**
+   * Handle research timeout.
+   * Called when a research brief exceeds its timeout duration.
+   */
+  private handleResearchTimeout(sessionId: string): void {
+    const session = this.sessions.get(sessionId);
+    if (!session) {
+      return;
+    }
+
+    console.error(`[AutomationRpcServer] Research brief ${sessionId} timed out`);
+
+    session.state = 'error';
+    session.error = 'Research brief timed out';
+
+    // Notify about timeout
+    this.sendNotification('researchBriefTimeout', { sessionId });
+
+    // Close the session
+    this.closeSessionById(sessionId).catch((err: unknown) => {
+      console.error(`[AutomationRpcServer] Error closing timed-out research session:`, err);
+    });
+  }
+
+  // ==========================================================================
   // Helper Methods
   // ==========================================================================
 
@@ -772,6 +1312,7 @@ export class AutomationRpcServer {
 
   /**
    * Close a session by ID.
+   * Cleans up all resources associated with the session.
    */
   private async closeSessionById(sessionId: string): Promise<void> {
     const session = this.sessions.get(sessionId);
@@ -788,7 +1329,31 @@ export class AutomationRpcServer {
     // Update state
     session.state = 'closed';
 
-    // Close the window if it exists
+    // Close standalone browser context if it exists (alternative browser mode)
+    if (session.standaloneBrowserContext) {
+      try {
+        await session.standaloneBrowserContext.close();
+      } catch (error) {
+        console.error(
+          `[AutomationRpcServer] Error closing standalone browser for session ${sessionId}:`,
+          error,
+        );
+      }
+    }
+
+    // Shutdown PlaywrightManager if it exists (Electron mode)
+    if (session.playwrightManager) {
+      try {
+        await session.playwrightManager.shutdown();
+      } catch (error) {
+        console.error(
+          `[AutomationRpcServer] Error shutting down PlaywrightManager for session ${sessionId}:`,
+          error,
+        );
+      }
+    }
+
+    // Close the window if it exists (Electron mode)
     if (session.window && !session.window.isDestroyed()) {
       session.window.close();
     }

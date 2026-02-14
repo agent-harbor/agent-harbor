@@ -17,10 +17,23 @@ ah-core-integration = []
 ah-domain-types = { workspace = true }
 anyhow = { workspace = true }
 chrono = { version = "0.4", features = ["serde"] }
-rusqlite = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 uuid = { workspace = true }
+
+# Database abstraction layer with support for both SQLite and PostgreSQL
+sqlx = { version = "0.8", default-features = false, features = [
+  "runtime-tokio",
+  "tls-rustls",
+  "sqlite",
+  "postgres",
+  "macros",
+  "chrono",
+  "uuid",
+  "json",
+  "any",
+  "migrate",
+] }

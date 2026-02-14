@@ -342,32 +342,57 @@ impl ZfsProvider {
             ));
         }
 
-        let mut candidates = Vec::new();
-        for line in String::from_utf8_lossy(&output.stdout).lines() {
-            let parts: Vec<&str> = line.split('\t').collect();
-            if parts.len() != 2 {
-                continue;
-            }
+        // Build a map of actual mounts for legacy datasets
+        let actual_mounts = Self::get_actual_zfs_mounts()?;
 
-            let dataset = parts[0].trim();
-            let mountpoint = parts[1].trim();
+        let datasets: Vec<(String, String)> = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter_map(|line| {
+                let parts: Vec<&str> = line.split('\t').collect();
+                if parts.len() == 2 {
+                    let (name, mount) = (parts[0].to_string(), parts[1].to_string());
 
-            if dataset.is_empty() || mountpoint.is_empty() {
-                continue;
-            }
+                    // Handle legacy mountpoints by checking actual mount table
+                    let effective_mount = if mount == "legacy" {
+                        // Look up actual mount point from /proc/mounts
+                        actual_mounts.get(&name).map(|s| s.as_str()).unwrap_or("")
+                    } else {
+                        &mount
+                    };
 
-            if mountpoint == "-" || mountpoint == "none" || mountpoint == "legacy" {
-                continue;
-            }
+                    // Filter out non-mounted datasets and root
+                    if !effective_mount.is_empty()
+                        && effective_mount != "none"
+                        && effective_mount != "/"
+                        && path.starts_with(effective_mount)
+                    {
+                        tracing::debug!(
+                            dataset = %name,
+                            mountpoint = %effective_mount,
+                            "Found matching ZFS dataset for path"
+                        );
+                        Some((name, effective_mount.to_string()))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            })
+            .collect();
 
-            candidates.push((dataset.to_string(), PathBuf::from(mountpoint)));
-        }
+        // Find the dataset with the longest mountpoint that contains the path
+        let best_match = datasets
+            .into_iter()
+            .filter(|(_, mount)| path.starts_with(Path::new(mount)))
+            .max_by_key(|(_, mount)| mount.len());
 
-        best_match_for_path(path, candidates).ok_or_else(|| {
-            ah_fs_snapshots_traits::Error::UnsupportedFilesystem {
+        match best_match {
+            Some((dataset, mountpoint)) => Ok((dataset, PathBuf::from(mountpoint))),
+            None => Err(ah_fs_snapshots_traits::Error::UnsupportedFilesystem {
                 path: path.to_path_buf(),
-            }
-        })
+            }),
+        }
     }
 
     /// Get the ZFS dataset for a given path.
@@ -378,6 +403,69 @@ impl ZfsProvider {
     /// Check if daemon is available and responsive.
     fn daemon_available(&self) -> bool {
         self.daemon_client.ping().is_ok()
+    }
+
+    /// Get the mountpoint for a specific ZFS dataset.
+    fn get_dataset_mountpoint(&self, dataset: &str) -> Result<PathBuf> {
+        // Try `zfs mount` first to get active mounts
+        let mount_output = std::process::Command::new("zfs")
+            .args(["mount"])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .output()?;
+
+        if mount_output.status.success() {
+            for line in String::from_utf8_lossy(&mount_output.stdout).lines() {
+                let parts: Vec<&str> = line.split_whitespace().collect();
+                if parts.len() >= 2 && parts[0] == dataset {
+                    return Ok(PathBuf::from(parts[1]));
+                }
+            }
+        }
+
+        // Fallback to `zfs get` for the specific dataset
+        let output = std::process::Command::new("zfs")
+            .args(["get", "-H", "-o", "value", "mountpoint", dataset])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .output()?;
+
+        if output.status.success() {
+            let mountpoint = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            if mountpoint != "none" && mountpoint != "-" {
+                // Handle legacy mountpoints by checking actual mount table
+                if mountpoint == "legacy" {
+                    let actual_mounts = Self::get_actual_zfs_mounts()?;
+                    if let Some(actual_mount) = actual_mounts.get(dataset) {
+                        return Ok(PathBuf::from(actual_mount));
+                    }
+                } else {
+                    return Ok(PathBuf::from(mountpoint));
+                }
+            }
+        }
+
+        Err(ah_fs_snapshots_traits::Error::provider(format!(
+            "Could not determine mountpoint for ZFS dataset: {}",
+            dataset
+        )))
+    }
+
+    /// Get actual ZFS mount points from the mount table.
+    /// This is needed to support legacy mountpoints which are managed outside ZFS.
+    fn get_actual_zfs_mounts() -> Result<HashMap<String, String>> {
+        // Read /proc/mounts to find actual ZFS mounts
+        let mount_output = std::process::Command::new("mount")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .output()?;
+
+        if mount_output.status.success() {
+            let mount_stdout = String::from_utf8_lossy(&mount_output.stdout);
+            Ok(parse_zfs_mounts_from_output(&mount_stdout))
+        } else {
+            Ok(HashMap::new())
+        }
     }
 
     /// Generate a unique identifier for ZFS resources.
@@ -460,6 +548,42 @@ impl ZfsProvider {
             None
         }
     }
+}
+
+/// Parse the output of the `mount` command to extract ZFS mount points.
+///
+/// This function parses the standard mount command output format:
+/// `<device> on <mountpoint> type <fstype> (<options>)`
+///
+/// Only lines with `type zfs` are included in the result.
+/// The device (ZFS dataset name) is used as the key and the mountpoint as the value.
+///
+/// # Arguments
+/// * `output` - The stdout from the `mount` command
+///
+/// # Returns
+/// A HashMap mapping ZFS dataset names to their mount points.
+///
+/// # Example
+/// Given input: `tank/data on /mnt/data type zfs (rw,xattr,noacl)`
+/// Returns: `{"tank/data": "/mnt/data"}`
+fn parse_zfs_mounts_from_output(output: &str) -> HashMap<String, String> {
+    let mut mounts = HashMap::new();
+
+    for line in output.lines() {
+        // Expected format: "device on /mount/point type fstype (options)"
+        // Example: "tank/data on /mnt/data type zfs (rw,xattr,noacl)"
+        let parts: Vec<&str> = line.split_whitespace().collect();
+
+        // We need at least 5 parts: device, "on", mountpoint, "type", fstype
+        if parts.len() >= 5 && parts[1] == "on" && parts[3] == "type" && parts[4] == "zfs" {
+            let device = parts[0].to_string();
+            let mountpoint = parts[2].to_string();
+            mounts.insert(device, mountpoint);
+        }
+    }
+
+    mounts
 }
 
 impl Default for ZfsProvider {
@@ -556,6 +680,7 @@ impl FsSnapshotProvider for ZfsProvider {
                 score: 0,
                 supports_cow_overlay: false,
                 notes: vec!["ZFS command not available".to_string()],
+                metadata: HashMap::new(),
             };
         }
 
@@ -566,12 +691,14 @@ impl FsSnapshotProvider for ZfsProvider {
                     score: 90,
                     supports_cow_overlay: true,
                     notes: vec![format!("Using ZFS dataset: {}", dataset)],
+                    metadata: HashMap::new(),
                 },
                 Err(_) => ProviderCapabilities {
                     kind: self.kind(),
                     score: 0,
                     supports_cow_overlay: false,
                     notes: vec!["No ZFS dataset found for path".to_string()],
+                    metadata: HashMap::new(),
                 },
             },
             Ok(fs_type) => ProviderCapabilities {
@@ -579,12 +706,14 @@ impl FsSnapshotProvider for ZfsProvider {
                 score: 0,
                 supports_cow_overlay: false,
                 notes: vec![format!("Path is on {} filesystem, not ZFS", fs_type)],
+                metadata: HashMap::new(),
             },
             Err(e) => ProviderCapabilities {
                 kind: self.kind(),
                 score: 0,
                 supports_cow_overlay: false,
                 notes: vec![format!("Failed to detect filesystem: {}", e)],
+                metadata: HashMap::new(),
             },
         }
     }
@@ -678,7 +807,7 @@ impl FsSnapshotProvider for ZfsProvider {
                 }
 
                 Ok(PreparedWorkspace {
-                    exec_path: exec_path.clone(),
+                    exec_path,
                     working_copy: mode,
                     provider: self.kind(),
                     cleanup_token: format!("zfs:cow:{}:{}", snapshot_name, clone_name),
@@ -715,8 +844,20 @@ impl FsSnapshotProvider for ZfsProvider {
             ah_fs_snapshots_traits::Error::provider(format!("Failed to create ZFS snapshot: {}", e))
         })?;
 
+        // Find the dataset mountpoint to calculate workspace_path relative to it.
+        // This is needed because ZFS snapshots are dataset-level, not workspace-level.
+        let mountpoint = self.get_dataset_mountpoint(&dataset)?;
+
         let mut meta = HashMap::new();
         meta.insert("dataset".to_string(), dataset.clone());
+        meta.insert(
+            "mountpoint".to_string(),
+            mountpoint.to_string_lossy().to_string(),
+        );
+        meta.insert(
+            "workspace_path".to_string(),
+            ws.exec_path.to_string_lossy().to_string(),
+        );
         meta.insert("timestamp".to_string(), chrono::Utc::now().to_rfc3339());
         if !workspace_relpath.as_os_str().is_empty() {
             meta.insert(
@@ -913,6 +1054,23 @@ impl FsSnapshotProvider for ZfsProvider {
                 let snapshot = parts[2];
                 let clone = parts[3];
 
+                // Unmount the clone via daemon (handles checking if mounted)
+                let _ = self.daemon_client.unmount_zfs(clone);
+
+                // Clean up temporary mount directory if it exists
+                if let Some(clone_suffix) = clone.rsplit('-').next() {
+                    if clone_suffix.starts_with("ah_clone_") {
+                        let mount_dir = dirs::cache_dir()
+                            .unwrap_or_else(|| PathBuf::from("/tmp"))
+                            .join("ah")
+                            .join("zfs")
+                            .join(format!(
+                                "ah_zfs_mount_{}",
+                                clone_suffix.strip_prefix("ah_clone_").unwrap_or(clone_suffix)
+                            ));
+                        let _ = std::fs::remove_dir_all(&mount_dir);
+                    }
+                }
                 // Destroy clone first, then snapshot via daemon
                 let _ = self.daemon_client.delete_zfs(clone);
                 let _ = self.daemon_client.delete_zfs(snapshot);
@@ -921,6 +1079,30 @@ impl FsSnapshotProvider for ZfsProvider {
         } else if token.starts_with("zfs:branch:") {
             // Format: zfs:branch:clone_name
             let clone = token.strip_prefix("zfs:branch:").unwrap_or(token);
+
+            // Unmount the clone via daemon (handles checking if mounted)
+            let _ = self.daemon_client.unmount_zfs(clone);
+
+            // Clean up temporary mount directory if it exists
+            if let Some(clone_suffix) = clone.rsplit('-').next() {
+                if clone_suffix.starts_with("ah_clone_") || clone_suffix.starts_with("ah_branch_") {
+                    let prefix = if clone_suffix.starts_with("ah_clone_") {
+                        "ah_clone_"
+                    } else {
+                        "ah_branch_"
+                    };
+                    let mount_dir = dirs::cache_dir()
+                        .unwrap_or_else(|| PathBuf::from("/tmp"))
+                        .join("ah")
+                        .join("zfs")
+                        .join(format!(
+                            "ah_zfs_mount_{}",
+                            clone_suffix.strip_prefix(prefix).unwrap_or(clone_suffix)
+                        ));
+                    let _ = std::fs::remove_dir_all(&mount_dir);
+                }
+            }
+
             let _ = self.daemon_client.delete_zfs(clone);
             Ok(())
         } else if token.starts_with("zfs:reuse:") {
@@ -1036,5 +1218,156 @@ mod tests {
         // Should contain process ID
         let pid = std::process::id().to_string();
         assert!(id1.contains(&pid));
+    }
+
+    // =========================================================================
+    // Tests for parse_zfs_mounts_from_output()
+    // =========================================================================
+
+    /// Verifies parsing of a single ZFS mount line.
+    #[test]
+    fn test_parse_zfs_mounts_single_entry() {
+        let output = "tank/data on /mnt/data type zfs (rw,xattr,noacl)";
+        let mounts = super::parse_zfs_mounts_from_output(output);
+
+        assert_eq!(mounts.len(), 1);
+        assert_eq!(mounts.get("tank/data"), Some(&"/mnt/data".to_string()));
+    }
+
+    /// Verifies parsing of multiple ZFS mounts.
+    #[test]
+    fn test_parse_zfs_mounts_multiple_entries() {
+        let output = "\
+tank/data on /mnt/data type zfs (rw,xattr,noacl)
+tank/home on /home type zfs (rw,xattr,noacl)
+rpool/ROOT/ubuntu on / type zfs (rw,relatime,xattr,posixacl)";
+
+        let mounts = super::parse_zfs_mounts_from_output(output);
+
+        assert_eq!(mounts.len(), 3);
+        assert_eq!(mounts.get("tank/data"), Some(&"/mnt/data".to_string()));
+        assert_eq!(mounts.get("tank/home"), Some(&"/home".to_string()));
+        assert_eq!(mounts.get("rpool/ROOT/ubuntu"), Some(&"/".to_string()));
+    }
+
+    /// Verifies that non-ZFS mount lines are ignored.
+    #[test]
+    fn test_parse_zfs_mounts_ignores_non_zfs() {
+        let output = "\
+/dev/sda1 on /boot type ext4 (rw,relatime)
+tank/data on /mnt/data type zfs (rw,xattr,noacl)
+tmpfs on /tmp type tmpfs (rw,nosuid,nodev)
+/dev/sdb1 on /mnt/backup type xfs (rw,relatime)";
+
+        let mounts = super::parse_zfs_mounts_from_output(output);
+
+        // Only the ZFS mount should be included
+        assert_eq!(mounts.len(), 1);
+        assert_eq!(mounts.get("tank/data"), Some(&"/mnt/data".to_string()));
+    }
+
+    /// Verifies handling of empty input.
+    #[test]
+    fn test_parse_zfs_mounts_empty_input() {
+        let output = "";
+        let mounts = super::parse_zfs_mounts_from_output(output);
+
+        assert!(mounts.is_empty());
+    }
+
+    /// Verifies handling of input with only whitespace.
+    #[test]
+    fn test_parse_zfs_mounts_whitespace_only() {
+        let output = "   \n\t\n   ";
+        let mounts = super::parse_zfs_mounts_from_output(output);
+
+        assert!(mounts.is_empty());
+    }
+
+    /// Verifies handling of malformed mount lines.
+    #[test]
+    fn test_parse_zfs_mounts_malformed_lines() {
+        let output = "\
+this is not a valid mount line
+tank/data on /mnt/data type zfs (rw,xattr,noacl)
+incomplete mount line
+on /somewhere type
+/dev/sda1 type ext4";
+
+        let mounts = super::parse_zfs_mounts_from_output(output);
+
+        // Only the valid ZFS line should be parsed
+        assert_eq!(mounts.len(), 1);
+        assert_eq!(mounts.get("tank/data"), Some(&"/mnt/data".to_string()));
+    }
+
+    /// Verifies handling of ZFS pools with nested datasets.
+    #[test]
+    fn test_parse_zfs_mounts_nested_datasets() {
+        let output = "\
+rpool on /rpool type zfs (rw,relatime)
+rpool/data on /rpool/data type zfs (rw,relatime)
+rpool/data/subdir on /rpool/data/subdir type zfs (rw,relatime)
+rpool/data/subdir/deep on /custom/mount type zfs (rw,relatime)";
+
+        let mounts = super::parse_zfs_mounts_from_output(output);
+
+        assert_eq!(mounts.len(), 4);
+        assert_eq!(mounts.get("rpool"), Some(&"/rpool".to_string()));
+        assert_eq!(mounts.get("rpool/data"), Some(&"/rpool/data".to_string()));
+        assert_eq!(
+            mounts.get("rpool/data/subdir"),
+            Some(&"/rpool/data/subdir".to_string())
+        );
+        // Legacy mountpoint - different from dataset path
+        assert_eq!(
+            mounts.get("rpool/data/subdir/deep"),
+            Some(&"/custom/mount".to_string())
+        );
+    }
+
+    /// Verifies that mount options don't affect parsing.
+    #[test]
+    fn test_parse_zfs_mounts_various_options() {
+        let output = "\
+tank/simple on /simple type zfs (rw)
+tank/full on /full type zfs (rw,relatime,xattr,posixacl,atime,compression=lz4)
+tank/ro on /readonly type zfs (ro,noexec,nosuid)";
+
+        let mounts = super::parse_zfs_mounts_from_output(output);
+
+        assert_eq!(mounts.len(), 3);
+        assert_eq!(mounts.get("tank/simple"), Some(&"/simple".to_string()));
+        assert_eq!(mounts.get("tank/full"), Some(&"/full".to_string()));
+        assert_eq!(mounts.get("tank/ro"), Some(&"/readonly".to_string()));
+    }
+
+    /// Verifies handling of mountpoints with special characters.
+    /// Note: Real mount output doesn't have spaces in paths as-is, but we test robustness.
+    #[test]
+    fn test_parse_zfs_mounts_special_mountpoint_chars() {
+        // Mountpoints with dashes and underscores work fine
+        let output = "tank/user-data on /mnt/user-data_backup type zfs (rw)";
+        let mounts = super::parse_zfs_mounts_from_output(output);
+
+        assert_eq!(mounts.len(), 1);
+        assert_eq!(
+            mounts.get("tank/user-data"),
+            Some(&"/mnt/user-data_backup".to_string())
+        );
+    }
+
+    /// Verifies that input with no ZFS mounts returns empty map.
+    #[test]
+    fn test_parse_zfs_mounts_no_zfs_in_system() {
+        let output = "\
+/dev/nvme0n1p1 on /boot/efi type vfat (rw,relatime,fmask=0077,dmask=0077)
+/dev/nvme0n1p2 on / type ext4 (rw,relatime,errors=remount-ro)
+tmpfs on /run type tmpfs (rw,nosuid,nodev,mode=755)
+/dev/sda1 on /mnt/data type ext4 (rw,relatime)";
+
+        let mounts = super::parse_zfs_mounts_from_output(output);
+
+        assert!(mounts.is_empty());
     }
 }

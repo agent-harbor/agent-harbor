@@ -187,51 +187,60 @@ fn is_known_shell(raw_name: &str) -> bool {
 
 /// Get version for a specific terminal environment using the multiplexer's version() method
 fn get_terminal_version(env: &ah_mux::detection::TerminalEnvironment) -> Option<String> {
-    use ah_mux::detection::TerminalEnvironment;
+    use ah_mux::detection::{TerminalEmulator, TerminalEnvironment, TerminalMultiplexer};
     use ah_mux_core::Multiplexer;
 
     match env {
-        TerminalEnvironment::Tmux => {
+        // True multiplexers
+        TerminalEnvironment::Multiplexer(TerminalMultiplexer::Tmux) => {
             TmuxMultiplexer::new().ok().and_then(|mux| Multiplexer::version(&mux))
         }
-        TerminalEnvironment::Zellij => {
+        TerminalEnvironment::Multiplexer(TerminalMultiplexer::Zellij) => {
             ah_mux::ZellijMultiplexer::new().ok().and_then(|mux| Multiplexer::version(&mux))
         }
-        TerminalEnvironment::Screen => {
+        TerminalEnvironment::Multiplexer(TerminalMultiplexer::Screen) => {
             ScreenMultiplexer::new().ok().and_then(|mux| Multiplexer::version(&mux))
         }
-        TerminalEnvironment::Kitty => {
+
+        // Terminal emulators
+        TerminalEnvironment::Emulator(TerminalEmulator::Kitty) => {
             let mux = ah_mux::KittyMultiplexer::default();
             Multiplexer::version(&mux)
         }
-        TerminalEnvironment::Ghostty => ah_mux::GhosttyMultiplexer::new()
-            .ok()
-            .and_then(|mux| Multiplexer::version(&mux)),
+        TerminalEnvironment::Emulator(TerminalEmulator::Ghostty) => {
+            ah_mux::GhosttyMultiplexer::new()
+                .ok()
+                .and_then(|mux| Multiplexer::version(&mux))
+        }
 
         #[cfg(target_os = "linux")]
-        TerminalEnvironment::Tilix => {
+        TerminalEnvironment::Emulator(TerminalEmulator::Tilix) => {
             ah_mux::TilixMultiplexer::new().ok().and_then(|mux| Multiplexer::version(&mux))
         }
         #[cfg(not(target_os = "linux"))]
-        TerminalEnvironment::Tilix => None,
+        TerminalEnvironment::Emulator(TerminalEmulator::Tilix) => None,
 
-        TerminalEnvironment::WezTerm => ah_mux::WezTermMultiplexer::new()
-            .ok()
-            .and_then(|mux| Multiplexer::version(&mux)),
-        TerminalEnvironment::Neovim => {
+        TerminalEnvironment::Emulator(TerminalEmulator::WezTerm) => {
+            ah_mux::WezTermMultiplexer::new()
+                .ok()
+                .and_then(|mux| Multiplexer::version(&mux))
+        }
+        TerminalEnvironment::Emulator(TerminalEmulator::Neovim) => {
             ah_mux::NeovimMultiplexer::new().ok().and_then(|mux| Multiplexer::version(&mux))
         }
-        TerminalEnvironment::Vim => {
+        TerminalEnvironment::Emulator(TerminalEmulator::Vim) => {
             ah_mux::VimMultiplexer::new().ok().and_then(|mux| Multiplexer::version(&mux))
         }
-        TerminalEnvironment::Emacs => {
+        TerminalEnvironment::Emulator(TerminalEmulator::Emacs) => {
             ah_mux::EmacsMultiplexer::new().ok().and_then(|mux| Multiplexer::version(&mux))
         }
-        TerminalEnvironment::ITerm2 => {
+        TerminalEnvironment::Emulator(TerminalEmulator::ITerm2) => {
             ah_mux::ITerm2Multiplexer::new().ok().and_then(|mux| Multiplexer::version(&mux))
         }
-        TerminalEnvironment::WindowsTerminal => ah_mux::WindowsTerminalMultiplexer::new()
-            .ok()
-            .and_then(|mux| Multiplexer::version(&mux)),
+        TerminalEnvironment::Emulator(TerminalEmulator::WindowsTerminal) => {
+            ah_mux::WindowsTerminalMultiplexer::new()
+                .ok()
+                .and_then(|mux| Multiplexer::version(&mux))
+        }
     }
 }

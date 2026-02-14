@@ -1,0 +1,56 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+spack:
+  specs:
+    - rust@1.92.0
+    - node-js@24.13.0
+    - just@1.46.0
+  concretizer:
+    unify: true
+  view: true
+  repos:
+    - ./repo/spack_repo/agent_harbor
+  packages:
+    win-sdk:
+      externals:
+        - spec: win-sdk@10.0.26100 plat=x86
+          prefix: C:/Program Files (x86)/Windows Kits/10
+        - spec: win-sdk@10.0.26100 plat=x64
+          prefix: C:/Program Files (x86)/Windows Kits/10
+        - spec: win-sdk@10.0.26100 plat=arm64
+          prefix: C:/Program Files (x86)/Windows Kits/10
+        - spec: win-sdk@10.0.22621 plat=x86
+          prefix: C:/Program Files (x86)/Windows Kits/10
+        - spec: win-sdk@10.0.22621 plat=x64
+          prefix: C:/Program Files (x86)/Windows Kits/10
+        - spec: win-sdk@10.0.22621 plat=arm64
+          prefix: C:/Program Files (x86)/Windows Kits/10
+      buildable: false
+    wgl:
+      externals:
+        - spec: wgl@10.0.26100 plat=x86
+          prefix: C:/Program Files (x86)/Windows Kits/10
+        - spec: wgl@10.0.26100 plat=x64
+          prefix: C:/Program Files (x86)/Windows Kits/10
+        - spec: wgl@10.0.26100 plat=arm64
+          prefix: C:/Program Files (x86)/Windows Kits/10
+        - spec: wgl@10.0.22621 plat=x86
+          prefix: C:/Program Files (x86)/Windows Kits/10
+        - spec: wgl@10.0.22621 plat=x64
+          prefix: C:/Program Files (x86)/Windows Kits/10
+        - spec: wgl@10.0.22621 plat=arm64
+          prefix: C:/Program Files (x86)/Windows Kits/10
+        - spec: wgl@10.0.22621 plat=arm
+          prefix: C:/Program Files (x86)/Windows Kits/10
+      buildable: false
+    msvc:
+      externals:
+        - spec: msvc@19.44.35207
+          prefix: C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/VC/Tools/MSVC/14.44.35207
+          extra_attributes:
+            compilers:
+              c: C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC\14.44.35207\bin\Hostarm64\arm64\cl.exe
+              cxx: C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC\14.44.35207\bin\Hostarm64\arm64\cl.exe
+  config:
+    concretizer: original

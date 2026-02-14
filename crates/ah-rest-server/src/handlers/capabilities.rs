@@ -6,9 +6,29 @@
 use crate::ServerResult;
 use ah_rest_api_contract::{AgentCapability, Executor, RuntimeCapability, RuntimeType};
 use axum::Json;
+use serde::Serialize;
+
+/// Response wrapper for list endpoints to match client expectations.
+/// The TypeScript client expects all list endpoints to return `{ items: [...] }` structure.
+#[derive(Serialize)]
+pub struct AgentsListResponse {
+    pub items: Vec<AgentCapability>,
+}
+
+/// Response wrapper for runtimes list endpoint
+#[derive(Serialize)]
+pub struct RuntimesListResponse {
+    pub items: Vec<RuntimeCapability>,
+}
+
+/// Response wrapper for executors list endpoint
+#[derive(Serialize)]
+pub struct ExecutorsListResponse {
+    pub items: Vec<Executor>,
+}
 
 /// List available agents
-pub async fn list_agents() -> ServerResult<Json<Vec<AgentCapability>>> {
+pub async fn list_agents() -> ServerResult<Json<AgentsListResponse>> {
     let agents = vec![
         AgentCapability {
             agent_type: "claude-code".to_string(),
@@ -20,11 +40,11 @@ pub async fn list_agents() -> ServerResult<Json<Vec<AgentCapability>>> {
         },
     ];
 
-    Ok(Json(agents))
+    Ok(Json(AgentsListResponse { items: agents }))
 }
 
 /// List available runtimes
-pub async fn list_runtimes() -> ServerResult<Json<Vec<RuntimeCapability>>> {
+pub async fn list_runtimes() -> ServerResult<Json<RuntimesListResponse>> {
     let runtimes = vec![
         RuntimeCapability {
             runtime_type: RuntimeType::Devcontainer,
@@ -40,11 +60,24 @@ pub async fn list_runtimes() -> ServerResult<Json<Vec<RuntimeCapability>>> {
         },
     ];
 
-    Ok(Json(runtimes))
+    Ok(Json(RuntimesListResponse { items: runtimes }))
 }
 
 /// List available executors
-pub async fn list_executors() -> ServerResult<Json<Vec<Executor>>> {
+///
+/// In multi-tenant mode, this endpoint returns executors scoped to the
+/// requesting tenant. Each executor includes its bound tenant_id.
+///
+/// # Tenant Isolation
+///
+/// Executors are bound to tenants during enrollment. The `tenant_id` field
+/// is used to:
+/// 1. Filter which executors a tenant can see
+/// 2. Validate task assignments match executor tenant binding
+/// 3. Ensure fleet homogeneity (all fleet members same tenant)
+pub async fn list_executors() -> ServerResult<Json<ExecutorsListResponse>> {
+    // TODO(M5): In multi-tenant mode, filter executors by the tenant from TenantContext
+    // For now, return the local executor with the default tenant ID for backwards compatibility
     let executors = vec![Executor {
         id: "local-linux".to_string(),
         os: "linux".to_string(),
@@ -52,7 +85,9 @@ pub async fn list_executors() -> ServerResult<Json<Vec<Executor>>> {
         snapshot_capabilities: vec!["git".to_string(), "zfs".to_string(), "btrfs".to_string()],
         health: "healthy".to_string(),
         overlay: None,
+        // Default tenant for single-user mode
+        tenant_id: Some("00000000-0000-0000-0000-000000000000".to_string()),
     }];
 
-    Ok(Json(executors))
+    Ok(Json(ExecutorsListResponse { items: executors }))
 }

@@ -19,8 +19,8 @@ export default defineConfig({
   forbidOnly: !!process.env.CI,
   /* Retry on CI only */
   retries: process.env.CI ? 2 : 0,
-  /* Opt out of parallel tests on CI. */
-  workers: process.env.CI ? 1 : undefined,
+  /* Limit parallelism to avoid mock server contention */
+  workers: process.env.CI ? 1 : 2,
   /* Reporter to use. See https://playwright.dev/docs/test-reporters */
   reporter: [
     ['./reporters/minimal-reporter'], // Custom minimal reporter following AGENTS.md guidelines
@@ -32,7 +32,7 @@ export default defineConfig({
     baseURL: process.env.BASE_URL || 'http://localhost:3002',
 
     /* Collect trace when retrying the failed test. See https://playwright.dev/docs/trace-viewer */
-    trace: 'on-first-retry',
+    trace: 'on',
 
     /* Run tests in headless mode to prevent browser windows from opening
      * Can be overridden via PLAYWRIGHT_HEADLESS=false for debugging */
@@ -80,6 +80,8 @@ export default defineConfig({
     },
     {
       name: 'browser-tests',
+      // Reduce parallelism for browser tests that use mock server to avoid contention
+      fullyParallel: false,
       use: {
         browserName: 'chromium',
         ...devices['Desktop Chrome'],
@@ -121,6 +123,36 @@ export default defineConfig({
         '**/reporter-validation.spec.ts',
         '**/simple-test.spec.ts',
         '**/tom-select-upward-positioning.spec.ts',
+        '**/mock-api-example.spec.ts',
+      ],
+    },
+    {
+      name: 'admin-tests',
+      // Admin tests run serially to avoid state conflicts
+      fullyParallel: false,
+      use: {
+        browserName: 'chromium',
+        ...devices['Desktop Chrome'],
+        baseURL: process.env.BASE_URL || 'http://localhost:3002',
+        // Use Nix-provided chromium executable for consistent behavior across environments
+        ...(process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE
+          ? {
+              launchOptions: {
+                executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE,
+                args: [
+                  // Disable sandbox for CI environments (required for Nix chromium in containerized runners)
+                  ...(process.env.CI ? ['--no-sandbox', '--disable-setuid-sandbox'] : []),
+                  // Wayland support
+                  ...(process.env.WAYLAND_DISPLAY ? ['--ozone-platform=wayland'] : []),
+                ],
+              },
+            }
+          : {}),
+      },
+      testMatch: [
+        '**/admin/e2e_admin_creates_tenant.spec.ts',
+        '**/admin/e2e_quota_update_reflects_immediately.spec.ts',
+        '**/admin/e2e_api_key_rotation.spec.ts',
       ],
     },
     {

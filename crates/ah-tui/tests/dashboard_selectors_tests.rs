@@ -136,14 +136,18 @@ async fn test_repository_modal_populates_after_background_load() {
         Repository {
             id: "repo-1".to_string(),
             name: "repo-one".to_string(),
+            path: String::new(),
             url: String::new(),
             default_branch: "main".to_string(),
+            last_accessed: 0,
         },
         Repository {
             id: "repo-2".to_string(),
             name: "repo-two".to_string(),
+            path: String::new(),
             url: String::new(),
             default_branch: "main".to_string(),
+            last_accessed: 0,
         },
     ]));
 
@@ -413,11 +417,25 @@ async fn test_branch_modal_populates_after_background_load() {
         Branch {
             name: "main".to_string(),
             is_default: true,
+            is_current: false,
+            is_protected: false,
+            state: "active".to_string(),
+            ahead_count: None,
+            behind_count: None,
+            tip_commit_time: None,
+            tip_commit_message: None,
             last_commit: None,
         },
         Branch {
             name: "feature-x".to_string(),
             is_default: false,
+            is_current: false,
+            is_protected: false,
+            state: "active".to_string(),
+            ahead_count: None,
+            behind_count: None,
+            tip_commit_time: None,
+            tip_commit_message: None,
             last_commit: None,
         },
     ]));
@@ -478,8 +496,8 @@ async fn test_branch_modal_populates_after_background_load() {
         log_hint
     );
     assert_eq!(
-        vm.available_branches,
-        vec!["main".to_string(), "feature-x".to_string()],
+        vm.available_branches.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(),
+        vec!["main", "feature-x"],
         "expected branches to be populated (log: {})",
         log_hint
     );

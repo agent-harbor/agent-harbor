@@ -77,6 +77,7 @@ fn make_active_task_cards(count: usize) -> Vec<Arc<Mutex<TaskExecutionViewModel>
                 timestamp: "2026-01-01T00:00:00Z".to_string(),
                 activity: vec![],
                 delivery_status: vec![],
+                working_dir: None,
             };
 
             let metadata = TaskMetadataViewModel {
@@ -113,6 +114,7 @@ fn make_active_task_cards(count: usize) -> Vec<Arc<Mutex<TaskExecutionViewModel>
                 estimated_output_tokens: 0,
                 collapsed_winner_session_id: None,
                 last_tool_use_event: None,
+                token_usage: Default::default(),
             }))
         })
         .collect()
@@ -156,6 +158,7 @@ fn make_arena_task_card(task_id: &str) -> Arc<Mutex<TaskExecutionViewModel>> {
         timestamp: "2026-01-01T00:00:00Z".to_string(),
         activity: vec![],
         delivery_status: vec![],
+        working_dir: None,
     };
 
     let mut arena = ArenaTaskViewModel::maybe_from_agents(&task.agents, task.state).expect("arena");
@@ -199,6 +202,7 @@ fn make_arena_task_card(task_id: &str) -> Arc<Mutex<TaskExecutionViewModel>> {
         estimated_output_tokens: 0,
         collapsed_winner_session_id: None,
         last_tool_use_event: None,
+        token_usage: Default::default(),
     }))
 }
 

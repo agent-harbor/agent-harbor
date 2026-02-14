@@ -75,6 +75,16 @@ export interface SessionTab {
   status: SessionTabStatus;
   /** Display label (e.g., "Session 1", "Planning", "Review") */
   label: string;
+  /** Parent session ID for sub-sessions (null for root sessions) */
+  parentId?: string | null;
+  /** Depth level in the session tree (0 = root) */
+  depth?: number;
+  /** Original branching prompt that created this sub-session */
+  branchingPrompt?: string;
+  /** Fork point index in the parent session's timeline where this branch was created */
+  forkPoint?: number;
+  /** Timestamp when the session was created */
+  createdAt?: string;
 }
 
 /**
@@ -89,6 +99,30 @@ export interface AddSessionConfig {
   status?: SessionTabStatus;
   /** Index position (optional, defaults to next available) */
   index?: number;
+  /** Parent session ID for sub-sessions (optional) */
+  parentId?: string | null;
+  /** Depth level in the session tree (optional, auto-calculated if parentId provided) */
+  depth?: number;
+  /** Original branching prompt for auto-generated labels (optional) */
+  branchingPrompt?: string;
+  /** Fork point index in the parent session's timeline (optional) */
+  forkPoint?: number;
+}
+
+/**
+ * Configuration for creating a sub-session.
+ */
+export interface CreateSubSessionConfig {
+  /** Parent session ID to branch from */
+  parentId: string;
+  /** Fork point index in the parent session's timeline */
+  forkPoint: number;
+  /** The branching prompt/instructions */
+  instructions: string;
+  /** Optional custom session ID (auto-generated if not provided) */
+  sessionId?: string;
+  /** Optional custom label (auto-generated from instructions if not provided) */
+  label?: string;
 }
 
 /**
@@ -109,6 +143,8 @@ export interface SessionTabsConfig {
   onSessionAdded?: (session: SessionTab) => void;
   /** Callback when a session is removed */
   onSessionRemoved?: (sessionId: string) => void;
+  /** Callback when a sub-session is created */
+  onSubSessionCreated?: (session: SessionTab, parentId: string) => void;
 }
 
 // =============================================================================
@@ -204,12 +240,31 @@ export function validateSessionTab(session: SessionTab): string[] {
  * @returns A new SessionTab with the same values
  */
 export function cloneSessionTab(session: SessionTab): SessionTab {
-  return {
+  const cloned: SessionTab = {
     id: session.id,
     index: session.index,
     status: session.status,
     label: session.label,
   };
+
+  // Only add optional properties if they are defined
+  if (session.parentId !== undefined) {
+    cloned.parentId = session.parentId;
+  }
+  if (session.depth !== undefined) {
+    cloned.depth = session.depth;
+  }
+  if (session.branchingPrompt !== undefined) {
+    cloned.branchingPrompt = session.branchingPrompt;
+  }
+  if (session.forkPoint !== undefined) {
+    cloned.forkPoint = session.forkPoint;
+  }
+  if (session.createdAt !== undefined) {
+    cloned.createdAt = session.createdAt;
+  }
+
+  return cloned;
 }
 
 /**
@@ -366,6 +421,203 @@ export function getNextSession(
 }
 
 // =============================================================================
+// Sub-Session Helper Functions
+// =============================================================================
+
+/** Maximum length for auto-generated session names from branching prompts */
+export const MAX_SUB_SESSION_NAME_LENGTH = 40;
+
+/**
+ * Generates a session name from a branching prompt.
+ *
+ * Takes the first ~40 characters of the prompt, trimmed and cleaned.
+ *
+ * @param prompt - The original branching prompt
+ * @returns A cleaned, truncated session name
+ */
+export function generateSessionNameFromPrompt(prompt: string): string {
+  if (!prompt) {
+    return 'Untitled';
+  }
+
+  // Clean up whitespace and newlines
+  const cleaned = prompt.replace(/\s+/g, ' ').trim();
+
+  if (cleaned.length <= MAX_SUB_SESSION_NAME_LENGTH) {
+    return cleaned;
+  }
+
+  // Truncate at word boundary if possible
+  const truncated = cleaned.slice(0, MAX_SUB_SESSION_NAME_LENGTH);
+  const lastSpace = truncated.lastIndexOf(' ');
+
+  if (lastSpace > MAX_SUB_SESSION_NAME_LENGTH * 0.6) {
+    return truncated.slice(0, lastSpace) + '...';
+  }
+
+  return truncated + '...';
+}
+
+/**
+ * Generates a unique session ID for a sub-session.
+ *
+ * @param parentId - The parent session ID
+ * @param timestamp - Optional timestamp (defaults to Date.now())
+ * @returns A unique session ID
+ */
+export function generateSubSessionId(parentId: string, timestamp?: number): string {
+  const ts = timestamp ?? Date.now();
+  const random = Math.random().toString(36).substring(2, 8);
+  return `${parentId}-sub-${ts}-${random}`;
+}
+
+/**
+ * Gets the parent session of a given session.
+ *
+ * @param sessions - List of sessions
+ * @param sessionId - Session ID to find parent for
+ * @returns The parent session, or undefined if root or not found
+ */
+export function getParentSession(
+  sessions: readonly SessionTab[],
+  sessionId: string,
+): SessionTab | undefined {
+  const session = sessions.find(s => s.id === sessionId);
+  if (!session || !session.parentId) {
+    return undefined;
+  }
+  return sessions.find(s => s.id === session.parentId);
+}
+
+/**
+ * Gets all child sessions of a given session.
+ *
+ * @param sessions - List of sessions
+ * @param parentId - Parent session ID
+ * @returns Array of child sessions
+ */
+export function getChildSessions(sessions: readonly SessionTab[], parentId: string): SessionTab[] {
+  return sessions
+    .filter(s => s.parentId === parentId)
+    .sort((a, b) => {
+      // Sort by creation time if available, otherwise by index
+      if (a.createdAt && b.createdAt) {
+        return a.createdAt.localeCompare(b.createdAt);
+      }
+      return a.index - b.index;
+    });
+}
+
+/**
+ * Gets sibling sessions (sessions with the same parent).
+ *
+ * @param sessions - List of sessions
+ * @param sessionId - Session ID to find siblings for
+ * @returns Array of sibling sessions (including the session itself)
+ */
+export function getSiblingSessions(
+  sessions: readonly SessionTab[],
+  sessionId: string,
+): SessionTab[] {
+  const session = sessions.find(s => s.id === sessionId);
+  if (!session) {
+    return [];
+  }
+
+  const parentId = session.parentId ?? null;
+  return sessions
+    .filter(s => (s.parentId ?? null) === parentId)
+    .sort((a, b) => {
+      if (a.createdAt && b.createdAt) {
+        return a.createdAt.localeCompare(b.createdAt);
+      }
+      return a.index - b.index;
+    });
+}
+
+/**
+ * Builds the path from root to a given session (breadcrumb path).
+ *
+ * @param sessions - List of sessions
+ * @param sessionId - Target session ID
+ * @returns Array of sessions from root to target
+ */
+export function buildSessionPath(sessions: readonly SessionTab[], sessionId: string): SessionTab[] {
+  const path: SessionTab[] = [];
+  let currentId: string | null | undefined = sessionId;
+
+  while (currentId) {
+    const session = sessions.find(s => s.id === currentId);
+    if (!session) {
+      break;
+    }
+    path.unshift(session);
+    currentId = session.parentId;
+  }
+
+  return path;
+}
+
+/**
+ * Calculates the depth of a session in the hierarchy.
+ *
+ * @param sessions - List of sessions
+ * @param sessionId - Session ID to calculate depth for
+ * @returns The depth level (0 for root)
+ */
+export function calculateSessionDepth(sessions: readonly SessionTab[], sessionId: string): number {
+  return buildSessionPath(sessions, sessionId).length - 1;
+}
+
+/**
+ * Checks if a session is a root session (no parent).
+ *
+ * @param session - Session to check
+ * @returns True if the session is a root session
+ */
+export function isRootSession(session: SessionTab): boolean {
+  return !session.parentId;
+}
+
+/**
+ * Checks if a session has any children.
+ *
+ * @param sessions - List of sessions
+ * @param sessionId - Session ID to check
+ * @returns True if the session has children
+ */
+export function hasChildrenSessions(sessions: readonly SessionTab[], sessionId: string): boolean {
+  return sessions.some(s => s.parentId === sessionId);
+}
+
+/**
+ * Gets all descendant sessions (children, grandchildren, etc.).
+ *
+ * @param sessions - List of sessions
+ * @param sessionId - Root session ID
+ * @returns Array of all descendant sessions
+ */
+export function getDescendantSessions(
+  sessions: readonly SessionTab[],
+  sessionId: string,
+): SessionTab[] {
+  const descendants: SessionTab[] = [];
+  const queue = [sessionId];
+
+  while (queue.length > 0) {
+    const currentId = queue.shift()!;
+    const children = getChildSessions(sessions, currentId);
+
+    for (const child of children) {
+      descendants.push(child);
+      queue.push(child.id);
+    }
+  }
+
+  return descendants;
+}
+
+// =============================================================================
 // ViewModel Class
 // =============================================================================
 
@@ -393,6 +645,7 @@ export class SessionTabsVM {
     | undefined;
   private _onSessionAdded: ((session: SessionTab) => void) | undefined;
   private _onSessionRemoved: ((sessionId: string) => void) | undefined;
+  private _onSubSessionCreated: ((session: SessionTab, parentId: string) => void) | undefined;
 
   /**
    * Creates a new SessionTabsVM instance.
@@ -407,6 +660,7 @@ export class SessionTabsVM {
     this._onSessionStateChange = config.onSessionStateChange;
     this._onSessionAdded = config.onSessionAdded;
     this._onSessionRemoved = config.onSessionRemoved;
+    this._onSubSessionCreated = config.onSubSessionCreated;
 
     // Sort sessions by index
     this._sessions.sort(compareSessionsByIndex);
@@ -1070,6 +1324,264 @@ export class SessionTabsVM {
    */
   setOnSessionRemoved(callback: ((sessionId: string) => void) | undefined): void {
     this._onSessionRemoved = callback;
+  }
+
+  /**
+   * Sets the sub-session created callback.
+   *
+   * @param callback - New callback
+   */
+  setOnSubSessionCreated(
+    callback: ((session: SessionTab, parentId: string) => void) | undefined,
+  ): void {
+    this._onSubSessionCreated = callback;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Sub-Session Management
+  // ---------------------------------------------------------------------------
+
+  /**
+   * Gets the parent session of the selected session.
+   *
+   * @returns The parent session, or undefined if the selected session is a root
+   */
+  get parentSession(): SessionTab | undefined {
+    if (!this._selectedSessionId) {
+      return undefined;
+    }
+    const parent = getParentSession(this._sessions, this._selectedSessionId);
+    return parent ? cloneSessionTab(parent) : undefined;
+  }
+
+  /**
+   * Gets child sessions of the selected session.
+   *
+   * @returns Array of child sessions
+   */
+  get childSessions(): SessionTab[] {
+    if (!this._selectedSessionId) {
+      return [];
+    }
+    return getChildSessions(this._sessions, this._selectedSessionId).map(cloneSessionTab);
+  }
+
+  /**
+   * Gets sibling sessions (including the selected session).
+   *
+   * @returns Array of sibling sessions
+   */
+  get siblings(): SessionTab[] {
+    if (!this._selectedSessionId) {
+      return [];
+    }
+    return getSiblingSessions(this._sessions, this._selectedSessionId).map(cloneSessionTab);
+  }
+
+  /**
+   * Gets the breadcrumb path from root to the selected session.
+   *
+   * @returns Array of sessions from root to current
+   */
+  get breadcrumbPath(): SessionTab[] {
+    if (!this._selectedSessionId) {
+      return [];
+    }
+    return buildSessionPath(this._sessions, this._selectedSessionId).map(cloneSessionTab);
+  }
+
+  /**
+   * Gets the depth of the selected session in the hierarchy.
+   *
+   * @returns Depth level (0 for root), or 0 if no selection
+   */
+  get selectedSessionDepth(): number {
+    if (!this._selectedSessionId) {
+      return 0;
+    }
+    return calculateSessionDepth(this._sessions, this._selectedSessionId);
+  }
+
+  /**
+   * Checks if the selected session is a sub-session (has a parent).
+   */
+  get isSubSession(): boolean {
+    return this.selectedSessionDepth > 0;
+  }
+
+  /**
+   * Checks if the selected session has children.
+   */
+  get selectedHasChildren(): boolean {
+    if (!this._selectedSessionId) {
+      return false;
+    }
+    return hasChildrenSessions(this._sessions, this._selectedSessionId);
+  }
+
+  /**
+   * Creates a sub-session from the selected session with new instructions.
+   *
+   * This method:
+   * - Creates a new session as a child of the current selected session
+   * - Auto-generates a name from the instructions (first ~40 chars)
+   * - Sets the appropriate depth and parent references
+   * - Optionally preserves the parent session state
+   *
+   * @param config - Sub-session configuration
+   * @returns The created session, or null if creation failed
+   */
+  createSubSession(config: CreateSubSessionConfig): SessionTab | null {
+    // Validate parent exists
+    if (!sessionExists(this._sessions, config.parentId)) {
+      return null;
+    }
+
+    const parentSession = this._sessions.find(s => s.id === config.parentId);
+    if (!parentSession) {
+      return null;
+    }
+
+    // Generate session ID if not provided
+    const sessionId = config.sessionId ?? generateSubSessionId(config.parentId);
+
+    // Check for duplicate ID
+    if (sessionExists(this._sessions, sessionId)) {
+      return null;
+    }
+
+    // Calculate depth
+    const parentDepth = parentSession.depth ?? 0;
+    const newDepth = parentDepth + 1;
+
+    // Generate label from instructions if not provided
+    const label = config.label ?? generateSessionNameFromPrompt(config.instructions);
+
+    // Determine next index
+    const index = getNextSessionIndex(this._sessions);
+
+    // Create the session
+    const session: SessionTab = {
+      id: sessionId,
+      index,
+      status: 'queued',
+      label,
+      parentId: config.parentId,
+      depth: newDepth,
+      branchingPrompt: config.instructions,
+      forkPoint: config.forkPoint,
+      createdAt: new Date().toISOString(),
+    };
+
+    // Add to sessions list
+    this._sessions.push(session);
+    this._sessions.sort(compareSessionsByIndex);
+
+    // Trigger callbacks
+    if (this._onSessionAdded) {
+      this._onSessionAdded(cloneSessionTab(session));
+    }
+
+    if (this._onSubSessionCreated) {
+      this._onSubSessionCreated(cloneSessionTab(session), config.parentId);
+    }
+
+    return cloneSessionTab(session);
+  }
+
+  /**
+   * Gets parent session by ID.
+   *
+   * @param sessionId - Session ID to find parent for
+   * @returns The parent session, or undefined
+   */
+  getParentOf(sessionId: string): SessionTab | undefined {
+    const parent = getParentSession(this._sessions, sessionId);
+    return parent ? cloneSessionTab(parent) : undefined;
+  }
+
+  /**
+   * Gets child sessions by parent ID.
+   *
+   * @param parentId - Parent session ID
+   * @returns Array of child sessions
+   */
+  getChildrenOf(parentId: string): SessionTab[] {
+    return getChildSessions(this._sessions, parentId).map(cloneSessionTab);
+  }
+
+  /**
+   * Gets sibling sessions by session ID.
+   *
+   * @param sessionId - Session ID to find siblings for
+   * @returns Array of sibling sessions
+   */
+  getSiblingsOf(sessionId: string): SessionTab[] {
+    return getSiblingSessions(this._sessions, sessionId).map(cloneSessionTab);
+  }
+
+  /**
+   * Gets the breadcrumb path to a session.
+   *
+   * @param sessionId - Target session ID
+   * @returns Array of sessions from root to target
+   */
+  getPathTo(sessionId: string): SessionTab[] {
+    return buildSessionPath(this._sessions, sessionId).map(cloneSessionTab);
+  }
+
+  /**
+   * Gets the depth of a session.
+   *
+   * @param sessionId - Session ID to check
+   * @returns Depth level (0 for root)
+   */
+  getDepthOf(sessionId: string): number {
+    return calculateSessionDepth(this._sessions, sessionId);
+  }
+
+  /**
+   * Gets all descendant sessions.
+   *
+   * @param sessionId - Root session ID
+   * @returns Array of all descendant sessions
+   */
+  getDescendantsOf(sessionId: string): SessionTab[] {
+    return getDescendantSessions(this._sessions, sessionId).map(cloneSessionTab);
+  }
+
+  /**
+   * Navigates to the parent of the selected session.
+   *
+   * @returns True if navigation occurred
+   */
+  navigateToParent(): boolean {
+    const parent = this.parentSession;
+    if (parent) {
+      return this.selectSession(parent.id);
+    }
+    return false;
+  }
+
+  /**
+   * Gets the root session (first session with no parent).
+   */
+  get rootSession(): SessionTab | undefined {
+    const root = this._sessions.find(s => !s.parentId || s.depth === 0);
+    return root ? cloneSessionTab(root) : undefined;
+  }
+
+  /**
+   * Navigates to the root session.
+   *
+   * @returns True if navigation occurred
+   */
+  navigateToRoot(): boolean {
+    const root = this.rootSession;
+    if (root) {
+      return this.selectSession(root.id);
+    }
+    return false;
   }
 
   // ---------------------------------------------------------------------------

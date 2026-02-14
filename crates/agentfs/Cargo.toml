@@ -16,7 +16,6 @@ default = []
 [dependencies]
 agentfs-core = { workspace = true }
 agentfs-proto = { workspace = true }
-ah-fs-snapshots-daemon = { workspace = true }
 anyhow = { workspace = true }
 async-trait = { workspace = true }
 libc = { workspace = true }
@@ -41,3 +40,6 @@ sandbox-core = { workspace = true, features = [
 serial_test = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 tracing-subscriber = { workspace = true }
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+ah-fs-snapshots-daemon = { workspace = true }

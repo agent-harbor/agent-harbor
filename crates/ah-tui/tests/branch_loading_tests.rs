@@ -50,8 +50,7 @@ impl BranchesEnumerator for RecordingBranchesEnumerator {
             .cloned()
             .map(|name| Branch {
                 name,
-                is_default: false,
-                last_commit: None,
+                ..Default::default()
             })
             .collect()
     }
@@ -140,8 +139,9 @@ async fn start_background_loading_loads_branches_for_current_repository() {
         "expected branches enumerator to be called with current draft repository; log: {}",
         common::format_log_hint(&log_path, &mut log)
     );
+    let branch_names: Vec<String> = vm.available_branches.iter().map(|b| b.name.clone()).collect();
     assert_eq!(
-        vm.available_branches,
+        branch_names,
         vec!["main".to_string(), "feature/test".to_string()],
         "expected available branches to be populated; log: {}",
         common::format_log_hint(&log_path, &mut log)

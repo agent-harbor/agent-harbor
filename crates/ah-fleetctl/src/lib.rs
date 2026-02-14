@@ -12,9 +12,7 @@ use ah_domain_types::{
     FenceMetadata, OperatingSystem, PathMetadata, RunEverywhereOutcome, RunEverywhereRequest,
     TargetSelector, TransportMethod,
 };
-use ah_followerd::{
-    EnrollmentRecord, enroll, execute_mock, host_from_config, parse_tag, stub_fence,
-};
+use ah_followerd::{EnrollmentRecord, execute_mock, host_from_config, parse_tag, stub_fence};
 use ah_logging::CliLoggingArgs;
 use ah_ssh_bridge::SshTarget;
 use anyhow::Result;
@@ -365,6 +363,10 @@ pub fn fleet_inventory(cfg: &EffectiveConfig) -> FleetInventory {
 }
 
 /// Produce an enrollment record for the first follower in the configured fleet.
+///
+/// In single-user mode (the default), enrollment uses the default tenant ID.
+/// In multi-tenant mode, the tenant_id would be extracted from an enrollment
+/// token (JWT) provided via the CLI or environment.
 pub fn enrollment(cfg: &EffectiveConfig, enroll_args: &EnrollArgs) -> EnrollmentRecord {
     let mut follower = cfg
         .followers
@@ -389,7 +391,9 @@ pub fn enrollment(cfg: &EffectiveConfig, enroll_args: &EnrollArgs) -> Enrollment
         follower.tags = enroll_args.tags.clone();
     }
 
-    enroll(host_from_config(&follower))
+    // TODO(M5): In multi-tenant mode, extract tenant_id from enrollment token (JWT)
+    // For now, use the default tenant for single-user mode compatibility.
+    ah_followerd::enroll_default_tenant(host_from_config(&follower))
 }
 
 /// Helper to print JSON lines while keeping logging separate.

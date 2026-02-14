@@ -8,6 +8,8 @@ use anyhow::{Result, anyhow};
 use ssz::{Decode, Encode};
 #[cfg(all(feature = "agentfs", unix))]
 use std::os::fd::AsRawFd; // for as_raw_fd on opened control file
+#[cfg(all(feature = "agentfs", windows))]
+use std::os::windows::io::AsRawHandle;
 use std::path::PathBuf;
 
 /// Convert String to Vec<u8> for SSZ encoding
@@ -166,10 +168,11 @@ async fn send_fuse_control_request(
     .map_err(|e| anyhow!("Failed to open control file: {}", e))?;
 
     // Call ioctl with buffer containing request, ioctl will overwrite with response
+    // Note: We use `as _` because ioctl request type differs between glibc and musl
     let result = unsafe {
         libc::ioctl(
             fd.as_raw_fd(),
-            AGENTFS_IOCTL_CMD as libc::c_ulong,
+            AGENTFS_IOCTL_CMD as _,
             buffer.as_mut_ptr() as *mut libc::c_void,
         )
     };
@@ -203,55 +206,73 @@ async fn send_winfsp_control_request(
     volume_path: String,
     request: Request,
 ) -> Result<agentfs_proto::Response> {
-    use std::ffi::CString;
-    use winapi::shared::minwindef::{DWORD, FALSE};
-    use winapi::shared::ntdef::NULL;
-    use winapi::um::fileapi::{CreateFileA, OPEN_EXISTING};
-    use winapi::um::handleapi::{CloseHandle, INVALID_HANDLE_VALUE};
-    use winapi::um::winioctl::DeviceIoControl;
-    use winapi::um::winnt::{FILE_SHARE_READ, FILE_SHARE_WRITE, GENERIC_READ, GENERIC_WRITE};
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::System::IO::DeviceIoControl;
 
     // Encode request to SSZ
     let request_bytes = request.as_ssz_bytes();
+    if request_bytes.len() + 4 > 4096 {
+        return Err(anyhow!(
+            "control request too large ({} bytes)",
+            request_bytes.len()
+        ));
+    }
 
-    // Create volume path with \\.\ prefix for DeviceIoControl
-    let device_path = format!("\\\\.\\{}", volume_path.trim_end_matches(':'));
+    let drive = volume_path.trim_end_matches('\\').trim_end_matches(':');
+    let control_path = format!("{}:\\.agentfs\\control", drive);
+    let file =
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&control_path)
+            .map_err(|err| {
+                anyhow!(
+                    "failed to open AgentFS control file {}: {}",
+                    control_path,
+                    err
+                )
+            })?;
 
-    // Open handle to volume
-    let device_path_cstr = CString::new(device_path)?;
-    let handle = unsafe {
-        CreateFileA(
-            device_path_cstr.as_ptr(),
-            GENERIC_READ | GENERIC_WRITE,
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
-            NULL,
-            OPEN_EXISTING,
-            0,
-            NULL,
+    let mut buffer = Vec::with_capacity(4096);
+    buffer.extend_from_slice(&(request_bytes.len() as u32).to_le_bytes());
+    buffer.extend_from_slice(&request_bytes);
+    buffer.resize(4096, 0);
+
+    // WinFSP requires a control code with custom DeviceType bit 0x8000 set and METHOD_BUFFERED.
+    // Equivalent to CTL_CODE(0x8000, 0x800, METHOD_BUFFERED, FILE_ANY_ACCESS).
+    const AGENTFS_IOCTL_CMD: u32 = 0x8000_2000;
+    let mut bytes_returned = 0u32;
+    let result = unsafe {
+        DeviceIoControl(
+            file.as_raw_handle() as HANDLE,
+            AGENTFS_IOCTL_CMD,
+            buffer.as_mut_ptr() as *mut core::ffi::c_void,
+            buffer.len() as u32,
+            buffer.as_mut_ptr() as *mut core::ffi::c_void,
+            buffer.len() as u32,
+            &mut bytes_returned as *mut u32,
+            core::ptr::null_mut(),
         )
     };
 
-    if handle == INVALID_HANDLE_VALUE {
-        return Err(anyhow!("Failed to open volume handle for {}", volume_path));
+    if result == 0 {
+        return Err(anyhow!(
+            "DeviceIoControl failed for {}: {}",
+            control_path,
+            std::io::Error::last_os_error()
+        ));
     }
 
-    // For now, we'll simulate DeviceIoControl
-    // In a real implementation, this would need:
-    // 1. Define IOCTL codes matching the WinFsp adapter
-    // 2. Call DeviceIoControl with proper buffers
-    // 3. Handle the response
+    if buffer.len() < 4 {
+        return Err(anyhow!("control response truncated"));
+    }
+    let mut len_bytes = [0u8; 4];
+    len_bytes.copy_from_slice(&buffer[..4]);
+    let response_len = u32::from_le_bytes(len_bytes) as usize;
+    if response_len == 0 || 4 + response_len > buffer.len() {
+        return Err(anyhow!("invalid response length {}", response_len));
+    }
 
-    tracing::warn!("WinFsp DeviceIoControl transport not fully implemented yet");
-    tracing::warn!("Request encoded as SSZ: {} bytes", request_bytes.len());
-
-    // Close handle
-    unsafe { CloseHandle(handle) };
-
-    // Return mock response for now
-    let mock_response = Response::error(
-        "WinFsp DeviceIoControl transport not implemented".to_string(),
-        Some(-1),
-    );
-
-    Ok(mock_response)
+    Response::from_ssz_bytes(&buffer[4..4 + response_len])
+        .map_err(|e| anyhow!("Failed to decode SSZ response: {:?}", e))
 }

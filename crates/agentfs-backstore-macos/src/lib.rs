@@ -2132,7 +2132,6 @@ fn m7_interpose_fd_open_reflink_1gb_file() -> Result<(), Box<dyn std::error::Err
 
     use agentfs_core::config::*;
     use agentfs_core::vfs::FsCore;
-    use std::os::unix::io::AsRawFd;
 
     // Create real APFS ramdisk backstore
     let ramdisk_backstore = create_apfs_ramdisk_backstore(2048)?; // 2GB for 1GB file
@@ -2181,18 +2180,13 @@ fn m7_interpose_fd_open_reflink_1gb_file() -> Result<(), Box<dyn std::error::Err
     );
     match result {
         Ok(fd) => {
-            // Verify fd is valid
-            assert!(fd.as_raw_fd() >= 0);
+            // Verify fd is valid (fd_open returns i64 raw fd)
+            assert!(fd >= 0);
+            let raw_fd = fd as i32;
 
             // Verify file content via direct fd access
             let mut buf = vec![0u8; 1024];
-            let n = unsafe {
-                libc::read(
-                    fd.as_raw_fd(),
-                    buf.as_mut_ptr() as *mut libc::c_void,
-                    buf.len(),
-                )
-            };
+            let n = unsafe { libc::read(raw_fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
             assert!(n > 0);
             assert_eq!(&buf[..n as usize], &gb_content[..n as usize]);
 
@@ -2204,7 +2198,7 @@ fn m7_interpose_fd_open_reflink_1gb_file() -> Result<(), Box<dyn std::error::Err
             assert_eq!(size_before, size_after);
 
             // Close the fd
-            unsafe { libc::close(fd.as_raw_fd()) };
+            unsafe { libc::close(raw_fd) };
         }
         Err(e) => {
             // If fd_open is not implemented, that's acceptable for now

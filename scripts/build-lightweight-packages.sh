@@ -1,0 +1,333 @@
+#!/usr/bin/env bash
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# Build lightweight Linux packages using nfpm from portable Nix binaries.
+#
+# This script produces smaller deb/rpm/archlinux/apk packages (~15-20MB) compared to
+# the Nix bundler packages (~77MB) by using portable binaries that rely on the system
+# dynamic linker instead of bundling the entire Nix store closure.
+#
+# M17: Lightweight deb/rpm/archlinux/apk Packaging
+# ------------------------------------------------
+# The lightweight packages:
+#   - Use portable binaries (patchelf'd to use system linker)
+#   - Declare proper system package dependencies (fuse3)
+#   - Bundle only libseccomp.so.2 (not available on older distros)
+#   - Include AI coding assistants (codex, codex-acp, claude-code-acp)
+#
+# Usage:
+#   ./scripts/build-lightweight-packages.sh <format> [package] [output-dir]
+#
+# Arguments:
+#   format      Package format: deb, rpm, archlinux, or apk
+#   package     Package to build: agent-harbor, agent-harbor-fs, agent-harbor-cli, or all
+#   output-dir  Output directory (default: dist/)
+#
+# Examples:
+#   ./scripts/build-lightweight-packages.sh deb
+#   ./scripts/build-lightweight-packages.sh rpm agent-harbor-cli
+#   ./scripts/build-lightweight-packages.sh archlinux all dist/packages/
+#   ./scripts/build-lightweight-packages.sh apk
+#
+# Prerequisites:
+#   - nfpm must be available in PATH (provided by Nix dev shell)
+#   - Portable binaries must be built first (via nix build)
+#
+# Environment Variables:
+#   VERSION   - Package version (default: derived from git)
+#   ARCH      - Package architecture (default: amd64)
+
+set -euo pipefail
+
+# Script directory for relative paths
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+
+# Color output helpers
+if [[ -t 1 ]] && [[ -z "${NO_COLOR:-}" ]]; then
+  RED='\033[0;31m'
+  GREEN='\033[0;32m'
+  YELLOW='\033[0;33m'
+  BLUE='\033[0;34m'
+  NC='\033[0m'
+else
+  RED=''
+  GREEN=''
+  YELLOW=''
+  BLUE=''
+  NC=''
+fi
+
+info() { echo -e "${BLUE}[INFO]${NC} $*"; }
+success() { echo -e "${GREEN}[OK]${NC} $*"; }
+warn() { echo -e "${YELLOW}[WARN]${NC} $*"; }
+error() { echo -e "${RED}[ERROR]${NC} $*" >&2; }
+
+# Print usage
+usage() {
+  cat <<EOF
+Usage: $0 <format> [package] [output-dir]
+
+Arguments:
+  format      Package format: deb, rpm, archlinux, or apk
+  package     Package to build: agent-harbor, agent-harbor-fs, agent-harbor-cli, or all
+              (default: agent-harbor)
+  output-dir  Output directory (default: dist/)
+
+Environment Variables:
+  VERSION   - Package version (default: derived from git describe)
+  ARCH      - Package architecture (default: amd64)
+
+Examples:
+  $0 deb                           # Build agent-harbor .deb
+  $0 rpm agent-harbor-cli          # Build agent-harbor-cli .rpm
+  $0 archlinux all dist/packages/  # Build all packages to custom directory
+  $0 apk                           # Build agent-harbor .apk
+EOF
+}
+
+# Verify we're on Linux
+check_platform() {
+  if [[ "$(uname -s)" != "Linux" ]]; then
+    error "Lightweight packaging is only supported on Linux."
+    exit 1
+  fi
+}
+
+# Verify nfpm is available
+check_nfpm() {
+  if ! command -v nfpm >/dev/null 2>&1; then
+    error "nfpm not found in PATH. Enter the Nix dev shell: nix develop"
+    exit 1
+  fi
+}
+
+# Get version from git or environment
+# Returns a version string compatible with deb/rpm package managers.
+# Package versions must start with a digit (e.g., "1.2.3", not "abc123").
+get_version() {
+  local version
+  if [[ -n "${VERSION:-}" ]]; then
+    version="${VERSION}"
+  else
+    # Capture git output to avoid double printing (condition + body)
+    local tag_version
+    tag_version=$(git describe --tags --always 2>/dev/null) || true
+    if [[ -n "${tag_version}" ]]; then
+      version=$(echo "${tag_version}" | sed 's/^v//')
+    else
+      version="0.1.0"
+    fi
+  fi
+
+  # Ensure version starts with a digit (required by deb/rpm).
+  # If it starts with a letter (e.g., commit hash), prefix with "0.0.0+".
+  if [[ ! "${version}" =~ ^[0-9] ]]; then
+    version="0.0.0+${version}"
+  fi
+
+  echo "${version}"
+}
+
+# Collect portable binaries from Nix store
+# Creates a staging directory with all required files for packaging
+collect_binaries() {
+  local staging_dir="$1"
+
+  info "Collecting portable binaries..."
+
+  mkdir -p "${staging_dir}/bin" "${staging_dir}/lib"
+
+  # Build all required portable packages
+  info "Building portable binaries via Nix..."
+
+  # Agent Harbor core binaries
+  local ah_portable
+  ah_portable=$(nix build .#ah-portable --print-out-paths --no-link 2>/dev/null)
+  local daemon_portable
+  daemon_portable=$(nix build .#ah-fs-snapshots-daemon-portable --print-out-paths --no-link 2>/dev/null)
+  local agentfs_portable
+  agentfs_portable=$(nix build .#agentfs-fuse-portable --print-out-paths --no-link 2>/dev/null)
+
+  # AI coding tools
+  local ai_tools_portable
+  ai_tools_portable=$(nix build .#ai-coding-agents-portable --print-out-paths --no-link 2>/dev/null)
+
+  # Copy binaries
+  cp "${ah_portable}/bin/ah" "${staging_dir}/bin/"
+  cp "${daemon_portable}/bin/ah-fs-snapshots-daemon" "${staging_dir}/bin/"
+  cp "${agentfs_portable}/bin/agentfs-fuse" "${staging_dir}/bin/"
+
+  # Copy AI tools (ELF binaries)
+  cp "${ai_tools_portable}/bin/codex" "${staging_dir}/bin/"
+  cp "${ai_tools_portable}/bin/codex-acp" "${staging_dir}/bin/"
+
+  # Copy claude-code-acp (Node.js wrapper + npm package)
+  # This requires nodejs to be installed on the target system.
+  cp "${ai_tools_portable}/bin/claude-code-acp" "${staging_dir}/bin/"
+  mkdir -p "${staging_dir}/lib/claude-code-acp"
+  cp -r "${ai_tools_portable}/lib/claude-code-acp/"* "${staging_dir}/lib/claude-code-acp/"
+
+  # Note: No bundled libraries needed - musl static binaries are self-contained
+
+  success "Binaries collected to ${staging_dir}"
+
+  # Show sizes for verification
+  info "Binary sizes:"
+  ls -lh "${staging_dir}/bin/" | tail -n +2 | while read -r line; do
+    echo "      ${line}"
+  done
+}
+
+# Build a single package
+build_package() {
+  local format="$1"
+  local package="$2"
+  local output_dir="$3"
+  local staging_dir="$4"
+  local version="$5"
+  local arch="${ARCH:-amd64}"
+
+  local config_file="${PROJECT_ROOT}/packaging/nfpm/${package}.yaml"
+
+  if [[ ! -f "${config_file}" ]]; then
+    error "nfpm config not found: ${config_file}"
+    return 1
+  fi
+
+  info "Building ${package}.${format}..."
+
+  # Set environment variables for config expansion
+  local VERSION="${version}"
+  local ARCH="${arch}"
+  local BINDIR="${staging_dir}/bin"
+  local LIBDIR="${staging_dir}/lib"
+  local SCRIPTS_DIR="${PROJECT_ROOT}/packaging/nfpm/scripts"
+
+  # nfpm only expands env vars at top level, not in contents[].src paths.
+  # Use sed to expand the specific variables we use in the config.
+  local expanded_config
+  expanded_config=$(mktemp -t nfpm-config.XXXXXX.yaml)
+  sed -e "s|\${VERSION}|${VERSION}|g" \
+    -e "s|\${ARCH}|${ARCH}|g" \
+    -e "s|\${BINDIR}|${BINDIR}|g" \
+    -e "s|\${LIBDIR}|${LIBDIR}|g" \
+    -e "s|\${SCRIPTS_DIR}|${SCRIPTS_DIR}|g" \
+    "${config_file}" >"${expanded_config}"
+
+  # Build the package
+  nfpm package \
+    --config "${expanded_config}" \
+    --packager "${format}" \
+    --target "${output_dir}/"
+
+  rm -f "${expanded_config}"
+
+  # Find the generated package
+  local pkg_file
+  case "${format}" in
+  deb)
+    pkg_file=$(find "${output_dir}" -name "${package}_${version}*_${arch}.deb" -type f | head -1)
+    ;;
+  rpm)
+    pkg_file=$(find "${output_dir}" -name "${package}-${version}*.${arch}.rpm" -type f | head -1)
+    ;;
+  archlinux)
+    # Arch Linux packages use .pkg.tar.zst extension
+    pkg_file=$(find "${output_dir}" -name "${package}-${version}*.pkg.tar.zst" -type f | head -1)
+    ;;
+  apk)
+    # Alpine packages use .apk extension
+    pkg_file=$(find "${output_dir}" -name "${package}_${version}*.apk" -type f | head -1)
+    ;;
+  esac
+
+  if [[ -n "${pkg_file}" ]] && [[ -f "${pkg_file}" ]]; then
+    local size
+    size=$(du -h "${pkg_file}" | cut -f1)
+    success "Built ${pkg_file} (${size})"
+  else
+    warn "Package built but file not found in ${output_dir}"
+  fi
+}
+
+# Main entry point
+main() {
+  local format="${1:-}"
+  local package="${2:-agent-harbor}"
+  local output_dir="${3:-dist}"
+
+  # Validate arguments
+  if [[ -z "${format}" ]]; then
+    error "Missing required argument: format"
+    usage
+    exit 1
+  fi
+
+  case "${format}" in
+  deb | rpm | archlinux | apk) ;;
+  *)
+    error "Unsupported format: ${format}. Use 'deb', 'rpm', 'archlinux', or 'apk'."
+    exit 1
+    ;;
+  esac
+
+  local valid_packages="agent-harbor agent-harbor-fs agent-harbor-cli all"
+  if [[ ! " ${valid_packages} " =~ " ${package} " ]]; then
+    error "Unknown package: ${package}"
+    echo "Valid packages: ${valid_packages}" >&2
+    exit 1
+  fi
+
+  # Check prerequisites
+  check_platform
+  check_nfpm
+
+  # Create output directory
+  mkdir -p "${output_dir}"
+
+  # Get version
+  local version
+  version=$(get_version)
+  info "Building version: ${version}"
+
+  # Create staging directory for binaries
+  local staging_dir
+  staging_dir=$(mktemp -d -t agent-harbor-staging.XXXXXX)
+  # Files copied from Nix store are read-only; ensure write permissions before cleanup
+  trap "chmod -R u+w '${staging_dir}' 2>/dev/null; rm -rf '${staging_dir}'" EXIT
+
+  # Collect binaries
+  collect_binaries "${staging_dir}"
+
+  # Build packages
+  if [[ "${package}" == "all" ]]; then
+    # Build in dependency order: agent-harbor-fs, agent-harbor-cli, agent-harbor
+    build_package "${format}" "agent-harbor-fs" "${output_dir}" "${staging_dir}" "${version}"
+    build_package "${format}" "agent-harbor-cli" "${output_dir}" "${staging_dir}" "${version}"
+    build_package "${format}" "agent-harbor" "${output_dir}" "${staging_dir}" "${version}"
+    echo ""
+    success "All packages built successfully in ${output_dir}/"
+  else
+    build_package "${format}" "${package}" "${output_dir}" "${staging_dir}" "${version}"
+  fi
+
+  # Show output directory contents
+  echo ""
+  info "Output directory contents:"
+  local file_pattern
+  case "${format}" in
+  archlinux)
+    file_pattern="*.pkg.tar.zst"
+    ;;
+  *)
+    file_pattern="*.${format}"
+    ;;
+  esac
+  ls -lh "${output_dir}"/${file_pattern} 2>/dev/null | while read -r line; do
+    echo "      ${line}"
+  done
+}
+
+main "$@"

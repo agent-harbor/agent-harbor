@@ -1,0 +1,429 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Default values for agent-harbor Helm chart.
+# This is a YAML-formatted file.
+
+# -- Global configuration
+global:
+  # -- Image pull secrets for private registries
+  imagePullSecrets: []
+  # -- Storage class for persistent volumes
+  storageClass: ''
+
+# -- Common labels to add to all resources
+commonLabels: {}
+
+# -- Common annotations to add to all resources
+commonAnnotations: {}
+
+# -----------------------------------------------------------------------------
+# Access Point Configuration
+# -----------------------------------------------------------------------------
+accessPoint:
+  # -- Enable the Access Point deployment
+  enabled: true
+
+  # -- Number of replicas (overridden by HPA if enabled)
+  replicaCount: 2
+
+  image:
+    # -- Image repository (uses main agent-harbor image with ah CLI)
+    repository: ghcr.io/blocksense-network/agent-harbor
+    # -- Image pull policy
+    pullPolicy: IfNotPresent
+    # -- Image tag (defaults to Chart appVersion)
+    tag: ''
+
+  # -- Command to run (uses ah CLI)
+  command: ['ah']
+  args: ['agent', 'access-point', '--rest-api', 'yes', '--bind', '0.0.0.0', '--port', '3000']
+
+  # -- Resource requests and limits
+  resources:
+    requests:
+      cpu: '250m'
+      memory: '512Mi'
+    limits:
+      cpu: '1000m'
+      memory: '2Gi'
+
+  # -- Pod security context
+  podSecurityContext:
+    runAsNonRoot: true
+    runAsUser: 1000
+    fsGroup: 1000
+
+  # -- Container security context
+  securityContext:
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
+    capabilities:
+      drop:
+        - ALL
+
+  # -- Service configuration
+  service:
+    type: ClusterIP
+    port: 3000
+    annotations: {}
+
+  # -- Ingress configuration
+  ingress:
+    enabled: false
+    className: ''
+    annotations: {}
+      # kubernetes.io/ingress.class: nginx
+      # cert-manager.io/cluster-issuer: letsencrypt-prod
+    hosts:
+      - host: api.example.com
+        paths:
+          - path: /
+            pathType: Prefix
+    tls: []
+    #  - secretName: api-tls
+    #    hosts:
+    #      - api.example.com
+
+  # -- Horizontal Pod Autoscaler configuration
+  autoscaling:
+    enabled: true
+    minReplicas: 2
+    maxReplicas: 20
+    # -- Target CPU utilization percentage
+    targetCPUUtilizationPercentage: 70
+    # -- Target memory utilization percentage
+    targetMemoryUtilizationPercentage: 80
+    # -- Custom metrics for scaling (requires Prometheus adapter)
+    customMetrics: []
+    #  - type: Pods
+    #    pods:
+    #      metric:
+    #        name: http_requests_per_second
+    #      target:
+    #        type: AverageValue
+    #        averageValue: "1000"
+    behavior:
+      scaleDown:
+        stabilizationWindowSeconds: 300
+        policies:
+          - type: Percent
+            value: 10
+            periodSeconds: 60
+      scaleUp:
+        stabilizationWindowSeconds: 0
+        policies:
+          - type: Percent
+            value: 100
+            periodSeconds: 15
+
+  # -- Pod Disruption Budget
+  pdb:
+    enabled: true
+    minAvailable: 1
+    # maxUnavailable: 1
+
+  # -- Application configuration
+  config:
+    logLevel: 'info'
+    maxConnections: 1000
+    requestTimeoutSecs: 30
+    rateLimitRps: 100
+
+  # -- Node selector for pod scheduling
+  nodeSelector: {}
+
+  # -- Tolerations for pod scheduling
+  tolerations: []
+
+  # -- Affinity rules for pod scheduling
+  affinity: {}
+
+  # -- Liveness probe configuration
+  livenessProbe:
+    httpGet:
+      path: /healthz
+      port: http
+    initialDelaySeconds: 10
+    periodSeconds: 10
+    timeoutSeconds: 5
+    failureThreshold: 3
+
+  # -- Readiness probe configuration
+  readinessProbe:
+    httpGet:
+      path: /readyz
+      port: http
+    initialDelaySeconds: 5
+    periodSeconds: 5
+    timeoutSeconds: 3
+    failureThreshold: 3
+
+  # -- Deployment mode: "single-user" or "multi-tenant"
+  deploymentMode: 'multi-tenant'
+  # -- Enable CORS (should be false in production with proper ingress)
+  enableCors: false
+
+# -----------------------------------------------------------------------------
+# Admin API Configuration
+# -----------------------------------------------------------------------------
+adminApi:
+  # -- Enable the Admin API deployment
+  # NOTE: The ah-admin-api binary is not yet implemented. This is a placeholder
+  # for when the Admin API is integrated into the ah CLI or built as a separate binary.
+  enabled: false
+
+  # -- Number of replicas
+  replicaCount: 2
+
+  image:
+    # -- Image repository (will use main agent-harbor image once integrated)
+    repository: ghcr.io/blocksense-network/agent-harbor
+    pullPolicy: IfNotPresent
+    tag: ''
+
+  # -- Command to run (placeholder - needs implementation)
+  # Options: 1) Add "ah admin api" subcommand, or 2) Build ah-admin-api binary
+  command: ['ah']
+  args: ['admin', 'api', '--bind', '0.0.0.0', '--port', '3001']
+
+  resources:
+    requests:
+      cpu: '100m'
+      memory: '256Mi'
+    limits:
+      cpu: '500m'
+      memory: '1Gi'
+
+  podSecurityContext:
+    runAsNonRoot: true
+    runAsUser: 1000
+    fsGroup: 1000
+
+  securityContext:
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
+    capabilities:
+      drop:
+        - ALL
+
+  service:
+    type: ClusterIP
+    port: 3001
+    annotations: {}
+
+  # -- Ingress for admin API (separate from main API for security)
+  ingress:
+    enabled: false
+    className: ''
+    annotations: {}
+    hosts:
+      - host: admin-api.example.com
+        paths:
+          - path: /
+            pathType: Prefix
+    tls: []
+
+  autoscaling:
+    enabled: true
+    minReplicas: 2
+    maxReplicas: 10
+    targetCPUUtilizationPercentage: 70
+    targetMemoryUtilizationPercentage: 80
+
+  pdb:
+    enabled: true
+    minAvailable: 1
+
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+
+  config:
+    # -- Log level: trace, debug, info, warn, error
+    logLevel: 'info'
+    # -- Require admin role in JWT claims
+    requireAdminRole: true
+    # -- JWT issuer for token validation
+    jwtIssuer: 'agent-harbor'
+    # -- Audit log retention in days
+    auditRetentionDays: 90
+
+# -----------------------------------------------------------------------------
+# WebUI Configuration
+# -----------------------------------------------------------------------------
+webui:
+  # -- Enable the WebUI deployment (CSR mode via ah CLI)
+  enabled: true
+
+  # -- Number of replicas
+  replicaCount: 2
+
+  image:
+    # -- Image repository (uses main agent-harbor image with ah CLI)
+    repository: ghcr.io/blocksense-network/agent-harbor
+    pullPolicy: IfNotPresent
+    tag: ''
+
+  # -- Command to run (uses ah CLI, connects to access-point service)
+  # The remote-server URL is templated in the deployment
+  command: ['ah']
+  args: ['webui', '--bind', '0.0.0.0', '--port', '3002']
+
+  resources:
+    requests:
+      cpu: '100m'
+      memory: '256Mi'
+    limits:
+      cpu: '500m'
+      memory: '1Gi'
+
+  podSecurityContext:
+    runAsNonRoot: true
+    runAsUser: 1000
+    fsGroup: 1000
+
+  securityContext:
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: false # Node.js needs to write temp files
+    capabilities:
+      drop:
+        - ALL
+
+  service:
+    type: ClusterIP
+    port: 3002
+    annotations: {}
+
+  ingress:
+    enabled: false
+    className: ''
+    annotations: {}
+      # nginx.ingress.kubernetes.io/proxy-body-size: "10m"
+    hosts:
+      - host: app.example.com
+        paths:
+          - path: /
+            pathType: Prefix
+    tls: []
+
+  autoscaling:
+    enabled: true
+    minReplicas: 2
+    maxReplicas: 10
+    targetCPUUtilizationPercentage: 70
+    targetMemoryUtilizationPercentage: 80
+
+  pdb:
+    enabled: true
+    minAvailable: 1
+
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+
+  config:
+    # -- Log level: trace, debug, info, warn, error
+    logLevel: 'info'
+
+# -----------------------------------------------------------------------------
+# Database Configuration
+# -----------------------------------------------------------------------------
+database:
+  # -- Database type: "postgresql" (SQLite not supported in multi-tenant mode)
+  type: postgresql
+
+  # -- Use external database instead of bundled PostgreSQL
+  external:
+    enabled: false
+    # -- PostgreSQL host
+    host: ''
+    # -- PostgreSQL port
+    port: 5432
+    # -- Database name
+    database: 'agent_harbor'
+    # -- Database username
+    username: ''
+    # -- Database password (use existingSecret in production)
+    password: ''
+    # -- SSL mode: disable, allow, prefer, require, verify-ca, verify-full
+    sslMode: 'require'
+    # -- Name of existing secret containing DATABASE_URL key
+    existingSecret: ''
+    # -- Key in existing secret containing the database URL
+    existingSecretKey: 'DATABASE_URL'
+
+# -- Bundled PostgreSQL configuration (Bitnami chart)
+# See: https://github.com/bitnami/charts/tree/main/bitnami/postgresql
+postgresql:
+  enabled: true
+  auth:
+    username: agent-harbor
+    database: agent_harbor
+    # -- Use existing secret for PostgreSQL password
+    existingSecret: ''
+    # -- Password (only used if existingSecret is not set)
+    # In production, always use existingSecret
+    password: ''
+  primary:
+    persistence:
+      enabled: true
+      size: 10Gi
+    resources:
+      requests:
+        cpu: '250m'
+        memory: '256Mi'
+      limits:
+        cpu: '1000m'
+        memory: '1Gi'
+
+# -----------------------------------------------------------------------------
+# Secrets Configuration
+# -----------------------------------------------------------------------------
+secrets:
+  # -- Use existing secret instead of creating one
+  existingSecret: ''
+
+  # -- JWT secret for token signing (required for multi-tenant mode)
+  # Generate with: openssl rand -base64 32
+  jwtSecret: ''
+
+  # -- Admin API JWT secret (can be same as jwtSecret)
+  adminJwtSecret: ''
+
+# -----------------------------------------------------------------------------
+# Observability Configuration
+# -----------------------------------------------------------------------------
+metrics:
+  serviceMonitor:
+    # -- Enable Prometheus ServiceMonitor
+    enabled: false
+    # -- ServiceMonitor labels (for Prometheus Operator selector)
+    labels: {}
+    # -- ServiceMonitor annotations
+    annotations: {}
+    # -- Scrape interval
+    interval: 30s
+    # -- Scrape timeout
+    scrapeTimeout: 10s
+    # -- Metric relabeling configs
+    metricRelabelings: []
+    # -- Relabeling configs
+    relabelings: []
+
+# -- Pod annotations for Prometheus scraping (if not using ServiceMonitor)
+podAnnotations:
+  prometheus.io/scrape: 'true'
+  prometheus.io/port: '3000'
+  prometheus.io/path: '/metrics'
+
+# -----------------------------------------------------------------------------
+# Network Policies
+# -----------------------------------------------------------------------------
+networkPolicy:
+  # -- Enable network policies
+  enabled: false
+  # -- Allow ingress from these namespaces
+  ingressNamespaces: []
+  # -- Allow egress to these CIDRs
+  egressCIDRs: []

@@ -3,3 +3,24 @@
 @import 'nextra-theme-docs/style.css';
 
 @variant dark (&:where(.dark *));
+
+/* Agent Harbor brand colors (aligned with agent-harbor.com) */
+@theme {
+  --color-brand: #00fff7;
+  --color-brand-hover: #00e0d9;
+  --color-brand-muted: rgba(0, 255, 247, 0.15);
+  --color-brand-glow: rgba(0, 255, 247, 0.25);
+  --color-brand-glow-strong: rgba(0, 255, 247, 0.4);
+}
+
+/* Staggered fade-in for feature cards */
+@keyframes feature-card-in {
+  from {
+    opacity: 0;
+    transform: translateY(12px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}

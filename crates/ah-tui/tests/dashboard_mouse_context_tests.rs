@@ -36,6 +36,7 @@ fn make_running_task_vm(task_id: &str) -> TaskExecutionViewModel {
         timestamp: "2026-02-06T00:00:00Z".to_string(),
         activity: vec!["Working".to_string()],
         delivery_status: vec![],
+        working_dir: None,
     };
 
     TaskExecutionViewModel {
@@ -70,6 +71,7 @@ fn make_running_task_vm(task_id: &str) -> TaskExecutionViewModel {
         estimated_output_tokens: 0,
         collapsed_winner_session_id: None,
         last_tool_use_event: None,
+        token_usage: Default::default(),
     }
 }
 

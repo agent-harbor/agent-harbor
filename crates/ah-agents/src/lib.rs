@@ -127,6 +127,7 @@ pub mod mcp_config;
 pub mod message_rewriter;
 pub mod message_router;
 pub mod oauth_key_exchange;
+pub(crate) mod paths;
 pub mod pending_request;
 pub mod process_pool;
 pub mod session;
@@ -144,6 +145,15 @@ pub mod snapshot;
 
 // Output matchers for terminal line mapping
 pub mod output_matchers;
+
+// Agent message detector for real-time PTY stream processing
+pub mod message_detector;
+
+// Integration of message detector with recording session
+pub mod message_detector_integration;
+
+// Session file watchers for monitoring agent native session files
+pub mod session_watchers;
 
 // Agent implementations (feature-gated)
 #[cfg(feature = "acp")]
@@ -164,7 +174,8 @@ pub mod copilot;
 #[cfg(feature = "gemini")]
 pub mod gemini;
 
-// OpenCode credential/config helpers (always available for ACP wrapper support)
+// OpenCode agent implementation (always available for ACP wrapper support)
+// The full AgentExecutor implementation is feature-gated, but credential helpers are always available
 pub mod opencode;
 
 // Common types module
@@ -228,6 +239,22 @@ pub use command_trace_bridge::{
     convert_request_to_session_event, shim_environment_vars,
 };
 
+// Re-export message detector types
+pub use message_detector::{AgentMessageDetector, DetectedAgentMessage};
+
+// Re-export message detector integration types
+pub use message_detector_integration::{
+    MessageAwareConfig, MessageAwareRecording, to_observed_event, to_observed_event_kind,
+    to_session_event,
+};
+
+// Re-export session watcher types
+pub use session_watchers::{
+    ClaudeCodeSessionWatcher, CodexSessionWatcher, GooseSessionWatcher, IncrementalJsonlParser,
+    SessionEntryType, SessionFileEvent, SessionFileWatcher, SessionWatcherError,
+    SessionWatcherResult, content_hash, create_watcher_for_path, infer_agent_type_from_path,
+};
+
 // Convenience constructors for each agent
 #[cfg(feature = "claude")]
 pub fn claude() -> claude::ClaudeAgent {
@@ -257,6 +284,11 @@ pub fn copilot_cli() -> copilot::CopilotAgent {
 #[cfg(feature = "gemini")]
 pub fn gemini() -> gemini::GeminiAgent {
     gemini::GeminiAgent::new()
+}
+
+#[cfg(feature = "opencode")]
+pub fn opencode() -> opencode::OpenCode {
+    opencode::OpenCode::new()
 }
 
 /// Get an agent executor by name
@@ -291,6 +323,9 @@ pub fn agent_by_name(name: &str) -> Option<Box<dyn AgentExecutor>> {
 
         #[cfg(feature = "gemini")]
         "gemini" => Some(Box::new(gemini::GeminiAgent::new())),
+
+        #[cfg(feature = "opencode")]
+        "opencode" => Some(Box::new(opencode::OpenCode::new())),
 
         _ => None,
     }
@@ -466,5 +501,22 @@ mod tests {
     fn test_agent_by_name_unknown() {
         let agent = agent_by_name("unknown-agent");
         assert!(agent.is_none());
+    }
+
+    /// Verifies opencode() returns agent with correct name.
+    #[cfg(feature = "opencode")]
+    #[test]
+    fn test_opencode_constructor() {
+        let agent = opencode();
+        assert_eq!(agent.name(), "opencode");
+    }
+
+    /// Verifies agent_by_name("opencode") returns OpenCode agent.
+    #[cfg(feature = "opencode")]
+    #[test]
+    fn test_agent_by_name_opencode() {
+        let agent = agent_by_name("opencode");
+        assert!(agent.is_some());
+        assert_eq!(agent.unwrap().name(), "opencode");
     }
 }

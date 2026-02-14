@@ -13,9 +13,15 @@ use ah_fs_snapshots_traits::{
     SnapshotProviderKind, SnapshotRef, WorkingCopyMode,
 };
 
-#[cfg(all(feature = "agentfs", any(target_os = "macos", target_os = "linux")))]
+#[cfg(all(
+    feature = "agentfs",
+    any(target_os = "macos", target_os = "linux", target_os = "windows")
+))]
 use ah_fs_snapshots_traits::generate_unique_id;
-#[cfg(all(feature = "agentfs", any(target_os = "macos", target_os = "linux")))]
+#[cfg(all(
+    feature = "agentfs",
+    any(target_os = "macos", target_os = "linux", target_os = "windows")
+))]
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -34,12 +40,18 @@ enum PlatformSupport {
 }
 
 impl PlatformSupport {
-    #[cfg(all(feature = "agentfs", any(target_os = "macos", target_os = "linux")))]
+    #[cfg(all(
+        feature = "agentfs",
+        any(target_os = "macos", target_os = "linux", target_os = "windows")
+    ))]
     fn detect() -> Self {
         PlatformSupport::Supported
     }
 
-    #[cfg(not(all(feature = "agentfs", any(target_os = "macos", target_os = "linux"))))]
+    #[cfg(not(all(
+        feature = "agentfs",
+        any(target_os = "macos", target_os = "linux", target_os = "windows")
+    )))]
     fn detect() -> Self {
         PlatformSupport::Unsupported("AgentFS provider not compiled; enable the `agentfs` feature")
     }
@@ -149,7 +161,7 @@ impl AgentFsProvider {
     fn effective_mode(&self) -> AgentFsMode {
         match self.mode {
             AgentFsMode::Auto => {
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", target_os = "windows"))]
                 {
                     AgentFsMode::Fuse
                 }
@@ -169,7 +181,7 @@ impl AgentFsProvider {
                         AgentFsMode::Interpose
                     }
                 }
-                #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+                #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
                 {
                     AgentFsMode::Fuse // Default fallback
                 }
@@ -179,12 +191,12 @@ impl AgentFsProvider {
     }
 
     fn experimental_flag_enabled() -> bool {
-        #[cfg(all(feature = "agentfs", target_os = "linux"))]
+        #[cfg(all(feature = "agentfs", any(target_os = "linux", target_os = "windows")))]
         {
             true
         }
 
-        #[cfg(not(all(feature = "agentfs", target_os = "linux")))]
+        #[cfg(not(all(feature = "agentfs", any(target_os = "linux", target_os = "windows"))))]
         {
             std::env::var("AH_ENABLE_AGENTFS_PROVIDER")
                 .map(|value| value != "0")
@@ -202,7 +214,10 @@ impl AgentFsProvider {
     }
 
     // FUSE workspace preparation is available on both Linux and macOS
-    #[cfg(all(feature = "agentfs", any(target_os = "linux", target_os = "macos")))]
+    #[cfg(all(
+        feature = "agentfs",
+        any(target_os = "linux", target_os = "macos", target_os = "windows")
+    ))]
     fn prepare_fuse_workspace(
         &self,
         repo: &Path,
@@ -217,7 +232,10 @@ impl AgentFsProvider {
     /// This allows files to persist across sandbox invocations.
     ///
     /// On macOS, this requires macFUSE to be installed and a FUSE mount to be active.
-    #[cfg(all(feature = "agentfs", any(target_os = "linux", target_os = "macos")))]
+    #[cfg(all(
+        feature = "agentfs",
+        any(target_os = "linux", target_os = "macos", target_os = "windows")
+    ))]
     fn prepare_fuse_workspace_impl(
         &self,
         repo: &Path,
@@ -258,10 +276,11 @@ impl AgentFsProvider {
             branch_id: branch_id.clone(),
             current_snapshot: Mutex::new(current_snapshot),
             mode: requested_mode,
+            readonly_exports: Vec::new(),
         };
 
         // Insert session into state - on macOS, wrap in MacOsSession::Fuse
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
         {
             self._state
                 .lock()
@@ -329,12 +348,12 @@ impl AgentFsProvider {
             }
         }
 
-        #[cfg(all(feature = "agentfs", target_os = "linux"))]
+        #[cfg(all(feature = "agentfs", any(target_os = "linux", target_os = "windows")))]
         {
             self.prepare_fuse_workspace_impl(repo, mode, Some(branch_id))
         }
 
-        #[cfg(not(all(feature = "agentfs", target_os = "linux")))]
+        #[cfg(not(all(feature = "agentfs", any(target_os = "linux", target_os = "windows"))))]
         {
             let _ = branch_id;
             Err(Error::provider(
@@ -361,7 +380,10 @@ impl FsSnapshotProvider for AgentFsProvider {
                 let mut notes =
                     vec!["AgentFS control-plane integration available on this platform".into()];
 
-                #[cfg(not(all(feature = "agentfs", target_os = "linux")))]
+                #[cfg(not(all(
+                    feature = "agentfs",
+                    any(target_os = "linux", target_os = "windows")
+                )))]
                 if !Self::experimental_flag_enabled() {
                     notes.push(
                         "Set AH_ENABLE_AGENTFS_PROVIDER=1 to opt into AgentFS provider experiments."
@@ -371,7 +393,10 @@ impl FsSnapshotProvider for AgentFsProvider {
 
                 let mut score = 0;
                 if Self::experimental_flag_enabled() {
-                    #[cfg(all(feature = "agentfs", target_os = "linux"))]
+                    #[cfg(all(
+                        feature = "agentfs",
+                        any(target_os = "linux", target_os = "windows")
+                    ))]
                     {
                         match fuse::FuseWorkspace::discover(repo) {
                             Ok(workspace) => {
@@ -397,7 +422,10 @@ impl FsSnapshotProvider for AgentFsProvider {
                         }
                     }
 
-                    #[cfg(not(all(feature = "agentfs", target_os = "linux")))]
+                    #[cfg(not(all(
+                        feature = "agentfs",
+                        any(target_os = "linux", target_os = "windows")
+                    )))]
                     {
                         let _ = repo;
                         score = 70;
@@ -409,6 +437,7 @@ impl FsSnapshotProvider for AgentFsProvider {
                     score,
                     supports_cow_overlay: true,
                     notes,
+                    metadata: HashMap::new(),
                 }
             }
             PlatformSupport::Unsupported(reason) => ProviderCapabilities {
@@ -416,6 +445,7 @@ impl FsSnapshotProvider for AgentFsProvider {
                 score: 0,
                 supports_cow_overlay: false,
                 notes: vec![reason.to_string()],
+                metadata: HashMap::new(),
             },
         }
     }
@@ -644,12 +674,15 @@ impl FsSnapshotProvider for AgentFsProvider {
             self.prepare_agentfs_workspace(harness, repo, requested_mode)
         }
 
-        #[cfg(all(feature = "agentfs", target_os = "linux"))]
+        #[cfg(all(feature = "agentfs", any(target_os = "linux", target_os = "windows")))]
         {
             return self.prepare_fuse_workspace(repo, mode);
         }
 
-        #[cfg(not(all(feature = "agentfs", any(target_os = "macos", target_os = "linux"))))]
+        #[cfg(not(all(
+            feature = "agentfs",
+            any(target_os = "macos", target_os = "linux", target_os = "windows")
+        )))]
         {
             let _ = repo;
             let _ = mode;
@@ -765,7 +798,7 @@ impl FsSnapshotProvider for AgentFsProvider {
             }
         }
 
-        #[cfg(all(feature = "agentfs", target_os = "linux"))]
+        #[cfg(all(feature = "agentfs", any(target_os = "linux", target_os = "windows")))]
         {
             let (control, branch_id) = {
                 let state_guard = self._state.lock().expect("AgentFS provider state poisoned");
@@ -806,7 +839,10 @@ impl FsSnapshotProvider for AgentFsProvider {
             });
         }
 
-        #[cfg(not(all(feature = "agentfs", any(target_os = "macos", target_os = "linux"))))]
+        #[cfg(not(all(
+            feature = "agentfs",
+            any(target_os = "macos", target_os = "linux", target_os = "windows")
+        )))]
         {
             let _ = ws;
             let _ = label;
@@ -903,15 +939,59 @@ impl FsSnapshotProvider for AgentFsProvider {
             }
         }
 
-        #[cfg(all(feature = "agentfs", target_os = "linux"))]
+        #[cfg(all(feature = "agentfs", any(target_os = "linux", target_os = "windows")))]
         {
-            let _ = snap;
-            return Err(Error::provider(
-                "AgentFS FUSE snapshot exports are not yet supported",
-            ));
+            let session_token = snap
+                .meta
+                .get(META_SESSION_TOKEN)
+                .cloned()
+                .ok_or_else(|| Error::provider("AgentFS snapshot missing session metadata"))?;
+            let snapshot_id =
+                snap.meta.get(META_SNAPSHOT_ID).cloned().unwrap_or_else(|| snap.id.clone());
+            let export_scope = snap.meta.get(META_EXPORT_SCOPE).map(|s| s.as_str());
+
+            let control = {
+                let state_guard = self._state.lock().expect("AgentFS provider state poisoned");
+                let session = state_guard.sessions.get(&session_token).ok_or_else(|| {
+                    Error::provider(format!(
+                        "AgentFS session referenced by snapshot not found: {}",
+                        session_token
+                    ))
+                })?;
+                session.control.clone()
+            };
+
+            let export = control.snapshot_export(&snapshot_id, export_scope)?;
+            let readonly_path = export.path;
+            let cleanup_token = export.cleanup_token;
+            let mut missing_session = false;
+
+            {
+                let mut state_guard = self._state.lock().expect("AgentFS provider state poisoned");
+                if let Some(session) = state_guard.sessions.get_mut(&session_token) {
+                    session.readonly_exports.push(ReadonlyExport {
+                        cleanup_token: cleanup_token.clone(),
+                    });
+                } else {
+                    missing_session = true;
+                }
+            }
+
+            if missing_session {
+                let _ = control.snapshot_export_release(&cleanup_token);
+                return Err(Error::provider(format!(
+                    "AgentFS session referenced by snapshot not found: {}",
+                    session_token
+                )));
+            }
+
+            return Ok(readonly_path);
         }
 
-        #[cfg(not(all(feature = "agentfs", any(target_os = "macos", target_os = "linux"))))]
+        #[cfg(not(all(
+            feature = "agentfs",
+            any(target_os = "macos", target_os = "linux", target_os = "windows")
+        )))]
         {
             let _ = snap;
             Err(Error::provider(
@@ -1028,6 +1108,7 @@ impl FsSnapshotProvider for AgentFsProvider {
                         branch_id: branch.id.clone(),
                         current_snapshot: Mutex::new(Some(snapshot_id.clone())),
                         mode: requested_mode,
+                        readonly_exports: Vec::new(),
                     };
 
                     self._state
@@ -1053,7 +1134,7 @@ impl FsSnapshotProvider for AgentFsProvider {
             }
         }
 
-        #[cfg(all(feature = "agentfs", target_os = "linux"))]
+        #[cfg(all(feature = "agentfs", any(target_os = "linux", target_os = "windows")))]
         {
             let session_token = snap
                 .meta
@@ -1103,6 +1184,7 @@ impl FsSnapshotProvider for AgentFsProvider {
                 branch_id: branch.id.clone(),
                 current_snapshot: Mutex::new(Some(snapshot_id.clone())),
                 mode: requested_mode,
+                readonly_exports: Vec::new(),
             };
 
             self._state
@@ -1119,7 +1201,10 @@ impl FsSnapshotProvider for AgentFsProvider {
             });
         }
 
-        #[cfg(not(all(feature = "agentfs", any(target_os = "macos", target_os = "linux"))))]
+        #[cfg(not(all(
+            feature = "agentfs",
+            any(target_os = "macos", target_os = "linux", target_os = "windows")
+        )))]
         {
             let _ = (snap, mode);
             Err(Error::provider(
@@ -1223,7 +1308,7 @@ impl FsSnapshotProvider for AgentFsProvider {
             }
         }
 
-        #[cfg(all(feature = "agentfs", target_os = "linux"))]
+        #[cfg(all(feature = "agentfs", any(target_os = "linux", target_os = "windows")))]
         {
             let (control, cleanup_token, branch_id) = {
                 let state_guard = self._state.lock().expect("AgentFS provider state poisoned");
@@ -1267,7 +1352,10 @@ impl FsSnapshotProvider for AgentFsProvider {
             return Ok(results);
         }
 
-        #[cfg(not(all(feature = "agentfs", any(target_os = "macos", target_os = "linux"))))]
+        #[cfg(not(all(
+            feature = "agentfs",
+            any(target_os = "macos", target_os = "linux", target_os = "windows")
+        )))]
         {
             let _ = directory;
             Err(Error::provider(
@@ -1344,7 +1432,7 @@ impl FsSnapshotProvider for AgentFsProvider {
             Ok(())
         }
 
-        #[cfg(all(feature = "agentfs", target_os = "linux"))]
+        #[cfg(all(feature = "agentfs", any(target_os = "linux", target_os = "windows")))]
         {
             // F18: Enhanced cleanup with branch deletion for storage reclamation.
             // When a sandbox session ends, we:
@@ -1362,6 +1450,17 @@ impl FsSnapshotProvider for AgentFsProvider {
                 .remove(token);
 
             if let Some(session) = session {
+                for export in &session.readonly_exports {
+                    if let Err(err) = session.control.snapshot_export_release(&export.cleanup_token)
+                    {
+                        tracing::debug!(
+                            cleanup_token = %export.cleanup_token,
+                            error = %err,
+                            "Failed to release AgentFS readonly export during cleanup (non-fatal)"
+                        );
+                    }
+                }
+
                 // Attempt to delete the branch. This may fail if the branch doesn't exist
                 // (e.g., daemon restarted) or if there are still bound processes.
                 // We log but don't fail on error since the mount namespace cleanup is
@@ -1383,7 +1482,10 @@ impl FsSnapshotProvider for AgentFsProvider {
             Ok(())
         }
 
-        #[cfg(not(all(feature = "agentfs", any(target_os = "macos", target_os = "linux"))))]
+        #[cfg(not(all(
+            feature = "agentfs",
+            any(target_os = "macos", target_os = "linux", target_os = "windows")
+        )))]
         {
             let _ = token;
             Ok(())
@@ -1623,7 +1725,7 @@ impl AgentFsProvider {
             Ok(workspace)
         }
 
-        #[cfg(all(feature = "agentfs", target_os = "linux"))]
+        #[cfg(all(feature = "agentfs", any(target_os = "linux", target_os = "windows")))]
         {
             let requested_mode = match mode {
                 WorkingCopyMode::Auto | WorkingCopyMode::CowOverlay => WorkingCopyMode::CowOverlay,
@@ -1649,6 +1751,7 @@ impl AgentFsProvider {
                 branch_id: branch.id.clone(),
                 current_snapshot: Mutex::new(Some(snapshot.id)),
                 mode: requested_mode,
+                readonly_exports: Vec::new(),
             };
 
             self._state
@@ -1679,7 +1782,7 @@ impl AgentFsProvider {
 
         #[cfg(not(any(
             all(feature = "agentfs", target_os = "macos"),
-            all(feature = "agentfs", target_os = "linux")
+            all(feature = "agentfs", any(target_os = "linux", target_os = "windows"))
         )))]
         {
             let _ = repo;
@@ -1725,13 +1828,16 @@ struct AgentFsState {
     sessions: HashMap<String, MacOsSession>,
 }
 
-#[cfg(all(feature = "agentfs", target_os = "linux"))]
+#[cfg(all(feature = "agentfs", any(target_os = "linux", target_os = "windows")))]
 #[derive(Default)]
 struct AgentFsState {
     sessions: HashMap<String, FuseSession>,
 }
 
-#[cfg(not(all(feature = "agentfs", any(target_os = "macos", target_os = "linux"))))]
+#[cfg(not(all(
+    feature = "agentfs",
+    any(target_os = "macos", target_os = "linux", target_os = "windows")
+)))]
 #[derive(Default)]
 struct AgentFsState {}
 
@@ -1745,11 +1851,6 @@ struct AgentFsSession {
     current_snapshot: Mutex<Option<String>>,
     mode: WorkingCopyMode,
     readonly_exports: Vec<ReadonlyExport>,
-}
-
-#[cfg(all(feature = "agentfs", target_os = "macos"))]
-struct ReadonlyExport {
-    cleanup_token: String,
 }
 
 #[cfg(all(feature = "agentfs", target_os = "macos"))]
@@ -1774,7 +1875,10 @@ impl AgentFsSession {
 // FUSE module is available on both Linux and macOS.
 // On Linux, FUSE is the primary mechanism for AgentFS.
 // On macOS, FUSE can be used alongside or instead of interpose (requires macFUSE).
-#[cfg(all(feature = "agentfs", any(target_os = "linux", target_os = "macos")))]
+#[cfg(all(
+    feature = "agentfs",
+    any(target_os = "linux", target_os = "macos", target_os = "windows")
+))]
 mod fuse {
     use super::*;
     use agentfs_proto::{Request, Response};
@@ -1782,9 +1886,21 @@ mod fuse {
     use std::env;
     use std::fs::OpenOptions;
     use std::io;
+    #[cfg(unix)]
     use std::os::fd::AsRawFd;
+    #[cfg(target_os = "windows")]
+    use std::os::windows::io::AsRawHandle;
+    #[cfg(target_os = "windows")]
+    use windows_sys::Win32::Foundation::HANDLE;
+    #[cfg(target_os = "windows")]
+    use windows_sys::Win32::System::IO::DeviceIoControl;
 
+    #[cfg(unix)]
     const AGENTFS_IOCTL_CMD: libc::c_ulong = 0xD000_4146;
+    #[cfg(target_os = "windows")]
+    // WinFSP requires a control code with custom DeviceType bit 0x8000 set and METHOD_BUFFERED.
+    // Equivalent to CTL_CODE(0x8000, 0x800, METHOD_BUFFERED, FILE_ANY_ACCESS).
+    const AGENTFS_IOCTL_CMD: u32 = 0x8000_2000;
 
     #[derive(Clone)]
     pub struct ControlClient {
@@ -1802,6 +1918,12 @@ mod fuse {
     pub struct SnapshotRecord {
         pub id: String,
         pub label: Option<String>,
+    }
+
+    #[derive(Clone)]
+    pub struct SnapshotExportRecord {
+        pub path: PathBuf,
+        pub cleanup_token: String,
     }
 
     #[derive(Clone)]
@@ -1852,24 +1974,48 @@ mod fuse {
             }
         }
 
-        /// Create a FuseWorkspace from an explicit socket path and external workspace path.
+        /// Create a FuseWorkspace from an AgentFS control endpoint and external workspace path.
         /// This is used when the workspace is outside the FUSE mount (for bind-mount scenarios).
-        /// The socket_path should point to the control file (e.g., `$XDG_RUNTIME_DIR/agentfs/.agentfs/control`).
+        ///
+        /// The `control_endpoint` can be either:
+        /// - A control file path (e.g., `{mount}/.agentfs/control`) - mount_root is derived by
+        ///   stripping the `.agentfs/control` suffix
+        /// - A daemon socket path - mount_root is derived from `DaemonPaths::default().mount_point()`
         #[allow(dead_code)] // Reserved for bind-mount scenarios and testing
-        pub fn from_socket(socket_path: &Path, workspace_path: &Path) -> Result<Self> {
-            let control = ControlClient::new(socket_path.to_path_buf())?;
+        pub fn from_socket(control_endpoint: &Path, workspace_path: &Path) -> Result<Self> {
+            // Determine if this is a control file path or daemon socket path
+            let endpoint_str = control_endpoint.to_string_lossy();
+            let (control_path, mount_root) = if endpoint_str.ends_with(".agentfs/control")
+                || endpoint_str.ends_with(".agentfs\\control")
+            {
+                // It's a control file path - derive mount_root by stripping suffix
+                let mount_root = control_endpoint
+                    .parent() // .agentfs
+                    .and_then(|p| p.parent()) // mount root
+                    .ok_or_else(|| {
+                        Error::provider(format!(
+                            "Invalid control file path structure: {}",
+                            control_endpoint.display()
+                        ))
+                    })?
+                    .to_path_buf();
+                (control_endpoint.to_path_buf(), mount_root)
+            } else {
+                // It's a daemon socket path - use DaemonPaths to get mount point
+                let mount_root =
+                    PathBuf::from(ah_fs_snapshots_daemon::client::get_default_mount_point());
+                let control_path = mount_root.join(".agentfs").join("control");
+                (control_path, mount_root)
+            };
 
-            // Derive mount_root from socket_path: /path/to/mount/.agentfs/control -> /path/to/mount
-            let mount_root = socket_path
-                .parent() // .agentfs
-                .and_then(|p| p.parent()) // mount root
-                .ok_or_else(|| {
-                    Error::provider(format!(
-                        "Invalid socket path structure: {}",
-                        socket_path.display()
-                    ))
-                })?
-                .to_path_buf();
+            tracing::debug!(
+                control_endpoint = %control_endpoint.display(),
+                mount_root = %mount_root.display(),
+                control_path = %control_path.display(),
+                "FuseWorkspace::from_socket deriving paths"
+            );
+
+            let control = ControlClient::new(control_path)?;
 
             let absolute_workspace = if workspace_path.is_absolute() {
                 workspace_path.to_path_buf()
@@ -1927,13 +2073,34 @@ mod fuse {
                     ))
                 },
             )?;
-            let fd = file.as_raw_fd();
-            let result = unsafe {
-                libc::ioctl(
-                    fd,
-                    AGENTFS_IOCTL_CMD,
-                    frame.as_mut_ptr() as *mut libc::c_void,
-                )
+            #[cfg(unix)]
+            let result = {
+                let fd = file.as_raw_fd();
+                unsafe {
+                    libc::ioctl(
+                        fd,
+                        AGENTFS_IOCTL_CMD,
+                        frame.as_mut_ptr() as *mut libc::c_void,
+                    )
+                }
+            };
+
+            #[cfg(target_os = "windows")]
+            let result = {
+                let mut bytes_returned = 0u32;
+                let ok = unsafe {
+                    DeviceIoControl(
+                        file.as_raw_handle() as HANDLE,
+                        AGENTFS_IOCTL_CMD,
+                        frame.as_mut_ptr() as *mut core::ffi::c_void,
+                        IOCTL_BUFFER_SIZE as u32,
+                        frame.as_mut_ptr() as *mut core::ffi::c_void,
+                        IOCTL_BUFFER_SIZE as u32,
+                        &mut bytes_returned as *mut u32,
+                        core::ptr::null_mut(),
+                    )
+                };
+                if ok == 0 { -1 } else { 0 }
             };
             drop(file);
 
@@ -2081,6 +2248,36 @@ mod fuse {
                 ))),
             }
         }
+
+        pub fn snapshot_export(
+            &self,
+            snapshot: &str,
+            export_path: Option<&str>,
+        ) -> Result<SnapshotExportRecord> {
+            let request =
+                Request::snapshot_export(snapshot.to_string(), export_path.map(str::to_string));
+            match self.send_request(request)? {
+                Response::SnapshotExport(resp) => Ok(SnapshotExportRecord {
+                    path: PathBuf::from(utf8_from_vec(resp.path)?),
+                    cleanup_token: utf8_from_vec(resp.cleanup_token)?,
+                }),
+                other => Err(Error::provider(format!(
+                    "unexpected response to snapshot_export: {:?}",
+                    other
+                ))),
+            }
+        }
+
+        pub fn snapshot_export_release(&self, cleanup_token: &str) -> Result<()> {
+            let request = Request::snapshot_export_release(cleanup_token.to_string());
+            match self.send_request(request)? {
+                Response::SnapshotExportRelease(_) => Ok(()),
+                other => Err(Error::provider(format!(
+                    "unexpected response to snapshot_export_release: {:?}",
+                    other
+                ))),
+            }
+        }
     }
 
     fn utf8_from_vec(bytes: Vec<u8>) -> Result<String> {
@@ -2094,7 +2291,10 @@ mod fuse {
 }
 
 // FuseSession is used on both Linux and macOS when FUSE mode is active
-#[cfg(all(feature = "agentfs", any(target_os = "linux", target_os = "macos")))]
+#[cfg(all(
+    feature = "agentfs",
+    any(target_os = "linux", target_os = "macos", target_os = "windows")
+))]
 struct FuseSession {
     control: fuse::ControlClient,
     cleanup_token: String,
@@ -2103,6 +2303,15 @@ struct FuseSession {
     branch_id: String,
     current_snapshot: Mutex<Option<String>>,
     mode: WorkingCopyMode,
+    readonly_exports: Vec<ReadonlyExport>,
+}
+
+#[cfg(all(
+    feature = "agentfs",
+    any(target_os = "macos", target_os = "linux", target_os = "windows")
+))]
+struct ReadonlyExport {
+    cleanup_token: String,
 }
 
 #[cfg(all(feature = "agentfs", target_os = "macos"))]

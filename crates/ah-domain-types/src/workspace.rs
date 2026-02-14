@@ -1,0 +1,269 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Workspace identification and path utilities.
+//!
+//! This module provides centralized logic for:
+//! - Detecting the current git worktree root
+//! - Generating workspace identifiers for path isolation
+//! - Determining daemon socket and mount paths
+//!
+//! # Dev Mode vs Production
+//!
+//! In **production**, a single daemon instance handles all workspaces on the machine,
+//! using well-known system paths (e.g., `/run/user/{uid}/agentfsd/ah-fs-snapshots-daemon`).
+//!
+//! In **dev mode** (enabled via `AH_DEV_MODE=1` environment variable), paths are
+//! isolated per git worktree. This is necessary because different worktrees may
+//! contain incompatible modifications to the daemon, and we want to avoid
+//! cross-contamination between test runs. The worktree identifier uses the format:
+//! `{dirname}-{hash}` (e.g., `release-management-583df8bb`).
+//!
+//! # Environment Variables
+//!
+//! - `AH_DEV_MODE`: Set to `1` to enable worktree isolation (automatically set
+//!   by the nix dev shell)
+//! - `AH_FS_SNAPSHOTS_DAEMON_SOCKET`: Override the daemon socket path directly
+//! - `AGENTFS_FUSE_MOUNT_POINT`: Override the FUSE mount point directly
+//! - `AH_HOME`: Override the base directory for local state/databases
+
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::path::{Path, PathBuf};
+
+/// Check if development mode is enabled.
+///
+/// Dev mode enables worktree isolation for paths, allowing multiple daemon
+/// instances to run concurrently in different git worktrees.
+///
+/// Returns `true` if `AH_DEV_MODE` environment variable is set to `1`.
+pub fn is_dev_mode() -> bool {
+    std::env::var("AH_DEV_MODE")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+}
+
+/// Detect the current git worktree root, if any.
+///
+/// Returns the absolute path to the git worktree root directory,
+/// or `None` if not in a git repository.
+pub fn detect_workspace_root() -> Option<PathBuf> {
+    std::process::Command::new("git")
+        .args(["rev-parse", "--show-toplevel"])
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .and_then(|output| String::from_utf8(output.stdout).ok().map(|s| PathBuf::from(s.trim())))
+}
+
+/// Generate a short hash from a path for use in directory names.
+///
+/// Uses Rust's `DefaultHasher` to create a compact, filesystem-safe identifier.
+/// The hash is truncated to 8 hex characters.
+pub fn path_hash(path: &Path) -> String {
+    let mut hasher = DefaultHasher::new();
+    path.hash(&mut hasher);
+    let hash = hasher.finish();
+    // Use first 8 hex chars for a reasonably unique but compact identifier
+    format!("{:08x}", hash as u32)
+}
+
+/// Generate a workspace identifier from a path.
+///
+/// The format is `{innermost_directory}-{hash}`, for example:
+/// - `/home/user/projects/release-management` → `release-management-583df8bb`
+/// - `/home/user/agent-harbor` → `agent-harbor-a1b2c3d4`
+///
+/// This format is more readable than a hash alone while still being unique.
+pub fn workspace_identifier(path: &Path) -> String {
+    let dirname = path.file_name().and_then(|n| n.to_str()).unwrap_or("workspace");
+    let hash = path_hash(path);
+    format!("{}-{}", dirname, hash)
+}
+
+/// Get the workspace identifier for the current git worktree.
+///
+/// Returns `Some(identifier)` if in a git worktree, `None` otherwise.
+pub fn current_workspace_identifier() -> Option<String> {
+    detect_workspace_root().map(|root| workspace_identifier(&root))
+}
+
+/// Get the worktree-specific suffix for path isolation.
+///
+/// In dev mode, returns `Some("release-management_583df8bb")` style identifier.
+/// In production mode or when not in a git worktree, returns `None`.
+pub fn get_worktree_suffix() -> Option<String> {
+    if !is_dev_mode() {
+        return None;
+    }
+    current_workspace_identifier()
+}
+
+/// Configuration for daemon path resolution.
+#[derive(Debug, Clone)]
+pub struct DaemonPaths {
+    /// Base directory for daemon sockets (e.g., `/run/user/1000/agentfsd`)
+    pub socket_base: PathBuf,
+    /// Socket filename
+    pub socket_name: String,
+    /// Base directory for FUSE mounts (e.g., `/run/user/1000`)
+    pub mount_base: PathBuf,
+    /// Mount directory prefix
+    pub mount_prefix: String,
+}
+
+impl Default for DaemonPaths {
+    fn default() -> Self {
+        Self::for_current_platform()
+    }
+}
+
+impl DaemonPaths {
+    /// Get platform-specific default paths.
+    pub fn for_current_platform() -> Self {
+        #[cfg(target_os = "linux")]
+        {
+            let uid = unsafe { libc::getuid() };
+            let runtime_dir =
+                std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| format!("/run/user/{}", uid));
+
+            Self {
+                socket_base: PathBuf::from(&runtime_dir).join("agentfsd"),
+                socket_name: "ah-fs-snapshots-daemon".to_string(),
+                mount_base: PathBuf::from(&runtime_dir),
+                mount_prefix: "agentfs".to_string(),
+            }
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
+            Self {
+                socket_base: PathBuf::from(&home).join("Library/Caches/agent-harbor/run/agentfsd"),
+                socket_name: "ah-fs-snapshots-daemon".to_string(),
+                mount_base: PathBuf::from("/tmp"),
+                mount_prefix: "agentfs-fuse".to_string(),
+            }
+        }
+
+        #[cfg(target_os = "windows")]
+        {
+            let local_app_data = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| {
+                std::env::var("TEMP").unwrap_or_else(|_| "C:\\Temp".to_string())
+            });
+            Self {
+                socket_base: PathBuf::from(&local_app_data).join("AgentHarbor\\run"),
+                socket_name: "ah-fs-snapshots-daemon".to_string(),
+                mount_base: PathBuf::from(&local_app_data).join("AgentHarbor"),
+                mount_prefix: "agentfs".to_string(),
+            }
+        }
+
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+        {
+            Self {
+                socket_base: PathBuf::from("/tmp/agent-harbor"),
+                socket_name: "ah-fs-snapshots-daemon".to_string(),
+                mount_base: PathBuf::from("/tmp"),
+                mount_prefix: "agentfs".to_string(),
+            }
+        }
+    }
+
+    /// Get the full socket path, applying worktree isolation if in dev mode.
+    ///
+    /// The path can be overridden via `AH_FS_SNAPSHOTS_DAEMON_SOCKET` env var.
+    pub fn socket_path(&self) -> PathBuf {
+        // Check for explicit override first
+        if let Ok(socket_path) = std::env::var("AH_FS_SNAPSHOTS_DAEMON_SOCKET") {
+            return PathBuf::from(socket_path);
+        }
+
+        let base = if let Some(suffix) = get_worktree_suffix() {
+            self.socket_base.join(suffix)
+        } else {
+            self.socket_base.clone()
+        };
+
+        base.join(&self.socket_name)
+    }
+
+    /// Get the full mount point path, applying worktree isolation if in dev mode.
+    ///
+    /// The path can be overridden via `AGENTFS_FUSE_MOUNT_POINT` env var.
+    pub fn mount_point(&self) -> PathBuf {
+        // Check for explicit override first
+        if let Ok(mount_point) = std::env::var("AGENTFS_FUSE_MOUNT_POINT") {
+            return PathBuf::from(mount_point);
+        }
+
+        if let Some(suffix) = get_worktree_suffix() {
+            self.mount_base.join(format!("{}-{}", self.mount_prefix, suffix))
+        } else {
+            self.mount_base.join(&self.mount_prefix)
+        }
+    }
+}
+
+/// Get the default daemon socket path for the current platform and mode.
+///
+/// This is a convenience function that uses `DaemonPaths::default().socket_path()`.
+pub fn get_default_socket_path() -> PathBuf {
+    DaemonPaths::default().socket_path()
+}
+
+/// Get the default FUSE mount point for the current platform and mode.
+///
+/// This is a convenience function that uses `DaemonPaths::default().mount_point()`.
+pub fn get_default_mount_point() -> PathBuf {
+    DaemonPaths::default().mount_point()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_path_hash_deterministic() {
+        let path = Path::new("/home/user/projects/my-project");
+        let hash1 = path_hash(path);
+        let hash2 = path_hash(path);
+        assert_eq!(hash1, hash2);
+        assert_eq!(hash1.len(), 8);
+    }
+
+    #[test]
+    fn test_path_hash_different_paths() {
+        let path1 = Path::new("/home/user/project-a");
+        let path2 = Path::new("/home/user/project-b");
+        assert_ne!(path_hash(path1), path_hash(path2));
+    }
+
+    #[test]
+    fn test_workspace_identifier_format() {
+        let path = Path::new("/home/user/projects/release-management");
+        let id = workspace_identifier(path);
+        assert!(id.starts_with("release-management-"));
+        assert_eq!(id.len(), "release-management-".len() + 8);
+    }
+
+    #[test]
+    fn test_workspace_identifier_root_path() {
+        let path = Path::new("/");
+        let id = workspace_identifier(path);
+        // Root path has no file_name, falls back to "workspace"
+        assert!(id.starts_with("workspace-"));
+    }
+
+    #[test]
+    fn test_is_dev_mode_default() {
+        // In tests, AH_DEV_MODE is typically not set
+        // This test documents the default behavior
+        let original = std::env::var("AH_DEV_MODE").ok();
+        std::env::remove_var("AH_DEV_MODE");
+        assert!(!is_dev_mode());
+        if let Some(val) = original {
+            std::env::set_var("AH_DEV_MODE", val);
+        }
+    }
+}

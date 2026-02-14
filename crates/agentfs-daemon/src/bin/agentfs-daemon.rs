@@ -4,6 +4,9 @@
 //! AgentFS Daemon executable - Production-ready filesystem daemon with interpose support
 
 use std::io::{Read, Write};
+#[cfg(not(unix))]
+use std::net::{TcpListener as UnixListener, TcpStream as UnixStream};
+#[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::str::FromStr;

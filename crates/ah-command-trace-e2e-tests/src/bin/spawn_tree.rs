@@ -6,10 +6,12 @@
 //! This binary creates a process tree with various types of subprocess launches
 //! to test the shim's ability to detect and report command execution.
 
+#[cfg(not(target_os = "windows"))]
 use std::ffi::CString;
 use std::io::{self, Write};
 use std::process::{Command, Stdio};
 
+#[cfg(not(target_os = "windows"))]
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 2 {
@@ -39,7 +41,43 @@ fn main() {
     }
 }
 
+#[cfg(target_os = "windows")]
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() < 2 {
+        let _ = writeln!(io::stderr(), "Usage: {} <command> [args...]", args[0]);
+        let _ = writeln!(io::stderr(), "Available commands:");
+        let _ = writeln!(
+            io::stderr(),
+            "  spawn_tree - Create a process tree with children and grandchildren"
+        );
+        let _ = writeln!(
+            io::stderr(),
+            "  stress_test <iterations> - Run spawn_tree N times for stress testing"
+        );
+        let _ = writeln!(
+            io::stderr(),
+            "  nested_child - Helper command used internally by spawn_tree"
+        );
+        std::process::exit(1);
+    }
+
+    let command = &args[1];
+    let test_args = &args[2..];
+
+    match command.as_str() {
+        "spawn_tree" => spawn_tree_windows(test_args),
+        "stress_test" => stress_test_windows(test_args),
+        "nested_child" => nested_child_windows(),
+        _ => {
+            let _ = writeln!(io::stderr(), "Unknown command: {}", command);
+            std::process::exit(1);
+        }
+    }
+}
+
 /// Create a process tree with various subprocess launch patterns
+#[cfg(not(target_os = "windows"))]
 fn spawn_tree(_args: &[String]) {
     let _ = writeln!(io::stderr(), "[spawn_tree] Starting process tree creation");
     let _ = writeln!(
@@ -98,6 +136,7 @@ fn spawn_tree(_args: &[String]) {
 }
 
 /// Test direct libc calls that should be intercepted by the shim
+#[cfg(not(target_os = "windows"))]
 fn test_direct_libc_calls() {
     let _ = writeln!(io::stderr(), "[spawn_tree] Testing direct libc calls");
 
@@ -149,6 +188,7 @@ fn test_direct_libc_calls() {
 }
 
 /// Spawn a nested child process that itself spawns a grandchild
+#[cfg(not(target_os = "windows"))]
 fn spawn_nested_child() {
     match unsafe { libc::fork() } {
         -1 => {
@@ -210,6 +250,7 @@ fn spawn_nested_child() {
 }
 
 /// Run stress test by spawning many process trees
+#[cfg(not(target_os = "windows"))]
 fn stress_test(args: &[String]) {
     if args.is_empty() {
         let _ = writeln!(io::stderr(), "Usage: stress_test <iterations>");
@@ -262,4 +303,138 @@ fn stress_test(args: &[String]) {
     }
 
     let _ = writeln!(io::stderr(), "[stress_test] Stress test complete");
+}
+
+#[cfg(target_os = "windows")]
+fn spawn_tree_windows(_args: &[String]) {
+    let _ = writeln!(io::stderr(), "[spawn_tree/windows] starting");
+    let _ = writeln!(
+        io::stderr(),
+        "[spawn_tree/windows] parent pid={}",
+        std::process::id()
+    );
+
+    // Ensure multiple direct CreateProcessW calls from the shim-injected process.
+    for (idx, cmd) in [
+        vec!["/C", "echo child-one >NUL"],
+        vec!["/C", "echo child-two >NUL"],
+        vec!["/C", "ver >NUL"],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        match Command::new("cmd.exe")
+            .args(cmd)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Ok(mut child) => {
+                let _ = child.wait();
+                let _ = writeln!(
+                    io::stderr(),
+                    "[spawn_tree/windows] child {} exited",
+                    idx + 1
+                );
+            }
+            Err(err) => {
+                let _ = writeln!(
+                    io::stderr(),
+                    "[spawn_tree/windows] child {} failed: {}",
+                    idx + 1,
+                    err
+                );
+                std::process::exit(1);
+            }
+        }
+    }
+
+    let current_exe = std::env::current_exe().expect("failed to resolve current exe");
+    match Command::new(current_exe)
+        .arg("nested_child")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        Ok(mut child) => {
+            let _ = child.wait();
+            let _ = writeln!(io::stderr(), "[spawn_tree/windows] nested child exited");
+        }
+        Err(err) => {
+            let _ = writeln!(
+                io::stderr(),
+                "[spawn_tree/windows] nested child failed: {}",
+                err
+            );
+            std::process::exit(1);
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn nested_child_windows() {
+    let _ = writeln!(
+        io::stderr(),
+        "[spawn_tree/windows] nested child pid={}",
+        std::process::id()
+    );
+    let _ = Command::new("cmd.exe")
+        .args(["/C", "echo grandchild >NUL"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+#[cfg(target_os = "windows")]
+fn stress_test_windows(args: &[String]) {
+    if args.is_empty() {
+        let _ = writeln!(io::stderr(), "Usage: stress_test <iterations>");
+        std::process::exit(1);
+    }
+
+    let iterations: usize = match args[0].parse() {
+        Ok(n) => n,
+        Err(_) => {
+            let _ = writeln!(io::stderr(), "Invalid number of iterations: {}", args[0]);
+            std::process::exit(1);
+        }
+    };
+
+    let _ = writeln!(
+        io::stderr(),
+        "[stress_test/windows] running {} iterations",
+        iterations
+    );
+
+    let current_exe = std::env::current_exe().expect("failed to resolve current exe");
+    for i in 0..iterations {
+        if i % 10 == 0 {
+            let _ = writeln!(
+                io::stderr(),
+                "[stress_test/windows] iteration {}/{}",
+                i + 1,
+                iterations
+            );
+        }
+
+        match Command::new(&current_exe)
+            .arg("spawn_tree")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Ok(mut child) => {
+                let _ = child.wait();
+            }
+            Err(err) => {
+                let _ = writeln!(
+                    io::stderr(),
+                    "[stress_test/windows] failed to spawn iteration {}: {}",
+                    i,
+                    err
+                );
+                std::process::exit(1);
+            }
+        }
+    }
 }

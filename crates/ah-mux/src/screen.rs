@@ -495,6 +495,143 @@ impl Multiplexer for ScreenMultiplexer {
         let win = env::var("WINDOW").ok();
         Self::resolve_current_pane(win)
     }
+
+    /// Start a GNU Screen session or reattach to an existing one.
+    ///
+    /// The method handles three distinct scenarios:
+    ///
+    /// 1. **Already inside a Screen session** – detected via `$STY`.
+    ///    The passed `command` is executed directly in the current session
+    ///    via `screen -X stuff` and the call returns immediately without
+    ///    creating a new session or re-attaching.
+    /// 2. **Not inside Screen, but the session exists** – reattaches the
+    ///    current terminal to the existing session (blocks until detach).
+    /// 3. **Session does not exist** – creates a new detached session,
+    ///    optionally sends `command` to its initial window, then reattaches.
+    #[instrument(skip(self, opts), fields(
+        component = "ah-mux",
+        operation = "screen_start_session",
+        session_name = %session_name,
+        has_command = %command.is_some(),
+    ))]
+    fn start_session(
+        &self,
+        session_name: &str,
+        command: Option<&str>,
+        opts: &WindowOptions,
+    ) -> Result<(), MuxError> {
+        info!("Starting GNU Screen session");
+
+        // ── Case 1: already inside a Screen session ─────────────────
+        // $STY is set by GNU Screen for every process spawned within a
+        // session. If it's set, run the command in the current session
+        // and return immediately.
+        if let Ok(_sty) = std::env::var("STY") {
+            info!("Already inside a Screen session – running command directly");
+
+            if let Some(cmd_str) = command {
+                debug!(command = %cmd_str, "Sending command to current session");
+                let stuff_text = format!("{}\n", cmd_str);
+                let send_status =
+                    Command::new("screen").args(["-X", "stuff", &stuff_text]).status();
+
+                match send_status {
+                    Ok(s) if s.success() => {
+                        debug!("Command sent successfully to current session");
+                    }
+                    Ok(s) => {
+                        warn!(exit_code = ?s.code(), "screen -X stuff returned non-zero");
+                    }
+                    Err(e) => {
+                        warn!(error = %e, "Failed to send command to current session");
+                    }
+                }
+            }
+
+            return Ok(());
+        }
+
+        // ── Check whether the target session already exists ─────────
+        // `screen -list` exits 0 when there are matching sessions and
+        // non-zero otherwise. We parse stdout to confirm the session exists.
+        let has_session = Command::new("screen")
+            .args(["-list", session_name])
+            .output()
+            .map(|o| {
+                let stdout = String::from_utf8_lossy(&o.stdout);
+                stdout.contains(session_name)
+            })
+            .unwrap_or(false);
+
+        // ── Case 3: session does not exist – create it ──────────────
+        if !has_session {
+            info!("Session does not exist – creating detached session");
+
+            // Create a new detached session.
+            let args: &[&str] = &["-d", "-m", "-S", session_name];
+            // GNU Screen doesn't have a built-in cwd flag for `-d -m`, but we
+            // can set the working directory by spawning the child process in
+            // the desired directory.
+            let mut cmd = Command::new("screen");
+            cmd.args(args);
+            if let Some(cwd) = opts.cwd {
+                cmd.current_dir(cwd);
+            }
+
+            let status = cmd.status().map_err(MuxError::Io)?;
+            if !status.success() {
+                return Err(MuxError::CommandFailed(format!(
+                    "screen -d -m -S {} failed",
+                    session_name
+                )));
+            }
+
+            // Give the session a brief moment to start.
+            std::thread::sleep(std::time::Duration::from_millis(200));
+
+            // If an initial command was provided, send it via `stuff`.
+            if let Some(cmd_str) = command {
+                let stuff_text = format!("{}\n", cmd_str);
+                let send_status = Command::new("screen")
+                    .args(["-S", session_name, "-X", "stuff", &stuff_text])
+                    .status();
+
+                match send_status {
+                    Ok(s) if s.success() => {
+                        debug!("Initial command sent to screen session");
+                    }
+                    Ok(s) => {
+                        warn!(exit_code = ?s.code(), "screen -X stuff returned non-zero");
+                    }
+                    Err(e) => {
+                        warn!(error = %e, "Failed to send initial command to screen session");
+                    }
+                }
+            }
+        } else {
+            // ── Case 2: session exists – just reattach ──────────────
+            info!("Session already exists – will reattach");
+        }
+
+        // Reattach to the session.  `-r` reattaches to a detached session;
+        // `-d -r` first detaches the session from any other terminal, then
+        // reattaches here. Using `-d -r` is safer for concurrent use.
+        info!("Reattaching to screen session (blocking until detach)");
+        let status = Command::new("screen")
+            .args(["-d", "-r", session_name])
+            .status()
+            .map_err(MuxError::Io)?;
+
+        if !status.success() {
+            return Err(MuxError::CommandFailed(format!(
+                "screen -d -r {} failed",
+                session_name
+            )));
+        }
+
+        info!("Detached from screen session");
+        Ok(())
+    }
 }
 
 impl ScreenMultiplexer {
@@ -639,6 +776,7 @@ impl TestMultiplexer for ScreenMultiplexer {
 mod tests {
     use std::{thread, time::Duration};
 
+    use ci_skip_tracker::skip_in_ci;
     use serial_test::serial;
 
     use super::*;
@@ -2008,5 +2146,250 @@ mod tests {
         let output = Command::new("screen").arg("-ls").output().unwrap();
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(!stdout.contains(&sty));
+    }
+
+    // -- Multiplexer::start_session tests ------------------------------------
+
+    /// Verifies that `start_session` creates a new detached GNU Screen
+    /// session when no session with the given name exists.
+    ///
+    /// `start_session` blocks on `screen -d -r` (reattach), so the call is
+    /// spawned in a background thread.  We poll `screen -list` until the
+    /// session appears, then kill it to unblock the thread.
+    #[test]
+    #[serial]
+    fn test_start_session_creates_new_session() {
+        init_tracing();
+        skip_in_ci!("screen not available in CI environment");
+
+        let screen_check = ScreenMultiplexer::new();
+        if screen_check.is_err() {
+            return;
+        }
+
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis();
+        let session_name = format!("test-ss-scrn-{}", ts);
+
+        // Ensure clean slate.
+        let _ = Command::new("screen").args(["-S", &session_name, "-X", "quit"]).output();
+
+        let name_for_thread = session_name.clone();
+        let handle = thread::spawn(move || {
+            let mux = ScreenMultiplexer;
+            let opts = WindowOptions {
+                cwd: Some(std::path::Path::new("/tmp")),
+                ..Default::default()
+            };
+            mux.start_session(&name_for_thread, Some("echo hello-screen-test"), &opts)
+        });
+
+        // Poll until the session appears (up to 5 seconds).
+        let mut found = false;
+        for _ in 0..25 {
+            thread::sleep(Duration::from_millis(200));
+            let ls = Command::new("screen").arg("-list").output();
+            if let Ok(output) = ls {
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                if stdout.contains(&session_name) {
+                    found = true;
+                    break;
+                }
+            }
+        }
+
+        assert!(
+            found,
+            "start_session must create a detached screen session before attempting reattach"
+        );
+
+        // Clean up: kill session to unblock the thread.
+        let _ = Command::new("screen").args(["-S", &session_name, "-X", "quit"]).output();
+
+        let _ = handle.join().expect("start_session thread must not panic");
+    }
+
+    /// Verifies that `start_session` does NOT create a duplicate when the
+    /// session already exists.
+    #[test]
+    #[serial]
+    fn test_start_session_no_duplicate_for_existing_session() {
+        init_tracing();
+        skip_in_ci!("screen not available in CI environment");
+
+        // Use the test helper to start a known session.
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis();
+        let session_name = format!("test-ss-dup-{}", ts);
+
+        let sty = match start_session(&session_name) {
+            Some(s) => s,
+            None => return, // screen not usable, skip
+        };
+
+        // Count how many sessions match our name.
+        let count_sessions = || -> usize {
+            let name = session_name.clone();
+            Command::new("screen")
+                .arg("-list")
+                .output()
+                .map(|o| {
+                    String::from_utf8_lossy(&o.stdout).lines().filter(|l| l.contains(&name)).count()
+                })
+                .unwrap_or(0)
+        };
+        let before = count_sessions();
+
+        let name_for_thread = session_name.clone();
+        let handle = thread::spawn(move || {
+            let mux = ScreenMultiplexer;
+            let opts = WindowOptions::default();
+            mux.start_session(&name_for_thread, Some("echo should-not-run"), &opts)
+        });
+
+        thread::sleep(Duration::from_millis(500));
+        let after = count_sessions();
+
+        assert_eq!(
+            before, after,
+            "start_session must not create a duplicate screen session"
+        );
+
+        // Clean up.
+        stop_session(&sty);
+        let _ = handle.join();
+    }
+
+    /// Verifies that `start_session` detects when already inside any GNU
+    /// Screen session and executes the command directly without re-attaching.
+    ///
+    /// This test creates a Screen session, sets $STY to simulate being inside
+    /// it, and verifies that start_session returns immediately and sends the
+    /// command to the current session, regardless of the session name.
+    #[test]
+    #[serial]
+    fn test_start_session_already_inside_target_session() {
+        init_tracing();
+        skip_in_ci!("screen not available in CI environment");
+
+        let screen_check = ScreenMultiplexer::new();
+        if screen_check.is_err() {
+            return;
+        }
+
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis();
+        let session_name = format!("test-ss-scrn-inside-{}", ts);
+
+        // Clean slate.
+        let _ = Command::new("screen").args(["-S", &session_name, "-X", "quit"]).output();
+
+        // Create a detached session.
+        let sty = match start_session(&session_name) {
+            Some(s) => s,
+            None => return,
+        };
+
+        // Set $STY to simulate being inside this session.
+        // STY format: "pid.session_name"
+        std::env::set_var("STY", &sty);
+
+        let mux = ScreenMultiplexer::new().expect("ScreenMultiplexer::new failed");
+        let opts = WindowOptions {
+            cwd: Some(std::path::Path::new("/tmp")),
+            ..Default::default()
+        };
+
+        // This should return immediately without blocking.
+        let result = mux.start_session(&session_name, Some("echo INSIDE_MARKER"), &opts);
+
+        // Clean up env var.
+        std::env::remove_var("STY");
+
+        // Verify it succeeded.
+        assert!(
+            result.is_ok(),
+            "start_session should succeed when already inside target session: {:?}",
+            result
+        );
+
+        // Clean up.
+        stop_session(&sty);
+    }
+
+    /// Verifies that `start_session` returns immediately when inside ANY
+    /// Screen session, regardless of the session name.
+    #[test]
+    #[serial]
+    fn test_start_session_inside_different_session() {
+        init_tracing();
+        skip_in_ci!("screen not available in CI environment");
+
+        let screen_check = ScreenMultiplexer::new();
+        if screen_check.is_err() {
+            return;
+        }
+
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis();
+        let session_name_1 = format!("test-ss-scrn-diff-1-{}", ts);
+        let session_name_2 = format!("test-ss-scrn-diff-2-{}", ts);
+
+        // Clean slate.
+        let _ = Command::new("screen").args(["-S", &session_name_1, "-X", "quit"]).output();
+        let _ = Command::new("screen").args(["-S", &session_name_2, "-X", "quit"]).output();
+
+        // Create session 1 (the one we're "inside").
+        let sty_1 = match start_session(&session_name_1) {
+            Some(s) => s,
+            None => return,
+        };
+
+        // Set $STY to simulate being inside session 1.
+        std::env::set_var("STY", &sty_1);
+
+        // Now call start_session with session_name_2 (different session name).
+        // Since we're inside ANY screen session, this should return immediately
+        // without creating session_name_2.
+        let mux = ScreenMultiplexer;
+        let opts = WindowOptions::default();
+
+        let result = mux.start_session(&session_name_2, Some("echo test"), &opts);
+
+        // Clean up env var first.
+        std::env::remove_var("STY");
+
+        // Verify it succeeded and returned immediately.
+        assert!(
+            result.is_ok(),
+            "start_session should succeed and return immediately when inside any Screen session: {:?}",
+            result
+        );
+
+        // Verify that session 2 was NOT created (proving early return).
+        let has_session_2 = Command::new("screen")
+            .arg("-list")
+            .output()
+            .map(|o| {
+                let stdout = String::from_utf8_lossy(&o.stdout);
+                stdout.contains(&session_name_2)
+            })
+            .unwrap_or(false);
+
+        // Clean up.
+        stop_session(&sty_1);
+
+        assert!(
+            !has_session_2,
+            "start_session should NOT create a new session when already inside any Screen session"
+        );
     }
 }

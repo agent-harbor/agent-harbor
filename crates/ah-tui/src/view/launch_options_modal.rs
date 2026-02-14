@@ -309,6 +309,20 @@ fn get_renderable_options<'a>(config: &AdvancedLaunchOptions) -> Vec<RenderableO
         indent: 1,
     });
     options.push(RenderableOption {
+        label: "Task Executor",
+        // Display the human-readable name for the task executor engine
+        value: config.task_executor.display_name().to_string(),
+        is_header: false,
+        indent: 1,
+    });
+    options.push(RenderableOption {
+        label: "Node.js Interpreter",
+        // Display the interpreter setting; only relevant when task_executor is AgentHarbor
+        value: format_nodejs_interpreter(&config.nodejs_interpreter),
+        is_header: false,
+        indent: 1,
+    });
+    options.push(RenderableOption {
         label: "Record Session",
         value: bool_to_yes_no(config.record_output),
         is_header: false,
@@ -408,6 +422,16 @@ fn bool_to_yes_no(v: bool) -> String {
         "yes".to_string()
     } else {
         "no".to_string()
+    }
+}
+
+/// Format the Node.js interpreter for display in the options list.
+/// Returns "Auto", "Electron", or the path string for custom paths.
+fn format_nodejs_interpreter(interpreter: &ah_domain_types::NodejsInterpreter) -> String {
+    match interpreter {
+        ah_domain_types::NodejsInterpreter::Auto => "Auto".to_string(),
+        ah_domain_types::NodejsInterpreter::Electron => "Electron".to_string(),
+        ah_domain_types::NodejsInterpreter::Path(path) => path.display().to_string(),
     }
 }
 

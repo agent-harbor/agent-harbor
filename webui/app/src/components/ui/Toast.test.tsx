@@ -80,9 +80,9 @@ describe('M9: Toast Notifications Tests', () => {
       // Assert
       const toastElement = screen.getByRole('alert');
       expect(toastElement).toBeInTheDocument();
-      expect(toastElement.className).toContain('bg-red-100');
-      expect(toastElement.className).toContain('text-red-800');
-      expect(toastElement.className).toContain('border-red-200');
+      expect(toastElement.className).toContain('bg-red-900/50');
+      expect(toastElement.className).toContain('text-red-300');
+      expect(toastElement.className).toContain('border-red-700');
       expect(screen.getByText('Error: Something went wrong')).toBeInTheDocument();
       expect(screen.getByText('✕')).toBeInTheDocument(); // Error icon
     });
@@ -100,9 +100,9 @@ describe('M9: Toast Notifications Tests', () => {
       // Assert
       const toastElement = screen.getByRole('alert');
       expect(toastElement).toBeInTheDocument();
-      expect(toastElement.className).toContain('bg-green-100');
-      expect(toastElement.className).toContain('text-green-800');
-      expect(toastElement.className).toContain('border-green-200');
+      expect(toastElement.className).toContain('bg-green-900/50');
+      expect(toastElement.className).toContain('text-green-300');
+      expect(toastElement.className).toContain('border-green-700');
       expect(screen.getByText('Success: Task completed')).toBeInTheDocument();
       expect(screen.getByText('✓')).toBeInTheDocument(); // Success icon
     });
@@ -120,9 +120,9 @@ describe('M9: Toast Notifications Tests', () => {
       // Assert
       const toastElement = screen.getByRole('alert');
       expect(toastElement).toBeInTheDocument();
-      expect(toastElement.className).toContain('bg-blue-100');
-      expect(toastElement.className).toContain('text-blue-800');
-      expect(toastElement.className).toContain('border-blue-200');
+      expect(toastElement.className).toContain('bg-cyan-900/50');
+      expect(toastElement.className).toContain('text-cyan-300');
+      expect(toastElement.className).toContain('border-cyan-700');
       expect(screen.getByText('Info: New update available')).toBeInTheDocument();
       expect(screen.getByText('ℹ')).toBeInTheDocument(); // Info icon
     });
@@ -140,9 +140,9 @@ describe('M9: Toast Notifications Tests', () => {
       // Assert
       const toastElement = screen.getByRole('alert');
       expect(toastElement).toBeInTheDocument();
-      expect(toastElement.className).toContain('bg-yellow-100');
-      expect(toastElement.className).toContain('text-yellow-800');
-      expect(toastElement.className).toContain('border-yellow-200');
+      expect(toastElement.className).toContain('bg-yellow-900/50');
+      expect(toastElement.className).toContain('text-yellow-300');
+      expect(toastElement.className).toContain('border-yellow-700');
       expect(screen.getByText('Warning: Low disk space')).toBeInTheDocument();
       expect(screen.getByText('⚠')).toBeInTheDocument(); // Warning icon
     });

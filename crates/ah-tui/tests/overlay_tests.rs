@@ -351,3 +351,235 @@ fn branch_modal_esc_dismissal() {
 
     tracing::info!("OK. Log: {log_hint}");
 }
+
+/// Verifies that selecting a non-first repository in the modal applies the correct repo to the draft card.
+#[test]
+fn repository_selection_applies_correct_repo() {
+    let (mut log, log_path) = common::create_test_log("repo_selection");
+    let log_hint = log_path.display().to_string();
+
+    let mut vm = common::build_view_model_with_repos();
+
+    // Focus on the first draft card
+    vm.focus_element = DashboardFocusState::DraftTask(0);
+
+    // Open the repository search modal
+    vm.open_modal(ModalState::RepositorySearch);
+
+    // Check that repository_selector was created
+    let repo_selector =
+        vm.repository_selector.as_ref().expect("repository_selector should be created");
+    let initial_repos_count = repo_selector.filtered_repositories.len();
+    writeln!(log, "Repository selector has {} repos", initial_repos_count).expect("write log");
+    assert!(
+        initial_repos_count >= 2,
+        "Need at least 2 repos for this test (log: {log_hint})"
+    );
+
+    // Log initial state
+    writeln!(
+        log,
+        "Initial selected_index: {}",
+        repo_selector.selected_index
+    )
+    .expect("write log");
+    for (i, item) in repo_selector.filtered_repositories.iter().enumerate() {
+        writeln!(
+            log,
+            "Repo[{}]: id={}, path={}, is_selected={}",
+            i, item.id, item.full_path, item.is_selected
+        )
+        .expect("write log");
+    }
+
+    // Log the repository_display_to_info mapping
+    writeln!(log, "repository_display_to_info:").expect("write log");
+    for (display, (path, id)) in &vm.repository_display_to_info {
+        writeln!(log, "  '{}' -> (path={}, id={})", display, path, id).expect("write log");
+    }
+
+    // Get the second repository's info before navigating
+    let second_repo_id = repo_selector.filtered_repositories[1].id.clone();
+    let second_repo_path = repo_selector.filtered_repositories[1].full_path.clone();
+    writeln!(
+        log,
+        "Second repo: id={}, path={}",
+        second_repo_id, second_repo_path
+    )
+    .expect("write log");
+
+    // Navigate down once to select the second item
+    let down_key = KeyEvent::new(KeyCode::Down, KeyModifiers::empty());
+    assert!(
+        vm.handle_keyboard_operation(KeyboardOperation::MoveToNextLine, &down_key),
+        "Down key should be handled (log: {log_hint})"
+    );
+
+    // Check that selected_index changed
+    let repo_selector = vm.repository_selector.as_ref().expect("repository_selector still exists");
+    writeln!(
+        log,
+        "After Down: selected_index={}",
+        repo_selector.selected_index
+    )
+    .expect("write log");
+    assert_eq!(
+        repo_selector.selected_index, 1,
+        "selected_index should be 1 after pressing Down (log: {log_hint})"
+    );
+
+    // Press Enter to select the repository
+    let enter_key = KeyEvent::new(KeyCode::Enter, KeyModifiers::empty());
+    assert!(
+        vm.handle_keyboard_operation(KeyboardOperation::ActivateCurrentItem, &enter_key),
+        "Enter key should be handled (log: {log_hint})"
+    );
+
+    // Check that the modal was closed
+    assert!(
+        vm.repository_selector.is_none(),
+        "repository_selector should be cleared after selection (log: {log_hint})"
+    );
+
+    // Check that the correct repository was applied to the draft card
+    let draft_card = &vm.draft_cards[0];
+    writeln!(
+        log,
+        "Draft card after selection: repository={}, repository_id={:?}",
+        draft_card.repository, draft_card.repository_id
+    )
+    .expect("write log");
+
+    assert_eq!(
+        draft_card.repository_id.as_deref(),
+        Some(second_repo_id.as_str()),
+        "Draft card should have the second repo's ID, not the first (log: {log_hint})"
+    );
+    assert_eq!(
+        draft_card.repository, second_repo_path,
+        "Draft card should have the second repo's path (log: {log_hint})"
+    );
+}
+
+/// Verifies that typing and backspace work correctly in the repository search modal.
+/// The search query should filter the repository list using fuzzy matching.
+#[test]
+fn repository_search_filters_with_typing_and_backspace() {
+    let (mut log, log_path) = common::create_test_log("repo_search_filter");
+    let log_hint = log_path.display().to_string();
+
+    let mut vm = common::build_view_model_with_repos();
+
+    // Focus on the first draft card
+    vm.focus_element = DashboardFocusState::DraftTask(0);
+
+    // Open the repository search modal
+    vm.open_modal(ModalState::RepositorySearch);
+
+    // Check initial state
+    let repo_selector =
+        vm.repository_selector.as_ref().expect("repository_selector should be created");
+    let initial_repos_count = repo_selector.filtered_repositories.len();
+    writeln!(log, "Initial repos count: {}", initial_repos_count).expect("write log");
+    assert!(
+        initial_repos_count >= 2,
+        "Need at least 2 repos for this test (log: {log_hint})"
+    );
+    assert_eq!(
+        repo_selector.search_query, "",
+        "Search query should start empty (log: {log_hint})"
+    );
+
+    // Type a character that should match some repos
+    let char_key = KeyEvent::new(KeyCode::Char('s'), KeyModifiers::empty());
+    assert!(
+        vm.handle_key_event(char_key),
+        "Character input should be handled (log: {log_hint})"
+    );
+
+    // Check that search_query was updated
+    let repo_selector = vm.repository_selector.as_ref().expect("repository_selector still exists");
+    writeln!(
+        log,
+        "After typing 's': search_query='{}'",
+        repo_selector.search_query
+    )
+    .expect("write log");
+    writeln!(
+        log,
+        "Filtered repos count: {}",
+        repo_selector.filtered_repositories.len()
+    )
+    .expect("write log");
+    assert_eq!(
+        repo_selector.search_query, "s",
+        "Search query should be 's' after typing (log: {log_hint})"
+    );
+
+    // Type another character
+    let char_key2 = KeyEvent::new(KeyCode::Char('e'), KeyModifiers::empty());
+    assert!(
+        vm.handle_key_event(char_key2),
+        "Second character input should be handled (log: {log_hint})"
+    );
+
+    let repo_selector = vm.repository_selector.as_ref().expect("repository_selector still exists");
+    writeln!(
+        log,
+        "After typing 'e': search_query='{}'",
+        repo_selector.search_query
+    )
+    .expect("write log");
+    assert_eq!(
+        repo_selector.search_query, "se",
+        "Search query should be 'se' after typing (log: {log_hint})"
+    );
+
+    // Use backspace to delete a character
+    let backspace_key = KeyEvent::new(KeyCode::Backspace, KeyModifiers::empty());
+    assert!(
+        vm.handle_key_event(backspace_key),
+        "Backspace should be handled (log: {log_hint})"
+    );
+
+    let repo_selector = vm.repository_selector.as_ref().expect("repository_selector still exists");
+    writeln!(
+        log,
+        "After backspace: search_query='{}'",
+        repo_selector.search_query
+    )
+    .expect("write log");
+    assert_eq!(
+        repo_selector.search_query, "s",
+        "Search query should be 's' after backspace (log: {log_hint})"
+    );
+
+    // Backspace again to clear the search
+    assert!(
+        vm.handle_key_event(backspace_key),
+        "Second backspace should be handled (log: {log_hint})"
+    );
+
+    let repo_selector = vm.repository_selector.as_ref().expect("repository_selector still exists");
+    writeln!(
+        log,
+        "After second backspace: search_query='{}'",
+        repo_selector.search_query
+    )
+    .expect("write log");
+    writeln!(
+        log,
+        "Final filtered repos count: {}",
+        repo_selector.filtered_repositories.len()
+    )
+    .expect("write log");
+    assert_eq!(
+        repo_selector.search_query, "",
+        "Search query should be empty after clearing (log: {log_hint})"
+    );
+    assert_eq!(
+        repo_selector.filtered_repositories.len(),
+        initial_repos_count,
+        "All repos should be visible when search is cleared (log: {log_hint})"
+    );
+}

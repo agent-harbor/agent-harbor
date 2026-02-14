@@ -97,6 +97,7 @@ impl TaskManager for ClosingEventsTaskManager {
     async fn launch_task(&self, params: TaskLaunchParams) -> TaskLaunchResult {
         TaskLaunchResult::Success {
             session_ids: vec![params.task_id().to_string()],
+            working_dirs: vec![],
         }
     }
 
@@ -172,6 +173,7 @@ impl TaskManager for CompletingEventsTaskManager {
 
         TaskLaunchResult::Success {
             session_ids: vec![session_id],
+            working_dirs: vec![],
         }
     }
 
@@ -272,6 +274,7 @@ impl TaskManager for PromptAnsweredEventsTaskManager {
 
         TaskLaunchResult::Success {
             session_ids: vec![session_id],
+            working_dirs: vec![],
         }
     }
 
@@ -362,6 +365,7 @@ impl TaskManager for SessionCompleteUpdateEventsTaskManager {
 
         TaskLaunchResult::Success {
             session_ids: vec![session_id],
+            working_dirs: vec![],
         }
     }
 
@@ -487,6 +491,7 @@ impl TaskManager for CodexRepromptCycleEventsTaskManager {
 
         TaskLaunchResult::Success {
             session_ids: vec![session_id],
+            working_dirs: vec![],
         }
     }
 

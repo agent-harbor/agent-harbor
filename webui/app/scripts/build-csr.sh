@@ -10,20 +10,22 @@ set -euo pipefail
 echo "🏗️  Building CSR client bundle..."
 # For CSR builds, temporarily disable the wrapper index.tsx and use index.csr.tsx directly
 # This prevents SolidStart from including both CSR and SSR versions in the bundle
-if [ -f "src/routes/index.tsx" ]; then
-  mv src/routes/index.tsx src/routes/index.tsx.disabled
+# The files are in src/routes/(app)/ directory
+ROUTES_DIR="src/routes/(app)"
+if [ -f "${ROUTES_DIR}/index.tsx" ]; then
+  mv "${ROUTES_DIR}/index.tsx" "${ROUTES_DIR}/index.tsx.disabled"
 fi
-if [ -f "src/routes/index.csr.tsx" ]; then
-  cp src/routes/index.csr.tsx src/routes/index.tsx
+if [ -f "${ROUTES_DIR}/index.csr.tsx" ]; then
+  cp "${ROUTES_DIR}/index.csr.tsx" "${ROUTES_DIR}/index.tsx"
 fi
 
 # Build with SolidStart (client files will be generated even if prerendering fails)
 env WEBUI_BUILD_MODE=client yarn build:client 2>&1 | grep -v "createEvent" || true
 
 # Restore the wrapper index.tsx
-if [ -f "src/routes/index.tsx.disabled" ]; then
-  mv src/routes/index.tsx src/routes/index.csr.tsx
-  mv src/routes/index.tsx.disabled src/routes/index.tsx
+if [ -f "${ROUTES_DIR}/index.tsx.disabled" ]; then
+  mv "${ROUTES_DIR}/index.tsx" "${ROUTES_DIR}/index.csr.tsx"
+  mv "${ROUTES_DIR}/index.tsx.disabled" "${ROUTES_DIR}/index.tsx"
 fi
 
 # Check if client build succeeded (ignore prerendering errors)
@@ -46,7 +48,7 @@ cp -r .vinxi/build/client/_build/* dist/client/
 # Copy Vite manifest (required for module resolution)
 echo "📦 Copying Vite manifest..."
 mkdir -p dist/client/.vite
-cp .output/public/_build/.vite/manifest.json dist/client/.vite/manifest.json
+cp .vinxi/build/client/_build/.vite/manifest.json dist/client/.vite/manifest.json
 
 # Create manifest loader JS file (external file to avoid CSP issues)
 # Transform Vite manifest format to match what the client code expects
@@ -101,6 +103,17 @@ const html = `<!DOCTYPE html>
     <div id="app"></div>
     <!-- Load Vite manifest for module resolution (must load before main script) -->
     <script src="/manifest.js"></script>
+    <!-- Initialize SolidJS hydration shim for CSR mode -->
+    <!-- This prevents "Cannot read properties of undefined (reading 'done')" errors -->
+    <!-- when SolidStart's mount() tries to access _$HY before it's defined -->
+    <script>
+      globalThis._$HY = {
+        done: true,
+        completed: new Set(),
+        events: [],
+        r: {}
+      };
+    </script>
     <script type="module" src="/${clientJs}"></script>
   </body>
 </html>

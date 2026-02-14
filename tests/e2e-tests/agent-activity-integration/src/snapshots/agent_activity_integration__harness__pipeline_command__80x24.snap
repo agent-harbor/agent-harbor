@@ -12,7 +12,7 @@ expression: screenshot.normalized_content.clone()
      ╭─────────────────╮                                  ╭───┬───┬───────╮
    ╭─┤ RAN test-output ├──────────────────────────────────┤ ❐ │ ▼ │ [ELAPSED] ├─╮
    │ ╰─────────────────╯                                  ╰───┴───┴───────╯ │
-   │ $ test-output | test-pipeline-filter | test-pipeline-filter            │
+   │ $ test-output 1KB | test-pipeline-filter 512B | test-pipeline-filter 2 │
    │ Processed output                                                       │
    ╰────────────────────────────────────────────────────────────────────────╯
 

@@ -32,6 +32,7 @@ use acp_client_runs_scenario::{
 use agent_client_protocol::{self as acp, Agent};
 use ah_scenario_format::Scenario;
 use anyhow::{Context, Result};
+use ci_skip_tracker::skip_if_binary_unavailable;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -64,26 +65,6 @@ fn scenarios_dir() -> PathBuf {
         .join("scenarios")
 }
 
-/// Test helper to check if required binaries are available
-async fn check_binaries_available() -> Result<()> {
-    // Check for llm-api-proxy
-    let proxy_check = tokio::process::Command::new("llm-api-proxy").arg("--version").output().await;
-
-    if proxy_check.is_err() {
-        anyhow::bail!("llm-api-proxy binary not available");
-    }
-
-    // Check for opencode-local
-    let agent_check =
-        tokio::process::Command::new("opencode-local").arg("--version").output().await;
-
-    if agent_check.is_err() {
-        anyhow::bail!("opencode-local binary not available");
-    }
-
-    Ok(())
-}
-
 /// M22 Verification Test 1: e2e_live_simple_text_response
 ///
 /// Complete E2E test with proxy, OpenCode, and simple text scenario
@@ -92,14 +73,8 @@ async fn e2e_live_simple_text_response() -> Result<()> {
     init_logging();
     info!("Test: e2e_live_simple_text_response");
 
-    // Check if binaries are available
-    if let Err(e) = check_binaries_available().await {
-        info!(
-            "Skipping test - binaries not available: {}. This is expected in some test environments.",
-            e
-        );
-        return Ok(());
-    }
+    skip_if_binary_unavailable!("llm-api-proxy", "Live E2E tests require llm-api-proxy");
+    skip_if_binary_unavailable!("opencode-local", "Live E2E tests require opencode-local");
 
     // Create temporary working directory
     let temp_dir = TempDir::new().context("Failed to create temp dir")?;
@@ -251,14 +226,8 @@ async fn e2e_live_response_streaming() -> Result<()> {
     init_logging();
     info!("Test: e2e_live_response_streaming");
 
-    // Check if binaries are available
-    if let Err(e) = check_binaries_available().await {
-        info!(
-            "Skipping test - binaries not available: {}. This is expected in some test environments.",
-            e
-        );
-        return Ok(());
-    }
+    skip_if_binary_unavailable!("llm-api-proxy", "Live E2E tests require llm-api-proxy");
+    skip_if_binary_unavailable!("opencode-local", "Live E2E tests require opencode-local");
 
     // Create temporary working directory
     let temp_dir = TempDir::new().context("Failed to create temp dir")?;
@@ -409,14 +378,8 @@ async fn e2e_live_stop_reason() -> Result<()> {
     init_logging();
     info!("Test: e2e_live_stop_reason");
 
-    // Check if binaries are available
-    if let Err(e) = check_binaries_available().await {
-        info!(
-            "Skipping test - binaries not available: {}. This is expected in some test environments.",
-            e
-        );
-        return Ok(());
-    }
+    skip_if_binary_unavailable!("llm-api-proxy", "Live E2E tests require llm-api-proxy");
+    skip_if_binary_unavailable!("opencode-local", "Live E2E tests require opencode-local");
 
     // Create temporary working directory
     let temp_dir = TempDir::new().context("Failed to create temp dir")?;

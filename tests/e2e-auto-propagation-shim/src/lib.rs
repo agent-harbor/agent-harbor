@@ -9,21 +9,29 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 static HOOKS_INITIALIZED: AtomicBool = AtomicBool::new(false);
 
-#[ctor::ctor]
-fn init_propagation_test_shim() {
-    // Write to stderr to confirm the shim is loaded
-    let msg = b"[PROPAGATION-SHIM] Library loaded\n";
+fn log_to_stderr(msg: &[u8]) {
+    #[cfg(unix)]
     unsafe {
         libc::write(2, msg.as_ptr() as *const libc::c_void, msg.len());
     }
 
+    #[cfg(windows)]
+    {
+        if let Ok(s) = std::str::from_utf8(msg) {
+            eprint!("{s}");
+        }
+    }
+}
+
+#[ctor::ctor]
+fn init_propagation_test_shim() {
+    // Write to stderr to confirm the shim is loaded
+    log_to_stderr(b"[PROPAGATION-SHIM] Library loaded\n");
+
     // Enable auto-propagation if requested via environment variable
     if std::env::var("TEST_AUTO_PROPAGATION").ok().as_deref() == Some("1") {
         stackable_hooks::enable_auto_propagation();
-        let msg = b"[PROPAGATION-SHIM] Auto-propagation enabled\n";
-        unsafe {
-            libc::write(2, msg.as_ptr() as *const libc::c_void, msg.len());
-        }
+        log_to_stderr(b"[PROPAGATION-SHIM] Auto-propagation enabled\n");
     }
 
     // Enable hooks on macOS
@@ -33,7 +41,8 @@ fn init_propagation_test_shim() {
     HOOKS_INITIALIZED.store(true, Ordering::Release);
 }
 
-// Hook getpid to verify the shim is active
+// Hook getpid to verify the shim is active.
+#[cfg(unix)]
 stackable_hooks::hook! {
     unsafe fn getpid() -> libc::pid_t => my_getpid {
         let pid = stackable_hooks::call_next!();
@@ -41,8 +50,7 @@ stackable_hooks::hook! {
         // Only log if hooks are initialized to avoid recursion during init
         if HOOKS_INITIALIZED.load(Ordering::Acquire) {
             // Use a simple log message to verify this hook is called
-            let msg = b"[PROPAGATION-SHIM] getpid() hooked\n";
-            libc::write(2, msg.as_ptr() as *const libc::c_void, msg.len());
+            log_to_stderr(b"[PROPAGATION-SHIM] getpid() hooked\n");
         }
 
         pid

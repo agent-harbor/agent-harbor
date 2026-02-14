@@ -26,7 +26,7 @@
  */
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import type { SessionEvent, Session } from '~/lib/api';
+import type { SessionEvent, Session, SessionStatus } from '~/lib/api';
 
 /**
  * Mock SSE Manager for comprehensive integration testing.
@@ -100,7 +100,7 @@ describe('M4: SSE Streaming Integration Tests', () => {
     vi.clearAllMocks();
   });
 
-  const createTestSession = (id: string, status = 'running'): Session => ({
+  const createTestSession = (id: string, status: SessionStatus = 'running'): Session => ({
     id,
     status,
     createdAt: '2025-01-26T00:00:00Z',

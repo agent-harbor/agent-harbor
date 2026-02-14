@@ -127,6 +127,7 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+#[cfg(not(windows))]
 pub mod darwin;
 pub mod windows;
 
@@ -134,8 +135,6 @@ pub mod windows;
 pub use ah_followerd::EnrollmentRecord;
 
 use anyhow::{Context, Result};
-use nix::sys::signal::{Signal, kill};
-use nix::unistd::Pid;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
@@ -979,7 +978,7 @@ impl VMInstance {
         // Send SIGTERM for graceful shutdown.
         // SIGTERM allows the process to clean up resources before exiting.
         // See: https://www.gnu.org/software/libc/manual/html_node/Termination-Signals.html
-        if let Err(e) = kill(Pid::from_raw(pid), Signal::SIGTERM) {
+        if let Err(e) = send_sigterm(pid) {
             warn!("Failed to send SIGTERM to PID {}: {}", pid, e);
             // Process might have already exited, which is fine.
             // We'll verify below.
@@ -1006,7 +1005,7 @@ impl VMInstance {
                 );
 
                 // Send SIGKILL to force termination.
-                if let Err(e) = kill(Pid::from_raw(pid), Signal::SIGKILL) {
+                if let Err(e) = send_sigkill(pid) {
                     return Err(VMError::StopFailed(format!(
                         "Failed to send SIGKILL to PID {}: {}",
                         pid, e
@@ -1052,7 +1051,7 @@ impl VMInstance {
         // Use kill with signal 0 to check if process exists.
         // Signal 0 doesn't actually send a signal, but performs error checking.
         // See: https://man7.org/linux/man-pages/man2/kill.2.html
-        kill(Pid::from_raw(pid), None).is_ok()
+        process_exists(pid)
     }
 
     /// Check if there are any orphan QEMU processes running for this VM.
@@ -1116,15 +1115,74 @@ impl Drop for VMInstance {
             // We can't use async in Drop, so we use blocking kill.
             // This is a best-effort cleanup - if it fails, the process will
             // remain as an orphan, which should be caught by test verification.
-            let _ = kill(Pid::from_raw(pid), Signal::SIGTERM);
+            let _ = send_sigterm(pid);
 
             // Wait a moment for graceful shutdown.
             std::thread::sleep(Duration::from_secs(2));
 
             // Force kill if still running.
-            let _ = kill(Pid::from_raw(pid), Signal::SIGKILL);
+            let _ = send_sigkill(pid);
         }
     }
+}
+
+#[cfg(unix)]
+fn send_sigterm(pid: i32) -> std::result::Result<(), String> {
+    nix::sys::signal::kill(
+        nix::unistd::Pid::from_raw(pid),
+        nix::sys::signal::Signal::SIGTERM,
+    )
+    .map_err(|e| e.to_string())
+}
+
+#[cfg(windows)]
+fn send_sigterm(pid: i32) -> std::result::Result<(), String> {
+    let status = std::process::Command::new("taskkill")
+        .args(["/PID", &pid.to_string()])
+        .status()
+        .map_err(|e| e.to_string())?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("taskkill /PID {} failed with {}", pid, status))
+    }
+}
+
+#[cfg(unix)]
+fn send_sigkill(pid: i32) -> std::result::Result<(), String> {
+    nix::sys::signal::kill(
+        nix::unistd::Pid::from_raw(pid),
+        nix::sys::signal::Signal::SIGKILL,
+    )
+    .map_err(|e| e.to_string())
+}
+
+#[cfg(windows)]
+fn send_sigkill(pid: i32) -> std::result::Result<(), String> {
+    let status = std::process::Command::new("taskkill")
+        .args(["/PID", &pid.to_string(), "/F"])
+        .status()
+        .map_err(|e| e.to_string())?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("taskkill /PID {} /F failed with {}", pid, status))
+    }
+}
+
+#[cfg(unix)]
+fn process_exists(pid: i32) -> bool {
+    nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None).is_ok()
+}
+
+#[cfg(windows)]
+fn process_exists(pid: i32) -> bool {
+    std::process::Command::new("tasklist")
+        .args(["/FI", &format!("PID eq {}", pid)])
+        .output()
+        .ok()
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .is_some_and(|s| s.contains(&pid.to_string()))
 }
 
 #[cfg(test)]

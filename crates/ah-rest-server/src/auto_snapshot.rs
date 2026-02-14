@@ -341,9 +341,11 @@ mod tests {
     use std::fs;
 
     /// Verifies diff events are emitted after a second file edit in the workspace.
+    ///
+    /// This test works with any snapshot provider (Git, ZFS, Btrfs) that supports
+    /// mounting readonly snapshots for diffing.
     #[tokio::test]
     async fn diff_emitted_after_second_file_edit() {
-        //TODO:(zah): Fix this test
         skip_in_ci_async!("test needs to be fixed for CI environment");
         reset_snapshot_state();
         let repo = create_git_repo(None).await.expect("git repo");

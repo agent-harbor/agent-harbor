@@ -1,11 +1,16 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
+// This test binary intentionally uses println!/eprintln! to produce output
+// that the command trace tests verify is captured correctly.
+#![allow(clippy::disallowed_methods)]
+
+#[cfg(not(target_os = "windows"))]
 use std::fs::File;
 use std::io::{IoSlice, Write};
+#[cfg(not(target_os = "windows"))]
 use std::os::unix::io::{AsRawFd, FromRawFd};
 
-#[allow(clippy::print_stdout, clippy::print_stderr, clippy::disallowed_methods)]
 fn main() -> std::io::Result<()> {
     // 1. Write to stdout using write
     println!("Hello stdout from mixed_output");
@@ -43,18 +48,21 @@ fn main() -> std::io::Result<()> {
     let _ = stdout_lock.write_vectored(&bufs)?;
     stdout_lock.flush()?;
 
-    // 5. Duplicate stdout to FD 7 and write
-    let stdout_fd = std::io::stdout().as_raw_fd();
-    unsafe {
-        libc::dup2(stdout_fd, 7);
+    #[cfg(not(target_os = "windows"))]
+    {
+        // 5. Duplicate stdout to FD 7 and write
+        let stdout_fd = std::io::stdout().as_raw_fd();
+        unsafe {
+            libc::dup2(stdout_fd, 7);
+        }
+
+        let mut fd7 = unsafe { File::from_raw_fd(7) };
+        fd7.write_all(b"Writing to FD 7 (dup of stdout)\n")?;
+        fd7.flush()?;
+
+        // Close FD 7
+        drop(fd7);
     }
-
-    let mut fd7 = unsafe { File::from_raw_fd(7) };
-    fd7.write_all(b"Writing to FD 7 (dup of stdout)\n")?;
-    fd7.flush()?;
-
-    // Close FD 7
-    drop(fd7);
 
     // 6. ANSI control codes and binary data
     stdout_lock.write_all(b"\x1b[31mRed Text\x1b[0m\n")?;

@@ -7,10 +7,14 @@
 mod agents;
 mod formatters;
 mod fs_snapshot;
+mod self_test;
 mod terminal;
 mod types;
 
+pub use self_test::{SelfTestReport, run_self_test};
+
 use crate::SubcommandOverrides;
+use crate::tui::FsSnapshotsType;
 use clap::Args;
 use formatters::{HumanReadableFormatter, JsonFormatter};
 use std::path::PathBuf;
@@ -31,6 +35,18 @@ pub enum AgentCredentialCheck {
 #[derive(Args, Debug)]
 #[command(about = "Perform diagnostic health checks")]
 pub struct HealthArgs {
+    /// Run quick installation self-test
+    ///
+    /// Verifies that all installed components work correctly:
+    /// - Binary execution tests (ah, codex, codex-acp, claude-code-acp)
+    /// - Node.js availability for claude-code-acp
+    /// - FUSE availability
+    /// - Sandbox smoke test
+    ///
+    /// This is ideal for verifying package installation.
+    #[arg(long, help = "Run quick installation self-test")]
+    pub(crate) self_test: bool,
+
     /// Supported agent types to check (default: all)
     #[arg(
         long,
@@ -62,8 +78,18 @@ pub struct HealthArgs {
 }
 
 impl HealthArgs {
-    /// Run the health check command
-    pub async fn run(self) -> anyhow::Result<()> {
+    /// Run the health check command.
+    ///
+    /// The `fs_snapshots` parameter is the global `--fs-snapshots` CLI flag. When set to a
+    /// specific provider (e.g. `Git`), health detection uses that provider directly instead
+    /// of running the auto-detection scoring algorithm. When `None` or `Auto`, auto-detection
+    /// is used (the default).
+    pub async fn run(self, fs_snapshots: Option<FsSnapshotsType>) -> anyhow::Result<()> {
+        // Handle self-test mode
+        if self.self_test {
+            return self.run_self_test().await;
+        }
+
         info!("Starting health check");
 
         // Collect terminal environment info with versions
@@ -83,7 +109,10 @@ impl HealthArgs {
         } else {
             let path =
                 self.path.clone().unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
-            Some(fs_snapshot::collect_fs_snapshot_health(&path))
+            Some(fs_snapshot::collect_fs_snapshot_health(
+                &path,
+                fs_snapshots.as_ref(),
+            ))
         };
 
         // Determine credential display and exit behavior based on check level
@@ -138,6 +167,27 @@ impl HealthArgs {
         }
 
         info!("Health check completed successfully");
+        Ok(())
+    }
+
+    /// Run the quick installation self-test
+    async fn run_self_test(&self) -> anyhow::Result<()> {
+        info!("Starting installation self-test");
+
+        let report = self_test::run_self_test().await;
+
+        if self.json {
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        } else {
+            print!("{}", self_test::format_human_readable(&report));
+        }
+
+        if !report.passed {
+            info!("Self-test failed");
+            std::process::exit(1);
+        }
+
+        info!("Self-test completed successfully");
         Ok(())
     }
 }

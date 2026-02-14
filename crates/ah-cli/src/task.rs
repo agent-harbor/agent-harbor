@@ -1,10 +1,13 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use crate::repo::resolve_repository_path;
 use crate::sandbox::{parse_bool_flag, prepare_workspace_with_fallback};
 use ah_agents::mcp_config::load_mcp_config_file;
-use ah_core::agent_executor::WorkingCopyMode;
+use ah_config_types::repositories::RepositoriesConfig;
+use ah_core::WorkingCopyMode;
 use ah_core::editor::edit_content_interactive_with_hint;
+use ah_core::repository::{RepositoryRegistry, RepositoryRegistryConfig};
 use ah_core::task_manager::StartingPoint;
 use ah_core::task_manager_init::create_task_manager_no_recording;
 use ah_core::{
@@ -14,7 +17,7 @@ use ah_core::{
 #[allow(unused_imports)]
 use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
 use ah_fs_snapshots::PreparedWorkspace;
-use ah_local_db::{SessionRecord, TaskLaunchParamsRecord};
+use ah_local_db::{SessionRecord, TaskLaunchParamsRecord, connection::Database};
 use ah_repo::VcsRepo;
 use ah_rest_mock_client::MockRestClient;
 use anyhow::{Context, Result};
@@ -458,12 +461,17 @@ impl TaskCreateArgs {
         let branch_name = self.branch.as_ref().filter(|b| !b.trim().is_empty()).cloned();
         let start_new_branch = branch_name.is_some();
 
-        // Create VCS repository instance (honor --repo override)
-        let repo_path = repo_override.as_deref().unwrap_or(".");
-        let repo = VcsRepo::new(repo_path).with_context(|| {
+        // Initialize registry for repository resolution (best effort - continue without if fails)
+        let registry = Self::try_create_registry(global_config).await.ok().flatten();
+
+        // Resolve repository path via registry with filesystem fallback
+        let repo_path =
+            resolve_repository_path(registry.as_ref(), repo_override.as_deref()).await?;
+
+        let repo = VcsRepo::new(&repo_path).with_context(|| {
             format!(
                 "Failed to initialize VCS repository at {}",
-                PathBuf::from(repo_path).display()
+                repo_path.display()
             )
         })?;
 
@@ -579,11 +587,12 @@ impl TaskCreateArgs {
             let working_copy_mode = Self::map_working_copy_mode(prepared_workspace.working_copy);
 
             // Initialize database manager
-            let db_manager = DatabaseManager::new().context("Failed to initialize database")?;
+            let db_manager = DatabaseManager::new().await.context("Failed to initialize database")?;
 
             // Get or create repository record
             let repo_id = db_manager
                 .get_or_create_repo(&repo)
+                .await
                 .context("Failed to get or create repository record")?;
 
             // Get or create agent record (primary agent from selection)
@@ -604,11 +613,13 @@ impl TaskCreateArgs {
                 });
             let agent_id = db_manager
                 .get_or_create_agent(&primary_agent.agent.software.to_string(), &primary_agent.agent.version)
+                .await
                 .context("Failed to get or create agent record")?;
 
             // Get or create runtime record
             let runtime_id = db_manager
                 .get_or_create_local_runtime()
+                .await
                 .context("Failed to get or create runtime record")?;
 
             // Generate session ID
@@ -721,6 +732,7 @@ impl TaskCreateArgs {
                 Arc::new(MockRestClient::new())
             } else {
                 create_task_manager_no_recording()
+                    .await
                     .map_err(|e| anyhow::anyhow!(e))
                     .unwrap_or_else(|err| {
                         tracing::warn!(error = %err, "Falling back to mock task manager");
@@ -736,7 +748,7 @@ impl TaskCreateArgs {
             }
 
             let session_ids = match launch_result {
-                TaskLaunchResult::Success { ref session_ids } if !session_ids.is_empty() => {
+                TaskLaunchResult::Success { ref session_ids, .. } if !session_ids.is_empty() => {
                     session_ids.clone()
                 }
                 TaskLaunchResult::Success { .. } => vec![session_id.clone()],
@@ -784,6 +796,7 @@ impl TaskCreateArgs {
 
             db_manager
                 .create_session(&session_record)
+                .await
                 .context("Failed to create session record")?;
 
             // Create task launch params record (legacy session-centric tracking)
@@ -811,6 +824,7 @@ impl TaskCreateArgs {
 
             let task_id = db_manager
                 .create_task_record(&task_launch_params)
+                .await
                 .context("Failed to create task launch params record")?;
 
             // Log the created records for debugging
@@ -1074,7 +1088,7 @@ impl TaskCreateArgs {
     fn map_working_copy_mode(mode: ah_fs_snapshots::WorkingCopyMode) -> WorkingCopyMode {
         match mode {
             ah_fs_snapshots::WorkingCopyMode::InPlace => WorkingCopyMode::InPlace,
-            _ => WorkingCopyMode::Snapshots,
+            _ => WorkingCopyMode::Auto,
         }
     }
 
@@ -1435,6 +1449,35 @@ impl TaskCreateArgs {
             .output();
     }
 
+    /// Try to create a repository registry from configuration.
+    ///
+    /// Returns Ok(None) if registry creation fails - this allows commands to continue
+    /// with filesystem-only repository resolution for backward compatibility.
+    async fn try_create_registry(config_path: Option<&str>) -> Result<Option<RepositoryRegistry>> {
+        // Load repository configuration
+        let config_result = crate::config::load_config(None, config_path, None).ok();
+        let repositories_config: RepositoriesConfig = config_result
+            .as_ref()
+            .and_then(|c| c.resolved_json.get("repositories"))
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+
+        // Initialize database using the default path (async)
+        let db = Database::open_default().await?;
+
+        // Create registry configuration
+        let registry_config = RepositoryRegistryConfig {
+            cache_ttl: repositories_config.cache_ttl(),
+            max_cached_repos: repositories_config.max_cached_repos,
+            max_cached_vcs_repos: repositories_config.max_cached_vcs_repos,
+        };
+
+        // Create registry
+        let registry = RepositoryRegistry::new(db, registry_config)?;
+
+        Ok(Some(registry))
+    }
+
     /// Parse agent/model/instances flags into structured selections following CLI.md precedence rules.
     ///
     /// Behavior:
@@ -1772,8 +1815,8 @@ mod tests {
     }
 
     /// Tests task create records workspace metadata in database.
-    #[test]
-    fn integration_task_records_workspace_metadata() -> Result<()> {
+    #[tokio::test]
+    async fn integration_task_records_workspace_metadata() -> Result<()> {
         let ah_home_dir = reset_ah_home()?; // Isolated AH_HOME for DB inspection
         let (_temp_home, repo_dir, _remote_dir) = setup_git_repo_integration()?;
 
@@ -1792,18 +1835,17 @@ mod tests {
 
         assert!(status.success());
 
-        let db = ah_local_db::Database::open_default()?;
-        let conn = db.connection().lock().unwrap();
-        let mut stmt = conn
-            .prepare("SELECT agent_config, runtime_config FROM sessions LIMIT 1")
-            .unwrap();
-        let mut rows = stmt.query([])?;
-        let row = rows.next()?.expect("session row exists");
-        let agent_config: Option<String> = row.get(0)?;
-        let runtime_config: Option<String> = row.get(1)?;
+        let db = ah_local_db::Database::open_default().await?;
+        let tenant_ctx = ah_local_db::TenantContext::default();
+        let session_store = ah_local_db::SessionStore::new(db.pool(), &tenant_ctx);
 
-        let agent_config = agent_config.unwrap_or_default();
-        let runtime_config = runtime_config.unwrap_or_default();
+        // Query all sessions and get the first one
+        let sessions = session_store.list().await?;
+        let session = sessions.first().expect("session exists");
+
+        let agent_config = session.agent_config.as_deref().unwrap_or("");
+        let runtime_config = session.runtime_config.as_deref().unwrap_or("");
+
         assert!(
             agent_config.contains("delivery") && agent_config.contains("notifications"),
             "agent_config should carry delivery/notification metadata: {agent_config}"

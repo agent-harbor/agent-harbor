@@ -372,5 +372,62 @@ fn test_agentfs_provider_matrix() {
     );
 }
 
+/// Tests AgentFS provider matrix via harness driver on Windows through WinFSP control path.
+#[cfg(all(feature = "agentfs", target_os = "windows"))]
+#[test]
+fn test_agentfs_provider_matrix_windows() {
+    use std::path::PathBuf;
+
+    let cwd = std::env::current_dir().expect("current_dir");
+    let control_path = std::env::var("AGENTFS_CONTROL_PATH")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| cwd.join(".agentfs").join("control"));
+
+    if !control_path.exists() {
+        let _ = writeln!(
+            io::stdout(),
+            "Skipping AgentFS provider matrix test on Windows: control file missing at {}. \
+Set AGENTFS_CONTROL_PATH to a WinFSP mount control path.",
+            control_path.display()
+        );
+        return;
+    }
+
+    let driver = match assert_driver_exists() {
+        Ok(path) => path,
+        Err(err) => {
+            let _ = writeln!(
+                io::stdout(),
+                "Skipping AgentFS provider matrix test on Windows: {}",
+                err
+            );
+            return;
+        }
+    };
+    let output = StdCommand::new(driver)
+        .arg("provider-matrix")
+        .arg("--provider")
+        .arg("agentfs")
+        .env("AGENTFS_TRANSPORT", "fuse")
+        .env("AGENTFS_CONTROL_PATH", control_path.as_os_str())
+        .output()
+        .expect("failed to execute fs-snapshots harness provider-matrix agentfs scenario");
+
+    assert!(
+        output.status.success(),
+        "provider-matrix agentfs scenario on Windows exited with status {:?}\nSTDOUT:\n{}\nSTDERR:\n{}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let stdout = String::from_utf8(output.stdout).expect("stdout not valid utf-8");
+    assert!(
+        stdout.contains("AgentFS provider matrix completed successfully"),
+        "expected agentfs matrix success message in stdout, got:\n{}",
+        stdout
+    );
+}
+
 // Use git helpers from ah-repo
 use ah_repo::test_helpers::git_available;

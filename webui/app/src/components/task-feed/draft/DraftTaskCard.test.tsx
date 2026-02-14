@@ -48,9 +48,13 @@ import type { DraftTask } from '../../../lib/api';
 import { DraftTaskCard } from './DraftTaskCard';
 
 // Mock useDraftPromptAutoSave to control save status
-let mockAutoSaveState = {
+let mockAutoSaveState: {
+  prompt: () => string;
+  saveStatus: () => 'unsaved' | 'saving' | 'saved' | 'error';
+  scheduleAutoSave: ReturnType<typeof vi.fn>;
+} = {
   prompt: () => '',
-  saveStatus: () => 'saved' as const,
+  saveStatus: () => 'saved',
   scheduleAutoSave: vi.fn(),
 };
 
@@ -157,7 +161,7 @@ describe('M8: Draft Card Component Tests', () => {
     // Configure auto-save mock
     mockAutoSaveState = {
       prompt: () => options.prompt || drafts[0]?.prompt || '',
-      saveStatus: () => options.saveStatus || 'saved',
+      saveStatus: () => options.saveStatus ?? 'saved',
       scheduleAutoSave: vi.fn(),
     };
 
@@ -282,7 +286,7 @@ describe('M8: Draft Card Component Tests', () => {
       const { container } = render(() => <DraftTaskCard draft={draft} />);
 
       // DraftExecutionControls uses flex layout
-      const controlsRow = container.querySelector('.flex.flex-wrap.items-center.gap-3');
+      const controlsRow = container.querySelector('.flex.flex-wrap.items-center.gap-2');
       expect(controlsRow).toBeTruthy();
 
       // Verify all controls present
@@ -290,7 +294,7 @@ describe('M8: Draft Card Component Tests', () => {
       expect(screen.getByTestId('branch-selector')).toBeTruthy();
       expect(screen.getByTestId('model-selector')).toBeTruthy();
 
-      const goButton = screen.getByText('Go');
+      const goButton = screen.getByRole('button', { name: 'Create task' });
       expect(goButton).toBeTruthy();
       expect(goButton.tagName).toBe('BUTTON');
     });
@@ -302,12 +306,12 @@ describe('M8: Draft Card Component Tests', () => {
 
       const { container } = render(() => <DraftTaskCard draft={draft} />);
 
-      const controlsRow = container.querySelector('.flex.flex-wrap.items-center.gap-3');
+      const controlsRow = container.querySelector('.flex.flex-wrap.items-center.gap-2');
       expect(controlsRow).toBeTruthy();
 
-      // In flex layout with gap-3, Go button comes after selectors
-      const goButton = screen.getByText('Go');
-      expect(goButton.closest('.flex.items-center.gap-2')).toBeTruthy();
+      // In flex layout with gap-2, Go button comes after selectors
+      const goButton = screen.getByRole('button', { name: 'Create task' });
+      expect(goButton.classList.contains('ml-auto')).toBe(true);
     });
   });
 
@@ -402,7 +406,7 @@ describe('M8: Draft Card Component Tests', () => {
       const repoSelector = screen.getByTestId('repo-selector');
       const branchSelector = screen.getByTestId('branch-selector');
       const modelSelector = screen.getByTestId('model-selector');
-      const goButton = screen.getByText('Go');
+      const goButton = screen.getByRole('button', { name: 'Create task' });
 
       // Verify all are present and focusable
       expect(repoSelector).toBeTruthy();
@@ -477,7 +481,7 @@ describe('M8: Draft Card Component Tests', () => {
       const { container } = render(() => <DraftTaskCard draft={draft} />);
 
       // SaveStatus positioned absolutely in lower-right corner
-      const indicator = container.querySelector('.absolute.right-2.bottom-2');
+      const indicator = container.querySelector('.absolute.right-1.bottom-1');
       expect(indicator).toBeTruthy();
 
       // Should contain SaveStatus component
@@ -530,7 +534,7 @@ describe('M8: Draft Card Component Tests', () => {
 
       render(() => <DraftTaskCard draft={draft} />);
 
-      const goButton = screen.getByText('Go') as HTMLButtonElement;
+      const goButton = screen.getByRole('button', { name: 'Create task' }) as HTMLButtonElement;
       expect(goButton).toBeTruthy();
 
       // Button should NOT be disabled when form is valid
@@ -548,7 +552,7 @@ describe('M8: Draft Card Component Tests', () => {
 
       render(() => <DraftTaskCard draft={draft} />);
 
-      const goButton = screen.getByText('Go') as HTMLButtonElement;
+      const goButton = screen.getByRole('button', { name: 'Create task' }) as HTMLButtonElement;
       expect(goButton).toBeTruthy();
 
       // Button should be disabled when prompt or agents missing
@@ -584,7 +588,7 @@ describe('M8: Draft Card Component Tests', () => {
       expect(saveStatus!.getAttribute('aria-live')).toBe('polite');
 
       // Go button should have aria-label
-      const goButton = screen.getByText('Go');
+      const goButton = screen.getByRole('button', { name: 'Create task' });
       expect(goButton.getAttribute('aria-label')).toBe('Create task');
 
       // Remove button should have aria-label
@@ -609,7 +613,7 @@ describe('M8: Draft Card Component Tests', () => {
       expect(textarea.tagName).toBe('TEXTAREA');
 
       // Button elements should be <button>
-      const goButton = screen.getByText('Go');
+      const goButton = screen.getByRole('button', { name: 'Create task' });
       expect(goButton.tagName).toBe('BUTTON');
 
       const removeButton = card.querySelector('[aria-label="Remove draft"]');
@@ -622,8 +626,8 @@ describe('M8: Draft Card Component Tests', () => {
   });
 
   describe('Visual Selection Styling', () => {
-    it('test_draft_card_keyboard_selected_blue_border', () => {
-      // Verifies blue border when keyboard-selected
+    it('test_draft_card_keyboard_selected_cyan_border', () => {
+      // Verifies cyan/brand border and ring when keyboard-selected (dark theme)
       const draft = createDraft();
       setupMocks({ drafts: [draft], keyboardSelectedIndex: 0 });
 
@@ -631,14 +635,13 @@ describe('M8: Draft Card Component Tests', () => {
 
       const card = screen.getByTestId('draft-task-card');
 
-      // When selected (keyboardSelectedIndex matches draft index)
-      expect(card.classList.contains('bg-blue-50')).toBe(true);
+      // When selected: border-2 + ring-2 with cyan/brand accent
       expect(card.classList.contains('border-2')).toBe(true);
-      expect(card.classList.contains('border-blue-500')).toBe(true);
+      expect(card.classList.contains('ring-2')).toBe(true);
     });
 
-    it('test_draft_card_keyboard_not_selected_white_background', () => {
-      // Verifies white background when not selected
+    it('test_draft_card_keyboard_not_selected_dark_background', () => {
+      // Verifies dark background when not selected (dark theme)
       const draft = createDraft();
       setupMocks({ drafts: [draft], keyboardSelectedIndex: -1 }); // Not selected
 
@@ -646,10 +649,9 @@ describe('M8: Draft Card Component Tests', () => {
 
       const card = screen.getByTestId('draft-task-card');
 
-      // When not selected
-      expect(card.classList.contains('bg-white')).toBe(true);
+      // When not selected: single border with brand accent on dark background
+      expect(card.classList.contains('bg-[#0d1117]')).toBe(true);
       expect(card.classList.contains('border')).toBe(true);
-      expect(card.classList.contains('border-slate-200')).toBe(true);
     });
   });
 });

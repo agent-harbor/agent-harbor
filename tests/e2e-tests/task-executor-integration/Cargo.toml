@@ -1,0 +1,64 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "task-executor-integration"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+publish = false
+description = "E2E testing infrastructure for long-horizon task execution verification"
+
+[lib]
+name = "task_executor_integration"
+path = "src/lib.rs"
+
+[[test]]
+name = "strategy_selection"
+path = "tests/strategy_selection.rs"
+harness = true
+
+[[test]]
+name = "native_vs_agent_harbor"
+path = "tests/native_vs_agent_harbor.rs"
+harness = true
+
+[dependencies]
+# Agent Harbor core crates
+ah-core = { workspace = true }
+ah-domain-types = { workspace = true }
+ah-rest-api-contract = { workspace = true }
+ah-rest-client = { workspace = true }
+ah-rest-server = { workspace = true }
+ah-scenario-format = { workspace = true }
+
+# LLM API proxy support
+llm-api-proxy = { workspace = true }
+
+# Core dependencies
+anyhow = "1.0"
+async-trait = "0.1"
+thiserror = "1.0"
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# Serialization
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+serde_yaml = "0.9"
+
+# Testing utilities
+tempfile = "3.8"
+
+# UUID generation
+uuid = { version = "1.0", features = ["v4"] }
+
+# HTTP client for health checks
+reqwest = { version = "0.12", features = ["json"] }
+
+# Unix signal handling
+nix = { version = "0.30", features = ["signal"] }
+
+[dev-dependencies]
+serial_test = { workspace = true }

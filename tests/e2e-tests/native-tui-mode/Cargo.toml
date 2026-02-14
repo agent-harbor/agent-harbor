@@ -1,0 +1,59 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "native-tui-mode"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "E2E tests for Native TUI Mode pipeline - shim to SSE to auto-snapshots"
+
+[lib]
+# Library for test utilities and shared code
+
+[dependencies]
+# Core Agent Harbor crates
+ah-agents = { workspace = true }
+ah-command-trace-e2e-tests = { workspace = true }
+ah-command-trace-proto = { workspace = true }
+ah-core = { workspace = true }
+
+# Error handling
+anyhow = { workspace = true }
+
+# Async runtime
+tokio = { version = "1", features = [
+  "macros",
+  "rt-multi-thread",
+  "sync",
+  "time",
+  "process",
+  "io-util",
+  "net",
+  "fs",
+] }
+
+# Serialization
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { workspace = true }
+
+# Utilities
+chrono = { version = "0.4", features = ["serde"] }
+tempfile = "3"
+uuid = { version = "1", features = ["v4"] }
+
+# Logging
+tracing = { workspace = true }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# Test utilities
+ci-skip-tracker = { workspace = true }
+
+[features]
+# Feature gate for E2E tests requiring agent binaries and LLM API Proxy
+e2e_tests = []
+
+[dev-dependencies]
+# Already included in dependencies for lib.rs utilities to be available to tests

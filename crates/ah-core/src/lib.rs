@@ -25,21 +25,26 @@ pub mod filtered_snapshot_policy;
 pub mod local_branches_enumerator;
 pub mod local_repositories_enumerator;
 pub mod local_task_manager;
+pub mod nodejs_interpreter;
 pub mod observed_events;
 pub mod push;
 pub mod remote_branches_enumerator;
 pub mod remote_repositories_enumerator;
 pub mod remote_workspace_files_enumerator;
 pub mod repositories_enumerator;
+pub mod repository;
 pub mod rest_task_manager;
+pub mod server_lifecycle;
 pub mod session;
 pub mod session_forker;
 pub mod session_writer;
 pub mod shim_event_adapter;
 pub mod task;
 pub mod task_config;
+pub mod task_executor;
 pub mod task_manager;
 pub mod task_manager_init;
+pub mod task_manager_ipc;
 pub mod task_manager_wire;
 pub mod user_home;
 pub mod workspace_files_enumerator;
@@ -71,15 +76,21 @@ pub use devshell::devshell_names;
 /// Push operations and remote management utilities.
 pub use push::{PushHandler, PushOptions, parse_push_to_remote_flag};
 
-/// Database integration for persistence.
+/// Database integration for persistence and utilities.
 pub use db::DatabaseManager;
+
+/// Database utilities (partitioning, read replicas).
+pub use db::{
+    PoolStats, ReplicaAwarePool, ReplicaConfig, create_tenant_partition, drop_tenant_partition,
+    partition_name_for_tenant, sanitize_tenant_id,
+};
 
 /// Re-export SplitMode from ah-mux-core for convenience
 pub use ah_mux_core::SplitMode;
 /// Task manager abstraction for different execution modes (local, remote, mock).
 pub use task_manager::{
-    SessionEvent, TaskLaunchCommand, TaskLaunchParams, TaskLaunchResult, TaskManager,
-    TaskStopResult,
+    PlanEntry, PlanEntryStatus, SessionEvent, TaskLaunchCommand, TaskLaunchParams,
+    TaskLaunchResult, TaskManager, TaskStopResult,
 };
 
 /// Task manager initialization utilities.
@@ -97,10 +108,10 @@ pub use local_task_manager::LocalTaskManager;
 pub use remote_workspace_files_enumerator::RemoteWorkspaceFilesEnumerator;
 
 /// Re-export domain types
-pub use ah_domain_types::{LogLevel, TaskState, ToolStatus};
+pub use ah_domain_types::{LogLevel, TaskState, ToolStatus, WorkingCopyMode};
 
 /// Agent execution engine for spawning and managing agent processes.
-pub use agent_executor::{AgentExecutionConfig, AgentExecutor, WorkingCopyMode};
+pub use agent_executor::{AgentExecutionConfig, AgentExecutor};
 
 /// Agent catalog and enumeration functionality.
 pub use agent_catalog::{
@@ -111,6 +122,12 @@ pub use agent_catalog::{
 
 /// REST API-based task manager implementation.
 pub use rest_task_manager::{GenericRestTaskManager, RestApiClient, RestTaskManager};
+
+/// Repository catalog and discovery infrastructure.
+pub use repository::{
+    BranchInfo, BranchState, RepositoryInfo, RepositoryProvider, RepositoryRegistry,
+    RepositoryRegistryConfig, RepositoryState,
+};
 
 /// Workspace files enumeration for repository file discovery.
 pub use workspace_files_enumerator::{
@@ -221,3 +238,46 @@ pub use audit_manager::{AuditManager, AuditManagerConfig, AuditQuery};
 /// Critical for credential copying when Agent Harbor runs inside a sandboxed
 /// environment (e.g., Claude Code sets HOME to its agent sandbox directory).
 pub use user_home::resolve_real_user_home;
+
+/// REST API server lifecycle management.
+///
+/// This module provides functionality for on-demand server launch, PID file management,
+/// health checks, and graceful shutdown. Use [`ensure_server_running`] to ensure
+/// a REST server is available before making API calls.
+///
+/// [`ensure_server_running`]: server_lifecycle::ensure_server_running
+pub use server_lifecycle::{
+    DEFAULT_REST_SERVER_PORT, PidFileContents, ServerLifecycle, check_server_health,
+    detect_running_server, ensure_server_running, is_process_running, pid_file_path, read_pid_file,
+    remove_pid_file, stop_server, write_pid_file,
+};
+
+/// Node.js interpreter selection and resolution for the TypeScript loop driver.
+///
+/// This module provides the logic for locating and validating Node.js interpreters
+/// when using the `agent-harbor` task executor. It supports auto-detection,
+/// Electron binary location, and explicit path configuration.
+///
+/// Use [`find_nodejs_interpreter`] to resolve a [`NodejsInterpreter`] configuration
+/// to an executable [`NodejsCommand`].
+///
+/// [`find_nodejs_interpreter`]: nodejs_interpreter::find_nodejs_interpreter
+/// [`NodejsInterpreter`]: ah_domain_types::NodejsInterpreter
+/// [`NodejsCommand`]: nodejs_interpreter::NodejsCommand
+pub use nodejs_interpreter::{
+    NodejsCommand, NodejsInterpreterError, find_electron_binary, find_nodejs_interpreter,
+    find_system_node, validate_interpreter_path,
+};
+
+/// Task executor abstraction for native and agent-harbor execution modes.
+///
+/// This module provides the core executor trait and implementations that enable
+/// different execution strategies for agent tasks. Use [`create_executor`] to
+/// create an executor based on the configured [`TaskExecutorEngine`].
+///
+/// [`create_executor`]: task_executor::create_executor
+/// [`TaskExecutorEngine`]: ah_domain_types::TaskExecutorEngine
+pub use task_executor::{
+    AgentHarborExecutor, ExecutorConfig, ExecutorConfigBuilder, ExecutorOutput, ExecutorResult,
+    NativeExecutor, TaskExecutor, TaskExecutorError, create_executor, create_executor_with_options,
+};

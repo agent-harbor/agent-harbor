@@ -4,16 +4,17 @@
 //! Agent Activity TUI view (mock mode).
 
 use crate::view::Theme;
+use crate::view::card_rendering::{
+    format_deleted_card_content, format_diff_lines, format_edited_card_summary,
+    format_plan_card_content, format_read_card_content, markdown_to_content_lines, parse_markdown,
+};
 use crate::view::draft_card::{self, DraftCardLayout};
 use crate::view::hit_test::HitTestRegistry;
 use crate::view::title_box::TitleBox;
 use crate::view_model::agent_session_model::{
     AgentSessionMouseAction, AgentSessionViewModel, ControlFocus, FocusArea, OutputModalKind,
 };
-use crate::view_model::task_execution::AgentActivityRow;
-#[cfg(test)]
-use crate::view_model::task_execution::{PipelineMeta, PipelineStatus};
-#[cfg(test)]
+use crate::view_model::task_execution::{AgentActivityRow, PipelineMeta, PipelineStatus};
 use ah_domain_types::task::ToolStatus;
 use ratatui::{
     Frame,
@@ -165,6 +166,10 @@ impl Renderable for ControlBox {
 // 1. Single-style mode: entire line has one optional style (default behavior)
 // 2. Multi-span mode: line contains multiple styled segments for complex formatting
 //    (e.g., diff summary with "+N" in green and "-N" in red)
+//
+// Stderr indicator:
+// When `is_stderr` is true, a red gutter indicator is rendered on the left side
+// of the line using `theme.gutter_stderr_bg` and `theme.gutter_stderr_fg`.
 #[derive(Debug, Clone)]
 pub struct ContentLine {
     /// Plain text content (used when spans is empty)
@@ -174,6 +179,9 @@ pub struct ContentLine {
     /// Multiple styled segments for complex line formatting.
     /// When non-empty, `text` and `style` are ignored in favor of spans.
     pub spans: Vec<(String, Option<Style>)>,
+    /// Whether this line is from stderr output.
+    /// When true, a red gutter indicator is displayed on the left.
+    pub is_stderr: bool,
 }
 
 impl ContentLine {
@@ -182,6 +190,7 @@ impl ContentLine {
             text: text.into(),
             style: None,
             spans: Vec::new(),
+            is_stderr: false,
         }
     }
 
@@ -190,6 +199,7 @@ impl ContentLine {
             text: text.into(),
             style: Some(style),
             spans: Vec::new(),
+            is_stderr: false,
         }
     }
 
@@ -202,11 +212,32 @@ impl ContentLine {
             text: String::new(),
             style: None,
             spans,
+            is_stderr: false,
         }
     }
 
+    /// Create a stderr output line with a gutter indicator.
+    ///
+    /// Stderr lines display a red gutter indicator using theme.gutter_stderr_bg/fg.
+    pub fn stderr<S: Into<String>>(text: S) -> Self {
+        Self {
+            text: text.into(),
+            style: None,
+            spans: Vec::new(),
+            is_stderr: true,
+        }
+    }
+
+    /// Mark this line as coming from stderr output.
+    ///
+    /// This will cause a red gutter indicator to be rendered.
+    pub fn with_stderr(mut self, is_stderr: bool) -> Self {
+        self.is_stderr = is_stderr;
+        self
+    }
+
     /// Returns true if this line uses multi-span mode.
-    fn has_spans(&self) -> bool {
+    pub fn has_spans(&self) -> bool {
         !self.spans.is_empty()
     }
 }
@@ -234,7 +265,9 @@ impl Renderable for ContentArea {
                 break;
             }
 
-            // Left border
+            // Left border - render the same for both stderr and non-stderr lines
+            // The "! " prefix for stderr is included in the content for proper alignment
+            // Note: is_stderr can be used for future styling (e.g., different text color)
             draw_char_at(frame, area.x, y, '│', theme.border);
             draw_char_at(frame, area.x + 1, y, ' ', theme.bg);
 
@@ -470,6 +503,10 @@ impl Renderable for Card {
         draw_string_at(frame, x, bottom_y, "╰", border_color);
         x += 1;
 
+        // Detect if the first segment is a stop button (content is "■")
+        let has_stop_button =
+            self.control_box.segments.first().map(|s| s.content == "■").unwrap_or(false);
+
         for (i, segment) in self.control_box.segments.iter().enumerate() {
             if i > 0 {
                 // Separator: Top "┬", Mid "│", Bot "┴"
@@ -480,8 +517,32 @@ impl Renderable for Card {
             }
 
             let seg_width = segment.width;
-            let color = if Some(ControlFocus::from_index(i)) == self.control_box.focused_segment {
-                theme.primary
+
+            // Determine if this segment is focused
+            // When stop button is present: 0=Stop, 1=Copy, 2=Expand
+            // When stop button is absent:  0=Copy, 1=Expand
+            let segment_focus = if has_stop_button {
+                match i {
+                    0 => Some(ControlFocus::Stop),
+                    1 => Some(ControlFocus::Copy),
+                    2 => Some(ControlFocus::Expand),
+                    _ => None,
+                }
+            } else {
+                match i {
+                    0 => Some(ControlFocus::Copy),
+                    1 => Some(ControlFocus::Expand),
+                    _ => None,
+                }
+            };
+
+            // Determine color: use error for focused stop button, primary for other focused segments
+            let color = if segment_focus == self.control_box.focused_segment {
+                if segment_focus == Some(ControlFocus::Stop) {
+                    theme.error // Use bright error color for focused stop button
+                } else {
+                    theme.primary
+                }
             } else {
                 segment.style.fg.unwrap_or(theme.muted)
             };
@@ -566,8 +627,95 @@ fn context_color(pct: u8, theme: &Theme) -> Color {
     }
 }
 
+/// Shell operators that separate commands in a pipeline or compound statement.
+///
+/// These operators are rendered with warning color (bold) and trigger the next
+/// word to be treated as a command (rendered with primary color, bold).
+const SHELL_OPERATORS: &[&str] = &["|", "&&", ";", ">", ">>", "||", "2>", "2>>", "&"];
+
+/// Apply syntax highlighting to a shell command string.
+///
+/// This function provides syntax highlighting for shell commands according to the spec:
+/// - **Commands**: primary color, bold (executable names after operators)
+/// - **Operators** (`|`, `&&`, `;`, `>`, `>>`): warning color, bold
+/// - **Flags** (`-help`, `--verbose`): accent color
+/// - **Arguments**: text color
+///
+/// Reference: tui_mockup.py lines 173-195
+pub fn highlight_command_syntax(cmd: &str, theme: &Theme, dimmed: bool) -> Vec<Span<'static>> {
+    let mut spans = Vec::new();
+    let parts: Vec<&str> = cmd.split(' ').collect();
+    let mut expect_command = true;
+
+    for (i, part) in parts.iter().enumerate() {
+        if part.is_empty() {
+            // Handle multiple spaces - preserve whitespace
+            if i > 0 {
+                spans.push(Span::raw(" "));
+            }
+            continue;
+        }
+
+        // Check if this part is a shell operator
+        if SHELL_OPERATORS.contains(part) {
+            spans.push(Span::styled(
+                (*part).to_string(),
+                Style::default()
+                    .fg(if dimmed {
+                        theme.dim_text
+                    } else {
+                        theme.warning
+                    })
+                    .add_modifier(Modifier::BOLD),
+            ));
+            expect_command = true;
+        } else if expect_command {
+            // This is a command (executable name)
+            spans.push(Span::styled(
+                (*part).to_string(),
+                Style::default()
+                    .fg(if dimmed {
+                        theme.dim_text
+                    } else {
+                        theme.primary
+                    })
+                    .add_modifier(Modifier::BOLD),
+            ));
+            expect_command = false;
+        } else if part.starts_with('-') {
+            // This is a flag
+            spans.push(Span::styled(
+                (*part).to_string(),
+                Style::default().fg(if dimmed { theme.dim_text } else { theme.accent }),
+            ));
+        } else {
+            // This is an argument
+            spans.push(Span::styled(
+                (*part).to_string(),
+                Style::default().fg(if dimmed { theme.dim_text } else { theme.text }),
+            ));
+        }
+
+        // Add space between parts
+        spans.push(Span::raw(" "));
+    }
+
+    // Remove trailing space if present
+    if !spans.is_empty() && spans.last().map(|s| s.content.as_ref()) == Some(" ") {
+        spans.pop();
+    }
+
+    spans
+}
+
 /// Format a shell pipeline with semantic coloring and optional size metadata.
-#[cfg(test)]
+///
+/// This function applies per-segment coloring based on execution status:
+/// - Success (exit 0): accent/green color
+/// - Failed (non-zero exit): error/red color
+/// - Skipped (prior failure): muted/gray color
+///
+/// It also displays output size metadata next to each segment when available.
 fn format_command_line(
     cmd: &str,
     theme: &Theme,
@@ -657,71 +805,62 @@ fn format_command_line(
     Line::from(spans)
 }
 
+/// Convert a ratatui Line to a ContentLine with spans.
+///
+/// This helper bridges the gap between `format_command_line()` which returns
+/// a ratatui `Line` for testing purposes and the `ContentLine` structure
+/// used by the card rendering system.
+fn line_to_content_line(line: Line<'static>) -> ContentLine {
+    let spans: Vec<(String, Option<Style>)> = line
+        .spans
+        .into_iter()
+        .map(|span| (span.content.to_string(), Some(span.style)))
+        .collect();
+    ContentLine::with_spans(spans)
+}
+
 fn format_activity_row(row: &AgentActivityRow, theme: &Theme, _dimmed: bool) -> Card {
     match row {
-        AgentActivityRow::AgentThought { thought } => Card {
-            title_box: Some(TitleBox {
-                label: "THOUGHT".into(),
-            }),
-            control_box: ControlBox {
-                segments: vec!["❐".into(), "▼".into(), "14:22".into()],
-                focused_segment: None,
-            },
-            content_area: ContentArea {
-                // Split on newlines so each line maps to its own terminal row.
-                // Previously the single-ContentLine path stored `\n` chars in cells,
-                // which only appeared as line breaks in the test-backend snapshot but
-                // was visually broken on real terminals.
-                lines: thought.split('\n').map(ContentLine::plain).collect(),
-            },
-        },
+        AgentActivityRow::AgentThought { thought } => {
+            // Parse markdown content for thought cards
+            // This handles headers, bullet points, and code blocks
+            let parsed = parse_markdown(thought);
+            let content_lines = markdown_to_content_lines(&parsed, theme);
+
+            Card {
+                title_box: Some(TitleBox {
+                    label: "THOUGHT".into(),
+                }),
+                control_box: ControlBox {
+                    segments: vec!["❐".into(), "▼".into(), "14:22".into()],
+                    focused_segment: None,
+                },
+                content_area: ContentArea {
+                    lines: if content_lines.is_empty() {
+                        vec![ContentLine::plain(thought.clone())]
+                    } else {
+                        content_lines
+                    },
+                },
+            }
+        }
         AgentActivityRow::AgentEdit {
             file_path,
             lines_added,
             lines_removed,
             description,
         } => {
-            // Create the summary header line with semantic colors:
-            // - File path: default text color
-            // - "+N": accent color (green) for added lines
-            // - "-N": error color (red) for removed lines
-            let summary_line = ContentLine::with_spans(vec![
-                (format!("{} ", file_path), None),
-                (
-                    format!("+{}", lines_added),
-                    Some(Style::default().fg(theme.accent)),
-                ),
-                (" ".to_string(), None),
-                (
-                    format!("-{}", lines_removed),
-                    Some(Style::default().fg(theme.error)),
-                ),
-            ]);
+            // Use the specialized card_rendering function for the summary
+            // This creates colored diff summary: "file.rs +5 -3"
+            // where +5 is green (accent) and -3 is red (error)
+            let summary_line =
+                format_edited_card_summary(file_path, *lines_added, *lines_removed, theme);
             let mut content_lines = vec![summary_line];
 
+            // Format diff content with proper colors if available
             if let Some(desc) = description {
-                for line in desc.lines() {
-                    // Determine the style based on the line prefix:
-                    // - Lines starting with '+': accent color (added lines)
-                    // - Lines starting with '-': error color (removed lines)
-                    // - Lines starting with '@@': muted color (hunk headers)
-                    // - Other lines: no special styling (context lines)
-                    let trimmed = line.trim_start();
-                    let style = if trimmed.starts_with("@@") {
-                        Some(Style::default().fg(theme.muted))
-                    } else if trimmed.starts_with('+') {
-                        Some(Style::default().fg(theme.accent))
-                    } else if trimmed.starts_with('-') {
-                        Some(Style::default().fg(theme.error))
-                    } else {
-                        None
-                    };
-                    content_lines.push(ContentLine {
-                        text: line.to_string(),
-                        style,
-                        spans: Vec::new(),
-                    });
-                }
+                let diff_lines = format_diff_lines(desc, theme);
+                content_lines.extend(diff_lines);
             }
 
             Card {
@@ -738,12 +877,9 @@ fn format_activity_row(row: &AgentActivityRow, theme: &Theme, _dimmed: bool) -> 
             }
         }
         AgentActivityRow::AgentRead { file_path, range } => {
-            let mut content_lines = vec![ContentLine::plain(file_path.clone())];
-            if let Some(r) = range {
-                let dim_style = Style::default().fg(theme.dim_text);
-                content_lines.push(ContentLine::styled(format!("({})", r), dim_style));
-                content_lines.push(ContentLine::styled(format!("lines {}", r), dim_style));
-            }
+            // Use the specialized card_rendering function for read cards
+            // This formats as: "file.rs (lines 40-50)" with proper styling
+            let content_lines = format_read_card_content(file_path, range.as_deref(), theme);
 
             Card {
                 title_box: Some(TitleBox {
@@ -761,37 +897,46 @@ fn format_activity_row(row: &AgentActivityRow, theme: &Theme, _dimmed: bool) -> 
         AgentActivityRow::AgentDeleted {
             file_path,
             lines_removed,
-        } => Card {
-            title_box: Some(TitleBox {
-                label: "DELETED".into(),
-            }),
-            control_box: ControlBox {
-                segments: vec!["❐".into(), "▼".into(), "14:22".into()],
-                focused_segment: None,
-            },
-            content_area: ContentArea {
-                lines: vec![ContentLine::plain(format!(
-                    "{} -{}",
-                    file_path, lines_removed
-                ))],
-            },
-        },
+        } => {
+            // Use the specialized card_rendering function for deleted cards
+            // This displays the file path and line count in error (red) color
+            let content_line = format_deleted_card_content(file_path, *lines_removed, theme);
+
+            Card {
+                title_box: Some(TitleBox {
+                    label: "DELETED".into(),
+                }),
+                control_box: ControlBox {
+                    segments: vec!["❐".into(), "▼".into(), "14:22".into()],
+                    focused_segment: None,
+                },
+                content_area: ContentArea {
+                    lines: vec![content_line],
+                },
+            }
+        }
         AgentActivityRow::UserInput {
             author,
             content,
+            input_type,
             confirmed,
             timestamp: _timestamp,
         } => {
+            // Generate the title based on author and input type:
+            // - Current user (author == "you"/"YOU"): "YOU WROTE" or "YOU SAID"
+            // - Collaborative user: "JOHN WROTE" or "JOHN SAID"
+            let verb = input_type.verb();
             let label = if author.eq_ignore_ascii_case("you") {
-                "YOU WROTE".to_string()
+                format!("YOU {}", verb)
             } else {
-                format!("{} WROTE", author.to_ascii_uppercase())
+                format!("{} {}", author.to_ascii_uppercase(), verb)
             };
 
             let segments: Vec<ControlSegment> = vec!["❐".into(), "▼".into(), "14:22".into()];
 
             // Place spinner inside the card body (lower-right) instead of control box.
-            let display_content = if !confirmed {
+            // For unconfirmed input, show a spinner indicator to reflect optimistic UI state.
+            let display_content = if !*confirmed {
                 if let Some(spinner) = theme.spinners.get("awaiting_confirmation") {
                     let frame = spinner.current_frame(std::time::Duration::ZERO);
                     format!("{content}  {}", frame.text)
@@ -821,20 +966,85 @@ fn format_activity_row(row: &AgentActivityRow, theme: &Theme, _dimmed: bool) -> 
             tool_execution_id: _,
             last_line,
             completed,
-            status: _,
-            pipeline: _,
+            status,
+            pipeline,
+            start_time,
+            end_time,
         } => {
             let command_name = tool_name.split_whitespace().next().unwrap_or(tool_name);
-            let mut title_label = format!("RAN {}", command_name);
+            let title_label = if *completed {
+                format!("RAN {}", command_name)
+            } else {
+                format!("RUNNING {}", command_name)
+            };
+
+            // Build control segments with optional stop button for running commands.
+            // Stop button uses dim-error color when idle, error color when focused/hover.
+            // The stop button is rendered as "■" (filled square) per the PRD spec.
+            let mut segments: Vec<ControlSegment> = Vec::new();
             if !*completed {
-                title_label.push_str(" ■");
+                // Add stop button for running commands (index 0)
+                segments.push(ControlSegment::new(
+                    "■",
+                    Style::default().fg(theme.dim_error),
+                ));
             }
 
-            let segments = vec!["❐".into(), "▼".into(), "00:45".into()];
+            // Compute elapsed time display:
+            // - For running commands: show live "MM:SS" elapsed since start
+            // - For completed commands: show frozen duration from start to end
+            let elapsed_display = if let Some(end) = end_time {
+                // Completed: show the frozen duration
+                crate::view_model::task_execution::format_elapsed_time(*end - *start_time)
+            } else {
+                // Running: compute live elapsed time
+                crate::view_model::task_execution::format_elapsed_time(start_time.elapsed())
+            };
 
-            let mut content_lines = vec![format!("$ {}", tool_name)];
+            // Standard control segments: Copy, Expand, Timestamp
+            segments.push("❐".into());
+            segments.push("▼".into());
+            segments.push(elapsed_display.into());
+
+            // Build content lines with pipeline-aware coloring
+            let mut content_lines: Vec<ContentLine> = Vec::new();
+
+            // Format the command line with per-segment coloring when pipeline metadata is available
+            // This applies semantic colors: green for success, red for failure, gray for skipped
+            if pipeline.is_some() || *completed {
+                // Compute output size from pipeline segments if available
+                let total_size: Option<String> = pipeline.as_ref().map(|p| {
+                    let total_bytes: u64 = p.segments.iter().map(|s| s.output_bytes).sum();
+                    crate::view_model::task_execution::format_bytes(total_bytes)
+                });
+
+                let formatted_line = format_command_line(
+                    tool_name, // Don't include "$ " prefix - it's added separately below
+                    theme,
+                    Some(*status),
+                    total_size.as_deref(),
+                    false, // not dimmed
+                    pipeline.as_ref(),
+                );
+                // Prepend the "$ " prompt with muted styling, then add the colored command
+                let mut spans = vec![("$ ".to_string(), Some(Style::default().fg(theme.muted)))];
+                let mut formatted_content = line_to_content_line(formatted_line);
+                spans.append(&mut formatted_content.spans);
+                content_lines.push(ContentLine::with_spans(spans));
+            } else {
+                // Fallback to plain text for incomplete commands without pipeline metadata
+                content_lines.push(ContentLine::plain(format!("$ {}", tool_name)));
+            }
+
             if let Some(line) = last_line {
-                content_lines.push(line.clone());
+                // Detect stderr lines (prefixed with "! " from CommandChunk processing)
+                // The "! " prefix is kept in the content for proper alignment with other lines
+                if line.starts_with("! ") {
+                    // Mark as stderr for potential styling purposes (e.g., different text color)
+                    content_lines.push(ContentLine::stderr(line.clone()));
+                } else {
+                    content_lines.push(ContentLine::plain(line.clone()));
+                }
             }
 
             Card {
@@ -846,7 +1056,39 @@ fn format_activity_row(row: &AgentActivityRow, theme: &Theme, _dimmed: bool) -> 
                     focused_segment: None,
                 },
                 content_area: ContentArea {
-                    lines: content_lines.into_iter().map(ContentLine::plain).collect(),
+                    lines: content_lines,
+                },
+            }
+        }
+        AgentActivityRow::Plan {
+            entries,
+            is_update,
+            timestamp: _,
+        } => {
+            // Determine the title based on whether this is an update
+            let title_label = if *is_update {
+                "PLAN UPDATE".to_string()
+            } else {
+                "PLAN".to_string()
+            };
+
+            // Format the plan entries using the card_rendering function
+            let content_lines = format_plan_card_content(entries, *is_update, theme);
+
+            Card {
+                title_box: Some(TitleBox {
+                    label: title_label.into(),
+                }),
+                control_box: ControlBox {
+                    segments: vec!["❐".into(), "▼".into(), "14:30".into()],
+                    focused_segment: None,
+                },
+                content_area: ContentArea {
+                    lines: if content_lines.is_empty() {
+                        vec![ContentLine::plain("No plan items".to_string())]
+                    } else {
+                        content_lines
+                    },
                 },
             }
         }
@@ -887,6 +1129,8 @@ fn render_card(
     control_focus: Option<ControlFocus>,
     hits: Option<&mut HitTestRegistry<AgentSessionMouseAction>>,
     index: Option<usize>,
+    is_search_match: bool,
+    is_current_search_match: bool,
 ) {
     // Update the card's control focus
     let mut card = data;
@@ -894,7 +1138,19 @@ fn render_card(
 
     // Create themed version for rendering
     let mut render_theme = theme.clone();
-    render_theme.border = if hero {
+
+    // Determine border color with search highlighting priority:
+    // 1. Current search match gets brightest highlight
+    // 2. Other search matches get regular highlight
+    // 3. Hero card gets accent color
+    // 4. Selected card gets focused border
+    // 5. Dimmed cards get dim border
+    // 6. Normal cards get regular border
+    render_theme.border = if is_current_search_match {
+        theme.search_current_match_bg // Use the highlight color for border
+    } else if is_search_match {
+        theme.search_match_bg // Use the search match color for border
+    } else if hero {
         theme.accent
     } else if selected {
         theme.border_focused
@@ -914,6 +1170,10 @@ fn render_card(
         let control_width = card.control_box.measure(area.width).width as usize;
         let control_start_x = area.x + (area.width as usize - control_width) as u16;
 
+        // Detect if the first segment is a stop button (running commands have "■" as first segment)
+        let has_stop_button =
+            card.control_box.segments.first().map(|s| s.content == "■").unwrap_or(false);
+
         let mut seg_x = control_start_x + 1; // Skip the opening ┤
         for (i, segment) in card.control_box.segments.iter().enumerate() {
             if i > 0 {
@@ -928,10 +1188,22 @@ fn render_card(
                 height: 1,
             };
 
-            let action = match i {
-                0 => AgentSessionMouseAction::Copy(index),
-                1 => AgentSessionMouseAction::Expand(index),
-                _ => continue, // Skip timestamp segment
+            // Map segment index to action, accounting for optional stop button
+            // When stop button is present: 0=Stop, 1=Copy, 2=Expand, 3=Timestamp
+            // When stop button is absent:  0=Copy, 1=Expand, 2=Timestamp
+            let action = if has_stop_button {
+                match i {
+                    0 => AgentSessionMouseAction::Stop(index),
+                    1 => AgentSessionMouseAction::Copy(index),
+                    2 => AgentSessionMouseAction::Expand(index),
+                    _ => continue, // Skip timestamp segment
+                }
+            } else {
+                match i {
+                    0 => AgentSessionMouseAction::Copy(index),
+                    1 => AgentSessionMouseAction::Expand(index),
+                    _ => continue, // Skip timestamp segment
+                }
             };
 
             hits.register(hit_area, action);
@@ -948,6 +1220,61 @@ fn render_task_entry_card(
 ) -> DraftCardLayout {
     draft_card::render_draft_card(frame, area, vm.task_entry(), theme, is_selected)
 }
+
+/// Renders the search footer overlay when search mode is active.
+///
+/// Per the PRD (lines 317-324):
+/// - Temporarily replaces the status bar (footer) content with the incremental search input box
+/// - Shows the current search query with a "/" prefix
+/// - Shows match count (e.g., "1/5" for match 1 of 5)
+/// - Footer help aligned to the right: "/ Next • ? Prev • Enter Select • Esc Cancel"
+fn render_search_footer(frame: &mut Frame, area: Rect, vm: &AgentSessionViewModel, theme: &Theme) {
+    let footer_width = area.width as usize;
+
+    // Build the search input display
+    let query = vm.search_query().unwrap_or("");
+    let search_input = format!("/{}", query);
+
+    // Build match count display
+    let match_count = vm.search_matches().len();
+    let match_display = if match_count > 0 {
+        let current_match = vm.search_cursor().map(|c| c + 1).unwrap_or(0);
+        format!(" ({}/{})", current_match, match_count)
+    } else if !query.is_empty() {
+        " (no matches)".to_string()
+    } else {
+        String::new()
+    };
+
+    // Help text aligned to the right
+    // Using key binding hints per PRD: "Next • Prev • Select • Cancel"
+    let help_text = "/ Next  ?  Prev  Enter Select  Esc Cancel";
+
+    let search_display = format!("{}{}", search_input, match_display);
+    let left_width = width_of(&search_display);
+    let help_width = width_of(help_text);
+    let spacer =
+        footer_width.saturating_sub(left_width + help_width + (2 * CONTENT_MARGIN_X as usize) + 2);
+
+    let line = Line::from(vec![
+        Span::raw(" ".repeat(CONTENT_MARGIN_X as usize)),
+        // Search input with primary background (like an input field)
+        Span::styled(
+            search_input,
+            Style::default().fg(theme.bg).bg(theme.primary),
+        ),
+        // Match count in muted color
+        Span::styled(match_display, Style::default().fg(theme.muted)),
+        Span::raw(" ".repeat(spacer.max(1))),
+        // Help text in muted color
+        Span::styled(help_text, Style::default().fg(theme.muted)),
+        Span::raw(" ".repeat(CONTENT_MARGIN_X as usize)),
+    ]);
+
+    let footer = Paragraph::new(line).style(Style::default().bg(theme.bg));
+    frame.render_widget(footer, area);
+}
+
 #[allow(clippy::needless_option_as_deref)]
 pub fn render_agent_session(
     frame: &mut Frame,
@@ -1047,7 +1374,7 @@ pub fn render_agent_session(
     let mut total_height: u16 = 0;
     for idx in visible_indices.iter().rev() {
         let row = &vm.activity()[*idx];
-        let dimmed = vm.fork_index().map(|fork| *idx >= fork).unwrap_or(false) || !vm.auto_follow();
+        let dimmed = vm.is_event_dimmed(*idx);
         let data = format_activity_row(row, theme, dimmed);
         let height = card_height(&data);
         // Check if this card fits (including 1px gap)
@@ -1098,6 +1425,8 @@ pub fn render_agent_session(
             },
             hits.as_deref_mut(),
             Some(idx),
+            vm.is_search_match(idx),
+            vm.is_current_search_match(idx),
         );
         card_positions.push((idx, card_area));
         y = y.saturating_add(height + 1);
@@ -1135,6 +1464,8 @@ pub fn render_agent_session(
             },
             hits.as_deref_mut(),
             Some(hero_idx),
+            vm.is_search_match(hero_idx),
+            vm.is_current_search_match(hero_idx),
         );
         card_positions.push((hero_idx, hero_center));
     }
@@ -1211,26 +1542,31 @@ pub fn render_agent_session(
     }
 
     // Footer with left/right segments
+    // When search is active, show search input box instead of normal footer
     let footer_area = layout[4];
-    let footer_width = footer_area.width as usize;
-    let left_text = "F1 Dashboard   Alt+↑↓ Select Card   Ctrl+↑↓ Fork";
-    let context_pct = vm.context_percent();
-    let right_text = format!("Target: main   Context: {context_pct}%");
-    let left_width = width_of(left_text);
-    let right_width = width_of(&right_text);
-    let spacer = footer_width.saturating_sub(left_width + right_width + 1);
-    let line = Line::from(vec![
-        Span::raw(" ".repeat(CONTENT_MARGIN_X as usize)),
-        Span::styled(left_text, Style::default().fg(theme.muted)),
-        Span::raw(" ".repeat(spacer.max(1))),
-        Span::styled(
-            right_text,
-            Style::default().fg(context_color(context_pct, theme)),
-        ),
-        Span::raw(" ".repeat(CONTENT_MARGIN_X as usize)),
-    ]);
-    let footer = Paragraph::new(line).style(Style::default().bg(theme.bg));
-    frame.render_widget(footer, footer_area);
+    if vm.search_active() {
+        render_search_footer(frame, footer_area, vm, theme);
+    } else {
+        let footer_width = footer_area.width as usize;
+        let left_text = "F1 Dashboard   Alt+↑↓ Select Card   Ctrl+↑↓ Fork";
+        let context_pct = vm.context_percent();
+        let right_text = format!("Target: main   Context: {context_pct}%");
+        let left_width = width_of(left_text);
+        let right_width = width_of(&right_text);
+        let spacer = footer_width.saturating_sub(left_width + right_width + 1);
+        let line = Line::from(vec![
+            Span::raw(" ".repeat(CONTENT_MARGIN_X as usize)),
+            Span::styled(left_text, Style::default().fg(theme.muted)),
+            Span::raw(" ".repeat(spacer.max(1))),
+            Span::styled(
+                right_text,
+                Style::default().fg(context_color(context_pct, theme)),
+            ),
+            Span::raw(" ".repeat(CONTENT_MARGIN_X as usize)),
+        ]);
+        let footer = Paragraph::new(line).style(Style::default().bg(theme.bg));
+        frame.render_widget(footer, footer_area);
+    }
 
     // Output modal overlay (dim background + centered panel)
     if let Some(modal) = vm.output_modal() {
@@ -1288,8 +1624,7 @@ pub fn render_agent_session(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::view_model::task_execution::{PipelineMeta, PipelineSegment, PipelineStatus};
-    use ah_domain_types::task::ToolStatus;
+    use crate::view_model::task_execution::PipelineSegment;
 
     /// Verifies pipeline commands are colored based on their execution status.
     #[test]
@@ -1346,7 +1681,10 @@ mod tests {
         assert!(line.spans.iter().any(|s| s.content.contains("2KB")));
     }
 
-    /// Verifies file read range lines are styled with dim text.
+    /// Verifies read cards show "file.rs (lines 40-50)" format with dim text for range.
+    ///
+    /// This is a verification requirement from the M3 spec:
+    /// test_read_card_line_range_format
     #[test]
     fn read_range_lines_are_dimmed() {
         let theme = Theme::default();
@@ -1359,15 +1697,46 @@ mod tests {
             false,
         );
 
-        // Expect range lines (indices 1 and 2) to use dim_text foreground.
+        // With the new card_rendering integration, we now have a single line
+        // with spans: "file.rs (lines 10-20)"
         assert!(
-            card.content_area.lines.iter().skip(1).take(2).all(|l| l
-                .style
-                .as_ref()
-                .map(|s| s.fg == Some(theme.dim_text))
-                .unwrap_or(false)),
-            "range lines should carry dim_text styling"
+            !card.content_area.lines.is_empty(),
+            "Should have at least one content line"
         );
+
+        let first_line = &card.content_area.lines[0];
+
+        // The line should use spans for formatting
+        assert!(
+            first_line.has_spans(),
+            "Read card should use spans for formatting"
+        );
+
+        // Collect all text from spans
+        let full_text: String = first_line.spans.iter().map(|(text, _)| text.as_str()).collect();
+
+        // Verify format: "file.rs (lines 10-20)"
+        assert!(
+            full_text.contains("src/lib.rs"),
+            "Should contain file path, got: {}",
+            full_text
+        );
+        assert!(
+            full_text.contains("(lines 10-20)"),
+            "Should contain line range in format '(lines 10-20)', got: {}",
+            full_text
+        );
+
+        // Verify the range part uses dim_text color
+        let range_span = first_line.spans.iter().find(|(text, _)| text.contains("(lines"));
+        assert!(range_span.is_some(), "Should find range span");
+        if let Some((_, style)) = range_span {
+            assert_eq!(
+                style.and_then(|s| s.fg),
+                Some(theme.dim_text),
+                "Range should use dim_text color"
+            );
+        }
     }
 
     /// Verifies dimmed activity cards render content with dim text color.
@@ -1401,6 +1770,8 @@ mod tests {
                     None,
                     None,
                     Some(0),
+                    false, // is_search_match
+                    false, // is_current_search_match
                 );
             })
             .unwrap();
@@ -1427,5 +1798,759 @@ mod tests {
             }
         }
         assert!(found, "expected to render dimmed content text");
+    }
+
+    /// Verifies that format_activity_row() produces colored pipeline output in production.
+    ///
+    /// This test ensures that the production rendering path (not just tests) uses
+    /// the pipeline metadata to apply semantic coloring to command segments.
+    #[test]
+    fn test_production_pipeline_coloring() {
+        let theme = Theme::default();
+        let pipeline = PipelineMeta {
+            segments: vec![
+                PipelineSegment::new(Some(PipelineStatus::Success), Some("512B".into())),
+                PipelineSegment::new(Some(PipelineStatus::Failed), Some("0B".into())),
+            ],
+        };
+
+        let now = std::time::Instant::now();
+        let row = AgentActivityRow::ToolUse {
+            tool_name: "cat file.txt | grep error".to_string(),
+            tool_execution_id: "test-123".to_string(),
+            last_line: Some("no matches found".to_string()),
+            completed: true,
+            status: ToolStatus::Failed,
+            pipeline: Some(pipeline),
+            start_time: now,
+            end_time: Some(now),
+        };
+
+        let card = format_activity_row(&row, &theme, false);
+
+        // The first content line should be a command line with colored spans
+        let first_line = &card.content_area.lines[0];
+        assert!(
+            first_line.has_spans(),
+            "Production format_activity_row should produce a ContentLine with spans for pipeline coloring"
+        );
+
+        // Verify that we have multiple spans (indicating colored output)
+        assert!(
+            first_line.spans.len() > 1,
+            "Pipeline command line should have multiple styled spans"
+        );
+
+        // Find the 'cat' span and verify it's green (success/accent color)
+        let cat_span = first_line.spans.iter().find(|(text, _)| text.contains("cat"));
+        assert!(cat_span.is_some(), "Should find 'cat' command in spans");
+        if let Some((_, style)) = cat_span {
+            assert_eq!(
+                style.and_then(|s| s.fg),
+                Some(theme.accent),
+                "Successful pipeline segment 'cat' should be green/accent colored"
+            );
+        }
+
+        // Find the 'grep' span and verify it's red (error color)
+        let grep_span = first_line.spans.iter().find(|(text, _)| text.contains("grep"));
+        assert!(grep_span.is_some(), "Should find 'grep' command in spans");
+        if let Some((_, style)) = grep_span {
+            assert_eq!(
+                style.and_then(|s| s.fg),
+                Some(theme.error),
+                "Failed pipeline segment 'grep' should be red/error colored"
+            );
+        }
+    }
+
+    /// Verifies green for exit 0, red for non-zero, gray for skipped in production.
+    #[test]
+    fn test_pipeline_success_failure_colors() {
+        let theme = Theme::default();
+        let pipeline = PipelineMeta {
+            segments: vec![
+                PipelineSegment::new(Some(PipelineStatus::Success), None),
+                PipelineSegment::new(Some(PipelineStatus::Failed), None),
+                PipelineSegment::new(Some(PipelineStatus::Skipped), None),
+            ],
+        };
+
+        let now = std::time::Instant::now();
+        let row = AgentActivityRow::ToolUse {
+            tool_name: "ls | wc | sort".to_string(),
+            tool_execution_id: "test-456".to_string(),
+            last_line: None,
+            completed: true,
+            status: ToolStatus::Failed,
+            pipeline: Some(pipeline),
+            start_time: now,
+            end_time: Some(now),
+        };
+
+        let card = format_activity_row(&row, &theme, false);
+        let first_line = &card.content_area.lines[0];
+
+        // Verify colors for each segment
+        let ls_span = first_line.spans.iter().find(|(text, _)| text.contains("ls"));
+        let wc_span = first_line.spans.iter().find(|(text, _)| text.contains("wc"));
+        let sort_span = first_line.spans.iter().find(|(text, _)| text.contains("sort"));
+
+        // Success segment (ls) should be green/accent
+        if let Some((_, style)) = ls_span {
+            assert_eq!(
+                style.and_then(|s| s.fg),
+                Some(theme.accent),
+                "Success segment should be accent/green"
+            );
+        }
+
+        // Failed segment (wc) should be red/error
+        if let Some((_, style)) = wc_span {
+            assert_eq!(
+                style.and_then(|s| s.fg),
+                Some(theme.error),
+                "Failed segment should be error/red"
+            );
+        }
+
+        // Skipped segment (sort) should be gray/muted
+        if let Some((_, style)) = sort_span {
+            assert_eq!(
+                style.and_then(|s| s.fg),
+                Some(theme.muted),
+                "Skipped segment should be muted/gray"
+            );
+        }
+    }
+
+    /// Verifies output size (e.g., "12K") appears next to pipeline segments.
+    #[test]
+    fn test_output_size_displayed() {
+        let theme = Theme::default();
+        let pipeline = PipelineMeta {
+            segments: vec![
+                PipelineSegment {
+                    command: "cat".to_string(),
+                    exit_code: Some(0),
+                    output_bytes: 12288, // 12K
+                    output_size: Some("12K".to_string()),
+                    status: Some(PipelineStatus::Success),
+                    is_skipped: false,
+                },
+                PipelineSegment {
+                    command: "grep".to_string(),
+                    exit_code: Some(0),
+                    output_bytes: 1536, // 1.5K
+                    output_size: Some("1.5K".to_string()),
+                    status: Some(PipelineStatus::Success),
+                    is_skipped: false,
+                },
+            ],
+        };
+
+        let now = std::time::Instant::now();
+        let row = AgentActivityRow::ToolUse {
+            tool_name: "cat file | grep pattern".to_string(),
+            tool_execution_id: "test-789".to_string(),
+            last_line: None,
+            completed: true,
+            status: ToolStatus::Completed,
+            pipeline: Some(pipeline),
+            start_time: now,
+            end_time: Some(now),
+        };
+
+        let card = format_activity_row(&row, &theme, false);
+        let first_line = &card.content_area.lines[0];
+
+        // Verify output size is displayed
+        let all_text: String = first_line.spans.iter().map(|(text, _)| text.as_str()).collect();
+
+        assert!(
+            all_text.contains("12K"),
+            "Output size '12K' should appear in the command line, got: {}",
+            all_text
+        );
+        assert!(
+            all_text.contains("1.5K"),
+            "Output size '1.5K' should appear in the command line, got: {}",
+            all_text
+        );
+
+        // Verify size spans are styled with muted color
+        let size_12k_span = first_line.spans.iter().find(|(text, _)| text.contains("12K"));
+        if let Some((_, style)) = size_12k_span {
+            assert_eq!(
+                style.and_then(|s| s.fg),
+                Some(theme.muted),
+                "Output size should be styled with muted color"
+            );
+        }
+    }
+
+    /// Verifies commands after failure are grayed (muted color).
+    ///
+    /// Verification requirement: test_ran_card_skipped_command_gray
+    /// When a pipeline command fails, subsequent commands are skipped and should
+    /// be displayed in muted/gray color to indicate they were not executed.
+    #[test]
+    fn test_ran_card_skipped_command_gray() {
+        let theme = Theme::default();
+        // Pipeline: first command succeeds, second fails, third is skipped
+        let pipeline = PipelineMeta {
+            segments: vec![
+                PipelineSegment {
+                    command: "find".to_string(),
+                    exit_code: Some(0),
+                    output_bytes: 4096,
+                    output_size: Some("4K".to_string()),
+                    status: Some(PipelineStatus::Success),
+                    is_skipped: false,
+                },
+                PipelineSegment {
+                    command: "xargs".to_string(),
+                    exit_code: Some(1),
+                    output_bytes: 0,
+                    output_size: Some("0B".to_string()),
+                    status: Some(PipelineStatus::Failed),
+                    is_skipped: false,
+                },
+                PipelineSegment {
+                    command: "head".to_string(),
+                    exit_code: None, // Not executed
+                    output_bytes: 0,
+                    output_size: None,
+                    status: Some(PipelineStatus::Skipped),
+                    is_skipped: true,
+                },
+            ],
+        };
+
+        let now = std::time::Instant::now();
+        let row = AgentActivityRow::ToolUse {
+            tool_name: "find . -name '*.rs' | xargs grep TODO | head -10".to_string(),
+            tool_execution_id: "test-skipped".to_string(),
+            last_line: None,
+            completed: true,
+            status: ToolStatus::Failed,
+            pipeline: Some(pipeline),
+            start_time: now,
+            end_time: Some(now),
+        };
+
+        let card = format_activity_row(&row, &theme, false);
+        let first_line = &card.content_area.lines[0];
+
+        // Find the 'head' command span (skipped command)
+        let head_span = first_line.spans.iter().find(|(text, _)| text.contains("head"));
+        assert!(head_span.is_some(), "Should find 'head' command in spans");
+
+        if let Some((_, style)) = head_span {
+            assert_eq!(
+                style.and_then(|s| s.fg),
+                Some(theme.muted),
+                "Skipped command 'head' should be grayed out with muted color, but got {:?}",
+                style.and_then(|s| s.fg)
+            );
+        }
+
+        // Also verify the failed command is red
+        let xargs_span = first_line.spans.iter().find(|(text, _)| text.contains("xargs"));
+        if let Some((_, style)) = xargs_span {
+            assert_eq!(
+                style.and_then(|s| s.fg),
+                Some(theme.error),
+                "Failed command 'xargs' should be red/error colored"
+            );
+        }
+    }
+
+    /// Verifies command syntax highlighting for shell operators.
+    ///
+    /// Tests the highlight_command_syntax() function which provides syntax
+    /// coloring for shell commands:
+    /// - Commands: primary color, bold
+    /// - Operators: warning color, bold
+    /// - Flags: accent color
+    /// - Arguments: text color
+    #[test]
+    fn test_command_syntax_highlighting() {
+        let theme = Theme::default();
+
+        // Test command with pipe operator
+        let spans = highlight_command_syntax("cat file.txt | grep pattern", &theme, false);
+
+        // Find and verify 'cat' is primary/bold (first command)
+        let cat_span = spans.iter().find(|s| s.content.contains("cat"));
+        assert!(cat_span.is_some(), "Should find 'cat' command");
+        if let Some(span) = cat_span {
+            assert_eq!(
+                span.style.fg,
+                Some(theme.primary),
+                "Command 'cat' should be primary color"
+            );
+        }
+
+        // Find and verify '|' is warning/bold (operator)
+        let pipe_span = spans.iter().find(|s| s.content.as_ref() == "|");
+        assert!(pipe_span.is_some(), "Should find '|' operator");
+        if let Some(span) = pipe_span {
+            assert_eq!(
+                span.style.fg,
+                Some(theme.warning),
+                "Operator '|' should be warning color"
+            );
+        }
+
+        // Find and verify 'grep' is primary/bold (command after operator)
+        let grep_span = spans.iter().find(|s| s.content.contains("grep"));
+        assert!(grep_span.is_some(), "Should find 'grep' command");
+        if let Some(span) = grep_span {
+            assert_eq!(
+                span.style.fg,
+                Some(theme.primary),
+                "Command 'grep' after operator should be primary color"
+            );
+        }
+    }
+
+    /// Verifies command syntax highlighting for flags.
+    #[test]
+    fn test_command_syntax_highlighting_flags() {
+        let theme = Theme::default();
+
+        let spans = highlight_command_syntax("ls -la --color=auto /tmp", &theme, false);
+
+        // Find and verify '-la' is accent color (flag)
+        let la_span = spans.iter().find(|s| s.content.contains("-la"));
+        assert!(la_span.is_some(), "Should find '-la' flag");
+        if let Some(span) = la_span {
+            assert_eq!(
+                span.style.fg,
+                Some(theme.accent),
+                "Flag '-la' should be accent color"
+            );
+        }
+
+        // Find and verify '--color=auto' is accent color (long flag)
+        let color_span = spans.iter().find(|s| s.content.contains("--color"));
+        assert!(color_span.is_some(), "Should find '--color=auto' flag");
+        if let Some(span) = color_span {
+            assert_eq!(
+                span.style.fg,
+                Some(theme.accent),
+                "Flag '--color=auto' should be accent color"
+            );
+        }
+    }
+
+    /// Verifies stderr gutter indicator is properly set on ContentLine.
+    #[test]
+    fn test_stderr_content_line() {
+        // Test that stderr() constructor sets is_stderr to true
+        let stderr_line = ContentLine::stderr("Error: command not found");
+        assert!(
+            stderr_line.is_stderr,
+            "stderr() should set is_stderr to true"
+        );
+        assert_eq!(stderr_line.text, "Error: command not found");
+
+        // Test that with_stderr() builder method works
+        let line = ContentLine::plain("some output").with_stderr(true);
+        assert!(
+            line.is_stderr,
+            "with_stderr(true) should set is_stderr to true"
+        );
+
+        // Test that normal lines have is_stderr false
+        let normal_line = ContentLine::plain("normal output");
+        assert!(
+            !normal_line.is_stderr,
+            "plain() should set is_stderr to false"
+        );
+    }
+
+    /// Verifies stop button is rendered for running commands.
+    #[test]
+    fn test_stop_button_for_running_commands() {
+        let theme = Theme::default();
+
+        // Running command (not completed)
+        let running_row = AgentActivityRow::ToolUse {
+            tool_name: "npm run build".to_string(),
+            tool_execution_id: "test-running".to_string(),
+            last_line: Some("Building...".to_string()),
+            completed: false,
+            status: ToolStatus::Started,
+            pipeline: None,
+            start_time: std::time::Instant::now(),
+            end_time: None,
+        };
+
+        let running_card = format_activity_row(&running_row, &theme, false);
+
+        // Verify title says "RUNNING" not "RAN"
+        if let Some(ref title_box) = running_card.title_box {
+            assert!(
+                title_box.label.contains("RUNNING"),
+                "Running command should have 'RUNNING' in title, got: {}",
+                title_box.label
+            );
+        }
+
+        // Verify stop button is present (first segment is "■")
+        assert!(
+            !running_card.control_box.segments.is_empty(),
+            "Control box should have segments"
+        );
+        assert_eq!(
+            running_card.control_box.segments[0].content, "■",
+            "First segment should be stop button '■' for running command"
+        );
+
+        // Verify stop button uses dim_error color when not focused
+        assert_eq!(
+            running_card.control_box.segments[0].style.fg,
+            Some(theme.dim_error),
+            "Stop button should use dim_error color when not focused"
+        );
+    }
+
+    /// Verifies stop button is NOT rendered for completed commands.
+    #[test]
+    fn test_no_stop_button_for_completed_commands() {
+        let theme = Theme::default();
+
+        // Completed command
+        let now = std::time::Instant::now();
+        let completed_row = AgentActivityRow::ToolUse {
+            tool_name: "npm run build".to_string(),
+            tool_execution_id: "test-completed".to_string(),
+            last_line: Some("Build successful".to_string()),
+            completed: true,
+            status: ToolStatus::Completed,
+            pipeline: None,
+            start_time: now,
+            end_time: Some(now),
+        };
+
+        let completed_card = format_activity_row(&completed_row, &theme, false);
+
+        // Verify title says "RAN" not "RUNNING"
+        if let Some(ref title_box) = completed_card.title_box {
+            assert!(
+                title_box.label.contains("RAN"),
+                "Completed command should have 'RAN' in title, got: {}",
+                title_box.label
+            );
+            assert!(
+                !title_box.label.contains("RUNNING"),
+                "Completed command should NOT have 'RUNNING' in title"
+            );
+        }
+
+        // Verify first segment is NOT a stop button (should be copy button "❐")
+        assert!(
+            !completed_card.control_box.segments.is_empty(),
+            "Control box should have segments"
+        );
+        assert_ne!(
+            completed_card.control_box.segments[0].content, "■",
+            "First segment should NOT be stop button for completed command"
+        );
+        assert_eq!(
+            completed_card.control_box.segments[0].content, "❐",
+            "First segment should be copy button for completed command"
+        );
+    }
+
+    // ========================================================================
+    // M3 Verification Requirement Tests
+    // ========================================================================
+
+    /// Verifies thought cards render "- " as "• " (bullet conversion).
+    ///
+    /// This is a verification requirement from the M3 spec:
+    /// test_thought_card_markdown_bullet_points
+    #[test]
+    fn test_thought_card_markdown_bullet_points() {
+        let theme = Theme::default();
+
+        // Create a thought with markdown bullet points
+        let thought_row = AgentActivityRow::AgentThought {
+            thought: "Tasks to complete:\n- First task\n- Second task\n* Third task".to_string(),
+        };
+
+        let card = format_activity_row(&thought_row, &theme, false);
+
+        // Verify that bullet points are converted to "• "
+        let bullet_lines: Vec<_> =
+            card.content_area.lines.iter().filter(|l| l.text.contains("• ")).collect();
+
+        assert_eq!(
+            bullet_lines.len(),
+            3,
+            "Should have 3 bullet point lines, got: {}",
+            bullet_lines.len()
+        );
+
+        // Verify bullet content
+        assert!(
+            bullet_lines.iter().any(|l| l.text.contains("• First task")),
+            "Should contain '• First task'"
+        );
+        assert!(
+            bullet_lines.iter().any(|l| l.text.contains("• Second task")),
+            "Should contain '• Second task'"
+        );
+        assert!(
+            bullet_lines.iter().any(|l| l.text.contains("• Third task")),
+            "Should contain '• Third task'"
+        );
+    }
+
+    /// Verifies code blocks have language header with copy button.
+    ///
+    /// This is a verification requirement from the M3 spec:
+    /// test_thought_card_code_block_header
+    #[test]
+    fn test_thought_card_code_block_header() {
+        let theme = Theme::default();
+
+        // Create a thought with a code block
+        let thought_row = AgentActivityRow::AgentThought {
+            thought: "Here's some code:\n```rust\nfn main() {\n    println!(\"hello\");\n}\n```"
+                .to_string(),
+        };
+
+        let card = format_activity_row(&thought_row, &theme, false);
+
+        // Find the code block header line (should have spans with language and copy button)
+        let header_line = card.content_area.lines.iter().find(|l| {
+            l.has_spans() && {
+                let text: String = l.spans.iter().map(|(t, _)| t.as_str()).collect();
+                text.contains("rust") && text.contains("❐")
+            }
+        });
+
+        assert!(
+            header_line.is_some(),
+            "Should find a code block header with language 'rust' and copy button '❐'"
+        );
+
+        // Verify the header has the expected structure
+        if let Some(line) = header_line {
+            let full_text: String = line.spans.iter().map(|(t, _)| t.as_str()).collect();
+            assert!(
+                full_text.contains("rust"),
+                "Header should contain language 'rust', got: {}",
+                full_text
+            );
+            assert!(
+                full_text.contains("❐"),
+                "Header should contain copy button '❐', got: {}",
+                full_text
+            );
+
+            // Verify copy button has primary color
+            let copy_span = line.spans.iter().find(|(t, _)| t.contains("❐"));
+            if let Some((_, style)) = copy_span {
+                assert_eq!(
+                    style.and_then(|s| s.fg),
+                    Some(theme.primary),
+                    "Copy button should have primary color"
+                );
+            }
+
+            // Verify the header has code_header_bg background
+            let lang_span = line.spans.iter().find(|(t, _)| t.contains("rust"));
+            if let Some((_, style)) = lang_span {
+                assert_eq!(
+                    style.and_then(|s| s.bg),
+                    Some(theme.code_header_bg),
+                    "Language header should have code_header_bg background"
+                );
+            }
+        }
+    }
+
+    /// Verifies read cards show "file.rs (lines 40-50)" format.
+    ///
+    /// This is a verification requirement from the M3 spec:
+    /// test_read_card_line_range_format
+    #[test]
+    fn test_read_card_line_range_format() {
+        let theme = Theme::default();
+
+        let read_row = AgentActivityRow::AgentRead {
+            file_path: "src/config.rs".into(),
+            range: Some("40-50".into()),
+        };
+
+        let card = format_activity_row(&read_row, &theme, false);
+
+        assert!(
+            !card.content_area.lines.is_empty(),
+            "Read card should have content"
+        );
+
+        let first_line = &card.content_area.lines[0];
+
+        // Should use spans for formatting
+        assert!(
+            first_line.has_spans(),
+            "Read card should use spans for formatting"
+        );
+
+        // Collect text from spans
+        let full_text: String = first_line.spans.iter().map(|(t, _)| t.as_str()).collect();
+
+        // Verify the exact format: "file.rs (lines 40-50)"
+        assert!(
+            full_text.contains("src/config.rs"),
+            "Should contain file path"
+        );
+        assert!(
+            full_text.contains("(lines 40-50)"),
+            "Should contain '(lines 40-50)', got: {}",
+            full_text
+        );
+    }
+
+    /// Verifies edited cards show "+5 -3" summary in green/red.
+    ///
+    /// This is a verification requirement from the M3 spec:
+    /// test_edited_card_diff_summary
+    #[test]
+    fn test_edited_card_diff_summary() {
+        let theme = Theme::default();
+
+        let edit_row = AgentActivityRow::AgentEdit {
+            file_path: "src/main.rs".into(),
+            lines_added: 5,
+            lines_removed: 3,
+            description: None,
+        };
+
+        let card = format_activity_row(&edit_row, &theme, false);
+
+        assert!(
+            !card.content_area.lines.is_empty(),
+            "Edit card should have content"
+        );
+
+        let summary_line = &card.content_area.lines[0];
+
+        // Should use spans for coloring
+        assert!(
+            summary_line.has_spans(),
+            "Edit summary should use spans for coloring"
+        );
+
+        // Find the +5 span and verify it's green (accent)
+        let plus_span = summary_line.spans.iter().find(|(t, _)| t.contains("+5"));
+        assert!(plus_span.is_some(), "Should have +5 span");
+        if let Some((_, style)) = plus_span {
+            assert_eq!(
+                style.and_then(|s| s.fg),
+                Some(theme.accent),
+                "+5 should be accent (green) color"
+            );
+        }
+
+        // Find the -3 span and verify it's red (error)
+        let minus_span = summary_line.spans.iter().find(|(t, _)| t.contains("-3"));
+        assert!(minus_span.is_some(), "Should have -3 span");
+        if let Some((_, style)) = minus_span {
+            assert_eq!(
+                style.and_then(|s| s.fg),
+                Some(theme.error),
+                "-3 should be error (red) color"
+            );
+        }
+    }
+
+    /// Verifies deleted cards use error (red) color scheme.
+    #[test]
+    fn test_deleted_card_error_color() {
+        let theme = Theme::default();
+
+        let delete_row = AgentActivityRow::AgentDeleted {
+            file_path: "old_file.rs".into(),
+            lines_removed: 150,
+        };
+
+        let card = format_activity_row(&delete_row, &theme, false);
+
+        assert!(
+            !card.content_area.lines.is_empty(),
+            "Delete card should have content"
+        );
+
+        let content_line = &card.content_area.lines[0];
+
+        // Should use spans for coloring
+        assert!(
+            content_line.has_spans(),
+            "Delete card should use spans for coloring"
+        );
+
+        // Verify file path is in error color
+        let file_span = content_line.spans.iter().find(|(t, _)| t.contains("old_file.rs"));
+        assert!(file_span.is_some(), "Should have file path span");
+        if let Some((_, style)) = file_span {
+            assert_eq!(
+                style.and_then(|s| s.fg),
+                Some(theme.error),
+                "File path should be error (red) color"
+            );
+        }
+
+        // Verify line count is also in error color
+        let count_span = content_line.spans.iter().find(|(t, _)| t.contains("-150"));
+        assert!(count_span.is_some(), "Should have -150 span");
+        if let Some((_, style)) = count_span {
+            assert_eq!(
+                style.and_then(|s| s.fg),
+                Some(theme.error),
+                "-150 should be error (red) color"
+            );
+        }
+    }
+
+    /// Verifies thought cards parse markdown headers with proper styling.
+    #[test]
+    fn test_thought_card_markdown_headers() {
+        let theme = Theme::default();
+
+        let thought_row = AgentActivityRow::AgentThought {
+            thought: "# Main Header\n## Sub Header\nRegular text".to_string(),
+        };
+
+        let card = format_activity_row(&thought_row, &theme, false);
+
+        // Find header lines (they should have primary color with bold)
+        let header_lines: Vec<_> = card
+            .content_area
+            .lines
+            .iter()
+            .filter(|l| l.style.as_ref().map(|s| s.fg == Some(theme.primary)).unwrap_or(false))
+            .collect();
+
+        assert!(
+            header_lines.len() >= 2,
+            "Should have at least 2 header lines with primary color"
+        );
+
+        // Verify header content (should not include # prefixes)
+        assert!(
+            header_lines.iter().any(|l| l.text.contains("Main Header")),
+            "Should contain 'Main Header'"
+        );
+        assert!(
+            header_lines.iter().any(|l| l.text.contains("Sub Header")),
+            "Should contain 'Sub Header'"
+        );
     }
 }

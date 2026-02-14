@@ -6,6 +6,13 @@
 //! Provides programmable mock server capabilities where tests can configure
 //! request/response expectations, initialize stateful resources, and verify
 //! captured requests. Supports tenant/project isolation for parallel test execution.
+//!
+//! # Concurrency Design
+//!
+//! This module uses `DashMap` for per-tenant fine-grained locking, eliminating
+//! global lock contention that previously serialized all tenant operations.
+//! Additionally, a global session index provides O(1) session-to-tenant lookups,
+//! replacing the previous O(T×S) linear search.
 
 use ah_domain_types::DraftTask;
 use ah_rest_api_contract::*;
@@ -16,23 +23,33 @@ use axum::{
     response::Json,
     routing::{delete, get, post},
 };
+use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
-use tokio::sync::RwLock;
+use tokio::sync::broadcast;
 use tracing::{debug, info};
 use uuid::Uuid;
 
-/// Mock server state shared across requests
+/// Mock server state shared across requests.
+///
+/// Uses DashMap for per-tenant fine-grained locking, allowing concurrent
+/// operations on different tenants without global lock contention.
 #[derive(Clone)]
 pub struct MockControlState {
-    pub store: Arc<RwLock<MockStore>>,
+    /// Per-tenant state with fine-grained locking.
+    /// Each tenant's data can be accessed/modified independently.
+    tenants: Arc<DashMap<TenantKey, TenantMockState>>,
+    /// Global session index: session_id -> TenantKey.
+    /// Enables O(1) session lookups instead of O(T×S) linear search.
+    session_index: Arc<DashMap<String, TenantKey>>,
 }
 
 impl Default for MockControlState {
     fn default() -> Self {
         Self {
-            store: Arc::new(RwLock::new(MockStore::new())),
+            tenants: Arc::new(DashMap::new()),
+            session_index: Arc::new(DashMap::new()),
         }
     }
 }
@@ -41,40 +58,84 @@ impl MockControlState {
     pub fn new() -> Self {
         Self::default()
     }
-}
 
-/// Root mock store with per-tenant isolation
-#[derive(Default)]
-pub struct MockStore {
-    /// Per-tenant mock configurations
-    tenants: HashMap<TenantKey, TenantMockState>,
-}
-
-impl MockStore {
-    pub fn new() -> Self {
-        Self {
-            tenants: HashMap::new(),
-        }
-    }
-
-    pub fn get_or_create_tenant(&mut self, key: TenantKey) -> &mut TenantMockState {
+    /// Get or create tenant state, returning a mutable reference guard.
+    /// The guard provides scoped access and releases the lock when dropped.
+    pub fn get_or_create_tenant(
+        &self,
+        key: TenantKey,
+    ) -> dashmap::mapref::one::RefMut<'_, TenantKey, TenantMockState> {
         self.tenants.entry(key).or_default()
     }
 
-    pub fn get_tenant(&self, key: &TenantKey) -> Option<&TenantMockState> {
+    /// Get read-only access to a tenant's state.
+    pub fn get_tenant(
+        &self,
+        key: &TenantKey,
+    ) -> Option<dashmap::mapref::one::Ref<'_, TenantKey, TenantMockState>> {
         self.tenants.get(key)
     }
 
-    pub fn get_tenant_mut(&mut self, key: &TenantKey) -> Option<&mut TenantMockState> {
+    /// Get mutable access to a tenant's state.
+    pub fn get_tenant_mut(
+        &self,
+        key: &TenantKey,
+    ) -> Option<dashmap::mapref::one::RefMut<'_, TenantKey, TenantMockState>> {
         self.tenants.get_mut(key)
     }
 
-    pub fn remove_tenant(&mut self, key: &TenantKey) -> Option<TenantMockState> {
-        self.tenants.remove(key)
+    /// Remove a tenant and return its state.
+    pub fn remove_tenant(&self, key: &TenantKey) -> Option<TenantMockState> {
+        self.tenants.remove(key).map(|(_, state)| state)
     }
 
-    pub fn list_tenants(&self) -> Vec<TenantKey> {
-        self.tenants.keys().cloned().collect()
+    /// List all tenant keys.
+    pub fn list_tenant_keys(&self) -> Vec<TenantKey> {
+        self.tenants.iter().map(|e| e.key().clone()).collect()
+    }
+
+    // Session index methods for O(1) lookups
+
+    /// Register a session in the global index for O(1) lookups.
+    pub fn register_session(&self, session_id: String, tenant_key: TenantKey) {
+        self.session_index.insert(session_id, tenant_key);
+    }
+
+    /// Remove a session from the global index.
+    pub fn unregister_session(&self, session_id: &str) {
+        self.session_index.remove(session_id);
+    }
+
+    /// Get the tenant key for a session via O(1) index lookup.
+    pub fn get_tenant_key_for_session(&self, session_id: &str) -> Option<TenantKey> {
+        self.session_index.get(session_id).map(|r| r.value().clone())
+    }
+
+    /// Get a session by ID using the global index for O(1) lookup.
+    /// Returns the session along with its tenant key.
+    pub fn get_session_by_id(&self, session_id: &str) -> Option<(TenantKey, Session)> {
+        let tenant_key = self.get_tenant_key_for_session(session_id)?;
+        let tenant = self.get_tenant(&tenant_key)?;
+        tenant.sessions.get(session_id).map(|session| (tenant_key, session.clone()))
+    }
+
+    /// Get a session with its broadcaster by ID using the global index.
+    pub fn get_session_with_broadcaster(
+        &self,
+        session_id: &str,
+    ) -> Option<(TenantKey, Session, Option<broadcast::Sender<SessionEvent>>)> {
+        let tenant_key = self.get_tenant_key_for_session(session_id)?;
+        let tenant = self.get_tenant(&tenant_key)?;
+        let session = tenant.sessions.get(session_id)?.clone();
+        let broadcaster = tenant.broadcasters.get(session_id).cloned();
+        Some((tenant_key, session, broadcaster))
+    }
+
+    /// Unregister all sessions belonging to a tenant from the global index.
+    fn unregister_tenant_sessions(&self, tenant: &TenantMockState) {
+        for session_id in tenant.sessions.keys() {
+            self.session_index.remove(session_id);
+        }
     }
 }
 
@@ -95,12 +156,22 @@ impl TenantKey {
     }
 }
 
-/// Per-tenant mock state
+/// Per-tenant mock state.
+///
+/// Sessions are stored in a HashMap for O(1) lookup by session ID.
+/// Broadcasters are co-located with sessions to eliminate dual-lock acquisition.
 #[derive(Default)]
 pub struct TenantMockState {
-    pub sessions: Vec<Session>,
-    pub drafts: Vec<DraftTask>,
+    /// Sessions indexed by session ID for O(1) lookup.
+    pub sessions: HashMap<String, Session>,
+    /// Per-session event broadcasters for live subscription.
+    /// Co-located with sessions to enable single-lock event pushing.
+    pub broadcasters: HashMap<String, broadcast::Sender<SessionEvent>>,
+    /// Draft tasks for this tenant.
+    pub drafts: HashMap<String, DraftTask>,
+    /// Captured requests for verification.
     pub captured_requests: Vec<CapturedRequest>,
+    /// Request/response expectations.
     pub expectations: Vec<Expectation>,
 }
 
@@ -109,32 +180,84 @@ impl TenantMockState {
         Self::default()
     }
 
-    pub fn add_sessions(&mut self, sessions: Vec<Session>) {
-        self.sessions.extend(sessions);
+    /// Add a single session and return its ID.
+    pub fn add_session(&mut self, session: Session) -> String {
+        let session_id = session.id.clone();
+        self.sessions.insert(session_id.clone(), session);
+        session_id
     }
 
+    /// Add multiple sessions, returning their IDs.
+    pub fn add_sessions(&mut self, sessions: Vec<Session>) -> Vec<String> {
+        sessions.into_iter().map(|s| self.add_session(s)).collect()
+    }
+
+    /// Add a broadcaster for a session.
+    pub fn add_broadcaster(&mut self, session_id: String, tx: broadcast::Sender<SessionEvent>) {
+        self.broadcasters.insert(session_id, tx);
+    }
+
+    /// Get a session by ID.
+    pub fn get_session(&self, session_id: &str) -> Option<&Session> {
+        self.sessions.get(session_id)
+    }
+
+    /// Get a mutable session by ID.
+    pub fn get_session_mut(&mut self, session_id: &str) -> Option<&mut Session> {
+        self.sessions.get_mut(session_id)
+    }
+
+    /// Remove a session and its broadcaster.
+    pub fn remove_session(&mut self, session_id: &str) -> Option<Session> {
+        self.broadcasters.remove(session_id);
+        self.sessions.remove(session_id)
+    }
+
+    /// Add draft tasks.
     pub fn add_drafts(&mut self, drafts: Vec<DraftTask>) {
-        self.drafts.extend(drafts);
+        for draft in drafts {
+            self.drafts.insert(draft.id.clone(), draft);
+        }
     }
 
+    /// Get sessions, optionally filtered by status.
     pub fn get_sessions(&self, status_filter: Option<&str>) -> Vec<Session> {
         if let Some(status) = status_filter {
             self.sessions
-                .iter()
+                .values()
                 .filter(|s| s.status.to_string().to_lowercase() == status.to_lowercase())
                 .cloned()
                 .collect()
         } else {
-            self.sessions.clone()
+            self.sessions.values().cloned().collect()
         }
     }
 
+    /// Get all drafts.
     pub fn get_drafts(&self) -> Vec<DraftTask> {
-        self.drafts.clone()
+        self.drafts.values().cloned().collect()
     }
 
+    /// Capture a request for later verification.
     pub fn capture_request(&mut self, request: CapturedRequest) {
         self.captured_requests.push(request);
+    }
+
+    /// Push an event to a session's broadcast channel.
+    /// Returns true if the event was sent (even if no receivers).
+    pub fn push_event(&self, session_id: &str, event: SessionEvent) -> bool {
+        if let Some(tx) = self.broadcasters.get(session_id) {
+            // send() returns Err only if there are no receivers, which is fine
+            let _ = tx.send(event);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Subscribe to a session's event stream.
+    pub fn subscribe(&self, session_id: &str) -> Option<broadcast::Receiver<SessionEvent>> {
+        self.broadcasters.get(session_id).map(|tx| tx.subscribe())
     }
 }
 
@@ -235,6 +358,8 @@ pub struct RequestsResponse {
 
 // API Handlers
 
+/// Handler for creating mock expectations.
+/// Uses DashMap entry API for lock-free per-tenant access.
 async fn expect_request(
     State(state): State<MockControlState>,
     Json(body): Json<ExpectRequestBody>,
@@ -242,8 +367,8 @@ async fn expect_request(
     let key = TenantKey::new(body.tenant_id, body.project_id);
     let expectation_id = Uuid::new_v4().to_string();
 
-    let mut store = state.store.write().await;
-    let tenant = store.get_or_create_tenant(key.clone());
+    // DashMap provides per-entry locking, no global lock needed
+    let mut tenant = state.get_or_create_tenant(key.clone());
 
     tenant.expectations.push(Expectation {
         id: expectation_id.clone(),
@@ -267,6 +392,8 @@ async fn expect_request(
     }))
 }
 
+/// Handler for setting initial mock state (sessions and drafts).
+/// Registers sessions in the global index for O(1) lookups.
 async fn set_state(
     State(state): State<MockControlState>,
     Json(body): Json<StateRequestBody>,
@@ -275,11 +402,20 @@ async fn set_state(
     let sessions_count = body.sessions.len();
     let drafts_count = body.drafts.len();
 
-    let mut store = state.store.write().await;
-    let tenant = store.get_or_create_tenant(key.clone());
+    // Extract session IDs before adding them
+    let session_ids: Vec<String> = body.sessions.iter().map(|s| s.id.clone()).collect();
 
-    tenant.add_sessions(body.sessions);
-    tenant.add_drafts(body.drafts);
+    // DashMap provides per-entry locking
+    {
+        let mut tenant = state.get_or_create_tenant(key.clone());
+        tenant.add_sessions(body.sessions);
+        tenant.add_drafts(body.drafts);
+    }
+
+    // Register all sessions in the global index for O(1) lookups
+    for session_id in session_ids {
+        state.register_session(session_id, key.clone());
+    }
 
     info!(tenant_id = %key.tenant_id, sessions = sessions_count, drafts = drafts_count, "Initialized mock state");
 
@@ -289,14 +425,18 @@ async fn set_state(
     }))
 }
 
+/// Handler for resetting a tenant's mock state.
+/// Removes all sessions from the global index.
 async fn reset_tenant(
     State(state): State<MockControlState>,
     Query(query): Query<ResetQuery>,
 ) -> Result<Json<ResetResponse>, (StatusCode, String)> {
     let key = TenantKey::new(query.tenant_id, query.project_id);
-    let mut store = state.store.write().await;
 
-    if let Some(tenant_state) = store.remove_tenant(&key) {
+    if let Some(tenant_state) = state.remove_tenant(&key) {
+        // Unregister all sessions from the global index
+        state.unregister_tenant_sessions(&tenant_state);
+
         let response = ResetResponse {
             expectations_removed: tenant_state.expectations.len(),
             sessions_removed: tenant_state.sessions.len(),
@@ -315,14 +455,14 @@ async fn reset_tenant(
     }
 }
 
+/// Handler for retrieving captured requests.
 async fn get_requests(
     State(state): State<MockControlState>,
     Query(query): Query<RequestsQuery>,
 ) -> Result<Json<RequestsResponse>, (StatusCode, String)> {
     let key = TenantKey::new(query.tenant_id, query.project_id);
-    let store = state.store.read().await;
 
-    if let Some(tenant) = store.get_tenant(&key) {
+    if let Some(tenant) = state.get_tenant(&key) {
         let mut requests = tenant.captured_requests.clone();
 
         if let Some(pattern) = query.url_pattern {
@@ -347,4 +487,217 @@ pub fn mock_control_router() -> Router<MockControlState> {
         .route("/__mock__/state", post(set_state))
         .route("/__mock__/reset", delete(reset_tenant))
         .route("/__mock__/requests", get(get_requests))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::broadcast;
+
+    /// Helper to create a test Session with minimal required fields.
+    fn make_test_session(
+        session_id: &str,
+        tenant_id: &str,
+        project_id: Option<&str>,
+    ) -> ah_rest_api_contract::Session {
+        ah_rest_api_contract::Session {
+            id: session_id.to_string(),
+            tenant_id: Some(tenant_id.to_string()),
+            project_id: project_id.map(String::from),
+            task: ah_rest_api_contract::TaskInfo {
+                prompt: "Test prompt".to_string(),
+                attachments: HashMap::new(),
+                labels: HashMap::new(),
+            },
+            agent: AgentChoice {
+                agent: AgentSoftwareBuild {
+                    software: AgentSoftware::Claude,
+                    version: "latest".to_string(),
+                },
+                model: "sonnet".to_string(),
+                count: 1,
+                settings: HashMap::new(),
+                display_name: None,
+                acp_stdio_launch_command: None,
+            },
+            runtime: ah_rest_api_contract::RuntimeConfig {
+                runtime_type: ah_rest_api_contract::RuntimeType::Local,
+                devcontainer_path: None,
+                resources: None,
+            },
+            workspace: ah_rest_api_contract::WorkspaceInfo {
+                snapshot_provider: "git".to_string(),
+                mount_path: "/tmp".to_string(),
+                host: None,
+                devcontainer_details: None,
+            },
+            vcs: ah_rest_api_contract::VcsInfo {
+                repo_url: None,
+                branch: None,
+                commit: None,
+            },
+            status: ah_rest_api_contract::SessionStatus::Queued,
+            started_at: None,
+            ended_at: None,
+            links: ah_rest_api_contract::SessionLinks {
+                self_link: format!("/api/v1/sessions/{}", session_id),
+                events: format!("/api/v1/sessions/{}/events", session_id),
+                logs: format!("/api/v1/sessions/{}/logs", session_id),
+            },
+        }
+    }
+
+    /// Stress test for concurrent tenant operations.
+    ///
+    /// Verifies that the DashMap-based implementation handles 100+ concurrent
+    /// tasks operating on unique tenants without deadlocks or data corruption.
+    #[tokio::test]
+    async fn concurrent_tenant_stress() {
+        let state = MockControlState::new();
+        let num_tasks = 100;
+        let completed = Arc::new(AtomicUsize::new(0));
+
+        // Spawn 100 concurrent tasks, each operating on a unique tenant
+        let mut handles = Vec::new();
+        for i in 0..num_tasks {
+            let state = state.clone();
+            let completed = completed.clone();
+
+            handles.push(tokio::spawn(async move {
+                let tenant_key =
+                    TenantKey::new(format!("tenant-{}", i), Some(format!("project-{}", i)));
+                let session_id = format!("session-{}", i);
+                let session = make_test_session(
+                    &session_id,
+                    &format!("tenant-{}", i),
+                    Some(&format!("project-{}", i)),
+                );
+
+                // Add session and broadcaster
+                let (tx, _rx) = broadcast::channel(16);
+                {
+                    let mut tenant = state.get_or_create_tenant(tenant_key.clone());
+                    tenant.add_session(session);
+                    tenant.add_broadcaster(session_id.clone(), tx);
+                }
+
+                // Register in global index
+                state.register_session(session_id.clone(), tenant_key.clone());
+
+                // Verify session can be looked up via O(1) index
+                let result = state.get_session_by_id(&session_id);
+                assert!(result.is_some(), "Session {} should exist", session_id);
+
+                let (found_tenant_key, found_session) = result.unwrap();
+                assert_eq!(found_tenant_key, tenant_key);
+                assert_eq!(found_session.id, session_id);
+
+                // Update session status
+                {
+                    if let Some(mut tenant) = state.get_tenant_mut(&tenant_key) {
+                        if let Some(s) = tenant.get_session_mut(&session_id) {
+                            s.status = ah_rest_api_contract::SessionStatus::Running;
+                        }
+                    }
+                }
+
+                // Push an event
+                {
+                    if let Some(tenant) = state.get_tenant(&tenant_key) {
+                        tenant.push_event(
+                            &session_id,
+                            ah_rest_api_contract::SessionEvent::status(
+                                ah_rest_api_contract::SessionStatus::Running,
+                                chrono::Utc::now().timestamp_millis() as u64,
+                            ),
+                        );
+                    }
+                }
+
+                // Cleanup
+                state.unregister_session(&session_id);
+
+                completed.fetch_add(1, Ordering::SeqCst);
+            }));
+        }
+
+        // Wait for all tasks to complete
+        for handle in handles {
+            handle.await.expect("Task panicked");
+        }
+
+        // Verify all tasks completed
+        assert_eq!(completed.load(Ordering::SeqCst), num_tasks);
+    }
+
+    /// Test that global session index provides O(1) lookups.
+    #[tokio::test]
+    async fn session_index_lookup() {
+        let state = MockControlState::new();
+
+        // Create multiple tenants with sessions
+        for tenant_idx in 0..10 {
+            let tenant_key = TenantKey::new(format!("tenant-{}", tenant_idx), None);
+
+            for session_idx in 0..5 {
+                let session_id = format!("session-{}-{}", tenant_idx, session_idx);
+                let session =
+                    make_test_session(&session_id, &format!("tenant-{}", tenant_idx), None);
+
+                {
+                    let mut tenant = state.get_or_create_tenant(tenant_key.clone());
+                    tenant.add_session(session);
+                }
+                state.register_session(session_id, tenant_key.clone());
+            }
+        }
+
+        // Verify O(1) lookup for any session
+        let result = state.get_session_by_id("session-5-3");
+        assert!(result.is_some());
+        let (tenant_key, session) = result.unwrap();
+        assert_eq!(tenant_key.tenant_id, "tenant-5");
+        assert_eq!(session.id, "session-5-3");
+
+        // Verify non-existent session returns None
+        assert!(state.get_session_by_id("nonexistent").is_none());
+    }
+
+    /// Test tenant removal cleans up session index.
+    #[tokio::test]
+    async fn tenant_removal_cleans_session_index() {
+        let state = MockControlState::new();
+        let tenant_key = TenantKey::new("test-tenant".to_string(), None);
+
+        // Add sessions
+        let session_ids: Vec<String> = (0..5).map(|i| format!("session-{}", i)).collect();
+        for session_id in &session_ids {
+            let session = make_test_session(session_id, "test-tenant", None);
+
+            {
+                let mut tenant = state.get_or_create_tenant(tenant_key.clone());
+                tenant.add_session(session);
+            }
+            state.register_session(session_id.clone(), tenant_key.clone());
+        }
+
+        // Verify sessions exist
+        for session_id in &session_ids {
+            assert!(state.get_session_by_id(session_id).is_some());
+        }
+
+        // Remove tenant
+        let removed = state.remove_tenant(&tenant_key);
+        assert!(removed.is_some());
+
+        // Clean up session index
+        state.unregister_tenant_sessions(&removed.unwrap());
+
+        // Verify sessions are no longer in index
+        for session_id in &session_ids {
+            assert!(state.get_session_by_id(session_id).is_none());
+        }
+    }
 }

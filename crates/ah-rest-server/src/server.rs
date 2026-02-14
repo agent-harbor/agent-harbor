@@ -3,12 +3,16 @@
 
 //! Main server implementation
 
+use crate::auth::AuthConfig;
 #[cfg(test)]
 use crate::config::AcpConfig;
 use crate::dependencies::DefaultServerDependencies;
 use crate::error::ServerResult;
 use crate::handlers;
-use crate::middleware::{RateLimitState, rate_limit_middleware};
+use crate::middleware::{
+    RateLimitState, TenantMiddlewareConfig, create_tenant_layer, rate_limit_middleware,
+    tenant_middleware,
+};
 use crate::state::AppState;
 use crate::{acp::AcpGateway, config::ServerConfig, error::ServerError};
 use axum::{
@@ -54,7 +58,23 @@ impl Server {
 
     /// Build the Axum application with routes and middleware
     fn build_app(state: AppState, config: &ServerConfig) -> Router {
+        // Build auth config for tenant middleware
+        let auth_config = AuthConfig {
+            api_key: config.api_key.clone(),
+            jwt_secret: config.jwt_secret.clone(),
+            jwt_issuers: None,
+            jwt_audiences: None,
+        };
+
+        // Build tenant middleware config
+        let tenant_config = TenantMiddlewareConfig {
+            deployment_mode: config.deployment_mode,
+            auth_config,
+        };
+
         // Build middleware stack
+        // NOTE: Tenant middleware must run AFTER authentication layers and request ID.
+        // The order is: request ID -> tracing -> compression -> rate limiting -> CORS -> tenant
         let middleware_stack = ServiceBuilder::new()
             .layer(SetRequestIdLayer::x_request_id(MakeRequestUuid))
             .layer(PropagateRequestIdLayer::x_request_id())
@@ -88,7 +108,13 @@ impl Server {
                             axum::http::header::CONTENT_TYPE,
                         ])
                 }
-            });
+            })
+            // Tenant middleware: Extracts TenantContext from JWT or uses default tenant
+            // This MUST be after all the HTTP-level middleware
+            .layer(axum::middleware::from_fn_with_state(
+                create_tenant_layer(tenant_config),
+                tenant_middleware,
+            ));
 
         // API routes
         let api_routes = Router::new()
@@ -227,7 +253,18 @@ impl Server {
             router = router.merge(mock_router.with_state(mock_state.clone()));
         }
 
-        router.with_state(state).layer(middleware_stack)
+        let mut app = router.with_state(state).layer(middleware_stack);
+
+        // When webui serving is enabled, merge the static asset router as a
+        // fallback so the API routes (/api/v1/...) always take precedence.
+        // The webui router is stateless (Router<()>), so we merge it after
+        // converting the main router to Router<()> via `with_state`.
+        if config.enable_webui {
+            let webui = crate::webui_assets::webui_router();
+            app = app.merge(webui);
+        }
+
+        app
     }
 
     /// Run the server

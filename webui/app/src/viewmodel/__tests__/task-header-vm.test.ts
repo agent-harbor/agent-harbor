@@ -1034,30 +1034,24 @@ describe('Task Header ViewModel Tests', () => {
     });
 
     it('test_pause_no_callback: pause works without callback', () => {
-      const vm = new TaskHeaderVM({
-        ...createConfig({ taskStatus: 'running' }),
-        onPause: undefined,
-      });
+      const { onPause: _, ...configWithoutPause } = createConfig({ taskStatus: 'running' });
+      const vm = new TaskHeaderVM(configWithoutPause);
 
       // Should not throw
       expect(() => vm.pause()).not.toThrow();
     });
 
     it('test_resume_no_callback: resume works without callback', () => {
-      const vm = new TaskHeaderVM({
-        ...createConfig({ taskStatus: 'paused' }),
-        onResume: undefined,
-      });
+      const { onResume: _, ...configWithoutResume } = createConfig({ taskStatus: 'paused' });
+      const vm = new TaskHeaderVM(configWithoutResume);
 
       // Should not throw
       expect(() => vm.resume()).not.toThrow();
     });
 
     it('test_cancel_no_callback: cancel works without callback', () => {
-      const vm = new TaskHeaderVM({
-        ...createConfig({ taskStatus: 'running' }),
-        onCancel: undefined,
-      });
+      const { onCancel: _, ...configWithoutCancel } = createConfig({ taskStatus: 'running' });
+      const vm = new TaskHeaderVM(configWithoutCancel);
 
       // Should not throw
       expect(() => vm.cancel()).not.toThrow();

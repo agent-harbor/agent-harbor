@@ -140,15 +140,26 @@ fn run_provider_matrix(provider: String) -> Result<()> {
                 }
             }
             Transport::Fuse => {
-                #[cfg(all(feature = "agentfs", any(target_os = "linux", target_os = "macos")))]
+                #[cfg(all(
+                    feature = "agentfs",
+                    any(target_os = "linux", target_os = "macos", target_os = "windows")
+                ))]
                 {
+                    #[cfg(any(target_os = "linux", target_os = "macos"))]
                     run_agentfs_fuse_matrix()?;
+
+                    #[cfg(target_os = "windows")]
+                    {
+                        std::env::set_var("AH_ENABLE_AGENTFS_PROVIDER", "1");
+                        scenarios::provider_matrix("agentfs")?;
+                    }
+
                     return Ok(());
                 }
 
                 #[cfg(not(all(
                     feature = "agentfs",
-                    any(target_os = "linux", target_os = "macos")
+                    any(target_os = "linux", target_os = "macos", target_os = "windows")
                 )))]
                 {
                     info!("AgentFS FUSE transport unavailable on this platform");

@@ -1,0 +1,1075 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Task executor abstraction for native and agent-harbor execution modes.
+//!
+//! This module provides the core executor trait and implementations that enable
+//! the CLI/TUI to execute agent tasks using different execution strategies:
+//!
+//! - **Native execution**: Direct agent execution (current behavior), where the
+//!   agent runs with its native TUI and behavior.
+//! - **Agent-Harbor execution**: Orchestrated execution via the TypeScript loop
+//!   driver, which coordinates planning, implementation, and review phases.
+//!
+//! # Architecture
+//!
+//! The executor abstraction follows a strategy pattern, allowing the CLI to
+//! select the appropriate execution mode at runtime:
+//!
+//! ```text
+//! ┌──────────────────────────────────────────────────────────────────────┐
+//! │                          CLI / TUI                                    │
+//! │                              │                                        │
+//! │                              ▼                                        │
+//! │                      ┌───────────────┐                                │
+//! │                      │  TaskExecutor │ (trait)                        │
+//! │                      └───────────────┘                                │
+//! │                          ▲       ▲                                    │
+//! │           ┌──────────────┘       └──────────────┐                     │
+//! │           │                                     │                     │
+//! │  ┌────────────────┐                   ┌───────────────────┐           │
+//! │  │ NativeExecutor │                   │ AgentHarborExecutor│          │
+//! │  └────────────────┘                   └───────────────────┘           │
+//! │           │                                     │                     │
+//! │           ▼                                     ▼                     │
+//! │    [Direct agent                         [Loop driver                 │
+//! │     execution]                            orchestration]              │
+//! └──────────────────────────────────────────────────────────────────────┘
+//! ```
+//!
+//! # Example Usage
+//!
+//! ```rust,ignore
+//! use ah_core::task_executor::{create_executor, ExecutorConfig};
+//! use ah_domain_types::{TaskExecutorEngine, NodejsInterpreter, AgentSoftware};
+//!
+//! // Create an executor based on configuration
+//! let executor = create_executor(
+//!     TaskExecutorEngine::Native,
+//!     &NodejsInterpreter::Auto,
+//! )?;
+//!
+//! // Configure and execute
+//! let config = ExecutorConfig::builder()
+//!     .working_dir("/path/to/repo".into())
+//!     .task_prompt("Fix the bug in authentication".to_string())
+//!     .agent(AgentSoftware::Claude)
+//!     .build()?;
+//!
+//! let result = executor.execute(config).await?;
+//! ```
+//!
+//! # Event Streaming
+//!
+//! Both executors support event streaming for real-time progress updates.
+//! The `AgentHarborExecutor` streams events from the loop driver, while the
+//! `NativeExecutor` provides basic lifecycle events.
+
+use std::path::PathBuf;
+use std::process::Stdio;
+
+use ah_domain_types::{AgentSoftware, NodejsInterpreter, TaskExecutorEngine};
+use async_trait::async_trait;
+use thiserror::Error;
+use tokio::process::Command;
+use tracing::{debug, info, warn};
+
+use crate::nodejs_interpreter::{NodejsCommand, NodejsInterpreterError, find_nodejs_interpreter};
+use crate::server_lifecycle::{ServerLifecycle, ensure_server_running};
+
+// =============================================================================
+// Constants
+// =============================================================================
+
+/// Path to the TypeScript loop driver script relative to the installation root.
+///
+/// TODO: Implement proper script path resolution based on installation type:
+/// - Development: Use the monorepo path
+/// - GUI installation: Use the bundled path within the app package
+/// - CLI installation: Use the installed path based on platform
+const LOOP_DRIVER_SCRIPT: &str = "lib/loop-driver/index.js";
+
+// =============================================================================
+// Error Types
+// =============================================================================
+
+/// Errors that can occur during task execution.
+#[derive(Debug, Error)]
+pub enum TaskExecutorError {
+    /// Failed to find or validate the Node.js interpreter.
+    #[error("Node.js interpreter error: {0}")]
+    NodejsInterpreter(#[from] NodejsInterpreterError),
+
+    /// Failed to spawn the executor process.
+    #[error("Failed to spawn executor process: {0}")]
+    SpawnError(String),
+
+    /// The executor process failed with an exit code.
+    #[error("Executor process failed with exit code {exit_code}: {message}")]
+    ExecutionFailed { exit_code: i32, message: String },
+
+    /// Failed to ensure the REST server is running.
+    #[error("Failed to ensure REST server is running: {0}")]
+    ServerError(String),
+
+    /// Configuration error.
+    #[error("Configuration error: {0}")]
+    ConfigError(String),
+
+    /// I/O error during execution.
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+
+    /// Generic executor error.
+    #[error("{0}")]
+    Generic(String),
+}
+
+/// Result type for task executor operations.
+pub type ExecutorResult<T> = std::result::Result<T, TaskExecutorError>;
+
+// =============================================================================
+// ExecutorConfig
+// =============================================================================
+
+/// Configuration for task execution.
+///
+/// This struct contains all the parameters needed to execute an agent task,
+/// including the working directory, task prompt, agent type, and optional
+/// advanced settings.
+#[derive(Debug, Clone)]
+pub struct ExecutorConfig {
+    /// Working directory for the task (repository path).
+    pub working_dir: PathBuf,
+
+    /// The task prompt/description for the agent.
+    pub task_prompt: String,
+
+    /// The agent software to use for execution.
+    pub agent: AgentSoftware,
+
+    /// Model identifier (e.g., "claude-sonnet-4-20250514").
+    pub model: Option<String>,
+
+    /// Session ID for tracking and correlation.
+    pub session_id: Option<String>,
+
+    /// Whether to run in non-interactive mode.
+    pub non_interactive: bool,
+
+    /// Optional server port to use (for agent-harbor executor).
+    pub server_port: Option<u16>,
+
+    /// Optional custom config file path.
+    pub config_file: Option<PathBuf>,
+
+    /// Optional MCP config file path.
+    pub mcp_config_path: Option<PathBuf>,
+
+    /// Additional environment variables to pass to the executor.
+    pub env_vars: Vec<(String, String)>,
+}
+
+impl ExecutorConfig {
+    /// Create a new builder for ExecutorConfig.
+    pub fn builder() -> ExecutorConfigBuilder {
+        ExecutorConfigBuilder::new()
+    }
+}
+
+/// Builder for [`ExecutorConfig`].
+#[derive(Debug, Default)]
+pub struct ExecutorConfigBuilder {
+    working_dir: Option<PathBuf>,
+    task_prompt: Option<String>,
+    agent: Option<AgentSoftware>,
+    model: Option<String>,
+    session_id: Option<String>,
+    non_interactive: bool,
+    server_port: Option<u16>,
+    config_file: Option<PathBuf>,
+    mcp_config_path: Option<PathBuf>,
+    env_vars: Vec<(String, String)>,
+}
+
+impl ExecutorConfigBuilder {
+    /// Create a new builder with default values.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Set the working directory.
+    pub fn working_dir(mut self, path: PathBuf) -> Self {
+        self.working_dir = Some(path);
+        self
+    }
+
+    /// Set the task prompt.
+    pub fn task_prompt(mut self, prompt: String) -> Self {
+        self.task_prompt = Some(prompt);
+        self
+    }
+
+    /// Set the agent software.
+    pub fn agent(mut self, agent: AgentSoftware) -> Self {
+        self.agent = Some(agent);
+        self
+    }
+
+    /// Set the model identifier.
+    pub fn model(mut self, model: String) -> Self {
+        self.model = Some(model);
+        self
+    }
+
+    /// Set the session ID.
+    pub fn session_id(mut self, session_id: String) -> Self {
+        self.session_id = Some(session_id);
+        self
+    }
+
+    /// Set non-interactive mode.
+    pub fn non_interactive(mut self, non_interactive: bool) -> Self {
+        self.non_interactive = non_interactive;
+        self
+    }
+
+    /// Set the server port for agent-harbor executor.
+    pub fn server_port(mut self, port: u16) -> Self {
+        self.server_port = Some(port);
+        self
+    }
+
+    /// Set the config file path.
+    pub fn config_file(mut self, path: PathBuf) -> Self {
+        self.config_file = Some(path);
+        self
+    }
+
+    /// Set the MCP config file path.
+    pub fn mcp_config_path(mut self, path: PathBuf) -> Self {
+        self.mcp_config_path = Some(path);
+        self
+    }
+
+    /// Add an environment variable.
+    pub fn env_var(mut self, key: String, value: String) -> Self {
+        self.env_vars.push((key, value));
+        self
+    }
+
+    /// Add multiple environment variables.
+    pub fn env_vars(mut self, vars: Vec<(String, String)>) -> Self {
+        self.env_vars.extend(vars);
+        self
+    }
+
+    /// Build the ExecutorConfig.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if required fields are missing.
+    pub fn build(self) -> ExecutorResult<ExecutorConfig> {
+        let working_dir = self
+            .working_dir
+            .ok_or_else(|| TaskExecutorError::ConfigError("working_dir is required".into()))?;
+        let task_prompt = self
+            .task_prompt
+            .ok_or_else(|| TaskExecutorError::ConfigError("task_prompt is required".into()))?;
+        let agent = self
+            .agent
+            .ok_or_else(|| TaskExecutorError::ConfigError("agent is required".into()))?;
+
+        Ok(ExecutorConfig {
+            working_dir,
+            task_prompt,
+            agent,
+            model: self.model,
+            session_id: self.session_id,
+            non_interactive: self.non_interactive,
+            server_port: self.server_port,
+            config_file: self.config_file,
+            mcp_config_path: self.mcp_config_path,
+            env_vars: self.env_vars,
+        })
+    }
+}
+
+// =============================================================================
+// ExecutorOutput
+// =============================================================================
+
+/// Output from task execution.
+///
+/// Contains the result of a task execution, including exit status and
+/// optional event data for streaming consumers.
+#[derive(Debug, Clone)]
+pub struct ExecutorOutput {
+    /// The exit code from the executor process.
+    pub exit_code: i32,
+
+    /// Optional session ID assigned during execution.
+    pub session_id: Option<String>,
+
+    /// Optional final status message.
+    pub status_message: Option<String>,
+}
+
+impl ExecutorOutput {
+    /// Create a new successful output.
+    pub fn success() -> Self {
+        Self {
+            exit_code: 0,
+            session_id: None,
+            status_message: None,
+        }
+    }
+
+    /// Create a new output with an exit code.
+    pub fn with_exit_code(exit_code: i32) -> Self {
+        Self {
+            exit_code,
+            session_id: None,
+            status_message: None,
+        }
+    }
+
+    /// Set the session ID.
+    pub fn with_session_id(mut self, session_id: String) -> Self {
+        self.session_id = Some(session_id);
+        self
+    }
+
+    /// Set the status message.
+    pub fn with_status_message(mut self, message: String) -> Self {
+        self.status_message = Some(message);
+        self
+    }
+
+    /// Check if the execution was successful.
+    pub fn is_success(&self) -> bool {
+        self.exit_code == 0
+    }
+}
+
+// =============================================================================
+// TaskExecutor Trait
+// =============================================================================
+
+/// Core trait for task execution strategies.
+///
+/// Implementors of this trait provide different strategies for executing
+/// agent tasks. The two main implementations are:
+///
+/// - [`NativeExecutor`]: Direct agent execution using the existing behavior.
+/// - [`AgentHarborExecutor`]: Orchestrated execution via the TypeScript loop driver.
+///
+/// The trait is object-safe, allowing for dynamic dispatch when the execution
+/// mode is determined at runtime.
+#[async_trait]
+pub trait TaskExecutor: Send + Sync {
+    /// Execute a task with the given configuration.
+    ///
+    /// This method runs the task to completion and returns the result.
+    /// For long-running tasks, consider using event streaming for progress updates.
+    ///
+    /// # Arguments
+    ///
+    /// * `config` - The configuration for the task execution.
+    ///
+    /// # Returns
+    ///
+    /// An [`ExecutorOutput`] containing the exit code and optional metadata.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`TaskExecutorError`] if execution fails.
+    async fn execute(&self, config: ExecutorConfig) -> ExecutorResult<ExecutorOutput>;
+
+    /// Get the type of this executor.
+    ///
+    /// Returns the [`TaskExecutorEngine`] variant that this executor implements.
+    fn executor_type(&self) -> TaskExecutorEngine;
+
+    /// Get a human-readable description of this executor.
+    fn description(&self) -> &'static str;
+}
+
+// =============================================================================
+// NativeExecutor
+// =============================================================================
+
+/// Direct agent execution (current behavior).
+///
+/// The native executor runs the agent directly without orchestration.
+/// This is the default execution mode for the CLI and TUI, providing
+/// the familiar interactive agent experience.
+///
+/// # Behavior
+///
+/// - Spawns the agent process directly using `ah agent start`
+/// - The agent runs with its native TUI and behavior
+/// - No planning or review phases are applied
+/// - Suitable for interactive sessions and quick tasks
+///
+/// # Example
+///
+/// ```rust,ignore
+/// use ah_core::task_executor::NativeExecutor;
+///
+/// let executor = NativeExecutor::new();
+/// let result = executor.execute(config).await?;
+/// ```
+#[derive(Debug, Clone, Default)]
+pub struct NativeExecutor;
+
+impl NativeExecutor {
+    /// Create a new NativeExecutor.
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+#[async_trait]
+impl TaskExecutor for NativeExecutor {
+    async fn execute(&self, config: ExecutorConfig) -> ExecutorResult<ExecutorOutput> {
+        info!(
+            "NativeExecutor: executing task for agent {:?} in {}",
+            config.agent,
+            config.working_dir.display()
+        );
+
+        // Find the ah executable using the existing helper
+        let ah_path = crate::agent_executor::ah_full_path()
+            .map_err(|e| TaskExecutorError::SpawnError(e.to_string()))?;
+
+        // Build the command arguments
+        let mut args = vec![
+            "agent".to_string(),
+            "start".to_string(),
+            "--agent".to_string(),
+            config.agent.cli_arg().to_string(),
+            "--prompt".to_string(),
+            config.task_prompt.clone(),
+            "--cwd".to_string(),
+            config.working_dir.to_string_lossy().to_string(),
+        ];
+
+        // Add model if specified
+        if let Some(model) = &config.model {
+            args.push("--model".to_string());
+            args.push(model.clone());
+        }
+
+        // Add non-interactive flag if set
+        if config.non_interactive {
+            args.push("--non-interactive".to_string());
+        }
+
+        // Add config file if specified
+        if let Some(config_file) = &config.config_file {
+            args.push("--config".to_string());
+            args.push(config_file.to_string_lossy().to_string());
+        }
+
+        // Add MCP config file if specified
+        if let Some(mcp_config_path) = &config.mcp_config_path {
+            args.push("--mcp-config".to_string());
+            args.push(mcp_config_path.to_string_lossy().to_string());
+        }
+
+        debug!("NativeExecutor: spawning {} with args {:?}", ah_path, args);
+
+        // Spawn the agent process
+        let mut cmd = Command::new(&ah_path);
+        cmd.args(&args);
+        cmd.current_dir(&config.working_dir);
+
+        // Add environment variables
+        for (key, value) in &config.env_vars {
+            cmd.env(key, value);
+        }
+
+        // Inherit stdio for interactive execution
+        cmd.stdin(Stdio::inherit());
+        cmd.stdout(Stdio::inherit());
+        cmd.stderr(Stdio::inherit());
+
+        let status = cmd.status().await.map_err(|e| {
+            TaskExecutorError::SpawnError(format!(
+                "Failed to spawn agent process '{}': {}",
+                ah_path, e
+            ))
+        })?;
+
+        let exit_code = status.code().unwrap_or(-1);
+
+        if status.success() {
+            info!("NativeExecutor: task completed successfully");
+            Ok(ExecutorOutput::success()
+                .with_session_id(config.session_id.unwrap_or_default())
+                .with_status_message("Task completed successfully".to_string()))
+        } else {
+            warn!("NativeExecutor: task failed with exit code {}", exit_code);
+            Ok(ExecutorOutput::with_exit_code(exit_code)
+                .with_status_message(format!("Task failed with exit code {}", exit_code)))
+        }
+    }
+
+    fn executor_type(&self) -> TaskExecutorEngine {
+        TaskExecutorEngine::Native
+    }
+
+    fn description(&self) -> &'static str {
+        "Direct agent execution (native mode)"
+    }
+}
+
+// =============================================================================
+// AgentHarborExecutor
+// =============================================================================
+
+/// Orchestrated execution via the TypeScript loop driver.
+///
+/// The Agent Harbor executor runs tasks through the long-horizon loop driver,
+/// which coordinates planning, implementation, and review phases. This mode
+/// is the default for GUI applications and provides structured task execution
+/// with checkpoints and recovery support.
+///
+/// # Behavior
+///
+/// - Ensures the REST server is running (on-demand launch)
+/// - Resolves the Node.js interpreter (Electron or system node)
+/// - Spawns the TypeScript loop driver with task configuration
+/// - Streams events back to the caller for progress tracking
+/// - Handles process cleanup on exit or error
+///
+/// # Requirements
+///
+/// - Node.js runtime (Electron or system node)
+/// - REST server (started automatically if not running)
+/// - Loop driver script at the expected location
+///
+/// # Example
+///
+/// ```rust,ignore
+/// use ah_core::task_executor::AgentHarborExecutor;
+/// use ah_domain_types::NodejsInterpreter;
+///
+/// let executor = AgentHarborExecutor::new(NodejsInterpreter::Auto, None);
+/// let result = executor.execute(config).await?;
+/// ```
+#[derive(Debug, Clone)]
+pub struct AgentHarborExecutor {
+    /// The resolved Node.js command for spawning the loop driver.
+    nodejs_command: NodejsCommand,
+
+    /// Optional server port override.
+    server_port: Option<u16>,
+}
+
+impl AgentHarborExecutor {
+    /// Create a new AgentHarborExecutor.
+    ///
+    /// # Arguments
+    ///
+    /// * `interpreter` - The Node.js interpreter configuration to use.
+    /// * `server_port` - Optional port for the REST server.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the Node.js interpreter cannot be found or validated.
+    pub fn new(interpreter: &NodejsInterpreter, server_port: Option<u16>) -> ExecutorResult<Self> {
+        let nodejs_command = find_nodejs_interpreter(interpreter)?;
+
+        debug!(
+            "AgentHarborExecutor: using Node.js interpreter at {}{}",
+            nodejs_command.path.display(),
+            if nodejs_command.is_electron {
+                " (Electron)"
+            } else {
+                ""
+            }
+        );
+
+        Ok(Self {
+            nodejs_command,
+            server_port,
+        })
+    }
+
+    /// Get the resolved Node.js command.
+    pub fn nodejs_command(&self) -> &NodejsCommand {
+        &self.nodejs_command
+    }
+
+    /// Get the configured server port.
+    pub fn server_port(&self) -> Option<u16> {
+        self.server_port
+    }
+
+    /// Resolve the loop driver script path.
+    ///
+    /// TODO: Implement proper path resolution based on installation type.
+    /// For now, this returns the constant path relative to the current
+    /// working directory.
+    fn resolve_loop_driver_path(&self) -> ExecutorResult<PathBuf> {
+        // TODO: Implement proper script path resolution:
+        // 1. Check if we're in a development environment (monorepo)
+        // 2. Check if we're in a GUI installation (bundled app)
+        // 3. Check if we're in a CLI installation (installed binary)
+        //
+        // For now, use the constant path relative to the working directory.
+        let path = PathBuf::from(LOOP_DRIVER_SCRIPT);
+
+        // In production, we would validate that the script exists:
+        // if !path.exists() {
+        //     return Err(TaskExecutorError::ConfigError(
+        //         format!("Loop driver script not found at: {}", path.display())
+        //     ));
+        // }
+
+        Ok(path)
+    }
+}
+
+#[async_trait]
+impl TaskExecutor for AgentHarborExecutor {
+    async fn execute(&self, config: ExecutorConfig) -> ExecutorResult<ExecutorOutput> {
+        info!(
+            "AgentHarborExecutor: executing task for agent {:?} in {}",
+            config.agent,
+            config.working_dir.display()
+        );
+
+        // Step 1: Ensure the REST server is running
+        let server_port = if let Some(port) = config.server_port.or(self.server_port) {
+            let lifecycle = ServerLifecycle::with_port(port);
+            ensure_server_running(Some(&lifecycle))
+                .await
+                .map_err(|e| TaskExecutorError::ServerError(e.to_string()))?
+        } else {
+            ensure_server_running(None)
+                .await
+                .map_err(|e| TaskExecutorError::ServerError(e.to_string()))?
+        };
+
+        info!(
+            "AgentHarborExecutor: REST server running on port {}",
+            server_port
+        );
+
+        // Step 2: Resolve the loop driver script path
+        let loop_driver_path = self.resolve_loop_driver_path()?;
+
+        debug!(
+            "AgentHarborExecutor: using loop driver at {}",
+            loop_driver_path.display()
+        );
+
+        // Step 3: Build the command
+        let mut cmd = Command::new(&self.nodejs_command.path);
+
+        // Add Node.js interpreter arguments (for ESM support)
+        cmd.arg(&loop_driver_path);
+
+        // Add task configuration as command-line arguments
+        // The loop driver expects these in a specific format
+        cmd.arg("--working-dir");
+        cmd.arg(&config.working_dir);
+
+        cmd.arg("--prompt");
+        cmd.arg(&config.task_prompt);
+
+        cmd.arg("--agent");
+        cmd.arg(config.agent.cli_arg());
+
+        cmd.arg("--server-port");
+        cmd.arg(server_port.to_string());
+
+        // Add model if specified
+        if let Some(model) = &config.model {
+            cmd.arg("--model");
+            cmd.arg(model);
+        }
+
+        // Add session ID if specified
+        if let Some(session_id) = &config.session_id {
+            cmd.arg("--session-id");
+            cmd.arg(session_id);
+        }
+
+        // Add non-interactive flag if set
+        if config.non_interactive {
+            cmd.arg("--non-interactive");
+        }
+
+        // Set working directory
+        cmd.current_dir(&config.working_dir);
+
+        // Add environment variables from the Node.js command (e.g., ELECTRON_RUN_AS_NODE)
+        for (key, value) in &self.nodejs_command.env_vars {
+            cmd.env(key, value);
+        }
+
+        // Add environment variables from the config
+        for (key, value) in &config.env_vars {
+            cmd.env(key, value);
+        }
+
+        // Set up stdio for the loop driver
+        // In the future, we may want to capture stdout/stderr for event streaming
+        cmd.stdin(Stdio::inherit());
+        cmd.stdout(Stdio::inherit());
+        cmd.stderr(Stdio::inherit());
+
+        debug!(
+            "AgentHarborExecutor: spawning {} {}",
+            self.nodejs_command.path.display(),
+            loop_driver_path.display()
+        );
+
+        // Step 4: Spawn and wait for the process
+        let status = cmd.status().await.map_err(|e| {
+            TaskExecutorError::SpawnError(format!(
+                "Failed to spawn loop driver '{}' with interpreter '{}': {}",
+                loop_driver_path.display(),
+                self.nodejs_command.path.display(),
+                e
+            ))
+        })?;
+
+        let exit_code = status.code().unwrap_or(-1);
+
+        if status.success() {
+            info!("AgentHarborExecutor: task completed successfully");
+            Ok(ExecutorOutput::success()
+                .with_session_id(config.session_id.unwrap_or_default())
+                .with_status_message("Task completed successfully via loop driver".to_string()))
+        } else {
+            warn!(
+                "AgentHarborExecutor: task failed with exit code {}",
+                exit_code
+            );
+            Ok(ExecutorOutput::with_exit_code(exit_code)
+                .with_status_message(format!("Loop driver exited with code {}", exit_code)))
+        }
+    }
+
+    fn executor_type(&self) -> TaskExecutorEngine {
+        TaskExecutorEngine::AgentHarbor
+    }
+
+    fn description(&self) -> &'static str {
+        "Orchestrated execution via Agent Harbor loop driver"
+    }
+}
+
+// =============================================================================
+// Factory Function
+// =============================================================================
+
+/// Create the appropriate executor based on the engine type.
+///
+/// This is the main entry point for creating executors. It handles the
+/// resolution of the Node.js interpreter for the agent-harbor executor.
+///
+/// # Arguments
+///
+/// * `engine` - The task executor engine to use.
+/// * `nodejs_interpreter` - The Node.js interpreter configuration (only used for agent-harbor).
+///
+/// # Returns
+///
+/// A boxed trait object implementing [`TaskExecutor`].
+///
+/// # Errors
+///
+/// Returns an error if the agent-harbor executor cannot be created (e.g.,
+/// Node.js interpreter not found).
+///
+/// # Example
+///
+/// ```rust,ignore
+/// use ah_core::task_executor::create_executor;
+/// use ah_domain_types::{TaskExecutorEngine, NodejsInterpreter};
+///
+/// // Create a native executor
+/// let native = create_executor(TaskExecutorEngine::Native, &NodejsInterpreter::Auto)?;
+///
+/// // Create an agent-harbor executor
+/// let orchestrated = create_executor(TaskExecutorEngine::AgentHarbor, &NodejsInterpreter::Auto)?;
+/// ```
+pub fn create_executor(
+    engine: TaskExecutorEngine,
+    nodejs_interpreter: &NodejsInterpreter,
+) -> ExecutorResult<Box<dyn TaskExecutor>> {
+    match engine {
+        TaskExecutorEngine::Native => {
+            debug!("Creating NativeExecutor");
+            Ok(Box::new(NativeExecutor::new()))
+        }
+        TaskExecutorEngine::AgentHarbor => {
+            debug!("Creating AgentHarborExecutor");
+            let executor = AgentHarborExecutor::new(nodejs_interpreter, None)?;
+            Ok(Box::new(executor))
+        }
+    }
+}
+
+/// Create an executor with custom options.
+///
+/// This is an extended version of [`create_executor`] that allows specifying
+/// additional options like server port.
+///
+/// # Arguments
+///
+/// * `engine` - The task executor engine to use.
+/// * `nodejs_interpreter` - The Node.js interpreter configuration.
+/// * `server_port` - Optional custom port for the REST server.
+///
+/// # Returns
+///
+/// A boxed trait object implementing [`TaskExecutor`].
+pub fn create_executor_with_options(
+    engine: TaskExecutorEngine,
+    nodejs_interpreter: &NodejsInterpreter,
+    server_port: Option<u16>,
+) -> ExecutorResult<Box<dyn TaskExecutor>> {
+    match engine {
+        TaskExecutorEngine::Native => {
+            debug!("Creating NativeExecutor (server_port ignored for native)");
+            Ok(Box::new(NativeExecutor::new()))
+        }
+        TaskExecutorEngine::AgentHarbor => {
+            debug!(
+                "Creating AgentHarborExecutor with server_port {:?}",
+                server_port
+            );
+            let executor = AgentHarborExecutor::new(nodejs_interpreter, server_port)?;
+            Ok(Box::new(executor))
+        }
+    }
+}
+
+// =============================================================================
+// Tests
+// =============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Test that NativeExecutor returns the correct type.
+    #[test]
+    fn test_native_executor_type() {
+        let executor = NativeExecutor::new();
+        assert_eq!(executor.executor_type(), TaskExecutorEngine::Native);
+        assert!(!executor.description().is_empty());
+    }
+
+    /// Test that AgentHarborExecutor returns the correct type.
+    /// Note: This test may fail if no Node.js interpreter is available.
+    #[test]
+    fn test_agent_harbor_executor_type() {
+        // Try to create an executor - this may fail if no interpreter is available
+        let result = AgentHarborExecutor::new(&NodejsInterpreter::Auto, None);
+
+        match result {
+            Ok(executor) => {
+                assert_eq!(executor.executor_type(), TaskExecutorEngine::AgentHarbor);
+                assert!(!executor.description().is_empty());
+            }
+            Err(TaskExecutorError::NodejsInterpreter(_)) => {
+                // Node.js interpreter not available, skip test
+            }
+            Err(e) => {
+                panic!("Unexpected error: {:?}", e);
+            }
+        }
+    }
+
+    /// Test creating a native executor via the factory function.
+    #[test]
+    fn test_create_executor_native() {
+        let result = create_executor(TaskExecutorEngine::Native, &NodejsInterpreter::Auto);
+        assert!(result.is_ok());
+
+        let executor = result.unwrap();
+        assert_eq!(executor.executor_type(), TaskExecutorEngine::Native);
+    }
+
+    /// Test creating an agent-harbor executor via the factory function.
+    #[test]
+    fn test_create_executor_agent_harbor() {
+        let result = create_executor(TaskExecutorEngine::AgentHarbor, &NodejsInterpreter::Auto);
+
+        match result {
+            Ok(executor) => {
+                assert_eq!(executor.executor_type(), TaskExecutorEngine::AgentHarbor);
+            }
+            Err(TaskExecutorError::NodejsInterpreter(_)) => {
+                // Node.js interpreter not available, skip test
+            }
+            Err(e) => {
+                panic!("Unexpected error: {:?}", e);
+            }
+        }
+    }
+
+    /// Test ExecutorConfigBuilder with required fields.
+    #[test]
+    fn test_executor_config_builder() {
+        let config = ExecutorConfig::builder()
+            .working_dir(PathBuf::from("/tmp/test"))
+            .task_prompt("Test prompt".to_string())
+            .agent(AgentSoftware::Claude)
+            .build();
+
+        assert!(config.is_ok());
+        let config = config.unwrap();
+        assert_eq!(config.working_dir, PathBuf::from("/tmp/test"));
+        assert_eq!(config.task_prompt, "Test prompt");
+        assert_eq!(config.agent, AgentSoftware::Claude);
+        assert!(!config.non_interactive);
+    }
+
+    /// Test ExecutorConfigBuilder fails without required fields.
+    #[test]
+    fn test_executor_config_builder_missing_fields() {
+        // Missing working_dir
+        let result = ExecutorConfig::builder()
+            .task_prompt("Test prompt".to_string())
+            .agent(AgentSoftware::Claude)
+            .build();
+        assert!(matches!(result, Err(TaskExecutorError::ConfigError(_))));
+
+        // Missing task_prompt
+        let result = ExecutorConfig::builder()
+            .working_dir(PathBuf::from("/tmp/test"))
+            .agent(AgentSoftware::Claude)
+            .build();
+        assert!(matches!(result, Err(TaskExecutorError::ConfigError(_))));
+
+        // Missing agent
+        let result = ExecutorConfig::builder()
+            .working_dir(PathBuf::from("/tmp/test"))
+            .task_prompt("Test prompt".to_string())
+            .build();
+        assert!(matches!(result, Err(TaskExecutorError::ConfigError(_))));
+    }
+
+    /// Test ExecutorConfigBuilder with all optional fields.
+    #[test]
+    fn test_executor_config_builder_all_fields() {
+        let config = ExecutorConfig::builder()
+            .working_dir(PathBuf::from("/tmp/test"))
+            .task_prompt("Test prompt".to_string())
+            .agent(AgentSoftware::Claude)
+            .model("claude-sonnet-4-20250514".to_string())
+            .session_id("test-session".to_string())
+            .non_interactive(true)
+            .server_port(8080)
+            .config_file(PathBuf::from("/etc/ah/config.toml"))
+            .mcp_config_path(PathBuf::from("/etc/ah/mcp.json"))
+            .env_var("FOO".to_string(), "bar".to_string())
+            .env_vars(vec![
+                ("BAZ".to_string(), "qux".to_string()),
+                ("QUUX".to_string(), "corge".to_string()),
+            ])
+            .build();
+
+        assert!(config.is_ok());
+        let config = config.unwrap();
+
+        assert_eq!(config.model, Some("claude-sonnet-4-20250514".to_string()));
+        assert_eq!(config.session_id, Some("test-session".to_string()));
+        assert!(config.non_interactive);
+        assert_eq!(config.server_port, Some(8080));
+        assert_eq!(
+            config.config_file,
+            Some(PathBuf::from("/etc/ah/config.toml"))
+        );
+        assert_eq!(
+            config.mcp_config_path,
+            Some(PathBuf::from("/etc/ah/mcp.json"))
+        );
+        assert_eq!(config.env_vars.len(), 3);
+    }
+
+    /// Test ExecutorOutput helper methods.
+    #[test]
+    fn test_executor_output() {
+        let success = ExecutorOutput::success();
+        assert!(success.is_success());
+        assert_eq!(success.exit_code, 0);
+
+        let failure = ExecutorOutput::with_exit_code(1);
+        assert!(!failure.is_success());
+        assert_eq!(failure.exit_code, 1);
+
+        let with_session = ExecutorOutput::success().with_session_id("test-123".to_string());
+        assert_eq!(with_session.session_id, Some("test-123".to_string()));
+
+        let with_message = ExecutorOutput::success().with_status_message("All done!".to_string());
+        assert_eq!(with_message.status_message, Some("All done!".to_string()));
+    }
+
+    /// Test NativeExecutor can be cloned.
+    #[test]
+    fn test_native_executor_clone() {
+        let executor = NativeExecutor::new();
+        let cloned = executor.clone();
+        assert_eq!(executor.executor_type(), cloned.executor_type());
+    }
+
+    /// Test AgentHarborExecutor accessors.
+    #[test]
+    fn test_agent_harbor_executor_accessors() {
+        let result = AgentHarborExecutor::new(&NodejsInterpreter::Auto, Some(8080));
+
+        match result {
+            Ok(executor) => {
+                assert_eq!(executor.server_port(), Some(8080));
+                assert!(!executor.nodejs_command().path.as_os_str().is_empty());
+            }
+            Err(TaskExecutorError::NodejsInterpreter(_)) => {
+                // Node.js interpreter not available, skip test
+            }
+            Err(e) => {
+                panic!("Unexpected error: {:?}", e);
+            }
+        }
+    }
+
+    /// Test create_executor_with_options.
+    #[test]
+    fn test_create_executor_with_options() {
+        // Native executor ignores server_port
+        let native = create_executor_with_options(
+            TaskExecutorEngine::Native,
+            &NodejsInterpreter::Auto,
+            Some(8080),
+        );
+        assert!(native.is_ok());
+
+        // Agent-harbor executor uses server_port
+        let result = create_executor_with_options(
+            TaskExecutorEngine::AgentHarbor,
+            &NodejsInterpreter::Auto,
+            Some(8080),
+        );
+
+        match result {
+            Ok(executor) => {
+                assert_eq!(executor.executor_type(), TaskExecutorEngine::AgentHarbor);
+            }
+            Err(TaskExecutorError::NodejsInterpreter(_)) => {
+                // Node.js interpreter not available, skip test
+            }
+            Err(e) => {
+                panic!("Unexpected error: {:?}", e);
+            }
+        }
+    }
+}

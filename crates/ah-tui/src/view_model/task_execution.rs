@@ -223,6 +223,37 @@ pub struct TaskExecutionInfoViewModel {
     pub working_copy_mode: Option<String>,
     /// Filesystem snapshot mode/provider description.
     pub fs_snapshot_mode: Option<String>,
+    /// Agent software being used (e.g., "claude", "codex", "cursor").
+    pub agent: Option<String>,
+    /// Model being used (e.g., "sonnet", "gpt-4").
+    pub model: Option<String>,
+}
+
+/// Type of user input for distinguishing between text and audio input.
+///
+/// This enum is used to generate the appropriate title for user input cards:
+/// - `Text`: Shows "YOU WROTE" or "{NAME} WROTE"
+/// - `Audio`: Shows "YOU SAID" or "{NAME} SAID"
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum InputType {
+    /// Text input (keyboard, paste, etc.)
+    #[default]
+    Text,
+    /// Audio/voice input (transcribed speech)
+    Audio,
+}
+
+impl InputType {
+    /// Get the verb for this input type.
+    ///
+    /// - Text: "WROTE"
+    /// - Audio: "SAID"
+    pub fn verb(&self) -> &'static str {
+        match self {
+            InputType::Text => "WROTE",
+            InputType::Audio => "SAID",
+        }
+    }
 }
 
 /// Activity entries for active task cards
@@ -248,10 +279,26 @@ pub enum AgentActivityRow {
         lines_removed: usize,
     },
     /// User (or collaborator) input
+    ///
+    /// Displays user input with appropriate title based on input type and author:
+    /// - Text input from current user: "YOU WROTE"
+    /// - Audio input from current user: "YOU SAID"
+    /// - Text input from collaborator: "{NAME} WROTE"
+    /// - Audio input from collaborator: "{NAME} SAID"
+    ///
+    /// When `confirmed` is false, a spinner is shown in the lower-right corner
+    /// to indicate optimistic UI state while awaiting server confirmation.
     UserInput {
+        /// The author of the input (e.g., "YOU" or collaborator name like "JOHN")
         author: String,
+        /// The content of the user input
         content: String,
+        /// Type of input (text or audio)
+        input_type: InputType,
+        /// Whether the input has been confirmed by the server.
+        /// When false, an optimistic spinner indicator is shown.
         confirmed: bool,
+        /// Timestamp when the input was created
         timestamp: std::time::Instant,
     },
     /// Tool usage with execution state
@@ -262,7 +309,209 @@ pub enum AgentActivityRow {
         completed: bool,           // true when ToolResult received
         status: ToolStatus,
         pipeline: Option<PipelineMeta>,
+        /// Time when the tool execution started (for elapsed time display).
+        /// Used by the hero card to show "00:45" format during execution.
+        start_time: std::time::Instant,
+        /// Time when the tool execution completed (for static timestamp display).
+        /// When Some, the card shows the completion time instead of elapsed duration.
+        end_time: Option<std::time::Instant>,
     },
+    /// Agent plan/todo list
+    Plan {
+        /// List of plan entries
+        entries: Vec<PlanEntryVM>,
+        /// Whether this is an update to an existing plan
+        is_update: bool,
+        /// Timestamp when the plan was created/updated
+        timestamp: Option<std::time::SystemTime>,
+    },
+}
+
+/// A single entry in an agent's plan/todo list.
+///
+/// This is the view model representation of a plan entry, containing the
+/// content, status, and priority information needed for rendering.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlanEntryVM {
+    /// The content/description of the plan item
+    pub content: String,
+    /// Current status of the item
+    pub status: PlanStatusVM,
+    /// Priority level of the item
+    pub priority: PriorityVM,
+}
+
+/// Status of a plan entry for the view model.
+///
+/// Maps to the domain PlanEntryStatus with clear TUI-specific semantics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlanStatusVM {
+    /// Task not yet started
+    Pending,
+    /// Task currently being worked on
+    InProgress,
+    /// Task finished successfully
+    Completed,
+}
+
+impl PlanStatusVM {
+    /// Get the status icon for this plan entry status.
+    ///
+    /// - Pending: ○ (open circle)
+    /// - InProgress: ● (filled circle)
+    /// - Completed: ✓ (checkmark)
+    pub fn icon(&self) -> &'static str {
+        match self {
+            PlanStatusVM::Pending => "○",
+            PlanStatusVM::InProgress => "●",
+            PlanStatusVM::Completed => "✓",
+        }
+    }
+}
+
+/// Priority level for plan entries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PriorityVM {
+    High,
+    #[default]
+    Medium,
+    Low,
+}
+
+/// Command execution state for detailed status tracking.
+///
+/// This enum provides finer-grained status information than the simple
+/// success/failure model, allowing the UI to distinguish between different
+/// termination conditions (normal exit, signal, still running).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommandState {
+    /// Command is currently executing
+    Running,
+    /// Command completed successfully (exit code 0)
+    Succeeded,
+    /// Command failed with a non-zero exit code
+    Failed(i32),
+    /// Command was killed by a signal (e.g., SIGTERM, SIGKILL)
+    Killed(i32),
+}
+
+impl CommandState {
+    /// Create a CommandState from exit code and signal.
+    pub fn from_exit(exit_code: Option<i32>, signal: Option<i32>) -> Self {
+        match (exit_code, signal) {
+            (Some(0), _) => CommandState::Succeeded,
+            (Some(code), _) => CommandState::Failed(code),
+            (None, Some(sig)) => CommandState::Killed(sig),
+            (None, None) => CommandState::Failed(-1), // Unknown failure
+        }
+    }
+
+    /// Returns true if the command completed successfully.
+    pub fn is_success(&self) -> bool {
+        matches!(self, CommandState::Succeeded)
+    }
+
+    /// Returns true if the command is still running.
+    pub fn is_running(&self) -> bool {
+        matches!(self, CommandState::Running)
+    }
+}
+
+/// Output metrics for tracking command output volume.
+///
+/// These metrics are accumulated from CommandChunk events and provide
+/// visibility into how much data a command produced (for display and
+/// context budget estimation).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct OutputMetrics {
+    /// Bytes written to stdout
+    pub stdout_bytes: u64,
+    /// Bytes written to stderr
+    pub stderr_bytes: u64,
+    /// Total line count (approximate, based on newlines seen)
+    pub lines_count: u64,
+}
+
+impl OutputMetrics {
+    /// Create new empty metrics
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Update metrics from a chunk of output data.
+    pub fn accumulate(&mut self, data: &[u8], is_stderr: bool) {
+        let bytes = data.len() as u64;
+        if is_stderr {
+            self.stderr_bytes += bytes;
+        } else {
+            self.stdout_bytes += bytes;
+        }
+        // Count newlines for approximate line count
+        self.lines_count += data.iter().filter(|&&b| b == b'\n').count() as u64;
+    }
+
+    /// Total bytes (stdout + stderr)
+    pub fn total_bytes(&self) -> u64 {
+        self.stdout_bytes + self.stderr_bytes
+    }
+
+    /// Format total bytes as human-readable string (e.g., "12K", "1.5M")
+    pub fn format_size(&self) -> String {
+        format_bytes(self.total_bytes())
+    }
+}
+
+/// Format bytes as human-readable string (e.g., "213B", "12K", "1.5M")
+pub fn format_bytes(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{}B", bytes)
+    } else if bytes < 1024 * 1024 {
+        let kb = bytes as f64 / 1024.0;
+        if kb < 10.0 {
+            format!("{:.1}K", kb)
+        } else {
+            format!("{}K", kb as u64)
+        }
+    } else if bytes < 1024 * 1024 * 1024 {
+        let mb = bytes as f64 / (1024.0 * 1024.0);
+        if mb < 10.0 {
+            format!("{:.1}M", mb)
+        } else {
+            format!("{}M", mb as u64)
+        }
+    } else {
+        let gb = bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+        format!("{:.1}G", gb)
+    }
+}
+
+/// Format a duration as "MM:SS" elapsed time format.
+///
+/// This format is used for hero card time indicators during execution:
+/// - "00:45" for 45 seconds
+/// - "02:30" for 2 minutes 30 seconds
+/// - "99:59" max display (clamped at 99 minutes)
+///
+/// # Arguments
+///
+/// * `duration` - The duration to format
+///
+/// # Returns
+///
+/// A string in "MM:SS" format.
+pub fn format_elapsed_time(duration: std::time::Duration) -> String {
+    let total_secs = duration.as_secs();
+    let mins = (total_secs / 60).min(99);
+    let secs = total_secs % 60;
+    format!("{:02}:{:02}", mins, secs)
+}
+
+/// Compute elapsed time from start_time to now.
+///
+/// This is a helper for the view layer to compute the current elapsed duration
+/// for display in hero cards.
+pub fn compute_elapsed(start_time: std::time::Instant) -> std::time::Duration {
+    start_time.elapsed()
 }
 
 /// Per-command metadata for pipeline-aware tool rendering.
@@ -279,6 +528,39 @@ impl PipelineMeta {
     pub fn output_for(&self, idx: usize) -> Option<&str> {
         self.segments.get(idx).and_then(|s| s.output_size.as_deref())
     }
+
+    /// Create PipelineMeta from SandboxCommandCompleted pipeline_status.
+    pub fn from_pipeline_status(statuses: &[ah_core::task_manager::PipelineSegmentStatus]) -> Self {
+        let segments = statuses
+            .iter()
+            .enumerate()
+            .map(|(idx, seg)| {
+                // A segment is skipped if a previous segment failed
+                let prev_failed = statuses.iter().take(idx).any(|prev| prev.exit_code != Some(0));
+
+                let status = if prev_failed && seg.exit_code.is_none() {
+                    Some(PipelineStatus::Skipped)
+                } else {
+                    match seg.exit_code {
+                        Some(0) => Some(PipelineStatus::Success),
+                        Some(_) => Some(PipelineStatus::Failed),
+                        None => None, // Still running or skipped
+                    }
+                };
+
+                PipelineSegment {
+                    command: seg.command.clone(),
+                    exit_code: seg.exit_code.map(|c| c as i32),
+                    output_bytes: seg.output_bytes as u64,
+                    output_size: Some(format_bytes(seg.output_bytes as u64)),
+                    status,
+                    is_skipped: prev_failed && seg.exit_code.is_none(),
+                }
+            })
+            .collect();
+
+        Self { segments }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -290,15 +572,41 @@ pub enum PipelineStatus {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct PipelineSegment {
-    pub status: Option<PipelineStatus>,
+    /// The command text for this segment (e.g., "grep pattern")
+    pub command: String,
+    /// Exit code of this segment (None if still running or skipped)
+    pub exit_code: Option<i32>,
+    /// Output bytes from this segment
+    pub output_bytes: u64,
+    /// Formatted output size (e.g., "12K")
     pub output_size: Option<String>,
+    /// Pipeline status derived from exit code
+    pub status: Option<PipelineStatus>,
+    /// True if this segment was skipped due to prior failure
+    pub is_skipped: bool,
 }
 
 impl PipelineSegment {
     pub fn new(status: Option<PipelineStatus>, output_size: Option<String>) -> Self {
         Self {
-            status,
+            command: String::new(),
+            exit_code: None,
+            output_bytes: 0,
             output_size,
+            status,
+            is_skipped: false,
+        }
+    }
+
+    /// Create a segment from a command string with no status yet.
+    pub fn from_command(command: String) -> Self {
+        Self {
+            command,
+            exit_code: None,
+            output_bytes: 0,
+            output_size: None,
+            status: None,
+            is_skipped: false,
         }
     }
 }
@@ -366,6 +674,11 @@ pub struct TaskExecutionViewModel {
     /// rate-limit duplicate/flood events from the same tool to at most ~10/sec.
     /// Events from different tools are never rate-limited against each other.
     pub last_tool_use_event: Option<(String, std::time::Instant)>,
+    /// Token usage tracking for this task's session.
+    ///
+    /// Accumulates input/output tokens from TurnComplete events to display
+    /// context usage percentage in the footer.
+    pub token_usage: crate::view_model::token_usage::TokenUsageVM,
 }
 
 impl TaskExecutionViewModel {
@@ -627,6 +940,31 @@ impl TaskExecutionViewModel {
             )
         {
             self.apply_status_update(TaskState::Running);
+        }
+
+        // Handle TurnComplete events to accumulate token usage
+        if let SessionEvent::TurnComplete {
+            input_tokens,
+            output_tokens,
+            ..
+        } = &event
+        {
+            debug!(
+                "Accumulating token usage for task {}: input={}, output={}",
+                self.id, input_tokens, output_tokens
+            );
+            self.token_usage.handle_turn_complete(*input_tokens, *output_tokens);
+            self.needs_redraw = true;
+        }
+
+        // Handle workspace preparation event to store working directory
+        if let SessionEvent::WorkspacePrepared { working_dir, .. } = &event {
+            debug!(
+                "Updating working directory for task {}: {:?}",
+                self.id, working_dir
+            );
+            self.task.working_dir = Some(working_dir.clone());
+            self.needs_redraw = true;
         }
 
         // Track recent output for display on completed cards.
@@ -1237,6 +1575,8 @@ pub fn process_activity_event(
                 completed: false,
                 status: *status,
                 pipeline: None,
+                start_time: std::time::Instant::now(),
+                end_time: None,
             };
             activity_entries.push(activity_entry);
             modified = true;
@@ -1297,12 +1637,15 @@ pub fn process_activity_event(
                 ref mut completed,
                 ref mut last_line,
                 ref mut status,
+                ref mut end_time,
                 ..
             }) = activity_entries.iter_mut().rev().find(|entry| {
                 matches!(entry, AgentActivityRow::ToolUse { tool_execution_id: exec_id, .. } if exec_id == tool_execution_id)
             }) {
                 *completed = true;
                 *status = *result_status;
+                // Record completion time for static timestamp display
+                *end_time = Some(std::time::Instant::now());
                 // Set last_line to first line of final output if not already set
                 if last_line.is_none() {
                     *last_line = Some(
@@ -1374,6 +1717,7 @@ pub fn process_activity_event(
                 let activity_entry = AgentActivityRow::UserInput {
                     author: author.clone(),
                     content: content.clone(),
+                    input_type: InputType::default(), // Default to Text; audio detection TODO
                     confirmed: true,
                     timestamp: std::time::Instant::now(),
                 };
@@ -1394,6 +1738,8 @@ pub fn process_activity_event(
                 completed: false,
                 status: ah_domain_types::ToolStatus::Started,
                 pipeline: None,
+                start_time: std::time::Instant::now(),
+                end_time: None,
             };
             activity_entries.push(activity_entry);
             modified = true;
@@ -1401,13 +1747,17 @@ pub fn process_activity_event(
         SessionEvent::SandboxCommandCompleted {
             execution_id,
             exit_code,
+            pipeline_status,
             ..
         } => {
             // Update existing sandbox command entry to mark as completed
+            // and populate pipeline metadata if available
             if let Some(AgentActivityRow::ToolUse {
                 ref mut completed,
                 ref mut status,
                 ref mut last_line,
+                ref mut pipeline,
+                ref mut end_time,
                 ..
             }) = activity_entries.iter_mut().rev().find(|entry| {
                 matches!(entry, AgentActivityRow::ToolUse { tool_execution_id: exec_id, .. } if exec_id == execution_id)
@@ -1418,9 +1768,18 @@ pub fn process_activity_event(
                 } else {
                     ah_domain_types::ToolStatus::Failed
                 };
+                // Record completion time for static timestamp display
+                *end_time = Some(std::time::Instant::now());
                 if last_line.is_none() {
                     *last_line = Some(format!("exit code: {:?}", exit_code));
                 }
+
+                // Populate pipeline metadata from pipeline_status if available
+                // This enables per-segment coloring in the RAN card (green=success, red=failure, gray=skipped)
+                if let Some(statuses) = pipeline_status {
+                    *pipeline = Some(PipelineMeta::from_pipeline_status(statuses));
+                }
+
                 modified = true;
             }
         }
@@ -1431,6 +1790,10 @@ pub fn process_activity_event(
         SessionEvent::RawAcpMessage { .. } => {
             // Raw ACP messages are infrastructure events not displayed in the activity log
             // They are used for passthrough in access point mode
+        }
+        SessionEvent::WorkspacePrepared { .. } => {
+            // WorkspacePrepared is an internal event for tracking working directory
+            // It doesn't need to be shown in the activity log
         }
         SessionEvent::CommandStart {
             execution_id,
@@ -1453,6 +1816,8 @@ pub fn process_activity_event(
                 completed: false,
                 status: ah_domain_types::ToolStatus::Started,
                 pipeline: None,
+                start_time: std::time::Instant::now(),
+                end_time: None,
             };
             activity_entries.push(activity_entry);
             modified = true;
@@ -1489,11 +1854,14 @@ pub fn process_activity_event(
                 ref mut completed,
                 ref mut status,
                 ref mut last_line,
+                ref mut end_time,
                 ..
             }) = activity_entries.iter_mut().rev().find(|entry| {
                 matches!(entry, AgentActivityRow::ToolUse { tool_execution_id: exec_id, .. } if exec_id == execution_id)
             }) {
                 *completed = true;
+                // Record completion time for static timestamp display
+                *end_time = Some(std::time::Instant::now());
                 *status = match (exit_code, signal) {
                     (Some(0), _) => ah_domain_types::ToolStatus::Completed,
                     (_, Some(sig)) => {
@@ -1512,6 +1880,72 @@ pub fn process_activity_event(
                 };
                 modified = true;
             }
+        }
+        SessionEvent::FileWrite { .. } => {
+            // FileWrite events are tracked for monitoring but don't produce activity rows
+            // They could be accumulated into a file operations summary in the future
+        }
+        SessionEvent::AgentMessage {
+            content,
+            is_thinking,
+            ..
+        } => {
+            // Agent messages from PTY stream processing are displayed as thoughts
+            // Both thinking and user-facing messages appear in the activity log
+            let formatted = if *is_thinking {
+                format!("[thinking] {}", content)
+            } else {
+                content.clone()
+            };
+            let activity_entry = AgentActivityRow::AgentThought { thought: formatted };
+            activity_entries.push(activity_entry);
+            modified = true;
+        }
+        SessionEvent::Plan {
+            entries,
+            is_update,
+            ts,
+        } => {
+            // Convert domain PlanEntry to view model PlanEntryVM
+            let vm_entries: Vec<PlanEntryVM> = entries
+                .iter()
+                .map(|entry| {
+                    let status = match entry.status {
+                        ah_core::task_manager::PlanEntryStatus::Pending => PlanStatusVM::Pending,
+                        ah_core::task_manager::PlanEntryStatus::InProgress => {
+                            PlanStatusVM::InProgress
+                        }
+                        ah_core::task_manager::PlanEntryStatus::Completed => {
+                            PlanStatusVM::Completed
+                        }
+                    };
+                    // Priority is u32 where 1 = highest, so map accordingly
+                    // 1 = High, 2 = Medium, 3+ = Low, None = Medium
+                    let priority = match entry.priority {
+                        Some(1) => PriorityVM::High,
+                        Some(2) => PriorityVM::Medium,
+                        None => PriorityVM::Medium,
+                        _ => PriorityVM::Low,
+                    };
+                    PlanEntryVM {
+                        content: entry.content.clone(),
+                        status,
+                        priority,
+                    }
+                })
+                .collect();
+
+            let activity_entry = AgentActivityRow::Plan {
+                entries: vm_entries,
+                is_update: *is_update,
+                timestamp: Some(std::time::SystemTime::from(*ts)),
+            };
+            activity_entries.push(activity_entry);
+            modified = true;
+        }
+        // Turn complete events don't produce activity rows
+        SessionEvent::TurnComplete { .. } => {
+            // These events could be displayed as status indicators in the future
         }
     };
 
@@ -1746,6 +2180,7 @@ mod tests {
             timestamp: "2026-01-01T00:00:00Z".to_string(),
             activity: vec![],
             delivery_status: vec![],
+            working_dir: None,
         };
 
         let mut arena =
@@ -1786,6 +2221,7 @@ mod tests {
             estimated_output_tokens: 0,
             collapsed_winner_session_id: None,
             last_tool_use_event: None,
+            token_usage: Default::default(),
         }
     }
 
@@ -2561,6 +2997,7 @@ mod tests {
             timestamp: "00:00".to_string(),
             activity: vec![],
             delivery_status: vec![],
+            working_dir: None,
         };
         let metadata = TaskMetadataViewModel {
             repository: task.repository.clone(),
@@ -2595,6 +3032,7 @@ mod tests {
             estimated_output_tokens: 0,
             collapsed_winner_session_id: None,
             last_tool_use_event: None,
+            token_usage: Default::default(),
         }
     }
 

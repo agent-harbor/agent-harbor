@@ -13,6 +13,13 @@ async fn main() -> Result<()> {
     let matches = command.clone().get_matches();
     let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
 
+    // Shell completions are self-contained: generate output and exit immediately
+    // without loading configuration, setting up logging, or any other subsystem.
+    if let Commands::Completions(ref args) = cli.command {
+        ah_cli::completions::run(args);
+        return Ok(());
+    }
+
     // Load configuration from all sources (system, user, repo, repo-user, env, CLI)
     // Convert CLI arguments to JSON overrides following TOML naming conventions
     let cli_overrides = cli.to_json_overrides();
@@ -32,20 +39,26 @@ async fn main() -> Result<()> {
                 | AgentCommands::Start(_)
                 | AgentCommands::Replay(_)
                 | AgentCommands::BranchPoints(_)
+                | AgentCommands::Workspace(_)
         ),
         _ => false,
     };
 
     // Determine if we should force log-to-file (ACP access point needs clean stdout)
-    let is_access_point = matches!(
+    let mut is_access_point = matches!(
         cli.command,
         Commands::Acp(ref args)
             if args.daemon_child
                 || matches!(args.daemonize, ah_cli::acp::DaemonizeMode::Auto | ah_cli::acp::DaemonizeMode::Never)
-    ) || matches!(
-        cli.command,
-        Commands::Agent { ref subcommand } if matches!(subcommand.as_ref(), AgentCommands::AccessPoint(_))
     );
+    #[cfg(unix)]
+    {
+        is_access_point = is_access_point
+            || matches!(
+                cli.command,
+                Commands::Agent { ref subcommand } if matches!(subcommand.as_ref(), AgentCommands::AccessPoint(_))
+            );
+    }
 
     // Set up centralized logging using the merged configuration, with ACP override for log file.
     let default_level = if cfg!(debug_assertions) {
@@ -61,7 +74,7 @@ async fn main() -> Result<()> {
     logging_args.init_with_default_level("agent-harbor", should_log_to_file, default_level)?;
 
     // Helper function to get TUI dependencies for record/replay commands
-    fn get_record_tui_dependencies(
+    async fn get_record_tui_dependencies(
         cli: &Cli,
         config: &ah_cli::config::Config,
         headless: bool,
@@ -75,6 +88,7 @@ async fn main() -> Result<()> {
                 cli.experimental_features.clone(),
                 config.tui().clone(),
             )
+            .await
         } else {
             // Full viewer mode uses normal dependency wiring (multiplexer, task manager, etc.)
             TuiArgs::get_tui_dependencies(
@@ -87,6 +101,7 @@ async fn main() -> Result<()> {
                 cli.experimental_features.clone(),
                 config.tui().clone(),
             )
+            .await
         }
     }
 
@@ -105,9 +120,11 @@ async fn main() -> Result<()> {
             AgentCommands::Fs {
                 subcommand: ref cmd,
             } => cmd.clone().run().await,
+            AgentCommands::Workspace(ref args) => args.clone().run().await,
             AgentCommands::Sandbox(ref args) => {
                 args.clone().run(cli.fs_snapshots, config_result.config.sandbox()).await
             }
+            #[cfg(unix)]
             AgentCommands::AccessPoint(ref args) => args.clone().run().await,
             AgentCommands::Start(ref args) => {
                 let mut args = args.clone();
@@ -130,7 +147,8 @@ async fn main() -> Result<()> {
                 args.run().await
             }
             AgentCommands::Record(args) => {
-                let deps = get_record_tui_dependencies(&cli, &config_result.config, args.headless)?;
+                let deps =
+                    get_record_tui_dependencies(&cli, &config_result.config, args.headless).await?;
                 ah_tui::record::execute(deps, args.clone()).await
             }
             AgentCommands::Replay(args) => ah_tui::replay::execute(args.clone()).await,
@@ -138,19 +156,27 @@ async fn main() -> Result<()> {
                 ah_tui::record::execute_branch_points(args.clone()).await
             }
             AgentCommands::FollowCloudTask(args) => args.clone().run().await,
-            AgentCommands::AskExpert(args) => args.clone().run().await,
+            AgentCommands::AskExpert(args) => {
+                args.clone().run(config_result.config.research.as_ref()).await
+            }
             AgentCommands::Audit(args) => ah_cli::agent::audit::execute(args.clone()).await,
         },
         Commands::ShowSandboxExecution(args) => args.run().await,
         Commands::Tui(args) => {
             args.run(
+                cli.repo.clone(),
                 cli.fs_snapshots,
                 cli.experimental_features.clone(),
                 &config_result.config,
             )
             .await
         }
-        Commands::Health(args) => args.run().await,
+        Commands::Health(args) => args.run(cli.fs_snapshots).await,
         Commands::Credentials(args) => args.run(&config_result).await,
+        Commands::Webui(args) => args.run().await,
+        // Handled via early return above; this arm is unreachable but required
+        // for exhaustiveness.
+        Commands::Completions(_) => unreachable!("completions handled before config loading"),
+        Commands::Repo(args) => args.run(cli.config.as_deref()).await,
     }
 }

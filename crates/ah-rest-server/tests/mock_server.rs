@@ -313,6 +313,7 @@ fn sample_task_request(prompt: &str) -> CreateTaskRequest {
         agents: vec![sample_agent_choice()],
         delivery: None,
         output: ah_rest_api_contract::OutputConfig::default(),
+        task_executor: None, // Uses default (native for API)
         labels: HashMap::new(),
         webhooks: Vec::new(),
     }

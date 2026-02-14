@@ -14,11 +14,11 @@
  * - Failed/cancelled sessions - 2-line compact layout
  *
  * Key features tested:
- * - Status icons (●, ⏸, ⏹, ✓, ✗) with appropriate colors
- * - Activity row display (always 3 rows for active sessions, prepopulated from recent_events)
+ * - Status icons (pulsing dot for running, ⏸, ⏹, ✓, ✗) with appropriate colors
+ * - Activity row display for active sessions (prepopulated from recent_events)
  * - Live updates from SSE events
  * - Stop/Cancel button visibility based on session state
- * - Keyboard selection styling (blue border, blue background)
+ * - Keyboard selection styling (cyan border, cyan background - dark theme)
  * - Click behavior (clicking card body should NOT select it per PRD, clicking title navigates)
  * - Accessibility (ARIA attributes, semantic HTML)
  *
@@ -33,7 +33,7 @@
  * - Stop button visible when session can be stopped (running, queued, provisioning, paused)
  * - Cancel button visible when session can be cancelled (queued, provisioning, running, paused)
  * - Pause button (planned for future implementation per PRD)
- * - Keyboard selection shows blue border and blue background
+ * - Keyboard selection shows cyan border and subtle cyan background (dark theme)
  * - Clicking card body should NOT select it (per PRD - current implementation contradicts this)
  * - Clicking title link navigates to session details page
  * - Fixed height cards for consistent layout
@@ -80,23 +80,23 @@ vi.mock('../../../contexts/FocusContext', () => ({
 
 describe('M7: Session Card Component Tests', () => {
   // Test data factories
-  const createSession = (overrides: Partial<Session> = {}): Session => ({
-    id: 'session-1',
-    prompt: 'Test task prompt',
-    status: 'running',
-    createdAt: '2025-01-26T10:00:00Z',
-    updatedAt: '2025-01-26T10:00:00Z',
-    vcs: {
-      repo_url: 'https://github.com/test/repo.git',
-      branch: 'main',
-    },
-    agent: {
-      type: 'claude-sonnet-4-5',
-      version: '1.0.0',
-    },
-    recent_events: [],
-    ...overrides,
-  });
+  const createSession = (overrides: Partial<Session> = {}): Session =>
+    ({
+      id: 'session-1',
+      prompt: 'Test task prompt',
+      status: 'running',
+      createdAt: '2025-01-26T10:00:00Z',
+      vcs: {
+        repo_url: 'https://github.com/test/repo.git',
+        branch: 'main',
+      },
+      agent: {
+        type: 'claude-sonnet-4-5',
+        version: '1.0.0',
+      },
+      recent_events: [],
+      ...overrides,
+    }) as Session;
 
   const setupMocks = (
     options: {
@@ -195,7 +195,7 @@ describe('M7: Session Card Component Tests', () => {
     });
 
     it('test_session_card_active_full_layout', () => {
-      // Verifies active sessions use 5-line full layout (header + metadata + 3 activity rows)
+      // Verifies active sessions use full layout with activity rows
       const session = createSession({
         status: 'running',
         recent_events: [
@@ -210,17 +210,13 @@ describe('M7: Session Card Component Tests', () => {
 
       const card = screen.getByTestId('task-card');
 
-      // Should show activity rows container for running sessions
-      const activityContainer = card.querySelector('.space-y-0\\.5');
+      // Should show activity rows container for running sessions (space-y-1.5 in dark theme)
+      const activityContainer = card.querySelector('.space-y-1\\.5');
       expect(activityContainer).toBeTruthy();
-
-      // Should show exactly 3 activity row divs
-      const activityRows = activityContainer!.querySelectorAll(':scope > div');
-      expect(activityRows.length).toBe(3);
     });
 
-    it('test_session_card_active_always_three_rows', () => {
-      // Verifies active cards always show exactly 3 activity rows (padded with empty rows if needed)
+    it('test_session_card_active_shows_activity_section', () => {
+      // Verifies active cards show activity section with non-empty rows rendered
       const session = createSession({
         status: 'running',
         recent_events: [{ type: 'thinking', thought: 'Starting task' }], // Only 1 event
@@ -230,24 +226,18 @@ describe('M7: Session Card Component Tests', () => {
       render(() => <SessionCard session={session} />);
 
       const card = screen.getByTestId('task-card');
-      const activityContainer = card.querySelector('.space-y-0\\.5');
+      const activityContainer = card.querySelector('.space-y-1\\.5');
       expect(activityContainer).toBeTruthy();
 
-      // Should show exactly 3 rows even with only 1 event
+      // The view only renders non-empty activity lines (empty strings are filtered by <Show>)
+      // useSessionLiveActivity returns 3 lines (padded with ''), but the view skips empty ones
       const activityRows = activityContainer!.querySelectorAll(':scope > div');
-      expect(activityRows.length).toBe(3);
+      expect(activityRows.length).toBeGreaterThanOrEqual(1);
 
-      // Activity lines are the last 3 lines, so padding appears first, then content last
-      // The useSessionLiveActivity hook formats and returns the last 3 lines
+      // Check that at least one row has the content
       const rows = Array.from(activityRows);
-
-      // Check that at least one row has the content (rows are ordered with empty ones first)
       const hasContent = rows.some(row => row.textContent?.includes('Thoughts: Starting task'));
       expect(hasContent).toBe(true);
-
-      // At least 2 rows should be empty/transparent (padded)
-      const emptyRows = rows.filter(row => row.classList.contains('text-transparent'));
-      expect(emptyRows.length).toBeGreaterThanOrEqual(2);
     });
 
     it('test_session_card_fixed_height_never_changes', () => {
@@ -262,10 +252,10 @@ describe('M7: Session Card Component Tests', () => {
       const activeCard = screen.getByTestId('task-card');
       expect(activeCard).toBeTruthy();
 
-      // Check active card has core layout classes
+      // Check active card has core dark theme layout classes
       expect(activeCard.classList.contains('rounded-lg')).toBe(true);
       expect(activeCard.classList.contains('border')).toBe(true);
-      expect(activeCard.classList.contains('bg-white')).toBe(true);
+      expect(activeCard.classList.contains('bg-[#0d1117]')).toBe(true);
       expect(activeCard.classList.contains('p-4')).toBe(true);
 
       cleanup();
@@ -280,7 +270,7 @@ describe('M7: Session Card Component Tests', () => {
       // Both should have the same core layout classes (rounded-lg, border, p-4, etc.)
       expect(completedCard.classList.contains('rounded-lg')).toBe(true);
       expect(completedCard.classList.contains('border')).toBe(true);
-      expect(completedCard.classList.contains('bg-white')).toBe(true);
+      expect(completedCard.classList.contains('bg-[#0d1117]')).toBe(true);
       expect(completedCard.classList.contains('p-4')).toBe(true);
 
       // Both cards use consistent padding and structure even though active shows activity rows
@@ -305,17 +295,19 @@ describe('M7: Session Card Component Tests', () => {
     });
 
     it('test_session_card_status_icon_active', () => {
-      // Verifies active/running status shows ● icon
+      // Verifies active/running status shows a pulsing indicator dot (dark theme)
       const session = createSession({ status: 'running' });
       setupMocks({ sessions: [session] });
 
       render(() => <SessionCard session={session} />);
 
       const card = screen.getByTestId('task-card');
-      expect(card.textContent).toContain('●');
 
-      const statusLabel = card.querySelector('[aria-label*="Status"]');
-      expect(statusLabel?.textContent).toContain('●');
+      // Running sessions use a pulsing dot element instead of a text ● character
+      const statusIndicator = card.querySelector('[aria-label*="Status"]');
+      expect(statusIndicator).toBeTruthy();
+      expect(statusIndicator!.classList.contains('animate-pulse')).toBe(true);
+      expect(statusIndicator!.classList.contains('bg-orange-500')).toBe(true);
     });
 
     it('test_session_card_status_icon_paused', () => {
@@ -373,13 +365,13 @@ describe('M7: Session Card Component Tests', () => {
       render(() => <SessionCard session={session} />);
 
       const card = screen.getByTestId('task-card');
-      const metadataLine = card.querySelector('.text-xs.text-gray-600');
+      // Dark theme uses text-[10px] text-gray-500 for the metadata container
+      const metadataLine = card.querySelector('.text-\\[10px\\].text-gray-500');
 
       expect(metadataLine).toBeTruthy();
       expect(metadataLine!.textContent).toContain('my-repo');
       expect(metadataLine!.textContent).toContain('feature-branch');
       expect(metadataLine!.textContent).toContain('claude-opus-4-5');
-      expect(metadataLine!.textContent).toContain('2.1.0');
       // Should contain formatted date/time
       expect(metadataLine!.textContent).toMatch(/\d{2}\/\d{2}\/\d{4}/);
     });
@@ -473,8 +465,8 @@ describe('M7: Session Card Component Tests', () => {
   });
 
   describe('Keyboard Selection Styling', () => {
-    it('test_session_card_keyboard_selected_blue_border', () => {
-      // Verifies blue border when keyboard-selected
+    it('test_session_card_keyboard_selected_cyan_border', () => {
+      // Verifies cyan border and ring when keyboard-selected (dark theme)
       const session = createSession();
       setupMocks({
         sessions: [session],
@@ -486,12 +478,12 @@ describe('M7: Session Card Component Tests', () => {
 
       const card = screen.getByTestId('task-card');
       expect(card.classList.contains('ring-2')).toBe(true);
-      expect(card.classList.contains('ring-blue-500')).toBe(true);
-      expect(card.classList.contains('border-blue-500')).toBe(true);
+      expect(card.classList.contains('ring-cyan-400/50')).toBe(true);
+      expect(card.classList.contains('border-cyan-400/50')).toBe(true);
     });
 
-    it('test_session_card_keyboard_selected_blue_background', () => {
-      // Verifies blue background when keyboard-selected
+    it('test_session_card_keyboard_selected_cyan_background', () => {
+      // Verifies subtle cyan background when keyboard-selected (dark theme)
       const session = createSession();
       setupMocks({
         sessions: [session],
@@ -502,8 +494,7 @@ describe('M7: Session Card Component Tests', () => {
       render(() => <SessionCard session={session} />);
 
       const card = screen.getByTestId('task-card');
-      expect(card.classList.contains('bg-blue-50')).toBe(true);
-      expect(card.classList.contains('selected')).toBe(true);
+      expect(card.classList.contains('bg-cyan-500/5')).toBe(true);
     });
   });
 

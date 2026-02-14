@@ -186,6 +186,19 @@ pub struct SandboxRunArgs {
     #[allow(unused)]
     pub agentfs_socket: Option<PathBuf>,
 
+    /// Disable the supervisor-mediated escape hatch (M22).
+    ///
+    /// By default, sandboxed processes can request to escape the sandbox
+    /// via the supervisor protocol (subject to authentication). This flag
+    /// explicitly disables that capability for the session, ensuring no
+    /// escape is possible even through the supervisor.
+    ///
+    /// This is useful for CI environments or automated pipelines where
+    /// no interactive escalation should be allowed.
+    #[arg(long = "no-escape")]
+    #[serde(skip)]
+    pub no_escape: bool,
+
     /// Reuse an existing AgentFS branch instead of creating a new one.
     /// This allows files to persist across sandbox invocations.
     /// The branch ID can be obtained from `ah agent fs branch create`.
@@ -294,6 +307,11 @@ impl SubcommandOverrides for SandboxRunArgs {
             );
         }
 
+        // --no-escape explicitly disables the escape hatch for this session
+        if self.no_escape {
+            map.insert("allow-escape".to_string(), serde_json::Value::Bool(false));
+        }
+
         if let Some(tmpfs_size) = &self.tmpfs_size {
             map.insert(
                 "tmpfs-size".to_string(),
@@ -397,6 +415,11 @@ impl SandboxRunArgs {
             if let Ok(val) = parse_bool_flag(debug) {
                 effective.debug = Some(val);
             }
+        }
+
+        // --no-escape explicitly disables the escape hatch for this session (M22)
+        if self.no_escape {
+            effective.allow_escape = Some(false);
         }
 
         if let Some(policy) = self.mmap_exec_policy {
@@ -604,15 +627,17 @@ impl SandboxRunArgs {
         let result: Result<()> = {
             let exec_dir = prepared_workspace.exec_path.clone();
 
-            // F18: Bind-mount approach for AgentFS isolation.
-            // When using AgentFS, the FUSE mount (exec_dir) is bind-mounted to the
-            // original working directory (workspace_path) inside the sandbox's private
-            // mount namespace. This provides the same isolation guarantees as ZFS/Btrfs/Git.
+            // F18: Bind-mount approach for filesystem isolation.
+            // For all snapshot providers (AgentFS, ZFS, Btrfs, Git), when the snapshot
+            // mount (exec_dir) is different from the original workspace (workspace_path),
+            // we bind-mount the snapshot to the original workspace path inside the sandbox's
+            // private mount namespace. This ensures path consistency - users see their original
+            // project paths, not temporary mount points like /tmp/ah_zfs_mount_*.
             //
             // The key insight: if workspace_path != exec_dir, the working directory is
-            // outside the FUSE mount, and we need to bind-mount the overlay view.
-            let (sandbox_working_dir, agentfs_overlay_config) =
-                if provider_kind == SnapshotProviderKind::AgentFs && workspace_path != exec_dir {
+            // outside the snapshot mount, and we need to bind-mount the snapshot view.
+            let (sandbox_working_dir, agentfs_overlay_config) = if workspace_path != exec_dir {
+                if provider_kind == SnapshotProviderKind::AgentFs {
                     tracing::info!(
                         target: "ah::sandbox::agentfs",
                         fuse_mount = %exec_dir.display(),
@@ -635,10 +660,33 @@ impl SandboxRunArgs {
                     // Use original workspace path as working directory
                     (workspace_path.clone(), config)
                 } else {
-                    // Either not AgentFS, or workspace is already inside the FUSE mount
-                    // (no bind mount needed - access the FUSE mount directly)
-                    (exec_dir.clone(), None)
-                };
+                    tracing::info!(
+                        target: "ah::sandbox::snapshot",
+                        snapshot_mount = %exec_dir.display(),
+                        working_dir = %workspace_path.display(),
+                        provider = ?provider_kind,
+                        "Configuring snapshot bind-mount: {} -> {}",
+                        exec_dir.display(),
+                        workspace_path.display()
+                    );
+
+                    // For ZFS/Btrfs/Git, use the same bind-mount approach:
+                    // The snapshot mount is treated like a "branch view" that gets
+                    // bind-mounted to the original workspace path.
+                    let config = Some(AgentFsOverlayConfig {
+                        fuse_mount_path: exec_dir.to_string_lossy().to_string(),
+                        branch_view_path: exec_dir.to_string_lossy().to_string(),
+                        branch_id: Some(cleanup_token.clone()),
+                    });
+
+                    // Use original workspace path as working directory
+                    (workspace_path.clone(), config)
+                }
+            } else {
+                // Workspace is already inside the snapshot mount
+                // (no bind mount needed - access the mount directly)
+                (exec_dir.clone(), None)
+            };
 
             tracing::info!(
                 workspace_path = %sandbox_working_dir.display(),
@@ -650,7 +698,7 @@ impl SandboxRunArgs {
                 debug_enabled = debug_enabled,
                 mount_rw = ?mount_rw,
                 overlay = ?overlay,
-                agentfs_bind_mount = agentfs_overlay_config.is_some(),
+                snapshot_bind_mount = agentfs_overlay_config.is_some(),
                 "Running command inside sandbox workspace"
             );
 
@@ -675,8 +723,9 @@ impl SandboxRunArgs {
                 // When allow_network is true, slirp4netns provides internet access
                 net_isolation: true,           // Always isolate for security
                 allow_internet: allow_network, // Internet access via slirp4netns if requested
-                // F18: Configure AgentFS overlay bind-mount for filesystem isolation
+                // Configure snapshot overlay bind-mount for filesystem isolation with path consistency
                 agentfs_overlay: agentfs_overlay_config,
+                allow_containers,
             });
 
             let exec_result = sandbox.exec_process().await;
@@ -1237,79 +1286,34 @@ pub async fn prepare_workspace_with_fallback(
                 if let Some(socket_path) = agentfs_socket {
                     let effective_socket: PathBuf = socket_path.to_path_buf();
 
-                    // Export the supplied socket so downstream steps (hints, shim) see it.
-                    std::env::set_var("AGENTFS_INTERPOSE_SOCKET", &effective_socket);
-                    if let Some(parent) = effective_socket.parent() {
-                        std::env::set_var("AGENTFS_INTERPOSE_RUNTIME_DIR", parent);
+                    #[cfg(not(target_os = "windows"))]
+                    {
+                        // Export the supplied socket so downstream steps (hints, shim) see it.
+                        std::env::set_var("AGENTFS_INTERPOSE_SOCKET", &effective_socket);
+                        if let Some(parent) = effective_socket.parent() {
+                            std::env::set_var("AGENTFS_INTERPOSE_RUNTIME_DIR", parent);
+                        }
                     }
+                    let effective_socket =
+                        normalize_agentfs_control_endpoint(workspace_path, &effective_socket);
 
-                    // On Linux with FUSE transport, the prepare_writable_workspace_with_socket
-                    // expects the FUSE control file path, not the daemon socket path.
-                    // We need to translate daemon socket paths to the FUSE control file.
-                    //
-                    // The daemon socket is at: $BASE/agentfsd/ah-fs-snapshots-daemon
-                    // The FUSE control file is at: $BASE/agentfs/.agentfs/control
-                    //
-                    // We check two locations:
-                    // 1. workspace_path/.agentfs/control - for when workspace IS the FUSE mount
-                    // 2. Derived from daemon socket path - for external workspaces
-                    #[cfg(target_os = "linux")]
-                    let effective_socket = {
-                        fn fuse_control_accessible(path: &Path) -> bool {
-                            std::fs::OpenOptions::new().read(true).open(path).is_ok()
-                        }
-
-                        // First, check if the workspace itself has a control file
-                        // (i.e., workspace_path IS the FUSE mount)
-                        let workspace_control = workspace_path.join(".agentfs/control");
-                        if fuse_control_accessible(&workspace_control) {
-                            tracing::debug!(
-                                target: "ah::sandbox::agentfs",
-                                daemon_socket = %effective_socket.display(),
-                                fuse_control = %workspace_control.display(),
-                                "Using FUSE control file at workspace path"
-                            );
-                            workspace_control
-                        } else {
-                            // For external workspaces, derive the FUSE mount from daemon socket.
-                            // Pattern: $BASE/agentfsd/ah-fs-snapshots-daemon → $BASE/agentfs
-                            let derived_control = effective_socket
-                                .parent() // $BASE/agentfsd
-                                .and_then(|agentfsd_dir| agentfsd_dir.parent()) // $BASE
-                                .map(|base| base.join("agentfs/.agentfs/control"));
-
-                            match derived_control {
-                                Some(ref fuse_control) if fuse_control_accessible(fuse_control) => {
-                                    tracing::debug!(
-                                        target: "ah::sandbox::agentfs",
-                                        daemon_socket = %effective_socket.display(),
-                                        fuse_control = %fuse_control.display(),
-                                        "Derived FUSE control file from daemon socket path"
-                                    );
-                                    fuse_control.clone()
-                                }
-                                _ => {
-                                    // If we couldn't find the FUSE control file, keep the original socket
-                                    // (this may fail downstream, but preserves old behavior for debugging)
-                                    tracing::debug!(
-                                        target: "ah::sandbox::agentfs",
-                                        daemon_socket = %effective_socket.display(),
-                                        workspace_control = %workspace_control.display(),
-                                        derived_control = ?derived_control,
-                                        "Could not find FUSE control file, using daemon socket as-is"
-                                    );
-                                    effective_socket
-                                }
-                            }
-                        }
-                    };
+                    #[cfg(target_os = "windows")]
+                    {
+                        std::env::set_var("AGENTFS_CONTROL_PATH", &effective_socket);
+                    }
 
                     // Use existing daemon socket
                     tracing::info!(
                         target: "ah::sandbox::agentfs",
                         socket = %effective_socket.display(),
-                        transport = if cfg!(target_os = "linux") { "fuse" } else { "interpose" },
-                        "Connecting to existing AgentFS daemon"
+                        transport = if cfg!(target_os = "linux") {
+                            "fuse"
+                        } else if cfg!(target_os = "windows") {
+                            "winfsp"
+                        } else {
+                            "interpose"
+                        },
+                        "Connecting to existing AgentFS control endpoint"
                     );
                     let mode = WorkingCopyMode::CowOverlay; // Default for socket reuse
                     match provider.prepare_writable_workspace_with_socket(
@@ -1320,11 +1324,17 @@ pub async fn prepare_workspace_with_fallback(
                         Ok(workspace) => {
                             // Propagate the actual socket/runtime into the parent env so the
                             // shim sees it even if the original env lacked these vars.
-                            if effective_socket != socket_path {
-                                std::env::set_var("AGENTFS_INTERPOSE_SOCKET", &effective_socket);
-                            }
-                            if let Some(parent) = effective_socket.parent() {
-                                std::env::set_var("AGENTFS_INTERPOSE_RUNTIME_DIR", parent);
+                            #[cfg(not(target_os = "windows"))]
+                            {
+                                if effective_socket != socket_path {
+                                    std::env::set_var(
+                                        "AGENTFS_INTERPOSE_SOCKET",
+                                        &effective_socket,
+                                    );
+                                }
+                                if let Some(parent) = effective_socket.parent() {
+                                    std::env::set_var("AGENTFS_INTERPOSE_RUNTIME_DIR", parent);
+                                }
                             }
                             tracing::info!(
                                 target: "ah::sandbox::agentfs",
@@ -1333,8 +1343,14 @@ pub async fn prepare_workspace_with_fallback(
                                 agentfs_socket = %socket_path.display(),
                                 exec_path = %workspace.exec_path.display(),
                                 cleanup_token = %workspace.cleanup_token,
-                                transport = if cfg!(target_os = "linux") { "fuse" } else { "interpose" },
-                                "Successfully prepared AgentFS workspace with existing daemon"
+                                transport = if cfg!(target_os = "linux") {
+                                    "fuse"
+                                } else if cfg!(target_os = "windows") {
+                                    "winfsp"
+                                } else {
+                                    "interpose"
+                                },
+                                "Successfully prepared AgentFS workspace with existing control endpoint"
                             );
                             return Ok(workspace);
                         }
@@ -1402,7 +1418,13 @@ pub async fn prepare_workspace_with_fallback(
                                         mode = ?mode,
                                         exec_path = %workspace.exec_path.display(),
                                         cleanup_token = %workspace.cleanup_token,
-                                        transport = if cfg!(target_os = "linux") { "fuse" } else { "interpose" },
+                                        transport = if cfg!(target_os = "linux") {
+                                            "fuse"
+                                        } else if cfg!(target_os = "windows") {
+                                            "winfsp"
+                                        } else {
+                                            "interpose"
+                                        },
                                         branch_reused = branch_id.is_some(),
                                         "Successfully prepared AgentFS sandbox workspace"
                                     );
@@ -1423,10 +1445,8 @@ pub async fn prepare_workspace_with_fallback(
                 }
                 return Err(anyhow::anyhow!(
                     "AgentFS provider explicitly requested but not available or failed to initialize. \
-                     Troubleshooting hints: \
-                     1. Ensure daemon is running: just start-ah-fs-snapshots-daemon \
-                     2. Check mount: ls /tmp/agentfs/.agentfs/control \
-                     3. View daemon logs: just check-ah-fs-snapshots-daemon"
+                     Check that an AgentFS control endpoint is available for this platform \
+                     (for Windows WinFSP mounts, this is typically <drive>:\\.agentfs\\control)."
                 ));
             }
             #[cfg(not(feature = "agentfs"))]
@@ -2088,7 +2108,11 @@ pub fn create_sandbox(args: SandboxArgs) -> Result<sandbox_core::Sandbox> {
     let mut fs_config = sandbox_core::FilesystemConfig::default();
 
     if let Some(dir) = args.working_dir {
-        fs_config.working_dir = Some(dir.to_string_lossy().to_string());
+        let dir_str = dir.to_string_lossy().to_string();
+        fs_config.working_dir = Some(dir_str.clone());
+        // Bind-mount the working directory so it's accessible in the sandbox's mount namespace.
+        // This is critical for ZFS/Btrfs/Git providers that create mounts outside the sandbox.
+        fs_config.bind_mounts.push((dir_str.clone(), dir_str));
     }
 
     for path in args.mount_rw {
@@ -3221,6 +3245,77 @@ pub fn parse_bool_flag(s: &str) -> Result<bool> {
             "Invalid boolean value: '{}'. Expected yes/no, true/false, or 1/0",
             s
         )),
+    }
+}
+
+/// Normalize an AgentFS control endpoint path for the current platform.
+#[cfg(feature = "agentfs")]
+fn normalize_agentfs_control_endpoint(workspace_path: &Path, endpoint: &Path) -> PathBuf {
+    #[cfg(target_os = "linux")]
+    {
+        // First check if the workspace itself has a control file (workspace inside FUSE mount)
+        let workspace_control = workspace_path.join(".agentfs/control");
+        if workspace_control.exists() {
+            return workspace_control;
+        }
+
+        // Use DaemonPaths to get the correct FUSE mount point (respects AH_DEV_MODE for
+        // worktree isolation). This is more robust than parsing the socket path structure.
+        let mount_point = ah_domain_types::get_default_mount_point();
+        let fuse_control = mount_point.join(".agentfs/control");
+
+        tracing::debug!(
+            target: "ah::sandbox::agentfs",
+            endpoint = %endpoint.display(),
+            mount_point = %mount_point.display(),
+            fuse_control = %fuse_control.display(),
+            "Normalizing AgentFS control endpoint"
+        );
+
+        if fuse_control.exists() {
+            return fuse_control;
+        }
+
+        // Fallback: return endpoint as-is (may be a direct control file path)
+        endpoint.to_path_buf()
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let endpoint_str = endpoint.to_string_lossy();
+        if endpoint_str.ends_with("\\.agentfs\\control")
+            || endpoint_str.ends_with("/.agentfs/control")
+        {
+            return endpoint.to_path_buf();
+        }
+
+        let workspace_control = workspace_path.join(".agentfs").join("control");
+        if workspace_control.exists() {
+            return workspace_control;
+        }
+
+        let drive = endpoint_str.trim_end_matches('\\').trim_end_matches('/');
+        let drive = drive.trim_end_matches(':');
+        if drive.len() == 1 {
+            let mut chars = drive.chars();
+            if chars.next().map(|c| c.is_ascii_alphabetic()).unwrap_or(false) {
+                return PathBuf::from(format!("{}:\\.agentfs\\control", drive));
+            }
+        }
+
+        if endpoint.is_dir() {
+            let candidate = endpoint.join(".agentfs").join("control");
+            if candidate.exists() {
+                return candidate;
+            }
+        }
+        return endpoint.to_path_buf();
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    {
+        let _ = workspace_path;
+        endpoint.to_path_buf()
     }
 }
 

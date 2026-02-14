@@ -1521,6 +1521,7 @@ proptest! {
             timestamp: "2026-01-01T00:00:00Z".to_string(),
             activity: vec![],
             delivery_status: vec![],
+            working_dir: None,
         };
 
         let metadata = ah_tui::view_model::task_execution::TaskMetadataViewModel {
@@ -1561,6 +1562,7 @@ proptest! {
                 estimated_output_tokens: 0,
                 collapsed_winner_session_id: None,
                 last_tool_use_event: None,
+                token_usage: Default::default(),
             },
         ))];
         vm.change_focus(DashboardFocusState::ExistingTask(0));

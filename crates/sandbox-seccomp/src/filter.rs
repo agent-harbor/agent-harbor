@@ -183,15 +183,11 @@ impl FilterBuilder {
 
     /// Block filesystem-related syscalls and set them to notify
     pub fn block_filesystem_operations(&mut self) -> Result<&mut Self> {
-        // Filesystem operations to intercept
-        let filesystem_syscalls = [
+        // Filesystem operations to intercept (common to all architectures)
+        let filesystem_syscalls: &[(libc::c_long, &str)] = &[
             (libc::SYS_openat, "openat"),
-            (libc::SYS_open, "open"),
-            (libc::SYS_stat, "stat"),
-            (libc::SYS_lstat, "lstat"),
             (libc::SYS_fstat, "fstat"),
             (libc::SYS_newfstatat, "newfstatat"),
-            (libc::SYS_access, "access"),
             (libc::SYS_faccessat, "faccessat"),
             (libc::SYS_execve, "execve"),
             (libc::SYS_execveat, "execveat"),
@@ -202,13 +198,28 @@ impl FilterBuilder {
             self.filter.add_rule(*syscall as i32, SCMP_ACT_NOTIFY, &[])?;
         }
 
+        // x86_64-specific filesystem syscalls (don't exist on aarch64)
+        #[cfg(target_arch = "x86_64")]
+        {
+            let x86_64_filesystem_syscalls: &[(libc::c_long, &str)] = &[
+                (libc::SYS_open, "open"),
+                (libc::SYS_stat, "stat"),
+                (libc::SYS_lstat, "lstat"),
+                (libc::SYS_access, "access"),
+            ];
+            for (syscall, name) in x86_64_filesystem_syscalls.iter() {
+                debug!("Blocking syscall {} ({})", syscall, name);
+                self.filter.add_rule(*syscall as i32, SCMP_ACT_NOTIFY, &[])?;
+            }
+        }
+
         Ok(self)
     }
 
     /// Allow basic operations that don't need interception
     pub fn allow_basic_operations(&mut self) -> Result<&mut Self> {
-        // Basic operations that should be allowed
-        let allowed_syscalls = [
+        // Basic operations that should be allowed (common to all architectures)
+        let allowed_syscalls: &[libc::c_long] = &[
             libc::SYS_read,
             libc::SYS_write,
             libc::SYS_close,
@@ -228,7 +239,6 @@ impl FilterBuilder {
             libc::SYS_geteuid,
             libc::SYS_getgid,
             libc::SYS_getegid,
-            libc::SYS_arch_prctl,
             libc::SYS_set_tid_address,
             libc::SYS_set_robust_list,
             libc::SYS_futex,
@@ -238,11 +248,9 @@ impl FilterBuilder {
             libc::SYS_clock_gettime,
             libc::SYS_clock_nanosleep,
             libc::SYS_nanosleep,
-            libc::SYS_pipe,
-            libc::SYS_pipe2,
+            libc::SYS_pipe2, // pipe2 exists on all arches
             libc::SYS_dup,
-            libc::SYS_dup2,
-            libc::SYS_dup3,
+            libc::SYS_dup3, // dup3 exists on all arches
             // Memory operations
             libc::SYS_madvise,
             libc::SYS_mremap,
@@ -261,6 +269,19 @@ impl FilterBuilder {
 
         for syscall in allowed_syscalls.iter() {
             self.filter.add_rule(*syscall as i32, SCMP_ACT_ALLOW, &[])?;
+        }
+
+        // x86_64-specific syscalls that don't exist on aarch64
+        #[cfg(target_arch = "x86_64")]
+        {
+            let x86_64_syscalls: &[libc::c_long] = &[
+                libc::SYS_arch_prctl, // For FS/GS segment register manipulation
+                libc::SYS_pipe,       // Legacy pipe (use pipe2 for portability)
+                libc::SYS_dup2,       // Legacy dup2 (use dup3 for portability)
+            ];
+            for syscall in x86_64_syscalls.iter() {
+                self.filter.add_rule(*syscall as i32, SCMP_ACT_ALLOW, &[])?;
+            }
         }
 
         Ok(self)

@@ -307,6 +307,29 @@ pub struct CreateTaskRequest {
     /// Controls TUI style (animated/basic), output format (text/json/stream-json),
     /// and output flavor (native/ah).
     pub output: OutputConfig,
+    /// Task executor configuration for selecting execution mode.
+    ///
+    /// Controls whether the task is executed directly (native) or via the
+    /// Agent Harbor long-horizon loop driver (agent-harbor).
+    ///
+    /// Defaults to `native` for REST API clients. GUI clients should explicitly
+    /// set this to `agent-harbor` for orchestrated execution.
+    ///
+    /// Example:
+    /// ```json
+    /// {
+    ///   "taskExecutor": {
+    ///     "engine": "agent-harbor",
+    ///     "nodejsInterpreter": "electron"
+    ///   }
+    /// }
+    /// ```
+    #[serde(
+        rename = "taskExecutor",
+        skip_serializing_if = "Option::is_none",
+        default
+    )]
+    pub task_executor: Option<TaskExecutorRequest>,
     #[serde(skip_serializing_if = "HashMap::is_empty", default)]
     pub labels: HashMap<String, String>,
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
@@ -551,8 +574,51 @@ pub struct SessionToolResultEvent {
     pub tool_execution_id: Vec<u8>,
     /// Tool status
     pub status: SessionToolStatus,
+    /// Exit code (for shell commands, u32::MAX means not set)
+    /// Note: Shell exit codes are typically 0-255
+    pub exit_code: u32,
+    /// Output metrics as JSON bytes (deserialize to OutputMetrics)
+    #[serde(rename = "output_metrics")]
+    pub output_metrics_json: Option<Vec<u8>>,
+    /// Pipeline stages as JSON bytes (deserialize to Vec<PipelineStage>)
+    #[serde(rename = "pipeline_stages")]
+    pub pipeline_stages_json: Option<Vec<u8>>,
     /// Unix timestamp
     pub timestamp: u64,
+}
+
+/// Output metrics for tool results (bytes, lines, tokens).
+/// Note: This struct doesn't derive SSZ because it contains complex nesting.
+/// It's serialized as JSON bytes within SessionToolResultEvent.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct OutputMetrics {
+    /// Output size in bytes
+    pub bytes: u64,
+    /// Number of lines in output
+    pub lines: u64,
+    /// Token count (for LLM context tracking, 0 if not tracked)
+    #[serde(default)]
+    pub tokens: u64,
+    /// Stderr bytes (subset of total bytes, 0 if not tracked)
+    #[serde(default)]
+    pub stderr_bytes: u64,
+}
+
+/// Pipeline stage information for shell command pipelines.
+/// Note: This struct doesn't derive SSZ because it's stored as JSON bytes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct PipelineStage {
+    /// Command name (e.g., "grep", "awk", "sort")
+    pub command: String,
+    /// Exit code for this stage (None if skipped)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<u32>,
+    /// Output bytes from this stage
+    pub output_bytes: u64,
+    /// Whether this stage was skipped (previous stage failed)
+    pub skipped: bool,
 }
 
 /// File modification event
@@ -581,6 +647,81 @@ pub struct SessionFileEditEvent {
 pub struct SessionFileReadEvent {
     /// File path
     pub file_path: Vec<u8>,
+    /// Starting line number (1-indexed, None means from beginning)
+    pub start_line: Option<u32>,
+    /// Ending line number (1-indexed, None means to end of file)
+    pub end_line: Option<u32>,
+    /// Unix timestamp
+    pub timestamp: u64,
+}
+
+/// User input event (for "YOU WROTE" / "YOU SAID" cards)
+#[derive(
+    Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ssz_derive::Encode, ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct SessionUserInputEvent {
+    /// User input content
+    pub content: Vec<u8>,
+    /// Input type: "text" or "audio"
+    pub input_type: Vec<u8>,
+    /// User identifier (for collaborative sessions)
+    pub user_id: Option<Vec<u8>>,
+    /// User display name (for collaborative sessions)
+    pub user_name: Option<Vec<u8>>,
+    /// Unix timestamp
+    pub timestamp: u64,
+}
+
+/// Agent plan update event
+#[derive(
+    Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ssz_derive::Encode, ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct SessionPlanEvent {
+    /// Plan entries
+    pub entries: Vec<SessionPlanEntry>,
+    /// Whether this is an update to an existing plan (vs initial plan)
+    pub is_update: bool,
+    /// Unix timestamp
+    pub timestamp: u64,
+}
+
+/// A single entry in an agent plan
+#[derive(
+    Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ssz_derive::Encode, ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct SessionPlanEntry {
+    /// Entry content/description
+    pub content: Vec<u8>,
+    /// Priority: "high", "medium", "low"
+    pub priority: Vec<u8>,
+    /// Status: "pending", "in_progress", "completed"
+    pub status: Vec<u8>,
+}
+
+/// Context usage metrics event (for context window tracking)
+#[derive(
+    Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ssz_derive::Encode, ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+/// Event marking the completion of an LLM response turn.
+///
+/// This event is emitted when the LLM finishes responding to a prompt. It carries
+/// the stop reason (why the model stopped generating) and optional token usage
+/// metrics from the LLM provider response.
+///
+/// Token usage comes directly from the LLM API response (OpenAI/Anthropic) at the
+/// end of each turn, not from internal tracking.
+pub struct SessionTurnCompleteEvent {
+    /// Why the LLM stopped generating.
+    /// Common values: "end_turn", "tool_use", "max_tokens", "stop_sequence"
+    pub stop_reason: Vec<u8>,
+    /// Input tokens consumed for this turn (from LLM API response)
+    pub input_tokens: u64,
+    /// Output tokens generated for this turn (from LLM API response)
+    pub output_tokens: u64,
     /// Unix timestamp
     pub timestamp: u64,
 }
@@ -649,6 +790,12 @@ pub enum SessionEvent {
     FileRead(SessionFileReadEvent),
     /// Diff content event (auto snapshot)
     Diff(SessionDiffEvent),
+    /// User input event ("YOU WROTE" / "YOU SAID" cards)
+    UserInput(SessionUserInputEvent),
+    /// Agent plan update event
+    Plan(SessionPlanEvent),
+    /// LLM turn completion event with stop reason and token usage
+    TurnComplete(SessionTurnCompleteEvent),
 }
 
 /// Text fragments that represent either the full diff or truncated head/tail sections.
@@ -678,6 +825,9 @@ impl SessionEvent {
             SessionEvent::FileEdit(event) => event.timestamp,
             SessionEvent::FileRead(event) => event.timestamp,
             SessionEvent::Diff(event) => event.timestamp,
+            SessionEvent::UserInput(event) => event.timestamp,
+            SessionEvent::Plan(event) => event.timestamp,
+            SessionEvent::TurnComplete(event) => event.timestamp,
         }
     }
 
@@ -735,7 +885,7 @@ impl SessionEvent {
         })
     }
 
-    /// Create a tool result event
+    /// Create a tool result event (basic, without metrics)
     pub fn tool_result(
         tool_name: String,
         tool_output: String,
@@ -748,6 +898,33 @@ impl SessionEvent {
             tool_output: tool_output.into_bytes(),
             tool_execution_id: tool_execution_id.into_bytes(),
             status,
+            exit_code: u32::MAX, // Sentinel value meaning "not set"
+            output_metrics_json: None,
+            pipeline_stages_json: None,
+            timestamp,
+        })
+    }
+
+    /// Create a tool result event with full metrics
+    #[allow(clippy::too_many_arguments)]
+    pub fn tool_result_with_metrics(
+        tool_name: String,
+        tool_output: String,
+        tool_execution_id: String,
+        status: SessionToolStatus,
+        exit_code: Option<u32>,
+        output_metrics: Option<OutputMetrics>,
+        pipeline_stages: Option<Vec<PipelineStage>>,
+        timestamp: u64,
+    ) -> Self {
+        Self::ToolResult(SessionToolResultEvent {
+            tool_name: tool_name.into_bytes(),
+            tool_output: tool_output.into_bytes(),
+            tool_execution_id: tool_execution_id.into_bytes(),
+            status,
+            exit_code: exit_code.unwrap_or(u32::MAX),
+            output_metrics_json: output_metrics.and_then(|m| serde_json::to_vec(&m).ok()),
+            pipeline_stages_json: pipeline_stages.and_then(|p| serde_json::to_vec(&p).ok()),
             timestamp,
         })
     }
@@ -769,10 +946,27 @@ impl SessionEvent {
         })
     }
 
-    /// Create a file read event
+    /// Create a file read event (basic, no line range)
     pub fn file_read(file_path: String, timestamp: u64) -> Self {
         Self::FileRead(SessionFileReadEvent {
             file_path: file_path.into_bytes(),
+            start_line: None,
+            end_line: None,
+            timestamp,
+        })
+    }
+
+    /// Create a file read event with line range
+    pub fn file_read_with_range(
+        file_path: String,
+        start_line: Option<u32>,
+        end_line: Option<u32>,
+        timestamp: u64,
+    ) -> Self {
+        Self::FileRead(SessionFileReadEvent {
+            file_path: file_path.into_bytes(),
+            start_line,
+            end_line,
             timestamp,
         })
     }
@@ -798,6 +992,50 @@ impl SessionEvent {
             new_text_tail: new_fragments.tail.map(|s| s.into_bytes()),
             truncated,
             full_diff_url: full_diff_url.map(|s| s.into_bytes()),
+            timestamp,
+        })
+    }
+
+    /// Create a user input event
+    pub fn user_input(
+        content: String,
+        input_type: &str,
+        user_id: Option<String>,
+        user_name: Option<String>,
+        timestamp: u64,
+    ) -> Self {
+        Self::UserInput(SessionUserInputEvent {
+            content: content.into_bytes(),
+            input_type: input_type.as_bytes().to_vec(),
+            user_id: user_id.map(|s| s.into_bytes()),
+            user_name: user_name.map(|s| s.into_bytes()),
+            timestamp,
+        })
+    }
+
+    /// Create a plan event
+    pub fn plan(entries: Vec<SessionPlanEntry>, is_update: bool, timestamp: u64) -> Self {
+        Self::Plan(SessionPlanEvent {
+            entries,
+            is_update,
+            timestamp,
+        })
+    }
+
+    /// Create a turn complete event marking the end of an LLM response.
+    ///
+    /// This event should be emitted when the LLM finishes responding to a prompt,
+    /// carrying the stop reason and token usage from the LLM API response.
+    pub fn turn_complete(
+        stop_reason: &str,
+        input_tokens: u64,
+        output_tokens: u64,
+        timestamp: u64,
+    ) -> Self {
+        Self::TurnComplete(SessionTurnCompleteEvent {
+            stop_reason: stop_reason.as_bytes().to_vec(),
+            input_tokens,
+            output_tokens,
             timestamp,
         })
     }
@@ -866,6 +1104,10 @@ pub struct RuntimeCapability {
 }
 
 /// Executor information
+///
+/// Executors are bound to tenants via the `tenant_id` field. This binding is
+/// established during enrollment and is immutable. Only tasks from the same
+/// tenant can be assigned to an executor.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct Executor {
@@ -877,6 +1119,19 @@ pub struct Executor {
     pub health: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub overlay: Option<OverlayInfo>,
+    /// The tenant this executor is bound to.
+    ///
+    /// This is set during enrollment and cannot be changed. Task assignments
+    /// are rejected if the task's tenant_id does not match this value.
+    ///
+    /// # Security
+    ///
+    /// This field enforces tenant isolation at the executor level:
+    /// - Tasks can only run on executors of the same tenant
+    /// - Cross-tenant access attempts return 403 Forbidden
+    /// - The value is derived from the enrollment token's tenant_id claim
+    #[serde(rename = "tenantId", skip_serializing_if = "Option::is_none")]
+    pub tenant_id: Option<String>,
 }
 
 /// Overlay information for executors
@@ -968,37 +1223,61 @@ pub struct RepositoryFilesResponse {
 // =============================================================================
 // Repository Autocomplete API Types
 // =============================================================================
-// These types support file/workflow autocomplete in the WebUI task creation dialog.
+// These types support unified autocomplete for all TUI/WebUI contexts:
+// files, workflows, workspace terms, absolute paths, and shell commands.
 // See: specs/Public/REST-Service/API.md - Repository Autocomplete
 
-/// Query parameters for repository autocomplete
+/// Query parameters for the unified repository autocomplete endpoint.
+///
+/// Supports all autocomplete triggers used by the TUI and WebUI:
+/// - `files`: Recursive workspace file search (`@` trigger)
+/// - `workflows`: Workflow definitions from `.agents/workflows/`
+/// - `workspace-terms`: Indexed dictionary for free-text completion
+/// - `paths`: OS absolute paths with immediate-children completion (`/` or `~` trigger)
+/// - `commands`: Shell commands and subcommands (`` ` `` trigger)
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct AutocompleteQuery {
-    /// Search query string (partial file path or workflow name)
+    /// Search query string (partial file path, workflow name, command, or term)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub q: Option<String>,
-    /// Comma-separated list of completion types: "files", "workflows", or "files,workflows"
-    /// Defaults to "files,workflows" if not specified
+    /// Comma-separated list of completion types to include.
+    ///
+    /// Valid values: `files`, `workflows`, `workspace-terms`, `paths`, `commands`.
+    /// Defaults to `"files,workflows"` if not specified.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub types: Option<String>,
     /// Maximum number of results per type (default: 10, max: 50)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub limit: Option<u32>,
+    /// Include hidden files/directories.
+    ///
+    /// Defaults to `false` for `paths`, `true` for `files`.
+    #[serde(rename = "include_hidden", skip_serializing_if = "Option::is_none")]
+    pub include_hidden: Option<bool>,
+    /// Current directory path for resolving relative paths (used with `paths` type).
+    #[serde(rename = "current_path", skip_serializing_if = "Option::is_none")]
+    pub current_path: Option<String>,
 }
 
-/// File match result for autocomplete
+/// File match result for autocomplete (recursive workspace search).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct AutocompleteFile {
     /// File path relative to repository root
     pub path: String,
+    /// Entry type: `"file"` or `"directory"`
+    #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
+    pub entry_type: Option<String>,
+    /// Filename or directory name (used for display and ranking)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub basename: Option<String>,
     /// Relevance score from 0.0 to 1.0 (higher is better match)
     #[serde(rename = "relevanceScore")]
     pub relevance_score: f64,
 }
 
-/// Workflow match result for autocomplete
+/// Workflow match result for autocomplete.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct AutocompleteWorkflow {
@@ -1014,7 +1293,58 @@ pub struct AutocompleteWorkflow {
     pub relevance_score: f64,
 }
 
-/// Unified response for repository autocomplete
+/// Workspace term match for free-text autocompletion (prefix-matched, case-insensitive).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct AutocompleteWorkspaceTerm {
+    /// Suggested term
+    pub term: String,
+    /// Source context (e.g. "function name", "variable", "common term")
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context: Option<String>,
+    /// Relevance score from 0.0 to 1.0 (higher is better match)
+    #[serde(rename = "relevanceScore")]
+    pub relevance_score: f64,
+}
+
+/// Absolute path match for filesystem completion (immediate children only).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct AutocompletePath {
+    /// Absolute path
+    pub path: String,
+    /// Entry type: `"file"` or `"directory"`
+    #[serde(rename = "type")]
+    pub entry_type: String,
+    /// Name of file/directory
+    pub basename: String,
+    /// Relevance score from 0.0 to 1.0 (higher is better match)
+    #[serde(rename = "relevanceScore")]
+    pub relevance_score: f64,
+}
+
+/// Shell command match for the command palette (prefix-matched, case-sensitive).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct AutocompleteCommand {
+    /// Canonical command name (no aliases)
+    pub command: String,
+    /// Available subcommands (empty array if none)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subcommands: Vec<String>,
+    /// Brief command description
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Relevance score from 0.0 to 1.0 (higher is better match)
+    #[serde(rename = "relevanceScore")]
+    pub relevance_score: f64,
+}
+
+/// Unified response for the repository autocomplete endpoint.
+///
+/// Each field is present only when the corresponding type was requested in the
+/// `types` query parameter. This avoids unnecessary serialization overhead when
+/// only a subset of completion contexts is needed.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct AutocompleteResponse {
@@ -1023,12 +1353,21 @@ pub struct AutocompleteResponse {
     pub repository_id: String,
     /// The search query that was used
     pub query: String,
-    /// Matching files (present when "files" type requested)
+    /// Matching files (present when `"files"` type requested)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub files: Option<Vec<AutocompleteFile>>,
-    /// Matching workflows (present when "workflows" type requested)
+    /// Matching workflows (present when `"workflows"` type requested)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub workflows: Option<Vec<AutocompleteWorkflow>>,
+    /// Matching workspace terms (present when `"workspace-terms"` type requested)
+    #[serde(rename = "workspace-terms", skip_serializing_if = "Option::is_none")]
+    pub workspace_terms: Option<Vec<AutocompleteWorkspaceTerm>>,
+    /// Matching absolute paths (present when `"paths"` type requested)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub paths: Option<Vec<AutocompletePath>>,
+    /// Matching commands (present when `"commands"` type requested)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub commands: Option<Vec<AutocompleteCommand>>,
 }
 
 /// Workspace summary
@@ -1130,6 +1469,187 @@ pub struct LogQuery {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct IdempotencyKey(pub String);
+
+// =============================================================================
+// Task Executor API Types
+// =============================================================================
+// These types support the --task-executor integration for selecting between
+// native (direct agent execution) and agent-harbor (orchestrated) execution.
+// See: specs/Public/Task-Executor-Integration.status.org M1
+
+/// Task executor engine selection for API requests.
+///
+/// Controls how agent tasks are executed:
+/// - `native`: Direct agent execution (default for REST API clients)
+/// - `agent-harbor`: Orchestrated execution via Start-Up Agent and loop driver (default for GUI)
+///
+/// This is the API-facing enum that maps to the domain type `TaskExecutorEngine`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "kebab-case")]
+pub enum TaskExecutorEngineConfig {
+    /// Direct agent execution (default for REST API).
+    /// The agent runs with its native behavior, executing commands and editing files directly.
+    #[default]
+    Native,
+    /// Orchestrated execution via Agent Harbor's long-horizon loop driver.
+    /// Uses a Start-Up Agent for planning and coordinates implementation/review cycles.
+    #[serde(alias = "ah")]
+    AgentHarbor,
+}
+
+impl std::fmt::Display for TaskExecutorEngineConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            TaskExecutorEngineConfig::Native => write!(f, "native"),
+            TaskExecutorEngineConfig::AgentHarbor => write!(f, "agent-harbor"),
+        }
+    }
+}
+
+impl std::str::FromStr for TaskExecutorEngineConfig {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.to_lowercase().replace(' ', "-").as_str() {
+            "native" => Ok(TaskExecutorEngineConfig::Native),
+            "agent-harbor" | "ah" => Ok(TaskExecutorEngineConfig::AgentHarbor),
+            _ => Err(format!(
+                "Unknown task executor: {}. Expected 'native', 'agent-harbor', or 'ah'",
+                s
+            )),
+        }
+    }
+}
+
+/// Node.js interpreter selection for API requests.
+///
+/// When using the `agent-harbor` task executor, a Node.js runtime is required
+/// to execute the TypeScript loop driver.
+///
+/// - `auto`: Automatically detect the best available interpreter (Electron > node)
+/// - `electron`: Use the Electron binary bundled with the GUI application
+/// - Custom path: Use a specific Node.js executable at the given path
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "kebab-case")]
+pub enum NodejsInterpreterConfig {
+    /// Automatically detect the best available interpreter.
+    #[default]
+    Auto,
+    /// Use the Electron binary bundled with the GUI application.
+    Electron,
+    /// Use a specific Node.js executable at the given path.
+    #[serde(untagged)]
+    Path(String),
+}
+
+impl std::fmt::Display for NodejsInterpreterConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            NodejsInterpreterConfig::Auto => write!(f, "auto"),
+            NodejsInterpreterConfig::Electron => write!(f, "electron"),
+            NodejsInterpreterConfig::Path(path) => write!(f, "{}", path),
+        }
+    }
+}
+
+impl std::str::FromStr for NodejsInterpreterConfig {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.to_lowercase().as_str() {
+            "auto" => Ok(NodejsInterpreterConfig::Auto),
+            "electron" => Ok(NodejsInterpreterConfig::Electron),
+            _ => Ok(NodejsInterpreterConfig::Path(s.to_string())),
+        }
+    }
+}
+
+/// Task executor configuration for API requests.
+///
+/// Combines the executor engine selection with Node.js interpreter settings.
+/// The `nodejs_interpreter` setting is only relevant when `engine` is set to
+/// `agent-harbor`.
+///
+/// ## Default Values
+/// - For REST API requests: `engine` defaults to `native`
+/// - For GUI requests: `engine` defaults to `agent-harbor`
+///
+/// ## Example JSON
+/// ```json
+/// {
+///   "taskExecutor": {
+///     "engine": "agent-harbor",
+///     "nodejsInterpreter": "electron"
+///   }
+/// }
+/// ```
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct TaskExecutorRequest {
+    /// The execution engine: "native" or "agent-harbor"
+    #[serde(default)]
+    pub engine: TaskExecutorEngineConfig,
+    /// Node.js interpreter for agent-harbor executor: "auto", "electron", or a path
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nodejs_interpreter: Option<NodejsInterpreterConfig>,
+}
+
+impl TaskExecutorRequest {
+    /// Create a new TaskExecutorRequest with native engine (default for API)
+    pub fn native() -> Self {
+        Self {
+            engine: TaskExecutorEngineConfig::Native,
+            nodejs_interpreter: None,
+        }
+    }
+
+    /// Create a new TaskExecutorRequest for agent-harbor execution
+    pub fn agent_harbor() -> Self {
+        Self {
+            engine: TaskExecutorEngineConfig::AgentHarbor,
+            nodejs_interpreter: Some(NodejsInterpreterConfig::Auto),
+        }
+    }
+
+    /// Create a new TaskExecutorRequest for agent-harbor with Electron interpreter
+    pub fn agent_harbor_with_electron() -> Self {
+        Self {
+            engine: TaskExecutorEngineConfig::AgentHarbor,
+            nodejs_interpreter: Some(NodejsInterpreterConfig::Electron),
+        }
+    }
+
+    /// Check if this configuration uses the orchestrated loop driver
+    pub fn uses_loop_driver(&self) -> bool {
+        matches!(self.engine, TaskExecutorEngineConfig::AgentHarbor)
+    }
+
+    /// Validate the configuration
+    pub fn validate(&self) -> Result<Vec<String>, String> {
+        let mut warnings = Vec::new();
+
+        // Warn if nodejs_interpreter is set but engine is native
+        if self.engine == TaskExecutorEngineConfig::Native && self.nodejs_interpreter.is_some() {
+            warnings.push(format!(
+                "The 'nodejsInterpreter' setting ({}) is ignored when 'engine' is 'native'. \
+                 It only applies when using the 'agent-harbor' executor.",
+                self.nodejs_interpreter.as_ref().unwrap()
+            ));
+        }
+
+        // Validate that custom path is provided if Path variant is used
+        if let Some(NodejsInterpreterConfig::Path(ref path)) = self.nodejs_interpreter {
+            if path.trim().is_empty() {
+                return Err("Node.js interpreter path cannot be empty".to_string());
+            }
+        }
+
+        Ok(warnings)
+    }
+}
 
 // =============================================================================
 // Task API Types (Long-Horizon Task Execution)
@@ -1507,6 +2027,19 @@ pub struct CreateSessionRequest {
     /// Output configuration for the session execution
     #[serde(skip_serializing_if = "Option::is_none")]
     pub output: Option<OutputConfig>,
+
+    /// Task executor configuration for selecting execution mode.
+    ///
+    /// Controls whether the session is executed directly (native) or via the
+    /// Agent Harbor long-horizon loop driver (agent-harbor).
+    ///
+    /// Defaults to `native` for REST API clients.
+    #[serde(
+        rename = "taskExecutor",
+        skip_serializing_if = "Option::is_none",
+        default
+    )]
+    pub task_executor: Option<TaskExecutorRequest>,
 
     /// Labels for session categorization and filtering
     #[serde(skip_serializing_if = "HashMap::is_empty", default)]

@@ -12,6 +12,8 @@
 
 pub mod fleetctl;
 pub mod repo;
+pub mod repositories;
+pub mod research;
 pub mod sandbox;
 pub mod server;
 pub mod ui;

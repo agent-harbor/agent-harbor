@@ -20,10 +20,14 @@ use agentfs_proto::{
 use anyhow::{Context, Result, anyhow};
 use std::fs;
 use std::io::{Read, Write};
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 use tracing::debug;
+
+#[cfg(unix)]
+use std::os::unix::net::UnixStream;
+#[cfg(not(unix))]
+type UnixStream = std::net::TcpStream;
 
 /// Configuration describing how a client should identify itself to the daemon.
 #[derive(Clone, Debug)]
@@ -196,9 +200,18 @@ impl ProcessConfig {
 
     pub fn current_process() -> Result<Self> {
         let pid = std::process::id();
+        #[cfg(unix)]
         let ppid = unsafe { libc::getppid() as u32 };
+        #[cfg(not(unix))]
+        let ppid = 0;
+        #[cfg(unix)]
         let uid = unsafe { libc::geteuid() as u32 };
+        #[cfg(not(unix))]
+        let uid = 0;
+        #[cfg(unix)]
         let gid = unsafe { libc::getegid() as u32 };
+        #[cfg(not(unix))]
+        let gid = 0;
 
         let exe_path = std::env::current_exe()
             .or_else(|_| {
@@ -241,43 +254,54 @@ pub struct AgentFsClient {
 impl AgentFsClient {
     /// Establish a handshake and return a ready-to-use client.
     pub fn connect(socket_path: &Path, config: &ClientConfig) -> Result<Self> {
-        let socket_display = socket_path.display();
-        let mut stream = UnixStream::connect(socket_path)
-            .with_context(|| format!("failed to connect to {}", socket_display))?;
-
-        if let Some(timeout) = config.read_timeout {
-            stream
-                .set_read_timeout(Some(timeout))
-                .with_context(|| format!("failed to set read timeout on {}", socket_display))?;
-        }
-        if let Some(timeout) = config.write_timeout {
-            stream
-                .set_write_timeout(Some(timeout))
-                .with_context(|| format!("failed to set write timeout on {}", socket_display))?;
+        #[cfg(not(unix))]
+        {
+            let _ = (socket_path, config);
+            return Err(anyhow!(
+                "AgentFsClient::connect is not implemented on this platform yet"
+            ));
         }
 
-        let handshake = build_handshake(config)?;
-        let handshake_bytes = encode_ssz_message(&handshake);
-        let handshake_len = handshake_bytes.len() as u32;
+        #[cfg(unix)]
+        {
+            let socket_display = socket_path.display();
+            let mut stream = UnixStream::connect(socket_path)
+                .with_context(|| format!("failed to connect to {}", socket_display))?;
 
-        stream
-            .write_all(&handshake_len.to_le_bytes())
-            .and_then(|_| stream.write_all(&handshake_bytes))
-            .with_context(|| format!("failed to send handshake to {}", socket_display))?;
+            if let Some(timeout) = config.read_timeout {
+                stream
+                    .set_read_timeout(Some(timeout))
+                    .with_context(|| format!("failed to set read timeout on {}", socket_display))?;
+            }
+            if let Some(timeout) = config.write_timeout {
+                stream.set_write_timeout(Some(timeout)).with_context(|| {
+                    format!("failed to set write timeout on {}", socket_display)
+                })?;
+            }
 
-        let mut ack_buf = vec![0u8; 1024];
-        let ack_len = stream.read(&mut ack_buf).with_context(|| {
-            format!(
-                "failed to read handshake acknowledgement from {}",
-                socket_display
-            )
-        })?;
-        ack_buf.truncate(ack_len);
+            let handshake = build_handshake(config)?;
+            let handshake_bytes = encode_ssz_message(&handshake);
+            let handshake_len = handshake_bytes.len() as u32;
 
-        Ok(Self {
-            stream,
-            handshake_ack: ack_buf,
-        })
+            stream
+                .write_all(&handshake_len.to_le_bytes())
+                .and_then(|_| stream.write_all(&handshake_bytes))
+                .with_context(|| format!("failed to send handshake to {}", socket_display))?;
+
+            let mut ack_buf = vec![0u8; 1024];
+            let ack_len = stream.read(&mut ack_buf).with_context(|| {
+                format!(
+                    "failed to read handshake acknowledgement from {}",
+                    socket_display
+                )
+            })?;
+            ack_buf.truncate(ack_len);
+
+            Ok(Self {
+                stream,
+                handshake_ack: ack_buf,
+            })
+        }
     }
 
     /// Raw access to the underlying socket (consumes the client).

@@ -48,16 +48,17 @@ use ah_core::task_manager::{
     SaveDraftResult, SessionEvent as CoreSessionEvent, TaskLaunchParams, TaskLaunchResult,
     TaskManager, TaskStopResult,
 };
+use ah_core::task_manager_ipc::connect as ipc_connect;
 use ah_core::task_manager_wire::TaskManagerMessage;
 use ah_domain_types::task::{TaskInfo, ToolStatus};
 use ah_domain_types::{AcpLaunchCommand, LogLevel, TaskExecution, TaskState};
 use ah_rest_api_contract::types::{
     SessionEvent, SessionLogLevel, SessionStatus, SessionToolStatus,
 };
+#[cfg(unix)]
 use libc;
 use std::collections::HashMap;
 use tokio::io::AsyncWriteExt;
-use tokio::net::UnixStream;
 use tokio::time::Duration;
 use uuid::Uuid;
 
@@ -363,6 +364,10 @@ fn format_task_event_as_text(event: &CoreSessionEvent) -> Option<String> {
             };
             Some(format!("[cmd:{}] {}", pid, cmd))
         }
+        CoreSessionEvent::WorkspacePrepared { .. } => {
+            // WorkspacePrepared is an internal event for TUI tracking, not shown to user
+            None
+        }
         CoreSessionEvent::CommandChunk {
             execution_id,
             data,
@@ -392,6 +397,62 @@ fn format_task_event_as_text(event: &CoreSessionEvent) -> Option<String> {
             };
             Some(format!("[end:{}] {}", execution_id, status))
         }
+        CoreSessionEvent::FileWrite {
+            execution_id,
+            file_path,
+            bytes_written,
+            is_create,
+            ..
+        } => {
+            let op = if *is_create { "created" } else { "modified" };
+            Some(format!(
+                "[write:{}] {} {} ({} bytes)",
+                execution_id, op, file_path, bytes_written
+            ))
+        }
+        CoreSessionEvent::AgentMessage {
+            content,
+            is_thinking,
+            ..
+        } => {
+            // Format agent messages for basic-text mode
+            // Thinking messages are prefixed differently from user-facing messages
+            if *is_thinking {
+                Some(format!("[thinking] {}", content))
+            } else {
+                Some(format!("[agent] {}", content))
+            }
+        }
+        CoreSessionEvent::Plan {
+            entries, is_update, ..
+        } => {
+            let entries_str = entries
+                .iter()
+                .map(|e| {
+                    format!(
+                        "  - [{}] {}",
+                        format!("{:?}", e.status).to_lowercase(),
+                        e.content
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            Some(format!(
+                "[plan{}] {} items:\n{}",
+                if *is_update { " update" } else { "" },
+                entries.len(),
+                entries_str
+            ))
+        }
+        CoreSessionEvent::TurnComplete {
+            stop_reason,
+            input_tokens,
+            output_tokens,
+            ..
+        } => Some(format!(
+            "[turn_complete] {} ({}/{} tokens)",
+            stop_reason, input_tokens, output_tokens
+        )),
     }
 }
 
@@ -638,6 +699,7 @@ fn task_event_to_activity_row(
         } => Some(AgentActivityRow::UserInput {
             author: author.clone(),
             content: content.clone(),
+            input_type: crate::view_model::task_execution::InputType::Text,
             confirmed: true,
             timestamp: Instant::now(),
         }),
@@ -656,6 +718,8 @@ fn task_event_to_activity_row(
                 completed: false,
                 status: *status,
                 pipeline: None,
+                start_time: std::time::Instant::now(),
+                end_time: None,
             };
             tool_registry.insert(tool_execution_id.clone(), row.clone());
             Some(row)
@@ -674,17 +738,20 @@ fn task_event_to_activity_row(
                     last_line,
                     completed,
                     status: existing_status,
+                    end_time,
                     ..
                 } = existing
                 {
                     *last_line = Some(tool_output.clone());
                     *completed = true;
                     *existing_status = *status;
+                    *end_time = Some(std::time::Instant::now());
                     return Some(existing.clone());
                 }
             }
 
             // Fallback: create a new row if we didn't see the ToolUse event
+            let now = std::time::Instant::now();
             Some(AgentActivityRow::ToolUse {
                 tool_name: tool_name.clone(),
                 tool_execution_id: tool_execution_id.clone(),
@@ -692,6 +759,8 @@ fn task_event_to_activity_row(
                 completed: true,
                 status: *status,
                 pipeline: None,
+                start_time: now,
+                end_time: Some(now),
             })
         }
 
@@ -708,6 +777,8 @@ fn task_event_to_activity_row(
                 completed: false,
                 status: ToolStatus::Started,
                 pipeline: None,
+                start_time: std::time::Instant::now(),
+                end_time: None,
             };
             tool_registry.insert(execution_id.clone(), row.clone());
             Some(row)
@@ -772,6 +843,7 @@ fn task_event_to_activity_row(
             } else {
                 ToolStatus::Failed
             };
+            let now = std::time::Instant::now();
             Some(AgentActivityRow::ToolUse {
                 tool_name: "sandbox".to_string(),
                 tool_execution_id: execution_id.clone(),
@@ -779,6 +851,8 @@ fn task_event_to_activity_row(
                 completed: true,
                 status,
                 pipeline: None,
+                start_time: now,
+                end_time: Some(now),
             })
         }
 
@@ -786,7 +860,8 @@ fn task_event_to_activity_row(
         CoreSessionEvent::Status { .. }
         | CoreSessionEvent::Log { .. }
         | CoreSessionEvent::FileRead { .. }
-        | CoreSessionEvent::RawAcpMessage { .. } => None,
+        | CoreSessionEvent::RawAcpMessage { .. }
+        | CoreSessionEvent::WorkspacePrepared { .. } => None,
         // Fine-grained command trace events are mapped to activity rows
         CoreSessionEvent::CommandStart {
             execution_id,
@@ -807,6 +882,8 @@ fn task_event_to_activity_row(
                 completed: false,
                 status: ToolStatus::Started,
                 pipeline: None,
+                start_time: std::time::Instant::now(),
+                end_time: None,
             })
         }
         CoreSessionEvent::CommandChunk { .. } => {
@@ -819,6 +896,27 @@ fn task_event_to_activity_row(
             // This is handled by process_activity_event
             None
         }
+        CoreSessionEvent::FileWrite { .. } => {
+            // FileWrite events are logged but don't create new activity rows
+            // They could be accumulated into a file operations summary
+            None
+        }
+        CoreSessionEvent::AgentMessage {
+            content,
+            is_thinking,
+            ..
+        } => {
+            // Agent messages are displayed as thought entries in the activity log
+            // Both thinking and user-facing messages appear as thoughts in the TUI
+            let formatted = if *is_thinking {
+                format!("[thinking] {}", content)
+            } else {
+                content.clone()
+            };
+            Some(AgentActivityRow::AgentThought { thought: formatted })
+        }
+        // Plan and turn complete events don't map to activity rows currently
+        CoreSessionEvent::Plan { .. } | CoreSessionEvent::TurnComplete { .. } => None,
     }
 }
 
@@ -927,11 +1025,60 @@ fn task_event_to_session_event(
             ..
         } => raw_acp_terminal_session_status(raw_json, method.as_deref())
             .map(|status| SessionEvent::status(status, ts.timestamp_millis() as u64)),
+        CoreSessionEvent::WorkspacePrepared { .. } => None,
         // Fine-grained command trace events are not mapped to REST SessionEvents
         // They are internal events for local display only
         CoreSessionEvent::CommandStart { .. }
         | CoreSessionEvent::CommandChunk { .. }
-        | CoreSessionEvent::CommandEnd { .. } => None,
+        | CoreSessionEvent::CommandEnd { .. }
+        | CoreSessionEvent::FileWrite { .. } => None,
+        // AgentMessage events are captured for timeline but not converted to REST SessionEvents
+        // They are internal events from PTY stream processing
+        CoreSessionEvent::AgentMessage { .. } => None,
+        // Plan and context usage events - convert to REST API format
+        CoreSessionEvent::Plan {
+            entries,
+            is_update,
+            ts,
+        } => {
+            let api_entries: Vec<ah_rest_api_contract::types::SessionPlanEntry> = entries
+                .iter()
+                .map(|e| {
+                    let status_str = match e.status {
+                        ah_core::PlanEntryStatus::Pending => "pending",
+                        ah_core::PlanEntryStatus::InProgress => "in_progress",
+                        ah_core::PlanEntryStatus::Completed => "completed",
+                    };
+                    let priority_str = match e.priority {
+                        Some(1) => "high",
+                        Some(2) => "medium",
+                        Some(3) => "low",
+                        _ => "medium",
+                    };
+                    ah_rest_api_contract::types::SessionPlanEntry {
+                        content: e.content.as_bytes().to_vec(),
+                        priority: priority_str.as_bytes().to_vec(),
+                        status: status_str.as_bytes().to_vec(),
+                    }
+                })
+                .collect();
+            Some(SessionEvent::plan(
+                api_entries,
+                *is_update,
+                ts.timestamp_millis() as u64,
+            ))
+        }
+        CoreSessionEvent::TurnComplete {
+            stop_reason,
+            input_tokens,
+            output_tokens,
+            ts,
+        } => Some(SessionEvent::turn_complete(
+            stop_reason,
+            *input_tokens,
+            *output_tokens,
+            ts.timestamp_millis() as u64,
+        )),
     }
 }
 
@@ -1382,9 +1529,9 @@ async fn spawn_task_event_forwarder(
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<CoreSessionEvent>();
 
     tokio::spawn(async move {
-        match UnixStream::connect(&socket_path).await {
+        match ipc_connect(std::path::Path::new(&socket_path)).await {
             Ok(stream) => {
-                let (mut reader, mut writer) = stream.into_split();
+                let (mut reader, mut writer) = tokio::io::split(stream);
                 let len = session_id.len() as u32;
                 if writer.write_all(&len.to_le_bytes()).await.is_err()
                     || writer.write_all(session_id.as_bytes()).await.is_err()
@@ -1613,9 +1760,9 @@ fn spawn_command_trace_forwarder(
     session_id: String,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        match tokio::net::UnixStream::connect(&socket_path).await {
+        match ipc_connect(std::path::Path::new(&socket_path)).await {
             Ok(stream) => {
-                let (mut reader, mut writer) = stream.into_split();
+                let (mut reader, mut writer) = tokio::io::split(stream);
 
                 // Send session ID handshake
                 let len = session_id.len() as u32;
@@ -1673,6 +1820,7 @@ fn spawn_command_trace_forwarder(
 pub async fn run_acp_client(config: AcpClientConfig) -> anyhow::Result<()> {
     // Avoid job-control stop signals when running in headless/test environments where the
     // process may not own the controlling TTY (e.g., `cargo test` with piped stdio).
+    #[cfg(unix)]
     unsafe {
         libc::signal(libc::SIGTTOU, libc::SIG_IGN);
         libc::signal(libc::SIGTTIN, libc::SIG_IGN);
@@ -1994,6 +2142,7 @@ pub async fn run_acp_client(config: AcpClientConfig) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ah_core::task_manager_ipc::IpcListener;
     use chrono::Utc;
     use tokio::io::AsyncReadExt;
 
@@ -2002,14 +2151,14 @@ mod tests {
     async fn forwards_task_events_over_socket() {
         let dir = tempfile::tempdir().expect("tmpdir");
         let sock_path = dir.path().join("tm.sock");
-        let listener = tokio::net::UnixListener::bind(&sock_path).expect("bind");
+        let mut listener = IpcListener::bind(&sock_path).expect("bind");
 
         let sender =
             spawn_task_event_forwarder(sock_path.to_string_lossy().to_string(), "sess-42".into())
                 .await
                 .expect("sender");
 
-        let (mut stream, _) = listener.accept().await.expect("accept");
+        let mut stream = listener.accept().await.expect("accept");
         let mut len_buf = [0u8; 4];
         stream.read_exact(&mut len_buf).await.expect("len");
         let len = u32::from_le_bytes(len_buf) as usize;

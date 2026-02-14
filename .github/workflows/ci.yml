@@ -39,11 +39,12 @@ env:
 jobs:
   lint:
     runs-on: [self-hosted, nixos, x86-64-v3]
+    permissions:
+      contents: write
+      pull-requests: write
 
     steps:
       - uses: actions/checkout@v5
-        with:
-          submodules: 'recursive'
 
       - name: Setup Nix
         uses: metacraft-labs/nixos-modules/.github/setup-nix@main
@@ -55,6 +56,30 @@ jobs:
 
       - name: Run Lint
         run: nix develop -c sh -c 'yarn && prek run --all-files'
+
+      # Binary size tracking - build release binaries and track sizes over time
+      - name: Build release binaries
+        run: nix develop -c cargo build --release -p ah-cli -p agentfs-fuse -p ah-fs-snapshots-daemon -p sbx-helper
+
+      - name: Collect binary size metrics
+        # Use nix shell to provide only gawk, avoiding devshell hook output in the JSON
+        run: nix shell nixpkgs#gawk -c ./scripts/collect-size-metrics.sh --binaries > binary-sizes.json
+
+      - name: Store binary size benchmark
+        # Only run on main where gh-pages branch exists for benchmark storage
+        if: github.ref == 'refs/heads/main'
+        uses: benchmark-action/github-action-benchmark@v1
+        with:
+          name: 'Binary Sizes'
+          tool: customSmallerIsBetter
+          output-file-path: binary-sizes.json
+          gh-pages-branch: gh-pages
+          benchmark-data-dir-path: dev/bench
+          alert-threshold: '110%'
+          comment-on-alert: true
+          fail-on-alert: false
+          auto-push: true
+          github-token: ${{ secrets.GITHUB_TOKEN }}
 
   build-and-cache-devshell:
     strategy:
@@ -72,8 +97,6 @@ jobs:
 
     steps:
       - uses: actions/checkout@v5
-        with:
-          submodules: 'recursive'
 
       - name: Setup Nix
         uses: metacraft-labs/nixos-modules/.github/setup-nix@main
@@ -104,8 +127,6 @@ jobs:
 
     steps:
       - uses: actions/checkout@v5
-        with:
-          submodules: 'recursive'
 
       - name: Setup Nix
         uses: metacraft-labs/nixos-modules/.github/setup-nix@main
@@ -185,8 +206,6 @@ jobs:
           cat /proc/self/uid_map /proc/self/gid_map 2>/dev/null || true
 
       - uses: actions/checkout@v5
-        with:
-          submodules: 'recursive'
 
       - name: Setup Nix
         uses: metacraft-labs/nixos-modules/.github/setup-nix@main
@@ -284,8 +303,6 @@ jobs:
 
     steps:
       - uses: actions/checkout@v5
-        with:
-          submodules: 'recursive'
 
       - name: Setup Nix
         uses: metacraft-labs/nixos-modules/.github/setup-nix@main
@@ -320,7 +337,6 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         with:
-          submodules: recursive
           fetch-depth: 0
 
       - name: Setup Nix
@@ -348,8 +364,6 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
-        with:
-          submodules: 'recursive'
 
       - name: Setup Nix
         uses: metacraft-labs/nixos-modules/.github/setup-nix@main
@@ -387,3 +401,333 @@ jobs:
       #   run: just webui-test
       #   env:
       #     BASE_URL: http://localhost:3000
+
+  build-electron-windows:
+    name: Build Electron Windows packages (DIY env)
+    runs-on: windows-latest
+    continue-on-error: true
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Bootstrap Windows DIY environment
+        run: |
+          & powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\bootstrap-windows-diy.ps1
+
+      - name: Install JS dependencies (DIY env)
+        run: |
+          & powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\env.ps1 "yarn install --immutable --immutable-cache"
+
+      - name: Ensure just is available (DIY env)
+        run: |
+          & powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\env.ps1 "if ! command -v just >/dev/null 2>&1; then cargo install just --locked; fi"
+
+      - name: Build Windows Electron installers (NSIS + MSI)
+        run: |
+          & powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\env.ps1 "just build-electron-windows-x64"
+
+      - name: Collect Windows artifacts
+        run: |
+          $version = node -p "require('./electron-app/package.json').version"
+          $releaseDir = Join-Path "electron-app/release" $version
+          New-Item -ItemType Directory -Path dist -Force | Out-Null
+
+          if (-not (Test-Path $releaseDir)) {
+            throw "Release directory not found: $releaseDir"
+          }
+
+          Get-ChildItem -Path $releaseDir -Recurse -File |
+            Where-Object { $_.Extension -in @(".exe", ".msi") } |
+            Copy-Item -Destination dist -Force
+
+          Write-Host "Collected Windows artifacts:"
+          Get-ChildItem dist
+
+      - name: Upload Windows Electron artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: electron-windows-x64
+          path: dist/*
+          retention-days: 1
+
+  # Build Linux packages once, then test across multiple distros
+  # This provides continuous validation of the packaging infrastructure
+  build-linux-packages:
+    name: Build Linux packages
+    runs-on: [self-hosted, nixos, x86-64-v3]
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Setup Nix
+        uses: metacraft-labs/nixos-modules/.github/setup-nix@main
+        with:
+          cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
+          cachix-cache: ${{ vars.CACHIX_CACHE }}
+          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
+          substituters: ${{ vars.SUBSTITUTERS }}
+
+      - name: Build & activate the Nix Dev Shell
+        run: |
+          direnv allow .
+          direnv export gha > "$GITHUB_ENV"
+
+      - name: Build lightweight .deb package
+        run: just bundle-deb
+
+      - name: Build lightweight .rpm package
+        run: just bundle-rpm
+
+      - name: Build lightweight Arch Linux package
+        run: just bundle-archlinux
+
+      - name: Build lightweight Alpine package
+        run: just bundle-apk
+
+      - name: Upload packages as artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-packages
+          path: |
+            dist/*.deb
+            dist/*.rpm
+            dist/*.pkg.tar.zst
+            dist/*.apk
+          retention-days: 1
+
+  # Test .deb packages across multiple Debian-based distros
+  verify-deb-packages:
+    name: Verify .deb | ${{ matrix.distro }}
+    needs: build-linux-packages
+    runs-on: [self-hosted, nixos, x86-64-v3]
+    strategy:
+      fail-fast: false
+      matrix:
+        distro:
+          - ubuntu:24.04
+          - ubuntu:22.04
+          - debian:12
+          - debian:11
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Download packages
+        uses: actions/download-artifact@v4
+        with:
+          name: linux-packages
+          # upload-artifact strips the dist/ prefix, so download to dist/
+          path: dist
+
+      - name: Setup Nix
+        uses: metacraft-labs/nixos-modules/.github/setup-nix@main
+        with:
+          cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
+          cachix-cache: ${{ vars.CACHIX_CACHE }}
+          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
+          substituters: ${{ vars.SUBSTITUTERS }}
+
+      - name: Build & activate the Nix Dev Shell
+        run: |
+          direnv allow .
+          direnv export gha > "$GITHUB_ENV"
+
+      - name: Verify .deb package (${{ matrix.distro }})
+        run: |
+          DEB_FILE=$(find dist -name "agent-harbor_*.deb" -type f | head -1)
+          if [ -z "$DEB_FILE" ]; then
+            echo "Error: No .deb package found in dist/"
+            exit 1
+          fi
+          echo "Testing package: $DEB_FILE on ${{ matrix.distro }}"
+          ./scripts/verify-deb-install.sh --distro "${{ matrix.distro }}" "$DEB_FILE"
+
+  # Test .rpm packages across multiple RPM-based distros
+  verify-rpm-packages:
+    name: Verify .rpm | ${{ matrix.distro }}
+    needs: build-linux-packages
+    runs-on: [self-hosted, nixos, x86-64-v3]
+    strategy:
+      fail-fast: false
+      matrix:
+        distro:
+          - fedora:40
+          - fedora:41
+          - rockylinux:9
+          - almalinux:9
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Download packages
+        uses: actions/download-artifact@v4
+        with:
+          name: linux-packages
+          # upload-artifact strips the dist/ prefix, so download to dist/
+          path: dist
+
+      - name: Setup Nix
+        uses: metacraft-labs/nixos-modules/.github/setup-nix@main
+        with:
+          cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
+          cachix-cache: ${{ vars.CACHIX_CACHE }}
+          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
+          substituters: ${{ vars.SUBSTITUTERS }}
+
+      - name: Build & activate the Nix Dev Shell
+        run: |
+          direnv allow .
+          direnv export gha > "$GITHUB_ENV"
+
+      - name: Verify .rpm package (${{ matrix.distro }})
+        run: |
+          RPM_FILE=$(find dist -name "agent-harbor-*.rpm" -type f | head -1)
+          if [ -z "$RPM_FILE" ]; then
+            echo "Error: No .rpm package found in dist/"
+            exit 1
+          fi
+          echo "Testing package: $RPM_FILE on ${{ matrix.distro }}"
+          ./scripts/verify-rpm-install.sh --distro "${{ matrix.distro }}" "$RPM_FILE"
+
+  # Test Arch Linux packages
+  verify-archlinux-packages:
+    name: Verify .pkg.tar.zst | archlinux:latest
+    needs: build-linux-packages
+    runs-on: [self-hosted, nixos, x86-64-v3]
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Download packages
+        uses: actions/download-artifact@v4
+        with:
+          name: linux-packages
+          path: dist
+
+      - name: Setup Nix
+        uses: metacraft-labs/nixos-modules/.github/setup-nix@main
+        with:
+          cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
+          cachix-cache: ${{ vars.CACHIX_CACHE }}
+          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
+          substituters: ${{ vars.SUBSTITUTERS }}
+
+      - name: Build & activate the Nix Dev Shell
+        run: |
+          direnv allow .
+          direnv export gha > "$GITHUB_ENV"
+
+      - name: Verify Arch Linux package
+        run: |
+          PKG_FILE=$(find dist -name "agent-harbor-*.pkg.tar.zst" -type f | head -1)
+          if [ -z "$PKG_FILE" ]; then
+            echo "Error: No .pkg.tar.zst package found in dist/"
+            exit 1
+          fi
+          echo "Testing package: $PKG_FILE on archlinux:latest"
+          ./scripts/verify-arch-install.sh "$PKG_FILE"
+
+  # Test Alpine Linux packages
+  verify-alpine-packages:
+    name: Verify .apk | alpine:latest
+    needs: build-linux-packages
+    runs-on: [self-hosted, nixos, x86-64-v3]
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Download packages
+        uses: actions/download-artifact@v4
+        with:
+          name: linux-packages
+          path: dist
+
+      - name: Setup Nix
+        uses: metacraft-labs/nixos-modules/.github/setup-nix@main
+        with:
+          cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
+          cachix-cache: ${{ vars.CACHIX_CACHE }}
+          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
+          substituters: ${{ vars.SUBSTITUTERS }}
+
+      - name: Build & activate the Nix Dev Shell
+        run: |
+          direnv allow .
+          direnv export gha > "$GITHUB_ENV"
+
+      - name: Verify Alpine Linux package
+        run: |
+          APK_FILE=$(find dist -name "agent-harbor_*.apk" -type f | head -1)
+          if [ -z "$APK_FILE" ]; then
+            echo "Error: No .apk package found in dist/"
+            exit 1
+          fi
+          echo "Testing package: $APK_FILE on alpine:latest"
+          ./scripts/verify-alpine-install.sh "$APK_FILE"
+
+  # Test install.sh end-to-end with temporary test repositories
+  # This verifies the install script works correctly with the package repos
+  # M19: Install Script CI Verification
+  verify-install-script:
+    name: Verify install.sh | ${{ matrix.distro }}
+    needs: build-linux-packages
+    runs-on: [self-hosted, nixos, x86-64-v3]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - distro: ubuntu:24.04
+            port: 8081
+          - distro: fedora:41
+            port: 8082
+          - distro: archlinux:latest
+            port: 8083
+          - distro: alpine:latest
+            port: 8084
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Download packages
+        uses: actions/download-artifact@v4
+        with:
+          name: linux-packages
+          path: dist
+
+      - name: Setup Nix
+        uses: metacraft-labs/nixos-modules/.github/setup-nix@main
+        with:
+          cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
+          cachix-cache: ${{ vars.CACHIX_CACHE }}
+          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
+          substituters: ${{ vars.SUBSTITUTERS }}
+
+      - name: Build & activate the Nix Dev Shell
+        run: |
+          direnv allow .
+          direnv export gha > "$GITHUB_ENV"
+
+      - name: Build unsigned test repositories
+        run: ./scripts/build-test-repos.sh -i dist -o dist/test-repos
+
+      - name: Start test repository server
+        run: |
+          ./scripts/serve-test-repos.sh -d dist/test-repos -p ${{ matrix.port }} --background
+          sleep 2
+          # Verify server is running
+          curl -sf http://localhost:${{ matrix.port }}/ > /dev/null || {
+            echo "Error: Test repository server failed to start"
+            exit 1
+          }
+
+      - name: Test install.sh on ${{ matrix.distro }}
+        run: |
+          # Use localhost since verify-install-script-e2e.sh uses --network=host on Linux
+          ./scripts/verify-install-script-e2e.sh \
+            --repo-url http://localhost:${{ matrix.port }} \
+            --skip-webui \
+            "${{ matrix.distro }}"
+
+      - name: Stop test repository server
+        if: always()
+        run: ./scripts/serve-test-repos.sh --stop || true

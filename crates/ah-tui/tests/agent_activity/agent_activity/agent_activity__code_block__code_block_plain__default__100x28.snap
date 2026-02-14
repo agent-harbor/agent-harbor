@@ -15,9 +15,8 @@ expression: snapshot
 ║   │ ╰─────────╯                                                              ╰───┴───┴───────╯ │   ║
 ║   │ Here's some code:                                                                          │   ║
 ║   │                                                                                            │   ║
-║   │ ```                                                                                        │   ║
-║   │ no_language_specified();                                                                   │   ║
-║   │ ```                                                                                        │   ║
+║   │   code                                               ❐                                     │   ║
+║   │   no_language_specified();                                                                 │   ║
 ║   │                                                                                            │   ║
 ║   │ No syntax highlighting for this one.                                                       │   ║
 ║   ╰────────────────────────────────────────────────────────────────────────────────────────────╯   ║
@@ -30,5 +29,6 @@ expression: snapshot
 ║                                                                                                    ║
 ║                                                                                                    ║
 ║                                                                                                    ║
-║  F1 Dashboard   Alt+↑↓ Select Card   Ctrl+↑↓ Fork                      Target: main   Context: 45% ║
+║                                                                                                    ║
+║  Alt+↑↓ Select Card   Ctrl+↑↓ Fork                                     Target: main   Context: 45% ║
 ╚════════════════════════════════════════════════════════════════════════════════════════════════════╝

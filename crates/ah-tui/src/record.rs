@@ -18,6 +18,7 @@ use crate::viewer::{
     ViewerConfig, build_session_viewer_view_model, handle_mouse_click_for_view,
     launch_task_from_instruction, render_view_frame, update_row_metadata_with_autofollow,
 };
+use ah_core::task_manager_ipc::{BoxedIpcStream, IpcListener, connect as ipc_connect};
 use ah_core::task_manager_wire::TaskManagerMessage;
 use ah_recorder::{
     AhrWriter, InMemoryLineIndex, PtyEvent, PtyRecorder, PtyRecorderConfig, RecordingSession,
@@ -42,9 +43,10 @@ use std::sync::{
 };
 use std::thread;
 use tokio::io::AsyncWriteExt;
-use tokio::net::{UnixListener, UnixStream, unix::OwnedWriteHalf};
+type OwnedWriteHalf = tokio::io::WriteHalf<BoxedIpcStream>;
+#[cfg(unix)]
+use tokio::signal;
 use tokio::{
-    signal,
     sync::{broadcast, mpsc},
     time::{Duration, timeout},
 };
@@ -333,7 +335,7 @@ async fn setup_session_socket(
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let listener = UnixListener::bind(path)
+    let mut listener = IpcListener::bind(path)
         .with_context(|| format!("Failed to bind session socket at {}", path.display()))?;
 
     let backlog = Arc::new(Mutex::new(SessionBacklog::default()));
@@ -345,13 +347,13 @@ async fn setup_session_socket(
     let handle = tokio::spawn(async move {
         loop {
             match listener.accept().await {
-                Ok((stream, _addr)) => {
+                Ok(stream) => {
                     let tx_clone = tx_main.clone();
                     let backlog = backlog_clone.clone();
                     let inject_tx = inject_tx.clone();
                     let resize_tx = resize_tx.clone();
                     tokio::spawn(async move {
-                        let (mut reader, mut writer) = stream.into_split();
+                        let (mut reader, mut writer) = tokio::io::split(stream);
 
                         // Send backlog first
                         let frames =
@@ -483,19 +485,37 @@ async fn execute_with_passthrough_api(args: RecordArgs) -> Result<()> {
         .context("Failed to start passthrough recorder")?;
 
     // Run until completion
-    let exit_status = recorder.run().await?;
+    let result = recorder.run().await?;
 
-    info!(
-        exit_code = ?exit_status.code,
-        success = exit_status.success(),
-        "Passthrough recording completed"
-    );
-
-    if !exit_status.success() {
-        anyhow::bail!(
-            "Process exited with non-zero status: {:?}",
-            exit_status.code
+    #[cfg(unix)]
+    {
+        info!(
+            exit_code = ?result.exit_status.code,
+            success = result.exit_status.success(),
+            total_output_bytes = result.stats.total_output_bytes,
+            total_lines = result.stats.total_lines,
+            "Passthrough recording completed"
         );
+
+        if !result.exit_status.success() {
+            anyhow::bail!(
+                "Process exited with non-zero status: {:?}",
+                result.exit_status.code
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        info!(
+            exit_code = ?result.code,
+            success = result.success(),
+            "Passthrough recording completed"
+        );
+
+        if !result.success() {
+            anyhow::bail!("Process exited with non-zero status: {:?}", result.code);
+        }
     }
 
     Ok(())
@@ -739,7 +759,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
             task_manager_socket
         );
         // Connect to the task manager socket
-        match UnixStream::connect(task_manager_socket).await {
+        match ipc_connect(std::path::Path::new(task_manager_socket)).await {
             Ok(stream) => {
                 // First, send the session ID (length-prefixed)
                 let session_id = args.session_id.as_ref().unwrap_or(&"unknown".to_string()).clone();
@@ -747,7 +767,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                 let session_id_len = session_id_bytes.len() as u32;
                 let len_bytes = session_id_len.to_le_bytes();
 
-                let (mut reader, mut writer) = stream.into_split();
+                let (mut reader, mut writer) = tokio::io::split(stream);
 
                 if let Err(e) = writer.write_all(&len_bytes).await {
                     warn!(
@@ -879,6 +899,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
     } else {
         Some(
             ah_core::create_session_viewer_task_manager()
+                .await
                 .expect("Failed to create local task manager"),
         )
     };
@@ -1867,7 +1888,7 @@ mod session_backlog_tests {
 
 #[cfg(test)]
 mod session_socket_tests {
-    use super::{TaskManagerMessage, setup_session_socket};
+    use super::{TaskManagerMessage, ipc_connect, setup_session_socket};
     use tempfile::tempdir;
     use tokio::io::AsyncWriteExt;
     use tokio::time::{Duration, timeout};
@@ -1894,8 +1915,7 @@ mod session_socket_tests {
         }
 
         // First follower should receive the backlog and live frames.
-        let mut follower =
-            tokio::net::UnixStream::connect(&socket_path).await.expect("connect follower");
+        let mut follower = ipc_connect(&socket_path).await.expect("connect follower");
 
         let first = TaskManagerMessage::read_from(&mut follower).await.expect("backlog data");
         assert!(matches!(first, TaskManagerMessage::PtyData(_)));
@@ -1916,8 +1936,7 @@ mod session_socket_tests {
         assert_eq!(third, live);
 
         // Second follower joins late: should receive the capped backlog (3 frames).
-        let mut follower2 =
-            tokio::net::UnixStream::connect(&socket_path).await.expect("connect follower2");
+        let mut follower2 = ipc_connect(&socket_path).await.expect("connect follower2");
         for expected in [
             &TaskManagerMessage::PtyData(vec![1, 2, 3]),
             &TaskManagerMessage::PtyResize((120, 40)),
@@ -1966,9 +1985,9 @@ mod session_socket_tests {
             .expect("session socket");
 
         // Fast follower
-        let mut fast = tokio::net::UnixStream::connect(&socket_path).await.expect("fast connect");
+        let mut fast = ipc_connect(&socket_path).await.expect("fast connect");
         // Slow follower that never reads (let kernel buffer fill)
-        let _slow = tokio::net::UnixStream::connect(&socket_path).await.expect("slow connect");
+        let _slow = ipc_connect(&socket_path).await.expect("slow connect");
 
         // Broadcast many large frames to force backpressure on the slow follower writer task.
         let large_frame =

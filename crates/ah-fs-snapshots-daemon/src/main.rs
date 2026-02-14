@@ -1,30 +1,50 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
+#[cfg(unix)]
 use crate::server::get_log_directory;
+#[cfg(unix)]
 use ah_logging::CliLogLevel;
 use anyhow::Result;
+#[cfg(unix)]
 use clap::Parser;
+#[cfg(unix)]
 use ssz::{Decode, Encode};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+#[cfg(unix)]
 use tokio::signal::unix::{SignalKind, signal};
+#[cfg(unix)]
 use tracing::{debug, error, info};
 
+#[cfg(unix)]
 mod fuse_manager;
+#[cfg(unix)]
 mod interpose_manager;
+#[cfg(unix)]
 mod operations;
+#[cfg(unix)]
 mod server;
+#[cfg(unix)]
 mod types;
 
+// Re-use the library's client module for socket path computation
+#[cfg(unix)]
+use ah_fs_snapshots_daemon::client;
+
+#[cfg(unix)]
 use server::{DaemonServer, DaemonState};
 
+#[cfg(unix)]
 #[derive(Parser, Debug)]
 #[command(author, version, about, long_about = None)]
 struct Args {
-    /// Path to the Unix socket for listening
-    #[arg(long, default_value = "/tmp/agent-harbor/ah-fs-snapshots-daemon")]
-    socket_path: PathBuf,
+    /// Path to the Unix socket for listening.
+    ///
+    /// When running inside a git worktree, defaults to a worktree-specific path
+    /// to prevent socket conflicts between multiple worktrees.
+    #[arg(long)]
+    socket_path: Option<PathBuf>,
 
     /// Run in stdin mode (read SSZ commands from stdin instead of socket)
     #[arg(long)]
@@ -34,6 +54,7 @@ struct Args {
     logging: ah_logging::CliLoggingArgs,
 }
 
+#[cfg(unix)]
 #[tokio::main]
 async fn main() -> Result<()> {
     let Args {
@@ -41,6 +62,10 @@ async fn main() -> Result<()> {
         stdin_mode,
         logging,
     } = Args::parse();
+
+    // Use provided socket path or compute the default (which includes worktree isolation)
+    let socket_path =
+        socket_path.unwrap_or_else(|| PathBuf::from(client::get_default_socket_path()));
 
     // Initialize logging with ah_logging
     // Initialize logging - fs-snapshots-daemon is not a TUI app
@@ -124,6 +149,13 @@ fn resolve_daemon_logging_paths(logging: &ah_logging::CliLoggingArgs) -> (PathBu
     (log_dir, daemon_log_path)
 }
 
+#[cfg(not(unix))]
+fn main() -> Result<()> {
+    eprintln!("ah-fs-snapshots-daemon is only supported on Unix platforms.");
+    Ok(())
+}
+
+#[cfg(unix)]
 async fn run_socket_mode(socket_path: PathBuf, state: Arc<DaemonState>) -> Result<()> {
     debug!(operation = "server_init", socket_path = %socket_path.display(), "Initializing daemon server");
     let mut server = DaemonServer::new(socket_path.clone(), state)?;
@@ -171,6 +203,7 @@ async fn run_socket_mode(socket_path: PathBuf, state: Arc<DaemonState>) -> Resul
     Ok(())
 }
 
+#[cfg(unix)]
 async fn run_stdin_mode(state: Arc<DaemonState>) -> Result<()> {
     use tokio::io::{AsyncBufReadExt, BufReader, stdin};
     use types::Request;

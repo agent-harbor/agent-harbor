@@ -1,0 +1,350 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# PostgreSQL Deployment for Agent Harbor
+# This manifest provides a production-ready PostgreSQL deployment for Kubernetes.
+#
+# Prerequisites:
+# - Kubernetes 1.24+
+# - A StorageClass for persistent volumes
+# - cert-manager for TLS certificates (optional but recommended)
+#
+# Usage:
+# 1. Create the namespace: kubectl create namespace agent-harbor
+# 2. Create the secret: kubectl create secret generic postgres-credentials \
+#      --from-literal=POSTGRES_PASSWORD=<your-password> \
+#      --from-literal=POSTGRES_USER=agent_harbor \
+#      -n agent-harbor
+# 3. Apply this manifest: kubectl apply -f postgres.yaml -n agent-harbor
+#
+# For production, consider using a managed PostgreSQL service (AWS RDS, GCP Cloud SQL, etc.)
+# or an operator like CloudNativePG, Zalando Postgres Operator, or CrunchyData PGO.
+
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: postgres-config
+  labels:
+    app: postgres
+    component: database
+data:
+  # PostgreSQL configuration optimized for Agent Harbor
+  # Adjust these values based on your pod resource limits
+  POSTGRES_DB: 'agent_harbor'
+  PGDATA: '/var/lib/postgresql/data/pgdata'
+
+  # Custom PostgreSQL configuration
+  postgresql.conf: |
+    # Connection settings
+    listen_addresses = '*'
+    max_connections = 200
+    superuser_reserved_connections = 3
+
+    # Memory settings (adjust based on container memory limits)
+    shared_buffers = 256MB
+    effective_cache_size = 768MB
+    work_mem = 16MB
+    maintenance_work_mem = 128MB
+
+    # WAL settings for durability
+    wal_level = replica
+    max_wal_size = 2GB
+    min_wal_size = 512MB
+    checkpoint_completion_target = 0.9
+
+    # Timeouts (match application settings)
+    statement_timeout = '30s'
+    idle_in_transaction_session_timeout = '60s'
+    tcp_keepalives_idle = 60
+    tcp_keepalives_interval = 10
+    tcp_keepalives_count = 6
+
+    # Logging
+    log_statement = 'ddl'
+    log_min_duration_statement = 1000
+    log_connections = on
+    log_disconnections = on
+
+    # SSL (enabled by default in container)
+    ssl = on
+    ssl_cert_file = '/var/lib/postgresql/server.crt'
+    ssl_key_file = '/var/lib/postgresql/server.key'
+
+  # pg_hba.conf for authentication
+  pg_hba.conf: |
+    # TYPE  DATABASE        USER            ADDRESS                 METHOD
+    # Allow replication connections from localhost
+    local   replication     all                                     peer
+    # Allow SSL connections from the cluster
+    hostssl all             all             10.0.0.0/8              scram-sha-256
+    hostssl all             all             172.16.0.0/12           scram-sha-256
+    hostssl all             all             192.168.0.0/16          scram-sha-256
+    # Reject non-SSL connections
+    hostnossl all           all             0.0.0.0/0               reject
+    # Local connections (for health checks and admin)
+    local   all             all                                     peer
+
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: postgres-credentials
+  labels:
+    app: postgres
+    component: database
+type: Opaque
+stringData:
+  # IMPORTANT: Replace with a strong, randomly generated password
+  # Use: openssl rand -base64 32
+  POSTGRES_PASSWORD: 'CHANGE_ME_TO_A_SECURE_PASSWORD'
+  POSTGRES_USER: 'agent_harbor'
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres
+  labels:
+    app: postgres
+    component: database
+spec:
+  type: ClusterIP
+  ports:
+    - port: 5432
+      targetPort: 5432
+      protocol: TCP
+      name: postgres
+  selector:
+    app: postgres
+    component: database
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres-headless
+  labels:
+    app: postgres
+    component: database
+spec:
+  type: ClusterIP
+  clusterIP: None
+  ports:
+    - port: 5432
+      targetPort: 5432
+      protocol: TCP
+      name: postgres
+  selector:
+    app: postgres
+    component: database
+
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: postgres
+  labels:
+    app: postgres
+    component: database
+spec:
+  serviceName: postgres-headless
+  replicas: 1
+  selector:
+    matchLabels:
+      app: postgres
+      component: database
+  template:
+    metadata:
+      labels:
+        app: postgres
+        component: database
+      annotations:
+        # Restart pods when config changes
+        checksum/config: '{{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}'
+    spec:
+      securityContext:
+        fsGroup: 999 # postgres group
+        runAsUser: 999 # postgres user
+        runAsNonRoot: true
+
+      containers:
+        - name: postgres
+          image: postgres:16-alpine
+          imagePullPolicy: IfNotPresent
+
+          ports:
+            - containerPort: 5432
+              name: postgres
+              protocol: TCP
+
+          envFrom:
+            - configMapRef:
+                name: postgres-config
+            - secretRef:
+                name: postgres-credentials
+
+          resources:
+            requests:
+              memory: '512Mi'
+              cpu: '250m'
+            limits:
+              memory: '2Gi'
+              cpu: '2000m'
+
+          volumeMounts:
+            - name: postgres-data
+              mountPath: /var/lib/postgresql/data
+
+            - name: postgres-config
+              mountPath: /etc/postgresql/postgresql.conf
+              subPath: postgresql.conf
+              readOnly: true
+
+            - name: postgres-config
+              mountPath: /etc/postgresql/pg_hba.conf
+              subPath: pg_hba.conf
+              readOnly: true
+
+            # Mount SSL certificates if using cert-manager
+            # - name: postgres-tls
+            #   mountPath: /var/lib/postgresql/
+            #   readOnly: true
+
+          # Startup probe - gives PostgreSQL time to initialize
+          startupProbe:
+            exec:
+              command:
+                - /bin/sh
+                - -c
+                - pg_isready -U $POSTGRES_USER -d $POSTGRES_DB
+            initialDelaySeconds: 10
+            periodSeconds: 5
+            timeoutSeconds: 5
+            failureThreshold: 30
+
+          # Liveness probe - restarts container if PostgreSQL is unhealthy
+          livenessProbe:
+            exec:
+              command:
+                - /bin/sh
+                - -c
+                - pg_isready -U $POSTGRES_USER -d $POSTGRES_DB
+            initialDelaySeconds: 30
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
+
+          # Readiness probe - removes pod from service if not ready
+          readinessProbe:
+            exec:
+              command:
+                - /bin/sh
+                - -c
+                - pg_isready -U $POSTGRES_USER -d $POSTGRES_DB
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 3
+
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: false
+            capabilities:
+              drop:
+                - ALL
+
+      volumes:
+        - name: postgres-config
+          configMap:
+            name: postgres-config
+
+        # Uncomment to use cert-manager for TLS
+        # - name: postgres-tls
+        #   secret:
+        #     secretName: postgres-tls
+        #     defaultMode: 0400
+
+      # Ensure pod is scheduled on nodes with SSD storage
+      # nodeSelector:
+      #   disk: ssd
+
+      # Pod anti-affinity to spread replicas across nodes
+      # affinity:
+      #   podAntiAffinity:
+      #     preferredDuringSchedulingIgnoredDuringExecution:
+      #       - weight: 100
+      #         podAffinityTerm:
+      #           labelSelector:
+      #             matchLabels:
+      #               app: postgres
+      #           topologyKey: kubernetes.io/hostname
+
+  # Persistent Volume Claim template
+  volumeClaimTemplates:
+    - metadata:
+        name: postgres-data
+        labels:
+          app: postgres
+          component: database
+      spec:
+        accessModes:
+          - ReadWriteOnce
+        # Use your cluster's storage class
+        # storageClassName: fast-ssd
+        resources:
+          requests:
+            storage: 50Gi
+
+---
+# Network Policy to restrict PostgreSQL access
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: postgres-network-policy
+  labels:
+    app: postgres
+    component: database
+spec:
+  podSelector:
+    matchLabels:
+      app: postgres
+      component: database
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    # Allow connections only from pods with app=agent-harbor label
+    - from:
+        - podSelector:
+            matchLabels:
+              app: agent-harbor
+      ports:
+        - protocol: TCP
+          port: 5432
+  egress:
+    # Allow DNS resolution
+    - to:
+        - namespaceSelector: {}
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+
+---
+# PodDisruptionBudget to ensure availability during upgrades
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: postgres-pdb
+  labels:
+    app: postgres
+    component: database
+spec:
+  minAvailable: 0 # For single replica; set to 1 for HA deployments
+  selector:
+    matchLabels:
+      app: postgres
+      component: database

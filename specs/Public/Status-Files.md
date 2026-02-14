@@ -76,7 +76,7 @@ Status files have a strict structure with **exactly these sections** in order:
 
 ** M0: <Milestone Name>
    :PROPERTIES:
-   :status: planned|in_progress|completed|blocked
+   :status: planned|in_progress|partially_completed|completed|blocked
    :END:
 
 *** Deliverables
@@ -124,9 +124,9 @@ Document-level properties are placed in a `* Document` section at the top of the
 
 ### Milestone Properties
 
-| Property   | Required | Description                                              |
-| ---------- | -------- | -------------------------------------------------------- |
-| `:status:` | Yes      | One of: `planned`, `in_progress`, `completed`, `blocked` |
+| Property   | Required | Description                                                                     |
+| ---------- | -------- | ------------------------------------------------------------------------------- |
+| `:status:` | Yes      | One of: `planned`, `in_progress`, `partially_completed`, `completed`, `blocked` |
 
 ### Verification Entry Properties
 
@@ -196,6 +196,24 @@ As work progresses on a milestone:
 3. **Implementation Details**: Populated with architectural decisions and technical insights
 4. **Key Source Files**: Populated with paths and descriptions of key files
 5. **Outstanding Tasks**: Populated with remaining work items
+
+### Partial Completion Phase
+
+When a milestone has significant implementation work done but has remaining tasks
+(e.g., CI verification pending, platform-specific testing needed, manual steps remain):
+
+1. Some deliverable checkboxes are marked `[x]`, others remain `[ ]`
+2. Some verification tests have status `passing`, others may be `pending`
+3. Implementation Details document what has been built
+4. Key Source Files are populated for implemented components
+5. Outstanding Tasks lists the remaining work
+6. Milestone `:status:` property is set to `partially_completed`
+
+This status is appropriate when:
+
+- The core implementation is done but cross-platform verification is pending
+- Automated infrastructure is in place but manual steps (e.g., Apple entitlement approval) remain
+- The milestone depends on external processes or different build environments (e.g., Linux CI)
 
 ### Completion Phase
 

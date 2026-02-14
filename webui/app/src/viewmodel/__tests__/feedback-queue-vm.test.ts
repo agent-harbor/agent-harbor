@@ -559,8 +559,8 @@ describe('Feedback Queue ViewModel Tests', () => {
       ];
       const filtered = filterByTask(items, 'task-1');
       expect(filtered).toHaveLength(2);
-      expect(filtered[0].id).toBe('fb-1');
-      expect(filtered[1].id).toBe('fb-3');
+      expect(filtered[0]!.id).toBe('fb-1');
+      expect(filtered[1]!.id).toBe('fb-3');
     });
 
     it('test_no_match: returns empty when no match', () => {
@@ -590,7 +590,7 @@ describe('Feedback Queue ViewModel Tests', () => {
       ];
       const filtered = filterByUrgency(items, 'expired');
       expect(filtered).toHaveLength(1);
-      expect(filtered[0].id).toBe('fb-1');
+      expect(filtered[0]!.id).toBe('fb-1');
     });
   });
 
@@ -752,8 +752,8 @@ describe('Feedback Queue ViewModel Tests', () => {
 
       expect(requests.length).toBe(4);
       // Verify it's a copy
-      requests[0].question = 'Modified';
-      expect(vm.requests[0].question).not.toBe('Modified');
+      requests[0]!.question = 'Modified';
+      expect(vm.requests[0]!.question).not.toBe('Modified');
     });
 
     it('test_total_count: returns correct count', () => {
@@ -900,7 +900,7 @@ describe('Feedback Queue ViewModel Tests', () => {
     });
 
     it('test_add_request_no_expiry: adds request without expiry', () => {
-      const item = vm.addRequest(createAddData({ expiresAt: undefined }));
+      const item = vm.addRequest(createAddData());
 
       expect(item?.expiresAt).toBeNull();
       expect(item?.timeRemaining).toBe(-1);
@@ -991,9 +991,9 @@ describe('Feedback Queue ViewModel Tests', () => {
       });
 
       const requests = vm.requests;
-      expect(requests[0].id).toBe('fb-1');
-      expect(requests[1].id).toBe('fb-2');
-      expect(requests[2].id).toBe('fb-3');
+      expect(requests[0]!.id).toBe('fb-1');
+      expect(requests[1]!.id).toBe('fb-2');
+      expect(requests[2]!.id).toBe('fb-3');
     });
 
     it('test_no_expiry_last: items without expiry go last', () => {
@@ -1006,8 +1006,8 @@ describe('Feedback Queue ViewModel Tests', () => {
       });
 
       const requests = vm.requests;
-      expect(requests[0].id).toBe('fb-2');
-      expect(requests[1].id).toBe('fb-1');
+      expect(requests[0]!.id).toBe('fb-2');
+      expect(requests[1]!.id).toBe('fb-1');
     });
 
     it('test_expired_first: expired items come first', () => {
@@ -1020,7 +1020,7 @@ describe('Feedback Queue ViewModel Tests', () => {
       });
 
       const requests = vm.requests;
-      expect(requests[0].id).toBe('fb-2');
+      expect(requests[0]!.id).toBe('fb-2');
     });
 
     it('test_sort_by_expiry_method: sortByExpiry method works', () => {
@@ -1035,7 +1035,7 @@ describe('Feedback Queue ViewModel Tests', () => {
       vm.sortByExpiry();
 
       const requests = vm.requests;
-      expect(requests[0].id).toBe('fb-1');
+      expect(requests[0]!.id).toBe('fb-1');
     });
   });
 
@@ -1050,12 +1050,12 @@ describe('Feedback Queue ViewModel Tests', () => {
         requests: [createAddData({ id: 'fb-1', expiresAt: new Date(now + 60000) })],
       });
 
-      const initialTime = vm.requests[0].timeRemaining;
+      const initialTime = vm.requests[0]!.timeRemaining;
 
       // Update with 10 seconds passed
       vm.updateTimeRemaining(now + 10000);
 
-      expect(vm.requests[0].timeRemaining).toBeLessThan(initialTime);
+      expect(vm.requests[0]!.timeRemaining).toBeLessThan(initialTime);
     });
 
     it('test_update_triggers_resort: re-sorts after update', () => {
@@ -1070,11 +1070,11 @@ describe('Feedback Queue ViewModel Tests', () => {
       });
 
       // fb-2 should be first (less time)
-      expect(vm.requests[0].id).toBe('fb-2');
+      expect(vm.requests[0]!.id).toBe('fb-2');
 
       // After time passes, fb-1 should still be second
       vm.updateTimeRemaining(now + 3000);
-      expect(vm.requests[0].id).toBe('fb-2');
+      expect(vm.requests[0]!.id).toBe('fb-2');
     });
 
     it('test_update_triggers_callback: triggers callback on change', () => {
@@ -1255,7 +1255,7 @@ describe('Feedback Queue ViewModel Tests', () => {
 
       const criticalRequests = vm.getRequestsByUrgency('critical');
       expect(criticalRequests).toHaveLength(1);
-      expect(criticalRequests[0].id).toBe('fb-1');
+      expect(criticalRequests[0]!.id).toBe('fb-1');
     });
 
     it('test_get_count_by_urgency: gets count by urgency', () => {
@@ -1338,7 +1338,7 @@ describe('Feedback Queue ViewModel Tests', () => {
       });
       const expired = vm.expiredRequests;
       expect(expired).toHaveLength(1);
-      expect(expired[0].id).toBe('fb-1');
+      expect(expired[0]!.id).toBe('fb-1');
     });
 
     it('test_remove_expired: removes all expired requests', () => {
@@ -1807,23 +1807,23 @@ describe('Feedback Queue ViewModel Tests', () => {
 
       // Should be sorted: fb-3, fb-2, fb-1
       let requests = vm.requests;
-      expect(requests[0].id).toBe('fb-3');
-      expect(requests[1].id).toBe('fb-2');
-      expect(requests[2].id).toBe('fb-1');
+      expect(requests[0]!.id).toBe('fb-3');
+      expect(requests[1]!.id).toBe('fb-2');
+      expect(requests[2]!.id).toBe('fb-1');
 
       // After time update, order should be maintained
       vm.updateTimeRemaining(now + 5000);
 
       requests = vm.requests;
-      expect(requests[0].id).toBe('fb-3');
-      expect(requests[1].id).toBe('fb-2');
-      expect(requests[2].id).toBe('fb-1');
+      expect(requests[0]!.id).toBe('fb-3');
+      expect(requests[1]!.id).toBe('fb-2');
+      expect(requests[2]!.id).toBe('fb-1');
 
       // Add new request with higher urgency
       vm.addRequest(createAddData({ id: 'fb-4', expiresAt: new Date(now + 1000) }));
 
       requests = vm.requests;
-      expect(requests[0].id).toBe('fb-4');
+      expect(requests[0]!.id).toBe('fb-4');
     });
   });
 

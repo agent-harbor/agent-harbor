@@ -32,6 +32,7 @@
 use acp_client_runs_scenario::test_harness::TestHarness;
 use acp_client_runs_scenario::{RestTaskHarnessBuilder, SpawnMode};
 use anyhow::Result;
+use ci_skip_tracker::skip;
 use std::path::PathBuf;
 use std::time::Duration;
 use tempfile::TempDir;
@@ -181,8 +182,7 @@ async fn test_with_spawn_mode_builder() -> Result<()> {
 async fn test_mock_agent_real_mode_execution() -> Result<()> {
     init_tracing();
     if !should_run_real_agent_tests() {
-        info!("SKIP: Real agent tests disabled (set AH_TEST_REAL_AGENT=1 to enable)");
-        return Ok(());
+        skip!("Real agent tests disabled (set AH_TEST_REAL_AGENT=1 to enable)");
     }
 
     let temp_dir = TempDir::new()?;
@@ -223,8 +223,7 @@ async fn test_mock_agent_real_mode_execution() -> Result<()> {
 async fn test_real_agent_file_operations() -> Result<()> {
     init_tracing();
     if !should_run_real_agent_tests() {
-        info!("SKIP: Real agent tests disabled");
-        return Ok(());
+        skip!("Real agent tests disabled (set AH_TEST_REAL_AGENT=1 to enable)");
     }
 
     let temp_dir = TempDir::new()?;
@@ -266,8 +265,7 @@ async fn test_real_agent_file_operations() -> Result<()> {
 async fn test_real_agent_timeout_handling() -> Result<()> {
     init_tracing();
     if !should_run_real_agent_tests() {
-        info!("SKIP: Real agent tests disabled");
-        return Ok(());
+        skip!("Real agent tests disabled (set AH_TEST_REAL_AGENT=1 to enable)");
     }
 
     let temp_dir = TempDir::new()?;
@@ -310,16 +308,14 @@ async fn test_real_agent_timeout_handling() -> Result<()> {
 async fn test_opencode_real_agent() -> Result<()> {
     init_tracing();
     if !should_run_real_agent_tests() {
-        info!("SKIP: Real agent tests disabled");
-        return Ok(());
+        skip!("Real agent tests disabled (set AH_TEST_REAL_AGENT=1 to enable)");
     }
 
     // Check if opencode-local is available
     let which_result = std::process::Command::new("which").arg("opencode-local").output();
 
     if which_result.is_err() || !which_result.unwrap().status.success() {
-        info!("SKIP: opencode-local not found in PATH");
-        return Ok(());
+        skip!("opencode-local not found in PATH");
     }
 
     let temp_dir = TempDir::new()?;
@@ -362,8 +358,7 @@ async fn test_opencode_real_agent() -> Result<()> {
 async fn test_real_agent_multi_turn() -> Result<()> {
     init_tracing();
     if !should_run_real_agent_tests() {
-        info!("SKIP: Real agent tests disabled");
-        return Ok(());
+        skip!("Real agent tests disabled (set AH_TEST_REAL_AGENT=1 to enable)");
     }
 
     let temp_dir = TempDir::new()?;

@@ -153,6 +153,16 @@ path = "tests/rest_task_harness_tests.rs"
 harness = true
 
 [[test]]
+name = "native_tui_harness_tests"
+path = "tests/native_tui_harness_tests.rs"
+harness = true
+
+[[test]]
+name = "native_tui_parity"
+path = "tests/native_tui_parity.rs"
+harness = true
+
+[[test]]
 name = "rest_workspace_modes"
 path = "tests/rest_workspace_modes.rs"
 harness = true
@@ -198,6 +208,11 @@ path = "tests/opencode_session_writer.rs"
 harness = true
 
 [[test]]
+name = "opencode_integration"
+path = "tests/opencode_integration.rs"
+harness = true
+
+[[test]]
 name = "agent_resume_integration"
 path = "tests/agent_resume_integration.rs"
 harness = true
@@ -207,12 +222,16 @@ harness = true
 agent-client-protocol = { workspace = true }
 agent-client-protocol-schema = { workspace = true }
 
+# CI skip tracking (for tracked test skips)
+ci-skip-tracker = { workspace = true }
+
 # Scenario format support
 ah-domain-types = { workspace = true }
 ah-scenario-format = { workspace = true }
 
 # Agent Harbor core (for LocalTaskManager and RestTaskManager)
 ah-core = { workspace = true }
+ah-ipc = { workspace = true }
 ah-mux-core = { workspace = true }
 
 # REST API support (for RestTaskManager)
@@ -246,7 +265,10 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 uuid = { version = "1.0", features = ["v4"] }
 
 # HTTP client for health checks and REST API
-reqwest = { version = "0.11", features = ["json"] }
+reqwest = { version = "0.12", default-features = false, features = [
+  "json",
+  "rustls-tls",
+] }
 url = "2.5"
 
 # Unix signal handling
@@ -258,11 +280,19 @@ tempfile = "3.8"
 # Binary detection
 which = "7.0"
 
+# PTY support (for native TUI mode testing)
+portable-pty = "0.8"
+
+# Port picking (for finding available ports)
+portpicker = "0.1"
+
 # SSZ encoding for expected events protocol
 ssz = { package = "ethereum_ssz", version = "0.8" }
 
-[dev-dependencies]
+# Agent session watchers (for native TUI mode testing)
 ah-agents = { workspace = true }
+
+[dev-dependencies]
 mock-agent = { workspace = true }
 # Additional test dependencies if needed
 serial_test = { workspace = true }

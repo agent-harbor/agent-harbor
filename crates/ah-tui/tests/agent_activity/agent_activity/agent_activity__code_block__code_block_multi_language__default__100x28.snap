@@ -15,12 +15,11 @@ expression: snapshot
 ║   │ ╰─────────╯                                                              ╰───┴───┴───────╯ │   ║
 ║   │ Run this command:                                                                          │   ║
 ║   │                                                                                            │   ║
-║   │ ```bash                                                                                    │   ║
-║   │ #!/bin/bash                                                                                │   ║
-║   │ for f in *.txt; do                                                                         │   ║
-║   │     echo "Processing $f"                                                                   │   ║
-║   │ done                                                                                       │   ║
-║   │ ```                                                                                        │   ║
+║   │   bash                                               ❐                                     │   ║
+║   │   #!/bin/bash                                                                              │   ║
+║   │   for f in *.txt; do                                                                       │   ║
+║   │       echo "Processing $f"                                                                 │   ║
+║   │   done                                                                                     │   ║
 ║   │                                                                                            │   ║
 ║   │ This iterates over text files.                                                             │   ║
 ║   ╰────────────────────────────────────────────────────────────────────────────────────────────╯   ║
@@ -30,5 +29,6 @@ expression: snapshot
 ║                                                                                                    ║
 ║                                                                                                    ║
 ║                                                                                                    ║
-║  F1 Dashboard   Alt+↑↓ Select Card   Ctrl+↑↓ Fork                      Target: main   Context: 45% ║
+║                                                                                                    ║
+║  Alt+↑↓ Select Card   Ctrl+↑↓ Fork                                     Target: main   Context: 45% ║
 ╚════════════════════════════════════════════════════════════════════════════════════════════════════╝

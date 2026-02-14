@@ -5,7 +5,7 @@
 
 import { For, Show } from 'solid-js';
 
-import { getStatusBadge, ModifiedFile } from './mock-data';
+import { getStatusBadge, type ModifiedFile } from './file-types';
 
 type ModifiedFilesProps = {
   files: ModifiedFile[];
@@ -24,14 +24,14 @@ const filters = [
 ];
 
 export const ModifiedFiles = (props: ModifiedFilesProps) => (
-  <div class="h-2/5 border-b border-gray-200 p-4">
-    <h3 class="mb-3 text-sm font-semibold text-gray-900">Modified Files</h3>
+  <div class="h-2/5 border-b border-gray-800 p-4">
+    <h3 class="mb-3 text-sm font-semibold text-white">Modified Files</h3>
     <div class="mb-3 space-y-2">
       <input
         type="text"
         placeholder="Search files..."
         class={`
-          w-full rounded-md border border-gray-300 px-3 py-1 text-sm
+          w-full rounded-md border border-gray-700 px-3 py-1 text-sm
           focus:border-transparent focus:ring-2 focus:ring-blue-500
           focus:outline-none
         `}
@@ -43,8 +43,8 @@ export const ModifiedFiles = (props: ModifiedFilesProps) => (
           {filter => {
             const isActive = props.statusFilter === filter.value;
             const buttonClasses = isActive
-              ? 'border border-blue-200 bg-blue-100 text-blue-800'
-              : 'bg-gray-100 text-gray-600 hover:bg-gray-200';
+              ? 'border border-cyan-500/30 bg-cyan-500/20 text-cyan-400'
+              : 'bg-gray-800 text-gray-400 hover:bg-gray-700';
 
             return (
               <button
@@ -69,7 +69,7 @@ export const ModifiedFiles = (props: ModifiedFilesProps) => (
             <div
               class={`
                 flex cursor-pointer items-center justify-between rounded p-2
-                hover:bg-gray-50
+                hover:bg-gray-800/50
               `}
               onClick={() => props.onFileSelect(file)}
             >
@@ -87,7 +87,7 @@ export const ModifiedFiles = (props: ModifiedFilesProps) => (
                 >
                   {badge.icon}
                 </span>
-                <span class="truncate text-sm text-gray-900" title={file.path}>
+                <span class="truncate text-sm text-white" title={file.path}>
                   {file.path}
                 </span>
               </div>

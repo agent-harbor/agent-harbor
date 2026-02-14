@@ -238,6 +238,30 @@ impl RestClient {
         Ok(response.files)
     }
 
+    /// Unified autocomplete for repository files, workflows, workspace terms,
+    /// absolute paths, and shell commands.
+    ///
+    /// Calls `GET /api/v1/repositories/{id}/autocomplete` with the given query
+    /// parameters. Only the types listed in `query.types` are returned; omitted
+    /// types produce `None` in the response.
+    pub async fn autocomplete(
+        &self,
+        repository_id: &str,
+        query: &AutocompleteQuery,
+    ) -> RestClientResult<AutocompleteResponse> {
+        let mut url = self.base_url.join(&format!(
+            "/api/v1/repositories/{}/autocomplete",
+            repository_id
+        ))?;
+
+        let query_params = self.build_query_params(query);
+        if !query_params.is_empty() {
+            url.set_query(Some(&query_params));
+        }
+
+        self.get(url.as_ref()).await
+    }
+
     /// List workspaces
     pub async fn list_workspaces(&self, status: Option<&str>) -> RestClientResult<Vec<Workspace>> {
         let mut url = "/api/v1/workspaces".to_string();
@@ -299,6 +323,7 @@ impl RestClient {
             working_copy_mode: None,
             delivery: None,
             output: ah_rest_api_contract::OutputConfig::default(),
+            task_executor: None, // Uses default (native for API)
             labels: std::collections::HashMap::new(),
             webhooks: vec![],
         };

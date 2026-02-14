@@ -66,9 +66,10 @@
 //!     };
 //!
 //!     let mut recorder = PassthroughRecorder::start(config).await?;
-//!     let exit_status = recorder.run().await?;
+//!     let result = recorder.run().await?;
 //!
-//!     println!("Command exited with: {:?}", exit_status);
+//!     println!("Command exited with: {:?}", result.exit_status);
+//!     println!("Output bytes: {}, lines: {}", result.stats.total_output_bytes, result.stats.total_lines);
 //!     Ok(())
 //! }
 //! ```
@@ -428,6 +429,43 @@ impl ExitStatus {
     }
 }
 
+/// Statistics tracked during command recording.
+///
+/// These stats are accumulated as the command runs and are available
+/// after the recorder completes.
+#[derive(Debug, Clone, Default)]
+pub struct RecordingStats {
+    /// Total bytes of PTY output (combined stdout/stderr since PTY merges them)
+    pub total_output_bytes: usize,
+    /// Total number of newlines seen in the output
+    pub total_lines: usize,
+}
+
+impl RecordingStats {
+    /// Create new empty recording stats
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Update stats with new data chunk
+    pub fn process_data(&mut self, data: &[u8]) {
+        self.total_output_bytes += data.len();
+        // Count newlines in the data
+        self.total_lines += data.iter().filter(|&&b| b == b'\n').count();
+    }
+}
+
+/// Result of running the passthrough recorder.
+///
+/// Contains both the exit status and recording statistics.
+#[derive(Debug, Clone)]
+pub struct RecordingResult {
+    /// Exit status of the command
+    pub exit_status: ExitStatus,
+    /// Statistics accumulated during recording
+    pub stats: RecordingStats,
+}
+
 /// The PTY source for the passthrough recorder.
 ///
 /// This determines whether the recorder spawns its own command or uses
@@ -572,7 +610,8 @@ impl PassthroughRecorder {
     ///     };
     ///
     ///     let mut recorder = PassthroughRecorder::from_pty_master(master, config).await?;
-    ///     let exit_status = recorder.run().await?;
+    ///     let result = recorder.run().await?;
+    ///     println!("Exit: {:?}, bytes: {}", result.exit_status.code, result.stats.total_output_bytes);
     ///
     ///     Ok(())
     /// }
@@ -628,10 +667,12 @@ impl PassthroughRecorder {
     ///
     /// This method blocks until the PTY process exits, processing PTY events,
     /// broadcasting to followers, and handling injected input/resize events.
-    pub async fn run(&mut self) -> Result<ExitStatus> {
+    ///
+    /// Returns `RecordingResult` containing both exit status and output statistics.
+    pub async fn run(&mut self) -> Result<RecordingResult> {
         let pty_source = self.pty_source.take().context("PTY source already consumed")?;
 
-        let exit_status = match pty_source {
+        let result = match pty_source {
             PtySource::Spawned(session) => self.run_spawned(session).await?,
             PtySource::External { reader, writer } => self.run_external_pty(reader, writer).await?,
         };
@@ -647,16 +688,22 @@ impl PassthroughRecorder {
             info!("Grace period ended, closing session socket");
         }
 
-        info!(exit_code = ?exit_status.code, "Passthrough recorder completed");
+        info!(
+            exit_code = ?result.exit_status.code,
+            total_output_bytes = result.stats.total_output_bytes,
+            total_lines = result.stats.total_lines,
+            "Passthrough recorder completed"
+        );
 
-        Ok(exit_status)
+        Ok(result)
     }
 
     /// Run the event loop for a spawned command (original behavior)
-    async fn run_spawned(&mut self, mut session: RecordingSession) -> Result<ExitStatus> {
+    async fn run_spawned(&mut self, mut session: RecordingSession) -> Result<RecordingResult> {
         info!("Starting passthrough recorder event loop (spawned mode)");
 
         let mut exit_status = ExitStatus { code: None };
+        let mut stats = RecordingStats::new();
 
         // Main event loop - process PTY events, injected input, and resize events
         loop {
@@ -707,6 +754,11 @@ impl PassthroughRecorder {
                             error!(error = %err, "PTY error");
                         }
                         Some(pty_event) => {
+                            // Track output stats for Data events
+                            if let PtyEvent::Data(ref data) = pty_event {
+                                stats.process_data(data);
+                            }
+
                             // Process PTY event through the recording pipeline
                             if let Err(e) = session.process_pty_event(pty_event.clone()) {
                                 error!(error = %e, "Failed to process PTY event");
@@ -738,7 +790,7 @@ impl PassthroughRecorder {
         info!("Finalizing recording");
         session.finalize().await.context("Failed to finalize recording")?;
 
-        Ok(exit_status)
+        Ok(RecordingResult { exit_status, stats })
     }
 
     /// Run the event loop for an external PTY master.
@@ -749,10 +801,11 @@ impl PassthroughRecorder {
         &mut self,
         mut reader: PtyMasterReader,
         writer: Arc<tokio::sync::Mutex<PtyMasterWriter>>,
-    ) -> Result<ExitStatus> {
+    ) -> Result<RecordingResult> {
         info!("Starting passthrough recorder event loop (external PTY mode)");
 
         let mut exit_status = ExitStatus { code: None };
+        let mut stats = RecordingStats::new();
         let mut read_buf = [0u8; 4096];
 
         loop {
@@ -808,6 +861,9 @@ impl PassthroughRecorder {
                             let data = read_buf[..n].to_vec();
                             trace!(bytes = n, "Read from external PTY");
 
+                            // Track output stats
+                            stats.process_data(&data);
+
                             // Broadcast to session socket followers
                             if let Some(sock) = self.session_socket.as_ref() {
                                 sock.broadcast_data(data);
@@ -830,7 +886,7 @@ impl PassthroughRecorder {
             }
         }
 
-        Ok(exit_status)
+        Ok(RecordingResult { exit_status, stats })
     }
 
     /// Request graceful shutdown of the recorder
@@ -880,6 +936,38 @@ mod tests {
     // crates/ah-cli/tests/passthrough_recorder_multi_follower.rs
     // These tests validate multi-follower support, backlog delivery,
     // and late-joiner scenarios in a real environment.
+
+    /// Verifies RecordingStats tracks output bytes and line counts correctly.
+    #[test]
+    fn test_recording_stats_tracks_bytes_and_lines() {
+        let mut stats = RecordingStats::new();
+        assert_eq!(stats.total_output_bytes, 0);
+        assert_eq!(stats.total_lines, 0);
+
+        // Process data with newlines
+        stats.process_data(b"Hello\n");
+        assert_eq!(stats.total_output_bytes, 6);
+        assert_eq!(stats.total_lines, 1);
+
+        // Process more data
+        stats.process_data(b"World\nLine 2\n");
+        assert_eq!(stats.total_output_bytes, 6 + 13);
+        assert_eq!(stats.total_lines, 3);
+
+        // Process data without newlines
+        stats.process_data(b"No newline here");
+        assert_eq!(stats.total_output_bytes, 6 + 13 + 15);
+        assert_eq!(stats.total_lines, 3); // No new lines
+    }
+
+    /// Verifies RecordingStats handles empty data correctly.
+    #[test]
+    fn test_recording_stats_empty_data() {
+        let mut stats = RecordingStats::new();
+        stats.process_data(b"");
+        assert_eq!(stats.total_output_bytes, 0);
+        assert_eq!(stats.total_lines, 0);
+    }
 
     use crate::pty_utils::{PtyMasterHandle, create_pty_pair, dup_fd};
     use std::os::unix::io::{AsRawFd, FromRawFd, IntoRawFd};

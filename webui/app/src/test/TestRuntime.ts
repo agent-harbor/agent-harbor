@@ -73,10 +73,10 @@ export async function createTestRuntime(
   const { mockApiClient = {} } = options;
 
   // Create proxy client for unimplemented methods
-  const fullClient = new Proxy(mockApiClient as typeof apiClient, {
+  const fullClient = new Proxy(mockApiClient as unknown as typeof apiClient, {
     get(target, prop) {
       if (prop in target) {
-        return target[prop as keyof typeof mockApiClient];
+        return (target as unknown as Record<string | symbol, unknown>)[prop];
       }
       return () => {
         throw new Error(`Mock API client method ${String(prop)} not implemented`);
@@ -87,42 +87,9 @@ export async function createTestRuntime(
   // Create services directly without using Effect Runtime
   // This avoids the FiberRef issues that occur with Layer.toRuntime()
   const clock = TestClockImpl as Clock;
-  const apiClient = createApiClientService(fullClient) as ApiClient;
+  const apiClient = createApiClientService(
+    fullClient as unknown as Parameters<typeof createApiClientService>[0],
+  ) as unknown as ApiClient;
 
   return { clock, apiClient };
-}
-
-/**
- * Creates a test runtime synchronously by composing layers without converting to Runtime.
- * This returns a Layer that can be provided to Effect programs.
- *
- * Use this when you want to work with Effect.provide() directly instead of
- * passing Runtime to LiveStore.
- *
- * Example:
- * ```typescript
- * const testLayer = createTestRuntimeLayer({ mockApiClient: { ... } });
- *
- * const program = Effect.gen(function* () {
- *   const clock = yield* Clock;
- *   const api = yield* ApiClient;
- *   // ... your test logic
- * });
- *
- * await Effect.runPromise(Effect.provide(program, testLayer));
- * ```
- *
- * @param options - Configuration options for the test runtime
- * @returns Composed Layer with all test services
- */
-export function createTestRuntimeLayer(options: TestRuntimeOptions = {}): Layer.Layer<any> {
-  const { mockApiClient = {}, includeStorage = true } = options;
-
-  const layers = [TestClock, TestApiClient(mockApiClient)];
-
-  if (includeStorage) {
-    layers.push(TestStorage());
-  }
-
-  return Layer.mergeAll(...(layers as [any, any, ...any[]]));
 }

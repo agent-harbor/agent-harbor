@@ -40,10 +40,26 @@ import { test, expect, Page } from '@playwright/test';
 
 /**
  * Helper: Wait for page to be fully loaded and stable
+ * Note: We avoid 'networkidle' because SSE connections keep the network busy indefinitely.
+ * Instead, we wait for the app to hydrate (task-feed or task-details) and use 'load' state.
  */
 async function waitForPageReady(page: Page) {
-  await page.waitForFunction(() => !!document.querySelector('header'), { timeout: 20000 });
-  await page.waitForLoadState('networkidle', { timeout: 10000 });
+  // Wait for the app to hydrate - either task-feed (main page) or task-details
+  const mainPage = page.locator('[data-testid="task-feed"]');
+  const detailsPage = page.locator('[data-testid="task-details"]');
+
+  try {
+    await mainPage.or(detailsPage).first().waitFor({
+      state: 'visible',
+      timeout: 15000,
+    });
+  } catch {
+    // Fallback: wait for any header element
+    await page.waitForFunction(() => !!document.querySelector('header'), { timeout: 20000 });
+  }
+
+  // Wait for load state (not networkidle, which never completes due to SSE)
+  await page.waitForLoadState('load', { timeout: 10000 });
   await page.waitForTimeout(500);
 }
 
@@ -52,10 +68,20 @@ async function waitForPageReady(page: Page) {
  * Based on: https://github.com/GoogleChrome/web-vitals
  */
 async function captureWebVitals(page: Page) {
-  // Inject web-vitals library from CDN
-  await page.addScriptTag({
-    url: 'https://unpkg.com/web-vitals@3/dist/web-vitals.iife.js',
-  });
+  // Inject web-vitals library from CDN with retry logic
+  // The script injection can fail if the page navigates during hydration
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      await page.addScriptTag({
+        url: 'https://unpkg.com/web-vitals@3/dist/web-vitals.iife.js',
+      });
+      break;
+    } catch (error) {
+      if (attempt === 2) throw error;
+      // Wait for page to stabilize before retrying
+      await page.waitForTimeout(500);
+    }
+  }
 
   // Capture metrics using web-vitals library
   const metrics = await page.evaluate(() => {
@@ -211,6 +237,11 @@ async function measureSSELatency(page: Page): Promise<number> {
 }
 
 test.describe('M15: Performance & Load Tests', () => {
+  // Run tests serially to avoid resource contention
+  test.describe.configure({ mode: 'serial' });
+  // Increase timeout for performance tests - they measure real timings and can be slow
+  test.setTimeout(60000);
+
   /**
    * Test: test_perf_first_contentful_paint
    * Description: Verifies First Contentful Paint (FCP) < 1.5s
@@ -363,10 +394,24 @@ test.describe('M15: Performance & Load Tests', () => {
    */
   test('test_perf_bundle_size_within_budget', async ({ page }) => {
     // Navigate to home page
-    await page.goto('/', { waitUntil: 'networkidle' });
+    // Use 'load' instead of 'networkidle' because SSE connections keep the network busy
+    await page.goto('/', { waitUntil: 'load' });
 
-    // Measure bundle size
-    const bundleSize = await measureBundleSize(page);
+    // Wait for the page to be fully hydrated (header visible)
+    await page.waitForFunction(() => !!document.querySelector('header'), { timeout: 10000 });
+    await page.waitForTimeout(2000); // Allow time for initial bundles to load
+
+    // Measure bundle size with retry for context destruction
+    let bundleSize: { totalJS: number; totalCSS: number } = { totalJS: 0, totalCSS: 0 };
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        bundleSize = await measureBundleSize(page);
+        break;
+      } catch (error) {
+        if (attempt === 2) throw error;
+        await page.waitForTimeout(500);
+      }
+    }
 
     console.log(
       `Bundle Size - JS: ${(bundleSize.totalJS / 1024).toFixed(2)}KB, CSS: ${(bundleSize.totalCSS / 1024).toFixed(2)}KB`,

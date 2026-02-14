@@ -26,34 +26,44 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
-# Configuration - default mount point uses XDG_RUNTIME_DIR to avoid sandbox /tmp conflicts
+# Binaries
+AH_BINARY="${AH_BINARY:-$REPO_ROOT/target/debug/ah}"
+DAEMONCTL_BIN="${DAEMONCTL_BIN:-$REPO_ROOT/target/debug/ah-fs-snapshots-daemonctl}"
+LOG_DIR="${LOG_DIR:-$REPO_ROOT/logs/agentfs-sandbox-$(date +%Y%m%d-%H%M%S)}"
+
+# Configuration - worktree-isolated mount point (must match daemon startup)
+# Use daemonctl to compute paths when available, as the daemon uses worktree-specific
+# paths to avoid conflicts when multiple worktrees have their own daemon instances.
 if [ -n "${AGENTFS_MOUNT:-}" ]; then
   : # Use explicit override
+elif [ -x "$DAEMONCTL_BIN" ] && AGENTFS_MOUNT="$("$DAEMONCTL_BIN" print-mount-point 2>/dev/null)"; then
+  : # Successfully obtained worktree-isolated mount point from daemonctl
 elif [ -n "${XDG_RUNTIME_DIR:-}" ]; then
   AGENTFS_MOUNT="$XDG_RUNTIME_DIR/agentfs"
 else
   AGENTFS_MOUNT="/run/user/$(id -u)/agentfs"
 fi
 AGENTFS_CONTROL="${AGENTFS_MOUNT}/.agentfs/control"
-LOG_DIR="${LOG_DIR:-$REPO_ROOT/logs/agentfs-sandbox-$(date +%Y%m%d-%H%M%S)}"
-AH_BINARY="${AH_BINARY:-$REPO_ROOT/target/debug/ah}"
 DEFAULT_PROVIDER=""
 AGENTFS_MOUNT_AVAILABLE=1
 AGENTFS_SOCKET_AVAILABLE=0
 AGENTFS_SOCKET_LIVE=0
 
 # Derive AgentFS supervisor socket (mac interpose agentfs.sock, linux fuse control daemon)
+# Use daemonctl to compute the worktree-isolated socket path when available.
 if [ -n "${AGENTFS_SOCKET:-}" ]; then
   : # explicit override
 elif [ -n "${AGENTFS_FUSE_SOCKET_PATH:-}" ]; then
   AGENTFS_SOCKET="$AGENTFS_FUSE_SOCKET_PATH"
 elif [ -n "${AGENTFS_INTERPOSE_SOCKET:-}" ]; then
   AGENTFS_SOCKET="$AGENTFS_INTERPOSE_SOCKET"
+elif [ -x "$DAEMONCTL_BIN" ] && AGENTFS_SOCKET="$("$DAEMONCTL_BIN" print-socket-path 2>/dev/null)"; then
+  : # Successfully obtained worktree-isolated socket path from daemonctl
 else
   if [[ "$(uname -s)" == "Darwin" ]]; then
     AGENTFS_SOCKET="${XDG_RUNTIME_DIR:-$HOME/Library/Caches/agent-harbor/run}/agentfs-interpose/agentfs.sock"
   else
-    # Match the socket path used by start-ah-fs-snapshots-daemon.sh
+    # Fallback to non-worktree path (matches start-ah-fs-snapshots-daemon.sh defaults)
     RUNTIME_BASE="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
     AGENTFS_SOCKET="$RUNTIME_BASE/agentfsd/ah-fs-snapshots-daemon"
   fi

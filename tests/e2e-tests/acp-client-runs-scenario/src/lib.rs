@@ -74,6 +74,7 @@ pub mod local_task_harness;
 pub mod matcher;
 pub mod matrix_runner;
 pub mod mock_multiplexer;
+pub mod native_tui_harness;
 pub mod orchestrator;
 pub mod port_allocator;
 pub mod proxy_handle;

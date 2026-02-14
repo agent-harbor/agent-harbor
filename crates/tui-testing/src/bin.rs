@@ -6,6 +6,7 @@
 use clap::Parser;
 use std::io::{self, Write};
 use std::time::Duration;
+#[cfg(unix)]
 use tmq::{Context as TmqContext, request};
 
 /// Simple command-line client for sending commands to TUI test runner
@@ -29,61 +30,70 @@ struct Args {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let args = Args::parse();
+    #[cfg(not(unix))]
+    {
+        anyhow::bail!("tui-testing-cmd is currently supported only on Unix platforms");
+    }
 
-    // Get URI from command line or environment
-    let uri = args.uri.or_else(|| std::env::var("TUI_TESTING_URI").ok()).ok_or_else(|| {
-        anyhow::anyhow!(
-            "URI not provided via --uri argument or TUI_TESTING_URI environment variable"
-        )
-    })?;
+    #[cfg(unix)]
+    {
+        let args = Args::parse();
 
-    // Create tmq request socket
-    let socket = request(&TmqContext::new())
-        .connect(&uri)
-        .map_err(|e| anyhow::anyhow!("Failed to connect to {}: {}", uri, e))?;
+        // Get URI from command line or environment
+        let uri = args.uri.or_else(|| std::env::var("TUI_TESTING_URI").ok()).ok_or_else(|| {
+            anyhow::anyhow!(
+                "URI not provided via --uri argument or TUI_TESTING_URI environment variable"
+            )
+        })?;
 
-    // Send command request
-    let message = args.cmd.clone();
-    writeln!(io::stdout(), "Sending command: {}", message)?;
+        // Create tmq request socket
+        let socket = request(&TmqContext::new())
+            .connect(&uri)
+            .map_err(|e| anyhow::anyhow!("Failed to connect to {}: {}", uri, e))?;
 
-    let receiver = socket
-        .send(tmq::Multipart::from(vec![message.as_bytes()]))
-        .await
-        .map_err(|e| anyhow::anyhow!("Failed to send request: {}", e))?;
+        // Send command request
+        let message = args.cmd.clone();
+        writeln!(io::stdout(), "Sending command: {}", message)?;
 
-    // Receive response with timeout
-    let timeout_duration = Duration::from_secs(args.timeout);
-    match tokio::time::timeout(timeout_duration, receiver.recv()).await {
-        Ok(Ok((response_msg, _))) => {
-            let response_bytes = response_msg.iter().next().map(|m| m.as_ref()).unwrap_or(&[][..]);
-            let response = String::from_utf8_lossy(response_bytes);
-            match response.as_ref() {
-                "ok" => {
-                    writeln!(
-                        io::stdout(),
-                        "✓ Command '{}' executed successfully",
-                        args.cmd
-                    )?;
-                    Ok(())
-                }
-                s if s.starts_with("error:") => {
-                    writeln!(io::stderr(), "✗ Command '{}' failed: {}", args.cmd, &s[6..])?;
-                    std::process::exit(1);
-                }
-                _ => {
-                    writeln!(io::stderr(), "✗ Unexpected response: {}", response)?;
-                    std::process::exit(1);
+        let receiver = socket
+            .send(tmq::Multipart::from(vec![message.as_bytes()]))
+            .await
+            .map_err(|e| anyhow::anyhow!("Failed to send request: {}", e))?;
+
+        // Receive response with timeout
+        let timeout_duration = Duration::from_secs(args.timeout);
+        match tokio::time::timeout(timeout_duration, receiver.recv()).await {
+            Ok(Ok((response_msg, _))) => {
+                let response_bytes =
+                    response_msg.iter().next().map(|m| m.as_ref()).unwrap_or(&[][..]);
+                let response = String::from_utf8_lossy(response_bytes);
+                match response.as_ref() {
+                    "ok" => {
+                        writeln!(
+                            io::stdout(),
+                            "✓ Command '{}' executed successfully",
+                            args.cmd
+                        )?;
+                        Ok(())
+                    }
+                    s if s.starts_with("error:") => {
+                        writeln!(io::stderr(), "✗ Command '{}' failed: {}", args.cmd, &s[6..])?;
+                        std::process::exit(1);
+                    }
+                    _ => {
+                        writeln!(io::stderr(), "✗ Unexpected response: {}", response)?;
+                        std::process::exit(1);
+                    }
                 }
             }
-        }
-        Ok(Err(e)) => {
-            writeln!(io::stderr(), "✗ Failed to receive response: {}", e)?;
-            std::process::exit(1);
-        }
-        Err(_) => {
-            writeln!(io::stderr(), "✗ Timeout waiting for response")?;
-            std::process::exit(1);
+            Ok(Err(e)) => {
+                writeln!(io::stderr(), "✗ Failed to receive response: {}", e)?;
+                std::process::exit(1);
+            }
+            Err(_) => {
+                writeln!(io::stderr(), "✗ Timeout waiting for response")?;
+                std::process::exit(1);
+            }
         }
     }
 }

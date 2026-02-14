@@ -648,12 +648,175 @@ impl Multiplexer for ZellijMultiplexer {
         // `None` and higher-level code should avoid split-mode layouts.
         Ok(std::env::var("ZELLIJ_SESSION_NAME").ok())
     }
+
+    /// Start a Zellij session or attach to an existing one.
+    ///
+    /// The method handles three distinct scenarios:
+    ///
+    /// 1. **Already inside a Zellij session** – detected via
+    ///    `$ZELLIJ_SESSION_NAME`.  The passed `command` is executed directly
+    ///    in the current session via `write-chars` and the call returns
+    ///    immediately without creating a new session or re-attaching.
+    /// 2. **Not inside Zellij, but the session exists** – attaches the
+    ///    current terminal to the existing session (blocks until detach).
+    /// 3. **Session does not exist** – creates a new detached session,
+    ///    optionally sends `command` to its initial pane, then attaches.
+    ///
+    /// Uses `zellij attach --create` when no initial command is needed.
+    /// For new sessions with a command, creates the session first and
+    /// sends keystrokes via `zellij action write-chars`.
+    #[instrument(skip(self, opts), fields(
+        component = "ah-mux",
+        operation = "zellij_start_session",
+        session_name = %session_name,
+        has_command = %command.is_some(),
+    ))]
+    fn start_session(
+        &self,
+        session_name: &str,
+        command: Option<&str>,
+        opts: &WindowOptions,
+    ) -> Result<(), MuxError> {
+        info!("Starting Zellij session");
+
+        // ── Case 1: already inside a Zellij session ─────────────────
+        // $ZELLIJ_SESSION_NAME is set by Zellij for every process spawned
+        // within a session. If it's set, run the command in the current
+        // session and return immediately.
+        if std::env::var("ZELLIJ_SESSION_NAME").is_ok() {
+            info!("Already inside a Zellij session – running command directly");
+
+            if let Some(cmd) = command {
+                debug!(command = %cmd, "Sending command to current session");
+                let full_cmd = format!("{}\n", cmd);
+                let send_result = Command::new("zellij")
+                    .args(["action", "write-chars", &full_cmd])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+
+                match send_result {
+                    Ok(status) if status.success() => {
+                        debug!("Command sent successfully to current session");
+                    }
+                    Ok(status) => {
+                        warn!(
+                            exit_code = ?status.code(),
+                            "write-chars returned non-zero, command may not have been sent"
+                        );
+                    }
+                    Err(e) => {
+                        warn!(error = %e, "Failed to send command to current session");
+                    }
+                }
+            }
+
+            return Ok(());
+        }
+
+        // ── Check whether the target session already exists ─────────
+        let already_exists = self.session_exists(session_name);
+
+        if !already_exists {
+            // ── Case 3: session does not exist – create it ──────────
+            if let Some(cmd) = command {
+                // We need to create the session in the background first so we
+                // can send the initial command before attaching.
+                info!("Session does not exist – creating detached and sending command");
+                self.ensure_session(session_name)?;
+
+                // Send the initial command to the session's first pane.
+                let full_cmd = format!("{}\n", cmd);
+                let send_result = Command::new("zellij")
+                    .args([
+                        "--session",
+                        session_name,
+                        "action",
+                        "write-chars",
+                        &full_cmd,
+                    ])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+
+                match send_result {
+                    Ok(status) if status.success() => {
+                        debug!("Initial command sent successfully");
+                    }
+                    Ok(status) => {
+                        warn!(
+                            exit_code = ?status.code(),
+                            "write-chars returned non-zero, command may not have been sent"
+                        );
+                    }
+                    Err(e) => {
+                        warn!(error = %e, "Failed to send initial command to session");
+                    }
+                }
+
+                // Now attach to the session (blocking).
+                let mut attach_cmd = Command::new("zellij");
+                attach_cmd.arg("attach").arg(session_name);
+                if let Some(cwd) = opts.cwd {
+                    attach_cmd.current_dir(cwd);
+                }
+
+                info!("Attaching to Zellij session (blocking until detach)");
+                let status = attach_cmd.status().map_err(MuxError::Io)?;
+
+                if !status.success() {
+                    return Err(MuxError::CommandFailed(format!(
+                        "zellij attach '{}' failed",
+                        session_name
+                    )));
+                }
+            } else {
+                // No initial command – use `zellij attach --create` which
+                // creates-or-attaches in a single step.
+                info!("No initial command – using attach --create");
+
+                let mut cmd = Command::new("zellij");
+                cmd.arg("attach").arg(session_name).arg("--create");
+                if let Some(cwd) = opts.cwd {
+                    cmd.current_dir(cwd);
+                }
+
+                let status = cmd.status().map_err(MuxError::Io)?;
+                if !status.success() {
+                    return Err(MuxError::CommandFailed(format!(
+                        "zellij attach --create '{}' failed",
+                        session_name
+                    )));
+                }
+            }
+        } else {
+            // ── Case 2: session exists – just attach ────────────────
+            info!("Session already exists – attaching");
+
+            let mut cmd = Command::new("zellij");
+            cmd.arg("attach").arg(session_name);
+            if let Some(cwd) = opts.cwd {
+                cmd.current_dir(cwd);
+            }
+
+            let status = cmd.status().map_err(MuxError::Io)?;
+            if !status.success() {
+                return Err(MuxError::CommandFailed(format!(
+                    "zellij attach '{}' failed",
+                    session_name
+                )));
+            }
+        }
+
+        info!("Detached from Zellij session");
+        Ok(())
+    }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(windows)))]
 #[allow(clippy::disallowed_methods)]
 mod tests {
-    use ci_skip_tracker::skip_in_ci;
+    use ci_skip_tracker::{skip_in_ci, skip_void};
     use std::{env, thread, time::Duration};
 
     use super::*;
@@ -678,6 +841,12 @@ mod tests {
     /// Helper to start a detached Zellij session and return its session name
     /// Returns None if Zellij is not available or fails to start
     fn start_zellij_session(name: &str) -> Option<String> {
+        #[cfg(windows)]
+        {
+            let _ = name;
+            return None;
+        }
+
         use std::process::{Command, Stdio};
 
         // 1) Check if zellij is runnable at all
@@ -796,25 +965,26 @@ mod tests {
     /// Verifies that version() returns a valid version string when zellij is available.
     #[test]
     fn test_version_returns_value() {
+        if ZellijMultiplexer::new().is_err() {
+            skip_void!("zellij binary not available");
+        }
+
         // Test that version() returns Some value when zellij is available
         // This is a simple sanity check that the function works
-        let mux = ZellijMultiplexer::new().unwrap();
+        let mux = ZellijMultiplexer::new().expect("zellij should be available");
         let version = mux.version();
 
-        // If zellij is installed, we should get a version
-        if std::process::Command::new("zellij").arg("--version").output().is_ok() {
-            assert!(
-                version.is_some(),
-                "version() should return Some when zellij is available"
-            );
-            let v = version.unwrap();
-            assert!(!v.is_empty(), "version string should not be empty");
-            // Version should contain at least one digit
-            assert!(
-                v.chars().any(|c| c.is_numeric()),
-                "version should contain numbers"
-            );
-        }
+        assert!(
+            version.is_some(),
+            "version() should return Some when zellij is available"
+        );
+        let v = version.unwrap();
+        assert!(!v.is_empty(), "version string should not be empty");
+        // Version should contain at least one digit
+        assert!(
+            v.chars().any(|c| c.is_numeric()),
+            "version should contain numbers"
+        );
     }
 
     /// Verifies pane ID parsing strips role suffix correctly.
@@ -953,9 +1123,9 @@ mod tests {
 
         let session_name = format!("test-open-in-{}", std::process::id());
 
-        let session = start_zellij_session(&session_name).expect(
-            "Zellij is not available or failed to start. Please install Zellij to run this test.",
-        );
+        let Some(session) = start_zellij_session(&session_name) else {
+            skip_void!("zellij session setup failed or binary unavailable");
+        };
 
         env::set_var("ZELLIJ_SESSION_NAME", &session);
 
@@ -998,9 +1168,9 @@ mod tests {
 
         let session_name = format!("test-open-cwd-{}", std::process::id());
 
-        let session = start_zellij_session(&session_name).expect(
-            "Zellij is not available or failed to start. Please install Zellij to run this test.",
-        );
+        let Some(session) = start_zellij_session(&session_name) else {
+            skip_void!("zellij session setup failed or binary unavailable");
+        };
 
         env::set_var("ZELLIJ_SESSION_NAME", &session);
 
@@ -1034,9 +1204,9 @@ mod tests {
 
         let session_name = format!("test-open-existing-{}", std::process::id());
 
-        let session = start_zellij_session(&session_name).expect(
-            "Zellij is not available or failed to start. Please install Zellij to run this test.",
-        );
+        let Some(session) = start_zellij_session(&session_name) else {
+            skip_void!("zellij session setup failed or binary unavailable");
+        };
 
         env::set_var("ZELLIJ_SESSION_NAME", &session);
 
@@ -1076,9 +1246,7 @@ mod tests {
 
         let session = match start_zellij_session(&session_name) {
             Some(s) => s,
-            None => panic!(
-                "Zellij is not available or failed to start. Please install Zellij to run this test."
-            ),
+            None => skip_void!("zellij session setup failed or binary unavailable"),
         };
 
         env::set_var("ZELLIJ_SESSION_NAME", &session);
@@ -1117,9 +1285,7 @@ mod tests {
 
         let session = match start_zellij_session(&session_name) {
             Some(s) => s,
-            None => panic!(
-                "Zellij is not available or failed to start. Please install Zellij to run this test."
-            ),
+            None => skip_void!("zellij session setup failed or binary unavailable"),
         };
 
         env::set_var("ZELLIJ_SESSION_NAME", &session);
@@ -1158,9 +1324,7 @@ mod tests {
 
         let session = match start_zellij_session(&session_name) {
             Some(s) => s,
-            None => panic!(
-                "Zellij is not available or failed to start. Please install Zellij to run this test."
-            ),
+            None => skip_void!("zellij session setup failed or binary unavailable"),
         };
 
         env::set_var("ZELLIJ_SESSION_NAME", &session);
@@ -1200,11 +1364,7 @@ mod tests {
 
         let session = match start_zellij_session(&session_name) {
             Some(s) => s,
-            None => {
-                panic!(
-                    "Zellij is not available or failed to start. Please install Zellij to run this test."
-                );
-            }
+            None => skip_void!("zellij session setup failed or binary unavailable"),
         };
 
         env::set_var("ZELLIJ_SESSION_NAME", &session);
@@ -1243,11 +1403,7 @@ mod tests {
 
         let session = match start_zellij_session(&session_name) {
             Some(s) => s,
-            None => {
-                panic!(
-                    "Zellij is not available or failed to start. Please install Zellij to run this test."
-                );
-            }
+            None => skip_void!("zellij session setup failed or binary unavailable"),
         };
 
         env::set_var("ZELLIJ_SESSION_NAME", &session);
@@ -1287,9 +1443,7 @@ mod tests {
 
         let session = match start_zellij_session(&session_name) {
             Some(s) => s,
-            None => panic!(
-                "Zellij is not available or failed to start. Please install Zellij to run this test."
-            ),
+            None => skip_void!("zellij session setup failed or binary unavailable"),
         };
 
         env::set_var("ZELLIJ_SESSION_NAME", &session);
@@ -1329,9 +1483,7 @@ mod tests {
 
         let session = match start_zellij_session(&session_name) {
             Some(s) => s,
-            None => panic!(
-                "Zellij is not available or failed to start. Please install Zellij to run this test."
-            ),
+            None => skip_void!("zellij session setup failed or binary unavailable"),
         };
 
         env::set_var("ZELLIJ_SESSION_NAME", &session);
@@ -1364,9 +1516,7 @@ mod tests {
 
         let session = match start_zellij_session(&session_name) {
             Some(s) => s,
-            None => panic!(
-                "Zellij is not available or failed to start. Please install Zellij to run this test."
-            ),
+            None => skip_void!("zellij session setup failed or binary unavailable"),
         };
 
         env::set_var("ZELLIJ_SESSION_NAME", &session);
@@ -1400,9 +1550,7 @@ mod tests {
 
         let session = match start_zellij_session(&session_name) {
             Some(s) => s,
-            None => panic!(
-                "Zellij is not available or failed to start. Please install Zellij to run this test."
-            ),
+            None => skip_void!("zellij session setup failed or binary unavailable"),
         };
 
         env::set_var("ZELLIJ_SESSION_NAME", &session);
@@ -1467,9 +1615,7 @@ mod tests {
 
         let session = match start_zellij_session(&session_name) {
             Some(s) => s,
-            None => panic!(
-                "Zellij is not available or failed to start. Please install Zellij to run this test."
-            ),
+            None => skip_void!("zellij session setup failed or binary unavailable"),
         };
 
         env::set_var("ZELLIJ_SESSION_NAME", &session);
@@ -1497,9 +1643,7 @@ mod tests {
 
         let session = match start_zellij_session(&session_name) {
             Some(s) => s,
-            None => panic!(
-                "Zellij is not available or failed to start. Please install Zellij to run this test."
-            ),
+            None => skip_void!("zellij session setup failed or binary unavailable"),
         };
 
         env::set_var("ZELLIJ_SESSION_NAME", &session);
@@ -1527,9 +1671,7 @@ mod tests {
 
         let session = match start_zellij_session(&session_name) {
             Some(s) => s,
-            None => panic!(
-                "Zellij is not available or failed to start. Please install Zellij to run this test."
-            ),
+            None => skip_void!("zellij session setup failed or binary unavailable"),
         };
 
         env::set_var("ZELLIJ_SESSION_NAME", &session);
@@ -1593,9 +1735,7 @@ mod tests {
 
         let session = match start_zellij_session(&session_name) {
             Some(s) => s,
-            None => panic!(
-                "Zellij is not available or failed to start. Please install Zellij to run this test."
-            ),
+            None => skip_void!("zellij session setup failed or binary unavailable"),
         };
 
         let mux = ZellijMultiplexer::new().expect("Failed to create ZellijMultiplexer");
@@ -1622,9 +1762,7 @@ mod tests {
 
         let session = match start_zellij_session(&session_name) {
             Some(s) => s,
-            None => panic!(
-                "Zellij is not available or failed to start. Please install Zellij to run this test."
-            ),
+            None => skip_void!("zellij session setup failed or binary unavailable"),
         };
 
         let mux = ZellijMultiplexer::new().expect("Failed to create ZellijMultiplexer");
@@ -1671,9 +1809,7 @@ mod tests {
 
         let session = match start_zellij_session(&session_name) {
             Some(s) => s,
-            None => panic!(
-                "Zellij is not available or failed to start. Please install Zellij to run this test."
-            ),
+            None => skip_void!("zellij session setup failed or binary unavailable"),
         };
 
         if let Ok(mux) = ZellijMultiplexer::new() {
@@ -1712,9 +1848,7 @@ mod tests {
 
         let session = match start_zellij_session(&session_name) {
             Some(s) => s,
-            None => panic!(
-                "Zellij is not available or failed to start. Please install Zellij to run this test."
-            ),
+            None => skip_void!("zellij session setup failed or binary unavailable"),
         };
 
         env::set_var("ZELLIJ_SESSION_NAME", &session);
@@ -1747,9 +1881,7 @@ mod tests {
 
         let session = match start_zellij_session(&session_name) {
             Some(s) => s,
-            None => panic!(
-                "Zellij is not available or failed to start. Please install Zellij to run this test."
-            ),
+            None => skip_void!("zellij session setup failed or binary unavailable"),
         };
 
         env::set_var("ZELLIJ_SESSION_NAME", &session);
@@ -1782,9 +1914,7 @@ mod tests {
 
         let session = match start_zellij_session(&session_name) {
             Some(s) => s,
-            None => panic!(
-                "Zellij is not available or failed to start. Please install Zellij to run this test."
-            ),
+            None => skip_void!("zellij session setup failed or binary unavailable"),
         };
 
         env::set_var("ZELLIJ_SESSION_NAME", &session);
@@ -1817,9 +1947,7 @@ mod tests {
 
         let session = match start_zellij_session(&session_name) {
             Some(s) => s,
-            None => panic!(
-                "Zellij is not available or failed to start. Please install Zellij to run this test."
-            ),
+            None => skip_void!("zellij session setup failed or binary unavailable"),
         };
 
         env::set_var("ZELLIJ_SESSION_NAME", &session);
@@ -1852,9 +1980,7 @@ mod tests {
 
         let session = match start_zellij_session(&session_name) {
             Some(s) => s,
-            None => panic!(
-                "Zellij is not available or failed to start. Please install Zellij to run this test."
-            ),
+            None => skip_void!("zellij session setup failed or binary unavailable"),
         };
 
         env::set_var("ZELLIJ_SESSION_NAME", &session);
@@ -1888,9 +2014,7 @@ mod tests {
         // 1. Start Zellij session
         let session = match start_zellij_session(&session_name) {
             Some(s) => s,
-            None => panic!(
-                "Zellij is not available or failed to start. Please install Zellij to run this test."
-            ),
+            None => skip_void!("zellij session setup failed or binary unavailable"),
         };
 
         env::set_var("ZELLIJ_SESSION_NAME", &session);
@@ -1988,9 +2112,7 @@ mod tests {
         // Start Zellij session
         let session = match start_zellij_session(&session_name) {
             Some(s) => s,
-            None => panic!(
-                "Zellij is not available or failed to start. Please install Zellij to run this test."
-            ),
+            None => skip_void!("zellij session setup failed or binary unavailable"),
         };
 
         env::set_var("ZELLIJ_SESSION_NAME", &session);
@@ -2045,9 +2167,7 @@ mod tests {
         // Start Zellij session
         let session = match start_zellij_session(&session_name) {
             Some(s) => s,
-            None => panic!(
-                "Zellij is not available or failed to start. Please install Zellij to run this test."
-            ),
+            None => skip_void!("zellij session setup failed or binary unavailable"),
         };
 
         env::set_var("ZELLIJ_SESSION_NAME", &session);
@@ -2075,5 +2195,258 @@ mod tests {
 
         env::remove_var("ZELLIJ_SESSION_NAME");
         kill_zellij_session(&session);
+    }
+
+    // -- Multiplexer::start_session tests ------------------------------------
+
+    /// Verifies that `start_session` creates a new Zellij session when no
+    /// session with the given name exists.
+    ///
+    /// `start_session` blocks on `zellij attach`, so the call is spawned in a
+    /// background thread.  We poll `zellij list-sessions` until the session
+    /// appears, then force-delete it to unblock the thread.
+    #[test]
+    fn test_start_session_creates_new_session() {
+        init_tracing();
+        skip_in_ci!("zellij not available in CI environment");
+
+        match ZellijMultiplexer::new() {
+            Ok(m) if m.is_available() => {}
+            _ => return,
+        };
+
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis();
+        let session_name = format!("test-ss-zj-{}", ts);
+
+        // Ensure clean slate.
+        kill_zellij_session(&session_name);
+
+        let name_for_thread = session_name.clone();
+        let handle = thread::spawn(move || {
+            let mux = ZellijMultiplexer::new().unwrap();
+            let opts = WindowOptions {
+                cwd: Some(std::path::Path::new("/tmp")),
+                ..Default::default()
+            };
+            mux.start_session(
+                &name_for_thread,
+                Some("echo hello-zellij-start-session"),
+                &opts,
+            )
+        });
+
+        // Poll until the session appears (up to 8 seconds — Zellij can be slow
+        // to start).
+        let mut found = false;
+        for _ in 0..40 {
+            thread::sleep(Duration::from_millis(200));
+            let ls = Command::new("zellij").arg("list-sessions").output();
+            if let Ok(output) = ls {
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                if stdout.contains(&session_name) {
+                    found = true;
+                    break;
+                }
+            }
+        }
+
+        assert!(
+            found,
+            "start_session must create a Zellij session before attempting attach"
+        );
+
+        // Clean up: force-delete session to unblock the thread.
+        kill_zellij_session(&session_name);
+
+        let _ = handle.join().expect("start_session thread must not panic");
+    }
+
+    /// Verifies that `start_session` does NOT create a duplicate when the
+    /// session already exists.
+    #[test]
+    fn test_start_session_no_duplicate_for_existing_session() {
+        init_tracing();
+        skip_in_ci!("zellij not available in CI environment");
+
+        match ZellijMultiplexer::new() {
+            Ok(m) if m.is_available() => {}
+            _ => return,
+        };
+
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis();
+        let session_name = format!("test-ss-zjdup-{}", ts);
+
+        // Pre-create the session via the test helper.
+        let session = match start_zellij_session(&session_name) {
+            Some(s) => s,
+            None => return, // zellij not usable, skip
+        };
+
+        // Count how many sessions match our name.
+        let count_sessions = || -> usize {
+            let name = session_name.clone();
+            Command::new("zellij")
+                .arg("list-sessions")
+                .output()
+                .map(|o| {
+                    String::from_utf8_lossy(&o.stdout).lines().filter(|l| l.contains(&name)).count()
+                })
+                .unwrap_or(0)
+        };
+        let before = count_sessions();
+
+        let name_for_thread = session_name.clone();
+        let handle = thread::spawn(move || {
+            let mux = ZellijMultiplexer::new().unwrap();
+            let opts = WindowOptions::default();
+            mux.start_session(&name_for_thread, Some("echo should-not-run"), &opts)
+        });
+
+        thread::sleep(Duration::from_millis(500));
+        let after = count_sessions();
+
+        assert_eq!(
+            before, after,
+            "start_session must not create a duplicate Zellij session"
+        );
+
+        // Clean up.
+        kill_zellij_session(&session);
+        let _ = handle.join();
+    }
+
+    /// Verifies that `start_session` detects when already inside any Zellij
+    /// session and executes the command directly without re-attaching.
+    ///
+    /// This test creates a Zellij session, sets $ZELLIJ_SESSION_NAME to
+    /// simulate being inside it, and verifies that start_session returns
+    /// immediately and sends the command to the current session, regardless
+    /// of the session name.
+    #[test]
+    fn test_start_session_already_inside_target_session() {
+        init_tracing();
+        skip_in_ci!("zellij not available in CI environment");
+
+        match ZellijMultiplexer::new() {
+            Ok(m) if m.is_available() => {}
+            _ => return,
+        };
+
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis();
+        let session_name = format!("test-ss-zj-inside-{}", ts);
+
+        // Clean slate.
+        kill_zellij_session(&session_name);
+
+        // Create a detached session.
+        let session = match start_zellij_session(&session_name) {
+            Some(s) => s,
+            None => return,
+        };
+
+        // Set $ZELLIJ_SESSION_NAME to simulate being inside this session.
+        std::env::set_var("ZELLIJ_SESSION_NAME", &session_name);
+
+        let mux = ZellijMultiplexer::new().expect("ZellijMultiplexer::new failed");
+        let opts = WindowOptions {
+            cwd: Some(std::path::Path::new("/tmp")),
+            ..Default::default()
+        };
+
+        // This should return immediately without blocking.
+        let result = mux.start_session(&session_name, Some("echo INSIDE_MARKER"), &opts);
+
+        // Clean up env var.
+        std::env::remove_var("ZELLIJ_SESSION_NAME");
+
+        // Verify it succeeded.
+        assert!(
+            result.is_ok(),
+            "start_session should succeed when already inside target session"
+        );
+
+        // The command should have been sent (we can't easily verify output
+        // without more complex pane inspection, but the success of the call
+        // itself demonstrates the early-return behavior).
+
+        // Clean up.
+        kill_zellij_session(&session);
+    }
+
+    /// Verifies that `start_session` returns immediately when inside ANY
+    /// Zellij session, regardless of the session name.
+    #[test]
+    fn test_start_session_inside_different_session() {
+        init_tracing();
+        skip_in_ci!("zellij not available in CI environment");
+
+        match ZellijMultiplexer::new() {
+            Ok(m) if m.is_available() => {}
+            _ => return,
+        };
+
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis();
+        let session_name_1 = format!("test-ss-zj-diff-1-{}", ts);
+        let session_name_2 = format!("test-ss-zj-diff-2-{}", ts);
+
+        // Clean slate.
+        kill_zellij_session(&session_name_1);
+        kill_zellij_session(&session_name_2);
+
+        // Create session 1 (the one we're "inside").
+        let _session_1 = match start_zellij_session(&session_name_1) {
+            Some(s) => s,
+            None => return,
+        };
+
+        // Set $ZELLIJ_SESSION_NAME to simulate being inside session 1.
+        std::env::set_var("ZELLIJ_SESSION_NAME", &session_name_1);
+
+        // Now call start_session with session_name_2 (different session name).
+        // Since we're inside ANY zellij session, this should return immediately
+        // without creating session_name_2.
+        let mux = ZellijMultiplexer::new().expect("ZellijMultiplexer::new failed");
+        let opts = WindowOptions::default();
+
+        let result = mux.start_session(&session_name_2, Some("echo test"), &opts);
+
+        // Clean up env var first.
+        std::env::remove_var("ZELLIJ_SESSION_NAME");
+
+        // Verify it succeeded and returned immediately.
+        assert!(
+            result.is_ok(),
+            "start_session should succeed and return immediately when inside any Zellij session"
+        );
+
+        // Verify that session 2 was NOT created (proving early return).
+        let has_session_2 = Command::new("zellij")
+            .arg("list-sessions")
+            .output()
+            .map(|o| {
+                let stdout = String::from_utf8_lossy(&o.stdout);
+                stdout.contains(&session_name_2)
+            })
+            .unwrap_or(false);
+
+        // Clean up.
+        kill_zellij_session(&session_name_1);
+
+        assert!(
+            !has_session_2,
+            "start_session should NOT create a new session when already inside any Zellij session"
+        );
     }
 }

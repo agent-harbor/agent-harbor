@@ -101,9 +101,10 @@ describe('M12: E2E Scenario Tests', () => {
       const draft = await Effect.runPromise(
         store.createDraft({
           prompt: 'Say hello',
-          repo: 'test-repo',
-          branch: 'main',
-          agents: ['claude-sonnet-4.5'],
+          repo: { mode: 'git', url: 'https://github.com/test/test-repo', branch: 'main' },
+          agents: [{ type: 'claude-sonnet-4.5', version: 'latest', instances: 1 }],
+          runtime: { type: 'local' },
+          delivery: { mode: 'pr' },
         }),
       );
 
@@ -120,8 +121,8 @@ describe('M12: E2E Scenario Tests', () => {
       expect(mockApiClient.createDraft).toHaveBeenCalledWith(
         expect.objectContaining({
           prompt: 'Say hello',
-          repo: 'test-repo',
-          agents: ['claude-sonnet-4.5'],
+          repo: { mode: 'git', url: 'https://github.com/test/test-repo', branch: 'main' },
+          agents: [{ type: 'claude-sonnet-4.5', version: 'latest', instances: 1 }],
         }),
       );
       expect(mockApiClient.createSession).toHaveBeenCalledWith(draft.id);
@@ -156,8 +157,8 @@ describe('M12: E2E Scenario Tests', () => {
       // Simulate SSE events using scenario runner
       const runner = new ScenarioRunner(scenario, {
         onSSEEvent: (sessionId, event) => {
-          store['applySessionEvent'](sessionId, event as SessionEvent);
-          sseEventQueue.push({ sessionId, event: event as SessionEvent });
+          store['applySessionEvent'](sessionId, event as unknown as SessionEvent);
+          sseEventQueue.push({ sessionId, event: event as unknown as SessionEvent });
         },
         getState: () => ({
           sessions: store.listSessions(),
@@ -198,9 +199,10 @@ describe('M12: E2E Scenario Tests', () => {
       const draft = await Effect.runPromise(
         store.createDraft({
           prompt: 'Initial prompt',
-          repo: 'test-repo',
-          branch: 'main',
-          agents: ['claude-sonnet-4.5'],
+          repo: { mode: 'git', url: 'https://github.com/test/test-repo', branch: 'main' },
+          agents: [{ type: 'claude-sonnet-4.5', version: 'latest', instances: 1 }],
+          runtime: { type: 'local' },
+          delivery: { mode: 'pr' },
         }),
       );
 
@@ -247,9 +249,10 @@ describe('M12: E2E Scenario Tests', () => {
       const draft = await Effect.runPromise(
         store.createDraft({
           prompt: 'Initial',
-          repo: 'test-repo',
-          branch: 'main',
-          agents: ['claude-sonnet-4.5'],
+          repo: { mode: 'git', url: 'https://github.com/test/test-repo', branch: 'main' },
+          agents: [{ type: 'claude-sonnet-4.5', version: 'latest', instances: 1 }],
+          runtime: { type: 'local' },
+          delivery: { mode: 'pr' },
         }),
       );
 
@@ -293,12 +296,12 @@ describe('M12: E2E Scenario Tests', () => {
       const draft1: DraftTask = {
         id: 'draft-1',
         prompt: 'Task 1',
-        vcs: { repo_url: 'https://github.com/test/repo', branch: 'main' },
+        repo: { mode: 'git', url: 'https://github.com/test/repo', branch: 'main' },
+        agents: [{ type: 'claude', version: 'latest', instances: 1 }],
         runtime: { type: 'local' },
-        agent: { type: 'claude', version: 'latest' },
-        links: { self: '', events: '', logs: '' },
-        createdAt: 1000,
-        updatedAt: 1000,
+        delivery: { mode: 'pr' },
+        createdAt: new Date(1000).toISOString(),
+        updatedAt: new Date(1000).toISOString(),
       };
 
       const session1: Session = {
@@ -355,15 +358,19 @@ describe('M12: E2E Scenario Tests', () => {
       const draft = await Effect.runPromise(
         store.createDraft({
           prompt: 'Multi-agent task',
-          repo: 'test-repo',
-          branch: 'main',
-          agents: ['claude-sonnet-4.5', 'claude-opus-4.5'],
+          repo: { mode: 'git', url: 'https://github.com/test/test-repo', branch: 'main' },
+          agents: [
+            { type: 'claude-sonnet-4.5', version: 'latest', instances: 1 },
+            { type: 'claude-opus-4.5', version: 'latest', instances: 1 },
+          ],
+          runtime: { type: 'local' },
+          delivery: { mode: 'pr' },
         }),
       );
 
       expect(draft.agents).toHaveLength(2);
-      expect(draft.agents).toContain('claude-sonnet-4.5');
-      expect(draft.agents).toContain('claude-opus-4.5');
+      expect(draft.agents[0]!.type).toBe('claude-sonnet-4.5');
+      expect(draft.agents[1]!.type).toBe('claude-opus-4.5');
 
       // Footer shortcuts should show plural form
       store.setDraftFocus(draft.id, 2); // Pass agent count explicitly
@@ -438,7 +445,7 @@ describe('M12: E2E Scenario Tests', () => {
       // Execute cancellation scenario
       const runner = new ScenarioRunner(scenario, {
         onSSEEvent: (sessionId, event) => {
-          store['applySessionEvent'](sessionId, event as SessionEvent);
+          store['applySessionEvent'](sessionId, event as unknown as SessionEvent);
         },
         getState: () => ({ sessions: store.listSessions() }),
       });
@@ -564,7 +571,7 @@ describe('M12: E2E Scenario Tests', () => {
       // Run scenario with file edit events
       const runner = new ScenarioRunner(scenario, {
         onSSEEvent: (sessionId, event) => {
-          store['applySessionEvent'](sessionId, event as SessionEvent);
+          store['applySessionEvent'](sessionId, event as unknown as SessionEvent);
         },
         getState: () => ({ sessions: store.listSessions() }),
       });
@@ -607,7 +614,7 @@ describe('M12: E2E Scenario Tests', () => {
       // Run scenario with thinking events
       const runner = new ScenarioRunner(scenario, {
         onSSEEvent: (sessionId, event) => {
-          store['applySessionEvent'](sessionId, event as SessionEvent);
+          store['applySessionEvent'](sessionId, event as unknown as SessionEvent);
         },
         getState: () => ({ sessions: store.listSessions() }),
       });
@@ -709,11 +716,12 @@ describe('M12: E2E Scenario Tests', () => {
       const draft: DraftTask = {
         id: 'draft-1',
         prompt: 'Task',
-        repo: 'repo',
-        branch: 'main',
-        agents: ['claude-sonnet-4.5'],
+        repo: { mode: 'git', url: 'https://github.com/test/repo', branch: 'main' },
+        agents: [{ type: 'claude-sonnet-4.5', version: 'latest', instances: 1 }],
+        runtime: { type: 'local' },
+        delivery: { mode: 'pr' },
         createdAt: new Date(Date.now()).toISOString(),
-        updatedAt: Date.now(),
+        updatedAt: new Date(Date.now()).toISOString(),
       };
 
       const session: Session = {
@@ -761,9 +769,10 @@ describe('M12: E2E Scenario Tests', () => {
         Effect.runPromise(
           store.createDraft({
             prompt: 'Test',
-            repo: 'invalid-repo',
-            branch: 'main',
-            agents: ['claude'],
+            repo: { mode: 'git', url: 'invalid-repo', branch: 'main' },
+            agents: [{ type: 'claude', version: 'latest', instances: 1 }],
+            runtime: { type: 'local' },
+            delivery: { mode: 'pr' },
           }),
         ),
       ).rejects.toThrow('API Error: Invalid repo');
@@ -831,7 +840,7 @@ describe('M12: E2E Scenario Tests', () => {
 
         const runner = new ScenarioRunner(scenario, {
           onSSEEvent: (sessionId, event) => {
-            store['applySessionEvent'](sessionId, event as SessionEvent);
+            store['applySessionEvent'](sessionId, event as unknown as SessionEvent);
           },
           getState: () => ({ sessions: store.listSessions() }),
         });

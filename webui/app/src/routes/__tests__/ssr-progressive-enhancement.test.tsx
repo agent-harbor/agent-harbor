@@ -40,36 +40,53 @@ import { createSignal } from 'solid-js';
 import type { Session, DraftTask } from '~/lib/api';
 import type { SessionsResponse } from '~/lib/server-data';
 
+/**
+ * Helper type for mock recent events used in tests.
+ *
+ * Mock events use a simplified structure with `id`, `type`, `timestamp`,
+ * and a flexible `data` field for test readability. These are passed to
+ * the MockSessionCard component which handles them appropriately.
+ */
+interface MockRecentEvent {
+  id: string;
+  type: string;
+  timestamp: string;
+  data: Record<string, unknown>;
+}
+
 // Test fixtures
 const createMockSession = (overrides: Partial<Session> = {}): Session => ({
   id: 'session-1',
-  title: 'Test Session',
-  description: 'Test description',
+  prompt: 'Test Session',
   status: 'running',
   createdAt: '2025-01-26T10:00:00Z',
-  updatedAt: '2025-01-26T10:05:00Z',
-  repo: 'test/repo',
-  branch: 'main',
-  agents: [{ type: 'claude-code', version: 'latest' }],
-  recentEvents: [
+  vcs: { repo_url: 'https://github.com/test/repo', branch: 'main' },
+  runtime: { type: 'local' },
+  agent: { type: 'claude-code', version: 'latest' },
+  links: {
+    self: '/api/v1/sessions/session-1',
+    events: '/api/v1/sessions/session-1/events',
+    logs: '/api/v1/sessions/session-1/logs',
+  },
+  recent_events: [
     {
       id: 'event-1',
       type: 'thinking',
       timestamp: '2025-01-26T10:00:00Z',
       data: { text: 'Analyzing the code...' },
-    },
+    } as Record<string, unknown>,
     {
       id: 'event-2',
       type: 'tool_execution',
       timestamp: '2025-01-26T10:01:00Z',
       data: { tool_name: 'read_file', status: 'running' },
-    },
+    } as Record<string, unknown>,
     {
       id: 'event-3',
       type: 'tool_last_line',
       timestamp: '2025-01-26T10:01:30Z',
       data: { tool_name: 'read_file', last_line: 'Reading file...' },
-    },
+    } as Record<string, unknown>,
   ],
   ...overrides,
 });
@@ -77,9 +94,10 @@ const createMockSession = (overrides: Partial<Session> = {}): Session => ({
 const createMockDraft = (overrides: Partial<DraftTask> = {}): DraftTask => ({
   id: 'draft-1',
   prompt: 'Test draft prompt',
-  repo: 'test/repo',
-  branch: 'main',
+  repo: { mode: 'git', url: 'https://github.com/test/repo', branch: 'main' },
   agents: [{ type: 'claude-code', version: 'latest', instances: 1 }],
+  runtime: { type: 'local' },
+  delivery: { mode: 'branch' },
   createdAt: '2025-01-26T09:00:00Z',
   updatedAt: '2025-01-26T09:30:00Z',
   ...overrides,
@@ -99,13 +117,13 @@ describe('M10: SSR & Progressive Enhancement Tests', () => {
     it('test_ssr_renders_all_sessions - Verifies SSR includes all session cards in HTML', () => {
       // Arrange
       const sessions: Session[] = [
-        createMockSession({ id: 'session-1', title: 'Session One' }),
-        createMockSession({ id: 'session-2', title: 'Session Two', status: 'completed' }),
-        createMockSession({ id: 'session-3', title: 'Session Three', status: 'running' }),
+        createMockSession({ id: 'session-1', prompt: 'Session One' }),
+        createMockSession({ id: 'session-2', prompt: 'Session Two', status: 'completed' }),
+        createMockSession({ id: 'session-3', prompt: 'Session Three', status: 'running' }),
       ];
       const sessionsData: SessionsResponse = {
         items: sessions,
-        pagination: { page: 1, perPage: 50, total: 3, totalPages: 1 },
+        total: 3,
       };
 
       // Mock TaskFeed component that would render sessions
@@ -113,8 +131,8 @@ describe('M10: SSR & Progressive Enhancement Tests', () => {
         return (
           <div data-testid="task-feed">
             {props.initialSessions.items.map(session => (
-              <div data-testid={`session-${session.id}`} data-session-title={session.title}>
-                {session.title}
+              <div data-testid={`session-${session.id}`} data-session-prompt={session.prompt}>
+                {session.prompt}
               </div>
             ))}
           </div>
@@ -169,7 +187,7 @@ describe('M10: SSR & Progressive Enhancement Tests', () => {
 
     it('test_ssr_no_javascript_content_visible - Verifies content fully visible without JavaScript enabled', () => {
       // Arrange
-      const sessions: Session[] = [createMockSession({ title: 'Test Session' })];
+      const sessions: Session[] = [createMockSession({ prompt: 'Test Session' })];
       const drafts: DraftTask[] = [createMockDraft({ prompt: 'Test draft' })];
 
       const MockApp = () => {
@@ -178,12 +196,12 @@ describe('M10: SSR & Progressive Enhancement Tests', () => {
             <h1>Agent Harbor Dashboard</h1>
             <div data-testid="drafts">
               {drafts.map(draft => (
-                <div key={draft.id}>{draft.prompt}</div>
+                <div>{draft.prompt}</div>
               ))}
             </div>
             <div data-testid="sessions">
               {sessions.map(session => (
-                <div key={session.id}>{session.title}</div>
+                <div>{session.prompt}</div>
               ))}
             </div>
           </div>
@@ -207,10 +225,9 @@ describe('M10: SSR & Progressive Enhancement Tests', () => {
     it('test_ssr_session_cards_fully_populated - Verifies session card metadata complete in SSR HTML', () => {
       // Arrange
       const session = createMockSession({
-        title: 'Full Session',
-        repo: 'org/repository',
-        branch: 'feature-branch',
-        agents: [{ type: 'claude-code', version: 'latest' }],
+        prompt: 'Full Session',
+        vcs: { repo_url: 'https://github.com/org/repository', branch: 'feature-branch' },
+        agent: { type: 'claude-code', version: 'latest' },
         status: 'running',
         createdAt: '2025-01-26T10:00:00Z',
       });
@@ -218,11 +235,11 @@ describe('M10: SSR & Progressive Enhancement Tests', () => {
       const MockSessionCard = (props: { session: Session }) => {
         return (
           <article data-testid="session-card">
-            <h2>{props.session.title}</h2>
+            <h2>{props.session.prompt}</h2>
             <div data-testid="metadata">
-              <span data-testid="repo">{props.session.repo}</span>
-              <span data-testid="branch">{props.session.branch}</span>
-              <span data-testid="agent">{props.session.agents[0].type}</span>
+              <span data-testid="repo">{props.session.vcs.repo_url}</span>
+              <span data-testid="branch">{props.session.vcs.branch}</span>
+              <span data-testid="agent">{props.session.agent.type}</span>
               <span data-testid="status">{props.session.status}</span>
               <time dateTime={props.session.createdAt}>{props.session.createdAt}</time>
             </div>
@@ -235,7 +252,7 @@ describe('M10: SSR & Progressive Enhancement Tests', () => {
 
       // Assert - All metadata fields present
       expect(screen.getByText('Full Session')).toBeInTheDocument();
-      expect(screen.getByText('org/repository')).toBeInTheDocument();
+      expect(screen.getByText('https://github.com/org/repository')).toBeInTheDocument();
       expect(screen.getByText('feature-branch')).toBeInTheDocument();
       expect(screen.getByText('claude-code')).toBeInTheDocument();
       expect(screen.getByText('running')).toBeInTheDocument();
@@ -246,41 +263,40 @@ describe('M10: SSR & Progressive Enhancement Tests', () => {
       // Arrange
       const activeSession = createMockSession({
         status: 'running',
-        recentEvents: [
+        recent_events: [
           {
             id: 'event-1',
             type: 'thinking',
             timestamp: '2025-01-26T10:00:00Z',
             data: { text: 'First activity' },
-          },
+          } as Record<string, unknown>,
           {
             id: 'event-2',
             type: 'tool_execution',
             timestamp: '2025-01-26T10:01:00Z',
             data: { tool_name: 'edit_file', status: 'running' },
-          },
+          } as Record<string, unknown>,
           {
             id: 'event-3',
             type: 'file_edit',
             timestamp: '2025-01-26T10:02:00Z',
             data: { path: 'src/file.ts', added: 5, removed: 2 },
-          },
+          } as Record<string, unknown>,
         ],
       });
 
       const MockSessionCard = (props: { session: Session }) => {
+        // Cast recent_events to MockRecentEvent[] for test rendering convenience.
+        // In production, these would be proper SessionEvent discriminated union members.
+        const events = (props.session.recent_events ?? []) as unknown as MockRecentEvent[];
         return (
           <div data-testid="session-card">
             <div data-testid="activity-rows">
-              {props.session.recentEvents?.slice(0, 3).map(event => (
-                <div
-                  key={event.id}
-                  data-testid={`activity-${event.id}`}
-                  data-event-type={event.type}
-                >
-                  {event.type === 'thinking' && `Thinking: ${event.data.text}`}
-                  {event.type === 'tool_execution' && `Tool: ${event.data.tool_name}`}
-                  {event.type === 'file_edit' && `File: ${event.data.path}`}
+              {events.slice(0, 3).map((event: MockRecentEvent) => (
+                <div data-testid={`activity-${event.id}`} data-event-type={event.type}>
+                  {event.type === 'thinking' && `Thinking: ${event.data['text']}`}
+                  {event.type === 'tool_execution' && `Tool: ${event.data['tool_name']}`}
+                  {event.type === 'file_edit' && `File: ${event.data['path']}`}
                 </div>
               ))}
             </div>
@@ -306,18 +322,17 @@ describe('M10: SSR & Progressive Enhancement Tests', () => {
     it('test_ssr_metadata_complete_in_html - Verifies repo, branch, agent, timestamp in SSR HTML', () => {
       // Arrange
       const session = createMockSession({
-        repo: 'test/repo',
-        branch: 'main',
-        agents: [{ type: 'claude-code', version: 'latest' }],
+        vcs: { repo_url: 'https://github.com/test/repo', branch: 'main' },
+        agent: { type: 'claude-code', version: 'latest' },
         createdAt: '2025-01-26T10:00:00Z',
       });
 
       const MockMetadata = (props: { session: Session }) => {
         return (
           <div data-testid="metadata">
-            <span data-testid="repo">{props.session.repo}</span>
-            <span data-testid="branch">{props.session.branch}</span>
-            <span data-testid="agent">{props.session.agents[0].type}</span>
+            <span data-testid="repo">{props.session.vcs.repo_url}</span>
+            <span data-testid="branch">{props.session.vcs.branch}</span>
+            <span data-testid="agent">{props.session.agent.type}</span>
             <time data-testid="timestamp" dateTime={props.session.createdAt}>
               {new Date(props.session.createdAt).toLocaleString()}
             </time>
@@ -330,7 +345,7 @@ describe('M10: SSR & Progressive Enhancement Tests', () => {
 
       // Assert - All metadata present and properly structured
       expect(screen.getByTestId('metadata')).toBeInTheDocument();
-      expect(screen.getByTestId('repo')).toHaveTextContent('test/repo');
+      expect(screen.getByTestId('repo')).toHaveTextContent('https://github.com/test/repo');
       expect(screen.getByTestId('branch')).toHaveTextContent('main');
       expect(screen.getByTestId('agent')).toHaveTextContent('claude-code');
       expect(screen.getByTestId('timestamp')).toBeInTheDocument();
@@ -342,7 +357,7 @@ describe('M10: SSR & Progressive Enhancement Tests', () => {
       // Arrange - Mock route.load() function
       const mockGetSessions = vi.fn().mockResolvedValue({
         items: [createMockSession()],
-        pagination: { page: 1, perPage: 50, total: 1, totalPages: 1 },
+        total: 1,
       });
 
       const mockGetDrafts = vi.fn().mockResolvedValue([createMockDraft()]);
@@ -360,15 +375,15 @@ describe('M10: SSR & Progressive Enhancement Tests', () => {
       expect(mockGetDrafts).toHaveBeenCalledTimes(1);
       expect(data.sessions.items).toHaveLength(1);
       expect(data.drafts).toHaveLength(1);
-      expect(data.sessions.items[0].id).toBe('session-1');
-      expect(data.drafts[0].id).toBe('draft-1');
+      expect(data.sessions.items[0]!.id).toBe('session-1');
+      expect(data.drafts[0]!.id).toBe('draft-1');
     });
 
     it('test_ssr_create_async_provides_props - Verifies createAsync provides data as props', () => {
       // Arrange - Simulate createAsync behavior
       const mockData = {
         items: [createMockSession()],
-        pagination: { page: 1, perPage: 50, total: 1, totalPages: 1 },
+        total: 1,
       };
 
       // createAsync simulation: returns signal with cached data
@@ -379,7 +394,7 @@ describe('M10: SSR & Progressive Enhancement Tests', () => {
         return (
           <div data-testid="component">
             {sessionsData()?.items.map(session => (
-              <div key={session.id}>{session.title}</div>
+              <div>{session.prompt}</div>
             ))}
           </div>
         );
@@ -406,7 +421,7 @@ describe('M10: SSR & Progressive Enhancement Tests', () => {
         return (
           <div data-testid="component">
             {props.initialSessions.map(session => (
-              <div key={session.id}>{session.title}</div>
+              <div>{session.prompt}</div>
             ))}
           </div>
         );
@@ -425,9 +440,9 @@ describe('M10: SSR & Progressive Enhancement Tests', () => {
   describe('Client Hydration', () => {
     it('test_hydration_preserves_ssr_content - Verifies hydration preserves SSR-rendered content', () => {
       // Arrange
-      const session = createMockSession({ title: 'Hydration Test Session' });
+      const session = createMockSession({ prompt: 'Hydration Test Session' });
       const MockComponent = () => {
-        return <div data-testid="session">{session.title}</div>;
+        return <div data-testid="session">{session.prompt}</div>;
       };
 
       // Act - Render (simulates SSR + hydration)
@@ -503,7 +518,7 @@ describe('M10: SSR & Progressive Enhancement Tests', () => {
 
       // Arrange - Mock SPA navigation behavior
       const mockFetchRouteData = vi.fn().mockResolvedValue({
-        session: createMockSession({ id: 'session-2', title: 'New Session' }),
+        session: createMockSession({ id: 'session-2', prompt: 'New Session' }),
       });
 
       // Simulate SPA navigation
@@ -518,7 +533,7 @@ describe('M10: SSR & Progressive Enhancement Tests', () => {
       // Assert - Fetch called with correct path, returns JSON
       expect(mockFetchRouteData).toHaveBeenCalledWith('/tasks/session-2');
       expect(newRouteData.session.id).toBe('session-2');
-      expect(newRouteData.session.title).toBe('New Session');
+      expect(newRouteData.session.prompt).toBe('New Session');
 
       // In production: data updates DOM via signals, no page reload
     });
@@ -527,7 +542,7 @@ describe('M10: SSR & Progressive Enhancement Tests', () => {
   describe('Progressive Enhancement - No JavaScript', () => {
     it('test_no_js_all_content_visible - Verifies all content visible without JavaScript', () => {
       // Arrange - Full application structure
-      const sessions = [createMockSession({ title: 'No JS Session' })];
+      const sessions = [createMockSession({ prompt: 'No JS Session' })];
       const drafts = [createMockDraft({ prompt: 'No JS Draft' })];
 
       const MockApp = () => {
@@ -536,15 +551,15 @@ describe('M10: SSR & Progressive Enhancement Tests', () => {
             <h1>Dashboard</h1>
             <section data-testid="drafts">
               {drafts.map(draft => (
-                <article key={draft.id}>
+                <article>
                   <textarea readOnly>{draft.prompt}</textarea>
                 </article>
               ))}
             </section>
             <section data-testid="sessions">
               {sessions.map(session => (
-                <article key={session.id}>
-                  <h2>{session.title}</h2>
+                <article>
+                  <h2>{session.prompt}</h2>
                 </article>
               ))}
             </section>
@@ -597,7 +612,7 @@ describe('M10: SSR & Progressive Enhancement Tests', () => {
       // Arrange - Form with POST action
       const MockForm = () => {
         return (
-          <form method="POST" action="/api/v1/sessions" data-testid="task-form">
+          <form method="post" action="/api/v1/sessions" data-testid="task-form">
             <textarea name="prompt" placeholder="Enter task..." />
             <select name="repo">
               <option value="repo1">Repo 1</option>
@@ -612,7 +627,7 @@ describe('M10: SSR & Progressive Enhancement Tests', () => {
 
       // Assert - Form uses standard POST (works without JS)
       const form = screen.getByTestId('task-form');
-      expect(form).toHaveAttribute('method', 'POST');
+      expect(form).toHaveAttribute('method', 'post');
       expect(form).toHaveAttribute('action', '/api/v1/sessions');
       expect(screen.getByPlaceholderText('Enter task...')).toBeInTheDocument();
       expect(screen.getByRole('button', { name: 'Launch Agent' })).toBeInTheDocument();
