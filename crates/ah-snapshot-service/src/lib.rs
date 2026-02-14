@@ -12,7 +12,9 @@
 //! This keeps snapshot orchestration in a small, reusable crate rather than
 //! duplicating it in higher layers.
 
-use ah_fs_snapshots::{PreparedWorkspace, SnapshotRef, WorkingCopyMode, provider_for};
+use ah_fs_snapshots::{
+    PreparedWorkspace, SnapshotProviderKind, SnapshotRef, WorkingCopyMode, provider_for_kind,
+};
 use ah_recorder::IpcClient;
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
@@ -24,6 +26,8 @@ use tracing::warn;
 pub struct SnapshotRequest {
     /// Path to the workspace where the snapshot should be taken.
     pub workspace_path: PathBuf,
+    /// Snapshot provider selection. Defaults to [`SnapshotProviderKind::Auto`].
+    pub provider: SnapshotProviderKind,
     /// Working copy mode; defaults to in-place when using `from_workspace`.
     pub working_copy: WorkingCopyMode,
     /// Optional user-visible label.
@@ -39,6 +43,7 @@ impl SnapshotRequest {
     pub fn from_workspace(path: impl AsRef<Path>) -> Self {
         Self {
             workspace_path: path.as_ref().to_path_buf(),
+            provider: SnapshotProviderKind::Auto,
             working_copy: WorkingCopyMode::InPlace,
             label: None,
             cleanup_token: None,
@@ -57,6 +62,7 @@ pub struct SnapshotResult {
 pub async fn take_snapshot(req: SnapshotRequest) -> Result<SnapshotResult> {
     let workspace_path = req.workspace_path.clone();
     let label = req.label.clone();
+    let provider_kind = req.provider.clone();
     let cleanup_token = req
         .cleanup_token
         .unwrap_or_else(|| format!("auto:{}", workspace_path.display()));
@@ -67,7 +73,8 @@ pub async fn take_snapshot(req: SnapshotRequest) -> Result<SnapshotResult> {
     let cleanup_token_for_blocking = cleanup_token.clone();
 
     let snapshot: SnapshotRef = spawn_blocking(move || -> Result<SnapshotRef> {
-        let provider = provider_for(&workspace_path).context("select snapshot provider")?;
+        let provider = provider_for_kind(&workspace_path, provider_kind)
+            .context("select snapshot provider")?;
         let prepared = PreparedWorkspace {
             exec_path: workspace_path.clone(),
             working_copy,

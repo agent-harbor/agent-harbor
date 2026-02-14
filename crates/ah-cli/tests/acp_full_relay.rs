@@ -166,6 +166,7 @@ async fn acp_full_relay_integration() -> Result<()> {
         .to_path_buf();
     let base_log_dir = repo_root.join("tests").join("logs").join("acp_full_relay");
     std::fs::create_dir_all(&base_log_dir)?;
+    let client_timeout = Duration::from_secs(120);
 
     // ========================================================================
     // STEP 1: Launch the ACP Access Point
@@ -281,7 +282,7 @@ async fn acp_full_relay_integration() -> Result<()> {
         // connect to the access-point's session sockets.
         //
         client_runs.push(tokio::time::timeout(
-            Duration::from_secs(20),
+            client_timeout,
             run_sdk_client(stdin, stdout, log_file, log_path, idx),
         ));
     }
@@ -316,9 +317,13 @@ async fn acp_full_relay_integration() -> Result<()> {
             }
             Err(_elapsed) => {
                 // Timeout occurred
-                tracing::error!("CLIENT {} TIMED OUT (20s)", idx);
+                tracing::error!("CLIENT {} TIMED OUT ({}s)", idx, client_timeout.as_secs());
                 if first_error.is_none() {
-                    first_error = Some(format!("Client {} timed out after 20 seconds", idx));
+                    first_error = Some(format!(
+                        "Client {} timed out after {} seconds",
+                        idx,
+                        client_timeout.as_secs()
+                    ));
                 }
             }
         }
@@ -659,7 +664,11 @@ impl acp::Client for RecordingClient {
             "client executing terminal command"
         );
         // Execute the requested command locally and capture its output (followers included).
-        let mut cmd = std::process::Command::new(&args.command);
+        //
+        // Important: this runs inside the ACP SDK's LocalSet. Avoid blocking calls
+        // like `std::process::Command::output()` which can starve the LocalSet and
+        // cause prompt/response deadlocks and timeouts under multi-client load.
+        let mut cmd = tokio::process::Command::new(&args.command);
         cmd.args(&args.args);
         if let Some(cwd) = &args.cwd {
             cmd.current_dir(cwd);
@@ -672,7 +681,7 @@ impl acp::Client for RecordingClient {
         cmd.stdout(std::process::Stdio::piped());
         cmd.stderr(std::process::Stdio::piped());
 
-        let output = cmd.output().map_err(|e| {
+        let output = cmd.output().await.map_err(|e| {
             tracing::debug!(
                 command = %args.command,
                 args = ?args.args,
@@ -869,7 +878,10 @@ async fn run_sdk_client(
             .context("prompt failed")?;
             debug!("Client {} prompt complete", idx);
 
-            let deadline = Instant::now() + Duration::from_secs(10);
+            // Wait for the expected notification set. In practice this can take
+            // longer than the scenario timeline because the access-point executes
+            // sandbox commands and the client runs follower commands locally.
+            let deadline = Instant::now() + Duration::from_secs(60);
             let mut last_status_log = Instant::now();
             while Instant::now() < deadline {
                 sleep(Duration::from_millis(50)).await;

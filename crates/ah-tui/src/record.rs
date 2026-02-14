@@ -997,9 +997,30 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
     let mut exited = false;
     let mut exit_confirmation_armed = false;
 
-    // Main event loop - handle PTY events, IPC events, user input, and always re-render
+    // Render once up-front so the pane isn't blank while waiting for the first PTY event.
+    if let Some((view_model, viewer_config, terminal)) = &mut viewer_setup {
+        update_row_metadata_with_autofollow(view_model, viewer_config);
+        let recorded_dims = view_model.recording_dims();
+        if let Err(e) = terminal.draw(|f| {
+            render_view_frame(
+                f,
+                view_model,
+                viewer_config,
+                exit_confirmation_armed,
+                recorded_dims,
+                &theme,
+            );
+        }) {
+            error!("Failed to render initial viewer frame: {}", e);
+        }
+    }
+
+    // Main event loop - handle PTY events, IPC events, and user input. Re-render only
+    // when something happened that could have changed what we display.
     loop {
         trace!("Main loop tick start");
+
+        let mut needs_redraw = false;
 
         // Check for shutdown signal first
         if !running.load(Ordering::SeqCst) {
@@ -1011,7 +1032,6 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
         }
 
         // Handle all events in unified tokio select (truly event-driven)
-        // Includes periodic tick for potential UI animations (similar to dashboard_loop.rs)
         tokio::select! {
             // Handle user input events (disabled when headless to avoid TTY errors)
             input_event = async {
@@ -1021,212 +1041,224 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                     future::pending().await
                 }
             } => {
-                let Some(event) = input_event else {
-                    debug!("Input event channel closed");
-                    continue;
-                };
+                if let Some(event) = input_event {
+                    // Only process input events if we have a viewer.
+                    if let Some((view_model, viewer_config, terminal)) = &mut viewer_setup {
+                        needs_redraw = true;
+                        match event {
+                            Event::Key(key) => {
+                                // Debug logging for key events
+                                debug!(
+                                    key_code = ?key.code,
+                                    modifiers = ?key.modifiers,
+                                    key_kind = ?key.kind,
+                                    focus_element = ?view_model.focus_element,
+                                    "Key event received in recorder"
+                                );
 
-
-                // Only process input events if we have a viewer
-                if let Some((view_model, viewer_config, terminal)) = &mut viewer_setup {
-                    match event {
-                        Event::Key(key) => {
-                            // Debug logging for key events
-                            debug!(
-                                key_code = ?key.code,
-                                modifiers = ?key.modifiers,
-                                key_kind = ?key.kind,
-                                focus_element = ?view_model.focus_element,
-                                "Key event received in recorder"
-                            );
-
-                            // Clear exit confirmation on any non-ESC key
-                            if !matches!(key.code, crossterm::event::KeyCode::Esc) {
-                                exit_confirmation_armed = false;
-                            }
-
-                            if key.code == crossterm::event::KeyCode::Esc {
-                                if view_model.task_entry_visible {
-                                    view_model.cancel_instruction_overlay();
-                                    continue;
-                                }
-
-                                if view_model.search_state.is_some() {
-                                    view_model.exit_search();
+                                // Clear exit confirmation on any non-ESC key
+                                if !matches!(key.code, crossterm::event::KeyCode::Esc) {
                                     exit_confirmation_armed = false;
-                                    continue;
                                 }
 
-                                if exit_confirmation_armed {
-                                    // Second ESC (or third if agent was interrupted) - exit
-                                    info!("ESC pressed again, exiting");
-                                    if let Err(e) = session.kill_child() {
-                                        error!("Failed to kill child process: {}", e);
-                                    }
-                                    exited = true;
-                                    break;
-                                } else if !exited {
-                                    // First ESC while child is still running: send Ctrl+C
-                                    // to interrupt the agent, matching the user's expectation
-                                    // that ESC stops the running agent before offering to quit.
-                                    info!("ESC pressed, sending Ctrl+C to agent");
-                                    let _ = session.write_input(&[0x03]);
-                                    exit_confirmation_armed = true;
-                                    continue;
-                                } else {
-                                    // First ESC after child has already exited - arm confirmation
-                                    info!("ESC pressed, arming exit confirmation");
-                                    exit_confirmation_armed = true;
-                                    continue;
-                                }
-                            }
+                                // Whether the key should be forwarded to the agent PTY (interactive input).
+                                // Viewer/navigation keys (scroll, search, etc.) should NOT be forwarded.
+                                let mut forward_to_pty = true;
+                                let mut call_view_model_update = true;
 
-                            if view_model.task_entry_visible {
-                                if view_model.handle_instruction_key(&key) {
-                                    continue;
-                                }
+                                if key.code == crossterm::event::KeyCode::Esc {
+                                    // ESC is handled at the recorder level (interrupt/exit UX).
+                                    forward_to_pty = false;
+                                    call_view_model_update = false;
 
-                                if key.code == crossterm::event::KeyCode::Enter {
-                                    if let Some(instruction) = view_model.instruction_text() {
-                                        let recording_state = view_model.recording_terminal_state.clone();
+                                    if view_model.task_entry_visible {
                                         view_model.cancel_instruction_overlay();
-                                        let task_manager = task_manager
-                                            .as_ref()
-                                            .expect("task manager available when viewer is active");
-                                        launch_task_from_instruction(
-                                            recording_state,
-                                            Arc::clone(task_manager),
-                                            instruction,
-                                            &view_model.task_entry.selected_agents,
-                                        )
-                                        .await;
-                                    }
-                                }
-
-                                continue;
-                            }
-
-                            // Check if this key maps to a session viewer operation
-                            // (scroll, navigate, search, etc.). If so, let the view model
-                            // handle it without forwarding to the agent PTY.
-                            let key_is_viewer_operation = view_model.resolves_key(&key);
-
-                            let msgs = view_model.update(SessionViewerMsg::Key(key));
-                            if key_is_viewer_operation || !msgs.is_empty() {
-                                // View model handled the key — do not forward to PTY
-                                continue;
-                            }
-
-                            // Forward unhandled key events to the PTY for interactive input
-                            let app_cursor_mode = session.term_features().app_cursor_1;
-                            if let Some(key_bytes) = terminal::key_event_to_bytes_with_features(&key, app_cursor_mode) {
-                                debug!(?key_bytes, app_cursor_mode, "Writing key input to PTY");
-                                // write_input writes directly to PTY
-                                let _ = session.write_input(&key_bytes);
-                            }
-                        }
-                        Event::Mouse(mouse_event) => {
-                            match mouse_event.kind {
-                                MouseEventKind::Down(MouseButton::Left) => {
-                                    handle_mouse_click_for_view(
-                                        view_model,
-                                        viewer_config,
-                                        mouse_event.column,
-                                        mouse_event.row,
-                                    );
-                                }
-                                MouseEventKind::ScrollUp | MouseEventKind::ScrollLeft
-                                | MouseEventKind::ScrollDown | MouseEventKind::ScrollRight => {
-                                    // ScrollLeft/ScrollRight are included because some
-                                    // terminal+tmux combinations (notably Ghostty+tmux 3.6)
-                                    // encode vertical wheel events as SGR buttons 6/7
-                                    // (horizontal) instead of 4/5 (vertical).
-                                    let is_up = matches!(
-                                        mouse_event.kind,
-                                        MouseEventKind::ScrollUp | MouseEventKind::ScrollLeft
-                                    );
-
-                                    // If the agent's terminal state has scrollback content
-                                    // beyond the visible screen, handle scrolling locally in the
-                                    // session viewer. Otherwise, forward the scroll event to the
-                                    // agent's PTY so TUI agents (Codex, Claude Code, etc.) that
-                                    // manage their own viewport can handle scrolling themselves.
-                                    let has_local_scrollback = {
-                                        let ts = view_model.recording_terminal_state.borrow();
-                                        ts.total_output_lines_in_memory()
-                                            > view_model.terminal_rows as usize
-                                    };
-
-                                    if has_local_scrollback {
-                                        let msg = if is_up {
-                                            SessionViewerMsg::MouseScrollUp
-                                        } else {
-                                            SessionViewerMsg::MouseScrollDown
-                                        };
-                                        let _ = view_model.update(msg);
+                                    } else if view_model.search_state.is_some() {
+                                        view_model.exit_search();
+                                        exit_confirmation_armed = false;
+                                    } else if exit_confirmation_armed {
+                                        // Second ESC (or third if agent was interrupted) - exit
+                                        info!("ESC pressed again, exiting");
+                                        if let Err(e) = session.kill_child() {
+                                            error!("Failed to kill child process: {}", e);
+                                        }
+                                        exited = true;
+                                        break;
+                                    } else if !exited {
+                                        // First ESC while child is still running: send Ctrl+C
+                                        // to interrupt the agent, matching the user's expectation
+                                        // that ESC stops the running agent before offering to quit.
+                                        info!("ESC pressed, sending Ctrl+C to agent");
+                                        let _ = session.write_input(&[0x03]);
+                                        exit_confirmation_armed = true;
                                     } else {
-                                        // No local scrollback — the agent is a TUI app
-                                        // (Codex, Claude Code, etc.) that manages its own
-                                        // viewport via cursor positioning and never produces
-                                        // scrollback in the vt100 parser.
-                                        //
-                                        // Forward the scroll as keyboard Page Up / Page Down
-                                        // escape sequences directly to the agent's PTY,
-                                        // bypassing the session viewer's key handler. This
-                                        // works universally: the agent doesn't need to have
-                                        // enabled mouse tracking, and standard TUI frameworks
-                                        // respond to Page Up/Down for viewport scrolling.
-                                        //
-                                        // Page Up = ESC[5~, Page Down = ESC[6~
-                                        let key_seq: &[u8] = if is_up {
-                                            b"\x1b[5~"
-                                        } else {
-                                            b"\x1b[6~"
-                                        };
-                                        debug!(
-                                            is_up,
-                                            "Forwarding scroll as Page Up/Down to agent PTY (no local scrollback)"
-                                        );
-                                        let _ = session.write_input(key_seq);
+                                        // First ESC after child has already exited - arm confirmation
+                                        info!("ESC pressed, arming exit confirmation");
+                                        exit_confirmation_armed = true;
                                     }
                                 }
-                                _ => {}
-                            }
-                        }
-                        Event::Paste(text) => {
-                            // Forward bracketed paste content to the agent's PTY.
-                            //
-                            // When the user pastes in the tmux pane, tmux converts \n to
-                            // \r (standard terminal input behavior), wraps in ESC[200~/201~
-                            // if the pane program has enabled bracketed paste (which we do),
-                            // and crossterm aggregates the content into Event::Paste(text).
-                            //
-                            // We re-wrap in bracketed paste markers if the agent itself
-                            // has enabled bracketed paste (tracked via TermFeatures from
-                            // the PTY output parser). This way TUI agents like Claude Code
-                            // receive a proper paste event rather than character-by-character
-                            // input (which would trigger per-keystroke processing, accidental
-                            // submissions on \r, and extreme slowness for large pastes).
-                            let feats = session.term_features();
-                            let payload = build_paste_payload(&text, feats.bracketed_paste_2004);
-                            debug!(
-                                len = text.len(),
-                                bracketed = feats.bracketed_paste_2004,
-                                "Forwarding paste to agent PTY"
-                            );
-                            let _ = session.write_input(&payload);
-                        }
-                        Event::Resize(_width, _height) => {
-                            // Handle resize events
-                            let _ = terminal.autoresize();
-                            if let Ok((cols, rows)) = crossterm::terminal::size() {
-                                if let Err(e) = pty_control.resize(cols, rows) {
-                                    warn!(error = %e, cols, rows, "Failed to propagate local resize to PTY");
+
+                                if call_view_model_update && view_model.task_entry_visible {
+                                    // Task entry overlay consumes all keys while visible.
+                                    forward_to_pty = false;
+                                    call_view_model_update = false;
+
+                                    if !view_model.handle_instruction_key(&key)
+                                        && key.code == crossterm::event::KeyCode::Enter
+                                    {
+                                        if let Some(instruction) = view_model.instruction_text() {
+                                            let recording_state =
+                                                view_model.recording_terminal_state.clone();
+                                            view_model.cancel_instruction_overlay();
+                                            let task_manager = task_manager
+                                                .as_ref()
+                                                .expect("task manager available when viewer is active");
+                                            launch_task_from_instruction(
+                                                recording_state,
+                                                Arc::clone(task_manager),
+                                                instruction,
+                                                &view_model.task_entry.selected_agents,
+                                            )
+                                            .await;
+                                        }
+                                    }
+                                }
+
+                                if call_view_model_update {
+                                    // Check if this key maps to a session viewer operation
+                                    // (scroll, navigate, search, etc.). If so, let the view model
+                                    // handle it without forwarding to the agent PTY.
+                                    let key_is_viewer_operation = view_model.resolves_key(&key);
+
+                                    let msgs = view_model.update(SessionViewerMsg::Key(key));
+                                    if key_is_viewer_operation || !msgs.is_empty() {
+                                        // View model handled the key — do not forward to PTY
+                                        forward_to_pty = false;
+                                    }
+                                }
+
+                                if forward_to_pty {
+                                    // Forward unhandled key events to the PTY for interactive input
+                                    let app_cursor_mode = session.term_features().app_cursor_1;
+                                    if let Some(key_bytes) = terminal::key_event_to_bytes_with_features(
+                                        &key,
+                                        app_cursor_mode,
+                                    ) {
+                                        debug!(?key_bytes, app_cursor_mode, "Writing key input to PTY");
+                                        // write_input writes directly to PTY
+                                        let _ = session.write_input(&key_bytes);
+                                    }
                                 }
                             }
+                            Event::Mouse(mouse_event) => {
+                                match mouse_event.kind {
+                                    MouseEventKind::Down(MouseButton::Left) => {
+                                        handle_mouse_click_for_view(
+                                            view_model,
+                                            viewer_config,
+                                            mouse_event.column,
+                                            mouse_event.row,
+                                        );
+                                    }
+                                    MouseEventKind::ScrollUp | MouseEventKind::ScrollLeft
+                                    | MouseEventKind::ScrollDown | MouseEventKind::ScrollRight => {
+                                        // ScrollLeft/ScrollRight are included because some
+                                        // terminal+tmux combinations (notably Ghostty+tmux 3.6)
+                                        // encode vertical wheel events as SGR buttons 6/7
+                                        // (horizontal) instead of 4/5 (vertical).
+                                        let is_up = matches!(
+                                            mouse_event.kind,
+                                            MouseEventKind::ScrollUp | MouseEventKind::ScrollLeft
+                                        );
+
+                                        // If the agent's terminal state has scrollback content
+                                        // beyond the visible screen, handle scrolling locally in the
+                                        // session viewer. Otherwise, forward the scroll event to the
+                                        // agent's PTY so TUI agents (Codex, Claude Code, etc.) that
+                                        // manage their own viewport can handle scrolling themselves.
+                                        let has_local_scrollback = {
+                                            let ts = view_model.recording_terminal_state.borrow();
+                                            ts.total_output_lines_in_memory()
+                                                > view_model.terminal_rows as usize
+                                        };
+
+                                        if has_local_scrollback {
+                                            let msg = if is_up {
+                                                SessionViewerMsg::MouseScrollUp
+                                            } else {
+                                                SessionViewerMsg::MouseScrollDown
+                                            };
+                                            let _ = view_model.update(msg);
+                                        } else {
+                                            // No local scrollback — the agent is a TUI app
+                                            // (Codex, Claude Code, etc.) that manages its own
+                                            // viewport via cursor positioning and never produces
+                                            // scrollback in the vt100 parser.
+                                            //
+                                            // Forward the scroll as keyboard Page Up / Page Down
+                                            // escape sequences directly to the agent's PTY,
+                                            // bypassing the session viewer's key handler. This
+                                            // works universally: the agent doesn't need to have
+                                            // enabled mouse tracking, and standard TUI frameworks
+                                            // respond to Page Up/Down for viewport scrolling.
+                                            //
+                                            // Page Up = ESC[5~, Page Down = ESC[6~
+                                            let key_seq: &[u8] = if is_up {
+                                                b"\x1b[5~"
+                                            } else {
+                                                b"\x1b[6~"
+                                            };
+                                            debug!(
+                                                is_up,
+                                                "Forwarding scroll as Page Up/Down to agent PTY (no local scrollback)"
+                                            );
+                                            let _ = session.write_input(key_seq);
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            Event::Paste(text) => {
+                                // Forward bracketed paste content to the agent's PTY.
+                                //
+                                // When the user pastes in the tmux pane, tmux converts \n to
+                                // \r (standard terminal input behavior), wraps in ESC[200~/201~
+                                // if the pane program has enabled bracketed paste (which we do),
+                                // and crossterm aggregates the content into Event::Paste(text).
+                                //
+                                // We re-wrap in bracketed paste markers if the agent itself
+                                // has enabled bracketed paste (tracked via TermFeatures from
+                                // the PTY output parser). This way TUI agents like Claude Code
+                                // receive a proper paste event rather than character-by-character
+                                // input (which would trigger per-keystroke processing, accidental
+                                // submissions on \r, and extreme slowness for large pastes).
+                                let feats = session.term_features();
+                                let payload = build_paste_payload(&text, feats.bracketed_paste_2004);
+                                debug!(
+                                    len = text.len(),
+                                    bracketed = feats.bracketed_paste_2004,
+                                    "Forwarding paste to agent PTY"
+                                );
+                                let _ = session.write_input(&payload);
+                            }
+                            Event::Resize(_width, _height) => {
+                                // Handle resize events
+                                let _ = terminal.autoresize();
+                                if let Ok((cols, rows)) = crossterm::terminal::size() {
+                                    if let Err(e) = pty_control.resize(cols, rows) {
+                                        warn!(error = %e, cols, rows, "Failed to propagate local resize to PTY");
+                                    }
+                                }
+                            }
+                            _ => {}
                         }
-                        _ => {}
                     }
+                } else {
+                    debug!("Input event channel closed; disabling input handling");
+                    // IMPORTANT: when the crossterm reader thread exits, rx.recv().await returns
+                    // None immediately forever. If we keep input_rx=Some(rx), the select! loop
+                    // will spin on this branch and starve PTY processing + rendering.
+                    input_rx = None;
                 }
             }
             // Handle injected bytes coming from task manager socket (e.g., ACP prompt injection)
@@ -1317,8 +1349,10 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                     }
                     Some(PtyEvent::Error(err)) => {
                         tracing::error!(error = %err, "PTY error");
+                        needs_redraw = true;
                     }
                     Some(pty_event) => {
+                        needs_redraw = true;
                         // Process PTY event through the pipeline: AHR writer -> TerminalState
                         if let Err(e) = session.process_pty_event(pty_event.clone()) {
                             error!(error = %e, "Failed to process PTY event");
@@ -1435,6 +1469,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                         if let Err(e) = session.process_snapshot_event(snapshot_id, Some(&label), ts_ns) {
                             error!(error = %e, "Failed to process snapshot event");
                         }
+                        needs_redraw = true;
 
                         // Get current byte offset for IPC response
                         let current_offset = session.current_byte_offset();
@@ -1471,29 +1506,24 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                 }
                 break;
             }
-            // Periodic tick for UI animations (similar to dashboard_loop.rs ~60 FPS)
-            // This enables smooth animations, blinking cursors, etc.
-            _ = tokio::time::sleep(tokio::time::Duration::from_millis(16)) => {
-                // Tick occurred - could be used for animations if needed
-                // For now, we just ensure the UI stays responsive
-            }
         }
 
-        // Always re-render viewer after handling any event
-        if let Some((view_model, viewer_config, terminal)) = &mut viewer_setup {
-            update_row_metadata_with_autofollow(view_model, viewer_config);
-            let recorded_dims = view_model.recording_dims();
-            if let Err(e) = terminal.draw(|f| {
-                render_view_frame(
-                    f,
-                    view_model,
-                    viewer_config,
-                    exit_confirmation_armed,
-                    recorded_dims,
-                    &theme,
-                );
-            }) {
-                error!("Failed to render viewer: {}", e);
+        if needs_redraw {
+            if let Some((view_model, viewer_config, terminal)) = &mut viewer_setup {
+                update_row_metadata_with_autofollow(view_model, viewer_config);
+                let recorded_dims = view_model.recording_dims();
+                if let Err(e) = terminal.draw(|f| {
+                    render_view_frame(
+                        f,
+                        view_model,
+                        viewer_config,
+                        exit_confirmation_armed,
+                        recorded_dims,
+                        &theme,
+                    );
+                }) {
+                    error!("Failed to render viewer: {}", e);
+                }
             }
         }
     }

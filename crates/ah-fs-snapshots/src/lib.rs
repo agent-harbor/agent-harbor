@@ -93,6 +93,90 @@ pub fn provider_for(path: &Path) -> Result<Box<dyn FsSnapshotProvider>> {
     best_provider.ok_or_else(|| Error::provider("No suitable provider found"))
 }
 
+/// Return a specific provider kind for a given path.
+///
+/// This differs from [`provider_for`] by honoring the requested provider kind
+/// even when a "better" provider (higher capability score) is available.
+pub fn provider_for_kind(
+    path: &Path,
+    kind: SnapshotProviderKind,
+) -> Result<Box<dyn FsSnapshotProvider>> {
+    // Validate the path first
+    validate_destination_path(path)?;
+
+    if matches!(kind, SnapshotProviderKind::Auto) {
+        return provider_for(path);
+    }
+
+    let provider: Box<dyn FsSnapshotProvider> = match kind {
+        SnapshotProviderKind::Auto => unreachable!("handled above"),
+        SnapshotProviderKind::Zfs => {
+            #[cfg(feature = "zfs")]
+            {
+                Box::new(ZfsProvider::new())
+            }
+            #[cfg(not(feature = "zfs"))]
+            {
+                return Err(Error::provider("ZFS provider is not enabled in this build"));
+            }
+        }
+        SnapshotProviderKind::Btrfs => {
+            #[cfg(feature = "btrfs")]
+            {
+                Box::new(BtrfsProvider::new())
+            }
+            #[cfg(not(feature = "btrfs"))]
+            {
+                return Err(Error::provider(
+                    "Btrfs provider is not enabled in this build",
+                ));
+            }
+        }
+        SnapshotProviderKind::AgentFs => {
+            #[cfg(feature = "agentfs")]
+            {
+                Box::new(AgentFsProvider::new())
+            }
+            #[cfg(not(feature = "agentfs"))]
+            {
+                return Err(Error::provider(
+                    "AgentFS provider is not enabled in this build",
+                ));
+            }
+        }
+        SnapshotProviderKind::Git => {
+            #[cfg(feature = "git")]
+            {
+                Box::new(GitProvider::new())
+            }
+            #[cfg(not(feature = "git"))]
+            {
+                return Err(Error::provider("Git provider is not enabled in this build"));
+            }
+        }
+        SnapshotProviderKind::Disable => {
+            return Err(Error::provider("Snapshots are disabled"));
+        }
+    };
+
+    let caps = provider.detect_capabilities(path);
+    if caps.score == 0 {
+        let notes = if caps.notes.is_empty() {
+            "no capability notes available".to_string()
+        } else {
+            caps.notes.join("; ")
+        };
+        return Err(Error::provider(format!(
+            "Requested provider {:?} is not available for {}: {}",
+            kind,
+            path.display(),
+            notes
+        )));
+    }
+
+    Ok(provider)
+}
+
 /// Validate a destination path for workspace creation.
 fn validate_destination_path(dest: &Path) -> Result<()> {
     // Check if the destination path can be created as a directory

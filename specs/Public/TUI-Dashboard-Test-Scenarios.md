@@ -349,6 +349,11 @@ Legend:
   Code: `tui.rs` (tmux bindings), `session_viewer_model.rs` (Ctrl+Up/Down → `handle_mouse_scroll_up/down`), `resolves_key()` claims Ctrl+Up/Down (exact match, not Ctrl+Shift) to prevent PTY forwarding.
   Test: `install_tmux_mouse_bindings_prevent_click_forwarding` (`crates/ah-cli/src/tui.rs`) — verifies `#{alternate_on}` and `C-Up`/`C-Down` in binding output.
   Related: DS-069 (tmux wheel bindings), commit `2a4988e0` (crossterm mouse capture disabled during agent focus).
+- `DS-162` Codex wheel overscroll inertia does not wedge the session viewer away from live output (auto-follow re-engages on content growth when the user was still near the bottom). `AUTO-PASS`
+  Bug: Trackpad inertia can emit many `C-Up` wheel events rapidly, disabling auto-follow. Codex redraw frames then grow `total_rows` quickly (frame scrollback), making the view appear "stuck" and unable to catch up by scrolling down.
+  Fix: Treat tmux wheel scroll detaching from the bottom as a "soft detach" (set `auto_follow_suspended_by_wheel` only when the user was previously following). On the next observed content growth, auto-follow snaps back to the bottom even if inertia moved far away. Explicit keyboard scrolling (PageUp/Home/etc.) clears the wheel-detach flag so intentional browsing remains sticky.
+  Tests: `auto_follow_reengages_after_wheel_inertia_scroll_up_and_content_growth`, `auto_follow_reengages_after_massive_wheel_inertia_scroll_up_and_content_growth` (`crates/ah-tui/tests/session_viewer_model_tests.rs`)
+  Code: `crates/ah-tui/src/view_model/session_viewer_model.rs`, `crates/ah-tui/src/viewer.rs`, `crates/ah-tui/src/record.rs`
 - `DS-087` Pressing Tab in Codex agent window queues prompts (key forwarded to PTY, not consumed by dashboard). `LIVE-QA-PASS`
   Test: `key_forwarding_in_live_recording_mode` (`crates/ah-tui/tests/session_viewer_tests.rs`)
   Related: commit `5d3eebd0` (forward Up/Down/Tab to agent PTY in LiveRecording mode).

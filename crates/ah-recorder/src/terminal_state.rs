@@ -255,9 +255,15 @@ pub struct TerminalState {
     frame_scrollback_formatted: Vec<Vec<u8>>,
     /// Plain-text version of frame_scrollback for text-mode callers.
     frame_scrollback_plain: Vec<String>,
-    /// Number of content rows in the last captured frame (for deduplication).
-    /// Trailing blank rows are trimmed, so each frame can have a different number of rows.
-    last_captured_content_rows: Option<usize>,
+    /// Last captured (trimmed) screen frame, stored for overlap detection.
+    ///
+    /// We store this explicitly rather than reconstructing it from the tail of
+    /// `frame_scrollback_plain` because the scrollback is intentionally compacted:
+    /// when consecutive frames overlap heavily (typical for chat UIs), we only
+    /// append the non-overlapping "new" lines to avoid massive duplication.
+    last_captured_frame_plain: Option<Vec<String>>,
+    /// Formatted (ANSI) version of `last_captured_frame_plain`.
+    last_captured_frame_formatted: Option<Vec<Vec<u8>>>,
 }
 
 impl TerminalState {
@@ -281,7 +287,8 @@ impl TerminalState {
             snapshots: Vec::new(),
             frame_scrollback_formatted: Vec::new(),
             frame_scrollback_plain: Vec::new(),
-            last_captured_content_rows: None,
+            last_captured_frame_plain: None,
+            last_captured_frame_formatted: None,
         }
     }
 
@@ -396,16 +403,31 @@ impl TerminalState {
     ///
     /// Called before a cursor-addressed TUI app performs a full-screen redraw.
     /// Stores each screen row as both ANSI-formatted bytes and plain text.
-    /// Skips the capture if the content is identical to the last captured frame
-    /// to avoid wasting memory on redundant redraws (cursor blink, status updates).
+    ///
+    /// Important: cursor-addressed TUI apps (Codex, Claude Code, etc.) often redraw
+    /// the entire screen for small changes (cursor blink, spinner, context counters).
+    /// If we naively append the full screen on every redraw, the virtual scrollback
+    /// becomes enormous and scrolling "cycles" through near-identical content.
+    ///
+    /// To approximate a natural scrollback, we compact heavily overlapping frames:
+    /// - Identical frames are suppressed (dedup).
+    /// - If the new frame is a scrolled/extended version of the previous frame
+    ///   (suffix(prev) == prefix(curr)), we append only the non-overlapping tail.
+    /// - If the new frame is an in-place update of the previous frame (most lines
+    ///   unchanged at the same positions), we update the last captured frame in-place
+    ///   rather than appending duplicates.
     fn capture_frame_to_scrollback(&mut self) {
         let screen = self.parser.screen();
         let rows = screen.size().0 as usize;
 
-        // Capture plain text for the current screen
+        // Capture plain + formatted content for the current screen.
+        // This is reasonably small (<= terminal rows), so O(n^2) overlap checks
+        // are fine and keep the logic simple and robust.
         let mut new_plain: Vec<String> = Vec::with_capacity(rows);
+        let mut new_formatted: Vec<Vec<u8>> = Vec::with_capacity(rows);
         for r in 0..rows {
             new_plain.push(screen.row_by_global_index(r));
+            new_formatted.push(screen.row_by_global_index_formatted(r));
         }
 
         // Trim trailing blank rows — cursor-addressed TUI apps often leave the
@@ -420,29 +442,109 @@ impl TerminalState {
             return; // Entire screen is blank, nothing to capture
         }
 
-        // Deduplicate: skip if the content area is identical to the last captured frame.
-        // We compare only the trimmed content rows, not the full screen, so that
-        // status-bar-only refreshes (which change bottom rows) are correctly deduped
-        // when the content area hasn't changed.
-        let trimmed_plain = &new_plain[..content_rows];
-        if let Some(prev_frame_len) = self.last_captured_content_rows {
-            if self.frame_scrollback_plain.len() >= prev_frame_len {
-                let last_frame_start = self.frame_scrollback_plain.len() - prev_frame_len;
-                let last_frame = &self.frame_scrollback_plain[last_frame_start..];
-                if last_frame == trimmed_plain {
+        new_plain.truncate(content_rows);
+        new_formatted.truncate(content_rows);
+
+        let shift_overlap_len = |prev: &[String], curr: &[String]| -> usize {
+            let max = prev.len().min(curr.len());
+            for k in (1..=max).rev() {
+                if prev[prev.len() - k..] == curr[..k] {
+                    return k;
+                }
+            }
+            0
+        };
+
+        // Current scrollback must always keep plain + formatted aligned.
+        debug_assert_eq!(
+            self.frame_scrollback_plain.len(),
+            self.frame_scrollback_formatted.len(),
+            "frame_scrollback plain/formatted length mismatch"
+        );
+
+        match (
+            self.last_captured_frame_plain.as_ref(),
+            self.last_captured_frame_formatted.as_ref(),
+        ) {
+            (None, None) => {
+                // First capture: append the full frame.
+                self.frame_scrollback_plain.extend(new_plain.iter().cloned());
+                self.frame_scrollback_formatted.extend(new_formatted.iter().cloned());
+            }
+            (Some(prev_plain), Some(_prev_formatted)) => {
+                // Fast-path dedup: identical frames.
+                if prev_plain == &new_plain {
                     return;
                 }
+
+                let prev_len = prev_plain.len();
+                let curr_len = new_plain.len();
+                let min_len = prev_len.min(curr_len);
+
+                // In-place similarity: count matching lines at the same positions.
+                let same_pos_matches = prev_plain
+                    .iter()
+                    .zip(new_plain.iter())
+                    .take(min_len)
+                    .filter(|(a, b)| *a == *b)
+                    .count();
+                let same_pos_ratio = if min_len == 0 {
+                    0.0
+                } else {
+                    same_pos_matches as f64 / min_len as f64
+                };
+
+                // 1) Scroll/extension compaction (suffix(prev) == prefix(curr)).
+                //
+                // This is the common case for chat-style TUIs where a new line arrives,
+                // the visible window shifts up, and a small set of new lines appear at
+                // the bottom.
+                let overlap = shift_overlap_len(prev_plain, &new_plain);
+                if overlap > 0 && overlap >= (min_len * 2) / 3 && curr_len > overlap {
+                    self.frame_scrollback_plain.extend(new_plain.iter().skip(overlap).cloned());
+                    self.frame_scrollback_formatted
+                        .extend(new_formatted.iter().skip(overlap).cloned());
+                } else if same_pos_ratio >= 0.85 {
+                    // 2) In-place update (spinner, context counters, streaming text).
+                    //
+                    // Avoid appending duplicates. Instead, update the trailing lines
+                    // of the scrollback so that the captured history reflects the
+                    // latest state for the last captured frame.
+                    let doc_len = self.frame_scrollback_plain.len();
+                    if doc_len >= curr_len {
+                        let start = doc_len - curr_len;
+                        for (idx, line) in new_plain.iter().enumerate() {
+                            self.frame_scrollback_plain[start + idx] = line.clone();
+                        }
+                        for (idx, bytes) in new_formatted.iter().enumerate() {
+                            self.frame_scrollback_formatted[start + idx] = bytes.clone();
+                        }
+                    } else {
+                        // Defensive fallback: if the doc is shorter than the frame,
+                        // we can't update in-place safely; append the full frame.
+                        self.frame_scrollback_plain.extend(new_plain.iter().cloned());
+                        self.frame_scrollback_formatted.extend(new_formatted.iter().cloned());
+                    }
+                } else {
+                    // 3) Major redraw / screen change: preserve history by appending
+                    // the full frame (might contain content that won't reappear).
+                    self.frame_scrollback_plain.extend(new_plain.iter().cloned());
+                    self.frame_scrollback_formatted.extend(new_formatted.iter().cloned());
+                }
+            }
+            _ => {
+                // Should be unreachable: both last-frame fields are set/cleared together.
+                debug_assert!(
+                    false,
+                    "last_captured_frame_plain/formatted must be set/cleared together"
+                );
+                self.frame_scrollback_plain.extend(new_plain.iter().cloned());
+                self.frame_scrollback_formatted.extend(new_formatted.iter().cloned());
             }
         }
 
-        // Store the number of content rows for the next dedup comparison
-        self.last_captured_content_rows = Some(content_rows);
-
-        // Capture ANSI-formatted content for rendering with colors/styles preserved
-        for r in 0..content_rows {
-            self.frame_scrollback_formatted.push(screen.row_by_global_index_formatted(r));
-        }
-        self.frame_scrollback_plain.extend_from_slice(trimmed_plain);
+        self.last_captured_frame_plain = Some(new_plain);
+        self.last_captured_frame_formatted = Some(new_formatted);
     }
 
     /// Resize the terminal
@@ -808,6 +910,55 @@ fn strip_alternate_screen_sequences(data: &[u8]) -> Vec<u8> {
 #[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
+    use std::{
+        fs::{File, metadata},
+        io::Write,
+        path::PathBuf,
+        time::{SystemTime, UNIX_EPOCH},
+    };
+
+    struct TestLog {
+        path: PathBuf,
+        file: File,
+    }
+
+    impl TestLog {
+        fn new(name: &str) -> Self {
+            let mut path = std::env::temp_dir();
+            let unique = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("time moves forward")
+                .as_nanos();
+            path.push(format!(
+                "ah-recorder-terminal_state-{}-{}-{}.log",
+                name,
+                std::process::id(),
+                unique
+            ));
+            let file = File::create(&path).expect("create log file");
+            Self { path, file }
+        }
+
+        fn record(&mut self, msg: &str) {
+            writeln!(self.file, "{}", msg).expect("write log line");
+        }
+    }
+
+    impl Drop for TestLog {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                if let Ok(meta) = metadata(&self.path) {
+                    eprintln!(
+                        "test log available at {} ({} bytes)",
+                        self.path.display(),
+                        meta.len()
+                    );
+                } else {
+                    eprintln!("test log available at {}", self.path.display());
+                }
+            }
+        }
+    }
 
     /// Verifies TerminalState initializes with correct dimensions and processes data.
     #[test]
@@ -1793,6 +1944,145 @@ mod tests {
         );
     }
 
+    /// Regression: heavily overlapping frames (typical for chat TUIs that auto-scroll)
+    /// should be compacted so that scrolling up does not "cycle" through duplicated
+    /// full-screen captures.
+    #[test]
+    fn test_frame_scrollback_compacts_shift_overlaps() {
+        let mut log = TestLog::new("frame_scrollback_compacts_shift_overlaps");
+
+        // Use a small screen with all rows populated (no trailing blank trimming).
+        let rows = 4;
+        let cols = 40;
+        let mut state = TerminalState::new_with_scrollback(rows, cols, 0);
+
+        // Frame i shows four consecutive "chat lines". Each subsequent frame shifts up by 1
+        // and introduces one new line at the bottom (suffix(prev) == prefix(curr)).
+        let frame = |l1: &str, l2: &str, l3: &str, l4: &str| -> Vec<u8> {
+            let mut out = Vec::new();
+            out.extend_from_slice(b"\x1b[?2026h");
+            out.extend_from_slice(format!("\x1b[1;1H{}", l1).as_bytes());
+            out.extend_from_slice(format!("\x1b[2;1H{}", l2).as_bytes());
+            out.extend_from_slice(format!("\x1b[3;1H{}", l3).as_bytes());
+            out.extend_from_slice(format!("\x1b[4;1H{}", l4).as_bytes());
+            out.extend_from_slice(b"\x1b[?2026l");
+            out
+        };
+
+        // Keep each line the same length to avoid leftovers on the terminal rows.
+        let f1 = frame(
+            "L001 ..........",
+            "L002 ..........",
+            "L003 ..........",
+            "L004 ..........",
+        );
+        let f2 = frame(
+            "L002 ..........",
+            "L003 ..........",
+            "L004 ..........",
+            "L005 ..........",
+        );
+        let f3 = frame(
+            "L003 ..........",
+            "L004 ..........",
+            "L005 ..........",
+            "L006 ..........",
+        );
+        let f4 = frame(
+            "L004 ..........",
+            "L005 ..........",
+            "L006 ..........",
+            "L007 ..........",
+        );
+
+        state.process_data(&f1);
+        state.process_data(&f2); // captures f1
+        state.process_data(&f3); // captures f2 (should compact to only append L005)
+        state.process_data(&f4); // captures f3 (should compact to only append L006)
+
+        log.record(&format!(
+            "frame_scrollback_plain_len={}",
+            state.frame_scrollback_plain.len()
+        ));
+        log.record(&format!(
+            "frame_scrollback_plain={:?}",
+            state.frame_scrollback_plain
+        ));
+
+        // Expected: initial 4 lines + 2 incremental new lines from overlapping captures.
+        assert_eq!(
+            state.frame_scrollback_plain.len(),
+            6,
+            "Expected compacted scrollback: L001..L006 (6 lines)"
+        );
+
+        let expected = [
+            "L001 ..........",
+            "L002 ..........",
+            "L003 ..........",
+            "L004 ..........",
+            "L005 ..........",
+            "L006 ..........",
+        ];
+        for (idx, exp) in expected.iter().enumerate() {
+            assert_eq!(
+                state.frame_scrollback_plain[idx], *exp,
+                "Unexpected scrollback content at idx {idx}"
+            );
+        }
+    }
+
+    /// Regression: in-place updates (spinner, counters, streaming edits) should update the
+    /// latest captured frame instead of appending near-duplicate full screens.
+    #[test]
+    fn test_frame_scrollback_compacts_in_place_updates() {
+        let mut log = TestLog::new("frame_scrollback_compacts_in_place_updates");
+
+        let rows = 10;
+        let cols = 40;
+        let mut state = TerminalState::new_with_scrollback(rows, cols, 0);
+
+        let frame = |last_line: &str| -> Vec<u8> {
+            let mut out = Vec::new();
+            out.extend_from_slice(b"\x1b[?2026h");
+            for r in 1..=9 {
+                out.extend_from_slice(format!("\x1b[{};1HL{:02} ..........", r, r).as_bytes());
+            }
+            out.extend_from_slice(format!("\x1b[10;1H{}", last_line).as_bytes());
+            out.extend_from_slice(b"\x1b[?2026l");
+            out
+        };
+
+        let f1 = frame("L10 v1 ..........");
+        let f2 = frame("L10 v2 .........."); // same 9/10 lines; in-place update expected
+        let f3 = frame("L10 v2 .........."); // boundary to force capture of f2
+
+        state.process_data(&f1);
+        state.process_data(&f2); // captures f1 (first capture always appends)
+        let len_after_first_capture = state.frame_scrollback_plain.len();
+        log.record(&format!(
+            "len_after_first_capture={}",
+            len_after_first_capture
+        ));
+        assert_eq!(
+            len_after_first_capture, 10,
+            "First capture should append full frame (10 lines)"
+        );
+
+        state.process_data(&f3); // captures f2; should overwrite, not append
+        let len_after_in_place = state.frame_scrollback_plain.len();
+        log.record(&format!("len_after_in_place={}", len_after_in_place));
+        assert_eq!(
+            len_after_in_place, 10,
+            "In-place update should not increase scrollback length"
+        );
+
+        // Verify scrollback reflects the updated last line.
+        let last = state.frame_scrollback_plain[9].clone();
+        log.record(&format!("captured_last_line={:?}", last));
+        assert_eq!(last, "L10 v2 ..........");
+    }
+
     /// Blank screens should not be captured into scrollback.
     #[test]
     fn test_frame_scrollback_skips_blank_screens() {
@@ -1896,8 +2186,7 @@ mod tests {
     /// frame scrollback accumulates correctly for this pattern.
     #[test]
     fn test_frame_scrollback_with_codex_sync_output() {
-        let log_path = "/tmp/test_frame_scrollback_with_codex_sync_output.log";
-        let _log = std::fs::File::create(log_path).unwrap();
+        let mut log = TestLog::new("frame_scrollback_with_codex_sync_output");
 
         // Simulate a 10-row, 40-col terminal (like a small agent pane)
         let mut state = TerminalState::new_with_scrollback(10, 40, 100);
@@ -1958,9 +2247,10 @@ mod tests {
         frame3.extend_from_slice(b"\x1b[?2026l");
         state.process_data(&frame3);
 
-        // The status bar change should be captured as a new frame
-        // (since the content area changed — status bar is part of the screen)
+        // At this point, scrollback has grown because frame 2 was captured before frame 3
+        // overwrote it.
         let total_after_status = state.total_output_lines_in_memory();
+        log.record(&format!("total_after_status={}", total_after_status));
 
         // Fourth render: completely new content
         let mut frame4 = Vec::new();
@@ -1973,12 +2263,48 @@ mod tests {
         frame4.extend_from_slice(b"\x1b[?2026l");
         state.process_data(&frame4);
 
-        let total_after_new = state.total_output_lines_in_memory();
+        let total_after_new_screen = state.total_output_lines_in_memory();
+        log.record(&format!(
+            "total_after_new_screen={}",
+            total_after_new_screen
+        ));
+
+        // Frame 4 triggers a capture of frame 3. Since frame 3 is almost identical to
+        // frame 2 (status bar-only update), we compact it as an in-place update rather
+        // than appending a near-duplicate full frame. So total lines should stay stable.
         assert!(
-            total_after_new > total_after_status,
-            "New content frame should increase scrollback. Got {} (was {})",
-            total_after_new,
+            total_after_new_screen == total_after_status,
+            "Status bar-only update should not inflate scrollback. Got {} (was {})",
+            total_after_new_screen,
             total_after_status
+        );
+
+        // Fifth render: any redraw will now capture frame 4 into scrollback.
+        let mut frame5 = Vec::new();
+        frame5.extend_from_slice(b"\x1b[?2026h");
+        frame5.extend_from_slice(b"\x1b[10;1H[status bar v5]");
+        frame5.extend_from_slice(b"\x1b[?2026l");
+        state.process_data(&frame5);
+
+        let total_after_capture_new = state.total_output_lines_in_memory();
+        log.record(&format!(
+            "total_after_capture_new={}",
+            total_after_capture_new
+        ));
+        assert!(
+            total_after_capture_new > total_after_new_screen,
+            "New conversation frame should be preserved in scrollback after it is superseded. Got {} (was {})",
+            total_after_capture_new,
+            total_after_new_screen
+        );
+
+        let has_new_convo = state
+            .frame_scrollback_plain
+            .iter()
+            .any(|l| l.contains("New conversation started"));
+        assert!(
+            has_new_convo,
+            "Expected to find 'New conversation started' in virtual scrollback"
         );
 
         // Verify we can read content from deep in scrollback (frame 1)

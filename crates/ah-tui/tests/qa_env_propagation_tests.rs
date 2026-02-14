@@ -18,6 +18,8 @@
 //! are listed in the forwarding logic. This is a structural test — it catches
 //! regressions where someone removes or renames a variable from the forwarding list.
 
+mod common;
+
 use std::io::Write;
 
 /// Path to the QA script relative to the workspace root.
@@ -79,6 +81,80 @@ fn qa_script_forwards_critical_auth_vars() {
     }
 
     writeln!(log, "PASS: all critical auth vars present in forward_vars").unwrap();
+}
+
+/// Regression test: the QA script must not abort under `set -euo pipefail` when
+/// task launches fail to create any agent tmux windows.
+///
+/// This matters because the QA campaign is meant to produce a complete summary
+/// (PASS/FAIL/SKIP) across sections even when agent launch is broken due to
+/// missing credentials or other environment issues.
+#[test]
+fn qa_script_does_not_exit_on_missing_agent_windows() {
+    use std::io::Write;
+
+    let (mut log, log_path) = common::create_test_log("qa_script_missing_agent_windows");
+    writeln!(
+        log,
+        "=== qa_script_does_not_exit_on_missing_agent_windows ==="
+    )
+    .unwrap();
+
+    let source = read_qa_script();
+
+    // Patterns we rely on for robustness: these `grep` pipelines can return exit=1
+    // when no matches exist. Under `set -euo pipefail`, that can abort the entire
+    // QA run unless the pipeline is guarded with `|| true` when used in command
+    // substitutions.
+    let brittle_markers = [
+        "list_agent_windows | head -1 | cut -d: -f1 || true",
+        "grep \"paste-test\" | head -1 | cut -d: -f1",
+        "grep -F \"F1\" || true",
+    ];
+
+    for marker in &brittle_markers {
+        if !source.contains(marker) {
+            panic!(
+                "Expected QA script to contain marker '{marker}', but it was not found. \
+                 If the script was refactored, update this structural test. \
+                 Log: {}",
+                common::format_log_hint(&log_path, &mut log)
+            );
+        }
+    }
+
+    // Ensure every window-index extraction pipeline that uses grep is guarded.
+    let mut unguarded: Vec<(usize, String)> = Vec::new();
+    for (idx, line) in source.lines().enumerate() {
+        let line_no = idx + 1;
+        if line.contains("grep \"paste-test\" | head -1 | cut -d: -f1") && !line.contains("|| true")
+        {
+            unguarded.push((line_no, line.to_string()));
+        }
+
+        // grep can return exit=1 when the binding isn't installed yet.
+        // This is used inside a command substitution, so it must be guarded.
+        if line.contains("grep -F \"F1\"") && line.contains("$(") && !line.contains("|| true") {
+            unguarded.push((line_no, line.to_string()));
+        }
+    }
+
+    if !unguarded.is_empty() {
+        writeln!(
+            log,
+            "Unguarded grep pipelines (will abort under set -euo pipefail):"
+        )
+        .unwrap();
+        for (line_no, line) in &unguarded {
+            writeln!(log, "  L{line_no}: {line}").unwrap();
+        }
+        panic!(
+            "Found unguarded grep pipelines in QA script. Log: {}",
+            common::format_log_hint(&log_path, &mut log)
+        );
+    }
+
+    writeln!(log, "PASS").unwrap();
 }
 
 /// DS-139: The `start_dashboard()` function must forward `HOME` from the real

@@ -27,6 +27,7 @@ use ah_rest_mock_client::MockRestClient;
 use ah_tui::settings::{KeyboardOperation, Settings};
 use ah_tui::tui_config::TuiConfig;
 use ah_tui::view_model::DashboardFocusState;
+use ah_tui::view_model::input::InputState;
 use ah_tui::view_model::task_entry::CardFocusElement;
 use ah_tui::view_model::{
     FilterControl, ModalState, ModalType, MouseAction, Msg, TaskCardType, TaskExecutionFocusState,
@@ -133,6 +134,8 @@ fn send_key(vm: &mut ViewModel, code: KeyCode, modifiers: KeyModifiers) {
         kind: KeyEventKind::Press,
         state: crossterm::event::KeyEventState::NONE,
     };
+    // Mirror the dashboard event loop behavior: normalize terminal quirks (e.g. Ctrl+J as Shift+Enter).
+    let key_event = InputState::default().preprocess_key_event(key_event);
     vm.update(Msg::Key(key_event)).expect("key update ok");
 }
 
