@@ -157,6 +157,15 @@ fn test_keyboard_tab_and_enter_save_in_settings_modal() {
     // Open settings via keyboard (simulate shortcut by directly opening modal)
     vm.open_modal(ModalState::Settings);
 
+    // Avoid writing to the developer's real config directory when nextest runs
+    // tests concurrently across processes. Point the dialog at a unique temp
+    // project root and persist to the Project scope instead.
+    let temp_dir = tempfile::tempdir().expect("create temp project root");
+    if let Some(state) = vm.settings_dialog.as_mut() {
+        state.project_root = Some(temp_dir.path().to_path_buf());
+        state.config_scope = ah_tui::view_model::ConfigurationScope::Project;
+    }
+
     writeln!(log, "Opened settings modal").expect("write log");
 
     assert_eq!(
