@@ -163,6 +163,15 @@ impl FuseHarness {
         })
     }
 
+    /// Return true if the AgentFS snapshots daemon socket exists.
+    ///
+    /// The harness can run in environments where the daemon is not available
+    /// (e.g. most developer machines and CI runners). In those cases, AgentFS
+    /// FUSE scenarios should be treated as unsupported rather than hard-failing.
+    pub fn daemon_socket_exists(&self) -> bool {
+        self.client.socket_exists()
+    }
+
     pub fn mount_point(&self) -> &Path {
         &self.mount_point
     }

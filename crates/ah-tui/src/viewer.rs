@@ -144,22 +144,48 @@ pub fn update_row_metadata_with_autofollow(
         // are not affected because they move further from the bottom.
         let prev_total = view_model.prev_total_rows;
         if total > prev_total && prev_total > 0 {
-            let last_visible = view_model.scroll_offset.as_usize() + viewport;
-            // Threshold: re-engage if the user was within 10 lines of the
-            // old bottom. Mouse wheel scrolls 3 lines at a time, so this
-            // catches up to ~3 accidental scroll notches while preserving
-            // Page Up (viewport_height ~44 lines) and Home.
-            const NEAR_BOTTOM_THRESHOLD: usize = 10;
-            if last_visible + NEAR_BOTTOM_THRESHOLD >= prev_total {
+            // If auto-follow was disabled by tmux wheel scrolling while we were
+            // previously following, treat it as a "soft detach" and snap back
+            // as soon as we observe content growth. This prevents trackpad
+            // inertia from pushing the viewer far away from the bottom while
+            // the agent continues rendering new frames below.
+            if view_model.auto_follow_suspended_by_wheel {
                 tracing::debug!(
                     scroll_offset = view_model.scroll_offset.as_usize(),
-                    last_visible,
                     prev_total,
                     total,
-                    "Re-engaging auto_follow: user was near bottom when content grew"
+                    "Re-engaging auto_follow after wheel-detach when content grew"
                 );
-                view_model.auto_follow = true;
                 view_model.scroll_to_bottom(viewport);
+            } else {
+                let last_visible = view_model.scroll_offset.as_usize().saturating_add(viewport);
+
+                // Threshold: re-engage if the user was within a small distance of
+                // the old bottom.
+                //
+                // The threshold is dynamic to tolerate trackpad inertia (which can
+                // emit many Ctrl+Up wheel events rapidly) while still preserving
+                // intentional "Page Up" navigation:
+                // - Never allow the threshold to reach the viewport height. Page Up
+                //   moves ~viewport_height lines; keeping threshold <= viewport-1
+                //   guarantees Page Up won't be auto-snapped back to bottom.
+                // - Cap the threshold so very tall terminals don't treat large
+                //   scrolls as accidental.
+                const MAX_NEAR_BOTTOM_THRESHOLD: usize = 60;
+                let near_bottom_threshold =
+                    viewport.saturating_sub(1).min(MAX_NEAR_BOTTOM_THRESHOLD);
+
+                if last_visible.saturating_add(near_bottom_threshold) >= prev_total {
+                    tracing::debug!(
+                        scroll_offset = view_model.scroll_offset.as_usize(),
+                        last_visible,
+                        near_bottom_threshold,
+                        prev_total,
+                        total,
+                        "Re-engaging auto_follow: user was near bottom when content grew"
+                    );
+                    view_model.scroll_to_bottom(viewport);
+                }
             }
         }
     }

@@ -772,11 +772,12 @@ impl TaskExecutionViewModel {
             SessionEvent::Log { message, .. } => {
                 // Log events carry raw PTY output which mixes model reasoning
                 // with tool results. We can't separate them without ACP, so
-                // count only as output tokens. Counting toward both input and
-                // output makes the two fields identical, which is misleading.
+                // count toward BOTH input and output tokens.
                 let approx_tokens = (message.len() as u64) / 4;
                 self.estimated_output_tokens =
                     self.estimated_output_tokens.saturating_add(approx_tokens);
+                self.estimated_input_tokens =
+                    self.estimated_input_tokens.saturating_add(approx_tokens);
             }
             SessionEvent::UserInput { content, .. } => {
                 // User prompts are model input context — count as input tokens.
@@ -1018,10 +1019,12 @@ impl TaskExecutionViewModel {
                             side_vm.estimated_output_tokens.saturating_add(approx_tokens);
                     }
                     SessionEvent::Log { message, .. } => {
-                        // PTY output — count as output only (see non-arena comment).
+                        // PTY output — count toward both input and output (see non-arena comment).
                         let approx_tokens = (message.len() as u64) / 4;
                         side_vm.estimated_output_tokens =
                             side_vm.estimated_output_tokens.saturating_add(approx_tokens);
+                        side_vm.estimated_input_tokens =
+                            side_vm.estimated_input_tokens.saturating_add(approx_tokens);
                     }
                     SessionEvent::UserInput { content, .. } => {
                         // User prompts — input tokens.

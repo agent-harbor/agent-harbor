@@ -2691,23 +2691,17 @@ impl ViewModel {
                     if card.id != task_id {
                         return None;
                     }
-                    card.collapsed_winner_session_id
-                        .clone()
-                        .or_else(|| {
-                            card.arena.as_ref().and_then(|a| {
-                                a.left
-                                    .session_id
-                                    .clone()
-                                    .or_else(|| a.right.session_id.clone())
-                            })
+                    card.collapsed_winner_session_id.clone().or_else(|| {
+                        card.arena.as_ref().and_then(|a| {
+                            a.left.session_id.clone().or_else(|| a.right.session_id.clone())
                         })
+                    })
                 });
 
                 if let Some(sid) = session_id {
                     match AgentExecutor::find_recording_for_session(&sid) {
                         Ok(Some(ahr_path)) => {
-                            let ah_bin =
-                                ah_full_path().unwrap_or_else(|_| "ah".to_string());
+                            let ah_bin = ah_full_path().unwrap_or_else(|_| "ah".to_string());
                             let path_str = ahr_path.to_string_lossy().to_string();
                             let result = Self::tmux_command()
                                 .args([
@@ -2733,16 +2727,12 @@ impl ViewModel {
                             }
                         }
                         Ok(None) => {
-                            self.status_bar.status_message = Some(format!(
-                                "Recording not found for session {}",
-                                sid
-                            ));
+                            self.status_bar.status_message =
+                                Some(format!("Recording not found for session {}", sid));
                         }
                         Err(e) => {
-                            self.status_bar.error_message = Some(format!(
-                                "Failed to find recording: {}",
-                                e
-                            ));
+                            self.status_bar.error_message =
+                                Some(format!("Failed to find recording: {}", e));
                         }
                     }
                 } else {
