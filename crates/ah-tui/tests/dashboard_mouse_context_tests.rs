@@ -58,6 +58,7 @@ fn make_running_task_vm(task_id: &str) -> TaskExecutionViewModel {
         },
         recent_output: Vec::new(),
         arena_originated: false,
+        battle_complete: false,
         arena: None,
         launch_command: None,
         focus_element: TaskExecutionFocusState::None,

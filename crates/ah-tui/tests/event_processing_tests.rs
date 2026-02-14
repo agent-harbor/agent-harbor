@@ -128,6 +128,7 @@ mod event_processing_tests {
             },
             recent_output: Vec::new(),
             arena_originated: false,
+            battle_complete: false,
             arena: None,
             launch_command: None,
             focus_element: TaskExecutionFocusState::None,

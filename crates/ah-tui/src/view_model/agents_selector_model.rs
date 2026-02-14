@@ -2674,11 +2674,23 @@ impl ViewModel {
 
         let pane_target = preferred_target.or(fallback_target);
         let Some((window_target, pane_id)) = pane_target else {
+            // Check if this is a battle-complete card (non-interactive arena that
+            // finished). In that case the tmux panes are gone, so show a helpful
+            // message instead of a generic error.
+            let is_battle_complete = self.task_cards.iter().any(|card_arc| {
+                card_arc.lock().is_ok_and(|card| card.id == task_id && card.battle_complete)
+            });
             self.status_bar.status_message = None;
-            self.status_bar.error_message = Some(
-                "Task window/pane not found; if launched in split view, use tmux pane navigation"
-                    .to_string(),
-            );
+            if is_battle_complete {
+                self.status_bar.error_message = None;
+                self.status_bar.status_message =
+                    Some("Agent session ended \u{2014} results shown in arena card".to_string());
+            } else {
+                self.status_bar.error_message = Some(
+                    "Task window/pane not found; if launched in split view, use tmux pane navigation"
+                        .to_string(),
+                );
+            }
             self.needs_redraw = true;
             return true;
         };
@@ -9939,6 +9951,7 @@ fn create_task_card_from_execution(
         card_type,
         recent_output,
         arena_originated: arena.is_some(),
+        battle_complete: false,
         arena,
         launch_command: None,
         focus_element: TaskExecutionFocusState::None, // Default focus for task cards (not used)
@@ -10130,6 +10143,7 @@ fn create_task_card_view_models(
                             .cloned()
                             .collect(),
                         arena_originated: arena.is_some(),
+                        battle_complete: false,
                         arena,
                         launch_command: None,
                         focus_element: TaskExecutionFocusState::None,

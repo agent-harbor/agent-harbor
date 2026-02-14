@@ -345,6 +345,11 @@ pub struct TaskExecutionViewModel {
     /// Preserved after arena collapse so the card always shows metrics
     /// (never activity logs) and the `L` key toggle is disabled.
     pub arena_originated: bool,
+    /// True when a non-interactive arena task has reached a terminal state
+    /// (both sides Completed/Failed). Used by the view layer to render a
+    /// distinct "Battle Complete" visual instead of the normal "Completed"
+    /// indicator, so arena results stand out on the dashboard.
+    pub battle_complete: bool,
     /// When this task first transitioned to Running.
     pub started_at: Option<DateTime<Utc>>,
     /// When this task reached a terminal state (cleared on reprompt resume).
@@ -958,6 +963,19 @@ impl TaskExecutionViewModel {
 
                 let derived = derive_arena_card_state(arena, settings);
                 self.apply_status_update(derived);
+
+                // Mark battle_complete when a non-interactive arena reaches a
+                // terminal state. This drives a distinct "Battle Complete" visual
+                // in the dashboard view, separate from normal task completion.
+                if settings.arena_non_interactive()
+                    && matches!(
+                        derived,
+                        TaskState::Completed | TaskState::Failed | TaskState::Merged
+                    )
+                    && self.arena.is_some()
+                {
+                    self.battle_complete = true;
+                }
             }
 
             // Both modes now persist both sides — no arena collapse.
@@ -1753,6 +1771,7 @@ mod tests {
             },
             recent_output: vec![],
             arena_originated: true,
+            battle_complete: false,
             arena: Some(arena),
             launch_command: None,
             focus_element: TaskExecutionFocusState::None,
@@ -2549,6 +2568,7 @@ mod tests {
             },
             recent_output: vec![],
             arena_originated: false,
+            battle_complete: false,
             arena: None,
             launch_command: None,
             focus_element: TaskExecutionFocusState::None,
@@ -5216,6 +5236,156 @@ mod tests {
             arena.left.state,
             TaskState::Completed,
             "Side with output should stay Completed even without started_at"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // battle_complete flag tests
+    // -----------------------------------------------------------------------
+
+    /// When both sides of a non-interactive arena reach terminal states,
+    /// battle_complete must be set to true.
+    #[test]
+    fn battle_complete_set_when_non_interactive_arena_finishes() {
+        let mut card = make_test_arena_card();
+        let settings = non_interactive_settings();
+        assert!(!card.battle_complete, "initially false");
+
+        // Start both sides.
+        card.process_task_event_for_session(
+            "session-left",
+            status_event(TaskState::Running),
+            &settings,
+        );
+        card.process_task_event_for_session(
+            "session-right",
+            status_event(TaskState::Running),
+            &settings,
+        );
+        assert!(!card.battle_complete, "still false while running");
+
+        // Complete left side (Paused → Completed in non-interactive mode).
+        card.process_task_event_for_session(
+            "session-left",
+            status_event(TaskState::Paused),
+            &settings,
+        );
+        assert!(
+            !card.battle_complete,
+            "still false — only one side finished"
+        );
+
+        // Complete right side.
+        card.process_task_event_for_session(
+            "session-right",
+            status_event(TaskState::Paused),
+            &settings,
+        );
+        assert!(
+            card.battle_complete,
+            "must be true once both sides reach terminal state in non-interactive mode"
+        );
+    }
+
+    /// In interactive arena mode, battle_complete should never be set — even
+    /// when both sides complete. Interactive arenas use the standard "Completed"
+    /// visual.
+    #[test]
+    fn battle_complete_not_set_in_interactive_mode() {
+        let mut card = make_test_arena_card();
+        let settings = Settings::default(); // interactive (default)
+
+        card.process_task_event_for_session(
+            "session-left",
+            status_event(TaskState::Running),
+            &settings,
+        );
+        card.process_task_event_for_session(
+            "session-right",
+            status_event(TaskState::Running),
+            &settings,
+        );
+        card.process_task_event_for_session(
+            "session-left",
+            status_event(TaskState::Completed),
+            &settings,
+        );
+        card.process_task_event_for_session(
+            "session-right",
+            status_event(TaskState::Completed),
+            &settings,
+        );
+
+        assert!(
+            !card.battle_complete,
+            "interactive arena should never set battle_complete"
+        );
+    }
+
+    /// Normal (non-arena) tasks should never have battle_complete set.
+    #[test]
+    fn battle_complete_not_set_for_non_arena_tasks() {
+        let mut card = make_test_non_arena_card();
+        let settings = non_interactive_settings();
+
+        card.process_task_event_for_session(
+            "session-1",
+            status_event(TaskState::Running),
+            &settings,
+        );
+        card.process_task_event_for_session(
+            "session-1",
+            status_event(TaskState::Completed),
+            &settings,
+        );
+
+        assert!(
+            !card.battle_complete,
+            "non-arena tasks must never set battle_complete"
+        );
+    }
+
+    /// If one arena side fails and the other completes, the overall arena
+    /// state is Failed (strongest-final-state rule). battle_complete should
+    /// still be set because the arena has reached a terminal state.
+    #[test]
+    fn battle_complete_set_even_when_one_side_fails() {
+        let mut card = make_test_arena_card();
+        let settings = non_interactive_settings();
+
+        card.process_task_event_for_session(
+            "session-left",
+            status_event(TaskState::Running),
+            &settings,
+        );
+        card.process_task_event_for_session(
+            "session-right",
+            status_event(TaskState::Running),
+            &settings,
+        );
+
+        // Left completes normally.
+        card.process_task_event_for_session(
+            "session-left",
+            status_event(TaskState::Completed),
+            &settings,
+        );
+
+        // Right fails.
+        card.process_task_event_for_session(
+            "session-right",
+            status_event(TaskState::Failed),
+            &settings,
+        );
+
+        assert!(
+            card.battle_complete,
+            "battle_complete should be set even when one side fails"
+        );
+        assert_eq!(
+            card.task.state,
+            TaskState::Failed,
+            "overall card state should be Failed (strongest-final-state rule)"
         );
     }
 
