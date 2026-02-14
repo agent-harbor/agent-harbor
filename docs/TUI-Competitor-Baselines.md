@@ -161,6 +161,6 @@ Harbor row from the same run setup**, not deltas vs `bench-tui`.
 ## Current Status
 
 As of 2026-02-14, this branch has locked micro baselines in `docs/TUI-Profiling-Results.md`
-(latest: git:`233e9abe6`).
+(latest: git:`34c2afc3b`).
 The macro harness results and the Codex CLI / Claude Code comparison numbers are planned
 but not yet recorded in the tables above.

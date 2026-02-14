@@ -8,7 +8,7 @@
 ## Current Branch / Commit
 
 - Branch: `tui-linux-dashboard-optimization`
-- Branch HEAD: `233e9abe6` (`chore(git): merge remote tui-linux-dashboard-optimization`)
+- Branch HEAD: `34c2afc3b` (merge latest `origin/tui-linux-dashboard@6c4a2d78c`)
 - Latest perf commit on this branch (pre-merge): `0a71bf6a7` (`perf(tui): draw task-card title into border without Block title allocs`)
 
 ## Findings (Biggest Bottlenecks)
@@ -17,7 +17,7 @@
   (0/1/4/8 cards, 4K, minimal).
 - Remaining steady-state allocations are no longer per-card; they are likely dominated by ratatui diff/terminal
   plumbing. Use DHAT call stacks for attribution if we want to push toward 0 allocs/frame.
-- Microbenchmark responsiveness is now ~0.23-0.26 ms per key for `event_to_render`; next perf work should prioritize
+- Microbenchmark responsiveness is now ~0.23-0.25 ms per key for `event_to_render`; next perf work should prioritize
   macro baselines (tmux keypress->visible, idle-resume DS-147) and then CPU flame graphs if macro latency is still
   high.
 
@@ -52,11 +52,11 @@ Source of truth: `docs/TUI-Profiling-Results.md` (latest "Reprofile" section).
 - `just profile-tui-alloc` steady-state diff (160x40, 4 cards): **13 allocs / 727 bytes**
   - Note: includes a profiling-harness fix (hit-testing registry reuse across frames), so older `profile-tui-alloc`
     numbers from before that change are not directly comparable.
-- `just bench-tui -- multi_frame_diff` (160x40): ~151 µs median
+- `just bench-tui -- multi_frame_diff` (160x40): ~141 µs median
 - `just bench-tui -- event_to_render` (160x40, 4 cards):
-  - Character input: ~256 µs median
-  - Tab focus cycling: ~233 µs median
-  - Scroll with 8 cards: ~253 µs median
+  - Character input: ~251 µs median
+  - Tab focus cycling: ~228 µs median
+  - Scroll with 8 cards: ~248 µs median
 - `just profile-tui-heap` DHAT total: 2,782,056 bytes / 4,382 blocks
   - Peak live: 1,240,298 bytes / 702 blocks
   - End residual: 23,040 bytes / 65 blocks
