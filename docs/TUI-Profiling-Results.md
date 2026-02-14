@@ -13,7 +13,7 @@ For the research that motivated this work, see
 
 ## Reprofile (Stable Profiling + Manual Layout + Direct Title Draw) — 2026-02-14
 
-Rebased branch commit: `233e9abe6` (merge remote `tui-linux-dashboard-optimization` on top of `origin/tui-linux-dashboard@2eb8b1d61`).
+Rebased branch commit: `34c2afc3b` (merge latest `origin/tui-linux-dashboard@6c4a2d78c`).
 
 Note: this reprofile includes a profiling-harness fix (hit-testing registry reuse across frames), so
 `profile-tui-alloc` steady-state diff-frame numbers are **not directly comparable** to older sections
@@ -42,9 +42,9 @@ From `just bench-tui -- event_to_render` at 160x40 with 4 cards:
 
 | Action              |             Median |
 | ------------------- | -----------------: |
-| Character input     | 255.9 µs (0.26 ms) |
-| Tab focus cycling   | 233.3 µs (0.23 ms) |
-| Scroll with 8 cards | 252.9 µs (0.25 ms) |
+| Character input     | 251.1 µs (0.25 ms) |
+| Tab focus cycling   | 228.2 µs (0.23 ms) |
+| Scroll with 8 cards | 248.0 µs (0.25 ms) |
 
 ### DHAT Summary (100 Frames, 160x40, 4 Cards)
 
@@ -60,10 +60,10 @@ From `just bench-tui -- multi_frame_diff` with 4 cards and 3 activity entries:
 
 | Viewport | Diff Frame (Median) |
 | -------- | ------------------: |
-| 80x24    |               57 µs |
-| 120x32   |               97 µs |
-| 160x40   |              151 µs |
-| 188x45   |              191 µs |
+| 80x24    |               56 µs |
+| 120x32   |               91 µs |
+| 160x40   |              141 µs |
+| 188x45   |              175 µs |
 
 ## Reprofile (ViewCache Control Boxes + Title Box) — 2026-02-14
 
