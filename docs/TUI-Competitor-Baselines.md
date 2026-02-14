@@ -152,15 +152,15 @@ Harbor row from the same run setup**, not deltas vs `bench-tui`.
 
 ### Process Metrics (/proc sampler)
 
-| Date | Tool         | Version      | Duration (s) | RSS mean/max (MB) | CPU mean/max (%) | FDs max | Ctx switches/s | Notes |
-| ---- | ------------ | ------------ | -----------: | ----------------: | ---------------: | ------: | -------------: | ----- |
-|      | Agent Harbor | git:<commit> |              |                   |                  |         |                |       |
-|      | Codex CLI    |              |              |                   |                  |         |                |       |
-|      | Claude Code  |              |              |                   |                  |         |                |       |
+| Date       | Tool         | Version                     | Duration (s) | RSS mean/max (MB) | CPU mean/max (%) | FDs max | Ctx switches/s | Notes                                                                        |
+| ---------- | ------------ | --------------------------- | -----------: | ----------------: | ---------------: | ------: | -------------: | ---------------------------------------------------------------------------- |
+| 2026-02-14 | Agent Harbor | git:9d3c37142               |           20 |       21.3 / 21.3 |          3.3 / 5 |      24 |             64 | tmux 160x40; `target/release/ah agent record --cols 160 --rows 40 sleep 600` |
+| 2026-02-14 | Codex CLI    | codex-cli 0.64.0-alpha.5-ah |           20 |       21.7 / 21.7 |          0.0 / 0 |     N/A |              0 | tmux 160x40; `codex` launched idle (no input)                                |
+| 2026-02-14 | Claude Code  | 2.1.15                      |           20 |     262.0 / 309.6 |         1.1 / 21 |      26 |              3 | tmux 160x40; `claude` launched idle (no input)                               |
 
 ## Current Status
 
 As of 2026-02-14, this branch has locked micro baselines in `docs/TUI-Profiling-Results.md`
 (latest: git:`34c2afc3b`).
-The macro harness results and the Codex CLI / Claude Code comparison numbers are planned
-but not yet recorded in the tables above.
+Initial process-level macro baselines (CPU/RSS) have been recorded above; the keypress->visible
+and idle-resume latency tables are still pending.
