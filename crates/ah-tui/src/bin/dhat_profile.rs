@@ -301,6 +301,7 @@ mod profiling {
                     needs_redraw: false,
                     show_logs: false,
                     arena_originated: false,
+                    battle_complete: false,
                     started_at: None,
                     stopped_at: None,
                     estimated_input_tokens: 0,
