@@ -37,11 +37,15 @@ pub fn resolve_tmux_socket() -> String {
         return socket;
     }
     if std::env::var("NEXTEST").is_ok() {
+        // Use a per-process socket to avoid cross-binary interference under cargo-nextest,
+        // while still protecting the user's production tmux server.
+        let socket = format!("ah-test-guard-{}", std::process::id());
         warn!(
+            socket = %socket,
             "resolve_tmux_socket() called inside cargo-nextest without TMUX_TEST_SOCKET; \
-             using isolated socket 'ah-test-guard' to protect production sessions"
+             using isolated socket to protect production sessions"
         );
-        return "ah-test-guard".to_string();
+        return socket;
     }
     if let Ok(socket) = std::env::var("AH_TMUX_SOCKET") {
         return socket;
@@ -261,24 +265,50 @@ impl TmuxMultiplexer {
         let args_redacted = redact_tmux_args(args);
         debug!(args = ?args_redacted, socket = %self.socket, "Executing tmux command");
 
-        let mut cmd = Command::new("tmux");
-        cmd.args(["-L", self.socket.as_str()]);
+        let run_once = || -> Result<std::process::Output, MuxError> {
+            let mut cmd = Command::new("tmux");
+            cmd.args(["-L", self.socket.as_str()]);
+            cmd.args(args).output().map_err(|e| {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    error!("tmux command not found");
+                    MuxError::NotAvailable("tmux")
+                } else {
+                    error!(error = %e, "Failed to execute tmux command");
+                    MuxError::Io(e)
+                }
+            })
+        };
 
-        let output = cmd.args(args).output().map_err(|e| {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                error!("tmux command not found");
-                MuxError::NotAvailable("tmux")
-            } else {
-                error!(error = %e, "Failed to execute tmux command");
-                MuxError::Io(e)
-            }
-        })?;
+        let mut output = run_once()?;
 
         if output.status.success() {
             let result = String::from_utf8_lossy(&output.stdout).trim().to_string();
             debug!(output_length = %result.len(), "tmux command executed successfully");
             Ok(result)
         } else {
+            let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+
+            // Deflake stale socket scenarios ("server exited unexpectedly") by cleaning up
+            // sockets and retrying once. This is especially important under cargo-nextest
+            // where many binaries can start/stop tmux servers concurrently.
+            if stderr.contains("server exited") || stderr.contains("no server running") {
+                warn!(
+                    socket = %self.socket,
+                    stderr = %stderr.trim(),
+                    "tmux server appears unhealthy; cleaning up stale sockets and retrying once"
+                );
+                Self::cleanup_stale_tmux_sockets();
+                output = run_once()?;
+                if output.status.success() {
+                    let result = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                    debug!(
+                        output_length = %result.len(),
+                        "tmux command executed successfully after stale socket cleanup"
+                    );
+                    return Ok(result);
+                }
+            }
+
             let stderr = String::from_utf8_lossy(&output.stderr);
             error!(stderr = %stderr, "tmux command failed");
             Err(MuxError::CommandFailed(format!(
