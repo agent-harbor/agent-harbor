@@ -1303,10 +1303,21 @@ impl ViewModel {
             // Add advanced launch options if provided
             if let Some(options) = &advanced_options {
                 // Convert string options to AgentOutputConfig
+                let is_non_interactive_arena =
+                    card_arena_mode_enabled && options.arena_non_interactive;
                 let output_config = ah_domain_types::AgentOutputConfig {
                     output_format: options.output_format.parse().unwrap_or_default(),
-                    agent_ui_style: options.agent_ui_style.parse().unwrap_or_default(),
-                    non_interactive: options.non_interactive || !options.interactive_mode,
+                    // Force native UI for non-interactive arena so agents produce visible
+                    // terminal output. ACP mode's JSON-RPC protocol handler generates no
+                    // display output, making agent panes invisible.
+                    agent_ui_style: if is_non_interactive_arena {
+                        ah_domain_types::AgentUiStyle::Native
+                    } else {
+                        options.agent_ui_style.parse().unwrap_or_default()
+                    },
+                    non_interactive: options.non_interactive
+                        || !options.interactive_mode
+                        || is_non_interactive_arena,
                 };
 
                 builder = builder

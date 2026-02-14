@@ -208,6 +208,19 @@ pub fn cleanup_terminal() {
     }
 }
 
+/// Clear the alternate screen tracking flag so the next `cleanup_terminal()`
+/// call will NOT send `LeaveAlternateScreen`. This preserves the current
+/// screen content in tmux dead panes (`remain-on-exit on`) where the frozen
+/// TUI frame is more useful than an empty primary screen.
+///
+/// Safety: the signal handler path (Ctrl+C) calls `cleanup_terminal()` directly
+/// with `ALTERNATE_SCREEN_ACTIVE` still set, so user-initiated exits still
+/// restore the terminal properly. The `CLEANUP_DONE` guard ensures only one
+/// cleanup runs.
+pub fn preserve_alternate_screen_on_cleanup() {
+    ALTERNATE_SCREEN_ACTIVE.store(false, Ordering::SeqCst);
+}
+
 /// Quick setup for minimal terminal configuration (raw mode + alternate screen)
 pub fn setup_terminal_minimal() -> Result<(), Box<dyn std::error::Error>> {
     setup_terminal(TerminalConfig::minimal())
