@@ -1653,8 +1653,7 @@ impl ViewModel {
                 options
             );
             // Convert string options to AgentOutputConfig
-            let is_non_interactive_arena =
-                card_arena_mode_enabled && options.arena_non_interactive;
+            let is_non_interactive_arena = card_arena_mode_enabled && options.arena_non_interactive;
             let output_config = ah_domain_types::AgentOutputConfig {
                 output_format: options.output_format.parse().unwrap_or_default(),
                 // Force native UI for non-interactive arena so agents produce visible

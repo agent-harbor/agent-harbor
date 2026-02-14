@@ -1,7 +1,7 @@
 ---
 title: TUI Dashboard Test Scenarios Master List
 status: active
-last_updated: 2026-02-10
+last_updated: 2026-02-14
 ---
 
 # TUI Dashboard Test Scenarios Master List
@@ -463,6 +463,58 @@ Legend:
   Test: `codex_synchronized_output_detected_as_frame_boundary` (`crates/ah-tui/tests/session_viewer_tests.rs`)
   Related: commit `f7ad6fb8`.
   Live QA: Codex agents rendered correctly in session viewer. Automated test covers ESC sequence detection.
+- `DS-163` `refocus_on_agent_input()` is a no-op in SessionReview mode (no live agent to forward to). `AUTO-PASS`
+  Test: `refocus_on_agent_input_noop_in_session_review_mode` (`crates/ah-tui/tests/session_viewer_model_tests.rs`)
+  Scenario: In SessionReview mode, scroll up, call refocus — scroll offset and auto_follow remain unchanged.
+  Focus: session_viewer_model.rs, SessionReview guard in refocus_on_agent_input.
+- `DS-164` `refocus_on_agent_input()` is a no-op when task entry is visible (user composing prompt). `AUTO-PASS`
+  Test: `refocus_on_agent_input_noop_when_task_entry_visible` (`crates/ah-tui/tests/session_viewer_model_tests.rs`)
+  Scenario: In LiveRecording with task_entry_visible=true, scroll up, call refocus — no snap-back.
+  Focus: session_viewer_model.rs, task_entry_visible guard in refocus_on_agent_input.
+- `DS-165` Wheel scroll → Home key clears wheel suspension flag so content growth does NOT re-engage auto-follow. `AUTO-PASS`
+  Test: `wheel_scroll_then_home_clears_suspension_flag` (`crates/ah-tui/tests/session_viewer_model_tests.rs`)
+  Scenario: Ctrl+Up (wheel scroll) disables auto-follow with wheel suspension. Ctrl+Home converts it to
+  explicit keyboard detach. Subsequent content growth does NOT re-engage auto-follow (scroll stays at top).
+  Focus: session_viewer_model.rs, wheel suspension flag lifecycle, Home clears flag.
+- `DS-166` Small viewport (5 rows): PageUp prevents auto-follow re-engagement even on content growth. `AUTO-PASS`
+  Test: `auto_follow_threshold_small_viewport` (`crates/ah-tui/tests/session_viewer_model_tests.rs`)
+  Scenario: 5-row terminal. PageUp moves viewport_height lines. Content grows. auto_follow stays disabled.
+  Focus: viewer.rs, threshold computation with small viewports.
+- `DS-167` Multiple rapid `refocus_on_agent_input()` calls are idempotent — no scroll drift. `AUTO-PASS`
+  Test: `multiple_rapid_refocus_calls_idempotent` (`crates/ah-tui/tests/session_viewer_model_tests.rs`)
+  Scenario: Scroll up, call refocus 5 times. auto_follow=true, scroll at bottom, no drift.
+  Focus: session_viewer_model.rs, refocus idempotency.
+- `DS-168` Refocus followed by content growth stays auto-following at bottom. `AUTO-PASS`
+  Test: `refocus_after_content_growth_stays_at_bottom` (`crates/ah-tui/tests/session_viewer_model_tests.rs`)
+  Scenario: Scroll up, refocus (snaps to bottom), feed more lines. Viewer remains at bottom.
+  Focus: session_viewer_model.rs, refocus + subsequent auto-follow continuity.
+- `DS-169` Frame scrollback captures single-line TUI frames correctly (overlap threshold at min_len=1). `AUTO-PASS`
+  Test: `frame_scrollback_single_line_frames` (`crates/ah-recorder/src/terminal_state.rs`)
+  Scenario: Frames with 1 content line each. Compaction handles minimal overlap detection.
+  Focus: terminal_state.rs, capture_frame_to_scrollback, single-line edge case.
+- `DS-170` Blank first frame skipped, subsequent content frame captured to scrollback. `AUTO-PASS`
+  Test: `frame_scrollback_empty_first_frame_then_content` (`crates/ah-recorder/src/terminal_state.rs`)
+  Scenario: First frames all blank → second has content. Blank skipped, content captured.
+  Focus: terminal_state.rs, is_screen_blank guard.
+- `DS-171` Frame scrollback stress: 500 frames with shift-overlap compaction keeps lines bounded. `AUTO-PASS`
+  Test: `frame_scrollback_stress_500_frames` (`crates/ah-recorder/src/terminal_state.rs`)
+  Scenario: 500 frames shifting up by 1 row each. Compaction keeps scrollback well below naive
+  500×4=2000 maximum via suffix/prefix overlap detection.
+  Focus: terminal_state.rs, shift_overlap_len, compaction scalability.
+- `DS-172` Streaming text in-place update: scrollback length constant after initial capture. `AUTO-PASS`
+  Test: `frame_scrollback_in_place_update_streaming` (`crates/ah-recorder/src/terminal_state.rs`)
+  Scenario: 10-row frames (9 fixed header + 1 streaming). Each update changes only the last row.
+  same_pos_ratio=0.90 triggers in-place compaction. Scrollback stays at 10 lines.
+  Focus: terminal_state.rs, in-place update compaction path (same_pos_ratio >= 0.85).
+- `DS-173` Line-oriented agent produces no frame scrollback (frame_scrollback_line_count=0). `AUTO-PASS`
+  Test: `frame_scrollback_line_count_zero_for_line_oriented` (`crates/ah-recorder/src/terminal_state.rs`)
+  Scenario: Shell-like output (lines + newlines) without cursor addressing. No frame boundaries
+  detected, frame scrollback stays empty, natural scrollback accumulates normally.
+  Focus: terminal_state.rs, contains_tui_frame_boundary, frame vs natural scrollback.
+- `DS-174` TUI agent with frame boundaries has nonzero frame_scrollback_line_count. `AUTO-PASS`
+  Test: `frame_scrollback_line_count_nonzero_after_capture` (`crates/ah-recorder/src/terminal_state.rs`)
+  Scenario: Cursor-addressed frames → frame scrollback captured and accessible.
+  Focus: terminal_state.rs, frame_scrollback_line_count accessor.
 
 ## N) Navigation and Focus Management
 
@@ -553,6 +605,49 @@ Legend:
 - `DS-131` Fuzz: launch arena, reprompt 2x, select winner, clear, repeat 3 times. `LIVE-QA-TIMEOUT`
   Scenario: Full lifecycle cycle: launch arena → reprompt each agent twice → select winner → clear card → repeat from scratch 3 times in the same dashboard session. Verify no resource leaks, no stale state, no tmux window accumulation.
   Focus: Full lifecycle cycling and cleanup.
+- `DS-175` Non-interactive arena: both sides Failed → battle_complete=true, card state=Failed. `AUTO-PASS`
+  Test: `non_interactive_arena_both_sides_fail_sets_battle_complete` (`crates/ah-tui/src/view_model/task_execution.rs`)
+  Scenario: Start both sides, send Failed to both. battle_complete flag set, card state is Failed.
+  Focus: task_execution.rs, battle_complete derivation from combined_arena_state.
+- `DS-176` Non-interactive arena: mixed terminal states (Completed + Failed) → battle_complete=true. `AUTO-PASS`
+  Test: `non_interactive_arena_one_fail_one_complete_mixed_terminal` (`crates/ah-tui/src/view_model/task_execution.rs`)
+  Scenario: Left completes (Paused→Completed), right fails. battle_complete set, card=Failed (strongest-final-state rule).
+  Focus: task_execution.rs, combined_arena_state precedence ordering.
+- `DS-177` battle_complete requires BOTH sides terminal — stays false while one is Running. `AUTO-PASS`
+  Test: `battle_complete_requires_both_sides_terminal` (`crates/ah-tui/src/view_model/task_execution.rs`)
+  Scenario: Left completes, right still Running. battle_complete=false, card=Running.
+  Focus: task_execution.rs, derive_arena_card_state terminal check.
+- `DS-178` Non-interactive arena: winner selection preserves both sides' token counts. `AUTO-PASS`
+  Test: `non_interactive_arena_winner_preserves_both_side_tokens` (`crates/ah-tui/src/view_model/task_execution.rs`)
+  Scenario: Accumulate tokens on both sides, mark winner. Token counts unchanged.
+  Focus: task_execution.rs, mark_arena_winner does not mutate tokens.
+- `DS-179` Non-interactive arena: token accumulation identical to interactive mode. `AUTO-PASS`
+  Test: `non_interactive_arena_log_events_accumulate_tokens` (`crates/ah-tui/src/view_model/task_execution.rs`)
+  Scenario: Feed identical log events to both non-interactive and interactive cards. Token counts match.
+  Focus: task_execution.rs, arena_non_interactive does not affect token accumulation path.
+- `DS-180` Non-interactive arena: recent_output populated without cross-contamination. `AUTO-PASS`
+  Test: `non_interactive_arena_recent_output_captured` (`crates/ah-tui/src/view_model/task_execution.rs`)
+  Scenario: Log events to both sides. Each side's recent_output contains its own output only.
+  Focus: task_execution.rs, arena side_for_session_id routing.
+- `DS-181` Non-interactive arena: try_collapse_arena_to_winner behavior after winner selection. `AUTO-PASS`
+  Test: `arena_keep_in_non_interactive_does_not_collapse` (`crates/ah-tui/src/view_model/task_execution.rs`)
+  Scenario: Both sides complete, mark winner, verify try_collapse API behavior. Event processing
+  never auto-collapses in either mode (the caller controls when to collapse).
+  Focus: task_execution.rs, try_collapse_arena_to_winner prerequisites.
+- `DS-182` Settings::default() returns arena_non_interactive()=true (non-interactive is production default). `AUTO-PASS`
+  Test: `settings_default_is_non_interactive_arena` (`crates/ah-tui/src/view_model/task_execution.rs`)
+  Scenario: Verify Settings::default().arena_non_interactive() returns true.
+  Focus: settings.rs, unwrap_or(true) default.
+- `DS-183` interactive_arena_settings() helper correctly returns arena_non_interactive()=false. `AUTO-PASS`
+  Test: `interactive_arena_settings_helper_returns_interactive` (`crates/ah-tui/src/view_model/task_execution.rs`)
+  Scenario: Verify the test helper produces interactive mode settings.
+  Focus: task_execution.rs test helpers, settings correctness.
+- `DS-184` Non-interactive arena: silent failure on both sides (Paused→Completed→Failed chain). `AUTO-PASS`
+  Test: `non_interactive_arena_silent_failure_both_sides` (`crates/ah-tui/src/view_model/task_execution.rs`)
+  Scenario: Both sides get Paused without ever Running or producing output. Non-interactive remaps
+  Paused→Completed, then silent failure detection remaps Completed→Failed. Both sides show
+  "never responded" error message. battle_complete=true.
+  Focus: task_execution.rs, Paused→Completed remap + silent failure detection chain.
 
 ## Q) Large Paste and Input Handling
 
