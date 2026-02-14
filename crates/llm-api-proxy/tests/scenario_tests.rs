@@ -539,6 +539,11 @@ async fn test_force_tools_validation_failure() {
     // Create a temporary directory with a test scenario
     let temp_dir = TempDir::new().unwrap();
     let scenario_path = temp_dir.path().join("force_validation_scenario.yaml");
+    let agent_requests_dir = temp_dir.path().join("agent-requests");
+    std::env::set_var(
+        "LLM_API_PROXY_AGENT_REQUESTS_DIR",
+        agent_requests_dir.to_string_lossy().to_string(),
+    );
 
     let scenario_content = r#"
 name: force_validation_scenario
@@ -590,10 +595,7 @@ expect:
     assert!(result.is_ok(), "Normal validation should pass");
 
     // Clean up any existing request file first
-    let agent_requests_dir = std::env::current_dir().unwrap().join("agent-requests");
-    let claude_dir = agent_requests_dir.join("claude");
-    let version_dir = claude_dir.join("test");
-    let request_file = version_dir.join("request.json");
+    let request_file = agent_requests_dir.join("claude").join("test").join("request.json");
     std::fs::remove_file(&request_file).ok(); // Remove if it exists
 
     // Test 2: Force validation failure enabled
@@ -626,7 +628,7 @@ expect:
 
     // Clean up
     std::env::remove_var("FORCE_TOOLS_VALIDATION_FAILURE");
-    std::fs::remove_dir_all(&agent_requests_dir).ok(); // Ignore errors if directory doesn't exist
+    std::env::remove_var("LLM_API_PROXY_AGENT_REQUESTS_DIR");
 }
 
 /// Tests request logging to stdout and file outputs correct format.

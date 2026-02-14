@@ -661,11 +661,23 @@ impl ScenarioPlayer {
         agent_version: &str,
     ) -> Result<()> {
         // Create directory structure: agent-requests/{agent_name}/{version}/
-        let base_dir = std::env::current_dir()
-            .map_err(|e| Error::Scenario {
-                message: format!("Failed to get current directory: {}", e),
-            })?
-            .join("agent-requests");
+        //
+        // In production this is relative to the current working directory to make it easy to
+        // inspect/diff captured requests. In tests (cargo-nextest) we default to an isolated
+        // temp directory to avoid dirtying git worktrees with per-run ephemeral IDs.
+        let base_dir = if let Ok(dir) = std::env::var("LLM_API_PROXY_AGENT_REQUESTS_DIR") {
+            std::path::PathBuf::from(dir)
+        } else if std::env::var_os("NEXTEST").is_some() {
+            std::env::temp_dir()
+                .join("llm-api-proxy-agent-requests")
+                .join(format!("pid-{}", std::process::id()))
+        } else {
+            std::env::current_dir()
+                .map_err(|e| Error::Scenario {
+                    message: format!("Failed to get current directory: {}", e),
+                })?
+                .join("agent-requests")
+        };
 
         // Get agent type from config for directory structure
         let agent_type = {
