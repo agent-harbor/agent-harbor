@@ -255,6 +255,20 @@ pub struct SessionViewerViewModel {
     /// When scroll_offset = LineIndex(total_rows_in_memory - viewport_height), the newest lines are visible.
     pub scroll_offset: LineIndex,
     pub auto_follow: bool,
+    /// True when `auto_follow` was disabled specifically by tmux wheel scrolling
+    /// (WheelUpPane/WheelDownPane bindings sending Ctrl+Up/Ctrl+Down) while we
+    /// were previously auto-following.
+    ///
+    /// Why this exists:
+    /// - Cursor-addressed TUI agents (Codex, Claude Code, etc.) can generate rapid
+    ///   "virtual scrollback" growth as we capture redraw frames.
+    /// - Trackpad inertia can emit hundreds of wheel events, moving the viewer far
+    ///   from the bottom and making it look like the agent stopped rendering.
+    ///
+    /// We treat wheel-detach as a "soft" detach: on the next content growth, we
+    /// re-engage auto-follow unless the user performs an explicit keyboard scroll
+    /// action (PageUp/Home/etc.) which clears this flag.
+    pub(crate) auto_follow_suspended_by_wheel: bool,
 
     /// Tracks `total_rows()` from the previous render cycle. Used to detect when
     /// content has grown (e.g. Codex frame captures adding to virtual scrollback).
@@ -324,6 +338,7 @@ impl SessionViewerViewModel {
             exit_requested: false,
             scroll_offset: LineIndex(0),
             auto_follow: true,
+            auto_follow_suspended_by_wheel: false,
             prev_total_rows: 0,
             session_mode,
             task_entry_visible,
@@ -672,12 +687,14 @@ impl SessionViewerViewModel {
                 let viewport_height = self.display_rows() as usize;
                 self.scroll_offset = LineIndex(self.total_rows().saturating_sub(viewport_height));
                 self.auto_follow = true;
+                self.auto_follow_suspended_by_wheel = false;
                 return vec![];
             }
             KeyboardOperation::MoveToBeginningOfDocument => {
                 debug!(operation = ?operation, "Resolved keyboard operation in session viewer");
                 self.scroll_offset = LineIndex(0);
                 self.auto_follow = false;
+                self.auto_follow_suspended_by_wheel = false;
                 return vec![];
             }
             KeyboardOperation::ScrollUpOneScreen => {
@@ -691,6 +708,7 @@ impl SessionViewerViewModel {
                 };
                 self.scroll_offset = LineIndex(current_scroll.saturating_sub(viewport_height));
                 self.auto_follow = false;
+                self.auto_follow_suspended_by_wheel = false;
                 // Clamp to valid content bounds to prevent overscroll when content
                 // has shrunk (e.g. Codex full-screen redraws).
                 self.clamp_scroll_offset();
@@ -708,6 +726,7 @@ impl SessionViewerViewModel {
                 } else {
                     self.auto_follow = false;
                 }
+                self.auto_follow_suspended_by_wheel = false;
                 return vec![];
             }
             KeyboardOperation::IncrementalSearchForward => {
@@ -758,7 +777,8 @@ impl SessionViewerViewModel {
         let total_lines = self.total_rows();
 
         // If currently auto-following, start from the bottom position
-        let current_scroll = if self.auto_follow {
+        let was_auto_following = self.auto_follow;
+        let current_scroll = if was_auto_following {
             total_lines.saturating_sub(viewport_height)
         } else {
             self.scroll_offset.as_usize()
@@ -772,6 +792,13 @@ impl SessionViewerViewModel {
 
         self.scroll_offset = LineIndex(new_scroll);
         self.auto_follow = false;
+        // Mark wheel-detach only when we were previously auto-following. If the
+        // user is already manually scrolled (auto_follow=false), wheel scrolling
+        // should behave like an intentional browse and must not auto-snap them
+        // back to bottom on the next content growth.
+        if was_auto_following {
+            self.auto_follow_suspended_by_wheel = true;
+        }
         // Clamp to valid content bounds to prevent stale offsets when content
         // has shrunk (e.g. Codex full-screen redraws).
         self.clamp_scroll_offset();
@@ -792,6 +819,7 @@ impl SessionViewerViewModel {
         if self.scroll_offset.as_usize() >= max_scroll {
             self.scroll_offset = LineIndex(max_scroll);
             self.auto_follow = true;
+            self.auto_follow_suspended_by_wheel = false;
         }
         vec![]
     }
@@ -951,6 +979,7 @@ impl SessionViewerViewModel {
         if target_line >= current_start && target_line < current_end && has_room_for_task_entry {
             // Already visible with enough room, don't scroll
             self.auto_follow = false;
+            self.auto_follow_suspended_by_wheel = false;
             return;
         }
 
@@ -971,6 +1000,7 @@ impl SessionViewerViewModel {
         self.scroll_offset =
             LineIndex(target_scroll.min(self.total_rows().saturating_sub(viewport_height)));
         self.auto_follow = false;
+        self.auto_follow_suspended_by_wheel = false;
     }
 
     /// Handle periodic tick events
@@ -1347,6 +1377,7 @@ impl SessionViewerViewModel {
     pub fn scroll_up(&mut self, lines: usize) {
         self.scroll_offset = LineIndex(self.scroll_offset.as_usize().saturating_sub(lines));
         self.auto_follow = false;
+        self.auto_follow_suspended_by_wheel = false;
         // Clamp to valid content bounds to prevent stale offsets when content
         // has shrunk (e.g. Codex full-screen redraws).
         self.clamp_scroll_offset();
@@ -1359,8 +1390,10 @@ impl SessionViewerViewModel {
         if self.scroll_offset.as_usize() >= max_scroll {
             self.scroll_offset = LineIndex(max_scroll);
             self.auto_follow = true;
+            self.auto_follow_suspended_by_wheel = false;
         } else {
             self.auto_follow = false;
+            self.auto_follow_suspended_by_wheel = false;
         }
     }
 
@@ -1368,6 +1401,7 @@ impl SessionViewerViewModel {
     pub fn scroll_to_bottom(&mut self, viewport_height: usize) {
         self.scroll_offset = LineIndex(self.total_rows().saturating_sub(viewport_height));
         self.auto_follow = true;
+        self.auto_follow_suspended_by_wheel = false;
     }
 
     pub fn build_task_entry_view_model(

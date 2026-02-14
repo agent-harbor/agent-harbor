@@ -10,6 +10,8 @@
 //! - Mouse and keyboard scrolling behavior
 //! - Viewport management and scrolling state
 
+mod common;
+
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::LazyLock; // Arc imported locally where needed; remove unused top-level Arc.
@@ -1695,6 +1697,217 @@ fn auto_follow_reengages_after_small_scroll_up_and_content_growth() {
         vm.total_rows(),
         "Should be scrolled to the very bottom after re-engaging auto_follow"
     );
+
+    writeln!(log, "PASS").unwrap();
+}
+
+#[test]
+fn auto_follow_reengages_after_wheel_inertia_scroll_up_and_content_growth() {
+    use std::io::Write;
+
+    let (mut log, log_path) = common::create_test_log("auto_follow_reengages_after_wheel_inertia");
+    writeln!(
+        log,
+        "=== auto_follow_reengages_after_wheel_inertia_scroll_up_and_content_growth ==="
+    )
+    .unwrap();
+
+    // Use a taller terminal to simulate realistic Codex panes where trackpad inertia
+    // can emit many Ctrl+Up wheel events (each = 3 lines) before the user notices.
+    let mut vm = create_codex_style_view_model(80, 48, 5);
+
+    if !vm.auto_follow {
+        panic!(
+            "expected auto_follow=true after setup; log: {}",
+            common::format_log_hint(&log_path, &mut log)
+        );
+    }
+
+    let viewport = vm.display_rows() as usize;
+    let total_before = vm.total_rows();
+    writeln!(log, "viewport={viewport} total_before={total_before}").unwrap();
+
+    // Simulate trackpad inertia: 10 wheel notches = 30 lines up.
+    for _ in 0..10 {
+        let _ = vm.update(SessionViewerMsg::Key(key_event(
+            KeyCode::Up,
+            KeyModifiers::CONTROL,
+        )));
+    }
+
+    writeln!(
+        log,
+        "after inertia: auto_follow={} scroll_offset={}",
+        vm.auto_follow,
+        vm.scroll_offset.as_usize()
+    )
+    .unwrap();
+
+    if vm.auto_follow {
+        panic!(
+            "expected auto_follow=false after Ctrl+Up inertia; log: {}",
+            common::format_log_hint(&log_path, &mut log)
+        );
+    }
+
+    // Trigger content growth with another Codex-style full-screen frame.
+    {
+        let mut content = String::new();
+        content.push_str("\x1b[H"); // frame boundary
+        for row in 0..48u16 {
+            content.push_str(&format!(
+                "\x1b[{};1HInertia frame row {:3}      ",
+                row + 1,
+                row
+            ));
+        }
+        let mut ts = vm.recording_terminal_state.borrow_mut();
+        ts.process_data(content.as_bytes());
+    }
+
+    let total_after_frame = vm.total_rows();
+    writeln!(log, "total_after_frame={total_after_frame}").unwrap();
+    if total_after_frame <= total_before {
+        panic!(
+            "expected content growth after new frame (before={total_before}, after={total_after_frame}); log: {}",
+            common::format_log_hint(&log_path, &mut log)
+        );
+    }
+
+    // Auto-follow should re-engage because the user was still within the
+    // near-bottom wheel-inertia threshold when content grew.
+    call_autofollow(&mut vm);
+    writeln!(
+        log,
+        "after autofollow: auto_follow={} scroll_offset={}",
+        vm.auto_follow,
+        vm.scroll_offset.as_usize()
+    )
+    .unwrap();
+
+    if !vm.auto_follow {
+        panic!(
+            "expected auto_follow to re-engage after inertia+growth; log: {}",
+            common::format_log_hint(&log_path, &mut log)
+        );
+    }
+
+    if vm.scroll_offset.as_usize().saturating_add(viewport) != vm.total_rows() {
+        panic!(
+            "expected viewer to be at bottom after re-engage; scroll_offset={} viewport={} total={}; log: {}",
+            vm.scroll_offset.as_usize(),
+            viewport,
+            vm.total_rows(),
+            common::format_log_hint(&log_path, &mut log)
+        );
+    }
+
+    writeln!(log, "PASS").unwrap();
+}
+
+#[test]
+fn auto_follow_reengages_after_massive_wheel_inertia_scroll_up_and_content_growth() {
+    use std::io::Write;
+
+    let (mut log, log_path) =
+        common::create_test_log("auto_follow_reengages_after_massive_wheel_inertia");
+    writeln!(
+        log,
+        "=== auto_follow_reengages_after_massive_wheel_inertia_scroll_up_and_content_growth ==="
+    )
+    .unwrap();
+
+    // This reproduces the real-world "overscroll" failure mode:
+    // a trackpad can emit hundreds of Ctrl+Up wheel events in a single gesture.
+    // Without a "wheel-detach" heuristic, the viewer drifts far from the bottom
+    // while Codex keeps rendering new frames below, making it look frozen.
+    let mut vm = create_codex_style_view_model(80, 48, 5);
+
+    if !vm.auto_follow {
+        panic!(
+            "expected auto_follow=true after setup; log: {}",
+            common::format_log_hint(&log_path, &mut log)
+        );
+    }
+
+    let viewport = vm.display_rows() as usize;
+    let total_before = vm.total_rows();
+    writeln!(log, "viewport={viewport} total_before={total_before}").unwrap();
+
+    // Massive inertia: 200 wheel notches = 600 lines up.
+    for _ in 0..200 {
+        let _ = vm.update(SessionViewerMsg::Key(key_event(
+            KeyCode::Up,
+            KeyModifiers::CONTROL,
+        )));
+    }
+
+    writeln!(
+        log,
+        "after massive inertia: auto_follow={} scroll_offset={}",
+        vm.auto_follow,
+        vm.scroll_offset.as_usize()
+    )
+    .unwrap();
+
+    if vm.auto_follow {
+        panic!(
+            "expected auto_follow=false after massive Ctrl+Up inertia; log: {}",
+            common::format_log_hint(&log_path, &mut log)
+        );
+    }
+
+    // Grow content with another Codex-style full-screen frame.
+    {
+        let mut content = String::new();
+        content.push_str("\x1b[H"); // frame boundary
+        for row in 0..48u16 {
+            content.push_str(&format!(
+                "\x1b[{};1HMassive inertia frame row {:3}      ",
+                row + 1,
+                row
+            ));
+        }
+        let mut ts = vm.recording_terminal_state.borrow_mut();
+        ts.process_data(content.as_bytes());
+    }
+
+    let total_after_frame = vm.total_rows();
+    writeln!(log, "total_after_frame={total_after_frame}").unwrap();
+    if total_after_frame <= total_before {
+        panic!(
+            "expected content growth after new frame (before={total_before}, after={total_after_frame}); log: {}",
+            common::format_log_hint(&log_path, &mut log)
+        );
+    }
+
+    // Auto-follow should re-engage even though the scroll moved far away,
+    // because the detach was caused by tmux wheel input (Ctrl+Up).
+    call_autofollow(&mut vm);
+    writeln!(
+        log,
+        "after autofollow: auto_follow={} scroll_offset={}",
+        vm.auto_follow,
+        vm.scroll_offset.as_usize()
+    )
+    .unwrap();
+
+    if !vm.auto_follow {
+        panic!(
+            "expected auto_follow to re-engage after massive inertia+growth; log: {}",
+            common::format_log_hint(&log_path, &mut log)
+        );
+    }
+
+    if vm.scroll_offset.as_usize().saturating_add(viewport) != vm.total_rows() {
+        panic!(
+            "expected viewer to be at bottom after re-engage; scroll_offset={} viewport={} total={}; log: {}",
+            vm.scroll_offset.as_usize(),
+            viewport,
+            vm.total_rows(),
+            common::format_log_hint(&log_path, &mut log)
+        );
+    }
 
     writeln!(log, "PASS").unwrap();
 }

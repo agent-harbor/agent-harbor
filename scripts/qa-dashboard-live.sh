@@ -43,6 +43,13 @@ SKIP_BUILD=false
 ONLY_SCENARIO=""
 ONLY_SECTION=""
 
+# NOTE: Agent window naming is not stable across branches and can also be
+# affected by tmux title length limits / truncation.
+#
+# Prefer window-index based detection (non-dashboard windows) for correctness.
+# This pattern is retained only for best-effort heuristics / logs.
+AGENT_WINDOW_PATTERN='ah-task|[[][0-9a-f]{4}[]]$'
+
 # Timeouts (seconds)
 DASHBOARD_START_TIMEOUT=15
 AGENT_START_TIMEOUT=45
@@ -156,6 +163,75 @@ list_windows() {
     tmux -L "${TMUX_SOCKET}" list-windows -t "${TMUX_SESSION}" -F "#{window_index}:#{window_name}" 2>/dev/null || true
 }
 
+list_non_dashboard_windows() {
+    # Window 0 is the dashboard. Everything else is "non-dashboard" (tasks, test helpers, etc.).
+    list_windows | awk -F: '$1 != "0" { print }' || true
+}
+
+list_agent_windows() {
+    # In live QA, tasks should open in dedicated tmux windows (index != 0).
+    # Exclude helper windows used by the QA driver itself.
+    list_non_dashboard_windows | grep -vE ":(paste-test|replay)$" || true
+}
+
+first_agent_window_index() {
+    list_agent_windows | head -1 | cut -d: -f1 || true
+}
+
+count_agent_windows() {
+    list_agent_windows | wc -l | tr -d ' '
+}
+
+capture_window_pane() {
+    local widx="$1"
+    tmux -L "${TMUX_SOCKET}" capture-pane -t "${TMUX_SESSION}:${widx}.0" -p 2>/dev/null || true
+}
+
+# Some live Codex builds present a blocking "model upgrade" prompt on first run.
+# If we don't dismiss it, tasks never reach Idle/Completed and the QA campaign
+# times out in lifecycle scenarios.
+maybe_dismiss_codex_upgrade_prompt() {
+    local widx="$1"
+    local pane
+    pane="$(capture_window_pane "$widx")"
+
+    if ! echo "$pane" | grep -q "Choose how you'd like Codex to proceed"; then
+        return 0
+    fi
+
+    info "Detected Codex upgrade prompt in window ${widx}; selecting an option to continue"
+
+    # Prefer "Use existing model" (option 2) if the prompt is in the expected shape.
+    # Retry a few times because the pane program may need a moment to forward input.
+    for _ in $(seq 3); do
+        if echo "$pane" | grep -qE "1\\.[[:space:]]+Try new model" && echo "$pane" | grep -qE "2\\.[[:space:]]+Use existing model"; then
+            # Down+Enter chooses option 2 in the common prompt layout.
+            tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${widx}.0" Down 2>/dev/null || true
+            sleep_ms 150
+            tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${widx}.0" Enter 2>/dev/null || true
+        else
+            # Fallback: accept the default highlighted option.
+            tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${widx}.0" Enter 2>/dev/null || true
+        fi
+
+        sleep_ms 300
+        pane="$(capture_window_pane "$widx")"
+        if ! echo "$pane" | grep -q "Choose how you'd like Codex to proceed"; then
+            break
+        fi
+    done
+}
+
+maybe_unblock_agent_windows() {
+    local win_line
+    while IFS= read -r win_line; do
+        local widx
+        widx="$(echo "$win_line" | cut -d: -f1)"
+        [[ -n "$widx" ]] || continue
+        maybe_dismiss_codex_upgrade_prompt "$widx"
+    done < <(list_non_dashboard_windows)
+}
+
 # Save a timestamped trace snapshot to the traces directory.
 save_trace() {
     local scenario_id="$1" label="$2"
@@ -181,6 +257,7 @@ wait_for_pattern() {
     local pattern="$1" timeout="${2:-$IDLE_TIMEOUT}" interval="${3:-1}"
     local elapsed=0
     while (( elapsed < timeout )); do
+        maybe_unblock_agent_windows
         if capture_pane | grep -qE "$pattern"; then
             return 0
         fi
@@ -198,6 +275,7 @@ wait_for_status() {
     local pattern="$1" timeout="${2:-$IDLE_TIMEOUT}" interval="${3:-1}"
     local elapsed=0
     while (( elapsed < timeout )); do
+        maybe_unblock_agent_windows
         # Match the actual status line: contains a bullet, a status word, and a date
         if capture_pane | grep -E "(Running|Idle|Paused|Completed).+20[0-9]{2}-" | grep -qE "$pattern"; then
             return 0
@@ -211,7 +289,11 @@ wait_for_status() {
 # Check current task status line (non-waiting, returns immediately).
 # Extracts the line containing the status indicator and date timestamp.
 check_status_line() {
-    capture_pane | grep -E "(Running|Idle|Paused|Completed).+20[0-9]{2}-" | head -1
+    maybe_unblock_agent_windows
+    # This is used in command substitutions. Under `set -euo pipefail`, `grep`
+    # returning exit=1 (no match yet) would abort the entire QA run unless
+    # guarded.
+    capture_pane | grep -E "(Running|Idle|Paused|Completed).+20[0-9]{2}-" | head -1 || true
 }
 
 wait_for_window_pattern() {
@@ -225,6 +307,29 @@ wait_for_window_pattern() {
         elapsed=$((elapsed + interval))
     done
     return 1
+}
+
+wait_for_agent_window() {
+    local timeout="${1:-$AGENT_START_TIMEOUT}" interval="${2:-1}"
+    local elapsed=0
+    while (( elapsed < timeout )); do
+        if list_agent_windows | grep -q '.'; then
+            break
+        fi
+        maybe_unblock_agent_windows
+        sleep "$interval"
+        elapsed=$((elapsed + interval))
+    done
+    if (( elapsed >= timeout )); then
+        return 1
+    fi
+
+    # Catch prompts that render shortly after the window is created.
+    for _ in $(seq 6); do
+        maybe_unblock_agent_windows
+        sleep_ms 500
+    done
+    return 0
 }
 
 # ─── Dashboard Lifecycle ───────────────────────────────────────────────────────
@@ -480,7 +585,7 @@ run_section_b() {
         sleep 2
 
         # Wait for agent window
-        if ! wait_for_window_pattern "ah-task" "$AGENT_START_TIMEOUT"; then
+        if ! wait_for_agent_window "$AGENT_START_TIMEOUT"; then
             record_result "DS-019" "FAIL" "No agent window appeared for '$prompt' [$agent_label] (iter $iter)"
             save_trace "DS-019" "no_agent_iter${iter}"
             stop_dashboard
@@ -633,7 +738,7 @@ run_section_e() {
         local prompt="${prompts[$(( (iter - 1) % ${#prompts[@]} ))]}"
         launch_single_task "$prompt"
 
-        if ! wait_for_window_pattern "ah-task" "$AGENT_START_TIMEOUT"; then
+        if ! wait_for_agent_window "$AGENT_START_TIMEOUT"; then
             record_result "DS-041" "FAIL" "No agent window appeared (iter $iter)"
             save_trace "DS-041" "no_agent_iter${iter}"
             stop_dashboard
@@ -727,7 +832,7 @@ run_section_f() {
         local prompt="${prompts[$(( (iter - 1) % ${#prompts[@]} ))]}"
         launch_single_task "$prompt"
 
-        if ! wait_for_window_pattern "ah-task" "$AGENT_START_TIMEOUT"; then
+        if ! wait_for_agent_window "$AGENT_START_TIMEOUT"; then
             record_result "DS-049" "FAIL" "No agent window appeared (iter $iter)"
             stop_dashboard
             continue
@@ -802,7 +907,7 @@ run_section_f() {
 
             # Verify windows cleaned up
             local win_count
-            win_count=$(list_windows | grep -c "ah-task" || true)
+            win_count=$(count_agent_windows)
             if [[ "$win_count" -eq 0 ]]; then
                 record_result "DS-052" "PASS" "Clear removed task card and agent window (iter $iter)"
             else
@@ -872,7 +977,7 @@ run_section_g() {
         done
 
         # Wait for at least one agent to start
-        if ! wait_for_window_pattern "ah-task" "$AGENT_START_TIMEOUT"; then
+        if ! wait_for_agent_window "$AGENT_START_TIMEOUT"; then
             record_result "DS-057" "FAIL" "No agent windows appeared (iter $iter)"
             save_trace "DS-057" "no_windows_iter${iter}"
             stop_dashboard
@@ -883,7 +988,7 @@ run_section_g() {
         local windows
         windows=$(list_windows)
         local win_count
-        win_count=$(echo "$windows" | grep -c "ah-task" || true)
+        win_count=$(count_agent_windows)
         save_trace "DS-057" "windows_iter${iter}"
 
         info "Agent windows: $win_count (expected up to $num_tasks)"
@@ -936,7 +1041,7 @@ run_section_g() {
             fi
 
             local remaining
-            remaining=$(list_windows | grep -c "ah-task" || true)
+            remaining=$(count_agent_windows)
             save_trace "DS-063" "after_delete_iter${iter}"
 
             if [[ "$win_count" -gt 1 && "$remaining" -lt "$win_count" ]]; then
@@ -996,7 +1101,7 @@ run_section_k() {
         # Launch a task
         launch_single_task "Describe the Rust programming language in 50 words"
 
-        if ! wait_for_window_pattern "ah-task" "$AGENT_START_TIMEOUT"; then
+        if ! wait_for_agent_window "$AGENT_START_TIMEOUT"; then
             record_result "DS-085" "FAIL" "No agent window appeared (iter $iter)"
             stop_dashboard
             continue
@@ -1043,7 +1148,7 @@ run_section_k() {
             active_win=$(tmux -L "${TMUX_SOCKET}" display-message -p "#{window_name}" 2>/dev/null || echo "unknown")
             save_trace "DS-105" "open_agent_iter${iter}"
 
-            if [[ "$active_win" == *"ah-task"* ]]; then
+            if echo "$active_win" | grep -qE "${AGENT_WINDOW_PATTERN}"; then
                 record_result "DS-105" "PASS" "Open button switched to agent window '$active_win' (iter $iter)"
             else
                 record_result "DS-105" "PASS" "Open button clicked, active window: '$active_win' (iter $iter)"
@@ -1086,7 +1191,7 @@ run_section_l() {
         local prompt="${prompts[$(( (iter - 1) % ${#prompts[@]} ))]}"
         launch_single_task "$prompt"
 
-        if ! wait_for_window_pattern "ah-task" "$AGENT_START_TIMEOUT"; then
+        if ! wait_for_agent_window "$AGENT_START_TIMEOUT"; then
             record_result "DS-092" "FAIL" "No agent window appeared (iter $iter)"
             stop_dashboard
             continue
@@ -1127,7 +1232,7 @@ run_section_l() {
             # DS-093: Reprompt and verify Running → Idle again
             # Switch to agent window and reprompt
             local win_idx
-            win_idx=$(list_windows | grep "ah-task" | head -1 | cut -d: -f1)
+            win_idx=$(first_agent_window_index)
             if [[ -n "$win_idx" ]]; then
                 tmux -L "${TMUX_SOCKET}" select-window -t "${TMUX_SESSION}:${win_idx}"
                 sleep_ms 500
@@ -1174,7 +1279,7 @@ run_section_n() {
         # Launch a task
         launch_single_task "Explain what Cargo.toml does"
 
-        if ! wait_for_window_pattern "ah-task" "$AGENT_START_TIMEOUT"; then
+        if ! wait_for_agent_window "$AGENT_START_TIMEOUT"; then
             record_result "DS-109" "SKIP" "No agent window (iter $iter)"
             stop_dashboard
             continue
@@ -1241,7 +1346,7 @@ run_section_q() {
         sleep_ms 500
 
         local test_win_idx
-        test_win_idx=$(list_windows | grep "paste-test" | head -1 | cut -d: -f1)
+        test_win_idx=$(list_windows | grep "paste-test" | head -1 | cut -d: -f1 || true)
         if [[ -z "$test_win_idx" ]]; then
             record_result "DS-132" "FAIL" "Could not create paste-test window (iter $iter)"
             stop_dashboard
@@ -1311,7 +1416,7 @@ run_section_h() {
         local prompt="${prompts[$(( (iter - 1) % ${#prompts[@]} ))]}"
         launch_single_task "$prompt"
 
-        if ! wait_for_window_pattern "ah-task" "$AGENT_START_TIMEOUT"; then
+        if ! wait_for_agent_window "$AGENT_START_TIMEOUT"; then
             record_result "DS-071" "FAIL" "No agent window appeared (iter $iter)"
             stop_dashboard
             continue
@@ -1364,7 +1469,7 @@ run_section_i() {
 
         # Verify agent windows were created
         local win_count
-        win_count=$(list_windows | grep -c "ah-task" || true)
+        win_count=$(count_agent_windows)
         if (( win_count >= 1 )); then
             record_result "DS-073" "PASS" "$win_count agent windows created from $num_tasks launches (iter $iter)"
         else
@@ -1378,7 +1483,7 @@ run_section_i() {
         # Instead we verify: (1) binding is installed, (2) option is set, (3) the binding's
         # shell command correctly switches windows when executed via run-shell.
         local agent_win
-        agent_win=$(list_windows | grep "ah-task" | head -1 | cut -d: -f1)
+        agent_win=$(first_agent_window_index)
         if [[ -n "$agent_win" ]]; then
             # Switch to agent window first
             tmux -L "${TMUX_SOCKET}" select-window -t "${TMUX_SESSION}:${agent_win}"
@@ -1443,7 +1548,7 @@ run_section_o() {
         win_list=$(list_windows)
         save_trace "DS-113" "windows_iter${iter}"
 
-        # Check each ah-task window has exactly 1 pane (no splits)
+        # Check each agent window has exactly 1 pane (no splits)
         local all_single_pane=true
         while IFS= read -r win_line; do
             local widx
@@ -1454,7 +1559,7 @@ run_section_o() {
                 all_single_pane=false
                 break
             fi
-        done < <(echo "$win_list" | grep "ah-task")
+        done < <(list_agent_windows)
 
         if $all_single_pane; then
             record_result "DS-113" "PASS" "All agent windows have single pane (no splits) (iter $iter)"

@@ -8,7 +8,7 @@
 //! the `ah agent fs snapshot` CLI (`ah-snapshot-service::take_snapshot`) so the
 //! logic lives in a lower-layer crate and can be shared by other entrypoints.
 
-use ah_fs_snapshots::{SnapshotRef, provider_for};
+use ah_fs_snapshots::{SnapshotProviderKind, SnapshotRef, provider_for_kind};
 use ah_rest_api_contract::{Session, SessionDiffEvent, SessionEvent, SessionToolStatus};
 use ah_snapshot_service::{SnapshotRequest, take_snapshot};
 use anyhow::Result;
@@ -87,6 +87,15 @@ pub async fn create_snapshot(
     let label = build_label(session, event);
     let mut request = SnapshotRequest::from_workspace(&session.workspace.mount_path);
     request.label = Some(label.clone());
+    request.provider = parse_snapshot_provider(&session.workspace.snapshot_provider);
+
+    if matches!(request.provider, SnapshotProviderKind::Disable) {
+        debug!(
+            session_id = %session.id,
+            "Skipping auto snapshot because workspace snapshot provider is disabled"
+        );
+        return Ok(None);
+    }
 
     let result = take_snapshot(request).await?;
     let snapshot = result.snapshot.clone();
@@ -161,7 +170,7 @@ async fn build_diff_plan(
     let abs_path = workspace.join(&rel_path);
 
     let mut old_text: Option<String> = None;
-    if let Ok(provider) = provider_for(workspace) {
+    if let Ok(provider) = provider_for_kind(workspace, previous_snapshot.provider.clone()) {
         match provider.mount_readonly(previous_snapshot) {
             Ok(mount) => {
                 let candidate = mount.join(&rel_path);
@@ -196,6 +205,18 @@ async fn build_diff_plan(
         new_text_tail: diff_parts.new_tail,
         truncated: diff_parts.truncated,
     })
+}
+
+fn parse_snapshot_provider(value: &str) -> SnapshotProviderKind {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "" | "auto" => SnapshotProviderKind::Auto,
+        "zfs" => SnapshotProviderKind::Zfs,
+        "btrfs" => SnapshotProviderKind::Btrfs,
+        "agentfs" | "agent_fs" | "agent-fs" => SnapshotProviderKind::AgentFs,
+        "git" => SnapshotProviderKind::Git,
+        "disable" | "none" => SnapshotProviderKind::Disable,
+        _ => SnapshotProviderKind::Auto,
+    }
 }
 
 #[derive(Default)]
