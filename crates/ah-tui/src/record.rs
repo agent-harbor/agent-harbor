@@ -1517,6 +1517,10 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
     // Clean up terminal state (uses `let _ =` to silently handle I/O errors
     // when stdout/stderr are already closed, e.g. tmux pane killed).
     if !args.headless {
+        // Preserve the session viewer's last frame in the tmux pane. With
+        // `remain-on-exit on`, the frozen TUI content is far more useful than
+        // the empty primary screen that LeaveAlternateScreen would restore.
+        terminal::preserve_alternate_screen_on_cleanup();
         terminal::cleanup_terminal();
     }
 
