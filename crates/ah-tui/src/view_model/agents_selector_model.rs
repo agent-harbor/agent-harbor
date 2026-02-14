@@ -2816,7 +2816,7 @@ impl ViewModel {
     ///
     /// Safety net: when running inside `cargo nextest` (detected via the `NEXTEST`
     /// env var) and `TMUX_TEST_SOCKET` is *not* set, we force an isolated socket
-    /// `ah-test-guard` to prevent test code from accidentally operating on the
+    /// `ah-test-guard-<pid>` to prevent test code from accidentally operating on the
     /// production tmux server — e.g. killing `ah-task-*` sessions that host
     /// live agent recorder processes.
     pub(crate) fn tmux_command() -> Command {
@@ -11032,9 +11032,11 @@ mod tests {
         // takes priority over the NEXTEST fallback.
 
         // Case 1: NEXTEST is set (the default in our CI/dev test runner),
-        // TMUX_TEST_SOCKET is unset → should use "ah-test-guard" socket.
+        // TMUX_TEST_SOCKET is unset → should use the per-process "ah-test-guard-<pid>" socket.
         std::env::remove_var("TMUX_TEST_SOCKET");
         std::env::set_var("NEXTEST", "1");
+        let expected_nextest_socket =
+            std::ffi::OsString::from(format!("ah-test-guard-{}", std::process::id()));
 
         let cmd = ViewModel::tmux_command();
         let args: Vec<&std::ffi::OsStr> = cmd.get_args().collect();
@@ -11044,8 +11046,8 @@ mod tests {
             args
         );
         assert!(
-            args.contains(&std::ffi::OsStr::new("ah-test-guard")),
-            "tmux_command() must target 'ah-test-guard' socket as NEXTEST fallback, got args: {:?}",
+            args.contains(&expected_nextest_socket.as_os_str()),
+            "tmux_command() must target the per-process NEXTEST socket, got args: {:?}",
             args
         );
 
@@ -11082,9 +11084,9 @@ mod tests {
         );
         // Resolution order is: TMUX_TEST_SOCKET > NEXTEST > AH_TMUX_SOCKET > default.
         // TMUX_TEST_SOCKET is unset, NEXTEST is "1", AH_TMUX_SOCKET is "ah-dev".
-        // NEXTEST guard must take priority → expect "ah-test-guard", NOT "ah-dev".
+        // NEXTEST guard must take priority → expect "ah-test-guard-<pid>", NOT "ah-dev".
         assert!(
-            args.contains(&std::ffi::OsStr::new("ah-test-guard")),
+            args.contains(&expected_nextest_socket.as_os_str()),
             "NEXTEST guard must override AH_TMUX_SOCKET to prevent test-to-production kills, got args: {:?}",
             args
         );

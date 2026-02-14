@@ -24,7 +24,7 @@ pub const DEFAULT_TMUX_SOCKET: &str = "agent-harbor";
 ///
 /// Resolution priority (first match wins):
 /// 1. `TMUX_TEST_SOCKET` — explicitly set by the test harness for per-test isolation.
-/// 2. `NEXTEST` guard — when running inside cargo-nextest, use `ah-test-guard` to
+/// 2. `NEXTEST` guard — when running inside cargo-nextest, use `ah-test-guard-<pid>` to
 ///    prevent test code from accidentally operating on a production tmux server.
 ///    This MUST take priority over `AH_TMUX_SOCKET` because that variable leaks
 ///    from the dashboard into agent child processes and their test suites. Without
