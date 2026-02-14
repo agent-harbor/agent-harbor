@@ -474,7 +474,18 @@ impl<M: Multiplexer> AwMultiplexer<M> {
                     },
                 };
                 let window_id = self.mux.open_window(&window_opts)?;
-                let agent_pane = window_id.clone();
+
+                // Resolve the real pane ID instead of using the window target directly.
+                // A freshly created window has exactly one pane. Using the true pane ID
+                // ensures that subsequent per-pane operations (tagging, remain-on-exit)
+                // target the correct pane and are not subject to tmux's "active pane"
+                // resolution, which can race when multiple agents start concurrently.
+                let agent_pane = self
+                    .mux
+                    .list_panes(&window_id)?
+                    .into_iter()
+                    .next()
+                    .unwrap_or_else(|| window_id.clone());
 
                 (window_id, agent_pane)
             }
