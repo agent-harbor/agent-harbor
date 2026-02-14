@@ -2120,3 +2120,353 @@ fn auto_follow_reengages_prevents_codex_drift() {
     .unwrap();
     writeln!(log, "PASS").unwrap();
 }
+
+// ---------------------------------------------------------------------------
+// B1-B6: Scroll / Auto-Follow / Refocus edge case regression tests
+// ---------------------------------------------------------------------------
+
+/// B1: In SessionReview mode, `refocus_on_agent_input()` should be a no-op.
+/// There is no live agent to forward input to in review mode.
+#[test]
+fn refocus_on_agent_input_noop_in_session_review_mode() {
+    use std::io::Write;
+    let (mut log, log_path) = common::create_test_log("refocus_on_agent_input_noop_session_review");
+
+    let mut vm = create_test_view_model(80, 24, 10_000);
+    vm.session_mode = SessionViewerMode::SessionReview;
+
+    // Feed enough content to scroll.
+    let lines: Vec<String> = (0..200).map(|i| format!("Review line {}", i)).collect();
+    let line_refs: Vec<&str> = lines.iter().map(|s| s.as_str()).collect();
+    feed_lines(&mut vm, &line_refs);
+
+    // Scroll up.
+    vm.scroll_up(10);
+    let offset_before = vm.scroll_offset.as_usize();
+    let auto_follow_before = vm.auto_follow;
+    writeln!(
+        log,
+        "before refocus: scroll_offset={}, auto_follow={}",
+        offset_before, auto_follow_before
+    )
+    .unwrap();
+
+    // Refocus should be a no-op in SessionReview mode.
+    vm.refocus_on_agent_input();
+
+    assert_eq!(
+        vm.scroll_offset.as_usize(),
+        offset_before,
+        "scroll_offset should not change in SessionReview mode; {}",
+        common::format_log_hint(&log_path, &mut log)
+    );
+    assert_eq!(
+        vm.auto_follow,
+        auto_follow_before,
+        "auto_follow should not change in SessionReview mode; {}",
+        common::format_log_hint(&log_path, &mut log)
+    );
+
+    writeln!(log, "PASS").unwrap();
+}
+
+/// B2: In LiveRecording with `task_entry_visible=true`, `refocus_on_agent_input()`
+/// should not snap back — the user is composing a prompt.
+#[test]
+fn refocus_on_agent_input_noop_when_task_entry_visible() {
+    use std::io::Write;
+    let (mut log, log_path) =
+        common::create_test_log("refocus_on_agent_input_noop_task_entry_visible");
+
+    let mut vm = create_test_view_model(80, 24, 10_000);
+    assert_eq!(vm.session_mode, SessionViewerMode::LiveRecording);
+
+    // Feed enough content to scroll.
+    let lines: Vec<String> = (0..200).map(|i| format!("Line {}", i)).collect();
+    let line_refs: Vec<&str> = lines.iter().map(|s| s.as_str()).collect();
+    feed_lines(&mut vm, &line_refs);
+
+    // Show task entry (simulates user pressing Ctrl+Shift+Up to compose a prompt).
+    vm.task_entry_visible = true;
+
+    // Scroll up while task entry is visible.
+    vm.scroll_up(10);
+    let offset_before = vm.scroll_offset.as_usize();
+    let auto_follow_before = vm.auto_follow;
+    writeln!(
+        log,
+        "before refocus: scroll_offset={}, auto_follow={}",
+        offset_before, auto_follow_before
+    )
+    .unwrap();
+
+    // Refocus should be a no-op when task entry is visible.
+    vm.refocus_on_agent_input();
+
+    assert_eq!(
+        vm.scroll_offset.as_usize(),
+        offset_before,
+        "scroll_offset should not change when task_entry_visible; {}",
+        common::format_log_hint(&log_path, &mut log)
+    );
+    assert_eq!(
+        vm.auto_follow,
+        auto_follow_before,
+        "auto_follow should not change when task_entry_visible; {}",
+        common::format_log_hint(&log_path, &mut log)
+    );
+
+    writeln!(log, "PASS").unwrap();
+}
+
+/// B3: Wheel scroll up → Home key → new content grows → auto-follow should NOT
+/// re-engage. Home clears the wheel-suspension flag, so content growth uses the
+/// regular threshold path and the scroll position (at 0) is too far from bottom.
+///
+/// This tests the behavioral difference: Ctrl+Up alone WOULD allow re-engagement
+/// on content growth (tested in auto_follow_reengages_after_small_scroll_up_*),
+/// but Home afterwards converts it into an explicit detach that prevents it.
+#[test]
+fn wheel_scroll_then_home_clears_suspension_flag() {
+    use std::io::Write;
+    let (mut log, log_path) = common::create_test_log("wheel_scroll_then_home_clears_suspension");
+
+    let mut vm = create_codex_style_view_model(80, 24, 5);
+    assert!(vm.auto_follow, "Should start auto-following");
+
+    // Wheel scroll up (Ctrl+Up = mouse wheel via tmux). This sets the internal
+    // auto_follow_suspended_by_wheel flag, which would normally allow
+    // re-engagement on content growth.
+    let _ = vm.update(SessionViewerMsg::Key(key_event(
+        KeyCode::Up,
+        KeyModifiers::CONTROL,
+    )));
+    writeln!(log, "after Ctrl+Up: auto_follow={}", vm.auto_follow).unwrap();
+    assert!(
+        !vm.auto_follow,
+        "auto_follow should be disabled after Ctrl+Up"
+    );
+
+    // Press Ctrl+Home — goes to the top and clears the wheel suspension flag.
+    // After this, content growth should NOT re-engage auto-follow because the
+    // detach is now considered explicit (keyboard scroll, not wheel inertia).
+    let _ = vm.update(SessionViewerMsg::Key(key_event(
+        KeyCode::Home,
+        KeyModifiers::CONTROL,
+    )));
+    writeln!(
+        log,
+        "after Home: auto_follow={}, scroll_offset={}",
+        vm.auto_follow,
+        vm.scroll_offset.as_usize()
+    )
+    .unwrap();
+    assert!(!vm.auto_follow, "auto_follow should stay false after Home");
+    assert_eq!(vm.scroll_offset.as_usize(), 0, "Home should scroll to top");
+
+    // Now grow content with a new frame.
+    {
+        let mut content = String::new();
+        content.push_str("\x1b[H");
+        for row in 0..24u16 {
+            content.push_str(&format!(
+                "\x1b[{};1HPost-Home frame row {:3}     ",
+                row + 1,
+                row
+            ));
+        }
+        let mut ts = vm.recording_terminal_state.borrow_mut();
+        ts.process_data(content.as_bytes());
+    }
+
+    // Call autofollow — should NOT re-engage because Home converted the wheel
+    // detach into an explicit keyboard detach. The scroll position is at 0
+    // (far from bottom), so neither path re-engages.
+    call_autofollow(&mut vm);
+    writeln!(
+        log,
+        "after autofollow: auto_follow={}, scroll_offset={}",
+        vm.auto_follow,
+        vm.scroll_offset.as_usize()
+    )
+    .unwrap();
+    assert!(
+        !vm.auto_follow,
+        "auto_follow should NOT re-engage after Home + content growth (explicit detach); {}",
+        common::format_log_hint(&log_path, &mut log)
+    );
+
+    writeln!(log, "PASS").unwrap();
+}
+
+/// B4: Small viewport (5 rows). Page up from bottom. New content arrives.
+/// Threshold=viewport-1=4 → page up moved ~5 lines > threshold, should NOT re-engage.
+#[test]
+fn auto_follow_threshold_small_viewport() {
+    use std::io::Write;
+    let (mut log, log_path) = common::create_test_log("auto_follow_threshold_small_viewport");
+
+    // 5-row viewport — very small.
+    let mut vm = create_codex_style_view_model(80, 5, 10);
+    assert!(vm.auto_follow, "Should start auto-following");
+
+    let viewport = vm.display_rows() as usize;
+    writeln!(log, "viewport={}", viewport).unwrap();
+
+    // Page up — moves viewport_height lines up.
+    let _ = vm.update(SessionViewerMsg::Key(key_event(
+        KeyCode::PageUp,
+        KeyModifiers::NONE,
+    )));
+    writeln!(
+        log,
+        "after PageUp: auto_follow={}, scroll_offset={}",
+        vm.auto_follow,
+        vm.scroll_offset.as_usize()
+    )
+    .unwrap();
+    assert!(
+        !vm.auto_follow,
+        "auto_follow should be disabled after PageUp"
+    );
+
+    // Grow content.
+    {
+        let mut content = String::new();
+        content.push_str("\x1b[H");
+        for row in 0..5u16 {
+            content.push_str(&format!(
+                "\x1b[{};1HSmall viewport frame {:3}   ",
+                row + 1,
+                row
+            ));
+        }
+        let mut ts = vm.recording_terminal_state.borrow_mut();
+        ts.process_data(content.as_bytes());
+    }
+
+    call_autofollow(&mut vm);
+    writeln!(
+        log,
+        "after autofollow: auto_follow={}, scroll_offset={}",
+        vm.auto_follow,
+        vm.scroll_offset.as_usize()
+    )
+    .unwrap();
+    assert!(
+        !vm.auto_follow,
+        "auto_follow should NOT re-engage after PageUp even with content growth (small viewport); {}",
+        common::format_log_hint(&log_path, &mut log)
+    );
+
+    writeln!(log, "PASS").unwrap();
+}
+
+/// B5: Scroll up → call `refocus_on_agent_input()` 5 times → `auto_follow=true`,
+/// scroll at bottom, no drift. Multiple rapid refocus calls are idempotent.
+#[test]
+fn multiple_rapid_refocus_calls_idempotent() {
+    use std::io::Write;
+    let (mut log, log_path) = common::create_test_log("multiple_rapid_refocus_calls_idempotent");
+
+    let mut vm = create_test_view_model(80, 24, 10_000);
+
+    let lines: Vec<String> = (0..200).map(|i| format!("Line {}", i)).collect();
+    let line_refs: Vec<&str> = lines.iter().map(|s| s.as_str()).collect();
+    feed_lines(&mut vm, &line_refs);
+
+    // Scroll up to detach.
+    vm.scroll_up(50);
+    assert!(!vm.auto_follow);
+
+    // Call refocus 5 times rapidly.
+    for i in 0..5 {
+        vm.refocus_on_agent_input();
+        writeln!(
+            log,
+            "refocus #{}: auto_follow={}, scroll_offset={}",
+            i,
+            vm.auto_follow,
+            vm.scroll_offset.as_usize()
+        )
+        .unwrap();
+    }
+
+    let viewport = vm.display_rows() as usize;
+    let expected_bottom = vm.total_rows().saturating_sub(viewport);
+
+    assert!(
+        vm.auto_follow,
+        "auto_follow should be true after refocus; {}",
+        common::format_log_hint(&log_path, &mut log)
+    );
+    assert_eq!(
+        vm.scroll_offset.as_usize(),
+        expected_bottom,
+        "scroll_offset should be at bottom after 5 refocus calls; {}",
+        common::format_log_hint(&log_path, &mut log)
+    );
+
+    writeln!(log, "PASS").unwrap();
+}
+
+/// B6: Scroll up → refocus → feed more lines → verify still auto-following at bottom.
+/// Refocus + subsequent growth works correctly together.
+#[test]
+fn refocus_after_content_growth_stays_at_bottom() {
+    use std::io::Write;
+    let (mut log, log_path) =
+        common::create_test_log("refocus_after_content_growth_stays_at_bottom");
+
+    let mut vm = create_test_view_model(80, 24, 10_000);
+
+    // Initial content.
+    let lines: Vec<String> = (0..100).map(|i| format!("Line {}", i)).collect();
+    let line_refs: Vec<&str> = lines.iter().map(|s| s.as_str()).collect();
+    feed_lines(&mut vm, &line_refs);
+
+    // Scroll up.
+    vm.scroll_up(30);
+    assert!(!vm.auto_follow);
+
+    // Refocus snaps back to bottom.
+    vm.refocus_on_agent_input();
+    assert!(vm.auto_follow, "auto_follow should be true after refocus");
+
+    let viewport = vm.display_rows() as usize;
+    let bottom_after_refocus = vm.total_rows().saturating_sub(viewport);
+    assert_eq!(
+        vm.scroll_offset.as_usize(),
+        bottom_after_refocus,
+        "Should be at bottom after refocus"
+    );
+
+    // Feed more lines — should stay at bottom via auto-follow.
+    let more_lines: Vec<String> = (100..200).map(|i| format!("New line {}", i)).collect();
+    let more_refs: Vec<&str> = more_lines.iter().map(|s| s.as_str()).collect();
+    feed_lines(&mut vm, &more_refs);
+
+    let bottom_after_growth = vm.total_rows().saturating_sub(viewport);
+    writeln!(
+        log,
+        "after growth: auto_follow={}, scroll_offset={}, bottom={}",
+        vm.auto_follow,
+        vm.scroll_offset.as_usize(),
+        bottom_after_growth
+    )
+    .unwrap();
+
+    assert!(
+        vm.auto_follow,
+        "auto_follow should remain true after content growth post-refocus; {}",
+        common::format_log_hint(&log_path, &mut log)
+    );
+    assert_eq!(
+        vm.scroll_offset.as_usize(),
+        bottom_after_growth,
+        "scroll_offset should track the new bottom after content growth; {}",
+        common::format_log_hint(&log_path, &mut log)
+    );
+
+    writeln!(log, "PASS").unwrap();
+}

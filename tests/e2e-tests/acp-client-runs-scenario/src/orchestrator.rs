@@ -56,10 +56,7 @@ fn resolve_llm_api_proxy_bin() -> PathBuf {
     }
 
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    if let Some(repo_root) = manifest_dir
-        .ancestors()
-        .find(|p| p.join("Justfile").exists())
-    {
+    if let Some(repo_root) = manifest_dir.ancestors().find(|p| p.join("Justfile").exists()) {
         // Prefer the workspace-built binary over whatever happens to be on PATH
         // (other checkouts may have a different `target/debug/llm-api-proxy` earlier on PATH).
         let debug_bin = repo_root.join("target").join("debug").join("llm-api-proxy");
@@ -311,7 +308,10 @@ impl TestOrchestrator {
 
         // Build the command
         let llm_api_proxy_bin = resolve_llm_api_proxy_bin();
-        debug!("Using llm-api-proxy binary: {}", llm_api_proxy_bin.display());
+        debug!(
+            "Using llm-api-proxy binary: {}",
+            llm_api_proxy_bin.display()
+        );
         let mut cmd = Command::new(llm_api_proxy_bin);
         cmd.arg("test-server")
             .arg("--port")

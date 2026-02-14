@@ -2390,4 +2390,262 @@ mod tests {
             "DECCKM should be off after ESC[?1l"
         );
     }
+
+    // -----------------------------------------------------------------------
+    // C1-C6: Frame scrollback compaction edge case regression tests
+    // -----------------------------------------------------------------------
+
+    /// C1: Frames with only 1 content line each. Verify compaction works correctly
+    /// when the overlap threshold is at its minimum (min_len=1).
+    #[test]
+    fn frame_scrollback_single_line_frames() {
+        let mut log = TestLog::new("frame_scrollback_single_line_frames");
+
+        // 3-row screen, but each frame only writes 1 row of content (rows 1-2 blank).
+        let mut state = TerminalState::new_with_scrollback(3, 40, 0);
+
+        // Frame 1: single content line on row 1.
+        state.process_data(b"\x1b[HSingle line A");
+
+        // Frame 2: different single content line → captures frame 1.
+        state.process_data(b"\x1b[HSingle line B");
+
+        log.record(&format!(
+            "after frame 2: scrollback_len={}, total={}",
+            state.frame_scrollback_plain.len(),
+            state.total_output_lines_in_memory()
+        ));
+        // First capture should have 1 trimmed line from frame 1.
+        assert_eq!(
+            state.frame_scrollback_plain.len(),
+            1,
+            "First capture: 1 trimmed line from frame 1"
+        );
+        assert!(
+            state.frame_scrollback_plain[0].contains("Single line A"),
+            "Scrollback should contain frame 1 content, got: '{}'",
+            state.frame_scrollback_plain[0]
+        );
+
+        // Frame 3: another different single line → captures frame 2.
+        state.process_data(b"\x1b[HSingle line C");
+        log.record(&format!(
+            "after frame 3: scrollback_len={}",
+            state.frame_scrollback_plain.len()
+        ));
+        // With single-line frames, each new frame should add to scrollback
+        // (no overlap possible with different content).
+        assert!(
+            state.frame_scrollback_plain.len() >= 2,
+            "Should have accumulated scrollback from multiple single-line frames"
+        );
+    }
+
+    /// C2: First frame all blank → second has content → verify blank frame is
+    /// skipped and content frame is captured correctly.
+    #[test]
+    fn frame_scrollback_empty_first_frame_then_content() {
+        let _log = TestLog::new("frame_scrollback_empty_first_frame_then_content");
+
+        let mut state = TerminalState::new_with_scrollback(5, 40, 0);
+
+        // First "frame": cursor-home on blank screen → should not capture (blank).
+        state.process_data(b"\x1b[H");
+        assert_eq!(
+            state.frame_scrollback_plain.len(),
+            0,
+            "Blank screen should not be captured"
+        );
+
+        // Second "frame": still blank screen, cursor-home again.
+        state.process_data(b"\x1b[H");
+        assert_eq!(
+            state.frame_scrollback_plain.len(),
+            0,
+            "Still blank — no capture"
+        );
+
+        // Third frame: now write actual content.
+        state.process_data(b"\x1b[HReal content line 1\r\nReal content line 2");
+
+        // Fourth frame: triggers capture of the content frame.
+        state.process_data(b"\x1b[HNew frame content");
+
+        // Should have captured 2 trimmed lines from the content frame.
+        assert!(
+            state.frame_scrollback_plain.len() >= 2,
+            "Content frame should be captured, got {} lines",
+            state.frame_scrollback_plain.len()
+        );
+        assert!(
+            state.frame_scrollback_plain.iter().any(|l| l.contains("Real content line 1")),
+            "Scrollback should contain 'Real content line 1', got: {:?}",
+            state.frame_scrollback_plain
+        );
+    }
+
+    /// C3: 500 frames with incrementally shifting content. Verify compaction keeps
+    /// line count bounded (not 500 × height). The shift-overlap compaction should
+    /// detect the suffix/prefix pattern and only append new lines.
+    #[test]
+    fn frame_scrollback_stress_500_frames() {
+        let mut log = TestLog::new("frame_scrollback_stress_500_frames");
+
+        let rows: u16 = 4;
+        let cols: u16 = 30;
+        let mut state = TerminalState::new_with_scrollback(rows, cols, 0);
+
+        // Each frame shows 4 consecutive lines shifting up by 1.
+        // Frame i shows lines [i, i+1, i+2, i+3].
+        // suffix(frame_i) overlaps prefix(frame_{i+1}) by 3 lines.
+        let num_frames: usize = 500;
+        for i in 0..num_frames {
+            let mut frame = Vec::new();
+            frame.extend_from_slice(b"\x1b[?2026h");
+            for r in 0..rows {
+                let line_num = i + r as usize;
+                let label = format!("L{:04}", line_num);
+                // Pad to fixed width to avoid leftover chars on terminal row.
+                let padded = format!("{:<width$}", label, width = cols as usize);
+                frame.extend_from_slice(format!("\x1b[{};1H{}", r + 1, padded).as_bytes());
+            }
+            frame.extend_from_slice(b"\x1b[?2026l");
+            state.process_data(&frame);
+        }
+
+        let scrollback_len = state.frame_scrollback_plain.len();
+        let total = state.total_output_lines_in_memory();
+        log.record(&format!(
+            "scrollback_len={}, total={}, naive_max={}",
+            scrollback_len,
+            total,
+            num_frames * rows as usize
+        ));
+
+        // Without compaction: 500 frames × 4 rows = 2000 lines.
+        // With shift-overlap compaction: ~503 lines (initial 4 + 499 incremental).
+        // Allow generous bounds but verify it's well below the naive maximum.
+        let naive_max = num_frames * rows as usize;
+        assert!(
+            scrollback_len < naive_max / 2,
+            "Compaction should keep scrollback well below naive maximum. \
+             Got {} lines (naive max={})",
+            scrollback_len,
+            naive_max
+        );
+    }
+
+    /// C4: Streaming text: each frame adds characters to the last line (in-place
+    /// update pattern). Verify scrollback length stays constant after initial capture.
+    ///
+    /// Uses 10-row frames (9 fixed header + 1 streaming) to ensure same_pos_ratio
+    /// is 9/10=0.90, which exceeds the 0.85 threshold for in-place compaction.
+    #[test]
+    fn frame_scrollback_in_place_update_streaming() {
+        let mut log = TestLog::new("frame_scrollback_in_place_update_streaming");
+
+        let rows: u16 = 10;
+        let cols: u16 = 60;
+        let mut state = TerminalState::new_with_scrollback(rows, cols, 0);
+
+        // Build a frame with 9 fixed header rows and one streaming row at the bottom.
+        // same_pos_ratio = 9/10 = 0.90 >= 0.85 threshold.
+        let make_frame = |streaming_text: &str| -> Vec<u8> {
+            let mut out = Vec::new();
+            out.extend_from_slice(b"\x1b[?2026h");
+            for r in 1..=9 {
+                let line = format!("Header row {:02}", r);
+                let padded = format!("{:<width$}", line, width = cols as usize);
+                out.extend_from_slice(format!("\x1b[{};1H{}", r, padded).as_bytes());
+            }
+            let padded = format!("{:<width$}", streaming_text, width = cols as usize);
+            out.extend_from_slice(format!("\x1b[10;1H{}", padded).as_bytes());
+            out.extend_from_slice(b"\x1b[?2026l");
+            out
+        };
+
+        // First frame: streaming line starts with "S: H"
+        state.process_data(&make_frame("S: H"));
+
+        // Second frame: streaming line grows → captures frame 1.
+        state.process_data(&make_frame("S: He"));
+        let len_after_first_capture = state.frame_scrollback_plain.len();
+        log.record(&format!(
+            "len_after_first_capture={}",
+            len_after_first_capture
+        ));
+        assert_eq!(
+            len_after_first_capture, 10,
+            "First capture should append full frame (10 lines)"
+        );
+
+        // Subsequent frames: streaming line keeps growing. Each should trigger
+        // in-place update (same 9 header lines, only last line differs).
+        for suffix in &["Hel", "Hell", "Hello", "Hello!", "Hello! W", "Hello! Wo"] {
+            state.process_data(&make_frame(&format!("S: {}", suffix)));
+        }
+
+        let len_after_streaming = state.frame_scrollback_plain.len();
+        log.record(&format!("len_after_streaming={}", len_after_streaming));
+        assert_eq!(
+            len_after_streaming, len_after_first_capture,
+            "In-place updates should not inflate scrollback"
+        );
+
+        // Verify the last line reflects the latest streaming content.
+        let last_line = &state.frame_scrollback_plain[len_after_streaming - 1];
+        log.record(&format!("last_scrollback_line={:?}", last_line));
+        assert!(
+            last_line.contains("S: Hello! W"),
+            "Last scrollback line should reflect latest in-place update, got: '{}'",
+            last_line
+        );
+    }
+
+    /// C5: Line-oriented agent (no frame boundaries) → `frame_scrollback_line_count() == 0`.
+    #[test]
+    fn frame_scrollback_line_count_zero_for_line_oriented() {
+        let _log = TestLog::new("frame_scrollback_line_count_zero_for_line_oriented");
+
+        let mut state = TerminalState::new_with_scrollback(10, 80, 1000);
+
+        // Simulate a shell-like agent that outputs lines without cursor addressing.
+        for i in 0..50 {
+            state.process_data(format!("Line {}\r\n", i).as_bytes());
+        }
+
+        assert_eq!(
+            state.frame_scrollback_line_count(),
+            0,
+            "Line-oriented output should produce no frame scrollback"
+        );
+        // But natural scrollback should exist.
+        assert!(
+            state.total_output_lines_in_memory() > 10,
+            "Natural scrollback should accumulate"
+        );
+    }
+
+    /// C6: TUI agent with frame boundaries → `frame_scrollback_line_count() > 0`.
+    #[test]
+    fn frame_scrollback_line_count_nonzero_after_capture() {
+        let _log = TestLog::new("frame_scrollback_line_count_nonzero_after_capture");
+
+        let mut state = TerminalState::new_with_scrollback(5, 40, 0);
+
+        // First frame: write content.
+        state.process_data(b"\x1b[HTUI content row 1\r\nTUI content row 2");
+
+        // Second frame: triggers capture of frame 1.
+        state.process_data(b"\x1b[HNew TUI frame");
+
+        assert!(
+            state.frame_scrollback_line_count() > 0,
+            "TUI agent with frame boundaries should have frame scrollback"
+        );
+        assert!(
+            state.frame_scrollback_line_count() <= 5,
+            "Frame scrollback should be trimmed to non-blank rows"
+        );
+    }
 }
