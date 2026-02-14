@@ -7,7 +7,7 @@ param(
 
 $ErrorActionPreference = "Stop"
 $scriptRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
-$envScriptsDir = Join-Path $scriptRoot "env"
+$envScriptsDir = Join-Path $scriptRoot "windows-devenv"
 
 function Get-DefaultInstallRoot {
   $envInstallRoot = [Environment]::GetEnvironmentVariable("WINDOWS_DIY_INSTALL_ROOT")
@@ -150,34 +150,34 @@ if ($Sync -or -not (Test-Path (Join-Path $cargoBin "rustc.exe")) -or -not $nodeD
 }
 
 if (-not $nodeDir) {
-  throw "Node directory not found under $nodeRoot. Run scripts/env/windows-diy-sync.ps1."
+  throw "Node directory not found under $nodeRoot. Run scripts/windows-devenv/windows-diy-sync.ps1."
 }
 if (-not (Test-Path $yarnCmd)) {
-  throw "Yarn $yarnVersion not found under $nodeRoot. Run scripts/env/windows-diy-sync.ps1."
+  throw "Yarn $yarnVersion not found under $nodeRoot. Run scripts/windows-devenv/windows-diy-sync.ps1."
 }
 if (-not (Test-Path $pythonExe)) {
-  throw "Python $pythonVersion not found under $pythonRoot. Run scripts/env/windows-diy-sync.ps1."
+  throw "Python $pythonVersion not found under $pythonRoot. Run scripts/windows-devenv/windows-diy-sync.ps1."
 }
 if (-not $clangDir) {
-  throw "LLVM/clang $llvmVersion not found under $llvmRoot. Run scripts/env/windows-diy-sync.ps1."
+  throw "LLVM/clang $llvmVersion not found under $llvmRoot. Run scripts/windows-devenv/windows-diy-sync.ps1."
 }
 if (-not (Test-Path (Join-Path $jqDir "jq.exe"))) {
-  throw "jq $jqVersion not found under $jqDir. Run scripts/env/windows-diy-sync.ps1."
+  throw "jq $jqVersion not found under $jqDir. Run scripts/windows-devenv/windows-diy-sync.ps1."
 }
 if (-not $neovimExe) {
-  throw "Neovim $neovimVersion not found under $neovimRoot. Run scripts/env/windows-diy-sync.ps1."
+  throw "Neovim $neovimVersion not found under $neovimRoot. Run scripts/windows-devenv/windows-diy-sync.ps1."
 }
 if (-not $wtExe) {
-  throw "Windows Terminal $windowsTerminalVersion not found under $windowsTerminalRoot. Run scripts/env/windows-diy-sync.ps1."
+  throw "Windows Terminal $windowsTerminalVersion not found under $windowsTerminalRoot. Run scripts/windows-devenv/windows-diy-sync.ps1."
 }
 if (-not (Test-Path $cspellCmd) -or -not (Test-Path $markdownlintCmd) -or -not (Test-Path $prettierCmd)) {
-  throw "Node hook tools not found under $nodeToolsDir. Run scripts/env/windows-diy-sync.ps1."
+  throw "Node hook tools not found under $nodeToolsDir. Run scripts/windows-devenv/windows-diy-sync.ps1."
 }
 if (-not (Test-Path $cargoSortExe) -or -not (Test-Path $taploExe) -or -not (Test-Path $nixpkgsFmtRnixExe) -or -not (Test-Path $ahStatusLintExe)) {
-  throw "Cargo hook tools not found under $cargoBin. Run scripts/env/windows-diy-sync.ps1."
+  throw "Cargo hook tools not found under $cargoBin. Run scripts/windows-devenv/windows-diy-sync.ps1."
 }
 if (-not (Test-Path $shfmtExe) -or -not (Test-Path $addlicenseExe)) {
-  throw "Custom hook tools not found under $customToolsDir. Run scripts/env/windows-diy-sync.ps1."
+  throw "Custom hook tools not found under $customToolsDir. Run scripts/windows-devenv/windows-diy-sync.ps1."
 }
 
 $env:RUSTUP_HOME = $rustupHome
@@ -201,7 +201,7 @@ if ($Command.Count -gt 0) {
     if ($bash) {
       $repoRootPosix = Convert-ToPosixPath (Join-Path $scriptRoot "..")
       $commandText = Convert-WindowsPathsInCommandToPosix $Command[0]
-      & $bash.Source -lc "cd '$repoRootPosix' && source ./scripts/env/env.sh && $commandText"
+      & $bash.Source -lc "cd '$repoRootPosix' && source ./scripts/windows-devenv/env.sh && $commandText"
     } else {
       Invoke-Expression -Command $Command[0]
     }
