@@ -1138,6 +1138,13 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                                 }
 
                                 if forward_to_pty {
+                                    // If the user is scrolled up, snap back to the live cursor so
+                                    // interactive input (prompt edits, history navigation, etc.)
+                                    // is visible immediately. TUIs like Codex/Claude update the
+                                    // command line in-place, so output growth may not re-engage
+                                    // auto-follow on its own.
+                                    view_model.refocus_on_agent_input();
+
                                     // Forward unhandled key events to the PTY for interactive input
                                     let app_cursor_mode = session.term_features().app_cursor_1;
                                     if let Some(key_bytes) = terminal::key_event_to_bytes_with_features(
@@ -1239,6 +1246,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                                     bracketed = feats.bracketed_paste_2004,
                                     "Forwarding paste to agent PTY"
                                 );
+                                view_model.refocus_on_agent_input();
                                 let _ = session.write_input(&payload);
                             }
                             Event::Resize(_width, _height) => {
