@@ -793,9 +793,9 @@ fn render_compact_task_card(
         } else {
             theme.success
         };
-        Style::default().fg(color).add_modifier(Modifier::BOLD)
+        Style::default().fg(color).bg(card_bg).add_modifier(Modifier::BOLD)
     } else {
-        Style::default().fg(theme.text).add_modifier(Modifier::BOLD)
+        Style::default().fg(theme.text).bg(card_bg).add_modifier(Modifier::BOLD)
     };
 
     let inner = {
@@ -808,11 +808,21 @@ fn render_compact_task_card(
         let block = Block::default()
             .borders(Borders::ALL)
             .border_style(Style::default().fg(border_color))
-            .style(Style::default().bg(card_bg))
-            .title(Span::styled(scratch.as_str(), title_style));
+            .style(Style::default().bg(card_bg));
 
         let inner = block.inner(area);
         frame.render_widget(block, area);
+
+        // Title text directly into the top border to avoid per-frame Block/Title/Line allocations.
+        let title_width = area.width.saturating_sub(2) as usize;
+        frame.buffer_mut().set_stringn(
+            area.x.saturating_add(1),
+            area.y,
+            scratch.as_str(),
+            title_width,
+            title_style,
+        );
+
         inner
     };
     if inner.height == 0 || inner.width == 0 {
