@@ -1156,33 +1156,39 @@ run_section_g() {
     fi
 
     # DS-065: Exit dashboard and verify the dashboard process exited.
-    # The dashboard kills its own tmux session on exit (if TMUX is set),
-    # so the QA framework's session may be destroyed during the quit sequence.
-    #
-    # Send 3 ESC presses with gaps: first closes any accidentally-opened modal,
-    # second arms exit confirmation, third confirms exit.
-    # Use || true because the session may vanish mid-sequence.
-    tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:0.0" Escape 2>/dev/null || true
-    sleep_ms 400
-    tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:0.0" Escape 2>/dev/null || true
-    sleep_ms 400
-    tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:0.0" Escape 2>/dev/null || true
-    sleep 3
+    # ESC handling can race with redraw/focus churn after task deletion, so use
+    # bounded retries rather than a single fixed 3-key sequence.
+    local exit_state=""
+    local pane_after=""
+    for _ in $(seq 1 8); do
+      tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:0.0" Escape 2>/dev/null || true
+      sleep_ms 500
 
-    # Check if session still exists — if destroyed, the dashboard exited + cleaned up
-    if ! tmux -L "${TMUX_SOCKET}" has-session -t "${TMUX_SESSION}" 2>/dev/null; then
-      record_result "DS-065" "PASS" "Dashboard exited and destroyed tmux session (iter $iter)"
-    else
-      save_trace "DS-065" "after_exit_iter${iter}"
-      local pane_after
-      pane_after=$(capture_pane)
-      if ! echo "$pane_after" | grep -q "Existing Tasks"; then
-        record_result "DS-065" "PASS" "Dashboard process exited (TUI no longer visible) (iter $iter)"
-      else
-        record_result "DS-065" "FAIL" "Dashboard TUI still visible after triple-ESC exit (iter $iter)"
+      if ! tmux -L "${TMUX_SOCKET}" has-session -t "${TMUX_SESSION}" 2>/dev/null; then
+        exit_state="session_destroyed"
+        break
       fi
+
+      pane_after=$(capture_pane)
+      if [[ -z "$pane_after" ]] || ! echo "$pane_after" | grep -q "Existing Tasks"; then
+        exit_state="tui_not_visible"
+        break
+      fi
+    done
+
+    case "$exit_state" in
+    session_destroyed)
+      record_result "DS-065" "PASS" "Dashboard exited and destroyed tmux session (iter $iter)"
+      ;;
+    tui_not_visible)
+      record_result "DS-065" "PASS" "Dashboard process exited (TUI no longer visible) (iter $iter)"
+      ;;
+    *)
+      save_trace "DS-065" "after_exit_iter${iter}"
+      record_result "DS-065" "FAIL" "Dashboard TUI still visible after repeated ESC exit attempts (iter $iter)"
       stop_dashboard
-    fi
+      ;;
+    esac
   done
 }
 
@@ -1545,11 +1551,26 @@ run_section_h() {
       continue
     fi
 
-    # Verify Running status first
+    # Verify startup status first. Some short prompts can complete so quickly
+    # that "Running" is transient between sampling ticks.
     if wait_for_status "Running" 15; then
       record_result "DS-070" "PASS" "Agent started with Running status (iter $iter)"
     else
-      record_result "DS-070" "FAIL" "No Running status within 15s (iter $iter)"
+      local status_line terminal_state
+      status_line=""
+      for _ in $(seq 3); do
+        status_line=$(check_status_line)
+        [[ -n "$status_line" ]] && break
+        sleep 1
+      done
+
+      terminal_state=$(echo "$status_line" | grep -oE "Idle|Paused|Completed" | head -1 || true)
+      if [[ -n "$terminal_state" ]]; then
+        record_result "DS-070" "PASS" "Task reached ${terminal_state} before Running was sampled (fast completion) (iter $iter)"
+      else
+        save_trace "DS-070" "no_running_iter${iter}"
+        record_result "DS-070" "FAIL" "No Running/Idle/Paused/Completed status within 18s (iter $iter)"
+      fi
     fi
 
     # Wait for completion

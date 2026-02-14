@@ -1,10 +1,24 @@
 # Ghostty Dashboard Arena (macOS) — Handoff
 
-**Last Updated**: February 8, 2026  
+**Last Updated**: February 14, 2026  
 **Branch**: `feat/ghostty-dashboard-arena-rebased`  
 **Key fix**: `2093908f` (`fix(core): Route Ghostty dashboard launches through tmux`)  
 **Base**: `origin/tui-linux-dashboard` @ `5d3eebd0`  
 **Checks**: `just check`, `just lint-rust`, `just test-rust-package ah-core test_ghostty_maps_to_unsupported_environment`, `prek run` green
+
+## Latest checkpoint (2026-02-14)
+
+- Full live dashboard QA rerun (both agents, 5x fuzz each section):
+  - Run dir: `/tmp/ah-dashboard-qa-20260214-132830`
+  - Result: `PASS=479 FAIL=1 SKIP=0` (single failure: `DS-065` flaky exit detection)
+- QA harness hardening landed:
+  - `scripts/qa-dashboard-live.sh` `DS-070`: treat fast `Idle/Paused/Completed` before sampled `Running` as pass (prevents false negatives on very short completions).
+  - `scripts/qa-dashboard-live.sh` `DS-065`: replace fixed triple-ESC with bounded ESC retry loop + post-key verification.
+- Focused post-fix validation:
+  - Section H rerun: `/tmp/ah-dashboard-qa-20260214-132451` → `PASS=20 FAIL=0 SKIP=0`
+  - Section G rerun: `/tmp/ah-dashboard-qa-20260214-142857` → `PASS=30 FAIL=0 SKIP=0`
+- Status file updated with full details:
+  - `qa-dashboard-fixes.status.md`
 
 ## Goal
 
