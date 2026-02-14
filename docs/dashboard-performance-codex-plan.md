@@ -18,9 +18,10 @@ This plan assumes current baseline and tooling in:
 
 ## Targets
 
-- Keep steady-state diff-frame render time under 0.35 ms at `160x40` with 4 cards.
-- Reduce steady-state allocations for 4 cards at `160x40` to <= 35 allocs/frame (stretch: <= 30).
+- Keep steady-state diff-frame render time under 0.25 ms at `160x40` with 4 cards (stretch: under 0.20 ms).
+- Keep steady-state diff-frame allocations for 4 cards at `160x40` to <= 15 allocs/frame and <= 1.0 KB/frame (stretch: <= 10 allocs/frame).
   - Baseline source of truth: latest "Reprofile" section in `docs/TUI-Profiling-Results.md`.
+- Keep `bench-tui -- event_to_render` median under 0.30 ms for "Character input" at `160x40` with 4 cards.
 - Eliminate known synchronous UI-thread stalls in autocomplete path.
 - Resolve or narrow `DS-147` (post-idle 10-20s input delay) to reproducible root cause and fix.
 - Establish end-to-end (tmux + terminal) responsiveness baselines and keep them regression-tested.
@@ -38,6 +39,13 @@ also depends on tmux/terminal IO and long-idle behavior. Use both:
   - CPU%, RSS, context switches, FD count over time (idle + interaction)
   - Idle-resume latency (DS-147): time to first key processed/rendered after 5-10 min idle
   - Startup -> first visible frame (cold start) in a real tmux pane (optional, but comparable)
+
+Notes:
+
+- For `profile-tui-alloc`, treat **steady-state diff frames** (frame 1+) as the KPI; cold-start numbers
+  (frame 0) are useful for debugging but not stable enough for goals/comparisons.
+- When the profiling harness changes (e.g. how hit-testing registries or caches are reused across frames),
+  record it explicitly in `docs/TUI-Profiling-Results.md` so older numbers are not compared incorrectly.
 
 Baseline sources of truth:
 
