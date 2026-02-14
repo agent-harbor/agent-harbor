@@ -395,9 +395,12 @@ fn task_kill_success_message_marks_task_completed() {
     );
 }
 
+/// Picking a winner in interactive mode no longer kills the loser — both sides
+/// persist. No clear or stop requests should be sent.
 #[tokio::test]
-async fn arena_keep_stops_losing_session_only() {
-    let (mut log, log_path) = common::create_test_log("arena_keep_stops_losing_session_only");
+async fn arena_keep_does_not_stop_loser_in_interactive_mode() {
+    let (mut log, log_path) =
+        common::create_test_log("arena_keep_does_not_stop_loser_in_interactive_mode");
     let (stop_tx, mut stop_rx) = mpsc::unbounded_channel();
     let (clear_tx, mut clear_rx) = mpsc::unbounded_channel();
     let task_manager: Arc<dyn TaskManager> =
@@ -418,31 +421,27 @@ async fn arena_keep_stops_losing_session_only() {
 
     vm.perform_mouse_action(MouseAction::ArenaKeepLeft(0));
 
-    let stopped = timeout(Duration::from_secs(1), clear_rx.recv())
-        .await
-        .expect("clear request timed out")
-        .expect("clear channel closed");
-
-    writeln!(log, "stop requested for session_id={}", stopped).expect("write log");
-    let log_hint = common::format_log_hint(&log_path, &mut log);
-
-    assert_eq!(
-        stopped, "session-right",
-        "keep should stop the losing session only (log: {log_hint})"
-    );
-
-    // Ensure we didn't request a second clear in this flow.
+    // No clear or stop request should be sent — both sides persist.
     assert!(
-        timeout(Duration::from_millis(200), clear_rx.recv()).await.is_err(),
-        "expected only one clear request (log: {log_hint})"
+        timeout(Duration::from_millis(300), clear_rx.recv()).await.is_err(),
+        "no clear request should be sent when keeping a winner"
     );
     assert!(
         timeout(Duration::from_millis(200), stop_rx.recv()).await.is_err(),
-        "arena keep should not trigger stop-only interrupts (log: {log_hint})"
+        "no stop request should be sent when keeping a winner"
     );
 
     let card = vm.task_cards[0].lock().expect("task card lock");
     let arena = card.arena.as_ref().expect("arena state");
+
+    writeln!(
+        log,
+        "left.outcome={:?}, right.outcome={:?}",
+        arena.left.outcome, arena.right.outcome
+    )
+    .expect("write log");
+    let _log_hint = common::format_log_hint(&log_path, &mut log);
+
     assert_eq!(arena.left.outcome, ArenaOutcome::Winner);
     assert_eq!(arena.right.outcome, ArenaOutcome::Loser);
 }
