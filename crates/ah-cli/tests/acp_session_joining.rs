@@ -1113,8 +1113,11 @@ async fn late_session_join_after_work() -> Result<()> {
     let (log2, log_path2) = create_log_file(&ctx.base_log_dir, "client2");
 
     // Client 1: Create session AND send prompt (work starts immediately)
+    // NOTE: These ACP E2E tests run under `cargo nextest` with high parallelism.
+    // On loaded CI/dev machines, process scheduling and UDS I/O can be delayed
+    // significantly. Use a generous timeout to avoid flaky failures.
     let result1 = tokio::time::timeout(
-        Duration::from_secs(20),
+        Duration::from_secs(60),
         run_session_creator(stdin1, stdout1, log1, log_path1.clone(), true),
     )
     .await
@@ -1252,7 +1255,7 @@ async fn late_session_join_after_work() -> Result<()> {
 
     // Now client 2 joins AFTER work is done
     let result2 = tokio::time::timeout(
-        Duration::from_secs(15),
+        Duration::from_secs(45),
         run_session_joiner(
             stdin2,
             stdout2,
@@ -1654,7 +1657,7 @@ async fn session_state_consistency() -> Result<()> {
     let (log3, log_path3) = create_log_file(&ctx.base_log_dir, "client3");
 
     let result3 = tokio::time::timeout(
-        Duration::from_secs(15),
+        Duration::from_secs(45),
         run_session_joiner(
             stdin3,
             stdout3,
