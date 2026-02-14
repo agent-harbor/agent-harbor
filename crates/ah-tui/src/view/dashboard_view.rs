@@ -786,9 +786,9 @@ fn render_compact_task_card(
     };
 
     let title_prefix = match state {
-        TaskState::Completed if is_battle_complete => "⚔ [BATTLE] ",
+        TaskState::Completed if is_battle_complete => "⚔ ",
         TaskState::Completed => "✓ [DONE] ",
-        TaskState::Failed if is_battle_complete => "⚔ [BATTLE] ",
+        TaskState::Failed if is_battle_complete => "⚔ ",
         TaskState::Merged => "✓ [MERGED] ",
         TaskState::Failed => "✗ ",
         TaskState::Cancelled => "⏸ ",
