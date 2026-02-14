@@ -11,7 +11,7 @@ use ah_core::{
     TaskLaunchParams, TaskLaunchResult, TaskManager, TaskStopResult, WorkspaceFilesEnumerator,
     WorkspaceTermsEnumerator,
 };
-use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild, TaskState};
+use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild, AgentUiStyle, TaskState};
 use ah_rest_mock_client::MockRestClient;
 use ah_tui::settings::Settings;
 use ah_tui::theme::Theme;
@@ -1547,6 +1547,9 @@ async fn non_interactive_arena_launch_sets_non_interactive_output_config() {
             &vm.settings,
         );
     options.arena_non_interactive = true;
+    // Simulate user selecting Agent Harbor UI style. Non-interactive arena launches should
+    // force native UI style for stable, comparable pane output.
+    options.agent_ui_style = "ah".to_string();
 
     writeln!(
         log,
@@ -1586,14 +1589,29 @@ async fn non_interactive_arena_launch_sets_non_interactive_output_config() {
 
     writeln!(
         log,
-        "Captured launch params: output_config.non_interactive={}",
-        captured.output_config().non_interactive
+        "Captured launch params: output_config.non_interactive={} agent_ui_style={:?} headless={}",
+        captured.output_config().non_interactive,
+        captured.output_config().agent_ui_style,
+        captured.headless(),
     )
     .expect("write log");
 
     assert!(
         captured.output_config().non_interactive,
         "expected output_config.non_interactive=true when arena_non_interactive is set (log: {})",
+        common::format_log_hint(&log_path, &mut log)
+    );
+
+    assert_eq!(
+        captured.output_config().agent_ui_style,
+        AgentUiStyle::Native,
+        "expected output_config.agent_ui_style to be forced to native for non-interactive arena launches (log: {})",
+        common::format_log_hint(&log_path, &mut log)
+    );
+
+    assert!(
+        captured.headless(),
+        "expected headless=true for non-interactive arena launches so pane output persists after exit (log: {})",
         common::format_log_hint(&log_path, &mut log)
     );
 }

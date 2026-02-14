@@ -1648,8 +1648,11 @@ impl ViewModel {
                     "TUI launch_task: Applying advanced options to builder: {:?}",
                     options
                 );
+                let is_non_interactive_arena =
+                    card_arena_mode_enabled && options.arena_non_interactive;
+
                 // Convert string options to AgentOutputConfig
-                let output_config = ah_domain_types::AgentOutputConfig {
+                let mut output_config = ah_domain_types::AgentOutputConfig {
                     output_format: options.output_format.parse().unwrap_or_default(),
                     agent_ui_style: options.agent_ui_style.parse().unwrap_or_default(),
                     // Non-interactive if explicitly set, or if interactive mode is off,
@@ -1658,6 +1661,13 @@ impl ViewModel {
                         || !options.interactive_mode
                         || (card_arena_mode_enabled && options.arena_non_interactive),
                 };
+
+                // Non-interactive arena mode is a compare-the-final-answer workflow. Prefer native
+                // UI style so each agent runs directly, emitting stable text output that works
+                // well both in tmux panes and in the dashboard "recent output" summaries.
+                if is_non_interactive_arena {
+                    output_config.agent_ui_style = ah_domain_types::AgentUiStyle::Native;
+                }
 
                 builder = builder
                     .sandbox_profile(options.sandbox_profile.clone())
@@ -1680,6 +1690,12 @@ impl ViewModel {
                     .notifications(options.notifications)
                     .labels(options.labels.clone())
                     .fleet(options.fleet.clone());
+
+                // In non-interactive arena mode, run the recorder headless so final output
+                // persists in tmux pane scrollback after the agent exits.
+                if is_non_interactive_arena {
+                    builder = builder.headless(true);
+                }
             } else {
                 tracing::debug!("TUI launch_task: No advanced options to apply");
             }
