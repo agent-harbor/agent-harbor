@@ -762,6 +762,7 @@ fn render_compact_task_card(
     let mut hit_zones = TaskCardHitZones::default();
 
     let state = card.task.state;
+    let is_battle_complete = card.battle_complete;
     let is_reprompt_state = state == TaskState::Paused;
     let is_completion_state = matches!(state, TaskState::Completed | TaskState::Merged);
     let border_color = if is_selected {
@@ -769,20 +770,25 @@ fn render_compact_task_card(
     } else if is_reprompt_state {
         // Strong visual cue: idle == needs reprompt.
         theme.warning
+    } else if is_battle_complete {
+        // Distinct border for non-interactive arena battles that finished.
+        theme.primary
     } else if is_completion_state {
         // Strong visual cue: completed/merged cards should be immediately noticeable.
         theme.success
     } else {
         theme.dim_border
     };
-    let card_bg = if is_reprompt_state || is_completion_state {
+    let card_bg = if is_reprompt_state || is_completion_state || is_battle_complete {
         theme.surface
     } else {
         theme.bg
     };
 
     let title_prefix = match state {
+        TaskState::Completed if is_battle_complete => "⚔ [BATTLE] ",
         TaskState::Completed => "✓ [DONE] ",
+        TaskState::Failed if is_battle_complete => "⚔ [BATTLE] ",
         TaskState::Merged => "✓ [MERGED] ",
         TaskState::Failed => "✗ ",
         TaskState::Cancelled => "⏸ ",
@@ -790,9 +796,11 @@ fn render_compact_task_card(
         _ => "",
     };
     let title = format!("{}{}", title_prefix, card.title);
-    let title_style = if is_reprompt_state || is_completion_state {
+    let title_style = if is_reprompt_state || is_completion_state || is_battle_complete {
         let color = if is_reprompt_state {
             theme.warning
+        } else if is_battle_complete {
+            theme.primary
         } else {
             theme.success
         };
@@ -832,8 +840,10 @@ fn render_compact_task_card(
         }
         TaskState::Stopping => ("●", theme.warning, "Stopping"),
         TaskState::Stopped => ("■", theme.muted, "Stopped"),
+        TaskState::Completed if is_battle_complete => ("⚔", theme.primary, "Battle Complete"),
         TaskState::Completed => ("✓", theme.success, "Completed"),
         TaskState::Merged => ("✓", theme.success, "Merged"),
+        TaskState::Failed if is_battle_complete => ("⚔", theme.primary, "Battle Complete"),
         TaskState::Failed => ("✗", theme.error, "Failed"),
         TaskState::Cancelled => ("⏸", theme.warning, "Cancelled"),
         TaskState::Draft => ("◌", theme.muted, "Draft"),
@@ -844,7 +854,7 @@ fn render_compact_task_card(
         state_icon, state_label, card.metadata.timestamp
     );
 
-    let status_style = if is_reprompt_state || is_completion_state {
+    let status_style = if is_reprompt_state || is_completion_state || is_battle_complete {
         Style::default().fg(state_color).add_modifier(Modifier::BOLD)
     } else {
         Style::default().fg(state_color).add_modifier(Modifier::DIM)

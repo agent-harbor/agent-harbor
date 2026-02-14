@@ -6934,6 +6934,7 @@ fn create_task_card_from_execution(
         card_type,
         recent_output,
         arena_originated: arena.is_some(),
+        battle_complete: false,
         arena,
         launch_command: None,
         focus_element: TaskExecutionFocusState::None, // Default focus for task cards (not used)
@@ -7138,6 +7139,7 @@ fn create_task_card_view_models(
                         card_type,
                         recent_output,
                         arena_originated: arena.is_some(),
+                        battle_complete: false,
                         arena,
                         launch_command: None,
                         focus_element: TaskExecutionFocusState::None,

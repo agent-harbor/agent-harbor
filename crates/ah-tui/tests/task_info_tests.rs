@@ -71,6 +71,7 @@ fn make_sample_task_card() -> TaskExecutionViewModel {
         },
         recent_output: Vec::new(),
         arena_originated: false,
+        battle_complete: false,
         arena: None,
         launch_command: None,
         focus_element: TaskExecutionFocusState::None,
