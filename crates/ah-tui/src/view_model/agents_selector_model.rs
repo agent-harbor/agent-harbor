@@ -67,6 +67,7 @@ use crate::view_model::{
     TaskExecutionFocusState, TaskExecutionInfoViewModel, TaskExecutionViewModel,
     TaskMetadataViewModel,
 };
+use ah_core::agent_executor::{AgentExecutor, ah_full_path};
 use ah_core::branches_enumerator::BranchesEnumerator;
 use ah_core::repositories_enumerator::RepositoriesEnumerator;
 use ah_core::task_manager::SaveDraftResult;
@@ -2683,8 +2684,71 @@ impl ViewModel {
             self.status_bar.status_message = None;
             if is_battle_complete {
                 self.status_bar.error_message = None;
-                self.status_bar.status_message =
-                    Some("Agent session ended \u{2014} results shown in arena card".to_string());
+
+                // Extract the winner session ID (or fall back to any available side)
+                let session_id = self.task_cards.iter().find_map(|card_arc| {
+                    let card = card_arc.lock().ok()?;
+                    if card.id != task_id {
+                        return None;
+                    }
+                    card.collapsed_winner_session_id
+                        .clone()
+                        .or_else(|| {
+                            card.arena.as_ref().and_then(|a| {
+                                a.left
+                                    .session_id
+                                    .clone()
+                                    .or_else(|| a.right.session_id.clone())
+                            })
+                        })
+                });
+
+                if let Some(sid) = session_id {
+                    match AgentExecutor::find_recording_for_session(&sid) {
+                        Ok(Some(ahr_path)) => {
+                            let ah_bin =
+                                ah_full_path().unwrap_or_else(|_| "ah".to_string());
+                            let path_str = ahr_path.to_string_lossy().to_string();
+                            let result = Self::tmux_command()
+                                .args([
+                                    "new-window",
+                                    "-n",
+                                    "replay",
+                                    &ah_bin,
+                                    "agent",
+                                    "replay",
+                                    "--viewer",
+                                    &path_str,
+                                ])
+                                .output();
+                            match result {
+                                Ok(output) if output.status.success() => {
+                                    self.status_bar.status_message =
+                                        Some("Opened session replay viewer".to_string());
+                                }
+                                _ => {
+                                    self.status_bar.error_message =
+                                        Some("Failed to open replay viewer".to_string());
+                                }
+                            }
+                        }
+                        Ok(None) => {
+                            self.status_bar.status_message = Some(format!(
+                                "Recording not found for session {}",
+                                sid
+                            ));
+                        }
+                        Err(e) => {
+                            self.status_bar.error_message = Some(format!(
+                                "Failed to find recording: {}",
+                                e
+                            ));
+                        }
+                    }
+                } else {
+                    self.status_bar.status_message =
+                        Some("No session ID available for replay".to_string());
+                }
             } else {
                 self.status_bar.error_message = Some(
                     "Task window/pane not found; if launched in split view, use tmux pane navigation"

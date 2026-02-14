@@ -192,8 +192,37 @@ impl AgentExecutor {
     ///   - Linux: `${XDG_STATE_HOME:-~/.local/state}/agent-harbor/recordings/`
     ///   - macOS: `~/Library/Application Support/agent-harbor/recordings/`
     ///   - Windows: `%LOCALAPPDATA%\agent-harbor\recordings\`
-    fn get_recordings_dir() -> Result<PathBuf> {
+    pub fn get_recordings_dir() -> Result<PathBuf> {
         Ok(Database::default_base_dir()?.join("recordings"))
+    }
+
+    /// Find the AHR recording file for a given session ID.
+    ///
+    /// Searches the recordings directory (`{base}/recordings/YYYY/MM/{session_id}.ahr`)
+    /// by scanning all year/month subdirectories for a matching filename.
+    /// Returns the path if found, or `Ok(None)` if no recording exists.
+    pub fn find_recording_for_session(session_id: &str) -> Result<Option<PathBuf>> {
+        let recordings_dir = Self::get_recordings_dir()?;
+        let filename = format!("{}.ahr", session_id);
+
+        if recordings_dir.exists() {
+            for year_entry in std::fs::read_dir(&recordings_dir)? {
+                let year_path = year_entry?.path();
+                if year_path.is_dir() {
+                    for month_entry in std::fs::read_dir(&year_path)? {
+                        let month_path = month_entry?.path();
+                        if month_path.is_dir() {
+                            let candidate = month_path.join(&filename);
+                            if candidate.exists() {
+                                return Ok(Some(candidate));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(None)
     }
 
     /// Get the command line for executing the agent
