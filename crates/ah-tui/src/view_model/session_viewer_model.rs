@@ -1404,6 +1404,24 @@ impl SessionViewerViewModel {
         self.auto_follow_suspended_by_wheel = false;
     }
 
+    /// When the user sends interactive input to the agent PTY while the viewer is scrolled away
+    /// from the bottom, snap back to the live cursor/command line.
+    ///
+    /// TUIs like Codex and Claude Code often update the prompt in-place via cursor positioning,
+    /// so `total_rows()` may not increase. Without this refocus, the user can type while scrolled
+    /// up and never see their own input until they manually return to the bottom.
+    pub fn refocus_on_agent_input(&mut self) {
+        if self.session_mode != SessionViewerMode::LiveRecording {
+            return;
+        }
+        if self.task_entry_visible || self.search_state.is_some() {
+            return;
+        }
+
+        let viewport_height = self.display_rows() as usize;
+        self.scroll_to_bottom(viewport_height);
+    }
+
     pub fn build_task_entry_view_model(
         deps: &Arc<AutocompleteDependencies>,
         id_suffix: &str,
