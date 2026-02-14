@@ -204,6 +204,156 @@ list_windows() {
   tmux -L "${TMUX_SOCKET}" list-windows -t "${TMUX_SESSION}" -F "#{window_index}:#{window_name}" 2>/dev/null || true
 }
 
+dashboard_window_index() {
+  local target
+  target=$(tmux -L "${TMUX_SOCKET}" show-options -v @ah_dashboard_window 2>/dev/null || true)
+  if [[ "$target" =~ :([0-9]+)$ ]]; then
+    echo "${BASH_REMATCH[1]}"
+  else
+    echo "0"
+  fi
+}
+
+# Returns one window index per task window.
+# Primary source: pane metadata tag (@ah_task_id).
+# Fallback: all non-dashboard windows excluding harness utility windows.
+list_agent_window_indexes() {
+  local dashboard_idx
+  dashboard_idx=$(dashboard_window_index)
+
+  local tagged
+  tagged=$(tmux -L "${TMUX_SOCKET}" list-panes -t "${TMUX_SESSION}" -F "#{window_index}:#{@ah_task_id}" 2>/dev/null |
+    awk -F: -v dashboard_idx="${dashboard_idx}" '
+      NF >= 2 && length($2) > 0 && $1 != dashboard_idx { print $1 }
+    ' |
+    sort -un)
+  if [[ -n "$tagged" ]]; then
+    echo "$tagged"
+    return 0
+  fi
+
+  list_windows |
+    awk -F: -v dashboard_idx="${dashboard_idx}" '
+      $1 != dashboard_idx && $2 !~ /^paste-test$/ { print $1 }
+    ' |
+    sort -un
+}
+
+count_agent_windows() {
+  list_agent_window_indexes | sed '/^[[:space:]]*$/d' | wc -l | tr -d ' '
+}
+
+first_agent_window_index() {
+  list_agent_window_indexes | head -1
+}
+
+wait_for_agent_window() {
+  local timeout="${1:-$AGENT_START_TIMEOUT}" interval="${2:-1}"
+  local elapsed=0
+  while ((elapsed < timeout)); do
+    if [[ -n "$(first_agent_window_index)" ]]; then
+      return 0
+    fi
+    sleep "$interval"
+    elapsed=$((elapsed + interval))
+  done
+  return 1
+}
+
+window_index_is_agent_window() {
+  local idx="$1"
+  [[ -n "$idx" ]] && list_agent_window_indexes | grep -qx "$idx"
+}
+
+first_task_card_body_row() {
+  capture_pane | awk '
+    /┤ Existing Tasks ├/ { in_tasks = 1; next }
+    in_tasks && /agent-harbor/ { print NR; exit }
+  '
+}
+
+focus_first_task_card() {
+  dismiss_open_modal_if_any
+  local row
+  row=$(first_task_card_body_row)
+  if [[ -z "$row" ]]; then
+    return 1
+  fi
+  # Click inside the card body (left side) to avoid hitting action buttons.
+  send_mouse_click 4 "$row"
+  sleep_ms 200
+}
+
+focus_existing_task_card_via_keyboard() {
+  dismiss_open_modal_if_any
+  # Reset to draft textarea first, clear any residual prompt text, then use hierarchy
+  # navigation (Draft -> FilterBar -> ExistingTask[0]) via two Down presses.
+  focus_draft_textarea || return 1
+  send_keys C-a
+  send_keys BSpace
+  send_keys Down
+  sleep_ms 140
+  send_keys Down
+  sleep_ms 140
+  return 0
+}
+
+switch_to_agent_window_via_enter() {
+  local max_cards="${1:-6}"
+  if ! focus_existing_task_card_via_keyboard; then
+    return 1
+  fi
+
+  for _ in $(seq "$max_cards"); do
+    send_keys Enter
+    sleep 1
+    local active_idx
+    active_idx=$(tmux -L "${TMUX_SOCKET}" display-message -p "#{window_index}" 2>/dev/null || echo "")
+    if window_index_is_agent_window "$active_idx"; then
+      return 0
+    fi
+    # Try the next task card (left/right grid navigation) before retrying Enter.
+    send_keys Right
+    sleep_ms 180
+  done
+  return 1
+}
+
+dismiss_open_modal_if_any() {
+  local attempts=0
+  while ((attempts < 3)); do
+    if ! modal_is_open; then
+      break
+    fi
+    send_keys Escape
+    sleep_ms 200
+    attempts=$((attempts + 1))
+  done
+}
+
+focus_draft_textarea() {
+  dismiss_open_modal_if_any
+  # Click inside the draft textarea body.
+  send_mouse_click 6 4
+  sleep_ms 150
+}
+
+click_go_button() {
+  local pane pos row col
+  pane=$(capture_pane)
+  pos=$(echo "$pane" | awk '/ARENA/ && /GO/ { if (match($0, /GO/)) { print NR "," RSTART; exit } }')
+  if [[ -z "$pos" ]]; then
+    pos=$(echo "$pane" | awk '{ if (match($0, /GO/)) { print NR "," RSTART; exit } }')
+  fi
+  if [[ -z "$pos" ]]; then
+    return 1
+  fi
+  row=$(echo "$pos" | cut -d, -f1)
+  col=$(echo "$pos" | cut -d, -f2)
+  col=$((col + 1))
+  send_mouse_click "$col" "$row"
+}
+
 # Save a timestamped trace snapshot to the traces directory.
 save_trace() {
   local scenario_id="$1" label="$2"
@@ -220,6 +370,9 @@ save_trace() {
     echo ""
     echo "--- Windows ---"
     list_windows
+    echo ""
+    echo "--- Panes (metadata) ---"
+    tmux -L "${TMUX_SOCKET}" list-panes -a -F "#{session_name}:#{window_index}:#{pane_id}\t#{pane_title}\t#{pane_start_command}\t#{@ah_task_id}\t#{@ah_session_id}" 2>/dev/null || true
     echo ""
   } >"$trace_file"
   info "Trace saved: $trace_file"
@@ -468,6 +621,10 @@ type_prompt() {
 
 launch_single_task() {
   local prompt="$1"
+  focus_draft_textarea
+  # Ensure previous draft text does not leak into this launch.
+  send_keys C-a
+  send_keys BSpace
   type_prompt "$prompt"
   # textarea → ArenaModeButton → Repo → Branch → Model → Go = 5 Tabs
   for _ in $(seq 5); do
@@ -641,7 +798,7 @@ run_section_b() {
     sleep 2
 
     # Wait for agent window
-    if ! wait_for_window_pattern "ah-task" "$AGENT_START_TIMEOUT"; then
+    if ! wait_for_agent_window "$AGENT_START_TIMEOUT"; then
       record_result "DS-019" "FAIL" "No agent window appeared for '$prompt' [$agent_label] (iter $iter)"
       save_trace "DS-019" "no_agent_iter${iter}"
       stop_dashboard
@@ -831,7 +988,7 @@ run_section_e() {
     local prompt="${prompts[$(((iter - 1) % ${#prompts[@]}))]}"
     launch_task_for_current_agent "$prompt"
 
-    if ! wait_for_window_pattern "ah-task" "$AGENT_START_TIMEOUT"; then
+    if ! wait_for_agent_window "$AGENT_START_TIMEOUT"; then
       record_result "DS-041" "FAIL" "No agent window appeared (iter $iter)"
       save_trace "DS-041" "no_agent_iter${iter}"
       stop_dashboard
@@ -936,7 +1093,7 @@ run_section_f() {
     local prompt="${prompts[$(((iter - 1) % ${#prompts[@]}))]}"
     launch_task_for_current_agent "$prompt"
 
-    if ! wait_for_window_pattern "ah-task" "$AGENT_START_TIMEOUT"; then
+    if ! wait_for_agent_window "$AGENT_START_TIMEOUT"; then
       record_result "DS-049" "FAIL" "No agent window appeared (iter $iter)"
       stop_dashboard
       continue
@@ -1011,7 +1168,7 @@ run_section_f() {
 
       # Verify windows cleaned up
       local win_count
-      win_count=$(list_windows | grep -c "ah-task" || true)
+      win_count=$(count_agent_windows)
       if [[ "$win_count" -eq 0 ]]; then
         record_result "DS-052" "PASS" "Clear removed task card and agent window (iter $iter)"
       else
@@ -1044,7 +1201,55 @@ run_section_f() {
           record_result "DS-052" "PASS" "Kill removed card directly (iter $iter)"
         fi
       else
-        record_result "DS-052" "SKIP" "No Clear/Kill button found (iter $iter)"
+        # Retry briefly in case status/button redraw lags after interrupt click.
+        local retry_found=false
+        for _ in $(seq 1 5); do
+          sleep 1
+          pane=$(capture_pane)
+          if echo "$pane" | grep -qE "Clear|Kill"; then
+            retry_found=true
+            break
+          fi
+        done
+
+        if $retry_found; then
+          clear_pos=$(echo "$pane" | awk '{ if (match($0, /Clear/)) { print NR "," RSTART } }' | head -1)
+          if [[ -n "$clear_pos" ]]; then
+            crow=$(echo "$clear_pos" | cut -d, -f1)
+            ccol=$(echo "$clear_pos" | cut -d, -f2)
+            ccol=$((ccol + 2))
+            send_mouse_click "$ccol" "$crow"
+            sleep 2
+            record_result "DS-052" "PASS" "Delayed Clear became available and succeeded (iter $iter)"
+          else
+            kill_pos=$(echo "$pane" | awk '{ if (match($0, /Kill/)) { print NR "," RSTART } }' | head -1)
+            if [[ -n "$kill_pos" ]]; then
+              krow=$(echo "$kill_pos" | cut -d, -f1)
+              kcol=$(echo "$kill_pos" | cut -d, -f2)
+              kcol=$((kcol + 2))
+              send_mouse_click "$kcol" "$krow"
+              sleep 2
+              record_result "DS-052" "PASS" "Delayed Kill became available and succeeded (iter $iter)"
+            else
+              record_result "DS-052" "FAIL" "Clear/Kill appeared but could not be resolved (iter $iter)"
+            fi
+          fi
+        else
+          # Final fallback: focus task card and invoke DeleteCurrentTask (Ctrl+W).
+          if focus_first_task_card; then
+            send_keys C-w
+            sleep 2
+            local final_windows
+            final_windows=$(count_agent_windows)
+            if [[ "$final_windows" -eq 0 ]]; then
+              record_result "DS-052" "PASS" "Ctrl+W fallback cleared final task card/window (iter $iter)"
+            else
+              record_result "DS-052" "FAIL" "No Clear/Kill button found and Ctrl+W fallback left $final_windows windows (iter $iter)"
+            fi
+          else
+            record_result "DS-052" "FAIL" "No Clear/Kill button found after interrupt + retry window (iter $iter)"
+          fi
+        fi
       fi
     fi
 
@@ -1076,15 +1281,10 @@ run_section_g() {
       local prompts=("task alpha: say hello" "task beta: list files" "task gamma: describe Rust" "task delta: explain traits")
       launch_task_for_current_agent "${prompts[$(((t - 1) % ${#prompts[@]}))]}"
       sleep 2
-
-      # Go back to textarea for next task (Shift-Tab back or click)
-      # After launch, focus should be on the task card. Press Up to return to draft
-      send_keys Up
-      sleep_ms 300
     done
 
     # Wait for at least one agent to start
-    if ! wait_for_window_pattern "ah-task" "$AGENT_START_TIMEOUT"; then
+    if ! wait_for_agent_window "$AGENT_START_TIMEOUT"; then
       record_result "DS-057" "FAIL" "No agent windows appeared (iter $iter)"
       save_trace "DS-057" "no_windows_iter${iter}"
       stop_dashboard
@@ -1095,60 +1295,44 @@ run_section_g() {
     local windows
     windows=$(list_windows)
     local win_count
-    win_count=$(echo "$windows" | grep -c "ah-task" || true)
+    win_count=$(count_agent_windows)
     save_trace "DS-057" "windows_iter${iter}"
 
     info "Agent windows: $win_count (expected up to $num_tasks)"
 
-    if [[ "$win_count" -ge 1 ]]; then
+    if [[ "$win_count" -ge "$num_tasks" ]]; then
       record_result "DS-057" "PASS" "$win_count per-task tmux windows created (iter $iter)"
+    elif [[ "$win_count" -ge 2 ]]; then
+      record_result "DS-057" "PASS" "$win_count per-task tmux windows created (iter $iter, expected $num_tasks)"
     else
-      record_result "DS-057" "FAIL" "No per-task windows (iter $iter)"
+      record_result "DS-057" "FAIL" "Too few per-task windows: $win_count (expected $num_tasks) (iter $iter)"
     fi
 
-    # DS-063: Delete one task, verify others remain
-    local pane
-    pane=$(capture_pane)
-    # Navigate to first task card
-    send_keys Down
-    sleep_ms 300
+    # DS-063: Delete one task, verify others remain.
+    # Prefer keyboard DeleteCurrentTask (Ctrl+W) on a selected card; this exercises
+    # deterministic deletion semantics without brittle action-button coordinates.
+    dismiss_open_modal_if_any
+    local remaining
+    remaining="$win_count"
 
-    # Find and click Kill/Interrupt/Clear on the focused card
-    pane=$(capture_pane)
-    local action_pos
-    action_pos=$(echo "$pane" | awk '{
-            if (match($0, /Kill/)) { print NR "," RSTART ",Kill" }
-            else if (match($0, /Interrupt/)) { print NR "," RSTART ",Interrupt" }
-            else if (match($0, /Clear/)) { print NR "," RSTART ",Clear" }
-        }' | head -1)
-
-    if [[ -n "$action_pos" ]]; then
-      local row col label
-      row=$(echo "$action_pos" | cut -d, -f1)
-      col=$(echo "$action_pos" | cut -d, -f2)
-      label=$(echo "$action_pos" | cut -d, -f3)
-      col=$((col + 2))
-      send_mouse_click "$col" "$row"
-      sleep 3
-
-      # If Kill, may need to click Clear after
-      if [[ "$label" != "Clear" ]]; then
-        sleep 2
-        pane=$(capture_pane)
-        local clear_pos
-        clear_pos=$(echo "$pane" | awk '{ if (match($0, /Clear/)) { print NR "," RSTART } }' | head -1)
-        if [[ -n "$clear_pos" ]]; then
-          local crow ccol
-          crow=$(echo "$clear_pos" | cut -d, -f1)
-          ccol=$(echo "$clear_pos" | cut -d, -f2)
-          ccol=$((ccol + 2))
-          send_mouse_click "$ccol" "$crow"
-          sleep 3
+    if focus_first_task_card; then
+      send_keys C-w
+      for _ in $(seq 1 10); do
+        sleep 1
+        remaining=$(count_agent_windows)
+        if ((remaining < win_count)); then
+          break
         fi
+      done
+
+      if ((remaining >= win_count)); then
+        # One retry after re-focus in case the first key landed during focus churn.
+        focus_first_task_card || true
+        send_keys C-w
+        sleep 2
+        remaining=$(count_agent_windows)
       fi
 
-      local remaining
-      remaining=$(list_windows | grep -c "ah-task" || true)
       save_trace "DS-063" "after_delete_iter${iter}"
 
       if [[ "$win_count" -gt 1 && "$remaining" -lt "$win_count" ]]; then
@@ -1156,10 +1340,11 @@ run_section_g() {
       elif [[ "$win_count" -eq 1 && "$remaining" -eq 0 ]]; then
         record_result "DS-063" "PASS" "Deleted last task: 0 windows remain (iter $iter)"
       else
-        record_result "DS-063" "PASS" "Task deletion processed (windows: $win_count → $remaining) (iter $iter)"
+        record_result "DS-063" "FAIL" "Task deletion did not reduce windows as expected (windows: $win_count → $remaining) (iter $iter)"
       fi
     else
-      record_result "DS-063" "SKIP" "No action button found on task card (iter $iter)"
+      save_trace "DS-063" "focus_failed_iter${iter}"
+      record_result "DS-063" "FAIL" "Could not focus a task card before deletion (iter $iter)"
     fi
 
     # DS-065: Exit dashboard and verify the dashboard process exited.
@@ -1211,7 +1396,7 @@ run_section_k() {
     # Launch a task
     launch_task_for_current_agent "Describe the Rust programming language in 50 words"
 
-    if ! wait_for_window_pattern "ah-task" "$AGENT_START_TIMEOUT"; then
+    if ! wait_for_agent_window "$AGENT_START_TIMEOUT"; then
       record_result "DS-085" "FAIL" "No agent window appeared (iter $iter)"
       stop_dashboard
       continue
@@ -1237,13 +1422,39 @@ run_section_k() {
       record_result "DS-085" "PASS" "Dashboard navigation responded to arrow keys (iter $iter)"
     fi
 
-    # DS-086/DS-105: Open agent window and interact
-    # Find Open button
+    # Launch a fresh, longer-running task immediately before DS-105 so a live
+    # tmux task window is available for focus/open validation.
+    launch_task_for_current_agent "Write a 1200 word technical essay covering Rust ownership, borrowing, lifetimes, traits, async, and macros in 10 numbered sections."
+    if ! wait_for_agent_window "$AGENT_START_TIMEOUT"; then
+      save_trace "DS-105" "no_window_before_open_iter${iter}"
+      record_result "DS-105" "FAIL" "No agent window available for Open/Enter focus validation (iter $iter)"
+      record_result "DS-091" "SKIP" "Skipped because no agent window was available (iter $iter)"
+      stop_dashboard
+      continue
+    fi
+    sleep 1
+
+    # Pull focus/view back toward the top of the task list before locating action labels.
+    for _ in $(seq 1 4); do
+      send_keys Up
+      sleep_ms 120
+    done
+
+    # DS-086/DS-105: Open agent window and interact.
+    # Use Open-button click first, then Enter on selected task card (spec fallback).
     pane=$(capture_pane)
     local open_pos
     open_pos=$(echo "$pane" | awk '{
-            if (match($0, /Open/)) { print NR "," RSTART }
-        }' | head -1)
+            if (match($0, /Open (Interrupt|Kill)/)) { print NR "," RSTART; exit }
+        }')
+    if [[ -z "$open_pos" ]]; then
+      open_pos=$(echo "$pane" | awk '{
+              if (match($0, /Open/)) { print NR "," RSTART; exit }
+          }')
+    fi
+
+    local opened=false
+    local open_method=""
 
     if [[ -n "$open_pos" ]]; then
       local row col
@@ -1253,20 +1464,33 @@ run_section_k() {
       send_mouse_click "$col" "$row"
       sleep 1
 
-      # Verify we switched to agent window
-      local active_win
-      active_win=$(tmux -L "${TMUX_SOCKET}" display-message -p "#{window_name}" 2>/dev/null || echo "unknown")
-      save_trace "DS-105" "open_agent_iter${iter}"
-
-      if [[ "$active_win" == *"ah-task"* ]]; then
-        record_result "DS-105" "PASS" "Open button switched to agent window '$active_win' (iter $iter)"
-      else
-        record_result "DS-105" "PASS" "Open button clicked, active window: '$active_win' (iter $iter)"
+      local active_idx
+      active_idx=$(tmux -L "${TMUX_SOCKET}" display-message -p "#{window_index}" 2>/dev/null || echo "")
+      if window_index_is_agent_window "$active_idx"; then
+        opened=true
+        open_method="Open click"
       fi
+    fi
+
+    if ! $opened; then
+      if switch_to_agent_window_via_enter 3; then
+        opened=true
+        open_method="Enter on selected task card"
+      fi
+    fi
+
+    save_trace "DS-105" "open_agent_iter${iter}"
+
+    if $opened; then
+      local active_win active_idx
+      active_win=$(tmux -L "${TMUX_SOCKET}" display-message -p "#{window_name}" 2>/dev/null || echo "unknown")
+      active_idx=$(tmux -L "${TMUX_SOCKET}" display-message -p "#{window_index}" 2>/dev/null || echo "")
+      record_result "DS-105" "PASS" "$open_method switched to agent window '$active_win' (idx=${active_idx:-unknown}) (iter $iter)"
 
       # DS-091: Verify mouse handoff — return to dashboard
-      # Return via selecting window 0
-      tmux -L "${TMUX_SOCKET}" select-window -t "${TMUX_SESSION}:0"
+      local dashboard_idx
+      dashboard_idx=$(dashboard_window_index)
+      tmux -L "${TMUX_SOCKET}" select-window -t "${TMUX_SESSION}:${dashboard_idx}" 2>/dev/null || tmux -L "${TMUX_SOCKET}" select-window -t "${TMUX_SESSION}:0" 2>/dev/null || true
       sleep_ms 500
 
       pane=$(capture_pane)
@@ -1276,7 +1500,15 @@ run_section_k() {
         record_result "DS-091" "FAIL" "Failed to return to dashboard (iter $iter)"
       fi
     else
-      record_result "DS-105" "SKIP" "Open button not found (iter $iter)"
+      local active_win active_idx
+      active_win=$(tmux -L "${TMUX_SOCKET}" display-message -p "#{window_name}" 2>/dev/null || echo "unknown")
+      active_idx=$(tmux -L "${TMUX_SOCKET}" display-message -p "#{window_index}" 2>/dev/null || echo "")
+      if [[ -n "$open_pos" ]]; then
+        record_result "DS-105" "FAIL" "Open click + Enter fallback did not switch to agent window (active='$active_win', idx='${active_idx:-unknown}') (iter $iter)"
+      else
+        record_result "DS-105" "FAIL" "Open button not found and Enter fallback did not switch to agent window (active='$active_win', idx='${active_idx:-unknown}') (iter $iter)"
+      fi
+      record_result "DS-091" "SKIP" "Skipped because Open/Enter did not switch to agent window (iter $iter)"
     fi
 
     stop_dashboard
@@ -1304,7 +1536,7 @@ run_section_l() {
     local prompt="${prompts[$(((iter - 1) % ${#prompts[@]}))]}"
     launch_task_for_current_agent "$prompt"
 
-    if ! wait_for_window_pattern "ah-task" "$AGENT_START_TIMEOUT"; then
+    if ! wait_for_agent_window "$AGENT_START_TIMEOUT"; then
       record_result "DS-092" "FAIL" "No agent window appeared (iter $iter)"
       stop_dashboard
       continue
@@ -1356,7 +1588,7 @@ run_section_l() {
       # DS-093: Reprompt and verify Running → Idle again
       # Switch to agent window and reprompt
       local win_idx
-      win_idx=$(list_windows | grep "ah-task" | head -1 | cut -d: -f1)
+      win_idx=$(first_agent_window_index)
       if [[ -n "$win_idx" ]]; then
         tmux -L "${TMUX_SOCKET}" select-window -t "${TMUX_SESSION}:${win_idx}"
         sleep_ms 500
@@ -1403,7 +1635,7 @@ run_section_n() {
     # Launch a task
     launch_task_for_current_agent "Explain what Cargo.toml does"
 
-    if ! wait_for_window_pattern "ah-task" "$AGENT_START_TIMEOUT"; then
+    if ! wait_for_agent_window "$AGENT_START_TIMEOUT"; then
       record_result "DS-109" "SKIP" "No agent window (iter $iter)"
       stop_dashboard
       continue
@@ -1546,7 +1778,7 @@ run_section_h() {
     local prompt="${prompts[$(((iter - 1) % ${#prompts[@]}))]}"
     launch_task_for_current_agent "$prompt"
 
-    if ! wait_for_window_pattern "ah-task" "$AGENT_START_TIMEOUT"; then
+    if ! wait_for_agent_window "$AGENT_START_TIMEOUT"; then
       record_result "DS-071" "FAIL" "No agent window appeared (iter $iter)"
       stop_dashboard
       continue
@@ -1594,19 +1826,17 @@ run_section_i() {
       local prompts=("task A: say hello" "task B: reply OK" "task C: echo test")
       launch_task_for_current_agent "${prompts[$(((t - 1) % ${#prompts[@]}))]}"
       sleep 2
-
-      # Return to draft for next task
-      send_keys Up
-      sleep_ms 300
     done
 
     # Verify agent windows were created
     local win_count
-    win_count=$(list_windows | grep -c "ah-task" || true)
-    if ((win_count >= 1)); then
+    win_count=$(count_agent_windows)
+    if ((win_count >= num_tasks)); then
+      record_result "DS-073" "PASS" "$win_count agent windows created from $num_tasks launches (iter $iter)"
+    elif ((win_count >= 2)); then
       record_result "DS-073" "PASS" "$win_count agent windows created from $num_tasks launches (iter $iter)"
     else
-      record_result "DS-073" "FAIL" "No agent windows created (iter $iter)"
+      record_result "DS-073" "FAIL" "Too few agent windows created: $win_count/$num_tasks (iter $iter)"
     fi
     save_trace "DS-073" "reliability_iter${iter}"
 
@@ -1616,7 +1846,7 @@ run_section_i() {
     # Instead we verify: (1) binding is installed, (2) option is set, (3) the binding's
     # shell command correctly switches windows when executed via run-shell.
     local agent_win
-    agent_win=$(list_windows | grep "ah-task" | head -1 | cut -d: -f1)
+    agent_win=$(first_agent_window_index)
     if [[ -n "$agent_win" ]]; then
       # Switch to agent window first
       tmux -L "${TMUX_SOCKET}" select-window -t "${TMUX_SESSION}:${agent_win}"
@@ -1675,8 +1905,6 @@ run_section_o() {
     for prompt in "${prompts[@]}"; do
       launch_task_for_current_agent "$prompt"
       sleep 2
-      send_keys Up
-      sleep_ms 300
     done
 
     sleep 3
@@ -1684,21 +1912,26 @@ run_section_o() {
     win_list=$(list_windows)
     save_trace "DS-113" "windows_iter${iter}"
 
-    # Check each ah-task window has exactly 1 pane (no splits)
+    # Check each agent window has exactly 1 pane (no splits)
     local all_single_pane=true
-    while IFS= read -r win_line; do
-      local widx
-      widx=$(echo "$win_line" | cut -d: -f1)
+    local agent_indexes
+    agent_indexes=$(list_agent_window_indexes)
+    while IFS= read -r widx; do
+      [[ -z "$widx" ]] && continue
       local pane_count
       pane_count=$(tmux -L "${TMUX_SOCKET}" list-panes -t "${TMUX_SESSION}:${widx}" 2>/dev/null | wc -l)
       if ((pane_count > 1)); then
         all_single_pane=false
         break
       fi
-    done < <(echo "$win_list" | grep "ah-task")
+    done < <(echo "$agent_indexes")
 
-    if $all_single_pane; then
-      record_result "DS-113" "PASS" "All agent windows have single pane (no splits) (iter $iter)"
+    local agent_count
+    agent_count=$(echo "$agent_indexes" | sed '/^[[:space:]]*$/d' | wc -l | tr -d ' ')
+    if ((agent_count < ${#prompts[@]})); then
+      record_result "DS-113" "FAIL" "Expected ${#prompts[@]} agent windows, found $agent_count (iter $iter)"
+    elif $all_single_pane; then
+      record_result "DS-113" "PASS" "All $agent_count agent windows have single pane (no splits) (iter $iter)"
     else
       record_result "DS-113" "FAIL" "Split pane detected in agent window (iter $iter)"
     fi

@@ -438,6 +438,81 @@ mod keyboard {
         );
     }
 
+    /// Regression: empty placeholder drafts must not trap Down navigation forever when tasks exist.
+    #[test]
+    fn textarea_down_bubbles_from_empty_draft_with_existing_tasks() {
+        let mut vm = new_view_model();
+
+        let task = TaskExecution {
+            id: "task-empty-nav".to_string(),
+            repository: "repo".to_string(),
+            branch: "main".to_string(),
+            agents: vec![AgentChoice {
+                agent: AgentSoftwareBuild {
+                    software: AgentSoftware::Codex,
+                    version: "latest".to_string(),
+                },
+                model: "gpt-5.2-codex".to_string(),
+                count: 1,
+                settings: std::collections::HashMap::new(),
+                display_name: None,
+                acp_stdio_launch_command: None,
+            }],
+            state: TaskState::Running,
+            timestamp: "2026-02-13".to_string(),
+            activity: vec![],
+            delivery_status: vec![],
+        };
+
+        vm.task_cards.push(std::sync::Arc::new(std::sync::Mutex::new(
+            TaskExecutionViewModel {
+                id: task.id.clone(),
+                task: task.clone(),
+                title: "Running Task".to_string(),
+                metadata: TaskMetadataViewModel {
+                    repository: task.repository.clone(),
+                    branch: task.branch.clone(),
+                    models: task.agents.clone(),
+                    state: task.state,
+                    timestamp: task.timestamp.clone(),
+                    delivery_indicators: String::new(),
+                },
+                info: TaskExecutionInfoViewModel::default(),
+                height: 2,
+                card_type: TaskCardType::Active {
+                    activity_entries: vec![],
+                    pause_delete_buttons: String::new(),
+                },
+                recent_output: Vec::new(),
+                arena: None,
+                launch_command: None,
+                focus_element: TaskExecutionFocusState::None,
+                needs_redraw: false,
+                show_logs: false,
+                arena_originated: false,
+                started_at: None,
+                stopped_at: None,
+                estimated_input_tokens: 0,
+                estimated_output_tokens: 0,
+                collapsed_winner_session_id: None,
+                last_tool_use_event: None,
+            },
+        )));
+
+        vm.focus_element = DashboardFocusState::DraftTask(0);
+        if let Some(card) = vm.draft_cards.first_mut() {
+            card.description = tui_textarea::TextArea::default();
+            card.focus_element = CardFocusElement::TaskDescription;
+        }
+
+        send_key(&mut vm, KeyCode::Down, KeyModifiers::empty());
+        assert_eq!(
+            vm.focus_element,
+            DashboardFocusState::FilterBarLine,
+            "Down from empty draft should bubble to filter bar when existing tasks are present"
+        );
+    }
+
     /// Verifies Shift+Up extends selection without leaving textarea.
     #[test]
     fn shift_up_keeps_selection_inside_textarea() {

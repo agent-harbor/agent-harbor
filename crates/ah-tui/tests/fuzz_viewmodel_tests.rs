@@ -19,10 +19,15 @@ mod support;
 
 use ah_tui::settings::KeyboardOperation;
 use ah_tui::view_model::task_entry::CardFocusElement;
-use ah_tui::view_model::{DashboardFocusState, ModalState, MouseAction};
+use ah_tui::view_model::{
+    DashboardFocusState, ModalState, MouseAction, TaskCardType, TaskExecutionFocusState,
+    TaskExecutionInfoViewModel, TaskExecutionViewModel, TaskMetadataViewModel, ViewModel,
+};
+use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild, TaskExecution, TaskState};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers};
 use proptest::prelude::*;
 use ratatui::layout::Rect;
+use std::sync::{Arc, Mutex};
 
 // SettingsDialogState is accessed via vm.settings_dialog field (Option<SettingsDialogState>).
 
@@ -30,6 +35,62 @@ use support::proptest_strategies::{
     arb_key_event, arb_keyboard_operation, arb_modal_state, arb_mouse_action,
     assert_draft_focus_valid, assert_focus_valid, assert_modal_consistent, open_modal_fuzz_safe,
 };
+
+fn push_running_task_card(vm: &mut ViewModel, task_id: &str) {
+    let task = TaskExecution {
+        id: task_id.to_string(),
+        repository: "repo".to_string(),
+        branch: "main".to_string(),
+        agents: vec![AgentChoice {
+            agent: AgentSoftwareBuild {
+                software: AgentSoftware::Codex,
+                version: "latest".to_string(),
+            },
+            model: "gpt-5.2-codex".to_string(),
+            count: 1,
+            settings: std::collections::HashMap::new(),
+            display_name: None,
+            acp_stdio_launch_command: None,
+        }],
+        state: TaskState::Running,
+        timestamp: "2026-02-13".to_string(),
+        activity: vec![],
+        delivery_status: vec![],
+    };
+
+    vm.task_cards.push(Arc::new(Mutex::new(TaskExecutionViewModel {
+        id: task.id.clone(),
+        task: task.clone(),
+        title: "Running task".to_string(),
+        metadata: TaskMetadataViewModel {
+            repository: task.repository.clone(),
+            branch: task.branch.clone(),
+            models: task.agents.clone(),
+            state: task.state,
+            timestamp: task.timestamp.clone(),
+            delivery_indicators: String::new(),
+        },
+        info: TaskExecutionInfoViewModel::default(),
+        height: 2,
+        card_type: TaskCardType::Active {
+            activity_entries: vec![],
+            pause_delete_buttons: String::new(),
+        },
+        recent_output: Vec::new(),
+        arena: None,
+        launch_command: None,
+        focus_element: TaskExecutionFocusState::None,
+        needs_redraw: false,
+        show_logs: false,
+        arena_originated: false,
+        started_at: None,
+        stopped_at: None,
+        estimated_input_tokens: 0,
+        estimated_output_tokens: 0,
+        collapsed_winner_session_id: None,
+        last_tool_use_event: None,
+    })));
+}
 
 // ---------------------------------------------------------------------------
 // Category A: Random key sequence storm
@@ -79,6 +140,46 @@ proptest! {
 
         assert_focus_valid(&vm);
         assert_modal_consistent(&vm);
+        assert_draft_focus_valid(&vm);
+    }
+
+    /// Regression fuzz: blank-only drafts should bubble Down navigation out of
+    /// textarea when existing tasks are present.
+    #[test]
+    fn fuzz_blank_draft_down_bubbles_with_existing_tasks(
+        blank_lines in 0usize..30
+    ) {
+        let mut vm = common::build_view_model();
+        push_running_task_card(&mut vm, "task-nav");
+        vm.focus_element = DashboardFocusState::DraftTask(0);
+
+        if let Some(card) = vm.draft_cards.first_mut() {
+            card.description = tui_textarea::TextArea::default();
+            if blank_lines > 0 {
+                let blanks = std::iter::repeat("")
+                    .take(blank_lines)
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                card.description.insert_str(&blanks);
+                card.description.move_cursor(tui_textarea::CursorMove::Head);
+            }
+            card.focus_element = CardFocusElement::TaskDescription;
+        }
+
+        let down = KeyEvent {
+            code: KeyCode::Down,
+            modifiers: KeyModifiers::NONE,
+            kind: KeyEventKind::Press,
+            state: KeyEventState::empty(),
+        };
+        let _ = vm.handle_key_event(down);
+
+        prop_assert_eq!(
+            vm.focus_element,
+            DashboardFocusState::FilterBarLine,
+            "Down should bubble out of blank draft textarea when tasks are present"
+        );
+        assert_focus_valid(&vm);
         assert_draft_focus_valid(&vm);
     }
 }

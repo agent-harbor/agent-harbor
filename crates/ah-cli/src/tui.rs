@@ -26,7 +26,15 @@ use ah_workflows::{WorkflowConfig, WorkflowProcessor, WorkspaceWorkflowsEnumerat
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use clap::{Args, Subcommand, ValueEnum};
-use std::path::PathBuf;
+use std::collections::HashSet;
+use std::fs::{File, OpenOptions};
+use std::io::IsTerminal;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::Arc;
 use tokio::sync::broadcast;
 
@@ -996,7 +1004,453 @@ impl TuiArgs {
             "Multiplexer session ended"
         );
 
-        Ok(())
+        // For tmux, auto-attach/switch to the session so the user immediately lands inside the
+        // multiplexer environment. This is required for split-view workflows to work since
+        // they depend on `current_pane()` and `current_window()`.
+        if is_tmux {
+            let session_name = window_id.split(':').next().unwrap_or("ah");
+            if let Err(err) = Self::install_tmux_truecolor_support(session_name) {
+                tracing::warn!(error = %err, "Failed to enable tmux truecolor support");
+            }
+            if let Err(err) = Self::install_tmux_dashboard_shortcut(session_name, &window_id) {
+                tracing::warn!(error = %err, "Failed to install tmux dashboard shortcut");
+            }
+            if let Err(err) = Self::install_tmux_mouse_pane_navigation_bindings(session_name) {
+                tracing::warn!(error = %err, "Failed to install tmux mouse navigation bindings");
+            }
+            let tmux_target = if window_id.contains(':') {
+                window_id.clone()
+            } else {
+                session_name.to_string()
+            };
+            tracing::info!(
+                multiplexer_id = %multiplexer.id(),
+                session_name,
+                tmux_target = %tmux_target,
+                "Attaching to tmux session"
+            );
+
+            let stdin_tty = std::io::stdin().is_terminal();
+            let stdout_tty = std::io::stdout().is_terminal();
+            let tty_path = std::env::var("SSH_TTY").ok().filter(|val| !val.is_empty());
+            let tty = OpenOptions::new().read(true).write(true).open("/dev/tty").ok();
+            let tty_available = tty.as_ref().is_some_and(|tty| tty.is_terminal());
+            let has_any_tty = stdin_tty || stdout_tty || tty_available || tty_path.is_some();
+            if !has_any_tty {
+                tracing::warn!(
+                    multiplexer_id = %multiplexer.id(),
+                    session_name,
+                    manual_attach_cmd = %Self::manual_tmux_attach_command(&tmux_socket, &tmux_target),
+                    "Skipping tmux attach: no usable TTY available"
+                );
+                #[allow(clippy::disallowed_methods)]
+                {
+                    eprintln!("tmux auto-attach skipped: no usable TTY available");
+                    eprintln!(
+                        "Run: {}",
+                        Self::manual_tmux_attach_command(&tmux_socket, &tmux_target)
+                    );
+                }
+                return Ok(());
+            }
+
+            #[derive(Clone, Debug)]
+            enum TtyTarget {
+                Inherit,
+                DevTty,
+                Path(String),
+            }
+
+            let open_tty = |path: &str| -> Result<File> {
+                OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(path)
+                    .with_context(|| format!("Failed to open tty {}", path))
+            };
+
+            let inside_tmux = std::env::var_os("TMUX").is_some();
+            let tmux_action = if inside_tmux {
+                "switch-client"
+            } else {
+                "attach-session"
+            };
+            let run_tmux_with_bin = |tmux_bin: &std::ffi::OsStr,
+                                     target: TtyTarget,
+                                     set_ctty: bool,
+                                     term_override: Option<&str>|
+             -> Result<std::process::Output> {
+                let mut cmd = std::process::Command::new(tmux_bin);
+                cmd.args([
+                    "-L",
+                    tmux_socket.as_str(),
+                    tmux_action,
+                    "-t",
+                    tmux_target.as_str(),
+                ]);
+                if let Some(term) = term_override {
+                    cmd.env("TERM", term);
+                }
+                match target {
+                    TtyTarget::Inherit => {
+                        cmd.stdin(Stdio::inherit()).stdout(Stdio::inherit());
+                    }
+                    TtyTarget::DevTty => {
+                        let tty = open_tty("/dev/tty")?;
+                        let stdin = tty.try_clone().context("Failed to clone /dev/tty")?;
+                        let stdout = tty.try_clone().context("Failed to clone /dev/tty")?;
+                        cmd.stdin(Stdio::from(stdin)).stdout(Stdio::from(stdout));
+                    }
+                    TtyTarget::Path(path) => {
+                        let tty = open_tty(&path)?;
+                        let stdin = tty.try_clone().context("Failed to clone tty")?;
+                        let stdout = tty.try_clone().context("Failed to clone tty")?;
+                        cmd.stdin(Stdio::from(stdin)).stdout(Stdio::from(stdout));
+                    }
+                }
+                if set_ctty {
+                    #[cfg(unix)]
+                    unsafe {
+                        cmd.pre_exec(|| {
+                            let sid = libc::setsid();
+                            if sid == -1 {
+                                let err = std::io::Error::last_os_error();
+                                if err.raw_os_error() != Some(libc::EPERM) {
+                                    return Err(err);
+                                }
+                            }
+                            if libc::ioctl(libc::STDIN_FILENO, libc::TIOCSCTTY as _, 0) == -1 {
+                                let err = std::io::Error::last_os_error();
+                                // EPERM means we already have a controlling terminal; keep going.
+                                if err.raw_os_error() != Some(libc::EPERM) {
+                                    return Err(err);
+                                }
+                            }
+                            Ok(())
+                        });
+                    }
+                }
+                cmd.stderr(Stdio::piped())
+                    .spawn()
+                    .with_context(|| {
+                        if inside_tmux {
+                            "Failed to switch tmux client"
+                        } else {
+                            "Failed to attach to tmux session"
+                        }
+                    })?
+                    .wait_with_output()
+                    .with_context(|| {
+                        if inside_tmux {
+                            "Failed to wait for tmux switch"
+                        } else {
+                            "Failed to wait for tmux attach"
+                        }
+                    })
+            };
+            let run_tmux = |target: TtyTarget,
+                            set_ctty: bool,
+                            term_override: Option<&str>|
+             -> Result<std::process::Output> {
+                run_tmux_with_bin(
+                    std::ffi::OsStr::new("tmux"),
+                    target,
+                    set_ctty,
+                    term_override,
+                )
+            };
+            let (primary_tty_target, primary_set_ctty) = if stdin_tty && stdout_tty {
+                (TtyTarget::Inherit, false)
+            } else if tty_available {
+                (TtyTarget::DevTty, false)
+            } else if let Some(path) = tty_path.as_ref() {
+                (TtyTarget::Path(path.clone()), true)
+            } else {
+                (TtyTarget::Inherit, false)
+            };
+
+            let output = run_tmux(primary_tty_target.clone(), primary_set_ctty, None);
+
+            let output = match output {
+                Ok(output) => output,
+                Err(err) if Self::is_terminal_attach_unavailable_error(&err) => {
+                    tracing::warn!(
+                        multiplexer_id = %multiplexer.id(),
+                        session_name,
+                        error = %err,
+                        "Skipping tmux attach: terminal unavailable"
+                    );
+                    #[allow(clippy::disallowed_methods)]
+                    {
+                        eprintln!("tmux auto-attach skipped: {err}");
+                        eprintln!(
+                            "Run: {}",
+                            Self::manual_tmux_attach_command(&tmux_socket, &tmux_target)
+                        );
+                    }
+                    return Ok(());
+                }
+                Err(err) => return Err(err),
+            };
+
+            if !output.status.success() {
+                let mut stderr = String::from_utf8_lossy(&output.stderr).to_string();
+                let mut terminal_error = Self::is_tmux_terminal_attach_error(&stderr);
+                if terminal_error {
+                    let original_stderr = stderr.clone();
+
+                    // Some terminals don't have terminfo entries available to tmux.
+                    // Retry with a conservative TERM before attempting ctty recovery.
+                    if Self::is_tmux_terminal_capability_error(&stderr) {
+                        // Preserve truecolor rendering when we must attach through xterm-256color.
+                        if let Err(err) = Self::ensure_tmux_terminal_rgb_feature("xterm-256color") {
+                            tracing::warn!(
+                                error = %err,
+                                "Failed to set tmux terminal-features RGB for xterm-256color"
+                            );
+                        }
+                        match run_tmux(
+                            primary_tty_target.clone(),
+                            primary_set_ctty,
+                            Some("xterm-256color"),
+                        ) {
+                            Ok(fallback) => {
+                                if fallback.status.success() {
+                                    return Ok(());
+                                }
+                                let fallback_stderr =
+                                    String::from_utf8_lossy(&fallback.stderr).to_string();
+                                if !fallback_stderr.trim().is_empty() {
+                                    stderr = fallback_stderr;
+                                }
+                                terminal_error = Self::is_tmux_terminal_attach_error(&stderr);
+                            }
+                            Err(err) if Self::is_terminal_attach_unavailable_error(&err) => {
+                                // Preserve the original tmux stderr if it is more actionable.
+                                if stderr.trim().is_empty() {
+                                    stderr = err.to_string();
+                                }
+                                terminal_error = true;
+                            }
+                            Err(err) => return Err(err),
+                        }
+                    }
+
+                    // Some wrappers (especially on macOS) launch us without a controlling
+                    // terminal. Retry by explicitly setting ctty only for tty-control errors.
+                    if terminal_error
+                        && Self::is_tmux_tty_attach_error(&stderr)
+                        && tty_path.is_some()
+                    {
+                        if let Some(path) = tty_path.as_ref() {
+                            match run_tmux(TtyTarget::Path(path.clone()), true, None) {
+                                Ok(fallback) => {
+                                    if fallback.status.success() {
+                                        return Ok(());
+                                    }
+                                    let fallback_stderr =
+                                        String::from_utf8_lossy(&fallback.stderr).to_string();
+                                    if !fallback_stderr.trim().is_empty() {
+                                        stderr = fallback_stderr;
+                                    }
+                                    terminal_error = Self::is_tmux_terminal_attach_error(&stderr);
+                                }
+                                Err(err) if Self::is_terminal_attach_unavailable_error(&err) => {
+                                    if stderr.trim().is_empty() {
+                                        stderr = err.to_string();
+                                    }
+                                    terminal_error = true;
+                                }
+                                Err(err) => return Err(err),
+                            }
+                        }
+                    } else if terminal_error
+                        && Self::is_tmux_tty_attach_error(&stderr)
+                        && tty_available
+                    {
+                        match run_tmux(TtyTarget::Path("/dev/tty".to_string()), true, None) {
+                            Ok(fallback) => {
+                                if fallback.status.success() {
+                                    return Ok(());
+                                }
+                                let fallback_stderr =
+                                    String::from_utf8_lossy(&fallback.stderr).to_string();
+                                if !fallback_stderr.trim().is_empty() {
+                                    stderr = fallback_stderr;
+                                }
+                                terminal_error = Self::is_tmux_terminal_attach_error(&stderr);
+                            }
+                            Err(err) if Self::is_terminal_attach_unavailable_error(&err) => {
+                                if stderr.trim().is_empty() {
+                                    stderr = err.to_string();
+                                }
+                                terminal_error = true;
+                            }
+                            Err(err) => return Err(err),
+                        }
+                    } else if terminal_error {
+                        // Keep first stderr for hint selection when fallbacks don't apply.
+                        stderr = original_stderr;
+                    }
+                }
+
+                // tmux client/server version mismatch can manifest as `open terminal failed: not a terminal`
+                // when attaching to an old tmux server after upgrading tmux. Detect this case and
+                // retry using the tmux binary that is currently running the server (when available).
+                let mut tmux_mismatch_hint: Option<String> = None;
+                let mut tmux_mismatch_attach_cmd: Option<String> = None;
+                if terminal_error && stderr.contains("not a terminal") {
+                    let client_version = Self::tmux_client_version();
+                    let server_version = Self::tmux_server_version(&tmux_target);
+                    if let (Some(client_version), Some(server_version)) =
+                        (client_version.as_ref(), server_version.as_ref())
+                    {
+                        if client_version != server_version {
+                            tmux_mismatch_hint = Some(format!(
+                                "Hint: tmux client/server versions differ (client {client_version}, server {server_version}). \
+This often happens after upgrading tmux without restarting the long-running tmux server. \
+Either restart the tmux server (`tmux kill-server`) or attach using the server's tmux binary."
+                            ));
+                            if let Some(server_tmux) = Self::tmux_server_executable(&tmux_target)
+                                .or_else(|| {
+                                    Self::tmux_binary_from_path_matching_version(server_version)
+                                })
+                            {
+                                match run_tmux_with_bin(
+                                    server_tmux.as_os_str(),
+                                    primary_tty_target.clone(),
+                                    primary_set_ctty,
+                                    None,
+                                ) {
+                                    Ok(fallback) => {
+                                        if fallback.status.success() {
+                                            return Ok(());
+                                        }
+                                        stderr =
+                                            String::from_utf8_lossy(&fallback.stderr).to_string();
+                                        if Self::is_tmux_terminal_capability_error(&stderr) {
+                                            if let Err(err) = Self::ensure_tmux_terminal_rgb_feature(
+                                                "xterm-256color",
+                                            ) {
+                                                tracing::warn!(
+                                                    error = %err,
+                                                    "Failed to set tmux terminal-features RGB for xterm-256color"
+                                                );
+                                            }
+                                            match run_tmux_with_bin(
+                                                server_tmux.as_os_str(),
+                                                primary_tty_target.clone(),
+                                                primary_set_ctty,
+                                                Some("xterm-256color"),
+                                            ) {
+                                                Ok(fallback_term) => {
+                                                    if fallback_term.status.success() {
+                                                        return Ok(());
+                                                    }
+                                                    let fallback_term_stderr =
+                                                        String::from_utf8_lossy(
+                                                            &fallback_term.stderr,
+                                                        )
+                                                        .to_string();
+                                                    if !fallback_term_stderr.trim().is_empty() {
+                                                        stderr = fallback_term_stderr;
+                                                    }
+                                                }
+                                                Err(err)
+                                                    if Self::is_terminal_attach_unavailable_error(
+                                                        &err,
+                                                    ) =>
+                                                {
+                                                    if stderr.trim().is_empty() {
+                                                        stderr = err.to_string();
+                                                    }
+                                                }
+                                                Err(err) => return Err(err),
+                                            }
+                                        }
+                                        terminal_error =
+                                            Self::is_tmux_terminal_attach_error(&stderr);
+                                        tmux_mismatch_attach_cmd = Some(format!(
+                                            "{} -L {} attach-session -t {}",
+                                            server_tmux.display(),
+                                            tmux_socket,
+                                            tmux_target
+                                        ));
+                                    }
+                                    Err(err)
+                                        if Self::is_terminal_attach_unavailable_error(&err) =>
+                                    {
+                                        stderr = err.to_string();
+                                        terminal_error = true;
+                                        tmux_mismatch_attach_cmd = Some(format!(
+                                            "{} -L {} attach-session -t {}",
+                                            server_tmux.display(),
+                                            tmux_socket,
+                                            tmux_target
+                                        ));
+                                    }
+                                    Err(err) => return Err(err),
+                                }
+                            }
+                        }
+                    }
+                }
+                if terminal_error {
+                    let hint = if stderr.contains("not a terminal") {
+                        tmux_mismatch_hint.as_deref().unwrap_or(
+                            "Hint: reconnect with `ssh -tt -o RequestTTY=force` to ensure a \
+controlling TTY is available for tmux.",
+                        )
+                    } else if Self::is_tmux_terminal_capability_error(&stderr) {
+                        "Hint: install terminfo for your terminal (e.g. Ghostty), or attach with \
+`TERM=xterm-256color tmux -L <socket> attach-session -t <target>`."
+                    } else {
+                        ""
+                    };
+                    tracing::warn!(
+                        multiplexer_id = %multiplexer.id(),
+                        session_name,
+                        stderr = %stderr.trim(),
+                        "Skipping tmux attach: terminal unavailable"
+                    );
+                    #[allow(clippy::disallowed_methods)]
+                    {
+                        eprintln!("tmux auto-attach skipped: {}", stderr.trim());
+                        if !hint.is_empty() {
+                            eprintln!("{hint}");
+                        }
+                        if let Some(cmd) = tmux_mismatch_attach_cmd.as_deref() {
+                            eprintln!("Run: {cmd}");
+                        } else {
+                            eprintln!(
+                                "Run: {}",
+                                Self::manual_tmux_attach_command(&tmux_socket, &tmux_target)
+                            );
+                        }
+                    }
+                    return Ok(());
+                }
+                anyhow::bail!(
+                    "tmux attach failed with status: {} ({})",
+                    output.status,
+                    stderr.trim()
+                );
+            }
+
+            return Ok(());
+        }
+
+        // For development, just run the dashboard directly
+        let deps = Self::create_dashboard_dependencies(
+            self.remote_server.clone(),
+            self.api_key.clone(),
+            self.bearer_token.clone(),
+            self.multiplexer.as_ref().and_then(|m| m.to_core_type()),
+            Some(fs_snapshots),
+            Some(vec![]), // Default to no experimental features for development mode
+            tui_config.clone(),
+        )?;
+        Self::run_dashboard_with_tmux_runtime_bindings(deps).await
     }
 
     /// Build the command to run the dashboard inside a multiplexer session.
@@ -1289,56 +1743,47 @@ impl TuiArgs {
             return Ok(());
         }
 
-        // When we have the real client terminal, set RGB just for that type.
-        // When we only have the pane's $TERM (no client attached yet — race with
-        // `new-session -d`), set RGB for all common terminal types so that
-        // whichever TERM the client eventually uses will have RGB enabled.
-        // This prevents the "washed out colors" bug on secondary dashboards.
-        let entries: Vec<String> = if got_real_client {
-            vec![format!("{client_termname}:RGB")]
-        } else {
-            // Cover the common terminal types that support truecolor.
-            // These are the same types checked in term_likely_truecolor above.
-            [
-                "xterm-256color",
-                "xterm-direct",
-                "tmux-256color",
-                "screen-256color",
-                "xterm-kitty",
-                "wezterm",
-                "xterm-ghostty",
-                "alacritty",
-                "foot",
-            ]
-            .iter()
-            .map(|t| format!("{t}:RGB"))
-            .collect()
-        };
+        Self::ensure_tmux_terminal_rgb_feature(client_termname)?;
+
+        // If we had to fallback attach via `TERM=xterm-256color`, keep RGB colors there too.
+        let high_confidence_truecolor = hinted_truecolor
+            || (got_real_client
+                && (client_term_lower.contains("kitty")
+                    || client_term_lower.contains("wezterm")
+                    || client_term_lower.contains("ghostty")
+                    || client_term_lower.contains("alacritty")
+                    || client_term_lower.contains("foot")));
+        if high_confidence_truecolor && client_term_lower != "xterm-256color" {
+            let _ = Self::ensure_tmux_terminal_rgb_feature("xterm-256color");
+        }
+
+        Ok(())
+    }
+
+    fn ensure_tmux_terminal_rgb_feature(termname: &str) -> Result<()> {
+        let termname = termname.trim();
+        if termname.is_empty() {
+            return Ok(());
+        }
+        let desired_entry = format!("{termname}:RGB");
 
         let output = ah_mux::tmux::tmux_command()
             .args(["show-options", "-s", "terminal-features"])
             .output()
             .context("Failed to read tmux terminal-features")?;
-        let current = if output.status.success() {
-            String::from_utf8_lossy(&output.stdout).to_string()
-        } else {
-            String::new()
-        };
+        if output.status.success() {
+            let current = String::from_utf8_lossy(&output.stdout);
+            if current.contains(&desired_entry) {
+                return Ok(());
+            }
+        }
 
-        for entry in &entries {
-            if current.contains(entry) {
-                continue;
-            }
-            let status = ah_mux::tmux::tmux_command()
-                .args(["set-option", "-as", "terminal-features", entry])
-                .status()
-                .context("Failed to set tmux terminal-features RGB")?;
-            if !status.success() {
-                tracing::warn!(
-                    "tmux set-option failed for terminal-features entry: {}",
-                    entry
-                );
-            }
+        let status = ah_mux::tmux::tmux_command()
+            .args(["set-option", "-as", "terminal-features", &desired_entry])
+            .status()
+            .context("Failed to set tmux terminal-features RGB")?;
+        if !status.success() {
+            anyhow::bail!("tmux set-option failed for terminal-features RGB");
         }
 
         Ok(())
@@ -1406,6 +1851,40 @@ impl TuiArgs {
                 }
             }
         }
+    }
+
+    fn manual_tmux_attach_command(tmux_socket: &str, tmux_target: &str) -> String {
+        format!("tmux -L {} attach-session -t {}", tmux_socket, tmux_target)
+    }
+
+    fn is_tmux_terminal_attach_error(stderr: &str) -> bool {
+        stderr.contains("not a terminal")
+            || stderr.contains("open terminal failed")
+            || stderr.contains("missing or unsuitable terminal")
+            || stderr.contains("can't use /dev/tty")
+    }
+
+    fn is_tmux_terminal_capability_error(stderr: &str) -> bool {
+        stderr.contains("missing or unsuitable terminal")
+            || stderr.contains("terminal does not support clear")
+    }
+
+    fn is_tmux_tty_attach_error(stderr: &str) -> bool {
+        stderr.contains("not a terminal") || stderr.contains("can't use /dev/tty")
+    }
+
+    fn is_terminal_attach_unavailable_error(err: &anyhow::Error) -> bool {
+        err.chain()
+            .find_map(|cause| {
+                cause.downcast_ref::<std::io::Error>().filter(|io_err| {
+                    io_err.kind() == std::io::ErrorKind::PermissionDenied
+                        || io_err.raw_os_error() == Some(libc::EPERM)
+                        || io_err.raw_os_error() == Some(libc::ENOTTY)
+                        || io_err.raw_os_error() == Some(libc::EIO)
+                })
+            })
+            .is_some()
+    }
     }
 
     fn tmux_client_termname() -> Option<String> {
@@ -1490,6 +1969,80 @@ impl TuiArgs {
         {
             let _ = target;
             None
+        }
+    }
+
+    fn tmux_binary_from_path_matching_version(version: &str) -> Option<PathBuf> {
+        let target_version = version.trim();
+        if target_version.is_empty() {
+            return None;
+        }
+
+        let path = std::env::var_os("PATH")?;
+        let mut seen = HashSet::new();
+        let mut candidates = Vec::new();
+        for dir in std::env::split_paths(&path) {
+            let candidate = dir.join("tmux");
+            if seen.insert(candidate.clone()) {
+                candidates.push(candidate);
+            }
+        }
+
+        // PATH can be Nix-only while a running legacy tmux server comes from Homebrew/MacPorts.
+        // Probe common install paths as a best-effort fallback.
+        for absolute_candidate in [
+            PathBuf::from("/opt/homebrew/bin/tmux"),
+            PathBuf::from("/usr/local/bin/tmux"),
+            PathBuf::from("/opt/local/bin/tmux"),
+        ] {
+            if seen.insert(absolute_candidate.clone()) {
+                candidates.push(absolute_candidate);
+            }
+        }
+
+        for candidate in candidates {
+            if !Self::is_executable_file(&candidate) {
+                continue;
+            }
+            if Self::tmux_binary_version_for_path(&candidate).as_deref() == Some(target_version) {
+                return Some(candidate);
+            }
+        }
+
+        None
+    }
+
+    fn tmux_binary_version_for_path(tmux_bin: &Path) -> Option<String> {
+        let output = std::process::Command::new(tmux_bin).arg("-V").output().ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let rendered = String::from_utf8_lossy(&output.stdout);
+        let version = rendered.split_whitespace().nth(1)?.trim();
+        if version.is_empty() {
+            None
+        } else {
+            Some(version.to_string())
+        }
+    }
+
+    fn is_executable_file(path: &Path) -> bool {
+        let metadata = match std::fs::metadata(path) {
+            Ok(metadata) => metadata,
+            Err(_) => return false,
+        };
+        if !metadata.is_file() {
+            return false;
+        }
+
+        #[cfg(unix)]
+        {
+            metadata.permissions().mode() & 0o111 != 0
+        }
+
+        #[cfg(not(unix))]
+        {
+            true
         }
     }
 
@@ -2164,6 +2717,142 @@ printf '%s\n' "$*" >> "$FAKE_TMUX_LOG_FILE"
         let fake_log_guard = EnvVarGuard::set("FAKE_TMUX_LOG_FILE", &fake_log_path);
 
         (fake_tmux_dir, fake_tmux_log, path_guard, fake_log_guard)
+    }
+
+    #[cfg(unix)]
+    fn write_fake_tmux_with_version(dir: &std::path::Path, version: &str) -> std::path::PathBuf {
+        let tmux_path = dir.join("tmux");
+        let script = format!(
+            r#"#!/usr/bin/env bash
+set -euo pipefail
+if [ "${{1:-}}" = "-V" ]; then
+  echo "tmux {version}"
+  exit 0
+fi
+exit 0
+"#
+        );
+        std::fs::write(&tmux_path, script).expect("write fake tmux version script");
+        let mut perms =
+            std::fs::metadata(&tmux_path).expect("fake tmux version metadata").permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&tmux_path, perms).expect("set fake tmux version permissions");
+        tmux_path
+    }
+
+    #[test]
+    fn manual_tmux_attach_command_includes_socket() {
+        let cmd = TuiArgs::manual_tmux_attach_command("ah-test", "ah:1");
+        assert_eq!(cmd, "tmux -L ah-test attach-session -t ah:1");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn tmux_binary_from_path_matching_version_prefers_matching_candidate() {
+        let _env_guard = env_lock().lock().expect("env lock");
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("valid system time")
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "ah-cli-tmux-version-test-{}-{}",
+            std::process::id(),
+            unique
+        ));
+        let v35_dir = root.join("v35");
+        let v36_dir = root.join("v36");
+        std::fs::create_dir_all(&v35_dir).expect("create v35 directory");
+        std::fs::create_dir_all(&v36_dir).expect("create v36 directory");
+
+        let v35_tmux = write_fake_tmux_with_version(&v35_dir, "3.5a");
+        let v36_tmux = write_fake_tmux_with_version(&v36_dir, "3.6a");
+        let existing_path = std::env::var("PATH").unwrap_or_default();
+        let path_guard = EnvVarGuard::set(
+            "PATH",
+            &format!(
+                "{}:{}:{}",
+                v35_dir.display(),
+                v36_dir.display(),
+                existing_path
+            ),
+        );
+
+        let matched = TuiArgs::tmux_binary_from_path_matching_version("3.6a")
+            .expect("expected 3.6a tmux candidate");
+        assert_eq!(matched, v36_tmux);
+        assert_ne!(matched, v35_tmux);
+        assert!(TuiArgs::tmux_binary_from_path_matching_version("9.9").is_none());
+
+        drop(path_guard);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn terminal_attach_error_detects_dev_tty_failure() {
+        assert!(TuiArgs::is_tmux_terminal_attach_error(
+            "open terminal failed: can't use /dev/tty"
+        ));
+        assert!(TuiArgs::is_tmux_terminal_attach_error(
+            "missing or unsuitable terminal: xterm-ghostty"
+        ));
+        assert!(!TuiArgs::is_tmux_terminal_attach_error(
+            "some unrelated attach failure"
+        ));
+    }
+
+    #[test]
+    fn terminal_capability_error_detects_terminfo_failures() {
+        assert!(TuiArgs::is_tmux_terminal_capability_error(
+            "open terminal failed: terminal does not support clear"
+        ));
+        assert!(TuiArgs::is_tmux_terminal_capability_error(
+            "missing or unsuitable terminal: xterm-ghostty"
+        ));
+        assert!(!TuiArgs::is_tmux_terminal_capability_error(
+            "open terminal failed: can't use /dev/tty"
+        ));
+    }
+
+    #[test]
+    fn terminal_tty_error_detects_tty_control_failures() {
+        assert!(TuiArgs::is_tmux_tty_attach_error(
+            "open terminal failed: can't use /dev/tty"
+        ));
+        assert!(TuiArgs::is_tmux_tty_attach_error(
+            "open terminal failed: not a terminal"
+        ));
+        assert!(!TuiArgs::is_tmux_tty_attach_error(
+            "missing or unsuitable terminal: xterm-ghostty"
+        ));
+    }
+
+    #[test]
+    fn terminal_attach_unavailable_error_detects_eio() {
+        use anyhow::Context as _;
+
+        let eio_error = anyhow::Error::from(std::io::Error::from_raw_os_error(libc::EIO));
+        assert!(TuiArgs::is_terminal_attach_unavailable_error(&eio_error));
+
+        let wrapped_eio_error =
+            Err::<(), std::io::Error>(std::io::Error::from_raw_os_error(libc::EIO))
+                .context("Failed to attach to tmux session")
+                .expect_err("context-wrapped error");
+        assert!(TuiArgs::is_terminal_attach_unavailable_error(
+            &wrapped_eio_error
+        ));
+
+        let permission_denied_error = anyhow::Error::from(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "denied",
+        ));
+        assert!(TuiArgs::is_terminal_attach_unavailable_error(
+            &permission_denied_error
+        ));
+
+        let unrelated_error = anyhow::Error::from(std::io::Error::from_raw_os_error(libc::EPIPE));
+        assert!(!TuiArgs::is_terminal_attach_unavailable_error(
+            &unrelated_error
+        ));
     }
 
     /// Verifies tmux dashboard shortcut installs both local/global targets and binds F1 fallback logic.

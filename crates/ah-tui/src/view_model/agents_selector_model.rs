@@ -2653,7 +2653,42 @@ impl ViewModel {
             if session.is_empty() {
                 return Ok(());
             }
-            tmux_ok(&["switch-client", "-t", session])
+            let output = Self::tmux_command()
+                .args(["switch-client", "-t", session])
+                .output()
+                .map_err(|err| {
+                    format!(
+                        "Failed to execute tmux switch-client -t {}: {}",
+                        session, err
+                    )
+                })?;
+            if output.status.success() {
+                return Ok(());
+            }
+
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            let stderr_lc = stderr.to_ascii_lowercase();
+            if stderr_lc.contains("no current client") || stderr_lc.contains("no client") {
+                // Detached sessions (headless QA, non-attached automation) have no active tmux
+                // client to switch. This is non-fatal because select-window/select-pane still
+                // operate on the target session and provide the required focus handoff.
+                tracing::debug!(
+                    session = %session,
+                    stderr = %stderr,
+                    "tmux switch-client skipped because no client is attached"
+                );
+                return Ok(());
+            }
+
+            Err(format!(
+                "tmux switch-client -t {} failed: {}",
+                session,
+                if stderr.is_empty() {
+                    "unknown error"
+                } else {
+                    &stderr
+                }
+            ))
         };
 
         let window_zoomed_flag = || -> Result<bool, String> {

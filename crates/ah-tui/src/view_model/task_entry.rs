@@ -629,6 +629,20 @@ impl TaskEntryViewModel {
                 let shift_pressed = key.modifiers.contains(KeyModifiers::SHIFT);
                 self.update_selection_for_motion(shift_pressed, needs_redraw);
 
+                // Regression guard: empty draft textareas can expose many blank lines, which
+                // traps Down navigation inside the textarea and prevents reaching existing tasks.
+                // Treat "all blank" content as navigationally empty so Down can bubble.
+                let is_effectively_empty = self
+                    .description
+                    .lines()
+                    .iter()
+                    .all(|line| line.trim().is_empty());
+                if is_effectively_empty && !shift_pressed {
+                    return KeyboardOperationResult::Bubble {
+                        operation: KeyboardOperation::MoveToNextLine,
+                    };
+                }
+
                 self.description.move_cursor(CursorMove::Down);
                 let new_cursor = self.description.cursor();
                 if new_cursor.0 > old_cursor.0 {
