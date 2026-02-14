@@ -1306,6 +1306,80 @@ fn live_recording_scroll_keys_still_claimed() {
     );
 }
 
+/// Regression test: when the user sends interactive input to the agent PTY while scrolled up,
+/// the viewer should snap back to the live cursor/command line (bottom).
+#[test]
+fn live_recording_agent_input_refocuses_to_bottom() {
+    let (mut log, log_path) = common::create_test_log("live_recording_agent_input_refocuses");
+    use std::io::Write;
+
+    let mut vm = create_test_view_model(80, 24, 10_000);
+
+    // Ensure we have enough content to scroll away from the bottom.
+    let lines: Vec<String> = (0..200).map(|i| format!("Line {}", i)).collect();
+    let line_refs: Vec<&str> = lines.iter().map(|s| s.as_str()).collect();
+    feed_lines(&mut vm, &line_refs);
+
+    let viewport = vm.display_rows() as usize;
+    let bottom_before = vm.total_rows().saturating_sub(viewport);
+    writeln!(
+        log,
+        "total_rows={}, viewport={}, bottom_before={}",
+        vm.total_rows(),
+        viewport,
+        bottom_before
+    )
+    .unwrap();
+
+    // Scroll up to detach.
+    vm.scroll_up(10);
+    writeln!(
+        log,
+        "after scroll_up: auto_follow={}, scroll_offset={}",
+        vm.auto_follow,
+        vm.scroll_offset.as_usize()
+    )
+    .unwrap();
+
+    assert!(
+        !vm.auto_follow,
+        "expected auto_follow=false after scroll_up; {}",
+        common::format_log_hint(&log_path, &mut log)
+    );
+    assert!(
+        vm.scroll_offset.as_usize() < bottom_before,
+        "expected scroll_offset < bottom_before after scroll_up; {}",
+        common::format_log_hint(&log_path, &mut log)
+    );
+
+    // User sends input to the agent (key forwarded to PTY in record.rs): we should refocus.
+    vm.refocus_on_agent_input();
+
+    let bottom_after = vm.total_rows().saturating_sub(viewport);
+    writeln!(
+        log,
+        "after refocus: auto_follow={}, scroll_offset={}, bottom_after={}",
+        vm.auto_follow,
+        vm.scroll_offset.as_usize(),
+        bottom_after
+    )
+    .unwrap();
+
+    assert!(
+        vm.auto_follow,
+        "expected auto_follow=true after refocus; {}",
+        common::format_log_hint(&log_path, &mut log)
+    );
+    assert_eq!(
+        vm.scroll_offset.as_usize(),
+        bottom_after,
+        "expected scroll_offset at bottom after refocus; {}",
+        common::format_log_hint(&log_path, &mut log)
+    );
+
+    writeln!(log, "PASS").unwrap();
+}
+
 /// In SessionReview mode, Up/Down/Tab should be claimed (no agent PTY to forward to).
 #[test]
 fn session_review_arrow_keys_are_claimed() {
