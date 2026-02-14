@@ -162,6 +162,6 @@ Harbor row from the same run setup**, not deltas vs `bench-tui`.
 ## Current Status
 
 As of 2026-02-14, this branch has locked micro baselines in `docs/TUI-Profiling-Results.md`
-(latest: git:`34c2afc3b`).
+(latest: git:`ad7b271b8`).
 Initial process-level macro baselines (CPU/RSS) have been recorded above; the keypress->visible
 and idle-resume latency tables are still pending.
