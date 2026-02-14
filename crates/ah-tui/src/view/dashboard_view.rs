@@ -674,15 +674,17 @@ fn render_tasks_grid(
 }
 
 /// Truncate `text` so its **display width** (not char count) fits within
-/// `max_width` terminal columns.  Wide characters (emoji, CJK) occupy 2
-/// columns each, so a naïve `chars().count()` check would undercount and
-/// allow content to overflow the intended cell width.
+/// `max_width` terminal columns.
 ///
-/// Returns `Cow::Borrowed` when the text already fits (zero allocation),
-/// or `Cow::Owned` when truncation is needed.
+/// Wide characters (emoji, CJK) occupy 2 columns each, so a naïve
+/// `chars().count()` check would undercount and allow content to overflow the
+/// intended cell width.
 ///
-/// When truncation is needed the last visible position is replaced with `…`
+/// When truncation is needed, the last visible position is replaced with `…`
 /// (1 column wide).
+///
+/// This routine is intended to be used with a re-used scratch buffer to avoid
+/// per-frame allocations in hot rendering paths.
 fn truncate_to_width_in_place(text: &mut String, max_width: usize) {
     use unicode_width::UnicodeWidthChar;
 
@@ -1622,28 +1624,24 @@ fn render_arena_side(
     if inner.height >= 3 {
         let output_start_y = inner.y.saturating_add(2);
         let max_output_lines = (inner.height.saturating_sub(2)) as usize;
-        // Take the most recent lines, preserving chronological order.
-        let output_lines: Vec<&str> = side
-            .recent_output
-            .iter()
-            .rev()
-            .take(max_output_lines)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .map(|s| s.as_str())
-            .collect();
-        for (idx, line) in output_lines.into_iter().enumerate() {
-            frame.render_widget(
-                Paragraph::new(truncate_to_width(line, inner.width as usize))
-                    .style(Style::default().fg(theme.muted)),
-                Rect {
-                    x: inner.x,
-                    y: output_start_y + idx as u16,
-                    width: inner.width,
-                    height: 1,
-                },
-            );
+        let style = Style::default().fg(theme.muted);
+
+        // Draw the most recent lines in chronological order without allocating:
+        // avoid building a temporary `Vec<&str>` and avoid allocating truncation results.
+        let start = side.recent_output.len().saturating_sub(max_output_lines);
+        for (idx, line) in side.recent_output[start..].iter().enumerate() {
+            let row_area = Rect {
+                x: inner.x,
+                y: output_start_y.saturating_add(idx as u16),
+                width: inner.width,
+                height: 1,
+            };
+
+            let scratch = cache.scratch_line_mut();
+            scratch.clear();
+            scratch.push_str(line);
+            truncate_to_width_in_place(scratch, row_area.width as usize);
+            draw_text_line(frame, row_area, scratch.as_str(), style);
         }
     }
 
