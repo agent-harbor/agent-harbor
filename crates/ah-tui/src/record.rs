@@ -83,6 +83,59 @@ fn compute_display_area_for_pty(outer_cols: u16, outer_rows: u16, gutter_width: 
     (cols, rows)
 }
 
+/// Gate redraws for the live session viewer.
+///
+/// In `ah agent record` we include a periodic tick (for UI responsiveness and potential
+/// animations), but we must not redraw unconditionally on every tick. That creates a
+/// steady idle CPU burn even when the recorded process is completely idle.
+#[derive(Debug, Default)]
+struct ViewerRedrawGate {
+    needs_redraw: bool,
+}
+
+impl ViewerRedrawGate {
+    /// Start "dirty" so the viewer renders at least once after initialization.
+    fn new() -> Self {
+        Self { needs_redraw: true }
+    }
+
+    fn mark_dirty(&mut self) {
+        self.needs_redraw = true;
+    }
+
+    fn take_should_redraw(&mut self) -> bool {
+        std::mem::replace(&mut self.needs_redraw, false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ViewerRedrawGate;
+
+    #[test]
+    fn viewer_redraw_gate_only_redraws_when_dirty() {
+        let mut gate = ViewerRedrawGate::new();
+        assert!(
+            gate.take_should_redraw(),
+            "new gate should request an initial draw"
+        );
+        assert!(
+            !gate.take_should_redraw(),
+            "second take without mark_dirty should not redraw"
+        );
+
+        gate.mark_dirty();
+        assert!(
+            gate.take_should_redraw(),
+            "mark_dirty should trigger redraw"
+        );
+        assert!(
+            !gate.take_should_redraw(),
+            "take should clear dirty flag after a redraw"
+        );
+    }
+}
+
 /// Record an agent session with PTY capture
 #[derive(Parser, Debug, Clone)]
 pub struct RecordArgs {
@@ -997,8 +1050,10 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
     // Main event loop - process events sequentially through unified pipeline
     let mut exited = false;
     let mut exit_confirmation_armed = false;
+    let mut redraw_gate = ViewerRedrawGate::new();
 
-    // Main event loop - handle PTY events, IPC events, user input, and always re-render
+    // Main event loop - handle PTY events, IPC events, and user input.
+    // Redraw is gated by `redraw_gate` to avoid idle CPU burn from tick-only wakeups.
     loop {
         trace!("Main loop tick start");
 
@@ -1030,6 +1085,9 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
 
                 // Only process input events if we have a viewer
                 if let Some((view_model, viewer_config, terminal, _view_cache)) = &mut viewer_setup {
+                    // Any input event can affect viewer chrome (cursor, overlays, scroll state),
+                    // even when the key is forwarded to the agent PTY.
+                    redraw_gate.mark_dirty();
                     match event {
                         Event::Key(key) => {
                             // Debug logging for key events
@@ -1262,6 +1320,9 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                     if let Err(e) = pty_control.resize(cols, rows) {
                         warn!(error = %e, cols, rows, "Failed to apply follower-driven resize");
                     }
+                    if viewer_setup.is_some() {
+                        redraw_gate.mark_dirty();
+                    }
                 }
             }
             // Process PTY events directly from the session
@@ -1320,6 +1381,10 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                         tracing::error!(error = %err, "PTY error");
                     }
                     Some(pty_event) => {
+                        // PTY output/resize events update the viewer's TerminalState; schedule a redraw.
+                        if viewer_setup.is_some() {
+                            redraw_gate.mark_dirty();
+                        }
                         // Process PTY event through the pipeline: AHR writer -> TerminalState
                         if let Err(e) = session.process_pty_event(pty_event.clone()) {
                             error!(error = %e, "Failed to process PTY event");
@@ -1432,6 +1497,10 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                         debug!("Processing snapshot notification: id={}, label={}", snapshot_id, label);
                         info!(snapshot_id, label = %label, "Processing snapshot notification");
 
+                        if viewer_setup.is_some() {
+                            redraw_gate.mark_dirty();
+                        }
+
                         // Process snapshot through the pipeline: AHR writer -> TerminalState -> viewer
                         if let Err(e) = session.process_snapshot_event(snapshot_id, Some(&label), ts_ns) {
                             error!(error = %e, "Failed to process snapshot event");
@@ -1480,22 +1549,24 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
             }
         }
 
-        // Always re-render viewer after handling any event
-        if let Some((view_model, viewer_config, terminal, view_cache)) = &mut viewer_setup {
-            update_row_metadata_with_autofollow(view_model, viewer_config);
-            let recorded_dims = view_model.recording_dims();
-            if let Err(e) = terminal.draw(|f| {
-                render_view_frame(
-                    f,
-                    view_model,
-                    view_cache,
-                    viewer_config,
-                    exit_confirmation_armed,
-                    recorded_dims,
-                    &theme,
-                );
-            }) {
-                error!("Failed to render viewer: {}", e);
+        // Only redraw when something actually changed (or at least one initial frame is pending).
+        if redraw_gate.take_should_redraw() {
+            if let Some((view_model, viewer_config, terminal, view_cache)) = &mut viewer_setup {
+                update_row_metadata_with_autofollow(view_model, viewer_config);
+                let recorded_dims = view_model.recording_dims();
+                if let Err(e) = terminal.draw(|f| {
+                    render_view_frame(
+                        f,
+                        view_model,
+                        view_cache,
+                        viewer_config,
+                        exit_confirmation_armed,
+                        recorded_dims,
+                        &theme,
+                    );
+                }) {
+                    error!("Failed to render viewer: {}", e);
+                }
             }
         }
     }
