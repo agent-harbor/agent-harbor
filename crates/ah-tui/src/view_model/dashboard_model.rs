@@ -1334,6 +1334,12 @@ impl ViewModel {
                     .notifications(options.notifications)
                     .labels(options.labels.clone())
                     .fleet(options.fleet.clone());
+
+                // In non-interactive arena mode, run the recorder headless so output persists
+                // as scrollable pane content after the agent exits (see `record.rs` dump logic).
+                if is_non_interactive_arena {
+                    builder = builder.headless(true);
+                }
             }
 
             builder = builder.task_id(card.id.clone()); // Use the draft card's stable ID

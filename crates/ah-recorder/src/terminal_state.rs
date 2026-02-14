@@ -736,6 +736,15 @@ impl TerminalState {
         &mut self.parser
     }
 
+    /// Number of lines in the virtual frame scrollback buffer.
+    ///
+    /// Non-zero only for cursor-addressed TUI apps (Codex, Claude Code) that
+    /// trigger frame boundary detection. Line-oriented agents produce zero
+    /// because their output never contains TUI frame boundaries.
+    pub fn frame_scrollback_line_count(&self) -> usize {
+        self.frame_scrollback_plain.len()
+    }
+
     /// Get the total number of output lines currently held in memory.
     ///
     /// This includes lines in the virtual frame scrollback (for cursor-addressed TUI apps),

@@ -20,8 +20,8 @@ use crate::viewer::{
 };
 use ah_core::task_manager_wire::TaskManagerMessage;
 use ah_recorder::{
-    AhrWriter, PtyEvent, PtyRecorder, PtyRecorderConfig, RecordingSession, TerminalState,
-    WriterConfig,
+    AhrWriter, InMemoryLineIndex, PtyEvent, PtyRecorder, PtyRecorderConfig, RecordingSession,
+    TerminalState, WriterConfig,
 };
 use ah_rest_api_contract::types::SessionEvent;
 use anyhow::{Context, Result};
@@ -80,6 +80,24 @@ fn compute_display_area_for_pty(outer_cols: u16, outer_rows: u16, gutter_width: 
     let cols = outer_cols.saturating_sub(4).saturating_sub(gutter_width).max(1);
     let rows = outer_rows.saturating_sub(1).max(1);
     (cols, rows)
+}
+
+const HEADLESS_DEAD_PANE_DUMP_MAX_LINES: usize = 10_000;
+
+fn dump_frame_scrollback_for_dead_pane<W: std::io::Write>(
+    terminal_state: &TerminalState,
+    out: &mut W,
+) -> std::io::Result<usize> {
+    if terminal_state.frame_scrollback_line_count() == 0 {
+        return Ok(0);
+    }
+
+    let total = terminal_state.total_output_lines_in_memory();
+    let start = total.saturating_sub(HEADLESS_DEAD_PANE_DUMP_MAX_LINES);
+    for i in start..total {
+        writeln!(out, "{}", terminal_state.line_content(InMemoryLineIndex(i)))?;
+    }
+    Ok(total - start)
 }
 
 /// Record an agent session with PTY capture
@@ -629,10 +647,20 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
         display_cols, display_rows, outer_cols, outer_rows
     );
 
-    // Create PTY recorder configuration (PTY uses display area dimensions)
+    // In headless mode the agent's native TUI renders directly in the tmux pane,
+    // so the PTY and virtual terminal should match the full pane dimensions.
+    // In non-headless mode the session viewer wraps the output, so we subtract
+    // space for gutter and status bar (display_cols/display_rows).
+    let (pty_cols, pty_rows) = if args.headless {
+        (outer_cols, outer_rows)
+    } else {
+        (display_cols, display_rows)
+    };
+
+    // Create PTY recorder configuration
     let mut pty_config = PtyRecorderConfig {
-        cols: display_cols,
-        rows: display_rows,
+        cols: pty_cols,
+        rows: pty_rows,
         env_vars,
         ..Default::default()
     };
@@ -655,10 +683,11 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
 
     info!(
         path = ?out_file,
-        pty_cols = display_cols,
-        pty_rows = display_rows,
+        pty_cols,
+        pty_rows,
         terminal_cols = outer_cols,
         terminal_rows = outer_rows,
+        headless = args.headless,
         "Output configuration"
     );
 
@@ -820,15 +849,13 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
         }
     }
 
-    // Create recording terminal state for accurate snapshot positioning (if not headless)
-    // Use the display area dimensions (display_cols/display_rows account for gutter and UI elements)
-    let recording_terminal_state = if !args.headless {
-        Some(std::rc::Rc::new(std::cell::RefCell::new(
-            TerminalState::new_with_scrollback(display_rows, display_cols, 1_000_000),
-        )))
-    } else {
-        None
-    };
+    // Create recording terminal state for accurate snapshot positioning and frame capture.
+    //
+    // Always created (even in headless mode) so that TUI frame scrollback is captured
+    // and can be dumped to stdout on exit for scrollable dead panes.
+    let recording_terminal_state = std::rc::Rc::new(std::cell::RefCell::new(
+        TerminalState::new_with_scrollback(pty_rows, pty_cols, 1_000_000),
+    ));
     let mut activity_viewer_config: Option<ViewerConfig> = None;
 
     // Extract the PTY writer for direct use
@@ -844,21 +871,23 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
         child_killer,
         rx,
         writer,
-        recording_terminal_state.clone(),
+        Some(recording_terminal_state.clone()),
     );
     debug!("RecordingSession created");
 
     // Set up write_reply callback on TerminalState for DSR responses
-    if let Some(ref rts) = recording_terminal_state {
+    {
         let pty_writer_clone = session.pty_writer.clone();
-        rts.borrow_mut().set_write_reply(std::sync::Arc::new(move |bytes: &[u8]| {
-            if let Ok(mut writer_opt) = pty_writer_clone.lock() {
-                if let Some(ref mut writer) = *writer_opt {
-                    let _ = writer.write_all(bytes);
-                    let _ = writer.flush();
+        recording_terminal_state.borrow_mut().set_write_reply(std::sync::Arc::new(
+            move |bytes: &[u8]| {
+                if let Ok(mut writer_opt) = pty_writer_clone.lock() {
+                    if let Some(ref mut writer) = *writer_opt {
+                        let _ = writer.write_all(bytes);
+                        let _ = writer.flush();
+                    }
                 }
-            }
-        }));
+            },
+        ));
     }
 
     // Create local task manager only when a viewer will be rendered. Headless recordings
@@ -888,7 +917,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
         activity_viewer_config = Some(viewer_config.clone());
 
         let view_model = build_session_viewer_view_model(
-            recording_terminal_state.clone().unwrap(),
+            recording_terminal_state.clone(),
             &viewer_config,
             Some(autocomplete_dependencies.clone()),
             &theme,
@@ -1560,17 +1589,40 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
         // the empty primary screen that LeaveAlternateScreen would restore.
         terminal::preserve_alternate_screen_on_cleanup();
         terminal::cleanup_terminal();
+    } else {
+        // In headless mode, the agent's native TUI rendered directly in the tmux
+        // pane. When the agent exits it sends LeaveAlternateScreen, restoring the
+        // (empty) primary screen. Dump captured TUI frames to stdout so the dead
+        // pane's primary screen fills with scrollable content.
+        //
+        // Only dump when frame_scrollback_line_count > 0: line-oriented agents
+        // never trigger frame boundaries, so their output is already in tmux's
+        // native scrollback and doesn't need re-dumping.
+        let ts = recording_terminal_state.borrow();
+        let fs_count = ts.frame_scrollback_line_count();
+        if fs_count > 0 {
+            let stdout = std::io::stdout();
+            let mut out = std::io::BufWriter::new(stdout.lock());
+            match dump_frame_scrollback_for_dead_pane(&ts, &mut out) {
+                Ok(dumped_lines) => {
+                    info!(
+                        frame_scrollback_lines = fs_count,
+                        dumped_lines,
+                        total_lines = ts.total_output_lines_in_memory(),
+                        max_dump_lines = HEADLESS_DEAD_PANE_DUMP_MAX_LINES,
+                        "Dumped frame scrollback to stdout for scrollable dead pane"
+                    );
+                }
+                Err(err) => {
+                    warn!(error = %err, "Failed to dump frame scrollback to stdout");
+                }
+            }
+        }
     }
 
     // Optional Agent Activity UI playback after recording completes
     if args.agent_activity_ui && !args.headless {
-        let terminal_state = recording_terminal_state.unwrap_or_else(|| {
-            std::rc::Rc::new(std::cell::RefCell::new(TerminalState::new_with_scrollback(
-                display_rows,
-                display_cols,
-                1_000_000,
-            )))
-        });
+        let terminal_state = recording_terminal_state.clone();
         let viewer_config = activity_viewer_config.unwrap_or(ViewerConfig {
             terminal_cols: outer_cols,
             terminal_rows: outer_rows,
@@ -1803,6 +1855,120 @@ mod display_area_tests {
         let (cols, rows) = compute_display_area_for_pty(120, 40, 2);
         let _ = writeln!(log.file, "cols={cols}, rows={rows}");
         assert_eq!((cols, rows), (114, 39));
+    }
+}
+
+#[cfg(test)]
+mod headless_dead_pane_dump_tests {
+    use super::dump_frame_scrollback_for_dead_pane;
+    use ah_recorder::TerminalState;
+    use std::io::Write;
+    use std::time::SystemTime;
+
+    struct TestLog {
+        file: std::fs::File,
+        path: std::path::PathBuf,
+    }
+
+    impl TestLog {
+        fn new(test_name: &str) -> Self {
+            let mut dir = std::env::temp_dir();
+            dir.push("ah_tui_logs");
+            std::fs::create_dir_all(&dir).expect("create log directory");
+
+            let timestamp =
+                SystemTime::now().duration_since(std::time::UNIX_EPOCH).expect("valid time");
+            let file_name = format!(
+                "{}_{}_{}.log",
+                test_name,
+                std::process::id(),
+                timestamp.as_nanos()
+            );
+            dir.push(file_name);
+            let file = std::fs::File::create(&dir).expect("create log file");
+            Self { file, path: dir }
+        }
+    }
+
+    impl Drop for TestLog {
+        fn drop(&mut self) {
+            let _ = self.file.flush();
+            if std::thread::panicking() {
+                let size = std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "test log: {} ({} bytes)",
+                    self.path.display(),
+                    size
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn dump_is_noop_without_frame_scrollback() {
+        let mut log = TestLog::new("dump_is_noop_without_frame_scrollback");
+
+        let mut state = TerminalState::new_with_scrollback(5, 40, 10);
+        state.process_data(b"hello\nworld\n");
+
+        let mut buf = Vec::<u8>::new();
+        let dumped = dump_frame_scrollback_for_dead_pane(&state, &mut buf).expect("dump ok");
+
+        let _ = writeln!(
+            log.file,
+            "frame_scrollback_lines={}",
+            state.frame_scrollback_line_count()
+        );
+        let _ = writeln!(log.file, "dumped_lines={dumped}");
+        let _ = writeln!(log.file, "dump_bytes={}", buf.len());
+
+        assert_eq!(dumped, 0, "expected no dump when frame scrollback is empty");
+        assert!(
+            buf.is_empty(),
+            "buffer should remain empty when no dump occurs"
+        );
+    }
+
+    #[test]
+    fn dump_writes_when_frame_scrollback_present() {
+        let mut log = TestLog::new("dump_writes_when_frame_scrollback_present");
+
+        let mut state = TerminalState::new_with_scrollback(5, 40, 0);
+
+        // Draw initial frame content via cursor-addressed writes.
+        state.process_data(b"\x1b[1;1HFirst frame line 1");
+        state.process_data(b"\x1b[2;1HFirst frame line 2");
+        state.process_data(b"\x1b[3;1HFirst frame line 3");
+
+        // Trigger a frame boundary (ESC[H) to capture the existing screen into
+        // the virtual frame scrollback before overwriting it.
+        state.process_data(b"\x1b[HSecond frame line 1");
+        state.process_data(b"\x1b[2;1HSecond frame line 2");
+        state.process_data(b"\x1b[3;1HSecond frame line 3");
+
+        let fs = state.frame_scrollback_line_count();
+        let _ = writeln!(log.file, "frame_scrollback_lines={fs}");
+        assert!(fs > 0, "expected frame scrollback to be populated");
+
+        let mut buf = Vec::<u8>::new();
+        let dumped = dump_frame_scrollback_for_dead_pane(&state, &mut buf).expect("dump ok");
+        let text = String::from_utf8_lossy(&buf);
+
+        let _ = writeln!(log.file, "dumped_lines={dumped}");
+        let _ = writeln!(log.file, "dump_bytes={}", buf.len());
+        let preview: String = text.chars().take(500).collect();
+        let _ = writeln!(log.file, "dump_preview={preview}");
+
+        assert!(dumped > 0, "expected some lines to be dumped");
+        assert!(
+            text.contains("First frame line 1"),
+            "dump should include first frame content"
+        );
+        assert!(
+            text.contains("Second frame line 1"),
+            "dump should include second frame content"
+        );
     }
 }
 
