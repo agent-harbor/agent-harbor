@@ -100,6 +100,57 @@ const EXTERNAL_TEST_PREFIX: &str = "ext::";
 ///
 /// A Trial configured with the test name and a stub execution function.
 fn create_trial(test: ExternalTestDefinition, cwd_override: Option<PathBuf>) -> Trial {
+    fn current_platform_tag() -> &'static str {
+        if cfg!(target_os = "linux") {
+            "linux"
+        } else if cfg!(target_os = "macos") {
+            "macos"
+        } else if cfg!(target_os = "windows") {
+            "windows"
+        } else {
+            "unknown"
+        }
+    }
+
+    fn agentfs_daemon_socket_exists() -> bool {
+        use std::path::Path;
+
+        // Keep this logic aligned with:
+        // crates/ah-fs-snapshots-daemon/src/client.rs:get_default_socket_path
+        if let Ok(socket_path) = std::env::var("AH_FS_SNAPSHOTS_DAEMON_SOCKET") {
+            return Path::new(&socket_path).exists();
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            if let Ok(home) = std::env::var("HOME") {
+                let candidate = PathBuf::from(home)
+                    .join("Library")
+                    .join("Caches")
+                    .join("agent-harbor")
+                    .join("run")
+                    .join("agentfsd")
+                    .join("ah-fs-snapshots-daemon");
+                if candidate.exists() {
+                    return true;
+                }
+            }
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            if let Ok(runtime_dir) = std::env::var("XDG_RUNTIME_DIR") {
+                let candidate =
+                    PathBuf::from(runtime_dir).join("agentfsd").join("ah-fs-snapshots-daemon");
+                if candidate.exists() {
+                    return true;
+                }
+            }
+        }
+
+        Path::new("/tmp/agent-harbor/ah-fs-snapshots-daemon").exists()
+    }
+
     // Use ext:: prefix for consistent naming and filtering
     let test_name = format!("{}{}", EXTERNAL_TEST_PREFIX, test.id);
 
@@ -107,7 +158,40 @@ fn create_trial(test: ExternalTestDefinition, cwd_override: Option<PathBuf>) -> 
     let test_clone = test;
     let test_name_for_closure = test_name.clone();
 
-    Trial::test(test_name, move || {
+    // Mark tests as ignored when the current platform does not match the
+    // YAML-defined platform constraint.
+    let mut ignore_reason: Option<String> = None;
+    if let Some(ref platform) = test_clone.platform {
+        let normalized = platform.trim().to_ascii_lowercase();
+        if !normalized.is_empty() && normalized != current_platform_tag() {
+            ignore_reason = Some(format!(
+                "platform mismatch (required={}, current={})",
+                normalized,
+                current_platform_tag()
+            ));
+        }
+    }
+
+    // Mark tests as ignored when required runtime infrastructure is not present.
+    if ignore_reason.is_none() {
+        for req in &test_clone.requires {
+            match req.trim().to_ascii_lowercase().as_str() {
+                "agentfs-daemon" => {
+                    if !agentfs_daemon_socket_exists() {
+                        ignore_reason = Some("missing agentfs-daemon".to_string());
+                        break;
+                    }
+                }
+                _ => {
+                    // Unknown requirements are treated as satisfied for now.
+                    // This keeps the harness backwards-compatible while we
+                    // incrementally add checks for known requirements.
+                }
+            }
+        }
+    }
+
+    let mut trial = Trial::test(test_name, move || {
         // Check if this test should be skipped in CI.
         //
         // When `skip_in_ci` is set and the CI environment variable is present,
@@ -159,6 +243,13 @@ fn create_trial(test: ExternalTestDefinition, cwd_override: Option<PathBuf>) -> 
         }
         // _locks dropped here, releasing all concurrency locks
     })
+    .with_ignored_flag(ignore_reason.is_some());
+
+    if let Some(reason) = ignore_reason {
+        trial = trial.with_kind(format!("ignored: {}", reason));
+    }
+
+    trial
 }
 
 /// Find the workspace root by walking up from a directory looking for Cargo.toml with [workspace].

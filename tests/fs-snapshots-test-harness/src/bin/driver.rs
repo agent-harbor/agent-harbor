@@ -203,6 +203,15 @@ fn run_agentfs_fuse_matrix() -> Result<()> {
             anyhow::bail!("Failed to create AgentFS FUSE harness: {:#}", err);
         }
     };
+
+    if !harness.daemon_socket_exists() {
+        info!(
+            socket = %harness.socket_path().display(),
+            "AgentFS FUSE daemon socket not found; treating provider-matrix as unsupported"
+        );
+        return Ok(());
+    }
+
     let specs = agentfs::parse_backstore_matrix();
     if specs.is_empty() {
         info!("No AgentFS backstores configured; skipping FUSE matrix");
