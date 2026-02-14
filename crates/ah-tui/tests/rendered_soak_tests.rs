@@ -1546,6 +1546,7 @@ proptest! {
                 },
                 recent_output: vec![],
                 arena_originated: false,
+                battle_complete: false,
                 arena: ah_tui::view_model::task_execution::ArenaTaskViewModel::maybe_from_agents(
                     &agents,
                     TaskState::Running,
