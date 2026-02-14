@@ -87,28 +87,14 @@ fn render_header(
 
     // Create padded content area within the header
     let content_area = if area.width >= 6 && area.height >= 4 {
-        // Add padding: 1 line top/bottom, 2 columns left/right
-        let vertical_chunks = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([
-                Constraint::Length(1), // Top padding
-                Constraint::Min(1),    // Content area
-                Constraint::Length(1), // Bottom padding
-            ])
-            .split(area);
-
-        let middle_area = vertical_chunks[1];
-
-        let horizontal_chunks = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([
-                Constraint::Length(2), // Left padding
-                Constraint::Min(1),    // Content area
-                Constraint::Length(2), // Right padding
-            ])
-            .split(middle_area);
-
-        horizontal_chunks[1]
+        // Add padding: 1 line top/bottom, 2 columns left/right.
+        // Avoid `Layout::split` here to prevent per-frame Vec allocations.
+        Rect {
+            x: area.x.saturating_add(2),
+            y: area.y.saturating_add(1),
+            width: area.width.saturating_sub(4),
+            height: area.height.saturating_sub(2),
+        }
     } else {
         // If area is too small, use the full area (no padding)
         area
@@ -205,40 +191,23 @@ pub fn render(
         )
     };
 
-    let main_layout = if size.height >= 3 {
-        Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([
-                Constraint::Length(header_height),
-                Constraint::Length(tasks_height),
-                Constraint::Length(footer_height),
-                Constraint::Length(padding_height),
-            ])
-            .split(size)
-    } else {
-        // Fallback for extremely small terminals
-        Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([
-                Constraint::Min(1),
-                Constraint::Length(0),
-                Constraint::Length(0),
-                Constraint::Length(0),
-            ])
-            .split(size)
+    // Avoid `Layout::split` (Vec allocations) in the hot render path.
+    let header_area = Rect {
+        x: size.x,
+        y: size.y,
+        width: size.width,
+        height: header_height.min(size.height),
+    };
+    let tasks_area = Rect {
+        x: size.x,
+        y: size.y.saturating_add(header_height),
+        width: size.width,
+        height: tasks_height.min(size.height.saturating_sub(header_height)),
     };
 
     // Render header
-    render_header(
-        frame,
-        main_layout[0],
-        &theme,
-        view_model,
-        cache,
-        hit_registry,
-    );
+    render_header(frame, header_area, &theme, view_model, cache, hit_registry);
     // Render tasks (draft + filter bar + grid of existing tasks).
-    let tasks_area = main_layout[1];
     render_tasks_grid(frame, tasks_area, view_model, cache, hit_registry, theme);
 
     // Render footer (only when no modal is open)
@@ -1894,11 +1863,9 @@ fn render_footer(
 ) {
     let mut footer_area = area;
     if area.width >= 4 {
-        let horizontal_chunks = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([Constraint::Length(2), Constraint::Min(1)])
-            .split(area);
-        footer_area = horizontal_chunks[1];
+        // Avoid `Layout::split` here to prevent per-frame Vec allocations.
+        footer_area.x = footer_area.x.saturating_add(2);
+        footer_area.width = footer_area.width.saturating_sub(2);
     }
 
     let bullet = " • ";

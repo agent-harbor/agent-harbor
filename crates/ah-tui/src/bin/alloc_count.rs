@@ -422,6 +422,7 @@ fn main() {
 
         let mut terminal = Terminal::new(TestBackend::new(w, h)).expect("terminal");
         let mut cache = ViewCache::default();
+        let mut hits = HitTestRegistry::<MouseAction>::new();
 
         for frame in 0..config.num_frames {
             if frame > 0 {
@@ -442,7 +443,6 @@ fn main() {
             }
 
             start_counting();
-            let mut hits = HitTestRegistry::<MouseAction>::new();
             terminal
                 .draw(|f| render(f, &mut vm, &mut cache, &mut hits, &Theme::default()))
                 .expect("render");

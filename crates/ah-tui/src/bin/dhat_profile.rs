@@ -332,6 +332,7 @@ mod profiling {
 
         let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("terminal");
         let mut cache = ViewCache::default();
+        let mut hits = HitTestRegistry::<MouseAction>::new();
 
         eprintln!(
             "DHAT profiling: rendering {num_frames} frames at {width}x{height} with {} cards",
@@ -356,7 +357,6 @@ mod profiling {
                 }
             }
 
-            let mut hits = HitTestRegistry::<MouseAction>::new();
             terminal
                 .draw(|f| render(f, &mut vm, &mut cache, &mut hits, &theme))
                 .expect("render");
