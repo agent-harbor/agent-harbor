@@ -8,7 +8,7 @@ paths:
 - Winget (fallback when you cannot use Spack/Pixi)
 - DIY GitHub-release toolchain (project-local Rust/Node)
 
-Shared version pins live in `scripts/toolchain-versions.env`.
+Shared version pins live in `scripts/env/toolchain-versions.env`.
 This file is consumed by DIY and winget scripts directly, and Pixi pins are mirrored to the
 `PIXI_*` values in the same file.
 
@@ -43,7 +43,7 @@ Approve this repo:
 ah-env allow /c/Users/<you>/blocksense/agent-harbor
 ```
 
-After approval, entering that directory auto-sources `scripts/env.sh`.
+After approval, entering that directory auto-sources `scripts/env/env.sh`.
 
 Commands:
 
@@ -378,13 +378,13 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\bootstrap-windows-
 ```
 
 This installs Build Tools, Ninja, Node.js, Rust (via rustup), plus `just` and `cargo-nextest`
-from pinned sources in `scripts/toolchain-versions.env`.
+from pinned sources in `scripts/env/toolchain-versions.env`.
 
 ## 7d) DIY project-local toolchain (GitHub releases)
 
 This option keeps Rust and Node pinned and isolated under the repo while avoiding Spack/Pixi.
 It uses one shared sync component plus shell-specific environment entrypoints.
-Versions come from `scripts/toolchain-versions.env`.
+Versions come from `scripts/env/toolchain-versions.env`.
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\bootstrap-windows-diy.ps1
@@ -413,19 +413,19 @@ Git Bash usage:
 
 ```bash
 # Source into current shell
-source ./scripts/env.sh
+source ./scripts/env/env.sh
 
 # Execute one command with the DIY environment
-./scripts/env.sh cargo build
+./scripts/env/env.sh cargo build
 
 # Force refresh downloads
-./scripts/env.sh --sync cargo --version
+./scripts/env/env.sh --sync cargo --version
 
 # Verify Python runtime
-./scripts/env.sh python --version
+./scripts/env/env.sh python --version
 
 # Run garbage collection (keeps current + recent rollback versions)
-./scripts/env.sh --gc cargo --version
+./scripts/env/env.sh --gc cargo --version
 ```
 
 Notes:
@@ -441,11 +441,13 @@ Notes:
   It mirrors the Nix hook intent with local/system hooks and is used by Windows `just` targets.
 - DIY installs a pinned LLVM/Clang toolchain from upstream releases and prepends it to `PATH`
   (`CC`/`CXX` default to `clang-cl`).
+- Default install root is shared across worktrees:
+  `%LOCALAPPDATA%\agent-harbor\windows-diy`.
 - To use a non-default install root in PowerShell, set `WINDOWS_DIY_INSTALL_ROOT` before sourcing:
   `$env:WINDOWS_DIY_INSTALL_ROOT = 'D:\toolchains\agent-harbor-diy'`.
 - First source auto-installs Rust/Node/Python if missing.
-- After version bumps in `scripts/toolchain-versions.env`, next source auto-installs new versions.
-- Cleanup is usage-aware: `scripts/windows-diy-gc.ps1` keeps pinned versions and recently used
+- After version bumps in `scripts/env/toolchain-versions.env`, next source auto-installs new versions.
+- Cleanup is usage-aware: `scripts/env/windows-diy-gc.ps1` keeps pinned versions and recently used
   rollback candidates (defaults: keep 2 recent, prune versions unused for 14 days).
 - Use uv for project packages/venv:
   `uv venv .venv --python 3.12.10`
