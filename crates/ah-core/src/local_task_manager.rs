@@ -1088,6 +1088,19 @@ fn best_effort_tag_tmux_task_pane(pane_id: &str, task_id: &str, session_id: &str
     best_effort_set_tmux_pane_user_option(pane_id, "@ah_session_id", session_id);
 }
 
+/// Set `remain-on-exit on` on a tmux pane so it survives agent process exit.
+///
+/// This is a belt-and-suspenders complement to the shell wrapper that also sets
+/// `remain-on-exit` from *inside* the pane. Setting it from the task manager
+/// (which always uses the correct tmux socket via [`tmux_command()`]) ensures
+/// the option is applied even when the inner shell has a different `PATH` or
+/// the inner `tmux` invocation fails silently.
+fn best_effort_set_tmux_pane_remain_on_exit(pane_id: &str) {
+    let _ = tmux_command()
+        .args(["set-option", "-p", "-t", pane_id, "remain-on-exit", "on"])
+        .status();
+}
+
 fn best_effort_disable_tmux_window_auto_rename(window_id: &str) {
     let _ = tmux_command()
         .args([
@@ -2662,6 +2675,7 @@ where
                             &base_task_id,
                             &session_id,
                         );
+                        best_effort_set_tmux_pane_remain_on_exit(&first_agent_pane);
 
                         window_id = Some(tasks_window_id);
                         split_source = Some(first_agent_pane);
@@ -2739,6 +2753,7 @@ where
                             let pane_title = format!("ah-task-{}", session_id);
                             best_effort_set_tmux_pane_title(&agent_pane, &pane_title);
                             best_effort_tag_tmux_task_pane(&agent_pane, &base_task_id, &session_id);
+                            best_effort_set_tmux_pane_remain_on_exit(&agent_pane);
                         }
                         window_id = Some(layout_handle.window_id);
                         split_source = Some(agent_pane);
@@ -2795,6 +2810,7 @@ where
                         let pane_title = format!("ah-task-{}", session_id);
                         best_effort_set_tmux_pane_title(&pane_id, &pane_title);
                         best_effort_tag_tmux_task_pane(&pane_id, &base_task_id, &session_id);
+                        best_effort_set_tmux_pane_remain_on_exit(&pane_id);
                         best_effort_set_tmux_window_background(active_window);
                         best_effort_enable_tmux_window_mouse(active_window);
                     }
