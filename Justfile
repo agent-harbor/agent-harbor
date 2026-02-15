@@ -154,11 +154,9 @@ ci-lint:
     # This is intentionally not integrated into the main ci-lint to avoid CI failures
     # on systems without nightly Rust.
 
-# Lint test documentation (requires nightly Rust for rustdoc JSON)
-# This target first builds the test catalog JSON, then lints the documentation.
-# Run this in CI workflows that have nightly Rust available.
+# Lint test documentation for best practices and consistency (CI target).
+# Source-based discovery — no nightly Rust required.
 ci-lint-test-catalog:
-    just build-test-catalog
     just lint-test-catalog
 
 # Build the dev shell cache the same way CI does
@@ -1139,7 +1137,7 @@ test-agentfs-fuse: build-fuse-test-binaries
 #   - Interpose mode (macOS): agentfs-daemon and libagentfs_interpose_shim.dylib built
 #   - FUSE mode: macFUSE installed and agentfs-fuse-host built with --features fuse
 test-agentfs-shared: build-interpose-test-binaries build-fuse-test-binaries
-    cargo nextest run -p agentfs --test shared_fs_tests -- --ignored
+    cargo nextest run -p agentfs --test shared_fs_tests
 
 # Run AgentFS shared tests with FSKit transport (macOS 15.4+ only, requires FSKit extension)
 # FSKit tests don't need build-fuse-test-binaries or build-interpose-test-binaries
@@ -1291,7 +1289,7 @@ wayland-run-stream *args:
 # Usage: just test-mux-gui-all           # Run tests in Xvfb
 #        just test-mux-gui-all --record  # Run tests with video recording
 test-mux-gui-all *args:
-    ./scripts/xvfb-run-test.sh {{args}} cargo test -p ah-mux --features testing --test integration_tests -- --nocapture --test-threads=1 gui::
+    ./scripts/xvfb-run-test.sh {{args}} cargo test -p ah-mux --features testing --test integration_tests -- --include-ignored --nocapture --test-threads=1 gui::
 
 # Run ALL GUI multiplexer tests in LOCAL desktop session (for debugging)
 # This will spawn windows on your current display - useful for observing test behavior
@@ -1299,14 +1297,14 @@ test-mux-gui-all *args:
 # Tests are in the `gui` module and selected via regex filter
 # WARNING: Test windows will be visible and may interfere with other desktop activities
 test-mux-gui-all-local:
-    cargo test -p ah-mux --features testing --test integration_tests -- --nocapture --test-threads=1 gui::
+    cargo test -p ah-mux --features testing --test integration_tests -- --include-ignored --nocapture --test-threads=1 gui::
 
 # Run ALL terminal multiplexer tests (PTY-based, no display needed)
 # Tests tmux, GNU Screen, and Zellij sequentially without any X11/Wayland
 # These are pure PTY-based multiplexers that work in headless environments
 # Tests are in the `pty` module and selected via regex filter
 test-mux-pty-all:
-    env DISPLAY= cargo test -p ah-mux --features testing --test integration_tests -- --nocapture --test-threads=1 pty::
+    env DISPLAY= cargo test -p ah-mux --features testing --test integration_tests -- --include-ignored --nocapture --test-threads=1 pty::
 
 # Run ALL Wayland multiplexer tests in a SINGLE headless Wayland session
 # Currently only WezTerm supports Wayland (Kitty and Tilix are X11-only)
@@ -1317,20 +1315,20 @@ test-mux-pty-all:
 #        just test-mux-wayland-all --compositor sway    # Force Sway compositor
 #        just test-mux-wayland-all --compositor cage    # Force Cage compositor
 test-mux-wayland-all *args:
-    ./scripts/wayland-run-test.sh {{args}} cargo test -p ah-mux --features testing --test integration_tests -- --nocapture --test-threads=1 gui::test_wezterm
+    ./scripts/wayland-run-test.sh {{args}} cargo test -p ah-mux --features testing --test integration_tests -- --include-ignored --nocapture --test-threads=1 gui::test_wezterm
 
 # Run Wayland tests with a specific compositor (convenience targets)
 # Sway: Has active render loop, best for recording (uses wlr-screencopy)
 # Weston: Lightweight, good for basic tests, no wlr-screencopy support
 # Cage: Kiosk mode, has damage-based rendering issues in headless mode
 test-mux-wayland-sway *args:
-    ./scripts/wayland-run-test.sh --compositor sway {{args}} cargo test -p ah-mux --features testing --test integration_tests -- --nocapture --test-threads=1 gui::test_wezterm
+    ./scripts/wayland-run-test.sh --compositor sway {{args}} cargo test -p ah-mux --features testing --test integration_tests -- --include-ignored --nocapture --test-threads=1 gui::test_wezterm
 
 test-mux-wayland-weston *args:
-    ./scripts/wayland-run-test.sh --compositor weston {{args}} cargo test -p ah-mux --features testing --test integration_tests -- --nocapture --test-threads=1 gui::test_wezterm
+    ./scripts/wayland-run-test.sh --compositor weston {{args}} cargo test -p ah-mux --features testing --test integration_tests -- --include-ignored --nocapture --test-threads=1 gui::test_wezterm
 
 test-mux-wayland-cage *args:
-    ./scripts/wayland-run-test.sh --compositor cage {{args}} cargo test -p ah-mux --features testing --test integration_tests -- --nocapture --test-threads=1 gui::test_wezterm
+    ./scripts/wayland-run-test.sh --compositor cage {{args}} cargo test -p ah-mux --features testing --test integration_tests -- --include-ignored --nocapture --test-threads=1 gui::test_wezterm
 
 # Run ALL multiplexer tests (GUI in Xvfb + PTY without display)
 # This is the master target that runs the complete multiplexer test suite
@@ -1357,44 +1355,44 @@ test-mux-all *args:
 # The wrapper script handles X11 environment setup automatically
 # This runs both the integration test (gui::) AND the unit tests from kitty::tests::gui module
 test-mux-kitty:
-    ./scripts/xvfb-run-test.sh bash -c 'cargo test -p ah-mux --features testing --test integration_tests gui::test_kitty -- --nocapture && cargo nextest run -p ah-mux --run-ignored=only -E "test(/kitty::tests::gui/)"'
+    ./scripts/xvfb-run-test.sh bash -c 'cargo test -p ah-mux --features testing --test integration_tests -- --include-ignored --nocapture gui::test_kitty && cargo nextest run -p ah-mux --run-ignored=only -E "test(/kitty::tests::gui/)"'
 
 # Run WezTerm comprehensive test inside Xvfb (M2: WezTerm in Xvfb)
 # Tests all WezTerm multiplexer operations in headless X11 environment
 # The wrapper script handles X11 environment setup automatically
 # This runs both the integration test (gui::) AND the unit tests from wezterm::tests::gui module
 test-mux-wezterm:
-    ./scripts/xvfb-run-test.sh bash -c 'cargo test -p ah-mux --features testing --test integration_tests gui::test_wezterm -- --nocapture && cargo nextest run -p ah-mux --run-ignored=only -E "test(/wezterm::tests::gui/)"'
+    ./scripts/xvfb-run-test.sh bash -c 'cargo test -p ah-mux --features testing --test integration_tests -- --include-ignored --nocapture gui::test_wezterm && cargo nextest run -p ah-mux --run-ignored=only -E "test(/wezterm::tests::gui/)"'
 
 # Run Tilix comprehensive test inside Xvfb (M3: Tilix in Xvfb)
 # Tests all Tilix multiplexer operations in headless X11 environment
 # The wrapper script handles X11 environment setup automatically
 test-mux-tilix:
-    ./scripts/xvfb-run-test.sh cargo test -p ah-mux --features testing --test integration_tests gui::test_tilix -- --nocapture
+    ./scripts/xvfb-run-test.sh cargo test -p ah-mux --features testing --test integration_tests -- --include-ignored --nocapture gui::test_tilix
 
 # Run tmux comprehensive test WITHOUT X11/Xvfb (M4: Terminal-only multiplexers)
 # tmux is a PTY-based terminal multiplexer that does NOT need any display server
 # Explicitly unset DISPLAY to prove it works without X11
 test-mux-tmux:
-    env DISPLAY= cargo test -p ah-mux --features testing --test integration_tests pty::test_tmux -- --nocapture
+    env DISPLAY= cargo test -p ah-mux --features testing --test integration_tests -- --include-ignored --nocapture pty::test_tmux
 
 # Run GNU Screen comprehensive test WITHOUT X11/Xvfb (M4: Terminal-only multiplexers)
 # screen is a PTY-based terminal multiplexer that does NOT need any display server
 # Explicitly unset DISPLAY to prove it works without X11
 test-mux-screen:
-    env DISPLAY= cargo test -p ah-mux --features testing --test integration_tests pty::test_screen -- --nocapture
+    env DISPLAY= cargo test -p ah-mux --features testing --test integration_tests -- --include-ignored --nocapture pty::test_screen
 
 # Run Zellij comprehensive test WITHOUT X11/Xvfb (M5: Terminal multiplexers - Zellij)
 # zellij is a PTY-based terminal multiplexer that does NOT need any display server
 # Explicitly unset DISPLAY to prove it works without X11
 test-mux-zellij:
-    env DISPLAY= cargo test -p ah-mux --features testing --test integration_tests pty::test_zellij -- --nocapture
+    env DISPLAY= cargo test -p ah-mux --features testing --test integration_tests -- --include-ignored --nocapture pty::test_zellij
 
 # Run WezTerm comprehensive test inside headless Wayland (M9: WezTerm in Wayland)
 # Tests all WezTerm multiplexer operations in headless Wayland environment
 # The wrapper script handles Wayland environment setup automatically
 test-mux-wezterm-wayland:
-    ./scripts/wayland-run-test.sh cargo test -p ah-mux --features testing --test integration_tests gui::test_wezterm -- --nocapture
+    ./scripts/wayland-run-test.sh cargo test -p ah-mux --features testing --test integration_tests -- --include-ignored --nocapture gui::test_wezterm
 
 # Run cgroup tests with E2E enforcement verification
 test-cgroups:
@@ -2956,44 +2954,38 @@ clean-vendor-deps:
 # workflow. The test catalog enables structured test discovery, filtering,
 # and documentation linting.
 
-# Build test catalog JSON documentation from workspace test metadata
-# This generates rustdoc JSON files for test targets, then extracts catalog entries.
-# Run this before using list/export/lint commands if the catalog is out of date.
-build-test-catalog:
-    cargo run --bin cargo-test-catalog -- build
-
 # Lint test documentation for best practices and consistency
 # Checks tests for common issues such as missing documentation (R001),
 # missing summary lines (R002), invalid tag slugs (R003), duplicate tags (R004).
 # Exit code 0 = no violations, 1 = violations found, 2 = tool error.
 lint-test-catalog:
-    cargo run --bin cargo-test-catalog -- lint
+    cargo run -p cargo-test-catalog -- lint
 
 # List all tests in the catalog with optional filtering
 # Usage: just list-test-catalog [--tag smoke] [--format json]
 list-test-catalog *args:
-    cargo run --bin cargo-test-catalog -- list {{args}}
+    cargo run -p cargo-test-catalog -- list {{args}}
 
 # Export the test catalog (JSON format by default, or text with --format text)
 # Usage: just export-test-catalog [--out catalog.json] [--format json|text] [--tag smoke]
 export-test-catalog *args:
-    cargo run --bin cargo-test-catalog -- export {{args}}
+    cargo run -p cargo-test-catalog -- export {{args}}
 
 # Export the test catalog to plain text (one test per line)
 # Usage: just export-test-catalog-text [--out tests.txt] [--tag smoke]
 export-test-catalog-text *args:
-    cargo run --bin cargo-test-catalog -- export --format text {{args}}
+    cargo run -p cargo-test-catalog -- export --format text {{args}}
 
 # Display statistics about the test suite (human-readable format)
 # Shows total tests, documented/undocumented counts, tests by crate, and tests by tag.
 # Usage: just stats-test-catalog [--discovery source|rustdoc|auto]
 stats-test-catalog *args:
-    cargo run --bin cargo-test-catalog -- stats {{args}}
+    cargo run -p cargo-test-catalog -- stats {{args}}
 
 # Display statistics about the test suite in JSON format (useful for CI dashboards)
 # Usage: just stats-test-catalog-json [--discovery source|rustdoc|auto]
 stats-test-catalog-json *args:
-    cargo run --bin cargo-test-catalog -- stats --format json {{args}}
+    cargo run -p cargo-test-catalog -- stats --format json {{args}}
 
 # ============================================================================
 # REST Server Targets

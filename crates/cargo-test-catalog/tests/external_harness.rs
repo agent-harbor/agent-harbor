@@ -151,6 +151,56 @@ fn create_trial(test: ExternalTestDefinition, cwd_override: Option<PathBuf>) -> 
         Path::new("/tmp/agent-harbor/ah-fs-snapshots-daemon").exists()
     }
 
+    /// Check whether the current process has the ability to call chroot(2).
+    ///
+    /// The AgentFS sandbox relies on chroot for filesystem isolation. This
+    /// requires either running as root (uid 0) or having the
+    /// CAP_SYS_CHROOT Linux capability set on the process.
+    ///
+    /// We check the effective UID via /proc/self/status on Linux and
+    /// the `id -u` command on other Unix systems.
+    fn has_chroot_capability() -> bool {
+        // On Linux, check both euid and CAP_SYS_CHROOT via /proc/self/status.
+        #[cfg(target_os = "linux")]
+        {
+            if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+                for line in status.lines() {
+                    // Check effective UID — root (0) always has chroot.
+                    if let Some(uid_str) = line.strip_prefix("Uid:\t") {
+                        // Format: real effective saved filesystem (tab-separated)
+                        let fields: Vec<&str> = uid_str.split_whitespace().collect();
+                        if let Some(euid) = fields.get(1) {
+                            if *euid == "0" {
+                                return true;
+                            }
+                        }
+                    }
+                    // Check capability bitmask — CAP_SYS_CHROOT is bit 18.
+                    if let Some(hex) = line.strip_prefix("CapEff:\t") {
+                        if let Ok(caps) = u64::from_str_radix(hex.trim(), 16) {
+                            const CAP_SYS_CHROOT: u64 = 1 << 18;
+                            if caps & CAP_SYS_CHROOT != 0 {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Fallback for non-Linux Unix: check `id -u`.
+        #[cfg(unix)]
+        {
+            if let Ok(output) = std::process::Command::new("id").arg("-u").output() {
+                if let Ok(uid) = String::from_utf8_lossy(&output.stdout).trim().parse::<u32>() {
+                    return uid == 0;
+                }
+            }
+        }
+
+        false
+    }
+
     // Use ext:: prefix for consistent naming and filtering
     let test_name = format!("{}{}", EXTERNAL_TEST_PREFIX, test.id);
 
@@ -179,6 +229,14 @@ fn create_trial(test: ExternalTestDefinition, cwd_override: Option<PathBuf>) -> 
                 "agentfs-daemon" => {
                     if !agentfs_daemon_socket_exists() {
                         ignore_reason = Some("missing agentfs-daemon".to_string());
+                        break;
+                    }
+                }
+                "chroot" => {
+                    if !has_chroot_capability() {
+                        ignore_reason = Some(
+                            "chroot not available (requires root or CAP_SYS_CHROOT)".to_string(),
+                        );
                         break;
                     }
                 }

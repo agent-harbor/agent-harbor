@@ -85,14 +85,6 @@ fn just_is_available() -> bool {
     Command::new("just").arg("--version").output().is_ok()
 }
 
-/// Check if nightly Rust is available by checking for the error message.
-///
-/// The build command outputs a specific error when nightly is not available.
-fn check_nightly_available(output: &std::process::Output) -> bool {
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    !stderr.contains("Rust nightly toolchain is required")
-}
-
 // =============================================================================
 // E2E Tests for just lint-test-catalog
 // =============================================================================
@@ -107,7 +99,6 @@ fn check_nightly_available(output: &std::process::Output) -> bool {
 /// # Prerequisites
 ///
 /// - `just` command available in PATH
-/// - Nightly Rust toolchain available
 /// - Run from workspace root or with CARGO_MANIFEST_DIR set
 ///
 /// # Exit Codes
@@ -116,7 +107,7 @@ fn check_nightly_available(output: &std::process::Output) -> bool {
 /// - 1: Lint violations found (expected for existing undocumented tests)
 /// - 2: Tool error (test failure)
 #[test]
-#[ignore = "Requires just, nightly Rust, and workspace environment"]
+#[ignore = "Requires just and workspace environment"]
 fn e2e_just_lint_test_catalog_works() -> anyhow::Result<()> {
     let tmp = TempDir::new()?;
     let log = unique_log(&tmp, "e2e-just-lint-test-catalog");
@@ -183,14 +174,6 @@ fn e2e_just_lint_test_catalog_works() -> anyhow::Result<()> {
         &format!("stderr:\n{}", String::from_utf8_lossy(&output.stderr)),
     )?;
 
-    // Check if the failure is due to missing nightly toolchain
-    // (Older configurations required nightly for JSON generation)
-    if !check_nightly_available(&output) {
-        append_to_log(&log, "SKIP: Nightly Rust toolchain not available")?;
-        eprintln!("SKIP: Nightly Rust toolchain not available");
-        return Ok(());
-    }
-
     // The lint command should either:
     // - Exit with 0 (no violations)
     // - Exit with 1 (violations found - expected for existing codebase)
@@ -223,131 +206,16 @@ fn e2e_just_lint_test_catalog_works() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Verifies that `just build-test-catalog` target runs successfully.
-///
-/// This E2E test validates:
-/// - The build-test-catalog target is defined in the Justfile
-/// - The target can be invoked without errors
-/// - The build produces catalog output files
-///
-/// # Prerequisites
-///
-/// - `just` command available in PATH
-/// - Nightly Rust toolchain available
-/// - Run from workspace root
-#[test]
-#[ignore = "Requires just, nightly Rust, and workspace environment"]
-fn e2e_just_build_test_catalog_works() -> anyhow::Result<()> {
-    let tmp = TempDir::new()?;
-    let log = unique_log(&tmp, "e2e-just-build-test-catalog");
-
-    append_to_log(&log, "Testing just build-test-catalog target...")?;
-
-    // Check prerequisites
-    if !just_is_available() {
-        append_to_log(&log, "SKIP: just command not available")?;
-        eprintln!("SKIP: just command not available");
-        return Ok(());
-    }
-
-    let workspace_root = match find_workspace_root() {
-        Ok(root) => root,
-        Err(e) => {
-            append_to_log(&log, &format!("SKIP: Could not find workspace root: {e}"))?;
-            eprintln!("SKIP: Could not find workspace root: {e}");
-            return Ok(());
-        }
-    };
-
-    append_to_log(
-        &log,
-        &format!("Workspace root: {}", workspace_root.display()),
-    )?;
-
-    // Verify the target exists
-    let list_output = Command::new("just").arg("--list").current_dir(&workspace_root).output()?;
-
-    let list_stdout = String::from_utf8_lossy(&list_output.stdout);
-    if !list_stdout.contains("build-test-catalog") {
-        append_to_log(
-            &log,
-            "ERROR: build-test-catalog target not found in Justfile",
-        )?;
-        panic_with_log("build-test-catalog target not found in Justfile", &log);
-    }
-
-    append_to_log(&log, "build-test-catalog target found in Justfile")?;
-
-    // Run the build target
-    let output = Command::new("just")
-        .arg("build-test-catalog")
-        .current_dir(&workspace_root)
-        .output()?;
-
-    append_to_log(&log, &format!("Exit code: {:?}", output.status.code()))?;
-    append_to_log(
-        &log,
-        &format!("stdout:\n{}", String::from_utf8_lossy(&output.stdout)),
-    )?;
-    append_to_log(
-        &log,
-        &format!("stderr:\n{}", String::from_utf8_lossy(&output.stderr)),
-    )?;
-
-    if !output.status.success() {
-        // Check if the failure is due to missing nightly toolchain
-        if !check_nightly_available(&output) {
-            append_to_log(&log, "SKIP: Nightly Rust toolchain not available")?;
-            eprintln!("SKIP: Nightly Rust toolchain not available");
-            return Ok(());
-        }
-
-        append_to_log(&log, "ERROR: Build failed")?;
-        panic_with_log("just build-test-catalog failed", &log);
-    }
-
-    // Verify that JSON files were created in target/doc/
-    let doc_dir = workspace_root.join("target").join("doc");
-    if doc_dir.exists() {
-        let json_files: Vec<_> = fs::read_dir(&doc_dir)?
-            .filter_map(|e| e.ok())
-            .filter(|e| e.path().extension().is_some_and(|ext| ext == "json"))
-            .collect();
-
-        append_to_log(
-            &log,
-            &format!("Found {} JSON files in target/doc/", json_files.len()),
-        )?;
-
-        // We should have at least some JSON files after a successful build
-        // (though the exact count depends on the workspace packages)
-        if json_files.is_empty() {
-            append_to_log(
-                &log,
-                "WARNING: No JSON files found (build may not have generated output)",
-            )?;
-        }
-    } else {
-        append_to_log(&log, "WARNING: target/doc/ directory not found")?;
-    }
-
-    append_to_log(&log, "e2e_just_build_test_catalog_works: PASSED")?;
-
-    Ok(())
-}
-
 /// Verifies that `just ci-lint-test-catalog` target runs successfully.
 ///
-/// This E2E test validates the CI integration target which combines
-/// build and lint operations.
+/// This E2E test validates the CI integration target which runs lint.
 ///
 /// # Prerequisites
 ///
 /// - `just` command available in PATH
-/// - Nightly Rust toolchain available
 /// - Run from workspace root
 #[test]
-#[ignore = "Requires just, nightly Rust, and workspace environment"]
+#[ignore = "Requires just and workspace environment"]
 fn e2e_ci_lint_includes_test_catalog() -> anyhow::Result<()> {
     let tmp = TempDir::new()?;
     let log = unique_log(&tmp, "e2e-ci-lint-test-catalog");
@@ -405,13 +273,6 @@ fn e2e_ci_lint_includes_test_catalog() -> anyhow::Result<()> {
         &format!("stderr:\n{}", String::from_utf8_lossy(&output.stderr)),
     )?;
 
-    // Check if the failure is due to missing nightly toolchain
-    if !check_nightly_available(&output) {
-        append_to_log(&log, "SKIP: Nightly Rust toolchain not available")?;
-        eprintln!("SKIP: Nightly Rust toolchain not available");
-        return Ok(());
-    }
-
     // The CI lint command should either:
     // - Exit with 0 (no violations)
     // - Exit with 1 (violations found - expected for existing codebase)
@@ -446,7 +307,7 @@ fn e2e_ci_lint_includes_test_catalog() -> anyhow::Result<()> {
 ///
 /// This E2E test validates the list target with various options.
 #[test]
-#[ignore = "Requires just, nightly Rust, and workspace environment"]
+#[ignore = "Requires just and workspace environment"]
 fn e2e_just_list_test_catalog_works() -> anyhow::Result<()> {
     let tmp = TempDir::new()?;
     let log = unique_log(&tmp, "e2e-just-list-test-catalog");
@@ -495,13 +356,6 @@ fn e2e_just_list_test_catalog_works() -> anyhow::Result<()> {
         &format!("stdout:\n{}", String::from_utf8_lossy(&output.stdout)),
     )?;
 
-    // Check if the failure is due to missing nightly toolchain
-    if !check_nightly_available(&output) {
-        append_to_log(&log, "SKIP: Nightly Rust toolchain not available")?;
-        eprintln!("SKIP: Nightly Rust toolchain not available");
-        return Ok(());
-    }
-
     // The list command should succeed (exit 0)
     if !output.status.success() {
         append_to_log(&log, "ERROR: list-test-catalog failed")?;
@@ -517,7 +371,7 @@ fn e2e_just_list_test_catalog_works() -> anyhow::Result<()> {
 ///
 /// This E2E test validates the export target produces valid JSON output.
 #[test]
-#[ignore = "Requires just, nightly Rust, and workspace environment"]
+#[ignore = "Requires just and workspace environment"]
 fn e2e_just_export_test_catalog_works() -> anyhow::Result<()> {
     let tmp = TempDir::new()?;
     let log = unique_log(&tmp, "e2e-just-export-test-catalog");
@@ -561,13 +415,6 @@ fn e2e_just_export_test_catalog_works() -> anyhow::Result<()> {
         .output()?;
 
     append_to_log(&log, &format!("Exit code: {:?}", output.status.code()))?;
-
-    // Check if the failure is due to missing nightly toolchain
-    if !check_nightly_available(&output) {
-        append_to_log(&log, "SKIP: Nightly Rust toolchain not available")?;
-        eprintln!("SKIP: Nightly Rust toolchain not available");
-        return Ok(());
-    }
 
     // The export command should succeed (exit 0)
     if !output.status.success() {

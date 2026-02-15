@@ -813,6 +813,86 @@ impl Multiplexer for ZellijMultiplexer {
     }
 }
 
+impl TestMultiplexer for ZellijMultiplexer {
+    /// Start a detached zellij session for testing.
+    ///
+    /// Uses `zellij attach --create-background` to create a headless session
+    /// without requiring a controlling terminal or PTY. The returned
+    /// `ZELLIJ_SESSION_NAME` env var tells `open_window()` to target this
+    /// session instead of creating a new one.
+    fn start_session(name: &str) -> Option<(String, Vec<(String, String)>)> {
+        use std::process::Command;
+        use std::thread;
+        use std::time::Duration;
+
+        // Check if zellij is available
+        let version_check = Command::new("zellij").arg("--version").output().ok()?;
+        if !version_check.status.success() {
+            return None;
+        }
+
+        // Kill any existing session with this name (idempotent cleanup)
+        let _ = Command::new("zellij").args(["kill-session", name]).output();
+        thread::sleep(Duration::from_millis(200));
+
+        // Create a detached background session — no PTY required.
+        // https://zellij.dev/documentation/cli-actions#attach
+        let create_result =
+            Command::new("zellij").args(["attach", "--create-background", name]).output();
+
+        match create_result {
+            Ok(output) if output.status.success() => {
+                tracing::info!(session = name, "Zellij background session created");
+            }
+            Ok(output) => {
+                tracing::warn!(
+                    session = name,
+                    status = ?output.status,
+                    stderr = %String::from_utf8_lossy(&output.stderr),
+                    "zellij attach --create-background failed"
+                );
+                return None;
+            }
+            Err(e) => {
+                tracing::warn!(session = name, error = %e, "zellij attach --create-background failed to execute");
+                return None;
+            }
+        }
+
+        // Give the server time to initialise
+        thread::sleep(Duration::from_secs(1));
+
+        // Verify the session is actually listed
+        let list_output = Command::new("zellij").args(["list-sessions"]).output().ok()?;
+        let stdout = String::from_utf8_lossy(&list_output.stdout);
+        if !stdout.contains(name) {
+            tracing::warn!(
+                session = name,
+                sessions = %stdout,
+                "Zellij session not found after creation"
+            );
+            return None;
+        }
+
+        // Set ZELLIJ_SESSION_NAME so open_window() targets this session
+        let env_vars = vec![("ZELLIJ_SESSION_NAME".to_string(), name.to_string())];
+
+        Some((name.to_string(), env_vars))
+    }
+
+    fn stop_session(session_id: &str) {
+        // Kill the session; --force also deletes it
+        let _ = std::process::Command::new("zellij").args(["kill-session", session_id]).output();
+
+        // Clean up any lingering state
+        let _ = std::process::Command::new("zellij")
+            .args(["delete-session", session_id, "--force"])
+            .output();
+
+        tracing::info!(session = session_id, "Zellij test session stopped");
+    }
+}
+
 #[cfg(all(test, not(windows)))]
 #[allow(clippy::disallowed_methods)]
 mod tests {

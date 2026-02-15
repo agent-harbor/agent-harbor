@@ -144,6 +144,9 @@
           pkgs.pkg-config # Required for libseccomp-sys to find libseccomp
           # User-mode networking for sandboxed processes
           pkgs.slirp4netns # Required for --allow-network in sandbox
+          # Sandbox runtimes for workspace isolation tests
+          pkgs.bubblewrap # bwrap binary for bubblewrap sandbox mode
+          pkgs.firejail # firejail binary for firejail sandbox mode
           # Linux package repository tools (for build-*-repo.sh scripts)
           pkgs.reprepro # APT repository management
           pkgs.createrepo_c # YUM/DNF repository management
@@ -238,6 +241,10 @@
             export PUPPETEER_EXECUTABLE_PATH="${pkgs.chromium}/bin/chromium"
             # VAAPI driver path for hardware video encoding (used by wl-screenrec and other tools)
             export LIBVA_DRIVERS_PATH="${pkgs.intel-media-driver}/lib/dri"
+            # Mesa + libglvnd for software OpenGL (llvmpipe) in headless Xvfb testing.
+            # Kitty requires OpenGL 3.1 with GLX — mesa provides this via LIBGL_ALWAYS_SOFTWARE=1.
+            export LIBGL_DRIVERS_PATH="${pkgs.mesa.drivers}/lib/dri"
+            export LD_LIBRARY_PATH="${pkgs.mesa.drivers}/lib:${pkgs.libglvnd}/lib:''${LD_LIBRARY_PATH:-}"
           ''
         else
           "";

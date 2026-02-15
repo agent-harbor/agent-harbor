@@ -40,6 +40,10 @@
         ../assets
         ../resources
         ../specs
+        # Required for [patch.crates-io] entries in root Cargo.toml —
+        # cargo validates all patch paths even when the patched crates
+        # are behind platform-specific (Windows-only) target conditionals.
+        ../third_party
       ];
       rustWorkspaceSource = fs.toSource {
         root = ../.;
@@ -405,6 +409,8 @@
         ]
         ++ pkgs.lib.optionals isLinux [ pkgs.libseccomp ];
         cargoBuildFlags = [
+          "-p"
+          "ah-followerd"
           "--bin"
           "ah-followerd"
         ];

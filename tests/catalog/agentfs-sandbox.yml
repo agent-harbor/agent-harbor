@@ -40,6 +40,7 @@ tests:
     timeout: 2m
     requires:
       - agentfs-daemon
+      - chroot
     skip_in_ci: AgentFS FUSE daemon not available in CI
     serial_group: agentfs-sandbox
 
@@ -55,6 +56,7 @@ tests:
     timeout: 1m
     requires:
       - agentfs-daemon
+      - chroot
     skip_in_ci: AgentFS FUSE daemon not available in CI
     serial_group: agentfs-sandbox
 
@@ -71,6 +73,7 @@ tests:
     timeout: 1m
     requires:
       - agentfs-daemon
+      - chroot
     skip_in_ci: AgentFS FUSE daemon not available in CI
     serial_group: agentfs-sandbox
 
@@ -89,6 +92,7 @@ tests:
     timeout: 2m
     requires:
       - agentfs-daemon
+      - chroot
     skip_in_ci: AgentFS FUSE daemon not available in CI
     serial_group: agentfs-sandbox
 
@@ -108,6 +112,7 @@ tests:
     timeout: 2m
     requires:
       - agentfs-daemon
+      - chroot
     skip_in_ci: AgentFS FUSE daemon not available in CI
     serial_group: agentfs-sandbox
 
@@ -123,6 +128,7 @@ tests:
     timeout: 2m
     requires:
       - agentfs-daemon
+      - chroot
     skip_in_ci: AgentFS FUSE daemon not available in CI
     serial_group: agentfs-sandbox
 
@@ -138,6 +144,7 @@ tests:
     timeout: 2m
     requires:
       - agentfs-daemon
+      - chroot
     skip_in_ci: AgentFS FUSE daemon not available in CI
     serial_group: agentfs-sandbox
 
@@ -153,6 +160,7 @@ tests:
     timeout: 2m
     requires:
       - agentfs-daemon
+      - chroot
     skip_in_ci: AgentFS FUSE daemon not available in CI
     serial_group: agentfs-sandbox
 
@@ -169,6 +177,7 @@ tests:
     timeout: 3m
     requires:
       - agentfs-daemon
+      - chroot
     skip_in_ci: AgentFS FUSE daemon not available in CI
     serial_group: agentfs-sandbox
     env:
@@ -190,6 +199,7 @@ tests:
     timeout: 2m
     requires:
       - git
+      - chroot
     skip_in_ci: AgentFS FUSE daemon not available in CI
     serial_group: agentfs-sandbox
 
@@ -205,6 +215,7 @@ tests:
     timeout: 2m
     requires:
       - zfs
+      - chroot
     skip_in_ci: AgentFS FUSE daemon not available in CI
     serial_group: agentfs-sandbox
     env:
@@ -226,6 +237,7 @@ tests:
     timeout: 2m
     requires:
       - agentfs-daemon
+      - chroot
     skip_in_ci: AgentFS FUSE daemon not available in CI
     serial_group: agentfs-sandbox
 
@@ -240,6 +252,7 @@ tests:
     timeout: 2m
     requires:
       - agentfs-daemon
+      - chroot
     skip_in_ci: AgentFS FUSE daemon not available in CI
     serial_group: agentfs-sandbox
 
@@ -261,6 +274,7 @@ tests:
     timeout: 2m
     requires:
       - agentfs-daemon
+      - chroot
     skip_in_ci: AgentFS FUSE daemon not available in CI
     serial_group: agentfs-sandbox
 
@@ -278,6 +292,7 @@ tests:
     timeout: 2m
     requires:
       - agentfs-daemon
+      - chroot
     skip_in_ci: AgentFS FUSE daemon not available in CI
     serial_group: agentfs-sandbox
 
@@ -296,6 +311,7 @@ tests:
     requires:
       - agentfs-daemon
       - slirp4netns
+      - chroot
     skip_in_ci: AgentFS FUSE daemon not available in CI
     serial_group: agentfs-sandbox
 
@@ -315,6 +331,7 @@ tests:
     timeout: 2m
     requires:
       - agentfs-daemon
+      - chroot
     skip_in_ci: AgentFS FUSE daemon not available in CI
     serial_group: agentfs-sandbox
 
@@ -330,6 +347,7 @@ tests:
     timeout: 2m
     requires:
       - agentfs-daemon
+      - chroot
     skip_in_ci: AgentFS FUSE daemon not available in CI
     serial_group: agentfs-sandbox
 
@@ -345,6 +363,7 @@ tests:
     timeout: 2m
     requires:
       - agentfs-daemon
+      - chroot
     skip_in_ci: AgentFS FUSE daemon not available in CI
     serial_group: agentfs-sandbox
 
@@ -363,6 +382,7 @@ tests:
     timeout: 2m
     requires:
       - agentfs-daemon
+      - chroot
     skip_in_ci: AgentFS FUSE daemon not available in CI
     serial_group: agentfs-sandbox
 
@@ -378,6 +398,7 @@ tests:
     timeout: 2m
     requires:
       - agentfs-daemon
+      - chroot
     skip_in_ci: AgentFS FUSE daemon not available in CI
     serial_group: agentfs-sandbox
 
@@ -393,6 +414,7 @@ tests:
     timeout: 2m
     requires:
       - agentfs-daemon
+      - chroot
     skip_in_ci: AgentFS FUSE daemon not available in CI
     serial_group: agentfs-sandbox
 
@@ -412,6 +434,7 @@ tests:
     timeout: 2m
     requires:
       - agentfs-daemon
+      - chroot
     skip_in_ci: AgentFS FUSE daemon not available in CI
     serial_group: agentfs-sandbox
 
@@ -427,6 +450,7 @@ tests:
     timeout: 2m
     requires:
       - agentfs-daemon
+      - chroot
     skip_in_ci: AgentFS FUSE daemon not available in CI
     serial_group: agentfs-sandbox
 
@@ -442,6 +466,7 @@ tests:
     timeout: 2m
     requires:
       - agentfs-daemon
+      - chroot
     skip_in_ci: AgentFS FUSE daemon not available in CI
     serial_group: agentfs-sandbox
 
@@ -460,6 +485,7 @@ tests:
     timeout: 2m
     requires:
       - agentfs-daemon
+      - chroot
     skip_in_ci: AgentFS FUSE daemon not available in CI
     serial_group: agentfs-sandbox
 
@@ -474,5 +500,6 @@ tests:
     timeout: 3m
     requires:
       - agentfs-daemon
+      - chroot
     skip_in_ci: AgentFS FUSE daemon not available in CI
     serial_group: agentfs-sandbox

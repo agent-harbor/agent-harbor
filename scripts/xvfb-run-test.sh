@@ -104,6 +104,37 @@ if [[ "$STREAM" == "1" ]]; then
   fi
 fi
 
+# ── GL / display environment (must be set BEFORE Xvfb starts) ─────────────
+# Xvfb loads the GLX server extension at startup.  Without the correct
+# LD_LIBRARY_PATH pointing at mesa, the GLX module is missing and clients
+# (like kitty) get "GLX extension not found".
+
+# Force X11 mode for applications that support multiple display backends.
+# This ensures GUI applications use X11 instead of attempting Wayland.
+export XDG_SESSION_TYPE=x11
+export KITTY_DISABLE_WAYLAND=1
+unset WAYLAND_DISPLAY
+
+# Enable software OpenGL rendering for Xvfb (no hardware GPU).
+# Kitty requires OpenGL 3.1 — mesa's llvmpipe provides this via LIBGL_ALWAYS_SOFTWARE.
+# See: https://www.mesa3d.org/envvars.html
+export LIBGL_ALWAYS_SOFTWARE=1
+
+# Ensure mesa driver paths are set for software GL rendering.
+# The nix devshell exports these in its shellHook, but direnv caching may not
+# propagate them to subprocesses (the direnv cache may predate the export).
+# Resolve from the nix store as a reliable fallback.
+if [[ -z "${LIBGL_DRIVERS_PATH:-}" ]]; then
+  _mesa_dri=$(ls -d /nix/store/*-mesa-*/lib/dri 2>/dev/null | head -1)
+  if [[ -n "$_mesa_dri" ]]; then
+    export LIBGL_DRIVERS_PATH="$_mesa_dri"
+    _mesa_lib=$(dirname "$_mesa_dri")
+    _libglvnd_lib=$(dirname "$(ls /nix/store/*-libglvnd-*/lib/libGL.so.1 2>/dev/null | head -1)")
+    export LD_LIBRARY_PATH="${_mesa_lib}:${_libglvnd_lib:+$_libglvnd_lib:}${LD_LIBRARY_PATH:-}"
+    echo "Resolved mesa GL paths: LIBGL_DRIVERS_PATH=$LIBGL_DRIVERS_PATH"
+  fi
+fi
+
 # Find a free display number starting from a random offset in 99-150 range
 # This reduces collision probability in multi-job environments on the same host.
 # We check both the lock file and the Unix socket to handle cases where X crashed
@@ -148,6 +179,12 @@ cleanup() {
     wait "$STREAM_PID" 2>/dev/null || true
   fi
 
+  # Stop any WezTerm mux-server that was spawned during the test.
+  # The --daemonize flag detaches it from the parent, so it survives the test
+  # process.  Kill it before stopping Xvfb so it doesn't linger.
+  pkill -x wezterm-mux-ser 2>/dev/null || true
+  rm -rf "${XDG_RUNTIME_DIR:-/tmp}/wezterm"
+
   # Stop Xvfb
   if [[ -n "${XVFB_PID:-}" ]]; then
     echo "Stopping Xvfb (PID $XVFB_PID)..."
@@ -187,11 +224,13 @@ if ! xdpyinfo &>/dev/null 2>&1; then
   exit 1
 fi
 
-# Force X11 mode for applications that support multiple display backends
-# This ensures GUI applications use X11 instead of attempting Wayland
-export XDG_SESSION_TYPE=x11
-export KITTY_DISABLE_WAYLAND=1
-unset WAYLAND_DISPLAY
+# Kill any existing WezTerm mux-server so it doesn't hold the PID-file lock.
+# The mux-server daemonizes and detaches from the parent shell, so it can
+# outlive previous Xvfb test runs.  We must kill it first, then remove state.
+if pkill -x wezterm-mux-ser 2>/dev/null; then
+  sleep 0.5
+fi
+rm -rf "${XDG_RUNTIME_DIR:-/tmp}/wezterm"
 
 # Build player command line arguments
 # For mpv: use --no-config for deterministic behavior (no user config surprises in CI)
