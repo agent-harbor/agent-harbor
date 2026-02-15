@@ -117,6 +117,25 @@ Runtime behavior:
 
 - **AuthZ**: RBAC mapping `user → allowed executors/projects` and `verbs` (ssh, exec, read‑logs).
 
+### 3.6 Credential scope (executor enrollment only)
+
+All "credentials" in this spec refer to **executor enrollment mTLS identity
+materials** used between **aw-agent** and **aw-serve** (SPIFFE X.509 SVIDs or
+equivalent PKI certs delivered by the IdentityProvider layer in §3.5). This
+work explicitly **does not** touch third-party agent credentials (Codex, Claude
+Code, or similar LLM service credentials). Those credentials are tracked in
+separate specs and handled by the `crates/ah-agents` stack, which is **out of
+scope** for executor enrollment work.
+
+References:
+
+- Enrollment identity spec: [Executor-Enrollment.md §3.5](Executor-Enrollment.md)
+- LLM agent credentials: [specs/Public/MVP.status.md](MVP.status.md),
+  [specs/Public/3rd-Party-Agents/Codex.md](3rd-Party-Agents/Codex.md),
+  [specs/Public/3rd-Party-Agents/Claude-Code.md](3rd-Party-Agents/Claude-Code.md)
+- Key source files: `crates/ah-identity-provider/src/lib.rs`,
+  `crates/ah-cli/src/agent/enroll.rs`, `crates/ah-connectivity/src/lib.rs`
+
 ---
 
 ## 4) Transport Layer (Executor ↔ Access Point)
@@ -230,20 +249,36 @@ Expose a single `ExecutorControl` service over `quic-rpc`. All payloads derive `
 
 Launch an agent coding session. This is the RPC behind `ah task …` and the REST `POST /api/v1/tasks` flow.
 
-| Field             | Type                      | Source               | Notes                                                                                        |
-| ----------------- | ------------------------- | -------------------- | -------------------------------------------------------------------------------------------- |
-| `session_id`      | ULID                      | ah-serve scheduler   | Stable identifier reused across CLIs, REST, and telemetry.                                   |
-| `tenant_id`       | String                    | REST request         | Optional multi-tenant routing key.                                                           |
-| `project_id`      | Option<String>            | REST request         | Enables project-level quota & RBAC.                                                          |
-| `controller_role` | `Leader \| Follower`      | Fleet planner        | Followers mirror the leader’s workspace; leader receives orchestration duties.               |
-| `submitted_at`    | RFC3339 timestamp         | Scheduler            | For SLA/timeout accounting.                                                                  |
-| `spec`            | `SessionSpec` (see below) | Aggregated           | Canonical description of prompt, runtime, workspace, agent, network, credentials, and hooks. |
-| `io`              | `IoRouting`               | CLI defaults + flags | Declares where stdout/stderr/events flow (logs, SSE, websocket, file sinks).                 |
-| `deadlines`       | `SessionDeadlines`        | Policy engine        | Contains hard (`absolute_stop`) and soft (`checkpoint_after`) cut-offs.                      |
-| `restart`         | `RestartPolicy`           | Policy engine        | Governs auto-retry for transient executor failures.                                          |
-| `stream_tokens`   | map<`channel`, `token`>   | Event service        | Bearer tokens the executor uses to publish timeline/log events back to ah-serve.             |
+| Field             | Type                      | Source               |
+| ----------------- | ------------------------- | -------------------- |
+| `session_id`      | ULID                      | ah-serve scheduler   |
+| `tenant_id`       | String                    | REST request         |
+| `project_id`      | Option<String>            | REST request         |
+| `controller_role` | `Leader \| Follower`      | Fleet planner        |
+| `submitted_at`    | RFC3339 timestamp         | Scheduler            |
+| `spec`            | `SessionSpec` (see below) | Aggregated           |
+| `io`              | `IoRouting`               | CLI defaults + flags |
+| `deadlines`       | `SessionDeadlines`        | Policy engine        |
+| `restart`         | `RestartPolicy`           | Policy engine        |
+| `stream_tokens`   | map<`channel`, `token`>   | Event service        |
+
+Notes:
+
+- `session_id`: Stable identifier reused across CLIs, REST, and telemetry.
+- `tenant_id`: Optional multi-tenant routing key.
+- `project_id`: Enables project-level quota and RBAC.
+- `controller_role`: Followers mirror the leader's workspace; leader receives orchestration duties.
+- `submitted_at`: For SLA/timeout accounting.
+- `spec`: Canonical description of prompt, runtime, workspace, agent, network, and task-scoped secrets.
+- `io`: Declares where stdout/stderr/events flow (logs, SSE, websocket, file sinks).
+- `deadlines`: Contains hard (`absolute_stop`) and soft (`checkpoint_after`) cut-offs.
+- `restart`: Governs auto-retry for transient executor failures.
+- `stream_tokens`: Bearer tokens the executor uses to publish timeline/log events back to ah-serve.
 
 `SessionSpec` consolidates everything the task spawner needs in one structure:
+
+Note: `SessionSpec` does **not** include executor enrollment mTLS materials or
+third-party agent credentials (Codex/Claude Code).
 
 | Field       | Type                | Description                                                                                                                                                                                                             |
 | ----------- | ------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
