@@ -41,6 +41,12 @@ pub static TERMINAL_NAVIGATION_MODE: crate::view_model::input::InputMinorMode =
         KeyboardOperation::MoveToPreviousSnapshot,
         KeyboardOperation::MoveToNextSnapshot,
         KeyboardOperation::IncrementalSearchForward,
+        // FocusDashboard (F1) must be included so resolves_key() returns true,
+        // preventing the key from being forwarded to the agent PTY. Normally tmux
+        // intercepts F1 via a root-table binding before crossterm sees it, but
+        // if that binding is missing or fails, this ensures the key is consumed
+        // by the session viewer rather than sent to the agent process.
+        KeyboardOperation::FocusDashboard,
     ]);
 
 // Minor mode for session viewer navigation (for viewing terminal sessions and navigating snapshots)
@@ -755,6 +761,25 @@ impl SessionViewerViewModel {
                 if !self.task_entry_visible {
                     // Show task entry at latest snapshot for new draft
                     self.show_task_entry_at_latest_snapshot();
+                }
+                return vec![];
+            }
+            KeyboardOperation::FocusDashboard => {
+                // FocusDashboard (F1) — switch back to the dashboard window.
+                // Normally tmux intercepts F1 via a root-table binding before
+                // the application sees it. When the binding is missing (e.g.
+                // TMUX not set, custom user config), we attempt the switch
+                // ourselves by running the same tmux select-window command.
+                debug!(operation = ?operation, "FocusDashboard in session viewer — attempting tmux switch");
+                if std::env::var_os("TMUX").is_some() {
+                    // Best-effort tmux window switch using the same @ah_dashboard_window
+                    // option chain that the tmux binding uses.
+                    let _ = std::process::Command::new("sh")
+                        .arg("-c")
+                        .arg(r#"target="$(tmux show-options -v @ah_dashboard_window 2>/dev/null)"; if [ -z "$target" ]; then target="$(tmux show-options -gv @ah_dashboard_window 2>/dev/null)"; fi; if [ -z "$target" ]; then target="$(tmux list-windows -a -F '#S:#I:#W' 2>/dev/null | awk -F: '$3=="ah-dashboard"{print $1 ":" $2; exit}')"; fi; [ -n "$target" ] && tmux select-window -t "$target" 2>/dev/null || true"#)
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .spawn();
                 }
                 return vec![];
             }
