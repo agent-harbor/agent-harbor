@@ -1030,6 +1030,9 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
     // Next ESC while armed (or after agent exited) kills + exits + switches to dashboard.
     // Reset on any non-ESC key so the user can interact normally after one interrupt.
     let mut exit_confirmation_armed = false;
+    // Set when the user explicitly ESC-exits. Defers dashboard switch to after cleanup
+    // and skips the post-recording agent activity UI.
+    let mut esc_exit_requested = false;
 
     // Render once up-front so the pane isn't blank while waiting for the first PTY event.
     if let Some((view_model, viewer_config, terminal)) = &mut viewer_setup {
@@ -1107,7 +1110,6 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                                     //   2. Agent running → Ctrl+C to interrupt, stay in pane
                                     //   3. Agent not running (interrupted or exited) →
                                     //      kill + exit recorder + switch to dashboard
-                                    use crate::view_model::session_viewer_model::switch_to_dashboard_window;
                                     forward_to_pty = false;
                                     call_view_model_update = false;
 
@@ -1117,14 +1119,16 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                                         view_model.exit_search();
                                     } else if exit_confirmation_armed || exited {
                                         // Agent is not running (was interrupted or already exited).
-                                        // Kill the process, switch to dashboard, exit recorder.
-                                        info!("ESC pressed, stopping agent and switching to dashboard");
+                                        // Kill the process and exit the recorder loop. Dashboard
+                                        // switch is deferred to after cleanup so the tmux pane
+                                        // closes before we refocus.
+                                        info!("ESC pressed, stopping agent and exiting");
                                         if !exited {
                                             if let Err(e) = session.kill_child() {
                                                 error!("Failed to kill child process: {}", e);
                                             }
                                         }
-                                        switch_to_dashboard_window();
+                                        esc_exit_requested = true;
                                         exited = true;
                                         break;
                                     } else {
@@ -1623,8 +1627,9 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
         }
     }
 
-    // Optional Agent Activity UI playback after recording completes
-    if args.agent_activity_ui && !args.headless {
+    // Optional Agent Activity UI playback after recording completes.
+    // Skipped on ESC exit — user explicitly wanted to leave.
+    if args.agent_activity_ui && !args.headless && !esc_exit_requested {
         let terminal_state = recording_terminal_state.clone();
         let viewer_config = activity_viewer_config.unwrap_or(ViewerConfig {
             terminal_cols: outer_cols,
@@ -1660,6 +1665,13 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
 
     if !exited {
         anyhow::bail!("Process did not exit cleanly");
+    }
+
+    // Switch to dashboard AFTER all cleanup so the tmux pane has already closed
+    // (or is about to) when the user sees the dashboard.
+    if esc_exit_requested {
+        use crate::view_model::session_viewer_model::switch_to_dashboard_window;
+        switch_to_dashboard_window();
     }
 
     Ok(())
