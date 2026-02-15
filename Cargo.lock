@@ -862,6 +862,7 @@ name = "ah-connectivity"
 version = "0.2.0"
 dependencies = [
  "ah-domain-types",
+ "ah-identity-provider",
  "ah-logging",
  "ah-ssh-bridge",
  "anyhow",
@@ -880,7 +881,6 @@ dependencies = [
  "thiserror 1.0.69",
  "tokio",
  "tracing",
- "x509-parser 0.16.0",
 ]
 
 [[package]]
@@ -1257,8 +1257,11 @@ dependencies = [
  "pin-project-lite",
  "quinn",
  "rcgen",
+ "reqwest 0.12.28",
  "rustls 0.23.36",
  "rustls-pemfile 2.2.0",
+ "serde",
+ "serde_json",
  "spiffe",
  "tempfile",
  "tokio",

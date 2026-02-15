@@ -15,6 +15,9 @@ default = []
 # Enable the SPIFFE Workload API identity provider.
 # This pulls in the `spiffe` crate with gRPC transport support.
 spiffe = ["dep:spiffe"]
+# Enable the Vault PKI secrets engine identity provider.
+# This pulls in reqwest for HTTP API calls and serde for JSON parsing.
+vault = ["dep:reqwest", "dep:serde", "dep:serde_json"]
 
 [dependencies]
 anyhow = { workspace = true }
@@ -33,7 +36,13 @@ tokio-stream = "0.1"
 
 # Tokio is needed for the default polling-based watch() implementation,
 # file-system watcher async integration, and the SPIFFE provider.
-tokio = { workspace = true, features = ["net", "time", "sync", "rt"] }
+tokio = { workspace = true, features = [
+  "net",
+  "time",
+  "sync",
+  "rt",
+  "process",
+] }
 
 # Cross-platform filesystem notification library for the Files provider's
 # watch() implementation. Uses inotify on Linux, kqueue on macOS/BSD.
@@ -48,6 +57,13 @@ notify = { version = "8", default-features = false, features = [
 spiffe = { version = "0.11", default-features = false, features = [
   "workload-api",
 ], optional = true }
+
+# Vault PKI identity provider dependencies (optional, behind "vault" feature).
+# reqwest is used for Vault HTTP API calls, serde/serde_json for JSON parsing.
+# Reference: https://developer.hashicorp.com/vault/api-docs/secret/pki
+reqwest = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
 
 [dev-dependencies]
 futures = "0.3"
