@@ -118,6 +118,7 @@ ah-credentials-tests = { path = "../ah-credentials-tests" }
 ah-scenario-format = { workspace = true }
 assert_cmd = "2.0"
 async-trait = "0.1"
+tonic = { version = "0.14", features = ["transport", "codegen"] }
 ci-skip-tracker = { workspace = true }
 # T15.3 Schema validation tests - agentfs-proto already in main dependencies
 ethereum_ssz = { workspace = true }
@@ -126,8 +127,21 @@ serial_test = "3"
 tempdir = "0.3"
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+tokio-stream = { version = "0.1", features = ["net"] }
 tokio-util = { version = "0.7", features = ["compat"] }
 tui-testing = { workspace = true }
+x509-parser = "0.16"
+prost = "0.14"
+prost-types = "0.14"
+tower = "0.5"
+http = "1"
+http-body = "1"
+http-body-util = "0.1"
+bytes = "1"
+futures-core = "0.3"
+tonic-prost = "0.14"
+spiffe = { version = "0.11", default-features = false, features = ["workload-api"] }
+hyper-util = { version = "0.1", features = ["client"] }
 
 [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
 ah-fs-snapshots-btrfs = { workspace = true }
