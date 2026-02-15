@@ -774,9 +774,15 @@ impl SessionViewerViewModel {
                 if std::env::var_os("TMUX").is_some() {
                     // Best-effort tmux window switch using the same @ah_dashboard_window
                     // option chain that the tmux binding uses.
+                    //
+                    // All `tmux` invocations use `-L <socket>` because bare `tmux`
+                    // connects to the default server, not the Agent Harbor server.
+                    let socket = ah_mux::tmux::resolve_tmux_socket();
+                    let cmd = r#"target="$(tmux -L AHSOCK show-options -v @ah_dashboard_window 2>/dev/null)"; if [ -z "$target" ]; then target="$(tmux -L AHSOCK show-options -gv @ah_dashboard_window 2>/dev/null)"; fi; if [ -z "$target" ]; then target="$(tmux -L AHSOCK list-windows -a -F '#S:#I:#W' 2>/dev/null | awk -F: '$3=="ah-dashboard"{print $1 ":" $2; exit}')"; fi; [ -n "$target" ] && tmux -L AHSOCK select-window -t "$target" 2>/dev/null || true"#
+                        .replace("AHSOCK", &socket);
                     let _ = std::process::Command::new("sh")
                         .arg("-c")
-                        .arg(r#"target="$(tmux show-options -v @ah_dashboard_window 2>/dev/null)"; if [ -z "$target" ]; then target="$(tmux show-options -gv @ah_dashboard_window 2>/dev/null)"; fi; if [ -z "$target" ]; then target="$(tmux list-windows -a -F '#S:#I:#W' 2>/dev/null | awk -F: '$3=="ah-dashboard"{print $1 ":" $2; exit}')"; fi; [ -n "$target" ] && tmux select-window -t "$target" 2>/dev/null || true"#)
+                        .arg(&cmd)
                         .stdout(std::process::Stdio::null())
                         .stderr(std::process::Stdio::null())
                         .spawn();

@@ -773,6 +773,14 @@ impl TuiArgs {
             );
         }
 
+        // Explicitly name the dashboard window so it appears as "ah-dashboard" in
+        // the tmux status bar. `start_session` creates the initial window with
+        // `new-session -d -s <session>` which inherits the default shell name;
+        // the `WindowOptions.title` (`-n`) is only applied by `open_window`.
+        let _ = ah_mux::tmux::tmux_command()
+            .args(["rename-window", "-t", &dashboard_target, "ah-dashboard"])
+            .status();
+
         if let Err(err) = Self::install_tmux_truecolor_support(session_name) {
             tracing::warn!(error = %err, "Failed to enable tmux truecolor support");
         }
@@ -839,9 +847,15 @@ impl TuiArgs {
         //   "command select-window: -t expects an argument"
         // The shell wrapper reads the option via `show-option` and falls back to the dashboard
         // window name in the current session.
-        let shell_cmd = r#"target="$(tmux show-options -v @ah_dashboard_window 2>/dev/null)"; if [ -z "$target" ]; then target="$(tmux show-options -gv @ah_dashboard_window 2>/dev/null)"; fi; if [ -z "$target" ]; then target="$(tmux list-windows -a -F '#S:#I:#W' 2>/dev/null | awk -F: '$3=="ah-dashboard"{print $1 ":" $2; exit}')"; fi; [ -n "$target" ] && tmux select-window -t "$target" 2>/dev/null || true"#;
+        //
+        // All `tmux` invocations use `-L <socket>` because `run-shell` executes
+        // outside any pane context — `$TMUX` is not set, so bare `tmux` would
+        // connect to the default server instead of the Agent Harbor server.
+        let socket = ah_mux::tmux::resolve_tmux_socket();
+        let shell_cmd = r#"target="$(tmux -L AHSOCK show-options -v @ah_dashboard_window 2>/dev/null)"; if [ -z "$target" ]; then target="$(tmux -L AHSOCK show-options -gv @ah_dashboard_window 2>/dev/null)"; fi; if [ -z "$target" ]; then target="$(tmux -L AHSOCK list-windows -a -F '#S:#I:#W' 2>/dev/null | awk -F: '$3=="ah-dashboard"{print $1 ":" $2; exit}')"; fi; [ -n "$target" ] && tmux -L AHSOCK select-window -t "$target" 2>/dev/null || true"#
+            .replace("AHSOCK", &socket);
         let status = ah_mux::tmux::tmux_command()
-            .args(["bind-key", "-n", "F1", "run-shell", shell_cmd])
+            .args(["bind-key", "-n", "F1", "run-shell", &shell_cmd])
             .status()
             .context("Failed to bind tmux dashboard key")?;
         if !status.success() {
@@ -1630,6 +1644,15 @@ printf '%s\n' "$*" >> "$FAKE_TMUX_LOG_FILE"
         assert!(
             tmux_log.contains("ah-dashboard"),
             "expected F1 binding fallback to scan for 'ah-dashboard' window name (log: {log_hint})"
+        );
+        // The F1 binding's inner tmux calls must use `-L <socket>` because
+        // `run-shell` executes outside any pane — bare `tmux` would target
+        // the default server instead of the Agent Harbor server.
+        let socket = ah_mux::tmux::resolve_tmux_socket();
+        let expected_inner_tmux = format!("tmux -L {socket} show-options");
+        assert!(
+            tmux_log.contains(&expected_inner_tmux),
+            "expected F1 binding inner tmux calls to use -L {socket} (log: {log_hint})"
         );
         assert!(
             tmux_log.contains("select-window -t \"$target\""),
