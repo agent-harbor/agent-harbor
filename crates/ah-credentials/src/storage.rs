@@ -216,19 +216,6 @@ pub fn credential_file_path(
     Ok(keys_dir.join(account_name).join(format!("{}.{}", agent_filename, extension)))
 }
 
-/// Get the credential file path for an account (legacy layout for migration).
-///
-/// The old layout stored credentials as: `keys/{account_name}.{ext}`
-pub fn credential_file_path_legacy(
-    config: &CredentialsConfig,
-    account_name: &str,
-    encrypted: bool,
-) -> Result<std::path::PathBuf> {
-    let keys_dir = config.keys_dir()?;
-    let extension = if encrypted { "enc" } else { "json" };
-    Ok(keys_dir.join(format!("{}.{}", account_name, extension)))
-}
-
 /// Write credentials for an account respecting the account's encryption flag.
 pub async fn write_account_credentials(
     config: &CredentialsConfig,
@@ -256,25 +243,11 @@ pub async fn read_account_credentials(
 ) -> Result<serde_json::Value> {
     let path = credential_file_path(config, &account.name, &account.agent, account.encrypted)?;
 
-    // Try new layout first, fall back to legacy layout for migration
-    let actual_path = if path.exists() {
-        path
-    } else {
-        let legacy_path = credential_file_path_legacy(config, &account.name, account.encrypted)?;
-        if legacy_path.exists() {
-            tracing::debug!(
-                "Using legacy credential path for account '{}': {}",
-                account.name,
-                legacy_path.display()
-            );
-            legacy_path
-        } else {
-            // Return error with new path for clarity
-            return Err(Error::FileCorruption(path));
-        }
-    };
+    if !path.exists() {
+        return Err(Error::FileCorruption(path));
+    }
 
-    let bytes = async_fs::read(&actual_path).await?;
+    let bytes = async_fs::read(&path).await?;
 
     if account.encrypted {
         let pass = passphrase
@@ -327,12 +300,7 @@ pub async fn credential_file_exists(
     encrypted: bool,
 ) -> Result<bool> {
     let path = credential_file_path(config, account_name, agent, encrypted)?;
-    // Also check legacy path for migration period
-    if path.exists() {
-        return Ok(true);
-    }
-    let legacy_path = credential_file_path_legacy(config, account_name, encrypted)?;
-    Ok(legacy_path.exists())
+    Ok(path.exists())
 }
 
 /// Clean up stale temporary directories
