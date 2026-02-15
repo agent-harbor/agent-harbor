@@ -141,11 +141,11 @@
         "rust-overlay": "rust-overlay"
       },
       "locked": {
-        "lastModified": 1771053828,
-        "narHash": "sha256-OjrIK2oGqm71tXHQrXzgSlnwGCOI+0JliXtJYdeqCMY=",
+        "lastModified": 1771189428,
+        "narHash": "sha256-4JJlHhoNrosatfHRIE+N0XbB4eyANcO0tNgx4oxT+0g=",
         "owner": "blocksense-network",
         "repo": "codex",
-        "rev": "c3ca2deb18c6509cdd0905a635007e67a6b7f463",
+        "rev": "9e5bc64ab4e80175aa030396aaa32c3af67d5106",
         "type": "github"
       },
       "original": {
@@ -860,11 +860,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1771153827,
-        "narHash": "sha256-wfYOIBu/lCg4GPSENYsVqjUjbY1Pe08fiBC/0VFLdrA=",
+        "lastModified": 1771187885,
+        "narHash": "sha256-zwKaJFm3ElRP9JrB+BvU1pXE1VEyXjhxyuOK+afxZvg=",
         "owner": "numtide",
         "repo": "nix-ai-tools",
-        "rev": "928d9c07b710dd135a3c3786e471b5168dfa20d1",
+        "rev": "62fa94df094440044ceaad5544556e5cb171ece0",
         "type": "github"
       },
       "original": {
