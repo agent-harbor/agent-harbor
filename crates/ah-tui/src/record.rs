@@ -1667,11 +1667,19 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
         anyhow::bail!("Process did not exit cleanly");
     }
 
-    // Switch to dashboard AFTER all cleanup so the tmux pane has already closed
-    // (or is about to) when the user sees the dashboard.
-    if esc_exit_requested {
-        use crate::view_model::session_viewer_model::switch_to_dashboard_window;
-        switch_to_dashboard_window();
+    // Switch to dashboard AFTER all cleanup, right before the process exits.
+    // Must run SYNCHRONOUSLY (.status() not .spawn()) — the process is about
+    // to exit and a fire-and-forget spawn races with pane death.
+    if esc_exit_requested && std::env::var_os("TMUX").is_some() {
+        let socket = ah_mux::tmux::resolve_tmux_socket();
+        let cmd = r#"target="$(tmux -L AHSOCK show-options -v @ah_dashboard_window 2>/dev/null)"; if [ -z "$target" ]; then target="$(tmux -L AHSOCK show-options -gv @ah_dashboard_window 2>/dev/null)"; fi; if [ -z "$target" ]; then target="$(tmux -L AHSOCK list-windows -a -F '#S:#I:#W' 2>/dev/null | awk -F: '$3=="ah-dashboard"{print $1 ":" $2; exit}')"; fi; [ -n "$target" ] && tmux -L AHSOCK switch-client -t "$target" 2>/dev/null || true"#
+            .replace("AHSOCK", &socket);
+        let _ = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(&cmd)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
     }
 
     Ok(())
