@@ -1,6 +1,6 @@
 ---
 source: crates/ah-tui/tests/dashboard_grid_render.rs
-assertion_line: 542
+assertion_line: 547
 expression: after_answer
 ---
 ╔════════════════════════════════════════════════════════════════════════════════╗
@@ -12,9 +12,9 @@ expression: after_answer
 ║│                                                                              │║
 ║│                                                                              │║
 ║│                                                                              │║
-║│ ╭─────────┬─────────────────┬─────────┬──────────────────╮╭──────┬───────────╮║
-║╰─┤ ⚔ ARENA │ 📁  agent-harbor │ 🌿  main │ 🤖  GPT-5.2 Codex ├┤ ⏎ GO │ ≡ OPTIONS ├║
-║  ╰─────────┴─────────────────┴─────────┴──────────────────╯╰──────┴───────────╯║
+║│ ╭─────────┬─────────────────┬─────┬──────────────────╮  ╭──────┬───────────╮ │║
+║╰─┤ ⚔ ARENA │ 📁  agent-harbor │ ○ - │ 🤖  GPT-5.2 Codex ├──┤ ⏎ GO │ ≡ OPTIONS ├─╯║
+║  ╰─────────┴─────────────────┴─────┴──────────────────╯  ╰──────┴───────────╯  ║
 ║──┤ Existing Tasks ├────────────────┤ Repo: All │ Status: All │ Creator: All ├──║
 ║┌⏸ [IDLE] Task 0──────────────────────┐                                         ║
 ║│agent-harbor • branch-0              │                                         ║
@@ -27,5 +27,5 @@ expression: after_answer
 ║                                                                                ║
 ║                                                                                ║
 ║                                                                                ║
-║  F1 Dashboard • Down Move cursor to next line • Up Move cursor to previous line║
+║  F1 Dashboard • Enter Launch task • Tab Next field • Shift+Tab Previous field •║
 ╚════════════════════════════════════════════════════════════════════════════════╝

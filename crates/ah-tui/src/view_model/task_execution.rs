@@ -1078,14 +1078,16 @@ impl TaskExecutionViewModel {
                     self.estimated_output_tokens.saturating_add(approx_tokens);
             }
             SessionEvent::Log { message, .. } => {
-                // Log events carry raw PTY output which mixes model reasoning
-                // with tool results. We can't separate them without ACP, so
-                // count toward BOTH input and output tokens.
+                // Log events carry raw PTY output (terminal text written by
+                // the agent). This is model OUTPUT — the agent's reasoning,
+                // tool calls, and status messages visible on screen.
+                // Input tokens (context fed TO the model: user prompts, tool
+                // results) are tracked by dedicated event types (UserInput,
+                // ToolResult, SandboxCommandCompleted, CommandChunk) and cannot
+                // be inferred from terminal output alone.
                 let approx_tokens = (message.len() as u64) / 4;
                 self.estimated_output_tokens =
                     self.estimated_output_tokens.saturating_add(approx_tokens);
-                self.estimated_input_tokens =
-                    self.estimated_input_tokens.saturating_add(approx_tokens);
             }
             SessionEvent::UserInput { content, .. } => {
                 // User prompts are model input context — count as input tokens.
@@ -1327,12 +1329,10 @@ impl TaskExecutionViewModel {
                             side_vm.estimated_output_tokens.saturating_add(approx_tokens);
                     }
                     SessionEvent::Log { message, .. } => {
-                        // PTY output — count toward both input and output (see non-arena comment).
+                        // PTY output = model output tokens (see non-arena comment).
                         let approx_tokens = (message.len() as u64) / 4;
                         side_vm.estimated_output_tokens =
                             side_vm.estimated_output_tokens.saturating_add(approx_tokens);
-                        side_vm.estimated_input_tokens =
-                            side_vm.estimated_input_tokens.saturating_add(approx_tokens);
                     }
                     SessionEvent::UserInput { content, .. } => {
                         // User prompts — input tokens.
@@ -3415,21 +3415,22 @@ mod tests {
     }
 
     #[test]
-    fn non_arena_log_events_accumulate_both_token_counters() {
+    fn non_arena_log_events_accumulate_output_token_counter_only() {
         let mut card = make_test_non_arena_card();
         let settings = Settings::default();
         card.process_task_event(status_event(TaskState::Running), &settings);
 
-        // 200 bytes / 4 = 50 tokens — Log counts toward both input and output
-        // because PTY output interleaves agent reasoning and tool results.
+        // 200 bytes / 4 = 50 tokens — Log is model OUTPUT (terminal text
+        // written by the agent). Input tokens are tracked by dedicated event
+        // types (UserInput, ToolResult, etc.).
         card.process_task_event(log_event(&"a".repeat(200)), &settings);
         assert_eq!(card.estimated_output_tokens, 50);
-        assert_eq!(card.estimated_input_tokens, 50);
+        assert_eq!(card.estimated_input_tokens, 0);
 
-        // + 100 bytes / 4 = 25 more tokens
+        // + 100 bytes / 4 = 25 more output tokens
         card.process_task_event(log_event(&"b".repeat(100)), &settings);
         assert_eq!(card.estimated_output_tokens, 75);
-        assert_eq!(card.estimated_input_tokens, 75);
+        assert_eq!(card.estimated_input_tokens, 0);
     }
 
     #[test]
@@ -3455,7 +3456,7 @@ mod tests {
     }
 
     #[test]
-    fn arena_log_events_accumulate_side_both_token_counters() {
+    fn arena_log_events_accumulate_side_output_token_counter_only() {
         let mut card = make_test_arena_card();
         let settings = Settings::default();
 
@@ -3463,7 +3464,7 @@ mod tests {
 
         let arena = card.arena.as_ref().unwrap();
         assert_eq!(arena.left.estimated_output_tokens, 50);
-        assert_eq!(arena.left.estimated_input_tokens, 50);
+        assert_eq!(arena.left.estimated_input_tokens, 0);
         assert_eq!(arena.right.estimated_output_tokens, 0);
         assert_eq!(arena.right.estimated_input_tokens, 0);
     }
@@ -3496,12 +3497,12 @@ mod tests {
         card.process_task_event(thought_event(&"t".repeat(120)), &settings);
         assert_eq!(card.estimated_output_tokens, 80);
 
-        // Input tokens: Log (200/4=50) + SandboxCompleted (500) + ToolResult (400/4=100) + UserInput (100/4=25) = 675
-        // (Log counts toward both input and output since PTY output mixes reasoning with tool results.)
+        // Input tokens: SandboxCompleted (500) + ToolResult (400/4=100) + UserInput (100/4=25) = 625
+        // (Log does NOT count toward input — it's terminal output from the model.)
         card.process_task_event(sandbox_completed_event(Some(500)), &settings);
         card.process_task_event(tool_result_event(&"x".repeat(400)), &settings);
         card.process_task_event(user_input_event(&"q".repeat(100)), &settings);
-        assert_eq!(card.estimated_input_tokens, 675);
+        assert_eq!(card.estimated_input_tokens, 625);
     }
 
     // -----------------------------------------------------------------------
@@ -4514,9 +4515,9 @@ mod tests {
             &settings,
         );
 
-        // Left gets 100 bytes of log → 25 tokens (both input and output).
+        // Left gets 100 bytes of log → 25 output tokens (Log = model output only).
         card.process_task_event_for_session("session-left", log_event(&"a".repeat(100)), &settings);
-        // Right gets 400 bytes of log → 100 tokens (both input and output).
+        // Right gets 400 bytes of log → 100 output tokens.
         card.process_task_event_for_session(
             "session-right",
             log_event(&"b".repeat(400)),
@@ -4533,9 +4534,9 @@ mod tests {
         let arena = card.arena.as_ref().unwrap();
         assert_eq!(arena.left.estimated_output_tokens, 25);
         assert_eq!(arena.right.estimated_output_tokens, 100);
-        // Left: Log(25) + ToolResult(50) = 75. Right: Log(100).
-        assert_eq!(arena.left.estimated_input_tokens, 75);
-        assert_eq!(arena.right.estimated_input_tokens, 100);
+        // Left: ToolResult(50) = 50. Right: 0 (Log doesn't count as input).
+        assert_eq!(arena.left.estimated_input_tokens, 50);
+        assert_eq!(arena.right.estimated_input_tokens, 0);
     }
 
     // -----------------------------------------------------------------------
@@ -5992,15 +5993,25 @@ mod tests {
             &settings,
         );
 
-        // Accumulate tokens on both sides.
+        // Accumulate output tokens (Log) and input tokens (ToolResult) on both sides.
         card.process_task_event_for_session(
             "session-left",
-            log_event(&"x".repeat(400)), // 400 / 4 = 100 tokens
+            log_event(&"x".repeat(400)), // 400 / 4 = 100 output tokens
+            &settings,
+        );
+        card.process_task_event_for_session(
+            "session-left",
+            tool_result_event(&"a".repeat(200)), // 200 / 4 = 50 input tokens
             &settings,
         );
         card.process_task_event_for_session(
             "session-right",
-            log_event(&"y".repeat(200)), // 200 / 4 = 50 tokens
+            log_event(&"y".repeat(200)), // 200 / 4 = 50 output tokens
+            &settings,
+        );
+        card.process_task_event_for_session(
+            "session-right",
+            tool_result_event(&"b".repeat(120)), // 120 / 4 = 30 input tokens
             &settings,
         );
 

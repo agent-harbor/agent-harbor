@@ -1,5 +1,6 @@
 ---
 source: crates/ah-tui/tests/agent_activity/code_block.rs
+assertion_line: 309
 expression: snapshot
 ---
 ╔════════════════════════════════════════════════════════════════════════════════════════════════════╗
@@ -27,6 +28,8 @@ expression: snapshot
 ║   │                                                                                            │   ║
 ║   │ Both assign the value 5 to a variable.                                                     │   ║
 ║   ╰────────────────────────────────────────────────────────────────────────────────────────────╯   ║
+║                                                                                                    ║
+║                                                                                                    ║
 ║                                                                                                    ║
 ║                                                                                                    ║
 ║                                                                                                    ║

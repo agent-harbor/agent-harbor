@@ -1,5 +1,6 @@
 ---
 source: crates/ah-tui/tests/agent_activity/code_block.rs
+assertion_line: 309
 expression: snapshot
 ---
 ╔════════════════════════════════════════════════════════════════════════════════════════════════════╗

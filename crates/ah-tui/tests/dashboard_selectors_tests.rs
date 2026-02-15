@@ -136,12 +136,14 @@ async fn test_repository_modal_populates_after_background_load() {
         Repository {
             id: "repo-1".to_string(),
             name: "repo-one".to_string(),
+            path: "/fake/repos/repo-one".to_string(),
             url: String::new(),
             default_branch: "main".to_string(),
         },
         Repository {
             id: "repo-2".to_string(),
             name: "repo-two".to_string(),
+            path: "/fake/repos/repo-two".to_string(),
             url: String::new(),
             default_branch: "main".to_string(),
         },
@@ -202,10 +204,19 @@ async fn test_repository_modal_populates_after_background_load() {
         "expected repository load to complete (log: {})",
         log_hint
     );
+    // Check raw_repositories for canonical names (available_repositories
+    // now contains formatted display strings with icons and branch annotations).
+    let raw_names: Vec<&str> = vm.raw_repositories.iter().map(|r| r.name.as_str()).collect();
+    assert!(
+        raw_names.contains(&"repo-one") && raw_names.contains(&"repo-two"),
+        "expected raw_repositories to contain repo-one and repo-two, got {:?} (log: {})",
+        raw_names,
+        log_hint
+    );
     assert_eq!(
-        vm.available_repositories,
-        vec!["repo-one".to_string(), "repo-two".to_string()],
-        "expected repositories to be populated (log: {})",
+        vm.available_repositories.len(),
+        2,
+        "expected 2 display entries in available_repositories (log: {})",
         log_hint
     );
 
@@ -227,14 +238,18 @@ async fn test_repository_modal_populates_after_background_load() {
             _ => None,
         })
         .collect::<Vec<_>>();
+    // Display strings now include icons and branch info (e.g. "📁  repo-one  [main]").
+    // Check that the display text contains the repo name substring.
     assert!(
-        option_texts.contains(&"repo-one"),
-        "expected repo-one option present (log: {})",
+        option_texts.iter().any(|t| t.contains("repo-one")),
+        "expected repo-one option present in {:?} (log: {})",
+        option_texts,
         log_hint
     );
     assert!(
-        option_texts.contains(&"repo-two"),
-        "expected repo-two option present (log: {})",
+        option_texts.iter().any(|t| t.contains("repo-two")),
+        "expected repo-two option present in {:?} (log: {})",
+        option_texts,
         log_hint
     );
 
@@ -254,9 +269,11 @@ async fn test_repository_modal_populates_after_background_load() {
         "expected modal activation handled (log: {})",
         log_hint
     );
+    // apply_modal_selection uses the path from repository_display_to_info,
+    // not the display name. The first repo's path is "/fake/repos/repo-one".
     assert_eq!(
-        vm.draft_cards[0].repository, "repo-one",
-        "expected repository selection to apply (log: {})",
+        vm.draft_cards[0].repository, "/fake/repos/repo-one",
+        "expected repository selection to apply the path (log: {})",
         log_hint
     );
     assert_eq!(

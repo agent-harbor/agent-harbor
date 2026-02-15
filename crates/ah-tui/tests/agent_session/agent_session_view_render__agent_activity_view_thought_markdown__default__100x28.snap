@@ -1,5 +1,6 @@
 ---
 source: crates/ah-tui/tests/agent_session_view_render.rs
+assertion_line: 29
 expression: snapshot
 ---
 ╔════════════════════════════════════════════════════════════════════════════════════════════════════╗
@@ -27,6 +28,7 @@ expression: snapshot
 ║   │                                                                                            │   ║
 ║   │ **Solution**: Add proper null checking before accessing the user data structure.           │   ║
 ║   ╰────────────────────────────────────────────────────────────────────────────────────────────╯   ║
+║                                                                                                    ║
 ║                                                                                                    ║
 ║                                                                                                    ║
 ║                                                                                                    ║
