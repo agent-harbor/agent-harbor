@@ -809,6 +809,16 @@ Legend:
   long poll timeout.
   Focus: input latency, tmux idle behavior, tokio runtime scheduling, event backlog.
 
+- `DS-153` Recorder stdout stress benchmark (10x1 GiB) remains within baseline envelope. `AUTO-PASS`
+  Scenario: Run headless recorder with a deterministic heavy-stdout workload matching the Claude Bash-style shape
+  (write 1 GiB to stdout, repeat 10 times). Capture elapsed wall time, throughput, and RSS from `/proc`.
+  Command: `just bench-record-stdout --runs 5 --iterations 10 --chunk-mb 1024 --timeout-s 1800`
+  Expected: Benchmark completes successfully for all runs and publishes `suite.json` with
+  elapsed/throughput/peak-RSS/last-RSS summary metrics for regression tracking.
+  Baseline (2026-02-15, git:62699bcd4, artifact `record-stdout-bench/2026-02-15-2026-02-15-082637-1594498`):
+  elapsed median 12.05s, throughput median 0.83 GiB/s, peak RSS median 18.6 MB, last RSS median 18.6 MB.
+  Focus: stdout-path throughput, memory retention under sustained output, and reproducible before/after comparisons.
+
 ## X) Long-Running Session Stability
 
 - `DS-148` New agent launches fail after ~1 hour of dashboard use with existing agents. `MANUAL-PENDING`
