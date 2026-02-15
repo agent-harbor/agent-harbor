@@ -451,6 +451,12 @@ run-mock-tui-dashboard: build-mock-tui-dashboard
 bench-tui *args:
     cargo bench -p ah-tui --bench render_benchmarks {{args}}
 
+# Benchmark `ah agent record --headless` under heavy stdout pressure.
+# Default workload writes 1 GiB to stdout 10 times (10 GiB total).
+# Results in .checkpoint/logs/record-stdout-bench/
+bench-record-stdout *args:
+    python3 crates/ah-tui/scripts/record_stdout_benchmark.py {{args}}
+
 # Run DHAT heap profiling — renders 100 frames, writes dhat-heap.json
 # View at https://nnethercote.github.io/dh_view/dh_view.html
 profile-tui-heap:
