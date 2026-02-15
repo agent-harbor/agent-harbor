@@ -68,6 +68,34 @@ const AGENT_PTY_PASSTHROUGH_OPERATIONS: &[KeyboardOperation] = &[
     KeyboardOperation::MoveToPreviousField, // Shift+Tab — agent interaction
 ];
 
+/// Best-effort switch the tmux client back to the dashboard window.
+///
+/// Resolves the dashboard window target through three fallback strategies:
+/// 1. Session-level `@ah_dashboard_window` option
+/// 2. Global-level `@ah_dashboard_window` option
+/// 3. Scanning all windows for one named `ah-dashboard`
+///
+/// Uses `switch-client` instead of `select-window` because the dashboard and
+/// agent panes live in different tmux sessions. All `tmux` invocations use
+/// `-L <socket>` because bare `tmux` connects to the default server, not the
+/// Agent Harbor server.
+///
+/// This is a no-op when not running inside tmux (`$TMUX` not set).
+pub fn switch_to_dashboard_window() {
+    if std::env::var_os("TMUX").is_none() {
+        return;
+    }
+    let socket = ah_mux::tmux::resolve_tmux_socket();
+    let cmd = r#"target="$(tmux -L AHSOCK show-options -v @ah_dashboard_window 2>/dev/null)"; if [ -z "$target" ]; then target="$(tmux -L AHSOCK show-options -gv @ah_dashboard_window 2>/dev/null)"; fi; if [ -z "$target" ]; then target="$(tmux -L AHSOCK list-windows -a -F '#S:#I:#W' 2>/dev/null | awk -F: '$3=="ah-dashboard"{print $1 ":" $2; exit}')"; fi; [ -n "$target" ] && tmux -L AHSOCK switch-client -t "$target" 2>/dev/null || true"#
+        .replace("AHSOCK", &socket);
+    let _ = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(&cmd)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+}
+
 /// Mouse actions for the SessionViewer interface
 #[derive(Debug, Clone)]
 pub enum SessionViewerMouseAction {
@@ -765,31 +793,8 @@ impl SessionViewerViewModel {
                 return vec![];
             }
             KeyboardOperation::FocusDashboard => {
-                // FocusDashboard (F1) — switch back to the dashboard window.
-                // Normally tmux intercepts F1 via a root-table binding before
-                // the application sees it. When the binding is missing (e.g.
-                // TMUX not set, custom user config), we attempt the switch
-                // ourselves by running the same tmux select-window command.
                 debug!(operation = ?operation, "FocusDashboard in session viewer — attempting tmux switch");
-                if std::env::var_os("TMUX").is_some() {
-                    // Best-effort tmux window switch using the same @ah_dashboard_window
-                    // option chain that the tmux binding uses.
-                    //
-                    // All `tmux` invocations use `-L <socket>` because bare `tmux`
-                    // connects to the default server, not the Agent Harbor server.
-                    let socket = ah_mux::tmux::resolve_tmux_socket();
-                    // Uses `switch-client` instead of `select-window` because the
-                    // dashboard and agent panes live in different tmux sessions.
-                    // `switch-client -t session:window` crosses sessions.
-                    let cmd = r#"target="$(tmux -L AHSOCK show-options -v @ah_dashboard_window 2>/dev/null)"; if [ -z "$target" ]; then target="$(tmux -L AHSOCK show-options -gv @ah_dashboard_window 2>/dev/null)"; fi; if [ -z "$target" ]; then target="$(tmux -L AHSOCK list-windows -a -F '#S:#I:#W' 2>/dev/null | awk -F: '$3=="ah-dashboard"{print $1 ":" $2; exit}')"; fi; [ -n "$target" ] && tmux -L AHSOCK switch-client -t "$target" 2>/dev/null || true"#
-                        .replace("AHSOCK", &socket);
-                    let _ = std::process::Command::new("sh")
-                        .arg("-c")
-                        .arg(&cmd)
-                        .stdout(std::process::Stdio::null())
-                        .stderr(std::process::Stdio::null())
-                        .spawn();
-                }
+                switch_to_dashboard_window();
                 return vec![];
             }
             _ => {}
