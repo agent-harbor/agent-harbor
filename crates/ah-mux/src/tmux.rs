@@ -1728,8 +1728,9 @@ mod tests {
             .as_millis();
         let session_name = format!("test-ss-create-{}", ts);
 
-        // Ensure clean slate.
-        let _ = Command::new("tmux").args(["kill-session", "-t", &session_name]).output();
+        // Ensure clean slate — use tmux_command() to target the correct
+        // isolated socket (ah-test-guard under nextest).
+        let _ = tmux_command().args(["kill-session", "-t", &session_name]).output();
 
         // Spawn start_session in a thread. The session creation (new-session
         // + send-keys) uses `Command::output()` which works without a TTY.
@@ -1756,10 +1757,11 @@ mod tests {
         });
 
         // Poll until the session appears (up to 5 seconds).
+        // Use tmux_command() to query the same socket the thread is using.
         let mut found = false;
         for _ in 0..25 {
             thread::sleep(Duration::from_millis(200));
-            let ok = Command::new("tmux")
+            let ok = tmux_command()
                 .args(["has-session", "-t", &session_name])
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -1778,7 +1780,7 @@ mod tests {
         );
 
         // Clean up: kill the session (unblocks attach if it's still running).
-        let _ = Command::new("tmux").args(["kill-session", "-t", &session_name]).output();
+        let _ = tmux_command().args(["kill-session", "-t", &session_name]).output();
 
         // Join thread — the result is an error (attach failed) which is expected.
         let _ = handle.join().expect("start_session thread must not panic");
@@ -1865,7 +1867,7 @@ mod tests {
         let session_name = format!("test-ss-cmd-{}", ts);
         let marker = format!("START_SESSION_MARKER_{}", ts);
 
-        let _ = Command::new("tmux").args(["kill-session", "-t", &session_name]).output();
+        let _ = tmux_command().args(["kill-session", "-t", &session_name]).output();
 
         // Clear TMUX env var so start_session doesn't short-circuit when test
         // runs inside a tmux session.
@@ -1887,10 +1889,11 @@ mod tests {
         });
 
         // Wait for the session and give the shell time to execute the echo.
+        // Use tmux_command() to query the same socket the thread is using.
         let mut found_session = false;
         for _ in 0..25 {
             thread::sleep(Duration::from_millis(200));
-            if Command::new("tmux")
+            if tmux_command()
                 .args(["has-session", "-t", &session_name])
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -1915,8 +1918,7 @@ mod tests {
 
         // Capture pane content.
         let pane_target = format!("{}:0.0", session_name);
-        let capture =
-            Command::new("tmux").args(["capture-pane", "-t", &pane_target, "-p"]).output();
+        let capture = tmux_command().args(["capture-pane", "-t", &pane_target, "-p"]).output();
 
         let pane_content = capture
             .as_ref()
@@ -1930,7 +1932,7 @@ mod tests {
         );
 
         // Clean up.
-        let _ = Command::new("tmux").args(["kill-session", "-t", &session_name]).output();
+        let _ = tmux_command().args(["kill-session", "-t", &session_name]).output();
         let _ = handle.join();
     }
 
@@ -1957,11 +1959,11 @@ mod tests {
         let session_name = format!("test-ss-inside-{}", ts);
         let marker = format!("INSIDE_SESSION_MARKER_{}", ts);
 
-        // Clean slate.
-        let _ = Command::new("tmux").args(["kill-session", "-t", &session_name]).output();
+        // Clean slate — use tmux_command() to target the isolated socket.
+        let _ = tmux_command().args(["kill-session", "-t", &session_name]).output();
 
         // Create a detached session that we'll pretend to be "inside".
-        let create = Command::new("tmux")
+        let create = tmux_command()
             .args(["new-session", "-d", "-s", &session_name])
             .output()
             .expect("tmux new-session should succeed");
@@ -1976,7 +1978,7 @@ mod tests {
         // Get the tmux server socket path to set $TMUX correctly.
         // $TMUX format: /tmp/tmux-1000/default,<server_pid>,<session_id>
         // We need to query tmux to get the proper socket info.
-        let display_output = Command::new("tmux")
+        let display_output = tmux_command()
             .args([
                 "display-message",
                 "-t",
@@ -1988,7 +1990,7 @@ mod tests {
             .expect("tmux display-message should work");
 
         if !display_output.status.success() {
-            let _ = Command::new("tmux").args(["kill-session", "-t", &session_name]).output();
+            let _ = tmux_command().args(["kill-session", "-t", &session_name]).output();
             panic!("Failed to get tmux socket info");
         }
 
@@ -2021,8 +2023,7 @@ mod tests {
 
         // Verify the command was sent by capturing pane content.
         let pane_target = format!("{}:0.0", session_name);
-        let capture =
-            Command::new("tmux").args(["capture-pane", "-t", &pane_target, "-p"]).output();
+        let capture = tmux_command().args(["capture-pane", "-t", &pane_target, "-p"]).output();
 
         let pane_content = capture
             .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
@@ -2035,7 +2036,7 @@ mod tests {
         );
 
         // Clean up.
-        let _ = Command::new("tmux").args(["kill-session", "-t", &session_name]).output();
+        let _ = tmux_command().args(["kill-session", "-t", &session_name]).output();
     }
 
     /// Verifies that `start_session` returns immediately when inside ANY
@@ -2056,12 +2057,12 @@ mod tests {
         let session_name_1 = format!("test-ss-diff-1-{}", ts);
         let session_name_2 = format!("test-ss-diff-2-{}", ts);
 
-        // Clean slate.
-        let _ = Command::new("tmux").args(["kill-session", "-t", &session_name_1]).output();
-        let _ = Command::new("tmux").args(["kill-session", "-t", &session_name_2]).output();
+        // Clean slate — use tmux_command() to target the isolated socket.
+        let _ = tmux_command().args(["kill-session", "-t", &session_name_1]).output();
+        let _ = tmux_command().args(["kill-session", "-t", &session_name_2]).output();
 
         // Create session 1 (the one we're "inside").
-        let create1 = Command::new("tmux")
+        let create1 = tmux_command()
             .args(["new-session", "-d", "-s", &session_name_1])
             .output()
             .expect("tmux new-session should succeed");
@@ -2070,7 +2071,7 @@ mod tests {
         thread::sleep(Duration::from_millis(200));
 
         // Get socket info for session 1.
-        let display_output = Command::new("tmux")
+        let display_output = tmux_command()
             .args([
                 "display-message",
                 "-t",
@@ -2102,14 +2103,14 @@ mod tests {
         );
 
         // Verify that session 2 was NOT created (proving early return).
-        let has_session_2 = Command::new("tmux")
+        let has_session_2 = tmux_command()
             .args(["has-session", "-t", &session_name_2])
             .status()
             .map(|s| s.success())
             .unwrap_or(false);
 
         // Clean up.
-        let _ = Command::new("tmux").args(["kill-session", "-t", &session_name_1]).output();
+        let _ = tmux_command().args(["kill-session", "-t", &session_name_1]).output();
 
         assert!(
             !has_session_2,

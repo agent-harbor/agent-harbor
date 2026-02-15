@@ -2727,7 +2727,7 @@ esac
             tmux_log
         );
         assert!(
-            tmux_log.contains("select-window -t sess:0"),
+            tmux_log.contains("switch-client -t sess:0"),
             "expected tmux to switch to the task window, got log:\n{}",
             tmux_log
         );

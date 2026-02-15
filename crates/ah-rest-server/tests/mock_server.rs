@@ -14,7 +14,7 @@ use ah_core::{
 };
 use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
 use ah_rest_api_contract::{
-    CreateTaskRequest, RepoConfig, RepoMode, RuntimeConfig, RuntimeType, SessionEvent,
+    CreateTaskRequest, FilterQuery, RepoConfig, RepoMode, RuntimeConfig, RuntimeType, SessionEvent,
     SessionStatus,
 };
 use ah_rest_client::{AuthConfig, RestClient};
@@ -83,11 +83,11 @@ async fn wait_for_health(base_url: &str) {
 
 /// Verifies REST client can list sessions from mock server.
 ///
-/// NOTE: This test is ignored because the task endpoints are now stubs that return
-/// NotImplemented. The loop driver now manages tasks at a higher layer.
-/// TODO: Redesign this test to use the session-centric API directly.
+/// The create_task compatibility shim forwards to session creation.
+/// list_sessions must include the tenant filter matching the task request,
+/// since the mock store indexes sessions by tenant key.
 #[tokio::test]
-#[ignore = "Task endpoints are now stubs - needs redesign for session-centric API"]
+#[ignore = "Requires mock server infrastructure"]
 async fn rest_client_lists_mock_sessions() {
     let (base_url, handle) = spawn_mock_server().await;
     let client = RestClient::from_url(&base_url, AuthConfig::default()).expect("client");
@@ -95,7 +95,14 @@ async fn rest_client_lists_mock_sessions() {
     let request = sample_task_request("List sessions smoke check");
     client.create_task(&request).await.expect("create mock task");
 
-    let response = client.list_sessions(None).await.expect("list sessions");
+    // Must filter by the same tenant/project used in sample_task_request
+    let filters = FilterQuery {
+        tenant_id: Some("tenant-demo".into()),
+        project_id: Some("project-demo".into()),
+        status: None,
+        agent: None,
+    };
+    let response = client.list_sessions(Some(&filters)).await.expect("list sessions");
 
     assert!(
         !response.items.is_empty(),

@@ -876,32 +876,62 @@ impl TestMultiplexer for WezTermMultiplexer {
             return None;
         }
 
-        // For headless testing (e.g., in Xvfb), start the mux server in daemon mode
-        // This allows us to test WezTerm functionality without requiring a GUI window
-        // The daemon mode works even in environments with broken/missing X11
-        let daemon_result = Command::new("wezterm-mux-server").arg("--daemonize").spawn();
+        // Check if a mux-server is already running (e.g., auto-started by a prior
+        // `wezterm cli --prefer-mux` call during the availability check).  If so, re-use
+        // it instead of trying to start a second daemon which would fail with a PID-file
+        // lock conflict.
+        let already_running = Command::new("wezterm")
+            .args(["cli", "--prefer-mux", "list"])
+            .output()
+            .ok()
+            .is_some_and(|o| o.status.success());
 
-        if daemon_result.is_err() {
-            return None;
-        }
+        if !already_running {
+            // For headless testing (e.g., in Xvfb), start the mux server in daemon mode.
+            // This allows us to test WezTerm functionality without requiring a GUI window.
+            let daemon_result = Command::new("wezterm-mux-server").arg("--daemonize").spawn();
 
-        // Give the mux server time to start
-        thread::sleep(Duration::from_secs(2));
+            if daemon_result.is_err() {
+                return None;
+            }
 
-        // Verify CLI connectivity by listing windows
-        let list_check =
-            Command::new("wezterm").args(["cli", "--prefer-mux", "list"]).output().ok();
+            // Give the mux server time to start
+            thread::sleep(Duration::from_secs(2));
 
-        if let Some(output) = list_check {
-            if output.status.success() {
-                // We don't return specific env vars for WezTerm as it typically auto-detects
-                // or uses global configuration. The workspace is passed via commands.
-                return Some((name.to_string(), Vec::new()));
+            // Verify CLI connectivity
+            let list_check =
+                Command::new("wezterm").args(["cli", "--prefer-mux", "list"]).output().ok();
+
+            if !list_check.is_some_and(|o| o.status.success()) {
+                return None;
             }
         }
 
-        // CLI verification failed
-        None
+        // In headless mode (mux-server only, no GUI) the wezterm CLI commands
+        // (`spawn`, `split-pane`, …) require $WEZTERM_PANE so they know which
+        // window context to operate on.  Query the initial pane from the running
+        // mux-server and propagate it as an environment variable.
+        let pane_id_output = Command::new("wezterm")
+            .args(["cli", "--prefer-mux", "list", "--format", "json"])
+            .output()
+            .ok();
+
+        let mut env_vars = Vec::new();
+        if let Some(output) = pane_id_output {
+            if output.status.success() {
+                if let Ok(json_str) = String::from_utf8(output.stdout) {
+                    if let Ok(json) = serde_json::from_str::<serde_json::Value>(&json_str) {
+                        if let Some(first) = json.as_array().and_then(|a| a.first()) {
+                            if let Some(pid) = first.get("pane_id").and_then(|v| v.as_u64()) {
+                                env_vars.push(("WEZTERM_PANE".to_string(), pid.to_string()));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Some((name.to_string(), env_vars))
     }
 
     fn stop_session(session_id: &str) {
