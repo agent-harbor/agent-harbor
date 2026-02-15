@@ -848,4 +848,3 @@ fn print_add_output(account: &ah_credentials::Account, path: &std::path::Path, i
         path.display()
     );
 }
-
