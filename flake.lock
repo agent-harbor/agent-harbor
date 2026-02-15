@@ -141,11 +141,11 @@
         "rust-overlay": "rust-overlay"
       },
       "locked": {
-        "lastModified": 1771189428,
-        "narHash": "sha256-4JJlHhoNrosatfHRIE+N0XbB4eyANcO0tNgx4oxT+0g=",
+        "lastModified": 1771193196,
+        "narHash": "sha256-AByCaqvkou/cSlqkD43yjLpztL7PSOU7H6U857e8lVo=",
         "owner": "blocksense-network",
         "repo": "codex",
-        "rev": "9e5bc64ab4e80175aa030396aaa32c3af67d5106",
+        "rev": "c9752f3686aca1763e1ef0ad196f24fc652bfcdb",
         "type": "github"
       },
       "original": {
