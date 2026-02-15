@@ -11,6 +11,7 @@ use ah_domain_types::AgentChoice;
 use std::fmt::Write;
 
 use super::Theme;
+use super::ViewCache;
 use super::colors::brighten_color;
 use crate::view_model::task_entry::{
     CardFocusElement, MIN_TEXTAREA_VISIBLE_LINES, TASK_ENTRY_BOTTOM_STACK_HEIGHT,
@@ -76,17 +77,42 @@ pub struct DraftCardLayout {
     pub advanced_options_button: Rect,
 }
 
-#[derive(Debug, Clone)]
-struct ControlSegment {
-    content: std::borrow::Cow<'static, str>,
+#[derive(Debug, Clone, Copy)]
+pub struct DraftCardVisibility {
+    pub show_branch_selector: bool,
+    pub show_advanced_options_button: bool,
+}
+
+#[derive(Debug, Default)]
+struct DraftCardLeftScratch {
+    repository_label: String,
+    branch_label: String,
+    models_label: String,
+    primary_label: String,
+    opponent_label: String,
+}
+
+#[derive(Debug, Default)]
+struct DraftCardRightScratch {
+    spinner_label: String,
+}
+
+#[derive(Debug, Default)]
+pub struct DraftCardRenderScratch {
+    left: DraftCardLeftScratch,
+    right: DraftCardRightScratch,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ControlSegment<'a> {
+    content: &'a str,
     style: Style,
     width: usize,
 }
 
-impl ControlSegment {
-    fn new(content: impl Into<std::borrow::Cow<'static, str>>, style: Style) -> Self {
-        let content = content.into();
-        let width = width_of(content.as_ref()).max(MIN_SEGMENT_WIDTH);
+impl<'a> ControlSegment<'a> {
+    fn new(content: &'a str, style: Style) -> Self {
+        let width = width_of(content).max(MIN_SEGMENT_WIDTH);
         Self {
             content,
             style,
@@ -95,11 +121,60 @@ impl ControlSegment {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct SegmentList<'a, const N: usize> {
+    segments: [Option<ControlSegment<'a>>; N],
+    len: usize,
+}
+
+impl<'a, const N: usize> SegmentList<'a, N> {
+    fn new() -> Self {
+        Self {
+            segments: [None; N],
+            len: 0,
+        }
+    }
+
+    fn push(&mut self, segment: ControlSegment<'a>) -> usize {
+        debug_assert!(self.len < N);
+        let idx = self.len;
+        self.segments[idx] = Some(segment);
+        self.len += 1;
+        idx
+    }
+
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    fn get(&self, idx: usize) -> &ControlSegment<'a> {
+        self.segments[idx].as_ref().expect("segment index must be valid")
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &ControlSegment<'a>> {
+        self.segments[..self.len]
+            .iter()
+            .map(|segment| segment.as_ref().expect("segment slot must be initialized"))
+    }
+}
+
+impl<'a, const N: usize> std::ops::Index<usize> for SegmentList<'a, N> {
+    type Output = ControlSegment<'a>;
+
+    fn index(&self, index: usize) -> &Self::Output {
+        self.get(index)
+    }
+}
+
 fn width_of(text: &str) -> usize {
     UnicodeWidthStr::width(text)
 }
 
-fn control_box_width(segments: &[ControlSegment]) -> usize {
+fn control_box_width<const N: usize>(segments: &SegmentList<'_, N>) -> usize {
     if segments.is_empty() {
         return 0;
     }
@@ -109,11 +184,11 @@ fn control_box_width(segments: &[ControlSegment]) -> usize {
         .saturating_add(segments.iter().map(|seg| seg.width).sum::<usize>())
 }
 
-fn draw_control_box_top(
+fn draw_control_box_top<const N: usize>(
     buf: &mut ratatui::buffer::Buffer,
     x: u16,
     y: u16,
-    segments: &[ControlSegment],
+    segments: &SegmentList<'_, N>,
     border_style: Style,
 ) {
     if segments.is_empty() {
@@ -136,11 +211,11 @@ fn draw_control_box_top(
     set_cell(buf, col, y, '╮', border_style);
 }
 
-fn draw_control_box_mid(
+fn draw_control_box_mid<const N: usize>(
     buf: &mut ratatui::buffer::Buffer,
     x: u16,
     y: u16,
-    segments: &[ControlSegment],
+    segments: &SegmentList<'_, N>,
     border_style: Style,
 ) {
     if segments.is_empty() {
@@ -157,7 +232,7 @@ fn draw_control_box_mid(
             col = col.saturating_add(1);
         }
 
-        let content_width = width_of(seg.content.as_ref());
+        let content_width = width_of(seg.content);
         let total_pad = seg.width.saturating_sub(content_width);
         let pad_left = total_pad / 2;
         let pad_right = total_pad - pad_left;
@@ -165,7 +240,7 @@ fn draw_control_box_mid(
         fill_cells(buf, col, y, pad_left as u16, ' ', seg.style);
         col = col.saturating_add(pad_left as u16);
 
-        col = buf.set_stringn(col, y, seg.content.as_ref(), seg.width, seg.style).0;
+        col = buf.set_stringn(col, y, seg.content, seg.width, seg.style).0;
 
         fill_cells(buf, col, y, pad_right as u16, ' ', seg.style);
         col = col.saturating_add(pad_right as u16);
@@ -174,11 +249,11 @@ fn draw_control_box_mid(
     set_cell(buf, col, y, '├', border_style);
 }
 
-fn draw_control_box_bottom(
+fn draw_control_box_bottom<const N: usize>(
     buf: &mut ratatui::buffer::Buffer,
     x: u16,
     y: u16,
-    segments: &[ControlSegment],
+    segments: &SegmentList<'_, N>,
     border_style: Style,
 ) {
     if segments.is_empty() {
@@ -210,8 +285,8 @@ fn push_agent_display_name(out: &mut String, agent: &AgentChoice) {
     }
 }
 
-fn build_repository_segment_content(card: &TaskEntryViewModel) -> String {
-    let mut out = String::new();
+fn build_repository_segment_content(card: &TaskEntryViewModel, out: &mut String) {
+    out.clear();
     out.push(' ');
     if card.repository_catalog_missing {
         out.push_str("[!] ");
@@ -227,11 +302,10 @@ fn build_repository_segment_content(card: &TaskEntryViewModel) -> String {
         out.push_str(repo_name);
     }
     out.push(' ');
-    out
 }
 
-fn build_branch_segment_content(card: &TaskEntryViewModel) -> String {
-    let mut out = String::new();
+fn build_branch_segment_content(card: &TaskEntryViewModel, out: &mut String) {
+    out.clear();
     out.push(' ');
     if card.branch.is_empty() {
         // Keep placeholder behavior from branch enhancements.
@@ -254,11 +328,10 @@ fn build_branch_segment_content(card: &TaskEntryViewModel) -> String {
         }
     }
     out.push(' ');
-    out
 }
 
-fn build_models_segment_content(card: &TaskEntryViewModel) -> String {
-    let mut out = String::new();
+fn build_models_segment_content(card: &TaskEntryViewModel, out: &mut String) {
+    out.clear();
     out.push(' ');
     if card.selected_agents.is_empty() {
         out.push_str("🤖 AGENTS");
@@ -268,7 +341,7 @@ fn build_models_segment_content(card: &TaskEntryViewModel) -> String {
             if idx > 0 {
                 out.push_str(", ");
             }
-            push_agent_display_name(&mut out, agent);
+            push_agent_display_name(out, agent);
             if agent.count > 1 {
                 out.push_str(" x");
                 let _ = write!(out, "{}", agent.count);
@@ -276,42 +349,40 @@ fn build_models_segment_content(card: &TaskEntryViewModel) -> String {
         }
     }
     out.push(' ');
-    out
 }
 
-fn build_primary_segment_content(card: &TaskEntryViewModel) -> String {
-    let mut out = String::new();
+fn build_primary_segment_content(card: &TaskEntryViewModel, out: &mut String) {
+    out.clear();
     out.push(' ');
     if let Some(agent) = card.selected_agents.first() {
         out.push_str("🤖 ");
-        push_agent_display_name(&mut out, agent);
+        push_agent_display_name(out, agent);
     } else {
         out.push_str("🤖 PRIMARY");
     }
     out.push(' ');
-    out
 }
 
-fn build_opponent_segment_content(card: &TaskEntryViewModel) -> String {
-    let mut out = String::new();
+fn build_opponent_segment_content(card: &TaskEntryViewModel, out: &mut String) {
+    out.clear();
     out.push(' ');
     if let Some(agent) = card.selected_agents.get(1).or(card.arena_opponent.as_ref()) {
         out.push_str("🆚 ");
-        push_agent_display_name(&mut out, agent);
+        push_agent_display_name(out, agent);
     } else {
         out.push_str("🆚 OPPONENT");
     }
     out.push(' ');
-    out
 }
 
-fn build_left_segments(
+fn build_left_segments<'a>(
     card: &TaskEntryViewModel,
     theme: &Theme,
     is_selected: bool,
     show_branch_selector: bool,
+    scratch: &'a mut DraftCardLeftScratch,
 ) -> (
-    Vec<ControlSegment>,
+    SegmentList<'a, 5>,
     usize,
     Option<usize>,
     Option<usize>,
@@ -321,7 +392,7 @@ fn build_left_segments(
     let has_enumerators =
         card.repositories_enumerator.is_some() && card.branches_enumerator.is_some();
 
-    let mut segments = Vec::new();
+    let mut segments = SegmentList::<5>::new();
     let arena_idx = segments.len();
     let mut repo_idx = None;
     let mut branch_idx = None;
@@ -349,8 +420,7 @@ fn build_left_segments(
     segments.push(ControlSegment::new(" ⚔ ARENA ", arena_style));
 
     if has_enumerators {
-        let repo_label = build_repository_segment_content(card);
-        repo_idx = Some(segments.len());
+        build_repository_segment_content(card, &mut scratch.repository_label);
         let repo_style =
             if is_selected && matches!(card.focus_element, CardFocusElement::RepositorySelector) {
                 // Use brightened version of primary color when selected
@@ -363,11 +433,13 @@ fn build_left_segments(
                 }
                 style
             };
-        segments.push(ControlSegment::new(repo_label, repo_style));
+        repo_idx = Some(segments.push(ControlSegment::new(
+            scratch.repository_label.as_str(),
+            repo_style,
+        )));
 
         if show_branch_selector {
-            let branch_label = build_branch_segment_content(card);
-            branch_idx = Some(segments.len());
+            build_branch_segment_content(card, &mut scratch.branch_label);
             let branch_style =
                 if is_selected && matches!(card.focus_element, CardFocusElement::BranchSelector) {
                     // Use brightened version of primary color when selected
@@ -380,13 +452,16 @@ fn build_left_segments(
                     }
                     style
                 };
-            segments.push(ControlSegment::new(branch_label, branch_style));
+            branch_idx = Some(segments.push(ControlSegment::new(
+                scratch.branch_label.as_str(),
+                branch_style,
+            )));
         }
     }
 
     let model_idx = segments.len();
     if card.arena_mode_enabled {
-        let primary_label = build_primary_segment_content(card);
+        build_primary_segment_content(card, &mut scratch.primary_label);
         let primary_style =
             if is_selected && matches!(card.focus_element, CardFocusElement::ModelSelector) {
                 Style::default().fg(brighten_color(theme.primary)).add_modifier(Modifier::BOLD)
@@ -397,9 +472,12 @@ fn build_left_segments(
                 }
                 style
             };
-        segments.push(ControlSegment::new(primary_label, primary_style));
+        segments.push(ControlSegment::new(
+            scratch.primary_label.as_str(),
+            primary_style,
+        ));
 
-        let opponent_label = build_opponent_segment_content(card);
+        build_opponent_segment_content(card, &mut scratch.opponent_label);
         let opponent_style = if is_selected
             && matches!(
                 card.focus_element,
@@ -413,10 +491,12 @@ fn build_left_segments(
             }
             style
         };
-        opponent_model_idx = Some(segments.len());
-        segments.push(ControlSegment::new(opponent_label, opponent_style));
+        opponent_model_idx = Some(segments.push(ControlSegment::new(
+            scratch.opponent_label.as_str(),
+            opponent_style,
+        )));
     } else {
-        let model_label = build_models_segment_content(card);
+        build_models_segment_content(card, &mut scratch.models_label);
         let model_style =
             if is_selected && matches!(card.focus_element, CardFocusElement::ModelSelector) {
                 Style::default().fg(brighten_color(theme.primary)).add_modifier(Modifier::BOLD)
@@ -427,7 +507,10 @@ fn build_left_segments(
                 }
                 style
             };
-        segments.push(ControlSegment::new(model_label, model_style));
+        segments.push(ControlSegment::new(
+            scratch.models_label.as_str(),
+            model_style,
+        ));
     }
 
     (
@@ -458,13 +541,14 @@ fn get_spinner_frame() -> char {
     SPINNER_FRAMES[frame_index]
 }
 
-fn build_right_segments(
+fn build_right_segments<'a>(
     card: &TaskEntryViewModel,
     theme: &Theme,
     is_selected: bool,
     _show_advanced_options_button: bool,
-) -> Vec<ControlSegment> {
-    let mut segments = Vec::new();
+    scratch: &'a mut DraftCardRightScratch,
+) -> SegmentList<'a, 2> {
+    let mut segments = SegmentList::<2>::new();
 
     // Determine whether to show GO or STOP button based on agent processing state
     if card.is_agent_processing {
@@ -496,8 +580,12 @@ fn build_right_segments(
                 style
             };
         let spinner_char = get_spinner_frame();
+        scratch.spinner_label.clear();
+        scratch.spinner_label.push(' ');
+        scratch.spinner_label.push(spinner_char);
+        scratch.spinner_label.push_str(" GO ");
         segments.push(ControlSegment::new(
-            format!(" {} GO ", spinner_char),
+            scratch.spinner_label.as_str(),
             spinner_style,
         ));
     } else {
@@ -554,6 +642,52 @@ pub fn render_draft_card_with_visibility(
     is_selected: bool,
     show_branch_selector: bool,
     show_advanced_options_button: bool,
+) -> DraftCardLayout {
+    let visibility = DraftCardVisibility {
+        show_branch_selector,
+        show_advanced_options_button,
+    };
+    let mut scratch = DraftCardRenderScratch::default();
+    render_draft_card_with_visibility_impl(
+        frame,
+        area,
+        card,
+        theme,
+        is_selected,
+        visibility,
+        &mut scratch,
+    )
+}
+
+/// Render a draft card with reusable scratch buffers from `ViewCache`.
+pub fn render_draft_card_with_visibility_cached(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    card: &TaskEntryViewModel,
+    theme: &Theme,
+    is_selected: bool,
+    visibility: DraftCardVisibility,
+    cache: &mut ViewCache,
+) -> DraftCardLayout {
+    render_draft_card_with_visibility_impl(
+        frame,
+        area,
+        card,
+        theme,
+        is_selected,
+        visibility,
+        cache.draft_card_scratch_mut(),
+    )
+}
+
+fn render_draft_card_with_visibility_impl(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    card: &TaskEntryViewModel,
+    theme: &Theme,
+    is_selected: bool,
+    visibility: DraftCardVisibility,
+    scratch: &mut DraftCardRenderScratch,
 ) -> DraftCardLayout {
     let min_height = TASK_ENTRY_TOP_BORDER_HEIGHT
         + TASK_ENTRY_BOTTOM_STACK_HEIGHT
@@ -694,11 +828,23 @@ pub fn render_draft_card_with_visibility(
     }
 
     // Floating control boxes
+    let (left_scratch, right_scratch) = (&mut scratch.left, &mut scratch.right);
     let (left_segments, arena_idx, repo_idx, branch_idx, model_idx, opponent_model_idx) =
-        build_left_segments(card, theme, is_selected, show_branch_selector);
+        build_left_segments(
+            card,
+            theme,
+            is_selected,
+            visibility.show_branch_selector,
+            left_scratch,
+        );
 
-    let right_segments =
-        build_right_segments(card, theme, is_selected, show_advanced_options_button);
+    let right_segments = build_right_segments(
+        card,
+        theme,
+        is_selected,
+        visibility.show_advanced_options_button,
+        right_scratch,
+    );
 
     let inner_w = w.saturating_sub(pad_left + pad_right + 2); // inside borders
     let left_box_width = control_box_width(&left_segments);

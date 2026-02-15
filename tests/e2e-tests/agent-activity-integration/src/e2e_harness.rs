@@ -450,7 +450,6 @@ impl E2ETestHarness {
     pub fn render_at_resolution(&self, width: u16, height: u16) -> ratatui::buffer::Buffer {
         let mut terminal =
             Terminal::new(TestBackend::new(width, height)).expect("Failed to create test terminal");
-        let mut cache = ah_tui::view::ViewCache::new();
 
         terminal
             .draw(|f| {
@@ -458,7 +457,6 @@ impl E2ETestHarness {
                     f,
                     &self.vm,
                     &self.theme,
-                    &mut cache,
                     None,
                 )
             })

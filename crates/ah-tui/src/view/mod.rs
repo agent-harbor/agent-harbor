@@ -114,6 +114,7 @@ pub struct ViewCache {
 
     // Scratch buffers used during rendering to avoid per-frame heap allocations.
     scratch_line: String,
+    draft_card_scratch: draft_card::DraftCardRenderScratch,
 }
 
 impl ViewCache {
@@ -128,6 +129,7 @@ impl ViewCache {
             focused_textarea_rect: None,
             current_cursor_style: None,
             scratch_line: String::new(),
+            draft_card_scratch: draft_card::DraftCardRenderScratch::default(),
         }
     }
 
@@ -230,6 +232,11 @@ impl ViewCache {
     /// should `clear()` it before use.
     pub fn scratch_line_mut(&mut self) -> &mut String {
         &mut self.scratch_line
+    }
+
+    /// Get reusable draft-card render scratch buffers.
+    pub fn draft_card_scratch_mut(&mut self) -> &mut draft_card::DraftCardRenderScratch {
+        &mut self.draft_card_scratch
     }
 }
 

@@ -11,6 +11,42 @@ For methodology and how to reproduce, see [TUI-Profiling-Guide.md](TUI-Profiling
 For the research that motivated this work, see
 [TUI-Rendering-Optimization-Research.md](TUI-Rendering-Optimization-Research.md).
 
+## Reprofile (Draft Card Scratch Reuse + Profiling Harness Cleanup) — 2026-02-15
+
+Working-tree baseline refresh on branch `tui-linux-dashboard-optimization`.
+
+### Per-Frame Allocation Counts (Steady-State Diff Frames)
+
+From `just profile-tui-alloc`:
+
+<!-- markdownlint-disable MD060 -->
+
+| Config                   | Allocs |  Bytes |
+| ------------------------ | -----: | -----: |
+| Empty (0 cards), 160x40  |     13 | 0.7 KB |
+| 1 card, 160x40           |     13 | 0.7 KB |
+| 4 cards, 160x40          |     13 | 0.7 KB |
+| 8 cards, 160x40          |     13 | 0.7 KB |
+| 4 cards, 188x45 (4K)     |     13 | 0.7 KB |
+| 4 cards, 80x24 (minimal) |     13 | 0.7 KB |
+
+<!-- markdownlint-enable MD060 -->
+
+### DHAT Summary (100 Frames, 160x40, 4 Cards)
+
+From `just profile-tui-heap`:
+
+- Total: 1,758,798 bytes in 4,257 blocks
+- Peak live: 1,206,889 bytes in 624 blocks
+- End residual: 0 bytes in 0 blocks
+
+Compared to the previous baseline section (2026-02-14, 2,782,056 bytes / 4,382 blocks):
+
+- Total bytes: -36.78%
+- Total blocks: -2.85%
+- Peak bytes: -2.69%
+- Peak blocks: -11.11%
+
 ## Reprofile (Stable Profiling + Manual Layout + Direct Title Draw) — 2026-02-14
 
 Rebased branch commit: `ad7b271b8` (on `origin/tui-linux-dashboard@6c4a2d78c`).

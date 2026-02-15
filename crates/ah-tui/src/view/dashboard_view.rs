@@ -483,17 +483,16 @@ fn render_tasks_grid(
             };
 
             let is_selected = matches!(view_model.focus_element, DashboardFocusState::DraftTask(idx) if idx == draft_idx);
-            let visibility = draft_card::DraftCardVisibility {
-                show_branch_selector: view_model.branch_modal_entry_enabled(),
-                show_advanced_options_button: view_model.advanced_options_modal_entry_enabled(),
-            };
-            let layout = draft_card::render_draft_card_with_visibility(
+            let layout = draft_card::render_draft_card_with_visibility_cached(
                 frame,
                 rect,
                 card,
                 theme,
                 is_selected,
-                visibility,
+                draft_card::DraftCardVisibility {
+                    show_branch_selector: view_model.branch_modal_entry_enabled(),
+                    show_advanced_options_button: view_model.advanced_options_modal_entry_enabled(),
+                },
                 cache,
             );
 

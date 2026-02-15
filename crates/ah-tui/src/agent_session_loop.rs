@@ -10,9 +10,9 @@
 //! viewer without reaching into internal constructors.
 
 use crate::session_viewer_deps::{AgentSessionDependencies, AgentSessionUiMode};
+use crate::view::Theme;
 use crate::view::agent_session_view::render_agent_session;
 use crate::view::hit_test::HitTestRegistry;
-use crate::view::{Theme, ViewCache};
 use crate::view_model::agent_session_model::AgentSessionMouseAction;
 use crate::view_model::agent_session_model::{AgentSessionMsg, AgentSessionViewModel};
 use crate::view_model::task_execution::{AgentActivityRow, InputType};
@@ -178,7 +178,6 @@ fn run_agent_activity_loop_sync(
     // Terminal::drop() calls show_cursor() → eprintln!() on error → SIGABRT.
     let mut terminal = ManuallyDrop::new(Terminal::new(backend)?);
     let mut hit_registry: HitTestRegistry<AgentSessionMouseAction> = HitTestRegistry::new();
-    let mut view_cache = ViewCache::new();
 
     let mut view_model =
         build_agent_activity_view_model(&viewer_config, settings, autocomplete, theme.clone());
@@ -245,13 +244,7 @@ fn run_agent_activity_loop_sync(
         if needs_redraw {
             needs_redraw = false;
             terminal.draw(|f| {
-                render_agent_session(
-                    f,
-                    &view_model,
-                    &theme,
-                    &mut view_cache,
-                    Some(&mut hit_registry),
-                );
+                render_agent_session(f, &view_model, &theme, Some(&mut hit_registry));
             })?;
         }
 

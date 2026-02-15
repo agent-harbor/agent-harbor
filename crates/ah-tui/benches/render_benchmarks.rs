@@ -26,6 +26,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use ah_domain_types::{
     AgentChoice, AgentSoftware, AgentSoftwareBuild, TaskExecution, TaskState, ToolStatus,
@@ -39,9 +40,7 @@ use ah_tui::view_model::task_execution::{
 };
 use ah_tui::view_model::{AgentActivityRow, MouseAction, TaskExecutionFocusState, ViewModel};
 
-use ah_core::{
-    DefaultWorkspaceTermsEnumerator, WorkspaceFilesEnumerator, WorkspaceTermsEnumerator,
-};
+use ah_core::{LookupOutcome, WorkspaceFilesEnumerator, WorkspaceTermsEnumerator};
 use ah_rest_mock_client::MockRestClient;
 use ah_workflows::{
     WorkflowCommand, WorkflowCommandSource, WorkflowError, WorkspaceWorkflowsEnumerator,
@@ -97,6 +96,25 @@ impl WorkspaceWorkflowsEnumerator for BenchWorkspaceWorkflowsEnumerator {
     }
 }
 
+#[derive(Clone)]
+struct NoopWorkspaceTermsEnumerator;
+
+impl WorkspaceTermsEnumerator for NoopWorkspaceTermsEnumerator {
+    fn lookup(&self, _prefix: &str, _limit: usize) -> LookupOutcome {
+        LookupOutcome::empty()
+    }
+
+    fn request_refresh(&self) {}
+
+    fn is_ready(&self) -> bool {
+        true
+    }
+
+    fn last_updated(&self) -> Option<Instant> {
+        None
+    }
+}
+
 /// Build a ViewModel with mock dependencies for benchmarking.
 ///
 /// Mirrors `tests/common.rs::build_view_model()` but avoids the `tests/`
@@ -108,9 +126,7 @@ fn build_bench_view_model() -> ViewModel {
         });
     let workspace_workflows: Arc<dyn WorkspaceWorkflowsEnumerator> =
         Arc::new(BenchWorkspaceWorkflowsEnumerator);
-    let workspace_terms: Arc<dyn WorkspaceTermsEnumerator> = Arc::new(
-        DefaultWorkspaceTermsEnumerator::new(Arc::clone(&workspace_files)),
-    );
+    let workspace_terms: Arc<dyn WorkspaceTermsEnumerator> = Arc::new(NoopWorkspaceTermsEnumerator);
     let task_manager = Arc::new(MockRestClient::new());
     let mock_client = MockRestClient::new();
     let repositories_enumerator: Arc<dyn ah_core::RepositoriesEnumerator> = Arc::new(
@@ -188,6 +204,8 @@ fn make_bench_task_cards(
                             ToolStatus::Started
                         },
                         pipeline: None,
+                        start_time: Instant::now(),
+                        end_time: None,
                     },
                     _ => AgentActivityRow::AgentEdit {
                         file_path: format!("src/module_{j}.rs"),
@@ -208,6 +226,7 @@ fn make_bench_task_cards(
                 timestamp: "2026-01-01T00:00:00Z".to_string(),
                 activity: vec![],
                 delivery_status: vec![],
+                working_dir: None,
             };
 
             let metadata = TaskMetadataViewModel {
@@ -246,6 +265,7 @@ fn make_bench_task_cards(
                 estimated_output_tokens: 0,
                 collapsed_winner_session_id: None,
                 last_tool_use_event: None,
+                token_usage: Default::default(),
             }))
         })
         .collect()
