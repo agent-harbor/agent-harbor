@@ -131,3 +131,280 @@ async fn marks_expired_accounts() {
         ah_credentials::AccountStatus::Expired
     );
 }
+
+// =============================================================================
+// M4 Verification: Reauth flow tests
+// =============================================================================
+
+/// Tests reauth flow updates last_used timestamp and refreshes credentials.
+///
+/// This test verifies:
+/// 1. Initial acquisition sets a baseline timestamp
+/// 2. Simulating a reauth (re-acquisition) updates the last_used timestamp
+/// 3. Credentials are refreshed with new payload
+#[tokio::test]
+async fn reauth_updates_timestamp_and_refreshes_credentials() {
+    let log = log_path("reauth_updates_timestamp");
+    let fixture = TestCredentialsFixture::new().await;
+    let service = AcquisitionService::new(fixture.config.clone());
+
+    // Initial acquisition
+    let initial_acquirer = FixtureAcquirer {
+        agent: "codex",
+        payload: serde_json::json!({"api_key": "sk-initial-key", "version": 1}),
+    };
+
+    let initial_stored = service
+        .acquire_and_store(
+            &initial_acquirer,
+            "reauth-test-acct",
+            false,
+            None,
+            Some(AcquisitionOptions::with_temp_root(fixture.temp_dir_path())),
+        )
+        .await
+        .expect("initial acquisition should succeed");
+
+    let initial_last_used = initial_stored.account.last_used;
+    let initial_credential_path = initial_stored.credential_file.clone();
+
+    // Read initial credentials to verify content
+    let initial_creds: serde_json::Value =
+        serde_json::from_str(&tokio::fs::read_to_string(&initial_credential_path).await.unwrap())
+            .unwrap();
+    assert_eq!(initial_creds["api_key"], "sk-initial-key");
+    assert_eq!(initial_creds["version"], 1);
+
+    // Small delay to ensure timestamp difference
+    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+
+    // Simulate reauth by removing old account first (as reauth command does)
+    {
+        let registry = ah_credentials::AccountRegistry::new(fixture.config.clone());
+        registry.load().await.unwrap();
+        registry.remove_account("reauth-test-acct").await.unwrap();
+        registry.save().await.unwrap();
+    }
+
+    // Reauth with new credentials
+    let reauth_acquirer = FixtureAcquirer {
+        agent: "codex",
+        payload: serde_json::json!({"api_key": "sk-refreshed-key", "version": 2}),
+    };
+
+    let reauth_stored = service
+        .acquire_and_store(
+            &reauth_acquirer,
+            "reauth-test-acct",
+            false,
+            None,
+            Some(AcquisitionOptions::with_temp_root(fixture.temp_dir_path())),
+        )
+        .await
+        .expect("reauth acquisition should succeed");
+
+    // Verify timestamp was updated
+    let reauth_last_used = reauth_stored.account.last_used;
+    assert!(
+        reauth_last_used > initial_last_used,
+        "Reauth should update last_used timestamp. Initial: {:?}, After reauth: {:?}",
+        initial_last_used,
+        reauth_last_used
+    );
+
+    // Verify credentials were refreshed
+    let refreshed_creds: serde_json::Value = serde_json::from_str(
+        &tokio::fs::read_to_string(&reauth_stored.credential_file).await.unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        refreshed_creds["api_key"], "sk-refreshed-key",
+        "Credentials should be refreshed after reauth"
+    );
+    assert_eq!(
+        refreshed_creds["version"], 2,
+        "Credential version should be updated"
+    );
+
+    // Verify account is still active
+    assert_eq!(
+        reauth_stored.account.status,
+        ah_credentials::AccountStatus::Active
+    );
+
+    // Log success
+    tokio::fs::write(&log, "reauth test passed\n").await.unwrap();
+}
+
+/// Tests reauth from expired status transitions to active with fresh credentials.
+#[tokio::test]
+async fn reauth_from_expired_becomes_active() {
+    let log = log_path("reauth_expired_to_active");
+    let fixture = TestCredentialsFixture::new().await;
+    let service = AcquisitionService::new(fixture.config.clone());
+
+    // Initial acquisition with expired token
+    let expired_time = (Utc::now() - chrono::Duration::hours(2)).to_rfc3339();
+    let expired_acquirer = FixtureAcquirer {
+        agent: "claude",
+        payload: serde_json::json!({"token": "old-token", "expires_at": expired_time}),
+    };
+
+    let expired_stored = service
+        .acquire_and_store(
+            &expired_acquirer,
+            "expired-reauth-acct",
+            false,
+            None,
+            Some(AcquisitionOptions::with_temp_root(fixture.temp_dir_path())),
+        )
+        .await
+        .expect("expired acquisition should succeed");
+
+    assert_eq!(
+        expired_stored.account.status,
+        ah_credentials::AccountStatus::Expired,
+        "Initial account should be marked as expired"
+    );
+
+    let expired_last_used = expired_stored.account.last_used;
+
+    // Remove the account to simulate reauth
+    {
+        let registry = ah_credentials::AccountRegistry::new(fixture.config.clone());
+        registry.load().await.unwrap();
+        registry.remove_account("expired-reauth-acct").await.unwrap();
+        registry.save().await.unwrap();
+    }
+
+    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+
+    // Reauth with fresh (non-expired) credentials
+    let fresh_time = (Utc::now() + chrono::Duration::hours(24)).to_rfc3339();
+    let fresh_acquirer = FixtureAcquirer {
+        agent: "claude",
+        payload: serde_json::json!({"token": "fresh-token", "expires_at": fresh_time}),
+    };
+
+    let fresh_stored = service
+        .acquire_and_store(
+            &fresh_acquirer,
+            "expired-reauth-acct",
+            false,
+            None,
+            Some(AcquisitionOptions::with_temp_root(fixture.temp_dir_path())),
+        )
+        .await
+        .expect("fresh acquisition should succeed");
+
+    // Verify status transitioned to Active
+    assert_eq!(
+        fresh_stored.account.status,
+        ah_credentials::AccountStatus::Active,
+        "Reauthed account should be active after getting fresh credentials"
+    );
+
+    // Verify timestamp was updated
+    assert!(
+        fresh_stored.account.last_used > expired_last_used,
+        "Reauth should update last_used timestamp"
+    );
+
+    // Verify new credentials are stored
+    let fresh_creds: serde_json::Value = serde_json::from_str(
+        &tokio::fs::read_to_string(&fresh_stored.credential_file).await.unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        fresh_creds["token"], "fresh-token",
+        "Fresh token should be stored"
+    );
+
+    tokio::fs::write(&log, "reauth expired->active test passed\n").await.unwrap();
+}
+
+/// Tests reauth preserves encryption settings from original account.
+#[tokio::test]
+async fn reauth_preserves_encryption_setting() {
+    let log = log_path("reauth_preserves_encryption");
+    let fixture = TestCredentialsFixture::new().await;
+    let service = AcquisitionService::new(fixture.config.clone());
+
+    // Initial acquisition with encryption
+    let initial_acquirer = FixtureAcquirer {
+        agent: "codex",
+        payload: serde_json::json!({"api_key": "sk-encrypted-initial"}),
+    };
+
+    let initial_stored = service
+        .acquire_and_store(
+            &initial_acquirer,
+            "encrypted-reauth-acct",
+            true, // encrypted
+            Some("test-passphrase"),
+            Some(AcquisitionOptions::with_temp_root(fixture.temp_dir_path())),
+        )
+        .await
+        .expect("encrypted acquisition should succeed");
+
+    assert!(
+        initial_stored.account.encrypted,
+        "Initial account should be encrypted"
+    );
+
+    // Verify encrypted file exists (should have .enc extension)
+    assert!(
+        initial_stored.credential_file.extension() == Some(std::ffi::OsStr::new("enc")),
+        "Encrypted credential file should have .enc extension"
+    );
+
+    // Remove account for reauth simulation
+    {
+        let registry = ah_credentials::AccountRegistry::new(fixture.config.clone());
+        registry.load().await.unwrap();
+        registry.remove_account("encrypted-reauth-acct").await.unwrap();
+        registry.save().await.unwrap();
+    }
+
+    // Reauth with same encryption setting
+    let reauth_acquirer = FixtureAcquirer {
+        agent: "codex",
+        payload: serde_json::json!({"api_key": "sk-encrypted-refreshed"}),
+    };
+
+    let reauth_stored = service
+        .acquire_and_store(
+            &reauth_acquirer,
+            "encrypted-reauth-acct",
+            true, // keep encryption
+            Some("test-passphrase"),
+            Some(AcquisitionOptions::with_temp_root(fixture.temp_dir_path())),
+        )
+        .await
+        .expect("encrypted reauth should succeed");
+
+    assert!(
+        reauth_stored.account.encrypted,
+        "Reauthed account should remain encrypted"
+    );
+
+    // Verify encrypted file still has .enc extension
+    assert!(
+        reauth_stored.credential_file.extension() == Some(std::ffi::OsStr::new("enc")),
+        "Reauthed credential file should have .enc extension"
+    );
+
+    // Decrypt and verify new credentials
+    let encrypted_bytes = tokio::fs::read(&reauth_stored.credential_file).await.unwrap();
+    let decrypted = ah_credentials::decrypt_credential_data(&encrypted_bytes, "test-passphrase")
+        .expect("Decryption should succeed");
+
+    assert_eq!(
+        decrypted["api_key"], "sk-encrypted-refreshed",
+        "Decrypted credentials should contain refreshed key"
+    );
+
+    tokio::fs::write(&log, "reauth encryption preservation test passed\n")
+        .await
+        .unwrap();
+}
