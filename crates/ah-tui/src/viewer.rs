@@ -435,6 +435,7 @@ impl ViewerEventLoop {
         if self.view_model.search_state.is_some() {
             self.view_model.exit_search();
             self.view_model.exit_confirmation_armed = false;
+            self.view_model.status_bar.exit_confirmation_message = None;
             return false;
         }
 
@@ -445,6 +446,8 @@ impl ViewerEventLoop {
         } else {
             // First ESC - arm confirmation
             self.view_model.exit_confirmation_armed = true;
+            self.view_model.status_bar.exit_confirmation_message =
+                Some("Press ESC again to quit".to_string());
             false
         }
     }
@@ -454,6 +457,7 @@ impl ViewerEventLoop {
         // Clear exit confirmation on any non-ESC key
         if !matches!(key.code, ratatui::crossterm::event::KeyCode::Esc) {
             self.view_model.exit_confirmation_armed = false;
+            self.view_model.status_bar.exit_confirmation_message = None;
         }
 
         // Handle ESC key with dismiss overlay logic

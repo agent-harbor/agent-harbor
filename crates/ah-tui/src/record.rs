@@ -1097,6 +1097,8 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                                 // two-press sequence resets when the user interacts normally.
                                 if !matches!(key.code, crossterm::event::KeyCode::Esc) {
                                     exit_confirmation_armed = false;
+                                    view_model.exit_confirmation_armed = false;
+                                    view_model.status_bar.exit_confirmation_message = None;
                                 }
 
                                 // Whether the key should be forwarded to the agent PTY (interactive input).
@@ -1136,6 +1138,9 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                                         info!("ESC pressed, sending Ctrl+C to agent");
                                         let _ = session.write_input(&[0x03]);
                                         exit_confirmation_armed = true;
+                                        view_model.exit_confirmation_armed = true;
+                                        view_model.status_bar.exit_confirmation_message =
+                                            Some("Press ESC again to close and return to dashboard".to_string());
                                     }
                                 }
 
@@ -1195,6 +1200,12 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                                         debug!(?key_bytes, app_cursor_mode, "Writing key input to PTY");
                                         // write_input writes directly to PTY
                                         let _ = session.write_input(&key_bytes);
+                                    } else {
+                                        debug!(
+                                            key_code = ?key.code,
+                                            modifiers = ?key.modifiers,
+                                            "Key has no byte encoding — not forwarded to PTY"
+                                        );
                                     }
                                 }
                             }
@@ -1267,28 +1278,41 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                                 }
                             }
                             Event::Paste(text) => {
-                                // Forward bracketed paste content to the agent's PTY.
-                                //
-                                // When the user pastes in the tmux pane, tmux converts \n to
-                                // \r (standard terminal input behavior), wraps in ESC[200~/201~
-                                // if the pane program has enabled bracketed paste (which we do),
-                                // and crossterm aggregates the content into Event::Paste(text).
-                                //
-                                // We re-wrap in bracketed paste markers if the agent itself
-                                // has enabled bracketed paste (tracked via TermFeatures from
-                                // the PTY output parser). This way TUI agents like Claude Code
-                                // receive a proper paste event rather than character-by-character
-                                // input (which would trigger per-keystroke processing, accidental
-                                // submissions on \r, and extreme slowness for large pastes).
-                                let feats = session.term_features();
-                                let payload = build_paste_payload(&text, feats.bracketed_paste_2004);
-                                debug!(
-                                    len = text.len(),
-                                    bracketed = feats.bracketed_paste_2004,
-                                    "Forwarding paste to agent PTY"
-                                );
-                                view_model.refocus_on_agent_input();
-                                let _ = session.write_input(&payload);
+                                if view_model.task_entry_visible {
+                                    // Route paste to the task entry text field when the
+                                    // instruction overlay is focused. Normalize line endings
+                                    // because tmux converts \n → \r in raw-mode terminals.
+                                    if let Some(task_entry) = view_model.task_entry_overlay_mut() {
+                                        let normalized =
+                                            text.replace("\r\n", "\n").replace('\r', "\n");
+                                        task_entry.description.insert_str(&normalized);
+                                    }
+                                } else {
+                                    // Forward bracketed paste content to the agent's PTY.
+                                    //
+                                    // When the user pastes in the tmux pane, tmux converts
+                                    // \n to \r (standard terminal input behavior), wraps in
+                                    // ESC[200~/201~ if the pane program has enabled bracketed
+                                    // paste (which we do), and crossterm aggregates the content
+                                    // into Event::Paste(text).
+                                    //
+                                    // We re-wrap in bracketed paste markers if the agent itself
+                                    // has enabled bracketed paste (tracked via TermFeatures from
+                                    // the PTY output parser). This way TUI agents like Claude Code
+                                    // receive a proper paste event rather than character-by-character
+                                    // input (which would trigger per-keystroke processing, accidental
+                                    // submissions on \r, and extreme slowness for large pastes).
+                                    let feats = session.term_features();
+                                    let payload =
+                                        build_paste_payload(&text, feats.bracketed_paste_2004);
+                                    debug!(
+                                        len = text.len(),
+                                        bracketed = feats.bracketed_paste_2004,
+                                        "Forwarding paste to agent PTY"
+                                    );
+                                    view_model.refocus_on_agent_input();
+                                    let _ = session.write_input(&payload);
+                                }
                             }
                             Event::Resize(_width, _height) => {
                                 // Handle resize events
