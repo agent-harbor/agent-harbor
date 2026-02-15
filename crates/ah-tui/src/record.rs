@@ -1026,13 +1026,6 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
 
     // Main event loop - process events sequentially through unified pipeline
     let mut exited = false;
-    // Tracks whether the agent was interrupted by a previous ESC (Ctrl+C sent).
-    // Next ESC while armed (or after agent exited) kills + exits + switches to dashboard.
-    // Reset on any non-ESC key so the user can interact normally after one interrupt.
-    let mut exit_confirmation_armed = false;
-    // Set when the user explicitly ESC-exits. Defers dashboard switch to after cleanup
-    // and skips the post-recording agent activity UI.
-    let mut esc_exit_requested = false;
 
     // Render once up-front so the pane isn't blank while waiting for the first PTY event.
     if let Some((view_model, viewer_config, terminal)) = &mut viewer_setup {
@@ -1043,7 +1036,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                 f,
                 view_model,
                 viewer_config,
-                exit_confirmation_armed,
+                false, // exit_confirmation_armed — not used in recorder
                 recorded_dims,
                 &theme,
             );
@@ -1093,14 +1086,6 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                                     "Key event received in recorder"
                                 );
 
-                                // Clear exit confirmation on any non-ESC key so the
-                                // two-press sequence resets when the user interacts normally.
-                                if !matches!(key.code, crossterm::event::KeyCode::Esc) {
-                                    exit_confirmation_armed = false;
-                                    view_model.exit_confirmation_armed = false;
-                                    view_model.status_bar.exit_confirmation_message = None;
-                                }
-
                                 // Whether the key should be forwarded to the agent PTY (interactive input).
                                 // Viewer/navigation keys (scroll, search, etc.) should NOT be forwarded.
                                 let mut forward_to_pty = true;
@@ -1109,9 +1094,8 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                                 if key.code == crossterm::event::KeyCode::Esc {
                                     // ESC behaviour:
                                     //   1. Dismiss overlay / exit search (if active)
-                                    //   2. Agent running → Ctrl+C to interrupt, stay in pane
-                                    //   3. Agent not running (interrupted or exited) →
-                                    //      kill + exit recorder + switch to dashboard
+                                    //   2. Otherwise → switch to dashboard (non-destructive).
+                                    //      The agent keeps running in the background.
                                     forward_to_pty = false;
                                     call_view_model_update = false;
 
@@ -1119,28 +1103,10 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                                         view_model.cancel_instruction_overlay();
                                     } else if view_model.search_state.is_some() {
                                         view_model.exit_search();
-                                    } else if exit_confirmation_armed || exited {
-                                        // Agent is not running (was interrupted or already exited).
-                                        // Kill the process and exit the recorder loop. Dashboard
-                                        // switch is deferred to after cleanup so the tmux pane
-                                        // closes before we refocus.
-                                        info!("ESC pressed, stopping agent and exiting");
-                                        if !exited {
-                                            if let Err(e) = session.kill_child() {
-                                                error!("Failed to kill child process: {}", e);
-                                            }
-                                        }
-                                        esc_exit_requested = true;
-                                        exited = true;
-                                        break;
                                     } else {
-                                        // Agent is running — interrupt with Ctrl+C, stay in pane.
-                                        info!("ESC pressed, sending Ctrl+C to agent");
-                                        let _ = session.write_input(&[0x03]);
-                                        exit_confirmation_armed = true;
-                                        view_model.exit_confirmation_armed = true;
-                                        view_model.status_bar.exit_confirmation_message =
-                                            Some("Press ESC again to close and return to dashboard".to_string());
+                                        // Switch to dashboard — agent keeps running.
+                                        info!("ESC pressed, switching to dashboard");
+                                        crate::view_model::session_viewer_model::switch_to_dashboard_window();
                                     }
                                 }
 
@@ -1590,7 +1556,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                         f,
                         view_model,
                         viewer_config,
-                        exit_confirmation_armed,
+                        false, // exit_confirmation_armed — not used in recorder
                         recorded_dims,
                         &theme,
                     );
@@ -1652,8 +1618,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
     }
 
     // Optional Agent Activity UI playback after recording completes.
-    // Skipped on ESC exit — user explicitly wanted to leave.
-    if args.agent_activity_ui && !args.headless && !esc_exit_requested {
+    if args.agent_activity_ui && !args.headless {
         let terminal_state = recording_terminal_state.clone();
         let viewer_config = activity_viewer_config.unwrap_or(ViewerConfig {
             terminal_cols: outer_cols,
@@ -1689,21 +1654,6 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
 
     if !exited {
         anyhow::bail!("Process did not exit cleanly");
-    }
-
-    // Switch to dashboard AFTER all cleanup, right before the process exits.
-    // Must run SYNCHRONOUSLY (.status() not .spawn()) — the process is about
-    // to exit and a fire-and-forget spawn races with pane death.
-    if esc_exit_requested && std::env::var_os("TMUX").is_some() {
-        use crate::view_model::session_viewer_model::build_dashboard_switch_command;
-        let socket = ah_mux::tmux::resolve_tmux_socket();
-        let cmd = build_dashboard_switch_command(&socket);
-        let _ = std::process::Command::new("sh")
-            .arg("-c")
-            .arg(&cmd)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
     }
 
     Ok(())
