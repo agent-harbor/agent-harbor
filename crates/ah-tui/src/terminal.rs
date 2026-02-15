@@ -336,16 +336,18 @@ pub fn key_event_to_bytes_with_features(
         // Both must emit CSI Z (ESC[Z) so the agent receives Shift+Tab correctly.
         KeyCode::Tab => {
             if mods.contains(KeyModifiers::SHIFT) {
-                // Shift-Tab is CSI Z
-                let seq = "\x1b[Z".to_string();
-                Some(maybe_meta(seq.into_bytes(), mods - KeyModifiers::SHIFT))
+                // Shift-Tab is CSI Z. Do NOT apply maybe_meta — the CSI sequence
+                // already starts with ESC, and prepending another would produce the
+                // invalid double-ESC sequence `ESC ESC[Z` when Alt is also held.
+                Some(b"\x1b[Z".to_vec())
             } else {
                 Some(maybe_meta(vec![b'\t'], mods))
             }
         }
         KeyCode::BackTab => {
             // Legacy BackTab (CSI Z) — crossterm emits this for ESC[Z input.
-            Some(maybe_meta(b"\x1b[Z".to_vec(), mods))
+            // Same as Shift-Tab above: do not apply maybe_meta on a CSI sequence.
+            Some(b"\x1b[Z".to_vec())
         }
 
         // Backspace must be DEL (127) so line discipline erases
@@ -562,6 +564,23 @@ mod tests {
             key_event_to_bytes_with_features(&shift_tab, false),
             Some(b"\x1b[Z".to_vec()),
             "Tab+Shift must also emit CSI Z (ESC[Z)"
+        );
+
+        // Regression: BackTab with extra modifiers (Alt, Ctrl) must NOT
+        // produce a double-ESC prefix. The CSI Z sequence already starts
+        // with ESC, so maybe_meta must NOT be applied.
+        let alt_backtab = KeyEvent::new(KeyCode::BackTab, KeyModifiers::ALT);
+        assert_eq!(
+            key_event_to_bytes_with_features(&alt_backtab, false),
+            Some(b"\x1b[Z".to_vec()),
+            "Alt+BackTab must emit plain CSI Z — no double ESC"
+        );
+
+        let alt_shift_tab = KeyEvent::new(KeyCode::Tab, KeyModifiers::SHIFT | KeyModifiers::ALT);
+        assert_eq!(
+            key_event_to_bytes_with_features(&alt_shift_tab, false),
+            Some(b"\x1b[Z".to_vec()),
+            "Alt+Shift+Tab must emit plain CSI Z — no double ESC"
         );
     }
 
