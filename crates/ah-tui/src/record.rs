@@ -1026,9 +1026,10 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
 
     // Main event loop - process events sequentially through unified pipeline
     let mut exited = false;
-    // Tracks the ESC two-press sequence:
-    //   First ESC  → interrupt agent (Ctrl+C) + switch to dashboard
-    //   Second ESC → kill agent + exit recorder
+    // Tracks the ESC multi-press sequence:
+    //   Agent running  → first ESC sends Ctrl+C (interrupt), arms this flag
+    //   Agent idle     → ESC (armed) switches to dashboard
+    //   Agent exited   → first ESC switches to dashboard, second exits recorder
     // Reset on any non-ESC key so the user can interact normally after one ESC.
     let mut exit_confirmation_armed = false;
 
@@ -1103,10 +1104,12 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                                 let mut call_view_model_update = true;
 
                                 if key.code == crossterm::event::KeyCode::Esc {
-                                    // ESC sequence:
+                                    // ESC behaviour depends on agent state:
                                     //   1. Dismiss overlay / exit search (if active)
-                                    //   2. First bare ESC → interrupt agent (Ctrl+C) + switch to dashboard
-                                    //   3. Second bare ESC → kill agent + exit recorder
+                                    //   2. Agent running  → Ctrl+C to interrupt, stay in pane
+                                    //   3. Agent idle     → switch to dashboard
+                                    //   4. Agent exited   → exit recorder (cleanup)
+                                    use crate::view_model::session_viewer_model::switch_to_dashboard_window;
                                     forward_to_pty = false;
                                     call_view_model_update = false;
 
@@ -1114,25 +1117,25 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                                         view_model.cancel_instruction_overlay();
                                     } else if view_model.search_state.is_some() {
                                         view_model.exit_search();
-                                    } else if exit_confirmation_armed {
-                                        // Second ESC — kill agent and exit the recorder.
-                                        info!("ESC pressed again, killing agent and exiting");
-                                        if let Err(e) = session.kill_child() {
-                                            error!("Failed to kill child process: {}", e);
-                                        }
-                                        exited = true;
+                                    } else if exit_confirmation_armed && exited {
+                                        // Agent already exited, second ESC — exit recorder.
+                                        info!("ESC pressed, agent exited, exiting recorder");
                                         break;
-                                    } else if !exited {
-                                        // First ESC while agent is still running:
-                                        // interrupt with Ctrl+C, switch to dashboard, arm confirmation.
-                                        use crate::view_model::session_viewer_model::switch_to_dashboard_window;
-                                        info!("ESC pressed, interrupting agent and switching to dashboard");
-                                        let _ = session.write_input(&[0x03]);
+                                    } else if exit_confirmation_armed {
+                                        // Agent was interrupted (Ctrl+C sent), still alive
+                                        // — switch to dashboard. Agent keeps running.
+                                        info!("ESC pressed after interrupt, switching to dashboard");
                                         switch_to_dashboard_window();
+                                    } else if !exited {
+                                        // First ESC while agent is running — interrupt only.
+                                        // Stay in the pane so the user sees the result.
+                                        info!("ESC pressed, sending Ctrl+C to agent");
+                                        let _ = session.write_input(&[0x03]);
                                         exit_confirmation_armed = true;
                                     } else {
-                                        // First ESC after agent has already exited — arm confirmation.
-                                        info!("ESC pressed (agent already exited), arming exit confirmation");
+                                        // Agent already exited, first ESC — switch to dashboard.
+                                        info!("ESC pressed (agent exited), switching to dashboard");
+                                        switch_to_dashboard_window();
                                         exit_confirmation_armed = true;
                                     }
                                 }
