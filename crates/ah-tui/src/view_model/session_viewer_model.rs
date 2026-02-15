@@ -778,7 +778,10 @@ impl SessionViewerViewModel {
                     // All `tmux` invocations use `-L <socket>` because bare `tmux`
                     // connects to the default server, not the Agent Harbor server.
                     let socket = ah_mux::tmux::resolve_tmux_socket();
-                    let cmd = r#"target="$(tmux -L AHSOCK show-options -v @ah_dashboard_window 2>/dev/null)"; if [ -z "$target" ]; then target="$(tmux -L AHSOCK show-options -gv @ah_dashboard_window 2>/dev/null)"; fi; if [ -z "$target" ]; then target="$(tmux -L AHSOCK list-windows -a -F '#S:#I:#W' 2>/dev/null | awk -F: '$3=="ah-dashboard"{print $1 ":" $2; exit}')"; fi; [ -n "$target" ] && tmux -L AHSOCK select-window -t "$target" 2>/dev/null || true"#
+                    // Uses `switch-client` instead of `select-window` because the
+                    // dashboard and agent panes live in different tmux sessions.
+                    // `switch-client -t session:window` crosses sessions.
+                    let cmd = r#"target="$(tmux -L AHSOCK show-options -v @ah_dashboard_window 2>/dev/null)"; if [ -z "$target" ]; then target="$(tmux -L AHSOCK show-options -gv @ah_dashboard_window 2>/dev/null)"; fi; if [ -z "$target" ]; then target="$(tmux -L AHSOCK list-windows -a -F '#S:#I:#W' 2>/dev/null | awk -F: '$3=="ah-dashboard"{print $1 ":" $2; exit}')"; fi; [ -n "$target" ] && tmux -L AHSOCK switch-client -t "$target" 2>/dev/null || true"#
                         .replace("AHSOCK", &socket);
                     let _ = std::process::Command::new("sh")
                         .arg("-c")

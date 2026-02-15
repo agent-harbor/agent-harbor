@@ -852,7 +852,11 @@ impl TuiArgs {
         // outside any pane context — `$TMUX` is not set, so bare `tmux` would
         // connect to the default server instead of the Agent Harbor server.
         let socket = ah_mux::tmux::resolve_tmux_socket();
-        let shell_cmd = r#"target="$(tmux -L AHSOCK show-options -v @ah_dashboard_window 2>/dev/null)"; if [ -z "$target" ]; then target="$(tmux -L AHSOCK show-options -gv @ah_dashboard_window 2>/dev/null)"; fi; if [ -z "$target" ]; then target="$(tmux -L AHSOCK list-windows -a -F '#S:#I:#W' 2>/dev/null | awk -F: '$3=="ah-dashboard"{print $1 ":" $2; exit}')"; fi; [ -n "$target" ] && tmux -L AHSOCK select-window -t "$target" 2>/dev/null || true"#
+        // Uses `switch-client` instead of `select-window` because the dashboard
+        // and agent panes live in different tmux sessions (dashboard in
+        // "agent-harbor", agents in "ah"). `select-window` only works within
+        // the current session; `switch-client -t session:window` crosses sessions.
+        let shell_cmd = r#"target="$(tmux -L AHSOCK show-options -v @ah_dashboard_window 2>/dev/null)"; if [ -z "$target" ]; then target="$(tmux -L AHSOCK show-options -gv @ah_dashboard_window 2>/dev/null)"; fi; if [ -z "$target" ]; then target="$(tmux -L AHSOCK list-windows -a -F '#S:#I:#W' 2>/dev/null | awk -F: '$3=="ah-dashboard"{print $1 ":" $2; exit}')"; fi; [ -n "$target" ] && tmux -L AHSOCK switch-client -t "$target" 2>/dev/null || true"#
             .replace("AHSOCK", &socket);
         let status = ah_mux::tmux::tmux_command()
             .args(["bind-key", "-n", "F1", "run-shell", &shell_cmd])
@@ -1655,8 +1659,8 @@ printf '%s\n' "$*" >> "$FAKE_TMUX_LOG_FILE"
             "expected F1 binding inner tmux calls to use -L {socket} (log: {log_hint})"
         );
         assert!(
-            tmux_log.contains("select-window -t \"$target\""),
-            "expected F1 binding to select computed dashboard target (log: {log_hint})"
+            tmux_log.contains("switch-client -t \"$target\""),
+            "expected F1 binding to switch-client to dashboard target (log: {log_hint})"
         );
 
         let _ = std::fs::remove_dir_all(&fake_tmux_dir);

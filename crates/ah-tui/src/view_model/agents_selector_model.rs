@@ -765,70 +765,75 @@ impl ViewModel {
             return false;
         }
 
-        // Handle navigation for the specialized RepositorySelectorViewModel
+        // Handle navigation for the specialized RepositorySelectorViewModel.
+        // When the selector has matches, navigate within those. When empty
+        // (e.g., user typed a filesystem path), fall through to the old
+        // active_modal.filtered_options navigation for directory suggestions.
         if self.modal_state == ModalState::RepositorySearch {
             if let Some(repo_selector) = self.repository_selector.as_mut() {
                 let count = repo_selector.filtered_repositories.len();
-                if count == 0 {
-                    return false;
-                }
-                match direction {
-                    NavigationDirection::Next => {
-                        repo_selector.selected_index = (repo_selector.selected_index + 1) % count;
-                    }
-                    NavigationDirection::Previous => {
-                        if repo_selector.selected_index == 0 {
-                            repo_selector.selected_index = count - 1;
-                        } else {
-                            repo_selector.selected_index -= 1;
+                if count > 0 {
+                    match direction {
+                        NavigationDirection::Next => {
+                            repo_selector.selected_index =
+                                (repo_selector.selected_index + 1) % count;
+                        }
+                        NavigationDirection::Previous => {
+                            if repo_selector.selected_index == 0 {
+                                repo_selector.selected_index = count - 1;
+                            } else {
+                                repo_selector.selected_index -= 1;
+                            }
                         }
                     }
-                }
-                // Update is_selected flag on display items
-                for (idx, item) in repo_selector.filtered_repositories.iter_mut().enumerate() {
-                    item.is_selected = idx == repo_selector.selected_index;
-                }
+                    // Update is_selected flag on display items
+                    for (idx, item) in repo_selector.filtered_repositories.iter_mut().enumerate() {
+                        item.is_selected = idx == repo_selector.selected_index;
+                    }
 
-                // Sync the selected_index to active_modal for backwards compatibility
-                // with tests and other code that checks active_modal.selected_index
-                if let Some(modal) = self.active_modal.as_mut() {
-                    modal.selected_index = repo_selector.selected_index;
-                }
+                    // Sync the selected_index to active_modal for backwards compatibility
+                    // with tests and other code that checks active_modal.selected_index
+                    if let Some(modal) = self.active_modal.as_mut() {
+                        modal.selected_index = repo_selector.selected_index;
+                    }
 
-                self.needs_redraw = true;
-                return true;
+                    self.needs_redraw = true;
+                    return true;
+                }
+                // count == 0: fall through to active_modal navigation below
             }
         }
 
-        // Handle navigation for the specialized BranchSelectorViewModel
+        // Handle navigation for the specialized BranchSelectorViewModel.
+        // Same fallthrough logic as repository selector above.
         if self.modal_state == ModalState::BranchSearch {
             if let Some(branch_selector) = self.branch_selector.as_mut() {
                 let count = branch_selector.filtered_branches.len();
-                if count == 0 {
-                    return false;
-                }
-                match direction {
-                    NavigationDirection::Next => {
-                        branch_selector.selected_index =
-                            (branch_selector.selected_index + 1) % count;
-                    }
-                    NavigationDirection::Previous => {
-                        if branch_selector.selected_index == 0 {
-                            branch_selector.selected_index = count - 1;
-                        } else {
-                            branch_selector.selected_index -= 1;
+                if count > 0 {
+                    match direction {
+                        NavigationDirection::Next => {
+                            branch_selector.selected_index =
+                                (branch_selector.selected_index + 1) % count;
+                        }
+                        NavigationDirection::Previous => {
+                            if branch_selector.selected_index == 0 {
+                                branch_selector.selected_index = count - 1;
+                            } else {
+                                branch_selector.selected_index -= 1;
+                            }
                         }
                     }
-                }
 
-                // Sync the selected_index to active_modal for backwards compatibility
-                // with tests and other code that checks active_modal.selected_index
-                if let Some(modal) = self.active_modal.as_mut() {
-                    modal.selected_index = branch_selector.selected_index;
-                }
+                    // Sync the selected_index to active_modal for backwards compatibility
+                    // with tests and other code that checks active_modal.selected_index
+                    if let Some(modal) = self.active_modal.as_mut() {
+                        modal.selected_index = branch_selector.selected_index;
+                    }
 
-                self.needs_redraw = true;
-                return true;
+                    self.needs_redraw = true;
+                    return true;
+                }
+                // count == 0: fall through to active_modal navigation below
             }
         }
 
@@ -1301,11 +1306,14 @@ impl ViewModel {
                 let new_query = format!("{}{}", repo_selector.search_query, ch);
                 repo_selector.set_search_query(&new_query);
 
-                // Sync the search query to active_modal.input_value for backwards compatibility
-                // with tests and other code that checks active_modal.input_value
+                // Sync the search query to active_modal.input_value and refresh
+                // filtered_options so the fallback paths (filesystem path entry,
+                // directory suggestions) remain functional when the specialized
+                // selector has no matches.
                 if let Some(modal) = self.active_modal.as_mut() {
                     modal.input_value = new_query;
                 }
+                let _ = self.refresh_active_search_modal_options();
 
                 self.needs_redraw = true;
                 return true;
@@ -1319,11 +1327,13 @@ impl ViewModel {
                 let new_query = format!("{}{}", branch_selector.search_query, ch);
                 branch_selector.set_search_query(&new_query);
 
-                // Sync the search query to active_modal.input_value for backwards compatibility
-                // with tests and other code that checks active_modal.input_value
+                // Sync the search query to active_modal.input_value and refresh
+                // filtered_options so the free-text branch entry fallback works
+                // when the specialized selector has no matches.
                 if let Some(modal) = self.active_modal.as_mut() {
                     modal.input_value = new_query;
                 }
+                let _ = self.refresh_active_search_modal_options();
 
                 self.needs_redraw = true;
                 return true;
@@ -1478,16 +1488,14 @@ impl ViewModel {
         if self.modal_state == ModalState::RepositorySearch {
             if let Some(repo_selector) = self.repository_selector.as_mut() {
                 if !repo_selector.search_query.is_empty() {
-                    // Remove the last character from the search query
                     let mut new_query = repo_selector.search_query.clone();
                     new_query.pop();
                     repo_selector.set_search_query(&new_query);
 
-                    // Sync the search query to active_modal.input_value for backwards compatibility
-                    // with tests and other code that checks active_modal.input_value
                     if let Some(modal) = self.active_modal.as_mut() {
                         modal.input_value = new_query;
                     }
+                    let _ = self.refresh_active_search_modal_options();
 
                     self.needs_redraw = true;
                     return true;
@@ -1499,16 +1507,14 @@ impl ViewModel {
         if self.modal_state == ModalState::BranchSearch {
             if let Some(branch_selector) = self.branch_selector.as_mut() {
                 if !branch_selector.search_query.is_empty() {
-                    // Remove the last character from the search query
                     let mut new_query = branch_selector.search_query.clone();
                     new_query.pop();
                     branch_selector.set_search_query(&new_query);
 
-                    // Sync the search query to active_modal.input_value for backwards compatibility
-                    // with tests and other code that checks active_modal.input_value
                     if let Some(modal) = self.active_modal.as_mut() {
                         modal.input_value = new_query;
                     }
+                    let _ = self.refresh_active_search_modal_options();
 
                     self.needs_redraw = true;
                     return true;
@@ -2021,6 +2027,21 @@ impl ViewModel {
                             debug!("Task launched successfully: {:?}", session_ids);
                             if let Ok(mut task_card) = task_card_for_events.lock() {
                                 task_card.set_arena_session_ids(&session_ids);
+                                // Immediately set card to Running on launch success.
+                                // The broadcast channel subscriber (spawned below) may miss
+                                // the initial Status::Running events due to a timing gap
+                                // between channel creation and subscription. Setting Running
+                                // here ensures cards don't stay stuck on Queued.
+                                for sid in &session_ids {
+                                    task_card.process_task_event_for_session(
+                                        sid,
+                                        SessionEvent::Status {
+                                            status: TaskState::Running,
+                                            ts: chrono::Utc::now(),
+                                        },
+                                        &settings_for_events,
+                                    );
+                                }
                             }
                             let _ = ui_tx.send(Msg::TaskSessionsUpdated {
                                 task_id: task_id_for_sessions.clone(),
@@ -2735,8 +2756,12 @@ impl ViewModel {
                 return true;
             }
 
+            // Use `switch-client` instead of `select-window` because the dashboard
+            // and agent panes may live in different tmux sessions (dashboard in
+            // "agent-harbor", agents in "ah"). `switch-client -t session:window`
+            // handles both cross-session and same-session navigation.
             let switch_output =
-                Self::tmux_command().args(["select-window", "-t", &target_window]).output();
+                Self::tmux_command().args(["switch-client", "-t", &target_window]).output();
 
             match switch_output {
                 Ok(output) if output.status.success() => {
@@ -2812,7 +2837,7 @@ impl ViewModel {
                     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
                     self.status_bar.status_message = None;
                     self.status_bar.error_message = Some(format!(
-                        "tmux select-window failed: {}",
+                        "tmux switch-client failed: {}",
                         if stderr.is_empty() {
                             "unknown error"
                         } else {
@@ -2825,7 +2850,7 @@ impl ViewModel {
                 Err(err) => {
                     self.status_bar.status_message = None;
                     self.status_bar.error_message =
-                        Some(format!("Failed to select tmux window: {}", err));
+                        Some(format!("Failed to switch tmux client: {}", err));
                     self.needs_redraw = true;
                     return true;
                 }
@@ -3023,8 +3048,10 @@ impl ViewModel {
             return true;
         }
 
+        // Use `switch-client` for consistency — it handles both cross-session
+        // and same-session navigation in a single call.
         let switch_output =
-            Self::tmux_command().args(["select-window", "-t", &window_target]).output();
+            Self::tmux_command().args(["switch-client", "-t", &window_target]).output();
 
         match switch_output {
             Ok(output) if output.status.success() => {
@@ -3088,7 +3115,7 @@ impl ViewModel {
                 let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
                 self.status_bar.status_message = None;
                 self.status_bar.error_message = Some(format!(
-                    "tmux select-window failed: {}",
+                    "tmux switch-client failed: {}",
                     if stderr.is_empty() {
                         "unknown error"
                     } else {
@@ -5976,10 +6003,10 @@ impl ViewModel {
                 if self.modal_state == ModalState::RepositorySearch {
                     if let Some(repo_selector) = self.repository_selector.as_mut() {
                         repo_selector.set_search_query("");
-                        // Sync to active_modal.input_value for backwards compatibility
                         if let Some(modal) = self.active_modal.as_mut() {
                             modal.input_value.clear();
                         }
+                        let _ = self.refresh_active_search_modal_options();
                         self.needs_redraw = true;
                         return true;
                     }
@@ -5989,10 +6016,10 @@ impl ViewModel {
                 if self.modal_state == ModalState::BranchSearch {
                     if let Some(branch_selector) = self.branch_selector.as_mut() {
                         branch_selector.set_search_query("");
-                        // Sync to active_modal.input_value for backwards compatibility
                         if let Some(modal) = self.active_modal.as_mut() {
                             modal.input_value.clear();
                         }
+                        let _ = self.refresh_active_search_modal_options();
                         self.needs_redraw = true;
                         return true;
                     }
@@ -8756,9 +8783,24 @@ impl ViewModel {
                 self.repositories_receiver = None;
                 self.needs_redraw = true; // Trigger redraw to update UI
 
-                // If the repository modal is currently open, refresh its filtered options
-                // without clobbering the user's input.
+                // If the repository modal is currently open, refresh both the specialized
+                // RepositorySelectorViewModel and the legacy filtered_options so navigation
+                // and activation use the newly loaded data.
                 if self.modal_state == ModalState::RepositorySearch {
+                    let current_repo_id =
+                        self.get_focused_draft_card().and_then(|card| card.repository_id.clone());
+                    if let Some(repo_selector) = self.repository_selector.as_mut() {
+                        // Preserve the current search query and rebuild from new raw repos
+                        let query = repo_selector.search_query.clone();
+                        *repo_selector =
+                            crate::view_model::RepositorySelectorViewModel::from_simple_repositories(
+                                self.raw_repositories.clone(),
+                                current_repo_id.as_deref(),
+                            );
+                        if !query.is_empty() {
+                            repo_selector.set_search_query(&query);
+                        }
+                    }
                     let _ = self.refresh_active_search_modal_options();
                 }
             }
