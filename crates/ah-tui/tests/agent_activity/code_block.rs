@@ -81,11 +81,8 @@ fn vm_with_events(
 
 fn render_buffer(vm: &AgentSessionViewModel, width: u16, height: u16, theme: &Theme) -> Buffer {
     let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
-    let mut cache = ah_tui::view::ViewCache::new();
     terminal
-        .draw(|f| {
-            ah_tui::view::agent_session_view::render_agent_session(f, vm, theme, &mut cache, None)
-        })
+        .draw(|f| ah_tui::view::agent_session_view::render_agent_session(f, vm, theme, None))
         .unwrap();
     terminal.backend().buffer().clone()
 }

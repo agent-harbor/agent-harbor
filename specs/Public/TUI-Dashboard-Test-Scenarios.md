@@ -819,6 +819,18 @@ Legend:
   elapsed median 12.05s, throughput median 0.83 GiB/s, peak RSS median 18.6 MB, last RSS median 18.6 MB.
   Focus: stdout-path throughput, memory retention under sustained output, and reproducible before/after comparisons.
 
+- `DS-154` Dashboard micro render-path allocations and heap profile stay at/below baseline. `AUTO-PASS`
+  Scenario: Run the internal micro-profiling harnesses that exercise dashboard diff rendering.
+  Commands:
+  - `just profile-tui-alloc`
+  - `just profile-tui-heap`
+    Expected: steady-state diff frames remain at baseline for allocation counter, and DHAT totals do not regress.
+    Baseline (2026-02-15):
+  - `profile-tui-alloc` steady-state diff (160x40, 4 cards): 13 allocs / 727 bytes
+  - `profile-tui-heap` (100 frames, 160x40, 4 cards): total 1,758,798 bytes / 4,257 blocks;
+    peak 1,206,889 bytes / 624 blocks; end 0 bytes / 0 blocks.
+    Focus: steady-state per-frame allocation pressure, heap churn, and regression detection after UI render changes.
+
 ## X) Long-Running Session Stability
 
 - `DS-148` New agent launches fail after ~1 hour of dashboard use with existing agents. `MANUAL-PENDING`

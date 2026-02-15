@@ -244,9 +244,9 @@ fn render_instruction_entry(
     area: Rect,
     task_entry: &TaskEntryViewModel,
     theme: &Theme,
-    cache: &mut ViewCache,
+    _cache: &mut ViewCache,
 ) {
-    let layout = render_draft_card(frame, area, task_entry, theme, true, cache);
+    let layout = render_draft_card(frame, area, task_entry, theme, true);
 
     // Position cursor in the textarea
     let (cursor_row, cursor_col) = task_entry.description.cursor();

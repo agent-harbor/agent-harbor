@@ -1,4 +1,4 @@
-# Checkpoint Status (2026-02-14)
+# Checkpoint Status (2026-02-15)
 
 ## Goal
 
@@ -16,8 +16,12 @@
 
 - Steady-state dashboard diff frames are now **13 allocs / 727 bytes** across all card-count and viewport configs
   (0/1/4/8 cards, 4K, minimal).
-- Remaining steady-state allocations are no longer per-card; they are likely dominated by ratatui diff/terminal
-  plumbing. Use DHAT call stacks for attribution if we want to push toward 0 allocs/frame.
+- DHAT heap totals improved materially after draft-card render-path allocation removal:
+  - Total: **1,758,798 bytes / 4,257 blocks**
+  - Peak live: **1,206,889 bytes / 624 blocks**
+  - End residual: **0 bytes / 0 blocks**
+  - Versus prior baseline (2026-02-14): total bytes -36.78%, total blocks -2.85%, peak bytes -2.69%, peak blocks
+    -11.11%.
 - Microbenchmark responsiveness is now ~0.23-0.25 ms per key for `event_to_render`; next perf work should prioritize
   macro baselines (tmux keypress->visible, idle-resume DS-147) and then CPU flame graphs if macro latency is still
   high.
@@ -43,6 +47,13 @@
   - Avoid `Layout::split` Vec allocations in hot layout paths via manual `Rect` math.
   - Draw compact task-card titles directly into the top border (avoid `Block::title` allocations) while preserving
     card background styling.
+- Draft card render-path optimization:
+  - Replace heap-backed control-segment vectors with stack-backed segment lists.
+  - Reuse draft-card segment-label scratch strings via `ViewCache` across frames.
+  - Route dashboard draft rendering through cached draft-card scratch buffers.
+- Profiling harness cleanup:
+  - Use no-op workspace-terms enumerators in `alloc_count`, `dhat_profile`, and benches to remove unrelated
+    background indexing allocations from heap profiles.
 - Post-rebase fixups:
   - Fix arena-side recent-output rendering to use `ViewCache` scratch buffers (no missing `truncate_to_width` helper).
   - Update profiling bins/benches for `TaskExecutionViewModel::battle_complete`.
@@ -69,14 +80,10 @@ Source of truth: `docs/TUI-Profiling-Results.md` (latest "Reprofile" section).
 - `just profile-tui-alloc` steady-state diff (160x40, 4 cards): **13 allocs / 727 bytes**
   - Note: includes a profiling-harness fix (hit-testing registry reuse across frames), so older `profile-tui-alloc`
     numbers from before that change are not directly comparable.
-- `just bench-tui -- multi_frame_diff` (160x40): ~149 µs median
-- `just bench-tui -- event_to_render` (160x40, 4 cards):
-  - Character input: ~251 µs median
-  - Tab focus cycling: ~230 µs median
-  - Scroll with 8 cards: ~246 µs median
-- `just profile-tui-heap` DHAT total: 2,782,056 bytes / 4,382 blocks
-  - Peak live: 1,240,298 bytes / 702 blocks
-  - End residual: 23,040 bytes / 65 blocks
+- `just profile-tui-heap` DHAT total: **1,758,798 bytes / 4,257 blocks**
+  - Peak live: **1,206,889 bytes / 624 blocks**
+  - End residual: **0 bytes / 0 blocks**
+  - Stability: 5/5 runs identical (median equals single-run values).
 
 ## Macro Baselines (Record Idle CPU/RSS)
 

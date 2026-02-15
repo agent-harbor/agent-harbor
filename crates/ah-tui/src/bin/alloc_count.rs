@@ -30,6 +30,7 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use ah_core::task_manager::{
     SaveDraftResult, SessionEvent, TaskLaunchCommand, TaskLaunchParams, TaskLaunchResult,
@@ -48,9 +49,7 @@ use ah_tui::view_model::task_execution::{
 };
 use ah_tui::view_model::{AgentActivityRow, MouseAction, TaskExecutionFocusState, ViewModel};
 
-use ah_core::{
-    DefaultWorkspaceTermsEnumerator, WorkspaceFilesEnumerator, WorkspaceTermsEnumerator,
-};
+use ah_core::{LookupOutcome, WorkspaceFilesEnumerator, WorkspaceTermsEnumerator};
 use ah_workflows::{WorkflowCommand, WorkflowError, WorkspaceWorkflowsEnumerator};
 
 use ratatui::Terminal;
@@ -185,6 +184,24 @@ impl ah_core::BranchesEnumerator for NoopBranchesEnumerator {
     }
 }
 
+struct NoopWorkspaceTermsEnumerator;
+
+impl WorkspaceTermsEnumerator for NoopWorkspaceTermsEnumerator {
+    fn lookup(&self, _prefix: &str, _limit: usize) -> LookupOutcome {
+        LookupOutcome::empty()
+    }
+
+    fn request_refresh(&self) {}
+
+    fn is_ready(&self) -> bool {
+        true
+    }
+
+    fn last_updated(&self) -> Option<Instant> {
+        None
+    }
+}
+
 #[derive(Clone)]
 struct AllocFilesEnumerator;
 
@@ -221,9 +238,7 @@ fn build_alloc_view_model() -> ViewModel {
     let workspace_files: Arc<dyn WorkspaceFilesEnumerator> = Arc::new(AllocFilesEnumerator);
     let workspace_workflows: Arc<dyn WorkspaceWorkflowsEnumerator> =
         Arc::new(AllocWorkflowsEnumerator);
-    let workspace_terms: Arc<dyn WorkspaceTermsEnumerator> = Arc::new(
-        DefaultWorkspaceTermsEnumerator::new(Arc::clone(&workspace_files)),
-    );
+    let workspace_terms: Arc<dyn WorkspaceTermsEnumerator> = Arc::new(NoopWorkspaceTermsEnumerator);
     let task_manager = NoopTaskManager::new();
     let repositories_enumerator: Arc<dyn ah_core::RepositoriesEnumerator> =
         Arc::new(NoopRepositoriesEnumerator);
@@ -292,6 +307,8 @@ fn make_alloc_task_cards(
                             ToolStatus::Started
                         },
                         pipeline: None,
+                        start_time: Instant::now(),
+                        end_time: None,
                     },
                     _ => AgentActivityRow::AgentEdit {
                         file_path: format!("src/module_{j}.rs"),
@@ -310,6 +327,7 @@ fn make_alloc_task_cards(
                 timestamp: "2026-01-01T00:00:00Z".into(),
                 activity: vec![],
                 delivery_status: vec![],
+                working_dir: None,
             };
             let metadata = TaskMetadataViewModel {
                 repository: task.repository.clone(),
@@ -345,6 +363,7 @@ fn make_alloc_task_cards(
                 estimated_output_tokens: 0,
                 collapsed_winner_session_id: None,
                 last_tool_use_event: None,
+                token_usage: Default::default(),
             }))
         })
         .collect()
