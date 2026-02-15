@@ -1026,6 +1026,12 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
 
     // Main event loop - process events sequentially through unified pipeline
     let mut exited = false;
+    // Tracks the ESC two-press sequence:
+    //   First ESC  → interrupt agent (Ctrl+C) + switch to dashboard
+    //   Second ESC → kill agent + exit recorder
+    // Reset on any non-ESC key so the user can interact normally after one ESC.
+    let mut exit_confirmation_armed = false;
+
     // Render once up-front so the pane isn't blank while waiting for the first PTY event.
     if let Some((view_model, viewer_config, terminal)) = &mut viewer_setup {
         update_row_metadata_with_autofollow(view_model, viewer_config);
@@ -1035,7 +1041,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                 f,
                 view_model,
                 viewer_config,
-                false, // no exit confirmation in recorder (ESC switches to dashboard)
+                exit_confirmation_armed,
                 recorded_dims,
                 &theme,
             );
@@ -1085,14 +1091,22 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                                     "Key event received in recorder"
                                 );
 
+                                // Clear exit confirmation on any non-ESC key so the
+                                // two-press sequence resets when the user interacts normally.
+                                if !matches!(key.code, crossterm::event::KeyCode::Esc) {
+                                    exit_confirmation_armed = false;
+                                }
+
                                 // Whether the key should be forwarded to the agent PTY (interactive input).
                                 // Viewer/navigation keys (scroll, search, etc.) should NOT be forwarded.
                                 let mut forward_to_pty = true;
                                 let mut call_view_model_update = true;
 
                                 if key.code == crossterm::event::KeyCode::Esc {
-                                    // ESC is handled at the recorder level — dismiss overlays/search,
-                                    // then switch back to the dashboard. The agent keeps running.
+                                    // ESC sequence:
+                                    //   1. Dismiss overlay / exit search (if active)
+                                    //   2. First bare ESC → interrupt agent (Ctrl+C) + switch to dashboard
+                                    //   3. Second bare ESC → kill agent + exit recorder
                                     forward_to_pty = false;
                                     call_view_model_update = false;
 
@@ -1100,13 +1114,26 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                                         view_model.cancel_instruction_overlay();
                                     } else if view_model.search_state.is_some() {
                                         view_model.exit_search();
-                                    } else {
-                                        // No overlay/search active — switch to dashboard (same as F1).
-                                        // The agent process continues running in the background;
-                                        // the user can navigate back from the dashboard.
+                                    } else if exit_confirmation_armed {
+                                        // Second ESC — kill agent and exit the recorder.
+                                        info!("ESC pressed again, killing agent and exiting");
+                                        if let Err(e) = session.kill_child() {
+                                            error!("Failed to kill child process: {}", e);
+                                        }
+                                        exited = true;
+                                        break;
+                                    } else if !exited {
+                                        // First ESC while agent is still running:
+                                        // interrupt with Ctrl+C, switch to dashboard, arm confirmation.
                                         use crate::view_model::session_viewer_model::switch_to_dashboard_window;
-                                        info!("ESC pressed, switching to dashboard");
+                                        info!("ESC pressed, interrupting agent and switching to dashboard");
+                                        let _ = session.write_input(&[0x03]);
                                         switch_to_dashboard_window();
+                                        exit_confirmation_armed = true;
+                                    } else {
+                                        // First ESC after agent has already exited — arm confirmation.
+                                        info!("ESC pressed (agent already exited), arming exit confirmation");
+                                        exit_confirmation_armed = true;
                                     }
                                 }
 
@@ -1537,7 +1564,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                         f,
                         view_model,
                         viewer_config,
-                        false, // no exit confirmation in recorder (ESC switches to dashboard)
+                        exit_confirmation_armed,
                         recorded_dims,
                         &theme,
                     );
