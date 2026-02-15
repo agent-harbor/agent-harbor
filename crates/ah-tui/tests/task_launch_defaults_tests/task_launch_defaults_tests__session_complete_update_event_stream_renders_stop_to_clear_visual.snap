@@ -1,6 +1,6 @@
 ---
 source: crates/ah-tui/tests/task_launch_defaults_tests.rs
-assertion_line: 1487
+assertion_line: 1492
 expression: after
 ---
 ╔════════════════════════════════════════════════════════════════════════════════╗
@@ -12,9 +12,9 @@ expression: after
 ║│                                                                              │║
 ║│                                                                              │║
 ║│                                                                              │║
-║│ ╭─────────┬───────────┬─────────┬────────────────────────╮╭──────┬───────────╮║
-║╰─┤ ⚔ ARENA │ 📁  ah-tui │ 🌿  main │ 🤖  Codex gpt-5.2-codex ├┤ ⏎ GO │ ≡ OPTIONS ├║
-║  ╰─────────┴───────────┴─────────┴────────────────────────╯╰──────┴───────────╯║
+║│ ╭─────────┬───────────┬────────┬────────────────────────╮╭──────┬───────────╮ ║
+║╰─┤ ⚔ ARENA │ 📁  ah-tui │ ○ main │ 🤖  Codex gpt-5.2-codex ├┤ ⏎ GO │ ≡ OPTIONS ├─║
+║  ╰─────────┴───────────┴────────┴────────────────────────╯╰──────┴───────────╯ ║
 ║──┤ Existing Tasks ├────────────────┤ Repo: All │ Status: All │ Creator: All ├──║
 ║┌⏸ [IDLE] Trigger session-complete …──┐                                         ║
 ║│ah-tui • main                        │                                         ║
@@ -27,5 +27,5 @@ expression: after
 ║                                                                                ║
 ║                                                                                ║
 ║                                                                                ║
-║  F1 Dashboard • Down Move cursor to next line • Up Move cursor to previous line║
+║  F1 Dashboard • Enter Launch task • Tab Next field • Shift+Tab Previous field •║
 ╚════════════════════════════════════════════════════════════════════════════════╝

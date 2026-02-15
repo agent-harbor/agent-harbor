@@ -13,6 +13,11 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::io::Write;
 
 /// Verifies modal navigation wraps from last to first and vice versa.
+///
+/// RepositorySearch modals use the specialized `RepositorySelectorViewModel`
+/// for navigation, which has its own `filtered_repositories` list and
+/// `selected_index`. The `active_modal.selected_index` is synced for
+/// backwards compatibility but the selector is the authoritative source.
 #[test]
 fn modal_navigation_wraps_with_keyboard_operations() {
     let (mut log, log_path) = common::create_test_log("modal_navigation");
@@ -23,31 +28,52 @@ fn modal_navigation_wraps_with_keyboard_operations() {
 
     let next_key = KeyEvent::new(KeyCode::Down, KeyModifiers::empty());
 
-    let total_options = vm.active_modal.as_ref().expect("modal available").filtered_options.len();
+    // RepositorySearch navigation is driven by repository_selector, not
+    // active_modal.filtered_options (which may include an extra "current repo"
+    // entry from build_modal_options). Use the selector's count.
+    let repo_selector =
+        vm.repository_selector.as_ref().expect("repository_selector should be created");
+    let total_options = repo_selector.filtered_repositories.len();
+    assert!(
+        total_options >= 2,
+        "need at least 2 repos for navigation test (log: {log_hint})"
+    );
+    writeln!(
+        log,
+        "total_options (from repository_selector): {}",
+        total_options
+    )
+    .expect("write log");
 
     for step in 0..(total_options.saturating_sub(1)) {
         assert!(
             vm.handle_keyboard_operation(KeyboardOperation::MoveToNextLine, &next_key),
             "MoveToNextLine should be handled inside modal (log: {log_hint})"
         );
-        let modal = vm.active_modal.as_ref().expect("modal still open");
-        writeln!(log, "Step {} -> selected {}", step, modal.selected_index).expect("write log");
+        let sel = vm.repository_selector.as_ref().expect("selector still open");
+        writeln!(log, "Step {} -> selected {}", step, sel.selected_index).expect("write log");
     }
 
-    let modal = vm.active_modal.as_ref().expect("modal still open");
+    let sel = vm.repository_selector.as_ref().expect("selector still open");
     assert_eq!(
-        modal.selected_index,
+        sel.selected_index,
         total_options.saturating_sub(1),
         "selection should reach last option before wrapping (log: {log_hint})"
+    );
+    // Verify active_modal.selected_index is kept in sync
+    let modal = vm.active_modal.as_ref().expect("modal still open");
+    assert_eq!(
+        modal.selected_index, sel.selected_index,
+        "active_modal.selected_index should be synced with selector (log: {log_hint})"
     );
 
     assert!(
         vm.handle_keyboard_operation(KeyboardOperation::MoveToNextLine, &next_key),
         "additional MoveToNextLine should wrap (log: {log_hint})"
     );
-    let modal = vm.active_modal.as_ref().expect("modal still open");
+    let sel = vm.repository_selector.as_ref().expect("selector still open");
     assert_eq!(
-        modal.selected_index, 0,
+        sel.selected_index, 0,
         "selection should wrap to start (log: {log_hint})"
     );
 
@@ -55,11 +81,10 @@ fn modal_navigation_wraps_with_keyboard_operations() {
         vm.handle_keyboard_operation(KeyboardOperation::MoveToPreviousField, &next_key),
         "MoveToPreviousField should wrap backwards (log: {log_hint})"
     );
-    let modal = vm.active_modal.as_ref().expect("modal still open");
-    let len = modal.filtered_options.len();
+    let sel = vm.repository_selector.as_ref().expect("selector still open");
     assert_eq!(
-        modal.selected_index,
-        len - 1,
+        sel.selected_index,
+        total_options - 1,
         "previous field wraps to last option (log: {log_hint})"
     );
 }

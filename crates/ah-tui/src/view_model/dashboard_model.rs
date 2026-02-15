@@ -1551,6 +1551,20 @@ impl ViewModel {
                                             );
                                         }
                                     }
+                                    // Immediately set card to Running on launch success.
+                                    // The broadcast channel subscriber (spawned below) may miss
+                                    // the initial Status::Running events due to a timing gap
+                                    // between channel creation and subscription. Setting Running
+                                    // here ensures cards don't stay stuck on Queued.
+                                    if let Ok(mut task_card) = task_card_arc.lock() {
+                                        task_card.process_task_event(
+                                            SessionEvent::Status {
+                                                status: TaskState::Running,
+                                                ts: chrono::Utc::now(),
+                                            },
+                                            &settings_for_events,
+                                        );
+                                    }
 
                                     let task_manager_for_session = Arc::clone(&task_manager_clone);
                                     let task_card_for_session = Arc::clone(&task_card_arc);

@@ -17,9 +17,9 @@ Fixes across multiple rounds, each requiring live QA validation:
 | Q5  | Mouse wheel scrolling in agent windows                          | DONE        | PASS (live QA Session 6)                         |
 | Q6  | Text highlighting persistence after mouse release               | DONE        | PASS (live QA Session 6 — bindings verified)     |
 | Q7  | Status transitions with 5+ concurrent agents                    | DONE        | PASS (live QA Session 6 — code + agent verified) |
-| Q8  | F1 returns to dashboard from agent pane                         | DONE        | PENDING                                          |
-| Q9  | ESC interrupts running agent, then kills+exits+refocuses        | DONE        | PENDING                                          |
-| Q10 | ESC exit switches to dashboard via explicit tmux client         | DONE        | PENDING                                          |
+| Q8  | F1 returns to dashboard from agent pane                         | DONE        | PASS (live QA Session 9 — DS-077/078/076)        |
+| Q9  | ESC interrupts running agent, then kills+exits+refocuses        | DONE        | PASS (live QA Session 9 — DS-079/080/081/082)    |
+| Q10 | ESC exit switches to dashboard via explicit tmux client         | DONE        | PASS (live QA Session 9 — DS-080/083)            |
 | Q11 | ESC confirmation visual feedback (exit_confirmation_armed sync) | DONE        | PASS (code review + tests)                       |
 | Q12 | Paste routes to task entry when overlay visible                 | DONE        | PASS (code review)                               |
 | Q13 | BackTab+Alt modifier double-ESC fix                             | DONE        | PASS (unit test)                                 |
@@ -462,5 +462,41 @@ agent_session (24/24)     → PASS
 golden (9/9)              → PASS
 just test-rust            → only pre-existing failures
 ```
+
+---
+
+### Session 9: Full QA Campaign + Fuzz (2026-02-15)
+
+**Scope**: Live verify Q8-Q10 (F1/ESC), run all ~92 live QA scenarios, fuzz keys, fuzz properties.
+
+#### Section J added to master QA script (DS-077 to DS-083)
+
+New section covering F1/ESC navigation between agent panes and dashboard:
+
+| Scenario | Description                                              | Result |
+| -------- | -------------------------------------------------------- | ------ |
+| DS-077   | F1 tmux binding installed on server                      | PASS   |
+| DS-078   | `@ah_dashboard_window` option set at session scope       | PASS   |
+| DS-079   | First ESC sends Ctrl-C, agent stays alive, window exists | PASS   |
+| DS-080   | Second ESC kills agent, process exits (pane dead)        | PASS   |
+| DS-081   | ESC confirmation message visible in agent pane footer    | PASS   |
+| DS-082   | Non-ESC key resets confirmation state                    | PASS   |
+| DS-083   | ESC on completed agent exits viewer, process terminates  | PASS   |
+
+Key finding: `remain-on-exit on` is set by the task manager on all agent panes. After ESC exit, the process dies but the tmux window stays as a dead pane. The test correctly checks `#{pane_dead}` instead of window existence.
+
+#### Full QA campaign: 92 PASS, 0 FAIL, 0 SKIP
+
+All 15 sections (A, B, C, E, F, G, J, K, L, N, Q, H, I, M, O) with 2 iterations each.
+
+#### Key sequence fuzzer: 24 PASS, 0 FAIL (5 rounds)
+
+Fuzz targets: dashboard (empty state + task cards), agent panes, modal open/close, ESC quit.
+
+#### Property-based fuzzer: 42 PASS, 0 FAIL (3 rounds)
+
+Properties: terminal size resilience, input length stress, special characters, rapid lifecycle transitions, concurrent task stress, paste payload diversity.
+
+#### Unit/integration tests: all pass (pre-existing failures only)
 
 ---
