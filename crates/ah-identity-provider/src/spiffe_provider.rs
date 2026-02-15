@@ -45,9 +45,86 @@ use futures_core::Stream;
 use rustls::RootCertStore;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use spiffe::workload_api::client::WorkloadApiClient;
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::OnceLock;
 use tracing::{debug, info, warn};
+
+// =============================================================================
+// Test Injection Infrastructure
+// =============================================================================
+
+type WorkloadApiResult<T> = std::result::Result<T, spiffe::workload_api::error::WorkloadApiError>;
+
+type WorkloadClientFactory = dyn Fn(&str) -> Pin<Box<dyn Future<Output = WorkloadApiResult<WorkloadApiClient>> + Send>>
+    + Send
+    + Sync;
+
+static WORKLOAD_API_CLIENT_FACTORY: OnceLock<Arc<WorkloadClientFactory>> = OnceLock::new();
+
+/// Install a custom Workload API client factory for tests.
+///
+/// This allows tests to supply an in-memory or otherwise sandboxed transport
+/// when Unix-domain sockets are unavailable. The factory is called with the
+/// endpoint URI and should return a `WorkloadApiClient`.
+///
+/// # Arguments
+///
+/// * `factory` - A function that takes an endpoint URI string and returns a
+///   future that resolves to a `WorkloadApiClient`.
+///
+/// # Warning
+///
+/// This function should only be used in tests. It uses a global static and
+/// can only be set once per process. Subsequent calls are ignored.
+pub fn set_workload_api_client_factory_for_tests<F, Fut>(factory: F)
+where
+    F: Fn(&str) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = WorkloadApiResult<WorkloadApiClient>> + Send + 'static,
+{
+    let _ = WORKLOAD_API_CLIENT_FACTORY.set(Arc::new(move |endpoint| Box::pin(factory(endpoint))));
+}
+
+/// Connect to the Workload API, using the test factory if available.
+async fn connect_to_workload_api(endpoint: &str, socket_path: &Path) -> Result<WorkloadApiClient> {
+    match WORKLOAD_API_CLIENT_FACTORY.get() {
+        Some(factory) => factory(endpoint)
+            .await
+            .context("connect to SPIFFE Workload API via injected client factory"),
+        None => WorkloadApiClient::connect_to(endpoint).await.map_err(|e| {
+            // Map SPIFFE errors to human-readable messages with actionable context.
+            match &e {
+                spiffe::workload_api::error::WorkloadApiError::Transport(_) => {
+                    anyhow::anyhow!(
+                        "failed to connect to SPIFFE Workload API at '{}': {}. \
+                         This typically means the SPIRE agent is not running, \
+                         the connection was refused, or the socket is unreachable.",
+                        socket_path.display(),
+                        e
+                    )
+                }
+                spiffe::workload_api::error::WorkloadApiError::PermissionDenied(msg) => {
+                    anyhow::anyhow!(
+                        "permission denied by SPIFFE Workload API at '{}': {}. \
+                         Ensure this workload is registered with the SPIRE server \
+                         and the workload selectors match.",
+                        socket_path.display(),
+                        msg
+                    )
+                }
+                _ => {
+                    anyhow::anyhow!(
+                        "failed to connect to SPIFFE Workload API at '{}': {}",
+                        socket_path.display(),
+                        e
+                    )
+                }
+            }
+        }),
+    }
+}
 
 /// Default path to the SPIRE agent's Workload API Unix socket.
 ///
@@ -136,16 +213,36 @@ impl SpiffeIdentityProvider {
     /// The spiffe crate expects the format `"unix:<absolute-path>"` (single colon,
     /// no double-slash). For example: `"unix:/run/spire/sockets/agent.sock"`.
     ///
+    /// For test injection (TCP-based endpoints), the path is returned as-is.
+    ///
     /// Reference: <https://github.com/maxlambrecht/rust-spiffe/blob/main/spiffe/src/workload_api/client.rs>
     fn endpoint_uri(&self) -> String {
-        format!("unix:{}", self.socket_path.display())
+        let path = self.socket_path.to_string_lossy();
+        if path.starts_with("tcp:") || path.starts_with("tcp://") {
+            path.to_string()
+        } else {
+            format!("unix:{}", self.socket_path.display())
+        }
+    }
+
+    /// Check if this provider is configured with a TCP endpoint (for tests).
+    fn is_tcp_endpoint(&self) -> bool {
+        let path = self.socket_path.to_string_lossy();
+        path.starts_with("tcp:") || path.starts_with("tcp://")
     }
 
     /// Pre-flight check: verify the socket path exists and is accessible.
     ///
     /// This provides clear, actionable error messages before attempting the
     /// gRPC connection, which would otherwise produce generic transport errors.
+    ///
+    /// For TCP endpoints (used in tests), this check is skipped.
     fn preflight_check_socket(&self) -> Result<()> {
+        // TCP endpoints are used in tests and do not have a filesystem path to probe.
+        if self.is_tcp_endpoint() {
+            return Ok(());
+        }
+
         let path = &self.socket_path;
 
         if !path.exists() {
@@ -226,36 +323,7 @@ impl IdentityProvider for SpiffeIdentityProvider {
         );
 
         // Connect to the SPIRE agent's Workload API.
-        let client = WorkloadApiClient::connect_to(&endpoint).await.map_err(|e| {
-            // Map SPIFFE errors to human-readable messages with actionable context.
-            match &e {
-                spiffe::workload_api::error::WorkloadApiError::Transport(_) => {
-                    anyhow::anyhow!(
-                        "failed to connect to SPIFFE Workload API at '{}': {}. \
-                             This typically means the SPIRE agent is not running, \
-                             the connection was refused, or the socket is unreachable.",
-                        self.socket_path.display(),
-                        e
-                    )
-                }
-                spiffe::workload_api::error::WorkloadApiError::PermissionDenied(msg) => {
-                    anyhow::anyhow!(
-                        "permission denied by SPIFFE Workload API at '{}': {}. \
-                             Ensure this workload is registered with the SPIRE server \
-                             and the workload selectors match.",
-                        self.socket_path.display(),
-                        msg
-                    )
-                }
-                _ => {
-                    anyhow::anyhow!(
-                        "failed to connect to SPIFFE Workload API at '{}': {}",
-                        self.socket_path.display(),
-                        e
-                    )
-                }
-            }
-        })?;
+        let client = connect_to_workload_api(&endpoint, &self.socket_path).await?;
 
         debug!(
             provider = "spiffe",
@@ -437,10 +505,22 @@ impl IdentityProvider for SpiffeIdentityProvider {
         let socket_path = self.socket_path.clone();
         let expected_server_id = self.expected_server_id.clone();
 
+        // Build the endpoint URI before spawning.
+        let endpoint = self.endpoint_uri();
+        let is_tcp = self.is_tcp_endpoint();
+
         // Spawn a task that sets up the stream and forwards items.
         tokio::spawn(async move {
+            // Skip preflight check for TCP endpoints (used in tests).
+            if !is_tcp {
+                if let Err(e) = preflight_check_socket_path(&socket_path) {
+                    let _ = tx.send(Err(e)).await;
+                    return;
+                }
+            }
+
             if let Err(e) =
-                run_spiffe_watch_loop(&socket_path, expected_server_id.as_deref(), &tx).await
+                run_spiffe_watch_loop(&endpoint, &socket_path, expected_server_id.as_deref(), &tx).await
             {
                 // If setup fails, send the error and let the stream end.
                 let _ = tx.send(Err(e)).await;
@@ -455,6 +535,18 @@ impl IdentityProvider for SpiffeIdentityProvider {
 // SPIFFE Watch Stream
 // =============================================================================
 
+/// Pre-flight check for socket path (used in watch task).
+fn preflight_check_socket_path(socket_path: &Path) -> Result<()> {
+    if !socket_path.exists() {
+        bail!(
+            "SPIFFE Workload API socket not found at '{}'. \
+             Ensure the SPIRE agent is running and the socket path is correct.",
+            socket_path.display()
+        );
+    }
+    Ok(())
+}
+
 /// Connect to the SPIFFE Workload API's streaming RPC and forward each
 /// `X509Context` as `TlsMaterials` into the provided channel.
 ///
@@ -464,30 +556,25 @@ impl IdentityProvider for SpiffeIdentityProvider {
 ///
 /// # Arguments
 ///
-/// * `socket_path` - Path to the SPIRE agent's Workload API Unix socket.
+/// * `endpoint` - The endpoint URI to connect to.
+/// * `socket_path` - Path to the SPIRE agent's Workload API Unix socket (for error messages).
 /// * `expected_server_id` - Optional expected SPIFFE ID for the peer.
 /// * `tx` - Channel sender to forward `TlsMaterials` results.
 async fn run_spiffe_watch_loop(
+    endpoint: &str,
     socket_path: &Path,
     expected_server_id: Option<&str>,
     tx: &tokio::sync::mpsc::Sender<Result<TlsMaterials>>,
 ) -> Result<()> {
     use tokio_stream::StreamExt;
 
-    let endpoint = format!("unix:{}", socket_path.display());
     debug!(
         provider = "spiffe",
         endpoint = %endpoint,
         "connecting to SPIFFE Workload API for streaming"
     );
 
-    let client = WorkloadApiClient::connect_to(&endpoint).await.map_err(|e| {
-        anyhow::anyhow!(
-            "failed to connect to SPIFFE Workload API at '{}' for streaming: {}",
-            socket_path.display(),
-            e
-        )
-    })?;
+    let client = connect_to_workload_api(endpoint, socket_path).await?;
 
     let mut stream = client.stream_x509_contexts().await.map_err(|e| {
         anyhow::anyhow!(
