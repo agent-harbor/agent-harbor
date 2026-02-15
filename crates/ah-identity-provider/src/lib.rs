@@ -25,9 +25,16 @@
 //!   Suitable for static environments, testing, and container deployments where
 //!   secrets are mounted as files.
 //!
+//! - [`exec_provider::ExecIdentityProvider`]: Executes an external command to
+//!   obtain PEM-encoded certificates and keys. Useful for custom PKI tooling
+//!   and integrations where credentials are produced on demand.
+//!
 //! - [`spiffe_provider::SpiffeIdentityProvider`] (requires `spiffe` feature): Connects to a
 //!   SPIRE agent's Workload API Unix domain socket to fetch X.509 SVIDs.
 //!   Provides zero-touch credential rotation in SPIRE-based zero-trust networks.
+//!
+//! - [`vault_provider::VaultIdentityProvider`] (requires `vault` feature): Issues
+//!   short-lived certificates from HashiCorp Vault's PKI secrets engine.
 //!
 //! # Peer Validation Policies
 //!
@@ -62,6 +69,14 @@ use x509_parser::prelude::FromDer;
 // to avoid pulling in gRPC/tonic dependencies for users who don't need SPIFFE).
 #[cfg(feature = "spiffe")]
 pub mod spiffe_provider;
+
+/// Exec-based identity provider (external command).
+pub mod exec_provider;
+
+// Vault PKI secrets engine identity provider (gated behind the "vault" feature
+// to avoid pulling in reqwest/serde dependencies for users who don't need Vault).
+#[cfg(feature = "vault")]
+pub mod vault_provider;
 
 /// Certificate rotation manager, exponential backoff, and metrics.
 ///
@@ -1119,7 +1134,10 @@ pub(crate) mod test_utils {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::exec_provider::ExecIdentityProvider;
     use crate::test_utils::{TestLogGuard, log_to_file, setup_test_logging};
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::Duration;
@@ -3182,6 +3200,302 @@ mod tests {
             "provider_name should match"
         );
 
+        log_to_file(&log_path, "test passed");
+    }
+
+    // =========================================================================
+    // Exec Provider Tests
+    // =========================================================================
+
+    #[cfg(unix)]
+    fn write_exec_script(dir: &std::path::Path, name: &str, body: &str) -> PathBuf {
+        let path = dir.join(name);
+        std::fs::write(&path, body).expect("failed to write exec script");
+        let mut perms = std::fs::metadata(&path)
+            .expect("failed to read exec script metadata")
+            .permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&path, perms).expect("failed to set exec script permissions");
+        path
+    }
+
+    fn exec_peer_policy() -> PeerPolicy {
+        PeerPolicy::SanAllowlist {
+            allowed_dns: vec!["localhost".to_string()],
+            allowed_uris: vec![],
+        }
+    }
+
+    fn exec_pem_bundle(leaf: &rcgen::CertifiedKey, ca: &rcgen::CertifiedKey) -> String {
+        format!(
+            "{}\n{}\n{}\n",
+            leaf.cert.pem(),
+            leaf.key_pair.serialize_pem(),
+            ca.cert.pem()
+        )
+    }
+
+    // =========================================================================
+    // Test: test_exec_provider_runs_command
+    // =========================================================================
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_exec_provider_runs_command() {
+        let log_path = setup_test_logging("exec_provider_runs_command");
+        let _guard = TestLogGuard {
+            path: log_path.clone(),
+        };
+        log_to_file(&log_path, "generating certificates for exec output");
+
+        let ca = generate_ca();
+        let leaf = generate_leaf_cert(&ca, &["localhost"], &[]);
+        let pem_bundle = exec_pem_bundle(&leaf, &ca);
+
+        let temp_dir = tempfile::TempDir::new().expect("failed to create temp dir");
+        let script_body = format!("#!/bin/sh\nset -e\ncat <<'EOF'\n{pem_bundle}EOF\n");
+        let script_path = write_exec_script(temp_dir.path(), "exec-provider.sh", &script_body);
+
+        let provider = ExecIdentityProvider::new(
+            script_path,
+            Vec::new(),
+            Duration::from_secs(60),
+            Duration::from_secs(2),
+            exec_peer_policy(),
+        );
+
+        let materials = provider.load().await.expect("exec provider load should succeed");
+
+        assert_eq!(
+            materials.cert_chain.len(),
+            1,
+            "expected one leaf certificate"
+        );
+        assert_eq!(materials.ca_roots.len(), 1, "expected one CA root");
+        log_to_file(&log_path, "test passed");
+    }
+
+    // =========================================================================
+    // Test: test_exec_provider_parses_pem_output
+    // =========================================================================
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_exec_provider_parses_pem_output() {
+        let log_path = setup_test_logging("exec_provider_parses_pem_output");
+        let _guard = TestLogGuard {
+            path: log_path.clone(),
+        };
+        log_to_file(&log_path, "generating certificates with extra whitespace");
+
+        let ca = generate_ca();
+        let leaf = generate_leaf_cert(&ca, &["localhost"], &[]);
+        let pem_bundle = format!(
+            "{}\n\n{}\n\n{}\n",
+            leaf.cert.pem(),
+            leaf.key_pair.serialize_pem(),
+            ca.cert.pem()
+        );
+
+        let temp_dir = tempfile::TempDir::new().expect("failed to create temp dir");
+        let script_body = format!("#!/bin/sh\nset -e\ncat <<'EOF'\n{pem_bundle}EOF\n");
+        let script_path = write_exec_script(temp_dir.path(), "exec-parse.sh", &script_body);
+
+        let provider = ExecIdentityProvider::new(
+            script_path,
+            Vec::new(),
+            Duration::from_secs(60),
+            Duration::from_secs(2),
+            exec_peer_policy(),
+        );
+
+        let materials = provider.load().await.expect("exec provider load should succeed");
+        assert_eq!(
+            materials.cert_chain.len(),
+            1,
+            "expected leaf certificate in chain"
+        );
+        assert_eq!(materials.ca_roots.len(), 1, "expected CA root");
+        log_to_file(&log_path, "test passed");
+    }
+
+    // =========================================================================
+    // Test: test_exec_provider_refresh_interval
+    // =========================================================================
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_exec_provider_refresh_interval() {
+        let log_path = setup_test_logging("exec_provider_refresh_interval");
+        let _guard = TestLogGuard {
+            path: log_path.clone(),
+        };
+
+        let ca = generate_ca();
+        let leaf_a = generate_leaf_cert(&ca, &["localhost"], &[]);
+        let leaf_b = generate_leaf_cert(&ca, &["localhost"], &[]);
+
+        let temp_dir = tempfile::TempDir::new().expect("failed to create temp dir");
+        let bundle_a = exec_pem_bundle(&leaf_a, &ca);
+        let bundle_b = exec_pem_bundle(&leaf_b, &ca);
+
+        let bundle_a_path = temp_dir.path().join("bundle-a.pem");
+        let bundle_b_path = temp_dir.path().join("bundle-b.pem");
+        std::fs::write(&bundle_a_path, bundle_a).expect("failed to write bundle A");
+        std::fs::write(&bundle_b_path, bundle_b).expect("failed to write bundle B");
+
+        let counter_path = temp_dir.path().join("counter");
+        std::fs::write(&counter_path, "0\n").expect("failed to write counter");
+
+        let script_body = format!(
+            "#!/bin/sh\nset -e\ncounter=\"{counter}\"\nif [ ! -f \"$counter\" ]; then echo 0 > \"$counter\"; fi\nvalue=$(cat \"$counter\")\nif [ \"$value\" -eq 0 ]; then echo 1 > \"$counter\"; cat \"{bundle_a}\"; else echo 0 > \"$counter\"; cat \"{bundle_b}\"; fi\n",
+            counter = counter_path.display(),
+            bundle_a = bundle_a_path.display(),
+            bundle_b = bundle_b_path.display(),
+        );
+        let script_path = write_exec_script(temp_dir.path(), "exec-refresh.sh", &script_body);
+
+        let provider = ExecIdentityProvider::new(
+            script_path,
+            Vec::new(),
+            Duration::from_secs(1),
+            Duration::from_secs(2),
+            exec_peer_policy(),
+        );
+
+        let mut stream = provider.watch();
+        let first = tokio::time::timeout(Duration::from_secs(3), stream.next())
+            .await
+            .expect("timed out waiting for first exec materials")
+            .expect("stream ended unexpectedly")
+            .expect("failed to load first exec materials");
+
+        let second = tokio::time::timeout(Duration::from_secs(3), stream.next())
+            .await
+            .expect("timed out waiting for second exec materials")
+            .expect("stream ended unexpectedly")
+            .expect("failed to load second exec materials");
+
+        assert_ne!(
+            first.cert_chain[0].as_ref(),
+            second.cert_chain[0].as_ref(),
+            "expected different certificates on subsequent refresh"
+        );
+        log_to_file(&log_path, "test passed");
+    }
+
+    // =========================================================================
+    // Test: test_exec_provider_timeout_handling
+    // =========================================================================
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_exec_provider_timeout_handling() {
+        let log_path = setup_test_logging("exec_provider_timeout_handling");
+        let _guard = TestLogGuard {
+            path: log_path.clone(),
+        };
+
+        let temp_dir = tempfile::TempDir::new().expect("failed to create temp dir");
+        let script_body = "#!/bin/sh\nset -e\nsleep 60\n";
+        let script_path = write_exec_script(temp_dir.path(), "exec-timeout.sh", script_body);
+
+        let provider = ExecIdentityProvider::new(
+            script_path,
+            Vec::new(),
+            Duration::from_secs(60),
+            Duration::from_secs(1),
+            exec_peer_policy(),
+        );
+
+        let start = std::time::Instant::now();
+        let result = provider.load().await;
+        let elapsed = start.elapsed();
+
+        assert!(result.is_err(), "expected timeout error from exec provider");
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "exec timeout should return quickly, elapsed {elapsed:?}"
+        );
+        let err_msg = result.unwrap_err().to_string();
+        log_to_file(&log_path, &format!("timeout error: {err_msg}"));
+        assert!(
+            err_msg.contains("timed out"),
+            "error should mention timeout: {err_msg}"
+        );
+        log_to_file(&log_path, "test passed");
+    }
+
+    // =========================================================================
+    // Test: test_exec_provider_nonzero_exit_error
+    // =========================================================================
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_exec_provider_nonzero_exit_error() {
+        let log_path = setup_test_logging("exec_provider_nonzero_exit_error");
+        let _guard = TestLogGuard {
+            path: log_path.clone(),
+        };
+
+        let temp_dir = tempfile::TempDir::new().expect("failed to create temp dir");
+        let script_body = "#!/bin/sh\nset -e\necho \"boom\" 1>&2\nexit 1\n";
+        let script_path = write_exec_script(temp_dir.path(), "exec-exit.sh", script_body);
+
+        let provider = ExecIdentityProvider::new(
+            script_path,
+            Vec::new(),
+            Duration::from_secs(60),
+            Duration::from_secs(2),
+            exec_peer_policy(),
+        );
+
+        let result = provider.load().await;
+        assert!(
+            result.is_err(),
+            "exec provider should fail on non-zero exit"
+        );
+        let err_msg = result.unwrap_err().to_string();
+        log_to_file(&log_path, &format!("exit error: {err_msg}"));
+        assert!(
+            err_msg.contains("exit=") && err_msg.contains("boom"),
+            "error should include exit code and stderr: {err_msg}"
+        );
+        log_to_file(&log_path, "test passed");
+    }
+
+    // =========================================================================
+    // Test: test_exec_provider_invalid_pem_error
+    // =========================================================================
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_exec_provider_invalid_pem_error() {
+        let log_path = setup_test_logging("exec_provider_invalid_pem_error");
+        let _guard = TestLogGuard {
+            path: log_path.clone(),
+        };
+
+        let temp_dir = tempfile::TempDir::new().expect("failed to create temp dir");
+        let script_body = "#!/bin/sh\nset -e\necho \"not valid pem\"\n";
+        let script_path = write_exec_script(temp_dir.path(), "exec-invalid-pem.sh", script_body);
+
+        let provider = ExecIdentityProvider::new(
+            script_path,
+            Vec::new(),
+            Duration::from_secs(60),
+            Duration::from_secs(2),
+            exec_peer_policy(),
+        );
+
+        let result = provider.load().await;
+        assert!(result.is_err(), "expected PEM parsing error");
+        let err_msg = result.unwrap_err().to_string();
+        log_to_file(&log_path, &format!("pem error: {err_msg}"));
+        assert!(
+            err_msg.contains("PEM") || err_msg.contains("certificate") || err_msg.contains("key"),
+            "error should mention PEM parsing: {err_msg}"
+        );
         log_to_file(&log_path, "test passed");
     }
 

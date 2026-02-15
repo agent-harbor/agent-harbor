@@ -50,6 +50,7 @@ use ah_connectivity::control_messages::{
 use ah_connectivity::{ClientIdentity, QuicClientParams, RealQuicBridge};
 use ah_domain_types::{OperatingSystem, Tag, TransportMethod};
 use ah_followerd::{FollowerRuntime, enroll, host_from_config, parse_tag};
+use ah_identity_provider::PeerPolicy;
 use ah_ssh_bridge::SshBridge;
 use anyhow::{Context, Result, bail};
 use clap::{Args, ValueEnum};
@@ -57,6 +58,7 @@ use config_core::merge;
 use rustls::RootCertStore;
 use rustls::pki_types::CertificateDer;
 use serde::Deserialize;
+use shell_words::split as shell_split;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -179,7 +181,7 @@ pub struct EnrollArgs {
 
     /// Command to execute for credentials (for --identity exec).
     ///
-    /// The command should output JSON with cert, key, and ca fields.
+    /// The command should output PEM blocks in order: cert chain, private key, CA roots.
     #[arg(long)]
     pub exec_command: Option<String>,
 
@@ -266,6 +268,13 @@ struct ConfigRoot {
     fleet_followers: Vec<FleetFollowers>,
 }
 
+#[derive(Debug)]
+struct LoadedIdentity {
+    client_identity: Option<ClientIdentity>,
+    ca_roots: Option<RootCertStore>,
+    peer_policy: Option<PeerPolicy>,
+}
+
 impl EnrollArgs {
     /// Execute the enroll command.
     ///
@@ -350,20 +359,32 @@ impl EnrollArgs {
         let server_host = server_url.host_str().context("remote server URL must have a host")?;
 
         let server_port = server_url.port().unwrap_or(4433);
-        let server_addr: SocketAddr = format!("{}:{}", server_host, server_port)
-            .parse()
-            .context("failed to parse server address")?;
+        let server_addr = self
+            .resolve_server_addr(server_host, server_port)
+            .await
+            .context("failed to resolve server address")?;
 
         // Load identity and establish QUIC connection
-        let client_identity = self.load_identity().await?;
-        let ca_roots = self.load_ca_roots()?;
+        let identity = self.load_identity(server_host).await?;
+        let (mut ca_roots, has_identity_roots) = match identity.ca_roots {
+            Some(roots) => (roots, true),
+            None => (self.load_ca_roots()?, false),
+        };
+        if has_identity_roots {
+            if let Some(ca_path) = &self.ca_file {
+                self.merge_ca_roots(&mut ca_roots, ca_path)?;
+            }
+        }
 
         let mut params = QuicClientParams::new(server_host, ca_roots);
         if let Some(ref spiffe_id) = self.expected_server_id {
             params = params.with_expected_spiffe_id(spiffe_id);
         }
-        if let Some(identity) = client_identity {
+        if let Some(identity) = identity.client_identity {
             params = params.with_client_identity(identity);
+        }
+        if let Some(peer_policy) = identity.peer_policy {
+            params = params.with_peer_policy(peer_policy);
         }
 
         // Create QUIC bridge with transport endpoints
@@ -442,6 +463,30 @@ impl EnrollArgs {
         let quic_connection = bridge
             .get_connection(TransportMethod::Connect)
             .map_err(|e| anyhow::anyhow!("failed to get QUIC connection: {}", e.message))?;
+
+        // Send Hello and await HelloAck before entering the main loop.
+        let (mut send, mut recv) =
+            quic_connection.open_bi().await.context("open control stream for Hello")?;
+        send_control_message(&mut send, ControlMessage::Hello(hello)).await?;
+        let ack_msg = read_control_message(&mut recv, Duration::from_secs(10))
+            .await
+            .context("read HelloAck")?;
+        match ack_msg {
+            ControlMessage::HelloAck(ack) => {
+                if !ack.authorized {
+                    anyhow::bail!(
+                        "enrollment rejected by access point: {}",
+                        ack.message.unwrap_or_else(|| "no reason provided".to_string())
+                    );
+                }
+            }
+            other => {
+                anyhow::bail!(
+                    "expected HelloAck, got {:?}",
+                    std::mem::discriminant(&other)
+                );
+            }
+        }
 
         // Main connection loop - maintain connection and handle commands
         info!(
@@ -524,7 +569,7 @@ impl EnrollArgs {
     }
 
     /// Load client identity based on the configured identity provider.
-    async fn load_identity(&self) -> Result<Option<ClientIdentity>> {
+    async fn load_identity(&self, server_host: &str) -> Result<LoadedIdentity> {
         match self.identity {
             IdentityProvider::Spiffe => {
                 use ah_identity_provider::IdentityProvider as IdentityProviderTrait;
@@ -557,10 +602,14 @@ impl EnrollArgs {
                     "loaded SPIFFE identity"
                 );
 
-                Ok(Some(ClientIdentity {
-                    cert_chain: materials.cert_chain,
-                    key: materials.key,
-                }))
+                Ok(LoadedIdentity {
+                    client_identity: Some(ClientIdentity {
+                        cert_chain: materials.cert_chain,
+                        key: materials.key,
+                    }),
+                    ca_roots: Some(materials.ca_roots),
+                    peer_policy: Some(materials.peer_policy),
+                })
             }
             IdentityProvider::Files => {
                 let cert_path = self.cert_file.as_ref().unwrap();
@@ -586,10 +635,14 @@ impl EnrollArgs {
                     "loaded file-based identity"
                 );
 
-                Ok(Some(ClientIdentity {
-                    cert_chain: certs,
-                    key,
-                }))
+                Ok(LoadedIdentity {
+                    client_identity: Some(ClientIdentity {
+                        cert_chain: certs,
+                        key,
+                    }),
+                    ca_roots: None,
+                    peer_policy: None,
+                })
             }
             IdentityProvider::Vault => {
                 // TODO: Implement Vault PKI integration
@@ -599,16 +652,58 @@ impl EnrollArgs {
                     vault_pki_role = ?self.vault_pki_role,
                     "Vault identity provider not yet implemented, proceeding without client auth"
                 );
-                Ok(None)
+                Ok(LoadedIdentity {
+                    client_identity: None,
+                    ca_roots: None,
+                    peer_policy: None,
+                })
             }
             IdentityProvider::Exec => {
-                // TODO: Implement exec-based credential fetching
+                use ah_identity_provider::IdentityProvider as IdentityProviderTrait;
+                use ah_identity_provider::exec_provider::{
+                    DEFAULT_EXEC_REFRESH_INTERVAL, DEFAULT_EXEC_TIMEOUT, ExecIdentityProvider,
+                };
+
+                let exec_command = self
+                    .exec_command
+                    .as_ref()
+                    .context("--exec-command must be provided for exec identity")?;
+                let parts = shell_split(exec_command)
+                    .context("failed to parse --exec-command using shell-style splitting")?;
+                let (command, args) =
+                    parts.split_first().context("--exec-command must include an executable")?;
+
+                let peer_policy = PeerPolicy::SanAllowlist {
+                    allowed_dns: vec![server_host.to_string()],
+                    allowed_uris: Vec::new(),
+                };
+
+                let provider = ExecIdentityProvider::new(
+                    command,
+                    args.to_vec(),
+                    DEFAULT_EXEC_REFRESH_INTERVAL,
+                    DEFAULT_EXEC_TIMEOUT,
+                    peer_policy.clone(),
+                );
+
+                let materials =
+                    provider.load().await.context("failed to load exec identity materials")?;
+
                 debug!(
                     component = "ah-cli",
-                    exec_command = ?self.exec_command,
-                    "Exec identity provider not yet implemented, proceeding without client auth"
+                    cert_count = materials.cert_chain.len(),
+                    ca_count = materials.ca_roots.len(),
+                    "loaded exec-based identity"
                 );
-                Ok(None)
+
+                Ok(LoadedIdentity {
+                    client_identity: Some(ClientIdentity {
+                        cert_chain: materials.cert_chain,
+                        key: materials.key,
+                    }),
+                    ca_roots: Some(materials.ca_roots),
+                    peer_policy: Some(materials.peer_policy),
+                })
             }
         }
     }
@@ -618,16 +713,7 @@ impl EnrollArgs {
         let mut roots = RootCertStore::empty();
 
         if let Some(ca_path) = &self.ca_file {
-            let ca_pem = std::fs::read(ca_path)
-                .with_context(|| format!("failed to read CA file: {}", ca_path.display()))?;
-
-            let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut ca_pem.as_slice())
-                .collect::<Result<Vec<_>, _>>()
-                .context("failed to parse CA certificate PEM")?;
-
-            for cert in certs {
-                roots.add(cert).context("failed to add CA certificate to root store")?;
-            }
+            self.merge_ca_roots(&mut roots, ca_path)?;
 
             debug!(
                 component = "ah-cli",
@@ -651,6 +737,35 @@ impl EnrollArgs {
         }
 
         Ok(roots)
+    }
+
+    async fn resolve_server_addr(&self, host: &str, port: u16) -> Result<SocketAddr> {
+        let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
+            .await
+            .with_context(|| format!("lookup host {}:{}", host, port))?
+            .collect();
+        if let Some(addr) = addrs.iter().find(|addr| addr.is_ipv4()) {
+            return Ok(*addr);
+        }
+        addrs
+            .into_iter()
+            .next()
+            .with_context(|| format!("no addresses found for {}:{}", host, port))
+    }
+
+    fn merge_ca_roots(&self, roots: &mut RootCertStore, ca_path: &PathBuf) -> Result<()> {
+        let ca_pem = std::fs::read(ca_path)
+            .with_context(|| format!("failed to read CA file: {}", ca_path.display()))?;
+
+        let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut ca_pem.as_slice())
+            .collect::<Result<Vec<_>, _>>()
+            .context("failed to parse CA certificate PEM")?;
+
+        for cert in certs {
+            roots.add(cert).context("failed to add CA certificate to root store")?;
+        }
+
+        Ok(())
     }
 
     /// Load configuration from all sources.
@@ -892,23 +1007,30 @@ async fn handle_tunnel_stream(
 
 /// Read a tunnel control message from a QUIC receive stream.
 async fn read_tunnel_message(recv: &mut quinn::RecvStream) -> Result<ControlMessage> {
+    read_control_message(recv, Duration::from_secs(30))
+        .await
+        .context("tunnel message timeout")
+}
+
+/// Read a control message from a QUIC stream with size and timeout limits.
+async fn read_control_message(
+    recv: &mut quinn::RecvStream,
+    timeout: Duration,
+) -> Result<ControlMessage> {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
 
-    let timeout = Duration::from_secs(30);
     let read_fut = async {
         loop {
             match recv.read(&mut chunk).await {
                 Ok(Some(0)) => break,
                 Ok(Some(n)) => {
                     buf.extend_from_slice(&chunk[..n]);
-                    // Try to parse - JSON messages may be complete before stream ends
                     if let Ok(msg) = serde_json::from_slice::<ControlMessage>(&buf) {
                         return Ok(msg);
                     }
-                    // Limit message size
                     if buf.len() > 64 * 1024 {
-                        bail!("tunnel message too large");
+                        bail!("control message too large");
                     }
                 }
                 Ok(None) => break,
@@ -919,15 +1041,24 @@ async fn read_tunnel_message(recv: &mut quinn::RecvStream) -> Result<ControlMess
         }
 
         if buf.is_empty() {
-            bail!("empty tunnel message");
+            bail!("empty control message");
         }
 
-        serde_json::from_slice(&buf).context("parse tunnel message")
+        serde_json::from_slice(&buf).context("parse control message")
     };
 
     tokio::time::timeout(timeout, read_fut)
         .await
-        .context("tunnel message timeout")?
+        .context("control message timeout")?
+}
+
+/// Send a control message over a QUIC send stream.
+async fn send_control_message(send: &mut quinn::SendStream, message: ControlMessage) -> Result<()> {
+    let json = serde_json::to_vec(&message).context("serialize control message")?;
+    send.write_all(&json).await.context("write control message")?;
+    send.flush().await.context("flush control message")?;
+    let _ = send.finish();
+    Ok(())
 }
 
 /// Send a tunnel control message response to a QUIC send stream.
