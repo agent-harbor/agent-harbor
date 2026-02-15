@@ -92,27 +92,18 @@ Goal: Implement the Credentials Management system described in [Credentials-Mana
 
 **M6. Auto-Verification & Monitoring**
 
+- **Design:** No dedicated background thread or scheduler daemon. A shared `check_health_status` routine in `ah-credentials` probes credential validity and collects rate-limit/expiry metadata. Callers:
+  - `ah health` invokes it **on demand** for all (or selected) accounts.
+  - `ah tui dashboard` and `ah webui` call it **periodically via a timer** (interval from `auto-verify-interval` config) as part of their event loops.
+  - On startup, if `auto-verify-on-start` is enabled, the launching process runs the routine before presenting results.
 - **Deliverables:**
-  - Background scheduler using config-driven intervals (`auto-verify-interval`, `auto-verify-on-start`) to refresh status/limits.
+  - Shared `check_health_status` routine honoring config-driven intervals (`auto-verify-interval`, `auto-verify-on-start`) to refresh status/limits, with throttling/backoff on failures.
   - Rate-limit/expiry telemetry collection and storage in registry metadata for UI/CLI display.
   - Audit logging of credential access, verify attempts, and failures with redaction per Logging-Guidelines.
 - **Verification:**
-  - [ ] Timer-driven tests simulating interval elapse; ensures throttling/backoff on failures.
+  - [ ] Unit tests for `check_health_status` covering success, expiry detection, and backoff on repeated failures.
   - [ ] Telemetry persistence tests (status and limits updated atomically; survives process restart).
   - [ ] Log redaction tests asserting no secrets appear in structured logs.
-
-**M7. Migration & Compatibility** _(Status: Simplified – Feb 13, 2026)_
-
-- **Deliverables:**
-  - ~~Migration tool to import legacy single-account credentials into new layout~~ (Not needed - pre-release software)
-  - Backward-compatible reads from legacy locations (flat `keys/{name}.json`) as fallback
-  - Import command (`ah credentials import`) for users to manually migrate credentials
-- **Completed:**
-  - [x] Legacy path fallback in storage layer (`credential_file_path_legacy`)
-  - [x] Import command for manual migration from system locations
-- **Verification:**
-  - [x] Storage layer handles both hierarchical and legacy layouts
-  - [ ] Backward-compatibility test ensuring legacy paths still usable
 
 ### Cross-Spec Dependencies
 
