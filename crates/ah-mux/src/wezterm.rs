@@ -2012,14 +2012,14 @@ mod tests {
             // Give focus operation time to complete
             thread::sleep(Duration::from_millis(200));
 
-            // Verify the window was created and can be focused
-            // Check that WEZTERM_PANE env var was set correctly
-            if let Ok(pane_env) = std::env::var("WEZTERM_PANE") {
-                assert_eq!(
-                    pane_env, window_id,
-                    "WEZTERM_PANE should match focused window"
-                );
-            }
+            // Verify the window was created and is listed.
+            // Note: WEZTERM_PANE is set by wezterm for shells it spawns, not by our
+            // open_window call, so we verify via list_windows instead.
+            let windows = mux.list_windows(None).expect("Should list windows");
+            assert!(
+                windows.contains(&window_id),
+                "Newly created focused window should appear in window list"
+            );
             tracing::debug!(window_id, "Focused window created successfully");
 
             // Cleanup
