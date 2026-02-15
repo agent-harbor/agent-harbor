@@ -1671,9 +1671,9 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
     // Must run SYNCHRONOUSLY (.status() not .spawn()) — the process is about
     // to exit and a fire-and-forget spawn races with pane death.
     if esc_exit_requested && std::env::var_os("TMUX").is_some() {
+        use crate::view_model::session_viewer_model::build_dashboard_switch_command;
         let socket = ah_mux::tmux::resolve_tmux_socket();
-        let cmd = r#"target="$(tmux -L AHSOCK show-options -v @ah_dashboard_window 2>/dev/null)"; if [ -z "$target" ]; then target="$(tmux -L AHSOCK show-options -gv @ah_dashboard_window 2>/dev/null)"; fi; if [ -z "$target" ]; then target="$(tmux -L AHSOCK list-windows -a -F '#S:#I:#W' 2>/dev/null | awk -F: '$3=="ah-dashboard"{print $1 ":" $2; exit}')"; fi; [ -n "$target" ] && tmux -L AHSOCK switch-client -t "$target" 2>/dev/null || true"#
-            .replace("AHSOCK", &socket);
+        let cmd = build_dashboard_switch_command(&socket);
         let _ = std::process::Command::new("sh")
             .arg("-c")
             .arg(&cmd)

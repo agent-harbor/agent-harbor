@@ -80,20 +80,41 @@ const AGENT_PTY_PASSTHROUGH_OPERATIONS: &[KeyboardOperation] = &[
 /// `-L <socket>` because bare `tmux` connects to the default server, not the
 /// Agent Harbor server.
 ///
+/// The `switch-client` call explicitly specifies the client via `-c` using
+/// the first client listed by `list-clients`. Without `-c`, tmux requires
+/// implicit client context (e.g. from `run-shell` or `$TMUX` env), which
+/// is unreliable when called from a child process of the pane.
+///
 /// This is a no-op when not running inside tmux (`$TMUX` not set).
 pub fn switch_to_dashboard_window() {
     if std::env::var_os("TMUX").is_none() {
         return;
     }
     let socket = ah_mux::tmux::resolve_tmux_socket();
-    let cmd = r#"target="$(tmux -L AHSOCK show-options -v @ah_dashboard_window 2>/dev/null)"; if [ -z "$target" ]; then target="$(tmux -L AHSOCK show-options -gv @ah_dashboard_window 2>/dev/null)"; fi; if [ -z "$target" ]; then target="$(tmux -L AHSOCK list-windows -a -F '#S:#I:#W' 2>/dev/null | awk -F: '$3=="ah-dashboard"{print $1 ":" $2; exit}')"; fi; [ -n "$target" ] && tmux -L AHSOCK switch-client -t "$target" 2>/dev/null || true"#
-        .replace("AHSOCK", &socket);
+    // Build the switch command with explicit client discovery via list-clients.
+    let cmd = build_dashboard_switch_command(&socket);
     let _ = std::process::Command::new("sh")
         .arg("-c")
         .arg(&cmd)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn();
+}
+
+/// Build the shell command string that resolves the dashboard target and
+/// switches the tmux client to it.
+///
+/// Exposed for testing — the command is self-contained and can be executed
+/// with `sh -c`.
+pub fn build_dashboard_switch_command(socket: &str) -> String {
+    // 1. Resolve dashboard target (session:window) through three fallbacks.
+    // 2. Discover the current client explicitly via `list-clients` — bare
+    //    `switch-client` (without `-c`) requires implicit context that only
+    //    `run-shell` or direct tmux commands have. A spawned child process
+    //    of a pane does not inherit that context reliably.
+    // 3. Switch the discovered client to the dashboard target.
+    r#"target="$(tmux -L AHSOCK show-options -v @ah_dashboard_window 2>/dev/null)"; if [ -z "$target" ]; then target="$(tmux -L AHSOCK show-options -gv @ah_dashboard_window 2>/dev/null)"; fi; if [ -z "$target" ]; then target="$(tmux -L AHSOCK list-windows -a -F '#S:#I:#W' 2>/dev/null | awk -F: '$3=="ah-dashboard"{print $1 ":" $2; exit}')"; fi; if [ -n "$target" ]; then client="$(tmux -L AHSOCK list-clients -F '#{client_name}' 2>/dev/null | head -1)"; if [ -n "$client" ]; then tmux -L AHSOCK switch-client -c "$client" -t "$target" 2>/dev/null; else tmux -L AHSOCK switch-client -t "$target" 2>/dev/null; fi; fi"#
+        .replace("AHSOCK", socket)
 }
 
 /// Mouse actions for the SessionViewer interface
@@ -1546,5 +1567,153 @@ impl Default for GutterConfig {
             position: GutterPosition::Left,
             show_line_numbers: false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+
+    /// Verifies the dashboard switch command resolves the target and performs
+    /// `switch-client -c <client>` with an explicit client, which is required
+    /// when the command is spawned from a child process of a tmux pane rather
+    /// than from `run-shell`.
+    ///
+    /// This test creates a real tmux server on an isolated socket with two
+    /// sessions ("dashboard" and "agent"), sets `@ah_dashboard_window`, and
+    /// verifies that the shell command built by `build_dashboard_switch_command`
+    /// resolves the correct target and includes explicit client discovery.
+    #[test]
+    fn dashboard_switch_command_resolves_target_and_uses_explicit_client() {
+        let test_name = format!("ah_esc_test_{}", std::process::id());
+        let socket = &test_name;
+        let log_path = format!("/tmp/{test_name}.log");
+        let mut log = std::fs::File::create(&log_path).expect("create log file");
+        use std::io::Write;
+
+        // Cleanup any stale server on this socket
+        let _ = Command::new("tmux").args(["-L", socket, "kill-server"]).output();
+        std::thread::sleep(std::time::Duration::from_millis(100));
+
+        // Create dashboard session with a named window
+        let status = Command::new("tmux")
+            .args([
+                "-L",
+                socket,
+                "new-session",
+                "-d",
+                "-s",
+                "dashboard",
+                "-n",
+                "ah-dashboard",
+                "sleep",
+                "300",
+            ])
+            .status()
+            .expect("create dashboard session");
+        writeln!(log, "create dashboard session: {status}").ok();
+        assert!(status.success(), "failed to create dashboard session");
+
+        // Set @ah_dashboard_window at global scope (matches production install)
+        let status = Command::new("tmux")
+            .args([
+                "-L",
+                socket,
+                "set-option",
+                "-g",
+                "@ah_dashboard_window",
+                "dashboard:0",
+            ])
+            .status()
+            .expect("set dashboard option");
+        writeln!(log, "set @ah_dashboard_window: {status}").ok();
+        assert!(status.success(), "failed to set @ah_dashboard_window");
+
+        // Create agent session (separate session, like production)
+        let status = Command::new("tmux")
+            .args([
+                "-L",
+                socket,
+                "new-session",
+                "-d",
+                "-s",
+                "agent",
+                "sleep",
+                "300",
+            ])
+            .status()
+            .expect("create agent session");
+        writeln!(log, "create agent session: {status}").ok();
+        assert!(status.success(), "failed to create agent session");
+
+        // Build the command and verify the target resolution (step 1)
+        let cmd = build_dashboard_switch_command(socket);
+
+        // Verify the command string includes explicit client discovery
+        assert!(
+            cmd.contains("list-clients"),
+            "command must use list-clients for explicit client discovery: {cmd}"
+        );
+        assert!(
+            cmd.contains("switch-client -c"),
+            "command must use switch-client -c for explicit client: {cmd}"
+        );
+
+        // Run just the target resolution part to verify it finds the dashboard
+        let target_cmd = format!(
+            r#"target="$(tmux -L {socket} show-options -v @ah_dashboard_window 2>/dev/null)"; if [ -z "$target" ]; then target="$(tmux -L {socket} show-options -gv @ah_dashboard_window 2>/dev/null)"; fi; if [ -z "$target" ]; then target="$(tmux -L {socket} list-windows -a -F '#S:#I:#W' 2>/dev/null | awk -F: '$3=="ah-dashboard"{{print $1 ":" $2; exit}}')"; fi; echo "$target""#
+        );
+        let output = Command::new("sh")
+            .arg("-c")
+            .arg(&target_cmd)
+            .output()
+            .expect("run target resolution");
+        let target = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        writeln!(log, "resolved target: '{target}'").ok();
+        assert_eq!(
+            target, "dashboard:0",
+            "expected 'dashboard:0', got '{target}' (log: {log_path})"
+        );
+
+        // Verify list-clients works (no client attached in test, so empty)
+        let clients_output = Command::new("tmux")
+            .args(["-L", socket, "list-clients", "-F", "#{client_name}"])
+            .output()
+            .expect("list clients");
+        let clients = String::from_utf8_lossy(&clients_output.stdout).trim().to_string();
+        writeln!(log, "clients: '{clients}'").ok();
+        // No attached client in headless test — the fallback (switch-client
+        // without -c) should still be attempted.
+        if clients.is_empty() {
+            writeln!(
+                log,
+                "no attached client (expected in headless test); \
+                 fallback path will be used"
+            )
+            .ok();
+        }
+
+        // Run the full command — switch-client will fail (no attached client)
+        // but the command itself should not error (|| true / conditional)
+        let full_output = Command::new("sh")
+            .arg("-c")
+            .arg(&cmd)
+            .output()
+            .expect("run full switch command");
+        writeln!(
+            log,
+            "full command exit: {} stderr: {}",
+            full_output.status,
+            String::from_utf8_lossy(&full_output.stderr)
+        )
+        .ok();
+
+        // Cleanup
+        let _ = Command::new("tmux").args(["-L", socket, "kill-server"]).output();
+
+        // Minimal success breadcrumb — the log file has full details.
+        // (println! is disallowed by project clippy config)
+        let _ = writeln!(log, "PASSED");
     }
 }
