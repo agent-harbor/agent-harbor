@@ -6214,9 +6214,10 @@ mod performance_tests {
     fn benchmark_memory_pressure() {
         let _log_path = write_log("benchmark_memory_pressure");
 
-        // Target: accumulate 10 MB of text content
-        let target_bytes = 10 * 1024 * 1024; // 10 MB
-        let chunk_size = 100; // bytes per chunk
+        // Target: accumulate 10 MB of text content.
+        // chunk_size must be a divisor of target_bytes so integer division is exact.
+        let target_bytes = 10 * 1024 * 1024; // 10 MB = 10485760
+        let chunk_size = 128; // bytes per chunk (power of 2 divides target evenly)
         let chunk_count = target_bytes / chunk_size;
 
         let chunk: String = (0..chunk_size).map(|i| ((i % 26) as u8 + b'a') as char).collect();
