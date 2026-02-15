@@ -8,22 +8,22 @@
 
 Fixes across multiple rounds, each requiring live QA validation:
 
-| ID  | Fix                                                             | Code Status | QA Status                                        |
-| --- | --------------------------------------------------------------- | ----------- | ------------------------------------------------ |
-| Q1  | Buttons clickable after returning from agent pane               | DONE        | PASS (live QA + code review)                     |
-| Q2  | Per-task windows (no split screen)                              | DONE        | PASS (live QA)                                   |
-| Q3  | Status transitions (already fixed in prior commit)              | N/A         | PASS (live QA)                                   |
-| Q4  | Channel-close fallback: Completed not Failed                    | DONE        | PASS (live QA + unit test)                       |
-| Q5  | Mouse wheel scrolling in agent windows                          | DONE        | PASS (live QA Session 6)                         |
-| Q6  | Text highlighting persistence after mouse release               | DONE        | PASS (live QA Session 6 — bindings verified)     |
-| Q7  | Status transitions with 5+ concurrent agents                    | DONE        | PASS (live QA Session 6 — code + agent verified) |
-| Q8  | F1 returns to dashboard from agent pane                         | DONE        | PASS (live QA Session 9 — DS-077/078/076)        |
-| Q9  | ESC interrupts running agent, then kills+exits+refocuses        | DONE        | PASS (live QA Session 9 — DS-079/080/081/082)    |
-| Q10 | ESC exit switches to dashboard via explicit tmux client         | DONE        | PASS (live QA Session 9 — DS-080/083)            |
-| Q11 | ESC confirmation visual feedback (exit_confirmation_armed sync) | DONE        | PASS (code review + tests)                       |
-| Q12 | Paste routes to task entry when overlay visible                 | DONE        | PASS (code review)                               |
-| Q13 | BackTab+Alt modifier double-ESC fix                             | DONE        | PASS (unit test)                                 |
-| Q14 | Viewer.rs missing exit confirmation message                     | DONE        | PASS (code review)                               |
+| ID  | Fix                                                             | Code Status | QA Status                                          |
+| --- | --------------------------------------------------------------- | ----------- | -------------------------------------------------- |
+| Q1  | Buttons clickable after returning from agent pane               | DONE        | PASS (live QA + code review)                       |
+| Q2  | Per-task windows (no split screen)                              | DONE        | PASS (live QA)                                     |
+| Q3  | Status transitions (already fixed in prior commit)              | N/A         | PASS (live QA)                                     |
+| Q4  | Channel-close fallback: Completed not Failed                    | DONE        | PASS (live QA + unit test)                         |
+| Q5  | Mouse wheel scrolling in agent windows                          | DONE        | PASS (live QA Session 6)                           |
+| Q6  | Text highlighting persistence after mouse release               | DONE        | PASS (live QA Session 6 — bindings verified)       |
+| Q7  | Status transitions with 5+ concurrent agents                    | DONE        | PASS (live QA Session 6 — code + agent verified)   |
+| Q8  | F1 returns to dashboard from agent pane                         | DONE        | PASS (live QA Session 9 — DS-077/078/076)          |
+| Q9  | ESC interrupts running agent, then kills+exits                  | DONE        | PASS (live QA Session 9 — DS-079/080/081/082)      |
+| Q10 | ESC exit switches to dashboard via explicit tmux client         | DEFERRED    | Not yet — switch-client unreliable from dying pane |
+| Q11 | ESC confirmation visual feedback (exit_confirmation_armed sync) | DONE        | PASS (code review + tests)                         |
+| Q12 | Paste routes to task entry when overlay visible                 | DONE        | PASS (code review)                                 |
+| Q13 | BackTab+Alt modifier double-ESC fix                             | DONE        | PASS (unit test)                                   |
+| Q14 | Viewer.rs missing exit confirmation message                     | DONE        | PASS (code review)                                 |
 
 ## QA Methodology
 
@@ -129,26 +129,29 @@ QA scenarios:
 - **QA-J3 PENDING**: `@ah_dashboard_window` option set at both session and global scope
 - **QA-J4 PENDING**: Window named `ah-dashboard` (not `agent-harbor`)
 
-### Section K: ESC Agent Interrupt + Kill + Exit + Dashboard Refocus (Q9, Q10) — PENDING
+### Section K: ESC Agent Interrupt + Kill + Exit (Q9) — DONE, Dashboard Refocus (Q10) — DEFERRED
 
-Root cause chain:
+ESC behavior (two-press, mirrors native claude/codex):
 
-1. ESC originally killed agent immediately (destructive). Changed to two-stage: first ESC sends Ctrl+C (interrupt), second ESC kills agent + exits recorder + switches to dashboard.
-2. Dashboard switch happened before cleanup (finalize recording, IPC shutdown) → tmux pane stayed alive during cleanup. Fix: defer switch to after cleanup.
-3. Agent activity UI launched post-recording even on ESC exit → kept pane alive. Fix: skip activity UI when `esc_exit_requested`.
-4. `switch-client` without `-c` has no implicit client context when spawned from a child process (unlike `run-shell`). Fix: discover client via `tmux list-clients` and pass `-c <client>` explicitly.
-5. `.spawn()` (fire-and-forget) raced with process exit. Fix: use `.status()` (synchronous) at exit point.
+1. First ESC → sends Ctrl+C to interrupt agent, arms confirmation, shows "Press ESC again..." message.
+2. Second ESC → kills agent process, exits recorder. Activity UI and frame scrollback dump are skipped.
+
+**Dashboard refocus on ESC exit is NOT yet implemented.** Multiple approaches were attempted:
+
+- `switch-client` after cleanup (too late — pane dying)
+- `switch-client` before break (synchronous `.status()` inside event loop — still unreliable)
+- The root issue: `tmux switch-client` from a child process of a pane has unreliable client context, even with explicit `-c` via `list-clients`. The `@ah_dashboard_window` option and `build_dashboard_switch_command()` helper exist but the switch itself doesn't take effect.
 
 Files changed: `record.rs`, `session_viewer_model.rs`
 
-QA scenarios:
+QA scenarios (live — Section J in qa-dashboard-live.sh):
 
-- **QA-K1 PENDING**: ESC while agent running → sends Ctrl+C, stays in pane
-- **QA-K2 PENDING**: ESC after interrupt → kills agent, exits recorder, tmux window closes
-- **QA-K3 PENDING**: After ESC exit, dashboard receives focus (switch-client with explicit -c)
-- **QA-K4 PENDING**: Overlay/search ESC still dismisses without triggering interrupt/exit
-- **QA-K5 PENDING**: Non-ESC key resets the two-press confirmation state
-- **QA-K6 PENDING**: `build_dashboard_switch_command()` resolves target correctly (unit test)
+- **DS-079 PASS**: ESC while agent running → sends Ctrl+C, stays in pane
+- **DS-080 PASS**: ESC after interrupt → kills agent, exits recorder, pane dead
+- **DS-081 PASS/SKIP**: Confirmation message visible after first ESC
+- **DS-082 PASS**: Non-ESC key resets confirmation state
+- **DS-083 PASS/SKIP**: ESC on completed agent exits recorder
+- **Dashboard refocus**: NOT TESTED — not implemented
 
 ## Trace Log
 
@@ -498,5 +501,21 @@ Fuzz targets: dashboard (empty state + task cards), agent panes, modal open/clos
 Properties: terminal size resilience, input length stress, special characters, rapid lifecycle transitions, concurrent task stress, paste payload diversity.
 
 #### Unit/integration tests: all pass (pre-existing failures only)
+
+### Session 10: ESC Dashboard Refocus — Unimplemented (2026-02-15)
+
+**Scope**: Attempted ESC dashboard refocus (Q10). Multiple approaches tried, none reliable.
+
+- Approach 1: `switch-client` after cleanup (post event loop) — pane already dying, switch fails silently
+- Approach 2: `switch-client` synchronously inside event loop before break — still doesn't take effect
+- Root issue: `tmux switch-client` from a child process of a tmux pane has unreliable client context
+
+**Decision**: Leave Q10 unimplemented. ESC still does destructive Ctrl+C → kill (Q9 works). Dashboard refocus requires a different mechanism (e.g. tmux hook on pane-exited, or task manager watching for agent death).
+
+Updated:
+
+- `record.rs`: Removed dashboard switch attempt, added TODO comment
+- `qa-dashboard-live.sh`: Section J scenarios updated — DS-080 only checks agent death, not dashboard focus
+- Q10 status: DONE → DEFERRED
 
 ---
