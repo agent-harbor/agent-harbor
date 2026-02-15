@@ -86,8 +86,8 @@ async fn local_branches_enumerator_accepts_filesystem_path_identifier() {
     run_git(&repo_dir, &["checkout", "main"], &mut log).expect("checkout main");
 
     let db_path = tmp.path().join("ah-test.db");
-    let db_manager =
-        DatabaseManager::with_path(&db_path.to_string_lossy()).await.expect("create db");
+    let db_url = format!("sqlite:{}", db_path.display());
+    let db_manager = DatabaseManager::with_path(&db_url).await.expect("create db");
     let enumerator = LocalBranchesEnumerator::new(db_manager);
 
     let repo_path = repo_dir.to_string_lossy().to_string();

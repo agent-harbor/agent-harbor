@@ -138,6 +138,10 @@ static ACTIVITY_NAV_MODE: crate::view_model::input::InputMinorMode =
         KeyboardOperation::MoveToEndOfDocument,
         KeyboardOperation::DismissOverlay,
         KeyboardOperation::ActivateCurrentItem,
+        // F1 returns to the dashboard grid. In the AgentSessionView (rendered
+        // inside the dashboard TUI), this produces QuitRequested which exits
+        // the agent detail view. The footer already advertises "F1 Dashboard".
+        KeyboardOperation::FocusDashboard,
     ]);
 
 impl AgentSessionViewModel {
@@ -467,6 +471,7 @@ impl AgentSessionViewModel {
             if let Some(&idx) = self.search_matches.get(cursor) {
                 self.selected = Some(idx);
                 self.scroll = idx.saturating_sub(self.viewport_rows / 2);
+                self.clamp_scroll();
                 self.auto_follow = false;
             }
         }
@@ -1010,6 +1015,11 @@ impl AgentSessionViewModel {
             KeyboardOperation::FindPrevious => {
                 self.advance_search(SearchDirection::Backward);
                 Some(AgentSessionMsg::RedrawRequested)
+            }
+            KeyboardOperation::FocusDashboard => {
+                // F1 — return to the dashboard grid view. Same effect as
+                // DismissOverlay/Escape when no modal or search is active.
+                Some(AgentSessionMsg::QuitRequested)
             }
             _ => None,
         }

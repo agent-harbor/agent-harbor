@@ -1,5 +1,6 @@
 ---
 source: crates/ah-tui/tests/agent_session_view_render.rs
+assertion_line: 29
 expression: snapshot
 ---
 ╔════════════════════════════════════════════════════════════════════════════════════════════════════╗
@@ -30,5 +31,5 @@ expression: snapshot
 ║                                                                                                    ║
 ║                                                                                                    ║
 ║                                                                                                    ║
-║  Alt+↑↓ Select Card   Ctrl+↑↓ Fork                                     Target: main   Context: 45% ║
+║  F1 Dashboard   Alt+↑↓ Select Card   Ctrl+↑↓ Fork                      Target: main   Context: 45% ║
 ╚════════════════════════════════════════════════════════════════════════════════════════════════════╝
