@@ -195,7 +195,7 @@ pub enum PeerPolicy {
     SanAllowlist {
         /// Allowed DNS names (exact match or wildcard patterns like `*.example.com`).
         allowed_dns: Vec<String>,
-        /// Allowed URI SANs (exact match).
+        /// Allowed URI SANs (exact match, or prefix match when ending with `*`).
         allowed_uris: Vec<String>,
     },
 
@@ -320,7 +320,7 @@ impl PeerPolicy {
                             }
                         }
                         GeneralName::URI(uri) => {
-                            if allowed_uris.iter().any(|allowed| allowed == uri) {
+                            if allowed_uris.iter().any(|allowed| uri_matches(uri, allowed)) {
                                 debug!(
                                     uri = %uri,
                                     "SAN allowlist validation succeeded (URI match)"
@@ -396,6 +396,18 @@ fn dns_name_matches(dns_name: &str, pattern: &str) -> bool {
     } else {
         // Exact match (case-insensitive).
         dns_lower == pattern_lower
+    }
+}
+
+/// Compare a URI SAN entry against an allowlist pattern.
+///
+/// Patterns ending with `*` perform prefix matching; all other patterns
+/// require an exact match.
+fn uri_matches(uri: &str, pattern: &str) -> bool {
+    if let Some(prefix) = pattern.strip_suffix('*') {
+        uri.starts_with(prefix)
+    } else {
+        uri == pattern
     }
 }
 
@@ -1085,6 +1097,7 @@ pub(crate) mod test_utils {
     ///
     /// Writes an initial entry to the log file. On test failure, the path
     /// is printed so developers (or AI agents) can open the log directly.
+    #[allow(clippy::disallowed_methods)] // eprintln! is intentional for test log file warnings per CLAUDE.md
     pub fn setup_test_logging(test_name: &str) -> PathBuf {
         let log_path = test_log_path(test_name);
         if let Err(e) = std::fs::write(&log_path, format!("Starting test: {test_name}\n")) {
@@ -1114,6 +1127,7 @@ pub(crate) mod test_utils {
     }
 
     impl Drop for TestLogGuard {
+        #[allow(clippy::disallowed_methods)] // eprintln! is intentional: print log path on panic per CLAUDE.md test guidelines
         fn drop(&mut self) {
             if std::thread::panicking() {
                 let size = std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);
@@ -1571,8 +1585,9 @@ mod tests {
     /// 1. DNS name exact match
     /// 2. DNS wildcard match
     /// 3. URI SAN match
-    /// 4. Rejection when no SAN matches the allowlist
-    /// 5. Wildcard does not match multi-level subdomain
+    /// 4. URI SAN wildcard prefix match
+    /// 5. Rejection when no SAN matches the allowlist
+    /// 6. Wildcard does not match multi-level subdomain
     #[tokio::test]
     async fn test_peer_policy_san_allowlist_validation() {
         let log_path = setup_test_logging("peer_policy_san_allowlist_validation");
@@ -1628,7 +1643,24 @@ mod tests {
             result.err()
         );
 
-        // --- Case 4: Rejection when no SAN matches ---
+        // --- Case 4: URI SAN wildcard prefix match ---
+        log_to_file(&log_path, "testing URI SAN wildcard prefix match");
+        let spiffe_uri = "spiffe://example.org/ah/agent/node-1";
+        let leaf_spiffe = generate_leaf_cert(&ca, &[], &[spiffe_uri]);
+        let cert_spiffe_der = leaf_spiffe.cert.der().to_vec();
+
+        let spiffe_policy = PeerPolicy::SanAllowlist {
+            allowed_dns: vec![],
+            allowed_uris: vec!["spiffe://example.org/ah/agent/*".to_string()],
+        };
+        let result = spiffe_policy.validate_peer_cert(&cert_spiffe_der);
+        assert!(
+            result.is_ok(),
+            "URI wildcard prefix should succeed: {:?}",
+            result.err()
+        );
+
+        // --- Case 5: Rejection when no SAN matches ---
         log_to_file(&log_path, "testing rejection for non-matching SANs");
         let reject_policy = PeerPolicy::SanAllowlist {
             allowed_dns: vec!["other.example.com".to_string()],
@@ -1646,7 +1678,7 @@ mod tests {
             "error should reference allowlist mismatch: {err_msg}"
         );
 
-        // --- Case 5: Wildcard does NOT match multi-level subdomain ---
+        // --- Case 6: Wildcard does NOT match multi-level subdomain ---
         log_to_file(
             &log_path,
             "testing wildcard does not match multi-level subdomain",
@@ -1858,6 +1890,36 @@ mod tests {
     fn test_dns_name_matches_case_insensitive() {
         assert!(dns_name_matches("FOO.EXAMPLE.COM", "*.example.com"));
         assert!(dns_name_matches("foo.example.com", "*.EXAMPLE.COM"));
+        assert!(dns_name_matches("example.com", "EXAMPLE.COM"));
+        assert!(!dns_name_matches("example.org", "example.com"));
+    }
+
+    #[test]
+    fn test_uri_matches_exact() {
+        assert!(uri_matches(
+            "spiffe://example.org/ah/agent/123",
+            "spiffe://example.org/ah/agent/123"
+        ));
+        assert!(!uri_matches(
+            "spiffe://example.org/ah/agent/123",
+            "spiffe://example.org/ah/agent/456"
+        ));
+    }
+
+    #[test]
+    fn test_uri_matches_wildcard() {
+        assert!(uri_matches(
+            "spiffe://example.org/ah/agent/node-1",
+            "spiffe://example.org/ah/agent/*"
+        ));
+        assert!(uri_matches(
+            "spiffe://example.org/ah/agent/group/node-2",
+            "spiffe://example.org/ah/agent/group/*"
+        ));
+        assert!(!uri_matches(
+            "spiffe://example.org/ah/serve",
+            "spiffe://example.org/ah/agent/*"
+        ));
     }
 
     // =========================================================================
@@ -2970,12 +3032,12 @@ mod tests {
             Box::new(move |materials| {
                 let count = callback_count_for_cb.clone();
                 Box::pin(async move {
-                    let n = count.fetch_add(1, Ordering::Relaxed) + 1;
+                    let _n = count.fetch_add(1, Ordering::Relaxed) + 1;
                     // Build a rustls ClientConfig from the materials to verify
                     // the certificate and key are compatible.
                     let _config = crate::rotation::build_client_config_from_materials(&materials)
                         .expect("build_client_config_from_materials should succeed");
-                    println!("callback invoked {} times", n);
+                    // Note: final callback count is logged after the test completes
                     Ok(())
                 })
             }),
