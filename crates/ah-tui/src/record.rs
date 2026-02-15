@@ -1121,21 +1121,11 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                                         view_model.exit_search();
                                     } else if exit_confirmation_armed || exited {
                                         // Agent is not running (was interrupted or already exited).
-                                        // Switch to dashboard FIRST (while tmux context is still
-                                        // valid — the pane process is still alive), then kill + exit.
-                                        info!("ESC pressed, switching to dashboard and exiting");
-                                        {
-                                            use crate::view_model::session_viewer_model::build_dashboard_switch_command;
-                                            let socket = ah_mux::tmux::resolve_tmux_socket();
-                                            let cmd = build_dashboard_switch_command(&socket);
-                                            // Synchronous — must complete before we exit.
-                                            let _ = std::process::Command::new("sh")
-                                                .arg("-c")
-                                                .arg(&cmd)
-                                                .stdout(std::process::Stdio::null())
-                                                .stderr(std::process::Stdio::null())
-                                                .status();
-                                        }
+                                        // Kill the process and exit the recorder loop.
+                                        // TODO: switch tmux client to dashboard before exiting
+                                        // (attempted via switch-client but doesn't reliably work
+                                        // from a child process of the dying pane).
+                                        info!("ESC pressed, stopping agent and exiting");
                                         if !exited {
                                             if let Err(e) = session.kill_child() {
                                                 error!("Failed to kill child process: {}", e);
