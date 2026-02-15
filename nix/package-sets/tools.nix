@@ -314,6 +314,8 @@
         guiTestTools = pkgs.lib.optionals isLinux [
           pkgs.xorg.xorgserver # Xvfb for virtual display
           pkgs.xorg.xdpyinfo # Display info for verifying X11 is working
+          pkgs.mesa # Software OpenGL (llvmpipe) — provides GLX for kitty in Xvfb
+          pkgs.libglvnd # GL vendor-neutral dispatch library
           pkgs.weston # Wayland compositor for headless testing
           # Sway: full-featured wlroots compositor with proper headless output management
           # (has an active render loop, unlike cage which sleeps when no window is mapped)

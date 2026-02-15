@@ -1,0 +1,5 @@
+---
+source: crates/ah-tui/tests/scenario_render.rs
+expression: initial_screen
+---
+[m[H[J[38;2;137;180;250;48;2;20;20;30m  ╭───

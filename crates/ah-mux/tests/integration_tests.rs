@@ -963,36 +963,6 @@ where
     // Session automatically stopped here via Drop
 }
 
-/// Generic test runner for multiplexers without TestMultiplexer implementation
-///
-/// This is used for multiplexers that don't have session management capabilities
-/// or where session management is not required for testing.
-///
-/// # Arguments
-/// * `mux_name` - Name of the multiplexer being tested
-///
-/// # Returns
-/// * `Ok(())` if the test passed or the multiplexer is not available
-/// * `Err(...)` if the test failed
-fn run_multiplexer_test_without_session(mux_name: &str) -> Result<(), Box<dyn std::error::Error>> {
-    init_tracing();
-
-    let multiplexers = available_multiplexers();
-    let mut mux_opt =
-        multiplexers.into_iter().find(|(name, _)| name == mux_name).map(|(_, mux)| mux);
-
-    if let Some(ref mut mux) = mux_opt {
-        let config = MultiplexerTestConfig::for_multiplexer(mux_name);
-        test_multiplexer_comprehensive_workflow(mux, &config)
-    } else {
-        tracing::info!(
-            multiplexer = mux_name,
-            "Multiplexer not available - skipping test"
-        );
-        Ok(())
-    }
-}
-
 /// Test tmux comprehensive operations
 #[cfg(feature = "tmux")]
 fn run_tmux_comprehensive_test() -> Result<(), Box<dyn std::error::Error>> {
@@ -1015,11 +985,13 @@ fn run_wezterm_comprehensive_test() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 /// Test Zellij comprehensive operations
-/// Note: Zellij does not currently implement TestMultiplexer
+///
+/// Uses `zellij attach --create-background` to create a headless session,
+/// then runs the standard multiplexer test workflow against it.
 #[cfg(feature = "zellij")]
 fn run_zellij_comprehensive_test() -> Result<(), Box<dyn std::error::Error>> {
-    // Zellij doesn't have TestMultiplexer implementation yet
-    run_multiplexer_test_without_session("zellij")
+    use ah_mux::ZellijMultiplexer;
+    run_multiplexer_test_with_session::<ZellijMultiplexer>("zellij")
 }
 
 /// Test GNU Screen comprehensive operations
