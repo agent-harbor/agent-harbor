@@ -839,7 +839,7 @@ impl TuiArgs {
         //   "command select-window: -t expects an argument"
         // The shell wrapper reads the option via `show-option` and falls back to the dashboard
         // window name in the current session.
-        let shell_cmd = r#"target="$(tmux show-options -v @ah_dashboard_window 2>/dev/null)"; if [ -z "$target" ]; then target="$(tmux show-options -gv @ah_dashboard_window 2>/dev/null)"; fi; if [ -z "$target" ]; then target="$(tmux list-windows -a -F '#S:#I:#W' 2>/dev/null | awk -F: '$3=="agent-harbor"{print $1 ":" $2; exit}')"; fi; [ -n "$target" ] && tmux select-window -t "$target" 2>/dev/null || true"#;
+        let shell_cmd = r#"target="$(tmux show-options -v @ah_dashboard_window 2>/dev/null)"; if [ -z "$target" ]; then target="$(tmux show-options -gv @ah_dashboard_window 2>/dev/null)"; fi; if [ -z "$target" ]; then target="$(tmux list-windows -a -F '#S:#I:#W' 2>/dev/null | awk -F: '$3=="ah-dashboard"{print $1 ":" $2; exit}')"; fi; [ -n "$target" ] && tmux select-window -t "$target" 2>/dev/null || true"#;
         let status = ah_mux::tmux::tmux_command()
             .args(["bind-key", "-n", "F1", "run-shell", shell_cmd])
             .status()
@@ -1626,6 +1626,10 @@ printf '%s\n' "$*" >> "$FAKE_TMUX_LOG_FILE"
         assert!(
             tmux_log.contains("list-windows -a -F '#S:#I:#W'"),
             "expected F1 binding fallback to dashboard window-name scan (log: {log_hint})"
+        );
+        assert!(
+            tmux_log.contains("ah-dashboard"),
+            "expected F1 binding fallback to scan for 'ah-dashboard' window name (log: {log_hint})"
         );
         assert!(
             tmux_log.contains("select-window -t \"$target\""),
