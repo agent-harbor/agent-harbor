@@ -137,14 +137,15 @@
       "inputs": {
         "nixpkgs": [
           "nixpkgs"
-        ]
+        ],
+        "rust-overlay": "rust-overlay"
       },
       "locked": {
-        "lastModified": 1764033248,
-        "narHash": "sha256-1VZrwxtGHAtUlTsBBKokfztt96rQN9eY/y+fRz1mXjI=",
+        "lastModified": 1771053828,
+        "narHash": "sha256-OjrIK2oGqm71tXHQrXzgSlnwGCOI+0JliXtJYdeqCMY=",
         "owner": "blocksense-network",
         "repo": "codex",
-        "rev": "bd9b20980b125df9ff005c9aa5b19861f0c3d83f",
+        "rev": "c3ca2deb18c6509cdd0905a635007e67a6b7f463",
         "type": "github"
       },
       "original": {
@@ -694,7 +695,7 @@
         "nixpkgs": [
           "nixpkgs"
         ],
-        "rust-overlay": "rust-overlay"
+        "rust-overlay": "rust-overlay_2"
       },
       "locked": {
         "lastModified": 1768817808,
@@ -1553,7 +1554,7 @@
         "opencode": "opencode",
         "osx-kvm": "osx-kvm",
         "pjdfstest-src": "pjdfstest-src",
-        "rust-overlay": "rust-overlay_2",
+        "rust-overlay": "rust-overlay_3",
         "sosumi-docs-downloader": "sosumi-docs-downloader"
       }
     },
@@ -1577,6 +1578,27 @@
     "rust-overlay": {
       "inputs": {
         "nixpkgs": [
+          "codex",
+          "nixpkgs"
+        ]
+      },
+      "locked": {
+        "lastModified": 1769828398,
+        "narHash": "sha256-zmnvRUm15QrlKH0V1BZoiT3U+Q+tr+P5Osi8qgtL9fY=",
+        "owner": "oxalica",
+        "repo": "rust-overlay",
+        "rev": "a1d32c90c8a4ea43e9586b7e5894c179d5747425",
+        "type": "github"
+      },
+      "original": {
+        "owner": "oxalica",
+        "repo": "rust-overlay",
+        "type": "github"
+      }
+    },
+    "rust-overlay_2": {
+      "inputs": {
+        "nixpkgs": [
           "goose",
           "nixpkgs"
         ]
@@ -1595,7 +1617,7 @@
         "type": "github"
       }
     },
-    "rust-overlay_2": {
+    "rust-overlay_3": {
       "inputs": {
         "nixpkgs": [
           "nixpkgs"
