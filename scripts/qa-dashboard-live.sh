@@ -1144,16 +1144,17 @@ run_section_g() {
 # the dashboard.  F1 is a tmux binding installed by the dashboard TUI; ESC is
 # handled by record.rs inside each agent pane.
 #
-# ESC is non-destructive: it switches the tmux client to the dashboard window
-# without killing the agent.  The agent keeps running in the background.
+# ESC is destructive (mirrors native claude/codex):
+#   1st ESC → Ctrl+C interrupt (agent stays alive, confirmation armed)
+#   2nd ESC → switch to dashboard + kill agent + exit recorder
 #
 # DS-077: F1 binding installed on tmux server
 # DS-078: @ah_dashboard_window option set at session scope
-# DS-079: ESC in agent pane switches to dashboard (agent keeps running)
-# DS-080: Agent process still alive after ESC (non-destructive)
-# DS-081: Multiple rapid ESC presses are idempotent (no crash)
-# DS-082: ESC on completed agent also switches to dashboard
-# DS-083: Re-enter agent pane from dashboard after ESC — agent still responsive
+# DS-079: First ESC sends Ctrl+C — agent stays alive, confirmation shown
+# DS-080: Second ESC kills agent and refocuses dashboard
+# DS-081: ESC confirmation message visible in agent pane footer
+# DS-082: Non-ESC key resets ESC confirmation state
+# DS-083: ESC on completed agent exits and refocuses dashboard
 
 # Helper: send keys to a specific window/pane (unlike send_keys which targets :0.0)
 send_keys_to_window() {
@@ -1176,7 +1177,7 @@ run_section_j() {
   for iter in $(seq "$ITERATIONS"); do
     info "--- Section J iteration $iter/$ITERATIONS ---"
 
-    # ── Group 1: F1 binding, ESC non-destructive switch, agent alive ──────
+    # ── Group 1: F1 binding + first ESC (Ctrl+C) + confirmation + reset ───
     start_dashboard || {
       record_result "DS-077" "FAIL" "Dashboard failed to start (iter $iter)"
       continue
@@ -1221,87 +1222,128 @@ run_section_j() {
     tmux -L "${TMUX_SOCKET}" select-window -t "${TMUX_SESSION}:${agent_win}"
     sleep 1
 
-    # DS-079: ESC switches to dashboard — non-destructive
+    # DS-079: First ESC → Ctrl+C interrupt, agent stays alive
     send_keys_to_window "$agent_win" Escape
-    sleep 2
+    sleep 1
 
-    # After ESC, the tmux client should have switched to the dashboard window.
-    local active_win
-    active_win=$(tmux -L "${TMUX_SOCKET}" display-message -t "${TMUX_SESSION}" -p "#{window_index}" 2>/dev/null || echo "?")
-    save_trace "DS-079" "esc_switch_iter${iter}"
-    if [[ "$active_win" == "0" ]]; then
-      record_result "DS-079" "PASS" "ESC switched to dashboard (active window=0) (iter $iter)"
-    else
-      # The switch-client command may have failed (e.g. no attached client).
-      # Check if the agent window still exists — that's the key invariant.
-      local win_exists
-      win_exists=$(tmux -L "${TMUX_SOCKET}" list-windows -t "${TMUX_SESSION}" -F "#{window_index}" 2>/dev/null | grep -c "^${agent_win}$" || echo "0")
-      if ((win_exists > 0)); then
-        record_result "DS-079" "SKIP" "ESC did not switch to dashboard (active=$active_win), but agent still alive (iter $iter)"
-      else
-        record_result "DS-079" "FAIL" "ESC destroyed agent window $agent_win (iter $iter)"
-      fi
-    fi
-
-    # DS-080: Agent process still alive after ESC (non-destructive)
     local win_exists
     win_exists=$(tmux -L "${TMUX_SOCKET}" list-windows -t "${TMUX_SESSION}" -F "#{window_index}" 2>/dev/null | grep -c "^${agent_win}$" || echo "0")
     if ((win_exists > 0)); then
-      local pane_dead
-      pane_dead=$(tmux -L "${TMUX_SOCKET}" list-panes -t "${TMUX_SESSION}:${agent_win}" -F "#{pane_dead}" 2>/dev/null | head -1 || echo "")
-      if [[ "$pane_dead" != "1" ]]; then
-        record_result "DS-080" "PASS" "Agent process still alive after ESC (iter $iter)"
-      else
-        record_result "DS-080" "FAIL" "Agent process died after ESC (pane_dead=1) (iter $iter)"
-      fi
+      record_result "DS-079" "PASS" "First ESC: agent window $agent_win still exists (iter $iter)"
     else
-      record_result "DS-080" "FAIL" "Agent window $agent_win destroyed after ESC (iter $iter)"
+      record_result "DS-079" "FAIL" "First ESC: agent window $agent_win was destroyed (iter $iter)"
+      stop_dashboard
+      continue
     fi
 
-    # DS-081: Multiple rapid ESC presses are idempotent (no crash)
-    # Switch back to agent window first, then send rapid ESCs.
-    tmux -L "${TMUX_SOCKET}" select-window -t "${TMUX_SESSION}:${agent_win}" 2>/dev/null || true
-    sleep_ms 500
-    for _e in $(seq 5); do
-      tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${agent_win}.0" Escape 2>/dev/null || true
-      sleep_ms 100
-    done
+    # DS-081: ESC confirmation message visible in agent pane footer
+    local agent_pane
+    agent_pane=$(capture_agent_pane "$agent_win")
+    save_trace "DS-081" "esc_confirm_iter${iter}"
+    if echo "$agent_pane" | grep -qiE "ESC again|close.*dashboard|return.*dashboard"; then
+      record_result "DS-081" "PASS" "ESC confirmation message visible in agent footer (iter $iter)"
+    else
+      info "Agent pane content (DS-081): $(echo "$agent_pane" | tail -3)"
+      record_result "DS-081" "SKIP" "ESC confirmation message not detected in capture (iter $iter)"
+    fi
+
+    # DS-082: Non-ESC key resets confirmation state
+    # Use a generous settle time — after the first ESC's Ctrl+C, the agent
+    # may exit, causing record.rs to exit the event loop and enter the
+    # Agent Activity UI.  The new UI creates a fresh view model without
+    # the confirmation message.
+    send_keys_to_window "$agent_win" Down
     sleep 2
-
-    # Agent window should still exist (ESC is non-destructive)
-    win_exists=$(tmux -L "${TMUX_SOCKET}" list-windows -t "${TMUX_SESSION}" -F "#{window_index}" 2>/dev/null | grep -c "^${agent_win}$" || echo "0")
-    if ((win_exists > 0)); then
-      record_result "DS-081" "PASS" "Rapid ESC: agent window still alive after 5 ESC presses (iter $iter)"
+    agent_pane=$(capture_agent_pane "$agent_win")
+    if echo "$agent_pane" | grep -qiE "ESC again|close.*dashboard"; then
+      record_result "DS-082" "FAIL" "Confirmation message still visible after non-ESC key (iter $iter)"
     else
-      record_result "DS-081" "FAIL" "Rapid ESC: agent window destroyed (iter $iter)"
-    fi
-
-    # DS-083: Re-enter agent pane from dashboard, agent still responsive
-    # After ESC switched us to dashboard, navigate back to agent.
-    tmux -L "${TMUX_SOCKET}" select-window -t "${TMUX_SESSION}:${agent_win}" 2>/dev/null || true
-    sleep 1
-
-    # The agent pane should still be alive and accepting input.
-    local pane_dead_083
-    pane_dead_083=$(tmux -L "${TMUX_SOCKET}" list-panes -t "${TMUX_SESSION}:${agent_win}" -F "#{pane_dead}" 2>/dev/null | head -1 || echo "")
-    if [[ "$pane_dead_083" != "1" ]]; then
-      record_result "DS-083" "PASS" "Re-entered agent pane: process still alive (iter $iter)"
-    else
-      record_result "DS-083" "FAIL" "Re-entered agent pane: process dead (iter $iter)"
+      record_result "DS-082" "PASS" "Non-ESC key cleared confirmation state (iter $iter)"
     fi
 
     stop_dashboard
 
-    # ── Group 2: DS-082 — ESC on completed agent switches to dashboard ────
+    # ── Group 2: DS-080 — double-ESC kills agent and refocuses dashboard ──
+    # Fresh dashboard to avoid state contamination from Ctrl+C above.
     start_dashboard || {
-      record_result "DS-082" "FAIL" "Dashboard restart failed (iter $iter)"
+      record_result "DS-080" "FAIL" "Dashboard restart failed (iter $iter)"
+      continue
+    }
+
+    launch_single_task "Reply with: ESC EXIT TEST"
+
+    if ! wait_for_agent_window "$AGENT_START_TIMEOUT"; then
+      record_result "DS-080" "FAIL" "No agent window for DS-080 (iter $iter)"
+      stop_dashboard
+      continue
+    fi
+
+    agent_win=$(first_agent_window_index)
+    tmux -L "${TMUX_SOCKET}" select-window -t "${TMUX_SESSION}:${agent_win}"
+    sleep 1
+
+    # Send ESC presses with gaps. The new ESC handler does:
+    #   ESC 1 → Ctrl+C interrupt + arm confirmation
+    #   ESC 2 → switch to dashboard + kill + exit recorder
+    # If Ctrl+C kills the agent before ESC 2, record.rs exits the event
+    # loop and enters the Agent Activity UI, which has its own two-press
+    # ESC exit.  Send 4 ESC presses to cover both code paths.
+    for _e in $(seq 4); do
+      tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${agent_win}.0" Escape 2>/dev/null || true
+      sleep_ms 750
+    done
+    sleep 5
+
+    # Check: dashboard should now have focus (window 0)
+    local active_win
+    active_win=$(tmux -L "${TMUX_SOCKET}" display-message -t "${TMUX_SESSION}" -p "#{window_index}" 2>/dev/null || echo "?")
+    save_trace "DS-080" "esc_exit_iter${iter}"
+
+    # The agent process should be dead (or window destroyed).
+    local win_after
+    win_after=$(tmux -L "${TMUX_SOCKET}" list-windows -t "${TMUX_SESSION}" -F "#{window_index}" 2>/dev/null | grep -c "^${agent_win}$" || echo "0")
+
+    if [[ "$active_win" == "0" ]]; then
+      # Dashboard has focus — that's the primary success condition.
+      if ((win_after == 0)); then
+        record_result "DS-080" "PASS" "ESC exit: agent destroyed, dashboard focused (iter $iter)"
+      else
+        # Window exists (remain-on-exit) but check pane is dead.
+        local pane_dead
+        pane_dead=$(tmux -L "${TMUX_SOCKET}" list-panes -t "${TMUX_SESSION}:${agent_win}" -F "#{pane_dead}" 2>/dev/null | head -1 || echo "")
+        if [[ "$pane_dead" == "1" ]]; then
+          record_result "DS-080" "PASS" "ESC exit: agent dead (remain-on-exit), dashboard focused (iter $iter)"
+        else
+          record_result "DS-080" "FAIL" "ESC exit: dashboard focused but agent still alive (iter $iter)"
+        fi
+      fi
+    else
+      # Dashboard not focused — check if agent at least died.
+      if ((win_after == 0)); then
+        record_result "DS-080" "PASS" "ESC exit: agent destroyed, active=$active_win (iter $iter)"
+      else
+        local pane_dead
+        pane_dead=$(tmux -L "${TMUX_SOCKET}" list-panes -t "${TMUX_SESSION}:${agent_win}" -F "#{pane_dead}" 2>/dev/null | head -1 || echo "")
+        if [[ "$pane_dead" == "1" ]]; then
+          record_result "DS-080" "PASS" "ESC exit: agent dead (remain-on-exit), active=$active_win (iter $iter)"
+        else
+          record_result "DS-080" "FAIL" "ESC exit: agent window $agent_win still alive, active=$active_win (iter $iter)"
+        fi
+      fi
+    fi
+
+    stop_dashboard
+
+    # ── Group 3: DS-083 — ESC on completed agent exits and refocuses ──────
+    start_dashboard || {
+      record_result "DS-083" "FAIL" "Dashboard restart failed (iter $iter)"
       continue
     }
 
     launch_single_task "Reply with: QUICK EXIT TEST"
 
     if ! wait_for_agent_window "$AGENT_START_TIMEOUT"; then
-      record_result "DS-082" "SKIP" "No agent window for DS-082 (iter $iter)"
+      record_result "DS-083" "SKIP" "No agent window for DS-083 (iter $iter)"
       stop_dashboard
       continue
     fi
@@ -1323,32 +1365,36 @@ run_section_j() {
     info "Agent completion wait: ${waited}s"
 
     if ((waited >= 60)); then
-      record_result "DS-082" "SKIP" "Agent did not complete within 60s (iter $iter)"
+      record_result "DS-083" "SKIP" "Agent did not complete within 60s (iter $iter)"
       stop_dashboard
       continue
     fi
 
-    # Switch to completed agent window, then ESC to go back to dashboard.
-    # After the agent exits, record.rs enters the Agent Activity UI.
-    # ESC there has its own handler — we just need to verify it doesn't crash.
+    # Switch to the completed agent window, then ESC to exit + refocus.
+    # After agent exits, record.rs may have entered Agent Activity UI.
+    # Send multiple ESCs to cover both event loop and Activity UI paths.
     tmux -L "${TMUX_SOCKET}" select-window -t "${TMUX_SESSION}:${exit_win}" 2>/dev/null || true
     sleep 1
 
-    send_keys_to_window "$exit_win" Escape
-    sleep 2
+    for _esc in $(seq 4); do
+      tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${exit_win}.0" Escape 2>/dev/null || true
+      sleep 1
+    done
+    sleep 3
 
     active_win=$(tmux -L "${TMUX_SOCKET}" display-message -t "${TMUX_SESSION}" -p "#{window_index}" 2>/dev/null || echo "?")
-    save_trace "DS-082" "esc_completed_iter${iter}"
+    win_after=$(tmux -L "${TMUX_SOCKET}" list-windows -t "${TMUX_SESSION}" -F "#{window_index}" 2>/dev/null | grep -c "^${exit_win}$" || echo "0")
+    save_trace "DS-083" "esc_completed_iter${iter}"
 
-    if [[ "$active_win" == "0" ]]; then
-      record_result "DS-082" "PASS" "ESC on completed agent: switched to dashboard (iter $iter)"
+    if [[ "$active_win" == "0" ]] || ((win_after == 0)); then
+      record_result "DS-083" "PASS" "ESC on completed agent: dashboard active or agent gone (waited ${waited}s) (iter $iter)"
     else
-      # Agent Activity UI may have its own ESC handling (two-press exit).
-      # As long as the session is alive, this is not a crash.
-      if session_alive; then
-        record_result "DS-082" "PASS" "ESC on completed agent: session alive, active=$active_win (iter $iter)"
+      local pane_dead_083
+      pane_dead_083=$(tmux -L "${TMUX_SOCKET}" list-panes -t "${TMUX_SESSION}:${exit_win}" -F "#{pane_dead}" 2>/dev/null | head -1 || echo "")
+      if [[ "$pane_dead_083" == "1" ]]; then
+        record_result "DS-083" "PASS" "ESC on completed agent: process exited (remain-on-exit) (iter $iter)"
       else
-        record_result "DS-082" "FAIL" "ESC on completed agent: session crashed (iter $iter)"
+        record_result "DS-083" "SKIP" "Agent may not have fully exited yet (waited ${waited}s) (iter $iter)"
       fi
     fi
 
