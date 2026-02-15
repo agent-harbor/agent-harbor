@@ -680,8 +680,13 @@ fn render_status_bar(
     spans.push(Span::styled(mode.0, Style::default().fg(mode.1)));
 
     if view_model.exit_confirmation_armed {
+        let msg = view_model
+            .status_bar
+            .exit_confirmation_message
+            .as_deref()
+            .unwrap_or("Press ESC again to exit");
         spans.push(Span::styled(
-            " • Please ESC again to exit".to_string(),
+            format!(" • {msg}"),
             Style::default().fg(theme.error),
         ));
     }
