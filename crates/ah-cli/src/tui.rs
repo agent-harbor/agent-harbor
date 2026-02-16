@@ -1107,6 +1107,8 @@ controlling TTY is available for tmux.",
         }
 
         // Keep a global fallback so F1 still works after switching to another session.
+        // The global option is the AUTHORITATIVE source — `build_dashboard_switch_command`
+        // queries it first.
         let _ = ah_mux::tmux::tmux_command()
             .args([
                 "set-option",
@@ -1115,6 +1117,26 @@ controlling TTY is available for tmux.",
                 &dashboard_target,
             ])
             .status();
+
+        // Best-effort: remove stale `@ah_dashboard_window` from OTHER sessions left
+        // over by previous dashboard runs. Without this, the session-scoped option on
+        // a stale session (e.g. "ah:3") takes precedence over the correct global value
+        // when `show-options -v` is called from that session's context.
+        if let Ok(output) = ah_mux::tmux::tmux_command()
+            .args(["list-sessions", "-F", "#{session_name}"])
+            .output()
+        {
+            let sessions = String::from_utf8_lossy(&output.stdout);
+            for session in sessions.lines() {
+                let session = session.trim();
+                if session.is_empty() || session == session_name {
+                    continue;
+                }
+                let _ = ah_mux::tmux::tmux_command()
+                    .args(["set-option", "-u", "-t", session, "@ah_dashboard_window"])
+                    .output();
+            }
+        }
 
         // Best-effort: keep the dashboard window name stable so keybindings and heuristics
         // work even when tmux automatic renaming is enabled.
