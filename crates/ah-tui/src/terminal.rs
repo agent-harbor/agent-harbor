@@ -418,15 +418,10 @@ pub fn key_event_to_bytes_with_features(
                 KeyCode::PageDown => 6,
                 _ => unreachable!(),
             };
-            let seq = format!(
-                "\x1b[{}{}~",
-                num,
-                if mod_suffix(mods).is_empty() {
-                    ""
-                } else {
-                    &mod_suffix(mods)[1..]
-                }
-            );
+            // Unmodified: ESC [ N ~
+            // With modifiers: ESC [ N ; M ~ (xterm-style modifier encoding).
+            // mod_suffix() already includes the leading semicolon, e.g. ";2".
+            let seq = format!("\x1b[{}{}~", num, mod_suffix(mods));
             Some(seq.into_bytes())
         }
 
@@ -447,14 +442,10 @@ pub fn key_event_to_bytes_with_features(
                 12 => 24,
                 _ => return None, // extend if you need higher F-keys
             };
-            let mut seq = format!("\x1b[{}", base);
-            // tilde family gets modifiers as ;N~
-            let ms = mod_suffix(mods);
-            if ms.is_empty() {
-                seq.push('~');
-            } else {
-                seq.push_str(&format!("{}~", &ms[1..]));
-            }
+            // Unmodified: ESC [ base ~
+            // With modifiers: ESC [ base ; M ~ (xterm-style modifier encoding).
+            // mod_suffix() already includes the leading semicolon, e.g. ";2".
+            let seq = format!("\x1b[{}{}~", base, mod_suffix(mods));
             Some(seq.into_bytes())
         }
 
@@ -581,6 +572,98 @@ mod tests {
             key_event_to_bytes_with_features(&alt_shift_tab, false),
             Some(b"\x1b[Z".to_vec()),
             "Alt+Shift+Tab must emit plain CSI Z — no double ESC"
+        );
+    }
+
+    /// Regression: Modified tilde-family keys must include the semicolon separator
+    /// between key number and modifier. E.g. Shift+Delete = ESC[3;2~ (NOT ESC[32~).
+    /// Previously, `mod_suffix(mods)[1..]` stripped the semicolon.
+    #[test]
+    fn modified_tilde_family_keys_include_semicolon_separator() {
+        let log = std::fs::File::create("/tmp/ah-test-modified-tilde-keys.log").unwrap();
+        let _guard = log;
+
+        // Shift+Delete → ESC [ 3 ; 2 ~
+        let shift_del = KeyEvent::new(KeyCode::Delete, KeyModifiers::SHIFT);
+        assert_eq!(
+            key_event_to_bytes_with_features(&shift_del, false),
+            Some(b"\x1b[3;2~".to_vec()),
+            "Shift+Delete must be ESC[3;2~ (not ESC[32~)"
+        );
+
+        // Ctrl+PageUp → ESC [ 5 ; 5 ~
+        let ctrl_pgup = KeyEvent::new(KeyCode::PageUp, KeyModifiers::CONTROL);
+        assert_eq!(
+            key_event_to_bytes_with_features(&ctrl_pgup, false),
+            Some(b"\x1b[5;5~".to_vec()),
+            "Ctrl+PageUp must be ESC[5;5~ (not ESC[55~)"
+        );
+
+        // Alt+Insert → ESC [ 2 ; 3 ~
+        let alt_ins = KeyEvent::new(KeyCode::Insert, KeyModifiers::ALT);
+        assert_eq!(
+            key_event_to_bytes_with_features(&alt_ins, false),
+            Some(b"\x1b[2;3~".to_vec()),
+            "Alt+Insert must be ESC[2;3~ (not ESC[23~)"
+        );
+
+        // Ctrl+Shift+PageDown → ESC [ 6 ; 6 ~
+        let cs_pgdn = KeyEvent::new(
+            KeyCode::PageDown,
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        );
+        assert_eq!(
+            key_event_to_bytes_with_features(&cs_pgdn, false),
+            Some(b"\x1b[6;6~".to_vec()),
+            "Ctrl+Shift+PageDown must be ESC[6;6~"
+        );
+
+        // Unmodified Delete → ESC [ 3 ~ (no semicolon, no modifier number)
+        let del = KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE);
+        assert_eq!(
+            key_event_to_bytes_with_features(&del, false),
+            Some(b"\x1b[3~".to_vec()),
+            "Unmodified Delete must be ESC[3~ (no modifier suffix)"
+        );
+    }
+
+    /// Regression: Modified function keys must include the semicolon separator.
+    /// E.g. Shift+F1 = ESC[11;2~ (NOT ESC[112~).
+    #[test]
+    fn modified_function_keys_include_semicolon_separator() {
+        let log = std::fs::File::create("/tmp/ah-test-modified-fkeys.log").unwrap();
+        let _guard = log;
+
+        // Shift+F1 → ESC [ 11 ; 2 ~
+        let shift_f1 = KeyEvent::new(KeyCode::F(1), KeyModifiers::SHIFT);
+        assert_eq!(
+            key_event_to_bytes_with_features(&shift_f1, false),
+            Some(b"\x1b[11;2~".to_vec()),
+            "Shift+F1 must be ESC[11;2~ (not ESC[112~)"
+        );
+
+        // Ctrl+F5 → ESC [ 15 ; 5 ~
+        let ctrl_f5 = KeyEvent::new(KeyCode::F(5), KeyModifiers::CONTROL);
+        assert_eq!(
+            key_event_to_bytes_with_features(&ctrl_f5, false),
+            Some(b"\x1b[15;5~".to_vec()),
+            "Ctrl+F5 must be ESC[15;5~ (not ESC[155~)"
+        );
+
+        // Alt+F12 → ESC [ 24 ; 3 ~
+        let alt_f12 = KeyEvent::new(KeyCode::F(12), KeyModifiers::ALT);
+        assert_eq!(
+            key_event_to_bytes_with_features(&alt_f12, false),
+            Some(b"\x1b[24;3~".to_vec()),
+            "Alt+F12 must be ESC[24;3~ (not ESC[243~)"
+        );
+
+        // Unmodified F3 → ESC [ 13 ~ (no modifier suffix)
+        let f3 = KeyEvent::new(KeyCode::F(3), KeyModifiers::NONE);
+        assert_eq!(
+            key_event_to_bytes_with_features(&f3, false),
+            Some(b"\x1b[13~".to_vec()),
+            "Unmodified F3 must be ESC[13~ (no modifier suffix)"
         );
     }
 

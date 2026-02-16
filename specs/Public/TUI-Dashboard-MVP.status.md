@@ -98,19 +98,20 @@ notes and live QA sessions. Cross-references test scenarios in
 | 17  | Info/Interrupt/Open buttons not clickable                   | Hit zone / mouse handoff fix                         | —                  |
 | 18  | Agent window unresponsive after idle period                 | Buffer/event backlog addressed                       | —                  |
 | 19  | New agents insta-fail after ~1hr session                    | Resource exhaustion / tmux session limits fixed      | —                  |
+| 20  | Modified tilde-family and F-key encoding drops semicolon    | `mod_suffix()[1..]` stripped `;` separator           | —                  |
 
 ## Bugs — Still Open
 
 | #   | Bug                                                     | Severity | Notes                                                                                          |
 | --- | ------------------------------------------------------- | -------- | ---------------------------------------------------------------------------------------------- |
-| 20  | Status transitions still flaky for non-ACP agents       | HIGH     | PTY heuristic classification has edge cases. Need fully deterministic ACP path for all agents. |
-| 21  | Agents randomly fail / killed during long sessions      | MEDIUM   | Orphaned processes, watchdog timeouts. Root cause unclear for some deaths.                     |
-| 22  | Claude OAuth revocation between sessions                | MEDIUM   | External auth issue — Claude re-requires login. No mitigation in AH.                           |
-| 23  | Something interrupts Claude randomly in tmux            | MEDIUM   | Undiagnosed random interruption during long sessions.                                          |
-| 24  | Over-scrolling in Codex may still occur                 | LOW      | Reported after fix. May be frame scrollback edge case or different trigger.                    |
-| 25  | Cards rendered larger at bottom than top when scrolling | LOW      | Inconsistent card sizing in overflow scroll.                                                   |
-| 26  | File selector requires full path typed out              | LOW      | Autocomplete suggestions exist but selection from dropdown doesn't auto-fill.                  |
-| 27  | Copy-mode does not exit automatically after highlight   | LOW      | tmux copy-mode behavior — requires Enter to exit.                                              |
+| 21  | Status transitions still flaky for non-ACP agents       | HIGH     | PTY heuristic classification has edge cases. Need fully deterministic ACP path for all agents. |
+| 22  | Agents randomly fail / killed during long sessions      | MEDIUM   | Orphaned processes, watchdog timeouts. Root cause unclear for some deaths.                     |
+| 23  | Claude OAuth revocation between sessions                | MEDIUM   | External auth issue — Claude re-requires login. No mitigation in AH.                           |
+| 24  | Something interrupts Claude randomly in tmux            | MEDIUM   | Undiagnosed random interruption during long sessions.                                          |
+| 25  | Over-scrolling in Codex may still occur                 | LOW      | Reported after fix. May be frame scrollback edge case or different trigger.                    |
+| 26  | Cards rendered larger at bottom than top when scrolling | LOW      | Inconsistent card sizing in overflow scroll.                                                   |
+| 27  | File selector requires full path typed out              | LOW      | Autocomplete suggestions exist but selection from dropdown doesn't auto-fill.                  |
+| 28  | Copy-mode does not exit automatically after highlight   | LOW      | tmux copy-mode behavior — requires Enter to exit.                                              |
 
 ---
 
