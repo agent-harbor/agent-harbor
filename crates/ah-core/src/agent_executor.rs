@@ -44,25 +44,7 @@ pub struct AgentCommandContext<'a> {
 
 fn normalize_model_id_for_launch(model_id: &str) -> &str {
     let trimmed = model_id.trim();
-    let normalized = trimmed.strip_prefix("openai/").unwrap_or(trimmed);
-
-    let Some((base, suffix)) = normalized.split_once('/') else {
-        return normalized;
-    };
-
-    // Codex ACP and other OpenAI clients may advertise reasoning-effort variants via
-    // a slash suffix (e.g. `gpt-5.2-codex/xhigh`). Codex ChatGPT-account sessions
-    // reject these model ids, so we normalize to the base id at launch time.
-    if base.starts_with("gpt-")
-        && matches!(
-            suffix,
-            "none" | "minimal" | "low" | "medium" | "high" | "xhigh"
-        )
-    {
-        return base;
-    }
-
-    normalized
+    trimmed.strip_prefix("openai/").unwrap_or(trimmed)
 }
 
 /// Get the full path to the `ah` CLI binary.
@@ -789,7 +771,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn get_agent_command_strips_openai_effort_suffixes() {
+    fn get_agent_command_preserves_openai_effort_suffixes() {
         use std::fs;
         use std::os::unix::fs::PermissionsExt;
         use tempfile::TempDir;
@@ -838,8 +820,8 @@ mod tests {
             .expect("command args");
 
         assert!(
-            args.windows(2).any(|w| w == ["--model", "gpt-5.2-codex"]),
-            "expected --model gpt-5.2-codex, got args={args:?}"
+            args.windows(2).any(|w| w == ["--model", "gpt-5.2-codex/xhigh"]),
+            "expected --model gpt-5.2-codex/xhigh, got args={args:?}"
         );
     }
 
