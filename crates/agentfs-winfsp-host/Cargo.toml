@@ -33,4 +33,4 @@ winfsp = { version = "0.11", default-features = false, features = [
   "stable",
   "windows-rs",
 ] }
-winfsp-sys = "0.2"
+winfsp-sys = { workspace = true }
