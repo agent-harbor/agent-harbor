@@ -1229,7 +1229,6 @@ jobs:
   generate-install-manifest:
     name: Generate install manifest
     runs-on: [self-hosted, nixos, x86-64-v3]
-    needs: build-linux # Packages are built and pushed by build-linux job
 
     steps:
       - uses: actions/checkout@v5
